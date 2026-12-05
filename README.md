@@ -69,6 +69,7 @@ of the same documents are kept under [docs/ja/](docs/ja/).
 - [Tool inventory and prioritisation](docs/tool-inventory.md)
 - [Independent design review](docs/fable-review.md)
 - [Loudness component specification](docs/loudness-spec.md)
+- [Probe component specification](docs/probe-spec.md)
 
 ## Tests
 
