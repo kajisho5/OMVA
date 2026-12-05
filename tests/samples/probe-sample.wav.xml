@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<ffprobe>
+    <streams>
+        <stream index="0" codec_name="pcm_s16le" codec_type="audio" sample_rate="44100" channels="1" bit_rate="705600" duration="10.000000"/>
+    </streams>
+    <format format_name="wav" duration="10.000000" size="882078" bit_rate="705600"/>
+</ffprobe>

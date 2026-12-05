@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<ffprobe>
+    <streams>
+        <stream index="0" codec_name="h264" codec_type="video" width="640" height="480" avg_frame_rate="30" bit_rate="52562" duration="10.000000"/>
+        <stream index="1" codec_name="aac" codec_type="audio" sample_rate="44100" channels="1" bit_rate="96259" duration="10.000000"/>
+    </streams>
+    <format format_name="mov,mp4,m4a,3gp,3g2,mj2" duration="10.000000" size="198589" bit_rate="158871"/>
+</ffprobe>
