@@ -9,6 +9,12 @@ use std::process::Command;
 #[path = "usage.rs"]
 mod usage;
 
+#[path = "mp3_tables.rs"]
+mod mp3_tables;
+
+#[path = "mp3.rs"]
+mod mp3;
+
 // ===================== Error handling =====================
 
 pub struct PErr {
@@ -3484,6 +3490,10 @@ fn run(args: &Args) -> R<String> {
         io_err("read_failed", &format!("failed to read input {}: {}", args.input, e))
     })?;
 
+    if mp3::looks_like_mp3(&data) {
+        return run_mp3(args, &data);
+    }
+
     let parsed = parse_input(&data)?;
 
     if parsed.audio_tracks.is_empty() {
@@ -3697,4 +3707,244 @@ fn real_main() -> i32 {
             1
         }
     }
+}
+
+// ===================== MP3 decode path =====================
+
+fn verify_mp3(
+    input_path: &str,
+    temp_path: &str,
+    info: &mp3::Mp3Info,
+    decoded: &DecodedTrack,
+    in_doc: &ProbeDoc,
+) -> R<Vec<CheckResult>> {
+    let _ = input_path;
+    let out_doc = probe_doc(temp_path)?;
+
+    let in_stream = in_doc
+        .streams
+        .iter()
+        .find(|s| s.codec_type.as_deref() == Some("audio"))
+        .ok_or_else(|| {
+            PErr::new(
+                "verification_failed",
+                "selected_audio_stream_missing",
+                "input has no audio stream to verify against".to_string(),
+            )
+        })?;
+
+    let mut checks: Vec<CheckResult> = Vec::new();
+
+    checks.push(CheckResult {
+        name: "stream_count".to_string(),
+        expected: "1".to_string(),
+        actual: out_doc.streams.len().to_string(),
+        ok: out_doc.streams.len() == 1,
+    });
+
+    let out_stream0 = out_doc.streams.get(0);
+
+    checks.push(CheckResult {
+        name: "stream0_codec_type".to_string(),
+        expected: "audio".to_string(),
+        actual: out_stream0
+            .and_then(|s| s.codec_type.clone())
+            .unwrap_or_default(),
+        ok: out_stream0.map(|s| s.codec_type.as_deref() == Some("audio")).unwrap_or(false),
+    });
+
+    checks.push(int_check(
+        "stream0.sample_rate".to_string(),
+        in_stream.sample_rate,
+        out_stream0.and_then(|s| s.sample_rate),
+    ));
+
+    checks.push(int_check(
+        "stream0.channels".to_string(),
+        in_stream.channels,
+        out_stream0.and_then(|s| s.channels),
+    ));
+
+    checks.push(dur_check(
+        "stream0.duration".to_string(),
+        in_stream.duration,
+        out_stream0.and_then(|s| s.duration),
+    ));
+
+    checks.push(dur_check(
+        "format.duration".to_string(),
+        in_stream.duration,
+        out_doc.format.duration,
+    ));
+
+    checks.push(int_check(
+        "frames_decoded".to_string(),
+        Some(info.frames as i64),
+        Some(decoded.frames_decoded as i64),
+    ));
+
+    let pcm_len = decoded.pcm.get(0).map(|c| c.len()).unwrap_or(0);
+    checks.push(int_check(
+        "pcm_samples".to_string(),
+        Some(info.total_samples as i64),
+        Some(pcm_len as i64),
+    ));
+
+    let out_meta = std::fs::metadata(temp_path).ok();
+    let out_size = out_meta.map(|m| m.len()).unwrap_or(0);
+    checks.push(CheckResult {
+        name: "output_size".to_string(),
+        expected: "> 0".to_string(),
+        actual: out_size.to_string(),
+        ok: out_size > 0,
+    });
+
+    Ok(checks)
+}
+
+fn run_mp3(args: &Args, data: &[u8]) -> R<String> {
+    let ordinal = args.track.unwrap_or(1);
+    if ordinal != 1 {
+        return Err(PErr::new(
+            "invalid_argument",
+            "track_out_of_range",
+            format!("track {} out of range (1..=1)", ordinal),
+        ));
+    }
+
+    let (decoded, info) = mp3::decode_mp3(data)?;
+
+    let temp_path = format!("{}.part", args.output);
+    if std::path::Path::new(&temp_path).exists() {
+        let _ = std::fs::remove_file(&temp_path);
+    }
+
+    let wav_bytes = build_wav(&decoded);
+    if let Err(e) = std::fs::write(&temp_path, &wav_bytes) {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(io_err(
+            "write_failed",
+            &format!("failed to write temp output: {}", e),
+        ));
+    }
+
+    let in_doc = match probe_doc(&args.input) {
+        Ok(d) => d,
+        Err(e) => {
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(e);
+        }
+    };
+
+    let checks = match verify_mp3(&args.input, &temp_path, &info, &decoded, &in_doc) {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(e);
+        }
+    };
+
+    let failed: Vec<&CheckResult> = checks.iter().filter(|c| !c.ok).collect();
+    if !failed.is_empty() {
+        let names: Vec<String> = failed.iter().map(|c| c.name.clone()).collect();
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(PErr::new(
+            "verification_failed",
+            "mismatch",
+            format!("verification failed for checks: {}", names.join(", ")),
+        ));
+    }
+
+    if std::path::Path::new(&args.output).exists() {
+        if let Err(e) = std::fs::remove_file(&args.output) {
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(io_err(
+                "write_failed",
+                &format!("failed to remove existing output: {}", e),
+            ));
+        }
+    }
+    if let Err(e) = std::fs::rename(&temp_path, &args.output) {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(io_err(
+            "write_failed",
+            &format!("failed to move temp output into place: {}", e),
+        ));
+    }
+
+    let samples_per_channel = decoded.pcm.get(0).map(|c| c.len()).unwrap_or(0);
+
+    let mut peak_abs: f64 = 0.0;
+    let mut sum_sq: f64 = 0.0;
+    let mut total_count: u64 = 0;
+    for ch in decoded.pcm.iter() {
+        for &s in ch.iter() {
+            let a = s.abs() as f64;
+            if a > peak_abs {
+                peak_abs = a;
+            }
+            sum_sq += (s as f64) * (s as f64);
+            total_count += 1;
+        }
+    }
+    let rms = if total_count > 0 {
+        (sum_sq / total_count as f64).sqrt()
+    } else {
+        0.0
+    };
+
+    let out_meta = std::fs::metadata(&args.output).ok();
+    let out_size = out_meta.map(|m| m.len()).unwrap_or(0);
+
+    let input_facts = InputFacts {
+        path: args.input.clone(),
+        format_name: in_doc.format.format_name.clone().unwrap_or_default(),
+        duration: in_doc.format.duration,
+        size: data.len() as u64,
+        streams: in_doc.streams.len(),
+    };
+
+    let output_facts = OutputFacts {
+        path: args.output.clone(),
+        size: out_size,
+    };
+
+    let duration = if decoded.sample_rate > 0 {
+        Some(samples_per_channel as f64 / decoded.sample_rate as f64)
+    } else {
+        None
+    };
+
+    let decode_facts = DecodeFacts {
+        audio_tracks: 1,
+        selected_audio_track: 1,
+        selected_stream_index: 0,
+        codec_name: "mp3".to_string(),
+        profile: info.profile.clone(),
+        frames: decoded.frames_decoded,
+        samples_per_channel,
+        priming_samples: decoded.priming_skipped,
+        sample_rate: decoded.sample_rate,
+        channels: decoded.channels,
+        peak_abs,
+        rms,
+    };
+
+    let streams = vec![DecodeReportStream {
+        index: 0,
+        codec_name: "pcm_s16le".to_string(),
+        codec_type: "audio".to_string(),
+        samples: samples_per_channel,
+        duration,
+    }];
+
+    let verified = true;
+
+    let report = match args.format.as_str() {
+        "xml" => render_xml_report(&input_facts, &output_facts, &decode_facts, &streams, verified, &checks),
+        "csv" => render_csv_report(&input_facts, &output_facts, &decode_facts, &streams, verified, &checks),
+        _ => render_json_report(&input_facts, &output_facts, &decode_facts, &streams, verified, &checks),
+    };
+
+    Ok(report)
 }

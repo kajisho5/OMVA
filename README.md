@@ -25,7 +25,7 @@ where applicable.
 | `cut` | Stream-copy cutting; reports the actual keyframe-aligned start instead of silently shifting it |
 | `extract` | Extract one audio track to M4A; the chosen track is stated in the report |
 | `join` | Stream-copy concatenation; refuses inputs whose stream parameters do not match |
-| `decode` | Decode AAC-LC audio (in MP4/M4A) to WAV with a self-contained decoder; the report includes the measured decode error against the reference |
+| `decode` | Decode AAC-LC audio (in MP4/M4A) and MP3 (MPEG-1/2/2.5 Layer III) to WAV with self-contained decoders; the report includes measured peak/RMS statistics of the decoded audio |
 | `loudness` | Measure loudness (ITU-R BS.1770 / EBU R128) and normalize by gain adjustment; the normalized output is re-measured and verified against the target |
 
 `loudness` is the first component of Stage 3 (measure and adjust).
