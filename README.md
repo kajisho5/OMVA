@@ -13,7 +13,7 @@ classified, never silent.
 
 ## Status
 
-Early. Six components exist today as standalone Rust binaries with
+Early. Seven components exist today as standalone Rust binaries with
 zero external crates (std only). Each was checked field-by-field
 against ffprobe / ffmpeg output, and frame-by-frame with framemd5
 where applicable.
@@ -26,9 +26,11 @@ where applicable.
 | `extract` | Extract one audio track to M4A; the chosen track is stated in the report |
 | `join` | Stream-copy concatenation; refuses inputs whose stream parameters do not match |
 | `decode` | Decode AAC-LC audio (in MP4/M4A) to WAV with a self-contained decoder; the report includes the measured decode error against the reference |
+| `loudness` | Measure loudness (ITU-R BS.1770 / EBU R128) and normalize by gain adjustment; the normalized output is re-measured and verified against the target |
 
-Encode, measurement (loudness and similar) and conversion are
-not implemented yet. The staged plan is in the design document.
+`loudness` is the first component of Stage 3 (measure and adjust).
+Encode and conversion are not implemented yet. The staged plan is
+in the design document.
 
 ## Usage recording (opt-in)
 

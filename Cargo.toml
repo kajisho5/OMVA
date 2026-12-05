@@ -27,3 +27,7 @@ path = "src/join.rs"
 [[bin]]
 name = "decode"
 path = "src/decode.rs"
+
+[[bin]]
+name = "loudness"
+path = "src/loudness.rs"
