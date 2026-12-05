@@ -13,7 +13,7 @@ classified, never silent.
 
 ## Status
 
-Early. Seven components exist today as standalone Rust binaries with
+Early. Eight components exist today as standalone Rust binaries with
 zero external crates (std only). Each was checked field-by-field
 against ffprobe / ffmpeg output, and frame-by-frame with framemd5
 where applicable.
@@ -27,8 +27,10 @@ where applicable.
 | `join` | Stream-copy concatenation; refuses inputs whose stream parameters do not match |
 | `decode` | Decode AAC-LC audio (in MP4/M4A) and MP3 (MPEG-1/2/2.5 Layer III) to WAV with self-contained decoders; the report includes measured peak/RMS statistics of the decoded audio |
 | `loudness` | Measure loudness (ITU-R BS.1770 / EBU R128) and normalize by gain adjustment; the normalized output is re-measured and verified against the target |
+| `silence` | Detect silent segments in PCM WAV audio; reports sample-exact segment boundaries with measured peaks, and verifies the detection with an independent second scan before reporting |
 
-`loudness` is the first component of Stage 3 (measure and adjust).
+`loudness` is the first component of Stage 3 (measure and adjust);
+`silence` is the second.
 Encode and conversion are not implemented yet. The staged plan is
 in the design document.
 
@@ -69,6 +71,7 @@ of the same documents are kept under [docs/ja/](docs/ja/).
 - [Tool inventory and prioritisation](docs/tool-inventory.md)
 - [Independent design review](docs/fable-review.md)
 - [Loudness component specification](docs/loudness-spec.md)
+- [Silence component specification](docs/silence-spec.md)
 - [Probe component specification](docs/probe-spec.md)
 
 ## Tests

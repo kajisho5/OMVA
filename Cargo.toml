@@ -31,3 +31,7 @@ path = "src/decode.rs"
 [[bin]]
 name = "loudness"
 path = "src/loudness.rs"
+
+[[bin]]
+name = "silence"
+path = "src/silence.rs"
