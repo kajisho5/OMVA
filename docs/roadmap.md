@@ -1,104 +1,104 @@
-# OMVA ロードマップ（Fable）
+# OMVA Roadmap (Fable)
 
-2026-12-05、claude-fable-5 による作成。根拠: OMVA 全体設計 v0.3（video-editing-engine-overall-design.md）と 2026-12-05 時点の到達点。
+Created on 2026-12-05 by claude-fable-5. Basis: the OMVA overall design v0.3 (video-editing-engine-overall-design.md) and the state of progress as of 2026-12-05.
 
-# OMVA ロードマップ
+# OMVA Roadmap
 
-本書は OMVA（Open Media Verification Architecture、仮名）の段階計画を定める。根拠は全体設計 v0.3（docs/design.md）であり、本書は設計の「いつ・何を・どの順で」を具体化したものである。
+This document defines the phased plan for OMVA (Open Media Verification Architecture, provisional name). Its basis is the overall design v0.3 (docs/design.md), and this document makes concrete the design's "when, what, and in what order."
 
 ---
 
-## 1. 目的と北極星
+## 1. Purpose and North Star
 
-### 最終目標
+### Ultimate Goal
 
-**ffmpeg を完全に過去のものにする。** ffmpeg が担う役割の全部を、部品単位で差し替え可能な自前実装で置き換え、AI が推測に頼らず使える「新しい ffmpeg」を作る。
+**Make ffmpeg completely a thing of the past.** Replace every role that ffmpeg plays with our own implementation that can be swapped out component by component, and create a "new ffmpeg" that AI can use without relying on guesswork.
 
-### 北極星（最終形の定義）
+### North Star (Definition of the Final Form)
 
-- **ffmpeg への依存がゼロ**。実行のフォールバック・検証の正解系・内部部品のいずれとしても使わない
-- どの部品も単体で入れ替え・改良でき、全操作に「実測 → 実行 → 検証」が内蔵され、エラーは分類されて返る
-- 部品の集合＋それを束ねる 1 つの道具、という形
-- 移行期に ffmpeg を使うのは「期限つきの仮設」であり、恒久的な設計要素ではない
+- **Zero dependence on ffmpeg**. It is not used as an execution fallback, as the reference for correct verification results, or as an internal component
+- Every component can be replaced and improved on its own, every operation has "measure -> execute -> verify" built in, and errors are returned classified
+- The form is: a set of components + a single tool that bundles them together
+- Using ffmpeg during the transition period is a "temporary scaffold with an expiry date," not a permanent design element
 
-### 完成の規律
+### Discipline for Completion
 
-- **すべて ffmpeg より良くなければ完成としない**。各部品は ffmpeg の同等機能との突合で「一致」しただけでは合格にしない。正確さ・検証の有無・失敗の仕方・速度・サイズのいずれか最低 1 軸で実測上回り、かつ他の軸で黙って劣らないことを完成条件とする
-- 「問題なく使える」「大半」のような測定不能な表現を完成条件に使わない（測り方は §6）
+- **Nothing counts as complete unless it is better than ffmpeg in every respect**. For each component, merely "matching" ffmpeg's equivalent function in a cross-check is not a pass. The completion condition is: measurably exceed ffmpeg on at least one of the axes of accuracy, presence or absence of verification, failure behavior, speed, and size, and do not silently fall behind on any other axis
+- Do not use unmeasurable expressions such as "usable without problems" or "most" as completion conditions (for how to measure, see §6)
 
-### 全体像: 動画版のデータベース
+### Overall Picture: A Database for Video
 
 ```mermaid
 flowchart TB
-    AI["AI エージェント"]
+    AI["AI Agent"]
 
-    subgraph L1["データ層 — 素材を実測し型つきデータとして保持"]
-        MAT["素材ファイル"]
-        PROBE["probe — 実測"]
-        PASS["パスポート — 型つき実測値を部品間で使い回す"]
+    subgraph L1["Data Layer — Measures source material and holds it as typed data"]
+        MAT["Source files"]
+        PROBE["probe — Measurement"]
+        PASS["Passport — Typed measured values reused between components"]
         MAT --> PROBE --> PASS
     end
 
-    subgraph L2["計画層 — 心臓部"]
-        DECL["宣言 — 何が欲しいか"]
-        PLANNER["計画部品"]
-        PLAN["実行計画 ＋ コスト見積り（時間・容量・再エンコード有無）"]
+    subgraph L2["Planning Layer — The heart"]
+        DECL["Declaration — What is wanted"]
+        PLANNER["Planning component"]
+        PLAN["Execution plan + cost estimate (time, size, whether re-encoding is needed)"]
         DECL --> PLANNER --> PLAN
     end
 
-    subgraph L3["実行層 — 契約と検証を持つ差し替え可能な部品"]
-        PARTS["部品群 — cut / remux / extract / join / 変換 ほか"]
-        BE["バックエンド — OS 基盤 / HW / 自前実装（ffmpeg 系は含めない）"]
-        VERIF["検証 — 三層（自己・仕様・差分）"]
+    subgraph L3["Execution Layer — Replaceable components with contracts and verification"]
+        PARTS["Component set — cut / remux / extract / join / conversion, and others"]
+        BE["Backends — OS foundations / HW / our own implementations (ffmpeg-based ones are not included)"]
+        VERIF["Verification — Three layers (self, specification, differential)"]
         PARTS --> BE
         PARTS --> VERIF
     end
 
-    AI -->|宣言| DECL
+    AI -->|Declaration| DECL
     PASS --> PLANNER
     PLAN --> PARTS
-    VERIF -->|検証つき結果 / 構造化エラー| AI
+    VERIF -->|Result with verification / structured error| AI
 ```
 
-ffmpeg が「コマンドを実行する道具」だとすれば、OMVA は「素材というデータに対して、宣言で問い合わせ、検証つきで結果が返る基盤」である。
+If ffmpeg is "a tool that executes commands," OMVA is "a foundation where, against data called source material, you query by declaration and results come back with verification."
 
 ---
 
-## 2. 現在地（2026-12-05 時点）
+## 2. Current Position (as of 2026-12-05)
 
-| 段 / 部品 | 状態 | 実測結果 |
+| Stage / Component | Status | Measured results |
 |---|---|---|
-| 第1段 probe | **v1.1 完成** | MP4/MOV・MP3・WAV の自前パース。ffprobe と 51/51 項目一致。Rust・外部クレートゼロ・単一バイナリ 557KB。JSON/XML/CSV 出力。構造化エラー（分類つき、stderr に JSON） |
-| 第2段 remux | **v1 完成** | 内蔵検証 16/16。ffmpeg -c copy とファイルサイズまで全フィールド一致。framemd5 で 731 フレーム全一致。2 音声トラック保持。字幕入りは構造化エラーで弾く。faststart 既定 ON |
-| 第2段 cut | **v1 完成** | テスト 35 件全パス。要求 3.2s に対し actual_start=3.0s（キーフレーム境界）をレポート明記＝「黙ってずれる」を排除。該当区間 120 フレーム framemd5 完全一致。invalid_argument 分類を新設 |
-| 第2段 extract | **v1 完成** | テスト 37 件全パス。出力 432 パケットが入力および ffmpeg 抽出出力と完全一致。複数音声は抽出トラックを明記（--track 選択可）。デコード必須の指定は構造化エラー |
-| 第2段 join | **v1 完成** | 再連結で 300 フレームが元と完全一致・順序どおり、境界時刻の連続性確認。パラメータ不一致は理由つき構造化エラー |
-| 横断 mux | **土台完成** | remux で基礎が実装済み（probe のパーサと対） |
-| 第0段 / 基盤デコード / 第3段 / 第4段 / 横断（計画・検証の三層化） | 未着手〜設計のみ | デコード基盤について「音声は自前実装が現実的（MP3 特許失効済み、AAC 数千〜1 万行規模）、映像は OS/HW バックエンド先行が現実解」という整理まで完了。バックエンド選定は未決 |
+| Stage 1 probe | **v1.1 complete** | Our own parsing of MP4/MOV, MP3, and WAV. Matches ffprobe on 51/51 items. Rust, zero external crates, single binary of 557KB. JSON/XML/CSV output. Structured errors (with classification, JSON on stderr) |
+| Stage 2 remux | **v1 complete** | Built-in verification 16/16. Matches ffmpeg -c copy on all fields, down to file size. All 731 frames match by framemd5. Preserves 2 audio tracks. Files containing subtitles are rejected with a structured error. faststart ON by default |
+| Stage 2 cut | **v1 complete** | All 35 tests pass. Against a request of 3.2s, the report explicitly states actual_start=3.0s (keyframe boundary), eliminating "silently shifting." The 120 frames of the relevant segment match completely by framemd5. Newly established the invalid_argument classification |
+| Stage 2 extract | **v1 complete** | All 37 tests pass. The output of 432 packets matches the input and ffmpeg's extracted output completely. With multiple audio tracks, the extracted track is explicitly stated (selectable with --track). Specifications that require decoding produce a structured error |
+| Stage 2 join | **v1 complete** | Upon rejoining, 300 frames match the original completely and in order, and continuity of boundary timestamps is confirmed. Parameter mismatches produce a structured error with a reason |
+| Cross-cutting mux | **Foundation complete** | The foundation has already been implemented in remux (paired with probe's parser) |
+| Stage 0 / foundation decoding / Stage 3 / Stage 4 / cross-cutting (planning, three-layer verification) | Not started to design only | Regarding the decoding foundation, the groundwork is complete up to the assessment that "for audio, our own implementation is realistic (the MP3 patents have expired, and AAC is on the scale of several thousand to 10,000 lines), and for video, going OS/HW backend first is the realistic solution." Backend selection is undecided |
 
-その他の資産:
+Other assets:
 
-- リポジトリ: GitHub kajisho5/OMVA（公開、MIT ライセンス）。設計書・棚卸し・Fable レビューを docs/ に収録
-- テストフィクスチャ（約 7.3MB・16 ファイル）は Google Drive に保管。テストスクリプトはリポジトリにあり再現可能
-- 実装の型が確立済み: 仕様固定した部品単位で Anthropic API により実装コードを生成し、適用・ビルド・テスト・ffmpeg 突合を人側が行う。外部クレートゼロ・std のみが既定。検証不一致なら出力ファイルを残さない
+- Repository: GitHub kajisho5/OMVA (public, MIT license). The design documents, inventory, and Fable reviews are stored in docs/
+- The test fixtures (about 7.3MB, 16 files) are stored on Google Drive. The test scripts are in the repository and are reproducible
+- The implementation pattern is established: for each component with a fixed specification, implementation code is generated via the Anthropic API, and the human side performs application, building, testing, and cross-checking against ffmpeg. Zero external crates and std only are the default. If verification does not match, the output file is not left behind
 
 ---
 
-## 3. 段ごとの計画
+## 3. Plan by Stage
 
-### 段の依存関係図
+### Stage Dependency Diagram
 
 ```mermaid
 flowchart TD
-    S0["第0段 実績の計測"]
-    S1["第1段 読む probe — ✅ v1.1 完成"]
-    S2["第2段 切る・抜く — ✅ 4部品完成"]
-    DEC["基盤 デコード — 次の主戦場"]
-    S3["第3段 測る・整える"]
-    S4["第4段 変換する — 筆頭は字幕"]
-    PLAN["横断 計画"]
-    MUX["横断 mux — ✅ 土台完成"]
-    VER["横断 検証 三層"]
+    S0["Stage 0 Measuring track record"]
+    S1["Stage 1 Reading probe — ✅ v1.1 complete"]
+    S2["Stage 2 Cutting and extracting — ✅ 4 components complete"]
+    DEC["Foundation Decoding — The next main battleground"]
+    S3["Stage 3 Measuring and adjusting"]
+    S4["Stage 4 Converting — Subtitles first"]
+    PLAN["Cross-cutting Planning"]
+    MUX["Cross-cutting mux — ✅ Foundation complete"]
+    VER["Cross-cutting Verification Three layers"]
 
     S1 --> S2
     S1 --> DEC
@@ -112,8 +112,8 @@ flowchart TD
     S2 --> PLAN
     S3 --> PLAN
     S4 --> PLAN
-    S0 -.->|優先順位とタスクスイートの根拠データ| S4
-    S0 -.->|優先順位とタスクスイートの根拠データ| PLAN
+    S0 -.->|Basis data for priorities and the task suite| S4
+    S0 -.->|Basis data for priorities and the task suite| PLAN
 
     classDef done fill:#d4edda,stroke:#28a745,color:#155724
     classDef next fill:#fff3cd,stroke:#ffc107,color:#664d03
@@ -121,198 +121,198 @@ flowchart TD
     class DEC,S0 next
 ```
 
-（緑＝完了、黄＝次の着手対象。点線は「成果物ではなくデータの供給」を表す）
+(Green = complete, yellow = next targets to start. Dotted lines represent "supplying data, not deliverables")
 
-### 第0段: 実績の計測
+### Stage 0: Measuring Track Record
 
-- **目的**: 操作別の実績データを集め、「優先順位は実績で決める」を成立させる。データなしに実績で決めることはできないため、計画上の最初に置く
-- **作る部品**: ffmpeg-skill 側への opt-in 利用記録の組み込み
-- **依存**: なし。他の段と並行して進められる
-- **到達条件**:
-  - 利用記録が操作別に収集・集計できる状態になっていること
-  - 収集データから §6 の代表タスクスイート初版を定義できること（必要なデータ量の基準値は未確定。確定次第本書を更新する）
-- **ffmpeg より良くなる軸**: 本段は計測基盤であり直接の比較対象を持たない。ただし第4段の優先順位（フォーマット・操作の順）と、完成判定のタスクスイートの根拠はすべて本段のデータに依存する
+- **Purpose**: Collect track-record data by operation and make "priorities are decided by track record" hold. Without data, decisions cannot be made by track record, so this is placed first in the plan
+- **Component to build**: Incorporating opt-in usage recording into the ffmpeg-skill side
+- **Dependencies**: None. Can proceed in parallel with the other stages
+- **Completion conditions**:
+  - Usage records can be collected and aggregated by operation
+  - The first version of the representative task suite in §6 can be defined from the collected data (the criterion for the required amount of data is not yet fixed. This document will be updated once it is fixed)
+- **Axis on which it becomes better than ffmpeg**: This stage is measurement infrastructure and has no direct comparison target. However, the priorities of Stage 4 (the order of formats and operations) and the basis for the task suite used in completion judgments all depend on this stage's data
 
-### 第1段: 読む（probe）— 完了
+### Stage 1: Reading (probe) — Complete
 
-- **目的**: 素材の実測値を返す。全部品の入口・出口になる土台
-- **作った部品**: probe v1.1（MP4/MOV・MP3・WAV の自前ヘッダパース）
-- **到達条件（達成済み）**: ffprobe と 51/51 項目一致。構造化エラー。外部クレートゼロ
-- **ffmpeg より良い軸（実測済み）**: 単一バイナリ 557KB・外部依存なし（サイズ）、分類つき構造化エラー（失敗の仕方）
-- **残課題**: 対応フォーマットの拡張（第0段の実績データ待ち）。パスポート（実測値の部品間引き回し）の形式化。仕様公開の最初の対象候補
+- **Purpose**: Return measured values of source material. The foundation that becomes the entry and exit of all components
+- **Component built**: probe v1.1 (our own header parsing of MP4/MOV, MP3, and WAV)
+- **Completion conditions (achieved)**: Matches ffprobe on 51/51 items. Structured errors. Zero external crates
+- **Axes better than ffmpeg (measured)**: Single binary of 557KB with no external dependencies (size), structured errors with classification (failure behavior)
+- **Remaining issues**: Extending supported formats (awaiting Stage 0 track-record data). Formalizing the passport (passing measured values between components). A leading first candidate for specification publication
 
-### 基盤: デコード
+### Foundation: Decoding
 
-- **目的**: 圧縮された映像・音声を画素・波形に戻す。第3段・第4段が暗黙に前提とする依存であり、段の後ろに隠さず基盤として明示する
-- **作る部品**:
-  - 音声デコーダ: **自前実装の優先度が相対的に高い**（HW 委譲先が乏しい。MP3 は特許失効済み、AAC は数千〜1 万行規模と見積もり済み）
-  - 映像デコーダ: OS 基盤（VideoToolbox / Media Foundation 等）・HW（NVENC 等）への委譲を先行。**ffmpeg / libav 系はバックエンド候補に含めない**
-  - バックエンド契約: HW が無い環境（コンテナ／CI）では CPU 経路に落ちることを契約に含める
-- **依存**: 第1段 probe（契約の入口・出口）
-- **到達条件**:
-  - デコード出力が独立実装との差分検証に合格すること（音声はサンプル単位、映像はフレーム単位の突合。許容誤差の基準は一次規格から導出して確定する。現時点で未確定）
-  - バックエンドが OMVA の契約（型・検証・構造化エラー）に従って差し替え可能であること
-  - HW なし環境での CPU 経路フォールバックが契約どおり動作すること
-  - ハング対策（タイムアウト・監視・キャンセル）が契約に含まれていること
-- **ffmpeg より良くなる軸**: 契約と検証の内蔵、分類つき構造化エラー、バックエンド差し替え可能性。速度は HW 委譲経路での実測で確認する
+- **Purpose**: Return compressed video and audio to pixels and waveforms. A dependency that Stage 3 and Stage 4 implicitly presuppose, made explicit as a foundation rather than hidden behind the stages
+- **Components to build**:
+  - Audio decoder: **Our own implementation has a relatively high priority** (there are few HW delegation targets. MP3's patents have expired, and AAC has been estimated at a scale of several thousand to 10,000 lines)
+  - Video decoder: Delegate first to OS foundations (VideoToolbox / Media Foundation, etc.) and HW (NVENC, etc.). **ffmpeg / libav-based systems are not included among the backend candidates**
+  - Backend contract: Include in the contract that, in environments without HW (containers / CI), it falls back to a CPU path
+- **Dependencies**: Stage 1 probe (the entry and exit of the contract)
+- **Completion conditions**:
+  - The decoding output passes differential verification against an independent implementation (for audio, cross-checking at sample level; for video, at frame level. The criterion for allowable error is to be derived from the primary standards and fixed. Not yet fixed at this time)
+  - Backends can be replaced in accordance with OMVA's contract (types, verification, structured errors)
+  - The CPU path fallback in environments without HW operates as per the contract
+  - Hang countermeasures (timeouts, monitoring, cancellation) are included in the contract
+- **Axes on which it becomes better than ffmpeg**: Built-in contracts and verification, structured errors with classification, backend replaceability. Speed is to be confirmed by measurement on the HW delegation path
 
-### 第2段: 切る・抜く — 完了
+### Stage 2: Cutting and Extracting — Complete
 
-- **目的**: 再エンコードなし（ストリームコピー）の切り出し・抽出・連結・コンテナ詰め替え
-- **作った部品**: remux / cut / extract / join（すべて v1 完成。実測結果は §2 の表のとおり）
-- **ffmpeg より良い軸（実測済み）**:
-  - 検証内蔵（remux 16/16、検証不一致なら出力を残さない）
-  - 「黙ってずれる」の排除（cut の actual_start 明記）
-  - 「黙って落とす」の排除（remux の 2 音声保持、字幕入りの明示的拒否、extract のトラック明記）
-  - 分類つき構造化エラー（invalid_argument 等）
-- **残課題**: コピーカットはキーフレーム境界制限がある。フレーム精度のカット（部分再エンコード）は基盤デコード＋第4段のエンコード後の拡張
+- **Purpose**: Cutting out, extracting, joining, and repackaging into containers without re-encoding (stream copy)
+- **Components built**: remux / cut / extract / join (all v1 complete. For the measured results, see the table in §2)
+- **Axes better than ffmpeg (measured)**:
+  - Built-in verification (remux 16/16; if verification does not match, the output is not left behind)
+  - Elimination of "silently shifting" (cut's explicit statement of actual_start)
+  - Elimination of "silently dropping" (remux's preservation of 2 audio tracks, explicit rejection of files containing subtitles, extract's explicit statement of tracks)
+  - Structured errors with classification (invalid_argument, etc.)
+- **Remaining issues**: Copy cuts have the keyframe boundary limitation. Frame-accurate cuts (partial re-encoding) are an extension after foundation decoding + Stage 4 encoding
 
-### 第3段: 測る・整える
+### Stage 3: Measuring and Adjusting
 
-- **目的**: 音量測定と正規化、黒フレーム・無音区間の検出。**検証系をここで揃え、他段の事後検証にも使う**
-- **作る部品**: 音量測定（一次規格 EBU R128 を参照）、音量正規化、黒フレーム検出、無音区間検出
-- **依存**: 基盤デコード（本段はデコードなしに成立しない。設計上この依存を明示する）
-- **到達条件**:
-  - 測定値が一次規格由来の期待値との突合に合格すること（移行期は ffmpeg の同等機能を差分検出器として併用するが、正解系とはしない）
-  - seeded-defect probing（欠陥を仕込んだ素材）で仕込んだ異常の検出率を測定し、記録すること
-  - 本段の測定部品が横断・検証の第1層（自己検証）に組み込まれ、他段の出口検証から呼べること
-- **ffmpeg より良くなる軸**: 測定の根拠を一次規格の文面に置くこと（意味論の独立）、検証への再利用可能性、構造化された測定レポート
+- **Purpose**: Loudness measurement and normalization, and detection of black frames and silent segments. **The verification systems are assembled here and are also used for post-hoc verification in other stages**
+- **Components to build**: Loudness measurement (referencing the primary standard EBU R128), loudness normalization, black frame detection, silent segment detection
+- **Dependencies**: Foundation decoding (this stage does not hold without decoding. This dependency is made explicit in the design)
+- **Completion conditions**:
+  - Measured values pass cross-checking against expected values derived from primary standards (during the transition period, ffmpeg's equivalent functions are also used as differential detectors, but they are not treated as the reference for correct results)
+  - With seeded-defect probing (source material with planted defects), measure and record the detection rate for the planted anomalies
+  - This stage's measurement components are incorporated into the first layer of cross-cutting verification (self-verification) and can be called from the exit verification of other stages
+- **Axes on which it becomes better than ffmpeg**: Placing the basis for measurement in the text of primary standards (independence of semantics), reusability for verification, structured measurement reports
 
-### 第4段: 変換する
+### Stage 4: Converting
 
-- **目的**: リサイズ、crop、fps 変換、形式変換、字幕処理。**字幕は外部の痛みが最大の領域であり、この段の筆頭に置く**
-- **作る部品**: 字幕処理（埋め込み・外付け）、リサイズ、crop、fps 変換、形式変換。画素変換は GPU 優先（CPU フォールバック契約つき）。エンコードはバックエンド方針（§5）に従う
-- **依存**: 基盤デコード・エンコードバックエンド、横断 mux、第3段の検証系。操作の優先順位は第0段の実績データで確定する
-- **到達条件**:
-  - 各部品が ffmpeg の同等機能との突合で一致を最低条件として満たし、かつ最低 1 軸で上回ることを部品ごとに記録すること
-  - 字幕: 「黙って落とす」件数ゼロ（トラック消失・文字化け・タイミングずれを検証で捕捉し、対応できないものは構造化エラーで明示的に弾く）
-  - 「変えない部分は触らない」が既定であること（再エンコードは宣言された部分だけ。コピー経路と再エンコード経路の切り分けをレポートに明記）
-- **ffmpeg より良くなる軸**: 字幕の正確さ（外部の痛みの集中点）、コピー経路既定による速度、検証内蔵、構造化エラー
+- **Purpose**: Resizing, crop, fps conversion, format conversion, subtitle processing. **Subtitles are the area of greatest external pain, and are placed at the head of this stage**
+- **Components to build**: Subtitle processing (embedding, external files), resizing, crop, fps conversion, format conversion. Pixel conversion is GPU-first (with a CPU fallback contract). Encoding follows the backend policy (§5)
+- **Dependencies**: Foundation decoding and encoding backends, cross-cutting mux, Stage 3's verification systems. The priority order of operations is fixed by Stage 0's track-record data
+- **Completion conditions**:
+  - Each component, in cross-checking against ffmpeg's equivalent function, satisfies matching as a minimum condition, and records that it exceeds ffmpeg on at least one axis, component by component
+  - Subtitles: zero instances of "silently dropping" (track loss, garbled characters, and timing shifts are caught by verification, and anything that cannot be handled is explicitly rejected with a structured error)
+  - "Do not touch the parts that do not change" is the default (re-encoding applies only to the declared parts. The division between the copy path and the re-encoding path is explicitly stated in the report)
+- **Axes on which it becomes better than ffmpeg**: Subtitle accuracy (the concentration point of external pain), speed from the copy path being the default, built-in verification, structured errors
 
-### 横断: 計画
+### Cross-cutting: Planning
 
-- **目的**: 宣言を受け取り、部品の組み合わせ（実行計画）とコスト見積りに変換する。§2.3 の心臓部
-- **作る部品**: 計画部品（部品として実体を持ち、単独で検証可能にする）
-- **依存**: 実行層の部品群（計画の対象）、パスポート形式（第1段の実測値を入力とする）
-- **到達条件**:
-  - 宣言 → 実行計画の変換が、実行せずに単独でテストできること
-  - 実行前に時間・容量・再エンコードの有無のコスト見積りを返すこと。見積りと実測の突合を記録すること（見積り精度の数値基準は未確定）
-  - 型が合わない組み合わせを実行前に弾くこと（実行前拒否の検出率を seeded-defect で測定）
-- **ffmpeg より良くなる軸**: ffmpeg に存在しない層。実行前のコスト提示と実行前の型検査そのものが上回る軸になる
+- **Purpose**: Receive a declaration and convert it into a combination of components (an execution plan) and a cost estimate. The heart of §2.3
+- **Component to build**: The planning component (give it substance as a component, and make it verifiable on its own)
+- **Dependencies**: The component set of the execution layer (the targets of planning), the passport format (taking Stage 1's measured values as input)
+- **Completion conditions**:
+  - The conversion from declaration -> execution plan can be tested on its own without executing
+  - Before execution, return a cost estimate of time, size, and whether re-encoding is needed. Record cross-checking between estimates and measured values (the numerical criterion for estimate accuracy is not yet fixed)
+  - Reject combinations whose types do not match before execution (measure the detection rate of pre-execution rejection with seeded-defect)
+- **Axes on which it becomes better than ffmpeg**: A layer that does not exist in ffmpeg. The pre-execution cost presentation and the pre-execution type checking themselves are the axes on which it exceeds ffmpeg
 
-### 横断: 書き出す（mux）
+### Cross-cutting: Writing Out (mux)
 
-- **目的**: MP4 等のコンテナへ正しく包む。probe のパーサと対で開発する
-- **状態**: remux で土台完成
-- **到達条件**:
-  - 仕様検証（ISO BMFF 等の一次規格から導いた期待値との突合）に合格すること
-  - 自前 probe と自前 mux が同じ仕様誤読を共有する共通原因故障を、仕様検証と差分検証（独立実装との比較）で検出できる体制があること
-- **ffmpeg より良くなる軸**: 検証内蔵（出力コンテナの実測突合）、構造化エラー
+- **Purpose**: Wrap correctly into containers such as MP4. Developed as a pair with probe's parser
+- **Status**: Foundation complete in remux
+- **Completion conditions**:
+  - Pass specification verification (cross-checking against expected values derived from primary standards such as ISO BMFF)
+  - There is a setup that can detect, through specification verification and differential verification (comparison against an independent implementation), common-cause failures in which our own probe and our own mux share the same misreading of a specification
+- **Axes on which it becomes better than ffmpeg**: Built-in verification (measured cross-checking of output containers), structured errors
 
-### 横断: 検証
+### Cross-cutting: Verification
 
-- **目的**: 各部品の出口で期待値と実測を突合する。三層構造
-  1. **自己検証**: 自前 probe による突合（実装済み、各部品に内蔵）
-  2. **仕様検証**: 一次規格（ISO BMFF、EBU R128 等）から導いた期待値との突合
-  3. **差分検証**: 独立実装との比較。移行期の差分相手は ffmpeg でよいが「正解系」ではなく「差分の検出器」であり、最終形では仕様ベースの独立テストスイートに置き換える
-- **依存**: 第1段（第1層）、第3段の測定部品（事後検証への再利用）、テストコーパス（ffmpeg-skill 側の変なファイル・壊れたファイルの実物コレクション）とファジングの規律
-- **到達条件**:
-  - seeded-defect probing で仕込んだ欠陥の検出率を部品ごとに測定・記録すること
-  - 「黙って落とす」「黙ってずれる」「黙って止まる」の 3 型の件数がゼロであること（発生したら検証か構造化エラーのどちらかで必ず表面化する）
-  - 仕様ベースの独立テストスイートが整い、ffmpeg との差分検証を撤去できること（最終形の条件）
-- **ffmpeg より良くなる軸**: 検証の存在そのもの。ffmpeg は「できたつもり」を構造的に防ぐ仕組みを持たない
+- **Purpose**: At the exit of each component, cross-check expected values against measured values. A three-layer structure
+  1. **Self-verification**: Cross-checking by our own probe (implemented, built into each component)
+  2. **Specification verification**: Cross-checking against expected values derived from primary standards (ISO BMFF, EBU R128, etc.)
+  3. **Differential verification**: Comparison against an independent implementation. During the transition period, the differential counterpart may be ffmpeg, but it is not the "reference for correct results"; it is a "detector of differences," and in the final form it is replaced by a specification-based independent test suite
+- **Dependencies**: Stage 1 (the first layer), Stage 3's measurement components (reuse for post-hoc verification), a test corpus (the actual collection of odd files and broken files on the ffmpeg-skill side) and fuzzing discipline
+- **Completion conditions**:
+  - Measure and record, component by component, the detection rate of defects planted by seeded-defect probing
+  - The count of the three types, "silently dropping," "silently shifting," and "silently stopping," is zero (when one occurs, it always surfaces through either verification or a structured error)
+  - A specification-based independent test suite is in place, and differential verification against ffmpeg can be removed (a condition for the final form)
+- **Axis on which it becomes better than ffmpeg**: The very existence of verification. ffmpeg has no mechanism to structurally prevent "assuming it was done"
 
 ---
 
-## 4. 依存関係と実施順序の考え方
+## 4. Thinking on Dependencies and Implementation Order
 
-### なぜこの順か
+### Why This Order
 
-1. **第0段が計画上の最初**: 「優先順位は実績で決める」「タスクスイートは実績から定義する」の両方がデータを前提とするため。実装段と並行可能であり、第4段の優先順位確定までに揃えばよい
-2. **第1段 probe が全部品の土台**: 全操作共通フロー（入口 probe → 実行 → 出口 probe）の両端であり、最初に完成させた。実際に完成済み
-3. **第2段がデコードより先に完成できた理由**: ストリームコピー系の操作はデコードを必要としない。「変えない部分は触らない」を既定とする設計の恩恵で、デコード基盤なしに実務的な操作群を先に揃えられた
-4. **基盤デコードが次の主戦場**: 第3段・第4段はどちらもデコードなしに成立しない。この依存を「段の後ろに隠さず基盤として明示する」のが v0.3 の設計判断であり、ロードマップ上もボトルネックとして正面に置く。入り方（OS 基盤先行か、音声のみ自前先行か）は未決事項（§7）だが、音声自前実装の現実性（MP3 特許失効、AAC 規模見積り）の整理は済んでいる
-5. **第3段を第4段より先に置く理由**: 第3段は測定であり、その成果は横断・検証の部品として他段の事後検証に再利用される。検証系を先に太らせることが、第4段（変換＝検証が最も難しい領域）の品質を支える
-6. **横断部品は段に沿って育てる**: mux は probe と対で既に土台があり、検証は部品完成のたびに層を厚くする。計画は実行層の部品が揃うほど価値が出るため、部品群の後に本格化する
+1. **Stage 0 is first in the plan**: Because both "priorities are decided by track record" and "the task suite is defined from track record" presuppose data. It can proceed in parallel with the implementation stages, and it is enough for it to be in place by the time Stage 4's priorities are fixed
+2. **Stage 1 probe is the foundation of all components**: It is both ends of the common flow for all operations (entry probe -> execution -> exit probe), and was completed first. It has actually been completed
+3. **Why Stage 2 could be completed before decoding**: Stream-copy operations do not require decoding. Thanks to the design in which "do not touch the parts that do not change" is the default, a practical set of operations could be assembled first without a decoding foundation
+4. **Foundation decoding is the next main battleground**: Neither Stage 3 nor Stage 4 holds without decoding. Making this dependency explicit as a foundation, rather than hiding it behind the stages, is the design judgment of v0.3, and it is also placed front and center as a bottleneck in the roadmap. How to enter it (whether OS foundations first, or our own audio only first) is an undecided matter (§7), but the assessment of the realism of our own audio implementation (the MP3 patents having expired, the AAC scale estimate) is complete
+5. **Why Stage 3 is placed before Stage 4**: Stage 3 is measurement, and its results are reused as cross-cutting verification components for post-hoc verification in other stages. Fattening the verification systems first supports the quality of Stage 4 (conversion = the area where verification is hardest)
+6. **Cross-cutting components are grown along with the stages**: mux already has a foundation as a pair with probe, and verification thickens a layer each time a component is completed. Planning becomes more valuable the more the execution layer's components are in place, so it goes into full swing after the component set
 
-### 全操作共通フロー
+### Common Flow for All Operations
 
-すべての部品はこのフローに従う。例外を作らない。
+All components follow this flow. No exceptions are made.
 
 ```mermaid
 flowchart LR
-    IN["入力素材"] --> P1["入口 probe — 実測"]
-    P1 --> C["契約チェック — 型の突合"]
-    C -->|型不一致| E1["構造化エラー — 実行前に停止・入力は無傷"]
-    C -->|適合| X["実行 — 実測値を入力とする"]
-    X --> P2["出口 probe — 期待値と実測の突合"]
-    P2 -->|一致| OK["成功 — 検証結果つきレポート返却"]
-    P2 -->|不一致| DEL["出力ファイルを削除 — 壊れた成果物を残さない"]
-    DEL --> E2["構造化エラー — 原因分類つきで返却"]
+    IN["Input source material"] --> P1["Entry probe — Measurement"]
+    P1 --> C["Contract check — Type cross-checking"]
+    C -->|Type mismatch| E1["Structured error — Stop before execution, input is unharmed"]
+    C -->|Match| X["Execution — Taking measured values as input"]
+    X --> P2["Exit probe — Cross-checking expected values against measured values"]
+    P2 -->|Match| OK["Success — Return a report with verification results"]
+    P2 -->|Mismatch| DEL["Delete the output file — Do not leave broken deliverables behind"]
+    DEL --> E2["Structured error — Return with cause classification"]
 ```
 
-### 移行期: 仮設フォールバックの撤去過程
+### Transition Period: The Process of Removing the Temporary Fallback
 
-移行期に限り、自前部品が無い操作は ffmpeg にフォールバックしてよい。AI から見た呼び口は 1 つに統一し、裏側が自前か仮設かを意識させない。
+Only during the transition period, operations for which there is no component of our own may fall back to ffmpeg. The calling interface as seen from AI is unified into one, so that it does not have to be aware of whether the back side is our own or a temporary scaffold.
 
 ```mermaid
 flowchart LR
-    A["移行期 — 未実装の操作は ffmpeg へフォールバック（期限つき仮設）"]
-    B["部品が完成した操作から順にフォールバックを撤去"]
-    C["実績のある操作の自前処理率 100%"]
-    D["差分検証も仕様ベース独立テストスイートへ置換"]
-    E["依存ゼロ — 北極星に到達"]
+    A["Transition period — Unimplemented operations fall back to ffmpeg (temporary scaffold with an expiry date)"]
+    B["Remove the fallback, starting with the operations whose components are completed"]
+    C["100% in-house processing rate for operations with a track record"]
+    D["Replace differential verification too with a specification-based independent test suite"]
+    E["Zero dependence — Reaching the North Star"]
     A --> B --> C --> E
     B --> D --> E
 ```
 
-自前化の進捗指標は「**実績のある操作のうち何割を自前で処理できたか**」。この比率が 100% になった時点で仮設は撤去される。検証における ffmpeg も同様に、移行期の差分検出器に限り、最終形では使わない。
+The progress indicator for bringing things in-house is "**what percentage of operations with a track record could be processed in-house**." At the point when this ratio reaches 100%, the temporary scaffold is removed. The ffmpeg in verification is likewise limited to being a differential detector during the transition period, and is not used in the final form.
 
 ---
 
-## 5. 完成の測り方
+## 5. How to Measure Completion
 
-### 全体（段階の完成）
+### Overall (Completion of a Phase)
 
-- 代表タスクスイート（第0段の実績から選んだ編集タスク一式）を定義し、次を測る:
-  - **成功率**（タスクが検証合格で完了する割合）
-  - **検証の検出率**（seeded-defect probing で仕込んだ欠陥を捕捉できた割合）
-  - **「黙って」失敗の件数 — ゼロが条件**（黙って落とす／黙ってずれる／黙って止まる、のいずれも検証または構造化エラーで必ず表面化すること）
-- タスクスイートの具体化は第0段の実績データが揃ってから行う。それまで「大半をカバー」等の判定はしない
-- 段階の完成（当面）: 単一の小さいバイナリ・外部依存なしで配布でき、全操作に「実測 → 実行 → 検証」が内蔵され、カバー範囲が実績ベースで確認できる状態
+- Define a representative task suite (a set of editing tasks selected from Stage 0's track record), and measure the following:
+  - **Success rate** (the proportion of tasks that complete with a verification pass)
+  - **Verification detection rate** (the proportion of defects planted by seeded-defect probing that could be captured)
+  - **Count of "silent" failures — zero is the condition** (any of silently dropping, silently shifting, or silently stopping must always surface through either verification or a structured error)
+- The task suite is made concrete after Stage 0's track-record data is in place. Until then, no judgments such as "covers most" are made
+- Completion of a phase (for the time being): a state in which it can be distributed as a single small binary with no external dependencies, "measure -> execute -> verify" is built into all operations, and the coverage range can be confirmed on a track-record basis
 
-### 部品単位
+### Component by Component
 
-- ffmpeg の同等機能との突合で**一致は最低条件**とする（例: remux のファイルサイズ・framemd5 一致、extract のパケット完全一致）
-- その上で、正確さ・検証の有無・失敗の仕方・速度・サイズの**最低 1 軸で実測上回り、他の軸で黙って劣らない**ことを部品ごとに記録する
-- 実績例: cut の actual_start 明記（正確さの透明性）、remux の検証内蔵、全部品の構造化エラー（失敗の仕方）、probe の 557KB（サイズ）
-- 「正しさ」の最終根拠は ffprobe との一致ではなく一次規格の文面に置く。一致確認は移行期の手段であり、仕様の定義ではない
+- In cross-checking against ffmpeg's equivalent functions, **matching is the minimum condition** (examples: remux's file size and framemd5 matching, extract's complete packet matching)
+- On top of that, record, component by component, that it **measurably exceeds ffmpeg on at least one of the axes of accuracy, presence or absence of verification, failure behavior, speed, and size, and does not silently fall behind on the other axes**
+- Track-record examples: cut's explicit statement of actual_start (transparency of accuracy), remux's built-in verification, structured errors in all components (failure behavior), probe's 557KB (size)
+- The final basis for "correctness" is placed not in matching ffprobe, but in the text of the primary standards. Confirmation of matching is a means for the transition period, not the definition of the specification
 
 ---
 
-## 6. リスクと未決事項
+## 6. Risks and Undecided Matters
 
-### 未決事項（設計 §10 より）
+### Undecided Matters (from Design §10)
 
-| 項目 | 状態 | 決め方 |
+| Item | Status | How it will be decided |
 |---|---|---|
-| 正式名称（OMVA は仮名） | 未決 | 別途決定。単一バイナリ統合の時期にも影響 |
-| フォーマット優先順位 | 未決 | 第0段の実績データ待ち |
-| 部品の単一バイナリ＋サブコマンド統合の時期 | 未決 | 名前の確定後 |
-| 仕様公開の開始時期 | 未決 | 部品の契約が実績で固まった段から。最初の対象は probe の契約が有力 |
-| デコード基盤の最初のバックエンド選定 | 未決 | OS 基盤から入るか、音声のみ自前から入るか。次の主戦場であり早期に決める |
+| Official name (OMVA is a provisional name) | Undecided | To be decided separately. It also affects the timing of integration into a single binary |
+| Format priority order | Undecided | Awaiting Stage 0 track-record data |
+| Timing of integrating the components into a single binary + subcommands | Undecided | After the name is fixed |
+| Start timing for specification publication | Undecided | Starting with the stage whose component contracts have solidified through track record. The leading first target is probe's contract |
+| Selection of the first backend for the decoding foundation | Undecided | Whether to enter from OS foundations, or to enter from our own audio only. It is the next main battleground and will be decided early |
 
-### リスク（Fable レビューの論点のうち未解消のもの）
+### Risks (the unresolved items among the points in the Fable review)
 
-1. **共通原因故障**: 自前 probe と自前 mux が同じ仕様誤読を共有すると、自己検証（第1層）だけでは素通りする。仕様検証（第2層）と差分検証（第3層）の整備が対策だが、仕様ベースの独立テストスイートは未整備。整うまで移行期の差分検証（ffmpeg）に依存する
-2. **チャンク並列の境界ずれ**: 時間チャンク並列は「黙ってずれる」の発生源。境界の突合検証を必須とし、検証できない操作では並列化しない、という規律の実装はこれから
-3. **特許・ライセンス**: コーデック特許・仕様文書の権利は部品ごとに「どの権利の上に乗っているか」を明記する方針だが、AAC 等の自前実装に踏み込む際の精査は未着手
-4. **GPU なし環境**: AI エージェントの主戦場はコンテナ／CI でありうる。CPU フォールバック契約は方針として確定しているが、実装と実測は基盤デコード以降
-5. **納品仕様データの腐敗**: 仕様データはエンジンに焼き込まず「供給するインターフェース」だけを契約に置く方針。インターフェース設計は未着手
-6. **規格化の要件**: 適合試験スイート、仕様のバージョニングと変更管理、一次規格への参照明記、仕様文書のライセンスとガバナンス。いずれも仕様公開の開始前に整える必要がある
-7. **タスクスイート未定義**: 全体の完成判定が第0段のデータに依存する。第0段が遅れると「完成の測り方」自体が宙に浮くため、第0段は実装段と並行して早期に着手する
-8. **テストフィクスチャの配布**: 実物コーパス（約 7.3MB）が GitHub コネクタの制約でリポジトリ外（Google Drive）にある。第三者による再現性の観点から、配布方法の整備が必要
+1. **Common-cause failure**: If our own probe and our own mux share the same misreading of a specification, self-verification (the first layer) alone lets it pass through. Specification verification (the second layer) and differential verification (the third layer) are the countermeasures, but a specification-based independent test suite is not yet in place. Until it is in place, we depend on transition-period differential verification (ffmpeg)
+2. **Boundary shift in chunk parallelism**: Time-chunk parallelism is a source of "silently shifting." The discipline of making boundary cross-check verification mandatory, and not parallelizing operations that cannot be verified, is yet to be implemented
+3. **Patents and licenses**: The policy is to explicitly state, component by component, "on which rights it rests" for codec patents and specification document rights, but detailed examination for when we step into our own implementations of AAC and the like has not yet started
+4. **Environments without a GPU**: The main battleground for AI agents may be containers / CI. The CPU fallback contract has been fixed as policy, but implementation and measurement come after foundation decoding
+5. **Corruption of delivery specification data**: The policy is to place only the "interface for supplying" specification data in the contract, without baking it into the engine. Interface design has not yet started
+6. **Requirements for standardization**: A conformance test suite, specification versioning and change management, explicit citation of references to primary standards, and the license and governance of specification documents. All of these need to be in place before specification publication begins
+7. **Task suite undefined**: The overall completion judgment depends on Stage 0's data. If Stage 0 is delayed, "how to measure completion" itself is left hanging, so Stage 0 is started early, in parallel with the implementation stages
+8. **Distribution of test fixtures**: The actual corpus (about 7.3MB) is outside the repository (on Google Drive) due to constraints of the GitHub connector. From the standpoint of reproducibility by third parties, the distribution method needs to be put in place
 
 ---
 
-*本書は docs/design.md（全体設計 v0.3）に従属する。設計と本書が矛盾する場合は設計を正とし、本書を更新する。*
+*This document is subordinate to docs/design.md (overall design v0.3). If the design and this document conflict, the design prevails and this document is to be updated.*

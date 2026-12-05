@@ -1,139 +1,139 @@
-# OMVA 全体設計（v0.3）
+# OMVA Overall Design (v0.3)
 
-**仮名: OMVA**（Open Media Verification Architecture、2026-12-05 本人決定・仮名として使用開始）
-リポジトリ: kajisho5/OMVA（公開、2026-12-05 作成）
+**Working name: OMVA** (Open Media Verification Architecture, decided by the owner on 2026-12-05 and put into use as a working name)
+Repository: kajisho5/OMVA (public, created 2026-12-05)
 
-2026-12-05 作成、v0.3 に改訂。v0.3 の改訂は Fable（claude-fable-5）の批判的レビュー（omva-design-fable-review.md）を受け、本人の確定方針「ffmpeg を完全に過去のものにする」を前提に、思想と最終形の整合を取り直したもの。
+Created 2026-12-05, revised to v0.3. The v0.3 revision, in response to a critical review by Fable (claude-fable-5) (omva-design-fable-review.md), re-aligned the philosophy and the final form on the premise of the owner's settled policy of "making ffmpeg completely a thing of the past."
 
-## 1. 目的と位置づけ
+## 1. Purpose and Positioning
 
-- 最終目標（2026-12-05 本人決定）: **ffmpeg を完全に過去のものにする**。ffmpeg が担う役割の全部を、部品単位で差し替え可能な自前実装で置き換え、AI が問題なく使える「新しい ffmpeg」を作る
-- **依存ゼロが最終形の定義**: 最終形において OMVA は ffmpeg を、実行のフォールバックとしても、検証の正解系としても、内部部品としても使わない。移行期に ffmpeg を使うのは「期限つきの仮設」であり、恒久的な設計要素ではない（§7）
-- 到達は段階的で、各段階ごとに「実務が回る完成」を区切る（当面は AI が実際に使う編集操作の大半を自前で回せる状態）
-- 発想の出発点は eiviz（MikanseiLaboratory）: 巨大な汎用エンジンをそのまま扱わず、役割ごとの小さい部品に分解し、必要なものだけ自前で持つ
-- 既存の ffmpeg-skill は「ffmpeg を残して外側（操作と検証）を分解したもの」。本計画はその先で「エンジン側も段階的に自前へ置き換える」話であり、両者は対立しない（呼び口は共通化できる）
-- 市場確認（2026-12-05）: AI 向けを謳う動画編集プロダクトは複数あるが、中のエンジンは例外なく FFmpeg のままだった。エンジンそのものを AI 前提で作り直す試みは確認できず、この計画は空白地帯を埋めるものになる
+- Final goal (decided by the owner on 2026-12-05): **to make ffmpeg completely a thing of the past**. Replace all of the roles that ffmpeg bears with an in-house implementation that is replaceable part by part, and create a "new ffmpeg" that AI can use without problems
+- **Zero dependencies is the definition of the final form**: in its final form, OMVA does not use ffmpeg as a fallback for execution, as the reference for correctness in verification, or as an internal part. Using ffmpeg during the transition period is a "temporary scaffold with an expiry date," not a permanent design element (§7)
+- Arrival is incremental, and at each stage a "completion where practical work runs" is marked off (for the time being, a state in which the majority of editing operations that AI actually uses can be run in-house)
+- The starting point of the idea is eiviz (MikanseiLaboratory): rather than handling a huge general-purpose engine as-is, decompose it into small parts by role, and hold only what is needed in-house
+- The existing ffmpeg-skill is "something that kept ffmpeg and decomposed the outside (operation and verification)." This plan is the story beyond that, of "gradually replacing the engine side with in-house implementations as well," and the two do not conflict (the interface can be shared)
+- Market confirmation (2026-12-05): there are multiple video editing products that claim to be for AI, but without exception the engine inside remained FFmpeg. No attempt to rebuild the engine itself on the premise of AI could be confirmed, and this plan will fill that blank area
 
-## 2. 思想
+## 2. Philosophy
 
-OMVA の判断基準。迷ったらここに戻る。
+OMVA's criteria for judgment. When in doubt, return here.
 
-### 2.1 核となる原則
+### 2.1 Core Principles
 
-1. **実測が真実、推測は仮説** — すべての操作は probe の実測値から始める。AI の推測を入力にしない
-2. **操作は小さく、契約は明示** — 1部品＝1責任。入力と出力の型（解像度・fps・コーデック・音声ch等）を明示し、合わない組み合わせは実行前に弾く
-3. **検証を各部品に内蔵する** — 実行後に期待値と実測を突合し、ズレたら止める。「できたつもり」を構造的に防ぐ
-4. **失敗は構造化して返す** — 未対応／破損／型不一致などを原因分類つきで返し、AI のリトライ判断を速くする
-5. **コーデックは「部品の契約に従う差し替え可能なバックエンド」として扱う** — コーデックのアルゴリズム実装を自前で書くこと自体は目的ではない。ただしバックエンドの選択肢に ffmpeg 由来の実装は含めない（§5）。最終形では、デコード／エンコードも OMVA の契約（型・検証・構造化エラー）に従う部品として差し替え可能になっていなければならない
-6. **すべて ffmpeg より良くなければ完成としない**（2026-12-05 本人指示） — 各部品は、ffmpeg の同等機能との突合で「一致」しただけでは合格にしない。正確さ・検証の有無・失敗の仕方・速度・サイズのいずれか最低1軸で実測上回り、かつ他の軸で黙って劣らないことを、その部品の完成条件とする（測り方は §9）
+1. **Measurement is truth, speculation is a hypothesis** — every operation begins from the measured values of probe. AI speculation is not used as input
+2. **Operations are small, contracts are explicit** — 1 part = 1 responsibility. Explicitly state the types of the input and output (resolution, fps, codec, audio channels, etc.), and reject combinations that do not fit before execution
+3. **Build verification into each part** — after execution, cross-check the expected values against the measured values, and stop if they diverge. Structurally prevent "thinking it was done"
+4. **Return failures in structured form** — return unsupported / corrupted / type mismatch, etc., with cause classification attached, and speed up AI's retry decisions
+5. **Treat codecs as "replaceable backends that follow the part's contract"** — writing the algorithm implementation of a codec in-house is not itself the purpose. However, implementations derived from ffmpeg are not included among the backend options (§5). In the final form, decode / encode too must be replaceable as parts that follow OMVA's contract (types, verification, structured errors)
+6. **Do not call it complete unless everything is better than ffmpeg** (owner instruction, 2026-12-05) — for each part, merely "matching" in a cross-check against the equivalent ffmpeg function does not count as passing. The completion condition for that part is to measurably exceed it on at least 1 axis among accuracy, presence or absence of verification, manner of failure, speed, and size, and to not silently be inferior on the other axes (for how to measure, see §9)
 
-### 2.2 扱うものの見方
+### 2.2 How to View What Is Handled
 
-6. **素材はファイルではなくデータ** — ファイルは入れ物にすぎない。中身（ストリーム、サンプル、時刻、メタデータ）を型つきのデータとして扱い、ファイル形式の都合を AI に漏らさない
-7. **編集は命令ではなく宣言** — 「どう実行するか」ではなく「何が欲しいか」を受け取り、実行計画への変換はエンジン側の責任にする。AI は手順の正確さではなく意図の正確さに集中できる
-8. **壊さない・戻せる** — 入力を書き換えない。検証に失敗した出力は残さない。中間状態は再実行可能な単位で保持し、失敗した部品だけをやり直せる
-9. **意味の単位で扱う** — バイトやフレーム番号ではなく、シーン・発話・区間といった意味の単位で素材を指せるようにする。ただしこれは解析部品（第3段の拡張）の役割であり、エンジン本体の完成条件には含めない（スコープの暴走を防ぐ）
-10. **実行前にコストを返す** — 時間・容量・再エンコードの有無など、実行のコストを事前に見積もって返す。計画層（§4）の責務として実装する
+6. **Materials are data, not files** — a file is merely a container. Handle the contents (streams, samples, times, metadata) as typed data, and do not leak the circumstances of the file format to AI
+7. **Editing is a declaration, not a command** — receive "what is wanted," not "how to execute it," and make conversion into an execution plan the responsibility of the engine side. AI can concentrate on the accuracy of intent rather than the accuracy of procedure
+8. **Do not break things, and make them reversible** — do not rewrite the input. Do not leave output that failed verification. Hold intermediate states in re-executable units, and make it possible to redo only the part that failed
+9. **Handle things in units of meaning** — make it possible to refer to materials in units of meaning such as scenes, utterances, and intervals, rather than bytes or frame numbers. However, this is the role of the analysis parts (an extension of Stage 3), and is not included in the completion conditions for the engine body (to prevent scope runaway)
+10. **Return the cost before execution** — estimate and return the cost of execution in advance, such as time, size, and whether or not re-encoding occurs. Implement this as the responsibility of the planning layer (§4)
 
-### 2.3 統合イメージ: 動画版のデータベース
+### 2.3 Unifying Image: A Database for Video
 
-OMVA の全体像は「動画版のデータベース」である。
+The overall picture of OMVA is "a database for video."
 
-- データ層: 素材を実測し、型つきデータとして保持する層（probe の進化形）。問い合わせれば実測値が返る
-- 計画層: 宣言を受け取り、部品の組み合わせ（実行計画）に変換する層。ここが心臓部であり、§4 の部品として実体を持つ
-- 実行層: 部品そのもの。差し替え可能で、それぞれが契約と検証を持つ
+- Data layer: a layer that measures materials and holds them as typed data (an evolved form of probe). When queried, measured values are returned
+- Planning layer: a layer that receives declarations and converts them into combinations of parts (execution plans). This is the heart, and has substance as a part in §4
+- Execution layer: the parts themselves. Replaceable, and each has a contract and verification
 
-ffmpeg が「コマンドを実行する道具」だとすれば、OMVA は「素材というデータに対して、宣言で問い合わせ、検証つきで結果が返る基盤」である。この転換が「AI が使いやすい」の実体になる。
+If ffmpeg is "a tool for executing commands," OMVA is "a foundation where, against data called materials, you query by declaration and results are returned with verification attached." This conversion is the substance of "easy for AI to use."
 
-## 3. 効率の設計（ffmpeg の性質から逆算する）
+## 3. Efficiency Design (Working Backwards from ffmpeg's Nature)
 
-ffmpeg の非効率は、その出自（人間がコマンドを打つ前提の単機能プロセス）から来ている。OMVA は逆を既定にする。
+ffmpeg's inefficiency comes from its origin (a single-function process premised on a human typing commands). OMVA makes the opposite the default.
 
-1. **1ジョブ＝1プロセスの固定費をなくす** — ライブラリとして組み込める部品にする。単一バイナリの CLI は配布形態であり、部品の実行形態はライブラリ呼び出しを正とする（プロセス起動は CLI 利用時のみの話と割り切る）
-2. **コピー経路を既定にする** — ffmpeg は指定しなければ全デコード・再エンコードに寄る。OMVA は「変えない部分は触らない」を既定とし、再エンコードは宣言された部分だけに行う
-3. **時間チャンクで並列化する（境界の検証つき）** — 直列処理を前提にせず、素材を時間で割って並列に処理できる部品設計にする。ただしチャンク境界は「黙ってずれる」の発生源であるため、境界の突合検証を必須とし、検証できない操作では並列化しない
-4. **probe 結果を使い回す** — 実測結果を「パスポート」として部品間で渡し、同じ素材の再測定を繰り返さない。中間ファイルの往復も持たない
-5. **失敗は部品単位で再実行する** — 1か所の失敗で全体をやり直さない。検証が部品ごとにあるからこそ可能になる
-6. **GPU・ハードウェアを前提にする** — ただし前提にしすぎない。AI エージェントの実行環境は GPU のないコンテナ／CI が主戦場でありうるため、バックエンドは「HW があれば使い、無ければ CPU 経路に落ちる」二段構えを契約に含める（§5）
+1. **Eliminate the fixed cost of 1 job = 1 process** — make the parts such that they can be incorporated as a library. A single-binary CLI is a form of distribution, and the execution form of the parts is, properly, a library call (process startup is treated as a matter only when using the CLI)
+2. **Make the copy path the default** — if not specified, ffmpeg leans toward full decode and re-encode. OMVA makes "do not touch the parts that are not changed" the default, and performs re-encoding only on the parts that have been declared
+3. **Parallelize by time chunks (with boundary verification)** — do not premise serial processing; design the parts so that materials can be divided by time and processed in parallel. However, because chunk boundaries are a source of "silently shifting," cross-check verification of the boundaries is made mandatory, and operations that cannot be verified are not parallelized
+4. **Reuse probe results** — pass measurement results between parts as a "passport," and do not repeat re-measurement of the same material. Also do not have round trips of intermediate files
+5. **Re-execute failures per part** — do not redo everything because of a failure in 1 place. This becomes possible precisely because verification exists for each part
+6. **Premise GPU and hardware** — but do not over-premise them. Because the execution environment of AI agents may have containers / CI without GPUs as its main battleground, include in the contract a two-tier structure for backends of "use HW if there is HW, and if not, fall back to the CPU path" (§5)
 
-## 4. 全体構成（部品の一覧）
+## 4. Overall Structure (List of Parts)
 
-すべての部品は共通フローで動く: **入口で probe（実測）→ 実測値で実行 → 出口で probe（突合・検証）**。
+All parts operate in a common flow: **probe at the entrance (measurement) → execute with the measured values → probe at the exit (cross-check and verification)**.
 
-| 段 | 部品 | 役割 | 実装方針・状態 |
+| Stage | Part | Role | Implementation policy / state |
 |---|---|---|---|
-| 第0段 | 実績の計測 | ffmpeg-skill 側に opt-in の利用記録を入れ、操作別の実績データを集める | 優先順位と進捗指標の土台。データなしに「実績で決める」は成立しないため、最初に置く |
-| 第1段 | 読む（probe） | 素材の実測値を JSON/XML/CSV で返す | コンテナヘッダの自前パース。**v1.1 完成**（ffprobe と 51/51 項目一致） |
-| 基盤 | デコード | 圧縮された映像・音声を画素・波形に戻す | 第2段以降の各段が暗黙に前提とする依存であり、段の後ろに隠さず基盤として明示する。バックエンドは §5 の方針で差し替え可能にする |
-| 第2段 | 切る・抜く | 時間指定の切り出し、音声抽出、連結、ストリームコピー | 再エンコードなし。remux **v1 完成**（ffmpeg -c copy と全フィールド一致、framemd5 全一致）。cut は製作中。コピーカットの開始位置はキーフレーム境界に制限されるため、要求と実測の差は必ずレポートに明記する（「黙ってずれる」の再生産を防ぐ） |
-| 第3段 | 測る・整える | 音量測定と正規化、黒フレーム・無音区間の検出 | デコード基盤に依存する段であることを明示する。検証系をここで揃え、他段の事後検証にも使う |
-| 第4段 | 変換する | リサイズ、crop、fps変換、形式変換、字幕処理 | 画素変換は GPU 優先。エンコードは §5 のバックエンド方針に従う。**字幕は外部の痛みが最大の領域であり、この段の筆頭に置く** |
-| 横断 | 計画 | 宣言を受け取り、部品の組み合わせとコスト見積りを返す | §2.3 の心臓部。部品として実体を持ち、単独で検証可能にする |
-| 横断 | 書き出す（mux） | MP4 等のコンテナへ正しく包む | remux で土台が完成。probe のパーサと対で開発 |
-| 横断 | 検証 | 各部品の出口で期待値と実測を突合 | 三層構造（§6.5）。probe の再利用はその第1層にすぎない |
+| Stage 0 | Measurement of track record | Put opt-in usage logging into the ffmpeg-skill side, and collect track-record data by operation | The foundation for priorities and progress indicators. Because "decide by track record" does not hold without data, place this first |
+| Stage 1 | Read (probe) | Return the measured values of materials in JSON/XML/CSV | In-house parsing of container headers. **v1.1 complete** (matches ffprobe on 51/51 items) |
+| Foundation | Decode | Return compressed video and audio to pixels and waveforms | A dependency that each stage from Stage 2 onward implicitly premises; explicitly state it as a foundation rather than hiding it behind the stages. Make the backend replaceable under the policy in §5 |
+| Stage 2 | Cut / Extract | Cutting out by time specification, audio extraction, concatenation, stream copy | No re-encoding. remux **v1 complete** (matches ffmpeg -c copy on all fields, framemd5 matches on all). cut is in production. Because the start position of a copy cut is limited to keyframe boundaries, the difference between the request and the measurement must always be explicitly stated in the report (to prevent reproduction of "silently shifting") |
+| Stage 3 | Measure / Adjust | Loudness measurement and normalization, detection of black frames and silent intervals | Explicitly state that this is a stage that depends on the decode foundation. Line up the verification family here, and use it also for post-hoc verification of other stages |
+| Stage 4 | Convert | Resize, crop, fps conversion, format conversion, subtitle processing | Pixel conversion is GPU-first. Encoding follows the backend policy in §5. **Subtitles are the area of greatest external pain, and are placed at the head of this stage** |
+| Cross-cutting | Planning | Receive declarations, and return combinations of parts and cost estimates | The heart in §2.3. Have substance as a part, and make it verifiable on its own |
+| Cross-cutting | Write out (mux) | Wrap correctly into containers such as MP4 | The foundation is complete with remux. Develop in pair with probe's parser |
+| Cross-cutting | Verification | At the exit of each part, cross-check expected values against measured values | Three-layer structure (§6.5). Reuse of probe is merely its first layer |
 
-対応フォーマット: 当面 MP4/MOV・MP3・WAV。字幕（埋め込み・外付け）は第4段の対象として明記する。
+Formats supported: for the time being MP4/MOV, MP3, WAV. Explicitly state subtitles (embedded and external) as a target of Stage 4.
 
-## 5. 技術方針（コーデックとバックエンド）
+## 5. Technical Policy (Codecs and Backends)
 
-- 言語: Rust（単一バイナリ、型が強く、外部依存を最小にできる。probe v1 は外部クレートゼロ・557KB で実証済み）
-- **バックエンド方針**: デコード／エンコードは「OMVA の契約に従うバックエンド部品」として扱う。候補は OS 基盤（VideoToolbox / Media Foundation 等）とハードウェア（NVENC 等）、および将来の自前実装であり、**ffmpeg / libav 系は候補に含めない**（§1 の依存ゼロと整合させる）
-- バックエンドは環境で選ぶ: HW アクセラレーションが無い環境（コンテナ／CI）では CPU 経路に落ちることを契約に含める。単一バイナリ・外部依存なしは「自前で完結する範囲」の目標であり、OS 基盤への委譲と矛盾しない形で段階的に扱う
-- 音声コーデックには HW 委譲先が乏しいため、音声のデコード／エンコードは自前実装の優先度が相対的に高い
-- 特許・ライセンス（コーデック特許、仕様文書の権利）は §8 の規格化と一体で扱い、部品ごとに「どの権利の上に乗っているか」を明記する
-- ローカルで完結する（オフライン動作、API キー不要）。ホスト型サービスにしない
+- Language: Rust (single binary, strong types, can minimize external dependencies. probe v1 has been proven with zero external crates and 557KB)
+- **Backend policy**: treat decode / encode as "backend parts that follow OMVA's contract." Candidates are OS foundations (VideoToolbox / Media Foundation, etc.) and hardware (NVENC, etc.), and future in-house implementations, and **ffmpeg / libav family are not included among the candidates** (to align with the zero dependencies in §1)
+- Choose the backend by environment: include in the contract that, in environments without HW acceleration (containers / CI), it falls back to the CPU path. Single binary and no external dependencies is a goal for "the range that is complete in-house," and is handled incrementally in a form that does not contradict delegation to OS foundations
+- Because there are few HW delegation destinations for audio codecs, the relative priority of in-house implementation is high for audio decode / encode
+- Handle patents and licenses (codec patents, rights in specification documents) together with the standardization in §8, and explicitly state for each part "on top of which rights it rides"
+- Complete locally (offline operation, no API key required). Do not make it a hosted service
 
-## 6. ffmpeg-skill から今取り入れられること（コードではなく考え方）
+## 6. What Can Be Taken in Now from ffmpeg-skill (Not Code, but Ways of Thinking)
 
-OMVA はゼロから作る。ffmpeg-skill のコードは移植しない。取り入れるのは、ffmpeg-skill の運用で得られた「考え方」のほうである。
+OMVA is made from zero. The code of ffmpeg-skill is not ported. What is taken in is the "ways of thinking" obtained from operating ffmpeg-skill.
 
-1. **VDC（Verification-Driven Coding）の規律そのもの** — 操作ごとに機械可読な契約を持ち、実行後に検証する。欠陥を仕込んで検出できるか試す（seeded-defect probing）まで含む。OMVA の「検証内蔵」はこの規律のエンジンへの転用である
-2. **契約で操作を定義する発想** — ffmpeg-skill の内部基盤（_contract.py）が持つ「入力の前提と出力の保証を宣言し、合わなければ実行前に止める」という考え方。これを部品の型として OMVA の中心に置く
-3. **操作の切り分け方（42ツールの分類学）** — AI が実際にやる編集がどの操作に分解されるかは、実運用でしか分からない。42ツールの棚卸し（読む8／測る・整える6／切る・抜く2／書き出す3／変換する22／実行基盤1）が、OMVA の部品一覧の実績側の裏付けになる
-4. **失敗の分類学** — 外部報告で繰り返し起きた失敗は「黙って落とす（第2音声トラック消失）」「黙ってずれる（開始位置 21ms）」「黙って止まる（ハング）」の3型に集約される。「黙って」を構造的に無くすことが OMVA のエラー設計の出発点であり、失敗は分類つきで返す。ハング対策（タイムアウト・監視・キャンセル）は部品の契約に含める
-5. **検証の三層化**（Fable レビューで追加） — (1) 自己検証: 自前 probe による突合 (2) 仕様検証: 一次規格（ISO BMFF 等）から導いた期待値との突合 (3) 差分検証: 独立実装との比較。移行期の差分相手は ffmpeg でよいが、それは「正解系」ではなく「差分の検出器」としてであり、最終形では仕様ベースの独立テストスイートに置き換える。自前 probe と自前 mux が同じ仕様誤読を共有する共通原因故障を、(2) と (3) で素通ししない
-6. **納品仕様をデータとして持つ発想（ただし置き場所に注意）** — プラットフォーム別の仕様をデータとして持ちチェックにかける考え方は継承するが、仕様データそのものは腐るためエンジンに焼き込まない。「仕様データを供給するインターフェース」だけを契約に置く
-7. **AI への渡し方** — 安全な既定値、上書き保護、実行前の確認といった「AI が事故を起こしにくい呼び口」の作り方を、部品のインターフェース設計に使う
-8. **実物のテストコーパス** — 変なファイル・壊れたファイルの実物コレクションは ffmpeg-skill 側の最大の資産のひとつであり、コードではなく「実物」として OMVA のテストに持ち込む。自前パーサにはファジングの規律も併せて導入する
-9. **優先順位は実績で決める** — 利用実績と外部の痛みの分布（字幕とカットの正確さに集中）から作る順番を決める。実績データの収集自体を第0段として計画に含める（§4）
+1. **The discipline of VDC (Verification-Driven Coding) itself** — have a machine-readable contract for each operation, and verify after execution. Including trying whether a defect can be planted and detected (seeded-defect probing). OMVA's "built-in verification" is a repurposing of this discipline to the engine
+2. **The idea of defining operations by contract** — the idea held by ffmpeg-skill's internal foundation (_contract.py) of "declaring the premises of the input and the guarantees of the output, and stopping before execution if they do not match." Place this at the center of OMVA as the type of the parts
+3. **How operations are divided (the taxonomy of the 42 tools)** — which operations the editing that AI actually does decomposes into can only be known from actual operation. The inventory of the 42 tools (Read 8 / Measure and Adjust 6 / Cut and Extract 2 / Write Out 3 / Convert 22 / Execution Foundation 1) becomes the track-record-side backing for OMVA's list of parts
+4. **Taxonomy of failures** — failures that repeatedly occurred in external reports are aggregated into 3 types: "silently dropping (loss of the second audio track)," "silently shifting (start position 21ms)," and "silently stopping (hang)." Eliminating "silently" structurally is the starting point of OMVA's error design, and failures are returned with classification attached. Include hang countermeasures (timeout, monitoring, cancellation) in the contract of the parts
+5. **Three-layering of verification** (added in the Fable review) — (1) Self-verification: cross-check by in-house probe (2) Specification verification: cross-check against expected values derived from primary standards (ISO BMFF, etc.) (3) Differential verification: comparison with an independent implementation. The differential counterpart during the transition period may be ffmpeg, but that is as a "detector of differences," not as a "reference for correctness," and in the final form it is replaced with an independent test suite based on specifications. Do not let a common-cause failure, in which in-house probe and in-house mux share the same misreading of a specification, pass through (2) and (3)
+6. **The idea of holding delivery specifications as data (but with care as to where it is placed)** — inherit the idea of holding specifications by platform as data and applying checks to them, but do not bake the specification data itself into the engine, because it rots. Place only the "interface for supplying specification data" in the contract
+7. **How to hand things to AI** — use the way of making an "interface where AI is unlikely to cause accidents," such as safe defaults, overwrite protection, and confirmation before execution, in the interface design of the parts
+8. **A test corpus of real things** — a collection of real examples of strange files and broken files is one of the greatest assets on the ffmpeg-skill side, and is brought into OMVA's tests as "real things," not code. Also introduce the discipline of fuzzing together with it for in-house parsers
+9. **Decide priorities by track record** — decide the order of making things from usage track record and the distribution of external pain (concentrated on subtitle and cut accuracy). Include the collection of track-record data itself in the plan as Stage 0 (§4)
 
-## 7. 移行方針（ffmpeg との関係は「仮設」に限る）
+## 7. Migration Policy (The Relationship with ffmpeg Is Limited to a "Scaffold")
 
-- 移行期に限り、自前部品が無い操作は ffmpeg にフォールバックしてよい。ただしこれは完成形の設計ではなく、部品が揃った操作から順にフォールバックを外していく「仮設」である
-- AI から見た呼び口は 1 つに統一し、裏側が自前か仮設かを意識させない
-- 自前化の進捗は「実績のある操作のうち何割を自前で処理できたか」で測る。この比率が 100% になった時点で仮設は撤去され、§1 の依存ゼロに到達する
-- 検証における ffmpeg の位置づけも同じで、移行期の差分検出器に限る（§6-5）
+- Only during the transition period, operations for which there is no in-house part may fall back to ffmpeg. However, this is not the design of the completed form; it is a "scaffold" in which the fallback is removed, in order, from the operations for which parts have been lined up
+- Unify the interface as seen from AI into 1, and do not make it be conscious of whether the back side is in-house or a scaffold
+- Measure the progress of in-house implementation by "what proportion of operations with a track record could be processed in-house." At the point when this ratio becomes 100%, the scaffold is removed, and the zero dependencies in §1 are reached
+- The positioning of ffmpeg in verification is the same, and is limited to a differential detector during the transition period (§6-5)
 
-## 8. 規格としての OMVA
+## 8. OMVA as a Standard
 
-- OMVA はエンジン単体の名前であると同時に、仕様の名前とする。エンジンは OMVA 仕様の「参照実装」という位置づけ
-- 「標準」を名乗る根拠は人数や法人格ではなく、(1) 仕様が公開されている (2) 誰でもそれに沿って実装・準拠できる (3) 参照実装がある、の3点が揃うこと。ffmpeg 自身も1人から始まった
-- 仕様として公開するのは、部品の契約（入力・出力の型）と検証の型。実装の中身ではなく「守るべき約束」のほうを標準にする
-- 規格として成立させるための要件（Fable レビューで追加）: 適合試験スイート（仕様準拠を名乗るためのテスト一式）／仕様のバージョニングと変更管理の規則／一次規格（ISO BMFF、EBU R128 等）への参照の明記／仕様文書のライセンスとガバナンス（誰がどう変えられるか）
-- 意味論の独立: 「正しさ」の最終根拠は ffprobe との一致ではなく一次規格の文面に置く。一致確認は移行期の手段であり、仕様の定義ではない
-- 当面は1人で作る。仕様の公開は、部品の契約が実績で固まった段から順に行う
+- OMVA is at the same time the name of the engine alone and the name of a specification. The engine is positioned as the "reference implementation" of the OMVA specification
+- The basis for calling it a "standard" is not the number of people or corporate status, but that the following 3 points are all present: (1) the specification is public (2) anyone can implement and comply in accordance with it (3) there is a reference implementation. ffmpeg itself also started from 1 person
+- What is published as a specification is the contract of the parts (types of input and output) and the type of verification. Make the standard the "promises to be kept," not the contents of the implementation
+- Requirements for establishing it as a standard (added in the Fable review): a conformance test suite (a set of tests for claiming specification compliance) / rules for versioning of the specification and change management / explicit statement of references to primary standards (ISO BMFF, EBU R128, etc.) / the license and governance of the specification document (who can change it and how)
+- Independence of semantics: place the final basis for "correctness" in the text of primary standards, not in matching ffprobe. Confirmation of matching is a means during the transition period, and is not the definition of the specification
+- For the time being, it is made by 1 person. Publication of the specification is performed in order from the stages where the contracts of the parts have solidified through track record
 
-## 9. 完成形の定義
+## 9. Definition of the Completed Form
 
-段階の完成（当面の到達点）:
-- 単一の小さいバイナリ、外部依存なしで配布できる
-- 全操作に「実測 → 実行 → 検証」が内蔵され、エラーは分類されて返る
-- カバー範囲は AI の編集実務の大半（実績ベース）
+Completion of a stage (the arrival point for the time being):
+- A single small binary, distributable with no external dependencies
+- "Measurement → execution → verification" is built into all operations, and errors are returned classified
+- The coverage range is the majority of AI's editing practice (track-record based)
 
-完成の測り方（Fable レビューで追加）:
-- 「問題なく使える」「大半」のような測定不能な表現を完成条件に使わない。代表タスクのスイート（実績から選んだ編集タスク一式）を定義し、成功率・検証の検出率・「黙って」失敗の件数（ゼロが条件）で測る
-- 部品単位では §2.1-6 の「ffmpeg より良い」を実測で示す: 突合で一致は最低条件とし、上回った軸（例: cut のパケット選択の正確さ、remux の検証内蔵、失敗時の構造化エラー）を部品ごとに記録する
-- タスクスイートの具体化は第0段の実績データが揃ってから行う
+How to measure completion (added in the Fable review):
+- Do not use unmeasurable expressions such as "can be used without problems" or "the majority" as completion conditions. Define a suite of representative tasks (a set of editing tasks selected from track record), and measure by success rate, detection rate of verification, and the number of "silently" failures (zero is the condition)
+- Per part, show "better than ffmpeg" in §2.1-6 by measurement: make matching in a cross-check the minimum condition, and record, for each part, the axis that was exceeded (for example: the accuracy of packet selection in cut, built-in verification in remux, structured errors at the time of failure)
+- Concretization of the task suite is performed after the track-record data of Stage 0 has been lined up
 
-最終形（北極星）:
-- ffmpeg が担う役割の全部が、差し替え可能な部品として自前で揃い、**ffmpeg への依存がゼロ**（実行・検証・内部部品のいずれとしても使わない）
-- どの部品も単体で入れ替え・改良でき、AI が推測に頼らず問題なく使える
-- 部品の集合＋それを束ねる 1 つの道具、という形（eiviz のクレート群と同じ構造）
+Final form (the North Star):
+- All of the roles that ffmpeg bears are lined up in-house as replaceable parts, and **dependence on ffmpeg is zero** (it is not used as execution, verification, or an internal part)
+- Any part can be replaced and improved on its own, and AI can use it without problems without relying on speculation
+- The form of a set of parts + 1 tool that bundles them (the same structure as eiviz's group of crates)
 
-## 10. 未決事項
+## 10. Undecided Matters
 
-- 正式名称（OMVA は仮名。正式決定は別途）
-- フォーマット優先順位の確定（第0段の実績データ待ち）
-- 部品を単一バイナリ＋サブコマンドに統合する時期（名前の確定後）
-- 仕様公開の開始時期（§8。最初の対象は probe の契約が有力）
-- デコード基盤の最初のバックエンド選定（OS 基盤から入るか、音声のみ自前から入るか）
+- Official name (OMVA is a working name. The official decision is separate)
+- Finalization of format priorities (awaiting the track-record data of Stage 0)
+- Timing for integrating the parts into a single binary + subcommands (after the name is finalized)
+- Timing for starting publication of the specification (§8. The first target is likely probe's contract)
+- Selection of the first backend for the decode foundation (whether to enter from OS foundations, or to enter from in-house implementation for audio only)

@@ -60,9 +60,15 @@ Binaries are written to `target/release/`.
 
 ## Documentation
 
-- [Overall design (Japanese)](docs/design.md)
-- [Tool inventory and prioritisation (Japanese)](docs/tool-inventory.md)
-- [Independent design review (Japanese)](docs/fable-review.md)
+English is the primary language of these documents. Japanese versions
+of the same documents are kept under [docs/ja/](docs/ja/).
+
+- [Overall design](docs/design.md)
+- [Roadmap](docs/roadmap.md)
+- [Handover](docs/handover.md)
+- [Tool inventory and prioritisation](docs/tool-inventory.md)
+- [Independent design review](docs/fable-review.md)
+- [Loudness component specification](docs/loudness-spec.md)
 
 ## Tests
 

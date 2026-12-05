@@ -1,72 +1,72 @@
-# OMVA loudness 部品仕様（第3段・初号部品）v0.1 ドラフト
+# OMVA loudness Component Specification (Stage 3, First Component) v0.1 Draft
 
-2026-12-05 作成。全体設計 v0.3（video-editing-engine-overall-design.md）§4 の第3段「測る・整える」の初号部品 loudness の実装仕様。前提資料: 棚卸し（video-engine-tool-inventory.md）§2 第3段 loudness の項、既存部品（probe / remux / cut / extract / join）の CLI・レポート・エラー分類の実物。
+Created 2026-12-05. The implementation specification for loudness, the first component of Stage 3, "Measure and Adjust," in §4 of the overall design v0.3 (video-editing-engine-overall-design.md). Prerequisites: the loudness entry for Stage 3 in §2 of the inventory (video-engine-tool-inventory.md), and the actual CLI, report, and error classification of the existing components (probe / remux / cut / extract / join).
 
-状態: ドラフト。未実装。基盤デコード（decode v1、実装中）の完成後に着手する。
+Status: Draft. Not yet implemented. To be started after the base decode (decode v1, in implementation) is complete.
 
-## 1. 役割と責任
+## 1. Role and Responsibility
 
-- 音声の**測定**と**正規化**を行う。1部品＝1責任の原則（全体設計 §2.1-2）に照らし、loudness の責任は「音量に関する実測と、その実測に基づくゲイン調整」に限る。デコード・エンコード・コンテナの読み書きは loudness の責任ではない
-- 測定の一次規格は **ITU-R BS.1770**（K 特性重み付けとゲーティングの定義）と **EBU R128 / EBU Tech 3342**（LRA の定義）。「正しさ」の最終根拠は ffmpeg の loudnorm ではなく一次規格の文面に置く（全体設計 §8「意味論の独立」）
+- Performs **measurement** and **normalization** of audio. In light of the principle of one component = one responsibility (overall design §2.1-2), the responsibility of loudness is limited to "actual measurement relating to loudness, and gain adjustment based on that actual measurement." Decoding, encoding, and reading/writing containers are not the responsibility of loudness
+- The primary standards for measurement are **ITU-R BS.1770** (definition of K-weighting and gating) and **EBU R128 / EBU Tech 3342** (definition of LRA). The final basis for "correctness" is placed not in ffmpeg's loudnorm but in the text of the primary standards (overall design §8, "Independence of Semantics")
 
-## 2. 測定項目
+## 2. Measurement Items
 
-| 項目 | 単位 | 定義 |
+| Item | Unit | Definition |
 |---|---|---|
-| Integrated Loudness | LUFS | BS.1770 のゲーテッド測定。K 特性重み付け → 400ms ブロック（75% オーバーラップ）→ 絶対ゲート -70 LUFS → 相対ゲート（無ゲート値 -10 LU）。チャンネル重みは BS.1770 の規定に従う（LFE は除外） |
-| True Peak | dBTP | 4倍以上のオーバーサンプリングによるサンプル間ピーク |
-| Sample Peak | dBFS | サンプル値そのものの最大値。True Peak と併記し、差が見えるようにする |
-| LRA (Loudness Range) | LU | EBU Tech 3342。3秒ショートタームの分布（絶対＋相対ゲート後）の 10〜95 パーセンタイル |
-| Momentary / Short-term Loudness | LUFS | 最大値のみを任意項目として返す（時系列そのものは返さない。v1 の範囲外） |
+| Integrated Loudness | LUFS | Gated measurement per BS.1770. K-weighting → 400ms blocks (75% overlap) → absolute gate -70 LUFS → relative gate (ungated value -10 LU). Channel weights follow the provisions of BS.1770 (LFE is excluded) |
+| True Peak | dBTP | Inter-sample peak by oversampling of 4x or more |
+| Sample Peak | dBFS | The maximum value of the sample values themselves. Listed together with True Peak so that the difference is visible |
+| LRA (Loudness Range) | LU | EBU Tech 3342. The 10th to 95th percentiles of the distribution of 3-second short-term loudness (after absolute + relative gating) |
+| Momentary / Short-term Loudness | LUFS | Only the maximum value is returned as an optional item (the time series itself is not returned. Outside the scope of v1) |
 
-- 無音（全サンプルが 0、またはゲート後に残るブロックがない）入力の測定: Integrated は「測定不能」として `integrated_lufs: null` とし、理由を併記する。-∞ を数値として返さない
+- Measurement of silent input (all samples are 0, or no blocks remain after gating): Integrated is treated as "cannot be measured," set as `integrated_lufs: null`, and the reason is noted alongside. -∞ is not returned as a numeric value
 
-## 3. 入力インターフェース（decode v1 との接続）
+## 3. Input Interface (Connection with decode v1)
 
-- 入力は **PCM の WAV ファイル**に限る。loudness は圧縮音声を直接受けない
-  - 想定する主経路: 基盤デコード（decode v1: AAC-LC in MP4/M4A → WAV 出力）の出力 WAV をそのまま入力にする。decode のレポート形式・構造化エラー・priming（elst）の presented 時刻の扱いは既存部品の流儀で統一されており、loudness はその WAV を「実測済みの PCM」として信頼してよいが、入口 probe での再確認は省略しない（§5）
-  - 受け付ける PCM 形式: pcm_s16le / pcm_s24le / pcm_s32le / pcm_u8（probe が WAV で返す codec_name の範囲）。float WAV は decode v1 の出力形式が確定してから判断する（未決事項）
-  - サンプルレート: 任意。K 特性フィルタ係数はサンプルレートごとに導出する（48kHz 固定係数の流用はしない）。検証済みサンプルレートはテスト結果として明記する
-  - チャンネル: モノラル／ステレオを v1 の必須範囲とする。5.1ch は BS.1770 のチャンネル重みを実装すれば測れるが、検証フィクスチャが揃うまで「対応」とは言わない（未決事項）
-- MP4 や AAC を直接渡された場合は、黙って処理せず `unsupported_format / decode_required` で弾き、「先に decode を通す」ことをメッセージに含める（extract が WAV 出力要求に対して decode_required を返した前例に倣う）
+- Input is limited to **PCM WAV files**. loudness does not accept compressed audio directly
+  - Assumed main path: the output WAV of the base decode (decode v1: AAC-LC in MP4/M4A → WAV output) is used as-is as input. The handling of decode's report format, structured errors, and presented time of priming (elst) is unified in the manner of the existing components, and loudness may trust that WAV as "actually measured PCM," but re-confirmation by an entry probe is not omitted (§5)
+  - Accepted PCM formats: pcm_s16le / pcm_s24le / pcm_s32le / pcm_u8 (the range of codec_name that probe returns for WAV). float WAV will be judged after the output format of decode v1 is finalized (undecided item)
+  - Sample rate: arbitrary. K-weighting filter coefficients are derived for each sample rate (fixed coefficients for 48kHz are not reused). Verified sample rates are stated explicitly as test results
+  - Channels: mono / stereo are the mandatory scope of v1. 5.1ch can be measured if the BS.1770 channel weights are implemented, but it will not be called "supported" until verification fixtures are in place (undecided item)
+- If MP4 or AAC is passed directly, it is not processed silently; it is rejected with `unsupported_format / decode_required`, and the message includes that decode must be run first (following the precedent of extract returning decode_required in response to a request for WAV output)
 
-## 4. CLI と動作モード
+## 4. CLI and Operating Modes
 
 ```
 loudness [--format json|xml|csv] <input.wav>
 loudness [--format json|xml|csv] <input.wav> --output <out.wav> --target <LUFS> [--true-peak <dBTP>] [--overwrite]
 ```
 
-- **測定モード**（--output なし）: 測定のみを行い、ファイルは一切書き換えない・作らない
-- **正規化モード**（--output あり）: 測定 → ゲイン計算 → 適用 → 出力 WAV 書き出し → 再測定と突合（§5）。ゲインは**線形ゲインのみ**（リミッタ・コンプレッサによる動的処理は v1 の範囲外）
-- 目標値（--target、--true-peak）は宣言として受ける。プリセット（EBU R128 の -23 LUFS / -1 dBTP、ATSC A/85 の -24、ポッドキャストの -16 等）はエンジンに焼き込まない。全体設計 §6-6 の方針どおり、納品仕様は「仕様データを供給するインターフェース」経由で外から渡すものであり、loudness 本体は目標値を引数で受けるだけにする
-- 終了コードと入出力の流儀は既存部品に統一する: 成功 0 ／ 構造化エラー 1（stderr に JSON）／ 引数の構文ミスは usage 表示で 2
+- **Measurement mode** (no --output): performs measurement only, and does not rewrite or create any files at all
+- **Normalization mode** (--output present): measurement → gain calculation → application → output WAV writing → re-measurement and reconciliation (§5). Gain is **linear gain only** (dynamic processing by a limiter or compressor is outside the scope of v1)
+- Target values (--target, --true-peak) are accepted as declarations. Presets (such as -23 LUFS / -1 dBTP for EBU R128, -24 for ATSC A/85, -16 for podcasts) are not baked into the engine. As per the policy of overall design §6-6, delivery specifications are passed from outside via an "interface that supplies specification data," and the loudness body itself only receives target values as arguments
+- Exit codes and input/output conventions are unified with the existing components: success 0 / structured error 1 (JSON to stderr) / argument syntax errors display usage and exit with 2
 
-## 5. 検証設計（共通フロー: 入口 probe → 実行 → 出口 probe で突合）
+## 5. Verification Design (Common Flow: Entry Probe → Execution → Reconciliation by Exit Probe)
 
-### 5.1 入口（実行前）
+### 5.1 Entry (Before Execution)
 
-- 自前 probe で入力を実測し、WAV/PCM であること、sample_rate・channels・duration・サンプル数を取得する。宣言（呼び出し側が持つ想定値）がある場合はここで突合し、合わなければ実行前に弾く
-- 正規化モードでは、測定を先に済ませ、必要ゲインと適用後 True Peak の予測を計算する。**実行前にコストと到達可能性を返す**（全体設計 §2.2-10）: 目標 Integrated に必要なゲインを掛けると True Peak 天井（--true-peak で宣言された上限）を超える場合は、両立しないことを実行前に返す。v0.1 ではこの時点で `verification_failed / target_unreachable` として止め、出力を作らない（暫定採用。最終挙動は未決事項 §9-1）
-- 入力の測定値そのものが取れない場合（無音で Integrated が測定不能、等）は、推測で補わず、その事実を実行前に返す
+- The input is actually measured with its own probe, and that it is WAV/PCM, as well as sample_rate, channels, duration, and sample count, are obtained. If declarations (expected values held by the calling side) exist, they are reconciled here, and if they do not match, it is rejected before execution
+- In normalization mode, measurement is completed first, and the required gain and a prediction of the True Peak after application are calculated. **Cost and reachability are returned before execution** (overall design §2.2-10): if applying the gain required for the target Integrated would exceed the True Peak ceiling (the upper limit declared by --true-peak), the fact that the two cannot be satisfied together is returned before execution. In v0.1, at this point it stops as `verification_failed / target_unreachable` and does not create output (provisionally adopted. The final behavior is undecided item §9-1)
+- If the measured values of the input themselves cannot be obtained (such as when Integrated cannot be measured due to silence), that fact is returned before execution, without filling in by estimation
 
-### 5.2 出口（実行後、正規化モード）
+### 5.2 Exit (After Execution, Normalization Mode)
 
-- 出力 WAV を自前 probe で再測定し、次を `checks`（name / expected / actual / ok）として突合する。形式は remux 等の既存部品と同一とする
-  - `integrated_loudness`: expected = --target、actual = 出力の再測定値。ok は |actual − expected| ≤ 0.1 LU
-  - `true_peak`: expected = --true-peak 天井以下、actual = 出力の再測定値。ok は actual ≤ 天井（--true-peak 未指定時はこの check を作らない）
-  - `sample_count`: expected = 入力のサンプル数、actual = 出力のサンプル数。ok は完全一致（線形ゲインはサンプル数を変えない）
-  - `sample_rate` / `channels`: 入力と出力で一致すること
-- 全 check が ok のときのみ `verified: true` として成功を返す。1つでも不一致なら、出力を削除し `verification_failed` で失敗を返す（全体設計 §2.2-8「検証に失敗した出力は残さない」）。コードは、目標値に届かなかった場合は `target_unreachable`、それ以外の突合不一致は既存部品と同じ `mismatch` とする
+- The output WAV is re-measured with its own probe, and the following are reconciled as `checks` (name / expected / actual / ok). The format is the same as that of existing components such as remux
+  - `integrated_loudness`: expected = --target, actual = the re-measured value of the output. ok is |actual − expected| ≤ 0.1 LU
+  - `true_peak`: expected = at or below the --true-peak ceiling, actual = the re-measured value of the output. ok is actual ≤ ceiling (when --true-peak is not specified, this check is not created)
+  - `sample_count`: expected = the sample count of the input, actual = the sample count of the output. ok is an exact match (linear gain does not change the sample count)
+  - `sample_rate` / `channels`: must match between input and output
+- Success is returned as `verified: true` only when all checks are ok. If even one does not match, the output is deleted and failure is returned with `verification_failed` (overall design §2.2-8, "Output that fails verification is not left behind"). For the code, if the target value was not reached it is `target_unreachable`, and for other reconciliation mismatches it is `mismatch`, the same as the existing components
 
-### 5.3 測定モードの検証
+### 5.3 Verification in Measurement Mode
 
-- 測定モードは出力ファイルを作らないため §5.2 の突合は行わない。代わりに、入口 probe の実測（sample_rate・channels・サンプル数）と、測定のために実際に読み取ったサンプル数が一致することを確認する。不一致なら `verification_failed / mismatch` とする（黙って部分的な測定値を返さない）
+- Because measurement mode does not create an output file, the reconciliation of §5.2 is not performed. Instead, it confirms that the actual measurements of the entry probe (sample_rate, channels, sample count) match the number of samples actually read for measurement. If they do not match, it is `verification_failed / mismatch` (partial measurement values are not returned silently)
 
-## 6. レポート形式
+## 6. Report Format
 
-- 形式は既存部品に統一する: `--format json|xml|csv`、成功時は stdout にレポート、数値の表記（duration は小数第6位まで等）も probe 仕様の流儀に従う
-- JSON の骨格（正規化モード）:
+- The format is unified with the existing components: `--format json|xml|csv`; on success the report goes to stdout, and numeric notation (such as duration to the 6th decimal place) also follows the conventions of the probe specification
+- JSON skeleton (normalization mode):
 
 ```json
 {
@@ -82,49 +82,49 @@ loudness [--format json|xml|csv] <input.wav> --output <out.wav> --target <LUFS> 
 }
 ```
 
-- 測定モードでは `target` / `applied_gain_db` / `output` / `checks` を出さず、`measurement` までを返す。Integrated が測定不能な入力では `integrated_lufs: null` とし、理由を `measurement.note` に併記する（§2）
-- XML はルート要素を部品名（`loudness`）とし、同内容を属性と要素で表す（remux の流儀）。CSV は probe と同じくヘッダなしの固定列順で、`measurement, integrated_lufs, true_peak_dbtp, sample_peak_dbfs, lra_lu` の行を基本とする
+- In measurement mode, `target` / `applied_gain_db` / `output` / `checks` are not output, and up to `measurement` is returned. For input where Integrated cannot be measured, `integrated_lufs: null` is set, and the reason is noted alongside in `measurement.note` (§2)
+- XML uses the component name (`loudness`) as the root element and expresses the same content with attributes and elements (the manner of remux). CSV, like probe, has no header and a fixed column order, and is based on the row `measurement, integrated_lufs, true_peak_dbtp, sample_peak_dbfs, lra_lu`
 
-## 7. エラー分類
+## 7. Error Classification
 
-分類体系は既存部品と共通（probe 仕様 §6 の体系）。loudness が返すのは以下に限る:
+The classification system is common with the existing components (the system in §6 of the probe specification). loudness returns only the following:
 
-| category | code | 意味 |
+| category | code | Meaning |
 |---|---|---|
-| io_error | file_not_found | 入力ファイルが存在しない |
-| io_error | io_error | その他の入出力エラー |
-| io_error | output_exists | 出力先が既にあり --overwrite が無い |
-| io_error | output_is_input | 出力先が入力と同一 |
-| unsupported_format | unsupported_format | WAV/PCM でない、対応 PCM 形式の範囲外 |
-| unsupported_format | decode_required | 圧縮音声（MP4/AAC 等）が直接渡された。先に decode を通す |
-| corrupt_file | invalid_header | WAV ヘッダの値が不正 |
-| corrupt_file | truncated | ファイルが途中で切れている |
-| invalid_argument | invalid_range | 目標値が不正（--target が数値でない、--true-peak が正の値、等） |
-| verification_failed | mismatch | 出口突合の不一致（§5.2・§5.3） |
-| verification_failed | target_unreachable | 目標 Integrated と True Peak 天井が両立せず、到達できなかった |
-| verification_failed | probe_unavailable | 出口の再測定（probe）が実行できなかった |
+| io_error | file_not_found | The input file does not exist |
+| io_error | io_error | Other input/output errors |
+| io_error | output_exists | The output destination already exists and --overwrite is absent |
+| io_error | output_is_input | The output destination is the same as the input |
+| unsupported_format | unsupported_format | Not WAV/PCM, or outside the range of supported PCM formats |
+| unsupported_format | decode_required | Compressed audio (MP4/AAC, etc.) was passed directly. Run decode first |
+| corrupt_file | invalid_header | A value in the WAV header is invalid |
+| corrupt_file | truncated | The file is cut off in the middle |
+| invalid_argument | invalid_range | A target value is invalid (--target is not numeric, --true-peak is a positive value, etc.) |
+| verification_failed | mismatch | Mismatch in exit reconciliation (§5.2, §5.3) |
+| verification_failed | target_unreachable | The target Integrated and the True Peak ceiling cannot be satisfied together and could not be reached |
+| verification_failed | probe_unavailable | Re-measurement (probe) at the exit could not be executed |
 
-- 本仕様で新規に定義するコードは `target_unreachable` のみとし、置き場所は `verification_failed` 配下とする。それ以外は既存部品のコードを再利用する
+- The only code newly defined in this specification is `target_unreachable`, and its place is under `verification_failed`. All others reuse the codes of the existing components
 
-## 8. ffmpeg（loudnorm）より良い点
+## 8. Points Better Than ffmpeg (loudnorm)
 
-原則6（全体設計 §2.1-6）の申告。この部品が上回る軸は次のとおり:
+Declaration of Principle 6 (overall design §2.1-6). The axes on which this component surpasses it are as follows:
 
-1. **測定と正規化の分離**: 測定だけでも機械可読なレポートが返る。loudnorm は正規化フィルタの副産物として測定値を出す形で、測定単体の一級のインターフェースになっていない
-2. **到達の保証**: 正規化後に再測定し、目標 ±0.1 LU・True Peak 天井・サンプル数不変を突合してから成功を返す。loudnorm は目標を宣言しても到達を検証しない
-3. **未達を成功にしない**: 天井と目標が両立しなければ、実行前または出口で `target_unreachable` として失敗を返す。黙って「近い値」で成功扱いにしない
-4. **入力前提の実測**: 入口 probe の実測で入力形式・サンプル数を確認してから処理する。宣言と実測が合わなければ実行前に弾く
-5. **構造化レポートが第一級**: 測定値・適用ゲイン・検証結果（checks / verified）が常に構造化されて stdout に返る
+1. **Separation of measurement and normalization**: Even for measurement alone, a machine-readable report is returned. loudnorm outputs measured values as a by-product of a normalization filter, and is not a first-class interface for measurement alone
+2. **Guarantee of reaching the target**: After normalization, it re-measures, reconciles that the target ±0.1 LU, the True Peak ceiling, and the sample count are unchanged, and only then returns success. loudnorm, even if a target is declared, does not verify that it was reached
+3. **Not treating failure to reach as success**: If the ceiling and the target cannot be satisfied together, failure is returned as `target_unreachable`, either before execution or at the exit. It does not silently treat a "close value" as success
+4. **Actual measurement of input prerequisites**: Processing is performed after confirming the input format and sample count by actual measurement with the entry probe. If the declaration and the actual measurement do not match, it is rejected before execution
+5. **Structured reports are first-class**: Measured values, applied gain, and verification results (checks / verified) are always returned structured to stdout
 
-## 9. 未決事項
+## 9. Undecided Items
 
-1. True Peak 天井で目標未達の場合の最終挙動: A（エラーで止める。v0.1 は暫定採用）／ B（天井内の最大ゲインを適用し、未達であることを明示して返す）
-2. 5.1ch の対応範囲: チャンネル重みの実装は可能だが、検証フィクスチャが揃うまで「対応」とは言わない（§3）
-3. float WAV の可否: decode v1 の出力形式の確定待ち（§3）
-4. LRA と Momentary / Short-term 最大値を必須項目にするか任意のままにするか（§2）
-5. 検証フィクスチャの整備: 既知信号（正弦波・既知ゲインの合成音声等）で期待値を手計算できる入力一式を用意する
-6. 適用ゲインの小数精度と丸め: レポートの `applied_gain_db` の桁数と、サンプル適用時の丸め規則
+1. Final behavior when the target is not reached due to the True Peak ceiling: A (stop with an error. Provisionally adopted in v0.1) / B (apply the maximum gain within the ceiling and return it with an explicit indication that the target was not reached)
+2. Scope of 5.1ch support: implementation of the channel weights is possible, but it will not be called "supported" until verification fixtures are in place (§3)
+3. Whether float WAV is acceptable: awaiting finalization of the output format of decode v1 (§3)
+4. Whether to make LRA and the Momentary / Short-term maximum values mandatory items or leave them optional (§2)
+5. Preparation of verification fixtures: prepare a set of inputs whose expected values can be calculated by hand from known signals (sine waves, synthesized speech of known gain, etc.)
+6. Decimal precision and rounding of applied gain: the number of digits of `applied_gain_db` in the report, and the rounding rule when applying to samples
 
-## 変更履歴
+## Changelog
 
-- v0.1 ドラフト（2026-12-05）: 初版。第3段の初号部品として起草
+- v0.1 draft (2026-12-05): First version. Drafted as the first component of Stage 3

@@ -1,93 +1,93 @@
-# OMVA 全体設計レビュー（Fable）
+# OMVA Overall Design Review (Fable)
 
-2026-12-05、claude-fable-5 による批判的レビュー。対象: OMVA 全体設計 v0.2（video-editing-engine-overall-design.md）。
+This document is an English translation of a critical review by claude-fable-5, dated 2026-12-05. Subject: OMVA Overall Design v0.2 (video-editing-engine-overall-design.md).
 
-# OMVA 全体設計 v0.2 レビュー
+# Review of OMVA Overall Design v0.2
 
-## 【重大】1. 最終形の定義が設計自身の原則によって到達不能になっている
+## [Critical] 1. The definition of the final form has been made unreachable by the design's own principles
 
-§2.1-5「コーデック実装そのものは持たない」、§5「デコード／エンコードのコーデック実装は自前で持たない」と、§1「ffmpeg の全役割を…置き換える」・§7「最終形は全役割の自前化」・§9「ffmpeg が担う役割の全部が…自前で揃っている」は**正面から矛盾している**。ffmpeg の役割の中核は libavcodec、つまりコーデック実装そのものであり、そこを持たない以上「全役割の自前化」は定義上永遠に到達しない。ハードウェア委譲で埋まるのは一部コーデック・一部プラットフォームに限られる（後述 3）。
+§2.1-5, "we do not hold codec implementations themselves," and §5, "we do not hold our own codec implementations for decoding/encoding," are in **direct contradiction** with §1, "replace ... all of ffmpeg's roles," §7, "the final form is bringing all roles in-house," and §9, "all of the roles ffmpeg carries ... are in place in-house." The core of ffmpeg's roles is libavcodec — that is, codec implementations themselves — and as long as that is not held, "bringing all roles in-house" will by definition never be reached. Hardware delegation fills in only some codecs and some platforms (see 3 below).
 
-**修正案**: 北極星を正直に書き直す。「全役割の自前化」ではなく「コーデックを抽象化されたバックエンド（HW/OS/外部ライブラリ）として扱い、それ以外の全役割＝パース・計画・検証・mux を自前化する」と定義する。あるいは最終形にソフトウェアコーデック統合（dav1d 等の採用、または自前実装）を含めるなら、§2.1-5 を「当面持たない」に改め、どの段で方針転換するかを示す。現状は原則と目標のどちらかが嘘になっている。
+**Proposed fix**: Rewrite the North Star honestly. Define it not as "bringing all roles in-house" but as "treat codecs as abstracted backends (HW/OS/external libraries), and bring all other roles — parsing, planning, verification, and muxing — in-house." Or, if the final form is to include software codec integration (adopting dav1d and the like, or implementing them in-house), change §2.1-5 to "we do not hold them for the time being" and show at which stage the policy changes. At present, either the principles or the goal is lying.
 
-## 【重大】2. デコード能力の不在が、第2段・第3段を既に破壊している（段の順序の誤り）
+## [Critical] 2. The absence of decoding capability has already destroyed Stage 2 and Stage 3 (an error in the ordering of the stages)
 
-デコードへの言及は第4段（GPU委譲）まで出てこないが、それ以前の段が軒並みデコードを要求する。
+Decoding is not mentioned until Stage 4 (GPU delegation), but the stages before it require decoding across the board.
 
-- **第3段**: 音量測定・正規化（EBU R128 等）は PCM が必要。MP3/AAC in MP4 を測るにはデコーダが要る。黒フレーム検出・無音検出も復号済みデータが前提。つまり第3段は第4段より前に置かれているのに、第4段で初めて登場する能力に依存している。
-- **第2段**: remux の検証に「framemd5 全一致」を謳っているが、framemd5 の算出にはデコードが必要。現状これは ffmpeg/ffprobe で計算しているはずで、**検証基盤が置き換え対象の ffmpeg に依存している**ことを設計書は明示していない。ffmpeg を外した瞬間、この検証は再現不能になる。
-- **第2段の cut**: 再エンコードなしのカットはキーフレーム境界でしか正確にできない。§6-4 で「黙ってずれる（開始位置 21ms）」を失敗の三型の一つとして挙げながら、第2段の方針（再エンコードなし）はまさにその 21ms ズレを構造的に再生産する。スマートカット（境界 GOP のみ再エンコード）にはデコーダ＋エンコーダ双方が必要で、これも第4段依存。
+- **Stage 3**: Loudness measurement and normalization (EBU R128 and the like) require PCM. Measuring MP3/AAC in MP4 requires a decoder. Black-frame detection and silence detection also presuppose decoded data. In other words, Stage 3 is placed before Stage 4, yet it depends on a capability that first appears in Stage 4.
+- **Stage 2**: For remux verification it proclaims "full framemd5 agreement," but computing framemd5 requires decoding. At present this is presumably computed with ffmpeg/ffprobe, and the design document does not make explicit that **the verification infrastructure depends on ffmpeg, the very thing to be replaced**. The moment ffmpeg is removed, this verification becomes irreproducible.
+- **Stage 2 cut**: A cut without re-encoding can only be accurate at keyframe boundaries. While §6-4 lists "silently drifting (start position 21ms)" as one of the three failure types, the Stage 2 policy (no re-encoding) structurally reproduces exactly that 21ms drift. Smart cutting (re-encoding only the boundary GOP) requires both a decoder and an encoder, and this too depends on Stage 4.
 
-**修正案**: 「デコード委譲層」を横断部品として明示的に切り出し、第3段より前に置く（OS/HW デコーダのラッパーでも、委譲である事実を設計に書く）。cut は「キーフレームスナップ＋ズレ量を構造化して返すモード」と「境界再エンコードモード」の二本立てを契約として定義し、黙ってずらさない。framemd5 相当の検証を自前デコード経路なしでどう担保するかを未決事項に昇格させる。
+**Proposed fix**: Explicitly carve out a "decoding delegation layer" as a cross-cutting component and place it before Stage 3 (even if it is a wrapper around OS/HW decoders, write the fact that it is delegation into the design). Define cut as a two-track contract: a "keyframe snap + structured return of the drift amount mode" and a "boundary re-encoding mode," and do not drift silently. Promote to an open issue the question of how to guarantee framemd5-equivalent verification without an in-house decoding path.
 
-## 【重大】3. 第4段の HW 委譲前提が「AI が問題なく使える」と衝突する
+## [Critical] 3. Stage 4's HW delegation premise conflicts with "AI can use it without problems"
 
-AI エージェントの主要な実行環境は、GPU のないコンテナ・CI・ヘッドレスサーバである。NVENC は NVIDIA GPU＋ドライバ、VideoToolbox は macOS 前提。つまり**第4段は、本プロダクトの主要想定環境でちょうど動かない**。さらに：
+The main execution environments for AI agents are containers, CI, and headless servers without GPUs. NVENC assumes an NVIDIA GPU + driver, and VideoToolbox assumes macOS. In other words, **Stage 4 does not run precisely in this product's main assumed environment**. Furthermore:
 
-- §5・§9「単一バイナリ、外部依存なしで配布」と、ドライバ・OS フレームワーク依存の HW エンコードは両立しない。「外部依存なし」の定義が崩れている。
-- 音声コーデック（AAC/Opus/MP3 エンコード）には多くのプラットフォームで標準的な HW/OS 委譲先が存在しない。音声の形式変換はどうやって成立させるのか、設計書に答えがない。
-- ソフトウェアフォールバックを ffmpeg にするなら、§7 の「ハイブリッドは経由地」は嘘になり、恒久的な ffmpeg 依存が残る。
-- コーデックに触る以上、H.264/HEVC の特許・ライセンス問題への言及がゼロなのは「規格」を名乗る計画として不備（§8 とも関連）。
+- §5 and §9's "single binary, distributed with no external dependencies" cannot coexist with HW encoding that depends on drivers and OS frameworks. The definition of "no external dependencies" collapses.
+- For audio codecs (AAC/Opus/MP3 encoding), there is no standard HW/OS delegation target on many platforms. The design document has no answer to how audio format conversion is to be achieved.
+- If the software fallback is ffmpeg, §7's "hybrid is a waypoint" becomes a lie, and a permanent ffmpeg dependency remains.
+- As something that touches codecs, the complete absence of any mention of the patent and licensing issues around H.264/HEVC is a deficiency for a plan that calls itself a "standard" (also related to §8).
 
-**修正案**: プラットフォーム×コーデックのカバレッジマトリクスを作り、「委譲先が存在しない組み合わせ」でどうするかを先に決める。現実的には Linux ヘッドレス向けにソフトウェアコーデック（外部ライブラリ）を統合するしかなく、それは指摘 1 の方針修正を強制する。
+**Proposed fix**: Build a platform × codec coverage matrix and decide in advance what to do for "combinations where no delegation target exists." Realistically, for headless Linux there is no choice but to integrate software codecs (external libraries), and that forces the policy revision in point 1.
 
-## 【重大】4. 「心臓部」と自称する計画層が、部品一覧にもロードマップにも存在しない
+## [Critical] 4. The planning layer, which calls itself "the heart," exists in neither the component list nor the roadmap
 
-§2.3 は計画層（宣言→実行計画変換）を「ここが心臓部」と言い、§2.2-7 は「編集は命令ではなく宣言」を原則に掲げ、§2.2-10 は「実行前にコストを返す」を約束する。ところが §4 の部品一覧に計画層・コスト見積り器に対応する行が**一つもない**。第1〜4段はすべて実行層の部品であり、宣言インターフェースをいつ・どの段で作るのか、どの部品が実行計画とコスト見積りを担うのかが未定義。現状の段構成は「ffmpeg のサブコマンドを一個ずつ作り直す」計画であり、§2.3 の「動画版データベース」ビジョンとは別物が組み上がる構造になっている。
+§2.3 calls the planning layer (declaration → execution plan conversion) "the heart," §2.2-7 sets out the principle "editing is declarations, not commands," and §2.2-10 promises "return the cost before execution." Yet in the component list in §4 there is **not a single row** corresponding to a planning layer or a cost estimator. Stages 1–4 are all execution-layer components, and it is undefined when and at which stage the declarative interface will be built, and which component will be responsible for execution plans and cost estimates. The current stage structure is a plan for "rebuilding ffmpeg's subcommands one by one," and it is structured so that something different from the "video version of a database" vision of §2.3 gets assembled.
 
-同様に、§6-7 で「外部の痛みは字幕とカットに集中」と自分で書きながら、**字幕は段構成にもフォーマット一覧（§5: MP4/MOV・MP3・WAV）にも一切登場しない**。最大の痛点が計画から漏れている。
+Likewise, while §6-7 itself writes that "external pain is concentrated in subtitles and cuts," **subtitles appear nowhere in either the stage structure or the format list (§5: MP4/MOV, MP3, WAV)**. The biggest pain point has been left out of the plan.
 
-**修正案**: 宣言 DSL／計画層を独立した段（または横断部品）として表に載せ、最初の宣言 2〜3 個（例: cut＋concat）を第2段と同時に試作して契約の形を早期に固める。コスト見積りは各部品契約の必須メソッドとして定義する。字幕（少なくとも mov_text / SRT の mux・抽出）を段構成に追加する。
+**Proposed fix**: Put the declarative DSL / planning layer in the table as an independent stage (or a cross-cutting component), prototype the first 2–3 declarations (e.g., cut + concat) at the same time as Stage 2, and fix the shape of the contract early. Define cost estimation as a required method of each component contract. Add subtitles (at least mov_text / SRT muxing and extraction) to the stage structure.
 
-## 【重大】5. 検証が自己循環しており、「できたつもり」を防げない
+## [Critical] 5. Verification is self-circular and cannot prevent "thinking it is done"
 
-§4 は「probe のパーサと対で開発」「probe をそのまま検証器として再利用」と書くが、これは**書き手と検証者が同じ仕様理解を共有する**構造であり、共通原因故障（仕様の誤読が mux と probe の両方に入り、検証は通るが他のプレーヤーで壊れるファイル）を素通しする。また probe は「コンテナヘッダの自前パース」であり、ヘッダレベルの突合では「黙ってずれる 21ms」「A/V 同期ズレ」「フレーム破損」は検出できない。§2.1-3 の「できたつもりを構造的に防ぐ」という原則の約束に対し、検証器の実力が足りていない。
+§4 writes "develop paired with probe's parser" and "reuse probe as-is as the verifier," but this is a structure in which **the writer and the verifier share the same understanding of the specification**, and it lets common-cause failures pass straight through (a misreading of the specification enters both the mux and probe, verification passes, but the file breaks in other players). Also, probe is "in-house parsing of container headers," and header-level matching cannot detect "silently drifting 21ms," "A/V sync drift," or "frame corruption." Against the promise of the principle in §2.1-3, "structurally prevent thinking it is done," the verifier's actual capability is insufficient.
 
-**修正案**: 検証を三層に分ける。(1) 自前 probe によるヘッダ突合、(2) 独立実装（ffprobe・MP4Box・実プレーヤー）との差分検証を CI に常設、(3) サンプルレベル検証（framemd5 相当）の自前化計画。§6-1 の seeded-defect probing を「自分の検証器が何を見逃すか」の測定に使うことを明記する。
+**Proposed fix**: Split verification into three layers. (1) Header matching with the in-house probe, (2) permanently set up differential verification against independent implementations (ffprobe, MP4Box, real players) in CI, (3) a plan to bring sample-level verification (framemd5 equivalent) in-house. State explicitly that the seeded-defect probing of §6-1 will be used to measure "what your own verifier misses."
 
-## 【高】6. 「実績で決める」と言いながら、実績データが存在しないことを自白している
+## [High] 6. While saying "decide by track record," it confesses that no track-record data exists
 
-§6-3・§6-7「優先順位は実績で決める」、§7「実績のある操作のうち何割を自前で処理できたか」、§9「カバー範囲は AI の編集実務の大半（実績ベース）」——これらすべての前提となるデータについて、§10 が「ツール別実績データが存在しない」と認めている。つまり優先順位の決定方法・進捗指標・完成判定の三つが全部、存在しないデータの上に立っている。
+§6-3 and §6-7, "priorities are decided by track record," §7, "what fraction of operations with a track record could be processed in-house," §9, "the coverage range is the majority of AI's editing practice (track-record based)" — regarding the data that is the premise of all of these, §10 admits that "per-tool track-record data does not exist." In other words, all three of the priority-decision method, the progress metric, and the completion criterion stand on data that does not exist.
 
-**修正案**: OMVA 本体より先に、ffmpeg-skill 側に利用テレメトリ（ツール別呼び出し・失敗分類の記録）を入れることを計画の第0段として明記する。それまでの暫定順位は §6-4 の失敗三型と外部報告（字幕・カット）を根拠とする、と正直に書く。
+**Proposed fix**: State explicitly, as Stage 0 of the plan, that before the OMVA main body, usage telemetry (recording per-tool calls and failure classifications) will be put into ffmpeg-skill. Honestly write that, until then, the provisional ranking is grounded in the three failure types of §6-4 and external reports (subtitles and cuts).
 
-## 【高】7. §9 の完成定義が検証不能
+## [High] 7. §9's definition of completion is unverifiable
 
-「AI が問題なく使える」「編集実務の大半」「推測に頼らず」はいずれも測定方法がない。検証駆動を思想の核に置く計画の完成定義が、自分自身は検証可能になっていないのは自己矛盾に近い。
+"AI can use it without problems," "the majority of editing practice," and "without relying on guesswork" — none of these has a measurement method. For the completion definition of a plan that places verification-driven thinking at the core of its philosophy to itself not be verifiable is close to a self-contradiction.
 
-**修正案**: 実エージェントログ由来のタスクスイート N 件を定義し、「自前経路での成功率 X%、検証による欠陥検出率 Y%、seeded-defect 検出率 Z%」のような数値基準に置き換える。段階完成の「外部依存なし」も指摘 3 を踏まえ「GPU なし Linux コンテナで動作」等の具体的環境条件に落とす。
+**Proposed fix**: Define a task suite of N items derived from real agent logs, and replace it with numerical criteria such as "success rate X% on in-house paths, defect detection rate Y% by verification, seeded-defect detection rate Z%." Bring the "no external dependencies" of stage completion down to concrete environmental conditions as well, such as "runs in a Linux container without a GPU," taking point 3 into account.
 
-## 【高】8. §8 の「規格」主張に足りないもの
+## [High] 8. What §8's "standard" claim lacks
 
-3点（公開・準拠可能・参照実装）では標準の体を成さない。欠けているもの：
+Three points (public, conformable, reference implementation) do not make something a standard. What is missing:
 
-- **適合試験スイート**: 「準拠できる」は適合テストがなければ検証不能。契約の文章公開だけでは、準拠の主張が各自の自己申告になる。
-- **バージョニングと変更管理**: 契約を後から変えたとき、既準拠実装はどうなるのか。semver 相当の方針がない。
-- **真実の源の循環**: probe v1.1 の正しさの根拠が「ffprobe と 51/51 一致」である以上、OMVA 仕様の意味論は事実上 ffmpeg の挙動で定義されている。ffmpeg を置き換える規格が ffmpeg を正解系とするのは循環であり、どこかで ISO BMFF 等の一次規格への準拠に真実源を切り替える計画が要る。
-- **既存標準との関係**: ISO/IEC 14496-12、EBU R128 等、依拠する一次規格への参照が設計書に皆無。
-- **ライセンスとガバナンス**: 仕様のライセンス、名称（仮名のまま規格名を主張している）、特許の扱い。
+- **Conformance test suite**: "Can conform" is unverifiable if there is no conformance test. Merely publishing the text of the contracts makes claims of conformance each party's self-declaration.
+- **Versioning and change management**: When a contract is changed later, what happens to implementations that already conform? There is no semver-equivalent policy.
+- **Circularity of the source of truth**: As long as the basis for probe v1.1's correctness is "51/51 agreement with ffprobe," the semantics of the OMVA specification are effectively defined by ffmpeg's behavior. For a standard that replaces ffmpeg to take ffmpeg as the correct-answer system is circular, and a plan is needed to switch the source of truth, at some point, to conformance with primary standards such as ISO BMFF.
+- **Relationship to existing standards**: The design document has no references at all to the primary standards it relies on, such as ISO/IEC 14496-12 and EBU R128.
+- **Licensing and governance**: The license of the specification, the name (claiming a standard name while it is still a provisional name), and the handling of patents.
 
-## 【中】9. §6 の継承の過不足
+## [Medium] 9. Excesses and deficiencies in §6's inheritance
 
-- **漏れ: ハング対策**。§6-4 で「黙って止まる」を三型の一つに挙げながら、タイムアウト・プロセス監視・キャンセルの知見（42ツール中の「実行基盤1」に相当）が継承リストにない。ライブラリ組み込み（§3-1）にすると、ハングは呼び出し側プロセスごと巻き込むため、むしろ深刻化する。
-- **漏れ: テストコーパス**。ffmpeg-skill 運用で遭遇した「変なファイル・壊れたファイル」の実物こそ最大の資産のはずだが、「コードは移植しない」の宣言だけで、テスト資産の扱いが書かれていない。回帰コーパスとして移植すべき。
-- **漏れ: ファジング規律**。「外部クレートゼロ」の自前パーサは、悪意ある/破損入力に対する攻撃面そのもの。VDC の継承に cargo-fuzz 等の常時ファジングを含めるべき。
-- **過剰の疑い: 納品仕様データ（§6-5）**。プラットフォーム別納品仕様はスキル層（運用知識）の関心事であり、エンジンに焼き込むと更新頻度の違いでエンジンが腐る。検証期待値の「供給インターフェース」だけをエンジン契約に置き、データ自体は外に置くべき。
+- **Omission: hang countermeasures**. While §6-4 lists "silently stopping" as one of the three types, there is no knowledge about timeouts, process monitoring, and cancellation (corresponding to the "execution infrastructure 1" among the 42 tools) in the inheritance list. Making it a library integration (§3-1) makes a hang drag in the calling process as well, so it becomes more serious, not less.
+- **Omission: test corpus**. The actual "strange files and broken files" encountered in ffmpeg-skill operation should be the greatest asset, yet with only the declaration "code will not be ported," nothing is written about how the test assets will be handled. They should be ported as a regression corpus.
+- **Omission: fuzzing discipline**. An in-house parser with "zero external crates" is itself an attack surface against malicious/corrupted input. The VDC inheritance should include constant fuzzing with cargo-fuzz and the like.
+- **Suspected excess: delivery specification data (§6-5)**. Per-platform delivery specifications are a concern of the skill layer (operational knowledge), and baking them into the engine will rot the engine due to the difference in update frequency. Only the "supply interface" for expected verification values should be placed in the engine contract, and the data itself should be placed outside.
 
-## 【中】10. 効率設計（§3）の各論が自分の原則と衝突する
+## [Medium] 10. The individual points of the efficiency design (§3) conflict with its own principles
 
-- **§3-3 時間チャンク並列**: チャンク境界はキーフレーム・GOP・音声のプライミングサンプル・エンコーダ遅延に縛られる。無邪気な時間分割→連結は、境界でまさに「黙ってずれる」を量産する。VFR 素材でさらに悪化。「境界の扱いを契約に含む」条件付きで書き直すべき。
-- **§3-1 ライブラリ化 vs §10 単一バイナリ＋サブコマンド**: AI エージェントの呼び口が CLI サブコマンドなら、1ジョブ1プロセスの固定費はそのまま復活する。常駐（サーバ/デーモン）モードか言語バインディングか、配布形態と効率主張の整合を取る必要がある。
-- **第2段の連結**: ストリームコピー連結はコーデックパラメータ一致が前提で、不一致素材は再エンコード（＝第4段）なしに連結できない。第2段「完成」の定義にこの制約を明記しないと、完成の主張が過大になる。
+- **§3-3 Time-chunk parallelism**: Chunk boundaries are bound by keyframes, GOPs, audio priming samples, and encoder delay. Naive time splitting → concatenation mass-produces exactly "silently drifting" at the boundaries. It gets worse with VFR material. It should be rewritten with the condition "includes the handling of boundaries in the contract."
+- **§3-1 Library-ization vs §10 single binary + subcommands**: If the AI agent's entry point is CLI subcommands, the fixed cost of one process per job comes right back. Consistency between the distribution form and the efficiency claims needs to be achieved, whether by a resident (server/daemon) mode or language bindings.
+- **Stage 2 concatenation**: Stream-copy concatenation presupposes that codec parameters match, and mismatched material cannot be concatenated without re-encoding (= Stage 4). If this constraint is not stated explicitly in the definition of Stage 2 "completion," the claim of completion will be overstated.
 
-## 【中】11. 「意味の単位」（§2.2-9）はスコープ暴走の芽
+## [Medium] 11. "Units of meaning" (§2.2-9) is a seed of scope explosion
 
-シーン検出は全デコード＋解析、「発話」に至っては実質 ASR/VAD で、ML モデルの同梱か外部依存が必要。「557KB・外部クレートゼロ・オフライン単一バイナリ」の美学と根本的に相容れないのに、担当する段が存在せず「probe の進化形が担う」の一文で済まされている。原則から落とすか、別レイヤ（エンジン外のインデクサ）として切り出すかを決めるべき。
+Scene detection is full decoding + analysis, and "utterances" are effectively ASR/VAD, requiring either bundling an ML model or an external dependency. It is fundamentally incompatible with the aesthetic of "557KB, zero external crates, offline single binary," yet there is no stage responsible for it, and it is disposed of with the single sentence that "an evolved form of probe will handle it." It should either be dropped from the principles or carved out as a separate layer (an indexer outside the engine).
 
-## 【低】12. 市場確認と意思決定の衛生
+## [Low] 12. Hygiene of market confirmation and decision-making
 
-§1 の市場確認・最終目標決定・リポジトリ作成がすべて 2026-12-05 の同日で、「例外なく FFmpeg」という強い断定の調査深度が一日分しかない。GStreamer 系・MainConcept 等の商用エンジン・ブラウザ/OS ネイティブ（WebCodecs, Media Foundation）ベースの存在を確認したのか。結論は変わらないかもしれないが、「空白地帯」の主張は根拠の提示水準を上げるか、トーンを落とすべき。
+§1's market confirmation, final-goal decision, and repository creation are all on the same day, 2026-12-05, and the depth of investigation behind the strong assertion "FFmpeg without exception" is only one day's worth. Was the existence of the GStreamer family, commercial engines such as MainConcept, and browser/OS-native (WebCodecs, Media Foundation) bases confirmed? The conclusion may not change, but the "blank territory" claim should either raise the level of evidence presented or lower its tone.
 
 ---
 
-**総括**: 最も危険なのは、矛盾が思想（§2）と最終形（§9）の間に埋まっていることと、デコード能力という中核依存が段構成から隠れていること。この二つを放置したまま第2・3段を進めると、「ffmpeg を検証器・フォールバック・正解系として恒久的に抱えたまま、ffmpeg 置き換えを名乗る」という形に必ず着地する。それ自体は製品として成立し得るが、現在の設計書はその姿を認めていない。先に直すべきは実装ではなく §1・§2.1-5・§9 の整合である。
+**Summary**: The most dangerous things are that a contradiction is buried between the philosophy (§2) and the final form (§9), and that the core dependency of decoding capability is hidden from the stage structure. If Stages 2 and 3 proceed while these two are left as they are, it will inevitably land in the form of "calling itself an ffmpeg replacement while permanently holding ffmpeg as verifier, fallback, and correct-answer system." That in itself could stand as a product, but the current design document does not acknowledge that shape. What should be fixed first is not the implementation but the consistency of §1, §2.1-5, and §9.

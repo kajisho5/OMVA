@@ -1,192 +1,192 @@
-# OMVA 引き継ぎ文書（Fable）
+# OMVA Handover Document (Fable)
 
-2026-12-05、claude-fable-5 による作成。根拠: OMVA 全体設計 v0.3（video-editing-engine-overall-design.md）と 2026-12-05 時点の到達点。
+Created on 2026-12-05 by claude-fable-5. Basis: OMVA Overall Design v0.3 (video-editing-engine-overall-design.md) and the state of progress as of 2026-12-05.
 
-# OMVA 引き継ぎ文書（docs/handover.md）
+# OMVA Handover Document (docs/handover.md)
 
-2026-12-05 作成。対象読者: 初めて OMVA に参加する実装者（人間または AI エージェント）。本文書は全体設計 v0.3（docs/design.md）と現在の到達点を要約し、次の部品の実装にすぐ入れる状態にすることを目的とする。判断に迷ったら design.md §2（思想）に戻ること。
-
----
-
-## 1. このプロジェクトは何か
-
-**OMVA**（Open Media Verification Architecture、仮名）は、**ffmpeg を完全に過去のものにする**ためのプロジェクトである。ffmpeg が担う役割の全部を、部品単位で差し替え可能な自前実装で置き換え、AI が推測に頼らず問題なく使える「新しい ffmpeg」を作る。
-
-- **北極星（最終形）**: ffmpeg への依存ゼロ。実行のフォールバックとしても、検証の正解系としても、内部部品としても使わない。部品の集合＋それを束ねる 1 つの道具、という形に到達する。
-- **統合イメージ**: OMVA は「動画版のデータベース」である。
-  - **データ層** — 素材を実測し、型つきデータとして保持する（probe の進化形）。問い合わせれば実測値が返る。
-  - **計画層** — 宣言（「何が欲しいか」）を受け取り、部品の組み合わせとコスト見積りに変換する。心臓部であり、部品として実体を持つ。
-  - **実行層** — 部品そのもの。差し替え可能で、それぞれが契約と検証を持つ。
-- ffmpeg が「コマンドを実行する道具」だとすれば、OMVA は「素材というデータに対して、宣言で問い合わせ、検証つきで結果が返る基盤」。この転換が「AI が使いやすい」の実体である。
-- 市場確認（2026-12-05）: AI 向け動画編集プロダクトは複数あるが、エンジンは例外なく FFmpeg のまま。エンジンそのものを AI 前提で作り直す試みは確認されておらず、本計画はその空白を埋める。
-
-リポジトリは GitHub **kajisho5/OMVA**（公開、MIT ライセンス）。言語は Rust、外部クレートゼロ・std のみが既定。ローカル完結（オフライン動作、API キー不要）であり、ホスト型サービスにはしない。
+Created on 2026-12-05. Intended readers: implementers (human or AI agent) joining OMVA for the first time. This document summarizes Overall Design v0.3 (docs/design.md) and the current state of progress, and aims to put the reader in a state where they can immediately start implementing the next component. When unsure about a judgment, return to design.md §2 (philosophy).
 
 ---
 
-## 2. 前提と思想（design.md §2 の要約）
+## 1. What this project is
 
-すべての判断基準。部品を 1 つ作るたびに、以下を満たしているか確認すること。
+**OMVA** (Open Media Verification Architecture, provisional name) is a project to **make ffmpeg completely a thing of the past**. It replaces all of the roles that ffmpeg carries with an in-house implementation that is replaceable component by component, and creates a "new ffmpeg" that AI can use without problems, without relying on guesswork.
 
-1. **実測が真実、推測は仮説** — すべての操作は probe の実測値から始める。AI の推測を入力にしない。
-2. **操作は小さく、契約は明示** — 1部品＝1責任。入力と出力の型（解像度・fps・コーデック・音声ch等）を明示し、合わない組み合わせは**実行前に**弾く。
-3. **検証を各部品に内蔵する** — 実行後に期待値と実測を突合し、ズレたら止める。「できたつもり」を構造的に防ぐ。
-4. **失敗は構造化して返す** — 未対応／破損／型不一致などを原因分類つきで返し、AI のリトライ判断を速くする。
-5. **コーデックは差し替え可能なバックエンド** — アルゴリズム自前実装自体は目的ではないが、バックエンド候補に ffmpeg/libav 系は含めない。
-6. **すべて ffmpeg より良くなければ完成としない**（本人指示。測り方は §4 参照）。
-7. **素材はファイルではなくデータ** — 中身（ストリーム、サンプル、時刻、メタデータ）を型つきデータとして扱い、ファイル形式の都合を AI に漏らさない。
-8. **編集は命令ではなく宣言** — 実行計画への変換はエンジン側の責任。
-9. **壊さない・戻せる** — 入力を書き換えない。検証に失敗した出力は残さない。中間状態は再実行可能な単位で保持し、失敗した部品だけやり直せる。
-10. **意味の単位で扱う**（シーン・発話・区間）— ただしこれは第3段以降の解析部品の役割で、エンジン本体の完成条件には含めない。
-11. **実行前にコストを返す** — 計画層の責務。
+- **North Star (final form)**: Zero dependence on ffmpeg. Do not use it as a fallback for execution, as the ground truth for verification, or as an internal component. Reach the form of a set of components + a single tool that bundles them.
+- **Integration image**: OMVA is "a database for video".
+  - **Data layer** — Measures the source material and holds it as typed data (the evolved form of probe). If you query it, measured values are returned.
+  - **Planning layer** — Receives a declaration ("what is wanted") and converts it into a combination of components and a cost estimate. It is the heart, and it has substance as a component.
+  - **Execution layer** — The components themselves. They are replaceable, and each has a contract and verification.
+- If ffmpeg is "a tool that executes commands", OMVA is "a foundation where, against source material as data, you query by declaration and results are returned with verification". This conversion is the substance of "easy for AI to use".
+- Market confirmation (2026-12-05): There are multiple AI-oriented video editing products, but the engine is without exception still FFmpeg. No attempt to rebuild the engine itself on an AI premise has been confirmed, and this plan fills that blank.
 
-効率面の既定（design.md §3）: ライブラリ呼び出しを正とする（プロセス起動は CLI 利用時のみ）／「変えない部分は触らない」コピー経路が既定／時間チャンク並列は境界の突合検証つきでのみ許可／probe 結果は「パスポート」として部品間で使い回す／失敗は部品単位で再実行／HW アクセラレーションは「あれば使い、無ければ CPU 経路に落ちる」二段構えを契約に含める。
+The repository is GitHub **kajisho5/OMVA** (public, MIT license). The language is Rust, and zero external crates, std only, is the default. It is locally complete (offline operation, no API key required), and it will not be made into a hosted service.
 
 ---
 
-## 3. 大方針（絶対に外さないこと）
+## 2. Premises and philosophy (summary of design.md §2)
 
-### 3.1 「すべて ffmpeg より良くなければ完成としない」
+The criteria for all judgments. Each time you make a single component, confirm that it satisfies the following.
 
-各部品は、ffmpeg の同等機能との突合で「一致」しただけでは合格にしない。**正確さ・検証の有無・失敗の仕方・速度・サイズのいずれか最低1軸で実測上回り、かつ他の軸で黙って劣らないこと**が部品の完成条件である。上回った軸は部品ごとに記録する。
+1. **Measurement is truth, guesswork is a hypothesis** — Every operation starts from probe's measured values. Do not make AI's guesswork an input.
+2. **Operations are small, contracts are explicit** — 1 component = 1 responsibility. Make the types of the input and output (resolution, fps, codec, audio ch, etc.) explicit, and reject combinations that do not match **before execution**.
+3. **Build verification into each component** — After execution, compare the expected values against the measured values, and stop if they diverge. Structurally prevent "assuming it was done".
+4. **Return failures in structured form** — Return unsupported / corrupt / type mismatch, etc., with a cause classification, and make AI's retry judgment faster.
+5. **Codecs are replaceable backends** — Implementing the algorithm in-house is not itself the purpose, but do not include the ffmpeg/libav family among the backend candidates.
+6. **Nothing is complete unless it is better than ffmpeg in every respect** (the principal's instruction. For how to measure, see §4).
+7. **Source material is data, not a file** — Handle the contents (streams, samples, times, metadata) as typed data, and do not leak the circumstances of the file format to AI.
+8. **Editing is a declaration, not a command** — Conversion into an execution plan is the engine side's responsibility.
+9. **Do not break it, and make it reversible** — Do not rewrite the input. Do not leave output that failed verification. Hold intermediate states in units that can be re-executed, so that only the failed component can be redone.
+10. **Handle things in units of meaning** (scenes, utterances, intervals) — However, this is the role of the analysis components from Stage 3 onward, and is not included in the completion conditions for the engine body.
+11. **Return the cost before execution** — The responsibility of the planning layer.
 
-### 3.2 最終形は ffmpeg 依存ゼロ
-
-移行期に限り、自前部品が無い操作の ffmpeg フォールバック、および差分検証での ffmpeg 利用は許される。ただしこれらは**期限つきの「仮設」**であり、恒久的な設計要素ではない。部品が揃った操作から順にフォールバックを外し、実績のある操作の 100% を自前で処理できた時点で仮設は撤去される。ffmpeg は移行期においても「正解系」ではなく「差分の検出器」でしかない。「正しさ」の最終根拠は一次規格（ISO BMFF、EBU R128 等）の文面に置く。
-
-### 3.3 完成の測り方（design.md §9）
-
-- 「問題なく使える」「大半」のような測定不能な表現を完成条件に使わない。代表タスクスイートを定義し、成功率・検証の検出率・**「黙って」失敗の件数（ゼロが条件）**で測る。
-- タスクスイートの具体化は第0段（利用実績の収集）のデータが揃ってから行う。
+Defaults for efficiency (design.md §3): Library calls are the correct form (process startup is only when using the CLI) / The copy path of "do not touch the parts that do not change" is the default / Time-chunk parallelism is permitted only with boundary comparison verification / Reuse probe results between components as a "passport" / Re-execute failures per component / For HW acceleration, include in the contract the two-tier structure of "use it if available, and if not, fall back to the CPU path".
 
 ---
 
-## 4. 現在地（2026-12-05 時点）
+## 3. Major policies (never deviate from these)
 
-### 4.1 完成済み部品（5 つ）
+### 3.1 "Nothing is complete unless it is better than ffmpeg in every respect"
 
-| 部品 | ソース | 役割 | 検証実績 |
+Each component is not passed merely for having "matched" in a comparison against ffmpeg's equivalent function. The completion condition for a component is that it **outperforms in measured terms on at least 1 axis among accuracy, presence or absence of verification, way of failing, speed, and size, and does not silently underperform on the other axes**. Record the axis on which it outperformed, for each component.
+
+### 3.2 The final form has zero ffmpeg dependence
+
+Only during the transition period, an ffmpeg fallback for operations for which there is no in-house component, and the use of ffmpeg in difference verification, are permitted. However, these are **time-limited "temporary installations"**, and are not permanent design elements. Starting from the operations for which components are in place, remove the fallback, and when 100% of operations with a track record can be processed in-house, the temporary installations will be removed. Even during the transition period, ffmpeg is not the "ground truth" but only a "difference detector". The final basis for "correctness" is placed in the wording of the primary specifications (ISO BMFF, EBU R128, etc.).
+
+### 3.3 How to measure completion (design.md §9)
+
+- Do not use unmeasurable expressions such as "can be used without problems" or "most" as completion conditions. Define a representative task suite, and measure by the success rate, the detection rate of verification, and **the number of "silent" failures (zero is the condition)**.
+- Concretization of the task suite will be done after the data from Stage 0 (collection of usage records) is in place.
+
+---
+
+## 4. Current position (as of 2026-12-05)
+
+### 4.1 Completed components (5)
+
+| Component | Source | Role | Verification record |
 |---|---|---|---|
-| **probe v1.1** | src/main.rs | MP4/MOV・MP3・WAV のヘッダを自前パースし、実測値を JSON/XML/CSV で返す | ffprobe と **51/51 項目一致**。外部クレートゼロ、単一バイナリ 557KB。構造化エラー（分類つき JSON を stderr、終了コード1） |
-| **remux v1** | src/remux.rs | MP4/MOV→MP4 ストリームコピー | 内蔵検証 16/16。ffmpeg -c copy 出力と**全フィールド一致（ファイルサイズまで同一）**。framemd5 で **731 フレーム全一致**。2音声トラック保持。字幕入りは構造化エラーで弾く（黙って落とさない）。faststart 既定 ON |
-| **cut v1** | src/cut.rs | 時間指定のストリームコピー切り出し | テスト **35件全パス**。要求開始 3.2s に対し実測 actual_start=3.0s（キーフレーム境界）を**レポートに明記**し「黙ってずれる」を排除。framemd5 で該当区間 **120 フレーム完全一致**。2音声保持。範囲外指定は invalid_argument（本部品で新設した分類） |
-| **extract v1** | src/extract.rs | MP4→M4A 音声抽出（ストリームコピー） | テスト **37件全パス**。出力 **432 パケット**が入力および ffmpeg 抽出出力と完全一致。複数音声では何番目を抽出したかを明記（--track で選択可）。音声なし・WAV 指定（デコード必須）は構造化エラー |
-| **join v1** | src/join.rs | ストリームコピー連結 | 切断した 2 素材の再連結で **300 フレーム**が元と完全一致・順序どおり、境界時刻の連続性も確認。パラメータ不一致（解像度・コーデック・音声有無）は理由つき構造化エラーで弾く |
+| **probe v1.1** | src/main.rs | Parses the headers of MP4/MOV, MP3, and WAV in-house, and returns measured values in JSON/XML/CSV | **51/51 items matched** ffprobe. Zero external crates, single binary 557KB. Structured errors (JSON with classification to stderr, exit code 1) |
+| **remux v1** | src/remux.rs | MP4/MOV to MP4 stream copy | Built-in verification 16/16. **Matched in all fields (identical down to file size)** with ffmpeg -c copy output. With framemd5, **all 731 frames matched**. Preserves 2 audio tracks. Input with subtitles is rejected with a structured error (does not silently drop it). faststart default ON |
+| **cut v1** | src/cut.rs | Stream-copy extraction by time specification | **All 35 tests passed**. Against a requested start of 3.2s, the measured actual_start=3.0s (keyframe boundary) is **explicitly stated in the report**, eliminating "silently shifting". With framemd5, **120 frames completely matched** for the relevant interval. Preserves 2 audio tracks. An out-of-range specification is invalid_argument (a classification newly established in this component) |
+| **extract v1** | src/extract.rs | MP4 to M4A audio extraction (stream copy) | **All 37 tests passed**. The output **432 packets** completely matched the input and the ffmpeg extraction output. With multiple audio tracks, it explicitly states which number was extracted (can be selected with --track). No audio, or a WAV specification (decoding required), is a structured error |
+| **join v1** | src/join.rs | Stream-copy concatenation | In the re-concatenation of 2 cut source materials, **300 frames** completely matched the original and were in order, and the continuity of the boundary times was also confirmed. A parameter mismatch (resolution, codec, presence or absence of audio) is rejected with a structured error with a reason |
 
-これで**第1段（読む）と第2段（切る・抜く）4部品がすべて完成**。設計書 §4 の表の記述（cut 製作中）より進んでいるので、進捗はこの文書を正とすること。
+With this, **all 4 components of Stage 1 (reading) and Stage 2 (cutting and extracting) are complete**. Because this is ahead of the description in the table in §4 of the design document (cut in production), treat this document as authoritative for progress.
 
-### 4.2 リポジトリ構成
+### 4.2 Repository structure
 
-- **src/** — main.rs（probe）、remux.rs、cut.rs、extract.rs、join.rs。各部品は独立バイナリ。
-- **docs/** — design.md（全体設計 v0.3）、tool-inventory.md（ffmpeg-skill 42ツールの棚卸し）、fable-review.md（Fable による批判的レビュー）。
-- **tests/** — テストスクリプト（部品ごと）。フィクスチャがあれば結果を再現できる。
-- README（英語）・MIT ライセンス付き。ローカル実体は ~/workspace/probe-tool/。
-- **テスト用メディアフィクスチャ（約7.3MB、16ファイル）はリポジトリに無い**。GitHub コネクタの制約（テキスト専用）により、Google Drive の「OMVA テストフィクスチャ.zip」に保管されている。作業開始前に必ず取得すること。
+- **src/** — main.rs (probe), remux.rs, cut.rs, extract.rs, join.rs. Each component is an independent binary.
+- **docs/** — design.md (Overall Design v0.3), tool-inventory.md (inventory of the ffmpeg-skill 42 tools), fable-review.md (critical review by Fable).
+- **tests/** — Test scripts (for each component). If there are fixtures, the results can be reproduced.
+- With README (English) and MIT license. The local entity is ~/workspace/probe-tool/.
+- **The test media fixtures (approx. 7.3MB, 16 files) are not in the repository**. Due to the constraints of the GitHub connector (text only), they are stored in "OMVA テストフィクスチャ.zip" on Google Drive. Be sure to obtain them before starting work.
 
-### 4.3 API コスト実績（参考）
+### 4.3 API cost record (reference)
 
-probe 約$0.79／probe v1.1 修正 約$0.29／remux 約$1.74／cut 約$1.67／extract 約$0.75／join 約$1.15。部品 1 つあたり $1〜2 が目安。
-
----
-
-## 5. 部品の作り方の型（確立済み。次の部品もこの型に従う）
-
-### (a) 共通フロー
-
-すべての部品は **入口で probe（実測）→ 実測値で実行 → 出口で probe（突合・検証）** の順で動く。検証不一致なら**出力ファイルを削除し**、verification_failed 分類の構造化エラーで終了コード1。成功時は要求と実測の差分（例: actual_start）を含むレポートを返す。
-
-### (b) 契約の流儀
-
-入力の前提と出力の保証（解像度・fps・コーデック・音声ch・トラック構成等の型）を部品ごとに明示し、合わない組み合わせは**実行前に**弾く。入口 probe の実測値で前提を確認してから実行に入る。ffmpeg-skill の _contract.py の考え方のエンジンへの転用であり、コードは移植しない。
-
-### (c) 構造化エラーの流儀
-
-- 分類つき JSON を **stderr** に出し、**終了コード1**で終える。
-- 既存の分類例: `unsupported_format` / `corrupt_file` / `io_error` / `invalid_argument` / `verification_failed`。新しい分類が必要なら cut の invalid_argument のように追加し、記録する。
-- 失敗の三型 **「黙って落とす」（例: 第2音声トラック消失）・「黙ってずれる」（例: 開始位置 21ms）・「黙って止まる」（ハング）** を構造的に無くすことがエラー設計の出発点。ハング対策（タイムアウト・監視・キャンセル）も契約に含める。
-- 未対応の入力（例: remux での字幕入り、extract での WAV 出力）は黙って通さず、黙って捨てず、構造化エラーで弾く。
-
-### (d) 実装の進め方
-
-1. 部品の仕様（契約・エラー分類・検証項目・テスト項目）を**先に固定する**。
-2. 実装コードは Anthropic API（**claude-sonnet-5**、SSE ストリーミング）で生成する。
-3. 指示側が適用・ビルド・テスト・ffmpeg との突合を行う。
-4. **Rust・外部クレートゼロ（std のみ）が既定**。各部品は独立バイナリとして追加する。
-5. **Claude が指示外の変更を返したら採用せず元に戻す**。仕様の変更は仕様側で行い、生成任せにしない。
-
-### (e) テストと突合の方法
-
-- **自前 probe と ffprobe の両方**で出力を突合する（移行期の差分検出。ffprobe は正解系ではない）。
-- **framemd5** でフレーム単位の突合（remux 731 フレーム、cut 120 フレーム、join 300 フレームの実績）。
-- **パケット単位のバイト突合**（extract 432 パケットの実績）。
-- **エラー系テスト**: 未対応・破損・範囲外・パラメータ不一致などが正しい分類で弾かれるかを必ず含める。
-- テストスクリプトは **tests/ 配下に部品ごとに置く**。フィクスチャは Google Drive の zip から取得。
-- 検証の三層（design.md §6-5）を意識する: (1) 自己検証＝自前 probe 突合 (2) 仕様検証＝一次規格由来の期待値との突合 (3) 差分検証＝独立実装（移行期は ffmpeg）との比較。自前 probe と自前 mux が同じ仕様誤読を共有する共通原因故障を (2)(3) で素通しさせない。
-- 将来的に seeded-defect probing（欠陥を仕込んで検出できるか試す）とファジングの規律を自前パーサに導入する。
+probe approx. $0.79 / probe v1.1 fix approx. $0.29 / remux approx. $1.74 / cut approx. $1.67 / extract approx. $0.75 / join approx. $1.15. $1 to $2 per component is the guideline.
 
 ---
 
-## 6. ffmpeg との突合基準
+## 5. The pattern for making components (established. The next components also follow this pattern)
 
-**一致は最低条件であり、合格ではない。** 部品の完成には、以下の軸のうち**最低1軸で実測上回り、他の軸で黙って劣らない**ことが必要: 正確さ／検証の有無／失敗の仕方／速度／サイズ。
+### (a) Common flow
 
-実例:
+All components operate in the order **probe at entry (measurement) → execution using the measured values → probe at exit (comparison and verification)**. If verification does not match, **delete the output file**, and end with exit code 1 with a structured error of the verification_failed classification. On success, return a report that includes the difference between the request and the measurement (example: actual_start).
 
-- **cut のパケット選択の正確さ**: 自前 cut は該当区間に必要な 120 個を正確に選択（ffmpeg は同条件で 122 個を出力）。かつ framemd5 で 120 フレーム完全一致。
-- **開始位置の実測明記**: 要求 3.2s に対し actual_start=3.0s（キーフレーム境界）をレポートに明記。ffmpeg の「黙ってずれる」に対する構造的な改善。
-- **検証内蔵**: remux は出口検証 16/16 を内蔵し、不一致なら出力を残さない。ffmpeg にはこの機構がない。
-- **失敗の構造化**: 字幕入り・音声なし・パラメータ不一致を分類つきエラーで弾く。ffmpeg の「黙って落とす」に対する改善。
+### (b) The style of contracts
 
-部品完成時には「どの軸で上回ったか」を必ず記録すること（design.md §9）。
+Explicitly state, for each component, the prerequisites for the input and the guarantees for the output (types such as resolution, fps, codec, audio ch, and track configuration), and reject combinations that do not match **before execution**. Confirm the prerequisites with the measured values from the entry probe before entering execution. This is the application to the engine of the idea of ffmpeg-skill's _contract.py, and the code is not ported.
+
+### (c) The style of structured errors
+
+- Output JSON with a classification to **stderr**, and end with **exit code 1**.
+- Examples of existing classifications: `unsupported_format` / `corrupt_file` / `io_error` / `invalid_argument` / `verification_failed`. If a new classification is needed, add it as with cut's invalid_argument, and record it.
+- The starting point of error design is to structurally eliminate the three types of failure, **"silently drop" (example: the second audio track disappears), "silently shift" (example: start position 21ms), and "silently stop" (hang)**. Include hang countermeasures (timeout, monitoring, cancellation) in the contract as well.
+- Do not silently pass through, and do not silently discard, unsupported input (example: subtitles included in remux, WAV output in extract); reject it with a structured error.
+
+### (d) How to proceed with implementation
+
+1. **Fix in advance** the component's specification (contract, error classifications, verification items, test items).
+2. Generate the implementation code with the Anthropic API (**claude-sonnet-5**, SSE streaming).
+3. The directing side performs application, building, testing, and comparison against ffmpeg.
+4. **Rust, zero external crates (std only) is the default**. Add each component as an independent binary.
+5. **If Claude returns a change outside the instructions, do not adopt it and revert it**. Make changes to the specification on the specification side, and do not leave them to generation.
+
+### (e) Methods of testing and comparison
+
+- Compare the output with **both the in-house probe and ffprobe** (difference detection during the transition period. ffprobe is not the ground truth).
+- **framemd5** for frame-by-frame comparison (records of remux 731 frames, cut 120 frames, join 300 frames).
+- **Byte-by-byte comparison per packet** (record of extract 432 packets).
+- **Error-case tests**: Always include whether unsupported, corrupt, out-of-range, parameter mismatch, etc., are rejected with the correct classification.
+- Place the test scripts **under tests/, for each component**. Obtain the fixtures from the zip on Google Drive.
+- Be aware of the three layers of verification (design.md §6-5): (1) Self-verification = comparison with the in-house probe (2) Specification verification = comparison against expected values derived from the primary specifications (3) Difference verification = comparison against an independent implementation (ffmpeg during the transition period). Do not let a common-cause failure, in which the in-house probe and the in-house mux share the same misreading of a specification, pass through (2) and (3).
+- In the future, introduce seeded-defect probing (planting a defect and testing whether it can be detected) and a fuzzing discipline into the in-house parsers.
 
 ---
 
-## 7. 資料と資産の在りか
+## 6. Comparison criteria against ffmpeg
 
-| 資産 | 場所 | 内容 |
+**Matching is the minimum condition, and is not a pass.** For a component to be complete, it is necessary that it **outperform in measured terms on at least 1 of the following axes, and not silently underperform on the other axes**: accuracy / presence or absence of verification / way of failing / speed / size.
+
+Actual examples:
+
+- **Accuracy of cut's packet selection**: The in-house cut accurately selects the 120 packets needed for the relevant interval (ffmpeg outputs 122 packets under the same conditions). And, with framemd5, 120 frames completely matched.
+- **Explicit statement of the measured start position**: Against a request of 3.2s, actual_start=3.0s (keyframe boundary) is explicitly stated in the report. A structural improvement over ffmpeg's "silently shifting".
+- **Built-in verification**: remux has built-in exit verification 16/16, and if it does not match, it does not leave the output. ffmpeg does not have this mechanism.
+- **Structuring of failure**: Inputs with subtitles, with no audio, and with a parameter mismatch are rejected with a classified error. An improvement over ffmpeg's "silently dropping".
+
+When a component is complete, be sure to record "on which axis it outperformed" (design.md §9).
+
+---
+
+## 7. Where the materials and assets are
+
+| Asset | Location | Contents |
 |---|---|---|
-| ソースコード・テストスクリプト | GitHub kajisho5/OMVA（公開） | src/ 5部品、tests/、README、MIT ライセンス |
-| 全体設計 v0.3 | 同リポジトリ docs/design.md | 本文書の上位文書。思想・構成・完成条件 |
-| 42ツールの棚卸し | 同リポジトリ docs/tool-inventory.md | ffmpeg-skill の操作分類（読む8／測る・整える6／切る・抜く2／書き出す3／変換する22／実行基盤1）。部品一覧の実績側の裏付け |
-| Fable レビュー | 同リポジトリ docs/fable-review.md | v0.3 改訂の根拠となった批判的レビュー |
-| テストフィクスチャ | Google Drive「OMVA テストフィクスチャ.zip」 | 約7.3MB・16ファイルのメディア実物。リポジトリには無い |
-| ffmpeg-skill 側の資産 | ffmpeg-skill プロジェクト | 失敗の分類学（「黙って」三型）、実物のテストコーパス（変なファイル・壊れたファイル）、VDC の規律。**コードは移植しない。考え方と実物だけ持ち込む** |
-| ローカル実体 | ~/workspace/probe-tool/ | 作業ディレクトリ |
+| Source code and test scripts | GitHub kajisho5/OMVA (public) | src/ 5 components, tests/, README, MIT license |
+| Overall Design v0.3 | docs/design.md in the same repository | The parent document of this document. Philosophy, structure, completion conditions |
+| Inventory of the 42 tools | docs/tool-inventory.md in the same repository | Operation classification of ffmpeg-skill (reading 8 / measuring and adjusting 6 / cutting and extracting 2 / writing out 3 / converting 22 / execution foundation 1). The backing on the actual-record side for the component list |
+| Fable review | docs/fable-review.md in the same repository | The critical review that became the basis for the v0.3 revision |
+| Test fixtures | Google Drive "OMVA テストフィクスチャ.zip" | The actual media, approx. 7.3MB, 16 files. Not in the repository |
+| Assets on the ffmpeg-skill side | ffmpeg-skill project | Taxonomy of failures (the three "silently" types), the actual test corpus (strange files, broken files), the discipline of VDC. **Do not port the code. Bring in only the ideas and the actual objects** |
+| Local entity | ~/workspace/probe-tool/ | Working directory |
 
 ---
 
-## 8. 未決事項（design.md §10。勝手に決めないこと）
+## 8. Undecided matters (design.md §10. Do not decide them arbitrarily)
 
-1. **正式名称** — OMVA は仮名。正式決定は別途。
-2. **フォーマット優先順位の確定** — 第0段（利用実績収集）のデータ待ち。当面は MP4/MOV・MP3・WAV。
-3. **部品を単一バイナリ＋サブコマンドに統合する時期** — 名前の確定後。
-4. **仕様公開の開始時期** — 最初の対象は probe の契約が有力。
-5. **デコード基盤の最初のバックエンド選定** — OS 基盤（VideoToolbox / Media Foundation 等）から入るか、音声のみ自前から入るか。**次の一手に直結する最重要の未決事項**。
-
----
-
-## 9. 次の一手
-
-第2段までが完成した今、次は**第3段（測る・整える: 音量測定・正規化、黒フレーム・無音検出）**だが、第3段は**デコード基盤を前提とする**。よって順序は:
-
-1. **デコード基盤の最初のバックエンドを決める**（未決事項 5）。到達点での整理:
-   - **音声デコードは自前実装が現実的な入口**。音声コーデックには HW 委譲先が乏しく（design.md §5）、MP3 は特許失効済み、AAC は数千〜1万行規模で射程内。
-   - **映像デコードは OS/HW バックエンド先行が現実解**（VideoToolbox / Media Foundation / NVENC 等。ffmpeg/libav 系は候補に含めない）。
-   - いずれも「HW があれば使い、無ければ CPU 経路に落ちる」二段構えを契約に含める。
-2. デコード部品も他の部品と同じ型で作る: 契約を固定 → 共通フロー（入口 probe → 実行 → 出口検証）→ 構造化エラー → ffmpeg デコード出力との差分検証（仮設として）→ 1軸以上で上回ることの実測。
-3. 並行して置けるもの: **第0段（利用実績の計測）**は優先順位とタスクスイート具体化の土台であり、まだ着手されていない。ffmpeg-skill 側に opt-in の利用記録を入れる作業で、独立に進められる。
+1. **Official name** — OMVA is a provisional name. The official decision is separate.
+2. **Determination of the format priority order** — Awaiting data from Stage 0 (collection of usage records). For the time being, MP4/MOV, MP3, and WAV.
+3. **Timing for integrating the components into a single binary + subcommands** — After the name is determined.
+4. **Timing for starting publication of the specifications** — The first target is likely to be probe's contract.
+5. **Selection of the first backend for the decoding foundation** — Whether to enter from the OS foundations (VideoToolbox / Media Foundation, etc.) or to enter from in-house audio only. **The most important undecided matter, directly connected to the next move**.
 
 ---
 
-## 10. やってはいけないこと
+## 9. The next move
 
-1. **入力を書き換えない。** 元素材は常に不変。
-2. **検証に失敗した出力を残さない。** 削除して verification_failed で終了コード1。
-3. **未対応を黙って通さない。** 対応できない入力・組み合わせは構造化エラーで弾く。黙って一部を落とす（トラック消失）、黙ってずらす、黙って止まる、はいずれも禁止。
-4. **推測を実測の代わりにしない。** 必ず probe の実測値から始める。AI の推測・ファイル名・拡張子を根拠にしない。
-5. **ffmpeg を正解系・恒久フォールバックにしない。** 移行期の差分検出器・期限つき仮設としてのみ使う。最終形では実行・検証・内部部品のいずれとしても使わない。バックエンド候補に ffmpeg/libav 系を入れない。
-6. **「一致した」だけで完成にしない。** 最低1軸で ffmpeg を実測上回り、他の軸で黙って劣らないことを示し、記録する。
-7. **外部クレートを無断で追加しない。** std のみが既定。例外は設計判断として明示的に行う。
-8. **Claude が指示外の変更を返したら採用しない。** 仕様の固定が先、生成は後。
-9. **測定不能な言葉で完成を語らない。**「だいたい動く」「ほぼ一致」は完成条件に使わない。数で示す。
-10. **スコープを暴走させない。** 意味の単位の解析（シーン・発話）は第3段以降の拡張であり、エンジン本体の完成条件に含めない。未決事項（§8）は勝手に確定させず、未決のまま明記する。
+Now that Stage 2 is complete, the next is **Stage 3 (measuring and adjusting: volume measurement and normalization, black frame and silence detection)**, but Stage 3 **presupposes a decoding foundation**. Therefore, the order is:
+
+1. **Decide the first backend for the decoding foundation** (undecided matter 5). The organization at the point reached:
+   - **For audio decoding, an in-house implementation is a realistic entry point**. Audio codecs have few destinations for HW delegation (design.md §5), MP3's patents have expired, and AAC is within range at a scale of several thousand to 10,000 lines.
+   - **For video decoding, OS/HW backends first is the realistic solution** (VideoToolbox / Media Foundation / NVENC, etc. Do not include the ffmpeg/libav family among the candidates).
+   - In either case, include in the contract the two-tier structure of "use HW if available, and if not, fall back to the CPU path".
+2. Make the decoding component in the same pattern as the other components as well: fix the contract → common flow (entry probe → execution → exit verification) → structured error → difference verification against ffmpeg decoding output (as a temporary installation) → measured outperformance on at least 1 axis.
+3. Something that can be placed in parallel: **Stage 0 (measurement of usage records)** is the foundation for the priority order and the concretization of the task suite, and has not yet been started. It is the work of putting opt-in usage recording into the ffmpeg-skill side, and can be advanced independently.
+
+---
+
+## 10. Things you must not do
+
+1. **Do not rewrite the input.** The original source material is always invariant.
+2. **Do not leave output that failed verification.** Delete it and use exit code 1 with verification_failed.
+3. **Do not silently pass through what is unsupported.** Reject inputs and combinations that cannot be handled with a structured error. Silently dropping a part (track disappearance), silently shifting, and silently stopping are all prohibited.
+4. **Do not substitute guesswork for measurement.** Always start from probe's measured values. Do not use AI's guesswork, a file name, or an extension as a basis.
+5. **Do not make ffmpeg the ground truth or a permanent fallback.** Use it only as a difference detector during the transition period and as a time-limited temporary installation. In the final form, do not use it as execution, verification, or an internal component in any respect. Do not put the ffmpeg/libav family among the backend candidates.
+6. **Do not call it complete on "it matched" alone.** Show, and record, that it outperforms ffmpeg in measured terms on at least 1 axis and does not silently underperform on the other axes.
+7. **Do not add external crates without permission.** std only is the default. Make exceptions explicitly as a design judgment.
+8. **If Claude returns a change outside the instructions, do not adopt it.** Fixing the specification comes first, generation comes after.
+9. **Do not talk about completion in unmeasurable words.** Do not use "it roughly works" or "it almost matches" as completion conditions. Show it with numbers.
+10. **Do not let the scope run wild.** Analysis in units of meaning (scenes, utterances) is an extension from Stage 3 onward, and is not included in the completion conditions for the engine body. Do not arbitrarily determine the undecided matters (§8); state them explicitly as undecided.
