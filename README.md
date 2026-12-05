@@ -13,7 +13,7 @@ classified, never silent.
 
 ## Status
 
-Early. Five components exist today as standalone Rust binaries with
+Early. Six components exist today as standalone Rust binaries with
 zero external crates (std only). Each was checked field-by-field
 against ffprobe / ffmpeg output, and frame-by-frame with framemd5
 where applicable.
@@ -25,9 +25,28 @@ where applicable.
 | `cut` | Stream-copy cutting; reports the actual keyframe-aligned start instead of silently shifting it |
 | `extract` | Extract one audio track to M4A; the chosen track is stated in the report |
 | `join` | Stream-copy concatenation; refuses inputs whose stream parameters do not match |
+| `decode` | Decode AAC-LC audio (in MP4/M4A) to WAV with a self-contained decoder; the report includes the measured decode error against the reference |
 
-Decode/encode, measurement (loudness and similar) and conversion are
+Encode, measurement (loudness and similar) and conversion are
 not implemented yet. The staged plan is in the design document.
+
+## Usage recording (opt-in)
+
+Every component can keep a local usage record, off by default. Set the
+environment variable `OMVA_USAGE_LOG` to enable it:
+
+- unset, empty, or `0` — disabled; nothing is written
+- `1` — record to the default path (`$XDG_STATE_HOME/omva/usage.jsonl`,
+  or `~/.local/state/omva/usage.jsonl`; on Windows
+  `%LOCALAPPDATA%\omva\usage.jsonl`)
+- any other value — treated as the path of the record file
+
+Each run appends one JSON line with only the component name, version,
+outcome (status and the structured error's category/code), the option
+names used, and the elapsed seconds. File paths, file names, argument
+values, free text, and the time of day are never recorded, and nothing
+is sent anywhere. If the record cannot be written, the run itself is
+unaffected.
 
 ## Build
 

@@ -23,3 +23,7 @@ path = "src/extract.rs"
 [[bin]]
 name = "join"
 path = "src/join.rs"
+
+[[bin]]
+name = "decode"
+path = "src/decode.rs"

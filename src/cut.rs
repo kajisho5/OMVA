@@ -4,7 +4,10 @@ use std::env;
 use std::fmt::Write as FmtWrite;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{exit, Command};
+use std::process::Command;
+
+#[path = "usage.rs"]
+mod usage;
 
 // ===================== Error handling =====================
 
@@ -2879,6 +2882,26 @@ fn run(args: &Args) -> R<String> {
 }
 
 fn main() {
+    let code = real_main();
+    let _ = std::io::Write::flush(&mut std::io::stdout());
+    std::process::exit(code);
+}
+
+fn real_main() -> i32 {
+    let mut rec = usage::Usage::start(
+        "cut",
+        &[
+            "--format",
+            "--faststart",
+            "--no-faststart",
+            "--output",
+            "--overwrite",
+            "--start",
+            "--end",
+            "--duration",
+        ],
+    );
+
     let args_raw: Vec<String> = env::args().skip(1).collect();
     let parsed = parse_args(&args_raw);
     let args = match parsed {
@@ -2887,16 +2910,22 @@ fn main() {
             eprintln!(
                 "Usage: cut [--format json|xml|csv] [--faststart | --no-faststart] [--overwrite] <input> --output <path> --start <seconds> [--end <seconds> | --duration <seconds>]"
             );
-            exit(2);
+            rec.set_end("usage", None);
+            return 2;
         }
     };
+
+    rec.set_files(&[&args.input, &args.output]);
+
     match run(&args) {
         Ok(s) => {
             print!("{}", s);
+            0
         }
         Err(e) => {
             eprintln!("{}", err_json(&e));
-            exit(1);
+            rec.set_end(&e.category, Some(&e.code));
+            1
         }
     }
 }

@@ -2,7 +2,9 @@
 use std::env;
 use std::fmt::Write as FmtWrite;
 use std::fs;
-use std::process::exit;
+
+#[path = "usage.rs"]
+mod usage;
 
 // ===================== Error handling =====================
 
@@ -1342,23 +1344,36 @@ fn process(path: &str, format: &str) -> R<String> {
 }
 
 fn main() {
+    let code = real_main();
+    let _ = std::io::Write::flush(&mut std::io::stdout());
+    std::process::exit(code);
+}
+
+fn real_main() -> i32 {
+    let mut rec = usage::Usage::start("probe", &["--format"]);
+
     let args: Vec<String> = env::args().skip(1).collect();
     let parsed = parse_args(&args);
     let (format, file) = match parsed {
         Some(x) => x,
         None => {
             eprintln!("Usage: probe [--format json|xml|csv] <file>");
-            exit(2);
+            rec.set_end("usage", None);
+            return 2;
         }
     };
+
+    rec.set_files(&[&file]);
+
     match process(&file, &format) {
         Ok(s) => {
             print!("{}", s);
+            0
         }
         Err(e) => {
             eprintln!("{}", err_json(&e));
-            exit(1);
+            rec.set_end(e.category, Some(e.code));
+            1
         }
     }
 }
-
