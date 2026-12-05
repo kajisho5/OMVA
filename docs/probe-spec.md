@@ -5,7 +5,7 @@
 | Document name | OMVA probe Contract Specification |
 | Version | 0.2-draft (2026-12-05) |
 | Status | **Draft, unpublished.** The first publication candidate for "OMVA as a standard" in §8 of the overall design v0.3 |
-| Reference implementation | probe v1.1 in kajisho5/OMVA (Rust, zero external crates). The descriptions in this specification are based on the actual behavior of the reference implementation and on verification with the real binary. However, for the divergences listed in §11, the reference implementation does not conform to this version |
+| Reference implementation | probe v1.1 in kajisho5/OMVA (Rust, zero external crates). The descriptions in this specification are based on the actual behavior of the reference implementation and on verification with the real binary. The divergences recorded in §11.1–§11.3 were resolved on 2026-12-05 when the reference implementation followed. §11.4 remains as a limitation on the scope of verification |
 | Primary standard references | ISO/IEC 14496-12 (ISO BMFF, the structure of MP4/MOV), ISO/IEC 11172-3 / 13818-3 (the frame structure and bitrate tables of MPEG audio), the RIFF/WAVE format (Microsoft, the WAVE Format specification) |
 
 ## 1. Positioning of this specification
@@ -14,7 +14,7 @@
 - Claiming conformance: an implementation that conforms to a version of this specification may call itself "OMVA probe specification (version) conforming". How conformance is judged is defined in §10.
 - The final authority for "correctness" is the primary standards and the definitions in this specification, not agreement with ffprobe output. Agreement checking is only a verification means for the migration period (overall design §8, "independence of semantics").
 - Normative language: provisions written in this specification as "**must**" and "**must not**" are mandatory conditions for conformance. "**Is output**" and "**is omitted**" define the observable behavior of a conforming implementation. Passages written as "In the current reference implementation, ..." are informational and are not provisions.
-- Decided provisions not yet followed: this version contains three provisions that this specification has decided but the reference implementation does not yet follow (reporting of all tracks §5.3, the declared value of channels §8.2, the XML root element name §8.5). The relevant passages are marked "(Decided; the reference implementation does not yet follow this, §11.x)", and the divergences are collected in §11.
+- Decisions and follow-up: at the time this version was drafted, there were three provisions that this specification had decided but the reference implementation did not yet follow (reporting of all tracks §5.3, the declared value of channels §5.5, the XML root element name §8.3). All three were resolved on 2026-12-05 when the reference implementation followed. The history is recorded in §11.
 
 ## 2. Interface
 
@@ -107,7 +107,7 @@ When reading a structure fails, whether that failure becomes an overall error or
 
 - All `trak` directly under `moov` are processed in order of appearance. If there is no `moov` at the top level, a missing_required_box error results.
 - A trak that falls under any of the following is **silently skipped**, without an error (it is not included in streams): there is no `mdia`; there is no `hdlr`; there is no `mdhd`; there is no `minf`; there is no `stbl`
-- (Decided; the reference implementation does not yet follow this, §11.1) The reporting targets are **all trak**. codec_type is determined from the handler type by the following table:
+- The reporting targets are **all trak**. codec_type is determined from the handler type by the following table:
 
 | Handler | codec_type |
 |---|---|
@@ -115,9 +115,10 @@ When reading a structure fails, whether that failure becomes an overall error or
 | `soun` | audio |
 | `text` | subtitle |
 | `subt` | subtitle |
+| `sbtl` | subtitle |
 | Anything else | data |
 
-- In the current reference implementation, trak other than `vide` and `soun` are skipped, and it does not conform to this provision (§11.1)
+- In the reference implementation at the time of drafting, trak other than `vide` and `soun` were skipped; this was resolved on 2026-12-05 when the implementation followed (§11.1)
 
 ### 5.4 How to read each box
 
@@ -128,7 +129,7 @@ All offsets are byte counts from the start of the box content (immediately after
 - **hdlr**: the handler type is the 4 bytes at offset 8. If the content is less than 12 bytes, a truncated error
 - **stsd**: the u32 at offset 4 is the entry count. If the entry count is 0, that track continues with codec_name `unknown` (it does not become missing_required_box). Only the **first entry** is used; the second and later entries are not read. An entry begins with "size (u32) + fourcc (4 bytes)". If the entry size is less than 8, or the end of the entry exceeds the range of stsd, it is treated as a read failure (§5.2)
 - **Video sample entry**: the width (u16) is at offset 32 from the start of the entry, and the height (u16) is at offset 34. If 36 bytes from the start of the entry do not fit, the dimensions cannot be read (they are omitted)
-- **Audio sample entry**: channels (u16) is at offset 24 from the start of the entry, and sample_rate is at offset 32 (a u32 16.16 fixed-point value; what is output is its integer part, i.e. the upper 16 bits). If 36 bytes do not fit, neither can be read (they are omitted). The version field of the entry is not interpreted (it is read at the fixed offsets of the version 0/1 layout. For the version 2 layout, see §11.4)
+- **Audio sample entry**: the interpretation branches on the version field (u16) at offset 16 from the start of the entry. If the version is **2**: sample_rate is the integer part of the big-endian Float64 at offset 42, and channels is the u32 at offset 50. If 54 bytes do not fit, neither can be read (they are omitted). Otherwise (including 0 and 1): channels (u16) is at offset 24, and sample_rate is at offset 32 (a u32 16.16 fixed-point value; what is output is its integer part, i.e. the upper 16 bits). If 36 bytes do not fit, neither can be read (they are omitted). The scope of verification for the version 2 layout is in §11.4
 - **stts**: the u32 at offset 4 is the entry count. Each entry is "sample count (u32) + sample delta (u32)". The total sample count (for avg_frame_rate in §5.5) is the sum of the sample counts, and the sample duration total is Σ (sample count × delta). If the declared entries do not fit within the range, it is treated as a read failure (§5.2)
 - **stsz**: the u32 at offset 4 is the fixed sample size, and the u32 at offset 8 is the sample count. If the fixed size is not 0, the total byte count is fixed size × sample count, and the individual entries are not read. If the fixed size is 0, the sample count's worth of u32 values from offset 12 are summed. If the declared entries do not fit within the range, it is treated as a read failure (§5.2)
 - **elst** (directly under edts): byte 0 is the version. The u32 at offset 4 is the entry count. An entry of version 1 is 20 bytes (segment_duration u64, media_time i64, and so on); otherwise it is 12 bytes (segment_duration u32, media_time i32, and so on). Into the total of durations, count **only the segment_duration of entries whose media_time is 0 or greater** (entries with a negative media_time are empty edits and are not counted). If the declared entries do not fit within the range, it is treated as a read failure (§5.2)
@@ -144,7 +145,7 @@ Notation: `mvhd_ts` / `mvhd_dur` are the timescale / duration of mvhd (if there 
 - **avg_frame_rate** (video only): if the total sample count of stts could be read, sample_dur is defined, and sample_dur > 0, total sample count / sample_dur. Otherwise, it is omitted. The reported duration replaced by elst is not used
 - **stream.bit_rate**: if the total byte count of stsz could be read, sample_dur is defined, and sample_dur > 0, round(total byte count × 8 / sample_dur). Otherwise, it is omitted
 - **Width and height** (video only): first, use the values of the video sample entry (if they could be read; 0 is possible). If tkhd could be read and **both** the width and the height are not 0, overwrite them with the tkhd values. If they are obtained from neither, they are omitted
-- **channels / sample_rate** (audio only): only when they could be read from the audio sample entry. (Decided; the reference implementation does not yet follow this, §11.2) channels returns the declared value as-is. Even if it is 0 or a large value, it must not be rounded or replaced
+- **channels / sample_rate** (audio only): only when they could be read from the audio sample entry. channels returns the declared value as-is. Even if it is 0 or a large value, it must not be rounded or replaced
 - **codec_name**: stringify the fourcc (bytes that cannot be read as UTF-8 are replaced with the replacement character, leading and trailing whitespace is removed, and the result is lowercased), and then apply the mappings: for video {`avc1`→`h264`, `hev1`→`hevc`, `hvc1`→`hevc`, `av01`→`av1`, `mp4v`→`mpeg4`, `vp09`→`vp9`}; for audio {`mp4a`→ the esds resolution of §5.4 (if it does not resolve, `aac`), `ac-3`→`ac3`, `ec-3`→`eac3`}. A fourcc that is not in the mapping tables returns the lowercased fourcc itself. If there is no stsd, or the entry cannot be read, it is `unknown`
 - **format.duration**: if mvhd exists, mvhd_ts > 0, and mvhd_dur > 0, mvhd_dur / mvhd_ts. Otherwise, if the maximum of the reported durations is greater than 0, that maximum (if the reported durations of all tracks are 0 or undefined, it is omitted)
 - **format.bit_rate**: if format.duration is defined and is > 0, round(file size × 8 / format.duration). Otherwise, it is omitted
@@ -311,7 +312,7 @@ The output consists of two parts: `streams` (an array) and `format` (an object).
 #### XML
 
 - `<?xml version="1.0" encoding="UTF-8"?>` is emitted on the first line. A newline (LF) is appended at the end
-- The root element is (decided; the reference implementation does not yet follow this, §11.3) `omva`. The current reference implementation outputs `ffprobe`
+- The root element is `omva`
 - Under the root, place a `<streams>` element (with `<stream .../>` children arranged in the order of streams) and a `<format .../>` element. All fields are represented as attributes, and the order of the attributes is the order of the table in §8.2. An omitted field does not appear as an attribute at all
 - Attribute value escaping: `&` is `&amp;`, `<` is `&lt;`, `>` is `&gt;`, `"` is `&quot;`, `'` is `&apos;`
 
@@ -377,31 +378,32 @@ Conformance is judged by each provision being testable with the following corres
 
 - Fixture storage: tests/samples of the reference implementation (sample.mp4 / sample.mp3 / sample.wav / broken.mp4 / notmedia.txt) and the complete set of test media (kept in "OMVA テストフィクスチャ.zip" on Google Drive)
 - **Differential verification (migration period only)**: field-by-field comparison with ffprobe (the reference implementation records agreement on 51/51 fields). However, the definition differences stated in §5.5, §6.5, and §7.3 (the format.bit_rate of WAV, the rounding of the stream.bit_rate of MP4, etc.) are not counted as disagreements. Differential verification is a means for the migration period, and the final authority for conformance is the table above
-- **Seeded defects**: when an intentional defect is seeded into an implementation (examples: ignoring elst, rounding channels, dropping subtitle tracks), confirm that the tests above detect it and fail. A test that cannot detect it is regarded as insufficient as a test (the discipline of VDC, overall design §6). Note that the divergences in §11 are of a nature such that applying this test suite to the current reference implementation would detect them, and they are also the grounds that the reference implementation does not fully conform to this version
+- **Seeded defects**: when an intentional defect is seeded into an implementation (examples: ignoring elst, rounding channels, dropping subtitle tracks), confirm that the tests above detect it and fail. A test that cannot detect it is regarded as insufficient as a test (the discipline of VDC, overall design §6). Note that the divergences in §11.1–§11.3 were of a nature such that applying this test suite to the reference implementation before it followed would have detected them. After the follow-up, the same test suite serves to detect regressions
 
 ## 11. Known divergences and decisions
 
 This specification was written based on the actual behavior of the reference implementation, but in the course of the investigation and revision, points that should be decided as the specification and points that should be recorded as problems on the implementation side were found. They are collected here.
 
-### 11.1 Handling of subtitle and other tracks (decided; the implementation does not yet follow)
+### 11.1 Handling of subtitle and other tracks (decided; resolved)
 
-- Measured: an MP4 that contains a subtitle track (mov_text) has 3 streams as a real object, but the probe of the reference implementation returns only the 2 streams, video and audio, and makes no mention whatsoever of the existence of the subtitle track (exit code 0)
+- Measured (at the time of drafting): an MP4 that contains a subtitle track (mov_text) has 3 streams as a real object, but the probe of the reference implementation returns only the 2 streams, video and audio, and makes no mention whatsoever of the existence of the subtitle track (exit code 0)
 - This violates OMVA's principle "never drop silently" (overall design §2.1), and its policy also conflicts with the other components (remux / cut / extract make unsupported_track_type a structured error)
-- **Decision**: as the specification, "all trak are reporting targets, and codec_type is determined from the handler," as in §5.3, is correct. The reference implementation does not yet follow it and does not conform to this version. The follow-up implementation is outside the scope of the specification (it is an implementation-side task)
+- **Decision**: as the specification, "all trak are reporting targets, and codec_type is determined from the handler," as in §5.3, is correct. The reference implementation followed on 2026-12-05, and this item is resolved
+- **Correction (2026-12-05)**: after the decision above, it was found that because `sbtl` was missing from the table in §5.3, a mov_text subtitle track generated by ffmpeg (whose handler is `sbtl`) was reported as data instead of subtitle. `sbtl` is defined in ISO/IEC 14496-12 as the handler for subtitle tracks, and this was an omission on the specification-table side, so `sbtl` → subtitle was added to the table in §5.3 to correct it. The reference implementation followed on the same day, and `sbtl` tracks are now reported as subtitle (the sbtl item is resolved)
 
-### 11.2 Rounding of channels (decided; the implementation does not yet follow)
+### 11.2 Rounding of channels (decided; resolved)
 
-- Measured: for an audio entry of the MP4 family, when channels is 0 or exceeds 64, the reference implementation replaces it with 2 and returns that
-- **Decision**: as the specification, "return the declared value as-is; do not round or replace" (§5.5) is correct. An abnormality in a declared value should not be hidden with an inferred value; making it observable by the user as-is is in line with the principle that "measured values are the truth". The reference implementation does not yet follow it
+- Measured (at the time of drafting): for an audio entry of the MP4 family, when channels is 0 or exceeds 64, the reference implementation replaces it with 2 and returns that
+- **Decision**: as the specification, "return the declared value as-is; do not round or replace" (§5.5) is correct. An abnormality in a declared value should not be hidden with an inferred value; making it observable by the user as-is is in line with the principle that "measured values are the truth". The reference implementation followed on 2026-12-05, and this item is resolved
 
-### 11.3 XML root element name (decided; the implementation does not yet follow)
+### 11.3 XML root element name (decided; resolved)
 
-- Measured: the root element name of the XML output of the reference implementation is `ffprobe`
-- **Decision**: the root element name is `omva`, OMVA's own name (§8.3). There is no reason to leave a name derived from ffmpeg on the surface of the OMVA specification. The reference implementation does not yet follow it
+- Measured (at the time of drafting): the root element name of the XML output of the reference implementation is `ffprobe`
+- **Decision**: the root element name is `omva`, OMVA's own name (§8.3). There is no reason to leave a name derived from ffmpeg on the surface of the OMVA specification. The reference implementation followed on 2026-12-05, and this item is resolved
 
-### 11.4 Version 2 form of audio sample entries (limitation; unverified)
+### 11.4 Version 2 form of audio sample entries (implemented; partly unverified)
 
-- The reference implementation reads audio sample entries at the fixed offsets of the version 0/1 layout (§5.4). Sample entries in QuickTime's version 2 layout have a different layout, so channels / sample_rate may not be read correctly. Verification with real files has not been performed, and in this version it is recorded only as a limitation
+- The reference implementation implemented the interpretation of the version 2 layout on 2026-12-05 (how it is read is defined in §5.4). The scope of verification is as follows, and the rest is recorded as a limitation: sample_rate agreed with ffprobe 8.1.2 on hand-made version 2 fixtures (48000). channels could not be cross-checked independently, because ffprobe does not output the channels of a version 2 entry; the offset is based on the structural definition of the QuickTime file format. Verification with a version 2 file written by actual QuickTime software has not been performed
 
 ### 11.5 CSV header row (decided; the implementation conforms)
 
@@ -424,6 +426,8 @@ This specification was written based on the actual behavior of the reference imp
 
 ## Change history
 
+- 0.2-draft correction (2026-12-05): updated the status notes following the reference implementation's follow-up (the provisions themselves are unchanged). §11.1–§11.3 are now marked resolved, and the "not yet followed" notes in §1 / §5.3 / §5.5 / §8.3 / §10 were brought up to date. The reading of the version 2 layout was added to §5.4 as a provision, and §11.4 was rewritten as a record of the scope of verification. The cross-references in §1 (channels §8.2 / XML root element name §8.5) were also corrected to §5.5 / §8.3
+- 0.2-draft correction (2026-12-05): added `sbtl` → subtitle to the mapping table in §5.3 (`sbtl` is the subtitle handler of ISO/IEC 14496-12; a correction of an omission in the table, matching the actual form of ffmpeg-generated mov_text tracks). The reference implementation followed on the same day (see the correction note in §11.1)
 - 0.2-draft (2026-12-05): revision raising it to the level of a standard (based on the criterion of overall design §8, "a third party can implement from this document alone, and can judge whether it conforms").
   - Added: the definition of normative language (§1), enumeration of the occurrence conditions of usage errors (§2.2), the decision procedure written in a decidable form and the boundary conditions (§3), the general rules of box parsing (§5.1), the error propagation rules (§5.2), how to read each box (offsets, version interpretation, §5.4), field derivation defined by formulas (§5.5 / §6.5 / §7.3), the MP3 bitrate table and the frame header establishment conditions (§6.2 / §6.3), how to read Xing/LAME (§6.4), the chunk rules of WAV and the completion of the codec mapping table (§7), the details of the output grammar (escaping, quoting, numeric notation, §8.3 / §8.4), the occurrence conditions of errors defined in the language of the input (§9), the provision-to-test correspondence table (§10)
   - Decided: reporting of all tracks (§5.3, resolving the open question of the former §8.1), channels returns the declared value as-is (§5.5, resolving the open question of the former §8.2), the XML root element name is `omva` (§8.3), no header row is attached to CSV (§11.5). Some of these include points that the reference implementation does not yet follow (§11)

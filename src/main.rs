@@ -251,7 +251,7 @@ fn render_json(streams: &[Stream], fmt: &FormatInfo) -> String {
 fn render_xml(streams: &[Stream], fmt: &FormatInfo) -> String {
     let mut out = String::new();
     out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
-    out.push_str("<ffprobe>\n");
+    out.push_str("<omva>\n");
     out.push_str("    <streams>\n");
     for s in streams {
         out.push_str("        <stream");
@@ -266,7 +266,7 @@ fn render_xml(streams: &[Stream], fmt: &FormatInfo) -> String {
         out.push_str(&format!(" {}=\"{}\"", k, xml_escape(&fieldval_plain(&v))));
     }
     out.push_str("/>\n");
-    out.push_str("</ffprobe>\n");
+    out.push_str("</omva>\n");
     out
 }
 
@@ -457,12 +457,28 @@ fn parse_video_entry_dims(d: &[u8], es: usize, ee: usize) -> Option<(u32, u32)> 
 }
 
 fn parse_audio_entry(d: &[u8], es: usize, ee: usize) -> Option<(u32, u32)> {
-    if es + 36 > ee {
-        return None;
+    let version = ru16(d, es + 16).ok()?;
+    if version == 2 {
+        // QuickTime SoundDescriptionV2: Float64 sample rate at +42, u32 channels at +50.
+        if es + 54 > ee {
+            return None;
+        }
+        let bytes: [u8; 8] = d[es + 42..es + 50].try_into().ok()?;
+        let rate = f64::from_be_bytes(bytes);
+        if !(rate > 0.0) || rate > u32::MAX as f64 {
+            return None;
+        }
+        let ch = ru32(d, es + 50).ok()?;
+        Some((ch, rate as u32))
+    } else {
+        // Version 0/1 layout: u16 channels at +24, 16.16 fixed-point sample rate at +32.
+        if es + 36 > ee {
+            return None;
+        }
+        let ch = ru16(d, es + 24).ok()? as u32;
+        let sr = ru32(d, es + 32).ok()? >> 16;
+        Some((ch, sr))
     }
-    let ch = ru16(d, es + 24).ok()? as u32;
-    let sr = ru32(d, es + 32).ok()? >> 16;
-    Some((ch, sr))
 }
 
 fn parse_stts_total(d: &[u8], cs: usize, ce: usize) -> R<u64> {
@@ -698,8 +714,14 @@ fn parse_mp4(d: &[u8]) -> R<(Vec<Stream>, FormatInfo)> {
             "video"
         } else if &handler == b"soun" {
             "audio"
+        } else if &handler == b"text" {
+            "subtitle"
+        } else if &handler == b"subt" {
+            "subtitle"
+        } else if &handler == b"sbtl" {
+            "subtitle"
         } else {
-            continue;
+            "data"
         };
         let mdhd = match find_box(&mdia_boxes, b"mdhd") {
             Some(x) => x,
@@ -739,10 +761,10 @@ fn parse_mp4(d: &[u8]) -> R<(Vec<Stream>, FormatInfo)> {
                         width = Some(w);
                         height = Some(h);
                     }
-                } else {
+                } else if codec_type == "audio" {
                     codec_name = map_audio_codec(&fourcc_str);
                     if let Some((ch, sr)) = parse_audio_entry(d, es, ee) {
-                        channels = Some(if ch == 0 || ch > 64 { 2 } else { ch });
+                        channels = Some(ch);
                         sample_rate = Some(sr);
                     }
                     if fourcc_str == "mp4a" {
@@ -755,6 +777,8 @@ fn parse_mp4(d: &[u8]) -> R<(Vec<Stream>, FormatInfo)> {
                             };
                         }
                     }
+                } else {
+                    codec_name = fourcc_str;
                 }
             }
         }
@@ -827,7 +851,7 @@ fn parse_mp4(d: &[u8]) -> R<(Vec<Stream>, FormatInfo)> {
             s.width = width;
             s.height = height;
             s.avg_frame_rate = avg_fps;
-        } else {
+        } else if codec_type == "audio" {
             s.sample_rate = sample_rate;
             s.channels = channels;
         }
