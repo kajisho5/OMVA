@@ -1347,11 +1347,72 @@ impl SynthState {
     }
 }
 
+fn mp3_long_kernel() -> &'static [[f32; 18]; 36] {
+    static X: std::sync::OnceLock<[[f32; 18]; 36]> = std::sync::OnceLock::new();
+    X.get_or_init(|| {
+        let mut table = [[0.0f32; 18]; 36];
+        for i in 0..36 {
+            for k in 0..18 {
+                table[i][k] = ((std::f32::consts::PI / 72.0)
+                    * (2 * i + 19) as f32
+                    * (2 * k + 1) as f32)
+                    .cos();
+            }
+        }
+        table
+    })
+}
+
+fn mp3_short_kernel() -> &'static [[f32; 6]; 12] {
+    static X: std::sync::OnceLock<[[f32; 6]; 12]> = std::sync::OnceLock::new();
+    X.get_or_init(|| {
+        let mut table = [[0.0f32; 6]; 12];
+        for i in 0..12 {
+            for k in 0..6 {
+                table[i][k] = ((std::f32::consts::PI / 24.0)
+                    * (2 * i + 7) as f32
+                    * (2 * k + 1) as f32)
+                    .cos();
+            }
+        }
+        table
+    })
+}
+
+fn mp3_long_windows() -> &'static [[f32; 36]; 4] {
+    static X: std::sync::OnceLock<[[f32; 36]; 4]> = std::sync::OnceLock::new();
+    X.get_or_init(|| {
+        let mut table = [[0.0f32; 36]; 4];
+        for bt in 0..4 {
+            for i in 0..36 {
+                table[bt][i] = imdct_window(bt as u32, i);
+            }
+        }
+        table
+    })
+}
+
+fn mp3_short_window() -> &'static [f32; 12] {
+    static X: std::sync::OnceLock<[f32; 12]> = std::sync::OnceLock::new();
+    X.get_or_init(|| {
+        let mut table = [0.0f32; 12];
+        for i in 0..12 {
+            table[i] = ((std::f32::consts::PI / 12.0) * (i as f32 + 0.5)).sin();
+        }
+        table
+    })
+}
+
 pub(crate) fn imdct_granule(
     is: &[f32; 576],
     g: &Granule,
     prev: &mut [[f32; 18]; 32],
 ) -> [f32; 576] {
+    let long_kernel = mp3_long_kernel();
+    let short_kernel = mp3_short_kernel();
+    let long_windows = mp3_long_windows();
+    let short_window = mp3_short_window();
+
     let mut inst = [0.0f32; 576];
     for sb in 0..32 {
         let x = &is[sb * 18..(sb + 1) * 18];
@@ -1362,27 +1423,18 @@ pub(crate) fn imdct_granule(
             for i in 0..36 {
                 let mut acc = 0.0f32;
                 for k in 0..18 {
-                    acc += x[k]
-                        * ((std::f32::consts::PI / 72.0)
-                            * (2 * i + 19) as f32
-                            * (2 * k + 1) as f32)
-                            .cos();
+                    acc += x[k] * long_kernel[i][k];
                 }
-                z[i] = acc * imdct_window(bt, i) * 0.5;
+                z[i] = acc * long_windows[bt as usize][i] * 0.5;
             }
         } else {
             for m in 0..3 {
                 for i in 0..12 {
                     let mut acc = 0.0f32;
                     for k in 0..6 {
-                        acc += x[3 * k + m]
-                            * ((std::f32::consts::PI / 24.0)
-                                * (2 * i + 7) as f32
-                                * (2 * k + 1) as f32)
-                                .cos();
+                        acc += x[3 * k + m] * short_kernel[i][k];
                     }
-                    z[6 + 6 * m + i] +=
-                        acc * ((std::f32::consts::PI / 12.0) * (i as f32 + 0.5)).sin() * 0.5;
+                    z[6 + 6 * m + i] += acc * short_window[i] * 0.5;
                 }
             }
         }

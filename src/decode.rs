@@ -2663,36 +2663,140 @@ pub fn slope(half: usize, shape: u8, alpha: f32) -> Vec<f32> {
     }
 }
 
-fn build_cos_table(table_period: usize) -> Vec<f32> {
-    let mut t = vec![0.0f32; table_period];
-    for i in 0..table_period {
-        t[i] = (2.0 * PI * i as f32 / table_period as f32).cos();
+fn slope_cached(half: usize, shape: u8, alpha: f32) -> &'static [f32] {
+    static SLOPES: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<(usize, u8, u32), &'static [f32]>>,
+    > = std::sync::OnceLock::new();
+
+    let map = SLOPES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let key = (half, shape, alpha.to_bits());
+
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&v) = guard.get(&key) {
+        return v;
     }
-    t
+
+    let computed = slope(half, shape, alpha);
+    let leaked: &'static [f32] = Box::leak(computed.into_boxed_slice());
+    guard.insert(key, leaked);
+    leaked
 }
 
-pub fn imdct(input: &[f32], cos_table: &[f32], table_period: usize) -> Vec<f32> {
-    let m = input.len();
-    let n_out = 2 * m;
-    let mut out = vec![0.0f32; n_out];
-    if m == 0 || table_period == 0 {
-        return out;
+fn fft_positive(re: &mut [f64], im: &mut [f64]) {
+    let n = re.len();
+    if n < 2 {
+        return;
     }
-    let l = n_out; // L = 2M
-    let four_l = table_period;
-    for n in 0..n_out {
-        let a = (2 * n + 1 + l / 2) % four_l;
-        let mut acc = 0.0f64;
-        for k in 0..m {
-            let b = (2 * k + 1) % four_l;
-            let idx = ((a as u64 * b as u64) % four_l as u64) as usize;
-            acc += input[k] as f64 * cos_table[idx] as f64;
+    let mut j = 0usize;
+    for i in 1..n {
+        let mut bit = n >> 1;
+        while j & bit != 0 {
+            j ^= bit;
+            bit >>= 1;
         }
-        // Apply the standard IMDCT prefactor along with the filterbank's
-        // 2^-15 (1/32768) normalization to match the reference decoder scale.
-        out[n] = ((2.0 / n_out as f64) * (1.0 / 32768.0) * acc) as f32;
+        j |= bit;
+        if i < j {
+            re.swap(i, j);
+            im.swap(i, j);
+        }
     }
-    out
+    let mut len = 2usize;
+    while len <= n {
+        let half = len / 2;
+        let ang_unit = 2.0 * std::f64::consts::PI / (len as f64);
+        let wlen_r = ang_unit.cos();
+        let wlen_i = ang_unit.sin();
+        let mut start = 0usize;
+        while start < n {
+            let mut wr = 1.0f64;
+            let mut wi = 0.0f64;
+            for k in 0..half {
+                let i1 = start + k;
+                let i2 = start + k + half;
+                let ur = re[i1];
+                let ui = im[i1];
+                let vr = re[i2] * wr - im[i2] * wi;
+                let vi = re[i2] * wi + im[i2] * wr;
+                re[i1] = ur + vr;
+                im[i1] = ui + vi;
+                re[i2] = ur - vr;
+                im[i2] = ui - vi;
+
+                let nwr = wr * wlen_r - wi * wlen_i;
+                let nwi = wr * wlen_i + wi * wlen_r;
+                wr = nwr;
+                wi = nwi;
+            }
+            start += len;
+        }
+        len <<= 1;
+    }
+}
+
+pub fn imdct(input: &[f32]) -> Vec<f32> {
+    use std::f64::consts::PI;
+    let m = input.len();
+    if m == 0 {
+        return Vec::new();
+    }
+    let out_len = 2 * m;
+    let s = (2.0 / (out_len as f64)) * (1.0 / 32768.0);
+    if m.is_power_of_two() && m >= 16 {
+        let n = out_len;
+        let c = (m as f64 + 1.0) / 2.0;
+        let mut re = vec![0.0f64; n];
+        let mut im = vec![0.0f64; n];
+
+        let step_angle = PI * c / (m as f64);
+        let step_r = step_angle.cos();
+        let step_i = step_angle.sin();
+        let mut rr = 1.0f64;
+        let mut ri = 0.0f64;
+        for k in 0..m {
+            let xk = input[k] as f64;
+            re[k] = xk * rr;
+            im[k] = xk * ri;
+
+            let nrr = rr * step_r - ri * step_i;
+            let nri = rr * step_i + ri * step_r;
+            rr = nrr;
+            ri = nri;
+        }
+
+        fft_positive(&mut re, &mut im);
+
+        let mut out = vec![0.0f32; n];
+        let q0_angle = PI * c / (2.0 * m as f64);
+        let mut qr = q0_angle.cos();
+        let mut qi = q0_angle.sin();
+        let step2_angle = PI / (n as f64);
+        let step2_r = step2_angle.cos();
+        let step2_i = step2_angle.sin();
+        for nn in 0..n {
+            let val = s * (qr * re[nn] - qi * im[nn]);
+            out[nn] = val as f32;
+
+            let nqr = qr * step2_r - qi * step2_i;
+            let nqi = qr * step2_i + qi * step2_r;
+            qr = nqr;
+            qi = nqi;
+        }
+        out
+    } else {
+        let mut out = vec![0.0f32; out_len];
+        let m_f = m as f64;
+        for n in 0..out_len {
+            let mut acc = 0.0f64;
+            let base = (n as f64) + 0.5 + m_f / 2.0;
+            for k in 0..m {
+                let xk = input[k] as f64;
+                let angle = (PI / m_f) * base * (k as f64 + 0.5);
+                acc += xk * angle.cos();
+            }
+            out[n] = (s * acc) as f32;
+        }
+        out
+    }
 }
 
 pub struct ChanState {
@@ -2712,16 +2816,13 @@ impl ChanState {
 pub fn filterbank(ics: &IcsData, state: &mut ChanState) -> [f32; 1024] {
     let mut frame = [0.0f32; 2048];
 
-    let cos_long = build_cos_table(4 * 2048);
-    let cos_short = build_cos_table(4 * 256);
-
     match ics.info.window_sequence {
         0 => {
             // ONLY_LONG
             let coeffs = &ics.spec[0..1024];
-            let out = imdct(coeffs, &cos_long, 4 * 2048);
-            let left = slope(1024, state.prev_window_shape, 4.0);
-            let rise = slope(1024, ics.info.window_shape, 4.0);
+            let out = imdct(coeffs);
+            let left = slope_cached(1024, state.prev_window_shape, 4.0);
+            let rise = slope_cached(1024, ics.info.window_shape, 4.0);
             for i in 0..1024 {
                 frame[i] = out[i] * *left.get(i).unwrap_or(&1.0);
             }
@@ -2733,15 +2834,15 @@ pub fn filterbank(ics: &IcsData, state: &mut ChanState) -> [f32; 1024] {
         1 => {
             // LONG_START
             let coeffs = &ics.spec[0..1024];
-            let out = imdct(coeffs, &cos_long, 4 * 2048);
-            let left = slope(1024, state.prev_window_shape, 4.0);
+            let out = imdct(coeffs);
+            let left = slope_cached(1024, state.prev_window_shape, 4.0);
             for i in 0..1024 {
                 frame[i] = out[i] * *left.get(i).unwrap_or(&1.0);
             }
             for i in 1024..1472 {
                 frame[i] = out[i];
             }
-            let rise = slope(128, ics.info.window_shape, 6.0);
+            let rise = slope_cached(128, ics.info.window_shape, 6.0);
             for j in 0..128 {
                 let w = *rise.get(127 - j).unwrap_or(&0.0);
                 frame[1472 + j] = out[1472 + j] * w;
@@ -2752,7 +2853,7 @@ pub fn filterbank(ics: &IcsData, state: &mut ChanState) -> [f32; 1024] {
         }
         2 => {
             // EIGHT_SHORT
-            let rise = slope(128, ics.info.window_shape, 6.0);
+            let rise = slope_cached(128, ics.info.window_shape, 6.0);
             let mut win = vec![0.0f32; 256];
             for i in 0..128 {
                 win[i] = *rise.get(i).unwrap_or(&0.0);
@@ -2764,7 +2865,7 @@ pub fn filterbank(ics: &IcsData, state: &mut ChanState) -> [f32; 1024] {
                     continue;
                 }
                 let coeffs = &ics.spec[start..start + 128];
-                let out = imdct(coeffs, &cos_short, 4 * 256);
+                let out = imdct(coeffs);
                 let off = 448 + s * 128;
                 for i in 0..256 {
                     if off + i < 2048 {
@@ -2776,11 +2877,11 @@ pub fn filterbank(ics: &IcsData, state: &mut ChanState) -> [f32; 1024] {
         3 => {
             // LONG_STOP
             let coeffs = &ics.spec[0..1024];
-            let out = imdct(coeffs, &cos_long, 4 * 2048);
+            let out = imdct(coeffs);
             for i in 0..448 {
                 frame[i] = 0.0;
             }
-            let rise_prev = slope(128, state.prev_window_shape, 6.0);
+            let rise_prev = slope_cached(128, state.prev_window_shape, 6.0);
             for j in 0..128 {
                 let w = *rise_prev.get(j).unwrap_or(&0.0);
                 frame[448 + j] = out[448 + j] * w;
@@ -2788,7 +2889,7 @@ pub fn filterbank(ics: &IcsData, state: &mut ChanState) -> [f32; 1024] {
             for i in 576..1024 {
                 frame[i] = out[i];
             }
-            let rise = slope(1024, ics.info.window_shape, 4.0);
+            let rise = slope_cached(1024, ics.info.window_shape, 4.0);
             for i in 0..1024 {
                 let w = *rise.get(1023 - i).unwrap_or(&1.0);
                 frame[1024 + i] = out[1024 + i] * w;
