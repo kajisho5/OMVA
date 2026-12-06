@@ -84,7 +84,7 @@ fn paths_equal(a: &Path, b: &Path) -> bool {
     }
 }
 
-fn default_log_path() -> Option<PathBuf> {
+pub fn default_log_path() -> Option<PathBuf> {
     #[cfg(windows)]
     {
         if let Ok(local) = env::var("LOCALAPPDATA") {

@@ -52,6 +52,21 @@ values, free text, and the time of day are never recorded, and nothing
 is sent anywhere. If the record cannot be written, the run itself is
 unaffected.
 
+### Aggregate view
+
+`usage-report` reads the record and prints an aggregate view of it:
+runs per tool, the completed/failed split, failure counts by
+kind/reason, and the mean elapsed time per tool.
+
+```sh
+usage-report [--format json|xml|csv] [<usage.jsonl>]
+```
+
+Without a file argument it reads the path in `OMVA_USAGE_LOG`, or the
+default path above. It is read-only: the record file is never modified,
+and `usage-report` does not record its own runs. Lines that are not
+valid records are counted and listed in the report, not dropped.
+
 ## Build
 
 ```sh
@@ -73,6 +88,7 @@ of the same documents are kept under [docs/ja/](docs/ja/).
 - [Loudness component specification](docs/loudness-spec.md)
 - [Silence component specification](docs/silence-spec.md)
 - [Probe component specification](docs/probe-spec.md)
+- [Usage-report specification](docs/usage-report-spec.md)
 
 ## Tests
 
