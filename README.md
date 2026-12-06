@@ -73,6 +73,8 @@ of the same documents are kept under [docs/ja/](docs/ja/).
 - [Loudness component specification](docs/loudness-spec.md)
 - [Silence component specification](docs/silence-spec.md)
 - [Probe component specification](docs/probe-spec.md)
+- [Video decode backend contract specification](docs/video-decode-backend-spec.md)
+- [Frame extraction component specification](docs/frame-extract-spec.md)
 
 ## Tests
 
