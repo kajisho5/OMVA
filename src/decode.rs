@@ -1692,15 +1692,39 @@ impl<'a> BitReader<'a> {
         self.bit_pos += n as usize;
         Ok(())
     }
+
+    pub fn peek_bits(&self, n: u32) -> u32 {
+        if n == 0 {
+            return 0;
+        }
+        let byte_idx = self.bit_pos >> 3;
+        let bit_off = (self.bit_pos & 7) as u32;
+        let mut window: u64 = 0;
+        for i in 0..8usize {
+            let b = self.data.get(byte_idx + i).copied().unwrap_or(0);
+            window = (window << 8) | (b as u64);
+        }
+        let shifted = window << bit_off;
+        (shifted >> (64 - n)) as u32
+    }
+
+    pub fn drop_bits(&mut self, n: u32) {
+        self.bit_pos += n as usize;
+    }
 }
+
 
 // ---------------------------------------------------------------------
 // Huffman tables
 // ---------------------------------------------------------------------
 
+const HUFF_PEEK: u32 = 12;
+
 pub struct HuffTables {
     pub sf: std::collections::HashMap<(u8, u32), u16>,
     pub cb: [std::collections::HashMap<(u8, u32), u16>; 11], // index 0 => cb1 .. index 10 => cb11
+    pub sf_fast: Vec<u32>,
+    pub cb_fast: [Vec<u32>; 11],
 }
 
 fn build_map(table: &'static [(u32, u8)]) -> std::collections::HashMap<(u8, u32), u16> {
@@ -1714,9 +1738,27 @@ fn build_map(table: &'static [(u32, u8)]) -> std::collections::HashMap<(u8, u32)
     m
 }
 
+fn build_fast(table: &'static [(u32, u8)]) -> Vec<u32> {
+    let mut v = vec![0u32; 1 << HUFF_PEEK];
+    for (i, &(code, len)) in table.iter().enumerate() {
+        if len == 0 || (len as u32) > HUFF_PEEK {
+            continue;
+        }
+        let shift = HUFF_PEEK - len as u32;
+        let start = (code << shift) as usize;
+        let end = ((code + 1) << shift) as usize;
+        let packed = (i as u32) | ((len as u32) << 16);
+        for idx in start..end {
+            v[idx] = packed;
+        }
+    }
+    v
+}
+
 pub fn build_huff_tables() -> HuffTables {
     HuffTables {
         sf: build_map(&SF_HUFF),
+        sf_fast: build_fast(&SF_HUFF),
         cb: [
             build_map(&CB1_HUFF),
             build_map(&CB2_HUFF),
@@ -1729,6 +1771,19 @@ pub fn build_huff_tables() -> HuffTables {
             build_map(&CB9_HUFF),
             build_map(&CB10_HUFF),
             build_map(&CB11_HUFF),
+        ],
+        cb_fast: [
+            build_fast(&CB1_HUFF),
+            build_fast(&CB2_HUFF),
+            build_fast(&CB3_HUFF),
+            build_fast(&CB4_HUFF),
+            build_fast(&CB5_HUFF),
+            build_fast(&CB6_HUFF),
+            build_fast(&CB7_HUFF),
+            build_fast(&CB8_HUFF),
+            build_fast(&CB9_HUFF),
+            build_fast(&CB10_HUFF),
+            build_fast(&CB11_HUFF),
         ],
     }
 }
@@ -1745,8 +1800,19 @@ fn huff_decode(br: &mut BitReader, map: &std::collections::HashMap<(u8, u32), u1
     Err(corrupt("invalid_bitstream", "huffman code not found"))
 }
 
+fn huff_decode_fast(br: &mut BitReader, fast: &[u32], map: &std::collections::HashMap<(u8, u32), u16>) -> R<u16> {
+    let idx = br.peek_bits(HUFF_PEEK) as usize;
+    let e = fast[idx];
+    let len = e >> 16;
+    if len > 0 && (len as usize) <= br.remaining() {
+        br.drop_bits(len);
+        return Ok((e & 0xFFFF) as u16);
+    }
+    huff_decode(br, map)
+}
+
 fn huff_decode_sf(br: &mut BitReader, tables: &HuffTables) -> R<i32> {
-    let sym = huff_decode(br, &tables.sf)?;
+    let sym = huff_decode_fast(br, &tables.sf_fast, &tables.sf)?;
     Ok(sym as i32)
 }
 
@@ -1754,7 +1820,7 @@ fn huff_decode_cb(br: &mut BitReader, tables: &HuffTables, cb: usize) -> R<u16> 
     if cb < 1 || cb > 11 {
         return Err(corrupt("invalid_bitstream", "invalid spectral codebook"));
     }
-    huff_decode(br, &tables.cb[cb - 1])
+    huff_decode_fast(br, &tables.cb_fast[cb - 1], &tables.cb[cb - 1])
 }
 
 // ---------------------------------------------------------------------
@@ -2114,6 +2180,16 @@ fn ipow_u32(base: u32, exp: u32) -> u64 {
     result
 }
 
+fn requant_mag(v: u32) -> f32 {
+    static TBL: std::sync::OnceLock<Vec<f32>> = std::sync::OnceLock::new();
+    let t = TBL.get_or_init(|| {
+        let mut v = Vec::with_capacity(4097);
+        for i in 0..=4096u32 { v.push((i as f32).powf(4.0 / 3.0)); }
+        v
+    });
+    if (v as usize) < t.len() { t[v as usize] } else { (v as f32).powf(4.0 / 3.0) }
+}
+
 pub fn decode_ics(
     br: &mut BitReader,
     cfg: &AacConfig,
@@ -2205,6 +2281,11 @@ pub fn decode_ics(
             }
             let n_tuples = band_len / book.dim;
 
+            let mut divisors = [0u64; 4];
+            for i in 0..book.dim {
+                divisors[i] = ipow_u32(book.base, (book.dim - 1 - i) as u32);
+            }
+
             for w in 0..glen {
                 let base_win = group_start_window + w;
                 if base_win >= num_windows {
@@ -2215,11 +2296,10 @@ pub fn decode_ics(
                 for _t in 0..n_tuples {
                     let symbol = huff_decode_cb(br, tables, cb as usize)? as u32;
 
-                    let mut digits: Vec<i32> = vec![0i32; book.dim];
+                    let mut digits = [0i32; 4];
                     let mut remaining_sym = symbol as u64;
                     for i in 0..book.dim {
-                        let exp = (book.dim - 1 - i) as u32;
-                        let divisor = ipow_u32(book.base, exp);
+                        let divisor = divisors[i];
                         let d = if divisor > 0 { (remaining_sym / divisor) as i32 } else { 0 };
                         digits[i] = d;
                         if divisor > 0 {
@@ -2227,7 +2307,7 @@ pub fn decode_ics(
                         }
                     }
 
-                    let mut values: Vec<i32> = vec![0i32; book.dim];
+                    let mut values = [0i32; 4];
                     if book.signed {
                         let offset = ((book.base - 1) / 2) as i32;
                         for i in 0..book.dim {
@@ -2242,7 +2322,7 @@ pub fn decode_ics(
                     if !book.signed {
                         if book.escape {
                             // Book 11: first all sign bits, then escape sequences
-                            let mut signs: Vec<i32> = vec![1i32; book.dim];
+                            let mut signs = [1i32; 4];
                             for i in 0..book.dim {
                                 if values[i] != 0 {
                                     let s = br.bit()?;
@@ -2324,6 +2404,7 @@ pub fn decode_ics(
                 continue;
             }
             let sf_val = *sf.get(g).and_then(|v| v.get(sfb)).unwrap_or(&0);
+            let scale = 2f32.powf(0.25 * (sf_val as f32 - 100.0));
 
             for w in 0..glen {
                 let base_win = group_start_window + w;
@@ -2333,7 +2414,6 @@ pub fn decode_ics(
                 let slice_start = if is_short { base_win * window_size } else { 0 };
 
                 if cb >= 1 && cb <= 11 {
-                    let scale = 2f32.powf(0.25 * (sf_val as f32 - 100.0));
                     for k in band_start..band_end {
                         let abs_pos = slice_start + k;
                         if abs_pos >= 1024 {
@@ -2342,7 +2422,7 @@ pub fn decode_ics(
                         let q = int_spec[abs_pos];
                         if q != 0 {
                             let sign = if q < 0 { -1.0f32 } else { 1.0f32 };
-                            let mag = (q.unsigned_abs() as f32).powf(4.0 / 3.0);
+                            let mag = requant_mag(q.unsigned_abs());
                             spec[abs_pos] = sign * mag * scale;
                         } else {
                             spec[abs_pos] = 0.0;
