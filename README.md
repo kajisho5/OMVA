@@ -76,6 +76,7 @@ of the same documents are kept under [docs/ja/](docs/ja/).
 - [Video decode backend contract specification](docs/video-decode-backend-spec.md)
 - [Frame extraction component specification](docs/frame-extract-spec.md)
 - [Analyze component specification](docs/analyze-spec.md)
+- [Error taxonomy registry](docs/error-taxonomy.md)
 
 ## Tests
 

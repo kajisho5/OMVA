@@ -1,0 +1,284 @@
+# OMVA Error Taxonomy Registry
+
+| Item | Content |
+|---|---|
+| Document name | OMVA Error Taxonomy Registry |
+| Version | 0.1-draft (2026-12-07) |
+| Status | **Draft, unpublished**. Drafted as the single source of truth for the error taxonomy of the OMVA family, in response to Fable review (2026-12-07) finding #1 |
+| Reference implementation | None. This document defines the taxonomy and does not follow the actual behavior of any specific implementation. Each component's implementation must conform to both its own component specification and this document |
+| Referenced documents | Overall Design v0.3 (§2.1 Principle 4 "Failures are classified and returned"), probe contract specification 0.2, Stage 2 specification (remux) v0.1, loudness component specification v0.1, silence component specification v0.1, video decode backend contract specification 0.1, frame contract specification 0.1, analyze contract specification 0.1 |
+
+## 1. Positioning of This Specification
+
+- This document is the **single source of truth for the error taxonomy (categories and codes)** used by all components of the OMVA family. Only this document defines the semantics of categories, the definitions of codes, and whether retries are permitted. Each component specification only references the codes registered in this document and defines the occurrence conditions for that component; a component specification must not redefine the meaning of a code or issue an unregistered code
+- Background of drafting: Previously, the overall picture of the taxonomy was shown only non-exhaustively as a "reference" in probe contract specification §9, and the full specification of the taxonomy was deferred as something "to be addressed in a separate document." With that separate document never having been created, subsequent specifications each issued new codes independently, and in practice this resulted in separate codes for the same concept (`decode_required` and `requires_video_decode`), differing occurrence conditions for codes of the same name (`unsupported_codec`), and drift in category membership (write failures being folded into `write_failed` versus `io_error`) (Fable review findings #1, #3, #24, #30, #32, #39). As the source of truth, this document resolves these issues through the decisions in §5
+- Declaration of conformance: For a component specification or implementation to state that it "conforms to the OMVA error taxonomy" means that it specifies the version of this document, uses only the categories and codes registered in that version's registry (§4), and uses each code with exactly the meaning defined in this document
+- Normative language: Provisions in this specification written as "**must**" or "**must not**" are mandatory conditions for conformance. "**is returned**" and "**is omitted**" define observable behavior of a conforming implementation
+- What this document does not cover: The handling of output files upon failure (whether to delete or retain them) is not part of the taxonomy but is a contractual matter for each component, and is not defined in this document. Unifying file handling across the family upon validation failure is a separate issue (Fable review finding #4)
+
+## 2. Common Framework
+
+### 2.1 How Errors Are Returned
+
+- A processing failure is returned to standard error as a single line of JSON (terminated by a newline) in the following form (always JSON, regardless of the value of the report's `--format`):
+
+```
+{"error":{"code":"<code>","category":"<category>","message":"<human-readable explanation>"}}
+```
+
+- What is included in the contract is **category, code, and exit code**. The message is a human-readable explanation, and its wording is not part of the contract (implementations may vary it). However, matters that §5 decisions have made mandatory to state in the message (e.g., explicitly stating that no resolution exists) are part of the contract to that extent
+- On success, a structured error is not returned. On failure, the report (standard output) is not returned (except where a component specification provides otherwise)
+
+### 2.2 Exit Codes
+
+| Situation | Exit Code |
+|---|---|
+| Success | 0 |
+| Processing failure (structured error) | 1 |
+| Argument syntax error (usage error) | 2 |
+
+- The exit code is fixed to these three values. Exit codes must not be differentiated by category (§5 Decision D7). The distinction between types of failure is made by category and code
+- A usage error does not return a structured error; it writes only a single line of usage text to standard error. The occurrence conditions for usage errors (the enumeration of argument syntax errors) are defined by each component specification
+
+### 2.3 Where Codes Appear
+
+- Codes appear in two places:
+- **Overall error**: returned in the form shown in §2.1 as a failure of the component as a whole
+- **Within a section**: for components that return partial results, such as analyze, appearing as the reason for `unavailable` for a section or element. A code within a section does not become an overall error
+- Regardless of which location it appears in, the meaning of a code must be identical to the definition in this document. In the registry (§4), the "Used by components" column must explicitly note cases where the code appears within a section
+
+### 2.4 Notation for Retry Eligibility
+
+The "Retry" column of the registry is written using the following vocabulary:
+
+| Notation | Meaning |
+|---|---|
+| Not possible | The same input and the same arguments will always result in the same failure. Retrying must not be done |
+| Possible (fix arguments) | May succeed if the arguments/parameters are changed |
+| Possible (prerequisite processing) | May succeed if the specified prerequisite processing (e.g., decoding) is performed first |
+| Possible (change conditions) | May succeed if execution conditions are changed, such as extending the deadline or splitting the processing |
+| Depends on cause | May succeed if the cause of the failure (disk space, permissions, etc.) is resolved. Retrying under the same conditions is not effective |
+| Automatic retry not possible | Not a failure, or is a matter of the caller's intent. Must not be retried automatically |
+
+## 3. Definition of Categories
+
+Categories are limited to the following 7. The establishment of new categories is performed only through a major change to this document (§6).
+
+### 3.1 usage (Argument Syntax Error)
+
+- **Meaning**: The shape of the call's arguments itself is broken (number of positional arguments, unknown options, missing values, value grammar violations). A failure that has not reached either the input data or processing
+- **Return method**: Not a structured error, but a single line of usage and exit code 2 (§2.2). As a category it does not appear in JSON, but this document defines it as the outermost layer of the taxonomy
+- **Retry principle**: Can be retried if the arguments are corrected
+
+### 3.2 io_error (Input/Output Failure)
+
+- **Meaning**: Failure of input/output itself, such as files, devices, or output destinations. Includes input read failures, failures caused by the state of the output destination (already exists, is identical to the input), output write failures, and failures of the execution infrastructure (internal to the backend) that cannot be classified elsewhere
+- **Attribution decision**: `output_exists` and `output_is_input` are placed in this category. Reason: the state of the output destination is a filesystem state, not an invalidity of the argument value itself (even with the same argument, success or failure can change depending on timing or the behavior of other processes — this is a failure dependent on the state of input/output). That the issue can be resolved by the argument is not grounds for changing the attribution (response to the point raised in Fable review comment #1)
+- **Retry principle**: Differs by code (see registry). Retrying under the same conditions is rarely effective
+
+### 3.3 unsupported_format (Outside Supported Range)
+
+- **Meaning**: The format, codec, or configuration of the input (or request) is outside the supported range of that component. Used when the input is not "broken" but rather "cannot be handled." If the structure is broken after reading on the assumption that the format is supported, it is corrupt_file; the two must not be confused
+- When resolvable by prerequisite processing, the code for guiding that (`decode_required`) is placed in this category
+- **Retry principle**: Not possible with the same input. This does not apply to codes resolvable by prerequisite processing
+
+### 3.4 corrupt_file (Input Corruption)
+
+- **Meaning**: As a result of reading the input on the assumption that it is in a supported format, it violates the structure, syntax, or declarations of that format (it is corrupted). Includes exceeding declared ranges, missing required elements, invalid header values, and bitstream syntax violations
+- **Retry principle**: Not possible with the same input
+
+### 3.5 invalid_argument (Invalid Argument/Request)
+
+- **Meaning**: Not the input data, but the call's arguments or request parameters are invalid. Includes out-of-range values and invalid request structure (empty, zero, outside enumeration). This is a failure that can occur even when the input data is normal, distinguishing it from corrupt_file
+- Boundary with usage (§3.1): when the "shape" of the argument itself is broken, it is usage; when the "shape is correct but the value is out of range or structurally invalid," it is invalid_argument
+- **Retry principle**: Can be retried if the argument/request is corrected
+
+### 3.6 verification_failed (Verification Failure)
+
+- **Meaning**: A failure in which processing itself could be executed, but its correctness cannot be guaranteed. Includes discrepancies in exit verification (cross-checking against remeasurement/re-derivation), unreachability of the target, and inability to execute the verification means itself
+- **Attribution decision**: `target_unreachable` (the target and constraints are incompatible) is placed in this category. Reason: the determination of reachability is, by nature, performed within the exit verification of normalization (cross-checking via remeasurement), and falls within the semantics of this category, namely "processing ran, but the deliverable matching the declared target cannot be guaranteed" (response to the point raised in Fable review comment #1)
+- **Retry principle**: Not possible under the same conditions. With deterministic processing, the same discrepancy will recur. mismatch is treated as suspected of being an implementation defect
+
+### 3.7 aborted (Termination)
+
+- **Meaning**: Processing was terminated before completion. Includes exceeding the deadline and cancellation by the caller. Cancellation is not a failure (it is the caller's intent; neither the input nor the processing is at fault)
+- **Reason for establishment**: If deadline exceedance and cancellation were placed in io_error, the semantics of "io_error is an input/output failure" would collapse, violating the principle of determining retryability by category (Overall Design §2.1, Principle 4) (Fable review comment #30). Finalized by Decision D2 in §5
+- **Retry principle**: timeout can be retried if conditions are changed. cancelled must not be automatically retried
+
+## 4. Code Registry
+
+- This section constitutes the entirety of the codes available for use within the OMVA family. Codes not present here must not be used
+- This document owns the "Definition" of each code (the authoritative source of meaning). The "Summary of occurrence conditions" is the skeleton of the occurrence conditions common to the family, and the concrete occurrence conditions for each component are defined by each component specification as a specialization of this document's definition (§5 Decision D6)
+- "Introduced in" indicates the document that first defined that code. Subsequent changes are tracked in this document's change history
+
+### 4.1 io_error
+
+| code | Definition | Summary of occurrence conditions | Retry | Used by components | Introduced in |
+|---|---|---|---|---|---|
+| file_not_found | The specified path does not exist, and the read failed with "does not exist" | The input path does not exist | Not possible | probe / remux / loudness / silence / frame / analyze | probe specification |
+| io_error | A read failure that cannot be classified into another code (a catch-all code with the same name as the category) | A directory was specified, no permission, or other read failure | Depends on cause | probe / remux / loudness / silence / frame / analyze | probe specification |
+| output_exists | The output destination already exists and overwrite permission (`--overwrite`) is not given | The output destination already exists | Possible (fix the argument) | remux / loudness / frame / analyze | Stage 2 specification |
+| output_is_input | The output destination is identical to the input file | The output path is identical to the input | Possible (fix the argument) | remux / loudness / frame / analyze | Stage 2 specification |
+| write_failed | An I/O failure that occurred while writing the output | I/O failure during writing (disk full, permission, loss of write destination, etc.) | Depends on cause | remux / frame / loudness / analyze (unified across the family by §5 Decision D3) | Stage 2 specification |
+| backend_failure | An internal backend failure that cannot be classified into any other code | A failure that occurred inside the backend, such as an OS framework error | Not possible | Video decode backend | Backend contract specification |
+
+### 4.2 aborted
+
+| code | Definition | Summary of occurrence conditions | Retry | Used by components | Introduced in |
+|---|---|---|---|---|---|
+| timeout | Processing was terminated because the specified deadline was exceeded | Exceedance of deadline_ms was detected at an AU boundary or similar | Possible (change the conditions) | Video decode backend | Backend contract specification (migrated from io_error) |
+| cancelled | Processing was terminated due to cancellation by the caller. This is not a failure | A cancellation signal was detected at a boundary | Automatic retry not possible | Video decode backend | Backend contract specification (migrated from io_error) |
+
+### 4.3 unsupported_format
+
+| code | Definition | Summary of occurrence conditions | Retry | Used by components | Introduced in |
+|---|---|---|---|---|---|
+| unsupported_format | In format determination, does not correspond to any supported format (a catch-all code sharing the same name as the category) | No match in the format determination procedure. Input format, PCM format, or channel configuration outside the component's acceptance range | Not possible | probe / remux / loudness / silence / frame / analyze (also used within sections) | probe specification |
+| unsupported_track_type | The input contains a track of a type that cannot be handled | Presence of a track type that the component cannot handle, such as a subtitle track | Not possible | remux / cut / extract | Family (reference description in probe specification §9) |
+| unsupported_combination | The combination of codec and destination container is not valid | Not a combination in which each codec can be stored in MP4 | Not possible | remux | Second-stage specification |
+| no_streams | There are no video or audio tracks at all | The number of target tracks is 0 | Not possible | remux | Second-stage specification |
+| no_audio_track | There is no audio track | For processing or sections that require audio, no audio stream exists | Not possible | extract family / analyze (within sections) | Family (reference description in probe specification §9) |
+| no_video_track | There is no video track | For processing that requires video, no video track exists | Not possible | frame | frame specification |
+| decode_required | Decoded data required for processing has not been obtained. Decoding is a prerequisite | Compressed audio was passed directly without going through decoding. Or, deriving a section requires decoded data (pixels/samples) but it has not been obtained | Possible (prerequisite processing). However, if a means of resolution is not yet implemented, this must be explicitly stated in `message` | loudness / silence / analyze (within sections) | loudness / silence specification (generalized in definition at §5 Decision D1) |
+| unsupported_codec | The target codec is outside the supported range of the component (or selectable backend) | Backend: no backend exists that declares the codec. frame: the fourcc of the stsd entry for the target sample is not `avc1`. analyze (within sections): the audio in ISO BMFF is not aac | Not possible | Video decode backend / frame / analyze (within sections) | Backend contract specification (meaning unified at §5 Decision D6) |
+| unsupported_profile | No backend exists that covers the target profile | No backend exists that declares profile_idc (second stage of selection rules) | Not possible | Video decode backend | Backend contract specification |
+| unsupported_chroma_format | No backend exists that covers the target chroma format | No backend exists that declares chroma_format_idc (third stage) | Not possible | Video decode backend | Backend contract specification |
+| unsupported_bit_depth | No backend exists that covers the target bit depth | No backend exists that declares the luma / chroma bit depth (fourth stage) | Not possible | Video decode backend | Backend contract specification |
+| dimensions_exceeded | The encoded frame dimensions exceed the declared upper limit of all backends | Dimensions exceed max_width / max_height of all backends (fifth stage) | Not possible | Video decode backend | Backend contract specification |
+| interlaced_not_supported | No backend exists that covers the interlaced format | No backend exists that declares a stream with frame_mbs_only_flag = 0 (sixth stage) | Not possible | Video decode backend | Backend contract specification |
+| inter_frame_not_supported | A request to a random-access-only backend contains an AU that is not an IDR | A request to a random_access_only backend contains a non-IDR AU | Not possible | Video decode backend (propagates to frame) | Backend contract specification |
+| unsupported_color_matrix | A color matrix that cannot be handled by color conversion is specified | matrix_coefficients is outside the supported range of color conversion | Not possible | frame | frame specification |
+| requires_video_decode | Consolidated into `decode_required` (§5 Decision D1). Must not be reused | (Used by analyze 0.1 in the scene section) | — | analyze 0.1 only (old version) | analyze specification (deprecated) |
+
+### 4.4 corrupt_file
+
+| code | Definition | Occurrence conditions (summary) | Retry | Used by components | Introduced in |
+|---|---|---|---|---|---|
+| truncated | The declared range or length exceeds the end of the actual data, or the file is cut off partway through | Exceeding a box range/end, exceeding a chunk end, a length prefix exceeding the remaining data | Not possible | probe / remux / loudness / silence / backend / frame / analyze (also used within the section) | probe specification |
+| invalid_header | A premise of the header or structure does not hold (invalid value, violation of format premise) | Box size less than the header, invalid WAV header value, invalid version value, integer overflow in time calculation, etc. | Not possible | probe / loudness / silence / frame | probe specification |
+| missing_required_box | A box or chunk that is mandatory in the format is absent | No `moov` in MP4-family formats, no `fmt ` or `data` chunk in WAV, no avcC, etc. | Not possible | probe / frame | probe specification |
+| no_audio_frames | Determined to be an audio format, but not a single valid frame can be found | Determined to be MP3 but no valid frame header exists at all | Not possible | probe | probe specification |
+| invalid_bitstream | The bitstream violates the syntax of the target codec | Syntax violations in H.264 (zero-length NAL, SPS syntax violation, absent reference target, etc.). Its definition as an audio decoding failure is provisionally registered and will be finalized when the audio decode specification is drafted (§8 open issue 2) | Not possible | video decoding backend / analyze (referenced within the section as the propagation destination for decode failures) | backend contract specification |
+| no_keyframe | No key frame (sync sample) exists | The number of samples in the selected track is 0, or the number of stss entries is 0 | Not possible | frame | frame specification |
+
+### 4.5 invalid_argument
+
+| code | Definition | Occurrence conditions (summary) | Retry | Used by components | Introduced in |
+|---|---|---|---|---|---|
+| invalid_range | An argument value is outside the allowed range, or cannot be interpreted as a number | A parameter such as a target value, threshold, or time is out of range, or is not a number | Possible (fix the argument) | loudness / silence / frame | loudness / silence specification |
+| range_out_of_bounds | The specified range exceeds the range of the input | A trim range, etc., exceeds the length of the input | Possible (fix the argument) | cut | Family (reference note in probe specification §9) |
+| track_out_of_range | The specified track number exceeds the number of target tracks | `--track` exceeds the number of target tracks | Possible (fix the argument) | frame / extract family | Family (reference note in probe specification §9) |
+| incompatible_streams | The stream specifications do not match between the targets of joining/concatenation | Codec, dimensions, sample rate, etc., do not match between inputs | Not possible | join | Family (reference note in probe specification §9) |
+| too_few_inputs | The number of inputs does not satisfy the minimum required for processing | Only one target for concatenation, etc. | Possible (fix the argument) | join | Family (reference note in probe specification §9) |
+| invalid_request | The structure of the request is invalid (missing value, 0, value outside the enumeration, etc.) | `access_units` is empty, `timescale` is 0, `sps` / `pps` in `config` is empty, `nal_length_size` is outside the enumeration. Does not include undefined values of `codec` (§5 Decision D5) | Possible (fix the argument) | video decoding backend | backend contract specification |
+
+### 4.6 verification_failed
+
+| code | Definition | Occurrence conditions (summary) | Retry | Used by components | Introduced in |
+|---|---|---|---|---|---|
+| mismatch | Exit verification (cross-check against re-measurement/re-derivation) did not match | Even one verification item was off | Not possible | remux / loudness / silence / frame / analyze | Stage 2 specification |
+| target_unreachable | The declared target and constraints are mutually incompatible and cannot be reached | The target Integrated and the True Peak ceiling are mutually incompatible, etc., determined to be unreachable either before execution or at the exit-check | Possible (fix the argument) | loudness | loudness specification |
+| probe_unavailable | The re-measurement/re-derivation for verification (verification means) could not be executed | The exit re-measurement, or an internal re-derivation, could not be executed. The specifics of the verification means (whether an external probe execution or an internal recomputation) are not at issue (§5 Decision D4) | Depends on the cause | loudness / analyze | loudness specification |
+
+## 5. Resolution Decisions for Known Drift
+
+The decisions in this section are normative. Reflection into each component specification is carried out via the migration procedure in §7.
+
+### D1. Unification to `decode_required` (deprecation of `requires_video_decode`)
+
+- The code for the concept of "decoded data is required" is unified to `decode_required`. `requires_video_decode`, which the analyze specification newly established for the scene section, is deprecated and its reuse is prohibited (it is recorded in the registry §4.3 as a deprecated code)
+- Accordingly, the definition of `decode_required` is generalized from "compressed data was passed without going through decoding" to "decoded data required for processing has not been obtained" (the definition in registry §4.3 is authoritative)
+- Rationale: (1) There is a single concept, and having a separate code per component forces the caller (AI) into per-component branching, which goes against the purpose of classification (Principle 4: making retry decisions fast). (2) The distinction between audio and video is expressed via message, not via code. (3) The scene section of analyze uses this as a section-level code, which is consistent with the §2.3 principle that the meaning is identical whether used as a section-level code or as an overall error
+- Accompanying obligation: The action the caller should take differs between the case where `decode_required` "is resolved by first passing through the decode component" and the case where "the means of resolution (the underlying infrastructure) is not implemented." In the latter case, the implementation must explicitly state this fact (that the prerequisite infrastructure is not implemented) in the message. In the former case, it is desirable that the message be written so that the processing that should be performed first is clear
+
+### D2. Establishment of the `aborted` category (migration of timeout / cancelled)
+
+- A new category `aborted` is established (§3.7), and `timeout` and `cancelled`, which the backend contract specification placed under io_error, are moved to aborted
+- `backend_failure` remains in io_error. Reason: an internal backend failure is a failure equivalent to input/output in the sense that "the execution infrastructure for processing has failed," and differs both from cancellation (aborted) and from the nature of the input (unsupported / corrupt). A dedicated code is maintained, separate from the identically-named code in io_error, as a catch-all for internal failures that cannot otherwise be classified
+- Rationale: cancellation is not a failure, and a deadline being exceeded is not an input/output failure either. Placing these under io_error causes category-level retry decisions (e.g., "io_error is a retry candidate") to misfire (Fable review finding #30)
+
+### D3. Unification of write failures (`write_failed`)
+
+- The code for I/O failures during writing is unified to `write_failed` (io_error). The introduction in the second-stage specification is confirmed as a family-wide decision
+- The current conflation in the frame specification and the loudness specification, whereby "the io_error code includes write failures," is corrected at migration time. The io_error code, which is the catch-all for read failures, must not include write failures
+- Since the analyze specification had no provision for write failures at all, `write_failed` is added at migration time as the code for a failure to write to `--output` (this also addresses Fable review finding #24)
+
+### D4. Generalization of the definition of `probe_unavailable`
+
+- The definition of `probe_unavailable` is generalized to "re-measurement or re-derivation for verification (a verification means) could not be executed," and is fixed to a single definition. The breakdown of verification means (execution of an external probe, built-in recomputation) is not included in the definition
+- Under this definition, loudness's "re-measurement (probe) at the exit point could not be executed" and analyze's "re-derivation in §12 could not be executed" are both correct specializations of the same code. The divergence between the code name and its meaning (Fable review finding #32) is resolved by generalizing the definition
+- Whether this can occur differs by component (it does not occur in components where verification consists solely of built-in processing and cannot fail independently). Each component specification must state explicitly, as an occurrence condition, whether this code can occur in that component
+
+### D5. Order of structural validation and selection rules (invalid_request and unsupported_codec)
+
+- The order of validation in the backend contract is fixed as "structural validation of the request → backend selection rules." A request with an invalid structure must be returned as `invalid_request` before the selection rules are evaluated
+- The condition that the codec value is "a value undefined in this specification" is removed from the occurrence conditions of `invalid_request`. A codec value that is syntactically well-formed but undefined is uniformly treated as `unsupported_codec`
+- Rationale: handling of an unknown codec means "there is no corresponding backend, i.e., it is unsupported," and this semantics belongs to unsupported_format. Since "the request is malformed" (invalid_argument) and "it is not supported" (unsupported_format) lead to different branching on the caller's side, they are distinguished by meaning (this addresses Fable review finding #39)
+
+### D6. Model for unifying the meaning of identically-named codes
+
+- This document alone defines the meaning of a code. A component specification may define its occurrence conditions in that component as a **specialization** of the definition in this document, but must not attach occurrence conditions that contradict the definition in this document
+- Application example: `unsupported_codec`, under this document's definition of "the target codec is outside the supported range of that component (or of the selectable backends)," has occurrence conditions for backend (absence of a declaring backend), frame (the fourcc of stsd is not avc1), and analyze (the audio is not aac). These do not contradict one another and are all specializations of the same meaning (this addresses the discrepancy in occurrence conditions for identically-named codes noted in Fable review finding #1)
+
+### D7. Fixing the exit code
+
+- The exit code is fixed to the three values in §2.2 (0 / 1 / 2), and all structured errors, including verification_failed, have exit code 1
+- As a result, branch 6 of the second-stage specification §9 (whether the exit code at the time of a verification discrepancy should be unified to 1 or given a separate code) is resolved as "unified to 1." The distinction between types of failure is made via category / code, not via exit code. Reason: branching on exit code would increase the branching on the caller's side with every addition of a category, which is incompatible with extending the classification system while keeping the caller's side stable
+
+### D8. Finalization of category assignment (output_exists / target_unreachable)
+
+- The assignment of `output_exists` / `output_is_input` to io_error, and the assignment of `target_unreachable` to verification_failed, are finalized as decisions of this document. The rationale is recorded in §3.2 and §3.6
+- Going forward, changes to these assignments shall be made only as a major change to this document
+
+## 6. Procedure for Adding New Codes
+
+- **Registration first, reference later**: Component specifications must not use a code that is not registered in this document. When a new code is needed, it must first be registered in this document (incrementing the version of this document), and only thereafter may a component specification reference that code. Even when registration is performed concurrently with the drafting of a component specification, the registered content must be finalized in this document first
+- **Items required for registration**: category, code, definition, summary of occurrence conditions, retry eligibility (vocabulary of §2.4), where it appears (overall error / within a section), used by components, introduced in (the name of the component specification being drafted). These match the columns of the registry (§4)
+- **Naming convention**: code must be lower-case snake_case. When registering, it must be confirmed that no existing synonymous code exists across the entire registry (introducing a new synonymous alias is a recurrence of drift and is prohibited). A code with the same name as a category is reserved exclusively for that category's catch-all code (precedent: `io_error`, `unsupported_format`)
+- **Establishing a new category**: This may be done only as a major change to this document, and only when the semantics do not fit within any of the existing 7 categories. Component specifications must not establish new categories
+- **Changes to meaning and deprecation**: Changes to an existing code's definition, category membership, or retry eligibility, as well as deprecation of a code, may be made only as a major change to this document. A deprecated code name must not be reused with a different meaning (deprecated codes remain in the registry marked as "deprecated")
+- **How to write the error section of a component specification**: The error section of each component specification must consist of the following two columns:
+  1. **List of referenced codes**: The codes referenced from this document and their occurrence conditions in that component (a specialization of the definition in this document). This document must be referenced using the format "OMVA Error Taxonomy Registry (version) §4.x" rather than a bare section number
+  2. **Codes newly defined in this specification**: A list of codes registered in this document concurrently with the drafting of that component specification (a declaration that registration has been completed). A code that has not yet been registered must not be written in this column
+
+## 7. Application to Each Component Specification (Migration Procedure)
+
+Migration is performed in the following steps:
+
+1. Finalize the content of version 0.1 of this document (the drafting of this document corresponds to this step)
+2. At the next revision of each component specification, rewrite the error section into the two-column format of §6, and unify the reference format to this document as "OMVA Error Taxonomy Registry (version) §4.x". At the same time, reflect each decision (D1–D5) of §5 into the relevant part of that specification
+3. Implementation follow-up occurs after the specification revision, and the history of the drift and its resolution is recorded in the "Known Drift and Decisions" section of each component specification (in the format of probe specification §11)
+
+Proposed application order: probe (the normative source most frequently referenced) → second stage (remux) → loudness / silence → backend / frame → analyze.
+
+Main migration work for each specification:
+
+| Specification | Main migration work |
+|---|---|
+| probe | Delete the paragraph "Reference (outside the scope of probe)" in §9 and replace it with a reference to this document. Record the open issue "formalization of the entire taxonomy" in §13 as resolved by the drafting of this document |
+| Second stage (remux) | Revise "truncated and others" in §8 into a complete enumeration. The codes of corrupt_file that remux may return are limited to `truncated` / `invalid_header` / `missing_required_box` (`no_audio_frames`, which is MP3-specific, must not be returned. This addresses Fable review comment #31). Record branch 6 in §9 as resolved by D7 |
+| loudness | Replace the erroneous section-number reference "the taxonomy in probe specification §6" at the beginning of §7 with a reference to this document. Align the occurrence conditions of `probe_unavailable` with the definition in D4. Separate write failures from io_error into `write_failed` (D3) |
+| silence | Unify the reference format in §7 (currently without a section number) to a reference to this document |
+| Backend | Move `timeout` / `cancelled` in §9 to the aborted category (D2). Remove the clause concerning undefined codec values from the occurrence conditions of `invalid_request`, and explicitly specify the order of structural validation preceding §5 (D5). Record the open issue "category membership" in §14 as resolved by this document |
+| frame | Separate write failures from the io_error code into `write_failed` (D3) |
+| analyze | Replace `requires_video_decode` with `decode_required` (D1). Add `write_failed` (write failure to `--output`) to §14 (D3). Align the occurrence conditions of `probe_unavailable` with the definition in D4 |
+
+## 8. Versioning Policy
+
+- The version of this document is expressed as `major.minor` (this document is 0.1-draft)
+- **Changes that raise the minor version**: changes that do not break existing users, such as adding codes, clarifying the gist of occurrence conditions (within a range that does not change the meaning), or adding components used by components
+- **Changes that raise the major version**: establishment of a new category, changes to the definition/meaning of an existing code, changes to category membership, changes to retryability, deprecation of a code, changes to exit codes
+- Rather than changing the meaning of an existing code, priority is given to cutting a new code (so as not to silently break the error handling of users)
+- State transitions: draft (drafting, unpublished) → published (published; subsequent changes follow the change management described above) → superseded (replaced by a new version). While in draft, the document may change without notice, but changes are recorded in the Change History at the end of this document
+- Component specifications must state, in their error sections, the version of this document being referenced. The version of this document and the versions of component specifications proceed independently
+
+## 9. Open Issues
+
+1. **Governance and licensing of this document**: The procedure for who approves registrations and how, and the license of the document, are undecided (shared open issue with probe specification §13). Proposal: while in draft, operate under the rule that "registration occurs simultaneously with the revision of a component specification, and the drafting origin is recorded in this document's Change History," and define the approval procedure at the time of becoming published
+2. **Finalization of audio decode failure codes**: Because a contract specification for the audio decode component does not exist (Fable review finding #2), the audio-side definition of the "decode failure code" referenced by analyze §11.2 remains, in this document, a provisional registration of `invalid_bitstream`. Proposal: finalize the list of failure codes at the time the audio decode specification is drafted, and formally register them in this document. Until then, audio decode failures are to be interpreted within the scope of the provisionally registered code
+3. **Machine-readable supplementary information for message**: The current contract consists only of category / code / exit code, and message is intended for humans. Whether a standard format (e.g., a details field) is needed for conveying details of occurrence conditions (target track number, boundary values, etc.) in a machine-readable way is undecided. Proposal: while continuing to prohibit component-specific extensions, define any such extension separately in this document as a family-wide extension if and when the need arises
+4. **Namespace of codes within sections**: Currently, the same registry is used for both whole-error codes and codes within sections, and they are distinguished by "where they appear" (a decision of this document). If section-specific codes increase in number, the separation of namespaces should be reconsidered
+
+## Change History
+
+- 0.1-draft (2026-12-07): Initial version. In response to Fable review finding #1, drafted a single authoritative source for the classification system. Identified and registered all categories actually present across the specifications (7 categories, of which `aborted` is newly established) and all codes (39 entries, of which 1 is deprecated), defined the semantics of categories and retryability. As normative decisions resolving drift, established: unification to `decode_required` (D1), establishment of `aborted` (D2), family-wide unification of `write_failed` (D3), generalization of the definition of `probe_unavailable` (D4), the order of structural validation and selection rules (D5), a unified semantic model for same-named codes (D6), fixing of exit codes (D7), and finalization of category membership (D8). Also specified the registration procedure for new codes (§6) and the migration procedure for each component specification (§7)
