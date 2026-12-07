@@ -3,7 +3,7 @@
 | 項目 | 内容 |
 |---|---|
 | 文書名 | OMVA 映像デコード バックエンド契約仕様 |
-| 版 | 0.1-draft（2026-12-07） |
+| 版 | 0.2-draft（2026-12-07） |
 | 状態 | **ドラフト・未公開**。全体設計 v0.3 §5（コーデックとバックエンド方針）と §8（規格としての OMVA）に基づく、デコード基盤の最初の契約仕様 |
 | 参照実装 | なし（本仕様が先行する）。最初の実装は §12 の v1 適合プロファイルに従う純 Rust・CPU バックエンドとする |
 | 一次規格への参照 | ITU-T H.264 / ISO/IEC 14496-10（H.264 の符号化・復号プロセス）、ISO/IEC 14496-15（avcC / AVCDecoderConfigurationRecord と NAL 長さ形式）、ISO/IEC 14496-12（ISO BMFF。コンテナ側の読み取りは probe 契約仕様 §5 が規定する） |
@@ -108,6 +108,7 @@
 
 - pts / dts はバックエンドが解釈・換算してはならない値であり、フレームへの受け渡し（§6.2）以外に使わない。並べ替え（表示順への整列）はバックエンドの責任である
 - 構造の不正（access_units が空、timescale が 0、config の必須要素の欠落等）は invalid_argument / invalid_request とする（§9）。バイト列の中身の問題は §7 の規定による
+- 検証の順序: 要求の構造検証（invalid_request）は、§5 の選択規則の評価に先立って行わなければならない。構造が不正な要求については、選択規則を評価せずに invalid_request を返す。codec の値が本仕様で未定義の値であることは構造の不正ではなく、unsupported_codec として扱う（OMVA エラー分類レジストリ (0.1) の決定 D5）
 
 ### 6.2 応答
 
@@ -188,11 +189,11 @@ AU の data は、長さプレフィックス付き NAL ユニットの連結で
 
 ## 9. エラー分類
 
-失敗は、OMVA 家族共通の構造化エラーの形で返す。契約に含まれるのは **category、code** であり、人間向けの message の文面は契約に含まれない（分類体系全体の形式は probe 契約仕様 §9 と同じ）。
+失敗は、OMVA 家族共通の構造化エラーの形で返す。契約に含まれるのは **category、code** であり、人間向けの message の文面は契約に含まれない（構造化エラーの形式は probe 契約仕様 §9 と同じ）。カテゴリとコードの定義の正本は OMVA エラー分類レジストリ (0.1) であり、下表は本契約で返しうるコードと、その発生条件（レジストリ定義の特殊化）を示す。
 
 | category | code | 発生条件 |
 |---|---|---|
-| invalid_argument | invalid_request | 要求の構造が不正である: access_units が空、timescale が 0、config の sps / pps が空、nal_length_size が 1 / 2 / 4 以外、codec が本仕様で未定義の値 |
+| invalid_argument | invalid_request | 要求の構造が不正である: access_units が空、timescale が 0、config の sps / pps が空、nal_length_size が 1 / 2 / 4 以外。codec の値が未定義であることは含まない（その場合は unsupported_codec。§6.1 の検証順序による） |
 | unsupported_format | unsupported_codec | codec を宣言するバックエンドが存在しない（§5.2 第1段） |
 | unsupported_format | unsupported_profile | profile_idc を覆うバックエンドが存在しない（第2段） |
 | unsupported_format | unsupported_chroma_format | chroma_format_idc を覆うバックエンドが存在しない（第3段） |
@@ -202,16 +203,17 @@ AU の data は、長さプレフィックス付き NAL ユニットの連結で
 | unsupported_format | inter_frame_not_supported | random_access_only のバックエンドに対する要求に、IDR でない AU が含まれる（§7.4） |
 | corrupt_file | invalid_bitstream | ビットストリームが H.264 の構文に反する: 長さ 0 の NAL、SPS の構文違反、スライスヘッダの解決不能、参照先 PPS / SPS の不在 |
 | corrupt_file | truncated | NAL の長さプレフィックスが AU の残りを超える、AU の data が 0 バイト、等の切り詰め |
-| io_error | timeout | deadline_ms（§10）を超過した |
-| io_error | cancelled | 取り消し（§10）が AU 境界で検出された |
+| aborted | timeout | deadline_ms（§10）を超過した |
+| aborted | cancelled | 取り消し（§10）が AU 境界で検出された |
 | io_error | backend_failure | バックエンド内部の失敗（OS フレームワークのエラー等）で、上記のいずれにも分類できないもの |
 
+- **本仕様で新規に定義するコード**: invalid_request / unsupported_codec / unsupported_profile / unsupported_chroma_format / unsupported_bit_depth / dimensions_exceeded / interlaced_not_supported / inter_frame_not_supported / invalid_bitstream / backend_failure / timeout / cancelled は本仕様の起草で導入され、OMVA エラー分類レジストリ (0.1) §4 に登録済みである（導入元 = 本仕様）。truncated は probe 契約仕様が導入元であり、本仕様はそれを参照する
 - エラーが発生した場合、フレームは返されない（§3 の all-or-nothing）。検証に失敗した成果物を残さない原則は、部品側の出口検証と合わせて二重に働く
 
 ## 10. ハング対策（タイムアウトと取り消し）
 
-- 要求に deadline_ms が指定された場合、バックエンドは **AU の境界ごとに**経過時間を確認し、超過していればその AU の処理を開始せず、io_error / timeout を返さなければならない。deadline_ms = 0 は「開始時点で超過」として扱う
-- 部品は要求に取り消しの合図（キャンセルトークン）を結び付けることができる。バックエンドは AU の境界ごとにそれを確認し、取り消されていれば io_error / cancelled を返さなければならない
+- 要求に deadline_ms が指定された場合、バックエンドは **AU の境界ごとに**経過時間を確認し、超過していればその AU の処理を開始せず、aborted / timeout を返さなければならない。deadline_ms = 0 は「開始時点で超過」として扱う
+- 部品は要求に取り消しの合図（キャンセルトークン）を結び付けることができる。バックエンドは AU の境界ごとにそれを確認し、取り消されていれば aborted / cancelled を返さなければならない
 - 1つの AU の復号そのものは有限の計算であり、バックエンドは外部要因（デバイス応答、ネットワーク等）を無期限に待ってはならない。OS / HW バックエンドがフレームワークの応答待ちで deadline を超過した場合も、timeout を返すのはバックエンドの責任である
 - timeout / cancelled の場合も all-or-nothing は維持される（フレームは返されない）
 
@@ -258,7 +260,7 @@ AU の data は、長さプレフィックス付き NAL ユニットの連結で
 
 ## 13. バージョニング方針
 
-- 本仕様の版は `メジャー.マイナー` で表す（本書は 0.1-draft）
+- 本仕様の版は `メジャー.マイナー` で表す（本書は 0.2-draft）
 - **マイナーを上げる変更**: 能力宣言項目の追加、エラーコードの追加、対応コーデックの追加など、既存の利用者が壊れない変更
 - **メジャーを上げる変更**: 要求・応答フィールドの意味変更や削除、既存エラーコードの意味変更、選択規則の優先順位の変更
 - 状態の遷移: draft（起草・未公開）→ published（公開。以後は上記の変更管理に従う）→ superseded（新版に置き換え）。draft の間は予告なく変わりうるが、変更点は本書末尾の変更履歴に残す
@@ -269,7 +271,7 @@ AU の data は、長さプレフィックス付き NAL ユニットの連結で
 - **バックエンド選択の環境変数オーバーライド**: テスト・CI 用に選択を固定する手段。提案: 環境変数 `OMVA_VIDEO_BACKEND=<backend_id>` を部品が解釈し、指定されたバックエンドが要件を覆う場合はそれを使い、覆わない・存在しない場合は黙って他へ切り替えずエラーにする
 - **実行時フォールバック**: 選択された HW / OS バックエンドが能力宣言の範囲内で実行時に失敗（backend_failure）した場合に、CPU バックエンドへ切り替えるか。提案: 本版では切り替えずエラーを表面化させる（決定性と、適合違反の隠蔽防止のため）。実績が出てから再検討する
 - **逐次（ストリーミング）型 API**: 長尺素材を AU 単位で流す呼び出しの要否。現行はバッチ型のみで、部品側が要求を分割することで代替できる前提だが、メモリ量の実測次第で再検討する
-- **timeout / cancelled / backend_failure のカテゴリ帰属**: 本版では io_error に置いたが、意味的には入出力そのものの失敗ではない。分類体系全体の仕様化（probe 契約仕様 §13 の未決と同一の課題）の際に、専用カテゴリの新設を含めて再検討する
+- **timeout / cancelled / backend_failure のカテゴリ帰属（解消済み）**: OMVA エラー分類レジストリ (0.1) の決定 D2 により、timeout / cancelled は新カテゴリ `aborted` へ移し、backend_failure は io_error に残置した。本書 0.2 で §9・§10 へ反映済みである
 - **非 IDR のイントラピクチャの緩和**: §7.4 で IDR に統一した。非 IDR の I ピクチャは参照なしで復号可能であり、フレーム抽出の対象を広げる要件が出た場合に、ランダムアクセス点の定義拡張として再検討する
 - **OS バックエンドへのパラメータ受け渡し**: VideoToolbox のフォーマット記述子等への SPS / PPS の変換規則を、バックエンド内部の実装事項とするか、変換の正しさも契約の適合対象に含めるか。OS バックエンドの実装着手時に決める
 - **H.264 特許・ライセンスの明記方法**: 全体設計 §5 は部品ごとに「どの権利の上に乗っているか」を明記すると定める。参照バックエンドの配布形態が固まった段階で、明記の文面と範囲を精査する
@@ -277,4 +279,5 @@ AU の data は、長さプレフィックス付き NAL ユニットの連結で
 
 ## 変更履歴
 
+- 0.2-draft（2026-12-07）: OMVA エラー分類レジストリ (0.1) への移行。timeout / cancelled を io_error から新カテゴリ aborted へ移した（レジストリ決定 D2。Fable レビュー指摘 #30）。invalid_request の発生条件から「codec が未定義の値」を削除し、未定義の codec は unsupported_codec とする検証順序（構造検証 → 選択規則）を §6.1 に明記した（決定 D5。指摘 #39）。§9 に本仕様で新規に定義するコードの一覧を追加し、§14 のカテゴリ帰属の未決事項を解消済みとして記録した
 - 0.1-draft（2026-12-07）: 初版。全体設計 v0.3 §5 のバックエンド方針（候補は OS 基盤・HW・自前実装、ffmpeg / libav 系は含めない、二段構えのフォールバック）を契約として具体化。能力宣言・選択規則（段階的エラー決定を含む）・バッチ型の要求/応答モデル・画素の完全一致・ハング対策を規定し、v1 参照バックエンドの適合プロファイル（純 Rust CPU、H.264、IDR のみ、4:2:0・8bit）を §12 に定義した

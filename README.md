@@ -77,6 +77,7 @@ of the same documents are kept under [docs/ja/](docs/ja/).
 - [Frame extraction component specification](docs/frame-extract-spec.md)
 - [Analyze component specification](docs/analyze-spec.md)
 - [Error taxonomy registry](docs/error-taxonomy.md)
+- [Stage-2 components specification](docs/stage2-spec.md)
 - [Audio decode component specification](docs/audio-decode-spec.md)
 
 ## Tests

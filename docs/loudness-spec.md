@@ -1,35 +1,64 @@
-# OMVA loudness Component Specification (Stage 3, First Component) v0.1 Draft
+# OMVA loudness Component Specification (Stage 3, First Component) v0.2 Draft
 
-Created 2026-12-05. The implementation specification for loudness, the first component of Stage 3, "Measure and Adjust," in §4 of the overall design v0.3 (video-editing-engine-overall-design.md). Prerequisites: the loudness entry for Stage 3 in §2 of the inventory (video-engine-tool-inventory.md), and the actual CLI, report, and error classification of the existing components (probe / remux / cut / extract / join).
+Created 2026-12-05. Revised 2026-12-07. Prerequisite: the implementation specification for loudness, the first component of Stage 3, "Measure and Adjust," in §4 of the overall design v0.3 (video-editing-engine-overall-design.md). Prerequisites: the loudness entry for Stage 3 in §2 of the inventory (video-engine-tool-inventory.md), the actual CLI, report, and error classification of the existing components (probe / remux / cut / extract / join), and the OMVA Error Classification Registry 0.1 (the authoritative source for error classification).
 
-Status: Draft. Not yet implemented. To be started after the base decode (decode v1, in implementation) is complete.
-
+Status: Draft. The reference implementation loudness v0.1 has been implemented (completed 2026-12-06). This revision addresses the loudness-related points raised in the Fable review (2026-12-07), and any remaining discrepancies between the specification and the reference implementation are stated explicitly in §7.
 ## 1. Role and Responsibility
 
 - Performs **measurement** and **normalization** of audio. In light of the principle of one component = one responsibility (overall design §2.1-2), the responsibility of loudness is limited to "actual measurement relating to loudness, and gain adjustment based on that actual measurement." Decoding, encoding, and reading/writing containers are not the responsibility of loudness
 - The primary standards for measurement are **ITU-R BS.1770** (definition of K-weighting and gating) and **EBU R128 / EBU Tech 3342** (definition of LRA). The final basis for "correctness" is placed not in ffmpeg's loudnorm but in the text of the primary standards (overall design §8, "Independence of Semantics")
-
 ## 2. Measurement Items
 
 | Item | Unit | Definition |
 |---|---|---|
-| Integrated Loudness | LUFS | Gated measurement per BS.1770. K-weighting → 400ms blocks (75% overlap) → absolute gate -70 LUFS → relative gate (ungated value -10 LU). Channel weights follow the provisions of BS.1770 (LFE is excluded) |
-| True Peak | dBTP | Inter-sample peak by oversampling of 4x or more |
+| Integrated Loudness | LUFS | Gated measurement per BS.1770. The procedure is fixed in §2.1 |
+| True Peak | dBTP | Inter-sample peak by the method in §2.2 |
 | Sample Peak | dBFS | The maximum value of the sample values themselves. Listed together with True Peak so that the difference is visible |
-| LRA (Loudness Range) | LU | EBU Tech 3342. The 10th to 95th percentiles of the distribution of 3-second short-term loudness (after absolute + relative gating) |
+| LRA (Loudness Range) | LU | EBU Tech 3342. The procedure is fixed in §2.3 |
 | Momentary / Short-term Loudness | LUFS | Only the maximum value is returned as an optional item (the time series itself is not returned. Outside the scope of v1) |
 
-- Measurement of silent input (all samples are 0, or no blocks remain after gating): Integrated is treated as "cannot be measured," set as `integrated_lufs: null`, and the reason is noted alongside. -∞ is not returned as a numeric value
+- Measurement of silent input (all samples are 0, or no blocks remain after gating): Integrated is treated as "cannot be measured," set as `integrated_lufs: null`, and the reason is noted alongside. -∞ is not returned as a numeric value. For input in which all samples are 0, all measurement items are set to null
 
-## 3. Input Interface (Connection with decode v1)
+### 2.1 Procedure for Measuring Integrated Loudness (BS.1770)
+
+1. The K-weighting filter of §3.2 is applied to the sample sequence of each channel
+2. The filtered sample sequence is divided into blocks of length 400ms with a hop of 100ms (75% overlap). The loudness of a block is computed from the channel-weighted (for both mono and stereo, each channel's weight is 1.0; LFE is not included among the target channels in v1) sum of mean squares z, as L = −0.691 + 10·log₁₀(z). If the input is shorter than 400ms, the entire input is treated as a single block
+3. **Absolute gate**: only blocks whose loudness exceeds −70 LUFS are retained. If no blocks remain, the measurement is treated as unmeasurable
+4. **Relative gate**: let Γa be the loudness computed from the average of z over the blocks that passed the absolute gate, and let the relative gate threshold be **Γr = Γa − 10 LU**. Integrated is computed as L = −0.691 + 10·log₁₀(z) from the average of z over the blocks that passed both the absolute gate and the relative gate
+
+- The basis for the relative gate is "the loudness computed from the blocks that passed the absolute gate," not "the ungated value (the loudness computed from all blocks without gating)." On this point the wording of v0.1 diverged from BS.1770, and it was corrected in v0.2 to conform to the standard (the reference implementation was implemented according to the standard's procedure from the outset)
+
+### 2.2 Method for Measuring True Peak
+
+- For all channels, the maximum of the absolute value of the original samples and the interpolated values obtained by 4x oversampling is taken
+- Interpolation is performed by windowed sinc interpolation. For each sample position n and phase p/4 (p = 1, 2, 3), the interpolated value is computed as y = Σ_{k=−15}^{16} x[n+k] · sinc(k − p/4) · w(k − p/4). sinc(t) = sin(πt)/(πt) (1 at t = 0), and w(t) = 0.42 − 0.5·cos(2π(t/32 + 0.5)) + 0.08·cos(4π(t/32 + 0.5)) (Blackman window). Samples outside the range are treated as 0. This method follows the guidance of BS.1770 Annex 2 (true-peak estimation by windowed sinc interpolation); by fixing the oversampling factor and interpolation filter in this specification, divergence in measured values across implementations is prevented
+- The conformance tolerance (the upper bound on the difference from the reference method) is to be determined, with reference to the EBU Tech 3341 test signals, when the verification fixtures (§9-5) are prepared
+
+### 2.3 Procedure for Measuring LRA (EBU Tech 3342)
+
+1. From the K-weighted sample sequence, short-term loudness of length 3 seconds with a hop of 100ms is computed using the same formula as §2.1
+2. An absolute gate (−70 LUFS) and a relative gate (Γa − 20 LU; Γa is the loudness computed from the blocks that passed the absolute gate in §2.1) are applied
+3. For the distribution of the remaining short-term values, LRA is the difference between the 10th percentile and the 95th percentile. The percentile is computed by linear interpolation over the ascending-order values (position = (p/100)·(N−1), interpolated between the values at the two bounding positions). Since EBU Tech 3342 does not fix an interpolation method, this specification fixes it to this method
+## 3. Input Interface (Connection with decode)
+
+### 3.1 Accepted Input
 
 - Input is limited to **PCM WAV files**. loudness does not accept compressed audio directly
-  - Assumed main path: the output WAV of the base decode (decode v1: AAC-LC in MP4/M4A → WAV output) is used as-is as input. The handling of decode's report format, structured errors, and presented time of priming (elst) is unified in the manner of the existing components, and loudness may trust that WAV as "actually measured PCM," but re-confirmation by an entry probe is not omitted (§5)
-  - Accepted PCM formats: pcm_s16le / pcm_s24le / pcm_s32le / pcm_u8 (the range of codec_name that probe returns for WAV). float WAV will be judged after the output format of decode v1 is finalized (undecided item)
-  - Sample rate: arbitrary. K-weighting filter coefficients are derived for each sample rate (fixed coefficients for 48kHz are not reused). Verified sample rates are stated explicitly as test results
-  - Channels: mono / stereo are the mandatory scope of v1. 5.1ch can be measured if the BS.1770 channel weights are implemented, but it will not be called "supported" until verification fixtures are in place (undecided item)
-- If MP4 or AAC is passed directly, it is not processed silently; it is rejected with `unsupported_format / decode_required`, and the message includes that decode must be run first (following the precedent of extract returning decode_required in response to a request for WAV output)
+  - Assumed main path: the output WAV of the base decode (decode: AAC-LC in MP4/M4A, MP3) is used as input. The contract of decode is defined by the separate Audio Decode Component Specification (separate document). loudness may trust that WAV as "actually measured PCM," but re-confirmation by an entry probe is not omitted (§5)
+  - Accepted PCM formats (enumeration on the accepting side): WAV files whose format tag is 1 (PCM) and whose bit depth is 8 / 16 / 24 / 32. These correspond respectively to pcm_u8 / pcm_s16le / pcm_s24le / pcm_s32le in the codec_name that probe returns. WAVE_FORMAT_EXTENSIBLE (0xFFFE) files whose subformat is PCM are also accepted in the same way. **float WAV (format tag 3, or a subformat of float) is not accepted** (`unsupported_format`. This resolves the undecided item §9-3 of v0.1)
+  - Conversion of sample values to f64: for pcm_u8, (byte value − 128) / 128; for pcm_s16le, value / 32768; for pcm_s24le, value / 8388608; for pcm_s32le, value / 2147483648
+  - Sample rate: arbitrary. K-weighting filter coefficients are derived for each sample rate by the procedure in §3.2 (fixed coefficients for 48kHz are not reused). Verified sample rates are stated explicitly as test results
+  - Channels: mono / stereo (1 to 2 channels) are accepted. **3 or more channels are rejected in v1** (`unsupported_format`. §7). 5.1ch can be measured if the BS.1770 channel weights are implemented, but it will not be called "supported" until verification fixtures are in place; the behavior for such input is fixed as "rejected" (expansion of the future scope of support is an undecided item, §9-2)
+- Handling when non-WAV input such as MP4 or AAC is passed:
+  - Non-WAV containers whose format can be recognized (MP4/MOV, MP3, Ogg, FLAC, ADTS AAC, AIFF, CAF) are rejected with `unsupported_format / decode_required` rather than being silently processed, and the message includes an instruction to "run decode first" (following the precedent of extract returning decode_required in response to a WAV output request)
+  - Input whose format cannot be recognized is treated as `unsupported_format / unsupported_format`
 
+### 3.2 Derivation of K-weighting Filter Coefficients
+
+- The K-weighting consists of a two-stage filter (stage 1: shelf, stage 2: RLB high-pass). The coefficients of each stage are derived for each sample rate fs by fixing the prototype constants in the analog domain and applying the bilinear transform (K = tan(π·f₀/fs), with pre-warping at f₀). The constants of stage 1 are f₀ = 1681.974450955533 Hz, G = 3.999843853973347 dB, Q = 0.7071752369554196. The constants of stage 2 are f₀ = 38.13547087602444 Hz, Q = 0.5003270373238773
+- Coefficients of stage 1: with Vh = 10^(G/20), Vb = Vh^0.4996667741545416, a₀ = 1 + K/Q + K², b₀ = (Vh + Vb·K/Q + K²)/a₀, b₁ = 2(K² − Vh)/a₀, b₂ = (Vh − Vb·K/Q + K²)/a₀, a₁ = 2(K² − 1)/a₀, a₂ = (1 − K/Q + K²)/a₀
+- Coefficients of stage 2: with a₀ = 1 + K/Q + K², b₀ = 1/a₀, b₁ = −2/a₀, b₂ = 1/a₀, a₁ = 2(K² − 1)/a₀, a₂ = (1 − K/Q + K²)/a₀
+- This derivation is identical to the procedure adopted by reference implementations (such as libebur128) for deriving K-weighting for arbitrary sample rates, and at fs = 48 kHz it matches the BS.1770 coefficient table within the bounds of rounding
 ## 4. CLI and Operating Modes
 
 ```
@@ -37,41 +66,69 @@ loudness [--format json|xml|csv] <input.wav>
 loudness [--format json|xml|csv] <input.wav> --output <out.wav> --target <LUFS> [--true-peak <dBTP>] [--overwrite]
 ```
 
-- **Measurement mode** (no --output): performs measurement only, and does not rewrite or create any files at all
-- **Normalization mode** (--output present): measurement → gain calculation → application → output WAV writing → re-measurement and reconciliation (§5). Gain is **linear gain only** (dynamic processing by a limiter or compressor is outside the scope of v1)
-- Target values (--target, --true-peak) are accepted as declarations. Presets (such as -23 LUFS / -1 dBTP for EBU R128, -24 for ATSC A/85, -16 for podcasts) are not baked into the engine. As per the policy of overall design §6-6, delivery specifications are passed from outside via an "interface that supplies specification data," and the loudness body itself only receives target values as arguments
-- Exit codes and input/output conventions are unified with the existing components: success 0 / structured error 1 (JSON to stderr) / argument syntax errors display usage and exit with 2
+- **Measurement Mode** (without `--output`): Only performs measurement; it must not rewrite or create any file whatsoever
+- **Normalization Mode** (with `--output`): Measurement → gain calculation → application → output WAV writing → re-measurement and cross-check (§5). The gain is **linear gain only** (dynamic processing such as limiters and compressors is outside the scope of v1). The format and quantization of the output WAV are defined in §4.1
+- Target values (`--target`, `--true-peak`) are accepted as declarations. Presets (EBU R128's -23 LUFS / -1 dBTP, ATSC A/85's -24, podcast's -16, etc.) are not baked into the engine. In accordance with the policy of overall design §6-6, delivery specifications are passed in from outside via an "interface that supplies specification data," and the loudness component itself merely receives target values as arguments
+- The exit codes and the conventions for input/output are unified with those of the existing components: success is 0 / structured error is 1 (JSON to stderr) / a syntax error in arguments results in a usage display with 2
 
-## 5. Verification Design (Common Flow: Entry Probe → Execution → Reconciliation by Exit Probe)
+### 4.1 Argument Syntax and Usage Errors
+
+- The value of an option is consumed as the value from the argument immediately following the option name. The `--name=value` form is not accepted (that argument is treated as an unknown option). If an option that takes a value (--format / --output / --target / --true-peak) is specified more than once, the last specification takes effect
+- The conditions for a usage error (exit code 2, no structured error is returned) are limited to the following:
+  1. There is no positional argument for the input
+  2. There are two or more positional arguments
+  3. There is an unknown option (an argument starting with `--` that is not defined)
+  4. The value for an option that takes a value is missing (it is at the end of the argument list)
+  5. The value of --format is none of json / xml / csv
+- Syntax of the values for --target / --true-peak: the value must be interpretable as decimal notation (allowing a sign, a fractional part, and an exponent part) and must be a finite value. If the value cannot be interpreted as a number, or is not finite (inf / NaN), it is treated not as a usage error but as `invalid_argument / invalid_range` (exit code 1). This follows the distinction in registry §3.1 / §3.5 (malformed syntax is a usage error; a value out of range or uninterpretable is invalid_argument)
+- Handling of option combinations:
+  - If --output is absent and --target or --true-peak is present, this is treated as `invalid_argument / invalid_range`
+  - If --output is present and --target is absent, this is treated as `invalid_argument / invalid_range` (regardless of whether --true-peak is present)
+  - If the value of --true-peak is positive (> 0), this is treated as `invalid_argument / invalid_range`. 0 is allowed
+  - No range restriction other than being finite is imposed on the value of --target
+  - --overwrite is ignored when --output is absent (measurement mode)
+## 5. Verification Design (Common Flow: Entry probe → Execution → Exit probe Cross-check)
 
 ### 5.1 Entry (Before Execution)
 
-- The input is actually measured with its own probe, and that it is WAV/PCM, as well as sample_rate, channels, duration, and sample count, are obtained. If declarations (expected values held by the calling side) exist, they are reconciled here, and if they do not match, it is rejected before execution
-- In normalization mode, measurement is completed first, and the required gain and a prediction of the True Peak after application are calculated. **Cost and reachability are returned before execution** (overall design §2.2-10): if applying the gain required for the target Integrated would exceed the True Peak ceiling (the upper limit declared by --true-peak), the fact that the two cannot be satisfied together is returned before execution. In v0.1, at this point it stops as `verification_failed / target_unreachable` and does not create output (provisionally adopted. The final behavior is undecided item §9-1)
-- If the measured values of the input themselves cannot be obtained (such as when Integrated cannot be measured due to silence), that fact is returned before execution, without filling in by estimation
+- The input is measured using an internal probe to confirm it is WAV/PCM, and sample_rate, channels, duration, and sample count are obtained
+  - v1 does not provide a means for the caller to pass a "declaration" (expected value) as input (the v0.1 provision stating "if a declaration exists, it is cross-checked here" has been removed, because no means of supplying the declaration was defined, making it unimplementable. Whether this will be provided in the future is an open item, §9-7)
+- In normalization mode, measurement is performed first, and the required gain and the predicted post-application True Peak are calculated. **Cost and reachability are returned before execution** (overall design §2.2-10):
+  - If the input's Integrated cannot be measured, normalization is treated as unreachable, and `verification_failed / target_unreachable` is returned before execution; no output is created
+  - If applying the gain required for the target Integrated would exceed the True Peak ceiling (the upper bound declared via --true-peak), the incompatibility is returned before execution as `verification_failed / target_unreachable`, and no output is created (provisionally adopted; the final behavior is an open item, §9-1)
+  - If --true-peak is not specified, no pre-execution judgment of True Peak is made. The handling of sample clipping follows §5.4, and reachability is judged by the exit verification
 
 ### 5.2 Exit (After Execution, Normalization Mode)
 
-- The output WAV is re-measured with its own probe, and the following are reconciled as `checks` (name / expected / actual / ok). The format is the same as that of existing components such as remux
+- Writing and verification are performed via the temporary file described in §5.4; the output WAV is re-measured with an internal probe, and the following are cross-checked as `checks` (name / expected / actual / ok). The format is identical to that of existing components such as remux
   - `integrated_loudness`: expected = --target, actual = the re-measured value of the output. ok is |actual − expected| ≤ 0.1 LU
-  - `true_peak`: expected = at or below the --true-peak ceiling, actual = the re-measured value of the output. ok is actual ≤ ceiling (when --true-peak is not specified, this check is not created)
+  - `true_peak`: expected = at or below the --true-peak ceiling, actual = the re-measured value of the output. ok is actual ≤ ceiling (this check is not created when --true-peak is not specified)
   - `sample_count`: expected = the sample count of the input, actual = the sample count of the output. ok is an exact match (linear gain does not change the sample count)
   - `sample_rate` / `channels`: must match between input and output
-- Success is returned as `verified: true` only when all checks are ok. If even one does not match, the output is deleted and failure is returned with `verification_failed` (overall design §2.2-8, "Output that fails verification is not left behind"). For the code, if the target value was not reached it is `target_unreachable`, and for other reconciliation mismatches it is `mismatch`, the same as the existing components
+- The cross-check comparison is performed using **the re-measured f64 values themselves**, not the values rounded for report display. Rounding is applied only at the display stage (§6)
+- Success is returned as `verified: true` only when all checks are ok. If even one check mismatches, no output is created (the temporary file is deleted and the existing output destination file is not changed; §5.4), and failure is returned as `verification_failed` (overall design §2.2-8, "outputs that fail verification are not left behind"). The code is `target_unreachable` when the target value was not reached (failure of the integrated_loudness check), and `mismatch`, the same as existing components, for any other cross-check mismatch
+- If any of re-reading, re-parsing, or re-measuring the temporary file fails, such that the exit verification itself cannot be performed, this is treated as `verification_failed / probe_unavailable` (defined in §7)
 
 ### 5.3 Verification in Measurement Mode
 
-- Because measurement mode does not create an output file, the reconciliation of §5.2 is not performed. Instead, it confirms that the actual measurements of the entry probe (sample_rate, channels, sample count) match the number of samples actually read for measurement. If they do not match, it is `verification_failed / mismatch` (partial measurement values are not returned silently)
+- Because measurement mode does not create an output file, the cross-check of §5.2 is not performed. Instead, it is confirmed that the entry probe's measured values (sample_rate, channels, sample count) match the sample count actually read for measurement. If they mismatch, this is treated as `verification_failed / mismatch` (a partial measurement value is not silently returned)
 
+### 5.4 Output WAV in Normalization Mode (Format, Quantization, Clipping)
+
+- **Output format**: Identical to the input. The PCM bit depth (8 / 16 / 24 / 32), channel count, and sample rate are carried over from the input. The output WAV is written in canonical form (a 16-byte fmt chunk plus only a data chunk), and other chunks present in the input (metadata, etc.) are not carried over
+- **Gain application**: Samples are multiplied by the gain (10^(gain_dB/20)) in the f64 linear domain
+- **Quantization**: Dithering is not performed. Quantization multiplies by the scale for each format (8bit: ×128, 16bit: ×32768, 24bit: ×8388608, 32bit: ×2147483648) and converts to an integer by **rounding half away from zero**. For 8bit, +128 is added after rounding
+- **Clipping**: Samples whose quantization result exceeds the representable range (signed: −2^(b−1) to 2^(b−1)−1; 8bit: 0 to 255) are truncated to the value at the edge of the range (hard clipping). Truncation is not silently treated as success; it is judged via the reachability of integrated_loudness at the exit re-measurement (§5.2). If the target is not reached due to truncation, failure is returned as `target_unreachable`, and no output is created. When --true-peak is specified, the pre-execution judgment of §5.1 takes effect first, so this path is not taken
+- **Writing procedure (handling of files when verification fails)**: The output is first written to a temporary file with `.part` appended to the end of the output path. Only when all of the exit verification checks in §5.2 are ok is the temporary file renamed to the output path to become the final artifact (the existing file is replaced at the moment of the rename). If verification fails, only the temporary file is deleted, and **the file that already existed at the output path is not changed at all**. This ensures that, regardless of whether --overwrite is specified, a user's existing file is never lost due to a verification failure
 ## 6. Report Format
 
-- The format is unified with the existing components: `--format json|xml|csv`; on success the report goes to stdout, and numeric notation (such as duration to the 6th decimal place) also follows the conventions of the probe specification
+- The format follows the existing components: `--format json|xml|csv`, with the report written to stdout on success, and numeric notation (duration to 6 decimal places, etc.) following the convention of the probe specification. The number of displayed digits for measured values is 2 decimal places for Integrated / True Peak / Sample Peak / Momentary and Short-term max values, and 1 decimal place for LRA (as per §5.2, matching judgments are made on the f64 value, not the displayed value)
 - JSON skeleton (normalization mode):
 
 ```json
 {
   "input": { "path": "...", "format_name": "wav", "sample_rate": 48000, "channels": 2, "samples": 480000, "duration": 10.000000 },
-  "measurement": { "integrated_lufs": -23.04, "true_peak_dbtp": -1.20, "sample_peak_dbfs": -1.31, "lra_lu": 6.2 },
+  "measurement": { "integrated_lufs": -23.04, "true_peak_dbtp": -1.20, "sample_peak_dbfs": -1.31, "lra_lu": 6.2, "momentary_max_lufs": -10.11, "shortterm_max_lufs": -12.34 },
   "target": { "integrated_lufs": -16.0, "true_peak_dbtp": -1.0 },
   "applied_gain_db": 7.04,
   "output": { "path": "...", "size": 960044 },
@@ -82,49 +139,71 @@ loudness [--format json|xml|csv] <input.wav> --output <out.wav> --target <LUFS> 
 }
 ```
 
-- In measurement mode, `target` / `applied_gain_db` / `output` / `checks` are not output, and up to `measurement` is returned. For input where Integrated cannot be measured, `integrated_lufs: null` is set, and the reason is noted alongside in `measurement.note` (§2)
-- XML uses the component name (`loudness`) as the root element and expresses the same content with attributes and elements (the manner of remux). CSV, like probe, has no header and a fixed column order, and is based on the row `measurement, integrated_lufs, true_peak_dbtp, sample_peak_dbfs, lra_lu`
-
+- `applied_gain_db` is returned as the gain computed with unrounded f64 values (target − the input's Integrated), rounded to the displayed digits
+- In measurement mode, `target` / `applied_gain_db` / `output` / `checks` are not output, and only up through `measurement` is returned. For input whose Integrated cannot be measured, `integrated_lufs: null` is set, and the reason is noted alongside in `measurement.note` (§2). For input in which all samples are 0, every item in measurement is null
+- For XML, the root element is the component name (`loudness`), and the same content is expressed through attributes and elements (the remux convention). For CSV, as with probe, a fixed column order without a header is used, with a row of `measurement, integrated_lufs, true_peak_dbtp, sample_peak_dbfs, lra_lu` as the basic form
 ## 7. Error Classification
 
-The classification system is common with the existing components (the system in §6 of the probe specification). loudness returns only the following:
+The authoritative source for the classification system is the **OMVA Error Classification Registry** (hereafter "the Registry"), and this section follows the format of Registry §6, consisting of two columns: (1) a list of referenced codes, and (2) codes newly defined in this specification. The Registry owns the meaning of each code; the occurrence conditions in this section are specializations of the Registry's definitions.
 
-| category | code | Meaning |
+### (1) List of Referenced Codes (References from Registry 0.1 §4)
+
+| category | code | Occurrence Condition in loudness |
 |---|---|---|
 | io_error | file_not_found | The input file does not exist |
-| io_error | io_error | Other input/output errors |
-| io_error | output_exists | The output destination already exists and --overwrite is absent |
+| io_error | io_error | A read failure of the input that cannot be classified under another code (a directory was specified, no permission, etc.) |
+| io_error | output_exists | The output destination already exists and `--overwrite` is not given |
 | io_error | output_is_input | The output destination is the same as the input |
-| unsupported_format | unsupported_format | Not WAV/PCM, or outside the range of supported PCM formats |
-| unsupported_format | decode_required | Compressed audio (MP4/AAC, etc.) was passed directly. Run decode first |
-| corrupt_file | invalid_header | A value in the WAV header is invalid |
-| corrupt_file | truncated | The file is cut off in the middle |
-| invalid_argument | invalid_range | A target value is invalid (--target is not numeric, --true-peak is a positive value, etc.) |
-| verification_failed | mismatch | Mismatch in exit reconciliation (§5.2, §5.3) |
-| verification_failed | target_unreachable | The target Integrated and the True Peak ceiling cannot be satisfied together and could not be reached |
-| verification_failed | probe_unavailable | Re-measurement (probe) at the exit could not be executed |
+| io_error | write_failed | An I/O failure while writing to the output (temporary file), or a failure in the rename of the temporary file after verification (per Registry §5 Decision D3, write failures are separated out from the io_error code) |
+| unsupported_format | unsupported_format | Not WAV/PCM (an input whose format cannot be recognized), outside the range of supported PCM formats (float WAV, a format tag other than PCM, **3 or more channels**) |
+| unsupported_format | decode_required | A recognizable non-WAV container (MP4/MOV, MP3, Ogg, FLAC, ADTS AAC, AIFF, CAF) was passed directly. It must be passed through decode first |
+| corrupt_file | invalid_header | A value in the WAV header is invalid (the channel count is 0, the sample rate is 0, block_align does not match the value derived from the channel count and bit depth, the data size is not a multiple of block_align, the PCM bit depth is none of 8/16/24/32), or the fmt chunk or data chunk is absent |
+| corrupt_file | truncated | A chunk extends beyond the end of the file, or the fmt chunk is less than 16 bytes |
+| invalid_argument | invalid_range | The target value is invalid (`--target` / `--true-peak` is not numeric or is not finite, `--true-peak` is a positive value), a violation of option combination rules (`--target` / `--true-peak` specified without `--output`, `--target` absent with `--output` present) |
+| verification_failed | mismatch | A mismatch in the exit-side cross-check (a failure of a check other than integrated_loudness. §5.2, §5.3) |
+| verification_failed | target_unreachable | The target Integrated and the True Peak ceiling are incompatible and cannot both be reached (the pre-execution determination of §5.1), the input's Integrated cannot be measured and thus cannot be normalized, or the re-measurement at the exit shows Integrated falling short of the target ±0.1 LU (including failure to reach it due to clipping. §5.4) |
+| verification_failed | probe_unavailable | The re-measurement for exit-side verification could not be performed (a failure in any of re-reading, re-analyzing, or re-measuring the temporary file). The definition follows the generalized definition of Registry §5 Decision D4 ("re-measurement or re-derivation for verification could not be performed"). Although loudness's verification is composed of built-in processing, this code can occur because it depends on re-reading the written-out temporary file |
 
-- The only code newly defined in this specification is `target_unreachable`, and its place is under `verification_failed`. All others reuse the codes of the existing components
+### (2) Codes Newly Defined in This Specification
 
-## 8. Points Better Than ffmpeg (loudnorm)
+- `target_unreachable` (verification_failed): This specification is the originating source, and it is already registered in Registry §4.6. All other codes are references to already-registered codes; this specification defines no other new codes.
 
-Declaration of Principle 6 (overall design §2.1-6). The axes on which this component surpasses it are as follows:
+### Known Discrepancies with the Implementation
 
-1. **Separation of measurement and normalization**: Even for measurement alone, a machine-readable report is returned. loudnorm outputs measured values as a by-product of a normalization filter, and is not a first-class interface for measurement alone
-2. **Guarantee of reaching the target**: After normalization, it re-measures, reconciles that the target ±0.1 LU, the True Peak ceiling, and the sample count are unchanged, and only then returns success. loudnorm, even if a target is declared, does not verify that it was reached
-3. **Not treating failure to reach as success**: If the ceiling and the target cannot be satisfied together, failure is returned as `target_unreachable`, either before execution or at the exit. It does not silently treat a "close value" as success
-4. **Actual measurement of input prerequisites**: Processing is performed after confirming the input format and sample count by actual measurement with the entry probe. If the declaration and the actual measurement do not match, it is rejected before execution
-5. **Structured reports are first-class**: Measured values, applied gain, and verification results (checks / verified) are always returned structured to stdout
+- The reference implementation loudness v0.1 returns `io_error / io_error` for write failures (it has not yet followed the separation into `write_failed` normalized in this revision). The implementation will be brought into alignment after this specification revision is finalized (Registry §7 migration procedure)
+## 8. Advantages Over ffmpeg (loudnorm / ebur128)
 
-## 9. Undecided Items
+Declaration of Principle 6 (overall design §2.1-6). Empirical basis for the comparison: ffmpeg 8.1.2's loudnorm filter and ebur128 filter were compared against the reference implementation loudness v0.1 by feeding them verification fixtures (sine waves, noise, 2-level signals, impulse trains, etc.) (2026-12, during verification of the reference implementation). Observed results: the difference in Integrated was 0.00-0.03 LU for normal fixtures (0.13 LU for noise), the difference in True Peak was 0.00-0.02 dB, and the difference in LRA was 0.6 LU for the 2-level signal (due to a difference in percentile method; from v0.2 onward, the method of this specification was fixed as described in §2.3). For the impulse train, the measured values of loudnorm and ebur128 themselves diverged by 1.11 LU, and this component agreed with the ebur128 side to within 0.03 LU. The axes on which this component surpasses them are as follows:
 
-1. Final behavior when the target is not reached due to the True Peak ceiling: A (stop with an error. Provisionally adopted in v0.1) / B (apply the maximum gain within the ceiling and return it with an explicit indication that the target was not reached)
-2. Scope of 5.1ch support: implementation of the channel weights is possible, but it will not be called "supported" until verification fixtures are in place (§3)
-3. Whether float WAV is acceptable: awaiting finalization of the output format of decode v1 (§3)
-4. Whether to make LRA and the Momentary / Short-term maximum values mandatory items or leave them optional (§2)
-5. Preparation of verification fixtures: prepare a set of inputs whose expected values can be calculated by hand from known signals (sine waves, synthesized speech of known gain, etc.)
-6. Decimal precision and rounding of applied gain: the number of digits of `applied_gain_db` in the report, and the rounding rule when applying to samples
+1. **Separation of measurement and normalization, and a structured report**: Even measurement alone returns a machine-readable report, and normalization always returns the measured values, applied gain, and verification results in structured form. loudnorm outputs measured values only as a byproduct of the normalization filter, and ebur128 is measurement-only and performs neither normalization nor reachability verification
+2. **Guarantee of attainment**: After normalization, a re-measurement is performed, and success is returned only after the target (±0.1 LU), the True Peak ceiling, and the invariance of the sample count have been cross-checked. loudnorm declares a target but does not verify that it was reached
+3. **Non-attainment is not treated as success**: If the ceiling and the target cannot both be satisfied, failure is returned as `target_unreachable`, either before execution or at the exit. A "close enough" value is never silently treated as success
+4. **Processing based on actually measured input preconditions**: The input format and sample count are confirmed by actual measurement at the entry probe before processing. If the declaration and the actual measurement do not match, the operation is rejected before execution
+5. **The structured report is first-class**: The measured values, applied gain, and verification results (checks / verified) are always returned to stdout in structured form
+## 9. Open Issues
 
-## Changelog
+1. Final behavior when the target is not reached at the True Peak ceiling: A (stop with an error; provisionally adopted in v0.1) / B (apply the maximum gain within the ceiling and explicitly return that the target was not reached)
+2. Expansion of the supported scope for 5.1ch: The input-time behavior for v1 has been finalized as "reject 3 channels or more" (§3, §7). What remains open is whether to include it in the supported scope once the channel-weight implementation and verification fixtures are in place
+3. (Resolved) Whether float WAV is permitted: Finalized in v0.2 as "not accepted (unsupported_format)"
+4. Whether to make LRA and the Momentary / Short-term maximum value mandatory items or leave them optional (§2)
+5. Preparation of verification fixtures: Prepare a set of inputs whose expected values can be calculated by hand using known signals (sine waves, synthesized audio with known gain, etc.). In addition, incorporate the EBU Tech 3341 / 3342 test signals as conformance conditions for the measurements in §2 (Integrated / True Peak / LRA), and finalize the tolerances
+6. (Resolved) Decimal precision and rounding of the applied gain: Defined in v0.2 in §5.4 (quantization/clipping), §5.2 (matching is performed with f64 values), and §6 (display digits)
+7. Whether to provide declared input: v1 will not provide a function to match the caller's expected value (declaration) at the entry point (§5.1). If provided, the definition of the argument and the error code for a mismatch would separately be required
+8. Pre-judgment of clipping when --true-peak is not specified: Currently, non-attainment is judged by exit verification (§5.4). Whether to add a pre-judgment based on the sample peak criterion (returning target_unreachable before execution)
+## Change History
 
-- v0.1 draft (2026-12-05): First version. Drafted as the first component of Stage 3
+- v0.1 Draft (2026-12-05): First edition. Drafted as the first component of Stage 3
+- v0.2 Draft (2026-12-07): Revision addressing the loudness-related comments from the Fable review (2026-12-07). Main changes:
+  - #8: Newly established §2.1, correcting the relative gate to the BS.1770 definition (the loudness computed from blocks passing the absolute gate − 10 LU). The previous wording, "ungated value − 10 LU," was incorrect; the reference implementation had conformed to the standard from the outset (correction of the specification text only)
+  - #9: Newly established §5.4, defining the output WAV format (identical to input, canonical form), the quantization rule (half away from zero, no dither), and the handling of clipping (hard clipping, with failure to meet the criterion determined by exit-point verification). Also clarified in §5.2 that "matching is performed using f64 values," thereby resolving §9-6
+  - #10: Newly established §3.2, normalizing at the formula level the derivation procedure for the K-weighting filter coefficients (analog prototype constants + bilinear transform) (documenting the reference implementation's current procedure)
+  - #11: Newly established §2.2, fixing the True Peak measurement method (4x oversampling + windowed sinc interpolation). Finalization of the tolerance is deferred to when fixtures are prepared (§9-5)
+  - #4 (loudness portion): Normalized in §5.4 the write-out via a temporary file (.part) and the handling in case of verification failure (the existing file is not modified)
+  - #1 / #24 / #32 (registry migration): Rewrote §7 into the two-column format of registry §6. Replaced the incorrect reference ("the scheme of probe specification §6") with a registry reference, separated write failures into `write_failed` (D3; the reference implementation has not yet followed suit, and the discrepancy is noted in §7), and aligned the definition of `probe_unavailable` with the generalized definition in D4
+  - #25 / #27: Newly established §4.1, defining the conditions under which usage errors occur as a closed enumeration, fixing in a table the boundary between numeric grammar and "invalid_range for non-numeric values" (in accordance with registry §3.1 / §3.5), and the handling of option combinations
+  - #33: Normalized in §3 and §7 that 3 or more channels are rejected with `unsupported_format` (documenting the reference implementation's current behavior)
+  - #34: Removed "matching is performed if a declaration is present" from §5.1, and clarified that declared input is not provided in v1 (moved to open issue §9-7)
+  - #35: Recorded in §8 the version compared (ffmpeg 8.1.2), the time of measurement, and the observed results, and included ebur128 among the comparison targets, rewriting the axes of advantage
+  - #50 (loudness portion): Corrected the initial status from "not yet implemented" to "reference implementation v0.1 implemented"
+  - #56 (loudness portion): Clarified in §3 the enumeration of accepted PCM formats, and clarified in §7 the classification whereby a channel count of 0 is treated as `invalid_header` (the reference implementation's current behavior)
+  - Newly established §2.3, fixing the LRA gating (relative gate Γa − 20 LU) and the percentile interpolation method. Resolved §9-3 (float WAV) with "not accepted"

@@ -1,0 +1,155 @@
+# Phase 2, First Component "remux" Specification Draft (v0.2)
+
+Created 2026-12-05, revised 2026-12-07 (v0.2). The subject is **remux (stream-copy remultiplexing)**, selected as the top candidate for Phase 2 in the inventory ("Video Editing Engine: Inventory and Prioritization of Operations"). This document is a design-level specification and does not include implementation.
+## 1. Purpose and Positioning of the Component
+
+- Role: Copies all streams of the input media sample by sample, without decoding or encoding, and re-wraps them correctly into an MP4 container for output
+- Positioning: This is the minimal implementation of the cross-cutting component "write out (mux)" in the overall design, and serves as the foundation for Stage 2 (cut, extract, concatenate). The mux writer built here is shared by subsequent components
+- Existing Counterpart: `export.py --preset copy` (including `--repair`) in ffmpeg-skill
+- Correspondence with Design Philosophy: Inputs are validated in advance using measured values from probe (Philosophy 1, 2), and outputs are validated afterward using an in-house probe (Philosophy 3). Failures are classified and returned (Philosophy 4)
+## 2. Scope
+
+### In Scope (v1)
+
+- Input containers: MP4 / MOV (aligned with the coverage of probe v1)
+- Output container: MP4 only
+- Streams: all video and audio tracks are copied ("no silent dropping" is the contract. If a track is to be dropped, an error must always be raised)
+- Support for faststart (placing moov before mdat)
+- Whether to include resilient skipping for corrupted input is subject to a decision (branch 5 in §9)
+
+### Out of Scope (v1)
+
+- Any conversion involving re-encoding (the domain of stage 4)
+- Input formats other than MP4/MOV (MKV, MPEG-TS, etc.) and output formats other than MP4
+- Extraction of a time range (the domain of cut; this component only copies the entire range)
+- Processing that requires decoding (WAV extraction, frame extraction, etc.)
+---
+
+## 3. Invocation Interface (CLI)
+
+The CLI conforms to the probe v1 convention (`probe [--format json|xml|csv] <file>`, with errors output as structured JSON to stderr and exit code 1).
+
+```
+remux [--format json|xml|csv] [--faststart | --no-faststart] [--overwrite] <input> --output <output>
+```
+
+| Argument | Required | Description |
+|---|---|---|
+| `<input>` | ○ | Input file path (MP4/MOV) |
+| `--output <path>` | ○ | Output file path (.mp4). A path identical to the input is always rejected |
+| `--format json\|xml\|csv` | | Format of the execution report. Defaults to json (same as probe) |
+| `--faststart` | | Places moov at the beginning. The default is faststart, so moov is placed at the beginning even if this is not specified (confirmed in Branch 3 of §9) |
+| `--no-faststart` | | Places moov at the end |
+| `--overwrite` | | Allows overwriting if the output destination already exists. Without this flag, the operation fails if the destination already exists (§6) |
+
+In v1, each component is implemented as a separate binary (confirmed in Branch 1 of §9). Integration into a single binary is addressed in a future integration phase. In this document, `remux` is used as the component name.
+## 4. Input Types (Pre-Execution Contract Check)
+
+Before execution, this component measures the input using its own probe, and if the following are not satisfied, it fails without performing any write operations.
+
+| Check | Condition | Classification on Failure |
+|---|---|---|
+| File Existence | The input exists and can be read | `io_error / file_not_found` |
+| Container Determination | Can be parsed as MP4/MOV | `unsupported_format / unsupported_format` |
+| Corruption Determination | The moov and each track's sample table can be traced through to the end | One of `corrupt_file / truncated`, `invalid_header`, or `missing_required_box` (the `corrupt_file` returned by this component is limited to these 3 codes. §8) |
+| Presence of Streams | There is at least one video or audio track | `unsupported_format / no_streams` (newly added) |
+| Track Type | All tracks are within the scope supported by this component (video, audio) | `unsupported_format / unsupported_track_type` |
+| Storability | Each codec is in a combination that can be stored in MP4 | `unsupported_format / unsupported_combination` (newly added) |
+| Output Destination | The output path differs from the input, or does not already exist, or `--overwrite` is specified | `io_error / output_exists` (newly added) |
+
+If the input contains a track type that is not supported (such as subtitles), it must not be silently dropped; processing must fail with `unsupported_track_type` (§4; finalized in branch 2 of §9).
+## 5. Processing Specification
+
+1. **Sample Copy**: For each track, samples (video frames / audio frames) are copied as-is (byte sequences) to the new chunk layout. The sample content must not be touched in any way
+2. **Rebuilding Sample Tables**: stts (timing), stsz (size), stsc/stco (layout), and stss (keyframes) are regenerated to match the new layout
+3. **Preserving Timing**: ctts (B-frame display order offset) and the edit list (elst) are carried over / reconstructed so that the display timing matches the input. duration must conform to the definition established in probe v1 (the sum of elst's segment_duration, or the sum of stts if elst is absent)
+4. **moov Placement**: By default (faststart), moov is placed before mdat. It is placed at the end only when `--no-faststart` is specified. Since all sample sizes are known in advance from the input's stsz, the size of moov can be determined beforehand, allowing the file to be written in a single pass (if an input is found that breaks this assumption, the implementation must switch to a method that uses a temporary file — this is explicitly noted as a branch point for implementation)
+5. **Atomic Writing**: Output is written to a temporary file, and is moved to the final path only after passing validation (§7). No partial output file is left behind in the event of a failure midway
+6. **Metadata**: Tags and chapters are carried over from the input to the output (confirmed as the v1 default; see branch 4 in §9)
+---
+
+## 6. Output Specification
+
+### Media File
+
+- MP4 container, including all tracks with the same codec, resolution, fps, sample rate, and channel count as the input
+
+### Execution Report (stdout, format switched via `--format`)
+
+A single document on par with the output structure of probe, which must include at least the following.
+
+| Item | Content |
+|---|---|
+| `input` | Input path and a probe summary of the input (format, duration, number of streams) |
+| `output` | Output path, file size, and whether faststart is applied (whether moov is at the front) |
+| `streams[]` | Copy result for each track (codec, sample count, duration) |
+| `verified` | Pass/fail of post-verification (§7) (boolean) |
+| `checks[]` | Expected value, measured value, and pass/fail for each verification item |
+
+A human-readable summary line (such as the `wrote` line in ffmpeg-skill) must not be included (as determined in Branch 6 of §9). The report must consist solely of structured data, and producing a human-readable summary is the responsibility of the caller.
+---
+
+## 7. Post-Execution Verification (Cross-Checking with In-House Probe)
+
+Immediately after writing, the output file is read with the in-house probe, and the result is cross-checked against the probe result of the input. If even one item deviates, it is treated as a "verification mismatch" and handled as a failure (§8).
+
+| Verification Item | Expected Value | Tolerance |
+|---|---|---|
+| Number and type of streams | Same as input | Any mismatch is an immediate failure |
+| Codec | Same for each track | Same as above |
+| Resolution, sample rate, channel count | Same | Same as above |
+| Number of samples | Same for each track | Same as above (detects missed copies) |
+| duration (format / each stream) | Same as input | ±0.05 seconds (range of rounding difference established through probe cross-checking) |
+| avg_frame_rate | Same | Within the range of notational rounding |
+| bit_rate | Same | Within the range of structural differences arising from table reconstruction (guideline: ±1%) |
+| faststart placement | Only when specified, moov must precede mdat | — |
+| Output file size | Must not be 0, and must not deviate significantly from the input | Guideline: ±5% (detects structural differences) |
+
+Verification is structured as "re-reading what was written to confirm it," while keeping the responsibilities of probe (reading) and mux (writing) separate; `verified` must not be set by self-declaration within the writer itself.
+## 8. Error Classification
+
+This component inherits the classification scheme from probe v1 (returning `error: {code, category, message}` as JSON to stderr, with exit code 1). The authoritative source for category and code definitions is the OMVA Error Classification Registry (0.1); in the table below, (new) indicates codes that were registered in the registry concurrently with the drafting of this specification.
+
+| category | code | Context |
+|---|---|---|
+| `io_error` | `file_not_found` | The input does not exist (inherited from probe) |
+| `io_error` | `io_error` | An I/O failure occurs during reading (inherited) |
+| `io_error` | `output_exists` | The output destination already exists and `--overwrite` is not specified (new) |
+| `io_error` | `output_is_input` | The output path is the same as the input path (new) |
+| `io_error` | `write_failed` | An I/O failure occurs during writing (new) |
+| `unsupported_format` | `unsupported_format` | The input is not MP4/MOV (inherited) |
+| `unsupported_format` | `no_streams` | No video or audio track is present (new) |
+| `unsupported_format` | `unsupported_combination` | A codec that cannot be stored in MP4 (new) |
+| `unsupported_format` | `unsupported_track_type` | A track of an unsupported type (such as subtitles) is included |
+| `corrupt_file` | `truncated` | The input is truncated partway through, or the declared range/length exceeds the end of the actual data (inherited) |
+| `corrupt_file` | `invalid_header` | A precondition on the header/structure does not hold (inherited) |
+| `corrupt_file` | `missing_required_box` | A box required by the format (such as moov) is not present (inherited) |
+| `verification_failed` | `mismatch` | One or more of the verification items in §7 did not match (new) |
+
+The corrupt_file codes returned by this component are limited to the three codes `truncated` / `invalid_header` / `missing_required_box` (the MP3-specific `no_audio_frames` is not returned, per the migration work in OMVA Error Classification Registry (0.1) §7).
+
+In the case of a verification mismatch, the operation fails as verification_failed with exit code 1 (the exit code is unified to 1, per Decision D7 of the registry). Because the output uses the temporary-file approach described in item 5 of §5, only output that passes verification is moved to the final path; therefore, in the event of a mismatch, no partial output file is left at the final path (the temporary file is discarded on mismatch).
+---
+
+## 9. Branching and Decisions in Judgment
+
+Branches 1–4 and 6 are finalized as normative for v1 and have been reflected in the main text (the basis for finalization is the finalized behavior of the implementation and the decisions of the OMVA Error Classification Registry (0.1)). Only branch 5 remains undecided.
+
+1. **Form of the Entry Point (Finalized)**: A separate binary per component (`probe`, `remux`, …) is used. Consolidation into a single binary with subcommands will be addressed in a future consolidation phase together with the finalization of the product name, and is out of scope for this document
+2. **Handling of Unsupported Track Types (e.g., Subtitle mov_text) (Finalized)**: In v1, any input containing even one track of an unsupported type fails with `unsupported_track_type`. Silently dropping such tracks is prohibited (a lesson learned from #397 of the existing skill), and "copying it but excluding it from verification" is also not done in v1
+3. **Default for faststart (Finalized)**: The default is faststart (placing moov before mdat). It is placed at the end only when `--no-faststart` is specified
+4. **Scope of Metadata and Chapter Carryover (Finalized)**: Tags and chapters are carried over. The reading required for carryover is included in the responsibilities of the probe side
+5. **Scope of Repair (Undecided)**: Whether to include in v1 the equivalent of `export.py --preset copy --repair`'s "skip-and-rescue of corrupted input." If included, a design that does not conflict with the corruption determination (§4) (specifying how corrupted an input must be to be rescued, and reporting what was discarded) is separately required. The main text (§2, §4) is written on the premise that repair is not included, and until this branch is decided, repair is not performed
+6. **Behavior on Verification Mismatch (Finalized)**: The exit code is unified to 1 (Registry decision D7; the type of failure is distinguished by category / code). Because the output file uses the temporary-file approach (item 5 of §5) and is moved to the final path only after passing verification, the output file never remains at the final path in the event of a mismatch. No human-oriented summary line is placed in the report (§6)
+## 10. Testing Perspectives (Acceptance Criteria Used During Implementation)
+
+- Reuse the verification method established in probe: for samples generated with ffmpeg (H.264+AAC with B-frames, multiple audio tracks, VFR source material), the probe results before and after remux must satisfy the table in §7
+- Include reproduction cases from external issues in the regression tests: the second track must not be dropped when there are multiple audio tracks (the type of #397), and moov must come first when faststart is specified (the type of #275)
+- Error cases: a nonexistent file, a non-MP4 file, an MP4 that is truncated partway through, and an existing output destination (without `--overwrite`) must be returned according to the classification in §8
+- Cross-checking against ffprobe (the output must be readable not only by our own probe but also by ffprobe, and the main fields must match) must be included as a passing condition
+---
+
+## Change History
+
+- v0.2 (2026-12-07): Addressed Fable review findings #12 and #31, and migrated to the OMVA Error Classification Registry (0.1). Branch 2 in §9 (track types are rejected with `unsupported_track_type`), Branch 3 (faststart default ON), Branch 4 (tags and chapters are carried over), and Branch 6 (the exit code is unified to 1; due to the temporary file approach, output from a mismatch does not remain in the final pass, and no summary line is emitted) have been finalized as the normative behavior for v1 and reflected in the main text (§2–§6, §8). Branch 1 (per-component binaries) has also been determined as the finalized implementation form, leaving only Branch 5 (repair) undecided. The corrupt_file entries in §8 have been revised into a complete enumeration (`truncated` / `invalid_header` / `missing_required_box`), and `unsupported_track_type` has been added.
+- v0.1 (2026-12-05): Initial version (draft)
