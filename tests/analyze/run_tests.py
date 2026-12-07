@@ -1,0 +1,310 @@
+#!/usr/bin/env python3
+"""Analyze v1 acceptance tests. Run from anywhere; paths are absolute.
+
+Builds fixtures with Python (exact-sample WAV) and ffmpeg (MP4/MP3),
+runs the `analyze` binary, and checks:
+(a) the info section equals the probe binary's output,
+(b) keyframe times against the known GOP structure of the fixture,
+(c) chapters against the FFMETADATA ground truth,
+(d) the cross-checks required by the analyze spec section 16: for WAV,
+    MP4(AAC) and MP3 inputs, analyze's silence segments must equal the
+    standalone `silence` part's segments on the same samples (for MP4/MP3:
+    on the WAV produced by the standalone `decode` part), sample-exact;
+    analyze's loudness values must equal the standalone `loudness` part's
+    values on the same WAV,
+(e) the scenes section is always present and unavailable,
+(f) unavailable conditions (no audio track, non-AAC audio in MP4),
+(g) the structured-error / usage / --output surface.
+"""
+import json
+import math
+import os
+import shutil
+import struct
+import subprocess
+import sys
+import wave
+import xml.etree.ElementTree as ET
+
+ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+ANA = os.path.join(ROOT, "target/release/analyze")
+PROBE = os.path.join(ROOT, "target/release/probe")
+DECODE = os.path.join(ROOT, "target/release/decode")
+SIL = os.path.join(ROOT, "target/release/silence")
+LOUD = os.path.join(ROOT, "target/release/loudness")
+TD = os.path.join(ROOT, "tests/analyze/work")
+FAILURES = []
+
+
+def run(cmd, timeout=300):
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+
+
+def check(name, cond, detail=""):
+    status = "OK " if cond else "FAIL"
+    print(f"[{status}] {name} {detail}")
+    if not cond:
+        FAILURES.append(name)
+
+
+def analyze_json(path, extra=None):
+    cmd = [ANA] + (extra or []) + [path]
+    r = run(cmd)
+    assert r.returncode == 0, f"analyze failed on {path}: {r.stderr}"
+    return json.loads(r.stdout)
+
+
+def make_wav(path):
+    """48 kHz stereo s16, 6.0 s: sine 0-2 s, exact zeros 2-4.5 s, sine 4.5-6 s."""
+    sr = 48000
+    frames = 6 * sr
+    with wave.open(path, "wb") as w:
+        w.setnchannels(2)
+        w.setsampwidth(2)
+        w.setframerate(sr)
+        buf = bytearray()
+        for i in range(frames):
+            t = i / sr
+            if 2.0 <= t < 4.5:
+                v = 0
+            else:
+                v = int(round(0.5 * 32767 * math.sin(2 * math.pi * 440.7 * t)))
+            buf += struct.pack("<hh", v, v)
+        w.writeframes(bytes(buf))
+
+
+def main():
+    shutil.rmtree(TD, ignore_errors=True)
+    os.makedirs(TD, exist_ok=True)
+
+    wav_path = os.path.join(TD, "audio.wav")
+    make_wav(wav_path)
+
+    av = os.path.join(TD, "av.mp4")
+    r = run(["ffmpeg", "-y", "-v", "error",
+             "-f", "lavfi", "-i", "testsrc2=duration=6:size=320x240:rate=30",
+             "-i", wav_path,
+             "-c:v", "libx264", "-g", "30",
+             "-x264-params", "keyint=30:min-keyint=30:scenecut=0",
+             "-c:a", "aac", "-shortest", av])
+    assert r.returncode == 0, r.stderr
+
+    meta = os.path.join(TD, "meta.txt")
+    with open(meta, "w") as f:
+        f.write(";FFMETADATA1\n")
+        f.write("[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=5000\ntitle=Opening\n")
+        f.write("[CHAPTER]\nTIMEBASE=1/1000\nSTART=5000\nEND=6000\ntitle=Main Part\n")
+    chap = os.path.join(TD, "chap.mp4")
+    r = run(["ffmpeg", "-y", "-v", "error", "-i", av, "-i", meta,
+             "-map_metadata", "1", "-codec", "copy", chap])
+    assert r.returncode == 0, r.stderr
+
+    mp3_path = os.path.join(TD, "audio.mp3")
+    r = run(["ffmpeg", "-y", "-v", "error", "-i", wav_path,
+             "-c:a", "libmp3lame", "-q:a", "2", mp3_path])
+    assert r.returncode == 0, r.stderr
+
+    vonly = os.path.join(TD, "video_only.mp4")
+    r = run(["ffmpeg", "-y", "-v", "error",
+             "-f", "lavfi", "-i", "testsrc2=duration=3:size=320x240:rate=30",
+             "-c:v", "libx264", "-g", "30",
+             "-x264-params", "keyint=30:min-keyint=30:scenecut=0", vonly])
+    assert r.returncode == 0, r.stderr
+
+    mp3mp4 = os.path.join(TD, "mp3audio.mp4")
+    r = run(["ffmpeg", "-y", "-v", "error",
+             "-f", "lavfi", "-i", "testsrc2=duration=6:size=320x240:rate=30",
+             "-i", wav_path, "-c:v", "libx264", "-g", "30",
+             "-x264-params", "keyint=30:min-keyint=30:scenecut=0",
+             "-c:a", "libmp3lame", "-shortest", mp3mp4])
+    assert r.returncode == 0, r.stderr
+
+    notmedia = os.path.join(TD, "notmedia.txt")
+    with open(notmedia, "w") as f:
+        f.write("this is not a media file\n")
+
+    SCENES = {"status": "unavailable", "code": "requires_video_decode",
+              "message": "scene detection requires the video decode "
+                         "foundation, which is not part of analyze v1"}
+
+    # ---------- (a)+(d) WAV direct ----------
+    rep = analyze_json(wav_path)
+    pr = run([PROBE, wav_path])
+    pj = json.loads(pr.stdout)
+    check("wav: info == probe", rep["info"]["streams"] == pj["streams"]
+          and rep["info"]["format"] == pj["format"])
+    check("wav: verified", rep["verified"] is True)
+    check("wav: scenes", rep["scenes"] == SCENES)
+    sil = rep["silence"]
+    check("wav: silence ok", sil["status"] == "ok")
+    check("wav: silence stream/rate/ch/samples",
+          sil["stream_index"] == 0 and sil["sample_rate"] == 48000
+          and sil["channels"] == 2 and sil["samples"] == 288000)
+    segs = [(s["start_sample"], s["end_sample"]) for s in sil["segments"]]
+    check("wav: silence ground truth", segs == [(96000, 216000)], str(segs))
+    sr = run([SIL, wav_path])
+    sj = json.loads(sr.stdout)
+    ssegs = [(s["start_sample"], s["end_sample"]) for s in sj["segments"]]
+    check("wav: silence == silence part", segs == ssegs)
+    lr = run([LOUD, wav_path])
+    lj = json.loads(lr.stdout)
+    check("wav: loudness == loudness part",
+          rep["loudness"]["measurement"] == lj["measurement"],
+          f'{rep["loudness"]["measurement"]} vs {lj["measurement"]}')
+    cks = {c["name"]: c["ok"] for c in rep["checks"]}
+    check("wav: checks", cks.get("audio_sample_count") is True
+          and cks.get("silence_segments_rescan") is True, str(cks))
+    check("wav: keyframes empty", rep["keyframes"] == {"status": "ok", "tracks": []})
+    check("wav: chapters empty", rep["chapters"] == {"status": "ok", "chapters": []})
+
+    # ---------- (b) MP4 keyframes + (d) AAC pipeline cross-check ----------
+    rep = analyze_json(av)
+    check("mp4: verified", rep["verified"] is True)
+    check("mp4: scenes", rep["scenes"] == SCENES)
+    kft = rep["keyframes"]["tracks"]
+    check("mp4: one keyframe track", len(kft) == 1 and kft[0]["stream_index"] == 0,
+          str(kft))
+    times = kft[0]["times"] if kft else []
+    check("mp4: keyframe times",
+          len(times) == 6 and all(abs(t - i) < 1e-6 for i, t in enumerate(times)),
+          str(times))
+    cks = {c["name"]: c["ok"] for c in rep["checks"]}
+    check("mp4: keyframes_rescan check", cks.get("keyframes_rescan") is True, str(cks))
+    dec_wav = os.path.join(TD, "av-decoded.wav")
+    r = run([DECODE, av, "--output", dec_wav])
+    assert r.returncode == 0, r.stderr
+    sr = run([SIL, dec_wav])
+    sj = json.loads(sr.stdout)
+    ssegs = [(s["start_sample"], s["end_sample"]) for s in sj["segments"]]
+    asegs = [(s["start_sample"], s["end_sample"]) for s in rep["silence"]["segments"]]
+    check("mp4: silence == decode+silence", asegs == ssegs,
+          f"{asegs} vs {ssegs}")
+    check("mp4: silence stream_index", rep["silence"]["stream_index"] == 1)
+    lr = run([LOUD, dec_wav])
+    lj = json.loads(lr.stdout)
+    check("mp4: loudness == decode+loudness",
+          rep["loudness"]["measurement"] == lj["measurement"])
+
+    # ---------- (c) chapters ----------
+    rep = analyze_json(chap)
+    chs = rep["chapters"]
+    check("chap: status ok", chs["status"] == "ok", str(chs))
+    lst = chs.get("chapters", [])
+    ok = (len(lst) == 2 and lst[0]["index"] == 0 and lst[0]["start"] == 0.0
+          and abs(lst[0]["end"] - 5.0) < 1e-6 and lst[0]["title"] == "Opening"
+          and lst[1]["index"] == 1 and abs(lst[1]["start"] - 5.0) < 1e-6
+          and lst[1]["title"] == "Main Part"
+          and abs(lst[1]["end"] - rep["info"]["format"]["duration"]) < 1e-6)
+    check("chap: entries", ok, str(lst))
+
+    # ---------- (d) MP3 pipeline cross-check ----------
+    rep = analyze_json(mp3_path)
+    check("mp3: verified", rep["verified"] is True)
+    check("mp3: scenes", rep["scenes"] == SCENES)
+    dec_wav = os.path.join(TD, "mp3-decoded.wav")
+    r = run([DECODE, mp3_path, "--output", dec_wav])
+    assert r.returncode == 0, r.stderr
+    sr = run([SIL, dec_wav])
+    sj = json.loads(sr.stdout)
+    ssegs = [(s["start_sample"], s["end_sample"]) for s in sj["segments"]]
+    asegs = [(s["start_sample"], s["end_sample"]) for s in rep["silence"]["segments"]]
+    check("mp3: silence == decode+silence", asegs == ssegs,
+          f"{asegs} vs {ssegs}")
+    lr = run([LOUD, dec_wav])
+    lj = json.loads(lr.stdout)
+    check("mp3: loudness == decode+loudness",
+          rep["loudness"]["measurement"] == lj["measurement"])
+
+    # ---------- (f) unavailable conditions ----------
+    rep = analyze_json(vonly)
+    check("video-only: silence unavailable",
+          rep["silence"]["status"] == "unavailable"
+          and rep["silence"]["code"] == "no_audio_track", str(rep["silence"]))
+    check("video-only: loudness unavailable",
+          rep["loudness"]["status"] == "unavailable"
+          and rep["loudness"]["code"] == "no_audio_track")
+    check("video-only: keyframes ok",
+          rep["keyframes"]["status"] == "ok" and len(rep["keyframes"]["tracks"]) == 1)
+    check("video-only: verified", rep["verified"] is True)
+    rep = analyze_json(mp3mp4)
+    check("mp3-in-mp4: unsupported_codec",
+          rep["silence"]["status"] == "unavailable"
+          and rep["silence"]["code"] == "unsupported_codec"
+          and rep["loudness"]["code"] == "unsupported_codec", str(rep["silence"]))
+
+    # ---------- determinism ----------
+    r1 = run([ANA, av])
+    r2 = run([ANA, av])
+    check("determinism", r1.stdout == r2.stdout and r1.returncode == 0)
+
+    # ---------- XML / CSV ----------
+    r = run([ANA, "--format", "xml", av])
+    check("xml: exit 0", r.returncode == 0, r.stderr)
+    try:
+        root = ET.fromstring(r.stdout)
+        xml_ok = (root.tag == "analyze"
+                  and root.get("verified") == "true")
+    except ET.ParseError:
+        xml_ok = False
+    check("xml: well-formed, root analyze", xml_ok)
+    check("xml: scenes", '<scenes status="unavailable" '
+          'code="requires_video_decode"' in r.stdout)
+    r = run([ANA, "--format", "csv", wav_path])
+    lines = r.stdout.rstrip("\n").split("\n")
+    check("csv: exit 0", r.returncode == 0, r.stderr)
+    check("csv: first row input", lines[0].startswith("input,"))
+    check("csv: stream row", any(l.startswith("stream,") for l in lines))
+    check("csv: silence_parameters row",
+          any(l.startswith("silence_parameters,0,48000,2,288000,") for l in lines))
+    check("csv: segment row",
+          any(l.startswith("segment,96000,216000,") for l in lines))
+    check("csv: loudness row", any(l.startswith("loudness,0,") for l in lines))
+    check("csv: scenes unavailable row",
+          any(l.startswith("unavailable,scenes,requires_video_decode,") for l in lines))
+    check("csv: last row verified", lines[-1] == "verified,true")
+
+    # ---------- (g) errors / usage / --output ----------
+    r = run([ANA, os.path.join(TD, "missing.mp4")])
+    e = json.loads(r.stderr) if r.stderr.strip() else {}
+    check("err: file_not_found", r.returncode == 1
+          and e.get("error", {}).get("code") == "file_not_found", r.stderr)
+    r = run([ANA, notmedia])
+    e = json.loads(r.stderr) if r.stderr.strip() else {}
+    check("err: unsupported_format", r.returncode == 1
+          and e.get("error", {}).get("code") == "unsupported_format", r.stderr)
+    r = run([ANA])
+    check("usage: no args", r.returncode == 2
+          and r.stderr.startswith("Usage: analyze"), r.stderr)
+    r = run([ANA, "--format", "yaml", wav_path])
+    check("usage: bad format", r.returncode == 2)
+    r = run([ANA, wav_path, wav_path])
+    check("usage: two positionals", r.returncode == 2)
+    outp = os.path.join(TD, "report.json")
+    r = run([ANA, "--output", outp, wav_path])
+    check("output: written, stdout empty",
+          r.returncode == 0 and r.stdout == "" and os.path.exists(outp), r.stderr)
+    with open(outp) as f:
+        written = f.read()
+    r2 = run([ANA, wav_path])
+    check("output: content == stdout report", written == r2.stdout)
+    r = run([ANA, "--output", outp, wav_path])
+    e = json.loads(r.stderr) if r.stderr.strip() else {}
+    check("output: exists without overwrite", r.returncode == 1
+          and e.get("error", {}).get("code") == "output_exists", r.stderr)
+    r = run([ANA, "--output", outp, "--overwrite", wav_path])
+    check("output: overwrite ok", r.returncode == 0, r.stderr)
+    r = run([ANA, "--output", wav_path, wav_path])
+    e = json.loads(r.stderr) if r.stderr.strip() else {}
+    check("output: output_is_input", r.returncode == 1
+          and e.get("error", {}).get("code") == "output_is_input", r.stderr)
+
+    print()
+    if FAILURES:
+        print(f"{len(FAILURES)} FAILURES: {FAILURES}")
+        return 1
+    print("ALL PASS")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

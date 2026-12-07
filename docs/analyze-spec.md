@@ -1,0 +1,323 @@
+# OMVA analyze Contract Specification
+
+| Item | Content |
+|---|---|
+| Document name | OMVA analyze Contract Specification |
+| Version | 0.1-draft (2026-12-07) |
+| Status | **Draft, unpublished**. The first implementation specification for "material map," a cross-cutting component that does not belong to any tier of overall design v0.3 §4 |
+| Reference implementation | analyze v1 of kajisho5/OMVA (Rust, zero external crates). The description in this specification is based on the design decisions at the time of drafting and the actual behavior of each referenced component specification (probe 0.2 / decode v1 / silence 0.1 / loudness 0.1) |
+| Primary standards and referenced specifications | ISO/IEC 14496-12 (ISO BMFF; structure of stss / stts / chpl), probe contract specification (definition of basic information), silence component specification (definition of silence intervals), loudness component specification (definition of loudness measurement), actual behavior of the decode component (quantization of AAC-LC / MP3 decoding and WAV export) |
+
+## 1. Positioning of this specification
+
+- analyze is a component that returns a "map" of the material as a structured report in a single invocation. The map is a machine-readable summary of the contents of the material, used by the user (primarily an AI agent) to grasp "what the material is and where things are within it" without having to re-play or re-decode the material
+- As with probe, the contract of analyze refers to a promise concerning three points: **what it accepts (input), what it returns (output), and how it fails (errors)**. The implementation method is not included in the contract. However, this specification stipulates the derivation method for the values of each section to the extent necessary to guarantee "returning the same map for the same input"
+- analyze does **not redefine anything**. For basic information, it directly references the definitions of the probe specification; for silence intervals, the definitions of the silence specification; for loudness values, the definitions of the loudness specification. What analyze newly defines is only "how sections are bundled together," "how section availability is expressed," "the audio measurement pipeline (§7)," and "derivation of keyframe times and chapters (§5 and §6)"
+- analyze does **not produce output media**. Its deliverable is the report only, and it does not rewrite the input file either (overall design §2.2-8 "do not break"). When the report is written to a file (--output in §2.1), only that file becomes the target of writing
+- Normative expressions: provisions in this specification written as "**must**" or "**must not**" are mandatory conditions for conformance. "**is output**" and "**is omitted**" define observable behavior of a conformant implementation. Places written as "In the current reference implementation, ..." are informative and not provisions
+
+## 2. Interface
+
+### 2.1 Invocation Form
+
+```
+analyze [--format <形式>] [--output <レポートパス>] [--overwrite] <ファイル>
+```
+
+- `<形式>` must be one of `json` / `xml` / `csv` (case-sensitive). If omitted, it defaults to `json`
+- `--format` can be specified multiple times. In that case, the **last specification** takes effect
+- When `--output` is specified, the report is written to that file instead of standard output, and nothing is written to standard output. If the value given for `--output` specifies the same path as the input file, it becomes io_error / output_is_input. If the output destination already exists and `--overwrite` is not given, it becomes io_error / output_exists (following the convention of existing components). These checks are performed before execution of the processing, and if they fail, no report is created
+- `--overwrite` has no effect when `--output` is absent, and this is not treated as an error
+- There must be exactly one positional argument (the file path). The order of options and the positional argument is free
+
+### 2.2 Argument Syntax Errors (Usage Errors)
+
+If any of the following applies, the implementation must treat it as a usage error, write exactly one line, `Usage: analyze [--format json|xml|csv] [--output <path>] [--overwrite] <file>`, to standard error, and exit with exit code **2**. A structured error (§14) must not be returned, and nothing must be written to standard output.
+
+1. There is no positional argument, or there are two or more
+2. The value for `--format` / `--output` is not given as a following argument (it is at the end of the argument list)
+3. The value of `--format` is none of `json` / `xml` / `csv` (including the empty string)
+4. There is an argument starting with `-` that is none of `--format` / `--format=` / `--output` / `--output=` / `--overwrite` (therefore, a file name starting with `-` cannot be specified)
+
+### 2.3 Exit Codes and Output Destinations
+
+| Situation | Exit code | Standard output | Standard error |
+|---|---|---|---|
+| Success (without --output) | 0 | Report from §13 | Nothing is written |
+| Success (with --output) | 0 | Nothing is written (the report goes to the file) | Nothing is written |
+| Processing failure | 1 | Nothing is written | Structured error from §14 (one line of JSON) |
+| Argument syntax error | 2 | Nothing is written | One line of usage |
+
+### 2.4 Determinism and Environment Independence
+
+- For the same file content, the implementation must always return byte-identical reports. The report must not include the file path, timestamps, or random numbers (however, `input.path` in §13 is the path string exactly as passed by the caller, and is included following the convention of existing components. If the notation of the path differs, the report will differ as well, but if the file content and the path are both the same, the report is identical)
+- No external process must be launched. Decoding and measurement are all performed by the implementation's own code
+## 3. Input and Format Determination
+
+- The accepted inputs are the three formats **ISO BMFF (MP4 / MOV / M4A, etc.), MP3, and WAV**
+- The procedure for format determination is identical to probe specification §3 (in the order WAV → ID3 → box scan → frame sync). An input that cannot be determined becomes an overall error of unsupported_format / unsupported_format
+- For an input that has been successfully determined, the basic information (§4) is derived first. For an input whose basic information derivation becomes an overall error (no moov, corrupted box structure, etc.), that error becomes the overall error of analyze
+
+## 4. Basic Information Section (info)
+
+- The `info` section of the report includes, in exactly the same structure, values, and notation, the `streams` and `format` defined in probe specification §5 (ISO BMFF) / §6 (MP3) / §7 (WAV). They are not redefined
+- The field omission rules and the notation and rounding of numeric values (probe specification §8.4) also follow the probe specification
+- The `info` section is always output upon success. The section does not have a `status` (because, as stated in §3, if the basic information cannot be obtained it becomes an overall error)
+## 5. Keyframe Map Section (keyframes)
+
+### 5.1 Scope
+
+- The scope is each track of an ISO BMFF input whose probe codec_type is `video`. For MP3 / WAV inputs, and for ISO BMFF inputs without a video track, `tracks` is an empty array (this is not treated as an error)
+- The elements of `tracks` are arranged in the order in which the target tracks appear (ascending order of the streams index)
+
+### 5.2 Definition of Derivation
+
+Notation: For a target track, let the entry sequence of `stts` be (count_k, delta_k) (k = 0, 1, 2, ...), and let sample numbers be **1-indexed**. The start time of sample i (on the media timeline) is defined as follows.
+
+- The start position of sample i (in timescale units) P(i) = "the sum of the deltas from sample 1 through i−1." That is, it is the cumulative delta up to immediately before sample i when the entry sequence is expanded. P(1) = 0
+- The start time of sample i T(i) = P(i) / mdhd_timescale (seconds). mdhd_timescale is the timescale of the mdhd of the target track. If the timescale is 0, the time cannot be derived, and that track becomes unavailable per §5.3
+- The sample number set S of keyframes is determined as follows:
+  - If an `stss` box is present: the entry sequence of stss (1-indexed sample numbers) is S. If the entry count is 0, S is the empty set
+  - If no `stss` box is present: per the ISO BMFF definition, all samples are sync samples, so S is all samples (from 1 to the total sample count)
+- The reported time sequence is obtained by computing T(i) for those elements of S satisfying **1 ≤ i ≤ total sample count**, arranged in ascending order of sample number. Out-of-range stss entries are ignored (this is not treated as an error; this follows the "continue even on failure" approach of probe specification §5.2)
+- The total sample count is the sum of the counts in stts. If stts is absent, or if the declared entries do not fit within the box's range, that track becomes unavailable per §5.3
+- **elst (edit list) is not applied**. The reported times are positions on the media timeline; conversion to presentation times is out of scope for v0.1 (Open Question §17-2)
+- Times are expressed to 6 decimal places (the same notation as duration in probe specification §8.4)
+
+### 5.3 Shape of Track Elements
+
+- A track that could be derived: `{ "stream_index": <streams index>, "count": <length of the time sequence>, "times": [<seconds>, ...] }`
+- A track that could not be derived (timescale 0 / abnormal stts per §5.2): `{ "stream_index": <index>, "status": "unavailable", "code": <code from §14>, "message": <human-readable explanation> }`. In this case as well, the section as a whole retains `status: "ok"`, and the maps of other tracks are still returned (no track is silently dropped)
+- The section itself always has `status: "ok"` and includes `tracks`
+
+## 6. Chapter Section (chapters)
+
+### 6.1 Location and Reading
+
+- Chapters are read from the ISO BMFF `chpl` box. The search order is: (1) `chpl` directly under `moov`, (2) `chpl` directly under `udta` directly under `moov`. Only the first one found is used
+- For MP3 / WAV inputs, and for ISO BMFF inputs without a chpl, chapters are an empty list (this is not treated as an error)
+- How to read the contents of the chpl box (offsets are from the start of the box content):
+  - Byte 0 is the version. **A chpl whose version is not 1 is ignored and treated as having no chapters**
+  - Offset 4–7 is reserved space, and is not read
+  - The u8 at offset 8 is the chapter count N
+  - Starting at offset 9, each chapter is a repetition of "start time (u64, big-endian, in units of **100 nanoseconds**) + title length (u8) + title (title-length bytes, UTF-8)"
+  - If the declared N entries do not fit within the box's range, the chpl is treated as corrupted and becomes unavailable per §6.3
+  - If a title is invalid as UTF-8, it is replaced with the replacement character (U+FFFD) (the same approach used for fourcc stringification in the probe specification)
+
+### 6.2 Derivation of Fields
+
+- Chapters are arranged in the order they appear within chpl, and `index` is a 0-indexed sequential number (not reordered by start time)
+- `start` = start time (in units of 100ns) / 10,000,000 (seconds)
+- `end` = the `start` of the next chapter. For the last chapter, if info.format.duration is defined, that value is used; if it is not defined, `end` is omitted (null is not returned)
+- `title` = the title string. If the title length is 0, it is an empty string
+- Times are expressed to 6 decimal places
+
+### 6.3 Shape of the Section
+
+- Normal case: `{ "status": "ok", "chapters": [ { "index": 0, "start": 0.000000, "end": 5.000000, "title": "..." }, ... ] }`
+- If chpl is corrupted: `{ "status": "unavailable", "code": "truncated", "message": "..." }`, and `chapters` is not included
+## 7. Audio Measurement Pipeline
+
+The silence section (§8) and loudness section (§9) are computed against a common "measurement target sample sequence." This section defines the derivation of that sample sequence. The purpose is for analyze's measured values to match the output of the independent components silence / loudness, and to that end, analyze measures the **same samples** as the chain of independent components (decode → WAV → silence / loudness).
+
+### 7.1 Selection of the Track to Measure
+
+- The measurement target is the **first** stream among info.streams whose codec_type is `audio` (the one with the smallest index). v0.1 does not provide a means of selecting an arbitrary track from multiple audio tracks (Open Question §17-3)
+- For inputs with no audio stream at all, both the silence section and loudness section become unavailable per §11 (code: `no_audio_track`)
+- The streams of WAV / MP3 input always consist of a single audio stream, which becomes the measurement target
+
+### 7.2 Sample Derivation by Format
+
+- **WAV**: Samples are read by the same rules that loudness / silence use to read from WAV. The accepted PCM formats are pcm_s16le / pcm_s24le / pcm_s32le / pcm_u8 (the range of codec_name that probe returns for WAV), and normalization is defined as: for signed n-bit integers, v = raw value / 2^(n-1); for pcm_u8, v = (raw value − 128) / 128. Float WAV and other formats are unmeasurable (§11)
+- **MP3**: Decoding identical to the MP3 decoder of the decode component (decode v2) is performed, obtaining the presentation sample sequence (after gapless correction)
+- **ISO BMFF**: Only when the codec_name of the measurement target track is `aac`, decoding identical to the AAC-LC decoder of the decode component (decode v1) is performed, obtaining the presentation sample sequence (after priming removal). Audio codecs other than aac are unmeasurable (§11, code: `unsupported_codec`)
+- **Quantization of decode results (important)**: The decode results of MP3 / AAC (sample values x in f32) must undergo, prior to measurement, the same quantization that the decode component applies when writing out to WAV. That is, for each sample: "clamp x to [−1.0, 1.0], multiply by 32767.0, round (f32 round, with 0.5 rounding away from zero) to form i16, and set v = i16 value / 32768.0." This makes analyze's measurement samples bit-for-bit identical to "the samples obtained when decode's output WAV is passed to silence / loudness"
+- The channel count and sample rate of the measurement samples are, for WAV, the declared values of fmt, and for decoding, the decoder's output values (for AAC, the values from AudioSpecificConfig; for MP3, the values from the frame header)
+
+### 7.3 Scope of Measurement
+
+- Measurement is performed only when the channel count is 1 or 2. If it is 0 or 3 or more, it is unmeasurable (§11, code: `unsupported_format`) (identical to the scope of silence / loudness v0.1)
+- If decoding fails partway through (e.g., bitstream corruption), it is treated as unmeasurable, and the category / code of that failure is retained on the section side (§11). Measurement must not be performed using only the samples that could be partially decoded
+
+## 8. Silence Section (silence)
+
+- The definition of silent intervals is **authoritative in silence component specification §2** (including the determination of silent frames, the definition of intervals, and the minimum sample count M = ceil(D × sample_rate)). This specification does not redefine it
+- Parameters are fixed to silence's default values: threshold T = −60 dBFS, minimum duration D = 2.0 seconds. v0.1 does not provide a means of changing the parameters (Open Question §17-4). The parameters used are recorded together within the section, so that the execution conditions can be reproduced from the result alone (the self-descriptiveness of silence specification §8-5)
+- The content of the section includes the parts of the silence component's report excluding input (parameters / segments / summary), the stream_index of the measurement target, and the sample count, sample rate, and channel count obtained in §7. The field definitions and notation (peak_dbfs to 2 decimal places, seconds to 6 decimal places, threshold_amplitude to 6 decimal places) follow silence specification §6
+- If measurement could not be performed, it becomes unavailable per §11
+
+## 9. Loudness Section (loudness)
+
+- The measurement items and definitions are **authoritative in loudness component specification §2** (Integrated Loudness / True Peak / Sample Peak / LRA / maximum values of Momentary and Short-term). Only measurement is performed; no normalization is done. This specification does not redefine it
+- The content of the section is the same set of fields as the measurement mode's measurement in the loudness component, and the notation (Integrated / True Peak / Sample Peak / Momentary / Short-term to 2 decimal places, LRA to 1 decimal place) also follows loudness's convention. For inputs where measurement is not possible (e.g., all samples are 0), each value becomes null, the same as loudness, and the reason is recorded together in `note`. This is not unavailable, but rather null as the result of a successfully completed measurement (§11.2)
+- If measurement could not be performed, it becomes unavailable per §11
+
+## 10. Scene Section (scenes)
+
+- Scene detection (detection of scene-change points) presupposes pixel decoding of video, and is a **future section** dependent on the video decode foundation
+- In v0.1, the scene section must always be output in the following form regardless of the content of the input:
+
+```json
+"scenes": { "status": "unavailable", "code": "requires_video_decode", "message": "scene detection requires the video decode foundation, which is not part of analyze v1" }
+```
+
+- The section **must not be silently omitted**. Regardless of the presence or absence of a video track (even for audio-only input), the section is always output. In a future version where the video decode foundation is introduced and scene detection is implemented, the shape of this section will be extended (§17-5)
+## 11. Section Availability Model
+
+### 11.1 Meaning of status
+
+- Each section of the report (excluding info) has a `status` field, whose value is either `ok` or `unavailable`
+- A section that is `unavailable` must always be accompanied by `code` (a code from the classification system in §14) and `message` (a human-readable explanation). The measurement value fields of that section are not included
+- Even if one section is unavailable, the other sections are derived and returned as far as possible. **The failure of a section must not become the failure of the whole**. The only cases that become an overall error are §3 (failure of format determination or derivation of basic information) and §12 (verification mismatch)
+
+### 11.2 Conditions for unavailable (Audio Sections)
+
+The silence section and the loudness section become unavailable in the following cases. Since both sections depend on the same sample sequence, in principle they become unavailable simultaneously:
+
+| Condition | code |
+|---|---|
+| There is no audio stream | no_audio_track |
+| The audio codec is not aac (ISO BMFF) | unsupported_codec |
+| The WAV is outside the range of supported PCM formats (including float) | unsupported_format |
+| The number of channels is 0 or 3 or more | unsupported_format |
+| Decoding failed | the code of that failure (e.g., invalid_bitstream) |
+
+- However, as stated in §9, the inability to measure Integrated for input in which all samples are 0 is not unavailable (the measurement is established, and the value becomes null)
+
+## 12. Verification Design (Common Flow: Entry probe → Execution → Cross-check by Internal Re-measurement)
+
+Since analyze does not produce output media, the object of verification is "the map itself". The derivation of each section is re-derived by an independent second method, cross-checked, and then reported (the approach of the silence specification §5.2).
+
+- The following are cross-checked as `checks` (name / expected / actual / ok). The format is identical to the existing component:
+  - `audio_sample_count` (only when audio measurement was performed): expected = the declared presentation sample count per channel from the sample source, actual = the sample count per channel actually passed to the measurement. ok is an exact match. The definition of the declared value is as follows per format: for WAV, the frame count of the data chunk (data size / block_align). For AAC, "number of decoded frames × 1024 − number of priming samples removed" (identical to the definition of the presentation sample count of the decode component). For MP3, the total sample count reported by the decoder (after gapless correction)
+  - `silence_segments_rescan` (only when the silence section is ok): expected = the segment sequence from the first scan, actual = the segment sequence from a second scan by block-wise aggregation. ok is an exact match of the segment sequence (the sequence of start and end samples)
+  - `keyframes_rescan` (only when there is one or more video tracks): expected = the keyframe time sequence from the first derivation, actual = the time sequence re-derived by independently re-reading stss / stts. ok is an exact match across all tracks
+- Only when all checks are ok is success returned with `verified: true`. If even one mismatch occurs, the report is not returned, and failure is returned with `verification_failed / mismatch` (the reinterpretation of the silence specification §5.2: a report that failed verification is not returned)
+- For input in which not even one of the above checks is created (such as an ISO BMFF with no audio and no video), checks is an empty array, and verified is true
+## 13. Output (Report Formats)
+
+### 13.1 Overall Structure
+
+The report consists of the following sections. The output order is fixed in this order.
+
+1. `input`: `{ "path": <path string passed by the caller> }`
+2. `info`: `{ "streams": [...], "format": {...} }` (§4)
+3. `keyframes`: the section in §5
+4. `chapters`: the section in §6
+5. `silence`: the section in §8
+6. `loudness`: the section in §9
+7. `scenes`: the section in §10
+8. `verified` and `checks`: §12
+
+### 13.2 JSON
+
+- The indentation is 2 spaces. A newline (LF) is appended at the end. String escaping follows the same JSON rules as probe specification §8.3
+- Numeric notation: seconds (duration-type values) are fixed to 6 decimal places. Loudness-related values use the number of digits specified in §9. Integers are output as-is. Fields whose value cannot be obtained are **omitted** (null is not returned), but the loudness measurement value fields (§9) may return null in accordance with loudness conventions
+- Skeleton:
+
+```json
+{
+  "input": { "path": "..." },
+  "info": {
+    "streams": [ { "index": 0, "codec_name": "h264", "codec_type": "video" } ],
+    "format": { "format_name": "mov,mp4,m4a,3gp,3g2,mj2", "size": 123456 }
+  },
+  "keyframes": { "status": "ok", "tracks": [ { "stream_index": 0, "count": 4, "times": [0.000000, 3.000000, 6.000000, 9.000000] } ] },
+  "chapters": { "status": "ok", "chapters": [ { "index": 0, "start": 0.000000, "end": 5.000000, "title": "Opening" } ] },
+  "silence": { "status": "ok", "stream_index": 1, "sample_rate": 48000, "channels": 2, "samples": 480000,
+    "parameters": { "threshold_db": -60.0, "threshold_amplitude": 0.001000, "min_duration": 2.0, "min_samples": 96000 },
+    "segments": [ { "start_sample": 48000, "end_sample": 168000, "start": 1.000000, "end": 3.500000, "duration": 2.500000, "peak_dbfs": null } ],
+    "summary": { "segment_count": 1, "total_silent_samples": 120000, "total_silent_duration": 2.500000, "silent_ratio": 0.500000 } },
+  "loudness": { "status": "ok", "stream_index": 1,
+    "measurement": { "integrated_lufs": -23.04, "true_peak_dbtp": -1.20, "sample_peak_dbfs": -1.31, "lra_lu": 6.2, "momentary_max_lufs": -10.11, "shortterm_max_lufs": -12.34 } },
+  "scenes": { "status": "unavailable", "code": "requires_video_decode", "message": "scene detection requires the video decode foundation, which is not part of analyze v1" },
+  "verified": true,
+  "checks": [ { "name": "audio_sample_count", "expected": "480000", "actual": "480000", "ok": true } ]
+}
+```
+
+### 13.3 XML
+
+- The first line outputs `<?xml version="1.0" encoding="UTF-8"?>`. A newline (LF) is appended at the end
+- The root element is `analyze`. Sections are represented as elements, scalar values as attributes, and repeated elements (stream / track / chapter / segment / check) as child elements (following the convention of silence / loudness). A section with status unavailable is represented using attributes only, as in `<scenes status="unavailable" code="..." message="..."/>`
+- Attribute value escaping follows the same XML rules as probe specification §8.3
+
+### 13.4 CSV
+
+- No header row is attached (following the decision in probe specification §11.5). Lines end with LF
+- The row types and column order are fixed:
+  - `input, path`
+  - stream rows and format rows of info: same column order as the CSV in probe specification §8.3 (the row begins with `stream` / `format`)
+  - `keyframe, stream_index, ordinal, time` (one row per keyframe; ordinal starts at 0)
+  - `chapter, index, start, end, title` (if `end` is omitted, the field is left blank)
+  - `silence_parameters, stream_index, sample_rate, channels, samples, threshold_db, threshold_amplitude, min_duration, min_samples` (only when the silence section is ok)
+  - `segment, start_sample, end_sample, start, end, duration, peak_dbfs` (one row per segment; if peak_dbfs is null, the field is left blank)
+  - `silence_summary, segment_count, total_silent_samples, total_silent_duration, silent_ratio` (only when the silence section is ok)
+  - `loudness, stream_index, integrated_lufs, true_peak_dbtp, sample_peak_dbfs, lra_lu, momentary_max_lufs, shortterm_max_lufs` (only when the loudness section is ok; null values are left blank)
+  - `unavailable, section, code, message` (one row per unavailable section; section is one of `chapters` / `silence` / `loudness` / `scenes`. A per-track unavailable for keyframes is expressed as `unavailable, keyframes[<stream_index>], code, message`)
+  - `check, name, expected, actual, ok`
+  - `verified, true|false`
+- The quoting rules for values are the same as the CSV rules in probe specification §8.3
+## 14. Error Classification
+
+On failure, JSON in the same form as existing components is returned to standard error as a single line (with a trailing newline) (always JSON regardless of the value of --format):
+
+```
+{"error":{"code":"<コード>","category":"<カテゴリ>","message":"<人間向けの説明>"}}
+```
+
+- What is included in the contract is **category, code, and exit code**. The wording of message is not included in the contract
+- The only overall errors that analyze returns are the following:
+
+| category | code | Condition |
+|---|---|---|
+| io_error | file_not_found | The specified path does not exist, and reading fails as "does not exist" |
+| io_error | io_error | Other read failures (including cases where a directory is specified, or where there is no permission) |
+| io_error | output_exists | The output destination of --output already exists and --overwrite is not given |
+| io_error | output_is_input | The output destination of --output is identical to the input |
+| unsupported_format | unsupported_format | In the determination procedure of §3, it does not correspond to any format |
+| corrupt_file | （probe 仕様 §9 の各コード） | When the derivation of basic information (§4) results in an overall error, that error is returned as-is |
+| verification_failed | mismatch | A mismatch in the cross-check of §12 |
+| verification_failed | probe_unavailable | When the re-derivation of §12 could not be executed |
+
+- Codes that appear only within a section (such as no_audio_track / unsupported_codec / requires_video_decode, etc.) do not become overall errors; they appear as the `code` of unavailable in §11. The classification system itself is shared with existing components, and the only code newly defined in this specification is `requires_video_decode` (which belongs to the unsupported_format category, but is not used as an overall error)
+
+## 15. Advantages over ffmpeg
+
+A declaration of Principle 6 (Overall Design §2.1-6). If one attempts to obtain the same information with ffmpeg / ffprobe, a combination of multiple commands and text parsing becomes necessary:
+
+1. **The map is assembled in a single call**: Basic information (ffprobe), keyframe times (ffprobe's packet scanning), chapters (ffprobe), silent intervals (ffmpeg silencedetect's stderr text), and loudness (ffmpeg loudnorm / ebur128's stderr text) are returned in a single structured report, without separate commands or log parsing
+2. **Does not stay silent about missing sections**: Information that cannot be obtained is explicitly indicated, per section and per track, with `unavailable` and a reason code. The ffmpeg family does not distinguish between "not appearing in output" meaning "absent" and meaning "failed"
+3. **Boundaries are accurate at the sample level**: The boundaries of silent intervals have correct sample indices according to the definition of silence, and analyze returns the same values (measured deviations in silencedetect's second-based display are documented in silence specification §8)
+4. **Built-in verification**: Each section of the map is returned after being cross-checked against an independent re-derivation, and `verified` and `checks` are bundled in. There is no equivalent mechanism in the ffmpeg family
+5. **Cross-checkability of measured values**: Because audio measurement is computed with the same samples and the same definitions as the independent components (silence / loudness), the values from analyze and the values from the independent components can be cross-checked mechanically
+## 16. Conformance Tests (Verifiability)
+
+| Provision | Verification viewpoint | Method |
+|---|---|---|
+| §2.2 Usage errors | For each condition, exit code 2, exactly one line of usage, and no structured error | Reproduction |
+| §2.4 Determinism | Running the same input twice, the reports must match byte-for-byte | Fixture cross-check |
+| §4 Basic information | The info section matches the output of probe (streams / format) | Fixture cross-check |
+| §5 Keyframes | For a fixture built with a known GOP structure, the time sequence matches values hand-calculated from stss / stts. Without stss, it must be all sample times | Definition-based |
+| §6 Chapters | For a fixture having chpl, start / end / title match. Versions other than 1 must be ignored | Definition-based |
+| §7 Pipeline | For MP4 / MP3 input, the silent intervals of analyze match, sample by sample, the "output of silence against the output WAV of decode," and the loudness value matches "the output of loudness against the same WAV" (identical down to the post-rounding notation) | Fixture cross-check |
+| §8/§9 Definition reference | For WAV input, analyze's silent intervals and loudness value match the output of the independent components | Fixture cross-check |
+| §10 Scene section | For any input, scenes is always output as unavailable (requires_video_decode) | Reproduction |
+| §11 Availability | For an MP4 without audio, silence / loudness become unavailable with no_audio_track, while other sections are returned. For audio other than aac, unsupported_codec results | Reproduction |
+| §12 Verification | Each item of checks is ok and verified is true | Fixture cross-check |
+| §14 Errors | A non-existent path → file_not_found, non-media → unsupported_format, an existing file for --output → output_exists, etc. | Reproduction |
+
+## 17. Open Questions
+
+1. Licensing and governance of the specification document (an open question shared with probe specification §13)
+2. Whether applying elst (presentation time) to keyframe times is necessary (§5.2). Also, whether an upper bound or summarization format is needed for inputs where enumerating the full sample sequence becomes huge when stss is absent
+3. Whether a means of selecting among multiple audio tracks (--track) is necessary (§7.1)
+4. Whether the silence section's parameters (--threshold / --min-duration) should also be made configurable in analyze (§8)
+5. The future shape of the scene section: the detection algorithm (histogram difference, etc.) and threshold, and the field definitions of the section, to be decided together with the specification of the video decoding infrastructure (§10)
+6. 5.1ch support for the loudness section (inheriting the same constraints as loudness specification §9-2)
+7. Whether another chapter representation format (QuickTime chapters via a text track) should be read together with chpl. v0.1 targets only chpl
+8. Whether the keyframe map should also include frame type (I/P/B) and pixel/packet information such as size
+
+## Change History
+
+- 0.1-draft (2026-12-07): First edition. Drafted as the implementation specification for the new component analyze (material map). The definitions of basic information, silence, and loudness reference existing specifications, and the section availability model (§11) and the audio measurement pipeline (§7) were newly defined

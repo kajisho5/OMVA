@@ -75,6 +75,7 @@ of the same documents are kept under [docs/ja/](docs/ja/).
 - [Probe component specification](docs/probe-spec.md)
 - [Video decode backend contract specification](docs/video-decode-backend-spec.md)
 - [Frame extraction component specification](docs/frame-extract-spec.md)
+- [Analyze component specification](docs/analyze-spec.md)
 
 ## Tests
 

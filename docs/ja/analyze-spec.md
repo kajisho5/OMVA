@@ -1,0 +1,330 @@
+# OMVA analyze 契約仕様
+
+| 項目 | 内容 |
+|---|---|
+| 文書名 | OMVA analyze 契約仕様 |
+| 版 | 0.1-draft（2026-12-07） |
+| 状態 | **ドラフト・未公開**。全体設計 v0.3 §4 の段に属さない横断部品「素材の地図」の最初の実装仕様 |
+| 参照実装 | kajisho5/OMVA の analyze v1（Rust、外部クレートゼロ）。本仕様の記述は起草時点の設計決定と、参照する各部品仕様（probe 0.2 / decode v1 / silence 0.1 / loudness 0.1）の実挙動に基づく |
+| 一次規格・参照仕様への参照 | ISO/IEC 14496-12（ISO BMFF。stss / stts / chpl の構造）、probe 契約仕様（基本情報の定義）、silence 部品仕様（無音区間の定義）、loudness 部品仕様（ラウドネス測定の定義）、decode 部品の実挙動（AAC-LC / MP3 デコードと WAV 書き出しの量子化） |
+
+## 1. この仕様の位置づけ
+
+- analyze は、1回の呼び出しで素材の「地図」を構造化レポートで返す部品である。地図とは、素材の中身を機械が読める形で要約したものであり、利用者（主に AI エージェント）が「素材が何であり、どこに何があるか」を、素材を再生・デコードし直すことなく把握するために使う
+- analyze の契約とは probe と同様、**何を受け付け（入力）、何を返すか（出力）、どう失敗するか（エラー）** の3点の約束を指す。実装方法は契約に含めない。ただし各節の値の導出方法は「同じ入力に同じ地図を返す」ことを保証するために必要な範囲で本仕様が規定する
+- analyze は**再定義をしない**。基本情報は probe 仕様の定義を、無音区間は silence 仕様の定義を、ラウドネス値は loudness 仕様の定義を、そのまま参照する。analyze が新しく定義するのは「節の束ね方」「節の利用可否の表現」「音声測定のパイプライン（§7）」「キーフレーム時刻とチャプターの導出（§5・§6）」だけである
+- analyze は**出力メディアを作らない**。成果物はレポートのみであり、入力ファイルも書き換えない（全体設計 §2.2-8「壊さない」）。レポートをファイルに書く場合（§2.1 の --output）は、そのファイルだけが書き込み対象になる
+- 規範表現: 本仕様で「**なければならない**」「**してはならない**」と書いた規定は適合の必須条件である。「**出力される**」「**省略される**」は適合実装の観測可能な挙動を定義する。「現行の参照実装では〜」と書いた箇所は情報提供であり、規定ではない
+
+## 2. インターフェース
+
+### 2.1 起動形式
+
+```
+analyze [--format <形式>] [--output <レポートパス>] [--overwrite] <ファイル>
+```
+
+- `<形式>` は `json` / `xml` / `csv` のいずれか（大文字小文字を区別する）。省略時は `json`
+- `--format` は複数回指定できる。その場合は**最後の指定**が有効になる
+- `--output` を指定した場合、レポートは標準出力ではなくそのファイルに書かれ、標準出力には何も書かない。`--output` の値として入力ファイルと同一のパスを指定した場合は io_error / output_is_input になる。出力先が既に存在し `--overwrite` が無い場合は io_error / output_exists になる（既存部品の流儀）。これらの検査は処理の実行前に行い、失敗した場合はレポートを作らない
+- `--overwrite` は `--output` が無い場合は無効であり、エラーにもしない
+- 位置引数（ファイルパス）はちょうど1個でなければならない。オプションと位置引数の順序は自由である
+
+### 2.2 引数の構文ミス（usage エラー）
+
+次のいずれかに該当する場合、実装は usage エラーとし、標準エラーに `Usage: analyze [--format json|xml|csv] [--output <path>] [--overwrite] <file>` の1行だけを書いて終了コード **2** で終了しなければならない。構造化エラー（§14）は返さず、標準出力には何も書かない。
+
+1. 位置引数が無い、または2個以上ある
+2. `--format` / `--output` の値が後続引数として与えられていない（引数列の末尾にある）
+3. `--format` の値が `json` / `xml` / `csv` のいずれでもない（空文字列を含む）
+4. `--format` / `--format=` / `--output` / `--output=` / `--overwrite` のいずれでもない、`-` で始まる引数がある（したがって `-` で始まるファイル名は指定できない）
+
+### 2.3 終了コードと出力先
+
+| 状況 | 終了コード | 標準出力 | 標準エラー |
+|---|---|---|---|
+| 成功（--output なし） | 0 | §13 のレポート | 何も書かない |
+| 成功（--output あり） | 0 | 何も書かない（レポートはファイルへ） | 何も書かない |
+| 処理の失敗 | 1 | 何も書かない | §14 の構造化エラー（JSON 1行） |
+| 引数の構文ミス | 2 | 何も書かない | usage の1行 |
+
+### 2.4 決定性と環境非依存
+
+- 同一のファイル内容に対しては、常にバイト単位で同一のレポートを返さなければならない。レポートにはファイルパス・時刻・乱数を含めない（ただし §13 の `input.path` は呼び出し側が渡したパス文字列そのものであり、既存部品の流儀として含める。パスの表記が違えばレポートも変わるが、ファイル内容が同じでパスも同じなら同一である）
+- 外部プロセスを起動しない。デコード・測定は全て自前実装で行う
+
+## 3. 入力と形式判定
+
+- 受け付ける入力は **ISO BMFF（MP4 / MOV / M4A 等）、MP3、WAV** の3形式である
+- 形式の判定手順は probe 仕様 §3 と同一とする（WAV → ID3 → ボックス走査 → フレーム同期の順）。判定できない入力は unsupported_format / unsupported_format の全体エラーになる
+- 判定に成功した入力については、まず基本情報（§4）を導出する。基本情報の導出が全体エラーになる入力（moov が無い、ボックス構造の破損等）は、そのエラーが analyze 全体のエラーになる
+
+## 4. 基本情報節（info）
+
+- レポートの `info` 節は、probe 仕様 §5（ISO BMFF）/ §6（MP3）/ §7（WAV）で定義される `streams` と `format` を、そのままの構造・値・表記で含む。再定義はしない
+- フィールドの省略規則、数値の表記と丸め（probe 仕様 §8.4）も probe 仕様に従う
+- `info` 節は成功時には常に出力される。節の `status` は持たない（基本情報が取れない場合は §3 のとおり全体エラーになるため）
+
+## 5. キーフレーム地図節（keyframes）
+
+### 5.1 対象
+
+- 対象は ISO BMFF 入力の、probe の codec_type が `video` である各トラックである。MP3 / WAV 入力、および映像トラックを持たない ISO BMFF 入力では、`tracks` は空の配列になる（エラーにはしない）
+- `tracks` の要素は、対象トラックの出現順（streams の index の昇順）に並ぶ
+
+### 5.2 導出の定義
+
+記号: 対象トラックについて、`stts` のエントリ列を (count_k, delta_k)（k = 0, 1, 2, ...）とし、サンプル番号は **1 始まり**とする。サンプル i の開始時刻（メディアタイムライン上）は次のとおり定義する。
+
+- サンプル i の開始位置（タイムスケール単位）P(i) = 「サンプル 1 から i−1 までのデルタの合計」。すなわち、エントリ列を展開したときの、サンプル i の直前までの delta の累積である。P(1) = 0
+- サンプル i の開始時刻 T(i) = P(i) / mdhd_timescale（秒）。mdhd_timescale は対象トラックの mdhd の timescale である。timescale が 0 の場合は時刻を導出できず、そのトラックは §5.3 の unavailable になる
+- キーフレームのサンプル番号集合 S は次のとおり定める:
+  - `stss` ボックスがある場合: stss のエントリ列（1 始まりのサンプル番号）が S である。エントリ数が 0 の場合は S は空集合である
+  - `stss` ボックスが無い場合: ISO BMFF の定義により全サンプルが同期サンプルであるため、S は全サンプル（1 から総サンプル数まで）である
+- 報告する時刻列は、S の要素のうち **1 ≤ i ≤ 総サンプル数** を満たすものについて T(i) を求め、サンプル番号の昇順に並べたものである。範囲外の stss エントリは無視する（エラーにしない。probe 仕様 §5.2 の「失敗しても継続する」流儀に倣う）
+- 総サンプル数は stts の count の合計である。stts が無い、または宣言されたエントリがボックス範囲内に収まらない場合は、そのトラックは §5.3 の unavailable になる
+- **elst（編集リスト）は適用しない**。報告する時刻はメディアタイムライン上の位置であり、提示時刻への変換は v0.1 の範囲外とする（未決事項 §17-2）
+- 時刻の表記は小数第6位まで（probe 仕様 §8.4 の duration の表記と同一）
+
+### 5.3 トラック要素の形
+
+- 導出できたトラック: `{ "stream_index": <streams の index>, "count": <時刻列の長さ>, "times": [<秒>, ...] }`
+- 導出できなかったトラック（§5.2 の timescale 0 / stts 異常）: `{ "stream_index": <index>, "status": "unavailable", "code": <§14 のコード>, "message": <人間向けの説明> }`。この場合も節全体は `status: "ok"` のままとし、他のトラックの地図は返す（黙ってトラックを欠かさない）
+- 節自体は常に `status: "ok"` を持ち、`tracks` を含む
+
+## 6. チャプター節（chapters）
+
+### 6.1 所在と読み方
+
+- チャプターは ISO BMFF の `chpl` ボックスから読む。探索順序は: (1) `moov` の直下の `chpl`、(2) `moov` の直下の `udta` の直下の `chpl`。最初に見つかったものだけを使う
+- MP3 / WAV 入力、および chpl が無い ISO BMFF 入力では、チャプターは空の一覧になる（エラーにはしない）
+- chpl ボックスの内容の読み方（オフセットはボックス内容の先頭から）:
+  - バイト 0 がバージョンである。**バージョンが 1 でない chpl は無視し、チャプターが無いものとして扱う**
+  - オフセット 4〜7 は予約領域であり、読まない
+  - オフセット 8 の u8 がチャプター数 N である
+  - オフセット 9 から、各チャプターは「開始時刻（u64、ビッグエンディアン。単位は **100 ナノ秒**）＋タイトル長（u8）＋タイトル（タイトル長バイト、UTF-8）」の繰り返しである
+  - 宣言された N 件分がボックス範囲内に収まらない場合は、chpl は壊れているものとして §6.3 の unavailable になる
+  - タイトルが UTF-8 として不正な場合は、置換文字（U+FFFD）で置き換える（probe 仕様の fourcc 文字列化の流儀）
+
+### 6.2 フィールドの導出
+
+- チャプターは chpl 内の出現順に並べ、`index` は 0 始まりの連番とする（開始時刻で並べ替えない）
+- `start` = 開始時刻（100ns 単位）/ 10,000,000（秒）
+- `end` = 次のチャプターの `start`。最後のチャプターについては、info.format.duration が定義されていればその値、定義されていなければ省略する（null は返さない）
+- `title` = タイトル文字列。タイトル長が 0 の場合は空文字列である
+- 時刻の表記は小数第6位まで
+
+### 6.3 節の形
+
+- 正常な場合: `{ "status": "ok", "chapters": [ { "index": 0, "start": 0.000000, "end": 5.000000, "title": "..." }, ... ] }`
+- chpl が壊れている場合: `{ "status": "unavailable", "code": "truncated", "message": "..." }` とし、`chapters` は含めない
+
+## 7. 音声測定のパイプライン
+
+無音節（§8）とラウドネス節（§9）は、共通の「測定対象サンプル列」に対して計算する。本節はそのサンプル列の導出を定義する。目的は、analyze の測定値が独立部品 silence / loudness の出力と一致することであり、そのために analyze は独立部品の連鎖（decode → WAV → silence / loudness）と**同じサンプル**を測定する。
+
+### 7.1 測定対象トラックの選択
+
+- 測定対象は、info.streams のうち codec_type が `audio` である**最初の**ストリーム（index が最小のもの）とする。複数音声トラックから任意のものを選ぶ手段は v0.1 では提供しない（未決事項 §17-3）
+- 音声ストリームが1つも無い入力では、無音節とラウドネス節はともに §11 の unavailable（code: `no_audio_track`）になる
+- WAV / MP3 入力の streams は常に音声1つであり、それが測定対象になる
+
+### 7.2 形式ごとのサンプル導出
+
+- **WAV**: loudness / silence が WAV から読むのと同じ規則でサンプルを読む。受け付ける PCM 形式は pcm_s16le / pcm_s24le / pcm_s32le / pcm_u8（probe が WAV で返す codec_name の範囲）とし、正規化は符号付き n ビット整数は v = 生値 / 2^(n-1)、pcm_u8 は v = (生値 − 128) / 128 とする。float WAV、その他の形式は測定不能（§11）とする
+- **MP3**: decode 部品の MP3 デコーダ（decode v2）と同一のデコードを行い、提示サンプル列（ギャップレス補正後）を得る
+- **ISO BMFF**: 測定対象トラックの codec_name が `aac` の場合に限り、decode 部品の AAC-LC デコーダ（decode v1）と同一のデコードを行い、提示サンプル列（priming 除去後）を得る。aac 以外の音声コーデックは測定不能（§11、code: `unsupported_codec`）とする
+- **デコード結果の量子化（重要）**: MP3 / AAC のデコード結果（f32 のサンプル値 x）は、測定に先立ち、decode 部品が WAV に書き出すときと同一の量子化を経なければならない。すなわち、各サンプルについて「x を [−1.0, 1.0] にクランプし、32767.0 を掛け、四捨五入（f32 の round、0.5 は絶対値が増える向き）して i16 化し、v = i16値 / 32768.0 とする」。これにより、analyze の測定サンプルは「decode の出力 WAV を silence / loudness に渡したときのサンプル」とビット単位で同一になる
+- 測定サンプルのチャンネル数・サンプルレートは、WAV では fmt の宣言値、デコードではデコーダの出力（AAC は AudioSpecificConfig の値、MP3 はフレームヘッダの値）とする
+
+### 7.3 測定の適用範囲
+
+- チャンネル数が 1 または 2 の場合に限り測定を行う。0 または 3 以上の場合は測定不能（§11、code: `unsupported_format`）とする（silence / loudness v0.1 の範囲と同一）
+- デコードが途中で失敗した場合（ビットストリームの破損等）は、測定不能とし、その失敗の category / code を節側に保持する（§11）。部分的にデコードできたサンプルだけで測定してはならない
+
+## 8. 無音節（silence）
+
+- 無音区間の定義は **silence 部品仕様 §2 を正とする**（無音フレームの判定、区間の定義、最小サンプル数 M = ceil(D × sample_rate) を含む）。本仕様では再定義しない
+- パラメータは silence の既定値に固定する: 閾値 T = −60 dBFS、最小継続時間 D = 2.0 秒。パラメータを変える手段は v0.1 では提供しない（未決事項 §17-4）。使ったパラメータは節内に併記し、結果だけから実行条件を再現できるようにする（silence 仕様 §8-5 の自己記述性）
+- 節の内容は silence 部品のレポートのうち input を除く部分（parameters / segments / summary）と、測定対象の stream_index、および §7 で得たサンプル数・サンプルレート・チャンネル数を含む。フィールドの定義と表記（peak_dbfs は小数第2位、秒は小数第6位、threshold_amplitude は小数第6位）は silence 仕様 §6 に従う
+- 測定できなかった場合は §11 の unavailable になる
+
+## 9. ラウドネス節（loudness）
+
+- 測定項目と定義は **loudness 部品仕様 §2 を正とする**（Integrated Loudness / True Peak / Sample Peak / LRA / Momentary・Short-term の最大値）。測定のみを行い、正規化はしない。本仕様では再定義しない
+- 節の内容は loudness 部品の測定モードの measurement と同一のフィールド集合とし、表記（Integrated / True Peak / Sample Peak / Momentary / Short-term は小数第2位、LRA は小数第1位）も loudness の流儀に従う。測定不能な入力（全サンプルが 0、等）では loudness と同様に各値は null となり、理由が `note` に併記される。これは unavailable ではなく、測定が成立した結果としての null である（§11.2）
+- 測定できなかった場合は §11 の unavailable になる
+
+## 10. シーン節（scenes）
+
+- シーン検出（場面転換点の検出）は映像の画素デコードを前提とし、映像デコード基盤に依存する**将来節**である
+- v0.1 では、シーン節は入力の内容によらず常に次の形で出力されなければならない:
+
+```json
+"scenes": { "status": "unavailable", "code": "requires_video_decode", "message": "scene detection requires the video decode foundation, which is not part of analyze v1" }
+```
+
+- **黙って節を欠かしてはならない**。映像トラックの有無にかかわらず（音声のみの入力でも）節は常に出力する。将来、映像デコード基盤が入りシーン検出が実装された版では、この節の形が拡張される（§17-5）
+
+## 11. 節の利用可否モデル
+
+### 11.1 status の意味
+
+- レポートの各節（info を除く）は `status` フィールドを持ち、値は `ok` または `unavailable` のいずれかである
+- `unavailable` の節は、必ず `code`（§14 の分類体系のコード）と `message`（人間向けの説明）を伴う。その節の測定値フィールドは含めない
+- 1つの節が unavailable であっても、他の節は可能な限り導出して返す。**節の失敗を全体の失敗にしてはならない**。全体エラーになるのは §3（形式判定・基本情報の導出の失敗）と §12（検証の不一致）だけである
+
+### 11.2 unavailable になる条件（音声系の節）
+
+無音節とラウドネス節は、次の場合に unavailable になる。両節は同じサンプル列に依存するため、原則として同時に unavailable になる:
+
+| 条件 | code |
+|---|---|
+| 音声ストリームが無い | no_audio_track |
+| 音声コーデックが aac でない（ISO BMFF） | unsupported_codec |
+| WAV が対応 PCM 形式の範囲外（float を含む） | unsupported_format |
+| チャンネル数が 0 または 3 以上 | unsupported_format |
+| デコードが失敗した | その失敗の code（例: invalid_bitstream） |
+
+- ただし §9 のとおり、全サンプルが 0 の入力で Integrated が測れないことは unavailable ではない（測定は成立し、値が null になる）
+
+## 12. 検証設計（共通フロー: 入口 probe → 実行 → 内部再測定で突合）
+
+analyze は出力メディアを作らないため、検証の対象は「地図そのもの」である。各節の導出を独立した第2の方法で再導出し、突合してから報告する（silence 仕様 §5.2 の流儀）。
+
+- 次を `checks`（name / expected / actual / ok）として突合する。形式は既存部品と同一とする:
+  - `audio_sample_count`（音声測定を行った場合のみ）: expected = サンプル源が申告するチャンネルあたりの提示サンプル数、actual = 測定に実際に渡したチャンネルあたりのサンプル数。ok は完全一致。申告値の定義は形式ごとに次のとおり: WAV は data チャンクのフレーム数（data サイズ / block_align）。AAC は「デコードしたフレーム数 × 1024 − priming 除去数」（decode 部品の提示サンプル数の定義と同一）。MP3 はデコーダが報告する総サンプル数（ギャップレス補正後）
+  - `silence_segments_rescan`（無音節が ok の場合のみ）: expected = 第1走査の区間列、actual = ブロック単位の集計による第2走査の区間列。ok は区間列（開始・終了サンプルの列）の完全一致
+  - `keyframes_rescan`（映像トラックが1つ以上ある場合のみ）: expected = 第1の導出によるキーフレーム時刻列、actual = stss / stts を独立に再読して再導出した時刻列。ok は全トラック分の完全一致
+- 全 check が ok のときのみ `verified: true` として成功を返す。1つでも不一致なら、レポートを返さず `verification_failed / mismatch` で失敗を返す（silence 仕様 §5.2 の読み替え: 検証に失敗したレポートは返さない）
+- 上記の check が1つも作られない入力（音声が無く映像も無い ISO BMFF 等）では、checks は空の配列となり、verified は true とする
+
+## 13. 出力（レポート形式）
+
+### 13.1 全体構造
+
+レポートは次の節からなる。出力順序はこの順序で固定する。
+
+1. `input`: `{ "path": <呼び出し側が渡したパス文字列> }`
+2. `info`: `{ "streams": [...], "format": {...} }`（§4）
+3. `keyframes`: §5 の節
+4. `chapters`: §6 の節
+5. `silence`: §8 の節
+6. `loudness`: §9 の節
+7. `scenes`: §10 の節
+8. `verified` と `checks`: §12
+
+### 13.2 JSON
+
+- インデントは空白2つ。末尾に改行（LF）を付ける。文字列のエスケープは probe 仕様 §8.3 の JSON の規則と同一とする
+- 数値の表記: 秒（duration 系）は小数第6位まで固定。ラウドネス系は §9 の桁数。整数はそのまま。値が取得できないフィールドは**省略する**（null は返さない）が、loudness の測定値フィールド（§9）は loudness の流儀により null を返すことがある
+- 骨格:
+
+```json
+{
+  "input": { "path": "..." },
+  "info": {
+    "streams": [ { "index": 0, "codec_name": "h264", "codec_type": "video" } ],
+    "format": { "format_name": "mov,mp4,m4a,3gp,3g2,mj2", "size": 123456 }
+  },
+  "keyframes": { "status": "ok", "tracks": [ { "stream_index": 0, "count": 4, "times": [0.000000, 3.000000, 6.000000, 9.000000] } ] },
+  "chapters": { "status": "ok", "chapters": [ { "index": 0, "start": 0.000000, "end": 5.000000, "title": "Opening" } ] },
+  "silence": { "status": "ok", "stream_index": 1, "sample_rate": 48000, "channels": 2, "samples": 480000,
+    "parameters": { "threshold_db": -60.0, "threshold_amplitude": 0.001000, "min_duration": 2.0, "min_samples": 96000 },
+    "segments": [ { "start_sample": 48000, "end_sample": 168000, "start": 1.000000, "end": 3.500000, "duration": 2.500000, "peak_dbfs": null } ],
+    "summary": { "segment_count": 1, "total_silent_samples": 120000, "total_silent_duration": 2.500000, "silent_ratio": 0.500000 } },
+  "loudness": { "status": "ok", "stream_index": 1,
+    "measurement": { "integrated_lufs": -23.04, "true_peak_dbtp": -1.20, "sample_peak_dbfs": -1.31, "lra_lu": 6.2, "momentary_max_lufs": -10.11, "shortterm_max_lufs": -12.34 } },
+  "scenes": { "status": "unavailable", "code": "requires_video_decode", "message": "scene detection requires the video decode foundation, which is not part of analyze v1" },
+  "verified": true,
+  "checks": [ { "name": "audio_sample_count", "expected": "480000", "actual": "480000", "ok": true } ]
+}
+```
+
+### 13.3 XML
+
+- 1行目に `<?xml version="1.0" encoding="UTF-8"?>` を出す。末尾に改行（LF）を付ける
+- ルート要素は `analyze` とする。節は要素で表し、スカラー値は属性、繰り返し要素（stream / track / chapter / segment / check）は子要素で表す（silence / loudness の流儀）。unavailable の節は `<scenes status="unavailable" code="..." message="..."/>` のように属性のみで表す
+- 属性値のエスケープは probe 仕様 §8.3 の XML の規則と同一とする
+
+### 13.4 CSV
+
+- ヘッダ行は付けない（probe 仕様 §11.5 の決定に従う）。行の末尾は LF
+- 行の種類と列順は固定である:
+  - `input, path`
+  - info の stream 行と format 行: probe 仕様 §8.3 の CSV の列順と同一（行の先頭が `stream` / `format`）
+  - `keyframe, stream_index, ordinal, time`（キーフレーム1件につき1行。ordinal は 0 始まり）
+  - `chapter, index, start, end, title`（end が省略される場合は空欄）
+  - `silence_parameters, stream_index, sample_rate, channels, samples, threshold_db, threshold_amplitude, min_duration, min_samples`（無音節が ok の場合のみ）
+  - `segment, start_sample, end_sample, start, end, duration, peak_dbfs`（区間ごとに1行。peak_dbfs が null の場合は空欄）
+  - `silence_summary, segment_count, total_silent_samples, total_silent_duration, silent_ratio`（無音節が ok の場合のみ）
+  - `loudness, stream_index, integrated_lufs, true_peak_dbtp, sample_peak_dbfs, lra_lu, momentary_max_lufs, shortterm_max_lufs`（ラウドネス節が ok の場合のみ。null の値は空欄）
+  - `unavailable, section, code, message`（unavailable の節ごとに1行。section は `chapters` / `silence` / `loudness` / `scenes` のいずれか。キーフレームのトラック単位の unavailable は `unavailable, keyframes[<stream_index>], code, message` とする）
+  - `check, name, expected, actual, ok`
+  - `verified, true|false`
+- 値の引用規則は probe 仕様 §8.3 の CSV の規則と同一とする
+
+## 14. エラー分類
+
+失敗は標準エラーに、既存部品と同一の形の JSON を1行（末尾に改行）で返す（--format の値によらず常に JSON）:
+
+```
+{"error":{"code":"<コード>","category":"<カテゴリ>","message":"<人間向けの説明>"}}
+```
+
+- 契約に含まれるのは **category、code、終了コード** である。message の文面は契約に含まれない
+- analyze が全体エラーとして返すのは以下に限る:
+
+| category | code | 発生条件 |
+|---|---|---|
+| io_error | file_not_found | 指定されたパスが存在せず、読み取りが「存在しない」で失敗する |
+| io_error | io_error | それ以外の読み取り失敗（ディレクトリを指定した場合、権限が無い場合を含む） |
+| io_error | output_exists | --output の出力先が既にあり --overwrite が無い |
+| io_error | output_is_input | --output の出力先が入力と同一 |
+| unsupported_format | unsupported_format | §3 の判定手順で、いずれの形式にも該当しない |
+| corrupt_file | （probe 仕様 §9 の各コード） | 基本情報の導出（§4）が全体エラーになる場合、そのエラーをそのまま返す |
+| verification_failed | mismatch | §12 の突合の不一致 |
+| verification_failed | probe_unavailable | §12 の再導出が実行できなかった場合 |
+
+- 節の中でだけ現れるコード（no_audio_track / unsupported_codec / requires_video_decode 等）は全体エラーにはならず、§11 の unavailable の `code` として現れる。分類体系そのものは既存部品と共通であり、本仕様で新規に定義するコードは `requires_video_decode`（カテゴリとしては unsupported_format に属するが、全体エラーとしては使わない）のみである
+
+## 15. ffmpeg より良い点
+
+原則6（全体設計 §2.1-6）の申告。ffmpeg / ffprobe で同じ情報を得ようとすると、複数コマンドの組み合わせとテキスト解析が必要になる:
+
+1. **1回の呼び出しで地図が揃う**: 基本情報（ffprobe）、キーフレーム時刻（ffprobe の packet 走査）、チャプター（ffprobe）、無音区間（ffmpeg silencedetect の stderr テキスト）、ラウドネス（ffmpeg loudnorm / ebur128 の stderr テキスト）を、別々のコマンドとログ解析なしに、1つの構造化レポートで返す
+2. **節の欠落を黙らない**: 得られない情報は節ごと・トラックごとに `unavailable` と理由コードで明示する。ffmpeg 系は「出力に現れない」ことが「無い」ことと「失敗した」ことの区別をつけない
+3. **境界がサンプル単位で正確**: 無音区間の境界は silence の定義によりサンプル添字が正であり、analyze でも同じ値が返る（silencedetect の秒表示のずれは silence 仕様 §8 に実測がある）
+4. **検証内蔵**: 地図の各節は独立した再導出と突合してから返され、`verified` と `checks` が同梱される。ffmpeg 系に相当する仕組みはない
+5. **測定値の突合可能性**: 音声測定は独立部品（silence / loudness）と同一のサンプル・同一の定義で計算されるため、analyze の値と独立部品の値を機械的に突合できる
+
+## 16. 適合性テスト（検証可能性）
+
+| 規定 | 検証の観点 | 方法 |
+|---|---|---|
+| §2.2 usage エラー | 各条件で終了コード 2、usage 1行のみ、構造化エラーが無いこと | 再現 |
+| §2.4 決定性 | 同一入力を2回実行し、レポートがバイト単位で一致すること | フィクスチャ突合 |
+| §4 基本情報 | info 節が probe の出力（streams / format）と一致すること | フィクスチャ突合 |
+| §5 キーフレーム | 既知の GOP 構造で作ったフィクスチャで、時刻列が stss / stts から手計算した値と一致すること。stss 無しでは全サンプル時刻になること | 定義ベース |
+| §6 チャプター | chpl を持つフィクスチャで start / end / title が一致すること。バージョン 1 以外は無視されること | 定義ベース |
+| §7 パイプライン | MP4 / MP3 入力で、analyze の無音区間が「decode の出力 WAV に対する silence の出力」とサンプル単位で一致し、ラウドネス値が「同じ WAV に対する loudness の出力」と一致すること（丸め後の表記まで同一） | フィクスチャ突合 |
+| §8・§9 定義参照 | WAV 入力で、analyze の無音区間・ラウドネス値が独立部品の出力と一致すること | フィクスチャ突合 |
+| §10 シーン節 | どの入力でも scenes が unavailable（requires_video_decode）で常に出力されること | 再現 |
+| §11 利用可否 | 音声の無い MP4 で silence / loudness が no_audio_track の unavailable になり、他の節が返ること。aac 以外の音声では unsupported_codec になること | 再現 |
+| §12 検証 | checks の各項目が ok で verified が true になること | フィクスチャ突合 |
+| §14 エラー | 存在しないパス → file_not_found、非メディア → unsupported_format、--output の既存ファイル → output_exists 等 | 再現 |
+
+## 17. 未決事項
+
+1. 仕様文書のライセンスとガバナンス（probe 仕様 §13 と共通の未決）
+2. キーフレーム時刻への elst（提示時刻）適用の要否（§5.2）。および stss が無い場合の全サンプル列挙が巨大になる入力での上限・要約形式の要否
+3. 複数音声トラックの選択手段（--track）の要否（§7.1）
+4. 無音節のパラメータ（--threshold / --min-duration）を analyze でも変えられるようにするか（§8）
+5. シーン節の将来の形: 検出アルゴリズム（ヒストグラム差分等）と閾値、節のフィールド定義は映像デコード基盤の仕様と合わせて決める（§10）
+6. ラウドネス節の 5.1ch 対応（loudness 仕様 §9-2 と同じ制約を引き継ぐ）
+7. チャプターのもう1つの表現形式（テキストトラックによる QuickTime チャプター）を chpl と併せて読むか。v0.1 は chpl のみを対象とする
+8. キーフレーム地図にフレーム種別（I/P/B）やサイズ等の画素・パケット情報を併記するか
+
+## 変更履歴
+
+- 0.1-draft（2026-12-07）: 初版。新部品 analyze（素材の地図）の実装仕様として起草。基本情報・無音・ラウドネスの定義は既存仕様を参照し、節の利用可否モデル（§11）と音声測定パイプライン（§7）を新規に定義した

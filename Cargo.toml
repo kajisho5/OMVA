@@ -35,3 +35,7 @@ path = "src/loudness.rs"
 [[bin]]
 name = "silence"
 path = "src/silence.rs"
+
+[[bin]]
+name = "analyze"
+path = "src/analyze.rs"
