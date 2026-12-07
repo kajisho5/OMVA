@@ -37,5 +37,9 @@ name = "silence"
 path = "src/silence.rs"
 
 [[bin]]
+name = "frame"
+path = "src/frame.rs"
+
+[[bin]]
 name = "analyze"
 path = "src/analyze.rs"
