@@ -15,6 +15,7 @@ struct PErr {
     code: String,
     category: String,
     message: String,
+    details: Option<String>,
 }
 
 impl PErr {
@@ -23,6 +24,16 @@ impl PErr {
             code: code.to_string(),
             category: category.to_string(),
             message: message.into(),
+            details: None,
+        }
+    }
+
+    fn with_details(category: &str, code: &str, message: impl Into<String>, details: String) -> Self {
+        PErr {
+            code: code.to_string(),
+            category: category.to_string(),
+            message: message.into(),
+            details: Some(details),
         }
     }
 }
@@ -54,12 +65,562 @@ fn io_err(e: &std::io::Error, path: &str) -> PErr {
 }
 
 fn err_json(e: &PErr) -> String {
-    format!(
-        "{{\"error\":{{\"code\":\"{}\",\"category\":\"{}\",\"message\":\"{}\"}}}}",
-        json_escape(&e.code),
-        json_escape(&e.category),
-        json_escape(&e.message)
-    )
+    match &e.details {
+        Some(det) => format!(
+            "{{\"error\":{{\"code\":\"{}\",\"category\":\"{}\",\"message\":\"{}\",\"details\":{}}}}}",
+            json_escape(&e.code), json_escape(&e.category), json_escape(&e.message), det
+        ),
+        None => format!(
+            "{{\"error\":{{\"code\":\"{}\",\"category\":\"{}\",\"message\":\"{}\"}}}}",
+            json_escape(&e.code), json_escape(&e.category), json_escape(&e.message)
+        ),
+    }
+}
+
+// ===================== Fast single-pass verification support =====================
+
+struct SampleDigester {
+    h1: u64,
+    h2: u64,
+    samples: u64,
+    bytes: u64,
+    framed_len: u64,
+    staging: [u8; 8],
+    staging_len: usize,
+}
+
+impl SampleDigester {
+    const PRIME: u64 = 0x100000001b3;
+
+    fn new() -> Self {
+        SampleDigester {
+            h1: 0xcbf29ce484222325,
+            h2: 0x84222325cbf29ce4,
+            samples: 0,
+            bytes: 0,
+            framed_len: 0,
+            staging: [0u8; 8],
+            staging_len: 0,
+        }
+    }
+
+    fn mix(&mut self, w: u64) {
+        self.h1 = (self.h1 ^ w).wrapping_mul(Self::PRIME);
+        let w2 = w.rotate_left(23) ^ 0x9e3779b97f4a7c15;
+        self.h2 = (self.h2 ^ w2).wrapping_mul(0xff51afd7ed558ccd);
+    }
+
+    fn update(&mut self, data: &[u8]) {
+        self.framed_len += data.len() as u64;
+        let mut idx = 0;
+        while idx < data.len() {
+            let take = (8 - self.staging_len).min(data.len() - idx);
+            self.staging[self.staging_len..self.staging_len + take]
+                .copy_from_slice(&data[idx..idx + take]);
+            self.staging_len += take;
+            idx += take;
+            if self.staging_len == 8 {
+                let w = u64::from_le_bytes(self.staging);
+                self.mix(w);
+                self.staging_len = 0;
+            }
+        }
+    }
+
+    fn add_sample(&mut self, bytes: &[u8]) {
+        self.samples += 1;
+        self.bytes += bytes.len() as u64;
+        self.update(&(bytes.len() as u32).to_be_bytes());
+        self.update(bytes);
+    }
+
+    fn samples(&self) -> u64 {
+        self.samples
+    }
+
+    fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    fn finish(mut self) -> (String, u64, u64) {
+        let tail_len = self.staging_len as u64;
+        let mut tail = [0u8; 8];
+        tail[..self.staging_len].copy_from_slice(&self.staging[..self.staging_len]);
+        let mut w = u64::from_le_bytes(tail);
+        w ^= (self.framed_len << 8) | tail_len;
+        self.mix(w);
+
+        self.h1 = (self.h1 ^ self.framed_len).wrapping_mul(Self::PRIME);
+        self.h2 = (self.h2 ^ self.framed_len).wrapping_mul(0xff51afd7ed558ccd);
+
+        let hex = format!("{:016x}{:016x}", self.h1, self.h2);
+        (hex, self.samples, self.bytes)
+    }
+}
+
+fn ru16(d: &[u8], p: usize) -> R<u16> {
+    if p + 2 > d.len() {
+        return Err(corrupt("truncated", "u16 read out of bounds"));
+    }
+    Ok(u16::from_be_bytes([d[p], d[p + 1]]))
+}
+
+fn parse_time_header(d: &[u8], cs: usize, ce: usize) -> R<(u64, u64)> {
+    if cs >= ce { return Err(corrupt("truncated", "header too small")); }
+    let version = d[cs];
+    if version == 1 {
+        if cs + 32 > ce { return Err(corrupt("truncated", "v1 time header truncated")); }
+        let ts = ru32(d, cs + 20)? as u64;
+        let dur = ru64(d, cs + 24)?;
+        Ok((ts, dur))
+    } else {
+        if cs + 20 > ce { return Err(corrupt("truncated", "v0 time header truncated")); }
+        let ts = ru32(d, cs + 12)? as u64;
+        let dur = ru32(d, cs + 16)? as u64;
+        Ok((ts, dur))
+    }
+}
+fn parse_elst(d: &[u8], cs: usize, ce: usize) -> R<u64> {
+    if cs + 8 > ce { return Err(corrupt("truncated", "elst truncated")); }
+    let version = d[cs];
+    let count = ru32(d, cs + 4)?;
+    let mut pos = cs + 8;
+    let mut total: u64 = 0;
+    for _ in 0..count {
+        if version == 1 {
+            if pos + 20 > ce { return Err(corrupt("truncated", "elst entries truncated")); }
+            let seg_dur = ru64(d, pos)?;
+            let media_time = ru64(d, pos + 8)? as i64;
+            if media_time >= 0 { total += seg_dur; }
+            pos += 20;
+        } else {
+            if pos + 12 > ce { return Err(corrupt("truncated", "elst entries truncated")); }
+            let seg_dur = ru32(d, pos)? as u64;
+            let media_time = ru32(d, pos + 4)? as i32;
+            if media_time >= 0 { total += seg_dur; }
+            pos += 12;
+        }
+    }
+    Ok(total)
+}
+fn parse_tkhd(d: &[u8], cs: usize, ce: usize) -> R<(u32, u32)> {
+    if cs >= ce { return Err(corrupt("truncated", "tkhd too small")); }
+    let version = d[cs];
+    let width_off = if version == 1 { 88 } else { 76 };
+    if cs + width_off + 8 > ce { return Err(corrupt("truncated", "tkhd truncated")); }
+    let w = ru32(d, cs + width_off)? >> 16;
+    let h = ru32(d, cs + width_off + 4)? >> 16;
+    Ok((w, h))
+}
+fn parse_video_entry_dims(d: &[u8], es: usize, ee: usize) -> Option<(u32, u32)> {
+    if es + 36 > ee { return None; }
+    let w = ru16(d, es + 32).ok()? as u32;
+    let h = ru16(d, es + 34).ok()? as u32;
+    Some((w, h))
+}
+fn parse_audio_entry(d: &[u8], es: usize, ee: usize) -> Option<(u32, u32)> {
+    let version = ru16(d, es + 16).ok()?;
+    if version == 2 {
+        if es + 54 > ee { return None; }
+        let bytes: [u8; 8] = d[es + 42..es + 50].try_into().ok()?;
+        let rate = f64::from_be_bytes(bytes);
+        if !(rate > 0.0) || rate > u32::MAX as f64 { return None; }
+        let ch = ru32(d, es + 50).ok()?;
+        Some((ch, rate as u32))
+    } else {
+        if es + 36 > ee { return None; }
+        let ch = ru16(d, es + 24).ok()? as u32;
+        let sr = ru32(d, es + 32).ok()? >> 16;
+        Some((ch, sr))
+    }
+}
+
+fn read_stss_list(d: &[u8], cs: usize, ce: usize) -> R<Vec<u32>> {
+    if cs + 8 > ce { return Err(corrupt("truncated", "stss truncated")); }
+    let count = ru32(d, cs + 4)?;
+    let mut out = Vec::with_capacity(count as usize);
+    let mut pos = cs + 8;
+    for _ in 0..count {
+        if pos + 4 > ce { return Err(corrupt("truncated", "stss entries truncated")); }
+        out.push(ru32(d, pos)?);
+        pos += 4;
+    }
+    Ok(out)
+}
+
+fn stts_duration_units(d: &[u8], cs: usize, ce: usize) -> Option<u64> {
+    if cs + 8 > ce { return None; }
+    let count = ru32(d, cs + 4).ok()?;
+    let mut pos = cs + 8;
+    let mut total: u64 = 0;
+    for _ in 0..count {
+        if pos + 8 > ce { return None; }
+        let c = ru32(d, pos).ok()? as u64;
+        let delta = ru32(d, pos + 4).ok()? as u64;
+        total = total.checked_add(c.checked_mul(delta)?)?;
+        pos += 8;
+    }
+    Some(total)
+}
+
+struct LightTrack {
+    sizes: Vec<u32>,
+    stss: Option<Vec<u32>>,
+}
+
+struct LightOutput {
+    doc: ProbeDoc,
+    tracks: Vec<LightTrack>,
+    faststart: bool,
+    mdat_payload_bytes: u64,
+    file_size: u64,
+}
+
+fn inspect_output_light(path: &str) -> R<LightOutput> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let file_size = fs::metadata(path).map_err(|e| io_err(&e, path))?.len();
+    let mut f = fs::File::open(path).map_err(|e| io_err(&e, path))?;
+
+    let mut pos: u64 = 0;
+    let mut moov_start: Option<u64> = None;
+    let mut moov_size: Option<u64> = None;
+    let mut first_mdat_start: Option<u64> = None;
+    let mut mdat_payload_bytes: u64 = 0;
+
+    while pos < file_size {
+        if pos + 8 > file_size {
+            return Err(corrupt("truncated", "box runs past end of file"));
+        }
+        f.seek(SeekFrom::Start(pos)).map_err(|e| io_err(&e, path))?;
+        let mut hdr = [0u8; 8];
+        f.read_exact(&mut hdr).map_err(|e| io_err(&e, path))?;
+        let size32 = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+        let typ: [u8; 4] = [hdr[4], hdr[5], hdr[6], hdr[7]];
+        let (header_size, box_size): (u64, u64) = if size32 == 1 {
+            if pos + 16 > file_size {
+                return Err(corrupt("truncated", "box runs past end of file"));
+            }
+            let mut ext = [0u8; 8];
+            f.read_exact(&mut ext).map_err(|e| io_err(&e, path))?;
+            let large = u64::from_be_bytes(ext);
+            (16u64, large)
+        } else if size32 == 0 {
+            (8u64, file_size - pos)
+        } else {
+            (8u64, size32 as u64)
+        };
+
+        if box_size < header_size || pos + box_size > file_size {
+            return Err(corrupt("truncated", "box runs past end of file"));
+        }
+
+        if &typ == b"moov" && moov_start.is_none() {
+            moov_start = Some(pos);
+            moov_size = Some(box_size);
+        }
+        if &typ == b"mdat" {
+            if first_mdat_start.is_none() {
+                first_mdat_start = Some(pos);
+            }
+            mdat_payload_bytes += box_size - header_size;
+        }
+
+        pos += box_size;
+    }
+
+    if pos != file_size {
+        return Err(corrupt("truncated", "box runs past end of file"));
+    }
+
+    let moov_start = moov_start.ok_or_else(|| corrupt("missing_required_box", "moov box not found"))?;
+    let moov_size = moov_size.unwrap();
+    if moov_size > 1024u64 * 1024 * 1024 {
+        return Err(corrupt("truncated", "moov box too large"));
+    }
+
+    let faststart = match first_mdat_start {
+        Some(mdat_pos) => moov_start < mdat_pos,
+        None => false,
+    };
+
+    f.seek(SeekFrom::Start(moov_start)).map_err(|e| io_err(&e, path))?;
+    let mut m = vec![0u8; moov_size as usize];
+    f.read_exact(&mut m).map_err(|e| io_err(&e, path))?;
+
+    let top = parse_boxes_full(&m, 0, m.len())?;
+    let moov = find_child(&top, b"moov")
+        .ok_or_else(|| corrupt("missing_required_box", "moov box not found"))?;
+    let moov_children = parse_boxes_full(&m, moov.body_start, moov.end)?;
+
+    let mut movie_ts: u64 = 0;
+    let mut format_duration: Option<f64> = None;
+    if let Some(mvhd) = find_child(&moov_children, b"mvhd") {
+        if let Ok((ts, dur)) = parse_time_header(&m, mvhd.body_start, mvhd.end) {
+            movie_ts = ts;
+            format_duration = if ts > 0 && dur > 0 { Some(dur as f64 / ts as f64) } else { None };
+        }
+    }
+
+    let mut streams: Vec<ProbeStream> = Vec::new();
+    let mut tracks: Vec<LightTrack> = Vec::new();
+    let mut longest_duration: f64 = 0.0;
+
+    for trak in moov_children.iter().filter(|b| &b.typ == b"trak") {
+        let trak_children = parse_boxes_full(&m, trak.body_start, trak.end)?;
+        let mdia = find_child(&trak_children, b"mdia")
+            .ok_or_else(|| corrupt("missing_required_box", "mdia box not found"))?;
+        let mdia_children = parse_boxes_full(&m, mdia.body_start, mdia.end)?;
+        let hdlr_box = find_child(&mdia_children, b"hdlr")
+            .ok_or_else(|| corrupt("missing_required_box", "hdlr box not found"))?;
+        let handler = parse_hdlr(&m, hdlr_box.body_start, hdlr_box.end)?;
+
+        let codec_type = match &handler {
+            b"vide" => "video",
+            b"soun" => "audio",
+            b"text" | b"subt" | b"sbtl" => "subtitle",
+            _ => "data",
+        };
+
+        let mdhd = find_child(&mdia_children, b"mdhd")
+            .ok_or_else(|| corrupt("missing_required_box", "mdhd box not found"))?;
+        let (mdhd_ts, mdhd_dur) = parse_time_header(&m, mdhd.body_start, mdhd.end)?;
+        let track_duration = if mdhd_ts > 0 { Some(mdhd_dur as f64 / mdhd_ts as f64) } else { None };
+
+        let minf = find_child(&mdia_children, b"minf")
+            .ok_or_else(|| corrupt("missing_required_box", "minf box not found"))?;
+        let minf_children = parse_boxes_full(&m, minf.body_start, minf.end)?;
+        let stbl = find_child(&minf_children, b"stbl")
+            .ok_or_else(|| corrupt("missing_required_box", "stbl box not found"))?;
+        let stbl_children = parse_boxes_full(&m, stbl.body_start, stbl.end)?;
+
+        let mut codec_name = "unknown".to_string();
+        let mut width: Option<i64> = None;
+        let mut height: Option<i64> = None;
+        let mut sample_rate: Option<i64> = None;
+        let mut channels: Option<i64> = None;
+
+        if let Some(stsd) = find_child(&stbl_children, b"stsd") {
+            if let Ok((es, ee, fourcc)) = parse_stsd_first_entry(&m, stsd.body_start, stsd.end) {
+                let f = fourcc_to_string(&fourcc);
+                if codec_type == "video" {
+                    codec_name = map_video_codec(&f);
+                    if let Some((w, h)) = parse_video_entry_dims(&m, es, ee) {
+                        width = Some(w as i64);
+                        height = Some(h as i64);
+                    }
+                } else if codec_type == "audio" {
+                    codec_name = map_audio_codec(&f);
+                    if let Some((ch, sr)) = parse_audio_entry(&m, es, ee) {
+                        channels = Some(ch as i64);
+                        sample_rate = Some(sr as i64);
+                    }
+                    if f == "mp4a" {
+                        if let Some(obj) = find_esds_object_type(&m[es..ee]) {
+                            codec_name = match obj {
+                                0x40 => "aac".to_string(),
+                                0x6B | 0x69 => "mp3".to_string(),
+                                _ => codec_name,
+                            };
+                        }
+                    }
+                } else {
+                    codec_name = f;
+                }
+            }
+        }
+
+        if codec_type == "video" {
+            if let Some(tkhd) = find_child(&trak_children, b"tkhd") {
+                if let Ok((w, h)) = parse_tkhd(&m, tkhd.body_start, tkhd.end) {
+                    if w > 0 && h > 0 {
+                        width = Some(w as i64);
+                        height = Some(h as i64);
+                    }
+                }
+            }
+        }
+
+        let mut sample_duration = track_duration;
+        if let Some(stts) = find_child(&stbl_children, b"stts") {
+            if let Some(units) = stts_duration_units(&m, stts.body_start, stts.end) {
+                if mdhd_ts > 0 {
+                    sample_duration = Some(units as f64 / mdhd_ts as f64);
+                }
+            }
+        }
+
+        let mut reported_duration = sample_duration;
+        if let Some(edts) = find_child(&trak_children, b"edts") {
+            let edts_children = parse_boxes_full(&m, edts.body_start, edts.end)?;
+            if let Some(elst) = find_child(&edts_children, b"elst") {
+                if let Ok(sum) = parse_elst(&m, elst.body_start, elst.end) {
+                    if sum > 0 && movie_ts > 0 {
+                        reported_duration = Some(sum as f64 / movie_ts as f64);
+                    }
+                }
+            }
+        }
+
+        let stsz = find_child(&stbl_children, b"stsz")
+            .ok_or_else(|| corrupt("missing_required_box", "stsz box not found"))?;
+        let sizes = read_stsz_sizes_u(&m, stsz.body_start, stsz.end)?.0;
+
+        let stss = match find_child(&stbl_children, b"stss") {
+            Some(b) => Some(read_stss_list(&m, b.body_start, b.end)?),
+            None => None,
+        };
+
+        if let Some(d) = reported_duration {
+            if d > longest_duration {
+                longest_duration = d;
+            }
+        }
+
+        streams.push(ProbeStream {
+            codec_type: Some(codec_type.to_string()),
+            codec_name: Some(codec_name),
+            width,
+            height,
+            sample_rate,
+            channels,
+            duration: reported_duration,
+        });
+        tracks.push(LightTrack { sizes, stss });
+    }
+
+    if (format_duration.is_none() || format_duration == Some(0.0)) && longest_duration > 0.0 {
+        format_duration = Some(longest_duration);
+    }
+
+    let doc = ProbeDoc {
+        streams,
+        format: ProbeFormat {
+            format_name: Some("mov,mp4,m4a,3gp,3g2,mj2".to_string()),
+            duration: format_duration,
+        },
+    };
+
+    Ok(LightOutput {
+        doc,
+        tracks,
+        faststart,
+        mdat_payload_bytes,
+        file_size,
+    })
+}
+
+struct TrackSummaryInfo {
+    index: usize,
+    handler: String,
+    codec_type: String,
+    codec_name: String,
+}
+
+fn scan_track_summaries(d: &[u8]) -> Option<Vec<TrackSummaryInfo>> {
+    let top = parse_boxes_full(d, 0, d.len()).ok()?;
+    let moov = find_child(&top, b"moov")?;
+    let moov_children = parse_boxes_full(d, moov.body_start, moov.end).ok()?;
+
+    let mut list = Vec::new();
+    let mut index = 0usize;
+    for trak in moov_children.iter().filter(|b| &b.typ == b"trak") {
+        let trak_children = parse_boxes_full(d, trak.body_start, trak.end).ok()?;
+        let mdia = find_child(&trak_children, b"mdia")?;
+        let mdia_children = parse_boxes_full(d, mdia.body_start, mdia.end).ok()?;
+        let hdlr = find_child(&mdia_children, b"hdlr")?;
+        let handler = parse_hdlr(d, hdlr.body_start, hdlr.end).ok()?;
+
+        let codec_type = match &handler {
+            b"vide" => "video",
+            b"soun" => "audio",
+            b"text" | b"subt" | b"sbtl" => "subtitle",
+            _ => "data",
+        };
+
+        let mut codec_name = "unknown".to_string();
+        if let Some(minf) = find_child(&mdia_children, b"minf") {
+            if let Ok(minf_children) = parse_boxes_full(d, minf.body_start, minf.end) {
+                if let Some(stbl) = find_child(&minf_children, b"stbl") {
+                    if let Ok(stbl_children) = parse_boxes_full(d, stbl.body_start, stbl.end) {
+                        if let Some(stsd) = find_child(&stbl_children, b"stsd") {
+                            if let Ok((entry_body_start, entry_body_end, fourcc)) =
+                                parse_stsd_first_entry(d, stsd.body_start, stsd.end)
+                            {
+                                let f = fourcc_to_string(&fourcc);
+                                codec_name = match codec_type {
+                                    "video" => map_video_codec(&f),
+                                    "audio" => {
+                                        if &fourcc == b"mp4a" {
+                                            if let Some(obj) = find_esds_object_type(
+                                                &d[entry_body_start..entry_body_end],
+                                            ) {
+                                                match obj {
+                                                    0x40 => "aac".to_string(),
+                                                    0x6B | 0x69 => "mp3".to_string(),
+                                                    _ => map_audio_codec(&f),
+                                                }
+                                            } else {
+                                                map_audio_codec(&f)
+                                            }
+                                        } else {
+                                            map_audio_codec(&f)
+                                        }
+                                    }
+                                    _ => f,
+                                };
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        list.push(TrackSummaryInfo {
+            index,
+            handler: String::from_utf8_lossy(&handler).into_owned(),
+            codec_type: codec_type.to_string(),
+            codec_name,
+        });
+        index += 1;
+    }
+
+    Some(list)
+}
+
+fn track_list_details_json(list: &[TrackSummaryInfo]) -> String {
+    let mut s = String::from("{\"tracks\":[");
+    for (i, t) in list.iter().enumerate() {
+        if i > 0 {
+            s.push(',');
+        }
+        s.push_str(&format!(
+            "{{\"index\":{},\"handler\":\"{}\",\"codec_type\":\"{}\",\"codec_name\":\"{}\"}}",
+            t.index,
+            json_escape(&t.handler),
+            json_escape(&t.codec_type),
+            json_escape(&t.codec_name)
+        ));
+    }
+    s.push_str("]}");
+    s
+}
+
+fn unsupported_track_error(d: &[u8], track_index: usize, handler: &[u8; 4]) -> PErr {
+    let msg = format!(
+        "track {} has unsupported handler type '{}'",
+        track_index,
+        String::from_utf8_lossy(handler)
+    );
+    match scan_track_summaries(d) {
+        Some(list) => PErr::with_details(
+            "unsupported_format",
+            "unsupported_track_type",
+            msg,
+            track_list_details_json(&list),
+        ),
+        None => PErr::new("unsupported_format", "unsupported_track_type", msg),
+    }
 }
 
 // ===================== Escaping =====================
@@ -686,15 +1247,7 @@ fn parse_input(d: &[u8]) -> R<InputParsed> {
         } else if &handler == b"soun" {
             "audio"
         } else {
-            return Err(PErr::new(
-                "unsupported_format",
-                "unsupported_track_type",
-                format!(
-                    "track {} has unsupported handler type '{}'",
-                    track_index,
-                    String::from_utf8_lossy(&handler)
-                ),
-            ));
+            return Err(unsupported_track_error(d, track_index, &handler));
         };
 
         let tkhd: BoxFull = *find_child(&trak_children, b"tkhd")
@@ -1687,72 +2240,145 @@ fn paths_equal(a: &str, b: &str) -> bool {
 
 // ===================== Compatibility gate =====================
 
+fn stsd_params_json(d: &[u8], parsed: &InputParsed, t: usize) -> String {
+    let codec_type = parsed.track_data[t].codec_type.clone();
+    let stsd = match find_child(&parsed.templates[t].stbl_children, b"stsd") {
+        Some(b) => b,
+        None => return "{}".to_string(),
+    };
+    let (es, ee, fourcc) = match parse_stsd_first_entry(d, stsd.body_start, stsd.end) {
+        Ok(v) => v,
+        Err(_) => return "{}".to_string(),
+    };
+    let fourcc_str = fourcc_to_string(&fourcc);
+
+    let codec_name = if codec_type == "video" {
+        map_video_codec(&fourcc_str)
+    } else if codec_type == "audio" {
+        if fourcc_str == "mp4a" {
+            match find_esds_object_type(&d[es..ee]) {
+                Some(0x40) => "aac".to_string(),
+                Some(0x6B) | Some(0x69) => "mp3".to_string(),
+                _ => map_audio_codec(&fourcc_str),
+            }
+        } else {
+            map_audio_codec(&fourcc_str)
+        }
+    } else {
+        fourcc_str.clone()
+    };
+
+    let mut json = format!("{{\"codec_name\":\"{}\"", json_escape(&codec_name));
+
+    if codec_type == "video" {
+        if let Some((w, h)) = parse_video_entry_dims(d, es, ee) {
+            json.push_str(&format!(",\"width\":{},\"height\":{}", w, h));
+        }
+    } else if codec_type == "audio" {
+        if let Some((ch, sr)) = parse_audio_entry(d, es, ee) {
+            json.push_str(&format!(",\"sample_rate\":{},\"channels\":{}", sr, ch));
+        }
+    }
+
+    json.push('}');
+    json
+}
+
 fn check_compatibility(datas: &[Vec<u8>], parsed: &[InputParsed]) -> R<()> {
     let n0 = parsed[0].track_data.len();
     for k in 1..parsed.len() {
         let nk = parsed[k].track_data.len();
         if nk != n0 {
-            return Err(PErr::new(
+            return Err(PErr::with_details(
                 "invalid_argument",
                 "incompatible_streams",
                 format!("input {}: track count mismatch ({} vs {})", k, n0, nk),
+                format!(
+                    "{{\"input_index\":{},\"field\":\"track_count\",\"input0_value\":{},\"input_value\":{}}}",
+                    k, n0, nk
+                ),
             ));
         }
     }
+
     for k in 1..parsed.len() {
         for t in 0..n0 {
             let a = &parsed[0].track_data[t];
             let b = &parsed[k].track_data[t];
+
             if a.codec_type != b.codec_type {
-                return Err(PErr::new(
+                return Err(PErr::with_details(
                     "invalid_argument",
                     "incompatible_streams",
                     format!(
                         "input {} track {}: codec_type mismatch ({} vs {})",
                         k, t, a.codec_type, b.codec_type
                     ),
+                    format!(
+                        "{{\"input_index\":{},\"track\":{},\"field\":\"codec_type\",\"input0_value\":\"{}\",\"input_value\":\"{}\"}}",
+                        k, t, json_escape(&a.codec_type), json_escape(&b.codec_type)
+                    ),
                 ));
             }
+
             if a.codec_name != b.codec_name {
-                return Err(PErr::new(
+                return Err(PErr::with_details(
                     "invalid_argument",
                     "incompatible_streams",
                     format!(
                         "input {} track {}: codec_name mismatch ({} vs {})",
                         k, t, a.codec_name, b.codec_name
                     ),
+                    format!(
+                        "{{\"input_index\":{},\"track\":{},\"field\":\"codec_name\",\"input0_value\":\"{}\",\"input_value\":\"{}\"}}",
+                        k, t, json_escape(&a.codec_name), json_escape(&b.codec_name)
+                    ),
                 ));
             }
+
             if a.timescale != b.timescale {
-                return Err(PErr::new(
+                return Err(PErr::with_details(
                     "invalid_argument",
                     "incompatible_streams",
                     format!(
                         "input {} track {}: timescale mismatch ({} vs {})",
                         k, t, a.timescale, b.timescale
                     ),
+                    format!(
+                        "{{\"input_index\":{},\"track\":{},\"field\":\"timescale\",\"input0_value\":{},\"input_value\":{}}}",
+                        k, t, a.timescale, b.timescale
+                    ),
                 ));
             }
-            let stsd0 = find_child(&parsed[0].templates[t].stbl_children, b"stsd");
-            let stsdk = find_child(&parsed[k].templates[t].stbl_children, b"stsd");
-            let mismatch = match (stsd0, stsdk) {
-                (Some(b0), Some(bk)) => {
-                    let s0 = &datas[0][b0.hdr_start..b0.end];
-                    let sk = &datas[k][bk.hdr_start..bk.end];
-                    s0 != sk
-                }
+
+            let sa = find_child(&parsed[0].templates[t].stbl_children, b"stsd");
+            let sb = find_child(&parsed[k].templates[t].stbl_children, b"stsd");
+            let bytes_a = sa.map(|bx| &datas[0][bx.hdr_start..bx.end]);
+            let bytes_b = sb.map(|bx| &datas[k][bx.hdr_start..bx.end]);
+
+            let mismatched = match (bytes_a, bytes_b) {
                 (None, None) => false,
+                (Some(x), Some(y)) => x != y,
                 _ => true,
             };
-            if mismatch {
-                return Err(PErr::new(
+
+            if mismatched {
+                return Err(PErr::with_details(
                     "invalid_argument",
                     "incompatible_streams",
                     format!("input {} track {}: stsd mismatch", k, t),
+                    format!(
+                        "{{\"input_index\":{},\"track\":{},\"field\":\"stsd\",\"input0\":{},\"input\":{}}}",
+                        k,
+                        t,
+                        stsd_params_json(&datas[0], &parsed[0], t),
+                        stsd_params_json(&datas[k], &parsed[k], t)
+                    ),
                 ));
             }
         }
     }
+
     Ok(())
 }
 
@@ -1761,6 +2387,7 @@ fn check_compatibility(datas: &[Vec<u8>], parsed: &[InputParsed]) -> R<()> {
 struct JoinOutput {
     bytes: Vec<u8>,
     track_reports: Vec<TrackSummary>,
+    digests: Vec<String>,
 }
 
 fn build_join_output(datas: &[Vec<u8>], parsed: &[InputParsed], faststart: bool) -> R<JoinOutput> {
@@ -1937,20 +2564,25 @@ fn build_join_output(datas: &[Vec<u8>], parsed: &[InputParsed], faststart: bool)
     let mut mdat_payload: Vec<u8> = Vec::new();
     let mut rel_offsets: Vec<Vec<u64>> = Vec::new();
     let mut sample_counts: Vec<Vec<usize>> = Vec::new();
+    let mut digests: Vec<String> = Vec::new();
     for plan in &plans {
         let mut offs = Vec::new();
         let mut counts = Vec::new();
+        let mut digester = SampleDigester::new();
         for (seg_idx, chunk) in &plan.merged_chunks {
             let start_off = mdat_payload.len() as u64;
             offs.push(start_off);
             counts.push(chunk.len());
             for &(off, size) in chunk {
-                mdat_payload
-                    .extend_from_slice(&datas[*seg_idx][off as usize..off as usize + size as usize]);
+                let sample = &datas[*seg_idx][off as usize..off as usize + size as usize];
+                digester.add_sample(sample);
+                mdat_payload.extend_from_slice(sample);
             }
         }
         rel_offsets.push(offs);
         sample_counts.push(counts);
+        let (digest_hex, _, _) = digester.finish();
+        digests.push(digest_hex);
     }
 
     let ftyp_bytes = parsed[0].ftyp_raw.clone().unwrap_or_else(synth_ftyp);
@@ -2043,16 +2675,32 @@ fn build_join_output(datas: &[Vec<u8>], parsed: &[InputParsed], faststart: bool)
     Ok(JoinOutput {
         bytes: out,
         track_reports,
+        digests,
     })
 }
 
 // ===================== Verification =====================
+
+fn digest_joined_track(datas: &[Vec<u8>], parsed: &[InputParsed], t: usize) -> String {
+    let mut digester = SampleDigester::new();
+    for s in 0..parsed.len() {
+        for chunk in &parsed[s].track_data[t].chunks {
+            for &(off, size) in chunk {
+                digester.add_sample(&datas[s][off as usize..off as usize + size as usize]);
+            }
+        }
+    }
+    let (digest_hex, _, _) = digester.finish();
+    digest_hex
+}
 
 fn verify_join(
     input_paths: &[String],
     temp_path: &str,
     faststart: bool,
     track_reports: &[TrackSummary],
+    input_digests: &[String],
+    output_digests: &[String],
 ) -> R<(Vec<ProbeDoc>, ProbeDoc, Vec<CheckResult>)> {
     let probe_path = find_probe_path();
 
@@ -2101,40 +2749,20 @@ fn verify_join(
         input_docs.push(extract_probe_doc(&json));
     }
 
-    let mut output_cmd = match &probe_path {
-        Some(pp) => Command::new(pp),
-        None => Command::new("probe"),
-    };
-    output_cmd.arg("--format").arg("json").arg(temp_path);
-    let output_out = match output_cmd.output() {
-        Ok(o) => o,
-        Err(_) => {
-            return Err(PErr::new(
-                "verification_failed",
-                "probe_unavailable",
-                "failed to spawn probe binary for output verification",
-            ))
-        }
-    };
-    if !output_out.status.success() {
-        return Err(PErr::new(
-            "verification_failed",
-            "mismatch",
-            "probe failed on join output",
-        ));
-    }
-    let output_std = String::from_utf8_lossy(&output_out.stdout).to_string();
-    let output_json = parse_json(&output_std).ok_or_else(|| {
+    let light = inspect_output_light(temp_path).map_err(|e| {
         PErr::new(
             "verification_failed",
             "mismatch",
-            "could not parse probe json for output",
+            format!("output inspection failed: {}", e.message),
         )
     })?;
-    let output_doc = extract_probe_doc(&output_json);
-
-    let temp_data = fs::read(temp_path).map_err(|e| io_err(&e, temp_path))?;
-    let out_parsed = parse_input(&temp_data)?;
+    let LightOutput {
+        doc: output_doc,
+        tracks: light_tracks,
+        faststart: actual_faststart,
+        mdat_payload_bytes,
+        file_size: _output_file_size,
+    } = light;
 
     let tol = 0.05 * input_paths.len() as f64;
 
@@ -2185,12 +2813,23 @@ fn verify_join(
                 b.and_then(|s| s.channels),
             ));
         }
-        let actual_samples = out_parsed.track_data.get(i).map(|t| t.sizes.len() as i64);
+        let actual_samples = light_tracks.get(i).map(|t| t.sizes.len() as i64);
         checks.push(int_check(
             format!("stream[{}].samples", i),
             Some(track_reports[i].samples as i64),
             actual_samples,
         ));
+        let expected_digest = input_digests.get(i).cloned().unwrap_or_default();
+        let actual_digest = output_digests.get(i).cloned().unwrap_or_default();
+        let digest_ok = input_digests.get(i).is_some()
+            && output_digests.get(i).is_some()
+            && expected_digest == actual_digest;
+        checks.push(CheckResult {
+            name: format!("stream[{}].payload_digest", i),
+            expected: expected_digest,
+            actual: actual_digest,
+            ok: digest_ok,
+        });
 
         let mut expected_dur: Option<f64> = Some(0.0);
         for doc in &input_docs {
@@ -2213,8 +2852,7 @@ fn verify_join(
         ));
 
         if is_video {
-            let starts_kf = out_parsed
-                .track_data
+            let starts_kf = light_tracks
                 .get(i)
                 .map(|td| match &td.stss {
                     None => true,
@@ -2249,7 +2887,17 @@ fn verify_join(
         tol,
     ));
 
-    let actual_faststart = detect_faststart(&temp_data).unwrap_or(false);
+    let total_payload_bytes: u64 = light_tracks
+        .iter()
+        .map(|t| t.sizes.iter().map(|&s| s as u64).sum::<u64>())
+        .sum();
+    checks.push(CheckResult {
+        name: "mdat_payload_size".to_string(),
+        expected: total_payload_bytes.to_string(),
+        actual: mdat_payload_bytes.to_string(),
+        ok: total_payload_bytes == mdat_payload_bytes,
+    });
+
     checks.push(CheckResult {
         name: "output.faststart".to_string(),
         expected: faststart.to_string(),
@@ -2540,10 +3188,14 @@ fn parse_args(args: &[String]) -> Option<Args> {
 
 fn run(args: &Args) -> R<String> {
     if args.inputs.len() < 2 {
-        return Err(PErr::new(
+        return Err(PErr::with_details(
             "invalid_argument",
             "too_few_inputs",
             "join requires at least two input files",
+            format!(
+                "{{\"inputs_provided\":{},\"inputs_required\":2}}",
+                args.inputs.len()
+            ),
         ));
     }
 
@@ -2579,6 +3231,9 @@ fn run(args: &Args) -> R<String> {
     check_compatibility(&datas, &parsed)?;
 
     let join_output = build_join_output(&datas, &parsed, args.faststart)?;
+    let in_digests: Vec<String> = (0..parsed[0].track_data.len())
+        .map(|t| digest_joined_track(&datas, &parsed, t))
+        .collect();
 
     let temp_path = format!("{}.part", args.output);
     let _ = fs::remove_file(&temp_path);
@@ -2596,6 +3251,8 @@ fn run(args: &Args) -> R<String> {
         &temp_path,
         args.faststart,
         &join_output.track_reports,
+        &in_digests,
+        &join_output.digests,
     );
 
     let (input_docs, _output_doc, checks) = match verify_result {

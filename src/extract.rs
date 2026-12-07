@@ -15,6 +15,7 @@ struct PErr {
     code: String,
     category: String,
     message: String,
+    details: Option<String>,
 }
 
 impl PErr {
@@ -23,6 +24,16 @@ impl PErr {
             code: code.to_string(),
             category: category.to_string(),
             message: message.into(),
+            details: None,
+        }
+    }
+
+    fn with_details(category: &str, code: &str, message: impl Into<String>, details: String) -> Self {
+        PErr {
+            code: code.to_string(),
+            category: category.to_string(),
+            message: message.into(),
+            details: Some(details),
         }
     }
 }
@@ -54,12 +65,555 @@ fn io_err(e: &std::io::Error, path: &str) -> PErr {
 }
 
 fn err_json(e: &PErr) -> String {
-    format!(
-        "{{\"error\":{{\"code\":\"{}\",\"category\":\"{}\",\"message\":\"{}\"}}}}",
-        json_escape(&e.code),
-        json_escape(&e.category),
-        json_escape(&e.message)
-    )
+    match &e.details {
+        Some(det) => format!(
+            "{{\"error\":{{\"code\":\"{}\",\"category\":\"{}\",\"message\":\"{}\",\"details\":{}}}}}",
+            json_escape(&e.code), json_escape(&e.category), json_escape(&e.message), det
+        ),
+        None => format!(
+            "{{\"error\":{{\"code\":\"{}\",\"category\":\"{}\",\"message\":\"{}\"}}}}",
+            json_escape(&e.code), json_escape(&e.category), json_escape(&e.message)
+        ),
+    }
+}
+
+// ===================== Fast single-pass verification support =====================
+
+struct SampleDigester {
+    h1: u64,
+    h2: u64,
+    samples: u64,
+    bytes: u64,
+    framed_len: u64,
+    staging: [u8; 8],
+    staging_len: usize,
+}
+
+impl SampleDigester {
+    const PRIME: u64 = 0x100000001b3;
+
+    fn new() -> Self {
+        SampleDigester {
+            h1: 0xcbf29ce484222325,
+            h2: 0x84222325cbf29ce4,
+            samples: 0,
+            bytes: 0,
+            framed_len: 0,
+            staging: [0u8; 8],
+            staging_len: 0,
+        }
+    }
+
+    fn mix(&mut self, w: u64) {
+        self.h1 = (self.h1 ^ w).wrapping_mul(Self::PRIME);
+        let w2 = w.rotate_left(23) ^ 0x9e3779b97f4a7c15;
+        self.h2 = (self.h2 ^ w2).wrapping_mul(0xff51afd7ed558ccd);
+    }
+
+    fn update(&mut self, data: &[u8]) {
+        self.framed_len += data.len() as u64;
+        let mut idx = 0;
+        while idx < data.len() {
+            let take = (8 - self.staging_len).min(data.len() - idx);
+            self.staging[self.staging_len..self.staging_len + take]
+                .copy_from_slice(&data[idx..idx + take]);
+            self.staging_len += take;
+            idx += take;
+            if self.staging_len == 8 {
+                let w = u64::from_le_bytes(self.staging);
+                self.mix(w);
+                self.staging_len = 0;
+            }
+        }
+    }
+
+    fn add_sample(&mut self, bytes: &[u8]) {
+        self.samples += 1;
+        self.bytes += bytes.len() as u64;
+        self.update(&(bytes.len() as u32).to_be_bytes());
+        self.update(bytes);
+    }
+
+    fn samples(&self) -> u64 {
+        self.samples
+    }
+
+    fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    fn finish(mut self) -> (String, u64, u64) {
+        let tail_len = self.staging_len as u64;
+        let mut tail = [0u8; 8];
+        tail[..self.staging_len].copy_from_slice(&self.staging[..self.staging_len]);
+        let mut w = u64::from_le_bytes(tail);
+        w ^= (self.framed_len << 8) | tail_len;
+        self.mix(w);
+
+        self.h1 = (self.h1 ^ self.framed_len).wrapping_mul(Self::PRIME);
+        self.h2 = (self.h2 ^ self.framed_len).wrapping_mul(0xff51afd7ed558ccd);
+
+        let hex = format!("{:016x}{:016x}", self.h1, self.h2);
+        (hex, self.samples, self.bytes)
+    }
+}
+
+fn parse_time_header(d: &[u8], cs: usize, ce: usize) -> R<(u64, u64)> {
+    if cs >= ce { return Err(corrupt("truncated", "header too small")); }
+    let version = d[cs];
+    if version == 1 {
+        if cs + 32 > ce { return Err(corrupt("truncated", "v1 time header truncated")); }
+        let ts = ru32(d, cs + 20)? as u64;
+        let dur = ru64(d, cs + 24)?;
+        Ok((ts, dur))
+    } else {
+        if cs + 20 > ce { return Err(corrupt("truncated", "v0 time header truncated")); }
+        let ts = ru32(d, cs + 12)? as u64;
+        let dur = ru32(d, cs + 16)? as u64;
+        Ok((ts, dur))
+    }
+}
+fn parse_elst(d: &[u8], cs: usize, ce: usize) -> R<u64> {
+    if cs + 8 > ce { return Err(corrupt("truncated", "elst truncated")); }
+    let version = d[cs];
+    let count = ru32(d, cs + 4)?;
+    let mut pos = cs + 8;
+    let mut total: u64 = 0;
+    for _ in 0..count {
+        if version == 1 {
+            if pos + 20 > ce { return Err(corrupt("truncated", "elst entries truncated")); }
+            let seg_dur = ru64(d, pos)?;
+            let media_time = ru64(d, pos + 8)? as i64;
+            if media_time >= 0 { total += seg_dur; }
+            pos += 20;
+        } else {
+            if pos + 12 > ce { return Err(corrupt("truncated", "elst entries truncated")); }
+            let seg_dur = ru32(d, pos)? as u64;
+            let media_time = ru32(d, pos + 4)? as i32;
+            if media_time >= 0 { total += seg_dur; }
+            pos += 12;
+        }
+    }
+    Ok(total)
+}
+fn parse_tkhd(d: &[u8], cs: usize, ce: usize) -> R<(u32, u32)> {
+    if cs >= ce { return Err(corrupt("truncated", "tkhd too small")); }
+    let version = d[cs];
+    let width_off = if version == 1 { 88 } else { 76 };
+    if cs + width_off + 8 > ce { return Err(corrupt("truncated", "tkhd truncated")); }
+    let w = ru32(d, cs + width_off)? >> 16;
+    let h = ru32(d, cs + width_off + 4)? >> 16;
+    Ok((w, h))
+}
+fn parse_video_entry_dims(d: &[u8], es: usize, ee: usize) -> Option<(u32, u32)> {
+    if es + 36 > ee { return None; }
+    let w = ru16(d, es + 32).ok()? as u32;
+    let h = ru16(d, es + 34).ok()? as u32;
+    Some((w, h))
+}
+fn parse_audio_entry(d: &[u8], es: usize, ee: usize) -> Option<(u32, u32)> {
+    let version = ru16(d, es + 16).ok()?;
+    if version == 2 {
+        if es + 54 > ee { return None; }
+        let bytes: [u8; 8] = d[es + 42..es + 50].try_into().ok()?;
+        let rate = f64::from_be_bytes(bytes);
+        if !(rate > 0.0) || rate > u32::MAX as f64 { return None; }
+        let ch = ru32(d, es + 50).ok()?;
+        Some((ch, rate as u32))
+    } else {
+        if es + 36 > ee { return None; }
+        let ch = ru16(d, es + 24).ok()? as u32;
+        let sr = ru32(d, es + 32).ok()? >> 16;
+        Some((ch, sr))
+    }
+}
+
+fn read_stss_list(d: &[u8], cs: usize, ce: usize) -> R<Vec<u32>> {
+    if cs + 8 > ce { return Err(corrupt("truncated", "stss truncated")); }
+    let count = ru32(d, cs + 4)?;
+    let mut out = Vec::with_capacity(count as usize);
+    let mut pos = cs + 8;
+    for _ in 0..count {
+        if pos + 4 > ce { return Err(corrupt("truncated", "stss entries truncated")); }
+        out.push(ru32(d, pos)?);
+        pos += 4;
+    }
+    Ok(out)
+}
+
+fn stts_duration_units(d: &[u8], cs: usize, ce: usize) -> Option<u64> {
+    if cs + 8 > ce { return None; }
+    let count = ru32(d, cs + 4).ok()?;
+    let mut pos = cs + 8;
+    let mut total: u64 = 0;
+    for _ in 0..count {
+        if pos + 8 > ce { return None; }
+        let c = ru32(d, pos).ok()? as u64;
+        let delta = ru32(d, pos + 4).ok()? as u64;
+        total = total.checked_add(c.checked_mul(delta)?)?;
+        pos += 8;
+    }
+    Some(total)
+}
+
+struct LightTrack {
+    sizes: Vec<u32>,
+    stss: Option<Vec<u32>>,
+}
+
+struct LightOutput {
+    doc: ProbeDoc,
+    tracks: Vec<LightTrack>,
+    faststart: bool,
+    mdat_payload_bytes: u64,
+    file_size: u64,
+}
+
+fn inspect_output_light(path: &str) -> R<LightOutput> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let file_size = fs::metadata(path).map_err(|e| io_err(&e, path))?.len();
+    let mut f = fs::File::open(path).map_err(|e| io_err(&e, path))?;
+
+    let mut pos: u64 = 0;
+    let mut moov_start: Option<u64> = None;
+    let mut moov_size: Option<u64> = None;
+    let mut first_mdat_start: Option<u64> = None;
+    let mut mdat_payload_bytes: u64 = 0;
+
+    while pos < file_size {
+        if pos + 8 > file_size {
+            return Err(corrupt("truncated", "box runs past end of file"));
+        }
+        f.seek(SeekFrom::Start(pos)).map_err(|e| io_err(&e, path))?;
+        let mut hdr = [0u8; 8];
+        f.read_exact(&mut hdr).map_err(|e| io_err(&e, path))?;
+        let size32 = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+        let typ: [u8; 4] = [hdr[4], hdr[5], hdr[6], hdr[7]];
+        let (header_size, box_size): (u64, u64) = if size32 == 1 {
+            if pos + 16 > file_size {
+                return Err(corrupt("truncated", "box runs past end of file"));
+            }
+            let mut ext = [0u8; 8];
+            f.read_exact(&mut ext).map_err(|e| io_err(&e, path))?;
+            let large = u64::from_be_bytes(ext);
+            (16u64, large)
+        } else if size32 == 0 {
+            (8u64, file_size - pos)
+        } else {
+            (8u64, size32 as u64)
+        };
+
+        if box_size < header_size || pos + box_size > file_size {
+            return Err(corrupt("truncated", "box runs past end of file"));
+        }
+
+        if &typ == b"moov" && moov_start.is_none() {
+            moov_start = Some(pos);
+            moov_size = Some(box_size);
+        }
+        if &typ == b"mdat" {
+            if first_mdat_start.is_none() {
+                first_mdat_start = Some(pos);
+            }
+            mdat_payload_bytes += box_size - header_size;
+        }
+
+        pos += box_size;
+    }
+
+    if pos != file_size {
+        return Err(corrupt("truncated", "box runs past end of file"));
+    }
+
+    let moov_start = moov_start.ok_or_else(|| corrupt("missing_required_box", "moov box not found"))?;
+    let moov_size = moov_size.unwrap();
+    if moov_size > 1024u64 * 1024 * 1024 {
+        return Err(corrupt("truncated", "moov box too large"));
+    }
+
+    let faststart = match first_mdat_start {
+        Some(mdat_pos) => moov_start < mdat_pos,
+        None => false,
+    };
+
+    f.seek(SeekFrom::Start(moov_start)).map_err(|e| io_err(&e, path))?;
+    let mut m = vec![0u8; moov_size as usize];
+    f.read_exact(&mut m).map_err(|e| io_err(&e, path))?;
+
+    let top = parse_boxes_full(&m, 0, m.len())?;
+    let moov = find_child(&top, b"moov")
+        .ok_or_else(|| corrupt("missing_required_box", "moov box not found"))?;
+    let moov_children = parse_boxes_full(&m, moov.body_start, moov.end)?;
+
+    let mut movie_ts: u64 = 0;
+    let mut format_duration: Option<f64> = None;
+    if let Some(mvhd) = find_child(&moov_children, b"mvhd") {
+        if let Ok((ts, dur)) = parse_time_header(&m, mvhd.body_start, mvhd.end) {
+            movie_ts = ts;
+            format_duration = if ts > 0 && dur > 0 { Some(dur as f64 / ts as f64) } else { None };
+        }
+    }
+
+    let mut streams: Vec<ProbeStream> = Vec::new();
+    let mut tracks: Vec<LightTrack> = Vec::new();
+    let mut longest_duration: f64 = 0.0;
+
+    for trak in moov_children.iter().filter(|b| &b.typ == b"trak") {
+        let trak_children = parse_boxes_full(&m, trak.body_start, trak.end)?;
+        let mdia = find_child(&trak_children, b"mdia")
+            .ok_or_else(|| corrupt("missing_required_box", "mdia box not found"))?;
+        let mdia_children = parse_boxes_full(&m, mdia.body_start, mdia.end)?;
+        let hdlr_box = find_child(&mdia_children, b"hdlr")
+            .ok_or_else(|| corrupt("missing_required_box", "hdlr box not found"))?;
+        let handler = parse_hdlr(&m, hdlr_box.body_start, hdlr_box.end)?;
+
+        let codec_type = match &handler {
+            b"vide" => "video",
+            b"soun" => "audio",
+            b"text" | b"subt" | b"sbtl" => "subtitle",
+            _ => "data",
+        };
+
+        let mdhd = find_child(&mdia_children, b"mdhd")
+            .ok_or_else(|| corrupt("missing_required_box", "mdhd box not found"))?;
+        let (mdhd_ts, mdhd_dur) = parse_time_header(&m, mdhd.body_start, mdhd.end)?;
+        let track_duration = if mdhd_ts > 0 { Some(mdhd_dur as f64 / mdhd_ts as f64) } else { None };
+
+        let minf = find_child(&mdia_children, b"minf")
+            .ok_or_else(|| corrupt("missing_required_box", "minf box not found"))?;
+        let minf_children = parse_boxes_full(&m, minf.body_start, minf.end)?;
+        let stbl = find_child(&minf_children, b"stbl")
+            .ok_or_else(|| corrupt("missing_required_box", "stbl box not found"))?;
+        let stbl_children = parse_boxes_full(&m, stbl.body_start, stbl.end)?;
+
+        let mut codec_name = "unknown".to_string();
+        let mut width: Option<i64> = None;
+        let mut height: Option<i64> = None;
+        let mut sample_rate: Option<i64> = None;
+        let mut channels: Option<i64> = None;
+
+        if let Some(stsd) = find_child(&stbl_children, b"stsd") {
+            if let Ok((es, ee, fourcc)) = parse_stsd_first_entry(&m, stsd.body_start, stsd.end) {
+                let f = fourcc_to_string(&fourcc);
+                if codec_type == "video" {
+                    codec_name = map_video_codec(&f);
+                    if let Some((w, h)) = parse_video_entry_dims(&m, es, ee) {
+                        width = Some(w as i64);
+                        height = Some(h as i64);
+                    }
+                } else if codec_type == "audio" {
+                    codec_name = map_audio_codec(&f);
+                    if let Some((ch, sr)) = parse_audio_entry(&m, es, ee) {
+                        channels = Some(ch as i64);
+                        sample_rate = Some(sr as i64);
+                    }
+                    if f == "mp4a" {
+                        if let Some(obj) = find_esds_object_type(&m[es..ee]) {
+                            codec_name = match obj {
+                                0x40 => "aac".to_string(),
+                                0x6B | 0x69 => "mp3".to_string(),
+                                _ => codec_name,
+                            };
+                        }
+                    }
+                } else {
+                    codec_name = f;
+                }
+            }
+        }
+
+        if codec_type == "video" {
+            if let Some(tkhd) = find_child(&trak_children, b"tkhd") {
+                if let Ok((w, h)) = parse_tkhd(&m, tkhd.body_start, tkhd.end) {
+                    if w > 0 && h > 0 {
+                        width = Some(w as i64);
+                        height = Some(h as i64);
+                    }
+                }
+            }
+        }
+
+        let mut sample_duration = track_duration;
+        if let Some(stts) = find_child(&stbl_children, b"stts") {
+            if let Some(units) = stts_duration_units(&m, stts.body_start, stts.end) {
+                if mdhd_ts > 0 {
+                    sample_duration = Some(units as f64 / mdhd_ts as f64);
+                }
+            }
+        }
+
+        let mut reported_duration = sample_duration;
+        if let Some(edts) = find_child(&trak_children, b"edts") {
+            let edts_children = parse_boxes_full(&m, edts.body_start, edts.end)?;
+            if let Some(elst) = find_child(&edts_children, b"elst") {
+                if let Ok(sum) = parse_elst(&m, elst.body_start, elst.end) {
+                    if sum > 0 && movie_ts > 0 {
+                        reported_duration = Some(sum as f64 / movie_ts as f64);
+                    }
+                }
+            }
+        }
+
+        let stsz = find_child(&stbl_children, b"stsz")
+            .ok_or_else(|| corrupt("missing_required_box", "stsz box not found"))?;
+        let sizes = read_stsz_sizes(&m, stsz.body_start, stsz.end)?;
+
+        let stss = match find_child(&stbl_children, b"stss") {
+            Some(b) => Some(read_stss_list(&m, b.body_start, b.end)?),
+            None => None,
+        };
+
+        if let Some(d) = reported_duration {
+            if d > longest_duration {
+                longest_duration = d;
+            }
+        }
+
+        streams.push(ProbeStream {
+            codec_type: Some(codec_type.to_string()),
+            codec_name: Some(codec_name),
+            width,
+            height,
+            sample_rate,
+            channels,
+            duration: reported_duration,
+        });
+        tracks.push(LightTrack { sizes, stss });
+    }
+
+    if (format_duration.is_none() || format_duration == Some(0.0)) && longest_duration > 0.0 {
+        format_duration = Some(longest_duration);
+    }
+
+    let doc = ProbeDoc {
+        streams,
+        format: ProbeFormat {
+            format_name: Some("mov,mp4,m4a,3gp,3g2,mj2".to_string()),
+            duration: format_duration,
+        },
+    };
+
+    Ok(LightOutput {
+        doc,
+        tracks,
+        faststart,
+        mdat_payload_bytes,
+        file_size,
+    })
+}
+
+struct TrackSummaryInfo {
+    index: usize,
+    handler: String,
+    codec_type: String,
+    codec_name: String,
+}
+
+fn scan_track_summaries(d: &[u8]) -> Option<Vec<TrackSummaryInfo>> {
+    let top = parse_boxes_full(d, 0, d.len()).ok()?;
+    let moov = find_child(&top, b"moov")?;
+    let moov_children = parse_boxes_full(d, moov.body_start, moov.end).ok()?;
+
+    let mut list = Vec::new();
+    let mut index = 0usize;
+    for trak in moov_children.iter().filter(|b| &b.typ == b"trak") {
+        let trak_children = parse_boxes_full(d, trak.body_start, trak.end).ok()?;
+        let mdia = find_child(&trak_children, b"mdia")?;
+        let mdia_children = parse_boxes_full(d, mdia.body_start, mdia.end).ok()?;
+        let hdlr = find_child(&mdia_children, b"hdlr")?;
+        let handler = parse_hdlr(d, hdlr.body_start, hdlr.end).ok()?;
+
+        let codec_type = match &handler {
+            b"vide" => "video",
+            b"soun" => "audio",
+            b"text" | b"subt" | b"sbtl" => "subtitle",
+            _ => "data",
+        };
+
+        let mut codec_name = "unknown".to_string();
+        if let Some(minf) = find_child(&mdia_children, b"minf") {
+            if let Ok(minf_children) = parse_boxes_full(d, minf.body_start, minf.end) {
+                if let Some(stbl) = find_child(&minf_children, b"stbl") {
+                    if let Ok(stbl_children) = parse_boxes_full(d, stbl.body_start, stbl.end) {
+                        if let Some(stsd) = find_child(&stbl_children, b"stsd") {
+                            if let Ok((entry_body_start, entry_body_end, fourcc)) =
+                                parse_stsd_first_entry(d, stsd.body_start, stsd.end)
+                            {
+                                let f = fourcc_to_string(&fourcc);
+                                codec_name = match codec_type {
+                                    "video" => map_video_codec(&f),
+                                    "audio" => {
+                                        if &fourcc == b"mp4a" {
+                                            if let Some(obj) = find_esds_object_type(
+                                                &d[entry_body_start..entry_body_end],
+                                            ) {
+                                                match obj {
+                                                    0x40 => "aac".to_string(),
+                                                    0x6B | 0x69 => "mp3".to_string(),
+                                                    _ => map_audio_codec(&f),
+                                                }
+                                            } else {
+                                                map_audio_codec(&f)
+                                            }
+                                        } else {
+                                            map_audio_codec(&f)
+                                        }
+                                    }
+                                    _ => f,
+                                };
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        list.push(TrackSummaryInfo {
+            index,
+            handler: String::from_utf8_lossy(&handler).into_owned(),
+            codec_type: codec_type.to_string(),
+            codec_name,
+        });
+        index += 1;
+    }
+
+    Some(list)
+}
+
+fn track_list_details_json(list: &[TrackSummaryInfo]) -> String {
+    let mut s = String::from("{\"tracks\":[");
+    for (i, t) in list.iter().enumerate() {
+        if i > 0 {
+            s.push(',');
+        }
+        s.push_str(&format!(
+            "{{\"index\":{},\"handler\":\"{}\",\"codec_type\":\"{}\",\"codec_name\":\"{}\"}}",
+            t.index,
+            json_escape(&t.handler),
+            json_escape(&t.codec_type),
+            json_escape(&t.codec_name)
+        ));
+    }
+    s.push_str("]}");
+    s
+}
+
+fn unsupported_track_error(d: &[u8], track_index: usize, handler: &[u8; 4]) -> PErr {
+    let msg = format!(
+        "track {} has unsupported handler type '{}'",
+        track_index,
+        String::from_utf8_lossy(handler)
+    );
+    match scan_track_summaries(d) {
+        Some(list) => PErr::with_details(
+            "unsupported_format",
+            "unsupported_track_type",
+            msg,
+            track_list_details_json(&list),
+        ),
+        None => PErr::new("unsupported_format", "unsupported_track_type", msg),
+    }
 }
 
 // ===================== Escaping =====================
@@ -317,6 +871,8 @@ struct TrackMeta {
     chunks: Vec<Vec<(u64, u32)>>,
     mdhd_timescale: u32,
     mdhd_duration: u64,
+    channels: Option<u32>,
+    sample_rate: Option<u32>,
 }
 
 struct TrakTemplate {
@@ -414,15 +970,7 @@ fn parse_input(d: &[u8]) -> R<InputParsed> {
         } else if &handler == b"soun" {
             "audio"
         } else {
-            return Err(PErr::new(
-                "unsupported_format",
-                "unsupported_track_type",
-                format!(
-                    "track {} has unsupported handler type '{}'",
-                    track_index,
-                    String::from_utf8_lossy(&handler)
-                ),
-            ));
+            return Err(unsupported_track_error(d, track_index, &handler));
         };
 
         let mdhd = find_child(&mdia_children, b"mdhd")
@@ -456,6 +1004,8 @@ fn parse_input(d: &[u8]) -> R<InputParsed> {
         let chunks = build_chunks(&sizes, &stsc_entries, &offsets, d.len() as u64)?;
 
         let mut codec_name = "unknown".to_string();
+        let mut channels: Option<u32> = None;
+        let mut sample_rate: Option<u32> = None;
         if let Some(stsd) = find_child(&stbl_children, b"stsd") {
             if let Ok((es, ee, fourcc)) = parse_stsd_first_entry(d, stsd.body_start, stsd.end) {
                 let f = fourcc_to_string(&fourcc);
@@ -473,6 +1023,12 @@ fn parse_input(d: &[u8]) -> R<InputParsed> {
                         };
                     }
                 }
+                if codec_type == "audio" {
+                    if let Some((ch, sr)) = parse_audio_entry(d, es, ee) {
+                        channels = Some(ch);
+                        sample_rate = Some(sr);
+                    }
+                }
             }
         }
 
@@ -488,6 +1044,8 @@ fn parse_input(d: &[u8]) -> R<InputParsed> {
             chunks,
             mdhd_timescale,
             mdhd_duration,
+            channels,
+            sample_rate,
         });
     }
 
@@ -874,6 +1432,7 @@ fn select_track(parsed: &InputParsed, requested: Option<usize>) -> R<Selection> 
         .filter(|(_, m)| m.codec_type == "audio")
         .map(|(i, _)| i)
         .collect();
+
     let audio_count = audio_indices.len();
     if audio_count == 0 {
         return Err(PErr::new(
@@ -882,39 +1441,85 @@ fn select_track(parsed: &InputParsed, requested: Option<usize>) -> R<Selection> 
             "no audio track found in input",
         ));
     }
+
     let ordinal = requested.unwrap_or(1);
     if ordinal == 0 || ordinal > audio_count {
-        return Err(PErr::new(
+        let mut details = String::from("{");
+        details.push_str(&format!("\"requested_track\":{},", ordinal));
+        details.push_str(&format!("\"audio_track_count\":{},", audio_count));
+        details.push_str("\"available_tracks\":[");
+        for (idx, &ti) in audio_indices.iter().enumerate() {
+            if idx > 0 {
+                details.push(',');
+            }
+            let m = &parsed.track_metas[ti];
+            let channels_str = match m.channels {
+                Some(c) => c.to_string(),
+                None => "null".to_string(),
+            };
+            details.push_str(&format!(
+                "{{\"track\":{},\"stream_index\":{},\"codec_name\":\"{}\",\"channels\":{}}}",
+                idx + 1,
+                ti,
+                json_escape(&m.codec_name),
+                channels_str
+            ));
+        }
+        details.push_str("]}");
+
+        return Err(PErr::with_details(
             "invalid_argument",
             "track_out_of_range",
             format!(
                 "audio track {} requested but input has {} audio track(s)",
                 ordinal, audio_count
             ),
+            details,
         ));
     }
-    let track_index = audio_indices[ordinal - 1];
+
     Ok(Selection {
-        track_index,
+        track_index: audio_indices[ordinal - 1],
         audio_ordinal: ordinal,
         audio_count,
     })
 }
 
-fn build_output(d: &[u8], parsed: &InputParsed, sel: &Selection, faststart: bool) -> R<Vec<u8>> {
+fn digest_track_chunks(data: &[u8], chunks: &[Vec<(u64, u32)>]) -> String {
+    let mut digester = SampleDigester::new();
+    for chunk in chunks {
+        for &(off, size) in chunk {
+            let off = off as usize;
+            let size = size as usize;
+            digester.add_sample(&data[off..off + size]);
+        }
+    }
+    let (hex, _samples, _bytes) = digester.finish();
+    hex
+}
+
+fn build_output(
+    d: &[u8],
+    parsed: &InputParsed,
+    sel: &Selection,
+    faststart: bool,
+) -> R<(Vec<u8>, String)> {
     let sel_meta = &parsed.track_metas[sel.track_index];
     let template = &parsed.templates[sel.track_index];
 
     let mut mdat_payload: Vec<u8> = Vec::new();
     let mut rel_offsets: Vec<u64> = Vec::new();
     let mut sample_counts: Vec<usize> = Vec::new();
+    let mut digester = SampleDigester::new();
 
     for chunk in &sel_meta.chunks {
         let start = mdat_payload.len() as u64;
         rel_offsets.push(start);
         sample_counts.push(chunk.len());
         for &(off, size) in chunk {
-            mdat_payload.extend_from_slice(&d[off as usize..off as usize + size as usize]);
+            let sample = &d[off as usize..off as usize + size as usize];
+            digester.add_sample(sample);
+            mdat_payload.extend_from_slice(sample);
         }
     }
 
@@ -934,64 +1539,28 @@ fn build_output(d: &[u8], parsed: &InputParsed, sel: &Selection, faststart: bool
     let ftyp_len = ftyp_bytes.len() as u64;
 
     let moov_placeholder = build_moov_single(
-        d,
-        &parsed.moov_children,
-        template,
-        &rel_offsets,
-        &sample_counts,
-        0,
-        false,
-        &patched_mvhd,
-        sel.track_index,
+        d, &parsed.moov_children, template, &rel_offsets, &sample_counts, 0, false,
+        &patched_mvhd, sel.track_index,
     );
     let moov_len1 = moov_placeholder.len() as u64;
-    let base1 = if faststart {
-        ftyp_len + moov_len1 + 16
-    } else {
-        ftyp_len + 16
-    };
+    let base1 = if faststart { ftyp_len + moov_len1 + 16 } else { ftyp_len + 16 };
     let max_off1 = rel_offsets.iter().map(|&r| base1 + r).max().unwrap_or(0);
 
     let moov_final = if max_off1 <= u32::MAX as u64 {
         build_moov_single(
-            d,
-            &parsed.moov_children,
-            template,
-            &rel_offsets,
-            &sample_counts,
-            base1,
-            false,
-            &patched_mvhd,
-            sel.track_index,
+            d, &parsed.moov_children, template, &rel_offsets, &sample_counts, base1,
+            false, &patched_mvhd, sel.track_index,
         )
     } else {
         let moov_placeholder2 = build_moov_single(
-            d,
-            &parsed.moov_children,
-            template,
-            &rel_offsets,
-            &sample_counts,
-            0,
-            true,
-            &patched_mvhd,
-            sel.track_index,
+            d, &parsed.moov_children, template, &rel_offsets, &sample_counts, 0, true,
+            &patched_mvhd, sel.track_index,
         );
         let moov_len2 = moov_placeholder2.len() as u64;
-        let base2 = if faststart {
-            ftyp_len + moov_len2 + 16
-        } else {
-            ftyp_len + 16
-        };
+        let base2 = if faststart { ftyp_len + moov_len2 + 16 } else { ftyp_len + 16 };
         build_moov_single(
-            d,
-            &parsed.moov_children,
-            template,
-            &rel_offsets,
-            &sample_counts,
-            base2,
-            true,
-            &patched_mvhd,
-            sel.track_index,
+            d, &parsed.moov_children, template, &rel_offsets, &sample_counts, base2,
+            true, &patched_mvhd, sel.track_index,
         )
     };
 
@@ -1007,7 +1576,9 @@ fn build_output(d: &[u8], parsed: &InputParsed, sel: &Selection, faststart: bool
         out.extend_from_slice(&moov_final);
     }
 
-    Ok(out)
+    let (digest_hex, _samples, _bytes) = digester.finish();
+
+    Ok((out, digest_hex))
 }
 
 fn detect_faststart(d: &[u8]) -> R<bool> {
@@ -1443,9 +2014,10 @@ fn verify(
     faststart: bool,
     sel: &Selection,
     input_metas: &[TrackMeta],
+    input_digest: &str,
+    output_digest: &str,
 ) -> R<(ProbeDoc, Option<f64>, Vec<CheckResult>)> {
     let input_doc = probe_doc(input_path)?;
-    let output_doc = probe_doc(temp_path)?;
 
     let mut audio_seen = 0usize;
     let mut in_stream: Option<&ProbeStream> = None;
@@ -1465,6 +2037,26 @@ fn verify(
             "selected audio stream not found in probe output for input",
         )
     })?;
+    let in_duration = in_stream.duration;
+    let in_codec_type = in_stream.codec_type.clone();
+    let in_codec_name = in_stream.codec_name.clone();
+    let in_sample_rate = in_stream.sample_rate;
+    let in_channels = in_stream.channels;
+
+    let light = inspect_output_light(temp_path).map_err(|e| {
+        PErr::new(
+            "verification_failed",
+            "mismatch",
+            format!("output inspection failed: {}", e.message),
+        )
+    })?;
+    let LightOutput {
+        doc: output_doc,
+        tracks: light_tracks,
+        faststart: actual_faststart,
+        mdat_payload_bytes,
+        file_size: out_size,
+    } = light;
 
     let out0 = output_doc.streams.get(0);
 
@@ -1476,48 +2068,57 @@ fn verify(
     ));
     checks.push(str_check(
         "stream0.codec_type".to_string(),
-        in_stream.codec_type.clone(),
+        in_codec_type,
         out0.and_then(|s| s.codec_type.clone()),
     ));
     checks.push(str_check(
         "stream0.codec_name".to_string(),
-        in_stream.codec_name.clone(),
+        in_codec_name,
         out0.and_then(|s| s.codec_name.clone()),
     ));
     checks.push(int_check(
         "stream0.sample_rate".to_string(),
-        in_stream.sample_rate,
+        in_sample_rate,
         out0.and_then(|s| s.sample_rate),
     ));
     checks.push(int_check(
         "stream0.channels".to_string(),
-        in_stream.channels,
+        in_channels,
         out0.and_then(|s| s.channels),
     ));
     checks.push(dur_check(
         "stream0.duration".to_string(),
-        in_stream.duration,
+        in_duration,
         out0.and_then(|s| s.duration),
     ));
     checks.push(dur_check(
         "format.duration".to_string(),
-        in_stream.duration,
+        in_duration,
         output_doc.format.duration,
     ));
-
-    let temp_data = fs::read(temp_path).map_err(|e| io_err(&e, temp_path))?;
-    let temp_parsed = parse_input(&temp_data)?;
+    checks.push(CheckResult {
+        name: "track0.payload_digest".to_string(),
+        expected: input_digest.to_string(),
+        actual: output_digest.to_string(),
+        ok: input_digest == output_digest,
+    });
+    let track0_sum: u64 = light_tracks
+        .get(0)
+        .map(|t| t.sizes.iter().map(|&s| s as u64).sum())
+        .unwrap_or(0);
+    checks.push(CheckResult {
+        name: "mdat_payload_size".to_string(),
+        expected: track0_sum.to_string(),
+        actual: mdat_payload_bytes.to_string(),
+        ok: track0_sum == mdat_payload_bytes,
+    });
     let expected_samples = input_metas[sel.track_index]
         .chunks
         .iter()
         .map(|c| c.len())
         .sum::<usize>() as i64;
-    let actual_samples: i64 = if !temp_parsed.track_metas.is_empty() {
-        temp_parsed.track_metas[0]
-            .chunks
-            .iter()
-            .map(|c| c.len())
-            .sum::<usize>() as i64
+    let actual_samples: i64 = if !light_tracks.is_empty() {
+        light_tracks[0].sizes.len() as i64
     } else {
         0
     };
@@ -1526,16 +2127,12 @@ fn verify(
         Some(expected_samples),
         Some(actual_samples),
     ));
-
-    let actual_faststart = detect_faststart(&temp_data).unwrap_or(false);
     checks.push(CheckResult {
         name: "faststart".to_string(),
         expected: faststart.to_string(),
         actual: actual_faststart.to_string(),
         ok: actual_faststart == faststart,
     });
-
-    let out_size = temp_data.len() as u64;
     checks.push(CheckResult {
         name: "output_size".to_string(),
         expected: "> 0".to_string(),
@@ -1543,7 +2140,7 @@ fn verify(
         ok: out_size > 0,
     });
 
-    Ok((output_doc, in_stream.duration, checks))
+    Ok((output_doc, in_duration, checks))
 }
 
 // ===================== Report model / rendering =====================
@@ -1938,7 +2535,8 @@ fn run(args: &Args) -> R<String> {
     let parsed = parse_input(&data)?;
     let sel = select_track(&parsed, args.track)?;
 
-    let out_bytes = build_output(&data, &parsed, &sel, args.faststart)?;
+    let (out_bytes, out_digest) = build_output(&data, &parsed, &sel, args.faststart)?;
+    let in_digest = digest_track_chunks(&data, &parsed.track_metas[sel.track_index].chunks);
 
     let temp_path = format!("{}.part", args.output);
     let _ = fs::remove_file(&temp_path);
@@ -1957,6 +2555,8 @@ fn run(args: &Args) -> R<String> {
         args.faststart,
         &sel,
         &parsed.track_metas,
+        &in_digest,
+        &out_digest,
     );
 
     let (_output_doc, selected_duration, checks) = match verify_result {
