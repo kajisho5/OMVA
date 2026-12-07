@@ -1,0 +1,464 @@
+# OMVA decode 契約仕様
+
+| 項目 | 内容 |
+|---|---|
+| 文書名 | OMVA decode 契約仕様 |
+| 版 | 0.1-draft（2026-12-07） |
+| 状態 | **ドラフト・未公開**。参照実装は既に存在し、本仕様はその現行挙動を書き起こしたものである（仕様が先行した probe 等とは成り立ちが逆である）。Fable レビュー（2026-12-07）指摘 #2「音声デコード部品の契約仕様が存在しないのに、3仕様が規範として参照している」への対応として起草した |
+| 参照実装 | kajisho5/OMVA の decode（パッケージ版 0.1.0、Rust、外部クレートゼロ）。AAC-LC デコーダ（decode v1）と MP3 デコーダ（decode v2）を1つのバイナリに統合したもの。本仕様の記述は参照実装のソースと実バイナリでの検証に基づく |
+| 一次規格への参照 | ISO/IEC 14496-12（ISO BMFF、MP4/MOV の構造）、ISO/IEC 14496-3（MPEG-4 Audio、AAC のビットストリームと AudioSpecificConfig）、ISO/IEC 11172-3 / 13818-3（MPEG Audio、Layer III のフレーム構造）、RIFF/WAVE 形式（Microsoft、WAVE Format 仕様。出力形式として参照） |
+
+## 1. この仕様の位置づけ
+
+- OMVA の仕様として公開するのは「部品の契約」である（全体設計 §8）。decode の契約とは: **何を受け付け（入力）、何を返すか（出力 WAV とレポート）、どう失敗するか（エラー）** の3点の約束を指す。実装方法（言語、内部の処理手順そのもの）は契約に含めない。ただし判定手順やフィールドの導出方法は「同じ入力に同じ出力を返す」ことを保証するために必要な範囲で本仕様が規定する
+- decode の責任は「圧縮音声を PCM の WAV に戻す」ことに限る。loudness / silence は圧縮音声を直接受けず、本部品の出力 WAV を入力とする（loudness 仕様 §3、silence 仕様 §3）。analyze は「decode と同一のデコード」を前提に測定値を定義する（analyze 仕様 §7.2）。本仕様はその3仕様が規範として参照する前提をここで定義する
+- 適合の名乗り: この仕様の版に適合する実装は「OMVA decode 仕様 (版) 適合」を名乗れる。適合の判定方法は §12。ただし §12 の波形基準は誤差ベースであり、出力のバイト一致は適合条件に含めない（§14-1）
+- 「正しさ」の最終根拠は一次規格と本仕様の定義であり、ffmpeg の出力との一致ではない。一致確認は移行期の検証手段にすぎない（全体設計 §8「意味論の独立」）
+- 規範表現: 本仕様で「**なければならない**」「**してはならない**」と書いた規定は適合の必須条件である。「**出力される**」「**省略される**」は適合実装の観測可能な挙動を定義する。「現行の参照実装では〜」と書いた箇所は情報提供であり、規定ではない
+- 本仕様は参照実装の現行挙動を正として書き起こした。家族の他部品の流儀と食い違う箇所は、実装を正とした上で §13「実装との差異」に集約して記録する
+
+## 2. インターフェース
+
+### 2.1 起動形式
+
+```
+decode [--format <形式>] [--overwrite] [--track <n>] <入力ファイル> --output <出力パス>
+```
+
+- `--format` は `json` / `xml` / `csv` のいずれか（大文字小文字を区別する）。省略時は `json`
+- `--output` は必須であり、出力 WAV のパスを指定する。`--output <値>` と `--output=<値>` の両形式を認める
+- `--track` は音声トラックの選択であり、音声トラックの中での順番（1始まり）を指定する。省略時は `1`。`--track <値>` と `--track=<値>` の両形式を認める。値の解釈は §2.2 の条件4による
+- `--overwrite` は出力ファイルが既に存在する場合の上書きを許可するフラグである
+- `--format` / `--track` / `--output` は複数回指定でき、その場合は**最後の指定**が有効になる。オプションと位置引数の順序は自由である
+- 位置引数（入力ファイルパス）はちょうど1個でなければならない
+
+### 2.2 引数の構文ミス（usage エラー）
+
+次のいずれかに該当する場合、実装は usage エラーとし、標準エラーに `Usage: decode [--format json|xml|csv] [--overwrite] [--track <n>] <input> --output <path>` の1行だけを書いて終了コード **2** で終了しなければならない。構造化エラー（§10）は返さず、標準出力には何も書かない。
+
+1. 位置引数が無い、または2個以上ある
+2. `--output` が無い、または `--output` の値が後続引数として与えられていない（引数列の末尾にある）
+3. `--format` の値が後続引数として与えられていない、または値が `json` / `xml` / `csv` のいずれでもない（空文字列を含む）
+4. `--track` の値が後続引数として与えられていない、または値が符号なし整数として解釈できない（負数・小数・非数値文字列を含む。したがって `--track 0` は usage エラーではなく §4.3 の track_out_of_range になる）
+5. `--format` / `--overwrite` / `--track` / `--output` のいずれでもない、`--` で始まる引数がある（したがって `--` で始まるファイル名は指定できない。`-` 1つで始まる引数は位置引数として扱われる）
+
+### 2.3 終了コードと出力先
+
+| 状況 | 終了コード | 標準出力 | 標準エラー |
+|---|---|---|---|
+| 成功 | 0 | §9 のレポート | 何も書かない |
+| 処理の失敗 | 1 | 何も書かない | §10 の構造化エラー（JSON 1行） |
+| 引数の構文ミス | 2 | 何も書かない | usage の1行 |
+
+### 2.4 事前チェックの順序
+
+引数の解釈が成功した後、実装は次のチェックを**この順序で**行わなければならない。前のチェックに該当した場合は後のチェックを行わず、そのエラーで終了する。
+
+1. **output_is_input**: 出力パスと入力パスが一致する（§10）。パスの比較は、相対パスをカレントディレクトリと結合して絶対パス化した文字列の一致による。シンボリックリンクの解決はしない
+2. **output_exists**: 出力パスにファイルが存在し、`--overwrite` が無い
+3. **unsupported_output**: 出力パスが `.wav` で終わらない（大文字小文字を区別しない）
+4. **入力の読み込み**: 入力ファイル全体を読み込む。失敗は全て io_error / read_failed になる（§10、§13-1）
+
+この順序のため、入力ファイルが存在しない場合でも、出力側の問題（1〜3）が先に報告されることがある。
+
+### 2.5 決定性と環境依存
+
+- 同一の入力ファイル内容と同一の引数に対しては、出力 WAV はバイト単位で同一でなければならない。レポートは、入出力パス（引数で与えられた文字列そのものを含む）を除き同一でなければならない
+- 処理に時刻・乱数（OS 由来）・ネットワークを使ってはならない。PNS（§5.2）で使う乱数はチャンネルごとに固定された種からの決定的な生成であり、この規定に反しない
+- **外部プロセスの依存**: 入口・出口の検証（§8）のために、実装は同梱の probe バイナリを起動する。probe の探索順は「decode の実行ファイルと同ディレクトリの `probe`（Windows では `probe.exe`）→ PATH 上の `probe`」である。probe が起動できない場合は verification_failed / probe_unavailable になる。probe 部品自体は外部プロセスを起動しない（probe 仕様 §2.4）が、decode は家族部品を組み合わせる側であり、この依存は契約に含まれる
+- 入力ファイルは全体を読み込んでから処理する
+
+### 2.6 テレメトリ
+
+- 本部品は OMVA テレメトリの記録対象である。ツール名は `decode` とし、記録項目・有効化条件（環境変数 `OMVA_USAGE_LOG`）は OMVA 共通のテレメトリ規則に従う（本仕様では再定義しない）
+- 参考（現行の共通実装の挙動）: 記録されるのはツール名・版・成否・失敗の分類（kind = エラーカテゴリ、reason = エラーコード）・使ったオプション名（`--format` / `--output` / `--overwrite` / `--track` のうち実際に渡されたもの）・所要時間のみであり、ファイルパスや引数の値は記録されない。usage エラーの場合は kind が `usage` として記録される。記録の失敗は本処理の結果・終了コードに影響しない
+
+## 3. 形式の判定と経路選択
+
+入力の形式は、次の手順を**この順序で**適用して判定しなければならない（§2.4 の読み込みの後）。
+
+1. **MP3 経路**: 次のいずれかに該当すれば MP3 経路（§6）に入る
+   - ファイル長が10バイト以上で、先頭3バイトが `ID3`、バイト 3・4 がいずれも 0xFF でなく、バイト 6〜9 が全て 0x80 未満である（ID3v2 ヘッダの形をしている）
+   - 先頭4バイトが §6.2 の Layer III ヘッダとして成立する
+   - 先頭4バイトが Layer I または Layer II のヘッダである（この場合は MP3 経路に入った上で §6.2 の unsupported_format になる）
+2. **MP4 経路**: probe 仕様 §3 第3段と同一のボックス走査（既知のボックス種別の集合・最大8個・サイズ解釈）で「既知のボックス」が見つかれば ISO BMFF として MP4 経路（§4）に入る
+3. いずれにも該当しなければ、unsupported_format / unsupported_format エラーになる
+
+判定の境界条件:
+
+- 判定はファイルの内容だけで行い、拡張子は使わない
+- **WAV ファイルは対象外**であり、unsupported_format になる（decode は PCM を入力に取らない）
+- ADTS 形式の生 AAC、MKV 等の他コンテナは対象外であり、unsupported_format になる
+- MP3 経路が先に判定されるため、ID3 ヘッダで始まる MP4 系ファイルは MP3 経路に入り、invalid_data 等で失敗しうる
+
+## 4. ISO BMFF 経路（MP4 / MOV / M4A）
+
+### 4.1 コンテナ解析
+
+- ボックス解析の一般規則は probe 仕様 §5.1 と同一である（サイズ 1 = 64ビットサイズ、サイズ 0 = 範囲終端まで、サイズがヘッダ未満なら invalid_header、終端超過は truncated、解析が降下するボックスはトップレベル・`moov`・`trak`・`mdia`・`minf`・`stbl`・`edts` に限る）
+- トップレベルに `moov` が無ければ unsupported_format / unsupported_format になる（probe 仕様では missing_required_box である点が異なる。§13-2）
+- `moov` の直下の `mvhd` が無ければ corrupt_file / missing_required_box になる
+- `moov` の直下にある全ての `trak` を出現順に処理する。`mdia` が無い trak と、`hdlr` が無い trak は、エラーにせず黙って飛ばす
+- ハンドラ種別が `soun` でない trak は対象外であり、黙って飛ばす。**映像・字幕・データトラックが存在してもエラーにはならない**（デコード対象は音声だけであり、他トラックはレポートの input.streams の総数にだけ現れる）
+- `soun` trak では、`mdhd` / `minf` / `stbl` / `stsd` / `stsz` / `stsc` / `stco` または `co64` のいずれかが欠ければ corrupt_file / missing_required_box になる
+- `stsd` は最初のエントリだけを使う。エントリが1つも無ければ corrupt_file / invalid_header になる
+- サンプル列は `stsz`（個別サイズ列。固定サイズ形式を含む）・`stsc`・`stco` / `co64` から全サンプルのバイト範囲を構築して切り出す。サンプルの範囲がファイルの終端を超えれば corrupt_file / truncated になる。`stsc` の不整合（first_chunk の範囲外・順序の乱れ等）は corrupt_file / invalid_header になる
+
+### 4.2 コーデック名の決定
+
+- 音声トラックのコーデック名は、stsd 最初のエントリの fourcc から次の対応で決まる: `mp4a` → `aac`、`ac-3` → `ac3`、`ec-3` → `eac3`、`alac` → `alac`、`Opus` / `opus` → `opus`、`twos` / `sowt` → `pcm`、それ以外は fourcc を文字列化したもの（印字可能 ASCII と空白以外は `?` に置き換える）
+- probe 仕様 §5.4 の esds による解決（objectTypeIndication 0x6B / 0x69 なら `mp3`）は、decode のコーデック名決定では**行わない**。`mp4a` は常時 `aac` とし、objectTypeIndication は §4.3 の判定のために別途保持する
+- fourcc が `mp4a` の場合、エントリから channels（エントリ先頭から 24 バイト目の u16）と sample_rate（32 バイト目の u32 の 16.16 固定小数点の整数部）を読み、エントリ内の子ボックスから `esds` を探して objectTypeIndication と AudioSpecificConfig（ASC）を取得する。esds が無い・読めない場合は ASC は空になる（§4.3 の missing_decoder_config につながる）。なお上記の channels / sample_rate は ASC の検証補助であり、出力とレポートの sample_rate / channels は ASC 由来の値（§5.1）が正である
+
+### 4.3 トラックの選択とコーデック判定
+
+解析の後、実装は次の判定を**この順序で**行わなければならない。
+
+1. 音声トラックが1つも無ければ unsupported_format / no_audio_track になる
+2. `--track` の値（既定 1）が 1 〜 音声トラック数の範囲外であれば invalid_argument / track_out_of_range になる（メッセージには有効範囲が含まれる）
+3. 選択されたトラックのコーデック名が `aac` でなければ unsupported_format / unsupported_codec になる
+4. objectTypeIndication が存在し、0x40 でなければ unsupported_format / unsupported_codec になる
+5. ASC が空であれば unsupported_format / missing_decoder_config になる
+
+選択されなかった音声トラックは、コーデックが未対応でもエラーにならない（数だけがレポートの decode.audio_tracks に現れる）。
+
+## 5. AAC-LC デコード（MP4 経路の復号）
+
+### 5.1 AudioSpecificConfig の解釈
+
+ASC は ISO/IEC 14496-3 の AudioSpecificConfig として次の規則で解釈しなければならない。
+
+- **audioObjectType**: 先頭5ビット。値が 31 の場合は続く6ビットを加えて 32 + 値とする。**2（AAC-LC）でなければ** unsupported_format / unsupported_profile になる（HE-AAC の 5、AAC-LD 等は全て対象外）
+- **samplingFrequencyIndex**: 4ビット。0〜11 は次の表のサンプルレートに対応する。15 の場合は続く24ビットが明示サンプルレートであり、表に無い値であれば unsupported_format / unsupported_sample_rate になる。12〜14 であれば unsupported_format / unsupported_sample_rate になる
+
+| index | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| Hz | 96000 | 88200 | 64000 | 48000 | 44100 | 32000 | 24000 | 22050 | 16000 | 12000 | 11025 | 8000 |
+
+- **channelConfiguration**: 4ビット。**1（モノラル）または 2（ステレオ）でなければ** unsupported_format / unsupported_channel_config になる（0 = PCE 依存、3 以上の多チャンネル構成は全て対象外）
+- **GASpecificConfig**: frameLengthFlag が 1（960サンプルフレーム）であれば unsupported_format / unsupported_frame_length になる。dependsOnCoreCoder が 1 の場合は続く14ビットを読み飛ばす。extensionFlag は読むが解釈しない
+- ASC のビット読みがデータの末尾を超えた場合は corrupt_file / truncated になる
+
+### 5.2 ビットストリーム要素の対応範囲
+
+各サンプル（アクセスユニット）は raw_data_block として、要素を順に処理する。
+
+| 要素 | ID | 扱い |
+|---|---|---|
+| SCE（single_channel_element） | 0 | 復号する |
+| CPE（channel_pair_element） | 1 | 復号する（MS ステレオ・intensity ステレオを含む） |
+| CCE（coupling_channel_element） | 2 | unsupported_format / unsupported_element |
+| LFE（lfe_channel_element） | 3 | unsupported_format / unsupported_element |
+| DSE（data_stream_element） | 4 | 読み飛ばす |
+| PCE（program_config_element） | 5 | unsupported_format / unsupported_element |
+| FIL（fill_element） | 6 | 拡張ペイロードを読み飛ばす。ただし拡張タイプ 13 / 14（SBR）が現れた場合は unsupported_format / unsupported_extension |
+| END | 7 | そのアクセスユニットを終了する |
+
+- アクセスユニット内の要素で消費したチャンネル数の合計が、ASC の channels と一致しなければ corrupt_file / invalid_bitstream になる。未知の要素 ID も invalid_bitstream になる
+- 残りのビットが3未満になった場合は、そのアクセスユニットは終了したものとして扱う（エラーにしない）
+- ICS の中で、predictor_present が立っていれば unsupported_format / unsupported_prediction、gain_control_present が立っていれば unsupported_format / unsupported_gain_control になる
+- 対応するツールは MS ステレオ、intensity ステレオ、TNS、PNS（コードブック 13）である。PNS のノイズ生成は決定的でなければならない。現行の参照実装では、チャンネル c の種を 1 + c とする線形合同法（x ← 1664525x + 1013904223、値は ((x >> 8) & 0xFFFF) / 32768 − 1）で生成し、バンドの目標エネルギーに正規化する。他デコーダとサンプル単位で一致しないことは §12 の適合基準（エネルギー比較）の前提である
+- ハフマン復号・逆量子化・IMDCT・フィルタバンクの定義そのものは ISO/IEC 14496-3 に従う。本仕様は内部演算の精度（参照実装では主として f32、IMDCT の FFT は f64）を適合条件にしない（§14-1）
+
+### 5.3 フレーム処理と priming
+
+- 選択トラックの全サンプルを出現順に復号する。1フレームは 1024 サンプル/チャンネルである（frameLengthFlag = 0 の場合のみが対象。§5.1）
+- **priming の除去**: trak の `edts` / `elst` について、最初に現れる 0 以上の media_time を取る（elst のバージョン 0 / 1 の両形式に対応する）。その値が正の場合、復号した PCM の先頭から次の式のサンプル数を**全チャンネルから**除去する:
+
+  除去サンプル数 = floor(media_time × sample_rate / mdhd_timescale)
+
+  式の計算は整数演算による。mdhd_timescale が 0 の場合は 1 として扱う。media_time が 0、または elst が無い・0 以上のエントリが無い場合は除去しない。除去サンプル数はレポートの decode.priming_samples に報告される
+- **末尾のパディング除去は行わない**。したがって出力のサンプル数は「フレーム数 × 1024 − priming」になる
+- **iTunSMPB は読まない**。MP4 のメタデータ（`udta` / `meta`）にあるギャップレス情報は解釈の対象外であり、末尾の正確な長さは復元されない（劣る軸として §11 に明記する）
+- サンプル数が 0 のトラックについては §14-3
+
+## 6. MP3 デコード（MP3 経路の復号）
+
+### 6.1 タグとフレームの走査
+
+- **ID3v2**: 先頭が `ID3` の場合、先頭10バイトがタグヘッダである。タグサイズはバイト 6〜9 の synchsafe 整数（各バイトの下位7ビット）。バイト 5（フラグ）のビット 0x10 が立っていれば末尾に10バイトのフッタが付く。タグ全体（10 + サイズ + フッタ）を読み飛ばしてからフレーム走査を始める。synchsafe バイトのいずれかが 0x80 以上、またはタグ終端がファイル長を超える場合は unsupported_format / unsupported_format になる
+- **ID3v1**: フレーム境界の位置で、残りが128バイト以上あり、その位置が `TAG` で始まる場合は、そこで入力が終わったものとして復号を正常に終える
+- **終端の扱い**: 最初のフレームの前に同期が見つからなければ corrupt_file / invalid_data になる。復号の途中で同期を失った場合、残りが全て 0 バイトである場合と、残りが128バイト未満の場合は、黙って終端として扱う。それ以外の場合は corrupt_file / invalid_data になる。フレーム全体がファイル内に収まらなければ corrupt_file / truncated になる
+- 復号したフレームが1つも無ければ corrupt_file / invalid_data になる
+
+### 6.2 フレームヘッダの成立条件と対応範囲
+
+フレームヘッダの成立条件（同期ワード、バージョン・レイヤ・ビットレート指標・サンプルレート指標の条件）は probe 仕様 §6.2 と同一である。その上で、decode の対応範囲は次のとおりである。
+
+- **レイヤは Layer III のみ**である。Layer I / Layer II のストリームは unsupported_format / unsupported_format になる（メッセージは「MPEG Layer I/II not supported」）
+- **バージョンとサンプルレート**: MPEG-1 は {44100, 48000, 32000}、MPEG-2 は {22050, 24000, 16000}、MPEG-2.5 は {11025, 12000, 8000}（単位 Hz）。フレームあたりサンプル数は MPEG-1 で 1152、それ以外で 576。グラニュル数は MPEG-1 で 2、それ以外で 1
+- **ビットレート**: ビットレート指標 0（フリーフォーマット）は成立条件を満たさず非対応である。指標 1〜14 のビットレート表は ISO/IEC 11172-3 / 13818-3 に従う（probe 仕様 §6.3 の Layer III 列）。VBR（フレームごとにビットレートが変わるストリーム）に対応する
+- **チャンネル**: チャンネルモードが 3（シングルチャンネル）のとき 1、それ以外のとき 2 である。ジョイントステレオ（モード 1）の MS / intensity 処理に対応する
+- **CRC**: protection_bit が 0 のフレームでは、ヘッダ直後の2バイトを CRC として読み飛ばす。CRC の検証はしない
+- ビットストリーム内部の値域異常（サイド情報の big_values の範囲外等）は corrupt_file / invalid_data になる。ビット読みがデータの末尾を超えた場合は 0 ビットとして読み進める（AAC 経路の §5.1 とは異なり、MP3 経路の内部リーダは読み越しをエラーにしない）
+
+### 6.3 ストリームパラメータの固定
+
+- バージョン・サンプルレート・チャンネル数は**最初のフレームで固定**される。途中のフレームでいずれかが変われば corrupt_file / invalid_data になる
+- ビットレートとパディングビットはフレームごとに変わってよい
+- メインデータのリザーバ（main_data_begin による巻き戻し）は、過去のフレームの残余を保持して処理する。保持する残余は最大 511 バイトとする
+
+### 6.4 ギャップレス（Xing / Info / LAME）
+
+- 最初のフレームについて、サイド情報の直後（ヘッダ 4 バイト + CRC があれば 2 バイト + サイド情報）に `Xing` または `Info` ヘッダがあるかを確認する。ある場合、**そのフレームの復号出力（フレームあたりサンプル数ぶん）は音声として数えず丸ごと除去する**
+- Xing / Info ヘッダのフィールド（フレーム数・バイト数・TOC・品質指標）を順に読み飛ばした直後に、識別子が `LAME` / `Lavf` / `Lavc` のいずれかで始まるタグがあれば、そのオフセット 21〜23 の3バイトからエンコーダ遅延とパディングを読む: 遅延 = (b21 << 4) | (b22 >> 4)、パディング = ((b22 & 0xF) << 8) | b23
+- 遅延とパディングが読めた場合、先頭からは更に「遅延 + 529」サンプルを、末尾からは「パディング − 529」サンプル（負になる場合は 0）を除去する。529 は合成フィルタバンクの遅延として参照実装が用いる定数である
+- 除去の合計（先頭 + 末尾）が総サンプル数以上になる場合は、除去を一切適用せず全サンプルをそのまま出す
+- 先頭の除去量の合計はレポートの decode.priming_samples に報告される
+- **iTunSMPB は読まない**。ID3 内の iTunSMPB フレームによるギャップレス情報は解釈の対象外である
+- Xing ヘッダのフレーム数・バイト数フィールドは、デコードのサンプル数の導出には使わない（サンプル数は実際の復号で数える。probe 仕様 §6.5 の尺導出とは役割が異なる）
+
+## 7. 出力 WAV
+
+### 7.1 形式
+
+- 出力は 44 バイトの標準ヘッダだけを持つ WAV である（拡張チャンク・fact チャンクは付けない）
+- ヘッダの内容: `RIFF` サイズ = 36 + データ長、 `fmt ` チャンクは16バイトで audio_format = 1（PCM）、channels、sample_rate、byte_rate = sample_rate × channels × 2、block_align = channels × 2、bits_per_sample = 16、`data` チャンクにサンプル列が続く
+- サンプルは16ビット符号付きリトルエンディアン（pcm_s16le）で、フレームごとに全チャンネルをインターリーブする
+
+### 7.2 量子化
+
+内部 PCM はチャンネルごとの f32 列である。出力への変換は、サンプル x ごとに次の規則で行わなければならない。
+
+1. x を [-1.0, 1.0] の範囲にクランプする
+2. s = round(x × 32767.0) とする。round は「0.5 は絶対値が増える向きに丸める」（round half away from zero。参照実装の Rust f32::round の意味論）
+3. s を i16 として書き出す
+
+したがって出力値の範囲は -32767 〜 32767 であり、**-32768 は現れない**。レポートの decode.peak_abs / decode.rms（§9）は量子化前の f32 から計算する。
+
+### 7.3 書き出し手順と失敗時の扱い
+
+- 実装は、出力パスに `.part` を付けた一時ファイルに WAV 全体を書いてから §8 の検証を行い、**検証に成功した場合に限り**、既存の出力ファイル（あれば）を除去して一時ファイルを出力パスへ rename しなければならない
+- 検証を含むいずれかの段階で失敗した場合は、一時ファイルだけを削除し、出力パスの既存ファイルは変更してはならない（`--overwrite` を指定した場合でも、検証が終わるまでは元のファイルが残る）
+- 一時ファイルの書き込み・既存出力の除去・rename の失敗は io_error / write_failed になる
+- 一時ファイルと同名のファイルが残っていた場合は、書き込みの前に削除する
+
+## 8. 検証（入口 probe → 実行 → 出口 probe）
+
+全部品共通の流れ（全体設計 §4）に従い、decode は入口と出口で probe を使って実測と突合を行う。probe の起動方法と失敗時の扱いは §2.5 による。
+
+### 8.1 入口
+
+- 入力ファイルに対して probe を実行し、format と streams の実測値（レポートの input 部の出所。§9）を得る
+- 選択した音声ストリームに対応する入力ストリームが probe の結果に無ければ verification_failed / selected_audio_stream_missing になる。対応の取り方: AAC 経路では「probe の streams のうち codec_type が audio のものを順に数え、選択した音声トラックの順番（decode.selected_audio_track）と一致するもの」、MP3 経路では「最初の audio ストリーム」
+- probe が入力に対して構造化エラーを返した場合は、その category / code を引き継いで失敗する
+
+### 8.2 出口の checks
+
+出力の一時ファイルに対して probe を実行し、次の checks を突合する。checks はレポートにこの順序で現れる。
+
+**AAC 経路**:
+
+| name | expected | actual | ok の条件 |
+|---|---|---|---|
+| stream_count | 1 | 出力のストリーム数 | 完全一致 |
+| stream0.codec_type | `audio` | 出力 streams[0] の codec_type | 完全一致 |
+| stream0.sample_rate | 入力の選択ストリームの sample_rate | 出力 streams[0] の sample_rate | 完全一致 |
+| stream0.channels | 入力の選択ストリームの channels | 出力 streams[0] の channels | 完全一致 |
+| stream0.duration | 入力の選択ストリームの duration | 出力 streams[0] の duration | 差の絶対値 ≤ 0.05 秒 |
+| format.duration | 入力の選択ストリームの duration | 出力 format の duration | 差の絶対値 ≤ 0.05 秒 |
+| frames_decoded | 入力トラックのサンプル数 | 復号したフレーム数 | 完全一致 |
+| pcm_samples | フレーム数 × 1024 − priming 除去数 | 実 PCM のチャンネルあたりサンプル数 | 完全一致 |
+| output_size | `> 0` | 一時ファイルのバイト数 | 0 より大きい |
+
+**MP3 経路**: 構成は同じである。ただし次の点が異なる。
+
+- 2番目の check の name は `stream0_codec_type` である（AAC 経路の `stream0.codec_type` と表記が異なる。§13-4）
+- frames_decoded の expected は復号したフレーム数そのものである
+- pcm_samples の expected は §6.4 の除去後の総サンプル数であり、actual と同じ復号結果から導かれる（§13-9）
+
+duration の突合の詳細: 両方とも値が無い場合は一致とみなす。一方だけが無い場合は不一致とする。それ以外は上表の許容差による。整数・文字列の check は、両方とも値が無い場合に限り一致とみなし、それ以外は完全一致を要求する。
+
+### 8.3 検証の失敗
+
+- check が1つでも ok でない場合は verification_failed / mismatch になり、失敗した check の name をメッセージに列挙する。出力ファイルは作られない（§7.3）
+- probe の出力が解釈できない場合、または probe が構造化エラーでない形で失敗した場合は verification_failed / mismatch になる
+- 全ての check が ok の場合に限り成功し、レポートの verified は成功時には常に `true` である（失敗はレポートではなくエラーで返るため、`verified: false` のレポートは存在しない）
+
+## 9. レポート
+
+### 9.1 全体構造とフィールド定義
+
+レポートは `input` / `output` / `decode` / `streams` / `verified` / `checks` の6部からなる。フィールドの出力順序は下表の順序で固定する。値が取得できないフィールドは**省略する**（null は返さない。CSV では空欄になる）。
+
+| フィールド | 型 | 単位 | 出現条件 | 値の決まり方 |
+|---|---|---|---|---|
+| input.path | 文字列 | - | 常時 | 引数で渡された入力パスそのもの |
+| input.format_name | 文字列 | - | 常時 | 入口 probe の format.format_name |
+| input.duration | 数値 | 秒 | 入口 probe が format.duration を返した場合 | 入口 probe の値。表記は §9.3 |
+| input.size | 整数 | バイト | 常時 | 入力ファイルのバイト数 |
+| input.streams | 整数 | - | 常時 | 入口 probe の streams の総数（decode 自身のコンテナ解析の数ではない。§13-8） |
+| output.path | 文字列 | - | 常時 | 引数で渡された出力パスそのもの |
+| output.size | 整数 | バイト | 常時 | 出力ファイルのバイト数 |
+| decode.audio_tracks | 整数 | - | 常時 | MP4 経路: 音声トラックの総数。MP3 経路: 常に 1 |
+| decode.selected_audio_track | 整数（1 以上） | - | 常時 | 選択された音声トラックの順番（1始まり） |
+| decode.selected_stream_index | 整数（0 以上） | - | 常時 | MP4 経路: 全 trak の中での添字（0始まり。音声でないトラックも数える）。MP3 経路: 常に 0 |
+| decode.codec_name | 文字列 | - | 常時 | MP4 経路: 選択トラックのコーデック名（成功時は `aac`）。MP3 経路: `mp3` |
+| decode.profile | 文字列 | - | 常時 | AAC 経路: `LC`。MP3 経路: `MPEG-1 Layer III` / `MPEG-2 Layer III` / `MPEG-2.5 Layer III` のいずれか |
+| decode.frames | 整数 | - | 常時 | 復号したフレーム数（AAC 経路ではアクセスユニットの数と一致する） |
+| decode.samples_per_channel | 整数 | サンプル | 常時 | priming 等の除去後の、チャンネルあたりサンプル数 |
+| decode.priming_samples | 整数 | サンプル | 常時 | 先頭から除去したサンプル数（§5.3 / §6.4）。除去が無ければ 0 |
+| decode.sample_rate | 整数 | Hz | 常時 | 復号結果のサンプルレート（AAC 経路では ASC 由来） |
+| decode.channels | 整数 | ch | 常時 | 復号結果のチャンネル数 |
+| decode.peak_abs | 数値 | - | 常時 | **量子化前**の PCM 全チャンネル・全サンプルの \|x\| の最大値。表記は §9.3 |
+| decode.rms | 数値 | - | 常時 | **量子化前**の PCM 全チャンネル・全サンプルの二乗平均平方根。表記は §9.3 |
+| streams[].index | 整数 | - | 常時 | 常に 0（streams は要素1つだけである） |
+| streams[].codec_name | 文字列 | - | 常時 | 常に `pcm_s16le`（出力 WAV の記述である） |
+| streams[].codec_type | 文字列 | - | 常時 | 常に `audio` |
+| streams[].samples | 整数 | サンプル | 常時 | decode.samples_per_channel と同じ値 |
+| streams[].duration | 数値 | 秒 | AAC 経路では常時。MP3 経路では sample_rate が 0 でない場合（実質常時） | samples_per_channel / sample_rate。表記は §9.3 |
+| verified | 真偽値 | - | 常時 | 成功時は常に true（§8.3） |
+| checks[].name | 文字列 | - | 常時 | §8.2 の check 名 |
+| checks[].expected | 文字列 | - | 常時 | 期待値の文字列表現（数値も文字列として直列化される） |
+| checks[].actual | 文字列 | - | 常時 | 実測値の文字列表現 |
+| checks[].ok | 真偽値 | - | 常時 | §8.2 の条件による |
+
+### 9.2 形式ごとの表現
+
+#### JSON
+
+- 構造は `{"input": {...}, "output": {...}, "decode": {...}, "streams": [...], "verified": true, "checks": [...]}`。インデントは空白2つ
+- 文字列のエスケープ規則は probe 仕様 §8.3 の JSON と同じ
+- 数値の表記は §9.3 に従う
+
+#### XML
+
+- 1行目に `<?xml version="1.0" encoding="UTF-8"?>` を出す
+- ルート要素は `decode` とし、`verified` 属性を持つ
+- 子要素は `input` / `output`（各フィールドを属性とする）、`selection`（decode 部の全フィールドを属性とする）、`streams`（子に `stream`）、`checks`（子に `check`）である。属性の順序は §9.1 の表の順序である。省略されるフィールドは属性ごと出さない
+- 属性値のエスケープ規則は probe 仕様 §8.3 の XML と同じ
+
+#### CSV
+
+- ヘッダ行は付けない。行の末尾は LF
+- 行の構成は固定である:
+  - `input, path, format_name, duration, size, streams`（6列）
+  - `output, path, size`（3列）
+  - `decode, audio_tracks, selected_audio_track, selected_stream_index, codec_name, profile, frames, samples_per_channel, priming_samples, sample_rate, channels, peak_abs, rms`（14列）
+  - `stream, index, codec_name, codec_type, samples, duration`（6列。streams の要素ごとに1行だが、要素は常に1つ）
+  - `check, name, expected, actual, ok`（5列。checks の要素ごとに1行）
+  - `verified, true`（2列）
+- 省略されるフィールドは空文字列の列になる。値の引用規則は probe 仕様 §8.3 の CSV と同じ
+
+### 9.3 数値の表記
+
+- duration（input.duration / streams[].duration）は小数第6位までを常に固定で出す（例: `10.000000`、`10.007800`）
+- decode.peak_abs / decode.rms は小数第6位までを常に固定で出す（例: `0.189332`）
+- それ以外の数値フィールドは整数で出す
+- JSON / XML / CSV のいずれでも、上記の表記は同一である
+- レポート全体の末尾には改行が付く。現行の参照実装では、レンダラの出力する末尾改行に加えてもう1つ改行が付き、末尾に空行が生じる（§13-5）
+
+## 10. エラー分類
+
+失敗は標準エラーに、次の形の JSON を1行（末尾に改行）で返す（--format の値によらず常に JSON）:
+
+```
+{"error": {"code": "<コード>", "category": "<カテゴリ>", "message": "<人間向けの説明>"}}
+```
+
+- 契約に含まれるのは **category、code、終了コード** である。message は人間向けの説明であり、その文面は契約に含まれない（実装が変えてよい）。上記の書式でコロンの後に空白が入るのは現行の参照実装の書式であり、probe 仕様 §9 の書式（空白なし）とは異なる（§13-3。JSON としての意味は同一）
+- decode が返すカテゴリとコードは以下に限る。各コードの発生条件は入力と引数の言葉で定義する
+
+| category | code | 発生条件 |
+|---|---|---|
+| io_error | output_is_input | §2.4 のチェック1（出力パスと入力パスが一致する） |
+| io_error | output_exists | §2.4 のチェック2（出力が存在し --overwrite が無い） |
+| io_error | read_failed | 入力ファイルの読み取りに失敗した（**存在しない場合を含む**。file_not_found の区別はしない。§13-1） |
+| io_error | write_failed | 一時ファイルの書き込み、既存出力の除去、rename のいずれかに失敗した |
+| unsupported_format | unsupported_format | §3 の判定でいずれの経路にも該当しない。moov が無い。ID3v2 ヘッダが不正（§6.1）。MPEG Layer I / II のストリーム（§6.2） |
+| unsupported_format | unsupported_output | §2.4 のチェック3（出力パスが .wav で終わらない） |
+| unsupported_format | no_audio_track | MP4 経路で音声トラックが1つも無い（§4.3-1） |
+| unsupported_format | unsupported_codec | 選択トラックのコーデックが AAC でない、または objectTypeIndication が 0x40 でない（§4.3-3・4） |
+| unsupported_format | missing_decoder_config | mp4a トラックに ASC が無い（esds が無い・読めない。§4.3-5） |
+| unsupported_format | unsupported_profile | ASC の audioObjectType が 2 でない（§5.1） |
+| unsupported_format | unsupported_sample_rate | ASC のサンプルレート指標が 12〜14、または明示レートが標準表に無い（§5.1） |
+| unsupported_format | unsupported_channel_config | ASC の channelConfiguration が 1・2 でない（§5.1） |
+| unsupported_format | unsupported_frame_length | ASC の frameLengthFlag が 1（§5.1） |
+| unsupported_format | unsupported_element | ビットストリームに CCE / LFE / PCE 要素が現れた（§5.2） |
+| unsupported_format | unsupported_prediction | ICS に predictor_present が立っている（§5.2） |
+| unsupported_format | unsupported_gain_control | ICS に gain_control_present が立っている（§5.2） |
+| unsupported_format | unsupported_extension | fill 要素に SBR 拡張（タイプ 13 / 14）が現れた（§5.2） |
+| corrupt_file | truncated | ボックス範囲・終端の超過、サンプルデータがファイル範囲外、elst の切り詰め、ASC を含む AAC ビットストリームの読み越し、MP3 フレーム・サイド情報の切り詰め |
+| corrupt_file | invalid_header | ボックスサイズがヘッダサイズ未満、stsc の不整合、サンプルオフセットの溢れ・不整合、stsd のエントリ欠落 |
+| corrupt_file | missing_required_box | 音声トラック内の mvhd / mdhd / minf / stbl / stsd / stsz / stsc / stco または co64 の欠落（§4.1） |
+| corrupt_file | invalid_bitstream | AAC のチャンネル要素の過多・チャンネル数の不一致、未知の要素 ID、ビット読み幅の異常 |
+| corrupt_file | invalid_data | MP3 経路: フレーム同期が無い・途中で失われた、途中でストリームパラメータ（バージョン・サンプルレート・チャンネル数）が変わった、フレームが1つも無い、サイド情報の値域異常 |
+| invalid_argument | track_out_of_range | --track が有効範囲外（MP4 経路: 1 〜 音声トラック数。MP3 経路: 1 のみ。§4.3-2） |
+| verification_failed | probe_unavailable | probe バイナリが起動できない（§2.5） |
+| verification_failed | mismatch | §8.2 の check の不一致、probe の出力が解釈できない、probe が構造化エラーでない形で失敗した（§8.3） |
+| verification_failed | selected_audio_stream_missing | 入口 probe の結果に選択した音声ストリームが見当たらない（§8.1） |
+
+- 注意（規定）: 入口・出口の probe が入力または出力に対して構造化エラーを返した場合は、その category / code をそのまま引き継いで失敗する（上表のコードに限らない唯一の例外）
+- 注意（規定）: **decode_required は decode 自身は返さない**。decode_required は「先に decode を通す」ことを示すために loudness / silence / extract が返すコードであり、decode が未対応の入力に対して返すのは unsupported_format である（§13-6）
+
+## 11. ffmpeg との比較（設計 §2.1 原則6 の申告）
+
+decode は次の軸で ffmpeg の同等操作（`ffmpeg -i input -map 0:a:N out.wav` 等）より上回らなければならない。
+
+- **信号情報の常時報告**: 復号結果のピーク（decode.peak_abs）と RMS（decode.rms）を毎回レポートに含める。ffmpeg の通常のデコードでは得られず、astats フィルタ等の追加パスが必要である
+- **決定的な失敗**: 失敗は構造化エラー（category / code / 終了コード）で返り、出力ファイルが残らない（§7.3）。ffmpeg は警告を出しながら不完全な出力を返すことがある
+- **出口検証の内蔵**: 出力を probe で再計測し、サンプル数まで突合する（§8）。ffmpeg には相当する自己検証が無い
+- **ギャップレス情報の報告**: 除去した priming サンプル数をレポートに明示する（decode.priming_samples）
+- **速度（実測）**: 2026-12 時点の実測では、AAC 10秒 48kHz ステレオで OMVA 0.155 秒に対して ffmpeg 0.191 秒、MP3 5秒ステレオで OMVA 0.050 秒に対して ffmpeg 0.110 秒であり、いずれも上回っている。ただしこれは実測値の申告であり、仕様の適合条件ではない
+
+劣る軸は次のとおりであり、隠さずに申告する。
+
+- **対応範囲**: コーデックは AAC-LC と MP3 のみ、チャンネルは 1〜2 のみ、サンプルレートは標準表の範囲のみである。ffmpeg は実質あらゆるコーデック・形式に対応する
+- **末尾のギャップレス精度**: iTunSMPB を読まないため、iTunes 系のエンコーダが作った AAC の末尾パディングは正確に除去できない（MP3 の LAME タグには対応する）
+- **PNS の波形一致**: PNS は決定的だが他デコーダとサンプル単位では一致しない（エネルギーでのみ一致する。§12）
+- **入力コンテナ**: AAC は ISO BMFF のみ、MP3 は単独ファイルのみである。AAC in ADTS、MP3 in MP4 等には対応しない
+
+## 12. 適合性テスト
+
+適合は次の観点で判定する。数値の基準は、参照実装の開発時に実際に使われた受け入れ基準を一次情報として転記したものである（テストスイート: tests/decode/run_tests.py）。
+
+1. **構造の正しさ**: §4〜§7 の入力判定、トラック選択、出力 WAV の形式が本仕様どおりであること
+2. **サンプル数の一致**: ffmpeg のデコード結果（pcm_s16le）と比較し、出力のサンプル数・チャンネル数・サンプルレートが**完全に一致する**こと（許容差なし）。これは priming の扱い（§5.3 / §6.4）が両者で揃うフィクスチャにおいて判定する
+3. **波形の一致（決定的フィクスチャ）**: ffmpeg のデコード結果と比較し、サンプルごとの絶対誤差の最大値が **64 LSB 以下**、かつ波形差分の RMS 誤差が **2 LSB 以下**であること。48kHz ステレオおよび 32kHz モノラルのフィクスチャでは、最大絶対誤差の基準は **128 LSB 以下**とする（RMS 誤差の基準は同じ）
+4. **波形の一致（PNS を含むフィクスチャ）**: サンプル単位の比較は行わない。1024 サンプル単位のフレームごとの RMS エネルギーを ffmpeg の結果と比較し、相対差が **5% 以下**であること
+5. **エラーの一致**: 次の各ケースで、本仕様の表どおりの category / code が返り、出力ファイルが残らないこと:
+   - MPEG Layer II のストリーム → unsupported_format
+   - 途中で切断された MP3 → corrupt_file / truncated
+   - MP3 経路で --track 2 → invalid_argument / track_out_of_range
+   - WAV 入力 → unsupported_format / unsupported_format
+   - 壊れた MP4 → corrupt_file / truncated
+   - 映像のみの MP4 → unsupported_format / no_audio_track
+   - --track の範囲外指定 → invalid_argument / track_out_of_range
+   - 出力パスが .wav でない → unsupported_format / unsupported_output
+   - 出力パスと入力パスが同一 → io_error / output_is_input
+   - 既存の出力に対する --overwrite なしの実行 → io_error / output_exists
+6. **検証の自己完結**: 成功した実行では §8.2 の全 check が ok であり、レポートの verified が true であること
+7. **バイト同一性の位置づけ**: 出力 WAV のバイト列が他の実装と完全一致することは適合条件にしない。内部演算の精度と丸めの完全な固定は未決である（§14-1）。判定は 2〜4 の数値基準による
+
+## 13. 実装との差異（現行の参照実装と家族の流儀の食い違い）
+
+参照実装は probe 仕様の制定より前に開発されたため、家族の流儀と食い違う点がある。以下は現状の記録であり、どちらを正とするかは各項目の注記による。
+
+1. **read_failed と file_not_found の不統一**: decode は入力読み取りの失敗を全て io_error / read_failed とし、ファイルが存在しない場合も区別しない。probe 仕様 §9 は file_not_found を別コードとして定義している。家族全体での統一はエラー分類の正本の整備（Fable レビュー指摘 #1）の中で決める。本仕様は現行の実態（read_failed）を転記した
+2. **moov 欠落時のコードの非対称**: moov が無い場合は unsupported_format / unsupported_format だが、mvhd が無い場合は corrupt_file / missing_required_box になる（§4.1）。probe では moov 欠落も missing_required_box である。decode のコンテナ解析が probe と別実装であることに起因する
+3. **エラー JSON の空白**: decode の最上位エラー JSON はコロンの後に空白が入る書式で出力される（§10）。probe 仕様 §9 の書式は空白なしである。JSON としての意味は同一だが、文字列として比較する利用者は注意が要る
+4. **check 名の表記の揺れ**: AAC 経路の `stream0.codec_type`（ドット）と MP3 経路の `stream0_codec_type`（アンダースコア）で表記が異なる（§8.2）。レポートを利用する側は両方に対応する必要がある。将来の統一は検討事項である
+5. **レポート末尾の空行**: レポートの出力には末尾にもう1つ改行が付き、空行で終わる（§9.3）。probe 仕様の流儀は末尾の改行1つである
+6. **decode_required を返さない**: decode は未対応の入力に対して unsupported_format を返す。WAV 入力に対しても同様であり、loudness / silence が「decode が必要な入力」に返す decode_required とは役割が異なる（§10 の注意）
+7. **invalid_data は decode 固有のコード**: MP3 経路の corrupt_file / invalid_data は probe 仕様の分類には無いコードである。ビットストリーム内部の不整合を表すために decode が導入した
+8. **input.streams の出所**: レポートの input.streams は入口 probe の報告するストリーム総数であり、decode 自身のコンテナ解析が数えた trak 数ではない（§9.1）。2つの解析器が併存しているため、両者が食い違う入力ではレポートの値と decode の内部状態が一致しないことがあり得る
+9. **MP3 経路の pcm_samples check は独立でない**: expected と actual の両方が同じ復号結果から導かれるため、サンプル数の導出そのものの誤りを検出できない（§8.2）。AAC 経路の frames_decoded は入力コンテナのサンプル表と突合するため独立である
+10. **--track の数値でない値は usage エラー**: `--track abc` は終了コード 2 の usage エラーになる（§2.2）。loudness / silence では、数値パラメータの不正は invalid_argument / invalid_range で返される流儀であり、家族内で揃っていない
+
+## 14. 未決事項
+
+1. **演算精度とバイト同一性**: 内部演算の精度（f32 / f64 の使い分け）、演算順序、量子化の完全な固定を行えば、実装間でバイト同一の出力を要求できる。しかし参照実装は精度を固定しておらず（IMDCT は一部 f64、その他は f32、逆量子化はテーブル化された powf 近似）、本仕様はバイト同一性を適合条件にしていない（§12-7）。バイト同一性を将来の版で要求するかどうかは未決である（Fable レビュー指摘 #5 への対応として明記する）
+2. **巨大な入力での WAV ヘッダの扱い**: 出力のサンプル数が u32 のデータ長で表せる範囲を超える場合（44.1kHz ステレオで約6.8時間超）、現行の参照実装はヘッダのデータ長を u32 の最大値で頭打ちにしながら、サンプル自体は全て書き出すため、ヘッダと実データが食い違う。この範囲の入力での実測確認が取れておらず、正しい扱い（エラーにするか、RF64 を使うか）は未決である
+3. **サンプル数 0 の音声トラック**: フレームが0個の音声トラックに対しては、0サンプルの WAV が正常に出力される想定だが、出口検証の duration check の振る舞いを含め、実測による確認が取れていない
+4. **AAC の末尾ギャップレス**: iTunSMPB への対応（末尾パディングの正確な除去）を行うかどうかは未決である。行う場合は §5.3 と §9.1（priming に対応する末尾側の報告項目）の改訂が要る
+5. **対応範囲の拡張**: HE-AAC（SBR / PS）、多チャンネル（5.1 等）、AAC in ADTS の対応可否と時期は未決である。いずれも本仕様の版を上げて定義する
+6. **仕様のライセンスとガバナンス、適合スイートの置き場所**: probe 仕様 §13 と共通の未決事項であり、そちらで決める
+7. **エラー分類の正本との関係**: §10 のコード表は現行の参照実装の実態の転記であり、家族共通のエラー分類の正本（Fable レビュー指摘 #1）が整備された時点で、そちらに合わせて改訂される可能性がある
+
+---
+
+## 変更履歴
+
+| 版 | 日付 | 内容 |
+|---|---|---|
+| 0.1-draft | 2026-12-07 | 初版。Fable レビュー（2026-12-07）指摘 #2 への対応として、参照実装 decode（AAC-LC / MP3）の現行挙動をもとに作成 |
