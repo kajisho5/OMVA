@@ -892,21 +892,29 @@ fn run() -> R<String> {
 
     let png_bytes = write_png(w as u32, h as u32, &image_data);
 
-    // write to output; track if we created it
-    let output_existed_before = Path::new(&args.output).exists();
-    let write_result = std::fs::write(&args.output, &png_bytes);
-    if let Err(_) = write_result {
-        if !output_existed_before {
-            let _ = std::fs::remove_file(&args.output);
-        }
-        return Err(io_err("io_error", "failed to write output"));
+    // Write to a temp file in the same directory as the output, run the exit
+    // verification against the temp file, and only then rename it onto the
+    // output path (spec 0.2 §2.4 / §9). Until the rename succeeds the output
+    // path is never touched, so a pre-existing file keeps its original
+    // contents on any failure, with or without --overwrite.
+    let temp_path = format!("{}.part", args.output);
+    // clean any stale temp file
+    let _ = std::fs::remove_file(&temp_path);
+    if let Err(e) = std::fs::write(&temp_path, &png_bytes) {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(io_err("write_failed", &format!("failed to write temp output: {}", e)));
     }
 
-    // exit verification
-    let verify = verify_png(&args.output, w as u32, h as u32, &image_data);
+    // exit verification (against the temp file)
+    let verify = verify_png(&temp_path, w as u32, h as u32, &image_data);
     if verify.is_err() {
-        let _ = std::fs::remove_file(&args.output);
+        let _ = std::fs::remove_file(&temp_path);
         return Err(verify_failed("mismatch", "output verification failed"));
+    }
+
+    if let Err(e) = std::fs::rename(&temp_path, &args.output) {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(io_err("write_failed", &format!("failed to rename temp output to final path: {}", e)));
     }
 
     // build report

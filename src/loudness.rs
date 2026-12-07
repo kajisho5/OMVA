@@ -972,7 +972,7 @@ fn write_wav(path: &str, samples: &[f64], channels: u16, sample_rate: u32, bits_
         _ => return Err(io_err("io_error", "unsupported bits_per_sample for writing")),
     }
 
-    fs::write(path, &buf).map_err(|e| io_err("io_error", &format!("failed to write output file: {}", e)))
+    fs::write(path, &buf).map_err(|e| io_err("write_failed", &format!("failed to write output file: {}", e)))
 }
 
 // ---------------- Report rendering ----------------
@@ -1614,12 +1614,11 @@ fn run(args: &Args) -> R<String> {
         ));
     }
 
-    if Path::new(output_path).exists() {
-        fs::remove_file(output_path)
-            .map_err(|e| io_err("io_error", &format!("failed to remove existing output: {}", e)))?;
-    }
+    // The rename itself replaces any existing output file (§5.4); the
+    // existing file is not removed beforehand, so it stays untouched until
+    // the verified temp file is in place.
     fs::rename(&tmp_path, output_path)
-        .map_err(|e| io_err("io_error", &format!("failed to rename temp file: {}", e)))?;
+        .map_err(|e| io_err("write_failed", &format!("failed to rename temp file: {}", e)))?;
 
     let size = fs::metadata(output_path).map(|m| m.len()).unwrap_or(0);
 

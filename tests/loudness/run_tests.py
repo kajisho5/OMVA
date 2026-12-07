@@ -15,7 +15,7 @@ import subprocess
 import sys
 import tempfile
 
-ROOT = "/home/hatch/workspace/probe-tool"
+ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 LOUD = os.path.join(ROOT, "target/release/loudness")
 DEC = os.path.join(ROOT, "target/release/decode")
 SAMPLES = os.path.join(ROOT, "tests/samples")
@@ -377,6 +377,51 @@ def main():
     expect_error("output-is-input",
                  [sine48, "--output", sine48, "--target", "-16"],
                  "output_is_input")
+    # ---- temp-file write path (spec v0.2 section 5.4) ------------------
+    # Exit-verification failure with a pre-existing output: the impulse
+    # train cannot reach -10 LUFS once the gained samples clip at full
+    # scale, and with no --true-peak ceiling the entry prediction does
+    # not stop the run, so the failure surfaces in the exit verification
+    # of the .part file (integrated_loudness check). The pre-existing
+    # output must keep its original bytes and no .part may remain.
+    keep_out = os.path.join(tmp, "keep.wav")
+    open(keep_out, "wb").write(b"PRE-EXISTING")
+    r = run([LOUD, impulse, "--output", keep_out, "--target", "-10",
+             "--overwrite"])
+    ok = r.returncode == 1
+    if ok:
+        try:
+            err = json.loads(r.stderr)
+            ok = err["error"]["code"] == "target_unreachable"
+        except Exception:
+            ok = False
+    check("error verify-fail-keeps-output", ok, r.stderr.strip()[:160])
+    check("verify-fail: pre-existing output kept",
+          open(keep_out, "rb").read() == b"PRE-EXISTING")
+    check("verify-fail: no .part left",
+          not os.path.exists(keep_out + ".part"))
+    # Write failure with a pre-existing output: the temp path is occupied
+    # by a directory, so writing the .part file fails. The code must be
+    # write_failed (split out of io_error per registry D3 / spec section
+    # 7) and the pre-existing output must be untouched.
+    wf_out = os.path.join(tmp, "writefail.wav")
+    open(wf_out, "wb").write(b"PRE-EXISTING")
+    os.mkdir(wf_out + ".part")
+    r = run([LOUD, sine48, "--output", wf_out, "--target", "-16",
+             "--overwrite"])
+    ok = r.returncode == 1
+    if ok:
+        try:
+            err = json.loads(r.stderr)
+            ok = (err["error"]["category"] == "io_error"
+                  and err["error"]["code"] == "write_failed")
+        except Exception:
+            ok = False
+    check("error write-failed (temp path blocked)", ok,
+          r.stderr.strip()[:160])
+    check("write-failed: pre-existing output kept",
+          open(wf_out, "rb").read() == b"PRE-EXISTING")
+    os.rmdir(wf_out + ".part")
     # invalid ranges
     expect_error("true-peak-positive",
                  [sine48, "--output", os.path.join(tmp, "x.wav"),
