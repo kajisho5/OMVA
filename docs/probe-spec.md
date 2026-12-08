@@ -49,6 +49,7 @@ If any of the following applies, the implementation must treat it as a usage err
 ### 2.4 Determinism and environment independence
 
 - For identical file contents, it must always return byte-for-byte identical output. The output must not contain file paths, times, or random numbers.
+- **Arithmetic precision**: all derivation formulas of sections 5.5, 6.5, and 7.3 are evaluated in IEEE 754 binary64 (double precision), performing the operations in the order in which each formula is written in this specification; intermediate values are not rounded except where section 8.4 prescribes display rounding. This, together with the tie-breaking rules of section 8.4, is what makes the byte-identical-output requirement of this section well-defined across independent implementations.
 - Standard output, standard error, and the exit code must not depend on environment variables, the current directory, or the state of the network. It must not launch external processes.
 - The input must be a regular file. Before reading, the implementation obtains the file's metadata and checks its file type; if the path does not name a regular file (a FIFO, device file, socket, directory, etc.), it returns io_error (§9) without reading the file.
 - The implementation reads exactly the byte length reported by that metadata, obtained beforehand. Bytes appended to the file after the metadata was taken are not part of the input. If fewer bytes than that length can be read (for example because the file shrank during the read), this is a read failure and becomes an io_error of §9.
@@ -331,7 +332,7 @@ The output consists of two parts: `streams` (an array) and `format` (an object).
 
 ### 8.4 Numeric notation and rounding
 
-- **Notation of duration**: it is always emitted fixed to the 6th decimal place (examples: `10.000000`, `0.000023`). The 7th and later decimal places of the internal value are rounded at display time
+- **Notation of duration**: it is always emitted fixed to the 6th decimal place (examples: `10.000000`, `0.000023`). The 7th and later decimal places of the internal value are rounded at display time; when the discarded part is exactly one half of the last kept unit, the value is rounded to the even neighbor (round half to even), this rounding being performed by the binary64 display formatting (examples: `0.0078125` → `0.007812`; `0.0234375` → `0.023438`).
 - **Notation of avg_frame_rate**: the value is rounded to the 3rd decimal place (0.0005 is rounded in the direction that increases the absolute value), all trailing zeros of the decimal notation are removed, and if a decimal point remains at the end, it is removed as well (examples: `30`, `29.97`, `23.976`). If the rounded result is 0, it is written as `0`
 - **Rounding of bit_rate**: the result of the derivation formula is rounded to an integer (0.5 is rounded up)
 - In JSON, XML, and CSV alike, the above notation is identical
@@ -428,6 +429,10 @@ Plain `fs::read` leaves two failure modes undefined: given a FIFO with no writer
 
 The decision is to check the file type from metadata obtained before reading, rejecting anything other than a regular file with io_error without reading it; to fix the read length from that same metadata so the read is bounded and bytes appended afterwards are ignored, with a short read treated as a read failure; and to use a fallible reservation for the input buffer so an allocation failure is reported as io_error instead of aborting the process. No timeout or cancellation facility is added to the probe contract: with the file type restricted to regular files and the read length fixed beforehand, the read is bounded by construction and cannot wait indefinitely, so §6-4 is satisfied without one.
 
+### 11.8 Arithmetic precision and rounding ties (decided; resolved)
+
+Previously, the byte-identity requirement of section 2.4 was not well-defined across independent implementations, because neither the arithmetic type used to evaluate the derivation formulas of sections 5.5, 6.5, and 7.3, nor the tie-breaking rule applied when formatting duration for display, was specified. This has been decided: all derivation formulas are evaluated in IEEE 754 binary64, with operations performed in the order each formula is written in this specification; and duration display (section 8.4) rounds ties to the even neighbor (round half to even), matching the reference implementation's `{:.6}` formatting behavior. The `bit_rate` and `avg_frame_rate` fields already had their own tie-breaking rule specified (round half away from zero) and are unchanged by this decision.
+
 ## 12. Versioning policy
 
 - The version of this specification is expressed as `major.minor` (this document is 0.2-draft)
@@ -445,6 +450,7 @@ The decision is to check the file type from metadata obtained before reading, re
 
 ## Change history
 
+- 0.2-draft correction (2026-12-08): specified that all derivation formulas in sections 5.5/6.5/7.3 are evaluated in IEEE 754 binary64 with operations in written order (section 2.4); specified that duration display rounding (section 8.4) uses round-half-to-even, matching the reference implementation; added section 11.8 recording this as a resolved decision.
 - 0.2-draft correction (2026-12-08): §2.4 now requires the input to be a regular file (checked via metadata before reading, so a FIFO/device/socket/directory is rejected without reading), fixes the read length from that metadata (a short read is a failure), and requires the input buffer allocation to be fallible; §9's io_error row and the §10 conformance table were extended accordingly, and §11.7 records the decision. The reference implementation was updated to match on the same day.
 - 0.2-draft correction (2026-12-08): Restructured §9 into the two-part form (referenced codes / newly defined codes) required by OMVA Error Taxonomy Registry 0.1 §6, replacing the "Reference (outside the scope of probe)" paragraph with a reference to the Registry. Resolved the §13 open issue "formalization of the entire taxonomy" as resolved by the drafting of the Registry. No code, category, or occurrence condition was changed, and no implementation change was required.
 - 0.2-draft correction (2026-12-05): updated the status notes following the reference implementation's follow-up (the provisions themselves are unchanged). §11.1–§11.3 are now marked resolved, and the "not yet followed" notes in §1 / §5.3 / §5.5 / §8.3 / §10 were brought up to date. The reading of the version 2 layout was added to §5.4 as a provision, and §11.4 was rewritten as a record of the scope of verification. The cross-references in §1 (channels §8.2 / XML root element name §8.5) were also corrected to §5.5 / §8.3
