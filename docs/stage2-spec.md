@@ -104,21 +104,33 @@ A human-readable summary line (such as the `wrote` line in ffmpeg-skill) must no
 
 ## 7. Post-Execution Verification (Cross-Checking with In-House Probe)
 
-Immediately after writing, the output file is read with the in-house probe, and the result is cross-checked against the probe result of the input. If even one item deviates, it is treated as a "verification mismatch" and handled as a failure (§8).
+Immediately after remuxing, the output file is read back through the engine's own probe, and the result is cross-checked against the probe result of the input. If even one item differs, the operation is treated as a "verification mismatch" and fails (see §8).
 
-| Verification Item | Expected Value | Tolerance |
+| Verification Item | Expected Value | Comparison rule |
 |---|---|---|
-| Number and type of streams | Same as input | Any mismatch is an immediate failure |
-| Codec | Same for each track | Same as above |
-| Resolution, sample rate, channel count | Same | Same as above |
-| Number of samples | Same for each track | Same as above (detects missed copies) |
-| duration (format / each stream) | Same as input | ±0.05 seconds (range of rounding difference established through probe cross-checking) |
-| avg_frame_rate | Same | Within the range of notational rounding |
-| bit_rate | Same | Within the range of structural differences arising from table reconstruction (guideline: ±1%) |
-| faststart placement | Only when specified, moov must precede mdat | — |
-| Output file size | Must not be 0, and must not deviate significantly from the input | Guideline: ±5% (detects structural differences) |
+| stream_count | Input probe's stream_count | Exact equality. |
+| codec_type (per stream) | Corresponding input stream's codec_type | Exact string equality. |
+| codec_name (per stream) | Corresponding input stream's codec_name | Exact string equality. |
+| width / height (video, per stream) | Corresponding input stream's width/height | Exact integer equality. Option-valued; see missing-value rule (a). |
+| sample_rate / channels (audio, per stream) | Corresponding input stream's sample_rate/channels | Exact integer equality. Option-valued; see missing-value rule (a). |
+| duration (per stream) | Corresponding input stream's duration | Pass iff both absent, or both present and \|input − output\| ≤ 0.05s. See (a) and (b). |
+| format.duration | Input probe's format.duration | Pass iff both absent, or both present and \|input − output\| ≤ 0.05s. See (a) and (b). |
+| sample_count (per track) | Input track's sample_count | Exact equality. |
+| payload digest (per track) | Digest over the input track's sample bytes | Exact equality against the digest over the output track's sample bytes. |
+| mdat_payload_size | Sum of all sample sizes across all tracks | Exact equality against the actual total mdat payload bytes. |
+| faststart | The placement requested for this remux (moov-before-mdat iff faststart was requested) | Exact match between requested placement and actual output layout. Checked in both modes, not only when faststart is requested. |
+| output_size | Output file size > 0 | Pass iff output file size > 0. No relative/percentage tolerance; see (d). |
+| avg_frame_rate, bit_rate | — | Not verification items in v1; see (c). |
 
-Verification is structured as "re-reading what was written to confirm it," while keeping the responsibilities of probe (reading) and mux (writing) separate; `verified` must not be set by self-declaration within the writer itself.
+(a) Missing-value rule. For the Option-valued per-stream fields (width, height, sample_rate, channels) and for the duration fields (per-stream duration and format.duration), presence/absence is evaluated before any numeric comparison: absent on both sides counts as a pass; absent on exactly one side (present on input and absent on output, or vice versa) counts as a fail.
+
+(b) Duration tolerance. Duration comparisons (per-stream duration and format.duration) are performed on the binary64 floating-point values as parsed from the probe output, before any display-layer rounding is applied. The check passes iff |input_duration − output_duration| ≤ 0.05 seconds. This bound is inclusive and is an absolute tolerance, not a relative/percentage one.
+
+(c) avg_frame_rate and bit_rate are not verification items in v1. Both are deterministic derivations of quantities that are already checked: bit_rate is determined by total sample bytes, which are fixed by the exact sample_count, payload digest, and mdat_payload_size checks together with duration (checked at ±0.05s); avg_frame_rate is determined by sample_count and duration. A direct comparison of these derived values would add no detection power beyond the checks already performed.
+
+(d) output_size has no relative (percentage) tolerance; the sole requirement is output file size > 0. A relative size-tolerance guideline (e.g. ±5%) was considered and rejected: moov size legitimately varies with sample-table reconstruction (e.g. stco vs co64 width, box layout differences) independent of correctness, while any structural divergence between input and output is already detected exactly by the per-track payload checks (sample_count, payload digest, mdat_payload_size).
+
+Verification keeps the responsibilities of probe (reading) and mux (writing) separate: it reads back what was written and confirms it, rather than having the writer declare `verified` on itself internally.
 ## 8. Error Classification
 
 This component inherits the classification scheme from probe v1 (returning `error: {code, category, message}` as JSON to stderr, with exit code 1). The authoritative source for category and code definitions is the OMVA Error Classification Registry (0.1); in the table below, (new) indicates codes that were registered in the registry concurrently with the drafting of this specification.
@@ -165,6 +177,7 @@ Branches 1–4 and 6 are finalized as normative for v1 and have been reflected i
 
 ## Change History
 
+- v0.2 correction (2026-12-08): §7 (verification) rewritten so every comparison rule is normative: exact-equality items are enumerated explicitly (stream_count; per-stream codec_type/codec_name; video width/height; audio sample_rate/channels; per-track sample_count and payload digest, and total mdat_payload_size); the duration tolerance (per-stream duration and format.duration) is fixed at 0.05 seconds absolute, compared on the parsed values before display rounding; the missing-value comparison rule is defined (absent on both sides passes, absent on exactly one side fails); avg_frame_rate and bit_rate are removed as verification items, with rationale that both are deterministic derivations of quantities already checked exactly or by tolerance; the ±5% output-file-size guideline is replaced by an output_size > 0 rule, with rationale that moov size legitimately varies with sample-table reconstruction while structural divergence is already caught exactly by the per-track payload checks; faststart placement is stated to be checked in both modes, not only when faststart is requested. No implementation change was required — the specification now states the rules already implemented by verify().
 - v0.2 correction (2026-12-08): Added the §4.1 normative storable-combination list (issue #17); aligned the §8 `unsupported_combination` row with §4.1; added §10 reproduction cases for listed/unlisted combinations; the reference implementation now enforces the full list (not just the first stsd entry) during the pre-check, before any writing.
 - v0.2 (2026-12-07): Addressed Fable review findings #12 and #31, and migrated to the OMVA Error Classification Registry (0.1). Branch 2 in §9 (track types are rejected with `unsupported_track_type`), Branch 3 (faststart default ON), Branch 4 (tags and chapters are carried over), and Branch 6 (the exit code is unified to 1; due to the temporary file approach, output from a mismatch does not remain in the final pass, and no summary line is emitted) have been finalized as the normative behavior for v1 and reflected in the main text (§2–§6, §8). Branch 1 (per-component binaries) has also been determined as the finalized implementation form, leaving only Branch 5 (repair) undecided. The corrupt_file entries in §8 have been revised into a complete enumeration (`truncated` / `invalid_header` / `missing_required_box`), and `unsupported_track_type` has been added.
 - v0.1 (2026-12-05): Initial version (draft)
