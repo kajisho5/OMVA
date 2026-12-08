@@ -108,6 +108,10 @@ pub struct Capabilities {
     pub max_height: u32,
     pub interlaced: bool,
     pub random_access_only: bool,
+    /// When true, this backend only ever decodes IDR access units made
+    /// entirely of I slices. P/B slices (and any non-IDR NAL) are rejected
+    /// regardless of profile.
+    pub intra_only: bool,
 }
 
 pub fn capabilities() -> Capabilities {
@@ -115,6 +119,10 @@ pub fn capabilities() -> Capabilities {
         backend_id: "omva-cpu-h264",
         kind: "cpu",
         codec: "h264",
+        // The profile_idc values listed here are the SPS acceptance range
+        // only; they do not imply support for the inter-prediction toolset.
+        // What is actually decoded is I slices inside IDR access units
+        // (see intra_only). P/B slices are always rejected.
         profiles: vec![66, 77, 100],
         chroma_formats: vec![1],
         bit_depths: vec![8],
@@ -122,6 +130,7 @@ pub fn capabilities() -> Capabilities {
         max_height: 8192,
         interlaced: false,
         random_access_only: true,
+        intra_only: true,
     }
 }
 
@@ -1569,9 +1578,6 @@ fn decode_picture(
 
         let sh = parse_slice_header(&mut br, &sps, &pps, nal_type, nal_ref_idc)?;
 
-        if sh.slice_type_mod5 != 2 && sh.slice_type_mod5 != 7 % 5 && sh.slice_type_mod5 != 2 {
-            // placeholder unreachable branch removed below
-        }
         if sh.slice_type_mod5 != 2 {
             // only I slices (type%5==2) are valid within an IDR picture for this backend
             return Err(invalid_bitstream("non-I slice_type found in IDR access unit"));
