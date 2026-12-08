@@ -13,7 +13,7 @@ classified, never silent.
 
 ## Status
 
-Early. Eight components exist today as standalone Rust binaries with
+Early. Ten components exist today as standalone Rust binaries with
 zero external crates (std only). Each was checked field-by-field
 against ffprobe / ffmpeg output, and frame-by-frame with framemd5
 where applicable.
@@ -28,11 +28,18 @@ where applicable.
 | `decode` | Decode AAC-LC audio (in MP4/M4A) and MP3 (MPEG-1/2/2.5 Layer III) to WAV with self-contained decoders; the report includes measured peak/RMS statistics of the decoded audio |
 | `loudness` | Measure loudness (ITU-R BS.1770 / EBU R128) and normalize by gain adjustment; the normalized output is re-measured and verified against the target |
 | `silence` | Detect silent segments in PCM WAV audio; reports sample-exact segment boundaries with measured peaks, and verifies the detection with an independent second scan before reporting |
+| `frame` | Extract the keyframe closest to a specified time from an MP4/MOV with an H.264 video track (IDR / I slices only, via an in-house decode backend) and write it as PNG (stored blocks only; a larger PNG file size than ffmpeg's is a known, recorded inferior axis); the report states the difference between the requested time and the actual frame time |
+| `analyze` | Cross-cutting "material map": in a single invocation, return a structured report bundling basic information (probe), silence intervals, loudness values, keyframe times, and chapters; produces no output media |
 
 `loudness` is the first component of Stage 3 (measure and adjust);
-`silence` is the second.
-Encode and conversion are not implemented yet. The staged plan is
-in the design document.
+`silence` is the second. `frame` is the first consuming component of
+the in-house H.264 video decode backend, which decodes IDR / I slices
+only — non-IDR slices are rejected with a structured error, and P/B
+inter frames are not implemented. `analyze` is a cross-cutting
+component that bundles probe, silence, loudness, and keyframe/chapter
+data into a single report.
+Stage 4 (encode and conversion) has not started yet. The staged plan
+is in the design document.
 
 ## Usage recording (opt-in)
 

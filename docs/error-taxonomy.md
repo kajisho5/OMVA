@@ -5,7 +5,7 @@
 | Document name | OMVA Error Taxonomy Registry |
 | Version | 0.1-draft (2026-12-07) |
 | Status | **Draft, unpublished**. Drafted as the single source of truth for the error taxonomy of the OMVA family, in response to Fable review (2026-12-07) finding #1 |
-| Reference implementation | None. This document defines the taxonomy and does not follow the actual behavior of any specific implementation. Each component's implementation must conform to both its own component specification and this document |
+| Reference implementation | None. This document defines the taxonomy and does not follow the actual behavior of any specific implementation; each component's implementation must conform to both its own component specification and this document. As of this writing, the component implementations already return the categories and codes registered here as structured errors |
 | Referenced documents | Overall Design v0.3 (§2.1 Principle 4 "Failures are classified and returned"), probe contract specification 0.2, Stage 2 specification (remux) v0.1, loudness component specification v0.1, silence component specification v0.1, video decode backend contract specification 0.1, frame contract specification 0.1, analyze contract specification 0.1 |
 
 ## 1. Positioning of This Specification

@@ -1,10 +1,10 @@
 # OMVA Handover Document (Fable)
 
-Created on 2026-12-05 by claude-fable-5. Basis: OMVA Overall Design v0.3 (video-editing-engine-overall-design.md) and the state of progress as of 2026-12-05.
+Created on 2026-12-05 by claude-fable-5. Basis: OMVA Overall Design v0.3 (video-editing-engine-overall-design.md) and the state of progress as of 2026-12-05. Updated on 2026-12-09: refreshed §4 (current position, now 10 completed components), §4.2 (repository structure), §4.3 (API cost record), §8 item 5, and §9 (the next move) to match the current implementation tree. The original 2026-12-05 creation basis above is left as-is for history; where this document and the 2026-12-05 state differ, the 2026-12-09 update is authoritative.
 
 # OMVA Handover Document (docs/handover.md)
 
-Created on 2026-12-05. Intended readers: implementers (human or AI agent) joining OMVA for the first time. This document summarizes Overall Design v0.3 (docs/design.md) and the current state of progress, and aims to put the reader in a state where they can immediately start implementing the next component. When unsure about a judgment, return to design.md §2 (philosophy).
+Created on 2026-12-05. Updated on 2026-12-09 to reflect the current 10-binary tree and the progress made since creation. Intended readers: implementers (human or AI agent) joining OMVA for the first time. This document summarizes Overall Design v0.3 (docs/design.md) and the current state of progress, and aims to put the reader in a state where they can immediately start implementing the next component. When unsure about a judgment, return to design.md §2 (philosophy).
 
 ---
 
@@ -61,9 +61,9 @@ Only during the transition period, an ffmpeg fallback for operations for which t
 
 ---
 
-## 4. Current position (as of 2026-12-05)
+## 4. Current position (as of 2026-12-09)
 
-### 4.1 Completed components (5)
+### 4.1 Completed components (10)
 
 | Component | Source | Role | Verification record |
 |---|---|---|---|
@@ -72,20 +72,25 @@ Only during the transition period, an ffmpeg fallback for operations for which t
 | **cut v1** | src/cut.rs | Stream-copy extraction by time specification | **All 35 tests passed**. Against a requested start of 3.2s, the measured actual_start=3.0s (keyframe boundary) is **explicitly stated in the report**, eliminating "silently shifting". With framemd5, **120 frames completely matched** for the relevant interval. Preserves 2 audio tracks. An out-of-range specification is invalid_argument (a classification newly established in this component) |
 | **extract v1** | src/extract.rs | MP4 to M4A audio extraction (stream copy) | **All 37 tests passed**. The output **432 packets** completely matched the input and the ffmpeg extraction output. With multiple audio tracks, it explicitly states which number was extracted (can be selected with --track). No audio, or a WAV specification (decoding required), is a structured error |
 | **join v1** | src/join.rs | Stream-copy concatenation | In the re-concatenation of 2 cut source materials, **300 frames** completely matched the original and were in order, and the continuity of the boundary times was also confirmed. A parameter mismatch (resolution, codec, presence or absence of audio) is rejected with a structured error with a reason |
+| **decode v1** | src/decode.rs | Self-contained in-house AAC-LC and MP3 decoding to WAV (the audio decoding foundation) | Both codecs decode without any external crate or OS codec dependency. Peak and RMS are included in the report. After optimization, **both decoders are faster than ffmpeg on the measured fixtures** |
+| **loudness v0.1** (spec v0.2) | src/loudness.rs | Loudness measurement, the first Stage 3 component | Implemented and marks the start of Stage 3. The specification (v0.2) is ahead of the implementation (v0.1); no detailed per-fixture verification figures are recorded in this document beyond that the component exists and builds |
+| **silence v0.1** | src/silence.rs | Silence interval detection, the second Stage 3 component | Implemented alongside loudness. No detailed per-fixture verification figures are recorded in this document beyond that the component exists and builds |
+| **frame** | src/frame.rs | Keyframe extraction to PNG, via the in-house H.264 decode backend v1 | The backend decodes **IDR / I slices only**; non-IDR input is rejected with the `inter_frame_not_supported` classification (not silently dropped or mis-decoded). **Matched ffmpeg framemd5 pixel-exactly on 27 fixtures.** P/B inter-frame decoding is **not implemented** |
+| **analyze v1** | src/analyze.rs | Cross-cutting material-map report, aggregating other components' measured values | **Produces no media output.** No detailed per-fixture verification figures are recorded in this document beyond that the component exists and builds |
 
-With this, **all 4 components of Stage 1 (reading) and Stage 2 (cutting and extracting) are complete**. Because this is ahead of the description in the table in §4 of the design document (cut in production), treat this document as authoritative for progress.
+With this, Stage 1 (reading) and Stage 2 (cutting and extracting) remain complete. The decoding-foundation question that an earlier revision of this document treated as blocking Stage 3 has been resolved in-house: decode provides the audio decoding foundation, and frame's H.264 backend (v1, IDR / I slices only) provides the video decoding foundation used so far. Stage 3 (measuring and adjusting) is under way: loudness and silence are done; black-frame detection is not yet a component. analyze is a cross-cutting report component that sits outside the stage numbering and produces no media. Stage 4 (encoding) and single-binary integration have not been started. Because this is ahead of the description in the table in §4 of the design document, treat this document as authoritative for progress.
 
 ### 4.2 Repository structure
 
-- **src/** — main.rs (probe), remux.rs, cut.rs, extract.rs, join.rs. Each component is an independent binary.
-- **docs/** — design.md (Overall Design v0.3), tool-inventory.md (inventory of the ffmpeg-skill 42 tools), fable-review.md (critical review by Fable).
+- **src/** — main.rs (probe), remux.rs, cut.rs, extract.rs, join.rs, decode.rs, loudness.rs, silence.rs, frame.rs, analyze.rs. Each component is an independent binary (10 binaries total, matching the `[[bin]]` entries in Cargo.toml).
+- **docs/** — design.md (Overall Design v0.3), tool-inventory.md (inventory of the ffmpeg-skill 42 tools), fable-review.md (critical review by Fable), roadmap.md (stage-by-stage roadmap, kept in step with this document), error-taxonomy.md (error classification reference, kept in step with the implementation), handover.md (this document).
 - **tests/** — Test scripts (for each component). If there are fixtures, the results can be reproduced.
 - With README (English) and MIT license. The local entity is ~/workspace/probe-tool/.
 - **The test media fixtures (approx. 7.3MB, 16 files) are not in the repository**. Due to the constraints of the GitHub connector (text only), they are stored in "OMVA テストフィクスチャ.zip" on Google Drive. Be sure to obtain them before starting work.
 
 ### 4.3 API cost record (reference)
 
-probe approx. $0.79 / probe v1.1 fix approx. $0.29 / remux approx. $1.74 / cut approx. $1.67 / extract approx. $0.75 / join approx. $1.15. $1 to $2 per component is the guideline.
+probe approx. $0.79 / probe v1.1 fix approx. $0.29 / remux approx. $1.74 / cut approx. $1.67 / extract approx. $0.75 / join approx. $1.15 / decode approx. **$13 cumulative** across its build and fix rounds (the larger figure reflects building two full self-contained audio decoders rather than a stream-copy component). $1 to $2 per component was the guideline through join. loudness, silence, frame, and analyze were built in later rounds; **no per-component cost figure was kept for them**, and none is invented here.
 
 ---
 
@@ -117,7 +122,7 @@ Explicitly state, for each component, the prerequisites for the input and the gu
 ### (e) Methods of testing and comparison
 
 - Compare the output with **both the in-house probe and ffprobe** (difference detection during the transition period. ffprobe is not the ground truth).
-- **framemd5** for frame-by-frame comparison (records of remux 731 frames, cut 120 frames, join 300 frames).
+- **framemd5** for frame-by-frame comparison (records of remux 731 frames, cut 120 frames, join 300 frames, frame 27 fixtures pixel-exact).
 - **Byte-by-byte comparison per packet** (record of extract 432 packets).
 - **Error-case tests**: Always include whether unsupported, corrupt, out-of-range, parameter mismatch, etc., are rejected with the correct classification.
 - Place the test scripts **under tests/, for each component**. Obtain the fixtures from the zip on Google Drive.
@@ -135,7 +140,8 @@ Actual examples:
 - **Accuracy of cut's packet selection**: The in-house cut accurately selects the 120 packets needed for the relevant interval (ffmpeg outputs 122 packets under the same conditions). And, with framemd5, 120 frames completely matched.
 - **Explicit statement of the measured start position**: Against a request of 3.2s, actual_start=3.0s (keyframe boundary) is explicitly stated in the report. A structural improvement over ffmpeg's "silently shifting".
 - **Built-in verification**: remux has built-in exit verification 16/16, and if it does not match, it does not leave the output. ffmpeg does not have this mechanism.
-- **Structuring of failure**: Inputs with subtitles, with no audio, and with a parameter mismatch are rejected with a classified error. An improvement over ffmpeg's "silently dropping".
+- **Structuring of failure**: Inputs with subtitles, with no audio, and with a parameter mismatch are rejected with a classified error. An improvement over ffmpeg's "silently dropping". frame's rejection of non-IDR input with `inter_frame_not_supported` is the same idea applied to the H.264 backend: it refuses to silently mis-decode what it cannot yet handle.
+- **Speed**: decode's AAC-LC and MP3 decoders are faster than ffmpeg on the measured fixtures after optimization.
 
 When a component is complete, be sure to record "on which axis it outperformed" (design.md §9).
 
@@ -145,10 +151,12 @@ When a component is complete, be sure to record "on which axis it outperformed" 
 
 | Asset | Location | Contents |
 |---|---|---|
-| Source code and test scripts | GitHub kajisho5/OMVA (public) | src/ 5 components, tests/, README, MIT license |
+| Source code and test scripts | GitHub kajisho5/OMVA (public) | src/ 10 components, tests/, README, MIT license |
 | Overall Design v0.3 | docs/design.md in the same repository | The parent document of this document. Philosophy, structure, completion conditions |
 | Inventory of the 42 tools | docs/tool-inventory.md in the same repository | Operation classification of ffmpeg-skill (reading 8 / measuring and adjusting 6 / cutting and extracting 2 / writing out 3 / converting 22 / execution foundation 1). The backing on the actual-record side for the component list |
 | Fable review | docs/fable-review.md in the same repository | The critical review that became the basis for the v0.3 revision |
+| Roadmap | docs/roadmap.md in the same repository | Stage-by-stage roadmap, kept in step with this document |
+| Error taxonomy | docs/error-taxonomy.md in the same repository | Error classification reference, kept in step with the implementation |
 | Test fixtures | Google Drive "OMVA テストフィクスチャ.zip" | The actual media, approx. 7.3MB, 16 files. Not in the repository |
 | Assets on the ffmpeg-skill side | ffmpeg-skill project | Taxonomy of failures (the three "silently" types), the actual test corpus (strange files, broken files), the discipline of VDC. **Do not port the code. Bring in only the ideas and the actual objects** |
 | Local entity | ~/workspace/probe-tool/ | Working directory |
@@ -161,20 +169,21 @@ When a component is complete, be sure to record "on which axis it outperformed" 
 2. **Determination of the format priority order** — Awaiting data from Stage 0 (collection of usage records). For the time being, MP4/MOV, MP3, and WAV.
 3. **Timing for integrating the components into a single binary + subcommands** — After the name is determined.
 4. **Timing for starting publication of the specifications** — The first target is likely to be probe's contract.
-5. **Selection of the first backend for the decoding foundation** — Whether to enter from the OS foundations (VideoToolbox / Media Foundation, etc.) or to enter from in-house audio only. **The most important undecided matter, directly connected to the next move**.
+5. **Further backend scope for the decoding foundation** — The first-backend question that an earlier revision of this document listed here as the most important undecided matter has been resolved: both the audio decoding foundation (decode) and a video decoding foundation (the H.264 backend used by frame, IDR / I slices only) were built **in-house**, not via an OS/HW backend. What remains undecided is the scope of further backend work: whether to add P/B inter-frame support to the H.264 backend, whether to support additional video codecs, and whether any OS/HW backend is ever introduced as a secondary path.
 
 ---
 
 ## 9. The next move
 
-Now that Stage 2 is complete, the next is **Stage 3 (measuring and adjusting: volume measurement and normalization, black frame and silence detection)**, but Stage 3 **presupposes a decoding foundation**. Therefore, the order is:
+The decoding-foundation question that this section previously treated as blocking Stage 3 has been resolved: **decode** provides a self-contained, in-house AAC-LC and MP3 audio decoding foundation, and **frame**'s H.264 backend v1 provides an in-house video decoding foundation (IDR / I slices only). The "OS/HW backend first" path considered for video in an earlier revision of this document was not taken.
 
-1. **Decide the first backend for the decoding foundation** (undecided matter 5). The organization at the point reached:
-   - **For audio decoding, an in-house implementation is a realistic entry point**. Audio codecs have few destinations for HW delegation (design.md §5), MP3's patents have expired, and AAC is within range at a scale of several thousand to 10,000 lines.
-   - **For video decoding, OS/HW backends first is the realistic solution** (VideoToolbox / Media Foundation / NVENC, etc. Do not include the ffmpeg/libav family among the candidates).
-   - In either case, include in the contract the two-tier structure of "use HW if available, and if not, fall back to the CPU path".
-2. Make the decoding component in the same pattern as the other components as well: fix the contract → common flow (entry probe → execution → exit verification) → structured error → difference verification against ffmpeg decoding output (as a temporary installation) → measured outperformance on at least 1 axis.
-3. Something that can be placed in parallel: **Stage 0 (measurement of usage records)** is the foundation for the priority order and the concretization of the task suite, and has not yet been started. It is the work of putting opt-in usage recording into the ffmpeg-skill side, and can be advanced independently.
+With that foundation in place, Stage 3 is under way: loudness (v0.1; spec v0.2) and silence (v0.1) are done. The honest next items are:
+
+1. **P/B inter-frame support in the H.264 backend** — frame currently decodes IDR / I slices only and rejects non-IDR input with `inter_frame_not_supported`. Ordinary GOP structures (with P and B inter-predicted frames) are not yet handled, and this is the backend's most direct limitation.
+2. **Black-frame detection** — the remaining planned Stage 3 component (measuring and adjusting: volume measurement and normalization, black frame and silence detection) has not yet been built.
+3. **Encoding / Stage 4** — not started. It should follow the same component pattern as §5: fix the contract → entry probe → execution → exit verification → structured errors → difference verification against ffmpeg output (as a temporary installation) → measured outperformance on at least 1 axis.
+
+Something that can still be placed in parallel: **Stage 0 (measurement of usage records)** remains the foundation for the priority order and the concretization of the task suite, and has not yet been started. It is the work of putting opt-in usage recording into the ffmpeg-skill side, and can be advanced independently.
 
 ---
 

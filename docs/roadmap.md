@@ -1,6 +1,6 @@
 # OMVA Roadmap (Fable)
 
-Created on 2026-12-05 by claude-fable-5. Basis: the OMVA overall design v0.3 (video-editing-engine-overall-design.md) and the state of progress as of 2026-12-05.
+Created on 2026-12-05 by claude-fable-5; updated 2026-12-09. Basis: the OMVA overall design v0.3 (video-editing-engine-overall-design.md) and the state of progress as of 2026-12-09.
 
 # OMVA Roadmap
 
@@ -64,7 +64,7 @@ If ffmpeg is "a tool that executes commands," OMVA is "a foundation where, again
 
 ---
 
-## 2. Current Position (as of 2026-12-05)
+## 2. Current Position (as of 2026-12-09)
 
 | Stage / Component | Status | Measured results |
 |---|---|---|
@@ -74,7 +74,13 @@ If ffmpeg is "a tool that executes commands," OMVA is "a foundation where, again
 | Stage 2 extract | **v1 complete** | All 37 tests pass. The output of 432 packets matches the input and ffmpeg's extracted output completely. With multiple audio tracks, the extracted track is explicitly stated (selectable with --track). Specifications that require decoding produce a structured error |
 | Stage 2 join | **v1 complete** | Upon rejoining, 300 frames match the original completely and in order, and continuity of boundary timestamps is confirmed. Parameter mismatches produce a structured error with a reason |
 | Cross-cutting mux | **Foundation complete** | The foundation has already been implemented in remux (paired with probe's parser) |
-| Stage 0 / foundation decoding / Stage 3 / Stage 4 / cross-cutting (planning, three-layer verification) | Not started to design only | Regarding the decoding foundation, the groundwork is complete up to the assessment that "for audio, our own implementation is realistic (the MP3 patents have expired, and AAC is on the scale of several thousand to 10,000 lines), and for video, going OS/HW backend first is the realistic solution." Backend selection is undecided |
+| Foundation decoding — audio (decode) | **v1 complete** | Self-contained AAC-LC and MP3 decoders to WAV, implemented in-house (no OS/HW delegation). Peak/RMS reported in the output. After optimization, both decoders are faster than ffmpeg on the measured fixtures |
+| Foundation decoding — video (H.264, via frame) | **v1 complete, IDR / I slices only** | In-house H.264 decode backend. Non-IDR input (P/B slices) is rejected with the `inter_frame_not_supported` structured error rather than silently mis-decoded. Pixel-exact match against ffmpeg framemd5 on 27 fixtures, consumed by the frame component |
+| Stage 3 loudness | **v0.1 implemented** (spec v0.2) | BS.1770 / EBU R128 loudness measurement and gain normalization, with re-measurement after applying gain |
+| Stage 3 silence | **v0.1 implemented** | PCM WAV silent-segment detection with sample-exact boundaries, verified by an independent second scan |
+| frame | **Implemented** | Keyframe extraction to PNG via the in-house H.264 decode backend v1 (IDR / I slices only). Pixel-exact vs ffmpeg framemd5 on 27 fixtures. PNG output uses stored blocks only; larger file size than ffmpeg is a known, accepted inferior axis |
+| analyze | **v1 implemented** | Cross-cutting material-map report combining probe info, silence intervals, loudness values, keyframe times, and chapters. Produces no media output |
+| Stage 0 / Stage 4 / cross-cutting (planning, three-layer verification beyond self-verification) | **Not started** | The decoding-foundation backend question is resolved: both audio and video decoders were built in-house (see "Foundation: Decoding" below), not delegated to OS/HW. Stage 0 (track-record collection), Stage 4 (conversion), the planning layer, and single-binary integration have not been started |
 
 Other assets:
 
@@ -93,8 +99,8 @@ flowchart TD
     S0["Stage 0 Measuring track record"]
     S1["Stage 1 Reading probe — ✅ v1.1 complete"]
     S2["Stage 2 Cutting and extracting — ✅ 4 components complete"]
-    DEC["Foundation Decoding — The next main battleground"]
-    S3["Stage 3 Measuring and adjusting"]
+    DEC["Foundation Decoding — ✅ audio v1 complete, video H.264 v1 (IDR only)"]
+    S3["Stage 3 Measuring and adjusting — 🔶 loudness v0.1 + silence v0.1 implemented, black-frame pending"]
     S4["Stage 4 Converting — Subtitles first"]
     PLAN["Cross-cutting Planning"]
     MUX["Cross-cutting mux — ✅ Foundation complete"]
@@ -117,11 +123,13 @@ flowchart TD
 
     classDef done fill:#d4edda,stroke:#28a745,color:#155724
     classDef next fill:#fff3cd,stroke:#ffc107,color:#664d03
-    class S1,S2,MUX done
-    class DEC,S0 next
+    classDef progress fill:#cfe2ff,stroke:#0d6efd,color:#084298
+    class S1,S2,MUX,DEC done
+    class S3 progress
+    class S0 next
 ```
 
-(Green = complete, yellow = next targets to start. Dotted lines represent "supplying data, not deliverables")
+(Green = complete, blue = in progress, yellow = next targets to start. Dotted lines represent "supplying data, not deliverables")
 
 ### Stage 0: Measuring Track Record
 
@@ -141,20 +149,20 @@ flowchart TD
 - **Axes better than ffmpeg (measured)**: Single binary of 557KB with no external dependencies (size), structured errors with classification (failure behavior)
 - **Remaining issues**: Extending supported formats (awaiting Stage 0 track-record data). Formalizing the passport (passing measured values between components). A leading first candidate for specification publication
 
-### Foundation: Decoding
+### Foundation: Decoding — Built In-House (Audio v1, Video H.264 v1 / IDR Only)
 
 - **Purpose**: Return compressed video and audio to pixels and waveforms. A dependency that Stage 3 and Stage 4 implicitly presuppose, made explicit as a foundation rather than hidden behind the stages
-- **Components to build**:
-  - Audio decoder: **Our own implementation has a relatively high priority** (there are few HW delegation targets. MP3's patents have expired, and AAC has been estimated at a scale of several thousand to 10,000 lines)
-  - Video decoder: Delegate first to OS foundations (VideoToolbox / Media Foundation, etc.) and HW (NVENC, etc.). **ffmpeg / libav-based systems are not included among the backend candidates**
-  - Backend contract: Include in the contract that, in environments without HW (containers / CI), it falls back to a CPU path
+- **Path taken**: Both audio and video decoding were built **in-house**. The "delegate to OS foundations / HW first" idea sketched for video in design v0.3 was **not** the path actually taken; this is no longer an open question:
+  - **Audio decoder (decode, v1 complete)**: Self-contained AAC-LC and MP3 decoders to WAV, written from scratch (the MP3 patents having expired, and AAC-LC implemented at roughly the estimated several-thousand-to-10,000-line scale). Peak/RMS are reported. After optimization, both decoders measure faster than ffmpeg on the fixtures tested
+  - **Video decoder (H.264 backend v1, consumed by the frame component)**: An in-house H.264 decode backend, scoped to **IDR / I slices only**. Non-IDR input (P/B slices) is explicitly rejected with the `inter_frame_not_supported` structured error rather than silently mis-decoded or silently producing a partial result. This is a deliberate scope limit on the first version, not a claim of general-profile or multi-GOP decoding
+  - OS/HW delegation was evaluated in the original design sketch but was not the path exercised. The backend-contract idea (pluggable OS/HW backends with a CPU fallback) remains valid design thinking for a possible future backend, but nothing of that shape has been built
 - **Dependencies**: Stage 1 probe (the entry and exit of the contract)
 - **Completion conditions**:
-  - The decoding output passes differential verification against an independent implementation (for audio, cross-checking at sample level; for video, at frame level. The criterion for allowable error is to be derived from the primary standards and fixed. Not yet fixed at this time)
-  - Backends can be replaced in accordance with OMVA's contract (types, verification, structured errors)
-  - The CPU path fallback in environments without HW operates as per the contract
-  - Hang countermeasures (timeouts, monitoring, cancellation) are included in the contract
-- **Axes on which it becomes better than ffmpeg**: Built-in contracts and verification, structured errors with classification, backend replaceability. Speed is to be confirmed by measurement on the HW delegation path
+  - The decoding output passes differential verification against an independent implementation — achieved for audio (peak/RMS reporting, speed measured against ffmpeg) and achieved for video within its current scope (pixel-exact match against ffmpeg framemd5 on 27 fixtures for IDR / I slices, via the frame component)
+  - Extending the video backend beyond IDR / I slices (P/B slices, full multi-frame GOP decoding) is **not yet done** and remains the next concrete step for this foundation
+  - Backends can be replaced in accordance with OMVA's contract (types, verification, structured errors) — satisfied within the in-house implementations' own scope; no second, swappable OS/HW backend exists yet
+  - The CPU-path-in-environments-without-HW idea and hang countermeasures (timeouts, monitoring, cancellation) described in the original design sketch have not been separately re-verified against the in-house decoders
+- **Axes on which it becomes better than ffmpeg**: Built-in contracts and verification, structured errors with classification (including an explicit `inter_frame_not_supported` rather than silent misdecoding), and a measured speed advantage over ffmpeg for the audio decoders. Robustness and speed of the video path beyond its current IDR-only scope are not yet measured
 
 ### Stage 2: Cutting and Extracting — Complete
 
@@ -167,13 +175,16 @@ flowchart TD
   - Structured errors with classification (invalid_argument, etc.)
 - **Remaining issues**: Copy cuts have the keyframe boundary limitation. Frame-accurate cuts (partial re-encoding) are an extension after foundation decoding + Stage 4 encoding
 
-### Stage 3: Measuring and Adjusting
+### Stage 3: Measuring and Adjusting — In Progress
 
 - **Purpose**: Loudness measurement and normalization, and detection of black frames and silent segments. **The verification systems are assembled here and are also used for post-hoc verification in other stages**
-- **Components to build**: Loudness measurement (referencing the primary standard EBU R128), loudness normalization, black frame detection, silent segment detection
-- **Dependencies**: Foundation decoding (this stage does not hold without decoding. This dependency is made explicit in the design)
+- **Components built**:
+  - **loudness (v0.1)**: BS.1770 / EBU R128 loudness measurement and gain normalization, with re-measurement after applying gain
+  - **silence (v0.1)**: PCM WAV silent-segment detection with sample-exact boundaries, verified by an independent second scan
+- **Component remaining to build**: Black frame detection
+- **Dependencies**: Foundation decoding (satisfied; loudness and silence operate on PCM WAV input, consistent with decode's WAV output)
 - **Completion conditions**:
-  - Measured values pass cross-checking against expected values derived from primary standards (during the transition period, ffmpeg's equivalent functions are also used as differential detectors, but they are not treated as the reference for correct results)
+  - Measured values pass cross-checking against expected values derived from primary standards (during the transition period, ffmpeg's equivalent functions are also used as differential detectors, but they are not treated as the reference for correct results) — achieved for loudness (v0.1) and silence (v0.1); not yet addressed for black frame detection, which is not yet built
   - With seeded-defect probing (source material with planted defects), measure and record the detection rate for the planted anomalies
   - This stage's measurement components are incorporated into the first layer of cross-cutting verification (self-verification) and can be called from the exit verification of other stages
 - **Axes on which it becomes better than ffmpeg**: Placing the basis for measurement in the text of primary standards (independence of semantics), reusability for verification, structured measurement reports
@@ -231,7 +242,7 @@ flowchart TD
 1. **Stage 0 is first in the plan**: Because both "priorities are decided by track record" and "the task suite is defined from track record" presuppose data. It can proceed in parallel with the implementation stages, and it is enough for it to be in place by the time Stage 4's priorities are fixed
 2. **Stage 1 probe is the foundation of all components**: It is both ends of the common flow for all operations (entry probe -> execution -> exit probe), and was completed first. It has actually been completed
 3. **Why Stage 2 could be completed before decoding**: Stream-copy operations do not require decoding. Thanks to the design in which "do not touch the parts that do not change" is the default, a practical set of operations could be assembled first without a decoding foundation
-4. **Foundation decoding is the next main battleground**: Neither Stage 3 nor Stage 4 holds without decoding. Making this dependency explicit as a foundation, rather than hiding it behind the stages, is the design judgment of v0.3, and it is also placed front and center as a bottleneck in the roadmap. How to enter it (whether OS foundations first, or our own audio only first) is an undecided matter (§7), but the assessment of the realism of our own audio implementation (the MP3 patents having expired, the AAC scale estimate) is complete
+4. **Foundation decoding has been built, in-house, for both audio and video**: Audio (decode v1) and a video H.264 backend (v1, IDR / I slices only, consumed by frame) are complete. The "OS/HW backend first" idea sketched for video in design v0.3 was not the path taken; instead, the realism assessment for audio (expired MP3 patents, the AAC scale estimate) held, and both decoders were built without delegation to OS/HW. The remaining frontier for this foundation is extending the video backend beyond IDR / I slices (full-GOP, inter-frame decoding), which has not been started. Stage 3 already progresses on top of what exists (loudness, silence); Stage 4 still awaits the rest
 5. **Why Stage 3 is placed before Stage 4**: Stage 3 is measurement, and its results are reused as cross-cutting verification components for post-hoc verification in other stages. Fattening the verification systems first supports the quality of Stage 4 (conversion = the area where verification is hardest)
 6. **Cross-cutting components are grown along with the stages**: mux already has a foundation as a pair with probe, and verification thickens a layer each time a component is completed. Planning becomes more valuable the more the execution layer's components are in place, so it goes into full swing after the component set
 
@@ -300,7 +311,7 @@ The progress indicator for bringing things in-house is "**what percentage of ope
 | Format priority order | Undecided | Awaiting Stage 0 track-record data |
 | Timing of integrating the components into a single binary + subcommands | Undecided | After the name is fixed |
 | Start timing for specification publication | Undecided | Starting with the stage whose component contracts have solidified through track record. The leading first target is probe's contract |
-| Selection of the first backend for the decoding foundation | Undecided | Whether to enter from OS foundations, or to enter from our own audio only. It is the next main battleground and will be decided early |
+| Selection of the first backend for the decoding foundation | **Decided — built in-house** | Both audio (decode v1) and video (H.264 backend v1, IDR / I slices only, via frame) were implemented in-house rather than delegated to OS/HW. What remains open is extending the video backend beyond IDR / I slices (full-GOP, inter-frame decoding) |
 
 ### Risks (the unresolved items among the points in the Fable review)
 
