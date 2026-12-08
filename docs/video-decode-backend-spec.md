@@ -53,18 +53,34 @@ A backend must declare the following items for each codec. The declaration must 
 
 - A backend declaring H.264 must support CAVLC decoding. A backend whose profiles includes 77 (Main) or 100 (High) must also support CABAC decoding. This is not a declaration item but a conformance condition for declaring H.264
 - A backend must not implicitly support an item not present in its capability declaration. For input outside the declaration, it is correct behavior for the rules of §5 to produce an error; a backend must not silently fall back to a lower-precision path or otherwise degrade behavior
+- In this version, a capability declaration must not declare a chroma_format or bit_depth that the response model of §6.2 cannot represent: chroma_formats must contain only 1 (4:2:0), and bit_depths must contain only 8. A declaration containing other values is a conformance violation by the declaring backend; it is not an input error, and no §9 code applies
 ## 5. Backend Selection Rules
 
 ### 5.1 Derivation of Requesting-Side Requirements
 
-The component derives the following requirements from the SPS contained in the configuration record of the request (the SPS referenced by the picture of the first AU; see §7.3 for derivation details): the codec (the request's codec value itself), profile_idc, chroma_format_idc, bit depth (luma / chroma), encoded frame dimensions, and whether interlaced is required (frame_mbs_only_flag).
+This derivation is performed by the component (the requesting side), as part of this contract, before backend selection (§5.2) is evaluated and before decoding begins.
+
+The component determines the requirements as follows:
+
+1. The component takes the first AU of the request and extracts the RBSP of its first VCL NAL unit (emulation-prevention byte removal per the H.264 standard). From this RBSP the component parses the slice header fields first_mb_in_slice, slice_type, and pic_parameter_set_id (unsigned Exp-Golomb), in that order, parsing no further than needed.
+2. The component resolves pic_parameter_set_id to the PPS so identified in the configuration record, and resolves that PPS's sps_id to the SPS so identified in the configuration record. The SPS so resolved is the SPS referenced by the picture of the first AU. When the configuration record holds multiple SPS, only the SPS so resolved plays a role in derivation; unreferenced SPS play no role.
+3. From the referenced SPS, the component parses the fields listed in §7.3 (profile_idc, chroma_format_idc, bit depth (luma / chroma), encoded frame dimensions, frame_mbs_only_flag, and cropping), per the SPS syntax parsing procedure of §7.3.
+
+From the above, the component derives the following requirements: the codec (the request's codec value itself), profile_idc, chroma_format_idc, bit depth (luma / chroma), encoded frame dimensions, and whether interlaced is required (frame_mbs_only_flag).
 
 - Judgment is made based on profile_idc alone; constraint flags (constraint_set*_flag) do not relax the requirement
-- Requirement derivation must be performed before decoding begins, and the dimension upper-bound check must also be performed before allocation (this prevents unbounded allocation based on untrusted header values)
+
+The component additionally determines, for every AU of the request, whether it is an IDR AU, by the IDR determination of §7.4 (examination of the NAL header and slice header only; no decoding is performed). From this the component derives one further requirement: whether the request contains any AU that is not an IDR AU.
+
+- Requirement derivation must be performed before decoding begins, and the dimension upper-bound check must also be performed before allocation (this prevents unbounded allocation based on untrusted header values).
+
+If derivation cannot be completed — the first AU contains no VCL NAL unit, the slice header cannot be parsed, the PPS or SPS identified above is absent from the configuration record, the SPS syntax violates the H.264 specification (§7.3), or the IDR determination for some AU cannot be made because the bitstream is too corrupted (§7.4) — the component returns corrupt_file / invalid_bitstream. This is determined, and the error is returned, before backend selection (§5.2) is evaluated.
+
+Backend selection (§5.2) based on the requirements derived above is likewise performed by the component. The unsupported_* errors of §5.2 are issued by the component. Errors arising during decoding are issued by the selected backend.
 
 ### 5.2 Candidate Narrowing and Error Determination
 
-A candidate is a backend whose capability declaration covers all of the requirements in §5.1. If there are no candidates, the error to be returned must be determined by the following staged narrowing (this provision exists to make the determination deterministic; it checks, in order from the top, whether there exists a backend that can be narrowed down to that stage):
+A candidate is a backend whose capability declaration covers all of the requirements derived in §5.1. If there are no candidates, the error to be returned is determined by the component by the following staged narrowing (this provision exists to make the determination deterministic; it checks, in order from the top, whether there exists a backend that can be narrowed down to that stage). All errors of this section are issued by the component; errors arising during decoding are issued by the selected backend (§5.1, §5.4).
 
 | Stage | Condition | Error (§9) |
 |---|---|---|
@@ -74,6 +90,7 @@ A candidate is a backend whose capability declaration covers all of the requirem
 | 4 | No backend covers the bit depth | unsupported_format / unsupported_bit_depth |
 | 5 | No backend covers the dimension upper bound | unsupported_format / dimensions_exceeded |
 | 6 | No backend covers the interlaced requirement | unsupported_format / interlaced_not_supported |
+| 7 | Every backend that covers the requirements of stages 1-6 is random_access_only, and the request contains an AU that is not an IDR AU | unsupported_format / inter_frame_not_supported |
 
 ### 5.3 Priority Order
 
@@ -87,7 +104,7 @@ If there are multiple candidates, the selection must be uniquely determined as f
 
 ### 5.4 Mid-Request Requirement Changes
 
-If an in-band SPS (§7.5) is activated partway through a request and the requirements of the new SPS exceed the capability declaration of the already-selected backend, an error determined by the same staged rules of §5.2 must be returned at that point. The response is all-or-nothing, and preceding frames are not returned either (§3).
+If an in-band SPS (§7.5) is activated partway through a request, the selected backend derives the requirements of the new SPS by the procedure of §5.1 / §7.3 (applied to the new SPS in place of the SPS referenced by the first AU). If any of these requirements exceed the backend's own capability declaration, the backend applies, against its own declaration only, the same order of checks as the stages of §5.2 (stages 1 through 7, in order), and returns the code of the first stage whose requirement its declaration does not cover. This error is issued by the selected backend: it detects the excess at activation time, during decoding, and needs no knowledge of the capability declarations of other backends, nor does it evaluate them. The response remains all-or-nothing, and preceding frames are not returned either (§3).
 ## 6. Requests and Response Data Model
 
 ### 6.1 Request
@@ -148,11 +165,12 @@ The data of an AU is a concatenation of length-prefixed NAL units:
 
 ### 7.3 Derivation from the SPS
 
-Requirement derivation (§5.1) and frame dimensions are determined, from the SPS referenced by the picture (determined via the PPS), as follows:
+Requirement derivation (§5.1) and frame dimensions are determined, from the SPS referenced by the picture (resolved per §5.1), as follows. The fields below are read from the RBSP of the referenced SPS by parsing the SPS syntax in order, up to the last field needed; derivation does not require parsing beyond the VUI-independent fields listed below.
 
 - **Encoded frame dimensions**: frame_width = (pic_width_in_mbs_minus1 + 1) × 16, frame_height = (2 − frame_mbs_only_flag) × (pic_height_in_map_units_minus1 + 1) × 16
 - **Display dimensions**: width = frame_width − (crop_left + crop_right) × sub_width_c, height = frame_height − (crop_top + crop_bottom) × sub_height_c. Here, crop_* is frame_crop_offset (all zero when frame_cropping_flag = 0), and sub_width_c / sub_height_c are values determined from chroma_format_idc; for 4:2:0 (chroma_format_idc = 1), sub_width_c = 2 and sub_height_c = 2 × (2 − frame_mbs_only_flag). The pixels of the output frame must be the rectangle of this display dimension (cropping is applied by the backend)
-- **Bit depth**: for luma, bit_depth_luma_minus8 + 8; for chroma, bit_depth_chroma_minus8 + 8. The determination in the fourth step of §5.2 must be made for both, and if either one is not covered, unsupported_bit_depth is returned
+- **Bit depth**: for luma, bit_depth_luma_minus8 + 8; for chroma, bit_depth_chroma_minus8 + 8. The determination in stage 4 of §5.2 must be made for both, and if either one is not covered, unsupported_bit_depth is returned
+- **Chroma sample correspondence (4:2:0)**: output chroma sample (cx, cy) of the U and V planes (§6.2) is the decoded picture's chroma sample at chroma coordinates (crop_left + cx, crop_top × (2 − frame_mbs_only_flag) + cy), where crop_* are the frame_crop_offset values above (0 when frame_cropping_flag = 0). The U and V planes hold ceil(width/2) × ceil(height/2) consecutive samples (§6.2) starting from that origin. At an odd display width or height, the final chroma column or row is the next consecutive chroma sample; samples are never dropped, duplicated, or interpolated. This makes the chroma correspondence relied upon by consuming components (e.g. frame-extract specification §6.2) well-defined
 - A request must not be rejected on the grounds of level_idc
 - If the syntax of the SPS itself violates the H.264 specification, this is treated as corrupt_file / invalid_bitstream
 
@@ -193,7 +211,7 @@ Failures are returned as the structured error common to the OMVA family. What th
 | unsupported_format | unsupported_bit_depth | No backend exists that covers the bit depth (either luma or chroma) (stage 4) |
 | unsupported_format | dimensions_exceeded | The encoded frame dimensions exceed the declared upper limit of all backends (stage 5) |
 | unsupported_format | interlaced_not_supported | No backend exists that covers a stream with frame_mbs_only_flag = 0 (stage 6) |
-| unsupported_format | inter_frame_not_supported | A request to a random_access_only backend contains an AU that is not an IDR (§7.4) |
+| unsupported_format | inter_frame_not_supported | Issued at two points: §5.2 stage 7, by the component at selection, when every backend covering the other requirements is random_access_only and the request contains an AU that is not an IDR AU; and §7.4, by a random_access_only backend invoked with a request containing a non-IDR AU |
 | corrupt_file | invalid_bitstream | The bitstream violates H.264 syntax: a NAL of length 0, a syntax violation in the SPS, an unresolvable slice header, or the absence of a referenced PPS / SPS |
 | corrupt_file | truncated | Truncation such as a NAL length prefix exceeding the remainder of the AU, or the data of an AU being 0 bytes |
 | aborted | timeout | deadline_ms (§10) was exceeded |
@@ -216,13 +234,13 @@ Conformance is determined by whether each provision can be tested according to t
 | Provision | Verification Viewpoint | Method |
 |---|---|---|
 | §4 Capability Declaration | All declared items can be obtained as values and used for the cross-check in §5 | Definition-based |
-| §5.2 Staged Errors | For SPS fixtures in which each of the profile / chroma / bit_depth / dimension / interlaced requirements is individually placed outside the declaration, the corresponding code is returned. When multiple requirements are violated simultaneously, the code of the higher-priority stage is returned | Reproduction |
+| §5.2 Staged Errors | For SPS fixtures in which each of the profile / chroma / bit_depth / dimension / interlaced requirements is individually placed outside the declaration, the corresponding code is returned. For a fixture in which every backend covering the other requirements is random_access_only and the request contains a non-IDR AU, inter_frame_not_supported is returned. When multiple requirements are violated simultaneously, the code of the higher-priority stage is returned | Reproduction |
 | §5.3 Determinism of Selection | For the same environment and the same request, the selected backend_id is always identical. The priority order of kind and the lexicographic order among equal priority take effect | Definition-based |
 | §6.2 Display Order | For a request containing B pictures (a backend that is not random_access_only), frames is ordered by ascending pts, and no held frame remains at the end | Cross-check |
 | §7.2 AU Structure | Length overrun → truncated; NAL with length 0 → invalid_bitstream; empty AU → truncated | Reproduction |
 | §7.3 Dimensions and Cropping | For an SPS fixture with frame_cropping, the display dimensions and the pixel rectangle match the formulas | Definition-based / Cross-check |
 | §7.4 IDR Restriction | A request containing a non-IDR AU → inter_frame_not_supported (no frame is returned). The same holds for a non-IDR I picture | Reproduction |
-| §7.5 In-Band SPS | A fixture in which the SPS switches mid-stream is correctly decoded. A switch that exceeds the requirements results in the code from §5.2 | Cross-check / Reproduction |
+| §7.5 In-Band SPS | A fixture in which the SPS switches mid-stream is correctly decoded. A switch that exceeds the requirements results in the code determined by the staged rule of §5.4, evaluated against the selected backend's own declaration | Cross-check / Reproduction |
 | §7.6 / §8 Exact Match | For a fixture containing many boundaries where Baseline / Main / High, CABAC / CAVLC, I_4x4 / I_16x16 / I_PCM, and deblocking take effect, the output matches the reference pixels byte-for-byte | Cross-check |
 | §8 Determinism | The same request is executed twice, and the responses match byte-for-byte. Parallel execution also matches serial execution | Cross-check |
 | §10 Hang Prevention | deadline_ms = 0 → timeout (no frames). The deadline is exceeded partway through a large request, and processing stops at an AU boundary | Reproduction |
@@ -265,8 +283,10 @@ The first implementation (reference backend) is defined as having the following 
 - **Parameter Passing To OS Backends**: Whether the conversion rules from SPS / PPS to format descriptors such as those of VideoToolbox are treated as an internal implementation matter of the backend, or whether the correctness of the conversion is also included as subject to contract conformance. This is to be decided when implementation of the OS backend begins
 - **Method Of Stating H.264 Patent / License Information**: Overall Design §5 stipulates that each component must state explicitly "on which rights it rests." Once the distribution form of the reference backend is settled, the wording and scope of this statement are to be examined in detail
 - **Passing Of chroma_sample_loc_type**: The chroma sample location information in the SPS VUI is not currently included in the color field. Once a requirement arises for use on the color conversion side (in conjunction with the open issue of the frame extraction specification), this is to be handled as a field addition (a minor change)
+- **Response Model Extension**: Extending the §6.2 response model (a pixel_format enumeration and per-format plane rules, e.g. 2 planes for monochrome, other bit depths) is future work. Capability declarations (§4) are to broaden beyond chroma_formats = {1} / bit_depths = {8} only together with that extension
 ## Change History
 
+- 0.2-draft (2026-12-09): Resolved review findings #19-#23. (#19) §5.1 rewritten to define the requirement-derivation procedure normatively (slice-header parsing of the first AU, PPS/SPS resolution, SPS field parsing per §7.3), performed by the component; §5.1/§5.2 now state that selection errors are issued by the component and decoding errors by the selected backend, and that a derivation failure returns corrupt_file / invalid_bitstream before selection. (#20) §5.4 rewritten: on activation of an in-band SPS, the selected backend applies the §5.2 stage order against its own declaration only and returns the first uncovered stage's code, issued by the selected backend. (#21) §5.1 adds the derived requirement "whether the request contains a non-IDR AU" (determined per §7.4), and §5.2 gains stage 7 returning inter_frame_not_supported when every covering backend is random_access_only; §9 and §11 updated for the two issuance points of that code. (#22) §4 restricts capability declarations in this version to chroma_formats = {1} / bit_depths = {8}, the range the §6.2 response model can represent (a broader declaration is a backend conformance violation, not an input error); §14 records the response-model extension as an open issue. (#23) §7.3 defines the chroma sample correspondence between the decoded picture and the §6.2 U/V planes for 4:2:0, including odd display dimensions, making the §8 byte-exact criterion and the frame specification's chroma indexing well-defined. No error code, category, or selection priority changed
 - 0.2-draft (2026-12-09): §9 restructured into the Registry §6 two-part form (part 1: referenced codes with their occurrence conditions; part 2: the twelve codes this specification introduces). Registry name unified to "OMVA Error Taxonomy Registry". No code, category, or occurrence condition changed in the specification. As an implementation follow-up in this same revision, the reference backend, which previously returned `timeout` with category io_error, now returns category `aborted` per Registry Decision D2. One known gap is recorded honestly: the reference backend does not yet expose a cancellation token, so `cancelled` cannot occur in the v1 reference backend; the contractual provision of §10 is unchanged. This completes the Registry §7 migration for this specification.
 
 - 0.2-draft (2026-12-07): Migration to the OMVA Error Classification Registry (0.1). `timeout` / `cancelled` were moved from `io_error` to the new category `aborted` (registry decision D2; Fable review comment #30). The condition "`codec` has an undefined value" was removed from the triggering conditions of `invalid_request`, and the validation order (structural validation → selection rules) under which an undefined `codec` results in `unsupported_codec` was made explicit in §6.1 (decision D5; comment #39). A list of codes newly defined by this specification was added to §9, and the open issue regarding category assignment in §14 was recorded as resolved
