@@ -50,7 +50,10 @@ If any of the following applies, the implementation must treat it as a usage err
 
 - For identical file contents, it must always return byte-for-byte identical output. The output must not contain file paths, times, or random numbers.
 - Standard output, standard error, and the exit code must not depend on environment variables, the current directory, or the state of the network. It must not launch external processes.
-- The input file is read in full before processing. A read failure becomes an io_error of §9.
+- The input must be a regular file. Before reading, the implementation obtains the file's metadata and checks its file type; if the path does not name a regular file (a FIFO, device file, socket, directory, etc.), it returns io_error (§9) without reading the file.
+- The implementation reads exactly the byte length reported by that metadata, obtained beforehand. Bytes appended to the file after the metadata was taken are not part of the input. If fewer bytes than that length can be read (for example because the file shrank during the read), this is a read failure and becomes an io_error of §9.
+- If allocating the input buffer for that byte length fails, the implementation returns an io_error of §9.
+- This contract provides no timeout or cancellation facility for the input read. The anti-hang requirement of the overall design (§6-4) is met for this step by the two points above: the read length is fixed before any byte is read, and the read never waits on a FIFO or other special file. Any other read failure is an io_error of §9.
 
 ## 3. Format decision procedure
 
@@ -349,7 +352,7 @@ On failure, JSON of the following form is returned to standard error on one line
 | category | code | Occurrence condition |
 |---|---|---|
 | io_error | file_not_found | The specified path does not exist, and the read fails as "does not exist" |
-| io_error | io_error | Any other read failure (including when a directory is specified, and when there is no permission) |
+| io_error | io_error | Any other read failure (including when a directory is specified, when there is no permission, when the path does not name a regular file such as a FIFO/device/socket, and when allocating the input buffer fails) |
 | unsupported_format | unsupported_format | In the decision procedure of §3, it matches none of the formats |
 | corrupt_file | truncated | Any of the following occurs: the box range and end overruns of §5.1; the truncation of the time headers and hdlr that §5.2 designates as an "overall error"; the chunk end overrun of §7.1; the fmt chunk of §7.2 being less than 16 bytes |
 | corrupt_file | invalid_header | In §5.1, the box size is less than the header size. Or, input that does not satisfy the precondition (RIFF/WAVE) of §7.1 is passed to WAV parsing |
@@ -380,6 +383,7 @@ Conformance is judged by each provision being testable with the following corres
 | §7 WAV | Input in which data comes before fmt, duplicate data chunks (the last is effective), the padding of odd-sized chunks, subformat resolution of the extensible format (0xFFFE), the codec_name of non-PCM (float / alaw), missing_required_box when fmt / data is missing | Definition-based, Reproduction |
 | §8 output | Golden comparison of JSON / XML / CSV (the output samples in tests/samples of the reference implementation). CSV quoting (that format_name is quoted), the handling of omitted fields, the notation of duration and avg_frame_rate | Fixture comparison |
 | §9 errors | broken.mp4 → truncated, a non-media file → unsupported_format, and so on; for all codes, that they are as per the occurrence conditions | Reproduction |
+| §2.4 input reading | A FIFO given as input is rejected with io_error without being read (no hang), and a file that shrinks during the read is io_error | Reproduction |
 
 - Fixture storage: the fixed input media for conformance are defined by the Conformance Fixture Ledger (docs/conformance-fixtures.md), which records a generation command and a SHA-256 for each fixture; tests/fixtures-regen.sh regenerates the fixtures and verifies them against the ledger. The Google Drive zip ("OMVA テストフィクスチャ.zip") is only a distribution convenience, not the canonical source; the three fixtures that cannot be regenerated (join/diff-*) are obtained from it and must match the SHA-256 values in the ledger. tests/samples of the reference implementation still holds the probe golden outputs and the sample files (sample.mp4 / sample.mp3 / sample.wav / broken.mp4 / notmedia.txt).
 - **Differential verification (migration period only)**: field-by-field comparison with ffprobe (the reference implementation records agreement on 51/51 fields). However, the definition differences stated in §5.5, §6.5, and §7.3 (the format.bit_rate of WAV, the rounding of the stream.bit_rate of MP4, etc.) are not counted as disagreements. Differential verification is a means for the migration period, and the final authority for conformance is the table above
@@ -418,6 +422,12 @@ This specification was written based on the actual behavior of the reference imp
 
 The OMVA Error Taxonomy Registry 0.1-draft is now the single source of truth for error categories and codes across the OMVA family. §9 of this specification has been rewritten into the two-part form required by Registry §6: (1) the list of codes probe references from the Registry, together with their occurrence conditions, and (2) the declaration of the codes probe newly defines in Registry 0.1 — namely file_not_found, io_error, unsupported_format, truncated, invalid_header, missing_required_box, and no_audio_frames. Decisions D1-D8 of the Registry do not change any probe code, category, or occurrence condition, and the reference implementation already conformed to these definitions prior to the Registry's drafting; consequently, no implementation change was required for this migration.
 
+### 11.7 Input reading: regular-file requirement, bounded read, allocation failure (decided; resolved)
+
+Plain `fs::read` leaves two failure modes undefined: given a FIFO with no writer, it blocks forever (violating the anti-hang requirement of §6-4), and if the backing allocation fails, the behavior is an unstructured process abort rather than a reportable error. Both are unacceptable for a probe that must always terminate and always report through the defined error categories of §9.
+
+The decision is to check the file type from metadata obtained before reading, rejecting anything other than a regular file with io_error without reading it; to fix the read length from that same metadata so the read is bounded and bytes appended afterwards are ignored, with a short read treated as a read failure; and to use a fallible reservation for the input buffer so an allocation failure is reported as io_error instead of aborting the process. No timeout or cancellation facility is added to the probe contract: with the file type restricted to regular files and the read length fixed beforehand, the read is bounded by construction and cannot wait indefinitely, so §6-4 is satisfied without one.
+
 ## 12. Versioning policy
 
 - The version of this specification is expressed as `major.minor` (this document is 0.2-draft)
@@ -435,6 +445,7 @@ The OMVA Error Taxonomy Registry 0.1-draft is now the single source of truth for
 
 ## Change history
 
+- 0.2-draft correction (2026-12-08): §2.4 now requires the input to be a regular file (checked via metadata before reading, so a FIFO/device/socket/directory is rejected without reading), fixes the read length from that metadata (a short read is a failure), and requires the input buffer allocation to be fallible; §9's io_error row and the §10 conformance table were extended accordingly, and §11.7 records the decision. The reference implementation was updated to match on the same day.
 - 0.2-draft correction (2026-12-08): Restructured §9 into the two-part form (referenced codes / newly defined codes) required by OMVA Error Taxonomy Registry 0.1 §6, replacing the "Reference (outside the scope of probe)" paragraph with a reference to the Registry. Resolved the §13 open issue "formalization of the entire taxonomy" as resolved by the drafting of the Registry. No code, category, or occurrence condition was changed, and no implementation change was required.
 - 0.2-draft correction (2026-12-05): updated the status notes following the reference implementation's follow-up (the provisions themselves are unchanged). §11.1–§11.3 are now marked resolved, and the "not yet followed" notes in §1 / §5.3 / §5.5 / §8.3 / §10 were brought up to date. The reading of the version 2 layout was added to §5.4 as a provision, and §11.4 was rewritten as a record of the scope of verification. The cross-references in §1 (channels §8.2 / XML root element name §8.5) were also corrected to §5.5 / §8.3
 - 0.2-draft correction (2026-12-05): added `sbtl` → subtitle to the mapping table in §5.3 (`sbtl` is the subtitle handler of ISO/IEC 14496-12; a correction of an omission in the table, matching the actual form of ffmpeg-generated mov_text tracks). The reference implementation followed on the same day (see the correction note in §11.1)

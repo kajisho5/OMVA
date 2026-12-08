@@ -51,6 +51,35 @@ fn io_err(e: &std::io::Error, path: &str) -> PErr {
     }
 }
 
+fn read_input(path: &str) -> R<Vec<u8>> {
+    // probe spec §2.4: the input must be a regular file. The file type is checked from
+    // metadata taken before any read, so a FIFO/device/socket/directory is rejected
+    // without reading (reading one could block forever). The byte length to read is
+    // fixed from that same metadata; bytes appended afterwards are not part of the input.
+    use std::io::Read as _;
+    let meta = fs::metadata(path).map_err(|e| io_err(&e, path))?;
+    if !meta.file_type().is_file() {
+        return Err(PErr::new(
+            "io_error",
+            "io_error",
+            format!("not a regular file: {}", path),
+        ));
+    }
+    let len = meta.len() as usize;
+    let mut buf: Vec<u8> = Vec::new();
+    buf.try_reserve_exact(len).map_err(|_| {
+        PErr::new(
+            "io_error",
+            "io_error",
+            format!("failed to allocate {} bytes for {}", len, path),
+        )
+    })?;
+    buf.resize(len, 0);
+    let mut file = fs::File::open(path).map_err(|e| io_err(&e, path))?;
+    file.read_exact(&mut buf).map_err(|e| io_err(&e, path))?;
+    Ok(buf)
+}
+
 fn err_json(e: &PErr) -> String {
     format!(
         "{{\"error\":{{\"code\":\"{}\",\"category\":\"{}\",\"message\":\"{}\"}}}}",
@@ -1350,7 +1379,7 @@ fn parse_args(args: &[String]) -> Option<(String, String)> {
 }
 
 fn process(path: &str, format: &str) -> R<String> {
-    let data = fs::read(path).map_err(|e| io_err(&e, path))?;
+    let data = read_input(path)?;
     let kind = detect_format(&data).ok_or_else(unsupported)?;
     let (streams, fi) = match kind {
         "mp4" => parse_mp4(&data)?,
