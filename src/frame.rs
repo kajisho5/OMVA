@@ -741,7 +741,10 @@ fn run() -> R<String> {
     for &ki in &keyframes {
         let numer = raw_pts[ki] - e_val; // i64, fits since both i64
         // compare numer * 10^k <= t_num*timescale
-        let lhs: i128 = (numer as i128) * pow10k_i128;
+        let lhs: i128 = match (numer as i128).checked_mul(pow10k_i128) {
+            Some(v) => v,
+            None => return Err(invalid_arg("invalid_range", "time overflow")),
+        };
         let le = match rhs {
             Some(r) => lhs <= r,
             None => true, // overflow -> t larger than every p_i

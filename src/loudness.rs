@@ -798,12 +798,12 @@ fn measure(samples: &[f64], channels: usize, sample_rate: u32) -> Measurement {
         let mut gated: Vec<f64> = st_values
             .iter()
             .cloned()
-            .filter(|s| *s > -70.0 && *s > thr)
+            .filter(|s| *s > -70.0 && *s > thr && s.is_finite())
             .collect();
         if gated.is_empty() {
             None
         } else {
-            gated.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            gated.sort_by(|a, b| a.total_cmp(b));
             let p10 = percentile(&gated, 10.0);
             let p95 = percentile(&gated, 95.0);
             Some(p95 - p10)
