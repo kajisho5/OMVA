@@ -376,7 +376,7 @@ MP3 の streams は常に要素1つ（index 0、codec_type は audio）である
 | §8 出力 | JSON / XML / CSV のゴールデン突合（参照実装の tests/samples の出力サンプル）。CSV の引用（format_name が引用されること）、省略フィールドの扱い、duration と avg_frame_rate の表記 | フィクスチャ突合 |
 | §9 エラー | broken.mp4 → truncated、非メディアファイル → unsupported_format 等、全コードについて発生条件どおりであること | 再現 |
 
-- フィクスチャの保管: 参照実装の tests/samples（sample.mp4 / sample.mp3 / sample.wav / broken.mp4 / notmedia.txt）と、テスト用メディア一式（Google Drive の「OMVA テストフィクスチャ.zip」に保管）
+- フィクスチャの保管: 適合性テストの固定入力メディアは Conformance Fixture Ledger（docs/conformance-fixtures.md）で定義され、各フィクスチャの生成コマンドと SHA-256 を記録する。tests/fixtures-regen.sh がフィクスチャを再生成し、台帳と照合して検証する。Google Drive の「OMVA テストフィクスチャ.zip」は配布上の便宜にすぎず正式な情報源ではない。再生成できない3つのフィクスチャ（join/diff-*）はこの zip から取得し、台帳の SHA-256 と一致しなければならない。参照実装の tests/samples には probe のゴールデン出力と、前述のサンプルファイル（sample.mp4 / sample.mp3 / sample.wav / broken.mp4 / notmedia.txt）が引き続き格納される。
 - **差分検証（移行期のみ）**: ffprobe との項目突合（参照実装では 51/51 項目一致を記録）。ただし §5.5・§6.5・§7.3 に明記した定義差異（WAV の format.bit_rate、MP4 の stream.bit_rate の丸め等）は不一致として数えない。差分検証は移行期の手段であり、適合の最終根拠は上記の表である
 - **seeded-defect（欠陥の仕込み）**: 実装に意図的な欠陥（例: elst を無視する、channels を丸める、字幕トラックを落とす）を仕込んだとき、上記のテストがそれを検出して落ちることを確認する。検出できないテストはテストとして不十分とみなす（VDC の規律、全体設計 §6）。なお §11.1〜§11.3 の乖離は、追随前の参照実装に対してこのテスト群を適用すれば検出される性質のものだった。追随後も同じテスト群が回帰の検出として機能する
 
