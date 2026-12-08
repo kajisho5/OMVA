@@ -1,31 +1,15 @@
 
 use std::env;
-use std::fmt::Write as FmtWrite;
 use std::fs;
+use omva::{csv_escape, err_json, json_escape, parse_boxes, xml_escape, BoxRec, PErr, R};
 
 #[path = "usage.rs"]
 mod usage;
 
 // ===================== Error handling =====================
 
-#[derive(Debug)]
-struct PErr {
-    code: &'static str,
-    category: &'static str,
-    message: String,
-}
 
-impl PErr {
-    fn new(category: &'static str, code: &'static str, message: impl Into<String>) -> Self {
-        PErr {
-            code,
-            category,
-            message: message.into(),
-        }
-    }
-}
 
-type R<T> = Result<T, PErr>;
 
 fn corrupt(code: &'static str, msg: impl Into<String>) -> PErr {
     PErr::new("corrupt_file", code, msg)
@@ -80,14 +64,6 @@ fn read_input(path: &str) -> R<Vec<u8>> {
     Ok(buf)
 }
 
-fn err_json(e: &PErr) -> String {
-    format!(
-        "{{\"error\":{{\"code\":\"{}\",\"category\":\"{}\",\"message\":\"{}\"}}}}",
-        json_escape(e.code),
-        json_escape(e.category),
-        json_escape(&e.message)
-    )
-}
 
 // ===================== Data model =====================
 
@@ -185,46 +161,8 @@ fn format_fields(f: &FormatInfo) -> Vec<(&'static str, Option<FieldVal>)> {
 
 // ===================== Escaping =====================
 
-fn json_escape(s: &str) -> String {
-    let mut out = String::new();
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out
-}
 
-fn xml_escape(s: &str) -> String {
-    let mut out = String::new();
-    for c in s.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&apos;"),
-            c => out.push(c),
-        }
-    }
-    out
-}
 
-fn csv_escape(s: &str) -> String {
-    if s.contains(',') || s.contains('"') || s.contains('\n') || s.contains('\r') {
-        format!("\"{}\"", s.replace('"', "\"\""))
-    } else {
-        s.to_string()
-    }
-}
 
 // ===================== Serializers =====================
 
@@ -361,41 +299,7 @@ fn ru64(d: &[u8], p: usize) -> R<u64> {
 
 // ===================== MP4 / MOV =====================
 
-type BoxRec = ([u8; 4], usize, usize);
 
-fn parse_boxes(d: &[u8], start: usize, end: usize) -> R<Vec<BoxRec>> {
-    if end > d.len() || start > end {
-        return Err(corrupt("truncated", "box range beyond eof"));
-    }
-    let mut out = Vec::new();
-    let mut pos = start;
-    while pos + 8 <= end {
-        let size32 = ru32(d, pos)?;
-        let typ = [d[pos + 4], d[pos + 5], d[pos + 6], d[pos + 7]];
-        let (hdr, bs): (usize, u64) = if size32 == 1 {
-            if pos + 16 > end {
-                return Err(corrupt("truncated", "box64 header truncated"));
-            }
-            (16, ru64(d, pos + 8)?)
-        } else if size32 == 0 {
-            (8, (end - pos) as u64)
-        } else {
-            (8, size32 as u64)
-        };
-        if bs < hdr as u64 {
-            return Err(corrupt("invalid_header", "invalid box size"));
-        }
-        let box_end = pos as u64 + bs;
-        if box_end > end as u64 {
-            return Err(corrupt("truncated", "box runs past end of range"));
-        }
-        let cs = pos + hdr;
-        let ce = box_end as usize;
-        out.push((typ, cs, ce));
-        pos = ce;
-    }
-    Ok(out)
-}
 
 fn find_box(boxes: &[BoxRec], name: &[u8; 4]) -> Option<(usize, usize)> {
     boxes.iter().find(|b| &b.0 == name).map(|b| (b.1, b.2))
@@ -1425,7 +1329,7 @@ fn real_main() -> i32 {
         }
         Err(e) => {
             eprintln!("{}", err_json(&e));
-            rec.set_end(e.category, Some(e.code));
+            rec.set_end(&e.category, Some(&e.code));
             1
         }
     }

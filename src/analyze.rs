@@ -1,7 +1,7 @@
-#![allow(dead_code)]
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use omva::{csv_escape, json_escape, xml_escape, PErr, R};
 
 #[path = "usage.rs"]
 mod usage;
@@ -25,23 +25,8 @@ pub struct DecodedTrack {
 // ===================== Error handling / escaping (family-common) =====================
 // ---------------- error type ----------------
 
-pub struct PErr {
-    pub code: String,
-    pub category: String,
-    pub message: String,
-}
 
-impl PErr {
-    fn new(category: &str, code: &str, message: impl Into<String>) -> Self {
-        PErr {
-            code: code.to_string(),
-            category: category.to_string(),
-            message: message.into(),
-        }
-    }
-}
 
-pub type R<T> = Result<T, PErr>;
 
 pub fn corrupt(code: &str, msg: &str) -> PErr {
     PErr::new("corrupt_file", code, msg)
@@ -59,14 +44,6 @@ pub fn verification_failed(code: &str, msg: &str) -> PErr {
     PErr::new("verification_failed", code, msg)
 }
 
-fn err_json(e: &PErr) -> String {
-    format!(
-        "{{\"error\":{{\"code\":\"{}\",\"category\":\"{}\",\"message\":\"{}\"}}}}",
-        json_escape(&e.code),
-        json_escape(&e.category),
-        json_escape(&e.message)
-    )
-}
 
 fn err_json_spaced(e: &PErr) -> String {
     format!(
@@ -77,44 +54,8 @@ fn err_json_spaced(e: &PErr) -> String {
     )
 }
 
-fn json_escape(s: &str) -> String {
-    let mut out = String::new();
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out
-}
 
-fn xml_escape(s: &str) -> String {
-    let mut out = String::new();
-    for c in s.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&apos;"),
-            c => out.push(c),
-        }
-    }
-    out
-}
 
-fn csv_escape(s: &str) -> String {
-    if s.contains(',') || s.contains('"') || s.contains('\n') || s.contains('\r') {
-        format!("\"{}\"", s.replace('"', "\"\""))
-    } else {
-        s.to_string()
-    }
-}
 
 struct CheckResult {
     name: String,
@@ -188,12 +129,8 @@ fn xml_attr_opt_num(name: &str, v: Option<f64>, one_decimal: bool) -> String {
 
 // ===================== WAV loading =====================
 struct WavInfo {
-    audio_format: u16,
-    bits_per_sample: u16,
     channels: u16,
     sample_rate: u32,
-    block_align: u16,
-    codec_name: String,
     samples: Vec<f64>,
     samples_per_channel_decoded: u64,
     samples_per_channel_header: u64,
@@ -365,15 +302,6 @@ fn parse_wav(data: &[u8]) -> R<WavInfo> {
 
     let samples_per_channel_header = (data_size / block_align as usize) as u64;
 
-    let codec_name = match bits_per_sample {
-        8 => "pcm_u8",
-        16 => "pcm_s16le",
-        24 => "pcm_s24le",
-        32 => "pcm_s32le",
-        _ => "pcm",
-    }
-    .to_string();
-
     let bytes_per_sample = (bits_per_sample / 8) as usize;
     let total_samples = if bytes_per_sample > 0 {
         data_size / bytes_per_sample
@@ -418,12 +346,8 @@ fn parse_wav(data: &[u8]) -> R<WavInfo> {
     let samples_per_channel_decoded = (samples.len() / channels as usize) as u64;
 
     Ok(WavInfo {
-        audio_format,
-        bits_per_sample,
         channels,
         sample_rate,
-        block_align,
-        codec_name,
         samples,
         samples_per_channel_decoded,
         samples_per_channel_header,
@@ -972,27 +896,13 @@ fn scan_blockwise(
 
 mod probe_impl {
     #![allow(dead_code, unused_imports)]
+    pub use omva::PErr;
+    use omva::{csv_escape, err_json, json_escape, parse_boxes, xml_escape, BoxRec, R};
     use std::fmt::Write as FmtWrite;
 
 
-#[derive(Debug)]
-pub struct PErr {
-    pub code: &'static str,
-    pub category: &'static str,
-    pub message: String,
-}
 
-impl PErr {
-    fn new(category: &'static str, code: &'static str, message: impl Into<String>) -> Self {
-        PErr {
-            code,
-            category,
-            message: message.into(),
-        }
-    }
-}
 
-type R<T> = Result<T, PErr>;
 
 fn corrupt(code: &'static str, msg: impl Into<String>) -> PErr {
     PErr::new("corrupt_file", code, msg)
@@ -1018,14 +928,6 @@ fn io_err(e: &std::io::Error, path: &str) -> PErr {
     }
 }
 
-fn err_json(e: &PErr) -> String {
-    format!(
-        "{{\"error\":{{\"code\":\"{}\",\"category\":\"{}\",\"message\":\"{}\"}}}}",
-        json_escape(e.code),
-        json_escape(e.category),
-        json_escape(&e.message)
-    )
-}
 
 // ===================== Data model =====================
 
@@ -1123,46 +1025,8 @@ pub fn format_fields(f: &FormatInfo) -> Vec<(&'static str, Option<FieldVal>)> {
 
 // ===================== Escaping =====================
 
-fn json_escape(s: &str) -> String {
-    let mut out = String::new();
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out
-}
 
-fn xml_escape(s: &str) -> String {
-    let mut out = String::new();
-    for c in s.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&apos;"),
-            c => out.push(c),
-        }
-    }
-    out
-}
 
-fn csv_escape(s: &str) -> String {
-    if s.contains(',') || s.contains('"') || s.contains('\n') || s.contains('\r') {
-        format!("\"{}\"", s.replace('"', "\"\""))
-    } else {
-        s.to_string()
-    }
-}
 
 // ===================== Serializers =====================
 
@@ -1299,41 +1163,7 @@ fn ru64(d: &[u8], p: usize) -> R<u64> {
 
 // ===================== MP4 / MOV =====================
 
-type BoxRec = ([u8; 4], usize, usize);
 
-fn parse_boxes(d: &[u8], start: usize, end: usize) -> R<Vec<BoxRec>> {
-    if end > d.len() || start > end {
-        return Err(corrupt("truncated", "box range beyond eof"));
-    }
-    let mut out = Vec::new();
-    let mut pos = start;
-    while pos + 8 <= end {
-        let size32 = ru32(d, pos)?;
-        let typ = [d[pos + 4], d[pos + 5], d[pos + 6], d[pos + 7]];
-        let (hdr, bs): (usize, u64) = if size32 == 1 {
-            if pos + 16 > end {
-                return Err(corrupt("truncated", "box64 header truncated"));
-            }
-            (16, ru64(d, pos + 8)?)
-        } else if size32 == 0 {
-            (8, (end - pos) as u64)
-        } else {
-            (8, size32 as u64)
-        };
-        if bs < hdr as u64 {
-            return Err(corrupt("invalid_header", "invalid box size"));
-        }
-        let box_end = pos as u64 + bs;
-        if box_end > end as u64 {
-            return Err(corrupt("truncated", "box runs past end of range"));
-        }
-        let cs = pos + hdr;
-        let ce = box_end as usize;
-        out.push((typ, cs, ce));
-        pos = ce;
-    }
-    Ok(out)
-}
 
 fn find_box(boxes: &[BoxRec], name: &[u8; 4]) -> Option<(usize, usize)> {
     boxes.iter().find(|b| &b.0 == name).map(|b| (b.1, b.2))
@@ -2294,24 +2124,11 @@ mod aac_impl {
     use std::collections::HashMap;
     use std::fmt::Write as FmtWrite;
     use std::path::{Path, PathBuf};
+    pub use omva::PErr;
+    use omva::{csv_escape, err_json, json_escape, parse_boxes, parse_boxes_full, xml_escape, BoxFull, BoxRec, R};
 
-pub struct PErr {
-    pub code: String,
-    pub category: String,
-    pub message: String,
-}
 
-impl PErr {
-    fn new(category: &str, code: &str, message: impl Into<String>) -> Self {
-        PErr {
-            code: code.to_string(),
-            category: category.to_string(),
-            message: message.into(),
-        }
-    }
-}
 
-pub type R<T> = Result<T, PErr>;
 
 pub fn corrupt(code: &str, msg: &str) -> PErr {
     PErr::new("corrupt_file", code, msg)
@@ -2325,57 +2142,11 @@ pub fn io_err(code: &str, msg: &str) -> PErr {
     PErr::new("io_error", code, msg)
 }
 
-fn err_json(e: &PErr) -> String {
-    format!(
-        "{{\"error\":{{\"code\":\"{}\",\"category\":\"{}\",\"message\":\"{}\"}}}}",
-        json_escape(&e.code),
-        json_escape(&e.category),
-        json_escape(&e.message)
-    )
-}
 
 // ===================== Escaping =====================
 
-fn json_escape(s: &str) -> String {
-    let mut out = String::new();
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out
-}
 
-fn xml_escape(s: &str) -> String {
-    let mut out = String::new();
-    for c in s.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&apos;"),
-            c => out.push(c),
-        }
-    }
-    out
-}
 
-fn csv_escape(s: &str) -> String {
-    if s.contains(',') || s.contains('"') || s.contains('\n') || s.contains('\r') {
-        format!("\"{}\"", s.replace('"', "\"\""))
-    } else {
-        s.to_string()
-    }
-}
 
 // ===================== Binary read helpers =====================
 
@@ -2402,61 +2173,9 @@ fn ru64(d: &[u8], p: usize) -> R<u64> {
 
 // ===================== Box parsing =====================
 
-#[derive(Clone, Copy)]
-struct BoxFull {
-    typ: [u8; 4],
-    hdr_start: usize,
-    body_start: usize,
-    end: usize,
-}
 
-fn parse_boxes_full(d: &[u8], start: usize, end: usize) -> R<Vec<BoxFull>> {
-    if end > d.len() || start > end {
-        return Err(corrupt("truncated", "box range beyond eof"));
-    }
-    let mut out = Vec::new();
-    let mut pos = start;
-    while pos + 8 <= end {
-        let size32 = ru32(d, pos)?;
-        let typ = [d[pos + 4], d[pos + 5], d[pos + 6], d[pos + 7]];
-        let (hdr, bs): (usize, u64) = if size32 == 1 {
-            if pos + 16 > end {
-                return Err(corrupt("truncated", "box64 header truncated"));
-            }
-            (16, ru64(d, pos + 8)?)
-        } else if size32 == 0 {
-            (8, (end - pos) as u64)
-        } else {
-            (8, size32 as u64)
-        };
-        if bs < hdr as u64 {
-            return Err(corrupt("invalid_header", "invalid box size"));
-        }
-        let box_end = pos as u64 + bs;
-        if box_end > end as u64 {
-            return Err(corrupt("truncated", "box runs past end of range"));
-        }
-        let cs = pos + hdr;
-        let ce = box_end as usize;
-        out.push(BoxFull {
-            typ,
-            hdr_start: pos,
-            body_start: cs,
-            end: ce,
-        });
-        pos = ce;
-    }
-    Ok(out)
-}
 
-type BoxRec = ([u8; 4], usize, usize);
 
-fn parse_boxes(d: &[u8], start: usize, end: usize) -> R<Vec<BoxRec>> {
-    Ok(parse_boxes_full(d, start, end)?
-        .into_iter()
-        .map(|b| (b.typ, b.body_start, b.end))
-        .collect())
-}
 
 fn find_box(boxes: &[BoxRec], name: &[u8; 4]) -> Option<(usize, usize)> {
     boxes.iter().find(|b| &b.0 == name).map(|b| (b.1, b.2))
@@ -5102,7 +4821,11 @@ fn read_u64(data: &[u8], pos: usize) -> Option<u64> {
     })
 }
 
-fn parse_boxes(data: &[u8], start: usize, end: usize) -> Vec<(String, usize, usize)> {
+/// Lenient box scan used for partial/best-effort inspection: unlike
+/// `omva::parse_boxes`, this never errors — it stops at the first
+/// malformed box and returns whatever boxes were parsed so far. Kept
+/// local and distinctly named; it is not a duplicate of `parse_boxes`.
+fn parse_boxes_lenient(data: &[u8], start: usize, end: usize) -> Vec<(String, usize, usize)> {
     let mut result = Vec::new();
     let mut pos = start;
     loop {
@@ -5151,7 +4874,7 @@ fn parse_boxes(data: &[u8], start: usize, end: usize) -> Vec<(String, usize, usi
 }
 
 fn find_box(data: &[u8], start: usize, end: usize, name: &str) -> Option<(usize, usize)> {
-    for (t, cs, ce) in parse_boxes(data, start, end) {
+    for (t, cs, ce) in parse_boxes_lenient(data, start, end) {
         if t == name {
             return Some((cs, ce));
         }
@@ -5160,7 +4883,7 @@ fn find_box(data: &[u8], start: usize, end: usize, name: &str) -> Option<(usize,
 }
 
 fn find_all_boxes(data: &[u8], start: usize, end: usize, name: &str) -> Vec<(usize, usize)> {
-    parse_boxes(data, start, end)
+    parse_boxes_lenient(data, start, end)
         .into_iter()
         .filter(|(t, _, _)| t == name)
         .map(|(_, cs, ce)| (cs, ce))
@@ -5349,7 +5072,7 @@ fn collect_path(data: &[u8], start: usize, end: usize, path: &[&str]) -> Vec<(St
         return vec![(String::new(), start, end)];
     }
     let mut result = Vec::new();
-    for (t, cs, ce) in parse_boxes(data, start, end) {
+    for (t, cs, ce) in parse_boxes_lenient(data, start, end) {
         if t == path[0] {
             if path.len() == 1 {
                 result.push((t, cs, ce));
@@ -5655,9 +5378,6 @@ pub struct ReportData {
 
 const THRESHOLD_DB: f64 = -60.0;
 const MIN_DURATION: f64 = 2.0;
-const SCENES_CODE: &str = "decode_required";
-const SCENES_MESSAGE: &str =
-    "scene detection requires the video decode foundation, which is not part of analyze v1";
 
 fn threshold_amplitude() -> f64 {
     10f64.powf(THRESHOLD_DB / 20.0)
@@ -5678,27 +5398,6 @@ fn silence_summary(d: &SilenceData) -> (usize, u64, f64, f64) {
 
 // ---------------- JSON ----------------
 
-fn stream_json_lines(s: &probe_impl::Stream, indent: usize) -> String {
-    let fields = probe_impl::stream_fields(s);
-    let present: Vec<(&str, String)> = fields
-        .into_iter()
-        .filter_map(|(k, v)| v.map(|fv| (k, probe_impl::fieldval_json(&fv))))
-        .collect();
-    let brace_indent = " ".repeat(indent);
-    let field_indent = " ".repeat(indent + 2);
-    let mut out = String::new();
-    out.push_str(&brace_indent);
-    out.push_str("{\n");
-    for (i, (k, v)) in present.iter().enumerate() {
-        out.push_str(&field_indent);
-        out.push_str(&format!("\"{}\": {}", k, v));
-        if i + 1 < present.len() { out.push(','); }
-        out.push('\n');
-    }
-    out.push_str(&brace_indent);
-    out.push('}');
-    out
-}
 
 fn kf_track_inline(t: &KfTrack) -> String {
     match t {
@@ -6352,11 +6051,11 @@ fn parse_args(args: &[String]) -> Option<Args> {
 }
 
 fn perr(e: probe_impl::PErr) -> PErr {
-    PErr { code: e.code.to_string(), category: e.category.to_string(), message: e.message }
+    PErr { code: e.code.to_string(), category: e.category.to_string(), message: e.message, details: None }
 }
 
 fn aerr(e: aac_impl::PErr) -> PErr {
-    PErr { code: e.code, category: e.category, message: e.message }
+    PErr { code: e.code, category: e.category, message: e.message, details: None }
 }
 
 fn paths_equal(a: &str, b: &str) -> bool {
