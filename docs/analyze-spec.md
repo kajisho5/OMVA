@@ -89,8 +89,16 @@ Notation: For a target track, let the entry sequence of `stts` be (count_k, delt
 ### 5.3 Shape of Track Elements
 
 - A track that could be derived: `{ "stream_index": <streams index>, "count": <length of the time sequence>, "times": [<seconds>, ...] }`
-- A track that could not be derived (timescale 0 / abnormal stts per §5.2): `{ "stream_index": <index>, "status": "unavailable", "code": <code from §14>, "message": <human-readable explanation> }`. In this case as well, the section as a whole retains `status: "ok"`, and the maps of other tracks are still returned (no track is silently dropped)
+- A track that could not be derived (timescale 0 / abnormal stts per §5.2): `{ "stream_index": <index>, "status": "unavailable", "code": <code from §14>, "message": <human-readable explanation> }`. The `code` is assigned per the table below. In this case as well, the section as a whole retains `status: "ok"`, and the maps of other tracks are still returned (no track is silently dropped)
 - The section itself always has `status: "ok"` and includes `tracks`
+
+The following codes, defined in Registry §4.4, are assigned according to the condition that prevented the track from being derived:
+
+| Condition | code |
+|---|---|
+| mdhd timescale is 0 | invalid_header |
+| stts box is absent | missing_required_box |
+| mdhd box is truncated, or the declared stts entries do not fit within the box's range | truncated |
 
 ## 6. Chapter Section (chapters)
 
@@ -214,7 +222,7 @@ The report consists of the following sections. The output order is fixed in this
 ### 13.2 JSON
 
 - The indentation is 2 spaces. A newline (LF) is appended at the end. String escaping follows the same JSON rules as probe specification §8.3
-- Numeric notation: seconds (duration-type values) are fixed to 6 decimal places. Loudness-related values use the number of digits specified in §9. Integers are output as-is. Fields whose value cannot be obtained are **omitted** (null is not returned), but the loudness measurement value fields (§9) may return null in accordance with loudness conventions
+- Numeric notation: seconds (duration-type values) are fixed to 6 decimal places. Loudness-related values use the number of digits specified in §9. Integers are output as-is. Fields whose value cannot be obtained are **omitted** (null is not returned), except: (1) the loudness measurement value fields (§9), which may return null in accordance with loudness conventions; and (2) the silence section's segment `peak_dbfs` (referenced by §8), which is null when everything within the segment is 0, per silence specification §2.5. No other field may be null.
 - Skeleton:
 
 ```json
@@ -291,7 +299,12 @@ The only overall errors that analyze returns are the following. Each code is def
 
 This specification defines no codes of its own. `decode_required`, formerly defined in this section, is deprecated under OMVA Error Taxonomy Registry 0.1 §5 (Decision D1) and must not be reused; its meaning is now carried by `decode_required` (§4.3 of the Registry).
 
-- Codes that appear only within a section (such as no_audio_track / unsupported_codec / decode_required, etc.) do not become overall errors; they appear as the `code` of unavailable in §11. These codes are themselves defined in OMVA Error Taxonomy Registry 0.1 §4.3 (no_audio_track / unsupported_codec / decode_required); truncated likewise appears within sections as well as as an overall error, per §4.4.
+- Codes that appear only within a section (i.e., as the `code` of an unavailable section or track element) never become overall errors, and appear nowhere else in the report. The complete enumeration is:
+  - keyframes track elements (§5.3): invalid_header / missing_required_box / truncated, per the §5.3 assignment table
+  - chapters (§6.3): truncated
+  - scenes (§10): decode_required
+  - silence / loudness (§11.2): no_audio_track / unsupported_codec / unsupported_format, and — when decoding failed — the code of that failure, retained per §11.2
+- No other code may appear as the `code` of a section or track element. All of these codes are defined in OMVA Error Taxonomy Registry 0.1 (§4.3 for the unsupported_format family, §4.4 for the corrupt_file family). None of them becomes an overall error by appearing in a section; truncated can additionally appear as an overall error via §14.1.
 
 ## 15. Advantages over ffmpeg
 
@@ -331,6 +344,7 @@ A declaration of Principle 6 (Overall Design §2.1-6). If one attempts to obtain
 
 ## Change History
 
+- 0.1-draft correction (2026-12-09): added the §5.3 code assignment table (invalid_header / missing_required_box / truncated) for per-track unavailable in keyframes; replaced §14.2's final bullet with a complete enumeration of codes that may appear within a section (§5.3, §6.3, §10, §11.2); enumerated the exceptions to "omitted, never null" in §13.2 (loudness measurement fields and the silence section's segment peak_dbfs). The reference implementation already conformed to the §5.3 assignment and was not changed.
 - 0.1-draft correction (2026-12-08): clarified the scope of the byte-identical requirement in section 2.4, distinguishing container-derived sections (which follow probe's arithmetic rules and are fully covered) from measured sections (which are byte-identical only to the extent that quantized decode samples agree across implementations, decoder bit-identity not being guaranteed by the AAC/MP3 primary standards).
 - 0.1-draft correction (2026-12-08): §14 migrated to the OMVA Error Taxonomy Registry's two-part form (referenced codes with occurrence conditions, declared separately from newly defined codes); `decode_required` replaced by `decode_required` (Registry D1) throughout §10, §11, §13, §14, and §16, with the deprecated code's message text ("scene detection requires the video decode foundation, which is not part of analyze v1") kept unchanged; `write_failed` added to §14 as the overall error for --output write failures (Registry D3); the occurrence condition of `probe_unavailable` aligned with the Registry's definition (D4), naming the §12 re-derivation as the verification means for this component; §2.1's --output write procedure realigned with the frame/loudness components (write to a `.part` temporary file in the same directory, verify by byte-for-byte read-back, then rename, with the temporary file removed on any failure and any stale temporary file removed before writing). After this correction, analyze defines no codes of its own. The reference implementation was updated to match on the same day.
 - 0.1-draft (2026-12-07): First edition. Drafted as the implementation specification for the new component analyze (material map). The definitions of basic information, silence, and loudness reference existing specifications, and the section availability model (§11) and the audio measurement pipeline (§7) were newly defined

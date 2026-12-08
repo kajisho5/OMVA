@@ -91,8 +91,16 @@ analyze [--format <形式>] [--output <レポートパス>] [--overwrite] <フ�
 ### 5.3 トラック要素の形
 
 - 導出できたトラック: `{ "stream_index": <streams の index>, "count": <時刻列の長さ>, "times": [<秒>, ...] }`
-- 導出できなかったトラック（§5.2 の timescale 0 / stts 異常）: `{ "stream_index": <index>, "status": "unavailable", "code": <§14 のコード>, "message": <人間向けの説明> }`。この場合も節全体は `status: "ok"` のままとし、他のトラックの地図は返す（黙ってトラックを欠かさない）
+- 導出できなかったトラック（§5.2 の timescale 0 / stts 異常）: `{ "stream_index": <index>, "status": "unavailable", "code": <§14 のコード>, "message": <人間向けの説明> }`。`code` は下表に従って割り当てる。この場合も節全体は `status: "ok"` のままとし、他のトラックの地図は返す（黙ってトラックを欠かさない）
 - 節自体は常に `status: "ok"` を持ち、`tracks` を含む
+
+以下のコード（Registry §4.4 で定義）は、トラックを導出できなかった原因となる条件に応じて割り当てる:
+
+| 条件 | code |
+|---|---|
+| mdhd の timescale が 0 | invalid_header |
+| stts box が存在しない | missing_required_box |
+| mdhd box が truncated、または宣言された stts のエントリが box の範囲に収まらない | truncated |
 
 ## 6. チャプター節（chapters）
 
@@ -219,7 +227,7 @@ analyze は出力メディアを作らないため、検証の対象は「地図
 ### 13.2 JSON
 
 - インデントは空白2つ。末尾に改行（LF）を付ける。文字列のエスケープは probe 仕様 §8.3 の JSON の規則と同一とする
-- 数値の表記: 秒（duration 系）は小数第6位まで固定。ラウドネス系は §9 の桁数。整数はそのまま。値が取得できないフィールドは**省略する**（null は返さない）が、loudness の測定値フィールド（§9）は loudness の流儀により null を返すことがある
+- 数値の表記: 秒（duration 系）は小数第6位まで固定。ラウドネス系は §9 の桁数。整数はそのまま。値が取得できないフィールドは**省略する**（null は返さない）。ただし次を例外とする: (1) loudness の測定値フィールド（§9）は loudness の流儀により null を返すことがある。(2) silence 節（§8 が参照）のセグメントの `peak_dbfs` は、セグメント内が全て 0 の場合に null となる（silence 仕様 §2.5 による）。これら以外のフィールドが null になることはない
 - 骨格:
 
 ```json
@@ -297,7 +305,12 @@ analyze が全体エラーとして返すのは以下に限る。各コードは
 
 本仕様は新規にコードを定義しない。本節でかつて定義していた `decode_required` は OMVA Error Taxonomy Registry 0.1 §5（決定 D1） により廃止され、再利用してはならない。その意味は `decode_required`（Registry §4.3）に引き継がれている。
 
-- 節の中でだけ現れるコード（no_audio_track / unsupported_codec / decode_required 等）は全体エラーにはならず、§11 の unavailable の `code` として現れる。これらのコードは OMVA Error Taxonomy Registry 0.1 §4.3（no_audio_track / unsupported_codec / decode_required）でも定義されている。truncated も同様に、全体エラーとしてだけでなく節の中でも現れる（§4.4）。
+- 節の中でだけ現れるコード（すなわち unavailable の節やトラック要素の `code` として現れるコード）は全体エラーにはならず、報告書の他のどこにも現れない。完全な一覧は以下の通り:
+  - keyframes のトラック要素（§5.3）: invalid_header / missing_required_box / truncated（§5.3 の割り当て表による）
+  - chapters（§6.3）: truncated
+  - scenes（§10）: decode_required
+  - silence / loudness（§11.2）: no_audio_track / unsupported_codec / unsupported_format、およびデコードが失敗した場合はその失敗の code（§11.2 により保持される）
+- これ以外のコードが節やトラック要素の `code` として現れることはない。これらのコードはいずれも OMVA Error Taxonomy Registry 0.1 で定義されている（unsupported_format 系列は §4.3、corrupt_file 系列は §4.4）。これらは節の中に現れることによって全体エラーになることはない。ただし truncated は §14.1 により全体エラーとしても現れうる。
 
 ## 15. ffmpeg より良い点
 
@@ -338,6 +351,7 @@ analyze が全体エラーとして返すのは以下に限る。各コードは
 
 ## 変更履歴
 
+- 0.1-draft 訂正（2026-12-09）: keyframes のトラック単位 unavailable について、§5.3 にコード割り当て表（invalid_header / missing_required_box / truncated）を追加。§14.2 の最後の箇条書きを、節の中で現れうるコードの完全な一覧（§5.3、§6.3、§10、§11.2）に置き換えた。§13.2 の「省略する、null は返さない」の例外（loudness の測定値フィールドと silence 節のセグメント peak_dbfs）を列挙した。参照実装はすでに §5.3 の割り当てに準拠しており、変更していない。
 - 0.1-draft 訂正（2026-12-08）: セクション 2.4 のバイト完全一致要件の適用範囲を明確化し、コンテナ由来のセクション（probe の演算規則に従い、全面的に対象となる）と測定セクション（実装間で量子化後のデコードサンプルが一致する範囲でのみバイト完全一致となり、AAC/MP3 の一次標準はデコーダのビット完全一致を保証しない）とを区別した。
 - 0.1-draft 訂正（2026-12-08）: §14 を OMVA Error Taxonomy Registry の2部構成（発生条件付きの参照コードと、新規定義コードの宣言を分離する形式）へ移行。`decode_required` を `decode_required`（Registry D1）に置き換え、§10・§11・§13・§14・§16 全体に反映。廃止されるコードのメッセージ文面（「シーン検出には動画デコード基盤が必要であり、analyze v1 には含まれない」旨）は変更しない。§14 に `write_failed` を追加し、--output への書き込み失敗を全体エラーとして扱う（Registry D3）。`probe_unavailable` の発生条件を Registry の定義（D4）に合わせ、§12 の再導出を本部品における検証手段として明示。§2.1 の --output 書き込み手順を frame / loudness 両部品と揃え、同一ディレクトリ内の `.part` 一時ファイルへの書き込み、バイト単位の読み戻し検証、その後のリネームという手順とし、いかなる失敗時にも一時ファイルを削除し、書き込み開始前に前回実行の古い一時ファイルを削除する旨を明記した。本訂正後、analyze が新規に定義するコードは無い。参照実装は同日付で追随済み。
 - 0.1-draft（2026-12-07）: 初版。新部品 analyze（素材の地図）の実装仕様として起草。基本情報・無音・ラウドネスの定義は既存仕様を参照し、節の利用可否モデル（§11）と音声測定パイプライン（§7）を新規に定義した
