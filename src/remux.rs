@@ -766,6 +766,73 @@ fn parse_hdlr(d: &[u8], cs: usize, ce: usize) -> R<[u8; 4]> {
     Ok([d[cs + 8], d[cs + 9], d[cs + 10], d[cs + 11]])
 }
 
+// stage2 spec §4.1: parse ALL stsd sample entries (not just the first), so that
+// every entry of every track can be checked against the normative
+// storable-combination list before any writing occurs.
+fn parse_stsd_entries(d: &[u8], cs: usize, ce: usize) -> R<Vec<(usize, usize, [u8; 4])>> {
+    if cs + 8 > ce {
+        return Err(corrupt("truncated", "stsd box truncated"));
+    }
+    let entry_count = ru32(d, cs + 4)?;
+    if entry_count == 0 {
+        return Err(corrupt("missing_required_box", "stsd has no sample entries"));
+    }
+    let mut entries = Vec::new();
+    let mut pos = cs + 8;
+    for _ in 0..entry_count {
+        if pos + 8 > ce {
+            return Err(corrupt("truncated", "stsd sample entry header truncated"));
+        }
+        let esize = ru32(d, pos)? as usize;
+        let mut fourcc = [0u8; 4];
+        fourcc.copy_from_slice(&d[pos + 4..pos + 8]);
+        if esize < 8 || pos + esize > ce {
+            return Err(corrupt("truncated", "stsd sample entry truncated"));
+        }
+        entries.push((pos, pos + esize, fourcc));
+        pos += esize;
+    }
+    Ok(entries)
+}
+
+// stage2 spec §4.1: validate that one stsd sample-entry fourcc (and, for mp4a,
+// its esds objectTypeIndication) belongs to the v1 normative
+// storable-combination list. Comparisons are case-sensitive on the raw
+// fourcc bytes, per §4.1; anything not in the list fails uniformly with
+// unsupported_format / unsupported_combination.
+fn validate_combination(
+    track_index: usize,
+    entry_index: usize,
+    codec_type: &str,
+    fourcc: &[u8; 4],
+    object_type: Option<u8>,
+) -> R<()> {
+    let ok = match codec_type {
+        "video" => matches!(fourcc, b"avc1" | b"hev1" | b"hvc1" | b"av01" | b"mp4v" | b"vp09"),
+        "audio" => match fourcc {
+            b"mp4a" => matches!(object_type, Some(0x40) | Some(0x6B) | Some(0x69)),
+            b"ac-3" | b"ec-3" => true,
+            _ => false,
+        },
+        _ => false,
+    };
+    if ok {
+        return Ok(());
+    }
+    let fourcc_str = String::from_utf8_lossy(fourcc);
+    let message = if fourcc == b"mp4a" {
+        format!(
+            "track {} stsd entry {}: sample entry 'mp4a' with esds objectTypeIndication {:?} is not in the stage2 §4.1 storable-combination list",
+            track_index, entry_index, object_type
+        )
+    } else {
+        format!(
+            "track {} stsd entry {}: sample entry '{}' is not in the stage2 §4.1 storable-combination list",
+            track_index, entry_index, fourcc_str
+        )
+    };
+    Err(PErr::new("unsupported_format", "unsupported_combination", message))
+}
 fn parse_stsd_first_entry(d: &[u8], cs: usize, ce: usize) -> R<(usize, usize, [u8; 4])> {
     if cs + 8 > ce {
         return Err(corrupt("truncated", "stsd truncated"));
@@ -974,22 +1041,27 @@ fn parse_input(d: &[u8]) -> R<InputParsed> {
         let chunks = build_chunks(&sizes, &stsc_entries, &offsets, d.len() as u64)?;
 
         let mut codec_name = "unknown".to_string();
-        if let Some(stsd) = find_child(&stbl_children, b"stsd") {
-            if let Ok((es, ee, fourcc)) = parse_stsd_first_entry(d, stsd.body_start, stsd.end) {
-                let f = fourcc_to_string(&fourcc);
-                codec_name = if codec_type == "video" {
-                    map_video_codec(&f)
-                } else {
-                    map_audio_codec(&f)
-                };
-                if codec_type == "audio" && f == "mp4a" {
-                    if let Some(ot) = find_esds_object_type(&d[es..ee]) {
-                        codec_name = match ot {
-                            0x40 => "aac".to_string(),
-                            0x6B | 0x69 => "mp3".to_string(),
-                            _ => codec_name,
-                        };
-                    }
+        let stsd = find_child(&stbl_children, b"stsd")
+            .ok_or_else(|| corrupt("missing_required_box", "stsd box not found"))?;
+        let entries = parse_stsd_entries(d, stsd.body_start, stsd.end)?;
+        for (entry_index, (es, ee, fourcc)) in entries.iter().enumerate() {
+            let object_type = if codec_type == "audio" && fourcc == b"mp4a" {
+                find_esds_object_type(&d[*es..*ee])
+            } else {
+                None
+            };
+            validate_combination(track_metas.len(), entry_index, codec_type, fourcc, object_type)?;
+        }
+        if let Some((es, ee, fourcc)) = entries.first() {
+            let f = fourcc_to_string(fourcc);
+            codec_name = if codec_type == "video" { map_video_codec(&f) } else { map_audio_codec(&f) };
+            if codec_type == "audio" && f == "mp4a" {
+                if let Some(ot) = find_esds_object_type(&d[*es..*ee]) {
+                    codec_name = match ot {
+                        0x40 => "aac".to_string(),
+                        0x6B | 0x69 => "mp3".to_string(),
+                        _ => codec_name,
+                    };
                 }
             }
         }

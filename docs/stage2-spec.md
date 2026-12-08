@@ -58,6 +58,19 @@ Before execution, this component measures the input using its own probe, and if 
 | Output Destination | The output path differs from the input, or does not already exist, or `--overwrite` is specified | `io_error / output_exists` (newly added) |
 
 If the input contains a track type that is not supported (such as subtitles), it must not be silently dropped; processing must fail with `unsupported_track_type` (§4; finalized in branch 2 of §9).
+
+### 4.1 Storable combinations (normative list)
+
+The §4 storability check is judged solely against the following closed list of stsd sample-entry types. Comparisons are performed case-sensitively on the raw fourcc bytes read from the sample entry; no normalization (e.g. lowercasing) is applied for this check. Every stsd entry of every track in the input — not only the first — must appear in this list.
+
+- Video tracks (`hdlr` type `vide`): `avc1` (H.264), `hev1` and `hvc1` (HEVC), `av01` (AV1), `mp4v` (MPEG-4 Part 2), `vp09` (VP9).
+- Audio tracks (`hdlr` type `soun`): `mp4a` is storable only when its `esds` `objectTypeIndication` is `0x40` (AAC), `0x6B`, or `0x69` (MP3); any other `objectTypeIndication` under `mp4a` is not storable. `ac-3` (AC-3) and `ec-3` (E-AC-3) are storable unconditionally.
+
+Any sample-entry type, or `mp4a`/`objectTypeIndication` pairing, not listed above fails uniformly with `unsupported_format` / `unsupported_combination`, regardless of the specific reason it is excluded. Examples that are therefore not storable in v1 include ProRes sample entries (`apch`, `apcn`, and other ProRes fourccs), PCM audio entries (`in24`, `in32`, `sowt`, `twos`, and similar), `alac`, Opus audio entries, and `avc3`.
+
+This list may only be extended or altered by revising this specification; implementations must not infer storability from codec families, container profiles, or other out-of-band knowledge.
+
+A track whose `hdlr` handler type is neither `vide` nor `soun` (for example, a timecode track) is rejected earlier, under `unsupported_track_type`, and is not subject to this list.
 ## 5. Processing Specification
 
 1. **Sample Copy**: For each track, samples (video frames / audio frames) are copied as-is (byte sequences) to the new chunk layout. The sample content must not be touched in any way
@@ -119,7 +132,7 @@ This component inherits the classification scheme from probe v1 (returning `erro
 | `io_error` | `write_failed` | An I/O failure occurs during writing (new) |
 | `unsupported_format` | `unsupported_format` | The input is not MP4/MOV (inherited) |
 | `unsupported_format` | `no_streams` | No video or audio track is present (new) |
-| `unsupported_format` | `unsupported_combination` | A codec that cannot be stored in MP4 (new) |
+| `unsupported_format` | `unsupported_combination` | A sample entry (or mp4a object type) outside the normative list of §4.1 (new) |
 | `unsupported_format` | `unsupported_track_type` | A track of an unsupported type (such as subtitles) is included |
 | `corrupt_file` | `truncated` | The input is truncated partway through, or the declared range/length exceeds the end of the actual data (inherited) |
 | `corrupt_file` | `invalid_header` | A precondition on the header/structure does not hold (inherited) |
@@ -147,9 +160,11 @@ Branches 1–4 and 6 are finalized as normative for v1 and have been reflected i
 - Include reproduction cases from external issues in the regression tests: the second track must not be dropped when there are multiple audio tracks (the type of #397), and moov must come first when faststart is specified (the type of #275)
 - Error cases: a nonexistent file, a non-MP4 file, an MP4 that is truncated partway through, and an existing output destination (without `--overwrite`) must be returned according to the classification in §8
 - Cross-checking against ffprobe (the output must be readable not only by our own probe but also by ffprobe, and the main fields must match) must be included as a passing condition
+- §4.1 list reproduction: verify that a listed combination (e.g. `avc1` video + `mp4a`/AAC audio) passes the §4 storability check, and that an unlisted sample entry (e.g. a ProRes video sample entry, a PCM audio sample entry, or `mp4a` with an `objectTypeIndication` other than `0x40`/`0x6B`/`0x69`) is rejected with `unsupported_combination` before any writing occurs.
 ---
 
 ## Change History
 
+- v0.2 correction (2026-12-08): Added the §4.1 normative storable-combination list (issue #17); aligned the §8 `unsupported_combination` row with §4.1; added §10 reproduction cases for listed/unlisted combinations; the reference implementation now enforces the full list (not just the first stsd entry) during the pre-check, before any writing.
 - v0.2 (2026-12-07): Addressed Fable review findings #12 and #31, and migrated to the OMVA Error Classification Registry (0.1). Branch 2 in §9 (track types are rejected with `unsupported_track_type`), Branch 3 (faststart default ON), Branch 4 (tags and chapters are carried over), and Branch 6 (the exit code is unified to 1; due to the temporary file approach, output from a mismatch does not remain in the final pass, and no summary line is emitted) have been finalized as the normative behavior for v1 and reflected in the main text (§2–§6, §8). Branch 1 (per-component binaries) has also been determined as the finalized implementation form, leaving only Branch 5 (repair) undecided. The corrupt_file entries in §8 have been revised into a complete enumeration (`truncated` / `invalid_header` / `missing_required_box`), and `unsupported_track_type` has been added.
 - v0.1 (2026-12-05): Initial version (draft)

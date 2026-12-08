@@ -61,6 +61,19 @@ v1 では部品ごとのバイナリとする（§9 の分岐1 で確定）。�
 
 対応できないトラック種（字幕等）が入力に含まれる場合は、黙って落とさず `unsupported_track_type` で失敗する（§4。§9 の分岐2 で確定）。
 
+### 4.1 格納可能な組み合わせ（規範リスト）
+
+§4 の格納可能性チェックは、次に挙げる閉じたリストの stsd サンプルエントリ種別に対してのみ判定される。比較はサンプルエントリから読み取った生の fourcc バイト列に対して大文字・小文字を区別して行い、このチェックのために小文字化などの正規化は行わない。入力中のすべてのトラックの、最初のものに限らずすべての stsd エントリが、このリストに含まれていなければならない。
+
+- 映像トラック（`hdlr` タイプ `vide`）: `avc1`（H.264）、`hev1` および `hvc1`（HEVC）、`av01`（AV1）、`mp4v`（MPEG-4 Part 2）、`vp09`（VP9）。
+- 音声トラック（`hdlr` タイプ `soun`）: `mp4a` は、その `esds` の `objectTypeIndication` が `0x40`（AAC）、`0x6B`、または `0x69`（MP3）である場合に限り格納可能であり、それ以外の `objectTypeIndication` を伴う `mp4a` は格納不可である。`ac-3`（AC-3）および `ec-3`（E-AC-3）は無条件に格納可能である。
+
+上記に列挙されていないサンプルエントリ種別、または `mp4a`／`objectTypeIndication` の組み合わせは、除外される個別の理由にかかわらず、一律に `unsupported_format` / `unsupported_combination` で失敗する。したがって v1 で格納不可となる例には、ProRes サンプルエントリ（`apch`、`apcn` など他の ProRes fourcc）、PCM 音声エントリ（`in24`、`in32`、`sowt`、`twos` など）、`alac`、Opus 音声エントリ、`avc3` が含まれる。
+
+このリストは本仕様書の改訂によってのみ拡張・変更できるものとし、実装はコーデックファミリーやコンテナプロファイルその他の帯域外情報から格納可能性を推測してはならない。
+
+`hdlr` のハンドラタイプが `vide` にも `soun` にも該当しないトラック（例えばタイムコードトラック）は、このリストの対象ではなく、それより前の段階で `unsupported_track_type` として拒否される。
+
 ## 5. 処理仕様
 
 1. **サンプルコピー**: 各トラックについて、サンプル（映像フレーム／音声フレーム）をバイト列のまま新しいチャンク配置へコピーする。サンプルの中身には一切触れない
@@ -121,7 +134,7 @@ probe v1 の分類体系（`error: {code, category, message}` を stderr へ JSO
 | `io_error` | `write_failed` | 書き込み中の I/O 失敗（新設） |
 | `unsupported_format` | `unsupported_format` | MP4/MOV でない入力（継承） |
 | `unsupported_format` | `no_streams` | 映像・音声トラックが無い（新設） |
-| `unsupported_format` | `unsupported_combination` | MP4 に格納できないコーデック（新設） |
+| `unsupported_format` | `unsupported_combination` | §4.1 の規範リストに無いサンプルエントリ（または mp4a のオブジェクトタイプ）（新設） |
 | `unsupported_format` | `unsupported_track_type` | 対応できない種別のトラック（字幕等）が含まれている |
 | `corrupt_file` | `truncated` | 入力が途中で切れている、宣言された範囲・長さが実データの終端を超えている（継承） |
 | `corrupt_file` | `invalid_header` | ヘッダ・構造の前提が成り立っていない（継承） |
@@ -149,8 +162,10 @@ probe v1 の分類体系（`error: {code, category, message}` を stderr へ JSO
 - 外部 Issue の再現ケースを回帰テストに含める: 複数音声トラックで第2トラックが落ちないこと（#397 の型）、faststart 指定で moov が先頭に来ること（#275 の型）
 - 異常系: 存在しないファイル、MP4 でないファイル、途中で切れた MP4、出力先既存（`--overwrite` なし）が、§8 の分類どおりに返ること
 - ffprobe との突合（自前 probe だけでなく ffprobe でも出力が読め、主要フィールドが一致すること）を合格条件に含める
+- §4.1 リストの再現: 許可されている組み合わせ（例: `avc1` 映像 + `mp4a`/AAC 音声）が §4 の格納可能性チェックを通過すること、およびリストに無いサンプルエントリ（例: ProRes 映像サンプルエントリ、PCM 音声サンプルエントリ、`objectTypeIndication` が `0x40`／`0x6B`／`0x69` 以外の `mp4a`）が書き込み前に `unsupported_combination` で拒否されることを検証する。
 
 ## 変更履歴
 
+- v0.2 訂正（2026-12-08）: §4.1 の格納可能な組み合わせの規範リストを追加（issue #17）；§8 の `unsupported_combination` 行を §4.1 に整合；§10 に許可／非許可の組み合わせの再現ケースを追加；参照実装は、書き込み前の事前チェックにおいて（最初の stsd エントリだけでなく）リスト全体を強制するよう修正した。
 - v0.2（2026-12-07）: Fable レビュー指摘 #12・#31 への対応と、OMVA エラー分類レジストリ (0.1) への移行。§9 の分岐2（トラック種は `unsupported_track_type` で弾く）・分岐3（faststart 既定 ON）・分岐4（タグ・チャプタを引き継ぐ）・分岐6（終了コードは 1 に統一し、一時ファイル方式により不一致時の出力は最終パスに残らない。要約行は置かない）を v1 の規範として確定し、本文（§2〜§6・§8）へ反映した。分岐1（部品ごとのバイナリ）も実装の確定した形として決定し、分岐5（repair）だけを未決として残した。§8 の corrupt_file を完全列挙（`truncated` / `invalid_header` / `missing_required_box`）に改め、`unsupported_track_type` を追加した
 - v0.1（2026-12-05）: 初版（たたき台）
