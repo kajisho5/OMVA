@@ -266,8 +266,9 @@ On failure, standard error returns a single line of JSON (with a trailing newlin
 ```
 
 - What is included in the contract is **category, code, and exit code**. The wording of message is not included in the contract
-- The categories and codes returned by this component are limited to the following, plus those propagated from the backend (all codes in Backend Contract Specification §9)
-- The authoritative definitions of categories and codes are the OMVA Error Classification Registry (0.1); this table shows the conditions under which they occur in this component. The separation of write failures into `write_failed` follows Decision D3 of the registry
+- The categories and codes of the OMVA family are defined by the **OMVA Error Taxonomy Registry 0.1**. Per §6 of that document, this section is in two parts: (1) the codes this specification references from the Registry, together with the conditions under which they occur in frame, and (2) the codes this specification newly defines in the Registry
+
+**1. Codes referenced from the Registry.** The categories and codes returned by frame are limited to the following (OMVA Error Taxonomy Registry 0.1, §4.1, §4.3, §4.4, §4.5, §4.6). The condition of occurrence for each code is defined below in terms of frame's own processing. The separation of write failures into `write_failed` follows Decision D3 of the Registry
 
 | category | code | Condition of Occurrence |
 |---|---|---|
@@ -288,7 +289,11 @@ On failure, standard error returns a single line of JSON (with a trailing newlin
 | invalid_argument | track_out_of_range | `--track` exceeds the number of video tracks (§3.3) |
 | verification_failed | mismatch | A mismatch in exit verification (§9), or the backend's response frame count is not 1 (§5) |
 
-Deviation from the current reference implementation (recorded): the current implementation writes the PNG directly to the output path and deletes that file if exit verification fails (with `--overwrite`, the existing file is lost). It also returns write failures as io_error. Conformance to the provisions of this version (the temporary-file approach and `write_failed`) is future work on the implementation side; until then, this is recorded here as a deviation.
+- Note (normative): in addition to the codes listed above, the codes propagated unaltered from the backend (all codes in Backend Contract Specification §9) are also returned
+
+**2. Codes newly defined in this specification.** Of the codes listed above, `no_video_track` and `unsupported_color_matrix` (OMVA Error Taxonomy Registry 0.1, §4.3) and `no_keyframe` (§4.4) are introduced by this specification, with frame as the introducing component, and are registered accordingly in the OMVA Error Taxonomy Registry 0.1. All other codes in the table above are references to codes already defined in the Registry. This specification defines no codes beyond these three
+
+Conformance note: the current reference implementation writes the PNG to a temporary (`.part`) file, runs exit verification against that temporary file, and only then renames it onto the output path; it returns write failures as `write_failed`. The implementation conforms to the provisions of this specification.
 ## 11. Conformance Testing (Verifiability)
 
 Conformance is judged by whether each provision can be tested according to the following correspondence table. Meaning of the Method column: "fixture match" = exact match against expected output for a fixed input; "definition-based" = confirmation with small inputs for which the expected value can be hand-calculated from the definition; "reproduction" = confirmation of the category, code, and exit code for broken inputs or conditions.
@@ -329,6 +334,8 @@ Conformance is judged by whether each provision can be tested according to the f
 - **Full Application of elst**: This version uses only the media_time of the first non-empty entry (§4.2). A complete time-mapping definition for edits spanning multiple entries (such as interval swapping) will be defined in a future version
 - **Finalization of the Component Name `frame`**: The component name will be finalized together with the finalization of the official OMVA name (an open question in Overall Design §10)
 ## Change History
+
+- 0.2-draft (2026-12-09): §10 restructured into the Registry §6 two-part form (part 1: referenced codes with their occurrence conditions; part 2: the three codes this specification introduces — no_video_track, unsupported_color_matrix, no_keyframe). Registry name unified to "OMVA Error Taxonomy Registry". The stale "Deviation from the current reference implementation" paragraph in §10 is removed and replaced with a conformance note: the reference implementation already writes via a temporary (.part) file with exit verification before rename and returns write failures as write_failed, so the previously recorded deviation no longer exists. No code, category, or occurrence condition changed. This completes the Registry §7 migration for this specification.
 
 - 0.2-draft (2026-12-07): Addressed Fable review findings and migrated to the OMVA Error Classification Registry (0.1). Corrected the number of CSV columns to 10, matching the enumeration (Finding #20). Specified the argument interpretation rules in §2.2 (acceptance of the `=` form, the order in which values are consumed, acceptance of `--overwrite=value`, handling of an empty value for `--output=`, and handling of a bare `-`), and revised Item 6 so that it does not contradict §2.1 (Finding #26). Unified the handling of the output file on verification failure into a temporary-file approach (write → verify → rename), resolving the self-contradiction between the exception wording in §2.4 and the unconditional deletion in §9 (Finding #4). Also specified in §2.4 a check step for a negative `--time` value, and separated the write failure in §10 from `io_error` into `write_failed` (Registry Decision D3)
 - 0.1-draft (2026-12-07): Initial version. As the first consuming component built on top of the backend contract specification, this version defines the invocation form and usage errors, the processing order, container parsing and sample acquisition (position determination via `stsc` / `stco` / `stsz`, `avcC` extraction), the time model based on rational numbers and the keyframe selection rules (exact match, clamping before the start, and the definition of boundaries including after the end), the integer formulas for color conversion (601 / 709 × limited / full range), the PNG format fixed to uncompressed storage, the report, exit verification, and error classification

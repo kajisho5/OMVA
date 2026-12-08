@@ -134,31 +134,42 @@ probe の出力構造と同格の1文書で、少なくとも次を含む。
 検証は probe の責務（読む）と mux の責務（書く）を分けたまま、「書いたものを読み直して確かめる」形にし、ライタ内部の自己申告で `verified` を立てない。
 ## 8. エラー分類
 
-probe v1 の分類体系（`error: {code, category, message}` を stderr へ JSON で返し、終了コード 1）を継承する。カテゴリとコードの定義の正本は OMVA エラー分類レジストリ (0.1) であり、下表の（新設）は本仕様の起草と同時にレジストリへ登録済みのコードを示す。
+失敗は標準エラーに、次の形の JSON を1行（末尾に改行）で返す:
 
-| category | code | 場面 |
+```
+{"error":{"code":"<コード>","category":"<カテゴリ>","message":"<人間向けの説明>"}}
+```
+
+- 契約に含まれるのは **category、code、終了コード** である。message は人間向けの説明であり、その文面は契約に含まれない（実装が変えてよい）
+- OMVA 家族全体のエラーカテゴリ・コードは **OMVA Error Taxonomy Registry 0.1** が定める。同文書の §6 に従い、本節は (1) remux がレジストリから参照するコードとその remux における発生条件、(2) remux がレジストリに新規登録するコード、の二部構成とする
+
+**1. レジストリから参照するコード。** remux が返すカテゴリとコードは以下に限る（OMVA Error Taxonomy Registry 0.1、§4.1、§4.3、§4.4、§4.6）。各コードの発生条件は、以下に、本部品の言葉で定義する
+
+| category | code | 発生条件 |
 |---|---|---|
-| `io_error` | `file_not_found` | 入力が存在しない（probe から継承） |
-| `io_error` | `io_error` | 読み取り中の I/O 失敗（継承） |
-| `io_error` | `output_exists` | 出力先が既存で `--overwrite` がない（新設） |
-| `io_error` | `output_is_input` | 出力パス＝入力パス（新設） |
-| `io_error` | `write_failed` | 書き込み中の I/O 失敗（新設） |
-| `unsupported_format` | `unsupported_format` | MP4/MOV でない入力（継承） |
-| `unsupported_format` | `no_streams` | 映像・音声トラックが無い（新設） |
-| `unsupported_format` | `unsupported_combination` | §4.1 の規範リストに無いサンプルエントリ（または mp4a のオブジェクトタイプ）（新設） |
-| `unsupported_format` | `unsupported_track_type` | 対応できない種別のトラック（字幕等）が含まれている |
-| `corrupt_file` | `truncated` | 入力が途中で切れている、宣言された範囲・長さが実データの終端を超えている（継承） |
-| `corrupt_file` | `invalid_header` | ヘッダ・構造の前提が成り立っていない（継承） |
-| `corrupt_file` | `missing_required_box` | 形式上必須のボックス（moov 等）が存在しない（継承） |
-| `verification_failed` | `mismatch` | §7 の検証項目が1つでも外れた（新設） |
+| io_error | file_not_found | 入力が存在しない |
+| io_error | io_error | 読み取り中に I/O 失敗が発生する |
+| io_error | output_exists | 出力先が既存で `--overwrite` が指定されていない |
+| io_error | output_is_input | 出力パスが入力パスと同一である |
+| io_error | write_failed | 書き込み中に I/O 失敗が発生する |
+| unsupported_format | unsupported_format | 入力が MP4/MOV でない |
+| unsupported_format | unsupported_track_type | 対応できない種別のトラック（字幕等）が含まれている |
+| unsupported_format | unsupported_combination | §4.1 の規範リストに無いサンプルエントリ（または mp4a のオブジェクトタイプ）が存在する |
+| unsupported_format | no_streams | 映像・音声トラックが1つも無い |
+| corrupt_file | truncated | 入力が途中で切れている、または宣言された範囲・長さが実データの終端を超えている |
+| corrupt_file | invalid_header | ヘッダ・構造の前提が成り立っていない |
+| corrupt_file | missing_required_box | 形式上必須のボックス（moov 等）が存在しない |
+| verification_failed | mismatch | §7 の検証項目が1つでも外れた |
 
-本部品が返す corrupt_file のコードは `truncated` / `invalid_header` / `missing_required_box` の3コードに限る（MP3 専用の `no_audio_frames` は返さない。OMVA エラー分類レジストリ (0.1) §7 の移行作業による）。
+- 注意（規定）: 本部品が返す corrupt_file のコードは上記の3コード — `truncated` / `invalid_header` / `missing_required_box` — に限る。MP3 専用の `no_audio_frames` は返さない（OMVA Error Taxonomy Registry 0.1、§7 の移行作業による）
+- 注意（規定）: 検証不一致の場合は `verification_failed` として終了コード 1 で失敗する（終了コードは 1 に統一する。レジストリの決定 D7）。出力は §5 の項目5の一時ファイル方式により、検証を通過したものだけが最終パスへ移動するため、不一致のときに中途半端な出力ファイルが最終パスに残ることはない（不一致時は一時ファイルを破棄する）
 
-検証不一致の場合は verification_failed として終了コード 1 で失敗する（終了コードは 1 に統一する。レジストリの決定 D7）。出力は §5 の項目5の一時ファイル方式により、検証を通過したものだけが最終パスへ移動するため、不一致のときに中途半端な出力ファイルが最終パスに残ることはない（不一致時は一時ファイルを破棄する）。
+**2. 本仕様で新規定義するコード。** 上記のコードのうち、以下は本仕様によって導入され、remux を利用部品として OMVA Error Taxonomy Registry 0.1 に登録されている: `output_exists`、`output_is_input`、`write_failed`（OMVA Error Taxonomy Registry 0.1、§4.1）；`unsupported_combination`、`no_streams`（§4.3）；`mismatch`（§4.6）。本仕様はこれら以外のコードを定義しない。上記に残る `file_not_found`、`io_error`（§4.1）、`unsupported_format`、`unsupported_track_type`（§4.3）、`truncated`、`invalid_header`、`missing_required_box`（§4.4）は、OMVA 家族の他所で導入されたコードの参照である
 
+- 注意: OMVA 家族の他部品は追加のカテゴリ・コード（例: `invalid_argument`）を用いる。これらは OMVA Error Taxonomy Registry 0.1 で定義されており、本仕様の契約の範囲外である
 ## 9. 判断の分岐と決定
 
-分岐1〜4と6は v1 の規範として確定し、本文へ反映済みである（確定の根拠は実装の確定した挙動と、OMVA エラー分類レジストリ (0.1) の決定）。分岐5のみ未決として残す。
+分岐1〜4と6は v1 の規範として確定し、本文へ反映済みである（確定の根拠は実装の確定した挙動と、OMVA Error Taxonomy Registry (0.1) の決定）。分岐5のみ未決として残す。
 
 1. **呼び口の形（確定）**: 部品ごとのバイナリ（`probe`、`remux`、…）とする。単一バイナリ＋サブコマンドへの統合は、プロダクト名の確定と合わせて将来の統合段で扱い、本書の範囲外とする
 2. **対応できないトラック種（字幕 mov_text 等）の扱い（確定）**: v1 では、対応できない種別のトラックが1つでも含まれる入力は `unsupported_track_type` で失敗する。黙って落とすことは禁止であり（既存スキルの #397 の教訓）、「コピーするが verified の対象外とする」ことも v1 では行わない
@@ -176,6 +187,8 @@ probe v1 の分類体系（`error: {code, category, message}` を stderr へ JSO
 - §4.1 リストの再現: 許可されている組み合わせ（例: `avc1` 映像 + `mp4a`/AAC 音声）が §4 の格納可能性チェックを通過すること、およびリストに無いサンプルエントリ（例: ProRes 映像サンプルエントリ、PCM 音声サンプルエントリ、`objectTypeIndication` が `0x40`／`0x6B`／`0x69` 以外の `mp4a`）が書き込み前に `unsupported_combination` で拒否されることを検証する。
 
 ## 変更履歴
+
+- v0.2 correction (2026-12-09): §8をRegistry §6に定める二部構成へ再編成（第1部：remuxにおいて参照されるコードとその発生条件、第2部：本仕様が導入する6つのコード — output_exists, output_is_input, write_failed, unsupported_combination, no_streams, mismatch）。規範本文中のレジストリ名を「OMVA Error Taxonomy Registry」に統一（一部に「Error Classification Registry」という表記が残存していた）。コード・カテゴリ・発生条件の変更はなく、実装上の変更も不要。本仕様についてRegistry §7への移行を完了した。
 
 - v0.2 訂正（2026-12-08）: §7（検証）を、すべての比較規則が規範的になるよう書き直した。完全一致項目を明示的に列挙（stream_count、ストリームごとの codec_type/codec_name、映像の width/height、音声の sample_rate/channels、トラックごとの sample_count・payload digest と合計の mdat_payload_size）。duration の許容誤差（ストリームごとの duration と format.duration）は、表示丸め前の解析値に対する絶対誤差 0.05秒に固定。欠損値の比較規則（両側欠損は合格、片側のみ欠損は不合格）を定義。avg_frame_rate と bit_rate は、既に完全一致または許容誤差で検証済みの量からの決定論的導出であることを理由に検証項目から除外。出力ファイルサイズの ±5% ガイドラインは、moov サイズがサンプルテーブル再構成により正当に変動し得る一方で構造的乖離はトラックごとのペイロード検査で既に厳密に検出されることを理由に、output_size > 0 の規則に置き換え。faststart の配置検査は faststart 指定時に限らず両モードで行うことを明記。実装の変更は不要であり、本仕様は verify() が既に実装している規則を記述したものである。
 - v0.2 訂正（2026-12-08）: §4.1 の格納可能な組み合わせの規範リストを追加（issue #17）；§8 の `unsupported_combination` 行を §4.1 に整合；§10 に許可／非許可の組み合わせの再現ケースを追加；参照実装は、書き込み前の事前チェックにおいて（最初の stsd エントリだけでなく）リスト全体を強制するよう修正した。

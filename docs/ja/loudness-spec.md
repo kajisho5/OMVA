@@ -1,6 +1,6 @@
 # OMVA loudness 部品仕様（第3段・初号部品）v0.2 ドラフト
 
-2026-12-05 作成、2026-12-07 改版。前提資料: 全体設計 v0.3（video-editing-engine-overall-design.md）§4 の第3段「測る・整える」の初号部品 loudness の実装仕様。前提資料: 棚卸し（video-engine-tool-inventory.md）§2 第3段 loudness の項、既存部品（probe / remux / cut / extract / join）の CLI・レポート・エラー分類の実物、OMVA エラー分類レジストリ 0.1（エラー分類の正本）。
+2026-12-05 作成、2026-12-07 改版。前提資料: 全体設計 v0.3（video-editing-engine-overall-design.md）§4 の第3段「測る・整える」の初号部品 loudness の実装仕様。前提資料: 棚卸し（video-engine-tool-inventory.md）§2 第3段 loudness の項、既存部品（probe / remux / cut / extract / join）の CLI・レポート・エラー分類の実物、OMVA Error Taxonomy Registry 0.1（エラー分類の正本）。
 
 状態: ドラフト。参照実装 loudness v0.1 は実装済み（2026-12-06 完成）。本改版は Fable レビュー（2026-12-07）の loudness 関係の指摘への対応であり、仕様と参照実装の間に残る差異は §7 に明記する。
 
@@ -151,7 +151,7 @@ loudness [--format json|xml|csv] <input.wav> --output <out.wav> --target <LUFS> 
 
 ## 7. エラー分類
 
-分類体系の正本は **OMVA エラー分類レジストリ**（以下「レジストリ」）であり、本節はレジストリ §6 の書式に従い、(1) 参照コード一覧と (2) 本仕様で新規に定義するコード、の2欄で構成する。コードの意味はレジストリが所有し、本節の発生条件はレジストリの定義の特殊化である。
+分類体系の正本は **OMVA Error Taxonomy Registry**（以下「レジストリ」）であり、本節はレジストリ §6 の書式に従い、(1) 参照コード一覧と (2) 本仕様で新規に定義するコード、の2欄で構成する。コードの意味はレジストリが所有し、本節の発生条件はレジストリの定義の特殊化である。
 
 ### (1) 参照コード一覧（レジストリ 0.1 §4 からの参照）
 
@@ -173,11 +173,15 @@ loudness [--format json|xml|csv] <input.wav> --output <out.wav> --target <LUFS> 
 
 ### (2) 本仕様で新規に定義するコード
 
-- `target_unreachable`（verification_failed）: 本仕様が導入元であり、レジストリ §4.6 に登録済み。それ以外のコードは全て既存の登録コードの参照であり、本仕様は新規コードを他に定義しない
+- `target_unreachable`（verification_failed）: 本仕様が導入元であり、レジストリ §4.6 に登録済み。
+- `probe_unavailable`（verification_failed）: 本仕様が導入元であり、レジストリ §4.6 に登録済み。
+- `decode_required`（unsupported_format）: 本仕様と silence 仕様が共同で導入元であり、レジストリ §4.3 に登録済み（その後、定義はレジストリ決定 D1 により一般化された）。
 
-### 実装との既知の差異
+それ以外のコードは全て既存の登録コードの参照であり、本仕様は新規コードを他に定義しない。
 
-- 参照実装 loudness v0.1 は、書き込み失敗に `io_error / io_error` を返す（本改版で規範化した `write_failed` への分離に未追随）。実装の追随は仕様の改版後に行う（レジストリ §7 の移行手順）
+### 実装の規範への適合
+
+- 参照実装 loudness v0.1 は、本改版で規範化した分類に適合している: 出力（一時ファイル）への書き込み中の I/O 失敗、および一時ファイルの rename の失敗には `write_failed` を返し、出口検証のために書き出した出力を再読み取り・再測定できない場合には `probe_unavailable` を返す。
 
 ## 8. ffmpeg（loudnorm / ebur128）より良い点
 
@@ -201,6 +205,8 @@ loudness [--format json|xml|csv] <input.wav> --output <out.wav> --target <LUFS> 
 8. --true-peak 未指定時のクリッピングの事前判定: 現行は出口検証で未達を判定する（§5.4）。サンプルピーク基準の事前判定（実行前に target_unreachable を返す）を加えるかどうか
 
 ## 変更履歴
+
+- v0.2 Draft (2026-12-09): Registryへの移行完了。§7は既に二部構成であったが、本改訂では第2部を修正し、本仕様が導入する全てのコード — target_unreachable及びprobe_unavailable（§4.6）、並びにdecode_required（§4.3、silence 仕様と共同で導入）— を明示した。陳腐化していた「実装との既知の相違」の注記を適合性に関する注記に置き換えた。これは、参照実装が書き込み・リネーム失敗に対してwrite_failedを、検証用再計測の失敗に対してprobe_unavailableを返すようになったためである。レジストリ名を「OMVA Error Taxonomy Registry」に統一した。本仕様についてRegistry §7への移行を完了した。
 
 - v0.1 ドラフト（2026-12-05）: 初版。第3段の初号部品として起草
 - v0.2 ドラフト（2026-12-07）: Fable レビュー（2026-12-07）の loudness 関係の指摘に対応する改版。主な変更:

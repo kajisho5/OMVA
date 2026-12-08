@@ -133,32 +133,44 @@ Immediately after remuxing, the output file is read back through the engine's ow
 Verification keeps the responsibilities of probe (reading) and mux (writing) separate: it reads back what was written and confirms it, rather than having the writer declare `verified` on itself internally.
 ## 8. Error Classification
 
-This component inherits the classification scheme from probe v1 (returning `error: {code, category, message}` as JSON to stderr, with exit code 1). The authoritative source for category and code definitions is the OMVA Error Classification Registry (0.1); in the table below, (new) indicates codes that were registered in the registry concurrently with the drafting of this specification.
+Failures are returned to stderr as a single line of JSON (with a trailing newline), in the following form:
 
-| category | code | Context |
+```
+{"error":{"code":"<code>","category":"<category>","message":"<human-readable description>"}}
+```
+
+- What is part of the contract is **category, code, and the exit code**. message is a human-readable description whose wording is not part of the contract (implementations may change it).
+- The error categories and codes across the OMVA family are defined by the **OMVA Error Taxonomy Registry 0.1**. Per its §6, this section consists of (1) the codes remux references from the Registry, with their occurrence condition in remux, and (2) the codes remux newly defines in the Registry.
+
+**1. Codes referenced from the Registry.** The categories and codes that remux returns are limited to the following (OMVA Error Taxonomy Registry 0.1, §4.1, §4.3, §4.4, §4.6). The occurrence condition of each code is defined, below, in the language of this component.
+
+| category | code | Occurrence condition |
 |---|---|---|
-| `io_error` | `file_not_found` | The input does not exist (inherited from probe) |
-| `io_error` | `io_error` | An I/O failure occurs during reading (inherited) |
-| `io_error` | `output_exists` | The output destination already exists and `--overwrite` is not specified (new) |
-| `io_error` | `output_is_input` | The output path is the same as the input path (new) |
-| `io_error` | `write_failed` | An I/O failure occurs during writing (new) |
-| `unsupported_format` | `unsupported_format` | The input is not MP4/MOV (inherited) |
-| `unsupported_format` | `no_streams` | No video or audio track is present (new) |
-| `unsupported_format` | `unsupported_combination` | A sample entry (or mp4a object type) outside the normative list of §4.1 (new) |
-| `unsupported_format` | `unsupported_track_type` | A track of an unsupported type (such as subtitles) is included |
-| `corrupt_file` | `truncated` | The input is truncated partway through, or the declared range/length exceeds the end of the actual data (inherited) |
-| `corrupt_file` | `invalid_header` | A precondition on the header/structure does not hold (inherited) |
-| `corrupt_file` | `missing_required_box` | A box required by the format (such as moov) is not present (inherited) |
-| `verification_failed` | `mismatch` | One or more of the verification items in §7 did not match (new) |
+| io_error | file_not_found | The input does not exist |
+| io_error | io_error | An I/O failure occurs during reading |
+| io_error | output_exists | The output destination already exists and `--overwrite` is not specified |
+| io_error | output_is_input | The output path is the same as the input path |
+| io_error | write_failed | An I/O failure occurs during writing |
+| unsupported_format | unsupported_format | The input is not MP4/MOV |
+| unsupported_format | unsupported_track_type | A track of an unsupported type (such as subtitles) is included |
+| unsupported_format | unsupported_combination | A sample entry (or mp4a object type) outside the normative list of §4.1 is present |
+| unsupported_format | no_streams | No video or audio track is present |
+| corrupt_file | truncated | The input is truncated partway through, or the declared range/length exceeds the end of the actual data |
+| corrupt_file | invalid_header | A precondition on the header/structure does not hold |
+| corrupt_file | missing_required_box | A box required by the format (such as moov) is not present |
+| verification_failed | mismatch | One or more of the verification items in §7 did not match |
 
-The corrupt_file codes returned by this component are limited to the three codes `truncated` / `invalid_header` / `missing_required_box` (the MP3-specific `no_audio_frames` is not returned, per the migration work in OMVA Error Classification Registry (0.1) §7).
+- Note (provision): the corrupt_file codes returned by this component are limited to the three codes above — `truncated` / `invalid_header` / `missing_required_box`. The MP3-specific `no_audio_frames` is never returned, per the migration work described in OMVA Error Taxonomy Registry 0.1, §7.
+- Note (provision): in the case of a verification mismatch, the operation fails as `verification_failed` with exit code 1 (the exit code is unified to 1, per Decision D7 of the Registry). Because the output uses the temporary-file approach described in item 5 of §5, only output that passes verification is moved to the final path; therefore, in the event of a mismatch, no partial output file is left at the final path (the temporary file is discarded on mismatch).
 
-In the case of a verification mismatch, the operation fails as verification_failed with exit code 1 (the exit code is unified to 1, per Decision D7 of the registry). Because the output uses the temporary-file approach described in item 5 of §5, only output that passes verification is moved to the final path; therefore, in the event of a mismatch, no partial output file is left at the final path (the temporary file is discarded on mismatch).
+**2. Codes newly defined in this specification.** Of the codes listed above, the following were introduced by this specification and are registered in the OMVA Error Taxonomy Registry 0.1 with remux as a user component: `output_exists`, `output_is_input`, `write_failed` (OMVA Error Taxonomy Registry 0.1, §4.1); `unsupported_combination`, `no_streams` (§4.3); `mismatch` (§4.6). This specification defines no other codes; the remaining codes listed above — `file_not_found`, `io_error` (§4.1); `unsupported_format`, `unsupported_track_type` (§4.3); `truncated`, `invalid_header`, `missing_required_box` (§4.4) — are references to codes introduced elsewhere in the OMVA family.
+
+- Note: the other components of the OMVA family use additional categories and codes (such as `invalid_argument`); these are defined in the OMVA Error Taxonomy Registry 0.1 and are outside the contract of this specification.
 ---
 
 ## 9. Branching and Decisions in Judgment
 
-Branches 1–4 and 6 are finalized as normative for v1 and have been reflected in the main text (the basis for finalization is the finalized behavior of the implementation and the decisions of the OMVA Error Classification Registry (0.1)). Only branch 5 remains undecided.
+Branches 1–4 and 6 are finalized as normative for v1 and have been reflected in the main text (the basis for finalization is the finalized behavior of the implementation and the decisions of the OMVA Error Taxonomy Registry (0.1)). Only branch 5 remains undecided.
 
 1. **Form of the Entry Point (Finalized)**: A separate binary per component (`probe`, `remux`, …) is used. Consolidation into a single binary with subcommands will be addressed in a future consolidation phase together with the finalization of the product name, and is out of scope for this document
 2. **Handling of Unsupported Track Types (e.g., Subtitle mov_text) (Finalized)**: In v1, any input containing even one track of an unsupported type fails with `unsupported_track_type`. Silently dropping such tracks is prohibited (a lesson learned from #397 of the existing skill), and "copying it but excluding it from verification" is also not done in v1
@@ -176,6 +188,8 @@ Branches 1–4 and 6 are finalized as normative for v1 and have been reflected i
 ---
 
 ## Change History
+
+- v0.2 correction (2026-12-09): §8 restructured into the Registry §6 two-part form (part 1: codes referenced from the OMVA Error Taxonomy Registry with their occurrence conditions in remux; part 2: the six codes this specification introduces — output_exists, output_is_input, write_failed, unsupported_combination, no_streams, mismatch); unified the registry name to "OMVA Error Taxonomy Registry" throughout the normative text (previously inconsistent with "Error Classification Registry" in places); no code, category, or occurrence condition changed, and no implementation change is required. This completes the Registry §7 migration for this specification.
 
 - v0.2 correction (2026-12-08): §7 (verification) rewritten so every comparison rule is normative: exact-equality items are enumerated explicitly (stream_count; per-stream codec_type/codec_name; video width/height; audio sample_rate/channels; per-track sample_count and payload digest, and total mdat_payload_size); the duration tolerance (per-stream duration and format.duration) is fixed at 0.05 seconds absolute, compared on the parsed values before display rounding; the missing-value comparison rule is defined (absent on both sides passes, absent on exactly one side fails); avg_frame_rate and bit_rate are removed as verification items, with rationale that both are deterministic derivations of quantities already checked exactly or by tolerance; the ±5% output-file-size guideline is replaced by an output_size > 0 rule, with rationale that moov size legitimately varies with sample-table reconstruction while structural divergence is already caught exactly by the per-track payload checks; faststart placement is stated to be checked in both modes, not only when faststart is requested. No implementation change was required — the specification now states the rules already implemented by verify().
 - v0.2 correction (2026-12-08): Added the §4.1 normative storable-combination list (issue #17); aligned the §8 `unsupported_combination` row with §4.1; added §10 reproduction cases for listed/unlisted combinations; the reference implementation now enforces the full list (not just the first stsd entry) during the pre-check, before any writing.

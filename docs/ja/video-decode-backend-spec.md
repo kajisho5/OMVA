@@ -108,7 +108,7 @@
 
 - pts / dts はバックエンドが解釈・換算してはならない値であり、フレームへの受け渡し（§6.2）以外に使わない。並べ替え（表示順への整列）はバックエンドの責任である
 - 構造の不正（access_units が空、timescale が 0、config の必須要素の欠落等）は invalid_argument / invalid_request とする（§9）。バイト列の中身の問題は §7 の規定による
-- 検証の順序: 要求の構造検証（invalid_request）は、§5 の選択規則の評価に先立って行わなければならない。構造が不正な要求については、選択規則を評価せずに invalid_request を返す。codec の値が本仕様で未定義の値であることは構造の不正ではなく、unsupported_codec として扱う（OMVA エラー分類レジストリ (0.1) の決定 D5）
+- 検証の順序: 要求の構造検証（invalid_request）は、§5 の選択規則の評価に先立って行わなければならない。構造が不正な要求については、選択規則を評価せずに invalid_request を返す。codec の値が本仕様で未定義の値であることは構造の不正ではなく、unsupported_codec として扱う（OMVA Error Taxonomy Registry (0.1) の決定 D5）
 
 ### 6.2 応答
 
@@ -189,7 +189,9 @@ AU の data は、長さプレフィックス付き NAL ユニットの連結で
 
 ## 9. エラー分類
 
-失敗は、OMVA 家族共通の構造化エラーの形で返す。契約に含まれるのは **category、code** であり、人間向けの message の文面は契約に含まれない（構造化エラーの形式は probe 契約仕様 §9 と同じ）。カテゴリとコードの定義の正本は OMVA エラー分類レジストリ (0.1) であり、下表は本契約で返しうるコードと、その発生条件（レジストリ定義の特殊化）を示す。
+失敗は、OMVA 家族共通の構造化エラーの形で返す。契約に含まれるのは **category、code** であり、人間向けの message の文面は契約に含まれない（構造化エラーの形式は probe 契約仕様 §9 と同じ）。OMVA 家族全体のエラーカテゴリ・コードは **OMVA Error Taxonomy Registry 0.1** が定める。同文書の §6 に従い、本節は (1) 本バックエンドがレジストリから参照するコードとその発生条件、(2) 本バックエンドがレジストリに新規登録するコード、の二部構成とする。
+
+**1. レジストリから参照するコード。** 本バックエンドが返すカテゴリとコードは以下に限る（OMVA Error Taxonomy Registry 0.1、§4.1、§4.2、§4.3、§4.4、§4.5）。各コードの発生条件は、以下に、本バックエンドの入力の言葉で定義する。
 
 | category | code | 発生条件 |
 |---|---|---|
@@ -207,9 +209,9 @@ AU の data は、長さプレフィックス付き NAL ユニットの連結で
 | aborted | cancelled | 取り消し（§10）が AU 境界で検出された |
 | io_error | backend_failure | バックエンド内部の失敗（OS フレームワークのエラー等）で、上記のいずれにも分類できないもの |
 
-- **本仕様で新規に定義するコード**: invalid_request / unsupported_codec / unsupported_profile / unsupported_chroma_format / unsupported_bit_depth / dimensions_exceeded / interlaced_not_supported / inter_frame_not_supported / invalid_bitstream / backend_failure / timeout / cancelled は本仕様の起草で導入され、OMVA エラー分類レジストリ (0.1) §4 に登録済みである（導入元 = 本仕様）。truncated は probe 契約仕様が導入元であり、本仕様はそれを参照する
-- エラーが発生した場合、フレームは返されない（§3 の all-or-nothing）。検証に失敗した成果物を残さない原則は、部品側の出口検証と合わせて二重に働く
+**2. 本仕様で新規定義するコード。** 本仕様は backend_failure（OMVA Error Taxonomy Registry 0.1、§4.1）、timeout、cancelled（§4.2）、unsupported_codec、unsupported_profile、unsupported_chroma_format、unsupported_bit_depth、dimensions_exceeded、interlaced_not_supported、inter_frame_not_supported（§4.3）、invalid_bitstream（§4.4）、invalid_request（§4.5）を導入し、これらは本仕様を導入元としてレジストリに登録されている。上表に残る truncated は probe 契約仕様が導入元であり、本仕様はこれを参照するのみである。本仕様はこれら以外のコードを定義しない。
 
+- 注意: エラーが発生した場合、フレームは返されない（§3 の all-or-nothing）。検証に失敗した成果物を残さない原則は、部品側の出口検証と合わせて二重に働く。
 ## 10. ハング対策（タイムアウトと取り消し）
 
 - 要求に deadline_ms が指定された場合、バックエンドは **AU の境界ごとに**経過時間を確認し、超過していればその AU の処理を開始せず、aborted / timeout を返さなければならない。deadline_ms = 0 は「開始時点で超過」として扱う
@@ -271,13 +273,15 @@ AU の data は、長さプレフィックス付き NAL ユニットの連結で
 - **バックエンド選択の環境変数オーバーライド**: テスト・CI 用に選択を固定する手段。提案: 環境変数 `OMVA_VIDEO_BACKEND=<backend_id>` を部品が解釈し、指定されたバックエンドが要件を覆う場合はそれを使い、覆わない・存在しない場合は黙って他へ切り替えずエラーにする
 - **実行時フォールバック**: 選択された HW / OS バックエンドが能力宣言の範囲内で実行時に失敗（backend_failure）した場合に、CPU バックエンドへ切り替えるか。提案: 本版では切り替えずエラーを表面化させる（決定性と、適合違反の隠蔽防止のため）。実績が出てから再検討する
 - **逐次（ストリーミング）型 API**: 長尺素材を AU 単位で流す呼び出しの要否。現行はバッチ型のみで、部品側が要求を分割することで代替できる前提だが、メモリ量の実測次第で再検討する
-- **timeout / cancelled / backend_failure のカテゴリ帰属（解消済み）**: OMVA エラー分類レジストリ (0.1) の決定 D2 により、timeout / cancelled は新カテゴリ `aborted` へ移し、backend_failure は io_error に残置した。本書 0.2 で §9・§10 へ反映済みである
+- **timeout / cancelled / backend_failure のカテゴリ帰属（解消済み）**: OMVA Error Taxonomy Registry (0.1) の決定 D2 により、timeout / cancelled は新カテゴリ `aborted` へ移し、backend_failure は io_error に残置した。本書 0.2 で §9・§10 へ反映済みである
 - **非 IDR のイントラピクチャの緩和**: §7.4 で IDR に統一した。非 IDR の I ピクチャは参照なしで復号可能であり、フレーム抽出の対象を広げる要件が出た場合に、ランダムアクセス点の定義拡張として再検討する
 - **OS バックエンドへのパラメータ受け渡し**: VideoToolbox のフォーマット記述子等への SPS / PPS の変換規則を、バックエンド内部の実装事項とするか、変換の正しさも契約の適合対象に含めるか。OS バックエンドの実装着手時に決める
 - **H.264 特許・ライセンスの明記方法**: 全体設計 §5 は部品ごとに「どの権利の上に乗っているか」を明記すると定める。参照バックエンドの配布形態が固まった段階で、明記の文面と範囲を精査する
 - **chroma_sample_loc_type の受け渡し**: SPS VUI のクロマ位置情報は現行の color フィールドに含まれていない。色変換側で使う要件（フレーム抽出仕様の未決と連動）が出た時点で、フィールド追加（マイナー変更）として扱う
 
 ## 変更履歴
+
+- 0.2-draft (2026-12-09): §9をRegistry §6に定める二部構成へ再編成（第1部：参照されるコードとその発生条件、第2部：本仕様が導入する12のコード）。レジストリ名を「OMVA Error Taxonomy Registry」に統一。本仕様におけるコード・カテゴリ・発生条件の変更はない。同改訂における実装面の追随として、参照バックエンドは従来カテゴリio_errorの`timeout`を返していたが、Registry Decision D2に従いカテゴリ`aborted`を返すよう変更した。既知の未解決事項として、参照バックエンドはまだキャンセル用トークンを公開しておらず、v1参照バックエンドでは`cancelled`は発生し得ないことを正直に記録する。§10の契約上の規定自体に変更はない。本仕様についてRegistry §7への移行を完了した。
 
 - 0.2-draft（2026-12-07）: OMVA エラー分類レジストリ (0.1) への移行。timeout / cancelled を io_error から新カテゴリ aborted へ移した（レジストリ決定 D2。Fable レビュー指摘 #30）。invalid_request の発生条件から「codec が未定義の値」を削除し、未定義の codec は unsupported_codec とする検証順序（構造検証 → 選択規則）を §6.1 に明記した（決定 D5。指摘 #39）。§9 に本仕様で新規に定義するコードの一覧を追加し、§14 のカテゴリ帰属の未決事項を解消済みとして記録した
 - 0.1-draft（2026-12-07）: 初版。全体設計 v0.3 §5 のバックエンド方針（候補は OS 基盤・HW・自前実装、ffmpeg / libav 系は含めない、二段構えのフォールバック）を契約として具体化。能力宣言・選択規則（段階的エラー決定を含む）・バッチ型の要求/応答モデル・画素の完全一致・ハング対策を規定し、v1 参照バックエンドの適合プロファイル（純 Rust CPU、H.264、IDR のみ、4:2:0・8bit）を §12 に定義した

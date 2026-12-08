@@ -47,6 +47,14 @@ fn truncated(msg: &str) -> PErr {
     crate::corrupt("truncated", msg)
 }
 
+fn timeout(msg: &str) -> PErr {
+    PErr {
+        code: "timeout".to_string(),
+        category: "aborted".to_string(),
+        message: msg.to_string(),
+    }
+}
+
 fn backend_failure(msg: &str) -> PErr {
     crate::io_err("backend_failure", msg)
 }
@@ -1342,7 +1350,7 @@ pub fn decode(
         return Err(invalid_request("nal_length_size must be 1, 2 or 4"));
     }
     if let Some(0) = deadline_ms {
-        return Err(crate::io_err("timeout", "deadline already exceeded"));
+        return Err(timeout("deadline already exceeded"));
     }
 
     // --- 2. parse config SPS/PPS -------------------------------------------------
@@ -1406,7 +1414,7 @@ pub fn decode(
     for (au_index, au) in access_units.iter().enumerate() {
         if let Some(ms) = deadline_ms {
             if start.elapsed() >= std::time::Duration::from_millis(ms) {
-                return Err(crate::io_err("timeout", "decode deadline exceeded"));
+                return Err(timeout("decode deadline exceeded"));
             }
         }
 

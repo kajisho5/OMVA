@@ -1,6 +1,6 @@
 # OMVA loudness Component Specification (Stage 3, First Component) v0.2 Draft
 
-Created 2026-12-05. Revised 2026-12-07. Prerequisite: the implementation specification for loudness, the first component of Stage 3, "Measure and Adjust," in §4 of the overall design v0.3 (video-editing-engine-overall-design.md). Prerequisites: the loudness entry for Stage 3 in §2 of the inventory (video-engine-tool-inventory.md), the actual CLI, report, and error classification of the existing components (probe / remux / cut / extract / join), and the OMVA Error Classification Registry 0.1 (the authoritative source for error classification).
+Created 2026-12-05. Revised 2026-12-07. Prerequisite: the implementation specification for loudness, the first component of Stage 3, "Measure and Adjust," in §4 of the overall design v0.3 (video-editing-engine-overall-design.md). Prerequisites: the loudness entry for Stage 3 in §2 of the inventory (video-engine-tool-inventory.md), the actual CLI, report, and error classification of the existing components (probe / remux / cut / extract / join), and the OMVA Error Taxonomy Registry 0.1 (the authoritative source for error classification).
 
 Status: Draft. The reference implementation loudness v0.1 has been implemented (completed 2026-12-06). This revision addresses the loudness-related points raised in the Fable review (2026-12-07), and any remaining discrepancies between the specification and the reference implementation are stated explicitly in §7.
 ## 1. Role and Responsibility
@@ -144,7 +144,7 @@ loudness [--format json|xml|csv] <input.wav> --output <out.wav> --target <LUFS> 
 - For XML, the root element is the component name (`loudness`), and the same content is expressed through attributes and elements (the remux convention). For CSV, as with probe, a fixed column order without a header is used, with a row of `measurement, integrated_lufs, true_peak_dbtp, sample_peak_dbfs, lra_lu` as the basic form
 ## 7. Error Classification
 
-The authoritative source for the classification system is the **OMVA Error Classification Registry** (hereafter "the Registry"), and this section follows the format of Registry §6, consisting of two columns: (1) a list of referenced codes, and (2) codes newly defined in this specification. The Registry owns the meaning of each code; the occurrence conditions in this section are specializations of the Registry's definitions.
+The authoritative source for the classification system is the **OMVA Error Taxonomy Registry** (hereafter "the Registry"), and this section follows the format of Registry §6, consisting of two columns: (1) a list of referenced codes, and (2) codes newly defined in this specification. The Registry owns the meaning of each code; the occurrence conditions in this section are specializations of the Registry's definitions.
 
 ### (1) List of Referenced Codes (References from Registry 0.1 §4)
 
@@ -166,11 +166,16 @@ The authoritative source for the classification system is the **OMVA Error Class
 
 ### (2) Codes Newly Defined in This Specification
 
-- `target_unreachable` (verification_failed): This specification is the originating source, and it is already registered in Registry §4.6. All other codes are references to already-registered codes; this specification defines no other new codes.
+- `target_unreachable` (verification_failed): This specification is the originating source, and it is already registered in Registry §4.6.
+- `probe_unavailable` (verification_failed): This specification is the originating source, and it is already registered in Registry §4.6.
+- `decode_required` (unsupported_format): This specification and the silence specification jointly originated this code, and it is already registered in Registry §4.3 (its definition was subsequently generalized by Registry Decision D1).
 
-### Known Discrepancies with the Implementation
+All other codes are references to already-registered codes; this specification defines no other new codes.
 
-- The reference implementation loudness v0.1 returns `io_error / io_error` for write failures (it has not yet followed the separation into `write_failed` normalized in this revision). The implementation will be brought into alignment after this specification revision is finalized (Registry §7 migration procedure)
+### Conformance of the Reference Implementation
+
+- The reference implementation loudness v0.1 now conforms to the classification normalized in this revision: it returns `write_failed` for an I/O failure while writing the output (temporary file) and for a failure in the rename of the temporary file, and it returns `probe_unavailable` when the re-reading or re-measurement of the written output for exit-side verification cannot be performed.
+
 ## 8. Advantages Over ffmpeg (loudnorm / ebur128)
 
 Declaration of Principle 6 (overall design §2.1-6). Empirical basis for the comparison: ffmpeg 8.1.2's loudnorm filter and ebur128 filter were compared against the reference implementation loudness v0.1 by feeding them verification fixtures (sine waves, noise, 2-level signals, impulse trains, etc.) (2026-12, during verification of the reference implementation). Observed results: the difference in Integrated was 0.00-0.03 LU for normal fixtures (0.13 LU for noise), the difference in True Peak was 0.00-0.02 dB, and the difference in LRA was 0.6 LU for the 2-level signal (due to a difference in percentile method; from v0.2 onward, the method of this specification was fixed as described in §2.3). For the impulse train, the measured values of loudnorm and ebur128 themselves diverged by 1.11 LU, and this component agreed with the ebur128 side to within 0.03 LU. The axes on which this component surpasses them are as follows:
@@ -191,6 +196,8 @@ Declaration of Principle 6 (overall design §2.1-6). Empirical basis for the com
 7. Whether to provide declared input: v1 will not provide a function to match the caller's expected value (declaration) at the entry point (§5.1). If provided, the definition of the argument and the error code for a mismatch would separately be required
 8. Pre-judgment of clipping when --true-peak is not specified: Currently, non-attainment is judged by exit verification (§5.4). Whether to add a pre-judgment based on the sample peak criterion (returning target_unreachable before execution)
 ## Change History
+
+- v0.2 Draft (2026-12-09): Registry migration completion. §7 already used the two-part form; this revision corrects part (2) to declare all codes this specification introduces — target_unreachable and probe_unavailable (§4.6), and decode_required (§4.3, co-introduced with the silence specification). The stale "Known Discrepancies with the Implementation" note is replaced with a conformance note, since the reference implementation now returns write_failed for write/rename failures and probe_unavailable for verification re-measurement failures. The registry name is unified to "OMVA Error Taxonomy Registry". This completes the Registry §7 migration for this specification.
 
 - v0.1 Draft (2026-12-05): First edition. Drafted as the first component of Stage 3
 - v0.2 Draft (2026-12-07): Revision addressing the loudness-related comments from the Fable review (2026-12-07). Main changes:
