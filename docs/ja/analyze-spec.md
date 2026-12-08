@@ -27,6 +27,7 @@ analyze [--format <形式>] [--output <レポートパス>] [--overwrite] <フ�
 - `<形式>` は `json` / `xml` / `csv` のいずれか（大文字小文字を区別する）。省略時は `json`
 - `--format` は複数回指定できる。その場合は**最後の指定**が有効になる
 - `--output` を指定した場合、レポートは標準出力ではなくそのファイルに書かれ、標準出力には何も書かない。`--output` の値として入力ファイルと同一のパスを指定した場合は io_error / output_is_input になる。出力先が既に存在し `--overwrite` が無い場合は io_error / output_exists になる（既存部品の流儀）。これらの検査は処理の実行前に行い、失敗した場合はレポートを作らない
+- --output への書き込みに際し、analyze はまず、出力先パスに `.part` を付加した（出力先パスと同一ディレクトリ内の）一時ファイルに生成したレポートを書き込む。その位置に前回実行時の古い一時ファイルが既に存在する場合は、書き込み開始前にこれを削除する。書き込み完了後、一時ファイルを読み戻し、生成したレポートとバイト単位で一致することを検証する。この検証に成功した場合に限り、一時ファイルを出力先パスへリネームする。リネームが成功するまで出力先パス自体には一切手を加えないため、--overwrite の有無によらず、いかなる失敗が生じても出力先に既存のファイルがあればその内容は元のまま保たれる。一時ファイルの書き込み失敗、またはそのリネームの失敗は io_error / write_failed として報告する。読み戻し自体が I/O エラーで失敗した場合は verification_failed / probe_unavailable（検証手段が実行できなかった場合）として報告する。読み戻しで内容の不一致が検出された場合は verification_failed / mismatch として報告する。いずれの失敗の場合も、一時ファイルは削除する。
 - `--overwrite` は `--output` が無い場合は無効であり、エラーにもしない
 - 位置引数（ファイルパス）はちょうど1個でなければならない。オプションと位置引数の順序は自由である
 
@@ -161,7 +162,7 @@ analyze [--format <形式>] [--output <レポートパス>] [--overwrite] <フ�
 - v0.1 では、シーン節は入力の内容によらず常に次の形で出力されなければならない:
 
 ```json
-"scenes": { "status": "unavailable", "code": "requires_video_decode", "message": "scene detection requires the video decode foundation, which is not part of analyze v1" }
+"scenes": { "status": "unavailable", "code": "decode_required", "message": "scene detection requires the video decode foundation, which is not part of analyze v1" }
 ```
 
 - **黙って節を欠かしてはならない**。映像トラックの有無にかかわらず（音声のみの入力でも）節は常に出力する。将来、映像デコード基盤が入りシーン検出が実装された版では、この節の形が拡張される（§17-5）
@@ -235,7 +236,7 @@ analyze は出力メディアを作らないため、検証の対象は「地図
     "summary": { "segment_count": 1, "total_silent_samples": 120000, "total_silent_duration": 2.500000, "silent_ratio": 0.500000 } },
   "loudness": { "status": "ok", "stream_index": 1,
     "measurement": { "integrated_lufs": -23.04, "true_peak_dbtp": -1.20, "sample_peak_dbfs": -1.31, "lra_lu": 6.2, "momentary_max_lufs": -10.11, "shortterm_max_lufs": -12.34 } },
-  "scenes": { "status": "unavailable", "code": "requires_video_decode", "message": "scene detection requires the video decode foundation, which is not part of analyze v1" },
+  "scenes": { "status": "unavailable", "code": "decode_required", "message": "scene detection requires the video decode foundation, which is not part of analyze v1" },
   "verified": true,
   "checks": [ { "name": "audio_sample_count", "expected": "480000", "actual": "480000", "ok": true } ]
 }
@@ -272,21 +273,30 @@ analyze は出力メディアを作らないため、検証の対象は「地図
 {"error":{"code":"<コード>","category":"<カテゴリ>","message":"<人間向けの説明>"}}
 ```
 
-- 契約に含まれるのは **category、code、終了コード** である。message の文面は契約に含まれない
-- analyze が全体エラーとして返すのは以下に限る:
+- 契約に含まれるのは **category、code、終了コード** である。message の文面は契約に含まれない。
+- 本節は OMVA Error Taxonomy Registry 0.1 §6 に従い、(1) 本仕様が参照するコードとその analyze における発生条件、(2) 本仕様が新規に定義するコードの宣言、の2部構成とする。
 
-| category | code | 発生条件 |
-|---|---|---|
-| io_error | file_not_found | 指定されたパスが存在せず、読み取りが「存在しない」で失敗する |
-| io_error | io_error | それ以外の読み取り失敗（ディレクトリを指定した場合、権限が無い場合を含む） |
-| io_error | output_exists | --output の出力先が既にあり --overwrite が無い |
-| io_error | output_is_input | --output の出力先が入力と同一 |
-| unsupported_format | unsupported_format | §3 の判定手順で、いずれの形式にも該当しない |
-| corrupt_file | （probe 仕様 §9 の各コード） | 基本情報の導出（§4）が全体エラーになる場合、そのエラーをそのまま返す |
-| verification_failed | mismatch | §12 の突合の不一致 |
-| verification_failed | probe_unavailable | §12 の再導出が実行できなかった場合 |
+### 14.1 参照するコード
 
-- 節の中でだけ現れるコード（no_audio_track / unsupported_codec / requires_video_decode 等）は全体エラーにはならず、§11 の unavailable の `code` として現れる。分類体系そのものは既存部品と共通であり、本仕様で新規に定義するコードは `requires_video_decode`（カテゴリとしては unsupported_format に属するが、全体エラーとしては使わない）のみである
+analyze が全体エラーとして返すのは以下に限る。各コードは OMVA Error Taxonomy Registry 0.1 の記載節で定義され、発生条件欄には analyze に固有の発生条件を記す。
+
+| category | code | Registry § | 発生条件 |
+|---|---|---|---|
+| io_error | file_not_found | §4.1 | 指定されたパスが存在せず、読み取りが「存在しない」で失敗する |
+| io_error | io_error | §4.1 | それ以外の読み取り失敗（ディレクトリを指定した場合、権限が無い場合を含む） |
+| io_error | output_exists | §4.1 | --output の出力先が既にあり --overwrite が無い |
+| io_error | output_is_input | §4.1 | --output の出力先が入力と同一 |
+| io_error | write_failed | §4.1 | §2.1 の書き込み手順に従ったレポートの --output への書き込み失敗（一時ファイルの書き込みまたはリネームの失敗） |
+| unsupported_format | unsupported_format | §4.3 | §3 の判定手順で、いずれの形式にも該当しない |
+| corrupt_file | （基本情報導出自身のコード；§4.4） | §4.4 | 基本情報の導出（§4）が全体エラーになる場合、そのエラー（truncated / invalid_header / missing_required_box / no_audio_frames のいずれか）をそのまま返す |
+| verification_failed | mismatch | §4.6 | §12 の突合の不一致 |
+| verification_failed | probe_unavailable | §4.6 | §12 の突合が行う再導出――本部品における検証手段――が実行できなかった場合（§2.1 の書き戻し検証が読み戻しの I/O 失敗により実行できない場合を含む） |
+
+### 14.2 新規に定義するコード
+
+本仕様は新規にコードを定義しない。本節でかつて定義していた `decode_required` は OMVA Error Taxonomy Registry 0.1 §5（決定 D1） により廃止され、再利用してはならない。その意味は `decode_required`（Registry §4.3）に引き継がれている。
+
+- 節の中でだけ現れるコード（no_audio_track / unsupported_codec / decode_required 等）は全体エラーにはならず、§11 の unavailable の `code` として現れる。これらのコードは OMVA Error Taxonomy Registry 0.1 §4.3（no_audio_track / unsupported_codec / decode_required）でも定義されている。truncated も同様に、全体エラーとしてだけでなく節の中でも現れる（§4.4）。
 
 ## 15. ffmpeg より良い点
 
@@ -309,7 +319,7 @@ analyze は出力メディアを作らないため、検証の対象は「地図
 | §6 チャプター | chpl を持つフィクスチャで start / end / title が一致すること。バージョン 1 以外は無視されること | 定義ベース |
 | §7 パイプライン | MP4 / MP3 入力で、analyze の無音区間が「decode の出力 WAV に対する silence の出力」とサンプル単位で一致し、ラウドネス値が「同じ WAV に対する loudness の出力」と一致すること（丸め後の表記まで同一） | フィクスチャ突合 |
 | §8・§9 定義参照 | WAV 入力で、analyze の無音区間・ラウドネス値が独立部品の出力と一致すること | フィクスチャ突合 |
-| §10 シーン節 | どの入力でも scenes が unavailable（requires_video_decode）で常に出力されること | 再現 |
+| §10 シーン節 | どの入力でも scenes が unavailable（decode_required）で常に出力されること | 再現 |
 | §11 利用可否 | 音声の無い MP4 で silence / loudness が no_audio_track の unavailable になり、他の節が返ること。aac 以外の音声では unsupported_codec になること | 再現 |
 | §12 検証 | checks の各項目が ok で verified が true になること | フィクスチャ突合 |
 | §14 エラー | 存在しないパス → file_not_found、非メディア → unsupported_format、--output の既存ファイル → output_exists 等 | 再現 |
@@ -327,4 +337,5 @@ analyze は出力メディアを作らないため、検証の対象は「地図
 
 ## 変更履歴
 
+- 0.1-draft 訂正（2026-12-08）: §14 を OMVA Error Taxonomy Registry の2部構成（発生条件付きの参照コードと、新規定義コードの宣言を分離する形式）へ移行。`decode_required` を `decode_required`（Registry D1）に置き換え、§10・§11・§13・§14・§16 全体に反映。廃止されるコードのメッセージ文面（「シーン検出には動画デコード基盤が必要であり、analyze v1 には含まれない」旨）は変更しない。§14 に `write_failed` を追加し、--output への書き込み失敗を全体エラーとして扱う（Registry D3）。`probe_unavailable` の発生条件を Registry の定義（D4）に合わせ、§12 の再導出を本部品における検証手段として明示。§2.1 の --output 書き込み手順を frame / loudness 両部品と揃え、同一ディレクトリ内の `.part` 一時ファイルへの書き込み、バイト単位の読み戻し検証、その後のリネームという手順とし、いかなる失敗時にも一時ファイルを削除し、書き込み開始前に前回実行の古い一時ファイルを削除する旨を明記した。本訂正後、analyze が新規に定義するコードは無い。参照実装は同日付で追随済み。
 - 0.1-draft（2026-12-07）: 初版。新部品 analyze（素材の地図）の実装仕様として起草。基本情報・無音・ラウドネスの定義は既存仕様を参照し、節の利用可否モデル（§11）と音声測定パイプライン（§7）を新規に定義した

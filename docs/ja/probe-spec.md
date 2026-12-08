@@ -342,7 +342,9 @@ MP3 の streams は常に要素1つ（index 0、codec_type は audio）である
 ```
 
 - 契約に含まれるのは **category、code、終了コード** である。message は人間向けの説明であり、その文面は契約に含まれない（実装が変えてよい）
-- probe が返すカテゴリとコードは以下に限る。各コードの発生条件は入力の言葉で定義する
+- OMVA 家族全体のエラーカテゴリ・コードは **OMVA Error Taxonomy Registry 0.1** が定める。同文書の §6 に従い、本節は (1) probe がレジストリから参照するコードとその probe における発生条件、(2) probe がレジストリに新規登録するコード、の二部構成とする
+
+**1. レジストリから参照するコード。** probe が返すカテゴリとコードは以下に限る（OMVA Error Taxonomy Registry 0.1、§4.1、§4.3、§4.4）。各コードの発生条件は、以下に、入力の言葉で定義する
 
 | category | code | 発生条件 |
 |---|---|---|
@@ -355,7 +357,10 @@ MP3 の streams は常に要素1つ（index 0、codec_type は audio）である
 | corrupt_file | no_audio_frames | MP3 と判定されたが、有効なフレームヘッダ（§6.2）が1つも見つからない |
 
 - 注意（規定）: §5.2 の表で「失敗しても継続する」とされた読み取り（stsd / stts / stsz / tkhd / elst）は、その内容が壊れていてもエラーにはならない。例えば stsd のエントリ数が 0 でも missing_required_box にはならず、そのトラックは codec_name `unknown` で報告される
-- 参考（probe の範囲外）: OMVA 家族の他部品は同じ分類体系で、カテゴリ `invalid_argument`（コード例: invalid_range / range_out_of_bounds / track_out_of_range / incompatible_streams / too_few_inputs）と `verification_failed`（コード例: mismatch / probe_unavailable）、カテゴリ `unsupported_format` の追加コード（unsupported_track_type / no_audio_track / decode_required）、カテゴリ `io_error` の追加コード（output_exists / output_is_input）を使う。分類体系全体の仕様化は probe 仕様の範囲外とし、別文書で扱う（§13）
+
+**2. 本仕様で新規定義するコード。** 上記の7個のコード — file_not_found、io_error（OMVA Error Taxonomy Registry 0.1、§4.1）、unsupported_format（§4.3）、truncated、invalid_header、missing_required_box、no_audio_frames（§4.4） — は本仕様によって導入され、probe を利用部品として OMVA Error Taxonomy Registry 0.1 に登録されている。本仕様はこれら以外のコードを定義しない
+
+- 注意: OMVA 家族の他部品は追加のカテゴリ・コード（例: `invalid_argument`、`verification_failed`、`unsupported_format` の追加コード、`io_error` の追加コード）を用いる。これらは OMVA Error Taxonomy Registry 0.1 で定義されており、本仕様の契約の範囲外である
 
 ## 10. 適合性テスト（検証可能性）
 
@@ -409,6 +414,10 @@ MP3 の streams は常に要素1つ（index 0、codec_type は audio）である
 
 - **決定**: CSV にヘッダ行は付けない。列順は §8.3 で固定されており、ヘッダは冗長である。参照実装は本決定に適合している
 
+### 11.6 エラー分類体系の移行（決定済み・解消）
+
+OMVA Error Taxonomy Registry 0.1-draft は、OMVA 家族全体のエラーカテゴリ・コードの単一の正とした。本仕様の §9 は、レジストリ §6 が要求する二部構成に書き換えられた：(1) probe がレジストリから参照するコードとその発生条件の一覧、(2) probe がレジストリ 0.1 に新規定義するコードの宣言 — すなわち file_not_found、io_error、unsupported_format、truncated、invalid_header、missing_required_box、no_audio_frames である。レジストリの決定 D1〜D8 は probe のいかなるコード・カテゴリ・発生条件も変更しておらず、参照実装はレジストリの起草以前からこれらの定義に適合していた。そのため、この移行に伴う実装変更は不要であった。
+
 ## 12. バージョニング方針
 
 - 本仕様の版は `メジャー.マイナー` で表す（本書は 0.2-draft）
@@ -422,10 +431,11 @@ MP3 の streams は常に要素1つ（index 0、codec_type は audio）である
 
 - 仕様文書のライセンスとガバナンス（全体設計 §8 の要件。誰がどう変えられるかの規則。文書の文面だけでは決められない）
 - 適合試験スイートの正式な置き場と運用（フィクスチャの配布形態を含む。§10 で検証方法は規定したが、置き場は運用判断）
-- 分類体系全体（他部品のエラーカテゴリ）の仕様化を別文書にするか、本書の拡張にするか
+- ~~分類体系全体（他部品のエラーカテゴリ）の仕様化を別文書にするか、本書の拡張にするか~~ — OMVA Error Taxonomy Registry（0.1-draft）の起草により解消済み: 分類体系全体は同文書で仕様化される。本仕様はレジストリから参照するコードを列挙し、同レジストリに新規定義するコードを宣言するにとどまる（§9）
 
 ## 変更履歴
 
+- 0.2-draft 訂正（2026-12-08）: §9 を OMVA Error Taxonomy Registry 0.1 §6 が要求する二部構成（参照コード一覧／新規定義コード）に再構成し、「参考（probe の範囲外）」の段落を同レジストリへの参照に置き換えた。§13 の未解決事項「分類体系全体の形式化」を、同レジストリの起草により解消済みとして記録した。コード・カテゴリ・発生条件はいずれも変更されておらず、実装変更も不要であった。
 - 0.2-draft 訂正（2026-12-05）: 参照実装の追随に伴う状態注記の更新（規定自体は不変）。§11.1〜§11.3 を解消済みに変更し、§1 / §5.3 / §5.5 / §8.3 / §10 の「未追随」注記を現在の状態に合わせた。§5.4 にバージョン 2 形式の読み方を規定として追加し、§11.4 を検証範囲の記録に書き換えた。あわせて §1 の相互参照（channels §8.2 / XML ルート要素名 §8.5）を §5.5 / §8.3 に修正した
 - 0.2-draft 訂正（2026-12-05）: §5.3 のマッピング表に `sbtl` → subtitle を追加（`sbtl` は ISO/IEC 14496-12 の字幕ハンドラ。ffmpeg 生成 mov_text の実態に合わせた、表の欠落の訂正）。参照実装も同日に追随（§11.1 の訂正注記を参照）
 - 0.2-draft（2026-12-05）: 規格書の水準への引き上げ改訂（全体設計 §8 の基準「その文書だけで第三者が実装でき、適合を判定できる」に基づく）。

@@ -5655,7 +5655,7 @@ pub struct ReportData {
 
 const THRESHOLD_DB: f64 = -60.0;
 const MIN_DURATION: f64 = 2.0;
-const SCENES_CODE: &str = "requires_video_decode";
+const SCENES_CODE: &str = "decode_required";
 const SCENES_MESSAGE: &str =
     "scene detection requires the video decode foundation, which is not part of analyze v1";
 
@@ -5930,7 +5930,7 @@ fn render_json(d: &ReportData) -> String {
     out.push_str(&render_silence_json(&d.silence));
     out.push_str(&render_loudness_json(&d.loudness));
 
-    out.push_str("  \"scenes\": { \"status\": \"unavailable\", \"code\": \"requires_video_decode\", \"message\": \"scene detection requires the video decode foundation, which is not part of analyze v1\" },\n");
+    out.push_str("  \"scenes\": { \"status\": \"unavailable\", \"code\": \"decode_required\", \"message\": \"scene detection requires the video decode foundation, which is not part of analyze v1\" },\n");
     out.push_str("  \"verified\": true,\n");
 
     if d.checks.is_empty() {
@@ -6116,7 +6116,7 @@ fn render_xml(d: &ReportData) -> String {
         }
     }
 
-    s.push_str("  <scenes status=\"unavailable\" code=\"requires_video_decode\" message=\"scene detection requires the video decode foundation, which is not part of analyze v1\"/>\n");
+    s.push_str("  <scenes status=\"unavailable\" code=\"decode_required\" message=\"scene detection requires the video decode foundation, which is not part of analyze v1\"/>\n");
 
     if d.checks.is_empty() {
         s.push_str("  <checks/>\n");
@@ -6286,7 +6286,7 @@ fn render_csv(d: &ReportData) -> String {
     }
 
     rows.push(format!(
-        "unavailable,scenes,requires_video_decode,{}",
+        "unavailable,scenes,decode_required,{}",
         csv_escape("scene detection requires the video decode foundation, which is not part of analyze v1")
     ));
 
@@ -6616,8 +6616,42 @@ fn run(args: &Args) -> R<Option<String>> {
         } else {
             format!("{}\n", report)
         };
-        fs::write(out, content)
-            .map_err(|e| io_err("io_error", &format!("failed to write output file: {}", e)))?;
+
+        // Write to a temp file in the same directory as the output, run the exit
+        // verification against the temp file, and only then rename it onto the
+        // output path (spec §2.1 / §14). Until the rename succeeds the output
+        // path is never touched, so a pre-existing file keeps its original
+        // contents on any failure, with or without --overwrite.
+        let temp_path = format!("{}.part", out);
+
+        let _ = fs::remove_file(&temp_path);
+
+        if let Err(e) = fs::write(&temp_path, &content) {
+            let _ = fs::remove_file(&temp_path);
+            return Err(io_err("write_failed", &format!("failed to write temp output: {}", e)));
+        }
+
+        let readback = match fs::read(&temp_path) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                let _ = fs::remove_file(&temp_path);
+                return Err(verification_failed(
+                    "probe_unavailable",
+                    &format!("failed to read back temp output: {}", e),
+                ));
+            }
+        };
+
+        if readback != content.as_bytes() {
+            let _ = fs::remove_file(&temp_path);
+            return Err(verification_failed("mismatch", "temp output readback did not match written content"));
+        }
+
+        if let Err(e) = fs::rename(&temp_path, out) {
+            let _ = fs::remove_file(&temp_path);
+            return Err(io_err("write_failed", &format!("failed to rename temp output to final path: {}", e)));
+        }
+
         return Ok(None);
     }
     Ok(Some(report))

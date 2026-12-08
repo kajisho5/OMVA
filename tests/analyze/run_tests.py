@@ -123,7 +123,7 @@ def main():
     with open(notmedia, "w") as f:
         f.write("this is not a media file\n")
 
-    SCENES = {"status": "unavailable", "code": "requires_video_decode",
+    SCENES = {"status": "unavailable", "code": "decode_required",
               "message": "scene detection requires the video decode "
                          "foundation, which is not part of analyze v1"}
 
@@ -248,7 +248,7 @@ def main():
         xml_ok = False
     check("xml: well-formed, root analyze", xml_ok)
     check("xml: scenes", '<scenes status="unavailable" '
-          'code="requires_video_decode"' in r.stdout)
+          'code="decode_required"' in r.stdout)
     r = run([ANA, "--format", "csv", wav_path])
     lines = r.stdout.rstrip("\n").split("\n")
     check("csv: exit 0", r.returncode == 0, r.stderr)
@@ -260,7 +260,7 @@ def main():
           any(l.startswith("segment,96000,216000,") for l in lines))
     check("csv: loudness row", any(l.startswith("loudness,0,") for l in lines))
     check("csv: scenes unavailable row",
-          any(l.startswith("unavailable,scenes,requires_video_decode,") for l in lines))
+          any(l.startswith("unavailable,scenes,decode_required,") for l in lines))
     check("csv: last row verified", lines[-1] == "verified,true")
 
     # ---------- (g) errors / usage / --output ----------

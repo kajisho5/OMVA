@@ -109,18 +109,20 @@ silence は出力ファイルを作らないため、出口 probe の対象は�
 
 ## 7. エラー分類
 
-分類体系は既存部品と共通（probe 仕様の体系）。silence が返すのは以下に限る。本仕様で新規に定義するコードはない:
+カテゴリおよびコードは OMVA Error Taxonomy Registry 0.1 により定義される。本節では、silence が参照するコードと、silence におけるその発生条件のみを示す。
 
-| category | code | 意味 |
-|---|---|---|
-| io_error | file_not_found | 入力ファイルが存在しない |
-| io_error | io_error | その他の入出力エラー |
-| unsupported_format | unsupported_format | WAV/PCM でない、対応 PCM 形式の範囲外、3チャンネル以上、float WAV |
-| unsupported_format | decode_required | 圧縮音声（MP4/AAC 等）が直接渡された。先に decode を通す |
-| corrupt_file | invalid_header | WAV ヘッダの値が不正 |
-| corrupt_file | truncated | ファイルが途中で切れている |
-| invalid_argument | invalid_range | パラメータが不正（--threshold が数値でない・正の値、--min-duration が数値でない・負の値、等） |
-| verification_failed | mismatch | 内部再測定の突合不一致（§5.2） |
+| category | code | Registry § | silence における発生条件 |
+|---|---|---|---|
+| io_error | file_not_found | §4.1 | 入力ファイルが存在しない |
+| io_error | io_error | §4.1 | その他の入出力エラー |
+| unsupported_format | unsupported_format | §4.3 | WAV/PCM でない、対応 PCM 形式の範囲外、3チャンネル以上、float WAV |
+| unsupported_format | decode_required | §4.3 | 圧縮音声（MP4/AAC 等）が直接渡された。先に decode を通す |
+| corrupt_file | invalid_header | §4.4 | WAV ヘッダの値が不正 |
+| corrupt_file | truncated | §4.4 | ファイルが途中で切れている |
+| invalid_argument | invalid_range | §4.5 | パラメータが不正（--threshold が数値でない・正の値、--min-duration が数値でない・負の値、等） |
+| verification_failed | mismatch | §4.6 | 内部再測定の突合不一致（§5.2） |
+
+本仕様で新規に定義するコードはない。上記のコードはすべて OMVA Error Taxonomy Registry 0.1 から参照している。
 
 ## 8. ffmpeg（silencedetect）より良い点
 
@@ -154,4 +156,5 @@ silence は出力ファイルを作らないため、出口 probe の対象は�
 
 ## 変更履歴
 
+- v0.1 ドラフト訂正（2026-12-08）: §7（エラー分類）の参照をOMVA Error Taxonomy Registry 0.1（§4.x）に統一し、同レジストリの2部構成（発生条件付き参照コード一覧＋新規コードを定義しない旨の宣言）に合わせて節を再構成。コード・カテゴリ・意味の変更はなし
 - v0.1 ドラフト（2026-12-05）: 初版。第3段の2番目の部品として起草

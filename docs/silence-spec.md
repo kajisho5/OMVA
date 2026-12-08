@@ -109,18 +109,20 @@ Because silence creates no output file, the target of the exit probe is "the det
 
 ## 7. Error Classification
 
-The classification system is common with the existing components (the system of the probe specification). silence returns only the following. No code is newly defined in this specification:
+Categories and codes are defined by the OMVA Error Taxonomy Registry 0.1. This section lists only the codes that silence references, together with their occurrence conditions in silence.
 
-| category | code | Meaning |
-|---|---|---|
-| io_error | file_not_found | The input file does not exist |
-| io_error | io_error | Other input/output errors |
-| unsupported_format | unsupported_format | Not WAV/PCM, outside the range of supported PCM formats, 3 channels or more, float WAV |
-| unsupported_format | decode_required | Compressed audio (MP4/AAC etc.) was passed directly. Run it through decode first |
-| corrupt_file | invalid_header | A value in the WAV header is invalid |
-| corrupt_file | truncated | The file is cut off in the middle |
-| invalid_argument | invalid_range | A parameter is invalid (--threshold is not a number or is a positive value, --min-duration is not a number or is a negative value, etc.) |
-| verification_failed | mismatch | A disagreement in the cross-check by internal re-measurement (§5.2) |
+| category | code | Registry § | Occurrence condition in silence |
+|---|---|---|---|
+| io_error | file_not_found | §4.1 | The input file does not exist |
+| io_error | io_error | §4.1 | Other input/output errors |
+| unsupported_format | unsupported_format | §4.3 | Not WAV/PCM, outside the range of supported PCM formats, 3 channels or more, float WAV |
+| unsupported_format | decode_required | §4.3 | Compressed audio (MP4/AAC etc.) was passed directly. Run it through decode first |
+| corrupt_file | invalid_header | §4.4 | A value in the WAV header is invalid |
+| corrupt_file | truncated | §4.4 | The file is cut off in the middle |
+| invalid_argument | invalid_range | §4.5 | A parameter is invalid (--threshold is not a number or is a positive value, --min-duration is not a number or is a negative value, etc.) |
+| verification_failed | mismatch | §4.6 | A disagreement in the cross-check by internal re-measurement (§5.2) |
+
+This specification defines no new codes; all codes listed above are referenced from the OMVA Error Taxonomy Registry 0.1.
 
 ## 8. Points Better than ffmpeg (silencedetect)
 
@@ -154,4 +156,5 @@ The axes on which this component exceeds it are the following:
 
 ## Change History
 
+- v0.1 draft correction (2026-12-08): §7 reference unified to the OMVA Error Taxonomy Registry 0.1 (§4.x); restructured into the Registry's two-part form (referenced-codes list with occurrence conditions + declaration of no newly defined codes). No code, category, or meaning changed.
 - v0.1 draft (2026-12-05): first version. Drafted as the second component of Stage 3

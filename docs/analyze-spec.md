@@ -27,6 +27,7 @@ analyze [--format <形式>] [--output <レポートパス>] [--overwrite] <フ�
 - `<形式>` must be one of `json` / `xml` / `csv` (case-sensitive). If omitted, it defaults to `json`
 - `--format` can be specified multiple times. In that case, the **last specification** takes effect
 - When `--output` is specified, the report is written to that file instead of standard output, and nothing is written to standard output. If the value given for `--output` specifies the same path as the input file, it becomes io_error / output_is_input. If the output destination already exists and `--overwrite` is not given, it becomes io_error / output_exists (following the convention of existing components). These checks are performed before execution of the processing, and if they fail, no report is created
+- When writing to --output, analyze first writes the generated report to a temporary file obtained by appending `.part` to the output path, located in the same directory as the output path; if a stale temporary file from a previous run already exists at that path, it is removed before writing begins. After the write completes, the temporary file is read back and verified byte-for-byte against the generated report; only once this verification succeeds is the temporary file renamed onto the output path. Until the rename succeeds, the output path itself is never touched, so on any failure — whether or not --overwrite was given — a pre-existing file at the output path retains its original contents. Failure to write the temporary file, or failure to rename it onto the output path, is reported as io_error / write_failed; failure of the read-back itself due to an I/O error is reported as verification_failed / probe_unavailable (the verification means could not be executed); a content mismatch found by the read-back is reported as verification_failed / mismatch. In every failure case, the temporary file is removed.
 - `--overwrite` has no effect when `--output` is absent, and this is not treated as an error
 - There must be exactly one positional argument (the file path). The order of options and the positional argument is free
 
@@ -158,7 +159,7 @@ The silence section (§8) and loudness section (§9) are computed against a comm
 - In v0.1, the scene section must always be output in the following form regardless of the content of the input:
 
 ```json
-"scenes": { "status": "unavailable", "code": "requires_video_decode", "message": "scene detection requires the video decode foundation, which is not part of analyze v1" }
+"scenes": { "status": "unavailable", "code": "decode_required", "message": "scene detection requires the video decode foundation, which is not part of analyze v1" }
 ```
 
 - The section **must not be silently omitted**. Regardless of the presence or absence of a video track (even for audio-only input), the section is always output. In a future version where the video decode foundation is introduced and scene detection is implemented, the shape of this section will be extended (§17-5)
@@ -230,7 +231,7 @@ The report consists of the following sections. The output order is fixed in this
     "summary": { "segment_count": 1, "total_silent_samples": 120000, "total_silent_duration": 2.500000, "silent_ratio": 0.500000 } },
   "loudness": { "status": "ok", "stream_index": 1,
     "measurement": { "integrated_lufs": -23.04, "true_peak_dbtp": -1.20, "sample_peak_dbfs": -1.31, "lra_lu": 6.2, "momentary_max_lufs": -10.11, "shortterm_max_lufs": -12.34 } },
-  "scenes": { "status": "unavailable", "code": "requires_video_decode", "message": "scene detection requires the video decode foundation, which is not part of analyze v1" },
+  "scenes": { "status": "unavailable", "code": "decode_required", "message": "scene detection requires the video decode foundation, which is not part of analyze v1" },
   "verified": true,
   "checks": [ { "name": "audio_sample_count", "expected": "480000", "actual": "480000", "ok": true } ]
 }
@@ -266,21 +267,30 @@ On failure, JSON in the same form as existing components is returned to standard
 {"error":{"code":"<コード>","category":"<カテゴリ>","message":"<人間向けの説明>"}}
 ```
 
-- What is included in the contract is **category, code, and exit code**. The wording of message is not included in the contract
-- The only overall errors that analyze returns are the following:
+- What is included in the contract is **category, code, and exit code**. The wording of message is not included in the contract.
+- This section follows OMVA Error Taxonomy Registry 0.1 §6: it (1) lists the codes this specification references, together with their occurrence conditions in analyze, and (2) declares the codes this specification newly defines.
 
-| category | code | Condition |
-|---|---|---|
-| io_error | file_not_found | The specified path does not exist, and reading fails as "does not exist" |
-| io_error | io_error | Other read failures (including cases where a directory is specified, or where there is no permission) |
-| io_error | output_exists | The output destination of --output already exists and --overwrite is not given |
-| io_error | output_is_input | The output destination of --output is identical to the input |
-| unsupported_format | unsupported_format | In the determination procedure of §3, it does not correspond to any format |
-| corrupt_file | （probe 仕様 §9 の各コード） | When the derivation of basic information (§4) results in an overall error, that error is returned as-is |
-| verification_failed | mismatch | A mismatch in the cross-check of §12 |
-| verification_failed | probe_unavailable | When the re-derivation of §12 could not be executed |
+### 14.1 Referenced codes
 
-- Codes that appear only within a section (such as no_audio_track / unsupported_codec / requires_video_decode, etc.) do not become overall errors; they appear as the `code` of unavailable in §11. The classification system itself is shared with existing components, and the only code newly defined in this specification is `requires_video_decode` (which belongs to the unsupported_format category, but is not used as an overall error)
+The only overall errors that analyze returns are the following. Each code is defined in OMVA Error Taxonomy Registry 0.1 at the section noted; the Condition column states its occurrence condition in analyze specifically.
+
+| category | code | Registry § | Condition |
+|---|---|---|---|
+| io_error | file_not_found | §4.1 | The specified path does not exist, and reading fails as "does not exist" |
+| io_error | io_error | §4.1 | Other read failures (including cases where a directory is specified, or where there is no permission) |
+| io_error | output_exists | §4.1 | The output destination of --output already exists and --overwrite is not given |
+| io_error | output_is_input | §4.1 | The output destination of --output is identical to the input |
+| io_error | write_failed | §4.1 | Failure to write the report to --output, per the write procedure of §2.1 (writing or renaming the temporary file fails) |
+| unsupported_format | unsupported_format | §4.3 | In the determination procedure of §3, it does not correspond to any format |
+| corrupt_file | （basic-information derivation's own code; §4.4） | §4.4 | When the derivation of basic information (§4) results in an overall error, that error (one of truncated / invalid_header / missing_required_box / no_audio_frames) is returned as-is |
+| verification_failed | mismatch | §4.6 | A mismatch in the cross-check of §12 |
+| verification_failed | probe_unavailable | §4.6 | The re-derivation performed by the cross-check of §12 — the verification means for this component — could not be executed (including when the write-back verification of §2.1 cannot be executed due to an I/O failure during read-back) |
+
+### 14.2 Newly defined codes
+
+This specification defines no codes of its own. `decode_required`, formerly defined in this section, is deprecated under OMVA Error Taxonomy Registry 0.1 §5 (Decision D1) and must not be reused; its meaning is now carried by `decode_required` (§4.3 of the Registry).
+
+- Codes that appear only within a section (such as no_audio_track / unsupported_codec / decode_required, etc.) do not become overall errors; they appear as the `code` of unavailable in §11. These codes are themselves defined in OMVA Error Taxonomy Registry 0.1 §4.3 (no_audio_track / unsupported_codec / decode_required); truncated likewise appears within sections as well as as an overall error, per §4.4.
 
 ## 15. Advantages over ffmpeg
 
@@ -302,7 +312,7 @@ A declaration of Principle 6 (Overall Design §2.1-6). If one attempts to obtain
 | §6 Chapters | For a fixture having chpl, start / end / title match. Versions other than 1 must be ignored | Definition-based |
 | §7 Pipeline | For MP4 / MP3 input, the silent intervals of analyze match, sample by sample, the "output of silence against the output WAV of decode," and the loudness value matches "the output of loudness against the same WAV" (identical down to the post-rounding notation) | Fixture cross-check |
 | §8/§9 Definition reference | For WAV input, analyze's silent intervals and loudness value match the output of the independent components | Fixture cross-check |
-| §10 Scene section | For any input, scenes is always output as unavailable (requires_video_decode) | Reproduction |
+| §10 Scene section | For any input, scenes is always output as unavailable (decode_required) | Reproduction |
 | §11 Availability | For an MP4 without audio, silence / loudness become unavailable with no_audio_track, while other sections are returned. For audio other than aac, unsupported_codec results | Reproduction |
 | §12 Verification | Each item of checks is ok and verified is true | Fixture cross-check |
 | §14 Errors | A non-existent path → file_not_found, non-media → unsupported_format, an existing file for --output → output_exists, etc. | Reproduction |
@@ -320,4 +330,5 @@ A declaration of Principle 6 (Overall Design §2.1-6). If one attempts to obtain
 
 ## Change History
 
+- 0.1-draft correction (2026-12-08): §14 migrated to the OMVA Error Taxonomy Registry's two-part form (referenced codes with occurrence conditions, declared separately from newly defined codes); `decode_required` replaced by `decode_required` (Registry D1) throughout §10, §11, §13, §14, and §16, with the deprecated code's message text ("scene detection requires the video decode foundation, which is not part of analyze v1") kept unchanged; `write_failed` added to §14 as the overall error for --output write failures (Registry D3); the occurrence condition of `probe_unavailable` aligned with the Registry's definition (D4), naming the §12 re-derivation as the verification means for this component; §2.1's --output write procedure realigned with the frame/loudness components (write to a `.part` temporary file in the same directory, verify by byte-for-byte read-back, then rename, with the temporary file removed on any failure and any stale temporary file removed before writing). After this correction, analyze defines no codes of its own. The reference implementation was updated to match on the same day.
 - 0.1-draft (2026-12-07): First edition. Drafted as the implementation specification for the new component analyze (material map). The definitions of basic information, silence, and loudness reference existing specifications, and the section availability model (§11) and the audio measurement pipeline (§7) were newly defined

@@ -342,7 +342,9 @@ On failure, JSON of the following form is returned to standard error on one line
 ```
 
 - What is included in the contract is **category, code, and the exit code**. message is a human-readable explanation, and its wording is not part of the contract (an implementation may change it)
-- The categories and codes that probe returns are limited to the following. The occurrence condition of each code is defined in the language of the input
+- The error categories and codes across the OMVA family are defined by the **OMVA Error Taxonomy Registry 0.1**. Per its §6, this section consists of (1) the codes probe references from the Registry, with their occurrence condition in probe, and (2) the codes probe newly defines in the Registry.
+
+**1. Codes referenced from the Registry.** The categories and codes that probe returns are limited to the following (OMVA Error Taxonomy Registry 0.1, §4.1, §4.3, §4.4). The occurrence condition of each code is defined, below, in the language of the input
 
 | category | code | Occurrence condition |
 |---|---|---|
@@ -355,7 +357,10 @@ On failure, JSON of the following form is returned to standard error on one line
 | corrupt_file | no_audio_frames | It was decided to be MP3, but not a single valid frame header (§6.2) is found |
 
 - Note (provision): the reads that the table in §5.2 designates as "continues even on failure" (stsd / stts / stsz / tkhd / elst) do not become errors even if their contents are broken. For example, even if the entry count of stsd is 0, it does not become missing_required_box, and that track is reported with codec_name `unknown`
-- Reference (outside the scope of probe): the other components of the OMVA family use the same taxonomy system, with the category `invalid_argument` (example codes: invalid_range / range_out_of_bounds / track_out_of_range / incompatible_streams / too_few_inputs) and `verification_failed` (example codes: mismatch / probe_unavailable), additional codes of the category `unsupported_format` (unsupported_track_type / no_audio_track / decode_required), and additional codes of the category `io_error` (output_exists / output_is_input). Making a specification of the taxonomy as a whole is outside the scope of the probe specification and is handled in a separate document (§13)
+
+**2. Codes newly defined in this specification.** The seven codes listed above — file_not_found, io_error (OMVA Error Taxonomy Registry 0.1, §4.1); unsupported_format (§4.3); truncated, invalid_header, missing_required_box, no_audio_frames (§4.4) — were introduced by this specification and are registered in the OMVA Error Taxonomy Registry 0.1 with probe as a user component. This specification defines no other codes.
+
+- Note: the other components of the OMVA family use additional categories and codes (e.g., `invalid_argument`, `verification_failed`, and additional codes of `unsupported_format` and `io_error`); these are defined in the OMVA Error Taxonomy Registry 0.1 and are outside the contract of this specification.
 
 ## 10. Conformance tests (verifiability)
 
@@ -409,6 +414,10 @@ This specification was written based on the actual behavior of the reference imp
 
 - **Decision**: no header row is attached to CSV. The column order is fixed in §8.3, and a header is redundant. The reference implementation conforms to this decision
 
+### 11.6 Error taxonomy migration (decided; resolved)
+
+The OMVA Error Taxonomy Registry 0.1-draft is now the single source of truth for error categories and codes across the OMVA family. §9 of this specification has been rewritten into the two-part form required by Registry §6: (1) the list of codes probe references from the Registry, together with their occurrence conditions, and (2) the declaration of the codes probe newly defines in Registry 0.1 — namely file_not_found, io_error, unsupported_format, truncated, invalid_header, missing_required_box, and no_audio_frames. Decisions D1-D8 of the Registry do not change any probe code, category, or occurrence condition, and the reference implementation already conformed to these definitions prior to the Registry's drafting; consequently, no implementation change was required for this migration.
+
 ## 12. Versioning policy
 
 - The version of this specification is expressed as `major.minor` (this document is 0.2-draft)
@@ -422,10 +431,11 @@ This specification was written based on the actual behavior of the reference imp
 
 - The license and governance of the specification document (a requirement of overall design §8: the rules for who can change it, and how. This cannot be decided by the wording of the document alone)
 - The official location and operation of the conformance test suite (including the distribution form of the fixtures. §10 defines the verification method, but the location is an operational decision)
-- Whether to make the specification of the taxonomy as a whole (the error categories of the other components) a separate document, or an extension of this document
+- ~~Whether to make the specification of the taxonomy as a whole (the error categories of the other components) a separate document, or an extension of this document~~ — Resolved by the drafting of the OMVA Error Taxonomy Registry (0.1-draft): the taxonomy as a whole is specified in that document; this specification only lists the codes it references from the Registry and declares the codes it newly defines there (§9)
 
 ## Change history
 
+- 0.2-draft correction (2026-12-08): Restructured §9 into the two-part form (referenced codes / newly defined codes) required by OMVA Error Taxonomy Registry 0.1 §6, replacing the "Reference (outside the scope of probe)" paragraph with a reference to the Registry. Resolved the §13 open issue "formalization of the entire taxonomy" as resolved by the drafting of the Registry. No code, category, or occurrence condition was changed, and no implementation change was required.
 - 0.2-draft correction (2026-12-05): updated the status notes following the reference implementation's follow-up (the provisions themselves are unchanged). §11.1–§11.3 are now marked resolved, and the "not yet followed" notes in §1 / §5.3 / §5.5 / §8.3 / §10 were brought up to date. The reading of the version 2 layout was added to §5.4 as a provision, and §11.4 was rewritten as a record of the scope of verification. The cross-references in §1 (channels §8.2 / XML root element name §8.5) were also corrected to §5.5 / §8.3
 - 0.2-draft correction (2026-12-05): added `sbtl` → subtitle to the mapping table in §5.3 (`sbtl` is the subtitle handler of ISO/IEC 14496-12; a correction of an omission in the table, matching the actual form of ffmpeg-generated mov_text tracks). The reference implementation followed on the same day (see the correction note in §11.1)
 - 0.2-draft (2026-12-05): revision raising it to the level of a standard (based on the criterion of overall design §8, "a third party can implement from this document alone, and can judge whether it conforms").
