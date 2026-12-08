@@ -2588,10 +2588,18 @@ fn verify_cut(
 ) -> R<(ProbeDoc, ProbeDoc, Vec<CheckResult>)> {
     let probe_path = find_probe_path();
 
-    let mut input_cmd = match &probe_path {
-        Some(p) => Command::new(p),
-        None => Command::new("probe"),
+    let probe_path = match probe_path {
+        Some(p) => p,
+        None => {
+            return Err(PErr::new(
+                "verification_failed",
+                "probe_unavailable",
+                "no probe binary was found next to the executable; refusing to search PATH",
+            ));
+        }
     };
+
+    let mut input_cmd = Command::new(&probe_path);
     input_cmd.arg("--format").arg("json").arg(input_path);
     let input_out = match input_cmd.output() {
         Ok(o) => o,

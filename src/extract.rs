@@ -1835,10 +1835,17 @@ fn dur_check(name: String, a: Option<f64>, b: Option<f64>) -> CheckResult {
 
 fn probe_doc(path: &str) -> R<ProbeDoc> {
     let probe_path = find_probe_path();
-    let mut cmd = match &probe_path {
-        Some(p) => Command::new(p),
-        None => Command::new("probe"),
+    let probe_path = match probe_path {
+        Some(p) => p,
+        None => {
+            return Err(PErr::new(
+                "verification_failed",
+                "probe_unavailable",
+                "no probe binary was found next to the executable; refusing to search PATH",
+            ));
+        }
     };
+    let mut cmd = Command::new(&probe_path);
     cmd.arg("--format").arg("json").arg(path);
     let out = match cmd.output() {
         Ok(o) => o,

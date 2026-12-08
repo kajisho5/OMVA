@@ -2585,10 +2585,17 @@ fn verify_join(
 
     let mut input_docs: Vec<ProbeDoc> = Vec::with_capacity(input_paths.len());
     for p in input_paths {
-        let mut cmd = match &probe_path {
-            Some(pp) => Command::new(pp),
-            None => Command::new("probe"),
+        let probe_path_ref = match &probe_path {
+            Some(pp) => pp,
+            None => {
+                return Err(PErr::new(
+                    "verification_failed",
+                    "probe_unavailable",
+                    "no probe binary was found next to the executable; refusing to search PATH",
+                ));
+            }
         };
+        let mut cmd = Command::new(probe_path_ref);
         cmd.arg("--format").arg("json").arg(p);
         let out = match cmd.output() {
             Ok(o) => o,
