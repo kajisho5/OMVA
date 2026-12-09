@@ -4,7 +4,7 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use omva::{csv_escape, err_json, json_escape, parse_boxes_full, xml_escape, BoxFull, PErr, R};
+use omva::{csv_escape, err_json, json_escape, load_media, parse_boxes_full, xml_escape, BoxFull, LoadedMedia, PErr, R};
 
 #[path = "usage.rs"]
 mod usage;
@@ -1096,7 +1096,8 @@ fn read_stss(d: &[u8], cs: usize, ce: usize) -> R<Vec<u32>> {
 
 // ===================== Input parsing =====================
 
-fn parse_input(d: &[u8]) -> R<InputParsed> {
+fn parse_input(media: &LoadedMedia) -> R<InputParsed> {
+    let d: &[u8] = &media.data;
     if !looks_like_mp4(d) {
         return Err(unsupported());
     }
@@ -1175,7 +1176,7 @@ fn parse_input(d: &[u8]) -> R<InputParsed> {
 
         let (sizes, stsz_uniform) = read_stsz_sizes_u(d, stsz.body_start, stsz.end)?;
         let stsc_entries = read_stsc_entries(d, stsc.body_start, stsc.end)?;
-        let chunks = build_chunks(&sizes, &stsc_entries, &offsets, d.len() as u64)?;
+        let chunks = build_chunks(&sizes, &stsc_entries, &offsets, media.file_len)?;
 
         let n = sizes.len();
         let durs = expand_stts(d, stts.body_start, stts.end, n)?;
@@ -1769,13 +1770,14 @@ struct CutOutput {
 }
 
 fn build_cut_output(
-    d: &[u8],
+    media: &LoadedMedia,
     start: f64,
     end_opt: Option<f64>,
     duration_opt: Option<f64>,
     faststart: bool,
 ) -> R<CutOutput> {
-    let parsed = parse_input(d)?;
+    let d: &[u8] = &media.data;
+    let parsed = parse_input(media)?;
     if parsed.track_data.is_empty() {
         return Err(PErr::new(
             "unsupported_format",
@@ -2061,9 +2063,9 @@ fn build_cut_output(
             offs.push(start_off);
             counts.push(chunk.len());
             for &(off, size) in chunk {
-                let sample_slice = &d[off as usize..off as usize + size as usize];
-                digester.add_sample(sample_slice);
-                mdat_payload.extend_from_slice(sample_slice);
+                let sample_slice = media.read_range(off, size as usize)?;
+                digester.add_sample(&sample_slice);
+                mdat_payload.extend_from_slice(&sample_slice);
             }
         }
         let (hex, _, _) = digester.finish();
@@ -2562,18 +2564,17 @@ fn dur_check(name: String, a: Option<f64>, b: Option<f64>) -> CheckResult {
 
 // ===================== Verification =====================
 
-fn digest_cut_track(data: &[u8], t: &TrackData, a: usize, b: usize) -> String {
+fn digest_cut_track(media: &LoadedMedia, t: &TrackData, a: usize, b: usize) -> R<String> {
     let chunks = filter_chunks_for_range(&t.chunks, a, b);
     let mut digester = SampleDigester::new();
     for chunk in &chunks {
         for &(offset, size) in chunk {
-            let start = offset as usize;
-            let end = start + size as usize;
-            digester.add_sample(&data[start..end]);
+            let sample = media.read_range(offset, size as usize)?;
+            digester.add_sample(&sample);
         }
     }
     let (hex, _, _) = digester.finish();
-    hex
+    Ok(hex)
 }
 
 fn verify_cut(
@@ -3269,16 +3270,16 @@ fn run(args: &Args) -> R<String> {
         ));
     }
 
-    let data = fs::read(&args.input).map_err(|e| io_err(&e, &args.input))?;
+    let media = load_media(&args.input)?;
 
-    let cut_output = build_cut_output(&data, args.start, args.end, args.duration, args.faststart)?;
-    let parsed = parse_input(&data)?;
+    let cut_output = build_cut_output(&media, args.start, args.end, args.duration, args.faststart)?;
+    let parsed = parse_input(&media)?;
     let in_digests: Vec<String> = parsed
         .track_data
         .iter()
         .zip(cut_output.ranges.iter())
-        .map(|(t, &(a, b))| digest_cut_track(&data, t, a, b))
-        .collect();
+        .map(|(t, &(a, b))| digest_cut_track(&media, t, a, b))
+        .collect::<R<Vec<String>>>()?;
 
     let temp_path = format!("{}.part", args.output);
     let _ = fs::remove_file(&temp_path);
@@ -3370,7 +3371,7 @@ fn run(args: &Args) -> R<String> {
         })
         .collect();
 
-    let input_size = data.len() as u64;
+    let input_size = media.file_len;
     let input_stream_count = input_doc.streams.len();
     let input_format_name = input_doc.format.format_name.clone();
     let input_duration = input_doc.format.duration;

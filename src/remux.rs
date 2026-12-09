@@ -4,7 +4,7 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use omva::{csv_escape, err_json, json_escape, parse_boxes, parse_boxes_full, xml_escape, BoxFull, BoxRec, PErr, R};
+use omva::{csv_escape, err_json, json_escape, load_media, parse_boxes, parse_boxes_full, xml_escape, BoxFull, BoxRec, LoadedMedia, PErr, R};
 
 #[path = "usage.rs"]
 mod usage;
@@ -857,7 +857,8 @@ fn looks_like_mp4(data: &[u8]) -> bool {
     false
 }
 
-fn parse_input(d: &[u8]) -> R<InputParsed> {
+fn parse_input(media: &LoadedMedia) -> R<InputParsed> {
+    let d: &[u8] = &media.data;
     if !looks_like_mp4(d) {
         return Err(unsupported());
     }
@@ -910,7 +911,7 @@ fn parse_input(d: &[u8]) -> R<InputParsed> {
 
         let sizes = read_stsz_sizes(d, stsz.body_start, stsz.end)?;
         let stsc_entries = read_stsc_entries(d, stsc.body_start, stsc.end)?;
-        let chunks = build_chunks(&sizes, &stsc_entries, &offsets, d.len() as u64)?;
+        let chunks = build_chunks(&sizes, &stsc_entries, &offsets, media.file_len)?;
 
         let mut codec_name = "unknown".to_string();
         let stsd = find_child(&stbl_children, b"stsd")
@@ -1294,20 +1295,21 @@ fn build_moov_with_offsets(
     rebuild_moov(d, moov_children, &trak_bytes_list)
 }
 
-fn digest_track_chunks(data: &[u8], chunks: &[Vec<(u64, u32)>]) -> String {
+fn digest_track_chunks(media: &LoadedMedia, chunks: &[Vec<(u64, u32)>]) -> R<String> {
     let mut digester = SampleDigester::new();
     for chunk in chunks {
         for &(off, size) in chunk {
-            let sample = &data[off as usize..off as usize + size as usize];
-            digester.add_sample(sample);
+            let sample = media.read_range(off, size as usize)?;
+            digester.add_sample(&sample);
         }
     }
     let (hex, _samples, _bytes) = digester.finish();
-    hex
+    Ok(hex)
 }
 
-fn build_output(d: &[u8], faststart: bool) -> R<(Vec<u8>, Vec<TrackMeta>, Vec<String>)> {
-    let parsed = parse_input(d)?;
+fn build_output(media: &LoadedMedia, faststart: bool) -> R<(Vec<u8>, Vec<TrackMeta>, Vec<String>)> {
+    let parsed = parse_input(media)?;
+    let d: &[u8] = &media.data;
     if parsed.track_metas.is_empty() {
         return Err(PErr::new("unsupported_format", "no_streams", "no video or audio track found"));
     }
@@ -1324,9 +1326,9 @@ fn build_output(d: &[u8], faststart: bool) -> R<(Vec<u8>, Vec<TrackMeta>, Vec<St
             offs.push(start);
             counts.push(chunk.len());
             for &(off, size) in chunk {
-                let sample = &d[off as usize..off as usize + size as usize];
-                digester.add_sample(sample);
-                mdat_payload.extend_from_slice(sample);
+                let sample = media.read_range(off, size as usize)?;
+                digester.add_sample(&sample);
+                mdat_payload.extend_from_slice(&sample);
             }
         }
         rel_offsets.push(offs);
@@ -2260,13 +2262,13 @@ fn run(args: &Args) -> R<String> {
         ));
     }
 
-    let data = fs::read(&args.input).map_err(|e| io_err(&e, &args.input))?;
+    let media = load_media(&args.input)?;
 
-    let (out_bytes, track_metas_input, out_digests) = build_output(&data, args.faststart)?;
-    let in_digests: Vec<String> = track_metas_input
-        .iter()
-        .map(|m| digest_track_chunks(&data, &m.chunks))
-        .collect();
+    let (out_bytes, track_metas_input, out_digests) = build_output(&media, args.faststart)?;
+    let mut in_digests: Vec<String> = Vec::with_capacity(track_metas_input.len());
+    for m in &track_metas_input {
+        in_digests.push(digest_track_chunks(&media, &m.chunks)?);
+    }
 
     let temp_path = format!("{}.part", args.output);
     // clean any stale temp file
@@ -2358,7 +2360,7 @@ fn run(args: &Args) -> R<String> {
         });
     }
 
-    let input_size = data.len() as u64;
+    let input_size = media.file_len;
     let input_stream_count = input_doc.streams.len();
     let input_format_name = input_doc.format.format_name.clone();
     let input_duration = input_doc.format.duration;

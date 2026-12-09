@@ -4,7 +4,7 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use omva::{csv_escape, err_json, json_escape, parse_boxes_full, xml_escape, BoxFull, PErr, R};
+use omva::{csv_escape, err_json, json_escape, load_media, parse_boxes_full, xml_escape, BoxFull, LoadedMedia, PErr, R};
 
 #[path = "usage.rs"]
 mod usage;
@@ -1096,7 +1096,8 @@ fn read_stss(d: &[u8], cs: usize, ce: usize) -> R<Vec<u32>> {
 
 // ===================== Input parsing =====================
 
-fn parse_input(d: &[u8]) -> R<InputParsed> {
+fn parse_input(media: &LoadedMedia) -> R<InputParsed> {
+    let d: &[u8] = &media.data;
     if !looks_like_mp4(d) {
         return Err(unsupported());
     }
@@ -1175,7 +1176,7 @@ fn parse_input(d: &[u8]) -> R<InputParsed> {
 
         let (sizes, stsz_uniform) = read_stsz_sizes_u(d, stsz.body_start, stsz.end)?;
         let stsc_entries = read_stsc_entries(d, stsc.body_start, stsc.end)?;
-        let chunks = build_chunks(&sizes, &stsc_entries, &offsets, d.len() as u64)?;
+        let chunks = build_chunks(&sizes, &stsc_entries, &offsets, media.file_len)?;
 
         let n = sizes.len();
         let durs = expand_stts(d, stts.body_start, stts.end, n)?;
@@ -2163,7 +2164,7 @@ fn stsd_params_json(d: &[u8], parsed: &InputParsed, t: usize) -> String {
     json
 }
 
-fn check_compatibility(datas: &[Vec<u8>], parsed: &[InputParsed]) -> R<()> {
+fn check_compatibility(medias: &[LoadedMedia], parsed: &[InputParsed]) -> R<()> {
     let n0 = parsed[0].track_data.len();
     for k in 1..parsed.len() {
         let nk = parsed[k].track_data.len();
@@ -2232,8 +2233,8 @@ fn check_compatibility(datas: &[Vec<u8>], parsed: &[InputParsed]) -> R<()> {
 
             let sa = find_child(&parsed[0].templates[t].stbl_children, b"stsd");
             let sb = find_child(&parsed[k].templates[t].stbl_children, b"stsd");
-            let bytes_a = sa.map(|bx| &datas[0][bx.hdr_start..bx.end]);
-            let bytes_b = sb.map(|bx| &datas[k][bx.hdr_start..bx.end]);
+            let bytes_a = sa.map(|bx| &medias[0].data[bx.hdr_start..bx.end]);
+            let bytes_b = sb.map(|bx| &medias[k].data[bx.hdr_start..bx.end]);
 
             let mismatched = match (bytes_a, bytes_b) {
                 (None, None) => false,
@@ -2250,8 +2251,8 @@ fn check_compatibility(datas: &[Vec<u8>], parsed: &[InputParsed]) -> R<()> {
                         "{{\"input_index\":{},\"track\":{},\"field\":\"stsd\",\"input0\":{},\"input\":{}}}",
                         k,
                         t,
-                        stsd_params_json(&datas[0], &parsed[0], t),
-                        stsd_params_json(&datas[k], &parsed[k], t)
+                        stsd_params_json(&medias[0].data, &parsed[0], t),
+                        stsd_params_json(&medias[k].data, &parsed[k], t)
                     ),
                 ));
             }
@@ -2269,9 +2270,9 @@ struct JoinOutput {
     digests: Vec<String>,
 }
 
-fn build_join_output(datas: &[Vec<u8>], parsed: &[InputParsed], faststart: bool) -> R<JoinOutput> {
+fn build_join_output(medias: &[LoadedMedia], parsed: &[InputParsed], faststart: bool) -> R<JoinOutput> {
     let n_tracks = parsed[0].track_data.len();
-    let n_inputs = datas.len();
+    let n_inputs = medias.len();
     let mvhd_timescale = parsed[0].mvhd_timescale;
 
     let mut plans: Vec<TrackPlanBuild> = Vec::with_capacity(n_tracks);
@@ -2391,9 +2392,9 @@ fn build_join_output(datas: &[Vec<u8>], parsed: &[InputParsed], faststart: bool)
         };
 
         let tmpl0 = &parsed[0].templates[t];
-        let mdhd_raw_bytes = &datas[0][tmpl0.mdhd_box.hdr_start..tmpl0.mdhd_box.end];
+        let mdhd_raw_bytes = &medias[0].data[tmpl0.mdhd_box.hdr_start..tmpl0.mdhd_box.end];
         let mdhd_bytes = patch_mdhd(mdhd_raw_bytes, mdhd_duration)?;
-        let tkhd_raw_bytes = &datas[0][tmpl0.tkhd_box.hdr_start..tmpl0.tkhd_box.end];
+        let tkhd_raw_bytes = &medias[0].data[tmpl0.tkhd_box.hdr_start..tmpl0.tkhd_box.end];
         let tkhd_bytes = patch_tkhd(tkhd_raw_bytes, tkhd_duration)?;
 
         let elst_bytes = build_elst(tkhd_duration, media_time);
@@ -2402,7 +2403,7 @@ fn build_join_output(datas: &[Vec<u8>], parsed: &[InputParsed], faststart: bool)
                 let others: Vec<Vec<u8>> = children
                     .iter()
                     .filter(|c| &c.typ != b"elst")
-                    .map(|c| datas[0][c.hdr_start..c.end].to_vec())
+                    .map(|c| medias[0].data[c.hdr_start..c.end].to_vec())
                     .collect();
                 (true, others)
             }
@@ -2453,9 +2454,9 @@ fn build_join_output(datas: &[Vec<u8>], parsed: &[InputParsed], faststart: bool)
             offs.push(start_off);
             counts.push(chunk.len());
             for &(off, size) in chunk {
-                let sample = &datas[*seg_idx][off as usize..off as usize + size as usize];
-                digester.add_sample(sample);
-                mdat_payload.extend_from_slice(sample);
+                let sample = medias[*seg_idx].read_range(off, size as usize)?;
+                digester.add_sample(&sample);
+                mdat_payload.extend_from_slice(&sample);
             }
         }
         rel_offsets.push(offs);
@@ -2466,7 +2467,7 @@ fn build_join_output(datas: &[Vec<u8>], parsed: &[InputParsed], faststart: bool)
 
     let ftyp_bytes = parsed[0].ftyp_raw.clone().unwrap_or_else(synth_ftyp);
     let ftyp_len = ftyp_bytes.len() as u64;
-    let d0 = &datas[0];
+    let d0 = &medias[0].data;
     let mvhd_raw = &d0[parsed[0].mvhd_box.hdr_start..parsed[0].mvhd_box.end];
 
     let moov_placeholder = build_moov_with_offsets_cut(
@@ -2560,17 +2561,18 @@ fn build_join_output(datas: &[Vec<u8>], parsed: &[InputParsed], faststart: bool)
 
 // ===================== Verification =====================
 
-fn digest_joined_track(datas: &[Vec<u8>], parsed: &[InputParsed], t: usize) -> String {
+fn digest_joined_track(medias: &[LoadedMedia], parsed: &[InputParsed], t: usize) -> R<String> {
     let mut digester = SampleDigester::new();
     for s in 0..parsed.len() {
         for chunk in &parsed[s].track_data[t].chunks {
             for &(off, size) in chunk {
-                digester.add_sample(&datas[s][off as usize..off as usize + size as usize]);
+                let sample = medias[s].read_range(off, size as usize)?;
+                digester.add_sample(&sample);
             }
         }
     }
     let (digest_hex, _, _) = digester.finish();
-    digest_hex
+    Ok(digest_hex)
 }
 
 fn verify_join(
@@ -3103,23 +3105,23 @@ fn run(args: &Args) -> R<String> {
         ));
     }
 
-    let mut datas: Vec<Vec<u8>> = Vec::with_capacity(args.inputs.len());
+    let mut medias: Vec<LoadedMedia> = Vec::with_capacity(args.inputs.len());
     for inp in &args.inputs {
-        let d = fs::read(inp).map_err(|e| io_err(&e, inp))?;
-        datas.push(d);
+        let media = load_media(inp)?;
+        medias.push(media);
     }
 
-    let mut parsed: Vec<InputParsed> = Vec::with_capacity(datas.len());
-    for d in &datas {
-        parsed.push(parse_input(d)?);
+    let mut parsed: Vec<InputParsed> = Vec::with_capacity(medias.len());
+    for m in &medias {
+        parsed.push(parse_input(m)?);
     }
 
-    check_compatibility(&datas, &parsed)?;
+    check_compatibility(&medias, &parsed)?;
 
-    let join_output = build_join_output(&datas, &parsed, args.faststart)?;
+    let join_output = build_join_output(&medias, &parsed, args.faststart)?;
     let in_digests: Vec<String> = (0..parsed[0].track_data.len())
-        .map(|t| digest_joined_track(&datas, &parsed, t))
-        .collect();
+        .map(|t| digest_joined_track(&medias, &parsed, t))
+        .collect::<R<Vec<String>>>()?;
 
     let temp_path = format!("{}.part", args.output);
     let _ = fs::remove_file(&temp_path);
@@ -3206,7 +3208,7 @@ fn run(args: &Args) -> R<String> {
                 path: p.clone(),
                 format_name: doc.format.format_name.clone(),
                 duration: doc.format.duration,
-                size: datas[i].len() as u64,
+                size: medias[i].file_len,
                 streams: doc.streams.len(),
             }
         })

@@ -277,3 +277,168 @@ mod tests {
         }
     }
 }
+
+
+use std::cell::RefCell;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+
+fn io_e(e: std::io::Error) -> PErr {
+    PErr::new("io_error", "io_error", format!("io error: {}", e))
+}
+
+/// A loaded input: every top-level box's bytes verbatim, except `mdat`
+/// boxes which are reduced to a size-rewritten header only (their payload
+/// is never read into memory). Sample payload bytes are instead fetched
+/// on demand via [`LoadedMedia::read_range`] from the kept-open file.
+pub struct LoadedMedia {
+    pub data: Vec<u8>,
+    pub file_len: u64,
+    file: RefCell<File>,
+}
+
+impl LoadedMedia {
+    pub fn read_range(&self, offset: u64, len: usize) -> R<Vec<u8>> {
+        let mut f = self.file.borrow_mut();
+        f.seek(SeekFrom::Start(offset)).map_err(io_e)?;
+        let mut buf = vec![0u8; len];
+        f.read_exact(&mut buf).map_err(io_e)?;
+        Ok(buf)
+    }
+}
+
+pub fn load_media(path: &str) -> R<LoadedMedia> {
+    let mut file = File::open(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            PErr::new(
+                "io_error",
+                "file_not_found",
+                format!("file not found: {}", path),
+            )
+        } else {
+            PErr::new("io_error", "io_error", format!("io error: {}", e))
+        }
+    })?;
+    let file_len = file
+        .metadata()
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                PErr::new(
+                    "io_error",
+                    "file_not_found",
+                    format!("file not found: {}", path),
+                )
+            } else {
+                PErr::new("io_error", "io_error", format!("io error: {}", e))
+            }
+        })?
+        .len();
+
+    if !probe_looks_like_mp4(&mut file, file_len)? {
+        return Ok(LoadedMedia {
+            data: Vec::new(),
+            file_len,
+            file: RefCell::new(file),
+        });
+    }
+
+    let mut data: Vec<u8> = Vec::new();
+    let mut pos: u64 = 0;
+    while pos + 8 <= file_len {
+        file.seek(SeekFrom::Start(pos)).map_err(io_e)?;
+        let mut hdr8 = [0u8; 8];
+        file.read_exact(&mut hdr8).map_err(io_e)?;
+        let size32 = u32::from_be_bytes([hdr8[0], hdr8[1], hdr8[2], hdr8[3]]);
+        let typ = [hdr8[4], hdr8[5], hdr8[6], hdr8[7]];
+
+        let (hdr, bs): (u64, u64) = if size32 == 1 {
+            if pos + 16 > file_len {
+                return Err(corrupt("truncated", "box64 header truncated"));
+            }
+            let mut ext = [0u8; 8];
+            file.read_exact(&mut ext).map_err(io_e)?;
+            let largesize = u64::from_be_bytes(ext);
+            (16, largesize)
+        } else if size32 == 0 {
+            (8, file_len - pos)
+        } else {
+            (8, size32 as u64)
+        };
+
+        if bs < hdr {
+            return Err(corrupt("invalid_header", "invalid box size"));
+        }
+        let box_end = pos + bs;
+        if box_end > file_len {
+            return Err(corrupt("truncated", "box runs past end of range"));
+        }
+
+        if &typ == b"mdat" {
+            if size32 == 1 {
+                data.extend_from_slice(&1u32.to_be_bytes());
+                data.extend_from_slice(&typ);
+                data.extend_from_slice(&16u64.to_be_bytes());
+            } else {
+                data.extend_from_slice(&8u32.to_be_bytes());
+                data.extend_from_slice(&typ);
+            }
+        } else {
+            file.seek(SeekFrom::Start(pos)).map_err(io_e)?;
+            let mut buf = vec![0u8; bs as usize];
+            file.read_exact(&mut buf).map_err(io_e)?;
+            data.extend_from_slice(&buf);
+        }
+
+        pos = box_end;
+    }
+
+    Ok(LoadedMedia {
+        data,
+        file_len,
+        file: RefCell::new(file),
+    })
+}
+
+fn probe_looks_like_mp4(file: &mut File, file_len: u64) -> R<bool> {
+    const KNOWN: [&[u8; 4]; 9] = [
+        b"ftyp", b"moov", b"mdat", b"free", b"skip", b"wide", b"pnot", b"uuid", b"meta",
+    ];
+
+    let mut pos: u64 = 0;
+    let mut count: u32 = 0;
+    while pos + 8 <= file_len && count < 8 {
+        file.seek(SeekFrom::Start(pos)).map_err(io_e)?;
+        let mut hdr8 = [0u8; 8];
+        file.read_exact(&mut hdr8).map_err(io_e)?;
+        let size32 = u32::from_be_bytes([hdr8[0], hdr8[1], hdr8[2], hdr8[3]]);
+        let typ = [hdr8[4], hdr8[5], hdr8[6], hdr8[7]];
+
+        if KNOWN.iter().any(|k| k.as_slice() == typ) {
+            return Ok(true);
+        }
+
+        let (hdr, bs): (u64, u64) = if size32 == 1 {
+            if pos + 16 > file_len {
+                return Ok(false);
+            }
+            let mut ext = [0u8; 8];
+            file.seek(SeekFrom::Start(pos + 8)).map_err(io_e)?;
+            file.read_exact(&mut ext).map_err(io_e)?;
+            let largesize = u64::from_be_bytes(ext);
+            (16, largesize)
+        } else if size32 == 0 {
+            break;
+        } else {
+            (8, size32 as u64)
+        };
+
+        if bs < hdr {
+            return Ok(false);
+        }
+
+        pos += bs;
+        count += 1;
+    }
+
+    Ok(false)
+}

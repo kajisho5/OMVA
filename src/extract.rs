@@ -4,7 +4,7 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use omva::{csv_escape, err_json, json_escape, parse_boxes, parse_boxes_full, xml_escape, BoxFull, BoxRec, PErr, R};
+use omva::{csv_escape, err_json, json_escape, load_media, parse_boxes, parse_boxes_full, xml_escape, BoxFull, BoxRec, LoadedMedia, PErr, R};
 
 #[path = "usage.rs"]
 mod usage;
@@ -812,7 +812,8 @@ fn read_time_fields(d: &[u8], body_start: usize) -> R<(u32, u64)> {
     }
 }
 
-fn parse_input(d: &[u8]) -> R<InputParsed> {
+fn parse_input(media: &LoadedMedia) -> R<InputParsed> {
+    let d: &[u8] = &media.data;
     if !looks_like_mp4(d) {
         return Err(unsupported());
     }
@@ -873,7 +874,7 @@ fn parse_input(d: &[u8]) -> R<InputParsed> {
 
         let sizes = read_stsz_sizes(d, stsz.body_start, stsz.end)?;
         let stsc_entries = read_stsc_entries(d, stsc.body_start, stsc.end)?;
-        let chunks = build_chunks(&sizes, &stsc_entries, &offsets, d.len() as u64)?;
+        let chunks = build_chunks(&sizes, &stsc_entries, &offsets, media.file_len)?;
 
         let mut codec_name = "unknown".to_string();
         let mut channels: Option<u32> = None;
@@ -1357,25 +1358,25 @@ fn select_track(parsed: &InputParsed, requested: Option<usize>) -> R<Selection> 
     })
 }
 
-fn digest_track_chunks(data: &[u8], chunks: &[Vec<(u64, u32)>]) -> String {
+fn digest_track_chunks(media: &LoadedMedia, chunks: &[Vec<(u64, u32)>]) -> R<String> {
     let mut digester = SampleDigester::new();
     for chunk in chunks {
         for &(off, size) in chunk {
-            let off = off as usize;
-            let size = size as usize;
-            digester.add_sample(&data[off..off + size]);
+            let sample = media.read_range(off, size as usize)?;
+            digester.add_sample(&sample);
         }
     }
     let (hex, _samples, _bytes) = digester.finish();
-    hex
+    Ok(hex)
 }
 
 fn build_output(
-    d: &[u8],
+    media: &LoadedMedia,
     parsed: &InputParsed,
     sel: &Selection,
     faststart: bool,
 ) -> R<(Vec<u8>, String)> {
+    let d: &[u8] = &media.data;
     let sel_meta = &parsed.track_metas[sel.track_index];
     let template = &parsed.templates[sel.track_index];
 
@@ -1389,9 +1390,9 @@ fn build_output(
         rel_offsets.push(start);
         sample_counts.push(chunk.len());
         for &(off, size) in chunk {
-            let sample = &d[off as usize..off as usize + size as usize];
-            digester.add_sample(sample);
-            mdat_payload.extend_from_slice(sample);
+            let sample = media.read_range(off, size as usize)?;
+            digester.add_sample(&sample);
+            mdat_payload.extend_from_slice(&sample);
         }
     }
 
@@ -2410,12 +2411,12 @@ fn run(args: &Args) -> R<String> {
         ));
     }
 
-    let data = fs::read(&args.input).map_err(|e| io_err(&e, &args.input))?;
-    let parsed = parse_input(&data)?;
+    let media = load_media(&args.input)?;
+    let parsed = parse_input(&media)?;
     let sel = select_track(&parsed, args.track)?;
 
-    let (out_bytes, out_digest) = build_output(&data, &parsed, &sel, args.faststart)?;
-    let in_digest = digest_track_chunks(&data, &parsed.track_metas[sel.track_index].chunks);
+    let (out_bytes, out_digest) = build_output(&media, &parsed, &sel, args.faststart)?;
+    let in_digest = digest_track_chunks(&media, &parsed.track_metas[sel.track_index].chunks)?;
 
     let temp_path = format!("{}.part", args.output);
     let _ = fs::remove_file(&temp_path);
@@ -2511,7 +2512,7 @@ fn run(args: &Args) -> R<String> {
         duration: selected_duration,
     }];
 
-    let input_size = data.len() as u64;
+    let input_size = media.file_len;
     let input_stream_count = input_doc_for_report.streams.len();
     let input_format_name = input_doc_for_report.format.format_name.clone();
     let input_duration = input_doc_for_report.format.duration;
