@@ -2448,3 +2448,45 @@ fn real_main() -> i32 {
         }
     }
 }
+
+#[cfg(test)]
+#[cfg(unix)]
+mod path_tests {
+    use super::find_probe_path;
+    use std::env;
+    use std::fs;
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn probe_path_never_consults_path_env() {
+        let dir = env::temp_dir().join(format!("omva_probe_test_{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let probe_path = dir.join("probe");
+
+        {
+            let mut f = fs::File::create(&probe_path).expect("create fake probe binary");
+            f.write_all(b"#!/bin/sh\nexit 0\n").expect("write fake probe binary");
+        }
+        let mut perms = fs::metadata(&probe_path)
+            .expect("stat fake probe binary")
+            .permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&probe_path, perms).expect("chmod fake probe binary");
+
+        let old_path = env::var("PATH").unwrap_or_default();
+        let new_path = format!("{}:{}", dir.display(), old_path);
+        env::set_var("PATH", &new_path);
+
+        let result = find_probe_path();
+
+        // Always restore, even though we assert below.
+        env::set_var("PATH", &old_path);
+        let _ = fs::remove_dir_all(&dir);
+
+        assert!(
+            result.is_none(),
+            "find_probe_path must only look next to the current exe, never PATH"
+        );
+    }
+}

@@ -602,6 +602,23 @@ fn true_peak_oversample(samples: &[f64], channels: usize, n_per_channel: usize) 
     max_abs
 }
 
+fn lra_from_shortterm(st_values: &[f64], l_abs: f64) -> Option<f64> {
+    let thr = l_abs - 20.0;
+    let mut gated: Vec<f64> = st_values
+        .iter()
+        .cloned()
+        .filter(|s| *s > -70.0 && *s > thr && s.is_finite())
+        .collect();
+    if gated.is_empty() {
+        None
+    } else {
+        gated.sort_by(|a, b| a.total_cmp(b));
+        let p10 = percentile(&gated, 10.0);
+        let p95 = percentile(&gated, 95.0);
+        Some(p95 - p10)
+    }
+}
+
 fn measure(samples: &[f64], channels: usize, sample_rate: u32) -> Measurement {
     if samples.is_empty() {
         return Measurement {
@@ -793,24 +810,7 @@ fn measure(samples: &[f64], channels: usize, sample_rate: u32) -> Measurement {
         }
     };
 
-    let lra = if let Some(l_abs) = l_abs_opt {
-        let thr = l_abs - 20.0;
-        let mut gated: Vec<f64> = st_values
-            .iter()
-            .cloned()
-            .filter(|s| *s > -70.0 && *s > thr && s.is_finite())
-            .collect();
-        if gated.is_empty() {
-            None
-        } else {
-            gated.sort_by(|a, b| a.total_cmp(b));
-            let p10 = percentile(&gated, 10.0);
-            let p95 = percentile(&gated, 95.0);
-            Some(p95 - p10)
-        }
-    } else {
-        None
-    };
+    let lra = l_abs_opt.and_then(|l_abs| lra_from_shortterm(&st_values, l_abs));
 
     let peak = samples.iter().fold(0.0f64, |a, &x| a.max(x.abs()));
     let sample_peak_dbfs = if peak > 0.0 {
@@ -1679,5 +1679,35 @@ fn real_main() -> i32 {
             rec.set_end(&e.category, Some(&e.code));
             1
         }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lra_handles_nan_and_infinite_without_panicking() {
+        let values = vec![
+            -20.0, -22.5, -18.3, -25.0, -30.0, -40.0,
+            f64::NAN, f64::INFINITY, f64::NEG_INFINITY,
+        ];
+        let l_abs = -24.0;
+
+        let result = lra_from_shortterm(&values, l_abs);
+
+        match result {
+            Some(v) => assert!(v.is_finite(), "expected finite LRA, got {}", v),
+            None => panic!("expected Some(finite) LRA from mixed sane/nonfinite values"),
+        }
+    }
+
+    #[test]
+    fn lra_all_nonfinite_returns_none() {
+        let values = vec![f64::NAN, f64::INFINITY, f64::NEG_INFINITY];
+        let l_abs = -24.0;
+
+        let result = lra_from_shortterm(&values, l_abs);
+
+        assert!(result.is_none(), "expected None when every value is non-finite");
     }
 }

@@ -242,3 +242,38 @@ pub fn parse_boxes_full(d: &[u8], start: usize, end: usize) -> R<Vec<BoxFull>> {
     }
     Ok(out)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oversize_box_is_corrupt_file_not_panic() {
+        // declared size = 100 (0x64), type = "free", but the slice we hand in
+        // is only 8 bytes long -> the box claims to extend past `end`.
+        let data: Vec<u8> = vec![0x00, 0x00, 0x00, 0x64, b'f', b'r', b'e', b'e'];
+
+        let result = parse_boxes(&data, 0, data.len());
+
+        match result {
+            Err(e) => assert_eq!(e.category, "corrupt_file"),
+            Ok(_) => panic!("expected corrupt_file error for oversize box, got Ok"),
+        }
+    }
+
+    #[test]
+    fn well_formed_small_box_parses_ok() {
+        // size = 8, type = "free", no payload -> exactly fills the 8-byte slice.
+        let data: Vec<u8> = vec![0x00, 0x00, 0x00, 0x08, b'f', b'r', b'e', b'e'];
+
+        let result = parse_boxes(&data, 0, data.len());
+
+        match result {
+            Ok(boxes) => assert_eq!(boxes.len(), 1),
+            Err(e) => panic!(
+                "expected Ok for well-formed box, got category={} code={}",
+                e.category, e.code
+            ),
+        }
+    }
+}

@@ -582,6 +582,59 @@ fn round6(num: i128, den: i128) -> (bool, String) {
     (neg && !is_zero, s)
 }
 
+
+fn select_keyframe(
+    raw_pts: &[i64],
+    keyframes: &[usize],
+    e_val: i64,
+    timescale: i64,
+    t_num: u128,
+    pow10k_i128: i128,
+) -> R<(i64, usize)> {
+    // compute p_i <= t for each keyframe via (raw_pts - e)*10^k <= t_num*timescale
+    let rhs: Option<i128> = {
+        let tn = t_num as i128;
+        let ts = timescale as i128;
+        tn.checked_mul(ts)
+    };
+
+    let mut best_le: Option<(i64, usize)> = None; // (num = raw-E, idx) max num
+    let mut best_min: Option<(i64, usize)> = None; // min num
+
+    for &ki in keyframes {
+        let numer = raw_pts[ki] - e_val; // i64, fits since both i64
+        // compare numer * 10^k <= t_num*timescale
+        let lhs: i128 = match (numer as i128).checked_mul(pow10k_i128) {
+            Some(v) => v,
+            None => return Err(invalid_arg("invalid_range", "time overflow")),
+        };
+        let le = match rhs {
+            Some(r) => lhs <= r,
+            None => true, // overflow -> t larger than every p_i
+        };
+        if le {
+            match best_le {
+                None => best_le = Some((numer, ki)),
+                Some((bn, bi)) => {
+                    if numer > bn || (numer == bn && ki < bi) {
+                        best_le = Some((numer, ki));
+                    }
+                }
+            }
+        }
+        match best_min {
+            None => best_min = Some((numer, ki)),
+            Some((bn, bi)) => {
+                if numer < bn || (numer == bn && ki < bi) {
+                    best_min = Some((numer, ki));
+                }
+            }
+        }
+    }
+
+    Ok(best_le.or(best_min).unwrap())
+}
+
 fn run() -> R<String> {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     let args = match parse_args(&raw_args) {
@@ -726,50 +779,9 @@ fn run() -> R<String> {
     let timescale = ti.timescale as i64;
     let e_val = ti.e;
 
-    // compute p_i <= t for each keyframe via (raw_pts - e)*10^k <= t_num*timescale
-    let rhs: Option<i128> = {
-        let tn = t_num as i128;
-        let ts = timescale as i128;
-        tn.checked_mul(ts)
-    };
-
-    let mut best_le: Option<(i64, usize)> = None; // (num = raw-E, idx) max num
-    let mut best_min: Option<(i64, usize)> = None; // min num
-
     let pow10k_i128 = pow10k as i128;
-
-    for &ki in &keyframes {
-        let numer = raw_pts[ki] - e_val; // i64, fits since both i64
-        // compare numer * 10^k <= t_num*timescale
-        let lhs: i128 = match (numer as i128).checked_mul(pow10k_i128) {
-            Some(v) => v,
-            None => return Err(invalid_arg("invalid_range", "time overflow")),
-        };
-        let le = match rhs {
-            Some(r) => lhs <= r,
-            None => true, // overflow -> t larger than every p_i
-        };
-        if le {
-            match best_le {
-                None => best_le = Some((numer, ki)),
-                Some((bn, bi)) => {
-                    if numer > bn || (numer == bn && ki < bi) {
-                        best_le = Some((numer, ki));
-                    }
-                }
-            }
-        }
-        match best_min {
-            None => best_min = Some((numer, ki)),
-            Some((bn, bi)) => {
-                if numer < bn || (numer == bn && ki < bi) {
-                    best_min = Some((numer, ki));
-                }
-            }
-        }
-    }
-
-    let (sel_numer, sel_idx) = best_le.or(best_min).unwrap();
+    let (sel_numer, sel_idx) =
+        select_keyframe(&raw_pts, &keyframes, e_val, timescale, t_num, pow10k_i128)?;
 
     // locate sample
     let loc = locate_sample(&ti, sel_idx)?;
@@ -1189,4 +1201,68 @@ fn real_main() -> i32 {
 
 fn main() {
     std::process::exit(real_main());
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::h264::{decode, AccessUnitIn, Config};
+
+    #[test]
+    fn select_keyframe_normal_case_selects_expected_index() {
+        let raw_pts: Vec<i64> = vec![0, 90000, 180000];
+        let keyframes: Vec<usize> = vec![0, 1, 2];
+
+        let result = select_keyframe(&raw_pts, &keyframes, 0, 90000, 1u128, 1i128);
+
+        match result {
+            Ok((_, idx)) => assert_eq!(idx, 1),
+            Err(e) => panic!("expected Ok, got category={} code={}", e.category, e.code),
+        }
+    }
+
+    #[test]
+    fn select_keyframe_overflow_is_structured_error_not_panic() {
+        let raw_pts: Vec<i64> = vec![9_000_000_000_000_000_000];
+        let keyframes: Vec<usize> = vec![0];
+        let pow10k_i128: i128 = 10i128.pow(20);
+
+        let result = select_keyframe(&raw_pts, &keyframes, 0, 90000, 1u128, pow10k_i128);
+
+        match result {
+            Err(e) => assert_eq!(e.category, "invalid_argument"),
+            Ok(v) => panic!("expected overflow to be a structured error, got Ok({:?})", v),
+        }
+    }
+
+    #[test]
+    fn h264_non_idr_nal_is_rejected() {
+        const SPS: [u8; 25] = [
+            0x67, 0x64, 0x00, 0x1e, 0xac, 0xd9, 0x40, 0xa0, 0x3d, 0xb0, 0x11, 0x00, 0x00, 0x03,
+            0x00, 0x01, 0x00, 0x00, 0x03, 0x00, 0x3c, 0x0f, 0x16, 0x2d, 0x96,
+        ];
+        const PPS: [u8; 6] = [0x68, 0xeb, 0xe3, 0xcb, 0x22, 0xc0];
+        let non_idr_nal: [u8; 2] = [0x41, 0xE0];
+
+        let mut au_data = Vec::new();
+        au_data.extend_from_slice(&(non_idr_nal.len() as u32).to_be_bytes());
+        au_data.extend_from_slice(&non_idr_nal);
+
+        let config = Config {
+            sps: vec![SPS.to_vec()],
+            pps: vec![PPS.to_vec()],
+            nal_length_size: 4,
+        };
+        let au = AccessUnitIn {
+            data: au_data,
+            pts: 0,
+            dts: 0,
+        };
+
+        let result = decode("h264", &config, &[au], 90000, None);
+
+        match result {
+            Err(e) => assert_eq!(e.code, "inter_frame_not_supported"),
+            Ok(_) => panic!("expected inter_frame_not_supported error"),
+        }
+    }
 }
