@@ -1,7 +1,7 @@
 
 use std::env;
 use std::fs;
-use omva::{csv_escape, err_json, json_escape, parse_boxes, xml_escape, BoxRec, PErr, R};
+use omva::{csv_escape, err_json, json_escape, load_media, parse_boxes, xml_escape, BoxRec, PErr, R};
 
 #[path = "usage.rs"]
 mod usage;
@@ -35,12 +35,10 @@ fn io_err(e: &std::io::Error, path: &str) -> PErr {
     }
 }
 
-fn read_input(path: &str) -> R<Vec<u8>> {
-    // probe spec §2.4: the input must be a regular file. The file type is checked from
-    // metadata taken before any read, so a FIFO/device/socket/directory is rejected
-    // without reading (reading one could block forever). The byte length to read is
-    // fixed from that same metadata; bytes appended afterwards are not part of the input.
-    use std::io::Read as _;
+/// probe spec §2.4: the input must be a regular file. The file type is checked from
+/// metadata taken before any read, so a FIFO/device/socket/directory is rejected
+/// without reading (reading one could block forever).
+fn check_regular(path: &str) -> R<fs::Metadata> {
     let meta = fs::metadata(path).map_err(|e| io_err(&e, path))?;
     if !meta.file_type().is_file() {
         return Err(PErr::new(
@@ -49,6 +47,14 @@ fn read_input(path: &str) -> R<Vec<u8>> {
             format!("not a regular file: {}", path),
         ));
     }
+    Ok(meta)
+}
+
+fn read_input(path: &str) -> R<Vec<u8>> {
+    // The byte length to read is fixed from the metadata taken in `check_regular`;
+    // bytes appended afterwards are not part of the input.
+    use std::io::Read as _;
+    let meta = check_regular(path)?;
     let len = meta.len() as usize;
     let mut buf: Vec<u8> = Vec::new();
     buf.try_reserve_exact(len).map_err(|_| {
@@ -64,6 +70,83 @@ fn read_input(path: &str) -> R<Vec<u8>> {
     Ok(buf)
 }
 
+// ===================== Streaming MP4 detection =====================
+//
+// Mirrors `detect_format`'s precedence (RIFF/WAVE and "ID3" magic win over the
+// mp4 box-header sniff) and `looks_like_mp4`'s algorithm exactly, but reads
+// only a handful of small box headers from the file instead of loading the
+// whole thing. This lets MP4 input go straight to `omva::load_media` (which
+// never materializes `mdat` payload bytes) while every other format keeps
+// using the full in-memory `read_input` + parser path unchanged.
+
+fn file_looks_like_mp4(file: &mut fs::File, file_len: u64, path: &str) -> R<bool> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    const KNOWN: [&[u8; 4]; 9] = [
+        b"ftyp", b"moov", b"mdat", b"free", b"skip", b"wide", b"pnot", b"uuid", b"meta",
+    ];
+
+    let mut pos: u64 = 0;
+    let mut count: u32 = 0;
+    while pos + 8 <= file_len && count < 8 {
+        file.seek(SeekFrom::Start(pos)).map_err(|e| io_err(&e, path))?;
+        let mut hdr8 = [0u8; 8];
+        file.read_exact(&mut hdr8).map_err(|e| io_err(&e, path))?;
+        let size32 = u32::from_be_bytes([hdr8[0], hdr8[1], hdr8[2], hdr8[3]]);
+        let typ = [hdr8[4], hdr8[5], hdr8[6], hdr8[7]];
+
+        if KNOWN.iter().any(|k| k.as_slice() == typ) {
+            return Ok(true);
+        }
+
+        let (hdr, bs): (u64, u64) = if size32 == 1 {
+            if pos + 16 > file_len {
+                return Ok(false);
+            }
+            file.seek(SeekFrom::Start(pos + 8)).map_err(|e| io_err(&e, path))?;
+            let mut ext = [0u8; 8];
+            file.read_exact(&mut ext).map_err(|e| io_err(&e, path))?;
+            (16, u64::from_be_bytes(ext))
+        } else if size32 == 0 {
+            break;
+        } else {
+            (8, size32 as u64)
+        };
+
+        if bs < hdr {
+            return Ok(false);
+        }
+        pos += bs;
+        count += 1;
+    }
+
+    Ok(false)
+}
+
+fn sniff_is_mp4(path: &str, file_len: u64) -> R<bool> {
+    use std::io::Read as _;
+    let mut file = fs::File::open(path).map_err(|e| io_err(&e, path))?;
+
+    let mut head = [0u8; 12];
+    let mut read_len = 0usize;
+    while read_len < head.len() {
+        let n = file
+            .read(&mut head[read_len..])
+            .map_err(|e| io_err(&e, path))?;
+        if n == 0 {
+            break;
+        }
+        read_len += n;
+    }
+
+    if read_len >= 12 && &head[0..4] == b"RIFF" && &head[8..12] == b"WAVE" {
+        return Ok(false);
+    }
+    if read_len >= 3 && &head[0..3] == b"ID3" {
+        return Ok(false);
+    }
+
+    file_looks_like_mp4(&mut file, file_len, path)
+}
 
 // ===================== Data model =====================
 
@@ -272,6 +355,15 @@ fn render_csv(streams: &[Stream], fmt: &FormatInfo) -> String {
     );
     out.push('\n');
     out
+}
+
+fn render_all(format: &str, streams: &[Stream], fi: &FormatInfo) -> String {
+    match format {
+        "json" => render_json(streams, fi),
+        "xml" => render_xml(streams, fi),
+        "csv" => render_csv(streams, fi),
+        _ => unreachable!(),
+    }
 }
 
 // ===================== Binary read helpers =====================
@@ -611,7 +703,7 @@ fn looks_like_mp4(data: &[u8]) -> bool {
     false
 }
 
-fn parse_mp4(d: &[u8]) -> R<(Vec<Stream>, FormatInfo)> {
+fn parse_mp4(d: &[u8], file_len: u64) -> R<(Vec<Stream>, FormatInfo)> {
     let top = parse_boxes(d, 0, d.len())?;
     let moov =
         find_box(&top, b"moov").ok_or_else(|| corrupt("missing_required_box", "moov box not found"))?;
@@ -799,7 +891,7 @@ fn parse_mp4(d: &[u8]) -> R<(Vec<Stream>, FormatInfo)> {
         }
     }
 
-    let size = d.len() as u64;
+    let size = file_len;
     let fmt_bit_rate = format_duration.and_then(|dur| {
         if dur > 0.0 {
             Some(((size as f64 * 8.0) / dur).round() as i64)
@@ -1283,21 +1375,29 @@ fn parse_args(args: &[String]) -> Option<(String, String)> {
 }
 
 fn process(path: &str, format: &str) -> R<String> {
+    // probe spec §2.4: metadata-only regular-file check up front, matching
+    // `read_input`'s error shape exactly, before any streaming or reading.
+    let meta = check_regular(path)?;
+    let file_len = meta.len();
+
+    // MP4 input streams through `load_media` (never materializes mdat
+    // payload bytes). Everything else falls back to the full in-memory
+    // read + existing parsers, unchanged.
+    if sniff_is_mp4(path, file_len)? {
+        let media = load_media(path)?;
+        let (streams, fi) = parse_mp4(&media.data, media.file_len)?;
+        return Ok(render_all(format, &streams, &fi));
+    }
+
     let data = read_input(path)?;
     let kind = detect_format(&data).ok_or_else(unsupported)?;
     let (streams, fi) = match kind {
-        "mp4" => parse_mp4(&data)?,
+        "mp4" => parse_mp4(&data, data.len() as u64)?,
         "mp3" => parse_mp3(&data)?,
         "wav" => parse_wav(&data)?,
         _ => return Err(unsupported()),
     };
-    let out = match format {
-        "json" => render_json(&streams, &fi),
-        "xml" => render_xml(&streams, &fi),
-        "csv" => render_csv(&streams, &fi),
-        _ => unreachable!(),
-    };
-    Ok(out)
+    Ok(render_all(format, &streams, &fi))
 }
 
 fn main() {
