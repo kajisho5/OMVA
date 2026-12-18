@@ -183,10 +183,45 @@ impl<'a> BitReader<'a> {
         Ok(v as u32)
     }
 
+    /// The next 32 bits without consuming them, zero-filled past the
+    /// end of the data.
+    #[inline]
+    pub fn peek32(&self) -> u32 {
+        let i = self.pos >> 3;
+        let w = match self.data.get(i..i + 8) {
+            Some(b) => u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
+            None => {
+                let mut b = [0u8; 8];
+                if i < self.data.len() {
+                    let n = self.data.len() - i;
+                    b[..n].copy_from_slice(&self.data[i..]);
+                }
+                u64::from_be_bytes(b)
+            }
+        };
+        ((w << (self.pos & 7)) >> 32) as u32
+    }
+
+    /// Consume `n` bits that the caller has checked to be available.
+    #[inline]
+    pub fn skip(&mut self, n: u32) {
+        self.pos += n as usize;
+    }
+
     pub fn bits(&mut self, n: u32) -> R<u32> {
         if n > 32 {
             return Err(invalid_bitstream("bit read width too large"));
         }
+        if n == 0 {
+            return Ok(0);
+        }
+        if n as usize <= self.bits_remaining() {
+            let v = self.peek32() >> (32 - n);
+            self.pos += n as usize;
+            return Ok(v);
+        }
+        // Not enough data: read bit by bit so the failure is reported
+        // exactly where the data ends.
         let mut v: u32 = 0;
         for _ in 0..n {
             v = (v << 1) | self.bit()?;
@@ -199,6 +234,15 @@ impl<'a> BitReader<'a> {
     }
 
     pub fn ue(&mut self) -> R<u32> {
+        // Codes of up to 31 bits that lie wholly inside the data are
+        // read from one 32-bit window; anything else takes the
+        // bit-by-bit path below, which also reports the errors.
+        let w = self.peek32();
+        let lz = w.leading_zeros();
+        if lz <= 15 && (2 * lz + 1) as usize <= self.bits_remaining() {
+            self.pos += (2 * lz + 1) as usize;
+            return Ok((w >> (31 - 2 * lz)) - 1);
+        }
         let mut leading_zeros: u32 = 0;
         loop {
             let b = self.bit()?;
@@ -2011,7 +2055,7 @@ fn decode_skip_mb(dec: &mut Decoder, mb_addr: usize) -> R<()> {
     inter::derive_motion(dec, mb_addr, &im)?;
     dec.pic.mbs[mb_addr].present = true;
     dec.prev_mb_qp_delta_nonzero = false;
-    pred::reconstruct_mb(dec, mb_addr, &pred::MbCoeffs::default())
+    pred::reconstruct_mb(dec, mb_addr, &pred::MbCoeffs::ZERO)
 }
 
 fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {

@@ -13,16 +13,22 @@ pub struct MbCoeffs {
     pub chroma: [[i32; 16]; 8],
 }
 
+impl MbCoeffs {
+    /// A macroblock without residual, for callers that only need a
+    /// reference (skipped macroblocks).
+    pub const ZERO: MbCoeffs = MbCoeffs {
+        luma_dc: [0; 16],
+        has_luma_dc: false,
+        luma: [[0; 16]; 16],
+        luma8: [[0; 64]; 4],
+        chroma_dc: [[0; 4]; 2],
+        chroma: [[0; 16]; 8],
+    };
+}
+
 impl Default for MbCoeffs {
     fn default() -> Self {
-        MbCoeffs {
-            luma_dc: [0; 16],
-            has_luma_dc: false,
-            luma: [[0; 16]; 16],
-            luma8: [[0; 64]; 4],
-            chroma_dc: [[0; 4]; 2],
-            chroma: [[0; 16]; 8],
-        }
+        MbCoeffs::ZERO
     }
 }
 
@@ -66,6 +72,26 @@ fn write_plane(dec: &mut Decoder, plane: u8, ax: i32, ay: i32, v: u8) {
     if idx < buf.len() {
         buf[idx] = v;
     }
+}
+
+/// Add an N x N residual block to the samples already in a plane, with
+/// the top-left sample at (x, y). The block lies inside the plane.
+#[inline]
+fn add_residual<const N: usize>(plane: &mut [u8], w: usize, x: usize, y: usize, res: &[i32]) {
+    for (r, line) in res.chunks_exact(N).take(N).enumerate() {
+        let start = (y + r) * w + x;
+        let row = &mut plane[start..start + N];
+        for (d, &v) in row.iter_mut().zip(line) {
+            *d = clip255(*d as i32 + v);
+        }
+    }
+}
+
+/// True when every coefficient of a block is zero. Such a block scales
+/// and transforms to an all-zero residual, so it can be left out.
+#[inline]
+fn all_zero(c: &[i32]) -> bool {
+    c.iter().all(|&v| v == 0)
 }
 
 // Generic neighbour sampler. ox,oy: pixel origin of current macroblock in `plane`.
@@ -451,6 +477,8 @@ pub fn reconstruct_mb(dec: &mut Decoder, mb_addr: usize, coeffs: &MbCoeffs) -> R
                 return Ok(());
             }
             recon_inter_luma(dec, mb_addr, mbx, mby, qp, coeffs);
+            recon_inter_chroma(dec, mbx, mby, qpc_cb, qpc_cr, coeffs);
+            return Ok(());
         }
     }
 
@@ -900,43 +928,62 @@ fn recon_i8x8(
 /// picture; the residual is added on top. Inter blocks use the inter
 /// scaling lists and have no separate luma DC transform.
 fn recon_inter_luma(dec: &mut Decoder, mb_addr: usize, mbx: i32, mby: i32, qp: i32, coeffs: &MbCoeffs) {
-    let ox = mbx * 16;
-    let oy = mby * 16;
+    let ox = mbx as usize * 16;
+    let oy = mby as usize * 16;
+    let w = dec.pic.luma_w;
     let cbp = dec.pic.mbs[mb_addr].cbp;
     if dec.pic.mbs[mb_addr].use_8x8 {
         let list = dec.scaling.l8[1];
         for q in 0..4usize {
-            if cbp & (1 << q) == 0 {
+            if cbp & (1 << q) == 0 || all_zero(&coeffs.luma8[q]) {
                 continue;
             }
-            let bx = (q % 2) as i32 * 8;
-            let by = (q / 2) as i32 * 8;
+            let bx = (q % 2) * 8;
+            let by = (q / 2) * 8;
             let d = dequant8x8(&coeffs.luma8[q], &list, qp);
             let res = idct8x8(&d);
-            for y in 0..8i32 {
-                for x in 0..8i32 {
-                    let p = read_plane(dec, 0, ox + bx + x, oy + by + y).unwrap_or(0) as i32;
-                    write_plane(dec, 0, ox + bx + x, oy + by + y, clip255(p + res[(y * 8 + x) as usize]));
-                }
-            }
+            add_residual::<8>(&mut dec.pic.luma, w, ox + bx, oy + by, &res);
         }
     } else {
         let list = dec.scaling.l4[3];
         for b in 0..16usize {
             let q = (b / 8) * 2 + (b % 4) / 2;
-            if cbp & (1 << q) == 0 {
+            if cbp & (1 << q) == 0 || all_zero(&coeffs.luma[b]) {
                 continue;
             }
-            let bx = (b % 4) as i32 * 4;
-            let by = (b / 4) as i32 * 4;
+            let bx = (b % 4) * 4;
+            let by = (b / 4) * 4;
             let d = dequant4x4(&coeffs.luma[b], &list, qp);
             let res = idct4x4(&d);
-            for y in 0..4i32 {
-                for x in 0..4i32 {
-                    let p = read_plane(dec, 0, ox + bx + x, oy + by + y).unwrap_or(0) as i32;
-                    write_plane(dec, 0, ox + bx + x, oy + by + y, clip255(p + res[(y * 4 + x) as usize]));
-                }
+            add_residual::<4>(&mut dec.pic.luma, w, ox + bx, oy + by, &res);
+        }
+    }
+}
+
+/// Chroma residual of an inter macroblock: the prediction samples are
+/// already in the picture and no neighbouring sample is needed.
+fn recon_inter_chroma(dec: &mut Decoder, mbx: i32, mby: i32, qp_cb: i32, qp_cr: i32, coeffs: &MbCoeffs) {
+    let cox = mbx as usize * 8;
+    let coy = mby as usize * 8;
+    let cw = dec.pic.luma_w / 2;
+    for c in 0..2usize {
+        if all_zero(&coeffs.chroma_dc[c]) && coeffs.chroma[c * 4..c * 4 + 4].iter().all(|b| all_zero(b)) {
+            continue;
+        }
+        let qp_c = if c == 0 { qp_cb } else { qp_cr };
+        // Scaling lists 4/5 are Inter Cb/Cr.
+        let list = dec.scaling.l4[4 + c];
+        let hraw = hadamard2x2(coeffs.chroma_dc[c]);
+        let ls00c = tables::LEVEL_SCALE_4X4[(qp_c % 6) as usize][0] as i64;
+        let plane = if c == 0 { &mut dec.pic.cb } else { &mut dec.pic.cr };
+        for b in 0..4usize {
+            let mut d = dequant4x4(&coeffs.chroma[c * 4 + b], &list, qp_c);
+            d[0] = dequant_shift_chroma_dc(hraw[b] as i64 * list[0] as i64 * ls00c, qp_c);
+            if all_zero(&d) {
+                continue;
             }
+            let res = idct4x4(&d);
+            add_residual::<4>(plane, cw, cox + (b % 2) * 4, coy + (b / 2) * 4, &res);
         }
     }
 }
