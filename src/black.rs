@@ -4,6 +4,8 @@
 #[path = "usage.rs"] mod usage;
 #[path = "h264.rs"] mod h264;
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 pub struct PErr { pub code: String, pub category: String, pub message: String }
 pub type R<T> = Result<T, PErr>;
 
@@ -729,26 +731,202 @@ fn is_black_picture(black_pixels: u64, r: &Dec, pixels: u128) -> bool {
 
 /// First count: each luma value of the display region is compared with T.
 fn count_direct(y: &[u8], stride: usize, w: usize, h: usize, t: u32) -> u64 {
+    if t >= 255 {
+        return (w as u64) * (h as u64); // every 8-bit value is <= T
+    }
+    let t = t as u8;
     let mut n = 0u64;
     for row in 0..h {
-        for &v in &y[row * stride..row * stride + w] {
-            if (v as u32) <= t { n += 1; }
-        }
+        let line = &y[row * stride..row * stride + w];
+        n += line.iter().filter(|&&v| v <= t).count() as u64;
     }
     n
 }
 
 /// Second count: a 256-bin histogram, then the sum of the bins 0 to T.
 /// Returns (that sum, the sum of all bins).
+///
+/// The histogram is gathered in four partial tables, one for each of four
+/// neighbouring samples, so that equal neighbours do not wait for one
+/// another's bin; the tables are added up before they can overflow.
 fn count_histogram(y: &[u8], stride: usize, w: usize, h: usize, t: u32) -> (u64, u64) {
     let mut hist = [0u64; 256];
+    let mut part = [[0u32; 256]; 4];
+    let mut pending = 0u64; // samples in the partial tables
     for row in 0..h {
-        for &v in &y[row * stride..row * stride + w] {
-            hist[v as usize] += 1;
+        if pending + (w as u64) > u32::MAX as u64 {
+            fold_partial_tables(&mut hist, &mut part);
+            pending = 0;
+        }
+        pending += w as u64;
+        let line = &y[row * stride..row * stride + w];
+        let mut fours = line.chunks_exact(4);
+        for q in &mut fours {
+            part[0][q[0] as usize] += 1;
+            part[1][q[1] as usize] += 1;
+            part[2][q[2] as usize] += 1;
+            part[3][q[3] as usize] += 1;
+        }
+        for &v in fours.remainder() {
+            part[0][v as usize] += 1;
         }
     }
+    fold_partial_tables(&mut hist, &mut part);
     let upto = (t as usize).min(255);
     (hist[..=upto].iter().sum(), hist.iter().sum())
+}
+
+fn fold_partial_tables(hist: &mut [u64; 256], part: &mut [[u32; 256]; 4]) {
+    for table in part.iter_mut() {
+        for (bin, n) in hist.iter_mut().zip(table.iter_mut()) {
+            *bin += *n as u64;
+            *n = 0;
+        }
+    }
+}
+
+// ---------- worker threads (§4.3) ----------
+
+/// Runs `job(i)` for every i in 0..n on up to `workers` threads, the
+/// calling thread included, and returns the results by index.
+///
+/// When `ends(&result)` holds for a result, the jobs after it need not run
+/// and may be left as None; every job before it still runs to its end. A
+/// helper thread that cannot be started is not an error: the others do its
+/// work.
+fn run_side_by_side<T, J, E>(n: usize, workers: usize, job: J, ends: E) -> Vec<Option<T>>
+where
+    T: Send,
+    J: Fn(usize) -> T + Sync,
+    E: Fn(&T) -> bool + Sync,
+{
+    let next = AtomicUsize::new(0);
+    let first_end = AtomicUsize::new(usize::MAX);
+    let run = || -> Vec<(usize, T)> {
+        let mut done = Vec::new();
+        loop {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            if i >= n || first_end.load(Ordering::Relaxed) < i {
+                break;
+            }
+            let result = job(i);
+            if ends(&result) {
+                first_end.fetch_min(i, Ordering::Relaxed);
+            }
+            done.push((i, result));
+        }
+        done
+    };
+
+    let mut results: Vec<Option<T>> = Vec::new();
+    results.resize_with(n, || None);
+    let helpers = workers.min(n).saturating_sub(1);
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for _ in 0..helpers {
+            // The stack size a main thread usually has, so that a helper can
+            // decode whatever the calling thread can.
+            if let Ok(h) = std::thread::Builder::new().stack_size(8 << 20).spawn_scoped(scope, &run) {
+                handles.push(h);
+            }
+        }
+        for (i, result) in run() {
+            results[i] = Some(result);
+        }
+        for h in handles {
+            match h.join() {
+                Ok(list) => {
+                    for (i, result) in list {
+                        results[i] = Some(result);
+                    }
+                }
+                Err(payload) => std::panic::resume_unwind(payload),
+            }
+        }
+    });
+    results
+}
+
+/// (width, height, full_range) of a decoded picture.
+type Picture = (u32, u32, bool);
+
+/// The two counts of one picture: (first count, second count, whether the
+/// histogram summed to W x H).
+type Counts = (u64, u64, bool);
+
+/// What processing one request (§4.2) gave.
+struct RequestOutcome {
+    /// The first frame of the response, once it has passed its own checks.
+    /// The caller compares it with the first frame of the track.
+    first_picture: Option<Picture>,
+    /// The backend id and the counts by source index, or the first error.
+    result: R<(String, Vec<Counts>)>,
+}
+
+/// Checks a response (§4.2) frame by frame in the order the backend
+/// returned it, then counts the black pixels of its pictures (§7) on up to
+/// `count_workers` threads. Returns the counts by source index.
+fn examine_response(
+    frames: &[h264::DecodedFrame],
+    expected: usize,
+    pixel: &Dec,
+    count_workers: usize,
+    first_picture: &mut Option<Picture>,
+) -> R<Vec<Counts>> {
+    if frames.len() != expected {
+        return Err(verify_failed("mismatch", "backend did not return one frame per access unit"));
+    }
+    let mut seen = vec![false; expected];
+    for f in frames {
+        let si = f.source_index as usize;
+        if si >= seen.len() || seen[si] {
+            return Err(verify_failed("mismatch", "backend returned an unexpected source index"));
+        }
+        seen[si] = true;
+        let (w, h) = (f.width as usize, f.height as usize);
+        let y = &f.planes[0];
+        let stride = y.stride as usize;
+        let fits = w > 0 && h > 0 && stride >= w
+            && stride.checked_mul(h).map_or(false, |need| y.data.len() >= need);
+        if !fits {
+            return Err(verify_failed("mismatch", "backend returned a luma plane smaller than the picture"));
+        }
+        let this: Picture = (f.width, f.height, f.color.full_range);
+        match *first_picture {
+            None => *first_picture = Some(this),
+            Some(p) if p != this => {
+                return Err(unsupported("unsupported_format", "picture size or range changes within the track"));
+            }
+            _ => {}
+        }
+    }
+    let threshold = match *first_picture {
+        Some((_, _, full_range)) => luma_threshold(pixel, full_range),
+        None => return Err(verify_failed("mismatch", "no picture was decoded")),
+    };
+
+    let counted = run_side_by_side(
+        frames.len(),
+        count_workers,
+        |k| -> Counts {
+            let f = &frames[k];
+            let (w, h) = (f.width as usize, f.height as usize);
+            let y = &f.planes[0];
+            let stride = y.stride as usize;
+            let direct = count_direct(&y.data, stride, w, h, threshold);
+            let (upto, total) = count_histogram(&y.data, stride, w, h, threshold);
+            (direct, upto, total == (w as u64) * (h as u64))
+        },
+        |_| false,
+    );
+    let mut counts: Vec<Counts> = vec![(0, 0, false); expected];
+    for (f, c) in frames.iter().zip(counted) {
+        match c {
+            Some(c) => counts[f.source_index as usize] = c,
+            None => return Err(verify_failed("mismatch", "a picture was not counted")),
+        }
+    }
+    Ok(counts)
 }
 
 /// First scan (§5.3 as written): a state machine over the pictures in
@@ -999,6 +1177,13 @@ impl Report {
 
 /// Steps 4 to 9 of §2.4 on the bytes of the input file.
 fn analyze(data: &[u8], args: &Args) -> R<Report> {
+    let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    analyze_with_workers(data, args, workers)
+}
+
+/// `analyze` with an explicit number of worker threads (§4.3). The report
+/// and the error returned do not depend on `workers` (§2.5).
+fn analyze_with_workers(data: &[u8], args: &Args, workers: usize) -> R<Report> {
     // Container parsing and track selection (§3.1).
     let top_boxes = iter_boxes(data, 0, data.len())?;
     let allowed: &[&[u8; 4]] = &[b"ftyp", b"moov", b"mdat", b"free", b"skip", b"wide", b"pnot", b"uuid", b"meta"];
@@ -1061,55 +1246,55 @@ fn analyze(data: &[u8], args: &Args) -> R<Report> {
     }
     starts.push(n);
 
-    // Decoding, request by request (§4.2), and the two pixel counts (§7).
-    let mut backend_id = String::new();
-    let mut picture: Option<(u32, u32, bool)> = None; // width, height, full_range
-    let mut threshold = 0u32;
-    let mut count_a: Vec<u64> = vec![0; n];
-    let mut count_b: Vec<u64> = vec![0; n];
-    let mut histograms_complete = true;
-    let mut examined = 0usize;
-    for r in 0..starts.len() - 1 {
+    // The requests are processed side by side (§4.3): decoding (§4.2) and
+    // the two pixel counts (§7). The outcomes are then taken in sample
+    // order, so that the first error is the one a serial run would meet.
+    let requests = starts.len() - 1;
+    let workers = workers.max(1);
+    let count_workers = (workers / requests.min(workers)).max(1);
+    let process = |r: usize| -> RequestOutcome {
         let (first, end) = (starts[r], starts[r + 1]);
         let aus: Vec<h264::AccessUnitIn> = (first..end)
             .map(|i| h264::AccessUnitIn { data: sample(i).to_vec(), pts: times.raw_pts[i], dts: times.dts[i] })
             .collect();
-        let (id, frames) = h264::decode("h264", &config, &aus, ti.timescale, None)?;
-        if r == 0 { backend_id = id; }
-        if frames.len() != aus.len() {
-            return Err(verify_failed("mismatch", "backend did not return one frame per access unit"));
-        }
-        let mut seen = vec![false; aus.len()];
-        for f in &frames {
-            let si = f.source_index as usize;
-            if si >= seen.len() || seen[si] {
-                return Err(verify_failed("mismatch", "backend returned an unexpected source index"));
-            }
-            seen[si] = true;
-            let (w, h) = (f.width as usize, f.height as usize);
-            let y = &f.planes[0];
-            let stride = y.stride as usize;
-            let fits = w > 0 && h > 0 && stride >= w
-                && stride.checked_mul(h).map_or(false, |need| y.data.len() >= need);
-            if !fits {
-                return Err(verify_failed("mismatch", "backend returned a luma plane smaller than the picture"));
-            }
-            let this = (f.width, f.height, f.color.full_range);
+        let mut first_picture = None;
+        let result = h264::decode_with_workers("h264", &config, &aus, ti.timescale, None, 1).and_then(|(id, frames)| {
+            let counts = examine_response(&frames, aus.len(), &args.pixel, count_workers, &mut first_picture)?;
+            Ok((id, counts))
+        });
+        RequestOutcome { first_picture, result }
+    };
+    let outcomes = run_side_by_side(requests, workers, process, |o| o.result.is_err());
+
+    let mut backend_id = String::new();
+    let mut picture: Option<Picture> = None;
+    let mut count_a: Vec<u64> = vec![0; n];
+    let mut count_b: Vec<u64> = vec![0; n];
+    let mut histograms_complete = true;
+    let mut examined = 0usize;
+    for (r, outcome) in outcomes.into_iter().enumerate() {
+        let outcome = match outcome {
+            Some(o) => o,
+            // Only requests after a failed one are left unprocessed, and
+            // the failed one has already returned below.
+            None => return Err(verify_failed("mismatch", "a request was not processed")),
+        };
+        if let Some(this) = outcome.first_picture {
             match picture {
-                None => {
-                    picture = Some(this);
-                    threshold = luma_threshold(&args.pixel, f.color.full_range);
-                }
+                None => picture = Some(this),
                 Some(p) if p != this => {
                     return Err(unsupported("unsupported_format", "picture size or range changes within the track"));
                 }
                 _ => {}
             }
-            let i = first + si;
-            count_a[i] = count_direct(&y.data, stride, w, h, threshold);
-            let (upto, total) = count_histogram(&y.data, stride, w, h, threshold);
+        }
+        let (id, counts) = outcome.result?;
+        if r == 0 { backend_id = id; }
+        for (si, (direct, upto, complete)) in counts.into_iter().enumerate() {
+            let i = starts[r] + si;
+            count_a[i] = direct;
             count_b[i] = upto;
-            if total != (w as u64) * (h as u64) { histograms_complete = false; }
+            if !complete { histograms_complete = false; }
             examined += 1;
         }
     }
@@ -1145,7 +1330,7 @@ fn analyze(data: &[u8], args: &Args) -> R<Report> {
         pixel: args.pixel,
         ratio: args.ratio,
         min_dur: args.min_dur,
-        luma_threshold: threshold,
+        luma_threshold: luma_threshold(&args.pixel, full_range),
         min_black_pixels: min_black_pixels(&args.ratio, pixels),
         segments,
         checks: Vec::new(),
@@ -1741,6 +1926,59 @@ mod tests {
     }
 
     #[test]
+    fn the_two_counts_agree_with_a_sample_by_sample_count() {
+        // Values from a fixed linear congruential sequence; widths around
+        // the multiples of 4 the histogram walks in, and every kind of T.
+        let mut state = 12345u32;
+        let mut next = || {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            (state >> 24) as u8
+        };
+        for &(w, h, stride) in &[(1usize, 1usize, 1usize), (3, 2, 3), (4, 3, 9), (5, 4, 5), (6, 1, 8), (7, 5, 7), (64, 9, 70), (67, 3, 67)] {
+            let y: Vec<u8> = (0..stride * h).map(|_| next()).collect();
+            for &t in &[0u32, 1, 16, 37, 127, 128, 254, 255] {
+                let mut expected = 0u64;
+                for row in 0..h {
+                    for col in 0..w {
+                        if (y[row * stride + col] as u32) <= t { expected += 1; }
+                    }
+                }
+                assert_eq!(count_direct(&y, stride, w, h, t), expected, "direct {}x{} T={}", w, h, t);
+                assert_eq!(count_histogram(&y, stride, w, h, t), (expected, (w * h) as u64), "histogram {}x{} T={}", w, h, t);
+            }
+        }
+    }
+
+    // ---------- worker threads ----------
+
+    #[test]
+    fn jobs_side_by_side_give_their_results_by_index() {
+        for workers in [0usize, 1, 2, 3, 8, 100] {
+            for n in [0usize, 1, 2, 37] {
+                let results = run_side_by_side(n, workers, |i| i * i, |_| false);
+                let expected: Vec<Option<usize>> = (0..n).map(|i| Some(i * i)).collect();
+                assert_eq!(results, expected, "workers {} n {}", workers, n);
+            }
+        }
+    }
+
+    #[test]
+    fn every_job_before_one_that_ends_the_work_still_runs() {
+        for workers in [1usize, 2, 3, 8] {
+            for _ in 0..50 {
+                // Jobs 11 and 23 end the work. 11 comes first in order.
+                let results = run_side_by_side(40, workers, |i| i, |&i| i == 11 || i == 23);
+                for i in 0..=11 {
+                    assert_eq!(results[i], Some(i), "workers {} job {}", workers, i);
+                }
+                for (i, r) in results.iter().enumerate() {
+                    assert!(r.is_none() || *r == Some(i));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_run_is_reported_from_exactly_the_minimum_duration() {
         // 10 ticks per second; pictures 1 and 2 are black: 20 ticks, 2 seconds.
         let ticks = [0i64, 10, 20, 30, 40];
@@ -2051,6 +2289,58 @@ mod tests {
         let second = analyze(&data, &args).ok().map(|r| r.to_json());
         assert!(first.is_some());
         assert_eq!(first, second);
+    }
+
+    #[test]
+    fn the_report_does_not_depend_on_the_number_of_worker_threads() {
+        // Seven requests, then one request of seven pictures.
+        let several = clip_of_runs(&[(BRIGHT, 2), (BLACK, 3), (BRIGHT, 1), (BLACK, 1), (BLACK, 4), (BRIGHT, 2), (BLACK, 2)]);
+        let mut single = vec![idr(1, 1, 0, &flat(BLACK))];
+        for k in 1..7 { single.push(p_skip(1, 1, k)); }
+        let single = Clip::new(sps(1, 1, false, None), single);
+        for (clip, expected) in [(&several, vec![(2, 5), (6, 11), (13, 15)]), (&single, vec![(0, 7)])] {
+            let data = clip.mp4();
+            let args = args_of(&["--min-duration", "0"]);
+            let serial = match analyze_with_workers(&data, &args, 1) {
+                Ok(r) => r,
+                Err(e) => panic!("expected a report, got {} / {}: {}", e.category, e.code, e.message),
+            };
+            assert_eq!(spans(&serial), expected);
+            for workers in [0usize, 2, 3, 4, 8, 64] {
+                let json = analyze_with_workers(&data, &args, workers).ok().map(|r| r.to_json());
+                assert_eq!(json, Some(serial.to_json()), "workers {}", workers);
+            }
+        }
+    }
+
+    #[test]
+    fn the_first_error_in_sample_order_is_returned_for_any_number_of_worker_threads() {
+        fn error(data: &[u8], workers: usize) -> (String, String, String) {
+            match analyze_with_workers(data, &args_of(&[]), workers) {
+                Ok(_) => panic!("expected an error, got a report"),
+                Err(e) => (e.category, e.code, e.message),
+            }
+        }
+        // Eight samples. The third carries one macroblock where the
+        // parameter set declares two. The sixth is a NAL unit of length 0,
+        // which fails the request it belongs to (the one that starts at
+        // the fifth sample). The two fail in different ways.
+        let good = |id: u32| idr(2, 1, id, &vec![BLACK; 512]);
+        let short = idr(1, 1, 2, &flat(BLACK));
+        let empty = vec![0u8, 0, 0, 0];
+        let samples = vec![good(0), good(1), short.clone(), good(3), good(0), empty.clone(), good(2), good(3)];
+        let both = Clip::new(sps(2, 1, false, None), samples).mp4();
+        let only_first = Clip::new(sps(2, 1, false, None), vec![good(0), good(1), short, good(3)]).mp4();
+        let only_second = Clip::new(sps(2, 1, false, None), vec![good(0), good(1), empty, good(3)]).mp4();
+
+        let first = error(&only_first, 1);
+        let second = error(&only_second, 1);
+        assert_ne!(first, second); // the two failures can be told apart
+        for workers in [1usize, 2, 3, 4, 8, 64] {
+            for _ in 0..20 {
+                assert_eq!(error(&both, workers), first, "workers {}", workers);
+            }
+        }
     }
 
     // ---------- errors ----------
