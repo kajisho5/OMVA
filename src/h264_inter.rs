@@ -710,9 +710,156 @@ fn clip255(v: i32) -> u8 {
 
 const WIN: usize = 21;
 
+/// Rounded average of two samples: (a + b + 1) >> 1.
+#[inline(always)]
+fn avg2(a: u8, b: u8) -> u8 {
+    ((a as u16 + b as u16 + 1) >> 1) as u8
+}
+
+/// Raw 6-tap filter sum (1, -5, 20, 20, -5, 1) of six 8-bit samples.
+/// The result lies in -2550..=10710 and fits an i16.
+#[inline(always)]
+fn tap6(a: u8, b: u8, c: u8, d: u8, e: u8, f: u8) -> i16 {
+    (a as i16 + f as i16) - 5 * (b as i16 + e as i16) + 20 * (c as i16 + d as i16)
+}
+
+/// Half-sample value from a raw 6-tap sum: Clip1((v + 16) >> 5).
+#[inline(always)]
+fn half(v: i16) -> u8 {
+    ((v + 16) >> 5).max(0).min(255) as u8
+}
+
+/// Raw horizontal 6-tap sums of one window row: out[i] covers row[i..i + 6].
+#[inline(always)]
+fn hsum<const W: usize>(row: &[u8], out: &mut [i16; W]) {
+    let row = &row[..W + 5];
+    for i in 0..W {
+        out[i] = tap6(row[i], row[i + 1], row[i + 2], row[i + 3], row[i + 4], row[i + 5]);
+    }
+}
+
+/// Raw vertical 6-tap sums: out[i] covers src[col + i] of six consecutive
+/// window rows starting at row `top`.
+#[inline(always)]
+fn vsum<const W: usize>(src: &[u8], ss: usize, top: usize, col: usize, out: &mut [i16; W]) {
+    let r0 = &src[top * ss + col..top * ss + col + W];
+    let r1 = &src[(top + 1) * ss + col..(top + 1) * ss + col + W];
+    let r2 = &src[(top + 2) * ss + col..(top + 2) * ss + col + W];
+    let r3 = &src[(top + 3) * ss + col..(top + 3) * ss + col + W];
+    let r4 = &src[(top + 4) * ss + col..(top + 4) * ss + col + W];
+    let r5 = &src[(top + 5) * ss + col..(top + 5) * ss + col + W];
+    for i in 0..W {
+        out[i] = tap6(r0[i], r1[i], r2[i], r3[i], r4[i], r5[i]);
+    }
+}
+
+/// Luma interpolation of a W x h block from a sample window. `src[0]` is
+/// the sample two to the left of and two above the block's integer
+/// position, `ss` the window stride; the window holds (W + 5) x (h + 5)
+/// samples. Writes W x h samples to `dst` (stride `ds`). The sample at
+/// fraction (xf, yf) is the one 8.4.2.2.1 defines; only the intermediate
+/// values that fraction needs are computed.
+fn luma_block<const W: usize>(src: &[u8], ss: usize, h: usize, xf: usize, yf: usize, dst: &mut [u8], ds: usize) {
+    match (xf, yf) {
+        (0, 0) => {
+            for j in 0..h {
+                let s = &src[(j + 2) * ss + 2..(j + 2) * ss + 2 + W];
+                dst[j * ds..j * ds + W].copy_from_slice(s);
+            }
+        }
+        (_, 0) => {
+            // b, or the average of b with the integer sample left (G) or right (H).
+            let mut b1 = [0i16; W];
+            for j in 0..h {
+                let row = &src[(j + 2) * ss..(j + 2) * ss + W + 5];
+                hsum::<W>(row, &mut b1);
+                let d = &mut dst[j * ds..j * ds + W];
+                if xf == 2 {
+                    for i in 0..W {
+                        d[i] = half(b1[i]);
+                    }
+                } else {
+                    let g = &row[xf / 2 + 2..xf / 2 + 2 + W];
+                    for i in 0..W {
+                        d[i] = avg2(g[i], half(b1[i]));
+                    }
+                }
+            }
+        }
+        (0, _) => {
+            // h, or the average of h with the integer sample above (G) or below (M).
+            let mut h1 = [0i16; W];
+            for j in 0..h {
+                vsum::<W>(src, ss, j, 2, &mut h1);
+                let d = &mut dst[j * ds..j * ds + W];
+                if yf == 2 {
+                    for i in 0..W {
+                        d[i] = half(h1[i]);
+                    }
+                } else {
+                    let r = j + 2 + yf / 2;
+                    let g = &src[r * ss + 2..r * ss + 2 + W];
+                    for i in 0..W {
+                        d[i] = avg2(g[i], half(h1[i]));
+                    }
+                }
+            }
+        }
+        (2, _) | (_, 2) => {
+            // The centre sample j, alone or averaged with the nearest
+            // half sample: b above (yf 1), s below (yf 3), h to the left
+            // (xf 1) or m to the right (xf 3).
+            let mut b1 = [[0i16; W]; WIN];
+            for (r, row) in b1.iter_mut().enumerate().take(h + 5) {
+                hsum::<W>(&src[r * ss..r * ss + W + 5], row);
+            }
+            let mut h1 = [0i16; W];
+            for j in 0..h {
+                let mut jc = [0u8; W];
+                for i in 0..W {
+                    let v = (b1[j][i] as i32 + b1[j + 5][i] as i32) - 5 * (b1[j + 1][i] as i32 + b1[j + 4][i] as i32)
+                        + 20 * (b1[j + 2][i] as i32 + b1[j + 3][i] as i32);
+                    jc[i] = ((v + 512) >> 10).max(0).min(255) as u8;
+                }
+                let d = &mut dst[j * ds..j * ds + W];
+                if xf == 2 && yf == 2 {
+                    d.copy_from_slice(&jc);
+                } else if xf == 2 {
+                    let b = &b1[j + 2 + yf / 2];
+                    for i in 0..W {
+                        d[i] = avg2(jc[i], half(b[i]));
+                    }
+                } else {
+                    vsum::<W>(src, ss, j, 2 + xf / 2, &mut h1);
+                    for i in 0..W {
+                        d[i] = avg2(jc[i], half(h1[i]));
+                    }
+                }
+            }
+        }
+        _ => {
+            // Diagonal quarter positions: the average of the nearest
+            // horizontal half sample (b or s) and vertical one (h or m).
+            let mut b1 = [0i16; W];
+            let mut h1 = [0i16; W];
+            for j in 0..h {
+                let r = j + 2 + yf / 2;
+                hsum::<W>(&src[r * ss..r * ss + W + 5], &mut b1);
+                vsum::<W>(src, ss, j, 2 + xf / 2, &mut h1);
+                let d = &mut dst[j * ds..j * ds + W];
+                for i in 0..W {
+                    d[i] = avg2(half(b1[i]), half(h1[i]));
+                }
+            }
+        }
+    }
+}
+
 /// Luma sample interpolation (8.4.2.2.1) of a w x h block whose top-left
-/// sample is at (x0, y0); `out` is w * h, row by row.
-fn mc_luma(pic: &RefPic, x0: i32, y0: i32, w: usize, h: usize, mv: [i16; 2], out: &mut [u8]) {
+/// sample is at (x0, y0). Writes w x h samples to `dst` with stride `ds`.
+/// Samples outside the reference picture take the value of the nearest
+/// picture sample (8.4.2.2.1, equation 8-229/8-230).
+fn mc_luma(pic: &RefPic, x0: i32, y0: i32, w: usize, h: usize, mv: [i16; 2], dst: &mut [u8], ds: usize) {
     let xf = (mv[0] & 3) as usize;
     let yf = (mv[1] & 3) as usize;
     let xi = x0 + (mv[0] as i32 >> 2);
@@ -720,93 +867,56 @@ fn mc_luma(pic: &RefPic, x0: i32, y0: i32, w: usize, h: usize, mv: [i16; 2], out
     let pw = pic.luma_w as i32;
     let ph = pic.luma_h as i32;
 
+    let mut buf = [0u8; WIN * WIN];
+    let inside = xi >= 2 && yi >= 2 && xi + w as i32 + 3 <= pw && yi + h as i32 + 3 <= ph;
+    let (src, ss): (&[u8], usize) = if inside {
+        (&pic.luma[(yi - 2) as usize * pic.luma_w + (xi - 2) as usize..], pic.luma_w)
+    } else {
+        // Window of (w + 5) x (h + 5) samples starting at (xi - 2, yi - 2),
+        // with coordinates clamped to the picture.
+        let mut xs = [0usize; WIN];
+        for (c, x) in xs.iter_mut().enumerate().take(w + 5) {
+            *x = clamp_i32(xi - 2 + c as i32, 0, pw - 1) as usize;
+        }
+        for r in 0..h + 5 {
+            let yy = clamp_i32(yi - 2 + r as i32, 0, ph - 1) as usize;
+            let row = &pic.luma[yy * pic.luma_w..(yy + 1) * pic.luma_w];
+            for c in 0..w + 5 {
+                buf[r * WIN + c] = row[xs[c]];
+            }
+        }
+        (&buf[..], WIN)
+    };
+    match w {
+        16 => luma_block::<16>(src, ss, h, xf, yf, dst, ds),
+        8 => luma_block::<8>(src, ss, h, xf, yf, dst, ds),
+        _ => luma_block::<4>(src, ss, h, xf, yf, dst, ds),
+    }
+}
+
+/// Bilinear chroma interpolation of a W x h block from a window of
+/// (W + 1) x (h + 1) samples (`src[0]` is the block's integer position).
+fn chroma_block<const W: usize>(src: &[u8], ss: usize, h: usize, xf: u16, yf: u16, dst: &mut [u8], ds: usize) {
     if xf == 0 && yf == 0 {
         for j in 0..h {
-            let yy = clamp_i32(yi + j as i32, 0, ph - 1) as usize;
-            for i in 0..w {
-                let xx = clamp_i32(xi + i as i32, 0, pw - 1) as usize;
-                out[j * w + i] = pic.luma[yy * pic.luma_w + xx];
-            }
+            dst[j * ds..j * ds + W].copy_from_slice(&src[j * ss..j * ss + W]);
         }
         return;
     }
-
-    // Window of (w + 5) x (h + 5) integer samples starting at (xi - 2, yi - 2).
-    let ww = w + 5;
-    let wh = h + 5;
-    let mut t = [0i32; WIN * WIN];
-    let mut xs = [0usize; WIN];
-    for (c, x) in xs.iter_mut().enumerate().take(ww) {
-        *x = clamp_i32(xi - 2 + c as i32, 0, pw - 1) as usize;
-    }
-    for r in 0..wh {
-        let yy = clamp_i32(yi - 2 + r as i32, 0, ph - 1) as usize;
-        let row = &pic.luma[yy * pic.luma_w..(yy + 1) * pic.luma_w];
-        for c in 0..ww {
-            t[r * WIN + c] = row[xs[c]] as i32;
-        }
-    }
-
-    // b1[r][i]: horizontal 6-tap sum at window row r, output column i.
-    let mut b1 = [0i32; WIN * 16];
-    for r in 0..wh {
-        for i in 0..w {
-            let p = &t[r * WIN + i..r * WIN + i + 6];
-            b1[r * 16 + i] = p[0] - 5 * p[1] + 20 * p[2] + 20 * p[3] - 5 * p[4] + p[5];
-        }
-    }
-    // h1[j][i]: vertical 6-tap sum at output row j, window column i + 2
-    // (i runs to w inclusive: column w is the sample to the right).
-    let mut h1 = [0i32; 16 * 17];
+    let (ca, cb, cc, cd) = ((8 - xf) * (8 - yf), xf * (8 - yf), (8 - xf) * yf, xf * yf);
     for j in 0..h {
-        for i in 0..=w {
-            let c = i + 2;
-            h1[j * 17 + i] = t[j * WIN + c] - 5 * t[(j + 1) * WIN + c] + 20 * t[(j + 2) * WIN + c]
-                + 20 * t[(j + 3) * WIN + c]
-                - 5 * t[(j + 4) * WIN + c]
-                + t[(j + 5) * WIN + c];
-        }
-    }
-
-    for j in 0..h {
-        for i in 0..w {
-            let g = t[(j + 2) * WIN + i + 2];
-            let hh = t[(j + 2) * WIN + i + 3];
-            let m_int = t[(j + 3) * WIN + i + 2];
-            let b = clip255((b1[(j + 2) * 16 + i] + 16) >> 5) as i32;
-            let s = clip255((b1[(j + 3) * 16 + i] + 16) >> 5) as i32;
-            let hv = clip255((h1[j * 17 + i] + 16) >> 5) as i32;
-            let m = clip255((h1[j * 17 + i + 1] + 16) >> 5) as i32;
-            let jc = || -> i32 {
-                let j1 = b1[j * 16 + i] - 5 * b1[(j + 1) * 16 + i] + 20 * b1[(j + 2) * 16 + i]
-                    + 20 * b1[(j + 3) * 16 + i]
-                    - 5 * b1[(j + 4) * 16 + i]
-                    + b1[(j + 5) * 16 + i];
-                clip255((j1 + 512) >> 10) as i32
-            };
-            let v = match (xf, yf) {
-                (0, 1) => (g + hv + 1) >> 1,
-                (0, 2) => hv,
-                (0, 3) => (m_int + hv + 1) >> 1,
-                (1, 0) => (g + b + 1) >> 1,
-                (1, 1) => (b + hv + 1) >> 1,
-                (1, 2) => (hv + jc() + 1) >> 1,
-                (1, 3) => (hv + s + 1) >> 1,
-                (2, 0) => b,
-                (2, 1) => (b + jc() + 1) >> 1,
-                (2, 2) => jc(),
-                (2, 3) => (jc() + s + 1) >> 1,
-                (3, 0) => (hh + b + 1) >> 1,
-                (3, 1) => (b + m + 1) >> 1,
-                (3, 2) => (jc() + m + 1) >> 1,
-                _ => (m + s + 1) >> 1,
-            };
-            out[j * w + i] = v as u8;
+        let r0 = &src[j * ss..j * ss + W + 1];
+        let r1 = &src[(j + 1) * ss..(j + 1) * ss + W + 1];
+        let d = &mut dst[j * ds..j * ds + W];
+        for i in 0..W {
+            d[i] = ((ca * r0[i] as u16 + cb * r0[i + 1] as u16 + cc * r1[i] as u16 + cd * r1[i + 1] as u16 + 32) >> 6) as u8;
         }
     }
 }
 
-/// Chroma sample interpolation (8.4.2.2.2) for 4:2:0.
+/// Chroma sample interpolation (8.4.2.2.2) for 4:2:0. Writes w x h
+/// samples to `dst` with stride `ds`.
+#[allow(clippy::too_many_arguments)]
 fn mc_chroma(
     plane: &[u8],
     cw: usize,
@@ -816,26 +926,33 @@ fn mc_chroma(
     w: usize,
     h: usize,
     mv: [i16; 2],
-    out: &mut [u8],
+    dst: &mut [u8],
+    ds: usize,
 ) {
-    let xf = (mv[0] & 7) as i32;
-    let yf = (mv[1] & 7) as i32;
+    let xf = (mv[0] & 7) as u16;
+    let yf = (mv[1] & 7) as u16;
     let xi = x0 + (mv[0] as i32 >> 3);
     let yi = y0 + (mv[1] as i32 >> 3);
     let (mx, my) = (cw as i32 - 1, ch as i32 - 1);
-    for j in 0..h {
-        let ya = clamp_i32(yi + j as i32, 0, my) as usize;
-        let yb = clamp_i32(yi + j as i32 + 1, 0, my) as usize;
-        for i in 0..w {
-            let xa = clamp_i32(xi + i as i32, 0, mx) as usize;
-            let xb = clamp_i32(xi + i as i32 + 1, 0, mx) as usize;
-            let a = plane[ya * cw + xa] as i32;
-            let b = plane[ya * cw + xb] as i32;
-            let c = plane[yb * cw + xa] as i32;
-            let d = plane[yb * cw + xb] as i32;
-            let v = ((8 - xf) * (8 - yf) * a + xf * (8 - yf) * b + (8 - xf) * yf * c + xf * yf * d + 32) >> 6;
-            out[j * w + i] = v as u8;
+
+    let mut buf = [0u8; 9 * 9];
+    let inside = xi >= 0 && yi >= 0 && xi + w as i32 <= mx && yi + h as i32 <= my;
+    let (src, ss): (&[u8], usize) = if inside {
+        (&plane[yi as usize * cw + xi as usize..], cw)
+    } else {
+        for r in 0..h + 1 {
+            let yy = clamp_i32(yi + r as i32, 0, my) as usize;
+            for c in 0..w + 1 {
+                let xx = clamp_i32(xi + c as i32, 0, mx) as usize;
+                buf[r * 9 + c] = plane[yy * cw + xx];
+            }
         }
+        (&buf[..], 9)
+    };
+    match w {
+        8 => chroma_block::<8>(src, ss, h, xf, yf, dst, ds),
+        4 => chroma_block::<4>(src, ss, h, xf, yf, dst, ds),
+        _ => chroma_block::<2>(src, ss, h, xf, yf, dst, ds),
     }
 }
 
@@ -870,19 +987,12 @@ fn predict_block(
     let (cw, ch) = (w / 2, h / 2);
     let pic_cw = dec.pic.luma_w / 2;
     let pic_ch = dec.pic.luma_h / 2;
-    let mut luma = [[0u8; 256]; 2];
-    let mut cb = [[0u8; 64]; 2];
-    let mut cr = [[0u8; 64]; 2];
     let mut slots: [Option<RefSlot>; 2] = [None, None];
     for l in 0..2 {
         if refs[l] < 0 {
             continue;
         }
-        let slot = ref_slot(dec, l, refs[l])?.clone();
-        mc_luma(&slot.pic, x0 as i32, y0 as i32, w, h, mvs[l], &mut luma[l]);
-        mc_chroma(&slot.pic.cb, pic_cw, pic_ch, (x0 / 2) as i32, (y0 / 2) as i32, cw, ch, mvs[l], &mut cb[l]);
-        mc_chroma(&slot.pic.cr, pic_cw, pic_ch, (x0 / 2) as i32, (y0 / 2) as i32, cw, ch, mvs[l], &mut cr[l]);
-        slots[l] = Some(slot);
+        slots[l] = Some(ref_slot(dec, l, refs[l])?.clone());
     }
 
     let bi = refs[0] >= 0 && refs[1] >= 0;
@@ -946,31 +1056,62 @@ fn predict_block(
         } else {
             (cw, ch, x0 / 2, y0 / 2, pic_cw)
         };
-        for j in 0..bh {
-            for i in 0..bw {
-                let k = j * bw + i;
-                let (p0, p1) = match comp {
-                    0 => (luma[0][k], luma[1][k]),
-                    1 => (cb[0][k], cb[1][k]),
-                    _ => (cr[0][k], cr[1][k]),
-                };
-                let v = if bi {
-                    match wts[comp] {
-                        Some(wt) => weight_bi(p0, p1, wt),
-                        None => ((p0 as u32 + p1 as u32 + 1) >> 1) as u8,
+        // Interpolated samples of list `l`, written to `out` with stride `os`.
+        let interp = |l: usize, out: &mut [u8], os: usize| -> R<()> {
+            let pic = match &slots[l] {
+                Some(s) => &s.pic,
+                None => return Err(io_err("backend_failure", "inter block lost a reference")),
+            };
+            match comp {
+                0 => mc_luma(pic, px as i32, py as i32, bw, bh, mvs[l], out, os),
+                1 => mc_chroma(&pic.cb, pic_cw, pic_ch, px as i32, py as i32, bw, bh, mvs[l], out, os),
+                _ => mc_chroma(&pic.cr, pic_cw, pic_ch, px as i32, py as i32, bw, bh, mvs[l], out, os),
+            }
+            Ok(())
+        };
+        let plane: &mut [u8] = match comp {
+            0 => &mut dec.pic.luma,
+            1 => &mut dec.pic.cb,
+            _ => &mut dec.pic.cr,
+        };
+        let dst = &mut plane[py * stride + px..];
+        if !bi {
+            match wts[comp] {
+                // Default prediction from one list: interpolate straight
+                // into the picture.
+                None => interp(single, dst, stride)?,
+                Some((log_wd, w0, o0, _, _)) => {
+                    let mut p = [0u8; 256];
+                    interp(single, &mut p, bw)?;
+                    for j in 0..bh {
+                        let d = &mut dst[j * stride..j * stride + bw];
+                        let s = &p[j * bw..j * bw + bw];
+                        for i in 0..bw {
+                            d[i] = weight_uni(s[i], log_wd, w0, o0);
+                        }
                     }
-                } else {
-                    let p = if single == 0 { p0 } else { p1 };
-                    match wts[comp] {
-                        Some((log_wd, w0, o0, _, _)) => weight_uni(p, log_wd, w0, o0),
-                        None => p,
+                }
+            }
+        } else {
+            let mut p0 = [0u8; 256];
+            let mut p1 = [0u8; 256];
+            interp(0, &mut p0, bw)?;
+            interp(1, &mut p1, bw)?;
+            for j in 0..bh {
+                let d = &mut dst[j * stride..j * stride + bw];
+                let a = &p0[j * bw..j * bw + bw];
+                let b = &p1[j * bw..j * bw + bw];
+                match wts[comp] {
+                    None => {
+                        for i in 0..bw {
+                            d[i] = avg2(a[i], b[i]);
+                        }
                     }
-                };
-                let idx = (py + j) * stride + px + i;
-                match comp {
-                    0 => dec.pic.luma[idx] = v,
-                    1 => dec.pic.cb[idx] = v,
-                    _ => dec.pic.cr[idx] = v,
+                    Some(wt) => {
+                        for i in 0..bw {
+                            d[i] = weight_bi(a[i], b[i], wt);
+                        }
+                    }
                 }
             }
         }
@@ -1013,4 +1154,194 @@ pub fn predict_mb(dec: &mut Decoder, mb_addr: usize) -> R<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 8.4.2.2.1 written out sample by sample with clamped coordinates:
+    /// every intermediate value is computed for every sample. The block
+    /// functions above must return exactly these samples.
+    fn reference_luma(pic: &RefPic, x0: i32, y0: i32, w: usize, h: usize, mv: [i16; 2]) -> Vec<u8> {
+        let xf = mv[0] & 3;
+        let yf = mv[1] & 3;
+        let xi = x0 + (mv[0] as i32 >> 2);
+        let yi = y0 + (mv[1] as i32 >> 2);
+        let at = |x: i32, y: i32| -> i32 {
+            let xx = clamp_i32(x, 0, pic.luma_w as i32 - 1) as usize;
+            let yy = clamp_i32(y, 0, pic.luma_h as i32 - 1) as usize;
+            pic.luma[yy * pic.luma_w + xx] as i32
+        };
+        let tap = |p: [i32; 6]| p[0] - 5 * p[1] + 20 * p[2] + 20 * p[3] - 5 * p[4] + p[5];
+        // Raw horizontal sum centred between (x, y) and (x + 1, y).
+        let b1 = |x: i32, y: i32| tap([at(x - 2, y), at(x - 1, y), at(x, y), at(x + 1, y), at(x + 2, y), at(x + 3, y)]);
+        // Raw vertical sum centred between (x, y) and (x, y + 1).
+        let h1 = |x: i32, y: i32| tap([at(x, y - 2), at(x, y - 1), at(x, y), at(x, y + 1), at(x, y + 2), at(x, y + 3)]);
+        let mut out = vec![0u8; w * h];
+        for j in 0..h {
+            for i in 0..w {
+                let (x, y) = (xi + i as i32, yi + j as i32);
+                let g = at(x, y);
+                let hh = at(x + 1, y);
+                let m_int = at(x, y + 1);
+                let b = clip255((b1(x, y) + 16) >> 5) as i32;
+                let s = clip255((b1(x, y + 1) + 16) >> 5) as i32;
+                let hv = clip255((h1(x, y) + 16) >> 5) as i32;
+                let m = clip255((h1(x + 1, y) + 16) >> 5) as i32;
+                let j1 = tap([b1(x, y - 2), b1(x, y - 1), b1(x, y), b1(x, y + 1), b1(x, y + 2), b1(x, y + 3)]);
+                let jc = clip255((j1 + 512) >> 10) as i32;
+                let v = match (xf, yf) {
+                    (0, 0) => g,
+                    (0, 1) => (g + hv + 1) >> 1,
+                    (0, 2) => hv,
+                    (0, 3) => (m_int + hv + 1) >> 1,
+                    (1, 0) => (g + b + 1) >> 1,
+                    (1, 1) => (b + hv + 1) >> 1,
+                    (1, 2) => (hv + jc + 1) >> 1,
+                    (1, 3) => (hv + s + 1) >> 1,
+                    (2, 0) => b,
+                    (2, 1) => (b + jc + 1) >> 1,
+                    (2, 2) => jc,
+                    (2, 3) => (jc + s + 1) >> 1,
+                    (3, 0) => (hh + b + 1) >> 1,
+                    (3, 1) => (b + m + 1) >> 1,
+                    (3, 2) => (jc + m + 1) >> 1,
+                    _ => (m + s + 1) >> 1,
+                };
+                out[j * w + i] = v as u8;
+            }
+        }
+        out
+    }
+
+    /// 8.4.2.2.2 sample by sample with clamped coordinates.
+    fn reference_chroma(plane: &[u8], cw: usize, ch: usize, x0: i32, y0: i32, w: usize, h: usize, mv: [i16; 2]) -> Vec<u8> {
+        let xf = (mv[0] & 7) as i32;
+        let yf = (mv[1] & 7) as i32;
+        let xi = x0 + (mv[0] as i32 >> 3);
+        let yi = y0 + (mv[1] as i32 >> 3);
+        let at = |x: i32, y: i32| -> i32 {
+            plane[clamp_i32(y, 0, ch as i32 - 1) as usize * cw + clamp_i32(x, 0, cw as i32 - 1) as usize] as i32
+        };
+        let mut out = vec![0u8; w * h];
+        for j in 0..h {
+            for i in 0..w {
+                let (x, y) = (xi + i as i32, yi + j as i32);
+                let v = ((8 - xf) * (8 - yf) * at(x, y)
+                    + xf * (8 - yf) * at(x + 1, y)
+                    + (8 - xf) * yf * at(x, y + 1)
+                    + xf * yf * at(x + 1, y + 1)
+                    + 32)
+                    >> 6;
+                out[j * w + i] = v as u8;
+            }
+        }
+        out
+    }
+
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self) -> u32 {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (self.0 >> 33) as u32
+        }
+    }
+
+    /// A picture whose samples exercise the clipping of the 6-tap filter:
+    /// noise in one half, saturated black/white stripes in the other.
+    fn test_pic(w: usize, h: usize, seed: u64) -> RefPic {
+        let mut r = Lcg(seed);
+        let mut fill = |pw: usize, ph: usize| -> Vec<u8> {
+            let mut p = vec![0u8; pw * ph];
+            for y in 0..ph {
+                for x in 0..pw {
+                    p[y * pw + x] = if y < ph / 2 {
+                        r.next() as u8
+                    } else if (r.next() & 3) == 0 {
+                        255
+                    } else {
+                        0
+                    };
+                }
+            }
+            p
+        };
+        let luma = fill(w, h);
+        let cb = fill(w / 2, h / 2);
+        let cr = fill(w / 2, h / 2);
+        RefPic { id: 0, poc: 0, luma_w: w, luma_h: h, luma, cb, cr, motion: Vec::new() }
+    }
+
+    #[test]
+    fn luma_blocks_match_the_per_sample_definition() {
+        let pic = test_pic(48, 32, 7);
+        let mut r = Lcg(99);
+        for &w in &[4usize, 8, 16] {
+            // Every fraction at positions inside, across and far outside the picture.
+            for y0 in [-40i32, -19, -3, 0, 2, 9, 14, 30, 45] {
+                for x0 in [-40i32, -19, -3, 0, 2, 11, 30, 44, 60] {
+                    for frac in 0..16i16 {
+                        let mv = [frac & 3, frac >> 2];
+                        let want = reference_luma(&pic, x0, y0, w, w, mv);
+                        // Destination with a stride wider than the block and a canary around it.
+                        let ds = w + 3;
+                        let mut dst = vec![0xA5u8; ds * w + 5];
+                        mc_luma(&pic, x0, y0, w, w, mv, &mut dst, ds);
+                        for j in 0..w {
+                            assert_eq!(&dst[j * ds..j * ds + w], &want[j * w..(j + 1) * w], "w {} at ({}, {}) mv {:?} row {}", w, x0, y0, mv, j);
+                            if j + 1 < w {
+                                assert!(dst[j * ds + w..(j + 1) * ds].iter().all(|&v| v == 0xA5), "wrote outside the block");
+                            }
+                        }
+                    }
+                }
+            }
+            // Random motion vectors, including large ones.
+            for _ in 0..2000 {
+                let x0 = (r.next() % 48) as i32;
+                let y0 = (r.next() % 32) as i32;
+                let mv = [(r.next() % 400) as i16 - 200, (r.next() % 400) as i16 - 200];
+                let want = reference_luma(&pic, x0, y0, w, w, mv);
+                let mut dst = vec![0u8; w * w];
+                mc_luma(&pic, x0, y0, w, w, mv, &mut dst, w);
+                assert_eq!(dst, want, "w {} at ({}, {}) mv {:?}", w, x0, y0, mv);
+            }
+        }
+    }
+
+    #[test]
+    fn chroma_blocks_match_the_per_sample_definition() {
+        let pic = test_pic(48, 32, 11);
+        let (cw, ch) = (24usize, 16usize);
+        let mut r = Lcg(5);
+        for &w in &[2usize, 4, 8] {
+            for y0 in [-20i32, -9, -1, 0, 3, 8, 14, 15, 30] {
+                for x0 in [-20i32, -9, -1, 0, 5, 16, 22, 23, 40] {
+                    for frac in 0..64i16 {
+                        let mv = [frac & 7, frac >> 3];
+                        let want = reference_chroma(&pic.cb, cw, ch, x0, y0, w, w, mv);
+                        let ds = w + 2;
+                        let mut dst = vec![0x5Au8; ds * w + 3];
+                        mc_chroma(&pic.cb, cw, ch, x0, y0, w, w, mv, &mut dst, ds);
+                        for j in 0..w {
+                            assert_eq!(&dst[j * ds..j * ds + w], &want[j * w..(j + 1) * w], "w {} at ({}, {}) mv {:?} row {}", w, x0, y0, mv, j);
+                            if j + 1 < w {
+                                assert!(dst[j * ds + w..(j + 1) * ds].iter().all(|&v| v == 0x5A), "wrote outside the block");
+                            }
+                        }
+                    }
+                }
+            }
+            for _ in 0..2000 {
+                let x0 = (r.next() % 24) as i32;
+                let y0 = (r.next() % 16) as i32;
+                let mv = [(r.next() % 600) as i16 - 300, (r.next() % 600) as i16 - 300];
+                let want = reference_chroma(&pic.cr, cw, ch, x0, y0, w, w, mv);
+                let mut dst = vec![0u8; w * w];
+                mc_chroma(&pic.cr, cw, ch, x0, y0, w, w, mv, &mut dst, w);
+                assert_eq!(dst, want, "w {} at ({}, {}) mv {:?}", w, x0, y0, mv);
+            }
+        }
+    }
 }
