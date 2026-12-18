@@ -12,9 +12,8 @@
 //! reach back into this module via `crate::h264::...`.
 
 use std::collections::HashMap;
-use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use crate::{PErr, R};
@@ -1766,6 +1765,7 @@ pub fn decode_with_workers(
                 start,
                 deadline_ms,
                 (&never, 0),
+                workers.saturating_sub(1),
             )?
         }
     };
@@ -1787,9 +1787,15 @@ pub fn decode_with_workers(
 /// first chunk known to have failed, index of this chunk): once an
 /// earlier chunk has failed, the frames of this one are not needed and
 /// the range is abandoned.
-fn decode_range(
+///
+/// With `helpers` > 0, that many more threads take work off this one
+/// (backend contract §8): pictures that are not used for reference are
+/// decoded there while this thread goes on to the next access unit, and
+/// the display area of each reference picture is copied into its frame
+/// there. The frames and the error are those of `helpers` = 0.
+fn decode_range<'a>(
     config: &Config,
-    access_units: &[AccessUnitIn],
+    access_units: &'a [AccessUnitIn],
     range: std::ops::Range<usize>,
     caps: &Capabilities,
     sps_map: &mut HashMap<u32, Sps>,
@@ -1797,74 +1803,329 @@ fn decode_range(
     start: Instant,
     deadline_ms: Option<u64>,
     stop: (&AtomicUsize, usize),
+    helpers: usize,
 ) -> R<Vec<DecodedFrame>> {
-    let mut frames = Vec::with_capacity(range.len());
-    // Reference state of this request: empty at the start, reset by IDR.
-    let mut refstate = dpb::RefState::new();
+    let ctx = RangeCtx { config, access_units, caps, start, deadline_ms, stop };
+    if helpers == 0 || range.len() < 2 {
+        return decode_range_on(&ctx, range, sps_map, pps_map, None);
+    }
+    let (job_tx, job_rx) = std::sync::mpsc::sync_channel::<Job<'a>>(helpers * 2);
+    let job_rx = Mutex::new(job_rx);
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<Done>();
+    std::thread::scope(|scope| {
+        let mut spawned = 0usize;
+        for _ in 0..helpers {
+            let done_tx = done_tx.clone();
+            let (job_rx, ctx) = (&job_rx, &ctx);
+            let work = move || loop {
+                // The lock is held while waiting: one helper waits for the
+                // next job, the others wait for the lock.
+                let job = match job_rx.lock() {
+                    Ok(rx) => rx.recv(),
+                    Err(_) => return,
+                };
+                let Ok(job) = job else { return };
+                let done = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_job(ctx, job))) {
+                    Ok(done) => done,
+                    Err(payload) => Done::Panicked(payload),
+                };
+                if done_tx.send(done).is_err() {
+                    return;
+                }
+            };
+            // The stack size of a main thread, as for the chunk workers.
+            if std::thread::Builder::new().stack_size(8 << 20).spawn_scoped(scope, work).is_ok() {
+                spawned += 1;
+            }
+        }
+        drop(done_tx);
+        if spawned == 0 {
+            drop(job_tx);
+            return decode_range_on(&ctx, range, sps_map, pps_map, None);
+        }
+        let side = Side { jobs: job_tx, done: done_rx, outstanding: 0, first_err: None };
+        decode_range_on(&ctx, range, sps_map, pps_map, Some(side))
+    })
+}
 
-    for au_index in range {
-        let au = &access_units[au_index];
-        if stop.0.load(Ordering::Relaxed) < stop.1 {
+/// What every access unit of a range is decoded with.
+struct RangeCtx<'a, 'b> {
+    config: &'b Config,
+    access_units: &'a [AccessUnitIn],
+    caps: &'b Capabilities,
+    start: Instant,
+    deadline_ms: Option<u64>,
+    stop: (&'b AtomicUsize, usize),
+}
+
+impl RangeCtx<'_, '_> {
+    /// The checks of an access unit boundary (backend contract §10).
+    fn check_boundary(&self) -> R<()> {
+        if self.stop.0.load(Ordering::Relaxed) < self.stop.1 {
             return Err(backend_failure("abandoned after an earlier part of the request failed"));
         }
-        if let Some(ms) = deadline_ms {
-            if start.elapsed() >= std::time::Duration::from_millis(ms) {
+        if let Some(ms) = self.deadline_ms {
+            if self.start.elapsed() >= std::time::Duration::from_millis(ms) {
                 return Err(timeout("decode deadline exceeded"));
             }
         }
+        Ok(())
+    }
+}
 
-        let nals = split_nals(&au.data, config.nal_length_size)?;
+/// Work handed to a helper thread. `slot` is the position of the frame
+/// in the range.
+enum Job<'a> {
+    /// Decode a picture that is not used for reference, from the
+    /// reference state and the parameter sets of its access unit.
+    Decode {
+        slot: usize,
+        au_index: u32,
+        pts: i64,
+        slice_nals: Vec<&'a [u8]>,
+        params: Arc<(HashMap<u32, Sps>, HashMap<u32, Pps>)>,
+        state: dpb::RefState,
+    },
+    /// Fill the planes of the frame of a stored reference picture.
+    Copy { slot: usize, late: LateCopy },
+}
 
-        // register in-band parameter sets first
-        for nal in &nals {
-            let nt = nal_type_of(nal)?;
-            if nt == 7 || nt == 8 {
-                add_inband_params(nal, sps_map, pps_map)?;
-            }
+enum Done {
+    /// `state` comes back for its spare buffers.
+    Decoded { slot: usize, result: R<DecodedFrame>, state: dpb::RefState },
+    Copied { slot: usize, planes: [Plane; 3] },
+    Panicked(Box<dyn std::any::Any + Send>),
+}
+
+fn run_job(ctx: &RangeCtx, job: Job) -> Done {
+    match job {
+        Job::Decode { slot, au_index, pts, slice_nals, params, mut state } => {
+            // The boundary was checked when the access unit was reached;
+            // this is the check at the actual start of its decoding.
+            let result = ctx.check_boundary().and_then(|_| {
+                decode_picture(&params.0, &params.1, &slice_nals, ctx.caps, au_index, pts, &mut state, false)
+                    .map(|(frame, _)| frame)
+            });
+            Done::Decoded { slot, result, state }
         }
+        Job::Copy { slot, late } => {
+            let pic = &late.pic;
+            Done::Copied { slot, planes: late.crop.copy_planes(&pic.luma, &pic.cb, &pic.cr) }
+        }
+    }
+}
 
-        // collect slice NALs, verify presence
-        let mut slice_nals: Vec<&[u8]> = Vec::new();
-        let mut any_idr = false;
-        let mut any_non_idr = false;
-        for nal in &nals {
-            let nt = nal_type_of(nal)?;
-            if nt == 1 || nt == 5 {
-                if nt == 5 {
-                    any_idr = true;
-                } else {
-                    any_non_idr = true;
+/// The helper threads of one range, seen from the thread that walks the
+/// access units.
+struct Side<'a> {
+    jobs: std::sync::mpsc::SyncSender<Job<'a>>,
+    done: std::sync::mpsc::Receiver<Done>,
+    /// Jobs sent whose result has not been taken yet.
+    outstanding: usize,
+    /// The failed job with the lowest slot.
+    first_err: Option<(usize, PErr)>,
+}
+
+impl<'a> Side<'a> {
+    fn send(&mut self, job: Job<'a>) -> R<()> {
+        self.jobs.send(job).map_err(|_| backend_failure("decoding threads stopped early"))?;
+        self.outstanding += 1;
+        Ok(())
+    }
+
+    fn take(&mut self, done: Done, frames: &mut [Option<DecodedFrame>], refstate: &mut dpb::RefState) {
+        self.outstanding -= 1;
+        match done {
+            Done::Decoded { slot, result, state } => {
+                refstate.take_spares(state);
+                match result {
+                    Ok(frame) => frames[slot] = Some(frame),
+                    Err(e) => {
+                        if self.first_err.as_ref().map_or(true, |(s, _)| slot < *s) {
+                            self.first_err = Some((slot, e));
+                        }
+                    }
                 }
-                slice_nals.push(nal);
+            }
+            Done::Copied { slot, planes } => {
+                if let Some(frame) = frames[slot].as_mut() {
+                    frame.planes = planes;
+                }
+            }
+            Done::Panicked(payload) => std::panic::resume_unwind(payload),
+        }
+    }
+
+    /// Take the results that are ready, without waiting.
+    fn poll(&mut self, frames: &mut [Option<DecodedFrame>], refstate: &mut dpb::RefState) {
+        while let Ok(done) = self.done.try_recv() {
+            self.take(done, frames, refstate);
+        }
+    }
+
+    /// Wait for every job that was sent and return the failed one with
+    /// the lowest slot, if any.
+    fn finish(mut self, frames: &mut [Option<DecodedFrame>], refstate: &mut dpb::RefState) -> R<Option<(usize, PErr)>> {
+        while self.outstanding > 0 {
+            match self.done.recv() {
+                Ok(done) => self.take(done, frames, refstate),
+                Err(_) => return Err(backend_failure("decoding threads stopped early")),
             }
         }
-        if slice_nals.is_empty() {
-            return Err(invalid_bitstream("access unit contains no slice NAL"));
-        }
-        if any_idr && any_non_idr {
-            return Err(invalid_bitstream("access unit mixes IDR and non-IDR slice NAL units"));
-        }
-        if au_index == 0 && any_non_idr {
-            // Decoding starts from an empty reference state, so the first
-            // access unit has to be an IDR picture (backend contract 7.7).
-            return Err(crate::unsupported(
-                "non_idr_start_not_supported",
-                "the first access unit is not an IDR picture; decoding must start at an IDR access unit",
-            ));
-        }
+        Ok(self.first_err.take())
+    }
+}
 
-        let frame = decode_picture(
+fn decode_range_on<'a>(
+    ctx: &RangeCtx<'a, '_>,
+    range: std::ops::Range<usize>,
+    sps_map: &mut HashMap<u32, Sps>,
+    pps_map: &mut HashMap<u32, Pps>,
+    mut side: Option<Side<'a>>,
+) -> R<Vec<DecodedFrame>> {
+    let base = range.start;
+    let mut frames: Vec<Option<DecodedFrame>> = Vec::new();
+    frames.resize_with(range.len(), || None);
+    // Reference state of this request: empty at the start, reset by IDR.
+    let mut refstate = dpb::RefState::new();
+    // The parameter sets as a job gets them; None after they changed.
+    let mut shared_params: Option<Arc<(HashMap<u32, Sps>, HashMap<u32, Pps>)>> = None;
+
+    // The first access unit, in decoding order, that failed on this thread.
+    let mut failed: Option<(usize, PErr)> = None;
+    for au_index in range {
+        if let Some(side) = side.as_mut() {
+            side.poll(&mut frames, &mut refstate);
+            if side.first_err.is_some() {
+                // An earlier access unit failed on a helper; nothing after
+                // it is needed.
+                break;
+            }
+        }
+        let res = decode_access_unit(
+            ctx,
+            au_index,
+            base,
             sps_map,
             pps_map,
-            &slice_nals,
-            caps,
-            au_index as u32,
-            au.pts,
             &mut refstate,
-        )?;
-        frames.push(frame);
+            &mut frames,
+            &mut side,
+            &mut shared_params,
+        );
+        if let Err(e) = res {
+            failed = Some((au_index - base, e));
+            break;
+        }
     }
-    Ok(frames)
+
+    // The error of the request is that of the access unit that fails
+    // first in decoding order, wherever it was decoded.
+    if let Some(side) = side {
+        if let Some((slot, e)) = side.finish(&mut frames, &mut refstate)? {
+            if failed.as_ref().map_or(true, |(s, _)| slot < *s) {
+                return Err(e);
+            }
+        }
+    }
+    if let Some((_, e)) = failed {
+        return Err(e);
+    }
+    let mut out = Vec::with_capacity(frames.len());
+    for frame in frames {
+        out.push(frame.ok_or_else(|| backend_failure("an access unit was not decoded"))?);
+    }
+    Ok(out)
+}
+
+/// One step of the access unit loop: decode the access unit here, or
+/// advance the reference state past it and hand its picture to a helper.
+fn decode_access_unit<'a>(
+    ctx: &RangeCtx<'a, '_>,
+    au_index: usize,
+    base: usize,
+    sps_map: &mut HashMap<u32, Sps>,
+    pps_map: &mut HashMap<u32, Pps>,
+    refstate: &mut dpb::RefState,
+    frames: &mut [Option<DecodedFrame>],
+    side: &mut Option<Side<'a>>,
+    shared_params: &mut Option<Arc<(HashMap<u32, Sps>, HashMap<u32, Pps>)>>,
+) -> R<()> {
+    let au = &ctx.access_units[au_index];
+    let slot = au_index - base;
+    ctx.check_boundary()?;
+
+    let nals = split_nals(&au.data, ctx.config.nal_length_size)?;
+
+    // register in-band parameter sets first
+    for nal in &nals {
+        let nt = nal_type_of(nal)?;
+        if nt == 7 || nt == 8 {
+            add_inband_params(nal, sps_map, pps_map)?;
+            *shared_params = None;
+        }
+    }
+
+    // collect slice NALs, verify presence
+    let mut slice_nals: Vec<&'a [u8]> = Vec::new();
+    let mut any_idr = false;
+    let mut any_non_idr = false;
+    for nal in &nals {
+        let nt = nal_type_of(nal)?;
+        if nt == 1 || nt == 5 {
+            if nt == 5 {
+                any_idr = true;
+            } else {
+                any_non_idr = true;
+            }
+            slice_nals.push(nal);
+        }
+    }
+    if slice_nals.is_empty() {
+        return Err(invalid_bitstream("access unit contains no slice NAL"));
+    }
+    if any_idr && any_non_idr {
+        return Err(invalid_bitstream("access unit mixes IDR and non-IDR slice NAL units"));
+    }
+    if au_index == 0 && any_non_idr {
+        // Decoding starts from an empty reference state, so the first
+        // access unit has to be an IDR picture (backend contract 7.7).
+        return Err(crate::unsupported(
+            "non_idr_start_not_supported",
+            "the first access unit is not an IDR picture; decoding must start at an IDR access unit",
+        ));
+    }
+
+    let Some(side) = side.as_mut() else {
+        let (frame, _) = decode_picture(sps_map, pps_map, &slice_nals, ctx.caps, au_index as u32, au.pts, refstate, false)?;
+        frames[slot] = Some(frame);
+        return Ok(());
+    };
+
+    if nal_ref_idc_of(slice_nals[0]) == 0 {
+        // Not used for reference: later access units need only what its
+        // first slice header leaves in the reference state.
+        let mut state = refstate.snapshot();
+        let before = refstate.snapshot();
+        if advance_past_non_ref(sps_map, pps_map, slice_nals[0], refstate).is_ok() {
+            refstate.reclaim();
+            refstate.lend_spares(&mut state);
+            let params = shared_params.get_or_insert_with(|| Arc::new((sps_map.clone(), pps_map.clone()))).clone();
+            return side.send(Job::Decode { slot, au_index: au_index as u32, pts: au.pts, slice_nals, params, state });
+        }
+        // The headers alone do not get past this access unit. Decode it
+        // here from the state it started with, as the serial loop does;
+        // that gives its error.
+        refstate.restore(before);
+    }
+
+    let (frame, late) = decode_picture(sps_map, pps_map, &slice_nals, ctx.caps, au_index as u32, au.pts, refstate, true)?;
+    frames[slot] = Some(frame);
+    match late {
+        Some(late) => side.send(Job::Copy { slot, late }),
+        // A picture that was not stored has its planes already.
+        None => Ok(()),
+    }
 }
 
 /// A run of access units that starts at an IDR access unit, with the
@@ -1953,6 +2214,8 @@ fn decode_chunks(
     let next = AtomicUsize::new(0);
     let first_failed = AtomicUsize::new(usize::MAX);
     let n_workers = workers.min(chunks.len());
+    // Threads that the chunks leave unused help inside each chunk.
+    let helpers = (workers / n_workers).saturating_sub(1);
 
     let run = || -> Vec<(usize, R<Vec<DecodedFrame>>)> {
         let mut done = Vec::new();
@@ -1974,6 +2237,7 @@ fn decode_chunks(
                 start,
                 deadline_ms,
                 (&first_failed, i),
+                helpers,
             );
             if res.is_err() {
                 first_failed.fetch_min(i, Ordering::Relaxed);
@@ -2030,15 +2294,22 @@ fn decode_chunks(
 // Picture decoding orchestration
 // ---------------------------------------------------------------------------
 
+/// Decode the picture of one access unit and update the reference state.
+///
+/// With `defer_copy`, the frame of a picture that is stored as a reference
+/// comes back with empty planes and the second value says what to fill
+/// them from; the stored picture does not change any more, so the copy
+/// can be made at any later time.
 fn decode_picture(
-    sps_map: &mut HashMap<u32, Sps>,
-    pps_map: &mut HashMap<u32, Pps>,
+    sps_map: &HashMap<u32, Sps>,
+    pps_map: &HashMap<u32, Pps>,
     slice_nals: &[&[u8]],
     caps: &Capabilities,
     au_index: u32,
     pts: i64,
     refstate: &mut dpb::RefState,
-) -> R<DecodedFrame> {
+    defer_copy: bool,
+) -> R<(DecodedFrame, Option<LateCopy>)> {
     // Resolve the SPS/PPS of the first slice to size the picture.
     let first_rbsp = rbsp_of_nal(slice_nals[0])?;
     let first_pps_id = {
@@ -2248,9 +2519,14 @@ fn decode_picture(
     // apply reference picture marking (8.2.5). A stored picture keeps its
     // planes and the frame gets a copy of the display area; a picture that
     // is not stored gives its planes to the frame.
+    let mut late = None;
     let (planes, stored) = if first_sh.nal_ref_idc != 0 {
-        let planes = crop.copy_planes(&pic.luma, &pic.cb, &pic.cr);
-        let stored = Rc::new(dpb::RefPic {
+        let planes = if defer_copy {
+            [Plane { data: Vec::new(), stride: 0 }, Plane { data: Vec::new(), stride: 0 }, Plane { data: Vec::new(), stride: 0 }]
+        } else {
+            crop.copy_planes(&pic.luma, &pic.cb, &pic.cr)
+        };
+        let stored = Arc::new(dpb::RefPic {
             id: au_index as i32,
             poc: dpb::RefState::stored_poc(&pic_start, &first_sh),
             luma_w: pic.luma_w,
@@ -2260,6 +2536,9 @@ fn decode_picture(
             cr: pic.cr,
             mbs: pic.mbs,
         });
+        if defer_copy {
+            late = Some(LateCopy { pic: stored.clone(), crop });
+        }
         (planes, Some(stored))
     } else {
         refstate.give_mbs(pic.mbs);
@@ -2283,7 +2562,35 @@ fn decode_picture(
     };
     refstate.end_picture(&dec.sps, &first_sh, &pic_start, stored)?;
 
-    Ok(frame)
+    Ok((frame, late))
+}
+
+/// The display area of a stored reference picture, still to be copied
+/// into the planes of its frame.
+struct LateCopy {
+    pic: Arc<dpb::RefPic>,
+    crop: CropRect,
+}
+
+/// What a picture that is not used for reference leaves in the reference
+/// state: frame_num and picture order count bookkeeping, all of it from
+/// the first slice header (8.2.1, 8.2.5.1). The calls and their order are
+/// those of `decode_picture`, without the slice data.
+fn advance_past_non_ref(
+    sps_map: &HashMap<u32, Sps>,
+    pps_map: &HashMap<u32, Pps>,
+    first_slice_nal: &[u8],
+    refstate: &mut dpb::RefState,
+) -> R<()> {
+    let nal_type = nal_type_of(first_slice_nal)?;
+    let data = rbsp_of_nal(first_slice_nal)?;
+    let pps_id = peek_pps_id(first_slice_nal)?;
+    let pps = pps_map.get(&pps_id).ok_or_else(|| invalid_bitstream("slice references a missing PPS"))?;
+    let sps = sps_map.get(&pps.sps_id).ok_or_else(|| invalid_bitstream("PPS references a missing SPS"))?;
+    let mut br = BitReader::new(&data);
+    let sh = parse_slice_header(&mut br, sps, pps, nal_type, nal_ref_idc_of(first_slice_nal))?;
+    let start = refstate.begin_picture(sps, &sh)?;
+    refstate.end_picture(sps, &sh, &start, None)
 }
 
 /// QP_Y of the previous macroblock in decoding order within the slice,
@@ -2716,5 +3023,204 @@ mod tests {
         for workers in [2, 5] {
             assert!(answer(&config, &aus, workers) == serial, "workers = {}", workers);
         }
+    }
+
+    /// What the one macroblock of a hand-built P picture is.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Mb {
+        /// I_PCM with the samples of `pcm_sample`.
+        Pcm,
+        /// P_Skip: the samples of the reference picture.
+        Skip,
+    }
+
+    /// One access unit: a P picture of a single macroblock. `reference`
+    /// is nal_ref_idc != 0. `cut` keeps only that many bytes of the slice
+    /// NAL unit.
+    fn p_access_unit(picture: usize, reference: bool, frame_num: u32, mb: Mb, pps_id: u32, cut: Option<usize>) -> AccessUnitIn {
+        let mut b = Bits::new();
+        b.ue(0); // first_mb_in_slice
+        b.ue(5); // slice_type: P
+        b.ue(pps_id); // pic_parameter_set_id
+        b.put(frame_num % 16, 4); // frame_num
+        b.put(0, 1); // num_ref_idx_active_override_flag
+        b.put(0, 1); // ref_pic_list_modification_flag_l0
+        if reference {
+            b.put(0, 1); // adaptive_ref_pic_marking_mode_flag
+        }
+        b.ue(0); // slice_qp_delta (se: 0)
+        match mb {
+            Mb::Pcm => {
+                b.ue(0); // mb_skip_run
+                b.ue(30); // mb_type: I_PCM in a P slice
+                b.align(); // pcm_alignment_zero_bit
+                for i in 0..384 {
+                    b.put(pcm_sample(picture, i) as u32, 8);
+                }
+            }
+            Mb::Skip => b.ue(1), // mb_skip_run
+        }
+        b.trailing();
+        let mut slice = nal(if reference { 0x61 } else { 0x01 }, &b.bytes);
+        if let Some(n) = cut {
+            slice.truncate(n);
+        }
+        let mut data = (slice.len() as u32).to_be_bytes().to_vec();
+        data.extend_from_slice(&slice);
+        AccessUnitIn { data, pts: picture as i64 * 100, dts: picture as i64 * 100 }
+    }
+
+    /// The plan of picture `i` of `mixed_request`: (IDR, used for
+    /// reference, macroblock). After each IDR picture come, in turn, a
+    /// PCM picture that is not used for reference, a skipped reference
+    /// picture, a skipped picture that is not used for reference and a
+    /// PCM reference picture.
+    fn mixed_plan(i: usize, idr_every: usize) -> (bool, bool, Mb) {
+        let k = i % idr_every;
+        if k == 0 {
+            return (true, true, Mb::Pcm);
+        }
+        match k % 4 {
+            1 => (false, false, Mb::Pcm),
+            2 => (false, true, Mb::Skip),
+            3 => (false, false, Mb::Skip),
+            _ => (false, true, Mb::Pcm),
+        }
+    }
+
+    /// A request in which every other picture is not used for reference.
+    fn mixed_request(pictures: usize, idr_every: usize) -> (Config, Vec<AccessUnitIn>) {
+        let config = Config { sps: vec![tiny_sps()], pps: vec![tiny_pps()], nal_length_size: 4 };
+        let mut aus = Vec::new();
+        let mut refs_since_idr = 0u32;
+        for i in 0..pictures {
+            let (idr, reference, mb) = mixed_plan(i, idr_every);
+            if idr {
+                aus.push(idr_access_unit(i));
+                refs_since_idr = 1;
+            } else {
+                aus.push(p_access_unit(i, reference, refs_since_idr, mb, 0, None));
+                refs_since_idr += reference as u32;
+            }
+        }
+        (config, aus)
+    }
+
+    #[test]
+    fn pictures_not_used_for_reference_decode_alongside_later_ones_to_the_serial_frames() {
+        for idr_every in [1000usize, 11] {
+            let (config, aus) = mixed_request(41, idr_every);
+            let serial = answer(&config, &aus, 1);
+            let frames = serial.as_ref().ok().expect("the hand-built stream decodes");
+            assert_eq!(frames.len(), 41);
+            // The stream really carries what the test thinks it carries:
+            // a PCM picture shows its own samples, a skipped picture those
+            // of the latest reference picture, never those of a picture
+            // that is not used for reference.
+            let mut latest_reference = 0;
+            for (i, f) in frames.iter().enumerate() {
+                let (idr, reference, mb) = mixed_plan(i, idr_every);
+                let shown = if mb == Mb::Pcm { i } else { latest_reference };
+                assert_eq!((f.0, f.1, f.2, f.3, f.4), (i as u32, i as i64 * 100, idr, 16, 16));
+                let luma = &f.5[0];
+                for y in 0..16 {
+                    for x in 0..16 {
+                        assert_eq!(luma.0[y * luma.1 as usize + x], pcm_sample(shown, y * 16 + x), "picture {}", i);
+                    }
+                }
+                if reference && mb == Mb::Pcm {
+                    latest_reference = i;
+                }
+            }
+            // The thread timing differs from run to run.
+            for round in 0..25 {
+                for workers in [2, 3, 4, 8, 16] {
+                    assert!(
+                        answer(&config, &aus, workers) == serial,
+                        "idr_every = {}, workers = {}, round = {}",
+                        idr_every,
+                        workers,
+                        round
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn decode_alongside_later_pictures_reports_the_error_of_the_serial_decode() {
+        // How picture `i` is damaged.
+        #[derive(Clone, Copy, Debug)]
+        enum Damage {
+            /// The slice data ends early; the slice header is whole.
+            Cut,
+            /// The slice header names a picture parameter set that does not exist.
+            MissingPps,
+            /// No slice NAL unit at all.
+            NoSlice,
+        }
+        use Damage::*;
+        // 5, 9, 13, 17 are PCM pictures that are not used for reference;
+        // 8, 12, 16 are PCM reference pictures; 7 is a skipped picture
+        // that is not used for reference.
+        let cases: Vec<Vec<(usize, Damage)>> = vec![
+            vec![(5, Cut)],
+            vec![(9, MissingPps)],
+            vec![(7, MissingPps)],
+            vec![(13, NoSlice)],
+            vec![(8, Cut)],
+            vec![(5, Cut), (6, NoSlice)],
+            vec![(5, Cut), (8, Cut)],
+            vec![(9, Cut), (10, MissingPps), (12, Cut)],
+            vec![(8, Cut), (9, Cut)],
+            vec![(12, MissingPps), (5, Cut)],
+            vec![(17, Cut), (16, Cut), (13, Cut), (9, Cut), (5, Cut)],
+            vec![(39, Cut)],
+            vec![(38, Cut)],
+        ];
+        let mut codes = std::collections::BTreeSet::new();
+        for case in &cases {
+            for idr_every in [1000usize, 20] {
+                let (config, mut aus) = mixed_request(41, idr_every);
+                let mut refs_before = vec![0u32; 41];
+                let mut n = 0;
+                for i in 0..41 {
+                    let (idr, reference, _) = mixed_plan(i, idr_every);
+                    if idr {
+                        n = 0;
+                    }
+                    refs_before[i] = n;
+                    n += reference as u32;
+                }
+                for &(i, damage) in case {
+                    let (idr, reference, mb) = mixed_plan(i, idr_every);
+                    if idr {
+                        continue;
+                    }
+                    aus[i] = match damage {
+                        Cut => p_access_unit(i, reference, refs_before[i], Mb::Pcm, 0, Some(100)),
+                        MissingPps => p_access_unit(i, reference, refs_before[i], mb, 5, None),
+                        NoSlice => no_slice_access_unit(i),
+                    };
+                }
+                let serial = answer(&config, &aus, 1);
+                let e = serial.as_ref().err().unwrap_or_else(|| panic!("case {:?} decodes", case));
+                codes.insert(e.2.clone());
+                for round in 0..10 {
+                    for workers in [2, 3, 4, 8] {
+                        assert!(
+                            answer(&config, &aus, workers) == serial,
+                            "case = {:?}, idr_every = {}, workers = {}, round = {}",
+                            case,
+                            idr_every,
+                            workers,
+                            round
+                        );
+                    }
+                }
+            }
+        }
+        // The cases really fail in different ways.
+        assert!(codes.len() >= 3, "{:?}", codes);
     }
 }
