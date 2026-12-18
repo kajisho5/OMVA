@@ -1422,23 +1422,39 @@ pub struct Picture {
 }
 
 impl Picture {
-    fn new(sps: &Sps) -> Self {
+    /// Working picture for one access unit. A picture that will be stored
+    /// as a reference (`reference`) takes the sample planes of an earlier
+    /// reference picture that is no longer needed, when there are any; a
+    /// picture that will not be stored gets new planes, because they leave
+    /// the decoder as the output frame. Reused planes hold stale samples:
+    /// every macroblock of the picture is reconstructed before anything
+    /// reads them (decode_picture refuses a picture with a macroblock
+    /// missing). The macroblock array is reused the same way, with
+    /// `present` cleared; each macroblock is reset when it is decoded.
+    fn new(sps: &Sps, refstate: &mut dpb::RefState, reference: bool) -> Self {
         let width_mbs = sps.pic_width_in_mbs_minus1 + 1;
         let height_mbs = (2 - sps.frame_mbs_only_flag as u32) * (sps.pic_height_in_map_units_minus1 + 1);
         let luma_w = (width_mbs * 16) as usize;
         let luma_h = (height_mbs * 16) as usize;
         let chroma_w = luma_w / 2;
         let chroma_h = luma_h / 2;
-        Picture {
-            width_mbs,
-            height_mbs,
-            luma_w,
-            luma_h,
-            luma: vec![0u8; luma_w * luma_h],
-            cb: vec![0u8; chroma_w * chroma_h],
-            cr: vec![0u8; chroma_w * chroma_h],
-            mbs: vec![MbInfo::default(); (width_mbs * height_mbs) as usize],
-        }
+        let luma_len = luma_w * luma_h;
+        let chroma_len = chroma_w * chroma_h;
+        let _ = reference;
+        let spare = refstate.take_planes(luma_len, chroma_len);
+        let [luma, cb, cr] =
+            spare.unwrap_or_else(|| [vec![0u8; luma_len], vec![0u8; chroma_len], vec![0u8; chroma_len]]);
+        let mb_count = (width_mbs * height_mbs) as usize;
+        let mbs = match refstate.take_mbs(mb_count) {
+            Some(mut mbs) => {
+                for m in mbs.iter_mut() {
+                    m.present = false;
+                }
+                mbs
+            }
+            None => vec![MbInfo::default(); mb_count],
+        };
+        Picture { width_mbs, height_mbs, luma_w, luma_h, luma, cb, cr, mbs }
     }
 }
 
@@ -1472,6 +1488,8 @@ pub struct Decoder {
     pub cur_poc: i32,
     /// Deblocking parameters per slice, indexed by slice_id.
     pub slice_deblock: Vec<SliceDeblock>,
+    /// Last macroblock address passed to `mb_xy` and its position.
+    pub xy_cache: std::cell::Cell<(usize, u32, u32)>,
 }
 
 /// Deblocking controls of one slice (7.4.3).
@@ -1492,8 +1510,16 @@ pub fn luma4_pos(idx: usize) -> (usize, usize) {
 
 impl Decoder {
     pub fn mb_xy(&self, addr: usize) -> (u32, u32) {
+        // Asked several times per macroblock (neighbour lookups), so the
+        // last answer is kept and the division runs once per macroblock.
+        let (a, x, y) = self.xy_cache.get();
+        if a == addr {
+            return (x, y);
+        }
         let w = self.pic.width_mbs as usize;
-        ((addr % w) as u32, (addr / w) as u32)
+        let r = ((addr % w) as u32, (addr / w) as u32);
+        self.xy_cache.set((addr, r.0, r.1));
+        r
     }
 
     pub fn mb_avail(&self, addr_signed: i64) -> bool {
@@ -2037,7 +2063,10 @@ fn decode_picture(
         return Err(backend_failure("FMO (num_slice_groups_minus1 > 0) is not supported"));
     }
 
-    let pic = Picture::new(&picture_sps);
+    // Buffers of reference pictures that the previous picture's marking
+    // released are free now: no reference list is alive between pictures.
+    refstate.reclaim();
+    let pic = Picture::new(&picture_sps, refstate, nal_ref_idc_of(slice_nals[0]) != 0);
     let scaling = resolve_scaling_lists(&picture_sps, &first_pps);
 
     let mut dec = Decoder {
@@ -2062,6 +2091,7 @@ fn decode_picture(
         cabac_init_idc: 0,
         cur_poc: 0,
         slice_deblock: Vec::with_capacity(slice_nals.len()),
+        xy_cache: std::cell::Cell::new((usize::MAX, 0, 0)),
     };
 
     let pic_size_in_mbs = (dec.pic.width_mbs * dec.pic.height_mbs) as usize;
@@ -2208,34 +2238,48 @@ fn decode_picture(
     let (disp_w, disp_h) = dec.sps.display_size();
     let first_sh = first_sh.ok_or_else(|| backend_failure("picture without a slice header"))?;
     let pic_start = pic_start.ok_or_else(|| backend_failure("picture without picture order state"))?;
-    let frame = crop_to_frame(&dec, disp_w, disp_h, au_index, pts, first_sh.is_idr);
+    let crop = CropRect::of(&dec.sps, dec.pic.luma_w, disp_w, disp_h);
+    let pic = std::mem::replace(
+        &mut dec.pic,
+        Picture { width_mbs: 0, height_mbs: 0, luma_w: 0, luma_h: 0, luma: Vec::new(), cb: Vec::new(), cr: Vec::new(), mbs: Vec::new() },
+    );
 
     // Store the deblocked picture as a reference when it is one, then
-    // apply reference picture marking (8.2.5).
-    let stored = if first_sh.nal_ref_idc != 0 {
-        let motion = dec
-            .pic
-            .mbs
-            .iter()
-            .map(|m| dpb::ColMb {
-                intra: m.kind != MbKind::Inter,
-                mv: m.mv,
-                ref_idx: m.ref_idx,
-                ref_id: m.ref_id,
-            })
-            .collect();
-        Some(Rc::new(dpb::RefPic {
+    // apply reference picture marking (8.2.5). A stored picture keeps its
+    // planes and the frame gets a copy of the display area; a picture that
+    // is not stored gives its planes to the frame.
+    let (planes, stored) = if first_sh.nal_ref_idc != 0 {
+        let planes = crop.copy_planes(&pic.luma, &pic.cb, &pic.cr);
+        let stored = Rc::new(dpb::RefPic {
             id: au_index as i32,
             poc: dpb::RefState::stored_poc(&pic_start, &first_sh),
-            luma_w: dec.pic.luma_w,
-            luma_h: dec.pic.luma_h,
-            luma: std::mem::take(&mut dec.pic.luma),
-            cb: std::mem::take(&mut dec.pic.cb),
-            cr: std::mem::take(&mut dec.pic.cr),
-            motion,
-        }))
+            luma_w: pic.luma_w,
+            luma_h: pic.luma_h,
+            luma: pic.luma,
+            cb: pic.cb,
+            cr: pic.cr,
+            mbs: pic.mbs,
+        });
+        (planes, Some(stored))
     } else {
-        None
+        refstate.give_mbs(pic.mbs);
+        let planes = crop.copy_planes(&pic.luma, &pic.cb, &pic.cr);
+        refstate.give_planes([pic.luma, pic.cb, pic.cr]);
+        (planes, None)
+    };
+    let frame = DecodedFrame {
+        source_index: au_index,
+        pts,
+        random_access: first_sh.is_idr,
+        width: disp_w,
+        height: disp_h,
+        planes,
+        color: ColorInfo {
+            colour_primaries: dec.sps.colour_primaries,
+            transfer_characteristics: dec.sps.transfer_characteristics,
+            matrix_coefficients: dec.sps.matrix_coefficients,
+            full_range: dec.sps.full_range,
+        },
     };
     refstate.end_picture(&dec.sps, &first_sh, &pic_start, stored)?;
 
@@ -2317,7 +2361,8 @@ fn decode_slice(dec: &mut Decoder, br: &mut BitReader, start_mb: usize, end_mb: 
                     decode_skip_mb(dec, mb_addr)?;
                     cabac::end_of_slice(&mut engine);
                 } else {
-                    let (coeffs, pcm_reinit) = cabac::decode_mb_cabac(dec, &mut engine, mb_addr)?;
+                    dec.pic.mbs[mb_addr] = MbInfo::default();
+                let (coeffs, pcm_reinit) = cabac::decode_mb_cabac(dec, &mut engine, mb_addr)?;
                     pred::reconstruct_mb(dec, mb_addr, &coeffs)?;
                     if let Some((bytes, pos)) = pcm_reinit {
                         engine.reinit_after_pcm(bytes, pos)?;
@@ -2329,6 +2374,7 @@ fn decode_slice(dec: &mut Decoder, br: &mut BitReader, start_mb: usize, end_mb: 
         }
         while mb_addr < end_mb {
             if !dec.pic.mbs[mb_addr].present {
+                dec.pic.mbs[mb_addr] = MbInfo::default();
                 let (coeffs, pcm_reinit) = cabac::decode_mb_cabac(dec, &mut engine, mb_addr)?;
                 pred::reconstruct_mb(dec, mb_addr, &coeffs)?;
                 if let Some((bytes, pos)) = pcm_reinit {
@@ -2363,6 +2409,7 @@ fn decode_slice(dec: &mut Decoder, br: &mut BitReader, start_mb: usize, end_mb: 
                 if dec.pic.mbs[mb_addr].present {
                     return Err(invalid_bitstream("macroblock decoded twice"));
                 }
+                dec.pic.mbs[mb_addr] = MbInfo::default();
                 let coeffs = cavlc::decode_mb_cavlc(dec, br, mb_addr)?;
                 pred::reconstruct_mb(dec, mb_addr, &coeffs)?;
                 mb_addr += 1;
@@ -2371,6 +2418,7 @@ fn decode_slice(dec: &mut Decoder, br: &mut BitReader, start_mb: usize, end_mb: 
         }
         while mb_addr < end_mb {
             if !dec.pic.mbs[mb_addr].present {
+                dec.pic.mbs[mb_addr] = MbInfo::default();
                 let coeffs = cavlc::decode_mb_cavlc(dec, br, mb_addr)?;
                 pred::reconstruct_mb(dec, mb_addr, &coeffs)?;
             }
@@ -2389,65 +2437,58 @@ fn br_data_len(br: &BitReader) -> usize {
     br.data.len()
 }
 
-fn crop_to_frame(
-    dec: &Decoder,
-    disp_w: u32,
-    disp_h: u32,
-    au_index: u32,
-    pts: i64,
-    random_access: bool,
-) -> DecodedFrame {
-    let (sub_w, sub_h) = if dec.sps.chroma_format_idc == 1 {
-        (2u32, 2u32 * (2 - dec.sps.frame_mbs_only_flag as u32))
-    } else {
-        (1, 1)
-    };
-    let crop_left_px = dec.sps.crop_left * sub_w;
-    let crop_top_px = dec.sps.crop_top * sub_h;
+/// Display area of a coded picture: where it starts in the coded planes
+/// and how large it is, for luma and (4:2:0) chroma.
+struct CropRect {
+    src_w: usize,
+    left: usize,
+    top: usize,
+    w: usize,
+    h: usize,
+}
 
-    let luma_w = dec.pic.luma_w;
-    let mut y_plane = vec![0u8; (disp_w * disp_h) as usize];
-    for row in 0..disp_h as usize {
-        let src_row = row + crop_top_px as usize;
-        let src_start = src_row * luma_w + crop_left_px as usize;
-        let dst_start = row * disp_w as usize;
-        y_plane[dst_start..dst_start + disp_w as usize]
-            .copy_from_slice(&dec.pic.luma[src_start..src_start + disp_w as usize]);
+impl CropRect {
+    fn of(sps: &Sps, luma_w: usize, disp_w: u32, disp_h: u32) -> Self {
+        let (sub_w, sub_h) = if sps.chroma_format_idc == 1 {
+            (2u32, 2u32 * (2 - sps.frame_mbs_only_flag as u32))
+        } else {
+            (1, 1)
+        };
+        CropRect {
+            src_w: luma_w,
+            left: (sps.crop_left * sub_w) as usize,
+            top: (sps.crop_top * sub_h) as usize,
+            w: disp_w as usize,
+            h: disp_h as usize,
+        }
     }
 
-    let (cw, ch) = (disp_w / 2, disp_h / 2);
-    let chroma_w = luma_w / 2;
-    let chroma_crop_left = crop_left_px / 2;
-    let chroma_crop_top = crop_top_px / 2;
-    let mut cb_plane = vec![0u8; (cw * ch) as usize];
-    let mut cr_plane = vec![0u8; (cw * ch) as usize];
-    for row in 0..ch as usize {
-        let src_row = row + chroma_crop_top as usize;
-        let src_start = src_row * chroma_w + chroma_crop_left as usize;
-        let dst_start = row * cw as usize;
-        cb_plane[dst_start..dst_start + cw as usize]
-            .copy_from_slice(&dec.pic.cb[src_start..src_start + cw as usize]);
-        cr_plane[dst_start..dst_start + cw as usize]
-            .copy_from_slice(&dec.pic.cr[src_start..src_start + cw as usize]);
+    fn chroma(&self) -> CropRect {
+        CropRect { src_w: self.src_w / 2, left: self.left / 2, top: self.top / 2, w: self.w / 2, h: self.h / 2 }
     }
 
-    DecodedFrame {
-        source_index: au_index,
-        pts,
-        random_access,
-        width: disp_w,
-        height: disp_h,
-        planes: [
-            Plane { data: y_plane, stride: disp_w },
-            Plane { data: cb_plane, stride: cw },
-            Plane { data: cr_plane, stride: cw },
-        ],
-        color: ColorInfo {
-            colour_primaries: dec.sps.colour_primaries,
-            transfer_characteristics: dec.sps.transfer_characteristics,
-            matrix_coefficients: dec.sps.matrix_coefficients,
-            full_range: dec.sps.full_range,
-        },
+    /// The display area of `src` as a new, tightly packed plane.
+    fn copy(&self, src: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.w * self.h);
+        if self.left == 0 && self.src_w == self.w {
+            let start = self.top * self.src_w;
+            out.extend_from_slice(&src[start..start + self.w * self.h]);
+        } else {
+            for row in 0..self.h {
+                let start = (row + self.top) * self.src_w + self.left;
+                out.extend_from_slice(&src[start..start + self.w]);
+            }
+        }
+        out
+    }
+
+    fn copy_planes(&self, luma: &[u8], cb: &[u8], cr: &[u8]) -> [Plane; 3] {
+        let c = self.chroma();
+        [
+            Plane { data: self.copy(luma), stride: self.w as u32 },
+            Plane { data: c.copy(cb), stride: c.w as u32 },
+            Plane { data: c.copy(cr), stride: c.w as u32 },
+        ]
     }
 }
 

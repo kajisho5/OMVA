@@ -484,9 +484,10 @@ fn direct_motion(dec: &Decoder, mb_addr: usize, need: [bool; 4]) -> R<Motion> {
     let col_slot = ref_slot(dec, 1, 0)?;
     let col = col_slot
         .pic
-        .motion
+        .mbs
         .get(mb_addr)
         .ok_or_else(|| bad("co-located picture has no such macroblock"))?;
+    let col_intra = col.kind != MbKind::Inter;
     let infer8 = dec.sps.direct_8x8_inference_flag;
 
     if dec.direct_spatial {
@@ -521,13 +522,22 @@ fn direct_motion(dec: &Decoder, mb_addr: usize, need: [bool; 4]) -> R<Motion> {
             }
             out.ref_idx[0][q] = refs[0];
             out.ref_idx[1][q] = refs[1];
-            for s in 0..4 {
-                let blk = ((q / 2) * 2 + s / 2) * 4 + (q % 2) * 2 + s % 2;
-                let cblk = if infer8 { corner_block(q) } else { blk };
-                let col_zero = l1_short && !col.intra && {
+            // colZeroFlag (8.4.1.2.2) depends on the co-located block only.
+            // With direct_8x8_inference the four blocks of a quadrant share
+            // one co-located block, so it is evaluated once per quadrant.
+            let col_zero_at = |cblk: usize| {
+                l1_short && !col_intra && {
                     let cl = if col.ref_idx[0][q] >= 0 { 0 } else { 1 };
                     let mv = col.mv[cl][cblk];
                     col.ref_idx[cl][q] == 0 && (-1..=1).contains(&mv[0]) && (-1..=1).contains(&mv[1])
+                }
+            };
+            let shared = if infer8 { Some(col_zero_at(corner_block(q))) } else { None };
+            for s in 0..4 {
+                let blk = ((q / 2) * 2 + s / 2) * 4 + (q % 2) * 2 + s % 2;
+                let col_zero = match shared {
+                    Some(z) => z,
+                    None => col_zero_at(blk),
                 };
                 for l in 0..2 {
                     out.mv[l][blk] = if refs[l] < 0 || (refs[l] == 0 && col_zero) { [0, 0] } else { mvp[l] };
@@ -542,7 +552,7 @@ fn direct_motion(dec: &Decoder, mb_addr: usize, need: [bool; 4]) -> R<Motion> {
         if !need[q] {
             continue;
         }
-        let (cl, ref0) = if col.intra {
+        let (cl, ref0) = if col_intra {
             (0usize, 0i8)
         } else {
             let cl = if col.ref_idx[0][q] >= 0 { 0 } else { 1 };
@@ -569,7 +579,7 @@ fn direct_motion(dec: &Decoder, mb_addr: usize, need: [bool; 4]) -> R<Motion> {
         for s in 0..4 {
             let blk = ((q / 2) * 2 + s / 2) * 4 + (q % 2) * 2 + s % 2;
             let cblk = if infer8 { corner_block(q) } else { blk };
-            let mv_col = if col.intra { [0, 0] } else { col.mv[cl][cblk] };
+            let mv_col = if col_intra { [0, 0] } else { col.mv[cl][cblk] };
             match dsf {
                 None => {
                     out.mv[0][blk] = mv_col;
@@ -679,11 +689,18 @@ pub fn derive_motion(dec: &mut Decoder, mb_addr: usize, im: &InterMb) -> R<()> {
         }
     }
 
+    // The quadrants of a macroblock mostly share one reference index, so
+    // the picture identity is looked up again only when the index changes.
     let mut ref_id = [[-1i32; 4]; 2];
     for l in 0..2 {
+        let mut last: (i8, i32) = (-1, -1);
         for q in 0..4 {
-            if ref_idx[l][q] >= 0 {
-                ref_id[l][q] = ref_slot(dec, l, ref_idx[l][q])?.pic.id;
+            let r = ref_idx[l][q];
+            if r >= 0 {
+                if r != last.0 {
+                    last = (r, ref_slot(dec, l, r)?.pic.id);
+                }
+                ref_id[l][q] = last.1;
             }
         }
     }
@@ -867,13 +884,14 @@ fn mc_luma(pic: &RefPic, x0: i32, y0: i32, w: usize, h: usize, mv: [i16; 2], dst
     let pw = pic.luma_w as i32;
     let ph = pic.luma_h as i32;
 
-    let mut buf = [0u8; WIN * WIN];
+    let mut buf;
     let inside = xi >= 2 && yi >= 2 && xi + w as i32 + 3 <= pw && yi + h as i32 + 3 <= ph;
     let (src, ss): (&[u8], usize) = if inside {
         (&pic.luma[(yi - 2) as usize * pic.luma_w + (xi - 2) as usize..], pic.luma_w)
     } else {
         // Window of (w + 5) x (h + 5) samples starting at (xi - 2, yi - 2),
         // with coordinates clamped to the picture.
+        buf = [0u8; WIN * WIN];
         let mut xs = [0usize; WIN];
         for (c, x) in xs.iter_mut().enumerate().take(w + 5) {
             *x = clamp_i32(xi - 2 + c as i32, 0, pw - 1) as usize;
@@ -935,11 +953,12 @@ fn mc_chroma(
     let yi = y0 + (mv[1] as i32 >> 3);
     let (mx, my) = (cw as i32 - 1, ch as i32 - 1);
 
-    let mut buf = [0u8; 9 * 9];
+    let mut buf;
     let inside = xi >= 0 && yi >= 0 && xi + w as i32 <= mx && yi + h as i32 <= my;
     let (src, ss): (&[u8], usize) = if inside {
         (&plane[yi as usize * cw + xi as usize..], cw)
     } else {
+        buf = [0u8; 9 * 9];
         for r in 0..h + 1 {
             let yy = clamp_i32(yi + r as i32, 0, my) as usize;
             for c in 0..w + 1 {
@@ -975,6 +994,159 @@ fn weight_bi(p0: u8, p1: u8, wt: Wt) -> u8 {
     clip255(((p0 as i32 * w0 + p1 as i32 * w1 + (1 << log_wd)) >> (log_wd + 1)) + ((o0 + o1 + 1) >> 1))
 }
 
+/// The luma samples of a w x h block at (x0, y0) displaced by `mv`, as
+/// (samples, stride) into the reference plane itself. Only for a
+/// whole-sample vector whose block lies inside the picture: there the
+/// predicted samples are the reference samples (8.4.2.2.1 with
+/// xFracL = yFracL = 0) and no coordinate is clamped.
+fn whole_luma(pic: &RefPic, x0: i32, y0: i32, w: usize, h: usize, mv: [i16; 2]) -> Option<(&[u8], usize)> {
+    if (mv[0] | mv[1]) & 3 != 0 {
+        return None;
+    }
+    let xi = x0 + (mv[0] as i32 >> 2);
+    let yi = y0 + (mv[1] as i32 >> 2);
+    if xi < 0 || yi < 0 || xi + w as i32 > pic.luma_w as i32 || yi + h as i32 > pic.luma_h as i32 {
+        return None;
+    }
+    Some((&pic.luma[yi as usize * pic.luma_w + xi as usize..], pic.luma_w))
+}
+
+/// The same for a chroma plane of cw x ch samples (8.4.2.2.2 with
+/// xFracC = yFracC = 0).
+#[allow(clippy::too_many_arguments)]
+fn whole_chroma(plane: &[u8], cw: usize, ch: usize, x0: i32, y0: i32, w: usize, h: usize, mv: [i16; 2]) -> Option<(&[u8], usize)> {
+    if (mv[0] | mv[1]) & 7 != 0 {
+        return None;
+    }
+    let xi = x0 + (mv[0] as i32 >> 3);
+    let yi = y0 + (mv[1] as i32 >> 3);
+    if xi < 0 || yi < 0 || xi + w as i32 > cw as i32 || yi + h as i32 > ch as i32 {
+        return None;
+    }
+    Some((&plane[yi as usize * cw + xi as usize..], cw))
+}
+
+/// `whole_luma` or `whole_chroma` for colour component `comp` (0 = luma,
+/// 1 = Cb, 2 = Cr) of a 4:2:0 picture.
+fn whole_block(pic: &RefPic, comp: usize, x0: i32, y0: i32, w: usize, h: usize, mv: [i16; 2]) -> Option<(&[u8], usize)> {
+    let (cw, ch) = (pic.luma_w / 2, pic.luma_h / 2);
+    match comp {
+        0 => whole_luma(pic, x0, y0, w, h, mv),
+        1 => whole_chroma(&pic.cb, cw, ch, x0, y0, w, h, mv),
+        _ => whole_chroma(&pic.cr, cw, ch, x0, y0, w, h, mv),
+    }
+}
+
+/// How the samples of the two lists are combined (8.4.2.3).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Blend {
+    /// Default: (p0 + p1 + 1) >> 1 (8-455).
+    Avg,
+    /// Weights (w0, w1) with logWD = 5, no offsets, w0 + w1 = 64 and
+    /// both in -64..=128, which is what implicit weighting produces.
+    /// p0 * w0 + p1 * w1 + 32 then lies in -16288..=32672, so the whole
+    /// of 8-457 fits 16-bit arithmetic.
+    Bi16(i16, i16),
+    /// Any other weights (8-457).
+    Bi(Wt),
+}
+
+fn blend_of(wt: Option<Wt>) -> Blend {
+    match wt {
+        None => Blend::Avg,
+        Some((5, w0, 0, w1, 0)) if w0 + w1 == 64 && (-64..=128).contains(&w0) && (-64..=128).contains(&w1) => {
+            Blend::Bi16(w0 as i16, w1 as i16)
+        }
+        Some(wt) => Blend::Bi(wt),
+    }
+}
+
+/// Copy h rows of W samples.
+#[inline(always)]
+fn put_rows<const W: usize>(src: &[u8], ss: usize, h: usize, dst: &mut [u8], ds: usize) {
+    for j in 0..h {
+        dst[j * ds..j * ds + W].copy_from_slice(&src[j * ss..j * ss + W]);
+    }
+}
+
+/// Weighted prediction from one list (8-453) over h rows of W samples.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn weigh_rows<const W: usize>(src: &[u8], ss: usize, h: usize, log_wd: u32, w: i32, o: i32, dst: &mut [u8], ds: usize) {
+    for j in 0..h {
+        let s = &src[j * ss..j * ss + W];
+        let d = &mut dst[j * ds..j * ds + W];
+        for i in 0..W {
+            d[i] = weight_uni(s[i], log_wd, w, o);
+        }
+    }
+}
+
+/// Combine the samples of the two lists over h rows of W samples.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn blend_rows<const W: usize>(a: &[u8], sa: usize, b: &[u8], sb: usize, h: usize, blend: Blend, dst: &mut [u8], ds: usize) {
+    match blend {
+        Blend::Avg => {
+            for j in 0..h {
+                let (p, q) = (&a[j * sa..j * sa + W], &b[j * sb..j * sb + W]);
+                let d = &mut dst[j * ds..j * ds + W];
+                for i in 0..W {
+                    d[i] = avg2(p[i], q[i]);
+                }
+            }
+        }
+        Blend::Bi16(w0, w1) => {
+            for j in 0..h {
+                let (p, q) = (&a[j * sa..j * sa + W], &b[j * sb..j * sb + W]);
+                let d = &mut dst[j * ds..j * ds + W];
+                for i in 0..W {
+                    let v = (p[i] as i16 * w0 + q[i] as i16 * w1 + 32) >> 6;
+                    d[i] = v.max(0).min(255) as u8;
+                }
+            }
+        }
+        Blend::Bi(wt) => {
+            for j in 0..h {
+                let (p, q) = (&a[j * sa..j * sa + W], &b[j * sb..j * sb + W]);
+                let d = &mut dst[j * ds..j * ds + W];
+                for i in 0..W {
+                    d[i] = weight_bi(p[i], q[i], wt);
+                }
+            }
+        }
+    }
+}
+
+fn put(w: usize, src: &[u8], ss: usize, h: usize, dst: &mut [u8], ds: usize) {
+    match w {
+        16 => put_rows::<16>(src, ss, h, dst, ds),
+        8 => put_rows::<8>(src, ss, h, dst, ds),
+        4 => put_rows::<4>(src, ss, h, dst, ds),
+        _ => put_rows::<2>(src, ss, h, dst, ds),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn weigh(bw: usize, src: &[u8], ss: usize, h: usize, log_wd: u32, w: i32, o: i32, dst: &mut [u8], ds: usize) {
+    match bw {
+        16 => weigh_rows::<16>(src, ss, h, log_wd, w, o, dst, ds),
+        8 => weigh_rows::<8>(src, ss, h, log_wd, w, o, dst, ds),
+        4 => weigh_rows::<4>(src, ss, h, log_wd, w, o, dst, ds),
+        _ => weigh_rows::<2>(src, ss, h, log_wd, w, o, dst, ds),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn blend(w: usize, a: &[u8], sa: usize, b: &[u8], sb: usize, h: usize, blend: Blend, dst: &mut [u8], ds: usize) {
+    match w {
+        16 => blend_rows::<16>(a, sa, b, sb, h, blend, dst, ds),
+        8 => blend_rows::<8>(a, sa, b, sb, h, blend, dst, ds),
+        4 => blend_rows::<4>(a, sa, b, sb, h, blend, dst, ds),
+        _ => blend_rows::<2>(a, sa, b, sb, h, blend, dst, ds),
+    }
+}
+
 /// Predict one block of the current macroblock. (x0, y0) is its luma
 /// position in the picture, w x h its luma size (multiples of 4).
 fn predict_block(
@@ -986,22 +1158,30 @@ fn predict_block(
     refs: [i8; 2],
     mvs: [[i16; 2]; 2],
 ) -> R<()> {
-    let (cw, ch) = (w / 2, h / 2);
-    let pic_cw = dec.pic.luma_w / 2;
-    let pic_ch = dec.pic.luma_h / 2;
-    let mut slots: [Option<RefSlot>; 2] = [None, None];
+    let bi = refs[0] >= 0 && refs[1] >= 0;
+    if refs[0] < 0 && refs[1] < 0 {
+        return Err(io_err("backend_failure", "inter block without a reference"));
+    }
+    let single = if refs[0] >= 0 { 0 } else { 1 };
+    let (lw, lh) = (dec.pic.luma_w, dec.pic.luma_h);
+    let (pic_cw, pic_ch) = (lw / 2, lh / 2);
+
+    // The reference pictures are borrowed from the lists, not cloned:
+    // the lists and the current picture are separate parts of the decoder.
+    let mut slots: [Option<&RefSlot>; 2] = [None, None];
     for l in 0..2 {
         if refs[l] < 0 {
             continue;
         }
-        slots[l] = Some(ref_slot(dec, l, refs[l])?.clone());
+        let slot = dec.ref_lists[l]
+            .get(refs[l] as usize)
+            .and_then(|s| s.as_ref())
+            .ok_or_else(|| bad("reference index names a picture that is not in the reference state"))?;
+        if slot.pic.luma_w != lw || slot.pic.luma_h != lh {
+            return Err(bad("reference picture size differs from the current picture"));
+        }
+        slots[l] = Some(slot);
     }
-
-    let bi = refs[0] >= 0 && refs[1] >= 0;
-    if !bi && refs[0] < 0 && refs[1] < 0 {
-        return Err(io_err("backend_failure", "inter block without a reference"));
-    }
-    let single = if refs[0] >= 0 { 0 } else { 1 };
 
     // Weights per component (0 = luma, 1 = Cb, 2 = Cr); None = default.
     let mut wts: [Option<Wt>; 3] = [None; 3];
@@ -1033,7 +1213,7 @@ fn predict_block(
             }
         }
         2 if bi => {
-            let (s0, s1) = match (&slots[0], &slots[1]) {
+            let (s0, s1) = match (slots[0], slots[1]) {
                 (Some(a), Some(b)) => (a, b),
                 _ => return Err(io_err("backend_failure", "bi-predicted block lost a reference")),
             };
@@ -1069,25 +1249,27 @@ fn predict_block(
         }
     }
 
-    let lw = dec.pic.luma_w;
     for comp in 0..3 {
         let (bw, bh, px, py, stride) = if comp == 0 {
             (w, h, x0, y0, lw)
         } else {
-            (cw, ch, x0 / 2, y0 / 2, pic_cw)
+            (w / 2, h / 2, x0 / 2, y0 / 2, pic_cw)
         };
-        // Interpolated samples of list `l`, written to `out` with stride `os`.
-        let interp = |l: usize, out: &mut [u8], os: usize| -> R<()> {
-            let pic = match &slots[l] {
-                Some(s) => &s.pic,
-                None => return Err(io_err("backend_failure", "inter block lost a reference")),
-            };
-            match comp {
-                0 => mc_luma(pic, px as i32, py as i32, bw, bh, mvs[l], out, os),
-                1 => mc_chroma(&pic.cb, pic_cw, pic_ch, px as i32, py as i32, bw, bh, mvs[l], out, os),
-                _ => mc_chroma(&pic.cr, pic_cw, pic_ch, px as i32, py as i32, bw, bh, mvs[l], out, os),
+        let (bx, by) = (px as i32, py as i32);
+        let pic_of = |l: usize| -> R<&RefPic> {
+            match slots[l] {
+                Some(s) => Ok(&s.pic),
+                None => Err(io_err("backend_failure", "inter block lost a reference")),
             }
-            Ok(())
+        };
+        // The samples of list `l` where they can be read straight from
+        // the reference plane.
+        let whole = |pic, l: usize| whole_block(pic, comp, bx, by, bw, bh, mvs[l]);
+        // Interpolated samples of list `l`, written to `out` with stride `os`.
+        let interp = |pic: &RefPic, l: usize, out: &mut [u8], os: usize| match comp {
+            0 => mc_luma(pic, bx, by, bw, bh, mvs[l], out, os),
+            1 => mc_chroma(&pic.cb, pic_cw, pic_ch, bx, by, bw, bh, mvs[l], out, os),
+            _ => mc_chroma(&pic.cr, pic_cw, pic_ch, bx, by, bw, bh, mvs[l], out, os),
         };
         let plane: &mut [u8] = match comp {
             0 => &mut dec.pic.luma,
@@ -1096,40 +1278,42 @@ fn predict_block(
         };
         let dst = &mut plane[py * stride + px..];
         if !bi {
-            match wts[comp] {
-                // Default prediction from one list: interpolate straight
-                // into the picture.
-                None => interp(single, dst, stride)?,
-                Some((log_wd, w0, o0, _, _)) => {
+            let pic = pic_of(single)?;
+            match (wts[comp], whole(pic, single)) {
+                // Default prediction from one list: copy the reference
+                // samples, or interpolate straight into the picture.
+                (None, Some((s, ss))) => put(bw, s, ss, bh, dst, stride),
+                (None, None) => interp(pic, single, dst, stride),
+                (Some((log_wd, w0, o0, _, _)), Some((s, ss))) => weigh(bw, s, ss, bh, log_wd, w0, o0, dst, stride),
+                (Some((log_wd, w0, o0, _, _)), None) => {
                     let mut p = [0u8; 256];
-                    interp(single, &mut p, bw)?;
-                    for (d, s) in dst.chunks_mut(stride).zip(p.chunks_exact(bw)).take(bh) {
-                        for (d, &s) in d[..bw].iter_mut().zip(s) {
-                            *d = weight_uni(s, log_wd, w0, o0);
-                        }
-                    }
+                    interp(pic, single, &mut p, bw);
+                    weigh(bw, &p, bw, bh, log_wd, w0, o0, dst, stride);
                 }
             }
         } else {
-            let mut p0 = [0u8; 256];
-            let mut p1 = [0u8; 256];
-            interp(0, &mut p0, bw)?;
-            interp(1, &mut p1, bw)?;
-            let rows = dst.chunks_mut(stride).zip(p0.chunks_exact(bw).zip(p1.chunks_exact(bw))).take(bh);
-            match wts[comp] {
-                None => {
-                    for (d, (a, b)) in rows {
-                        for (d, (&a, &b)) in d[..bw].iter_mut().zip(a.iter().zip(b)) {
-                            *d = avg2(a, b);
+            let (pic0, pic1) = (pic_of(0)?, pic_of(1)?);
+            let how = blend_of(wts[comp]);
+            match (whole(pic0, 0), whole(pic1, 1)) {
+                (Some((a, sa)), Some((b, sb))) => blend(bw, a, sa, b, sb, bh, how, dst, stride),
+                (v0, v1) => {
+                    let mut p0 = [0u8; 256];
+                    let mut p1 = [0u8; 256];
+                    let (a, sa) = match v0 {
+                        Some(v) => v,
+                        None => {
+                            interp(pic0, 0, &mut p0, bw);
+                            (&p0[..], bw)
                         }
-                    }
-                }
-                Some(wt) => {
-                    for (d, (a, b)) in rows {
-                        for (d, (&a, &b)) in d[..bw].iter_mut().zip(a.iter().zip(b)) {
-                            *d = weight_bi(a, b, wt);
+                    };
+                    let (b, sb) = match v1 {
+                        Some(v) => v,
+                        None => {
+                            interp(pic1, 1, &mut p1, bw);
+                            (&p1[..], bw)
                         }
-                    }
+                    };
+                    blend(bw, a, sa, b, sb, bh, how, dst, stride);
                 }
             }
         }
@@ -1303,7 +1487,7 @@ mod tests {
         let luma = fill(w, h);
         let cb = fill(w / 2, h / 2);
         let cr = fill(w / 2, h / 2);
-        RefPic { id: 0, poc: 0, luma_w: w, luma_h: h, luma, cb, cr, motion: Vec::new() }
+        RefPic { id: 0, poc: 0, luma_w: w, luma_h: h, luma, cb, cr, mbs: Vec::new() }
     }
 
     #[test]
@@ -1376,5 +1560,126 @@ mod tests {
                 assert_eq!(dst, want, "w {} at ({}, {}) mv {:?}", w, x0, y0, mv);
             }
         }
+    }
+
+    /// A whole-sample view into the reference plane holds exactly the
+    /// samples the interpolation returns, and a view is refused only for
+    /// a fractional vector or a block that leaves the picture.
+    #[test]
+    fn whole_sample_views_equal_the_interpolated_block() {
+        let pic = test_pic(48, 32, 21);
+        let mut r = Lcg(9);
+        let mut seen = [0usize; 3];
+        for _ in 0..30000 {
+            let comp = r.next() as usize % 3;
+            let w = if comp == 0 { [4usize, 8, 16][r.next() as usize % 3] } else { [2usize, 4, 8][r.next() as usize % 3] };
+            let h = w;
+            let (pw, ph, unit) = if comp == 0 { (48usize, 32usize, 4i16) } else { (24, 16, 8) };
+            let x0 = (r.next() as usize % pw) as i32;
+            let y0 = (r.next() as usize % ph) as i32;
+            let mut mv = [(r.next() as usize % 200) as i16 - 100, (r.next() as usize % 200) as i16 - 100];
+            if r.next() as usize % 4 != 0 {
+                mv = [mv[0] / unit * unit, mv[1] / unit * unit];
+            }
+            let mut want = vec![0u8; w * h];
+            match comp {
+                0 => mc_luma(&pic, x0, y0, w, h, mv, &mut want, w),
+                1 => mc_chroma(&pic.cb, pw, ph, x0, y0, w, h, mv, &mut want, w),
+                _ => mc_chroma(&pic.cr, pw, ph, x0, y0, w, h, mv, &mut want, w),
+            }
+            match whole_block(&pic, comp, x0, y0, w, h, mv) {
+                Some((src, ss)) => {
+                    seen[comp] += 1;
+                    for j in 0..h {
+                        assert_eq!(&src[j * ss..j * ss + w], &want[j * w..(j + 1) * w], "comp {} at ({}, {}) mv {:?} row {}", comp, x0, y0, mv, j);
+                    }
+                }
+                None => {
+                    let fractional = (mv[0] | mv[1]) & (unit - 1) != 0;
+                    let xi = x0 + (mv[0] as i32).div_euclid(unit as i32);
+                    let yi = y0 + (mv[1] as i32).div_euclid(unit as i32);
+                    let inside = xi >= 0 && yi >= 0 && xi + w as i32 <= pw as i32 && yi + h as i32 <= ph as i32;
+                    assert!(fractional || !inside, "view refused for comp {} at ({}, {}) mv {:?}", comp, x0, y0, mv);
+                }
+            }
+        }
+        assert!(seen.iter().all(|&n| n > 100), "too few whole-sample cases: {:?}", seen);
+    }
+
+    /// The row kernels (copy, one-list weighting, two-list combination in
+    /// its three forms) give the samples of the per-sample formulas
+    /// 8-453 to 8-457 and write nothing outside the block.
+    #[test]
+    fn row_kernels_match_the_per_sample_formulas() {
+        let mut r = Lcg(77);
+        let mut sample = |r: &mut Lcg| -> u8 {
+            match r.next() as usize % 6 {
+                0 => 0,
+                1 => 255,
+                _ => r.next() as u8,
+            }
+        };
+        let mut forms = [0usize; 3];
+        for round in 0..6000usize {
+            let w = [2usize, 4, 8, 16][round % 4];
+            let h = [2usize, 4, 8, 16][r.next() as usize % 4];
+            let sa = w + r.next() as usize % 5;
+            let sb = w + r.next() as usize % 5;
+            let ds = w + r.next() as usize % 5;
+            let a: Vec<u8> = (0..sa * h).map(|_| sample(&mut r)).collect();
+            let b: Vec<u8> = (0..sb * h).map(|_| sample(&mut r)).collect();
+            let signed = |r: &mut Lcg| (r.next() as usize % 256) as i32 - 128;
+
+            let wt: Option<Wt> = match round % 5 {
+                0 => None,
+                1 | 2 => {
+                    // The implicit weights of 8.4.2.3.1: w0 + w1 = 64, logWD 5.
+                    let d = (r.next() as usize % 193) as i32 - 64;
+                    Some((5, 64 - d, 0, d, 0))
+                }
+                _ => Some(((r.next() as usize % 8) as u32, signed(&mut r), signed(&mut r), signed(&mut r), signed(&mut r))),
+            };
+            let form = blend_of(wt);
+            forms[match form {
+                Blend::Avg => 0,
+                Blend::Bi16(..) => 1,
+                Blend::Bi(..) => 2,
+            }] += 1;
+            let mut dst = vec![0xA5u8; ds * h];
+            blend(w, &a, sa, &b, sb, h, form, &mut dst, ds);
+            for j in 0..h {
+                for i in 0..ds {
+                    let got = dst[j * ds + i];
+                    if i >= w {
+                        assert_eq!(got, 0xA5, "combination wrote outside the block");
+                        continue;
+                    }
+                    let (p, q) = (a[j * sa + i], b[j * sb + i]);
+                    let want = match wt {
+                        None => ((p as u16 + q as u16 + 1) >> 1) as u8,
+                        Some(wt) => weight_bi(p, q, wt),
+                    };
+                    assert_eq!(got, want, "w {} wt {:?} samples {} {}", w, wt, p, q);
+                }
+            }
+
+            let mut dst = vec![0xA5u8; ds * h];
+            put(w, &a, sa, h, &mut dst, ds);
+            let (log_wd, wv, o) = ((r.next() as usize % 8) as u32, signed(&mut r), signed(&mut r));
+            let mut wdst = vec![0xA5u8; ds * h];
+            weigh(w, &a, sa, h, log_wd, wv, o, &mut wdst, ds);
+            for j in 0..h {
+                for i in 0..ds {
+                    if i >= w {
+                        assert_eq!((dst[j * ds + i], wdst[j * ds + i]), (0xA5, 0xA5), "one-list kernel wrote outside the block");
+                        continue;
+                    }
+                    let p = a[j * sa + i];
+                    assert_eq!(dst[j * ds + i], p);
+                    assert_eq!(wdst[j * ds + i], weight_uni(p, log_wd, wv, o), "w {} logWD {} weight {} offset {} sample {}", w, log_wd, wv, o, p);
+                }
+            }
+        }
+        assert!(forms.iter().all(|&n| n > 500), "a combination form was not exercised: {:?}", forms);
     }
 }

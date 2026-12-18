@@ -9,21 +9,11 @@
 
 use std::rc::Rc;
 
-use crate::h264::{Mmco, RefListMod, SliceHeader, SliceKind, Sps};
+use crate::h264::{MbInfo, Mmco, RefListMod, SliceHeader, SliceKind, Sps};
 use crate::{corrupt, io_err, PErr, R};
 
 fn bad(msg: &str) -> PErr {
     corrupt("invalid_bitstream", msg)
-}
-
-/// Motion data of one macroblock of a stored reference picture, kept for
-/// direct prediction in later B slices (8.4.1.2).
-#[derive(Clone)]
-pub struct ColMb {
-    pub intra: bool,
-    pub mv: [[[i16; 2]; 16]; 2],
-    pub ref_idx: [[i8; 4]; 2],
-    pub ref_id: [[i32; 4]; 2],
 }
 
 /// A decoded (deblocked) picture held as a reference. Planes cover the
@@ -38,7 +28,9 @@ pub struct RefPic {
     pub luma: Vec<u8>,
     pub cb: Vec<u8>,
     pub cr: Vec<u8>,
-    pub motion: Vec<ColMb>,
+    /// Per-macroblock data of the picture as decoded; later B slices read
+    /// its motion for direct prediction (8.4.1.2).
+    pub mbs: Vec<MbInfo>,
 }
 
 /// One entry of a reference picture list.
@@ -81,6 +73,14 @@ pub struct RefState {
     prev_ref_frame_num: u32,
     prev_poc_msb: i64,
     prev_poc_lsb: i64,
+    /// Every stored reference picture, so that its buffers can be taken
+    /// back once no entry and no reference list holds it any more.
+    held: Vec<Rc<RefPic>>,
+    /// Sample planes (luma, Cb, Cr) and macroblock arrays of pictures
+    /// that are no longer referenced, kept for reuse. Their contents are
+    /// stale; every user overwrites them completely.
+    spare_planes: Vec<[Vec<u8>; 3]>,
+    spare_mbs: Vec<Vec<MbInfo>>,
 }
 
 fn max_frame_num(sps: &Sps) -> i64 {
@@ -108,7 +108,59 @@ impl RefState {
             prev_ref_frame_num: 0,
             prev_poc_msb: 0,
             prev_poc_lsb: 0,
+            held: Vec::new(),
+            spare_planes: Vec::new(),
+            spare_mbs: Vec::new(),
         }
+    }
+
+    /// Take back the buffers of stored pictures that nothing refers to
+    /// any more. Called between pictures, when no reference list is alive.
+    pub fn reclaim(&mut self) {
+        let mut i = 0;
+        while i < self.held.len() {
+            if Rc::strong_count(&self.held[i]) == 1 {
+                let rc = self.held.swap_remove(i);
+                if let Ok(pic) = Rc::try_unwrap(rc) {
+                    self.spare_planes.push([pic.luma, pic.cb, pic.cr]);
+                    self.spare_mbs.push(pic.mbs);
+                }
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    /// Sample planes of exactly the given lengths from an earlier
+    /// picture, if any are spare. Spare planes of another size (the
+    /// picture size changed) are dropped.
+    pub fn take_planes(&mut self, luma_len: usize, chroma_len: usize) -> Option<[Vec<u8>; 3]> {
+        while let Some(p) = self.spare_planes.pop() {
+            if p[0].len() == luma_len && p[1].len() == chroma_len && p[2].len() == chroma_len {
+                return Some(p);
+            }
+        }
+        None
+    }
+
+    /// A macroblock array of exactly `len` entries from an earlier
+    /// picture, if one is spare.
+    pub fn take_mbs(&mut self, len: usize) -> Option<Vec<MbInfo>> {
+        while let Some(m) = self.spare_mbs.pop() {
+            if m.len() == len {
+                return Some(m);
+            }
+        }
+        None
+    }
+
+    pub fn give_planes(&mut self, planes: [Vec<u8>; 3]) {
+        self.spare_planes.push(planes);
+    }
+
+    /// Hand back the macroblock array of a picture that is not stored.
+    pub fn give_mbs(&mut self, mbs: Vec<MbInfo>) {
+        self.spare_mbs.push(mbs);
     }
 
     /// Start a picture: reset on IDR, check frame_num continuity and
@@ -403,6 +455,7 @@ impl RefState {
             let pic = pic.ok_or_else(|| {
                 io_err("backend_failure", "reference picture was not stored")
             })?;
+            self.held.push(pic.clone());
             let max_refs = sps.max_num_ref_frames.max(1) as usize;
             let mut cur_long: Option<u32> = None;
 
