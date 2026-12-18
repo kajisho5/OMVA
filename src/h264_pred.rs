@@ -102,6 +102,11 @@ fn samp(
         if dec.pic.mbs[addr].slice_id != dec.slice_id {
             return None;
         }
+        // With constrained_intra_pred_flag, inter macroblocks are not
+        // available for intra prediction (§8.3.1.2 and following).
+        if dec.pps.constrained_intra_pred_flag && dec.pic.mbs[addr].kind == MbKind::Inter {
+            return None;
+        }
     }
     read_plane(dec, plane, ox + lx, oy + ly)
 }
@@ -439,6 +444,13 @@ pub fn reconstruct_mb(dec: &mut Decoder, mb_addr: usize, coeffs: &MbCoeffs) -> R
             } else {
                 recon_i4x4(dec, mb_addr, mbx, mby, qp, coeffs)?;
             }
+        }
+        MbKind::Inter => {
+            crate::h264::inter::predict_mb(dec, mb_addr)?;
+            if dec.pic.mbs[mb_addr].cbp == 0 {
+                return Ok(());
+            }
+            recon_inter_luma(dec, mb_addr, mbx, mby, qp, coeffs);
         }
     }
 
@@ -884,6 +896,51 @@ fn recon_i8x8(
     Ok(())
 }
 
+/// Inter luma residual (§8.5): the prediction samples are already in the
+/// picture; the residual is added on top. Inter blocks use the inter
+/// scaling lists and have no separate luma DC transform.
+fn recon_inter_luma(dec: &mut Decoder, mb_addr: usize, mbx: i32, mby: i32, qp: i32, coeffs: &MbCoeffs) {
+    let ox = mbx * 16;
+    let oy = mby * 16;
+    let cbp = dec.pic.mbs[mb_addr].cbp;
+    if dec.pic.mbs[mb_addr].use_8x8 {
+        let list = dec.scaling.l8[1];
+        for q in 0..4usize {
+            if cbp & (1 << q) == 0 {
+                continue;
+            }
+            let bx = (q % 2) as i32 * 8;
+            let by = (q / 2) as i32 * 8;
+            let d = dequant8x8(&coeffs.luma8[q], &list, qp);
+            let res = idct8x8(&d);
+            for y in 0..8i32 {
+                for x in 0..8i32 {
+                    let p = read_plane(dec, 0, ox + bx + x, oy + by + y).unwrap_or(0) as i32;
+                    write_plane(dec, 0, ox + bx + x, oy + by + y, clip255(p + res[(y * 8 + x) as usize]));
+                }
+            }
+        }
+    } else {
+        let list = dec.scaling.l4[3];
+        for b in 0..16usize {
+            let q = (b / 8) * 2 + (b % 4) / 2;
+            if cbp & (1 << q) == 0 {
+                continue;
+            }
+            let bx = (b % 4) as i32 * 4;
+            let by = (b / 4) as i32 * 4;
+            let d = dequant4x4(&coeffs.luma[b], &list, qp);
+            let res = idct4x4(&d);
+            for y in 0..4i32 {
+                for x in 0..4i32 {
+                    let p = read_plane(dec, 0, ox + bx + x, oy + by + y).unwrap_or(0) as i32;
+                    write_plane(dec, 0, ox + bx + x, oy + by + y, clip255(p + res[(y * 4 + x) as usize]));
+                }
+            }
+        }
+    }
+}
+
 fn recon_chroma(
     dec: &mut Decoder,
     mb_addr: usize,
@@ -896,11 +953,13 @@ fn recon_chroma(
     let cox = mbx * 8;
     let coy = mby * 8;
     let mode = dec.pic.mbs[mb_addr].chroma_mode;
+    let inter = dec.pic.mbs[mb_addr].kind == MbKind::Inter;
 
     for c in 0..2usize {
         let plane: u8 = if c == 0 { 1 } else { 2 };
         let qp_c = if c == 0 { qp_cb } else { qp_cr };
-        let list = dec.scaling.l4[if c == 0 { 1 } else { 2 }];
+        // Scaling lists 1/2 are Intra Cb/Cr, 4/5 are Inter Cb/Cr.
+        let list = dec.scaling.l4[if inter { 4 + c } else { 1 + c }];
 
         let done_any = [true; 4];
         let top_avail = samp(dec, mb_addr, cox, coy, 8, 0, -1, &done_any, 4, plane).is_some();
@@ -928,7 +987,15 @@ fn recon_chroma(
         };
 
         let mut pred = [0i32; 64];
-        match mode {
+        if inter {
+            // The inter prediction samples are already in the picture.
+            for y in 0..8i32 {
+                for x in 0..8i32 {
+                    pred[(y * 8 + x) as usize] = read_plane(dec, plane, cox + x, coy + y).unwrap_or(0) as i32;
+                }
+            }
+        }
+        match if inter { 255 } else { mode } {
             0 => {
                 for qy in 0..2 {
                     for qx in 0..2 {
