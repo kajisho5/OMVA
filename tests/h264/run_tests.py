@@ -19,6 +19,14 @@ them: header-level tools by parsing the parameter sets and slice headers,
 macroblock-level tools from ffmpeg's "-debug mb_type" dump. A stream that
 lacks a tool its case names fails the case.
 
+Every case is decoded three times: with the worker count the backend picks
+by itself, on one thread (the serial loop) and on three threads. All three
+have to give the same answer (backend contract 8). The idr_chunks cases are
+there for that: requests with several IDR access units, which the backend
+decodes side by side, one of them with parameter sets that change in the
+middle of the request, and damaged ones whose error has to be the error the
+serial loop reports.
+
 Fixtures are generated at run time into a temporary directory and never
 committed. Requirements: cargo, ffmpeg built with libx264, ffprobe.
 
@@ -52,6 +60,18 @@ HARNESS = os.path.join(ROOT, "target", "release", "examples", "h264_bundle_decod
 # depends on the thread count (observed with ffmpeg 6.1.1 on the hand-built
 # streams), so a threaded decode is not a stable reference.
 REFERENCE_THREADS = ["-threads", "1"]
+
+# Worker counts every case is decoded with: None lets the backend choose,
+# "1" is the serial loop.
+WORKER_COUNTS = [None, "1", "3"]
+
+
+def harness(bundle, out, workers):
+    return run([HARNESS, bundle, out] + ([workers] if workers else []))
+
+
+def workers_name(workers):
+    return "default workers" if workers is None else "workers=%s" % workers
 
 
 class SetupError(Exception):
@@ -177,6 +197,11 @@ CASES = [
     ("b_cabac_pyramid_temporal", src_pan, (176, 144), 40, "main",
      "bframes=3:b-adapt=0:b-pyramid=normal:direct=temporal:ref=4:weightb=1:weightp=0:scenecut=0"),
     # psy=0 with subme>=6 is what lets x264 choose I_PCM.
+    # Several IDR access units in one request: decoded in IDR-bounded parts on worker threads.
+    ("idr_chunks_cabac", src_pan, (176, 144), 44, "main", "bframes=2:b-adapt=0:ref=2:keyint=6:min-keyint=6:scenecut=0"),
+    ("idr_chunks_cavlc_slices", src_pan, (176, 144), 30, "baseline", "ref=2:keyint=4:min-keyint=4:scenecut=0:slices=3"),
+    ("idr_chunks_high_pyramid", src_cuts, (176, 144), 40, "high",
+     "8x8dct=1:bframes=3:b-adapt=0:b-pyramid=normal:ref=3:keyint=9:min-keyint=9:scenecut=0"),
     ("pcm_cavlc", src_noise, (64, 48), 6, "main", "cabac=0:qp=1:bframes=1:b-adapt=0:ref=1:scenecut=0:psy=0:subme=7"),
     ("pcm_cabac", src_noise, (64, 48), 6, "main", "qp=1:bframes=1:b-adapt=0:ref=1:scenecut=0:psy=0:subme=7"),
     ("pcm_cavlc_mixed", src_half_noise, (96, 64), 8, "main",
@@ -243,6 +268,9 @@ NEEDS = {
     "high_cabac_crop": "cabac transform8x8 crop " + B_INTER,
     "b_cavlc_pyramid_temporal": "cavlc direct.temporal b_ref refs.l0>1 refs.l1>1 " + B_INTER,
     "b_cabac_pyramid_temporal": "cabac direct.temporal weights.implicit b_ref refs.l0>1 refs.l1>1 " + B_INTER,
+    "idr_chunks_cabac": "cabac idr>=4 " + B_INTER,
+    "idr_chunks_cavlc_slices": "cavlc idr>=4 multi_slice " + P_INTER,
+    "idr_chunks_high_pyramid": "cabac idr>=4 transform8x8 b_ref " + B_INTER,
     "pcm_cavlc": "cavlc mb.I.P mb.P.P mb.B.P",
     "pcm_cabac": "cabac mb.I.P mb.P.P mb.B.P",
     "pcm_cavlc_mixed": "cavlc mb.I.P mb.P.P mb.B.P mb.P.> mb.B.X mb.I.i",
@@ -410,6 +438,9 @@ def header_features(nals):
                 f.add("qp<=10")
             if h["slice_qp"] >= 40:
                 f.add("qp>=40")
+    idr_pictures = sum(1 for nal in nals if nal[0] & 0x1F == 5 and first_ue(nal[1:]) == 0)
+    if idr_pictures >= 4:
+        f.add("idr>=4")
     size = None
     for sps in spss.values():
         size = (sps["width_mbs"], sps["height_mbs"])
@@ -577,24 +608,170 @@ def run_error_case(work, name):
     sps, pps, aus, times = builder()
     bundle = os.path.join(work, name + ".bundle")
     write_bundle(bundle, [sps], [pps], aus, times, 12800)
-    r = run([HARNESS, bundle, os.path.join(work, name + ".out.yuv")])
-    text = r.stdout.decode("utf-8", "replace").strip()
-    last = text.splitlines()[-1] if text else ""
-    if r.returncode == 1 and last.startswith("error " + expected + " "):
-        return None, []
-    return "expected 'error %s', got exit status %d and '%s'" % (expected, r.returncode, last[:200]), []
+    said = None
+    for workers in WORKER_COUNTS:
+        r = harness(bundle, os.path.join(work, name + ".out.yuv"), workers)
+        text = r.stdout.decode("utf-8", "replace").strip()
+        last = text.splitlines()[-1] if text else ""
+        if not (r.returncode == 1 and last.startswith("error " + expected + " ")):
+            return "%s: expected 'error %s', got exit status %d and '%s'" % (
+                workers_name(workers), expected, r.returncode, last[:200]), []
+        if said is not None and text != said:
+            return "%s reports '%s', %s reported '%s'" % (
+                workers_name(workers), last[:200], workers_name(WORKER_COUNTS[0]), said.splitlines()[-1][:200]), []
+        said = text
+    return None, []
 
 
 def decode_and_compare(work, name, bundle, ref, size, frames):
     out = os.path.join(work, name + ".out.yuv")
-    r = run([HARNESS, bundle, out])
-    text = r.stdout.decode("utf-8", "replace").strip()
-    if r.returncode != 0:
-        return "backend returned: %s %s" % (text.splitlines()[-1] if text else "", r.stderr.decode("utf-8", "replace")[-400:])
-    lines = text.splitlines()
-    if lines[0] != "frames %d" % frames:
-        return "expected %d frames, got '%s'" % (frames, lines[0])
-    return compare(out, ref, size, frames)
+    said = None
+    for workers in WORKER_COUNTS:
+        r = harness(bundle, out, workers)
+        text = r.stdout.decode("utf-8", "replace").strip()
+        if r.returncode != 0:
+            return "%s: backend returned: %s %s" % (
+                workers_name(workers), text.splitlines()[-1] if text else "", r.stderr.decode("utf-8", "replace")[-400:])
+        lines = text.splitlines()
+        if lines[0] != "frames %d" % frames:
+            return "%s: expected %d frames, got '%s'" % (workers_name(workers), frames, lines[0])
+        problem = compare(out, ref, size, frames)
+        if problem:
+            return "%s: %s" % (workers_name(workers), problem)
+        if said is not None and text != said:
+            return "%s lists the frames differently from %s" % (workers_name(workers), workers_name(WORKER_COUNTS[0]))
+        said = text
+    return None
+
+
+# --------------------------------------------------------------------------
+# Requests with several IDR access units, built from two encodes
+# --------------------------------------------------------------------------
+
+def idr_starts(aus):
+    return [i for i, au in enumerate(aus) if any(n[0] & 0x1F == 5 for n in au)]
+
+
+def chunk_streams(work):
+    """Two encodes of the same size whose parameter sets share their ids but differ in content."""
+    a = make_fixture(work, "idr_chunks_part_a", src_pan, (176, 144), 24, "main",
+                     "bframes=2:b-adapt=0:ref=2:keyint=6:min-keyint=6:scenecut=0")
+    b = make_fixture(work, "idr_chunks_part_b", src_cuts, (176, 144), 20, "high",
+                     "cabac=0:8x8dct=1:bframes=1:b-adapt=0:ref=3:keyint=5:min-keyint=5:scenecut=0:weightp=0")
+    parts = []
+    for bundle, ref, h264, nals in (a, b):
+        sps, pps, aus = group_access_units(nals)
+        if len(sps) != 1 or len(pps) != 1:
+            raise SetupError("idr_chunks: expected one SPS and one PPS per encode, got %d and %d" % (len(sps), len(pps)))
+        with open(ref, "rb") as f:
+            parts.append((sps, pps, aus, f.read()))
+    if parts[0][0] == parts[1][0] or parts[0][1] == parts[1][1]:
+        raise SetupError("idr_chunks: the two encodes carry the same parameter sets")
+    return parts
+
+
+def strip_params(aus):
+    return [[n for n in au if n[0] & 0x1F not in (7, 8)] for au in aus]
+
+
+def run_param_change_case(work, name):
+    """Parameter sets replaced in-band halfway: parts before the change keep the old ones."""
+    (sps_a, pps_a, aus_a, ref_a), (sps_b, pps_b, aus_b, ref_b) = chunk_streams(work)
+    aus_a, aus_b = strip_params(aus_a), strip_params(aus_b)
+    if len(idr_starts(aus_a)) < 3 or len(idr_starts(aus_b)) < 3:
+        raise SetupError("%s: the encodes do not have three IDR pictures each" % name)
+    aus = aus_a + [sps_b + pps_b + aus_b[0]] + aus_b[1:]
+    # Presentation order inside each part is its decoder's business; the
+    # request only has to keep the two parts apart, so the second part's
+    # times start after the first part's.
+    order_a = packet_times(os.path.join(work, "idr_chunks_part_a.mp4"))
+    order_b = packet_times(os.path.join(work, "idr_chunks_part_b.mp4"))
+    shift = max(p for p, _ in order_a) + 512 - min(p for p, _ in order_b)
+    times = order_a + [(p + shift, d + shift) for p, d in order_b]
+    bundle = os.path.join(work, name + ".bundle")
+    write_bundle(bundle, sps_a, pps_a, aus, times, 15360)
+    ref = os.path.join(work, name + ".ref.yuv")
+    with open(ref, "wb") as f:
+        f.write(ref_a + ref_b)
+    return decode_and_compare(work, name, bundle, ref, (176, 144), len(aus)), []
+
+
+def damage_truncate(aus, i):
+    """Cut the last slice NAL unit of access unit i down to its first bytes."""
+    au = list(aus[i])
+    k = max(j for j, n in enumerate(au) if n[0] & 0x1F in (1, 5))
+    au[k] = au[k][:6]
+    return aus[:i] + [au] + aus[i + 1:]
+
+
+def damage_drop(aus, i):
+    return aus[:i] + aus[i + 1:]
+
+
+def damage_no_slice(aus, i):
+    """Leave access unit i without a slice NAL unit."""
+    return aus[:i] + [[b"\x06\x05\x01\x00\x80"]] + aus[i + 1:]
+
+
+def run_damaged_case(work, name):
+    """Damaged requests: whatever the serial loop answers, every worker count has to answer."""
+    (sps_a, pps_a, aus_a, _), _ = chunk_streams(work)
+    aus = strip_params(aus_a)
+    starts = idr_starts(aus)
+    if len(starts) < 4:
+        raise SetupError("%s: fewer than four IDR pictures" % name)
+    variants = {
+        # an error in the third part
+        "late": damage_no_slice(aus, starts[2] + 2),
+        # errors in the second and the last part: the earlier one is the answer
+        "two": damage_no_slice(damage_drop(aus, starts[1] + 1), starts[3]),
+        # an error in the first part while the later parts are whole
+        "first": damage_no_slice(aus, 1),
+        # a reference picture missing in the second part
+        "dropped": damage_drop(aus, starts[1] + 1),
+        # an access unit with an IDR slice and a non-IDR slice at the start of a part
+        "mixed": aus[:starts[2]] + [aus[starts[2]] + aus[starts[2] + 1]] + aus[starts[2] + 2:],
+        # slice data cut short, in an IDR picture and in a later picture
+        "cut_idr": damage_truncate(aus, starts[2]),
+        "cut": damage_truncate(aus, starts[1] + 2),
+    }
+    errors = 0
+    for vname, vaus in sorted(variants.items()):
+        times = [(i * 512, i * 512) for i in range(len(vaus))]
+        bundle = os.path.join(work, "%s.%s.bundle" % (name, vname))
+        write_bundle(bundle, sps_a, pps_a, vaus, times, 15360)
+        answers = []
+        for workers in WORKER_COUNTS:
+            out = os.path.join(work, "%s.%s.%s.yuv" % (name, vname, workers or "auto"))
+            if os.path.exists(out):
+                os.remove(out)
+            r = harness(bundle, out, workers)
+            if r.returncode not in (0, 1):
+                return "%s, %s: harness exit status %d: %s" % (
+                    vname, workers_name(workers), r.returncode, r.stderr.decode("utf-8", "replace")[-300:]), []
+            data = b""
+            if r.returncode == 0:
+                with open(out, "rb") as f:
+                    data = f.read()
+            answers.append((r.returncode, r.stdout, data))
+        serial = answers[WORKER_COUNTS.index("1")]
+        for workers, answer in zip(WORKER_COUNTS, answers):
+            if answer != serial:
+                def last(a):
+                    t = a[1].decode("utf-8", "replace").strip().splitlines()
+                    return t[-1][:160] if t else ""
+                return "%s: %s answers '%s', the serial loop '%s'" % (vname, workers_name(workers), last(answer), last(serial)), []
+        if serial[0] == 1:
+            errors += 1
+    if errors < 5:
+        return "only %d of the damaged requests were refused; the case does not test what it is there for" % errors, []
+    return None, []
+
+
+EXTRA_CASES = {
+    "idr_chunks_param_change": run_param_change_case,
+    "idr_chunks_damaged": run_damaged_case,
+}
 
 
 def main():
@@ -624,11 +801,13 @@ def main():
     work = tempfile.mkdtemp(prefix="omva-h264-")
     passed, failed, unchecked_cases = 0, 0, 0
     try:
-        for case in CASES + [(name,) for name in list(synth.SCENARIOS) + list(synth.ERROR_SCENARIOS)]:
+        for case in CASES + [(name,) for name in list(synth.SCENARIOS) + list(synth.ERROR_SCENARIOS) + list(EXTRA_CASES)]:
             if args.k not in case[0]:
                 continue
             try:
-                if case[0] in synth.ERROR_SCENARIOS:
+                if case[0] in EXTRA_CASES:
+                    problem, unchecked = EXTRA_CASES[case[0]](work, case[0])
+                elif case[0] in synth.ERROR_SCENARIOS:
                     problem, unchecked = run_error_case(work, case[0])
                 elif case[0] in synth.SCENARIOS:
                     problem, unchecked = run_synth_case(work, case[0])

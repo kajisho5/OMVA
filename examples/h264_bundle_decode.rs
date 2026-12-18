@@ -5,7 +5,10 @@
 // yuv420p so that tests/h264/run_tests.py can compare them byte for byte
 // with a reference decoder.
 //
-// Usage: h264_bundle_decode <bundle> <out.yuv>
+// Usage: h264_bundle_decode <bundle> <out.yuv> [workers]
+//
+// With `workers` the request is decoded on that many threads (1 = the
+// serial loop); without it the backend picks the count itself.
 //
 // Bundle layout (big-endian), written by tests/h264/run_tests.py:
 //   "OMVB1\n"
@@ -113,10 +116,14 @@ fn read_bundle(data: &[u8]) -> Result<Bundle, String> {
     Ok(Bundle { config: h264::Config { sps, pps, nal_length_size }, timescale, access_units })
 }
 
-fn run(bundle_path: &str, out_path: &str) -> Result<i32, String> {
+fn run(bundle_path: &str, out_path: &str, workers: Option<usize>) -> Result<i32, String> {
     let data = std::fs::read(bundle_path).map_err(|e| format!("cannot read {}: {}", bundle_path, e))?;
     let bundle = read_bundle(&data)?;
-    let frames = match h264::decode("h264", &bundle.config, &bundle.access_units, bundle.timescale, None) {
+    let result = match workers {
+        Some(n) => h264::decode_with_workers("h264", &bundle.config, &bundle.access_units, bundle.timescale, None, n),
+        None => h264::decode("h264", &bundle.config, &bundle.access_units, bundle.timescale, None),
+    };
+    let frames = match result {
         Ok((_, frames)) => frames,
         Err(e) => {
             println!("error {} {} {}", e.category, e.code, e.message);
@@ -146,11 +153,21 @@ fn run(bundle_path: &str, out_path: &str) -> Result<i32, String> {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    if args.len() != 3 {
-        eprintln!("usage: h264_bundle_decode <bundle> <out.yuv>");
-        std::process::exit(2);
-    }
-    match run(&args[1], &args[2]) {
+    let workers = match args.len() {
+        3 => None,
+        4 => match args[3].parse::<usize>() {
+            Ok(n) if n >= 1 => Some(n),
+            _ => {
+                eprintln!("h264_bundle_decode: workers must be a number from 1");
+                std::process::exit(2);
+            }
+        },
+        _ => {
+            eprintln!("usage: h264_bundle_decode <bundle> <out.yuv> [workers]");
+            std::process::exit(2);
+        }
+    };
+    match run(&args[1], &args[2], workers) {
         Ok(code) => std::process::exit(code),
         Err(msg) => {
             eprintln!("h264_bundle_decode: {}", msg);
