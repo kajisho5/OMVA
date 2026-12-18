@@ -59,21 +59,6 @@ fn read_plane(dec: &Decoder, plane: u8, ax: i32, ay: i32) -> Option<u8> {
     Some(buf[ay as usize * w + ax as usize])
 }
 
-fn write_plane(dec: &mut Decoder, plane: u8, ax: i32, ay: i32, v: u8) {
-    let (buf, w): (&mut Vec<u8>, usize) = match plane {
-        0 => (&mut dec.pic.luma, dec.pic.luma_w),
-        1 => (&mut dec.pic.cb, dec.pic.luma_w / 2),
-        _ => (&mut dec.pic.cr, dec.pic.luma_w / 2),
-    };
-    if ax < 0 || ay < 0 {
-        return;
-    }
-    let idx = ay as usize * w + ax as usize;
-    if idx < buf.len() {
-        buf[idx] = v;
-    }
-}
-
 /// Add an N x N residual block to the samples already in a plane, with
 /// the top-left sample at (x, y). The block lies inside the plane.
 #[inline]
@@ -94,13 +79,46 @@ fn all_zero(c: &[i32]) -> bool {
     c.iter().all(|&v| v == 0)
 }
 
+/// Whether each of the eight macroblocks around the current one may be
+/// used for intra prediction, indexed `[dy + 1][dx + 1]`. The answer
+/// does not change while one macroblock is reconstructed, so it is
+/// derived once per macroblock instead of once per sample.
+struct Around {
+    ok: [[bool; 3]; 3],
+}
+
+fn around(dec: &Decoder, mb_addr: usize) -> Around {
+    let mut ok = [[false; 3]; 3];
+    for dy in -1..=1i32 {
+        for dx in -1..=1i32 {
+            if dx == 0 && dy == 0 {
+                continue;
+            }
+            ok[(dy + 1) as usize][(dx + 1) as usize] = match dec.neighbour(mb_addr, dx, dy) {
+                None => false,
+                // Neighbouring macroblocks in a different slice are
+                // unavailable for intra prediction (§6.4.2.1), even though
+                // their samples are already reconstructed. With
+                // constrained_intra_pred_flag, inter macroblocks are not
+                // available either (§8.3.1.2 and following).
+                Some(addr) => {
+                    dec.pic.mbs[addr].slice_id == dec.slice_id
+                        && !(dec.pps.constrained_intra_pred_flag && dec.pic.mbs[addr].kind == MbKind::Inter)
+                }
+            };
+        }
+    }
+    Around { ok }
+}
+
 // Generic neighbour sampler. ox,oy: pixel origin of current macroblock in `plane`.
 // mbsize: 16 for luma, 8 for chroma. lx,ly: MB-local coordinates (can be <0 or >=mbsize).
-// done: per-block "already reconstructed" flags for blocks of size `gran` inside the
-// current MB (raster order). plane: 0=luma,1=cb,2=cr.
+// done: per-block "already reconstructed" flags for blocks of size `gran` (4 or 8)
+// inside the current MB (raster order). plane: 0=luma,1=cb,2=cr.
+#[inline(always)]
 fn samp(
     dec: &Decoder,
-    mb_addr: usize,
+    nb: &Around,
     ox: i32,
     oy: i32,
     mbsize: i32,
@@ -116,25 +134,48 @@ fn samp(
         let perrow = mbsize / gran;
         let bx = lx / gran;
         let by = ly / gran;
-        let nb = (by * perrow + bx) as usize;
-        if !done.get(nb).copied().unwrap_or(false) {
+        let b = (by * perrow + bx) as usize;
+        if !done.get(b).copied().unwrap_or(false) {
             return None;
         }
-    } else {
-        let addr = dec.neighbour(mb_addr, dx, dy)?;
-        // Neighbouring macroblocks in a different slice are unavailable
-        // for intra prediction (§6.4.2.1), even though their samples are
-        // already reconstructed.
-        if dec.pic.mbs[addr].slice_id != dec.slice_id {
-            return None;
-        }
-        // With constrained_intra_pred_flag, inter macroblocks are not
-        // available for intra prediction (§8.3.1.2 and following).
-        if dec.pps.constrained_intra_pred_flag && dec.pic.mbs[addr].kind == MbKind::Inter {
-            return None;
-        }
+    } else if !nb.ok[(dy + 1) as usize][(dx + 1) as usize] {
+        return None;
     }
     read_plane(dec, plane, ox + lx, oy + ly)
+}
+
+/// Write an N x N block of prediction plus residual, with the top-left
+/// sample at (x, y). `pred` holds the prediction with `pstride` values
+/// per row, starting at `poff`. The block lies inside the plane.
+#[inline]
+fn put_block<const N: usize>(
+    plane: &mut [u8],
+    w: usize,
+    x: usize,
+    y: usize,
+    pred: &[i32],
+    pstride: usize,
+    poff: usize,
+    res: Option<&[i32]>,
+) {
+    for r in 0..N {
+        let start = (y + r) * w + x;
+        let row = &mut plane[start..start + N];
+        let p = &pred[poff + r * pstride..poff + r * pstride + N];
+        match res {
+            Some(res) => {
+                let line = &res[r * N..r * N + N];
+                for ((d, &pv), &rv) in row.iter_mut().zip(p).zip(line) {
+                    *d = clip255(pv + rv);
+                }
+            }
+            None => {
+                for (d, &pv) in row.iter_mut().zip(p) {
+                    *d = clip255(pv);
+                }
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -193,6 +234,11 @@ fn dequant4x4(levels: &[i32; 16], list: &[u8; 16], qp: i32) -> [i32; 16] {
     let mut d = [0i32; 16];
     let qm = (qp % 6) as usize;
     for i in 0..16 {
+        // A zero level scales to zero for every qp (the rounding term is
+        // shifted out), so it is left at the initial zero.
+        if levels[i] == 0 {
+            continue;
+        }
         let r = tables::ZIGZAG_4X4[i];
         let cls = class4(r);
         let scale = list[i] as i64 * tables::LEVEL_SCALE_4X4[qm][cls] as i64;
@@ -210,6 +256,10 @@ fn dequant8x8(levels_raster: &[i32; 64], list: &[u8; 64], qp: i32) -> [i32; 64] 
     let s = qp / 6;
     for i in 0..64 {
         let r = tables::ZIGZAG_8X8[i];
+        // As in dequant4x4: a zero level scales to zero.
+        if levels_raster[r] == 0 {
+            continue;
+        }
         let scale = list[i] as i64 * tables::LEVEL_SCALE_8X8[qm][r / 8][r % 8] as i64;
         let v = levels_raster[r] as i64 * scale;
         d[r] = if s < 6 {
@@ -354,7 +404,7 @@ fn idct8x8(d: &[i32; 64]) -> [i32; 64] {
 // Generic directional 4x4 / 8x8 prediction (modes 3..=8)
 // ---------------------------------------------------------------------
 
-fn pred_diag(n: i32, top: &[i32], left: &[i32], corner: i32, mode: u8) -> Vec<i32> {
+fn pred_diag(n: i32, top: &[i32], left: &[i32], corner: i32, mode: u8, out: &mut [i32]) {
     let te = |i: i32| -> i32 {
         if i < 0 {
             corner
@@ -369,7 +419,6 @@ fn pred_diag(n: i32, top: &[i32], left: &[i32], corner: i32, mode: u8) -> Vec<i3
             left[i as usize]
         }
     };
-    let mut out = vec![0i32; (n * n) as usize];
     for y in 0..n {
         for x in 0..n {
             let v: i32 = match mode {
@@ -441,7 +490,6 @@ fn pred_diag(n: i32, top: &[i32], left: &[i32], corner: i32, mode: u8) -> Vec<i3
             out[(y * n + x) as usize] = v;
         }
     }
-    out
 }
 
 // ---------------------------------------------------------------------
@@ -498,27 +546,28 @@ fn recon_i16(
     qp: i32,
     coeffs: &MbCoeffs,
 ) -> R<()> {
+    let nb = around(dec, mb_addr);
     let ox = mbx * 16;
     let oy = mby * 16;
     let mode = dec.pic.mbs[mb_addr].intra16_mode;
     let done_all = [true; 16]; // whole MB predicted before any part of it is written
 
-    let top_avail = samp(dec, mb_addr, ox, oy, 16, 0, -1, &done_all, 4, 0).is_some();
-    let left_avail = samp(dec, mb_addr, ox, oy, 16, -1, 0, &done_all, 4, 0).is_some();
+    let top_avail = samp(dec, &nb, ox, oy, 16, 0, -1, &done_all, 4, 0).is_some();
+    let left_avail = samp(dec, &nb, ox, oy, 16, -1, 0, &done_all, 4, 0).is_some();
 
     let mut top = [0i32; 16];
     for i in 0..16 {
-        top[i] = samp(dec, mb_addr, ox, oy, 16, i as i32, -1, &done_all, 4, 0)
+        top[i] = samp(dec, &nb, ox, oy, 16, i as i32, -1, &done_all, 4, 0)
             .map(|v| v as i32)
             .unwrap_or(0);
     }
     let mut left = [0i32; 16];
     for i in 0..16 {
-        left[i] = samp(dec, mb_addr, ox, oy, 16, -1, i as i32, &done_all, 4, 0)
+        left[i] = samp(dec, &nb, ox, oy, 16, -1, i as i32, &done_all, 4, 0)
             .map(|v| v as i32)
             .unwrap_or(0);
     }
-    let corner = samp(dec, mb_addr, ox, oy, 16, -1, -1, &done_all, 4, 0)
+    let corner = samp(dec, &nb, ox, oy, 16, -1, -1, &done_all, 4, 0)
         .map(|v| v as i32)
         .unwrap_or(0);
 
@@ -601,21 +650,22 @@ fn recon_i16(
         dcres[i] = dequant_shift(h[i] as i64 * list0 * ls00, qp);
     }
 
+    let list = dec.scaling.l4[0];
+    let w = dec.pic.luma_w;
     for b in 0..16 {
         let col = b % 4;
         let row = b / 4;
         let bx = ox + col as i32 * 4;
         let by = oy + row as i32 * 4;
-        let list = dec.scaling.l4[0];
-        let mut d = dequant4x4(&coeffs.luma[b], &list, qp);
+        let poff = row * 4 * 16 + col * 4;
+        let mut d = if all_zero(&coeffs.luma[b]) { [0i32; 16] } else { dequant4x4(&coeffs.luma[b], &list, qp) };
         d[0] = dcres[b];
-        let res = idct4x4(&d);
-        for yy in 0..4i32 {
-            for xx in 0..4i32 {
-                let p = pred[((row as i32 * 4 + yy) * 16 + (col as i32 * 4 + xx)) as usize];
-                let val = clip255(p + res[(yy * 4 + xx) as usize]);
-                write_plane(dec, 0, bx + xx, by + yy, val);
-            }
+        // An all-zero block transforms to an all-zero residual.
+        if all_zero(&d) {
+            put_block::<4>(&mut dec.pic.luma, w, bx as usize, by as usize, &pred, 16, poff, None);
+        } else {
+            let res = idct4x4(&d);
+            put_block::<4>(&mut dec.pic.luma, w, bx as usize, by as usize, &pred, 16, poff, Some(&res));
         }
     }
     Ok(())
@@ -637,6 +687,7 @@ fn recon_i4x4(
     qp: i32,
     coeffs: &MbCoeffs,
 ) -> R<()> {
+    let nb = around(dec, mb_addr);
     let ox = mbx * 16;
     let oy = mby * 16;
     let mut done = [false; 16];
@@ -652,29 +703,29 @@ fn recon_i4x4(
         let by = row * 4;
         let mode = dec.pic.mbs[mb_addr].intra4_modes[b];
 
-        let top_avail = samp(dec, mb_addr, ox, oy, 16, bx, by - 1, &done, 4, 0).is_some();
-        let left_avail = samp(dec, mb_addr, ox, oy, 16, bx - 1, by, &done, 4, 0).is_some();
-        let tr_avail = samp(dec, mb_addr, ox, oy, 16, bx + 4, by - 1, &done, 4, 0).is_some();
+        let top_avail = samp(dec, &nb, ox, oy, 16, bx, by - 1, &done, 4, 0).is_some();
+        let left_avail = samp(dec, &nb, ox, oy, 16, bx - 1, by, &done, 4, 0).is_some();
+        let tr_avail = samp(dec, &nb, ox, oy, 16, bx + 4, by - 1, &done, 4, 0).is_some();
 
         let mut top = [0i32; 4];
         for i in 0..4 {
-            top[i] = samp(dec, mb_addr, ox, oy, 16, bx + i as i32, by - 1, &done, 4, 0)
+            top[i] = samp(dec, &nb, ox, oy, 16, bx + i as i32, by - 1, &done, 4, 0)
                 .map(|v| v as i32)
                 .unwrap_or(0);
         }
         let mut left = [0i32; 4];
         for i in 0..4 {
-            left[i] = samp(dec, mb_addr, ox, oy, 16, bx - 1, by + i as i32, &done, 4, 0)
+            left[i] = samp(dec, &nb, ox, oy, 16, bx - 1, by + i as i32, &done, 4, 0)
                 .map(|v| v as i32)
                 .unwrap_or(0);
         }
-        let corner = samp(dec, mb_addr, ox, oy, 16, bx - 1, by - 1, &done, 4, 0)
+        let corner = samp(dec, &nb, ox, oy, 16, bx - 1, by - 1, &done, 4, 0)
             .map(|v| v as i32)
             .unwrap_or(0);
         let mut topright = [0i32; 4];
         if tr_avail {
             for i in 0..4 {
-                topright[i] = samp(dec, mb_addr, ox, oy, 16, bx + 4 + i as i32, by - 1, &done, 4, 0)
+                topright[i] = samp(dec, &nb, ox, oy, 16, bx + 4 + i as i32, by - 1, &done, 4, 0)
                     .map(|v| v as i32)
                     .unwrap_or(top[3]);
             }
@@ -722,20 +773,20 @@ fn recon_i4x4(
                 }
             }
             3..=8 => {
-                let v = pred_diag(4, &topfull, &left, corner, mode);
-                pred.copy_from_slice(&v);
+                pred_diag(4, &topfull, &left, corner, mode, &mut pred);
             }
             _ => return Err(corrupt("invalid_bitstream", "invalid intra4x4 mode")),
         }
 
-        let list = dec.scaling.l4[0];
-        let d = dequant4x4(&coeffs.luma[b], &list, qp);
-        let res = idct4x4(&d);
-        for yy in 0..4i32 {
-            for xx in 0..4i32 {
-                let val = clip255(pred[(yy * 4 + xx) as usize] + res[(yy * 4 + xx) as usize]);
-                write_plane(dec, 0, ox + bx + xx, oy + by + yy, val);
-            }
+        let w = dec.pic.luma_w;
+        let (px, py) = ((ox + bx) as usize, (oy + by) as usize);
+        if all_zero(&coeffs.luma[b]) {
+            put_block::<4>(&mut dec.pic.luma, w, px, py, &pred, 4, 0, None);
+        } else {
+            let list = dec.scaling.l4[0];
+            let d = dequant4x4(&coeffs.luma[b], &list, qp);
+            let res = idct4x4(&d);
+            put_block::<4>(&mut dec.pic.luma, w, px, py, &pred, 4, 0, Some(&res));
         }
         done[b] = true;
     }
@@ -754,6 +805,7 @@ fn recon_i8x8(
     qp: i32,
     coeffs: &MbCoeffs,
 ) -> R<()> {
+    let nb = around(dec, mb_addr);
     let ox = mbx * 16;
     let oy = mby * 16;
     let mut done = [false; 4];
@@ -765,15 +817,15 @@ fn recon_i8x8(
         let by = qy * 8;
         let mode = dec.pic.mbs[mb_addr].intra8_modes[q];
 
-        let tl_avail = samp(dec, mb_addr, ox, oy, 16, bx - 1, by - 1, &done, 8, 0).is_some();
-        let t_avail = samp(dec, mb_addr, ox, oy, 16, bx, by - 1, &done, 8, 0).is_some();
-        let tr_avail = samp(dec, mb_addr, ox, oy, 16, bx + 8, by - 1, &done, 8, 0).is_some();
-        let l_avail = samp(dec, mb_addr, ox, oy, 16, bx - 1, by, &done, 8, 0).is_some();
+        let tl_avail = samp(dec, &nb, ox, oy, 16, bx - 1, by - 1, &done, 8, 0).is_some();
+        let t_avail = samp(dec, &nb, ox, oy, 16, bx, by - 1, &done, 8, 0).is_some();
+        let tr_avail = samp(dec, &nb, ox, oy, 16, bx + 8, by - 1, &done, 8, 0).is_some();
+        let l_avail = samp(dec, &nb, ox, oy, 16, bx - 1, by, &done, 8, 0).is_some();
 
         let mut raw_t = [0i32; 16];
         for i in 0..8 {
             raw_t[i] = if t_avail {
-                samp(dec, mb_addr, ox, oy, 16, bx + i as i32, by - 1, &done, 8, 0)
+                samp(dec, &nb, ox, oy, 16, bx + i as i32, by - 1, &done, 8, 0)
                     .map(|v| v as i32)
                     .unwrap_or(0)
             } else {
@@ -782,7 +834,7 @@ fn recon_i8x8(
         }
         for i in 8..16 {
             raw_t[i] = if tr_avail {
-                samp(dec, mb_addr, ox, oy, 16, bx + i as i32, by - 1, &done, 8, 0)
+                samp(dec, &nb, ox, oy, 16, bx + i as i32, by - 1, &done, 8, 0)
                     .map(|v| v as i32)
                     .unwrap_or(raw_t[7])
             } else if t_avail {
@@ -794,7 +846,7 @@ fn recon_i8x8(
         let mut raw_l = [0i32; 8];
         for i in 0..8 {
             raw_l[i] = if l_avail {
-                samp(dec, mb_addr, ox, oy, 16, bx - 1, by + i as i32, &done, 8, 0)
+                samp(dec, &nb, ox, oy, 16, bx - 1, by + i as i32, &done, 8, 0)
                     .map(|v| v as i32)
                     .unwrap_or(0)
             } else {
@@ -802,7 +854,7 @@ fn recon_i8x8(
             };
         }
         let raw_tl = if tl_avail {
-            samp(dec, mb_addr, ox, oy, 16, bx - 1, by - 1, &done, 8, 0)
+            samp(dec, &nb, ox, oy, 16, bx - 1, by - 1, &done, 8, 0)
                 .map(|v| v as i32)
                 .unwrap_or(0)
         } else {
@@ -903,21 +955,19 @@ fn recon_i8x8(
                 }
             }
             _ => {
-                let v = pred_diag(8, &f_t, &f_l, f_tl, mode);
-                for i in 0..64 {
-                    pred[i] = v[i];
-                }
+                pred_diag(8, &f_t, &f_l, f_tl, mode, &mut pred);
             }
         }
 
-        let list = dec.scaling.l8[0];
-        let d = dequant8x8(&coeffs.luma8[q], &list, qp);
-        let res = idct8x8(&d);
-        for y in 0..8 {
-            for x in 0..8 {
-                let p = pred[y * 8 + x] + res[y * 8 + x];
-                write_plane(dec, 0, ox + bx + x as i32, oy + by + y as i32, clip255(p));
-            }
+        let w = dec.pic.luma_w;
+        let (px, py) = ((ox + bx) as usize, (oy + by) as usize);
+        if all_zero(&coeffs.luma8[q]) {
+            put_block::<8>(&mut dec.pic.luma, w, px, py, &pred, 8, 0, None);
+        } else {
+            let list = dec.scaling.l8[0];
+            let d = dequant8x8(&coeffs.luma8[q], &list, qp);
+            let res = idct8x8(&d);
+            put_block::<8>(&mut dec.pic.luma, w, px, py, &pred, 8, 0, Some(&res));
         }
         done[q] = true;
     }
@@ -997,6 +1047,7 @@ fn recon_chroma(
     qp_cr: i32,
     coeffs: &MbCoeffs,
 ) -> R<()> {
+    let nb = around(dec, mb_addr);
     let cox = mbx * 8;
     let coy = mby * 8;
     let mode = dec.pic.mbs[mb_addr].chroma_mode;
@@ -1009,24 +1060,24 @@ fn recon_chroma(
         let list = dec.scaling.l4[if inter { 4 + c } else { 1 + c }];
 
         let done_any = [true; 4];
-        let top_avail = samp(dec, mb_addr, cox, coy, 8, 0, -1, &done_any, 4, plane).is_some();
-        let left_avail = samp(dec, mb_addr, cox, coy, 8, -1, 0, &done_any, 4, plane).is_some();
-        let corner_avail = samp(dec, mb_addr, cox, coy, 8, -1, -1, &done_any, 4, plane).is_some();
+        let top_avail = samp(dec, &nb, cox, coy, 8, 0, -1, &done_any, 4, plane).is_some();
+        let left_avail = samp(dec, &nb, cox, coy, 8, -1, 0, &done_any, 4, plane).is_some();
+        let corner_avail = samp(dec, &nb, cox, coy, 8, -1, -1, &done_any, 4, plane).is_some();
 
         let mut top = [0i32; 8];
         for i in 0..8 {
-            top[i] = samp(dec, mb_addr, cox, coy, 8, i as i32, -1, &done_any, 4, plane)
+            top[i] = samp(dec, &nb, cox, coy, 8, i as i32, -1, &done_any, 4, plane)
                 .map(|v| v as i32)
                 .unwrap_or(0);
         }
         let mut left = [0i32; 8];
         for i in 0..8 {
-            left[i] = samp(dec, mb_addr, cox, coy, 8, -1, i as i32, &done_any, 4, plane)
+            left[i] = samp(dec, &nb, cox, coy, 8, -1, i as i32, &done_any, 4, plane)
                 .map(|v| v as i32)
                 .unwrap_or(0);
         }
         let corner = if corner_avail {
-            samp(dec, mb_addr, cox, coy, 8, -1, -1, &done_any, 4, plane)
+            samp(dec, &nb, cox, coy, 8, -1, -1, &done_any, 4, plane)
                 .map(|v| v as i32)
                 .unwrap_or(0)
         } else {
@@ -1138,14 +1189,18 @@ fn recon_chroma(
         for b in 0..4usize {
             let bx = b % 2;
             let by = b / 2;
-            let mut d = dequant4x4(&coeffs.chroma[c * 4 + b], &list, qp_c);
+            let lv = &coeffs.chroma[c * 4 + b];
+            let mut d = if all_zero(lv) { [0i32; 16] } else { dequant4x4(lv, &list, qp_c) };
             d[0] = h[b];
-            let res = idct4x4(&d);
-            for y in 0..4 {
-                for x in 0..4 {
-                    let p = pred[(by * 4 + y) * 8 + (bx * 4 + x)] + res[y * 4 + x];
-                    write_plane(dec, plane, cox + (bx * 4 + x) as i32, coy + (by * 4 + y) as i32, clip255(p));
-                }
+            let cw = dec.pic.luma_w / 2;
+            let (px, py) = (cox as usize + bx * 4, coy as usize + by * 4);
+            let buf = if plane == 1 { &mut dec.pic.cb } else { &mut dec.pic.cr };
+            let poff = by * 4 * 8 + bx * 4;
+            if all_zero(&d) {
+                put_block::<4>(buf, cw, px, py, &pred, 8, poff, None);
+            } else {
+                let res = idct4x4(&d);
+                put_block::<4>(buf, cw, px, py, &pred, 8, poff, Some(&res));
             }
         }
     }
