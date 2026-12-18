@@ -1,6 +1,6 @@
 # OMVA Roadmap (Fable)
 
-Created on 2026-12-05 by claude-fable-5; updated 2026-12-09; updated 2026-12-18 for inter-frame decoding in the H.264 backend. Basis: the OMVA overall design v0.3 (video-editing-engine-overall-design.md) and the state of progress as of 2026-12-09.
+Created on 2026-12-05 by claude-fable-5; updated 2026-12-09; updated 2026-12-18 for inter-frame decoding in the H.264 backend, and again for the black component. Basis: the OMVA overall design v0.3 (video-editing-engine-overall-design.md) and the state of progress as of 2026-12-09.
 
 # OMVA Roadmap
 
@@ -75,9 +75,10 @@ If ffmpeg is "a tool that executes commands," OMVA is "a foundation where, again
 | Stage 2 join | **v1 complete** | Upon rejoining, 300 frames match the original completely and in order, and continuity of boundary timestamps is confirmed. Parameter mismatches produce a structured error with a reason |
 | Cross-cutting mux | **Foundation complete** | The foundation has already been implemented in remux (paired with probe's parser) |
 | Foundation decoding — audio (decode) | **v1 complete** | Self-contained AAC-LC and MP3 decoders to WAV, implemented in-house (no OS/HW delegation). Peak/RMS reported in the output. After optimization, both decoders are faster than ffmpeg on the measured fixtures |
-| Foundation decoding — video (H.264, via frame) | **v1 complete; I, P and B slices (inter-frame added 2026-12-18)** | In-house H.264 decode backend (progressive, 4:2:0, 8 bit). A request that does not start at an IDR picture is rejected with the `non_idr_start_not_supported` structured error rather than silently mis-decoded. Keyframes: pixel-exact match against ffmpeg framemd5 on 27 fixtures, consumed by the frame component. Inter-frame: byte-exact match against ffmpeg's single-threaded raw output on 54 libx264 streams and 13 hand-built streams (`tests/h264/run_tests.py`); the unverified areas are recorded in §12 of the backend specification. No component consumes multi-frame decoding yet |
+| Foundation decoding — video (H.264, via frame) | **v1 complete; I, P and B slices (inter-frame added 2026-12-18)** | In-house H.264 decode backend (progressive, 4:2:0, 8 bit). A request that does not start at an IDR picture is rejected with the `non_idr_start_not_supported` structured error rather than silently mis-decoded. Keyframes: pixel-exact match against ffmpeg framemd5 on 27 fixtures, consumed by the frame component. Inter-frame: byte-exact match against ffmpeg's single-threaded raw output on 54 libx264 streams and 13 hand-built streams (`tests/h264/run_tests.py`); the unverified areas are recorded in §12 of the backend specification. Multi-frame decoding is consumed by black |
 | Stage 3 loudness | **v0.1 implemented** (spec v0.2) | BS.1770 / EBU R128 loudness measurement and gain normalization, with re-measurement after applying gain |
 | Stage 3 silence | **v0.1 implemented** | PCM WAV silent-segment detection with sample-exact boundaries, verified by an independent second scan |
+| Stage 3 black | **v0.1 implemented** (2026-12-18) | Black-segment detection on the H.264 video track of MP4/MOV, examining every decoded picture, with picture-exact boundaries, verified by independent second counts and a second scan. The first consumer of multi-frame decoding. Requests are processed on worker threads (specification 0.2-draft). On the two measured 1080p inputs it is about as fast as single-threaded ffmpeg `blackdetect` when IDR pictures are frequent and about 2.5 to 2.9 times slower with a single IDR picture; memory grows with the IDR interval and with the number of worker threads (black specification §11) |
 | frame | **Implemented** | Keyframe extraction to PNG via the in-house H.264 decode backend v1 (frame hands it a single keyframe, which must be an IDR picture). Pixel-exact vs ffmpeg framemd5 on 27 fixtures. PNG output uses stored blocks only; larger file size than ffmpeg is a known, accepted inferior axis |
 | analyze | **v1 implemented** | Cross-cutting material-map report combining probe info, silence intervals, loudness values, keyframe times, and chapters. Produces no media output |
 | Stage 0 / Stage 4 / cross-cutting (planning, three-layer verification beyond self-verification) | **Not started** | The decoding-foundation backend question is resolved: both audio and video decoders were built in-house (see "Foundation: Decoding" below), not delegated to OS/HW. Stage 0 (track-record collection), Stage 4 (conversion), the planning layer, and single-binary integration have not been started |
@@ -100,7 +101,7 @@ flowchart TD
     S1["Stage 1 Reading probe — ✅ v1.1 complete"]
     S2["Stage 2 Cutting and extracting — ✅ 4 components complete"]
     DEC["Foundation Decoding — ✅ audio v1 complete, video H.264 v1 (I/P/B slices)"]
-    S3["Stage 3 Measuring and adjusting — 🔶 loudness v0.1 + silence v0.1 implemented, black-frame pending"]
+    S3["Stage 3 Measuring and adjusting — 🔶 loudness v0.1 + silence v0.1 + black v0.1 implemented"]
     S4["Stage 4 Converting — Subtitles first"]
     PLAN["Cross-cutting Planning"]
     MUX["Cross-cutting mux — ✅ Foundation complete"]
@@ -181,10 +182,11 @@ flowchart TD
 - **Components built**:
   - **loudness (v0.1)**: BS.1770 / EBU R128 loudness measurement and gain normalization, with re-measurement after applying gain
   - **silence (v0.1)**: PCM WAV silent-segment detection with sample-exact boundaries, verified by an independent second scan
-- **Component remaining to build**: Black frame detection
-- **Dependencies**: Foundation decoding (satisfied; loudness and silence operate on PCM WAV input, consistent with decode's WAV output)
+  - **black (v0.1)**: black-segment detection on the H.264 video track of MP4/MOV with picture-exact boundaries, verified by independent second counts and a second scan
+- **Component remaining to build**: None of the three planned components. The completion conditions below are not all met
+- **Dependencies**: Foundation decoding (satisfied; loudness and silence operate on PCM WAV input, consistent with decode's WAV output; black uses the in-house H.264 backend)
 - **Completion conditions**:
-  - Measured values pass cross-checking against expected values derived from primary standards (during the transition period, ffmpeg's equivalent functions are also used as differential detectors, but they are not treated as the reference for correct results) — achieved for loudness (v0.1) and silence (v0.1); not yet addressed for black frame detection, which is not yet built
+  - Measured values pass cross-checking against expected values derived from primary standards (during the transition period, ffmpeg's equivalent functions are also used as differential detectors, but they are not treated as the reference for correct results) — achieved for loudness (v0.1) and silence (v0.1); for black (v0.1) the definition is the specification's own (aligned with ffmpeg `blackdetect` defaults), and the reports agree with an independent computation on the pictures ffmpeg decodes (22 acceptance cases)
   - With seeded-defect probing (source material with planted defects), measure and record the detection rate for the planted anomalies
   - This stage's measurement components are incorporated into the first layer of cross-cutting verification (self-verification) and can be called from the exit verification of other stages
 - **Axes on which it becomes better than ffmpeg**: Placing the basis for measurement in the text of primary standards (independence of semantics), reusability for verification, structured measurement reports
