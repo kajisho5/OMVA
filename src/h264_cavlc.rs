@@ -1,10 +1,13 @@
-//! CAVLC entropy decoder for H.264 I-slices (8-bit 4:2:0, intra only).
-//! Implements macroblock_layer() + residual() parsing per ITU-T H.264
-//! §7.3.5 and §9.2 for I_NxN, I_16x16 and I_PCM macroblocks.
+//! CAVLC entropy decoder for H.264 I, P and B slices (8-bit 4:2:0,
+//! frames only). Implements macroblock_layer(), mb_pred(), sub_mb_pred()
+//! and residual() parsing per ITU-T H.264 §7.3.5 and §9.2 for I_NxN,
+//! I_16x16, I_PCM and inter macroblocks. Skipped macroblocks carry no
+//! syntax and are handled by the slice loop.
 
+use crate::h264::inter::{self, InterMb, PredSyntax};
 use crate::h264::pred::MbCoeffs;
 use crate::h264::tables;
-use crate::h264::{BitReader, Decoder, MbKind};
+use crate::h264::{BitReader, Decoder, MbInfo, MbKind, SliceKind};
 use crate::{corrupt, R};
 
 /// Table 9-4b-ish mapping: golomb code number -> intra4x4/intra8x8 CBP code.
@@ -12,6 +15,13 @@ use crate::{corrupt, R};
 const INTRA_CBP_TABLE: [u8; 48] = [
     47, 31, 15, 0, 23, 27, 29, 30, 7, 11, 13, 14, 39, 43, 45, 46, 16, 3, 5, 10, 12, 19, 21, 26,
     28, 35, 37, 42, 44, 1, 2, 4, 8, 17, 18, 20, 24, 6, 9, 22, 25, 32, 33, 34, 36, 40, 38, 41,
+];
+
+/// Table 9-4, inter column (ChromaArrayType 1): golomb code number ->
+/// coded_block_pattern of an inter macroblock, same layout as above.
+const INTER_CBP_TABLE: [u8; 48] = [
+    0, 16, 1, 2, 4, 8, 32, 3, 5, 10, 12, 15, 47, 7, 11, 13, 14, 6, 9, 31, 35, 37, 42, 44, 33, 34,
+    36, 40, 39, 43, 45, 46, 17, 18, 20, 24, 19, 21, 26, 28, 23, 27, 29, 30, 22, 25, 38, 41,
 ];
 
 enum NcKind {
@@ -34,14 +44,32 @@ pub fn decode_mb_cavlc(dec: &mut Decoder, br: &mut BitReader, mb_addr: usize) ->
         dec.slice_qp as i32
     };
 
-    if mb_type == 25 {
+    // Tables 7-13 / 7-14: in P and B slices the intra macroblock types
+    // follow the inter ones, offset by 5 and 23.
+    let intra_type = match dec.slice_kind {
+        SliceKind::I => mb_type,
+        SliceKind::P => {
+            if mb_type < 5 {
+                return decode_inter(dec, br, mb_addr, qp_prev, mb_type);
+            }
+            mb_type - 5
+        }
+        SliceKind::B => {
+            if mb_type < 23 {
+                return decode_inter(dec, br, mb_addr, qp_prev, mb_type);
+            }
+            mb_type - 23
+        }
+    };
+
+    if intra_type == 25 {
         return decode_ipcm(dec, br, mb_addr, qp_prev);
-    } else if mb_type == 0 {
+    } else if intra_type == 0 {
         return decode_inxn(dec, br, mb_addr, qp_prev);
-    } else if (1..=24).contains(&mb_type) {
-        return decode_i16(dec, br, mb_addr, qp_prev, mb_type);
+    } else if (1..=24).contains(&intra_type) {
+        return decode_i16(dec, br, mb_addr, qp_prev, intra_type);
     }
-    Err(corrupt("invalid_bitstream", "invalid mb_type for I slice"))
+    Err(corrupt("invalid_bitstream", "invalid mb_type"))
 }
 
 fn decode_ipcm(dec: &mut Decoder, br: &mut BitReader, mb_addr: usize, qp_prev: i32) -> R<MbCoeffs> {
@@ -87,9 +115,11 @@ fn decode_ipcm(dec: &mut Decoder, br: &mut BitReader, mb_addr: usize, qp_prev: i
         m.intra8_modes = [0; 4];
         m.intra16_mode = 0;
         m.chroma_mode = 0;
+        // A neighbouring I_PCM macroblock counts as 16 coefficients in
+        // every 4x4 block for the nC derivation (9.2.1).
         m.tc_luma = [16; 16];
         m.tc_luma_dc = 16;
-        m.tc_chroma = [4; 8];
+        m.tc_chroma = [16; 8];
         m.tc_chroma_dc = [4; 2];
         m.coded_luma = [true; 16];
         m.coded_luma8 = [true; 4];
@@ -165,6 +195,20 @@ fn nc_chroma_ac(dec: &Decoder, mb_addr: usize, c: usize, bx: usize, by: usize, l
     calc_nc(a, b)
 }
 
+/// Sections 8.3.1.1 / 8.3.2.1: the contribution of an available
+/// neighbouring macroblock that is not coded Intra_4x4 / Intra_8x8 to the
+/// most-probable-mode derivation. It counts as mode 2 (e.g. an I_16x16
+/// macroblock), except that an inter macroblock under
+/// constrained_intra_pred_flag makes the predicted mode DC outright, the
+/// same as an unavailable neighbour.
+fn other_kind_mode(dec: &Decoder, m: &MbInfo) -> Option<i32> {
+    if matches!(m.kind, MbKind::Inter) && dec.pps.constrained_intra_pred_flag {
+        None
+    } else {
+        Some(2)
+    }
+}
+
 fn left_mode4(dec: &Decoder, mb_addr: usize, bx: usize, by: usize, cur: &[u8; 16]) -> Option<i32> {
     if bx > 0 {
         return Some(cur[by * 4 + bx - 1] as i32);
@@ -177,10 +221,7 @@ fn left_mode4(dec: &Decoder, mb_addr: usize, bx: usize, by: usize, cur: &[u8; 16
     if matches!(m.kind, MbKind::INxN) {
         Some(m.intra4_modes[by * 4 + 3] as i32)
     } else {
-        // Section 8.3.1.1: a neighbouring block that is available but not
-        // coded Intra_4x4/Intra_8x8 (e.g. an I_16x16 MB) contributes
-        // mode 2 to the most-probable-mode derivation, not "unavailable".
-        Some(2)
+        other_kind_mode(dec, m)
     }
 }
 fn top_mode4(dec: &Decoder, mb_addr: usize, bx: usize, by: usize, cur: &[u8; 16]) -> Option<i32> {
@@ -195,7 +236,7 @@ fn top_mode4(dec: &Decoder, mb_addr: usize, bx: usize, by: usize, cur: &[u8; 16]
     if matches!(m.kind, MbKind::INxN) {
         Some(m.intra4_modes[12 + bx] as i32)
     } else {
-        Some(2)
+        other_kind_mode(dec, m)
     }
 }
 fn left_mode8(dec: &Decoder, mb_addr: usize, qx: usize, qy: usize, cur: &[u8; 4]) -> Option<i32> {
@@ -207,13 +248,13 @@ fn left_mode8(dec: &Decoder, mb_addr: usize, qx: usize, qy: usize, cur: &[u8; 4]
         return None;
     }
     let m = &dec.pic.mbs[idx];
-    if m.use_8x8 {
+    if !matches!(m.kind, MbKind::INxN) {
+        other_kind_mode(dec, m)
+    } else if m.use_8x8 {
         Some(m.intra8_modes[qy * 2 + 1] as i32)
-    } else if matches!(m.kind, MbKind::INxN) {
+    } else {
         // The 4x4 block adjacent to the 8x8 block's top-left corner.
         Some(m.intra4_modes[(qy * 2) * 4 + 3] as i32)
-    } else {
-        Some(2)
     }
 }
 fn top_mode8(dec: &Decoder, mb_addr: usize, qx: usize, qy: usize, cur: &[u8; 4]) -> Option<i32> {
@@ -225,13 +266,13 @@ fn top_mode8(dec: &Decoder, mb_addr: usize, qx: usize, qy: usize, cur: &[u8; 4])
         return None;
     }
     let m = &dec.pic.mbs[idx];
-    if m.use_8x8 {
+    if !matches!(m.kind, MbKind::INxN) {
+        other_kind_mode(dec, m)
+    } else if m.use_8x8 {
         Some(m.intra8_modes[2 + qx] as i32)
-    } else if matches!(m.kind, MbKind::INxN) {
+    } else {
         // The 4x4 block adjacent to the 8x8 block's top-left corner.
         Some(m.intra4_modes[12 + qx * 2] as i32)
-    } else {
-        Some(2)
     }
 }
 
@@ -404,87 +445,29 @@ fn residual_block(br: &mut BitReader, max_num_coeff: usize, nc: NcKind) -> R<([i
     Ok((levels, tc as u8))
 }
 
-fn decode_inxn(dec: &mut Decoder, br: &mut BitReader, mb_addr: usize, qp_prev: i32) -> R<MbCoeffs> {
-    let mut use_8x8 = false;
-    if dec.pps.transform_8x8_mode_flag {
-        use_8x8 = br.bit()? != 0;
-    }
+/// Coefficients and per-block coefficient counts of the luma and chroma
+/// residual of a macroblock without a separate luma DC block.
+struct Residual {
+    coeffs: MbCoeffs,
+    tc_luma: [u8; 16],
+    coded_luma: [bool; 16],
+    coded_luma8: [bool; 4],
+    tc_chroma: [u8; 8],
+    coded_chroma: [bool; 8],
+    tc_chroma_dc: [u8; 2],
+    coded_chroma_dc: [bool; 2],
+}
 
-    let mut intra4_modes = [0u8; 16];
-    let mut intra8_modes = [0u8; 4];
-
-    if use_8x8 {
-        for q in 0..4 {
-            let qx = q % 2;
-            let qy = q / 2;
-            let prev_flag = br.bit()? != 0;
-            let rem = if !prev_flag { Some(br.bits(3)?) } else { None };
-            let a = left_mode8(dec, mb_addr, qx, qy, &intra8_modes);
-            let b = top_mode8(dec, mb_addr, qx, qy, &intra8_modes);
-            let mpm = if let (Some(x), Some(y)) = (a, b) { x.min(y) } else { 2 };
-            let m = if prev_flag {
-                mpm
-            } else {
-                let r = rem.unwrap() as i32;
-                if r < mpm {
-                    r
-                } else {
-                    r + 1
-                }
-            };
-            intra8_modes[q] = m as u8;
-            for dy in 0..2 {
-                for dx in 0..2 {
-                    let bx = qx * 2 + dx;
-                    let by = qy * 2 + dy;
-                    intra4_modes[by * 4 + bx] = m as u8;
-                }
-            }
-        }
-    } else {
-        for b in 0..16 {
-            let (bx, by) = crate::h264::luma4_pos(b);
-            let prev_flag = br.bit()? != 0;
-            let rem = if !prev_flag { Some(br.bits(3)?) } else { None };
-            let a = left_mode4(dec, mb_addr, bx, by, &intra4_modes);
-            let bb = top_mode4(dec, mb_addr, bx, by, &intra4_modes);
-            let mpm = if let (Some(x), Some(y)) = (a, bb) { x.min(y) } else { 2 };
-            let m = if prev_flag {
-                mpm
-            } else {
-                let r = rem.unwrap() as i32;
-                if r < mpm {
-                    r
-                } else {
-                    r + 1
-                }
-            };
-            intra4_modes[by * 4 + bx] = m as u8;
-        }
-    }
-
-    let chroma_mode_val = br.ue()?;
-    if chroma_mode_val > 3 {
-        return Err(corrupt("invalid_bitstream", "invalid intra_chroma_pred_mode"));
-    }
-
-    let cbp_code = br.ue()?;
-    if cbp_code > 47 {
-        return Err(corrupt("invalid_bitstream", "invalid coded_block_pattern"));
-    }
-    let cbp_val = INTRA_CBP_TABLE[cbp_code as usize];
-    let cbp_luma: u32 = (cbp_val & 0xF) as u32;
-    let cbp_chroma: u32 = (cbp_val >> 4) as u32;
-
-    let mut qp = qp_prev;
-    let mut delta_nonzero = false;
-    if cbp_luma != 0 || cbp_chroma != 0 {
-        let d = br.se()?;
-        delta_nonzero = d != 0;
-        qp = ((qp_prev + d) % 52 + 52) % 52;
-    }
-    dec.prev_mb_qp_delta_nonzero = delta_nonzero;
-
+/// residual() of an I_NxN or inter macroblock (7.3.5.3): 4x4 or 8x8 luma
+/// blocks per coded_block_pattern, then chroma DC and AC.
+fn residual(
+    dec: &Decoder,
+    br: &mut BitReader,
+    mb_addr: usize,
+    use_8x8: bool,
+    cbp_luma: u32,
+    cbp_chroma: u32,
+) -> R<Residual> {
     let mut coeffs = MbCoeffs::default();
     let mut tc_luma = [0u8; 16];
     let mut coded_luma = [false; 16];
@@ -575,6 +558,199 @@ fn decode_inxn(dec: &mut Decoder, br: &mut BitReader, mb_addr: usize, qp_prev: i
             }
         }
     }
+
+    Ok(Residual { coeffs, tc_luma, coded_luma, coded_luma8, tc_chroma, coded_chroma, tc_chroma_dc, coded_chroma_dc })
+}
+
+/// mb_pred() / sub_mb_pred() syntax elements under CAVLC (7.3.5.1,
+/// 7.3.5.2): ue(v) sub_mb_type, te(v) reference indices, se(v) motion
+/// vector differences. No element depends on neighbouring data.
+struct CavlcPred<'a, 'b> {
+    br: &'a mut BitReader<'b>,
+    num_ref_idx_active: [u32; 2],
+}
+
+impl PredSyntax for CavlcPred<'_, '_> {
+    fn sub_mb_type(&mut self) -> R<u32> {
+        self.br.ue()
+    }
+    fn ref_idx(&mut self, list: usize, _x: usize, _y: usize, _cur: &[[i8; 16]; 2]) -> R<u32> {
+        self.br.te(self.num_ref_idx_active[list] - 1)
+    }
+    fn mvd(&mut self, _list: usize, _comp: usize, _x: usize, _y: usize, _cur: &[[[u8; 2]; 16]; 2]) -> R<i32> {
+        self.br.se()
+    }
+}
+
+/// An inter macroblock of a P slice (mb_type 0..=4) or a B slice
+/// (mb_type 0..=22) that is not skipped.
+fn decode_inter(
+    dec: &mut Decoder,
+    br: &mut BitReader,
+    mb_addr: usize,
+    qp_prev: i32,
+    mb_type: u32,
+) -> R<MbCoeffs> {
+    let is_b = dec.slice_kind == SliceKind::B;
+    let mut im = if is_b { InterMb::from_b_type(mb_type) } else { InterMb::from_p_type(mb_type) };
+    // P_8x8ref0: every reference index is 0 and none is coded.
+    let ref0 = !is_b && mb_type == 4;
+
+    let mut mvd_abs = [[[0u8; 2]; 16]; 2];
+    if !im.direct16 {
+        let mut syn = CavlcPred { br: &mut *br, num_ref_idx_active: dec.num_ref_idx_active };
+        mvd_abs = inter::parse_pred(dec, &mut im, ref0, &mut syn)?;
+    }
+
+    let cbp_code = br.ue()?;
+    if cbp_code > 47 {
+        return Err(corrupt("invalid_bitstream", "invalid coded_block_pattern"));
+    }
+    let cbp_val = INTER_CBP_TABLE[cbp_code as usize];
+    let cbp_luma: u32 = (cbp_val & 0xF) as u32;
+    let cbp_chroma: u32 = (cbp_val >> 4) as u32;
+
+    let mut use_8x8 = false;
+    if cbp_luma != 0
+        && dec.pps.transform_8x8_mode_flag
+        && im.allows_8x8_transform(dec.sps.direct_8x8_inference_flag)
+    {
+        use_8x8 = br.bit()? != 0;
+    }
+
+    let mut qp = qp_prev;
+    let mut delta_nonzero = false;
+    let res = if cbp_luma != 0 || cbp_chroma != 0 {
+        let d = br.se()?;
+        delta_nonzero = d != 0;
+        qp = ((qp_prev + d) % 52 + 52) % 52;
+        residual(dec, br, mb_addr, use_8x8, cbp_luma, cbp_chroma)?
+    } else {
+        Residual {
+            coeffs: MbCoeffs::default(),
+            tc_luma: [0; 16],
+            coded_luma: [false; 16],
+            coded_luma8: [false; 4],
+            tc_chroma: [0; 8],
+            coded_chroma: [false; 8],
+            tc_chroma_dc: [0; 2],
+            coded_chroma_dc: [false; 2],
+        }
+    };
+    dec.prev_mb_qp_delta_nonzero = delta_nonzero;
+
+    {
+        let m = &mut dec.pic.mbs[mb_addr];
+        m.slice_id = dec.slice_id;
+        m.kind = MbKind::Inter;
+        m.qp = qp;
+        m.qp_cb = 0;
+        m.qp_cr = 0;
+        m.cbp = cbp_luma | (cbp_chroma << 4);
+        m.use_8x8 = use_8x8;
+        m.intra4_modes = [0; 16];
+        m.intra8_modes = [0; 4];
+        m.intra16_mode = 0;
+        m.chroma_mode = 0;
+        m.tc_luma = res.tc_luma;
+        m.tc_luma_dc = 0;
+        m.tc_chroma = res.tc_chroma;
+        m.tc_chroma_dc = res.tc_chroma_dc;
+        m.coded_luma = res.coded_luma;
+        m.coded_luma8 = res.coded_luma8;
+        m.coded_chroma = res.coded_chroma;
+        m.coded_chroma_dc = res.coded_chroma_dc;
+        m.mvd = mvd_abs;
+        m.direct16 = im.direct16;
+    }
+    inter::derive_motion(dec, mb_addr, &im)?;
+    dec.pic.mbs[mb_addr].present = true;
+    Ok(res.coeffs)
+}
+
+fn decode_inxn(dec: &mut Decoder, br: &mut BitReader, mb_addr: usize, qp_prev: i32) -> R<MbCoeffs> {
+    let mut use_8x8 = false;
+    if dec.pps.transform_8x8_mode_flag {
+        use_8x8 = br.bit()? != 0;
+    }
+
+    let mut intra4_modes = [0u8; 16];
+    let mut intra8_modes = [0u8; 4];
+
+    if use_8x8 {
+        for q in 0..4 {
+            let qx = q % 2;
+            let qy = q / 2;
+            let prev_flag = br.bit()? != 0;
+            let rem = if !prev_flag { Some(br.bits(3)?) } else { None };
+            let a = left_mode8(dec, mb_addr, qx, qy, &intra8_modes);
+            let b = top_mode8(dec, mb_addr, qx, qy, &intra8_modes);
+            let mpm = if let (Some(x), Some(y)) = (a, b) { x.min(y) } else { 2 };
+            let m = if prev_flag {
+                mpm
+            } else {
+                let r = rem.unwrap() as i32;
+                if r < mpm {
+                    r
+                } else {
+                    r + 1
+                }
+            };
+            intra8_modes[q] = m as u8;
+            for dy in 0..2 {
+                for dx in 0..2 {
+                    let bx = qx * 2 + dx;
+                    let by = qy * 2 + dy;
+                    intra4_modes[by * 4 + bx] = m as u8;
+                }
+            }
+        }
+    } else {
+        for b in 0..16 {
+            let (bx, by) = crate::h264::luma4_pos(b);
+            let prev_flag = br.bit()? != 0;
+            let rem = if !prev_flag { Some(br.bits(3)?) } else { None };
+            let a = left_mode4(dec, mb_addr, bx, by, &intra4_modes);
+            let bb = top_mode4(dec, mb_addr, bx, by, &intra4_modes);
+            let mpm = if let (Some(x), Some(y)) = (a, bb) { x.min(y) } else { 2 };
+            let m = if prev_flag {
+                mpm
+            } else {
+                let r = rem.unwrap() as i32;
+                if r < mpm {
+                    r
+                } else {
+                    r + 1
+                }
+            };
+            intra4_modes[by * 4 + bx] = m as u8;
+        }
+    }
+
+    let chroma_mode_val = br.ue()?;
+    if chroma_mode_val > 3 {
+        return Err(corrupt("invalid_bitstream", "invalid intra_chroma_pred_mode"));
+    }
+
+    let cbp_code = br.ue()?;
+    if cbp_code > 47 {
+        return Err(corrupt("invalid_bitstream", "invalid coded_block_pattern"));
+    }
+    let cbp_val = INTRA_CBP_TABLE[cbp_code as usize];
+    let cbp_luma: u32 = (cbp_val & 0xF) as u32;
+    let cbp_chroma: u32 = (cbp_val >> 4) as u32;
+
+    let mut qp = qp_prev;
+    let mut delta_nonzero = false;
+    if cbp_luma != 0 || cbp_chroma != 0 {
+        let d = br.se()?;
+        delta_nonzero = d != 0;
+        qp = ((qp_prev + d) % 52 + 52) % 52;
+    }
+    dec.prev_mb_qp_delta_nonzero = delta_nonzero;
+
+    let Residual { coeffs, tc_luma, coded_luma, coded_luma8, tc_chroma, coded_chroma, tc_chroma_dc, coded_chroma_dc } =
+        residual(dec, br, mb_addr, use_8x8, cbp_luma, cbp_chroma)?;
 
     {
         let m = &mut dec.pic.mbs[mb_addr];

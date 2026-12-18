@@ -3,7 +3,7 @@
 | Item | Content |
 |---|---|
 | Document name | OMVA Error Taxonomy Registry |
-| Version | 0.1-draft (2026-12-07) |
+| Version | 0.2-draft (2026-12-18) |
 | Status | **Draft, unpublished**. Drafted as the single source of truth for the error taxonomy of the OMVA family, in response to Fable review (2026-12-07) finding #1 |
 | Reference implementation | None. This document defines the taxonomy and does not follow the actual behavior of any specific implementation; each component's implementation must conform to both its own component specification and this document. As of this writing, the component implementations already return the categories and codes registered here as structured errors |
 | Referenced documents | Overall Design v0.3 (§2.1 Principle 4 "Failures are classified and returned"), probe contract specification 0.2, Stage 2 specification (remux) v0.1, loudness component specification v0.1, silence component specification v0.1, video decode backend contract specification 0.1, frame contract specification 0.1, analyze contract specification 0.1 |
@@ -147,6 +147,7 @@ Categories are limited to the following 7. The establishment of new categories i
 | dimensions_exceeded | The encoded frame dimensions exceed the declared upper limit of all backends | Dimensions exceed max_width / max_height of all backends (fifth stage) | Not possible | Video decode backend | Backend contract specification |
 | interlaced_not_supported | No backend exists that covers the interlaced format | No backend exists that declares a stream with frame_mbs_only_flag = 0 (sixth stage) | Not possible | Video decode backend | Backend contract specification |
 | inter_frame_not_supported | A request to a random-access-only backend contains an AU that is not an IDR | A request to a random_access_only backend contains a non-IDR AU | Not possible | Video decode backend (propagates to frame) | Backend contract specification |
+| non_idr_start_not_supported | The first AU of a request is not an IDR AU, so decoding has no starting point | The first AU (in decoding order) of a request to a backend that is not random_access_only is not an IDR AU. The reference pictures that precede the request are not available to the backend | Not possible | Video decode backend (propagates to frame) | Backend contract specification |
 | unsupported_color_matrix | A color matrix that cannot be handled by color conversion is specified | matrix_coefficients is outside the supported range of color conversion | Not possible | frame | frame specification |
 | requires_video_decode | Consolidated into `decode_required` (§5 Decision D1). Must not be reused | (Used by analyze 0.1 in the scene section) | — | analyze 0.1 only (old version) | analyze specification (deprecated) |
 
@@ -265,7 +266,7 @@ Main migration work for each specification:
 
 ## 8. Versioning Policy
 
-- The version of this document is expressed as `major.minor` (this document is 0.1-draft)
+- The version of this document is expressed as `major.minor` (this document is 0.2-draft)
 - **Changes that raise the minor version**: changes that do not break existing users, such as adding codes, clarifying the gist of occurrence conditions (within a range that does not change the meaning), or adding components used by components
 - **Changes that raise the major version**: establishment of a new category, changes to the definition/meaning of an existing code, changes to category membership, changes to retryability, deprecation of a code, changes to exit codes
 - Rather than changing the meaning of an existing code, priority is given to cutting a new code (so as not to silently break the error handling of users)
@@ -281,4 +282,5 @@ Main migration work for each specification:
 
 ## Change History
 
+- 0.2-draft (2026-12-18): Registered one new code, `non_idr_start_not_supported` (category unsupported_format, §4.3), introduced by the video decode backend contract specification 0.3 together with inter-frame (P / B slice) decoding. It covers a request to a backend that is not random_access_only whose first AU is not an IDR AU. The existing `inter_frame_not_supported` is unchanged in definition and meaning (a new code was cut instead of changing an existing one, per §8). No category, exit code, or existing code changed (40 entries, of which 1 is deprecated)
 - 0.1-draft (2026-12-07): Initial version. In response to Fable review finding #1, drafted a single authoritative source for the classification system. Identified and registered all categories actually present across the specifications (7 categories, of which `aborted` is newly established) and all codes (39 entries, of which 1 is deprecated), defined the semantics of categories and retryability. As normative decisions resolving drift, established: unification to `decode_required` (D1), establishment of `aborted` (D2), family-wide unification of `write_failed` (D3), generalization of the definition of `probe_unavailable` (D4), the order of structural validation and selection rules (D5), a unified semantic model for same-named codes (D6), fixing of exit codes (D7), and finalization of category membership (D8). Also specified the registration procedure for new codes (§6) and the migration procedure for each component specification (§7)

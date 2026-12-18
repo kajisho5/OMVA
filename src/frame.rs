@@ -1260,9 +1260,14 @@ mod tests {
 
         let result = decode("h264", &config, &[au], 90000, None);
 
+        // The request starts at a non-IDR access unit: there is no
+        // decoding start point (backend contract 0.3 §7.7).
         match result {
-            Err(e) => assert_eq!(e.code, "inter_frame_not_supported"),
-            Ok(_) => panic!("expected inter_frame_not_supported error"),
+            Err(e) => {
+                assert_eq!(e.category, "unsupported_format");
+                assert_eq!(e.code, "non_idr_start_not_supported");
+            }
+            Ok(_) => panic!("expected non_idr_start_not_supported error"),
         }
     }
 }

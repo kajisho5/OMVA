@@ -1,6 +1,6 @@
 # OMVA Roadmap (Fable)
 
-Created on 2026-12-05 by claude-fable-5; updated 2026-12-09. Basis: the OMVA overall design v0.3 (video-editing-engine-overall-design.md) and the state of progress as of 2026-12-09.
+Created on 2026-12-05 by claude-fable-5; updated 2026-12-09; updated 2026-12-18 for inter-frame decoding in the H.264 backend. Basis: the OMVA overall design v0.3 (video-editing-engine-overall-design.md) and the state of progress as of 2026-12-09.
 
 # OMVA Roadmap
 
@@ -75,10 +75,10 @@ If ffmpeg is "a tool that executes commands," OMVA is "a foundation where, again
 | Stage 2 join | **v1 complete** | Upon rejoining, 300 frames match the original completely and in order, and continuity of boundary timestamps is confirmed. Parameter mismatches produce a structured error with a reason |
 | Cross-cutting mux | **Foundation complete** | The foundation has already been implemented in remux (paired with probe's parser) |
 | Foundation decoding — audio (decode) | **v1 complete** | Self-contained AAC-LC and MP3 decoders to WAV, implemented in-house (no OS/HW delegation). Peak/RMS reported in the output. After optimization, both decoders are faster than ffmpeg on the measured fixtures |
-| Foundation decoding — video (H.264, via frame) | **v1 complete, IDR / I slices only** | In-house H.264 decode backend. Non-IDR input (P/B slices) is rejected with the `inter_frame_not_supported` structured error rather than silently mis-decoded. Pixel-exact match against ffmpeg framemd5 on 27 fixtures, consumed by the frame component |
+| Foundation decoding — video (H.264, via frame) | **v1 complete; I, P and B slices (inter-frame added 2026-12-18)** | In-house H.264 decode backend (progressive, 4:2:0, 8 bit). A request that does not start at an IDR picture is rejected with the `non_idr_start_not_supported` structured error rather than silently mis-decoded. Keyframes: pixel-exact match against ffmpeg framemd5 on 27 fixtures, consumed by the frame component. Inter-frame: byte-exact match against ffmpeg's single-threaded raw output on 54 libx264 streams and 13 hand-built streams (`tests/h264/run_tests.py`); the unverified areas are recorded in §12 of the backend specification. No component consumes multi-frame decoding yet |
 | Stage 3 loudness | **v0.1 implemented** (spec v0.2) | BS.1770 / EBU R128 loudness measurement and gain normalization, with re-measurement after applying gain |
 | Stage 3 silence | **v0.1 implemented** | PCM WAV silent-segment detection with sample-exact boundaries, verified by an independent second scan |
-| frame | **Implemented** | Keyframe extraction to PNG via the in-house H.264 decode backend v1 (IDR / I slices only). Pixel-exact vs ffmpeg framemd5 on 27 fixtures. PNG output uses stored blocks only; larger file size than ffmpeg is a known, accepted inferior axis |
+| frame | **Implemented** | Keyframe extraction to PNG via the in-house H.264 decode backend v1 (frame hands it a single keyframe, which must be an IDR picture). Pixel-exact vs ffmpeg framemd5 on 27 fixtures. PNG output uses stored blocks only; larger file size than ffmpeg is a known, accepted inferior axis |
 | analyze | **v1 implemented** | Cross-cutting material-map report combining probe info, silence intervals, loudness values, keyframe times, and chapters. Produces no media output |
 | Stage 0 / Stage 4 / cross-cutting (planning, three-layer verification beyond self-verification) | **Not started** | The decoding-foundation backend question is resolved: both audio and video decoders were built in-house (see "Foundation: Decoding" below), not delegated to OS/HW. Stage 0 (track-record collection), Stage 4 (conversion), the planning layer, and single-binary integration have not been started |
 
@@ -99,7 +99,7 @@ flowchart TD
     S0["Stage 0 Measuring track record"]
     S1["Stage 1 Reading probe — ✅ v1.1 complete"]
     S2["Stage 2 Cutting and extracting — ✅ 4 components complete"]
-    DEC["Foundation Decoding — ✅ audio v1 complete, video H.264 v1 (IDR only)"]
+    DEC["Foundation Decoding — ✅ audio v1 complete, video H.264 v1 (I/P/B slices)"]
     S3["Stage 3 Measuring and adjusting — 🔶 loudness v0.1 + silence v0.1 implemented, black-frame pending"]
     S4["Stage 4 Converting — Subtitles first"]
     PLAN["Cross-cutting Planning"]
@@ -149,20 +149,20 @@ flowchart TD
 - **Axes better than ffmpeg (measured)**: Single binary of 557KB with no external dependencies (size), structured errors with classification (failure behavior)
 - **Remaining issues**: Extending supported formats (awaiting Stage 0 track-record data). Formalizing the passport (passing measured values between components). A leading first candidate for specification publication
 
-### Foundation: Decoding — Built In-House (Audio v1, Video H.264 v1 / IDR Only)
+### Foundation: Decoding — Built In-House (Audio v1, Video H.264 v1)
 
 - **Purpose**: Return compressed video and audio to pixels and waveforms. A dependency that Stage 3 and Stage 4 implicitly presuppose, made explicit as a foundation rather than hidden behind the stages
 - **Path taken**: Both audio and video decoding were built **in-house**. The "delegate to OS foundations / HW first" idea sketched for video in design v0.3 was **not** the path actually taken; this is no longer an open question:
   - **Audio decoder (decode, v1 complete)**: Self-contained AAC-LC and MP3 decoders to WAV, written from scratch (the MP3 patents having expired, and AAC-LC implemented at roughly the estimated several-thousand-to-10,000-line scale). Peak/RMS are reported. After optimization, both decoders measure faster than ffmpeg on the fixtures tested
-  - **Video decoder (H.264 backend v1, consumed by the frame component)**: An in-house H.264 decode backend, scoped to **IDR / I slices only**. Non-IDR input (P/B slices) is explicitly rejected with the `inter_frame_not_supported` structured error rather than silently mis-decoded or silently producing a partial result. This is a deliberate scope limit on the first version, not a claim of general-profile or multi-GOP decoding
+  - **Video decoder (H.264 backend v1, consumed by the frame component)**: An in-house H.264 decode backend. Since 2026-12-18 (backend contract 0.3) it decodes **I, P and B slices** of progressive 4:2:0 8-bit streams; a request must start at an IDR picture, otherwise it is explicitly rejected with the `non_idr_start_not_supported` structured error rather than silently mis-decoded or silently producing a partial result. frame_num gaps permitted by the SPS and slice groups are refused with `backend_failure`. This is not a claim of full conformance: the areas of inter-frame decoding that are not verified are recorded in §12 and §14 of the backend specification, and the frame component still hands the backend a single keyframe
   - OS/HW delegation was evaluated in the original design sketch but was not the path exercised. The backend-contract idea (pluggable OS/HW backends with a CPU fallback) remains valid design thinking for a possible future backend, but nothing of that shape has been built
 - **Dependencies**: Stage 1 probe (the entry and exit of the contract)
 - **Completion conditions**:
-  - The decoding output passes differential verification against an independent implementation — achieved for audio (peak/RMS reporting, speed measured against ffmpeg) and achieved for video within its current scope (pixel-exact match against ffmpeg framemd5 on 27 fixtures for IDR / I slices, via the frame component)
-  - Extending the video backend beyond IDR / I slices (P/B slices, full multi-frame GOP decoding) is **not yet done** and remains the next concrete step for this foundation
+  - The decoding output passes differential verification against an independent implementation — achieved for audio (peak/RMS reporting, speed measured against ffmpeg) and achieved for video within its current scope (pixel-exact match against ffmpeg framemd5 on 27 fixtures for keyframes, via the frame component; byte-exact match against ffmpeg's single-threaded raw output on 54 libx264 streams and 13 hand-built streams for inter-frame decoding, via `tests/h264/run_tests.py`)
+  - Extending the video backend beyond IDR / I slices (P/B slices, full multi-frame GOP decoding) was **done on 2026-12-18**. What remains for this foundation is closing the unverified areas recorded in §12 / §14 of the backend specification, and a first component that consumes multi-frame decoding
   - Backends can be replaced in accordance with OMVA's contract (types, verification, structured errors) — satisfied within the in-house implementations' own scope; no second, swappable OS/HW backend exists yet
   - The CPU-path-in-environments-without-HW idea and hang countermeasures (timeouts, monitoring, cancellation) described in the original design sketch have not been separately re-verified against the in-house decoders
-- **Axes on which it becomes better than ffmpeg**: Built-in contracts and verification, structured errors with classification (including an explicit `inter_frame_not_supported` rather than silent misdecoding), and a measured speed advantage over ffmpeg for the audio decoders. Robustness and speed of the video path beyond its current IDR-only scope are not yet measured
+- **Axes on which it becomes better than ffmpeg**: Built-in contracts and verification, structured errors with classification (including explicit refusals such as `non_idr_start_not_supported` rather than silent misdecoding), and a measured speed advantage over ffmpeg for the audio decoders. Robustness and speed of the video path, including inter-frame decoding, are not yet measured
 
 ### Stage 2: Cutting and Extracting — Complete
 
@@ -242,7 +242,7 @@ flowchart TD
 1. **Stage 0 is first in the plan**: Because both "priorities are decided by track record" and "the task suite is defined from track record" presuppose data. It can proceed in parallel with the implementation stages, and it is enough for it to be in place by the time Stage 4's priorities are fixed
 2. **Stage 1 probe is the foundation of all components**: It is both ends of the common flow for all operations (entry probe -> execution -> exit probe), and was completed first. It has actually been completed
 3. **Why Stage 2 could be completed before decoding**: Stream-copy operations do not require decoding. Thanks to the design in which "do not touch the parts that do not change" is the default, a practical set of operations could be assembled first without a decoding foundation
-4. **Foundation decoding has been built, in-house, for both audio and video**: Audio (decode v1) and a video H.264 backend (v1, IDR / I slices only, consumed by frame) are complete. The "OS/HW backend first" idea sketched for video in design v0.3 was not the path taken; instead, the realism assessment for audio (expired MP3 patents, the AAC scale estimate) held, and both decoders were built without delegation to OS/HW. The remaining frontier for this foundation is extending the video backend beyond IDR / I slices (full-GOP, inter-frame decoding), which has not been started. Stage 3 already progresses on top of what exists (loudness, silence); Stage 4 still awaits the rest
+4. **Foundation decoding has been built, in-house, for both audio and video**: Audio (decode v1) and a video H.264 backend (v1; I, P and B slices; consumed by frame for keyframes) are complete. The "OS/HW backend first" idea sketched for video in design v0.3 was not the path taken; instead, the realism assessment for audio (expired MP3 patents, the AAC scale estimate) held, and both decoders were built without delegation to OS/HW. Inter-frame (full-GOP) decoding was added to the video backend on 2026-12-18; the remaining frontier for this foundation is closing its recorded unverified areas and putting multi-frame decoding to use in a component. Stage 3 already progresses on top of what exists (loudness, silence); Stage 4 still awaits the rest
 5. **Why Stage 3 is placed before Stage 4**: Stage 3 is measurement, and its results are reused as cross-cutting verification components for post-hoc verification in other stages. Fattening the verification systems first supports the quality of Stage 4 (conversion = the area where verification is hardest)
 6. **Cross-cutting components are grown along with the stages**: mux already has a foundation as a pair with probe, and verification thickens a layer each time a component is completed. Planning becomes more valuable the more the execution layer's components are in place, so it goes into full swing after the component set
 
@@ -311,7 +311,7 @@ The progress indicator for bringing things in-house is "**what percentage of ope
 | Format priority order | Undecided | Awaiting Stage 0 track-record data |
 | Timing of integrating the components into a single binary + subcommands | Undecided | After the name is fixed |
 | Start timing for specification publication | Undecided | Starting with the stage whose component contracts have solidified through track record. The leading first target is probe's contract |
-| Selection of the first backend for the decoding foundation | **Decided — built in-house** | Both audio (decode v1) and video (H.264 backend v1, IDR / I slices only, via frame) were implemented in-house rather than delegated to OS/HW. What remains open is extending the video backend beyond IDR / I slices (full-GOP, inter-frame decoding) |
+| Selection of the first backend for the decoding foundation | **Decided — built in-house** | Both audio (decode v1) and video (H.264 backend v1; I, P and B slices; via frame for keyframes) were implemented in-house rather than delegated to OS/HW. Inter-frame decoding was added on 2026-12-18; what remains open is closing the unverified areas recorded in §12 / §14 of the backend specification |
 
 ### Risks (the unresolved items among the points in the Fable review)
 

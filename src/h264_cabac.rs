@@ -1,10 +1,12 @@
-//! CABAC entropy decoder for H.264 I-slices (4:2:0, 8-bit, intra only).
-//! Best-effort implementation of ITU-T H.264 §7.3.5 / §9.3.
+//! CABAC entropy decoder for H.264 I, P and B slices (4:2:0, 8-bit,
+//! frame macroblocks). Implementation of ITU-T H.264 §7.3.5 / §9.3.
 
-use crate::h264::{Decoder, MbInfo, MbKind};
+use crate::h264::{Decoder, MbInfo, MbKind, SliceKind};
+use crate::h264::inter::{InterMb, PredSyntax};
 use crate::h264::pred::MbCoeffs;
 use crate::h264::tables::{
     ZIGZAG_8X8, RANGE_TAB_LPS, TRANS_IDX_MPS, TRANS_IDX_LPS, CABAC_INIT_I,
+    CABAC_INIT_PB0, CABAC_INIT_PB1, CABAC_INIT_PB2,
 };
 use crate::{R, corrupt};
 
@@ -34,6 +36,16 @@ const CTX_QP_DELTA0: usize = 60;
 const CTX_QP_DELTA1: usize = 62;
 const CTX_QP_DELTA2: usize = 63;
 const CTX_TRANSFORM8X8: usize = 399;
+// P and B slice syntax elements (Table 9-34).
+const CTX_SKIP_P: usize = 11;
+const CTX_SKIP_B: usize = 24;
+const CTX_MB_TYPE_P: usize = 14;
+const CTX_MB_TYPE_B: usize = 27;
+const CTX_SUB_TYPE_P: usize = 21;
+const CTX_SUB_TYPE_B: usize = 36;
+const CTX_MVD_X: usize = 40;
+const CTX_MVD_Y: usize = 47;
+const CTX_REF_IDX: usize = 54;
 
 // Residual-block context bases by block category (spec §9.3.3.1.1.8/9,
 // Tables 9-34..9-43): cat 0 = I_16x16 luma DC, 1 = I_16x16 luma AC,
@@ -62,11 +74,21 @@ pub struct CabacEngine<'a> {
 }
 
 impl<'a> CabacEngine<'a> {
-    pub fn new(data: &'a [u8], byte_pos: usize, slice_qp: i32) -> R<Self> {
+    /// Initialise the context variables for a slice (9.3.1.1): I slices
+    /// use their own table, P and B slices the table selected by
+    /// cabac_init_idc.
+    pub fn new(data: &'a [u8], byte_pos: usize, slice_qp: i32, kind: SliceKind, cabac_init_idc: u32) -> R<Self> {
+        let table: &[(i16, i16); 460] = match (kind, cabac_init_idc) {
+            (SliceKind::I, _) => &CABAC_INIT_I,
+            (_, 0) => &CABAC_INIT_PB0,
+            (_, 1) => &CABAC_INIT_PB1,
+            (_, 2) => &CABAC_INIT_PB2,
+            _ => return Err(corrupt("invalid_bitstream", "cabac_init_idc out of range")),
+        };
         let mut state = [0u8; 460];
         let mut mps = [0u8; 460];
         for i in 0..460 {
-            let (m, n) = CABAC_INIT_I[i];
+            let (m, n) = table[i];
             let pre = clip3(1, 126, ((m as i32 * clip3(0, 51, slice_qp)) >> 4) + n as i32);
             if pre <= 63 {
                 state[i] = (63 - pre) as u8;
@@ -303,6 +325,8 @@ enum MbTypeI {
     I4x4,
     Pcm,
     I16 { mode: i32, chroma_cbp: i32, luma_cbp: i32 },
+    /// Inter macroblock of a P or B slice.
+    Inter,
 }
 
 fn decode_mb_type(dec: &Decoder, eng: &mut CabacEngine, mb_addr: usize) -> R<MbTypeI> {
@@ -345,15 +369,228 @@ fn decode_mb_type(dec: &Decoder, eng: &mut CabacEngine, mb_addr: usize) -> R<MbT
     Ok(MbTypeI::I16 { mode, chroma_cbp, luma_cbp })
 }
 
+/// mb_type of an intra macroblock inside a P or B slice: the I-slice
+/// binarization as a suffix, without neighbour-dependent contexts
+/// (9.3.2.5). `base` is 17 in P slices and 32 in B slices.
+fn decode_intra_mb_type_pb(eng: &mut CabacEngine, base: usize) -> MbTypeI {
+    if eng.decode_bin(base) == 0 {
+        return MbTypeI::I4x4;
+    }
+    if eng.decode_terminate() == 1 {
+        return MbTypeI::Pcm;
+    }
+    let luma = eng.decode_bin(base + 1) as i32;
+    let chroma_part: i32 = if eng.decode_bin(base + 2) == 0 {
+        0
+    } else if eng.decode_bin(base + 2) == 0 {
+        1
+    } else {
+        2
+    };
+    let mode = ((eng.decode_bin(base + 3) as i32) << 1) | (eng.decode_bin(base + 3) as i32);
+    MbTypeI::I16 { mode, chroma_cbp: chroma_part, luma_cbp: if luma == 1 { 15 } else { 0 } }
+}
+
+/// mb_type in a P slice (Table 9-37(a)).
+fn decode_mb_type_p(eng: &mut CabacEngine) -> (MbTypeI, Option<InterMb>) {
+    if eng.decode_bin(CTX_MB_TYPE_P) == 0 {
+        let t = if eng.decode_bin(CTX_MB_TYPE_P + 1) == 0 {
+            // 0 = P_L0_16x16, 3 = P_8x8
+            3 * eng.decode_bin(CTX_MB_TYPE_P + 2)
+        } else {
+            // 1 = P_L0_L0_16x8, 2 = P_L0_L0_8x16
+            2 - eng.decode_bin(CTX_MB_TYPE_P + 3)
+        };
+        (MbTypeI::Inter, Some(InterMb::from_p_type(t)))
+    } else {
+        (decode_intra_mb_type_pb(eng, CTX_MB_TYPE_P + 3), None)
+    }
+}
+
+/// mb_type in a B slice (Table 9-37(b)).
+fn decode_mb_type_b(dec: &Decoder, eng: &mut CabacEngine, mb_addr: usize) -> (MbTypeI, Option<InterMb>) {
+    // ctxIdxInc counts the neighbours that are available and are neither
+    // B_Skip nor B_Direct_16x16.
+    let a = matches!(nb(dec, mb_addr, -1, 0), Some(m) if !m.direct16) as usize;
+    let b = matches!(nb(dec, mb_addr, 0, -1), Some(m) if !m.direct16) as usize;
+    let t: u32;
+    if eng.decode_bin(CTX_MB_TYPE_B + a + b) == 0 {
+        t = 0;
+    } else if eng.decode_bin(CTX_MB_TYPE_B + 3) == 0 {
+        t = 1 + eng.decode_bin(CTX_MB_TYPE_B + 5);
+    } else {
+        let mut bits = eng.decode_bin(CTX_MB_TYPE_B + 4) << 3;
+        bits |= eng.decode_bin(CTX_MB_TYPE_B + 5) << 2;
+        bits |= eng.decode_bin(CTX_MB_TYPE_B + 5) << 1;
+        bits |= eng.decode_bin(CTX_MB_TYPE_B + 5);
+        if bits < 8 {
+            t = bits + 3;
+        } else if bits == 13 {
+            return (decode_intra_mb_type_pb(eng, CTX_MB_TYPE_B + 5), None);
+        } else if bits == 14 {
+            t = 11;
+        } else if bits == 15 {
+            t = 22;
+        } else {
+            bits = (bits << 1) | eng.decode_bin(CTX_MB_TYPE_B + 5);
+            t = bits - 4;
+        }
+    }
+    (MbTypeI::Inter, Some(InterMb::from_b_type(t)))
+}
+
+/// CABAC reader for the prediction syntax of one inter macroblock.
+struct CabacPred<'d, 'e, 'a> {
+    dec: &'d Decoder,
+    eng: &'e mut CabacEngine<'a>,
+    mb_addr: usize,
+}
+
+impl<'d, 'e, 'a> CabacPred<'d, 'e, 'a> {
+    /// ref_idx context term of the neighbouring partition covering the
+    /// 4x4 block (x, y) (9.3.3.1.1.6): 1 when it refers to a reference
+    /// index above 0 and is not predicted in direct mode.
+    fn ref_term(&self, list: usize, x: i32, y: i32, cur: &[[i8; 16]; 2]) -> usize {
+        if x >= 0 && y >= 0 {
+            return (cur[list][(y * 4 + x) as usize] > 0) as usize;
+        }
+        let m = match nb(self.dec, self.mb_addr, if x < 0 { -1 } else { 0 }, if y < 0 { -1 } else { 0 }) {
+            Some(m) => m,
+            None => return 0,
+        };
+        let q = if x < 0 { (y as usize / 2) * 2 + 1 } else { 2 + x as usize / 2 };
+        (m.ref_idx[list][q] > 0 && !m.direct[q] && !m.skip) as usize
+    }
+
+    /// Absolute mvd component of the neighbouring partition covering the
+    /// 4x4 block (x, y) (9.3.3.1.1.7); 0 when it is not available or does
+    /// not use the list.
+    fn mvd_term(&self, list: usize, comp: usize, x: i32, y: i32, cur: &[[[u8; 2]; 16]; 2]) -> u32 {
+        if x >= 0 && y >= 0 {
+            return cur[list][(y * 4 + x) as usize][comp] as u32;
+        }
+        match nb(self.dec, self.mb_addr, if x < 0 { -1 } else { 0 }, if y < 0 { -1 } else { 0 }) {
+            Some(m) => {
+                let i = if x < 0 { y as usize * 4 + 3 } else { 12 + x as usize };
+                m.mvd[list][i][comp] as u32
+            }
+            None => 0,
+        }
+    }
+}
+
+impl<'d, 'e, 'a> PredSyntax for CabacPred<'d, 'e, 'a> {
+    fn sub_mb_type(&mut self) -> R<u32> {
+        let eng = &mut *self.eng;
+        if self.dec.slice_kind != SliceKind::B {
+            // Table 9-38(a)
+            if eng.decode_bin(CTX_SUB_TYPE_P) == 1 {
+                return Ok(0);
+            }
+            if eng.decode_bin(CTX_SUB_TYPE_P + 1) == 0 {
+                return Ok(1);
+            }
+            return Ok(if eng.decode_bin(CTX_SUB_TYPE_P + 2) == 1 { 2 } else { 3 });
+        }
+        // Table 9-38(b)
+        if eng.decode_bin(CTX_SUB_TYPE_B) == 0 {
+            return Ok(0);
+        }
+        if eng.decode_bin(CTX_SUB_TYPE_B + 1) == 0 {
+            return Ok(1 + eng.decode_bin(CTX_SUB_TYPE_B + 3));
+        }
+        let mut t = 3;
+        if eng.decode_bin(CTX_SUB_TYPE_B + 2) == 1 {
+            if eng.decode_bin(CTX_SUB_TYPE_B + 3) == 1 {
+                return Ok(11 + eng.decode_bin(CTX_SUB_TYPE_B + 3));
+            }
+            t += 4;
+        }
+        t += 2 * eng.decode_bin(CTX_SUB_TYPE_B + 3);
+        t += eng.decode_bin(CTX_SUB_TYPE_B + 3);
+        Ok(t)
+    }
+
+    fn ref_idx(&mut self, list: usize, x: usize, y: usize, cur: &[[i8; 16]; 2]) -> R<u32> {
+        let (x, y) = (x as i32, y as i32);
+        let mut ctx = self.ref_term(list, x - 1, y, cur) + 2 * self.ref_term(list, x, y - 1, cur);
+        let mut v = 0u32;
+        while self.eng.decode_bin(CTX_REF_IDX + ctx) == 1 {
+            v += 1;
+            ctx = (ctx >> 2) + 4;
+            if v >= 32 {
+                return Err(corrupt("invalid_bitstream", "ref_idx out of range"));
+            }
+        }
+        Ok(v)
+    }
+
+    fn mvd(&mut self, list: usize, comp: usize, x: usize, y: usize, cur: &[[[u8; 2]; 16]; 2]) -> R<i32> {
+        let (x, y) = (x as i32, y as i32);
+        let sum = self.mvd_term(list, comp, x - 1, y, cur) + self.mvd_term(list, comp, x, y - 1, cur);
+        let inc = if sum < 3 { 0 } else if sum <= 32 { 1 } else { 2 };
+        let base = if comp == 0 { CTX_MVD_X } else { CTX_MVD_Y };
+        let eng = &mut *self.eng;
+        // UEG3 with uCoff 9 and a sign (9.3.2.3).
+        if eng.decode_bin(base + inc) == 0 {
+            return Ok(0);
+        }
+        let mut v = 1i32;
+        let mut ctx = base + 3;
+        while v < 9 && eng.decode_bin(ctx) == 1 {
+            if v < 4 {
+                ctx += 1;
+            }
+            v += 1;
+        }
+        if v >= 9 {
+            let mut k = 3u32;
+            while eng.decode_bypass() == 1 {
+                v += 1 << k;
+                k += 1;
+                if k > 24 {
+                    return Err(corrupt("invalid_bitstream", "motion vector difference out of range"));
+                }
+            }
+            while k > 0 {
+                k -= 1;
+                v += (eng.decode_bypass() as i32) << k;
+            }
+        }
+        Ok(if eng.decode_bypass() == 1 { -v } else { v })
+    }
+}
+
+/// mb_skip_flag of a P or B slice macroblock (9.3.3.1.1.1).
+pub fn decode_skip_flag(dec: &Decoder, eng: &mut CabacEngine, mb_addr: usize) -> bool {
+    if eng.pending_terminate {
+        let _ = eng.decode_terminate();
+        eng.pending_terminate = false;
+    }
+    let a = matches!(nb(dec, mb_addr, -1, 0), Some(m) if !m.skip) as usize;
+    let b = matches!(nb(dec, mb_addr, 0, -1), Some(m) if !m.skip) as usize;
+    let base = if dec.slice_kind == SliceKind::B { CTX_SKIP_B } else { CTX_SKIP_P };
+    eng.decode_bin(base + a + b) == 1
+}
+
+/// end_of_slice_flag after a skipped macroblock. Like after a coded
+/// macroblock the value is not used: the slice ends where the next slice,
+/// or the picture, begins.
+pub fn end_of_slice(eng: &mut CabacEngine) {
+    let _ = eng.decode_terminate();
+}
+
 fn pred_intra4_mode(dec: &Decoder, mb_addr: usize, col: usize, row: usize, cur: &[i32; 16]) -> i32 {
     // §8.3.1.1: an available neighbour macroblock that is not I_NxN
-    // contributes mode 2; only an unavailable neighbour forces the
-    // fallback to 2 when the other side is missing too.
+    // contributes mode 2; an unavailable neighbour, or an inter
+    // neighbour under constrained_intra_pred_flag, forces the result to 2.
     let a = if col == 0 {
         match nb(dec, mb_addr, -1, 0) {
             None => -1,
             Some(m) => {
-                if m.kind != MbKind::INxN {
+                if m.kind == MbKind::Inter && dec.pps.constrained_intra_pred_flag {
+                    -1
+                } else if m.kind != MbKind::INxN {
                     2
                 } else {
                     m.intra4_modes[row * 4 + 3] as i32
@@ -367,7 +604,9 @@ fn pred_intra4_mode(dec: &Decoder, mb_addr: usize, col: usize, row: usize, cur: 
         match nb(dec, mb_addr, 0, -1) {
             None => -1,
             Some(m) => {
-                if m.kind != MbKind::INxN {
+                if m.kind == MbKind::Inter && dec.pps.constrained_intra_pred_flag {
+                    -1
+                } else if m.kind != MbKind::INxN {
                     2
                 } else {
                     m.intra4_modes[3 * 4 + col] as i32
@@ -391,7 +630,9 @@ fn pred_intra8_mode(dec: &Decoder, mb_addr: usize, blk: usize, cur4: &[i32; 16])
         match nb(dec, mb_addr, -1, 0) {
             None => -1,
             Some(m) => {
-                if m.kind != MbKind::INxN {
+                if m.kind == MbKind::Inter && dec.pps.constrained_intra_pred_flag {
+                    -1
+                } else if m.kind != MbKind::INxN {
                     2
                 } else {
                     m.intra4_modes[by * 4 + 3] as i32
@@ -405,7 +646,9 @@ fn pred_intra8_mode(dec: &Decoder, mb_addr: usize, blk: usize, cur4: &[i32; 16])
         match nb(dec, mb_addr, 0, -1) {
             None => -1,
             Some(m) => {
-                if m.kind != MbKind::INxN {
+                if m.kind == MbKind::Inter && dec.pps.constrained_intra_pred_flag {
+                    -1
+                } else if m.kind != MbKind::INxN {
                     2
                 } else {
                     m.intra4_modes[3 * 4 + bx] as i32
@@ -445,7 +688,15 @@ pub fn decode_mb_cabac<'a>(
 
     let mut coeffs = MbCoeffs::default();
 
-    let mbt = decode_mb_type(dec, eng, mb_addr)?;
+    let (mbt, mut inter_mb) = match dec.slice_kind {
+        SliceKind::I => (decode_mb_type(dec, eng, mb_addr)?, None),
+        SliceKind::P => decode_mb_type_p(eng),
+        SliceKind::B => decode_mb_type_b(dec, eng, mb_addr),
+    };
+    let is_inter = inter_mb.is_some();
+    // coded_block_flag context term of an unavailable neighbour
+    // macroblock (9.3.3.1.1.9): 1 for an intra macroblock, 0 otherwise.
+    let cbf_unavail: i32 = if is_inter { 0 } else { 1 };
 
     if let MbTypeI::Pcm = mbt {
         // align to byte boundary
@@ -481,19 +732,25 @@ pub fn decode_mb_cabac<'a>(
             }
         }
         let idx = mb_addr;
+        let pcm_qp = crate::h264::qp_pred(dec, mb_addr);
         {
             let mi = &mut dec.pic.mbs[idx];
             mi.present = true;
             mi.slice_id = dec.slice_id;
             mi.kind = MbKind::IPcm;
-            mi.qp = dec.slice_qp;
-            mi.qp_cb = dec.slice_qp;
-            mi.qp_cr = dec.slice_qp;
+            // No mb_qp_delta is coded, so QP_Y stays at its predicted
+            // value (7.4.5); the next macroblock predicts from it.
+            mi.qp = pcm_qp;
+            mi.qp_cb = pcm_qp;
+            mi.qp_cr = pcm_qp;
             mi.cbp = 0x0F | (2 << 4);
+            // coded_block_flag of every block of an I_PCM macroblock is
+            // taken as 1 when a neighbour derives its context (9.3.3.1.1.9),
+            // the Intra16x16 DC block included.
             mi.tc_luma = [16; 16];
-            mi.tc_luma_dc = 0;
+            mi.tc_luma_dc = 16;
             mi.tc_chroma = [16; 8];
-            mi.tc_chroma_dc = [0; 2];
+            mi.tc_chroma_dc = [4; 2];
             mi.coded_luma = [true; 16];
             mi.coded_luma8 = [true; 4];
             mi.coded_chroma = [true; 8];
@@ -508,8 +765,17 @@ pub fn decode_mb_cabac<'a>(
 
     let is_i16 = matches!(mbt, MbTypeI::I16 { .. });
 
+    // Inter macroblock: prediction syntax first (7.3.5.1 / 7.3.5.2).
+    let mut mvd_abs = [[[0u8; 2]; 16]; 2];
+    if let Some(im) = inter_mb.as_mut() {
+        if !im.direct16 {
+            let mut syn = CabacPred { dec: &*dec, eng: &mut *eng, mb_addr };
+            mvd_abs = crate::h264::inter::parse_pred(dec, im, false, &mut syn)?;
+        }
+    }
+
     let mut use_8x8 = false;
-    if !is_i16 && dec.pps.transform_8x8_mode_flag {
+    if !is_i16 && !is_inter && dec.pps.transform_8x8_mode_flag {
         let a = match nb(dec, mb_addr, -1, 0) { Some(m) => m.use_8x8 as i32, None => 0 };
         let b = match nb(dec, mb_addr, 0, -1) { Some(m) => m.use_8x8 as i32, None => 0 };
         let bit = eng.decode_bin(CTX_TRANSFORM8X8 + (a + b) as usize);
@@ -520,7 +786,9 @@ pub fn decode_mb_cabac<'a>(
     let mut intra8_modes = [2i32; 4];
     let mut intra16_mode = 0i32;
 
-    if !is_i16 {
+    if is_inter {
+        // no intra prediction modes
+    } else if !is_i16 {
         if use_8x8 {
             for blk in 0..4 {
                 let predicted = pred_intra8_mode(dec, mb_addr, blk, &intra4_modes);
@@ -560,18 +828,22 @@ pub fn decode_mb_cabac<'a>(
     }
 
     // intra_chroma_pred_mode
-    let a_cm = match nb(dec, mb_addr, -1, 0) { Some(m) => (m.chroma_mode != 0) as i32, None => 0 };
-    let b_cm = match nb(dec, mb_addr, 0, -1) { Some(m) => (m.chroma_mode != 0) as i32, None => 0 };
-    let bin0 = eng.decode_bin(CTX_CHROMA_MODE0 + (a_cm + b_cm) as usize);
-    let chroma_mode = if bin0 == 0 {
+    let chroma_mode = if is_inter {
         0
     } else {
-        let b1 = eng.decode_bin(CTX_CHROMA_MODE_CONT);
-        if b1 == 0 {
-            1
+        let a_cm = match nb(dec, mb_addr, -1, 0) { Some(m) => (m.chroma_mode != 0) as i32, None => 0 };
+        let b_cm = match nb(dec, mb_addr, 0, -1) { Some(m) => (m.chroma_mode != 0) as i32, None => 0 };
+        let bin0 = eng.decode_bin(CTX_CHROMA_MODE0 + (a_cm + b_cm) as usize);
+        if bin0 == 0 {
+            0
         } else {
-            let b2 = eng.decode_bin(CTX_CHROMA_MODE_CONT);
-            if b2 == 0 { 2 } else { 3 }
+            let b1 = eng.decode_bin(CTX_CHROMA_MODE_CONT);
+            if b1 == 0 {
+                1
+            } else {
+                let b2 = eng.decode_bin(CTX_CHROMA_MODE_CONT);
+                if b2 == 0 { 2 } else { 3 }
+            }
         }
     };
 
@@ -623,15 +895,21 @@ pub fn decode_mb_cabac<'a>(
     };
     let cbp: i32 = luma_cbp | (chroma_cbp << 4);
 
+    // transform_size_8x8_flag of an inter macroblock follows the coded
+    // block pattern (7.3.5).
+    if let Some(im) = inter_mb.as_ref() {
+        if luma_cbp != 0
+            && dec.pps.transform_8x8_mode_flag
+            && im.allows_8x8_transform(dec.sps.direct_8x8_inference_flag)
+        {
+            let a = match nb(dec, mb_addr, -1, 0) { Some(m) => m.use_8x8 as i32, None => 0 };
+            let b = match nb(dec, mb_addr, 0, -1) { Some(m) => m.use_8x8 as i32, None => 0 };
+            use_8x8 = eng.decode_bin(CTX_TRANSFORM8X8 + (a + b) as usize) == 1;
+        }
+    }
+
     // mb_qp_delta
-    let mut qp = if mb_addr > 0
-        && dec.pic.mbs[mb_addr - 1].present
-        && dec.pic.mbs[mb_addr - 1].slice_id == dec.slice_id
-    {
-        dec.pic.mbs[mb_addr - 1].qp
-    } else {
-        dec.slice_qp
-    };
+    let mut qp = crate::h264::qp_pred(dec, mb_addr);
     let needs_qp_delta = cbp != 0 || is_i16;
     let mut delta = 0i32;
     if needs_qp_delta {
@@ -678,8 +956,8 @@ pub fn decode_mb_cabac<'a>(
     let _ = nb_coded_luma; // kept for clarity; simplistic neighbour inc below
 
     if is_i16 {
-        let a_dc = match nb(dec, mb_addr, -1, 0) { Some(m) => (m.tc_luma_dc > 0) as i32, None => 1 };
-        let b_dc = match nb(dec, mb_addr, 0, -1) { Some(m) => (m.tc_luma_dc > 0) as i32, None => 1 };
+        let a_dc = match nb(dec, mb_addr, -1, 0) { Some(m) => (m.tc_luma_dc > 0) as i32, None => cbf_unavail };
+        let b_dc = match nb(dec, mb_addr, 0, -1) { Some(m) => (m.tc_luma_dc > 0) as i32, None => cbf_unavail };
         let res = residual_block(eng, 0, Some((a_dc + 2 * b_dc) as usize), 16)?;
         luma_dc_flag = res.coded;
         tc_luma_dc = res.total;
@@ -723,7 +1001,7 @@ pub fn decode_mb_cabac<'a>(
                     let a_cf = if (col0 + dx) == 0 {
                         match nb(dec, mb_addr, -1, 0) {
                             Some(m) => m.coded_luma[(row0 + dy) * 4 + 3] as i32,
-                            None => 1,
+                            None => cbf_unavail,
                         }
                     } else {
                         coded_luma[blk - 1] as i32
@@ -731,7 +1009,7 @@ pub fn decode_mb_cabac<'a>(
                     let b_cf = if (row0 + dy) == 0 {
                         match nb(dec, mb_addr, 0, -1) {
                             Some(m) => m.coded_luma[3 * 4 + (col0 + dx)] as i32,
-                            None => 1,
+                            None => cbf_unavail,
                         }
                     } else {
                         coded_luma[blk - 4] as i32
@@ -758,8 +1036,8 @@ pub fn decode_mb_cabac<'a>(
 
     if chroma_cbp >= 1 {
         for c in 0..2 {
-            let a_cf = match nb(dec, mb_addr, -1, 0) { Some(m) => m.coded_chroma_dc[c] as i32, None => 1 };
-            let b_cf = match nb(dec, mb_addr, 0, -1) { Some(m) => m.coded_chroma_dc[c] as i32, None => 1 };
+            let a_cf = match nb(dec, mb_addr, -1, 0) { Some(m) => m.coded_chroma_dc[c] as i32, None => cbf_unavail };
+            let b_cf = match nb(dec, mb_addr, 0, -1) { Some(m) => m.coded_chroma_dc[c] as i32, None => cbf_unavail };
             let res = residual_block(eng, 3, Some((a_cf + 2 * b_cf) as usize), 4)?;
             coded_chroma_dc[c] = res.coded;
             tc_chroma_dc[c] = res.total;
@@ -782,7 +1060,7 @@ pub fn decode_mb_cabac<'a>(
                 let a_cf = if bx == 0 {
                     match nb(dec, mb_addr, -1, 0) {
                         Some(m) => m.coded_chroma[c * 4 + by * 2 + 1] as i32,
-                        None => 1,
+                        None => cbf_unavail,
                     }
                 } else {
                     coded_chroma[idx - 1] as i32
@@ -790,7 +1068,7 @@ pub fn decode_mb_cabac<'a>(
                 let b_cf = if by == 0 {
                     match nb(dec, mb_addr, 0, -1) {
                         Some(m) => m.coded_chroma[c * 4 + 2 + bx] as i32,
-                        None => 1,
+                        None => cbf_unavail,
                     }
                 } else {
                     coded_chroma[idx - 2] as i32
@@ -812,9 +1090,17 @@ pub fn decode_mb_cabac<'a>(
     {
         let idx = mb_addr;
         let mi = &mut dec.pic.mbs[idx];
-        mi.present = true;
+        mi.present = !is_inter;
         mi.slice_id = dec.slice_id;
-        mi.kind = if is_i16 { MbKind::I16 } else { MbKind::INxN };
+        mi.kind = if is_inter {
+            MbKind::Inter
+        } else if is_i16 {
+            MbKind::I16
+        } else {
+            MbKind::INxN
+        };
+        mi.mvd = mvd_abs;
+        mi.direct16 = inter_mb.as_ref().map_or(false, |im| im.direct16);
         mi.qp = qp_bd;
         mi.qp_cb = qp_cb;
         mi.qp_cr = qp_cr;
@@ -841,6 +1127,12 @@ pub fn decode_mb_cabac<'a>(
         mi.coded_chroma = coded_chroma;
         mi.coded_chroma_dc = coded_chroma_dc;
         let _ = luma_dc_flag;
+    }
+    if let Some(im) = inter_mb.as_ref() {
+        // The motion of the macroblock follows from its syntax and from
+        // its neighbours; it becomes visible to them once derived.
+        crate::h264::inter::derive_motion(dec, mb_addr, im)?;
+        dec.pic.mbs[mb_addr].present = true;
     }
 
     let _ = eng.decode_terminate();

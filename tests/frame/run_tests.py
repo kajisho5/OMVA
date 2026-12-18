@@ -350,7 +350,8 @@ def main():
                  "unsupported_format", "no_video_track", eout)
 
     # stss rewritten to point at a non-IDR sample (sample 2, a P-frame):
-    # the backend must refuse with inter_frame_not_supported.
+    # the request then starts at a non-IDR access unit, and the backend
+    # must refuse with non_idr_start_not_supported (backend contract 0.3).
     crafted = os.path.join(tmp, "crafted.mp4")
     data = bytearray(open(base, "rb").read())
     pos = data.find(b"stss")
@@ -361,7 +362,7 @@ def main():
     struct.pack_into(">I", data, first_entry_off, 2)
     open(crafted, "wb").write(bytes(data))
     expect_error("stss-non-idr", [crafted, "--output", eout],
-                 "unsupported_format", "inter_frame_not_supported", eout)
+                 "unsupported_format", "non_idr_start_not_supported", eout)
 
     # ---- temp-file write path (spec 0.2 sections 2.4 / 9) -------------
     # A successful run renames the temp file onto the output path, so no

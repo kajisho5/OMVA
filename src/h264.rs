@@ -12,6 +12,7 @@
 //! reach back into this module via `crate::h264::...`.
 
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::time::Instant;
 
 use crate::{PErr, R};
@@ -26,6 +27,10 @@ pub mod cavlc;
 pub mod cabac;
 #[path = "h264_deblock.rs"]
 pub mod deblock;
+#[path = "h264_dpb.rs"]
+pub mod dpb;
+#[path = "h264_inter.rs"]
+pub mod inter;
 
 // ---------------------------------------------------------------------------
 // Local error helper (root crate does not provide `invalid_arg`).
@@ -107,10 +112,11 @@ pub struct Capabilities {
     pub max_width: u32,
     pub max_height: u32,
     pub interlaced: bool,
+    /// When true, every access unit of a request must be an IDR picture.
     pub random_access_only: bool,
-    /// When true, this backend only ever decodes IDR access units made
-    /// entirely of I slices. P/B slices (and any non-IDR NAL) are rejected
-    /// regardless of profile.
+    /// When true, this backend decodes I slices only. When false, P and B
+    /// slices are decoded as well; a request must still start at an IDR
+    /// access unit.
     pub intra_only: bool,
 }
 
@@ -119,18 +125,17 @@ pub fn capabilities() -> Capabilities {
         backend_id: "omva-cpu-h264",
         kind: "cpu",
         codec: "h264",
-        // The profile_idc values listed here are the SPS acceptance range
-        // only; they do not imply support for the inter-prediction toolset.
-        // What is actually decoded is I slices inside IDR access units
-        // (see intra_only). P/B slices are always rejected.
+        // Progressive frame coding of the Baseline, Main and High toolsets:
+        // I, P and B slices. Interlaced coding and slice groups (FMO) are
+        // refused; see decode_picture().
         profiles: vec![66, 77, 100],
         chroma_formats: vec![1],
         bit_depths: vec![8],
         max_width: 8192,
         max_height: 8192,
         interlaced: false,
-        random_access_only: true,
-        intra_only: true,
+        random_access_only: false,
+        intra_only: false,
     }
 }
 
@@ -214,6 +219,16 @@ impl<'a> BitReader<'a> {
             return Err(invalid_bitstream("exp-golomb value overflow"));
         }
         Ok(val as u32)
+    }
+
+    /// te(v) (ITU-T H.264 9.1): `range` is the largest value the syntax
+    /// element can take. A range of 1 is coded as one inverted bit.
+    pub fn te(&mut self, range: u32) -> R<u32> {
+        if range == 1 {
+            Ok(1 - self.bit()?)
+        } else {
+            self.ue()
+        }
     }
 
     pub fn se(&mut self) -> R<i32> {
@@ -938,19 +953,86 @@ pub fn resolve_scaling_lists(sps: &Sps, pps: &Pps) -> ScalingLists {
 // Slice header
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum SliceKind {
+    P,
+    B,
+    I,
+}
+
+/// One ref_pic_list_modification operation (ITU-T H.264 7.3.3.1).
+#[derive(Clone, Copy, Debug)]
+pub enum RefListMod {
+    /// modification_of_pic_nums_idc 0: abs_diff_pic_num_minus1, subtracted.
+    Sub(u32),
+    /// modification_of_pic_nums_idc 1: abs_diff_pic_num_minus1, added.
+    Add(u32),
+    /// modification_of_pic_nums_idc 2: long_term_pic_num.
+    LongTerm(u32),
+}
+
+/// One memory_management_control_operation (ITU-T H.264 7.3.3.3).
+#[derive(Clone, Copy, Debug)]
+pub enum Mmco {
+    /// 1: difference_of_pic_nums_minus1
+    UnmarkShort(u32),
+    /// 2: long_term_pic_num
+    UnmarkLong(u32),
+    /// 3: difference_of_pic_nums_minus1, long_term_frame_idx
+    ShortToLong(u32, u32),
+    /// 4: max_long_term_frame_idx_plus1
+    MaxLongTermIdx(u32),
+    /// 5
+    ClearAll,
+    /// 6: long_term_frame_idx
+    CurrentToLong(u32),
+}
+
+/// pred_weight_table (ITU-T H.264 7.3.3.2). Entries are (weight, offset);
+/// entries whose flag was 0 carry the default weight 2^denom and offset 0.
+#[derive(Clone, Debug)]
+pub struct PredWeightTable {
+    pub luma_log2_denom: u32,
+    pub chroma_log2_denom: u32,
+    pub luma: [Vec<(i32, i32)>; 2],
+    pub chroma: [Vec<[(i32, i32); 2]>; 2],
+}
+
 pub struct SliceHeader {
     pub first_mb_in_slice: u32,
     pub slice_type: u32,
     pub slice_type_mod5: u32,
+    pub kind: SliceKind,
     pub pps_id: u32,
     pub frame_num: u32,
+    pub nal_ref_idc: u32,
+    pub is_idr: bool,
     pub idr_pic_id: Option<u32>,
+    pub pic_order_cnt_lsb: u32,
+    pub delta_pic_order_cnt_bottom: i32,
+    pub delta_pic_order_cnt: [i32; 2],
+    pub redundant_pic_cnt: u32,
+    pub direct_spatial_mv_pred: bool,
+    pub num_ref_idx_active: [u32; 2],
+    pub ref_list_mods: [Vec<RefListMod>; 2],
+    pub pwt: Option<PredWeightTable>,
+    pub long_term_reference_flag: bool,
+    pub adaptive_marking: bool,
+    pub mmcos: Vec<Mmco>,
+    pub cabac_init_idc: u32,
     pub slice_qp_delta: i32,
-    pub slice_qs_delta: Option<i32>,
     pub disable_deblocking_filter_idc: u32,
     pub slice_alpha_c0_offset_div2: i32,
     pub slice_beta_offset_div2: i32,
-    pub redundant_pic_cnt: u32,
+}
+
+fn weight_entry(br: &mut BitReader) -> R<(i32, i32)> {
+    let w = br.se()?;
+    let o = br.se()?;
+    if !(-128..=127).contains(&w) || !(-128..=127).contains(&o) {
+        return Err(invalid_bitstream("pred_weight_table weight or offset out of range"));
+    }
+    Ok((w, o))
 }
 
 pub fn parse_slice_header(
@@ -962,7 +1044,18 @@ pub fn parse_slice_header(
 ) -> R<SliceHeader> {
     let first_mb_in_slice = br.ue()?;
     let slice_type = br.ue()?;
+    if slice_type > 9 {
+        return Err(invalid_bitstream("slice_type out of range"));
+    }
     let slice_type_mod5 = slice_type % 5;
+    let kind = match slice_type_mod5 {
+        0 => SliceKind::P,
+        1 => SliceKind::B,
+        2 => SliceKind::I,
+        // SP and SI slices exist only in the Extended profile, which the
+        // capability check has already refused.
+        _ => return Err(invalid_bitstream("SP/SI slice found in a Baseline/Main/High stream")),
+    };
     let pps_id = br.ue()?;
 
     if sps.separate_colour_plane_flag {
@@ -979,18 +1072,22 @@ pub fn parse_slice_header(
         }
     }
 
-    let idr_pic_id = if nal_type == 5 { Some(br.ue()?) } else { None };
+    let is_idr = nal_type == 5;
+    let idr_pic_id = if is_idr { Some(br.ue()?) } else { None };
 
+    let mut pic_order_cnt_lsb = 0u32;
+    let mut delta_pic_order_cnt_bottom = 0i32;
+    let mut delta_pic_order_cnt = [0i32; 2];
     if sps.pic_order_cnt_type == 0 {
         let poc_bits = sps.log2_max_pic_order_cnt_lsb_minus4 + 4;
-        let _pic_order_cnt_lsb = br.bits(poc_bits)?;
+        pic_order_cnt_lsb = br.bits(poc_bits)?;
         if pps.bottom_field_pic_order_in_frame_present_flag && sps.frame_mbs_only_flag {
-            let _delta_pic_order_cnt_bottom = br.se()?;
+            delta_pic_order_cnt_bottom = br.se()?;
         }
     } else if sps.pic_order_cnt_type == 1 && !sps.delta_pic_order_always_zero_flag {
-        let _delta0 = br.se()?;
+        delta_pic_order_cnt[0] = br.se()?;
         if pps.bottom_field_pic_order_in_frame_present_flag && sps.frame_mbs_only_flag {
-            let _delta1 = br.se()?;
+            delta_pic_order_cnt[1] = br.se()?;
         }
     }
 
@@ -1000,51 +1097,142 @@ pub fn parse_slice_header(
         0
     };
 
-    // SI/SP specific fields — not applicable to IDR I-slices but parsed
-    // for bitstream correctness/sync if ever encountered.
-    let mut slice_qs_delta = None;
-    if slice_type_mod5 == 3 || slice_type_mod5 == 4 {
-        if slice_type_mod5 == 4 {
-            let _sp_for_switch_flag = br.bit()?;
+    let direct_spatial_mv_pred = if kind == SliceKind::B { br.bit()? == 1 } else { false };
+
+    let nlists = match kind {
+        SliceKind::I => 0,
+        SliceKind::P => 1,
+        SliceKind::B => 2,
+    };
+
+    let mut num_ref_idx_active = [0u32; 2];
+    if nlists > 0 {
+        let mut minus1 = [
+            pps.num_ref_idx_l0_default_active_minus1,
+            pps.num_ref_idx_l1_default_active_minus1,
+        ];
+        let num_ref_idx_active_override_flag = br.bit()? == 1;
+        if num_ref_idx_active_override_flag {
+            for m in minus1.iter_mut().take(nlists) {
+                *m = br.ue()?;
+            }
         }
-        slice_qs_delta = Some(br.se()?);
+        for l in 0..nlists {
+            // Frame pictures allow at most 16 entries per list (7.4.3).
+            if minus1[l] > 15 {
+                return Err(invalid_bitstream("num_ref_idx_active_minus1 out of range"));
+            }
+            num_ref_idx_active[l] = minus1[l] + 1;
+        }
     }
 
-    // dec_ref_pic_marking (§7.3.3.3) — only present when nal_ref_idc != 0.
-    if nal_ref_idc != 0 {
-        if nal_type == 5 {
-            let _no_output_of_prior_pics_flag = br.bit()?;
-            let _long_term_reference_flag = br.bit()?;
-        } else {
-            let adaptive_ref_pic_marking_mode_flag = br.bit()? == 1;
-            if adaptive_ref_pic_marking_mode_flag {
-                loop {
-                    let memory_management_control_operation = br.ue()?;
-                    if memory_management_control_operation == 0 {
-                        break;
-                    }
-                    match memory_management_control_operation {
-                        1 | 3 => {
-                            let _difference_of_pic_nums_minus1 = br.ue()?;
-                            if memory_management_control_operation == 3 {
-                                let _long_term_frame_idx = br.ue()?;
-                            }
-                        }
-                        2 => {
-                            let _long_term_pic_num = br.ue()?;
-                        }
-                        4 => {
-                            let _max_long_term_frame_idx_plus1 = br.ue()?;
-                        }
-                        5 | 6 => {
-                            if memory_management_control_operation == 6 {
-                                let _long_term_frame_idx = br.ue()?;
-                            }
-                        }
-                        _ => {}
+    // ref_pic_list_modification (7.3.3.1)
+    let mut ref_list_mods: [Vec<RefListMod>; 2] = [Vec::new(), Vec::new()];
+    for l in 0..nlists {
+        let ref_pic_list_modification_flag = br.bit()? == 1;
+        if !ref_pic_list_modification_flag {
+            continue;
+        }
+        loop {
+            let idc = br.ue()?;
+            let op = match idc {
+                0 => RefListMod::Sub(br.ue()?),
+                1 => RefListMod::Add(br.ue()?),
+                2 => RefListMod::LongTerm(br.ue()?),
+                3 => break,
+                _ => return Err(invalid_bitstream("modification_of_pic_nums_idc out of range")),
+            };
+            // 7.4.3.1: at most num_ref_idx_active operations per list.
+            if ref_list_mods[l].len() as u32 >= num_ref_idx_active[l] {
+                return Err(invalid_bitstream("too many reference list modification operations"));
+            }
+            ref_list_mods[l].push(op);
+        }
+    }
+
+    // pred_weight_table (7.3.3.2)
+    let mut pwt = None;
+    if (pps.weighted_pred_flag && kind == SliceKind::P)
+        || (pps.weighted_bipred_idc == 1 && kind == SliceKind::B)
+    {
+        let luma_log2_denom = br.ue()?;
+        let chroma_log2_denom = if sps.chroma_format_idc != 0 { br.ue()? } else { 0 };
+        if luma_log2_denom > 7 || chroma_log2_denom > 7 {
+            return Err(invalid_bitstream("pred_weight_table log2 denominator out of range"));
+        }
+        let mut luma: [Vec<(i32, i32)>; 2] = [Vec::new(), Vec::new()];
+        let mut chroma: [Vec<[(i32, i32); 2]>; 2] = [Vec::new(), Vec::new()];
+        for l in 0..nlists {
+            for _ in 0..num_ref_idx_active[l] {
+                let luma_weight_flag = br.bit()? == 1;
+                luma[l].push(if luma_weight_flag {
+                    weight_entry(br)?
+                } else {
+                    (1 << luma_log2_denom, 0)
+                });
+                let mut c = [(1i32 << chroma_log2_denom, 0i32); 2];
+                if sps.chroma_format_idc != 0 {
+                    let chroma_weight_flag = br.bit()? == 1;
+                    if chroma_weight_flag {
+                        c[0] = weight_entry(br)?;
+                        c[1] = weight_entry(br)?;
                     }
                 }
+                chroma[l].push(c);
             }
+        }
+        pwt = Some(PredWeightTable {
+            luma_log2_denom,
+            chroma_log2_denom,
+            luma,
+            chroma,
+        });
+    }
+
+    // dec_ref_pic_marking (7.3.3.3) — only present when nal_ref_idc != 0.
+    let mut long_term_reference_flag = false;
+    let mut adaptive_marking = false;
+    let mut mmcos: Vec<Mmco> = Vec::new();
+    if nal_ref_idc != 0 {
+        if is_idr {
+            let _no_output_of_prior_pics_flag = br.bit()?;
+            long_term_reference_flag = br.bit()? == 1;
+        } else {
+            adaptive_marking = br.bit()? == 1;
+            if adaptive_marking {
+                loop {
+                    let op = br.ue()?;
+                    let m = match op {
+                        0 => break,
+                        1 => Mmco::UnmarkShort(br.ue()?),
+                        2 => Mmco::UnmarkLong(br.ue()?),
+                        3 => {
+                            let d = br.ue()?;
+                            Mmco::ShortToLong(d, br.ue()?)
+                        }
+                        4 => Mmco::MaxLongTermIdx(br.ue()?),
+                        5 => Mmco::ClearAll,
+                        6 => Mmco::CurrentToLong(br.ue()?),
+                        _ => {
+                            return Err(invalid_bitstream(
+                                "memory_management_control_operation out of range",
+                            ))
+                        }
+                    };
+                    if mmcos.len() >= 66 {
+                        return Err(invalid_bitstream("too many memory management control operations"));
+                    }
+                    mmcos.push(m);
+                }
+            }
+        }
+    }
+
+    let mut cabac_init_idc = 0u32;
+    if pps.entropy_coding_mode_flag && kind != SliceKind::I {
+        cabac_init_idc = br.ue()?;
+        if cabac_init_idc > 2 {
+            return Err(invalid_bitstream("cabac_init_idc out of range"));
         }
     }
 
@@ -1065,15 +1253,28 @@ pub fn parse_slice_header(
         first_mb_in_slice,
         slice_type,
         slice_type_mod5,
+        kind,
         pps_id,
         frame_num,
+        nal_ref_idc,
+        is_idr,
         idr_pic_id,
+        pic_order_cnt_lsb,
+        delta_pic_order_cnt_bottom,
+        delta_pic_order_cnt,
+        redundant_pic_cnt,
+        direct_spatial_mv_pred,
+        num_ref_idx_active,
+        ref_list_mods,
+        pwt,
+        long_term_reference_flag,
+        adaptive_marking,
+        mmcos,
+        cabac_init_idc,
         slice_qp_delta,
-        slice_qs_delta,
         disable_deblocking_filter_idc,
         slice_alpha_c0_offset_div2,
         slice_beta_offset_div2,
-        redundant_pic_cnt,
     })
 }
 
@@ -1086,6 +1287,7 @@ pub enum MbKind {
     INxN,
     I16,
     IPcm,
+    Inter,
 }
 
 #[derive(Clone)]
@@ -1110,6 +1312,22 @@ pub struct MbInfo {
     pub coded_luma8: [bool; 4],
     pub coded_chroma: [bool; 8],
     pub coded_chroma_dc: [bool; 2],
+    /// P_Skip / B_Skip macroblock.
+    pub skip: bool,
+    /// B_Skip or B_Direct_16x16 macroblock (CABAC mb_type context).
+    pub direct16: bool,
+    /// Per 8x8 quadrant: predicted in direct mode (B_Skip, B_Direct_16x16
+    /// or a B_Direct_8x8 sub-macroblock).
+    pub direct: [bool; 4],
+    /// Motion vectors per list and 4x4 block (raster by*4+bx), in
+    /// quarter-sample units.
+    pub mv: [[[i16; 2]; 16]; 2],
+    /// Reference index per list and 8x8 quadrant; -1 when the list is unused.
+    pub ref_idx: [[i8; 4]; 2],
+    /// Identity of the referenced picture per list and quadrant; -1 for none.
+    pub ref_id: [[i32; 4]; 2],
+    /// |mvd| per list, 4x4 block and component, clipped to 70 (CABAC context).
+    pub mvd: [[[u8; 2]; 16]; 2],
 }
 
 impl Default for MbInfo {
@@ -1135,6 +1353,13 @@ impl Default for MbInfo {
             coded_luma8: [false; 4],
             coded_chroma: [false; 8],
             coded_chroma_dc: [false; 2],
+            skip: false,
+            direct16: false,
+            direct: [false; 4],
+            mv: [[[0; 2]; 16]; 2],
+            ref_idx: [[-1; 4]; 2],
+            ref_id: [[-1; 4]; 2],
+            mvd: [[[0; 2]; 16]; 2],
         }
     }
 }
@@ -1188,6 +1413,27 @@ pub struct Decoder {
     pub beta_offset: i32,
     pub slice_id: u32,
     pub prev_mb_qp_delta_nonzero: bool,
+    pub slice_kind: SliceKind,
+    /// Reference picture lists of the current slice (after modification).
+    pub ref_lists: [Vec<Option<dpb::RefSlot>>; 2],
+    pub num_ref_idx_active: [u32; 2],
+    pub direct_spatial: bool,
+    /// 0 = default, 1 = explicit, 2 = implicit weighted prediction.
+    pub weight_mode: u8,
+    pub pwt: Option<PredWeightTable>,
+    pub cabac_init_idc: u32,
+    /// Picture order count of the current picture (frame: min of top/bottom).
+    pub cur_poc: i32,
+    /// Deblocking parameters per slice, indexed by slice_id.
+    pub slice_deblock: Vec<SliceDeblock>,
+}
+
+/// Deblocking controls of one slice (7.4.3).
+#[derive(Clone, Copy)]
+pub struct SliceDeblock {
+    pub idc: u32,
+    pub alpha_c0_offset: i32,
+    pub beta_offset: i32,
 }
 
 /// Map a luma 4x4 block index (bitstream order, ITU-T H.264 Table 6-13)
@@ -1419,6 +1665,8 @@ pub fn decode(
 
     // --- 4/5. decode each AU -------------------------------------------------
     let mut frames = Vec::new();
+    // Reference state of this request: empty at the start, reset by IDR.
+    let mut refstate = dpb::RefState::new();
 
     for (au_index, au) in access_units.iter().enumerate() {
         if let Some(ms) = deadline_ms {
@@ -1437,16 +1685,17 @@ pub fn decode(
             }
         }
 
-        // collect slice NALs, verify IDR-only, verify presence
+        // collect slice NALs, verify presence
         let mut slice_nals: Vec<&[u8]> = Vec::new();
+        let mut any_idr = false;
+        let mut any_non_idr = false;
         for nal in &nals {
             let nt = nal_type_of(nal)?;
             if nt == 1 || nt == 5 {
-                if nt != 5 {
-                    return Err(crate::unsupported(
-                        "inter_frame_not_supported",
-                        "non-IDR slice NAL found; this backend is random-access only",
-                    ));
+                if nt == 5 {
+                    any_idr = true;
+                } else {
+                    any_non_idr = true;
                 }
                 slice_nals.push(nal);
             }
@@ -1454,8 +1703,27 @@ pub fn decode(
         if slice_nals.is_empty() {
             return Err(invalid_bitstream("access unit contains no slice NAL"));
         }
+        if any_idr && any_non_idr {
+            return Err(invalid_bitstream("access unit mixes IDR and non-IDR slice NAL units"));
+        }
+        if au_index == 0 && any_non_idr {
+            // Decoding starts from an empty reference state, so the first
+            // access unit has to be an IDR picture (backend contract 7.7).
+            return Err(crate::unsupported(
+                "non_idr_start_not_supported",
+                "the first access unit is not an IDR picture; decoding must start at an IDR access unit",
+            ));
+        }
 
-        let frame = decode_picture(&mut sps_map, &mut pps_map, &slice_nals, &caps, au_index as u32, au.pts)?;
+        let frame = decode_picture(
+            &mut sps_map,
+            &mut pps_map,
+            &slice_nals,
+            &caps,
+            au_index as u32,
+            au.pts,
+            &mut refstate,
+        )?;
         frames.push(frame);
     }
 
@@ -1477,6 +1745,7 @@ fn decode_picture(
     caps: &Capabilities,
     au_index: u32,
     pts: i64,
+    refstate: &mut dpb::RefState,
 ) -> R<DecodedFrame> {
     // Resolve the SPS/PPS of the first slice to size the picture.
     let first_rbsp = rbsp_of_nal(slice_nals[0])?;
@@ -1518,6 +1787,15 @@ fn decode_picture(
         beta_offset: 0,
         slice_id: 0,
         prev_mb_qp_delta_nonzero: false,
+        slice_kind: SliceKind::I,
+        ref_lists: [Vec::new(), Vec::new()],
+        num_ref_idx_active: [0, 0],
+        direct_spatial: false,
+        weight_mode: 0,
+        pwt: None,
+        cabac_init_idc: 0,
+        cur_poc: 0,
+        slice_deblock: Vec::with_capacity(slice_nals.len()),
     };
 
     let pic_size_in_mbs = (dec.pic.width_mbs * dec.pic.height_mbs) as usize;
@@ -1531,6 +1809,8 @@ fn decode_picture(
     }
 
     let mut first_slice = true;
+    let mut first_sh: Option<SliceHeader> = None;
+    let mut pic_start: Option<dpb::PicStart> = None;
 
     for (idx, nal) in slice_nals.iter().enumerate() {
         let nal_type = nal_type_of(nal)?;
@@ -1578,12 +1858,32 @@ fn decode_picture(
 
         let sh = parse_slice_header(&mut br, &sps, &pps, nal_type, nal_ref_idc)?;
 
-        if sh.slice_type_mod5 != 2 {
-            // only I slices (type%5==2) are valid within an IDR picture for this backend
+        if sh.is_idr && sh.kind != SliceKind::I {
             return Err(invalid_bitstream("non-I slice_type found in IDR access unit"));
         }
         if first_slice && sh.first_mb_in_slice != 0 {
             return Err(invalid_bitstream("first slice of a picture must start at MB 0"));
+        }
+
+        // Picture-level derivations happen once, from the first slice; the
+        // other slices of the picture must agree with it (7.4.1.2.4).
+        match (&first_sh, &pic_start) {
+            (Some(f), Some(_)) => {
+                if sh.frame_num != f.frame_num
+                    || (sh.nal_ref_idc == 0) != (f.nal_ref_idc == 0)
+                    || sh.idr_pic_id != f.idr_pic_id
+                    || sh.pic_order_cnt_lsb != f.pic_order_cnt_lsb
+                    || sh.delta_pic_order_cnt_bottom != f.delta_pic_order_cnt_bottom
+                    || sh.delta_pic_order_cnt != f.delta_pic_order_cnt
+                {
+                    return Err(invalid_bitstream("slices of one access unit belong to different pictures"));
+                }
+            }
+            _ => {
+                let start = refstate.begin_picture(&sps, &sh)?;
+                dec.cur_poc = start.poc();
+                pic_start = Some(start);
+            }
         }
 
         dec.sps = sps;
@@ -1595,6 +1895,23 @@ fn decode_picture(
         dec.beta_offset = sh.slice_beta_offset_div2 * 2;
         dec.slice_id = idx as u32;
         dec.prev_mb_qp_delta_nonzero = false;
+        dec.slice_kind = sh.kind;
+        dec.num_ref_idx_active = sh.num_ref_idx_active;
+        dec.direct_spatial = sh.direct_spatial_mv_pred;
+        dec.weight_mode = match sh.kind {
+            SliceKind::P if dec.pps.weighted_pred_flag => 1,
+            SliceKind::B if dec.pps.weighted_bipred_idc == 1 => 1,
+            SliceKind::B if dec.pps.weighted_bipred_idc == 2 => 2,
+            _ => 0,
+        };
+        dec.pwt = sh.pwt.clone();
+        dec.cabac_init_idc = sh.cabac_init_idc;
+        dec.ref_lists = refstate.build_ref_lists(&dec.sps, &sh, dec.cur_poc)?;
+        dec.slice_deblock.push(SliceDeblock {
+            idc: sh.disable_deblocking_filter_idc,
+            alpha_c0_offset: sh.slice_alpha_c0_offset_div2 * 2,
+            beta_offset: sh.slice_beta_offset_div2 * 2,
+        });
 
         let end_mb = if idx + 1 < first_mbs.len() {
             first_mbs[idx + 1] as usize
@@ -1608,6 +1925,9 @@ fn decode_picture(
 
         decode_slice(&mut dec, &mut br, start_mb, end_mb)?;
 
+        if first_slice {
+            first_sh = Some(sh);
+        }
         first_slice = false;
     }
 
@@ -1620,9 +1940,78 @@ fn decode_picture(
     deblock::deblock_picture(&mut dec)?;
 
     let (disp_w, disp_h) = dec.sps.display_size();
-    let frame = crop_to_frame(&dec, disp_w, disp_h, au_index, pts);
+    let first_sh = first_sh.ok_or_else(|| backend_failure("picture without a slice header"))?;
+    let pic_start = pic_start.ok_or_else(|| backend_failure("picture without picture order state"))?;
+    let frame = crop_to_frame(&dec, disp_w, disp_h, au_index, pts, first_sh.is_idr);
+
+    // Store the deblocked picture as a reference when it is one, then
+    // apply reference picture marking (8.2.5).
+    let stored = if first_sh.nal_ref_idc != 0 {
+        let motion = dec
+            .pic
+            .mbs
+            .iter()
+            .map(|m| dpb::ColMb {
+                intra: m.kind != MbKind::Inter,
+                mv: m.mv,
+                ref_idx: m.ref_idx,
+                ref_id: m.ref_id,
+            })
+            .collect();
+        Some(Rc::new(dpb::RefPic {
+            id: au_index as i32,
+            poc: dpb::RefState::stored_poc(&pic_start, &first_sh),
+            luma_w: dec.pic.luma_w,
+            luma_h: dec.pic.luma_h,
+            luma: std::mem::take(&mut dec.pic.luma),
+            cb: std::mem::take(&mut dec.pic.cb),
+            cr: std::mem::take(&mut dec.pic.cr),
+            motion,
+        }))
+    } else {
+        None
+    };
+    refstate.end_picture(&dec.sps, &first_sh, &pic_start, stored)?;
 
     Ok(frame)
+}
+
+/// QP_Y of the previous macroblock in decoding order within the slice,
+/// or the slice QP at the start of a slice (7.4.5: QP_Y,PRED).
+pub fn qp_pred(dec: &Decoder, mb_addr: usize) -> i32 {
+    if mb_addr > 0 {
+        let prev = &dec.pic.mbs[mb_addr - 1];
+        if prev.present && prev.slice_id == dec.slice_id {
+            return prev.qp;
+        }
+    }
+    dec.slice_qp
+}
+
+/// Decode a P_Skip / B_Skip macroblock: no syntax beyond the skip
+/// indication, motion inferred (8.4.1.1 / 8.4.1.2), no residual.
+fn decode_skip_mb(dec: &mut Decoder, mb_addr: usize) -> R<()> {
+    let qp = qp_pred(dec, mb_addr);
+    let is_b = dec.slice_kind == SliceKind::B;
+    {
+        let m = &mut dec.pic.mbs[mb_addr];
+        *m = MbInfo::default();
+        m.slice_id = dec.slice_id;
+        m.kind = MbKind::Inter;
+        m.skip = true;
+        m.direct16 = is_b;
+        m.qp = qp;
+    }
+    let mut im = inter::InterMb::new();
+    if is_b {
+        im.direct16 = true;
+    } else {
+        im.pskip = true;
+    }
+    inter::derive_motion(dec, mb_addr, &im)?;
+    dec.pic.mbs[mb_addr].present = true;
+    dec.prev_mb_qp_delta_nonzero = false;
+    pred::reconstruct_mb(dec, mb_addr, &pred::MbCoeffs::default())
 }
 
 fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
@@ -1649,8 +2038,29 @@ fn decode_slice(dec: &mut Decoder, br: &mut BitReader, start_mb: usize, end_mb: 
             // a reference to through its lifetime; reconstruct a byte slice view.
             std::slice::from_raw_parts(br_data_ptr(br), br_data_len(br))
         };
-        let mut engine = cabac::CabacEngine::new(data, byte_pos, dec.slice_qp)?;
+        let mut engine = cabac::CabacEngine::new(data, byte_pos, dec.slice_qp, dec.slice_kind, dec.cabac_init_idc)?;
         let mut mb_addr = start_mb;
+        if dec.slice_kind != SliceKind::I {
+            // P and B slices: mb_skip_flag precedes every macroblock and
+            // end_of_slice_flag follows every one, skipped or not (7.3.4).
+            while mb_addr < end_mb {
+                if dec.pic.mbs[mb_addr].present {
+                    return Err(invalid_bitstream("macroblock decoded twice"));
+                }
+                if cabac::decode_skip_flag(dec, &mut engine, mb_addr) {
+                    decode_skip_mb(dec, mb_addr)?;
+                    cabac::end_of_slice(&mut engine);
+                } else {
+                    let (coeffs, pcm_reinit) = cabac::decode_mb_cabac(dec, &mut engine, mb_addr)?;
+                    pred::reconstruct_mb(dec, mb_addr, &coeffs)?;
+                    if let Some((bytes, pos)) = pcm_reinit {
+                        engine.reinit_after_pcm(bytes, pos)?;
+                    }
+                }
+                mb_addr += 1;
+            }
+            return Ok(());
+        }
         while mb_addr < end_mb {
             if !dec.pic.mbs[mb_addr].present {
                 let (coeffs, pcm_reinit) = cabac::decode_mb_cabac(dec, &mut engine, mb_addr)?;
@@ -1663,6 +2073,36 @@ fn decode_slice(dec: &mut Decoder, br: &mut BitReader, start_mb: usize, end_mb: 
         }
     } else {
         let mut mb_addr = start_mb;
+        if dec.slice_kind != SliceKind::I {
+            // P and B slices: every coded macroblock is preceded by
+            // mb_skip_run (7.3.4).
+            while mb_addr < end_mb {
+                let run = br.ue()? as usize;
+                if run > end_mb - mb_addr {
+                    return Err(invalid_bitstream("mb_skip_run exceeds the slice"));
+                }
+                for _ in 0..run {
+                    if dec.pic.mbs[mb_addr].present {
+                        return Err(invalid_bitstream("macroblock decoded twice"));
+                    }
+                    decode_skip_mb(dec, mb_addr)?;
+                    mb_addr += 1;
+                }
+                if mb_addr >= end_mb {
+                    break;
+                }
+                if !more_rbsp_data(br) {
+                    return Err(invalid_bitstream("slice data ends before its last macroblock"));
+                }
+                if dec.pic.mbs[mb_addr].present {
+                    return Err(invalid_bitstream("macroblock decoded twice"));
+                }
+                let coeffs = cavlc::decode_mb_cavlc(dec, br, mb_addr)?;
+                pred::reconstruct_mb(dec, mb_addr, &coeffs)?;
+                mb_addr += 1;
+            }
+            return Ok(());
+        }
         while mb_addr < end_mb {
             if !dec.pic.mbs[mb_addr].present {
                 let coeffs = cavlc::decode_mb_cavlc(dec, br, mb_addr)?;
@@ -1683,7 +2123,14 @@ fn br_data_len(br: &BitReader) -> usize {
     br.data.len()
 }
 
-fn crop_to_frame(dec: &Decoder, disp_w: u32, disp_h: u32, au_index: u32, pts: i64) -> DecodedFrame {
+fn crop_to_frame(
+    dec: &Decoder,
+    disp_w: u32,
+    disp_h: u32,
+    au_index: u32,
+    pts: i64,
+    random_access: bool,
+) -> DecodedFrame {
     let (sub_w, sub_h) = if dec.sps.chroma_format_idc == 1 {
         (2u32, 2u32 * (2 - dec.sps.frame_mbs_only_flag as u32))
     } else {
@@ -1721,7 +2168,7 @@ fn crop_to_frame(dec: &Decoder, disp_w: u32, disp_h: u32, au_index: u32, pts: i6
     DecodedFrame {
         source_index: au_index,
         pts,
-        random_access: true,
+        random_access,
         width: disp_w,
         height: disp_h,
         planes: [
