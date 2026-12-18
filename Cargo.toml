@@ -47,3 +47,7 @@ path = "src/frame.rs"
 [[bin]]
 name = "analyze"
 path = "src/analyze.rs"
+
+[[bin]]
+name = "black"
+path = "src/black.rs"
