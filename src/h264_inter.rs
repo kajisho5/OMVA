@@ -959,6 +959,7 @@ fn mc_chroma(
 /// Weights of one colour component: (logWD, w0, o0, w1, o1).
 type Wt = (u32, i32, i32, i32, i32);
 
+#[inline(always)]
 fn weight_uni(p: u8, log_wd: u32, w: i32, o: i32) -> u8 {
     let p = p as i32;
     if log_wd >= 1 {
@@ -968,6 +969,7 @@ fn weight_uni(p: u8, log_wd: u32, w: i32, o: i32) -> u8 {
     }
 }
 
+#[inline(always)]
 fn weight_bi(p0: u8, p1: u8, wt: Wt) -> u8 {
     let (log_wd, w0, o0, w1, o1) = wt;
     clip255(((p0 as i32 * w0 + p1 as i32 * w1 + (1 << log_wd)) >> (log_wd + 1)) + ((o0 + o1 + 1) >> 1))
@@ -1049,6 +1051,24 @@ fn predict_block(
         _ => {}
     }
 
+    // Weights that reproduce the default prediction are dropped, so the
+    // block takes the default path: w = 2^logWD with no offset returns
+    // the sample itself (8-453), and equal weights of 2^logWD with no
+    // offsets return (p0 + p1 + 1) >> 1 (8-455).
+    for wt in wts.iter_mut() {
+        if let Some((log_wd, w0, o0, w1, o1)) = *wt {
+            let one = 1i32 << log_wd;
+            let default = if bi {
+                w0 == one && w1 == one && o0 == 0 && o1 == 0
+            } else {
+                w0 == one && o0 == 0
+            };
+            if default {
+                *wt = None;
+            }
+        }
+    }
+
     let lw = dec.pic.luma_w;
     for comp in 0..3 {
         let (bw, bh, px, py, stride) = if comp == 0 {
@@ -1083,11 +1103,9 @@ fn predict_block(
                 Some((log_wd, w0, o0, _, _)) => {
                     let mut p = [0u8; 256];
                     interp(single, &mut p, bw)?;
-                    for j in 0..bh {
-                        let d = &mut dst[j * stride..j * stride + bw];
-                        let s = &p[j * bw..j * bw + bw];
-                        for i in 0..bw {
-                            d[i] = weight_uni(s[i], log_wd, w0, o0);
+                    for (d, s) in dst.chunks_mut(stride).zip(p.chunks_exact(bw)).take(bh) {
+                        for (d, &s) in d[..bw].iter_mut().zip(s) {
+                            *d = weight_uni(s, log_wd, w0, o0);
                         }
                     }
                 }
@@ -1097,19 +1115,19 @@ fn predict_block(
             let mut p1 = [0u8; 256];
             interp(0, &mut p0, bw)?;
             interp(1, &mut p1, bw)?;
-            for j in 0..bh {
-                let d = &mut dst[j * stride..j * stride + bw];
-                let a = &p0[j * bw..j * bw + bw];
-                let b = &p1[j * bw..j * bw + bw];
-                match wts[comp] {
-                    None => {
-                        for i in 0..bw {
-                            d[i] = avg2(a[i], b[i]);
+            let rows = dst.chunks_mut(stride).zip(p0.chunks_exact(bw).zip(p1.chunks_exact(bw))).take(bh);
+            match wts[comp] {
+                None => {
+                    for (d, (a, b)) in rows {
+                        for (d, (&a, &b)) in d[..bw].iter_mut().zip(a.iter().zip(b)) {
+                            *d = avg2(a, b);
                         }
                     }
-                    Some(wt) => {
-                        for i in 0..bw {
-                            d[i] = weight_bi(a[i], b[i], wt);
+                }
+                Some(wt) => {
+                    for (d, (a, b)) in rows {
+                        for (d, (&a, &b)) in d[..bw].iter_mut().zip(a.iter().zip(b)) {
+                            *d = weight_bi(a, b, wt);
                         }
                     }
                 }
@@ -1159,6 +1177,21 @@ pub fn predict_mb(dec: &mut Decoder, mb_addr: usize) -> R<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Weights equal to 2^logWD without offsets give the default
+    /// prediction, which is why `predict_block` drops them.
+    #[test]
+    fn default_weights_equal_the_default_prediction() {
+        for log_wd in 0..=7u32 {
+            let one = 1i32 << log_wd;
+            for p0 in 0..=255u8 {
+                assert_eq!(weight_uni(p0, log_wd, one, 0), p0);
+                for p1 in 0..=255u8 {
+                    assert_eq!(weight_bi(p0, p1, (log_wd, one, 0, one, 0)), avg2(p0, p1));
+                }
+            }
+        }
+    }
 
     /// 8.4.2.2.1 written out sample by sample with clamped coordinates:
     /// every intermediate value is computed for every sample. The block
