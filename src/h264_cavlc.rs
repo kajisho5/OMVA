@@ -115,9 +115,11 @@ fn decode_ipcm(dec: &mut Decoder, br: &mut BitReader, mb_addr: usize, qp_prev: i
         m.intra8_modes = [0; 4];
         m.intra16_mode = 0;
         m.chroma_mode = 0;
+        // A neighbouring I_PCM macroblock counts as 16 coefficients in
+        // every 4x4 block for the nC derivation (9.2.1).
         m.tc_luma = [16; 16];
         m.tc_luma_dc = 16;
-        m.tc_chroma = [4; 8];
+        m.tc_chroma = [16; 8];
         m.tc_chroma_dc = [4; 2];
         m.coded_luma = [true; 16];
         m.coded_luma8 = [true; 4];

@@ -6,6 +6,12 @@ whole sequence of access units to the backend in one request (through the
 harness in examples/h264_bundle_decode.rs) and compares every returned
 frame byte for byte with ffmpeg's own decode of the same stream.
 
+A case also names the coding tools it is there for (NEEDS below). Before the
+comparison the runner checks that the generated stream really contains
+them: header-level tools by parsing the parameter sets and slice headers,
+macroblock-level tools from ffmpeg's "-debug mb_type" dump. A stream that
+lacks a tool its case names fails the case.
+
 Fixtures are generated at run time into a temporary directory and never
 committed. Requirements: cargo, ffmpeg built with libx264, ffprobe.
 
@@ -19,6 +25,7 @@ could not run (missing tool, fixture generation failed).
 
 import argparse
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -26,6 +33,9 @@ import sys
 import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.dont_write_bytecode = True  # keep the test directory free of __pycache__
+sys.path.insert(0, HERE)
+import bits  # noqa: E402
 ROOT = os.path.dirname(os.path.dirname(HERE))
 HARNESS = os.path.join(ROOT, "target", "release", "examples", "h264_bundle_decode")
 
@@ -72,6 +82,13 @@ def src_noise(w, h):
     # Strong temporal noise: incompressible content at a very low QP makes
     # the encoder fall back to I_PCM macroblocks.
     return "testsrc2=size=%dx%d:rate=30,noise=alls=100:allf=t+u" % (w, h)
+
+
+def src_half_noise(w, h):
+    # Left half incompressible noise, right half clean: I_PCM macroblocks
+    # next to ordinary ones in I, P and B pictures.
+    return ("testsrc2=size=%dx%d:rate=30,split[a][b];[a]noise=alls=100:allf=t+u,crop=%d:%d:0:0[l];"
+            "[b]crop=%d:%d:%d:0[r];[l][r]hstack" % (w, h, w // 2, h, w // 2, h, w // 2))
 
 
 # name, source, (w, h), frames, profile, x264 params
@@ -141,9 +158,82 @@ CASES = [
     ("high_cavlc_cqm_jvt", src_pan, (176, 144), 24, "high", "cabac=0:8x8dct=1:cqm=jvt:bframes=2:b-adapt=0:ref=2:scenecut=0"),
     ("high_cabac_defaults", src_pan, (320, 240), 30, "high", ""),
     ("high_cabac_crop", src_pan, (322, 182), 20, "high", "bframes=2:ref=3"),
-    ("pcm_cavlc", src_noise, (64, 48), 6, "main", "cabac=0:qp=1:bframes=1:b-adapt=0:ref=1:scenecut=0"),
-    ("pcm_cabac", src_noise, (64, 48), 6, "main", "qp=1:bframes=1:b-adapt=0:ref=1:scenecut=0"),
+    ("b_cavlc_pyramid_temporal", src_pan, (176, 144), 40, "main",
+     "cabac=0:bframes=3:b-adapt=0:b-pyramid=normal:direct=temporal:ref=4:weightb=0:weightp=0:scenecut=0"),
+    ("b_cabac_pyramid_temporal", src_pan, (176, 144), 40, "main",
+     "bframes=3:b-adapt=0:b-pyramid=normal:direct=temporal:ref=4:weightb=1:weightp=0:scenecut=0"),
+    # psy=0 with subme>=6 is what lets x264 choose I_PCM.
+    ("pcm_cavlc", src_noise, (64, 48), 6, "main", "cabac=0:qp=1:bframes=1:b-adapt=0:ref=1:scenecut=0:psy=0:subme=7"),
+    ("pcm_cabac", src_noise, (64, 48), 6, "main", "qp=1:bframes=1:b-adapt=0:ref=1:scenecut=0:psy=0:subme=7"),
+    ("pcm_cavlc_mixed", src_half_noise, (96, 64), 8, "main",
+     "cabac=0:qp=1:bframes=1:b-adapt=0:ref=1:scenecut=0:psy=0:subme=7"),
+    ("pcm_cabac_mixed", src_half_noise, (96, 64), 8, "main",
+     "qp=1:bframes=1:b-adapt=0:ref=1:scenecut=0:psy=0:subme=7"),
 ]
+
+# What each case is there for. Tags come from stream_features() below.
+#   header level : slice.P, cavlc, cabac_init_idc.1, refs.l0>1, direct.temporal ...
+#   mb level     : mb.<picture type>.<ffmpeg mb_type letter>, part.<picture type>.<+ - |>
+#                  letters: i intra NxN, I intra 16x16, P I_PCM, S P_Skip, d B_Skip,
+#                  D direct with residual, > list 0, < list 1, X bi-predicted
+P_INTER = "slice.P mb.P.> mb.P.S part.P.+ part.P.- part.P.|"
+B_INTER = "slice.B mb.B.> mb.B.< mb.B.X mb.B.d mb.B.D part.B.+ part.B.- part.B.|"
+NEEDS = {
+    "p_cavlc_nodeblock": "cavlc deblock_idc.1 " + P_INTER,
+    "p_cavlc": "cavlc deblock_idc.0 poc_type.2 " + P_INTER,
+    "p_cavlc_multiref": "cavlc refs.l0>1 " + P_INTER,
+    "p_cavlc_crop": "cavlc crop " + P_INTER,
+    "p_cavlc_slices": "cavlc multi_slice " + P_INTER,
+    "p_cavlc_slice_max_mbs": "cavlc multi_slice " + P_INTER,
+    "p_cavlc_intra_mbs": "cavlc mb.P.i mb.P.I " + P_INTER,
+    "p_cavlc_constrained_intra": "cavlc constrained_intra mb.P.i mb.P.I " + P_INTER,
+    "p_cavlc_qp_low": "cavlc qp<=10 " + P_INTER,
+    "p_cavlc_qp_high": "cavlc qp>=40 deblock_idc.0 " + P_INTER,
+    "p_cavlc_chroma_qp_deblock_offsets": "cavlc chroma_qp_offset deblock_offsets " + P_INTER,
+    "p_cabac_nodeblock": "cabac deblock_idc.1 " + P_INTER,
+    "p_cabac": "cabac refs.l0>1 " + P_INTER,
+    "p_cabac_idc0": "cabac cabac_init_idc.0 " + P_INTER,
+    "p_cabac_idc1": "cabac cabac_init_idc.1 " + P_INTER,
+    "p_cabac_idc2": "cabac cabac_init_idc.2 " + P_INTER,
+    "p_cabac_intra_mbs": "cabac mb.P.i mb.P.I " + P_INTER,
+    "p_cabac_constrained_intra": "cabac constrained_intra mb.P.i mb.P.I " + P_INTER,
+    "p_cabac_slices": "cabac multi_slice " + P_INTER,
+    "p_cavlc_weighted": "cavlc weights.explicit_p refs.l0>1 " + P_INTER,
+    "p_cabac_weighted": "cabac weights.explicit_p refs.l0>1 " + P_INTER,
+    "b_cavlc_spatial_nodeblock": "cavlc deblock_idc.1 direct.spatial " + B_INTER,
+    "b_cavlc_spatial": "cavlc deblock_idc.0 direct.spatial poc_type.0 " + B_INTER,
+    "b_cavlc_temporal": "cavlc direct.temporal " + B_INTER,
+    "b_cabac_spatial": "cabac direct.spatial " + B_INTER,
+    "b_cabac_temporal": "cabac direct.temporal " + B_INTER,
+    "b_cabac_idc1": "cabac cabac_init_idc.1 " + B_INTER,
+    "b_cabac_idc2": "cabac cabac_init_idc.2 " + B_INTER,
+    "b_cavlc_pyramid": "cavlc b_ref refs.l0>1 refs.l1>1 " + B_INTER,
+    "b_cabac_pyramid": "cabac b_ref refs.l0>1 refs.l1>1 " + B_INTER,
+    "b_cabac_pyramid_strict": "cabac b_ref refs.l0>1 refs.l1>1 " + B_INTER,
+    "b_cavlc_implicit_weight": "cavlc weights.implicit b_ref refs.l1>1 " + B_INTER,
+    "b_cabac_implicit_weight": "cabac weights.implicit b_ref refs.l1>1 " + B_INTER,
+    "b_cabac_weightp_weightb": "cabac weights.explicit_p weights.implicit " + B_INTER,
+    "b_cabac_intra_mbs": "cabac mb.B.i mb.B.I mb.P.i mb.P.I " + B_INTER,
+    "b_cavlc_intra_mbs": "cavlc mb.B.i mb.B.I mb.P.i mb.P.I " + B_INTER,
+    "b_cabac_slices": "cabac multi_slice " + B_INTER,
+    "b_cavlc_slices": "cavlc multi_slice " + B_INTER,
+    "b_cabac_open_gop": "cabac non_idr_i " + B_INTER,
+    "high_cavlc_8x8": "cavlc transform8x8 " + P_INTER + " " + B_INTER,
+    "high_cabac_8x8": "cabac transform8x8 " + P_INTER + " " + B_INTER,
+    "high_cabac_8x8_intra_mbs": "cabac transform8x8 mb.B.i mb.P.i " + B_INTER,
+    "high_cavlc_8x8_intra_mbs": "cavlc transform8x8 mb.B.i mb.P.i " + B_INTER,
+    "high_cabac_8x8_constrained_intra": "cabac transform8x8 constrained_intra mb.B.i mb.P.i " + B_INTER,
+    "high_cabac_cqm_jvt": "cabac transform8x8 scaling_matrix " + B_INTER,
+    "high_cavlc_cqm_jvt": "cavlc transform8x8 scaling_matrix " + B_INTER,
+    "high_cabac_defaults": "cabac transform8x8 b_ref weights.explicit_p weights.implicit " + B_INTER,
+    "high_cabac_crop": "cabac transform8x8 crop " + B_INTER,
+    "b_cavlc_pyramid_temporal": "cavlc direct.temporal b_ref refs.l0>1 refs.l1>1 " + B_INTER,
+    "b_cabac_pyramid_temporal": "cabac direct.temporal weights.implicit b_ref refs.l0>1 refs.l1>1 " + B_INTER,
+    "pcm_cavlc": "cavlc mb.I.P mb.P.P mb.B.P",
+    "pcm_cabac": "cabac mb.I.P mb.P.P mb.B.P",
+    "pcm_cavlc_mixed": "cavlc mb.I.P mb.P.P mb.B.P mb.P.> mb.B.X mb.I.i",
+    "pcm_cabac_mixed": "cabac mb.I.P mb.P.P mb.B.P mb.P.> mb.B.X mb.I.i",
+}
 
 
 # --------------------------------------------------------------------------
@@ -237,6 +327,134 @@ def write_bundle(path, sps, pps, aus, times, timescale):
 
 
 # --------------------------------------------------------------------------
+# What a stream contains
+# --------------------------------------------------------------------------
+
+def header_features(nals):
+    """Tags for the coding tools visible in parameter sets and slice headers."""
+    f = set()
+    spss, ppss = {}, {}
+    for nal in nals:
+        t = nal[0] & 0x1F
+        if t == 7:
+            sps = bits.parse_sps(nal)
+            spss[sps["id"]] = sps
+            f.add("poc_type.%d" % sps["poc_type"])
+            f.add("direct8x8inf.%d" % int(sps["direct_8x8_inference"]))
+            if sps["cropping"]:
+                f.add("crop")
+            if sps["scaling_matrix"]:
+                f.add("scaling_matrix")
+            if sps["gaps_in_frame_num_allowed"]:
+                f.add("gaps_allowed")
+        elif t == 8:
+            pps = bits.parse_pps(nal)
+            ppss[pps["id"]] = pps
+            f.add("cabac" if pps["cabac"] else "cavlc")
+            if pps["transform_8x8"]:
+                f.add("transform8x8")
+            if pps["scaling_matrix"]:
+                f.add("scaling_matrix")
+            if pps["constrained_intra_pred"]:
+                f.add("constrained_intra")
+            if pps["chroma_qp_index_offset"]:
+                f.add("chroma_qp_offset")
+        elif t in (1, 5):
+            h = bits.parse_slice_header(nal, spss, ppss)
+            f.add("slice." + h["type"])
+            if h["first_mb"] != 0:
+                f.add("multi_slice")
+            if h["type"] == "I" and not h["idr"]:
+                f.add("non_idr_i")
+            if h["type"] == "B":
+                f.add("direct.spatial" if h["direct_spatial"] else "direct.temporal")
+                if h["ref_idc"]:
+                    f.add("b_ref")
+                if h["pps"]["weighted_bipred_idc"] == 2:
+                    f.add("weights.implicit")
+                if h["explicit_weights"]:
+                    f.add("weights.explicit_b")
+                if h["num_ref_idx"][1] > 1:
+                    f.add("refs.l1>1")
+            if h["type"] == "P" and h["explicit_weights"]:
+                f.add("weights.explicit_p")
+            if h["type"] != "I" and h["num_ref_idx"][0] > 1:
+                f.add("refs.l0>1")
+            for lst in h["list_mod"]:
+                for op, _ in lst:
+                    f.add("list_mod.%d" % op)
+            for op in h["mmco"]:
+                f.add("mmco.%d" % op)
+            if h["long_term_reference_flag"]:
+                f.add("long_term_idr")
+            if "cabac_init_idc" in h:
+                f.add("cabac_init_idc.%d" % h["cabac_init_idc"])
+            f.add("deblock_idc.%d" % h["deblock_idc"])
+            if h["deblock_offsets"] != (0, 0):
+                f.add("deblock_offsets")
+            if h["slice_qp"] <= 10:
+                f.add("qp<=10")
+            if h["slice_qp"] >= 40:
+                f.add("qp>=40")
+    size = None
+    for sps in spss.values():
+        size = (sps["width_mbs"], sps["height_mbs"])
+    return f, size
+
+
+MB_DUMP_LINE = re.compile(r"^\[h264 @ [0-9a-fx]+\] (.*)$")
+
+
+def mb_features(h264, mb_size):
+    """Macroblock-level tags from ffmpeg's mb_type dump.
+
+    Returns None when the dump holds no macroblock rows (an ffmpeg whose
+    debug output has another form); the caller then reports the
+    macroblock-level tags as unchecked instead of guessing.
+    """
+    mbw, mbh = mb_size
+    r = run(["ffmpeg", "-v", "debug", "-debug", "mb_type", "-threads", "1", "-f", "h264", "-i", h264,
+             "-f", "null", "-"])
+    f = set()
+    ptype, rows, total = None, 0, 0
+    for line in r.stderr.decode("utf-8", "replace").splitlines():
+        m = MB_DUMP_LINE.match(line)
+        if not m:
+            continue
+        body = m.group(1)
+        if body.startswith("New frame, type: "):
+            ptype, rows = body[-1], 0
+            continue
+        if ptype is None or rows >= mbh or len(body) != 3 * mbw:
+            continue
+        rows += 1
+        total += 1
+        for i in range(mbw):
+            f.add("mb.%s.%s" % (ptype, body[3 * i]))
+            if body[3 * i + 1] != " ":
+                f.add("part.%s.%s" % (ptype, body[3 * i + 1]))
+    return f if total else None
+
+
+def missing_features(h264, nals, needs):
+    """(missing tags, unchecked tags) for a stream and the tags its case names."""
+    hf, mb_size = header_features(nals)
+    wanted = needs.split()
+    mb_wanted = [t for t in wanted if t.startswith(("mb.", "part."))]
+    mf = mb_features(h264, mb_size) if mb_wanted else set()
+    missing, unchecked = [], []
+    for t in wanted:
+        if t.startswith(("mb.", "part.")):
+            if mf is None:
+                unchecked.append(t)
+            elif t not in mf:
+                missing.append(t)
+        elif t not in hf:
+            missing.append(t)
+    return missing, unchecked
+
+
+# --------------------------------------------------------------------------
 # One case
 # --------------------------------------------------------------------------
 
@@ -266,13 +484,14 @@ def make_fixture(work, name, source, size, frames, profile, params):
     must(["ffmpeg", "-v", "error", "-y", "-f", "h264", "-i", h264, "-fps_mode", "passthrough",
           "-f", "rawvideo", "-pix_fmt", "yuv420p", ref], "reference decode")
     with open(h264, "rb") as f:
-        sps, pps, aus = group_access_units(split_annexb(f.read()))
+        nals = split_annexb(f.read())
+    sps, pps, aus = group_access_units(nals)
     times = packet_times(mp4)
     if len(times) != len(aus) or len(aus) != frames:
         raise SetupError("%s: %d packets, %d access units, %d frames requested" % (name, len(times), len(aus), frames))
     bundle = os.path.join(work, name + ".bundle")
     write_bundle(bundle, sps, pps, aus, times, 15360)
-    return bundle, ref, aus
+    return bundle, ref, h264, nals
 
 
 def compare(out_path, ref_path, size, frames):
@@ -307,7 +526,15 @@ def compare(out_path, ref_path, size, frames):
 
 def run_case(work, case):
     name, source, size, frames, profile, params = case
-    bundle, ref, aus = make_fixture(work, name, source, size, frames, profile, params)
+    bundle, ref, h264, nals = make_fixture(work, name, source, size, frames, profile, params)
+    missing, unchecked = missing_features(h264, nals, NEEDS[name])
+    if missing:
+        return "the generated stream does not contain: %s" % " ".join(missing), unchecked
+    problem = decode_and_compare(work, name, bundle, ref, size, frames)
+    return problem, unchecked
+
+
+def decode_and_compare(work, name, bundle, ref, size, frames):
     out = os.path.join(work, name + ".out.yuv")
     r = run([HARNESS, bundle, out])
     text = r.stdout.decode("utf-8", "replace").strip()
@@ -317,31 +544,6 @@ def run_case(work, case):
     if lines[0] != "frames %d" % frames:
         return "expected %d frames, got '%s'" % (frames, lines[0])
     return compare(out, ref, size, frames)
-
-
-def slice_kinds(aus):
-    kinds = set()
-    for au in aus:
-        for nal in au:
-            if (nal[0] & 0x1F) in (1, 5):
-                payload = nal[1:]
-                state = {"pos": 0}
-
-                def ue():
-                    zeros = 0
-                    while ((payload[state["pos"] >> 3] >> (7 - (state["pos"] & 7))) & 1) == 0:
-                        zeros += 1
-                        state["pos"] += 1
-                    state["pos"] += 1
-                    v = 0
-                    for _ in range(zeros):
-                        v = (v << 1) | ((payload[state["pos"] >> 3] >> (7 - (state["pos"] & 7))) & 1)
-                        state["pos"] += 1
-                    return (1 << zeros) - 1 + v
-
-                ue()
-                kinds.add("PBI"[ue() % 5])
-    return "".join(sorted(kinds))
 
 
 def main():
@@ -363,29 +565,41 @@ def main():
         print("cannot run: building the harness failed\n" + b.stderr.decode("utf-8", "replace")[-3000:])
         return 2
 
+    for case in CASES:
+        if case[0] not in NEEDS:
+            print("cannot run: case %s has no entry in NEEDS" % case[0])
+            return 2
+
     work = tempfile.mkdtemp(prefix="omva-h264-")
-    passed, failed = 0, 0
+    passed, failed, unchecked_cases = 0, 0, 0
     try:
         for case in CASES:
             if args.k not in case[0]:
                 continue
             try:
-                problem = run_case(work, case)
+                problem, unchecked = run_case(work, case)
             except SetupError as e:
                 print("cannot run case %s: %s" % (case[0], e))
                 return 2
+            note = ""
+            if unchecked:
+                unchecked_cases += 1
+                note = "  (presence not checked: %s)" % " ".join(unchecked)
             if problem is None:
                 passed += 1
-                print("PASS  %s" % case[0])
+                print("PASS  %s%s" % (case[0], note))
             else:
                 failed += 1
-                print("FAIL  %s: %s" % (case[0], problem))
+                print("FAIL  %s: %s%s" % (case[0], problem, note))
     finally:
         if args.keep:
             print("work directory: %s" % work)
         else:
             shutil.rmtree(work, ignore_errors=True)
     print("%d passed, %d failed" % (passed, failed))
+    if unchecked_cases:
+        print("%d cases: ffmpeg's mb_type dump was not understood, so macroblock-level tools were not checked for presence"
+              % unchecked_cases)
     return 1 if failed else 0
 
 

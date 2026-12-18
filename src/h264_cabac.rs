@@ -744,10 +744,13 @@ pub fn decode_mb_cabac<'a>(
             mi.qp_cb = pcm_qp;
             mi.qp_cr = pcm_qp;
             mi.cbp = 0x0F | (2 << 4);
+            // coded_block_flag of every block of an I_PCM macroblock is
+            // taken as 1 when a neighbour derives its context (9.3.3.1.1.9),
+            // the Intra16x16 DC block included.
             mi.tc_luma = [16; 16];
-            mi.tc_luma_dc = 0;
+            mi.tc_luma_dc = 16;
             mi.tc_chroma = [16; 8];
-            mi.tc_chroma_dc = [0; 2];
+            mi.tc_chroma_dc = [4; 2];
             mi.coded_luma = [true; 16];
             mi.coded_luma8 = [true; 4];
             mi.coded_chroma = [true; 8];
