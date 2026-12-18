@@ -310,23 +310,142 @@ fn match_vlc(br: &mut BitReader, table: &'static [(u32, u8)]) -> R<u32> {
     }
 }
 
+/// Two-level lookup for one VLC table: the next 8 bits select either a
+/// code of up to 8 bits or a second table indexed by the 8 bits after
+/// them. An entry holds the code length in bits 8..12 and the index of
+/// the code in its source table in bits 0..7; 0 means "no code here".
+struct Vlc {
+    first: [u16; 256],
+    second: Vec<[u16; 256]>,
+}
+
+const VLC_SECOND: u16 = 0x8000;
+
+impl Vlc {
+    fn build(codes: impl Iterator<Item = (u32, u8)>) -> Vlc {
+        let mut v = Vlc { first: [0; 256], second: Vec::new() };
+        for (idx, (code, len)) in codes.enumerate() {
+            let entry = ((len as u16) << 8) | idx as u16;
+            if len == 0 || len > 16 || idx > 255 {
+                // Not representable: such a code is left to the
+                // bit-by-bit search.
+                continue;
+            }
+            if len <= 8 {
+                let base = (code << (8 - len)) as usize;
+                for slot in &mut v.first[base..base + (1usize << (8 - len))] {
+                    if *slot == 0 {
+                        *slot = entry;
+                    }
+                }
+            } else {
+                let rest = len - 8;
+                let prefix = (code >> rest) as usize;
+                let t = if v.first[prefix] & VLC_SECOND != 0 {
+                    (v.first[prefix] & 0xff) as usize
+                } else if v.first[prefix] == 0 && v.second.len() < 256 {
+                    v.second.push([0; 256]);
+                    v.first[prefix] = VLC_SECOND | (v.second.len() - 1) as u16;
+                    v.second.len() - 1
+                } else {
+                    continue;
+                };
+                let base = ((code & ((1u32 << rest) - 1)) << (8 - rest)) as usize;
+                for slot in &mut v.second[t][base..base + (1usize << (8 - rest))] {
+                    if *slot == 0 {
+                        *slot = entry;
+                    }
+                }
+            }
+        }
+        v
+    }
+
+    /// Index of the code at the reader's position, consuming it. `None`
+    /// when the table has no entry for these bits or the code would run
+    /// past the end of the data; the reader is then left untouched.
+    #[inline]
+    fn read(&self, br: &mut BitReader) -> Option<usize> {
+        let w = br.peek32();
+        let mut e = self.first[(w >> 24) as usize];
+        if e & VLC_SECOND != 0 {
+            e = self.second[(e & 0xff) as usize][((w >> 16) & 0xff) as usize];
+        }
+        let len = (e >> 8) as usize;
+        if len == 0 || len > br.bits_remaining() {
+            return None;
+        }
+        br.skip(len as u32);
+        Some((e & 0xff) as usize)
+    }
+}
+
+struct VlcTables {
+    coeff_token: [Vlc; 5],
+    total_zeros: Vec<Vlc>,
+    total_zeros_chroma_dc: Vec<Vlc>,
+    run_before: Vec<Vlc>,
+}
+
+const COEFF_TOKEN_TABLES: [&[(u32, u8, u8, u8)]; 5] = [
+    tables::COEFF_TOKEN_NC_0_1,
+    tables::COEFF_TOKEN_NC_2_3,
+    tables::COEFF_TOKEN_NC_4_7,
+    tables::COEFF_TOKEN_NC_8P,
+    tables::COEFF_TOKEN_CHROMA_DC,
+];
+
+fn vlc_tables() -> &'static VlcTables {
+    static TABLES: std::sync::OnceLock<VlcTables> = std::sync::OnceLock::new();
+    TABLES.get_or_init(|| {
+        let plain = |t: &[&[(u32, u8)]]| -> Vec<Vlc> { t.iter().map(|c| Vlc::build(c.iter().copied())).collect() };
+        VlcTables {
+            coeff_token: COEFF_TOKEN_TABLES.map(|t| Vlc::build(t.iter().map(|&(c, l, _, _)| (c, l)))),
+            total_zeros: plain(tables::TOTAL_ZEROS),
+            total_zeros_chroma_dc: plain(tables::TOTAL_ZEROS_CHROMA_DC),
+            run_before: plain(tables::RUN_BEFORE),
+        }
+    })
+}
+
+/// coeff_token through the lookup table `which` (an index into
+/// COEFF_TOKEN_TABLES); bits the lookup cannot resolve go to the
+/// bit-by-bit search, which also reports the errors.
+#[inline]
+fn read_coeff_token(br: &mut BitReader, vt: &VlcTables, which: usize) -> R<(u8, u8)> {
+    let table = COEFF_TOKEN_TABLES[which];
+    match vt.coeff_token[which].read(br) {
+        Some(i) => Ok((table[i].2, table[i].3)),
+        None => match_coeff_token(br, table),
+    }
+}
+
+#[inline]
+fn read_vlc(br: &mut BitReader, fast: &Vlc, table: &'static [(u32, u8)]) -> R<u32> {
+    match fast.read(br) {
+        Some(i) => Ok(i as u32),
+        None => match_vlc(br, table),
+    }
+}
+
 fn residual_block(br: &mut BitReader, max_num_coeff: usize, nc: NcKind) -> R<([i32; 16], u8)> {
-    let table: &'static [(u32, u8, u8, u8)] = match nc {
-        NcKind::ChromaDc => tables::COEFF_TOKEN_CHROMA_DC,
+    let vt = vlc_tables();
+    let which = match nc {
+        NcKind::ChromaDc => 4,
         NcKind::Normal(n) => {
             if n < 2 {
-                tables::COEFF_TOKEN_NC_0_1
+                0
             } else if n < 4 {
-                tables::COEFF_TOKEN_NC_2_3
+                1
             } else if n < 8 {
-                tables::COEFF_TOKEN_NC_4_7
+                2
             } else {
-                tables::COEFF_TOKEN_NC_8P
+                3
             }
         }
     };
 
-    let (total_coeffs, trailing_ones) = match_coeff_token(br, table)?;
+    let (total_coeffs, trailing_ones) = read_coeff_token(br, vt, which)?;
     let mut levels = [0i32; 16];
     if total_coeffs == 0 {
         return Ok((levels, 0));
@@ -344,14 +463,21 @@ fn residual_block(br: &mut BitReader, max_num_coeff: usize, nc: NcKind) -> R<([i
 
     for i in t1..tc {
         let mut prefix: u32 = 0;
-        loop {
-            let b = br.bit()?;
-            if b == 1 {
-                break;
-            }
-            prefix += 1;
-            if prefix > 63 {
-                return Err(corrupt("invalid_bitstream", "level_prefix overflow"));
+        let lz = br.peek32().leading_zeros();
+        if lz < 32 && (lz + 1) as usize <= br.bits_remaining() {
+            // The whole prefix (zeros and the closing 1) is in view.
+            prefix = lz;
+            br.skip(lz + 1);
+        } else {
+            loop {
+                let b = br.bit()?;
+                if b == 1 {
+                    break;
+                }
+                prefix += 1;
+                if prefix > 63 {
+                    return Err(corrupt("invalid_bitstream", "level_prefix overflow"));
+                }
             }
         }
 
@@ -403,11 +529,12 @@ fn residual_block(br: &mut BitReader, max_num_coeff: usize, nc: NcKind) -> R<([i
     }
 
     let total_zeros: u32 = if tc < max_num_coeff {
-        let tbl: &'static [(u32, u8)] = match nc {
-            NcKind::ChromaDc => tables::TOTAL_ZEROS_CHROMA_DC[tc - 1],
-            NcKind::Normal(_) => tables::TOTAL_ZEROS[tc - 1],
-        };
-        match_vlc(br, tbl)?
+        match nc {
+            NcKind::ChromaDc => {
+                read_vlc(br, &vt.total_zeros_chroma_dc[tc - 1], tables::TOTAL_ZEROS_CHROMA_DC[tc - 1])?
+            }
+            NcKind::Normal(_) => read_vlc(br, &vt.total_zeros[tc - 1], tables::TOTAL_ZEROS[tc - 1])?,
+        }
     } else {
         0
     };
@@ -419,8 +546,7 @@ fn residual_block(br: &mut BitReader, max_num_coeff: usize, nc: NcKind) -> R<([i
             runs[i] = 0;
         } else {
             let idx = (zeros_left.min(7) - 1) as usize;
-            let tbl = tables::RUN_BEFORE[idx];
-            let run = match_vlc(br, tbl)?;
+            let run = read_vlc(br, &vt.run_before[idx], tables::RUN_BEFORE[idx])?;
             if run > zeros_left {
                 return Err(corrupt("invalid_bitstream", "cavlc run_before exceeds zeros_left"));
             }
@@ -884,4 +1010,135 @@ fn decode_i16(
         m.coded_chroma_dc = coded_chroma_dc;
     }
     Ok(coeffs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 16 bits of `pattern` followed by `fill` bytes.
+    fn stream(pattern: u16, fill: u8) -> [u8; 8] {
+        let p = pattern.to_be_bytes();
+        [p[0], p[1], fill, fill, fill, fill, fill, fill]
+    }
+
+    /// The table lookup and the bit-by-bit search must agree on the
+    /// code found and on the number of bits consumed, for every table
+    /// and bit pattern.
+    fn check(fast: &Vlc, slow: &dyn Fn(&mut BitReader) -> Option<usize>, patterns: impl Iterator<Item = u16>) {
+        for pat in patterns {
+            for fill in [0x00u8, 0xff] {
+                let data = stream(pat, fill);
+                let mut a = BitReader::new(&data);
+                let mut b = BitReader::new(&data);
+                let want = slow(&mut b);
+                match fast.read(&mut a) {
+                    Some(i) => {
+                        assert_eq!(Some(i), want, "pattern {pat:016b}");
+                        assert_eq!(a.pos_bits(), b.pos_bits(), "pattern {pat:016b}");
+                    }
+                    // The decoder falls back to the search here.
+                    None => assert_eq!(a.pos_bits(), 0),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn vlc_lookup_matches_the_bit_by_bit_search() {
+        let vt = vlc_tables();
+        for (which, table) in COEFF_TOKEN_TABLES.iter().enumerate() {
+            let slow = |br: &mut BitReader| {
+                match_coeff_token(br, table)
+                    .ok()
+                    .and_then(|(tc, t1)| table.iter().position(|e| e.2 == tc && e.3 == t1))
+            };
+            // Every 16-bit pattern: no coeff_token code is longer.
+            check(&vt.coeff_token[which], &slow, 0..=u16::MAX);
+            // Every code resolves through the lookup.
+            for (i, &(code, len, _, _)) in table.iter().enumerate() {
+                let data = stream((code << (16 - len as u32)) as u16, 0);
+                assert_eq!(vt.coeff_token[which].read(&mut BitReader::new(&data)), Some(i));
+            }
+        }
+        let plain: [(&[Vlc], &[&'static [(u32, u8)]]); 3] = [
+            (&vt.total_zeros, tables::TOTAL_ZEROS),
+            (&vt.total_zeros_chroma_dc, tables::TOTAL_ZEROS_CHROMA_DC),
+            (&vt.run_before, tables::RUN_BEFORE),
+        ];
+        for (fast, slow_tables) in plain {
+            assert_eq!(fast.len(), slow_tables.len());
+            for (f, &t) in fast.iter().zip(slow_tables) {
+                let slow = |br: &mut BitReader| match_vlc(br, t).ok().map(|v| v as usize);
+                // These codes are at most 11 bits long.
+                check(f, &slow, (0..=0x0fffu16).map(|p| p << 4));
+                for (i, &(code, len)) in t.iter().enumerate() {
+                    let data = stream((code << (16 - len as u32)) as u16, 0);
+                    assert_eq!(f.read(&mut BitReader::new(&data)), Some(i));
+                }
+            }
+        }
+    }
+
+    /// Multi-bit reads return what bit-by-bit reads return, including
+    /// at the end of the data.
+    #[test]
+    fn bit_reader_fast_paths_match_single_bit_reads() {
+        let mut state = 0x2545_f491u32;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state
+        };
+        for _ in 0..2000 {
+            let len = (next() % 12) as usize;
+            // Mostly small values so that short exp-golomb codes are common.
+            let data: Vec<u8> = (0..len).map(|_| (next() >> (next() % 8)) as u8).collect();
+            let start = (next() % 9) as usize;
+            let n = next() % 33;
+
+            let mut a = BitReader::new(&data);
+            let mut b = BitReader::new(&data);
+            for _ in 0..start.min(len * 8) {
+                a.bit().ok().unwrap();
+                b.bit().ok().unwrap();
+            }
+            let fast = a.bits(n).ok();
+            let mut slow = Some(0u32);
+            for _ in 0..n {
+                slow = match (slow, b.bit()) {
+                    (Some(v), Ok(bit)) => Some((v << 1) | bit),
+                    _ => None,
+                };
+            }
+            assert_eq!(fast, slow);
+
+            let mut a = BitReader::new(&data);
+            let mut b = BitReader::new(&data);
+            for _ in 0..start.min(len * 8) {
+                a.bit().ok().unwrap();
+                b.bit().ok().unwrap();
+            }
+            let fast = a.ue().ok();
+            let slow = (|| {
+                let mut zeros = 0u32;
+                while b.bit().ok()? == 0 {
+                    zeros += 1;
+                    if zeros > 31 {
+                        return None;
+                    }
+                }
+                let mut suffix = 0u64;
+                for _ in 0..zeros {
+                    suffix = (suffix << 1) | b.bit().ok()? as u64;
+                }
+                u32::try_from((1u64 << zeros) - 1 + suffix).ok()
+            })();
+            assert_eq!(fast, slow);
+            if fast.is_some() {
+                assert_eq!(a.pos_bits(), b.pos_bits());
+            }
+        }
+    }
 }

@@ -13,6 +13,8 @@
 
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::Instant;
 
 use crate::{PErr, R};
@@ -183,10 +185,45 @@ impl<'a> BitReader<'a> {
         Ok(v as u32)
     }
 
+    /// The next 32 bits without consuming them, zero-filled past the
+    /// end of the data.
+    #[inline]
+    pub fn peek32(&self) -> u32 {
+        let i = self.pos >> 3;
+        let w = match self.data.get(i..i + 8) {
+            Some(b) => u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
+            None => {
+                let mut b = [0u8; 8];
+                if i < self.data.len() {
+                    let n = self.data.len() - i;
+                    b[..n].copy_from_slice(&self.data[i..]);
+                }
+                u64::from_be_bytes(b)
+            }
+        };
+        ((w << (self.pos & 7)) >> 32) as u32
+    }
+
+    /// Consume `n` bits that the caller has checked to be available.
+    #[inline]
+    pub fn skip(&mut self, n: u32) {
+        self.pos += n as usize;
+    }
+
     pub fn bits(&mut self, n: u32) -> R<u32> {
         if n > 32 {
             return Err(invalid_bitstream("bit read width too large"));
         }
+        if n == 0 {
+            return Ok(0);
+        }
+        if n as usize <= self.bits_remaining() {
+            let v = self.peek32() >> (32 - n);
+            self.pos += n as usize;
+            return Ok(v);
+        }
+        // Not enough data: read bit by bit so the failure is reported
+        // exactly where the data ends.
         let mut v: u32 = 0;
         for _ in 0..n {
             v = (v << 1) | self.bit()?;
@@ -199,6 +236,15 @@ impl<'a> BitReader<'a> {
     }
 
     pub fn ue(&mut self) -> R<u32> {
+        // Codes of up to 31 bits that lie wholly inside the data are
+        // read from one 32-bit window; anything else takes the
+        // bit-by-bit path below, which also reports the errors.
+        let w = self.peek32();
+        let lz = w.leading_zeros();
+        if lz <= 15 && (2 * lz + 1) as usize <= self.bits_remaining() {
+            self.pos += (2 * lz + 1) as usize;
+            return Ok((w >> (31 - 2 * lz)) - 1);
+        }
         let mut leading_zeros: u32 = 0;
         loop {
             let b = self.bit()?;
@@ -1586,6 +1632,22 @@ pub fn decode(
     timescale: u32,
     deadline_ms: Option<u64>,
 ) -> Result<(String, Vec<DecodedFrame>), PErr> {
+    let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    decode_with_workers(codec, config, access_units, timescale, deadline_ms, workers)
+}
+
+/// `decode` with an explicit number of worker threads. The response does
+/// not depend on `workers` (backend contract §8): 1 decodes the request
+/// serially, more than 1 decodes the IDR-bounded parts of the request
+/// side by side (see `plan_chunks`).
+pub fn decode_with_workers(
+    codec: &str,
+    config: &Config,
+    access_units: &[AccessUnitIn],
+    timescale: u32,
+    deadline_ms: Option<u64>,
+    workers: usize,
+) -> Result<(String, Vec<DecodedFrame>), PErr> {
     let start = Instant::now();
 
     // --- 1. request validation -------------------------------------------------
@@ -1664,11 +1726,61 @@ pub fn decode(
     }
 
     // --- 4/5. decode each AU -------------------------------------------------
-    let mut frames = Vec::new();
+    let mut frames = match plan_chunks(config, access_units, &sps_map, &pps_map, workers) {
+        Some(chunks) => decode_chunks(config, access_units, &caps, &chunks, start, deadline_ms, workers)?,
+        None => {
+            let never = AtomicUsize::new(usize::MAX);
+            decode_range(
+                config,
+                access_units,
+                0..access_units.len(),
+                &caps,
+                &mut sps_map,
+                &mut pps_map,
+                start,
+                deadline_ms,
+                (&never, 0),
+            )?
+        }
+    };
+
+    let _ = timescale; // timescale only participates in request validation here
+
+    frames.sort_by(|a, b| (a.pts, a.source_index).cmp(&(b.pts, b.source_index)));
+
+    Ok((caps.backend_id.to_string(), frames))
+}
+
+// ---------------------------------------------------------------------------
+// Access unit loop, serial and in IDR-bounded chunks
+// ---------------------------------------------------------------------------
+
+/// Decode the access units `range` in order, starting from an empty
+/// reference state. `sps_map` / `pps_map` hold the parameter sets known
+/// before the first access unit of the range. `stop` is (index of the
+/// first chunk known to have failed, index of this chunk): once an
+/// earlier chunk has failed, the frames of this one are not needed and
+/// the range is abandoned.
+fn decode_range(
+    config: &Config,
+    access_units: &[AccessUnitIn],
+    range: std::ops::Range<usize>,
+    caps: &Capabilities,
+    sps_map: &mut HashMap<u32, Sps>,
+    pps_map: &mut HashMap<u32, Pps>,
+    start: Instant,
+    deadline_ms: Option<u64>,
+    stop: (&AtomicUsize, usize),
+) -> R<Vec<DecodedFrame>> {
+    let mut frames = Vec::with_capacity(range.len());
     // Reference state of this request: empty at the start, reset by IDR.
     let mut refstate = dpb::RefState::new();
 
-    for (au_index, au) in access_units.iter().enumerate() {
+    for au_index in range {
+        let au = &access_units[au_index];
+        if stop.0.load(Ordering::Relaxed) < stop.1 {
+            return Err(backend_failure("abandoned after an earlier part of the request failed"));
+        }
         if let Some(ms) = deadline_ms {
             if start.elapsed() >= std::time::Duration::from_millis(ms) {
                 return Err(timeout("decode deadline exceeded"));
@@ -1681,7 +1793,7 @@ pub fn decode(
         for nal in &nals {
             let nt = nal_type_of(nal)?;
             if nt == 7 || nt == 8 {
-                add_inband_params(nal, &mut sps_map, &mut pps_map)?;
+                add_inband_params(nal, sps_map, pps_map)?;
             }
         }
 
@@ -1716,22 +1828,176 @@ pub fn decode(
         }
 
         let frame = decode_picture(
-            &mut sps_map,
-            &mut pps_map,
+            sps_map,
+            pps_map,
             &slice_nals,
-            &caps,
+            caps,
             au_index as u32,
             au.pts,
             &mut refstate,
         )?;
         frames.push(frame);
     }
+    Ok(frames)
+}
 
-    let _ = timescale; // timescale only participates in request validation here
+/// A run of access units that starts at an IDR access unit, with the
+/// parameter sets known before its first access unit.
+struct Chunk {
+    range: std::ops::Range<usize>,
+    params: Arc<(HashMap<u32, Sps>, HashMap<u32, Pps>)>,
+}
 
-    frames.sort_by(|a, b| (a.pts, a.source_index).cmp(&(b.pts, b.source_index)));
+/// Split the request at its IDR access units (every slice NAL unit of
+/// the access unit is of type 5). An IDR picture empties the reference
+/// state and its picture order and frame_num derivations use nothing
+/// from earlier pictures (8.2.1, 8.2.5.1), so the only thing a chunk
+/// needs from the access units before it is the parameter sets they
+/// carried; those are collected here, in order.
+///
+/// Returns None when the request is to be decoded serially: one worker,
+/// fewer than two chunks, or an access unit that cannot be split or
+/// whose parameter sets do not parse. In that last case the serial loop
+/// meets the same problem at the same place and reports it, after
+/// whatever error comes before it.
+fn plan_chunks(
+    config: &Config,
+    access_units: &[AccessUnitIn],
+    sps_map: &HashMap<u32, Sps>,
+    pps_map: &HashMap<u32, Pps>,
+    workers: usize,
+) -> Option<Vec<Chunk>> {
+    if workers < 2 || access_units.len() < 2 {
+        return None;
+    }
+    let mut sps_map = sps_map.clone();
+    let mut pps_map = pps_map.clone();
+    let mut params = Arc::new((sps_map.clone(), pps_map.clone()));
+    let mut changed = false;
+    let mut chunks: Vec<Chunk> = Vec::new();
+    let mut chunk_start = 0usize;
 
-    Ok((caps.backend_id.to_string(), frames))
+    for (au_index, au) in access_units.iter().enumerate() {
+        let nals = split_nals(&au.data, config.nal_length_size).ok()?;
+        let mut any_idr = false;
+        let mut any_non_idr = false;
+        for nal in &nals {
+            match nal_type_of(nal).ok()? {
+                5 => any_idr = true,
+                1 => any_non_idr = true,
+                _ => {}
+            }
+        }
+        if au_index > 0 && any_idr && !any_non_idr {
+            chunks.push(Chunk { range: chunk_start..au_index, params: params.clone() });
+            chunk_start = au_index;
+            if changed {
+                params = Arc::new((sps_map.clone(), pps_map.clone()));
+                changed = false;
+            }
+        }
+        for nal in &nals {
+            let nt = nal_type_of(nal).ok()?;
+            if nt == 7 || nt == 8 {
+                add_inband_params(nal, &mut sps_map, &mut pps_map).ok()?;
+                changed = true;
+            }
+        }
+    }
+    chunks.push(Chunk { range: chunk_start..access_units.len(), params });
+    if chunks.len() < 2 {
+        return None;
+    }
+    Some(chunks)
+}
+
+/// Decode the chunks on up to `workers` threads and join their frames in
+/// request order. The first error in request order is the error of the
+/// request, as in the serial loop: a chunk after a failed one is not
+/// needed, a chunk before it still runs to its end.
+fn decode_chunks(
+    config: &Config,
+    access_units: &[AccessUnitIn],
+    caps: &Capabilities,
+    chunks: &[Chunk],
+    start: Instant,
+    deadline_ms: Option<u64>,
+    workers: usize,
+) -> R<Vec<DecodedFrame>> {
+    let next = AtomicUsize::new(0);
+    let first_failed = AtomicUsize::new(usize::MAX);
+    let n_workers = workers.min(chunks.len());
+
+    let run = || -> Vec<(usize, R<Vec<DecodedFrame>>)> {
+        let mut done = Vec::new();
+        loop {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            if i >= chunks.len() || first_failed.load(Ordering::Relaxed) < i {
+                break;
+            }
+            let chunk = &chunks[i];
+            let mut sps_map = chunk.params.0.clone();
+            let mut pps_map = chunk.params.1.clone();
+            let res = decode_range(
+                config,
+                access_units,
+                chunk.range.clone(),
+                caps,
+                &mut sps_map,
+                &mut pps_map,
+                start,
+                deadline_ms,
+                (&first_failed, i),
+            );
+            if res.is_err() {
+                first_failed.fetch_min(i, Ordering::Relaxed);
+            }
+            done.push((i, res));
+        }
+        done
+    };
+
+    let mut results: Vec<Option<R<Vec<DecodedFrame>>>> = Vec::new();
+    results.resize_with(chunks.len(), || None);
+    let mut spawn_failed = false;
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for _ in 1..n_workers {
+            // The same stack size as a main thread usually has, so that a
+            // worker can decode whatever the serial loop can.
+            match std::thread::Builder::new().stack_size(8 << 20).spawn_scoped(scope, &run) {
+                Ok(h) => handles.push(h),
+                Err(_) => spawn_failed = true,
+            }
+        }
+        // The calling thread works too; with no helper it decodes every chunk.
+        for (i, res) in run() {
+            results[i] = Some(res);
+        }
+        for h in handles {
+            match h.join() {
+                Ok(list) => {
+                    for (i, res) in list {
+                        results[i] = Some(res);
+                    }
+                }
+                Err(payload) => std::panic::resume_unwind(payload),
+            }
+        }
+    });
+    let _ = spawn_failed; // chunks a missing helper would have taken were decoded by the others
+
+    let mut frames = Vec::with_capacity(access_units.len());
+    for res in results {
+        match res {
+            Some(Ok(list)) => frames.extend(list),
+            Some(Err(e)) => return Err(e),
+            // Only chunks after a failed one are left undecoded, and the
+            // failed one has already returned above.
+            None => return Err(backend_failure("a part of the request was not decoded")),
+        }
+    }
+    Ok(frames)
 }
 
 // ---------------------------------------------------------------------------
@@ -2011,7 +2277,7 @@ fn decode_skip_mb(dec: &mut Decoder, mb_addr: usize) -> R<()> {
     inter::derive_motion(dec, mb_addr, &im)?;
     dec.pic.mbs[mb_addr].present = true;
     dec.prev_mb_qp_delta_nonzero = false;
-    pred::reconstruct_mb(dec, mb_addr, &pred::MbCoeffs::default())
+    pred::reconstruct_mb(dec, mb_addr, &pred::MbCoeffs::ZERO)
 }
 
 fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
@@ -2182,5 +2448,232 @@ fn crop_to_frame(
             matrix_coefficients: dec.sps.matrix_coefficients,
             full_range: dec.sps.full_range,
         },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// MSB-first bit writer for the hand-built stream below.
+    struct Bits {
+        bytes: Vec<u8>,
+        used: u32,
+    }
+
+    impl Bits {
+        fn new() -> Bits {
+            Bits { bytes: Vec::new(), used: 0 }
+        }
+        fn put(&mut self, value: u32, n: u32) {
+            for i in (0..n).rev() {
+                if self.used % 8 == 0 {
+                    self.bytes.push(0);
+                }
+                let bit = ((value >> i) & 1) as u8;
+                let last = self.bytes.len() - 1;
+                self.bytes[last] |= bit << (7 - self.used % 8);
+                self.used += 1;
+            }
+        }
+        fn ue(&mut self, v: u32) {
+            let code = v + 1;
+            let len = 32 - code.leading_zeros();
+            self.put(0, len - 1);
+            self.put(code, len);
+        }
+        fn align(&mut self) {
+            while self.used % 8 != 0 {
+                self.put(0, 1);
+            }
+        }
+        fn trailing(&mut self) {
+            self.put(1, 1);
+            self.align();
+        }
+    }
+
+    /// NAL unit from a header byte and an RBSP, with emulation prevention.
+    fn nal(header: u8, rbsp: &[u8]) -> Vec<u8> {
+        let mut out = vec![header];
+        let mut zeros = 0;
+        for &b in rbsp {
+            if zeros >= 2 && b <= 3 {
+                out.push(3);
+                zeros = 0;
+            }
+            out.push(b);
+            zeros = if b == 0 { zeros + 1 } else { 0 };
+        }
+        out
+    }
+
+    /// Baseline profile, one macroblock (16x16), picture order count type 2.
+    fn tiny_sps() -> Vec<u8> {
+        let mut b = Bits::new();
+        b.put(66, 8); // profile_idc
+        b.put(0b1100_0000, 8); // constraint_set0_flag, constraint_set1_flag
+        b.put(10, 8); // level_idc
+        b.ue(0); // seq_parameter_set_id
+        b.ue(0); // log2_max_frame_num_minus4
+        b.ue(2); // pic_order_cnt_type
+        b.ue(1); // max_num_ref_frames
+        b.put(0, 1); // gaps_in_frame_num_value_allowed_flag
+        b.ue(0); // pic_width_in_mbs_minus1
+        b.ue(0); // pic_height_in_map_units_minus1
+        b.put(1, 1); // frame_mbs_only_flag
+        b.put(1, 1); // direct_8x8_inference_flag
+        b.put(0, 1); // frame_cropping_flag
+        b.put(0, 1); // vui_parameters_present_flag
+        b.trailing();
+        nal(0x67, &b.bytes)
+    }
+
+    fn tiny_pps() -> Vec<u8> {
+        let mut b = Bits::new();
+        b.ue(0); // pic_parameter_set_id
+        b.ue(0); // seq_parameter_set_id
+        b.put(0, 1); // entropy_coding_mode_flag
+        b.put(0, 1); // bottom_field_pic_order_in_frame_present_flag
+        b.ue(0); // num_slice_groups_minus1
+        b.ue(0); // num_ref_idx_l0_default_active_minus1
+        b.ue(0); // num_ref_idx_l1_default_active_minus1
+        b.put(0, 1); // weighted_pred_flag
+        b.put(0, 2); // weighted_bipred_idc
+        b.ue(0); // pic_init_qp_minus26 (se: 0)
+        b.ue(0); // pic_init_qs_minus26 (se: 0)
+        b.ue(0); // chroma_qp_index_offset (se: 0)
+        b.put(0, 1); // deblocking_filter_control_present_flag
+        b.put(0, 1); // constrained_intra_pred_flag
+        b.put(0, 1); // redundant_pic_cnt_present_flag
+        b.trailing();
+        nal(0x68, &b.bytes)
+    }
+
+    /// Sample `i` of the I_PCM macroblock of picture `picture`: never 0,
+    /// different from picture to picture.
+    fn pcm_sample(picture: usize, i: usize) -> u8 {
+        (1 + (picture * 37 + i * 11) % 251) as u8
+    }
+
+    /// One access unit: an IDR picture made of a single I_PCM macroblock.
+    fn idr_access_unit(picture: usize) -> AccessUnitIn {
+        let mut b = Bits::new();
+        b.ue(0); // first_mb_in_slice
+        b.ue(7); // slice_type: I
+        b.ue(0); // pic_parameter_set_id
+        b.put(0, 4); // frame_num
+        b.ue(picture as u32 % 16); // idr_pic_id
+        b.put(0, 1); // no_output_of_prior_pics_flag
+        b.put(0, 1); // long_term_reference_flag
+        b.ue(0); // slice_qp_delta (se: 0)
+        b.ue(25); // mb_type: I_PCM
+        b.align(); // pcm_alignment_zero_bit
+        for i in 0..384 {
+            b.put(pcm_sample(picture, i) as u32, 8);
+        }
+        b.trailing();
+        let slice = nal(0x65, &b.bytes);
+        let mut data = (slice.len() as u32).to_be_bytes().to_vec();
+        data.extend_from_slice(&slice);
+        AccessUnitIn { data, pts: picture as i64 * 100, dts: picture as i64 * 100 }
+    }
+
+    fn tiny_request(pictures: usize) -> (Config, Vec<AccessUnitIn>) {
+        let config = Config { sps: vec![tiny_sps()], pps: vec![tiny_pps()], nal_length_size: 4 };
+        (config, (0..pictures).map(idr_access_unit).collect())
+    }
+
+    /// The response in a comparable form: frames as tuples, an error as its three fields.
+    type Answer = Result<Vec<(u32, i64, bool, u32, u32, Vec<(Vec<u8>, u32)>)>, (String, String, String)>;
+
+    fn answer(config: &Config, aus: &[AccessUnitIn], workers: usize) -> Answer {
+        match decode_with_workers("h264", config, aus, 90000, None, workers) {
+            Ok((_, frames)) => Ok(frames
+                .into_iter()
+                .map(|f| {
+                    let planes = f.planes.iter().map(|p| (p.data.clone(), p.stride)).collect();
+                    (f.source_index, f.pts, f.random_access, f.width, f.height, planes)
+                })
+                .collect()),
+            Err(e) => Err((e.category, e.code, e.message)),
+        }
+    }
+
+    /// An access unit with no slice NAL unit (a lone SEI): refused by the backend.
+    fn no_slice_access_unit(picture: usize) -> AccessUnitIn {
+        let sei = [0x06u8, 0x05, 0x01, 0x00, 0x80];
+        let mut data = (sei.len() as u32).to_be_bytes().to_vec();
+        data.extend_from_slice(&sei);
+        AccessUnitIn { data, pts: picture as i64 * 100, dts: picture as i64 * 100 }
+    }
+
+    #[test]
+    fn request_with_several_idr_pictures_is_split_at_each_of_them() {
+        let (config, aus) = tiny_request(9);
+        let mut sps_map = HashMap::new();
+        let mut pps_map = HashMap::new();
+        for s in &config.sps {
+            add_inband_params(s, &mut sps_map, &mut pps_map).ok().unwrap();
+        }
+        for p in &config.pps {
+            add_inband_params(p, &mut sps_map, &mut pps_map).ok().unwrap();
+        }
+        assert!(plan_chunks(&config, &aus, &sps_map, &pps_map, 1).is_none());
+        assert!(plan_chunks(&config, &aus[..1], &sps_map, &pps_map, 4).is_none());
+        let chunks = plan_chunks(&config, &aus, &sps_map, &pps_map, 4).unwrap();
+        let ranges: Vec<_> = chunks.iter().map(|c| c.range.clone()).collect();
+        assert_eq!(ranges, (0..9).map(|i| i..i + 1).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn parallel_decode_returns_the_frames_of_the_serial_decode() {
+        let (config, aus) = tiny_request(13);
+        let serial = answer(&config, &aus, 1);
+        let frames = serial.as_ref().ok().expect("the hand-built stream decodes");
+        assert_eq!(frames.len(), 13);
+        for (picture, f) in frames.iter().enumerate() {
+            // The stream really carries what the test thinks it carries.
+            assert_eq!((f.0, f.1, f.2, f.3, f.4), (picture as u32, picture as i64 * 100, true, 16, 16));
+            let luma = &f.5[0];
+            for y in 0..16 {
+                for x in 0..16 {
+                    assert_eq!(luma.0[y * luma.1 as usize + x], pcm_sample(picture, y * 16 + x));
+                }
+            }
+        }
+        for workers in [2, 3, 4, 7, 13, 64] {
+            assert!(answer(&config, &aus, workers) == serial, "workers = {}", workers);
+        }
+    }
+
+    #[test]
+    fn parallel_decode_reports_the_error_of_the_serial_decode() {
+        for damaged in [vec![7usize], vec![3, 9], vec![12], vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]] {
+            let (config, mut aus) = tiny_request(13);
+            for &i in &damaged {
+                aus[i] = no_slice_access_unit(i);
+            }
+            let serial = answer(&config, &aus, 1);
+            assert_eq!(
+                serial.as_ref().err().map(|e| (e.0.as_str(), e.1.as_str())),
+                Some(("corrupt_file", "invalid_bitstream"))
+            );
+            for workers in [2, 3, 4, 13] {
+                assert!(answer(&config, &aus, workers) == serial, "damaged = {:?}, workers = {}", damaged, workers);
+            }
+        }
+        // A request that does not start at an IDR picture, followed by IDR pictures.
+        let (config, mut aus) = tiny_request(6);
+        aus[0].data[4] = 0x41; // nal_unit_type 1
+        let serial = answer(&config, &aus, 1);
+        assert_eq!(serial.as_ref().err().map(|e| e.1.as_str()), Some("non_idr_start_not_supported"));
+        for workers in [2, 5] {
+            assert!(answer(&config, &aus, workers) == serial, "workers = {}", workers);
+        }
     }
 }
