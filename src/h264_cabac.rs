@@ -65,9 +65,17 @@ fn clip3(lo: i32, hi: i32, v: i32) -> i32 {
 // ---------------------------------------------------------------------
 pub struct CabacEngine<'a> {
     data: &'a [u8],
-    bit_pos: usize,
+    /// Index of the next byte of `data` that has not been loaded yet.
+    byte_pos: usize,
     range: u32,
-    offset: u32,
+    /// codIOffset followed by `avail` bits read ahead of it:
+    /// `low == (codIOffset << avail) | read-ahead bits`. Comparing `low`
+    /// with `range << avail` is the same as comparing codIOffset with
+    /// codIRange, and a renormalisation by n bits only lowers `avail`.
+    /// codIOffset is kept to 32 bits (see `wrap`), which only matters for
+    /// a damaged stream that leaves codIOffset above codIRange.
+    low: u64,
+    avail: u32,
     state: [u8; 460],
     mps: [u8; 460],
     pending_terminate: bool,
@@ -100,41 +108,161 @@ impl<'a> CabacEngine<'a> {
         }
         let mut eng = CabacEngine {
             data,
-            bit_pos: byte_pos * 8,
+            byte_pos,
             range: 510,
-            offset: 0,
+            low: 0,
+            avail: 0,
             state,
             mps,
             pending_terminate: false,
         };
-        for _ in 0..9 {
-            let b = eng.next_bit();
-            eng.offset = (eng.offset << 1) | b;
-        }
+        eng.start(byte_pos);
         Ok(eng)
     }
 
     pub fn reinit_after_pcm(&mut self, data: &'a [u8], byte_pos: usize) -> R<()> {
         self.data = data;
-        self.bit_pos = byte_pos * 8;
-        self.range = 510;
-        self.offset = 0;
-        for _ in 0..9 {
-            let b = self.next_bit();
-            self.offset = (self.offset << 1) | b;
-        }
+        self.start(byte_pos);
         self.pending_terminate = true;
         Ok(())
+    }
+
+    /// 9.3.1.2: codIRange = 510 and codIOffset = the next 9 bits.
+    fn start(&mut self, byte_pos: usize) {
+        self.byte_pos = byte_pos;
+        self.range = 510;
+        self.low = 0;
+        self.avail = 0;
+        self.refill();
+        self.avail -= 9;
+    }
+
+    /// Position, in bits from the start of `data`, of the next bit the
+    /// arithmetic decoder has not consumed.
+    fn bit_pos(&self) -> usize {
+        self.byte_pos * 8 - self.avail as usize
+    }
+
+    /// Load two more bytes below the bits already held. Bytes past the
+    /// end of the data read as zero.
+    #[inline(always)]
+    fn refill(&mut self) {
+        let p = self.byte_pos;
+        let two = if p + 1 < self.data.len() {
+            ((self.data[p] as u64) << 8) | self.data[p + 1] as u64
+        } else if p < self.data.len() {
+            (self.data[p] as u64) << 8
+        } else {
+            0
+        };
+        self.low = (self.low << 16) | two;
+        self.avail += 16;
+        self.byte_pos = p + 2;
+    }
+
+    /// Keep codIOffset to 32 bits after it has been shifted, as a 32-bit
+    /// register would.
+    #[inline(always)]
+    fn wrap(&mut self) {
+        self.low &= u64::MAX >> (32 - self.avail);
+    }
+
+    #[inline(always)]
+    fn decode_bin(&mut self, ctx: usize) -> u32 {
+        if self.avail < 16 {
+            self.refill();
+        }
+        let q = ((self.range >> 6) & 3) as usize;
+        let st = self.state[ctx] as usize;
+        let lps = RANGE_TAB_LPS[st][q] as u32;
+        self.range -= lps;
+        let scaled = (self.range as u64) << self.avail;
+        let bin: u32;
+        if self.low >= scaled {
+            bin = (1 - self.mps[ctx]) as u32;
+            self.low -= scaled;
+            self.range = lps;
+            if st == 0 {
+                self.mps[ctx] = 1 - self.mps[ctx];
+            }
+            self.state[ctx] = TRANS_IDX_LPS[st];
+        } else {
+            bin = self.mps[ctx] as u32;
+            self.state[ctx] = TRANS_IDX_MPS[st];
+        }
+        if self.range < 0x100 {
+            // RenormD: shift until codIRange is at least 256.
+            let n = self.range.leading_zeros() - 23;
+            self.range <<= n;
+            self.avail -= n;
+            self.wrap();
+        }
+        bin
+    }
+
+    #[inline(always)]
+    fn decode_bypass(&mut self) -> u32 {
+        if self.avail < 16 {
+            self.refill();
+        }
+        self.avail -= 1;
+        self.wrap();
+        let scaled = (self.range as u64) << self.avail;
+        if self.low >= scaled {
+            self.low -= scaled;
+            1
+        } else {
+            0
+        }
+    }
+
+    fn decode_terminate(&mut self) -> u32 {
+        if self.avail < 16 {
+            self.refill();
+        }
+        self.range -= 2;
+        if self.low >= (self.range as u64) << self.avail {
+            1
+        } else {
+            if self.range < 0x100 {
+                let n = self.range.leading_zeros() - 23;
+                self.range <<= n;
+                self.avail -= n;
+                self.wrap();
+            }
+            0
+        }
+    }
+}
+
+/// The arithmetic decoder written out one bit at a time, exactly as in
+/// 9.3.3.2. The engine above must produce the same bins and consume the
+/// same number of bits.
+#[cfg(test)]
+struct BitSerialEngine<'a> {
+    data: &'a [u8],
+    bit_pos: usize,
+    range: u32,
+    offset: u32,
+    state: [u8; 460],
+    mps: [u8; 460],
+}
+
+#[cfg(test)]
+impl<'a> BitSerialEngine<'a> {
+    fn new(data: &'a [u8], byte_pos: usize, state: [u8; 460], mps: [u8; 460]) -> Self {
+        let mut e = BitSerialEngine { data, bit_pos: byte_pos * 8, range: 510, offset: 0, state, mps };
+        for _ in 0..9 {
+            let b = e.next_bit();
+            e.offset = (e.offset << 1) | b;
+        }
+        e
     }
 
     fn next_bit(&mut self) -> u32 {
         let byte = self.bit_pos / 8;
         let bit = 7 - (self.bit_pos % 8);
-        let b = if byte < self.data.len() {
-            (self.data[byte] >> bit) & 1
-        } else {
-            0
-        };
+        let b = if byte < self.data.len() { (self.data[byte] >> bit) & 1 } else { 0 };
         self.bit_pos += 1;
         b as u32
     }
@@ -246,7 +374,8 @@ fn decode_coeff_abs_level_minus1(
 
 struct ResidualResult {
     coded: bool,
-    coeffs: Vec<i32>,
+    /// Levels by scan position; positions past the block's size stay 0.
+    coeffs: [i32; 64],
     total: u8,
 }
 
@@ -261,16 +390,18 @@ fn residual_block(
     cbf_inc: Option<usize>,
     max_num_coeff: usize,
 ) -> R<ResidualResult> {
+    let mut coeffs = [0i32; 64];
     if let Some(inc) = cbf_inc {
         let cbf = eng.decode_bin(CBF_BASE[cat] + inc);
         if cbf == 0 {
-            return Ok(ResidualResult { coded: false, coeffs: vec![0; max_num_coeff], total: 0 });
+            return Ok(ResidualResult { coded: false, coeffs, total: 0 });
         }
     }
     let sig_base = SIG_BASE[cat];
     let last_base = LAST_BASE[cat];
     let abs_base = ABS_BASE[cat];
-    let mut sig = vec![false; max_num_coeff];
+    // Bit p of `sig` is set when scan position p holds a level.
+    let mut sig = 0u64;
     let mut last_pos = max_num_coeff - 1;
     let mut found_last = false;
     let num_positions = if max_num_coeff > 0 { max_num_coeff - 1 } else { 0 };
@@ -288,7 +419,7 @@ fn residual_block(
         };
         let s = eng.decode_bin(sig_base + inc);
         if s == 1 {
-            sig[i] = true;
+            sig |= 1u64 << i;
             let l = eng.decode_bin(last_base + linc);
             if l == 1 {
                 last_pos = i;
@@ -299,17 +430,19 @@ fn residual_block(
         i += 1;
     }
     if !found_last {
-        sig[max_num_coeff - 1] = true;
+        sig |= 1u64 << (max_num_coeff - 1);
         last_pos = max_num_coeff - 1;
     }
-    let positions: Vec<usize> = (0..=last_pos).filter(|&p| sig[p]).collect();
-    let total = positions.len() as u8;
-    let mut coeffs = vec![0i32; max_num_coeff];
+    let _ = last_pos;
+    let total = sig.count_ones() as u8;
     let mut n_eq1 = 0i32;
     let mut n_gt1 = 0i32;
     // coeff_abs_level_minus1 ctxInc cap: 3 for chroma DC, else 4.
     let gt1_cap = if cat == 3 { 3 } else { 4 };
-    for &p in positions.iter().rev() {
+    // Levels are coded from the last significant position down.
+    while sig != 0 {
+        let p = 63 - sig.leading_zeros() as usize;
+        sig &= !(1u64 << p);
         let lvl = decode_coeff_abs_level_minus1(eng, abs_base, gt1_cap, &mut n_eq1, &mut n_gt1);
         let sign = eng.decode_bypass();
         let val = lvl + 1;
@@ -700,7 +833,7 @@ pub fn decode_mb_cabac<'a>(
 
     if let MbTypeI::Pcm = mbt {
         // align to byte boundary
-        let pcm_start = (eng.bit_pos + 7) / 8;
+        let pcm_start = (eng.bit_pos() + 7) / 8;
         let data = eng.data;
         if pcm_start + 384 > data.len() {
             return Err(corrupt("invalid_bitstream", "truncated PCM data"));
@@ -1138,4 +1271,72 @@ pub fn decode_mb_cabac<'a>(
     let _ = eng.decode_terminate();
 
     Ok((coeffs, None))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn next(seed: &mut u64) -> u64 {
+        *seed ^= *seed << 13;
+        *seed ^= *seed >> 7;
+        *seed ^= *seed << 17;
+        *seed
+    }
+
+    /// The engine that reads bits ahead returns the same bins, leaves the
+    /// same context states and consumes the same number of bits as the
+    /// bit-by-bit decoder of 9.3.3.2, for any mix of decisions, bypass
+    /// bins and terminate bins, also past the end of the data and after a
+    /// terminate bin of 1.
+    #[test]
+    fn engine_matches_the_bit_serial_decoder() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        for round in 0..400 {
+            let len = (next(&mut seed) % 600) as usize;
+            let mut data = vec![0u8; len];
+            for b in data.iter_mut() {
+                // Rounds alternate between random bytes and bytes that are
+                // mostly zero or mostly one, which reach long runs of
+                // most-probable bins and long bypass prefixes.
+                *b = match round % 4 {
+                    0 | 1 => next(&mut seed) as u8,
+                    2 => if next(&mut seed) % 8 == 0 { next(&mut seed) as u8 } else { 0x00 },
+                    _ => if next(&mut seed) % 8 == 0 { next(&mut seed) as u8 } else { 0xFF },
+                };
+            }
+            let start = if len == 0 { 0 } else { (next(&mut seed) as usize) % len.min(4) };
+            let qp = (next(&mut seed) % 52) as i32;
+            let kind = match round % 3 { 0 => SliceKind::I, 1 => SliceKind::P, _ => SliceKind::B };
+            let mut fast = CabacEngine::new(&data, start, qp, kind, (round % 3) as u32).ok().unwrap();
+            let mut slow = BitSerialEngine::new(&data, start, fast.state, fast.mps);
+            assert_eq!(fast.bit_pos(), slow.bit_pos);
+            let steps = len * 12 + 200;
+            for step in 0..steps {
+                let r = next(&mut seed);
+                let (a, b) = match r % 16 {
+                    0..=10 => {
+                        let ctx = ((r >> 8) % 460) as usize;
+                        (fast.decode_bin(ctx), slow.decode_bin(ctx))
+                    }
+                    11..=14 => (fast.decode_bypass(), slow.decode_bypass()),
+                    _ => (fast.decode_terminate(), slow.decode_terminate()),
+                };
+                assert_eq!(a, b, "bin differs in round {round} step {step}");
+                assert_eq!(fast.bit_pos(), slow.bit_pos, "position differs in round {round} step {step}");
+                assert_eq!(fast.range, slow.range);
+                assert_eq!((fast.low >> fast.avail) as u32, slow.offset, "offset differs in round {round} step {step}");
+            }
+            assert!(fast.state == slow.state && fast.mps == slow.mps);
+            // Restarting after I_PCM samples behaves like a fresh start.
+            let at = (next(&mut seed) as usize) % (len + 3);
+            fast.reinit_after_pcm(&data, at).ok().unwrap();
+            let mut slow2 = BitSerialEngine::new(&data, at, fast.state, fast.mps);
+            for _ in 0..64 {
+                let ctx = (next(&mut seed) % 460) as usize;
+                assert_eq!(fast.decode_bin(ctx), slow2.decode_bin(ctx));
+                assert_eq!(fast.bit_pos(), slow2.bit_pos);
+            }
+        }
+    }
 }
