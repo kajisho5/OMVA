@@ -3,7 +3,7 @@
 | Item | Content |
 |---|---|
 | Document name | OMVA black Contract Specification |
-| Version | 0.1-draft (2026-12-18) |
+| Version | 0.2-draft (2026-12-18) |
 | Status | **Draft, unpublished**. The third component of Stage 3 (Measure and Adjust) of the Overall Design, and the first component that consumes multi-frame decoding. It stands on the backend contract specification (video-decode-backend-spec) 0.3 |
 | Reference implementation | `src/black.rs` (Rust, no external crates) |
 | Primary standard references | ISO/IEC 14496-12 (ISO BMFF), ISO/IEC 14496-15 (avcC and the NAL length format), ITU-T H.264 / ISO/IEC 14496-10 (decoding is delegated to the backend contract specification) |
@@ -68,7 +68,7 @@ Processing must be performed in the following order, and the first failure deter
 
 ### 2.5 Determinism
 
-- For the same input bytes and the same arguments, the report must be byte-identical. black must not read the clock, locale, environment or thread count for anything that affects the report
+- For the same input bytes and the same arguments, the report must be byte-identical. black must not read the clock, locale, environment or thread count for anything that affects the report. The number of worker threads (§4.3) decides only how the work is scheduled: the report, and the error returned on failure, must be the same for any number of them
 
 ### 2.6 Telemetry
 
@@ -111,14 +111,24 @@ Processing must be performed in the following order, and the first failure deter
 - **Request start**: sample 0 is a request start. A later sample is a request start if and only if it contains a NAL unit whose nal_unit_type is 5. This is judged by walking the sample from its first byte as length-prefixed NAL units (the NAL length size of the configuration record): the walk stops at the end of the sample, at a length of 0, or at a length that extends beyond the sample; only NAL units seen before the walk stops are considered
 - A request is a request start together with all following samples up to (not including) the next request start
 - black does not judge whether a sample is a valid IDR access unit; that is the backend's job. If sample 0 is not an IDR access unit, the backend's `unsupported_format / non_idr_start_not_supported` is returned
-- The memory used at one time is that of one request. An input with a long interval between IDR access units needs correspondingly more memory (§11 open issue 1)
+- The memory used at one time is that of the requests being processed at that time: one request with one worker thread, and otherwise up to as many requests as there are worker threads (§4.3). An input with a long interval between IDR access units needs correspondingly more memory (§11 open issue 1)
 
 ### 4.2 Request and Response
 
 - Each request is passed as { codec: `h264`, config: the configuration record, access_units: { data: the sample bytes, pts: raw_pts_i, dts: dts_i } for each sample of the request, timescale }. No deadline is set
-- An error returned by the backend must be returned unaltered (category, code). Requests are processed in order and the first error ends processing
+- An error returned by the backend must be returned unaltered (category, code)
+- **Order of errors**: the outcome must be the one obtained by processing the requests one after another in sample order, checking the frames of each response in the order the backend returned them (the two provisions below), and ending at the first error. This holds also when requests are processed side by side (§4.3): the error of a later request is never returned in place of the error of an earlier one
 - The response must contain exactly one frame for each access unit of the request, each source_index appearing once, and each frame must satisfy width >= 1, height >= 1, and for its Y plane stride >= width and length >= stride × height. A response that does not is `verification_failed / mismatch`
 - **width, height and full_range must be identical for all frames of the track.** If they are not, it is `unsupported_format / unsupported_format`. W and H below are this width and height
+
+### 4.3 Worker Threads
+
+- The requests are independent of one another (each starts at an IDR access unit and carries the configuration record), so black may process several of them at the same time on worker threads. Processing a request is: building it, passing it to the backend, checking the response (§4.2), and counting the black pixels of its pictures (the two counts of §7)
+- The number of worker threads is the parallelism the operating system reports as available to the process (1 if it cannot be read). There is no option to set it in this version
+- Each request is decoded on the one thread that processes it; the backend is asked not to use worker threads of its own for it
+- When there are fewer requests than worker threads, the remaining threads count the pictures of a request side by side
+- A request after one that has failed need not be processed. A worker thread that cannot be started is not an error: the other threads do its work
+- None of this may change the report or the error returned (§2.5, §4.2)
 
 ## 5. Definition of Detection
 
@@ -274,3 +284,4 @@ Measured with ffmpeg 6.1.1 (`blackdetect`), the version available where this spe
 ## Change History
 
 - 0.1-draft (2026-12-18): first version
+- 0.2-draft (2026-12-18): requests are processed on worker threads (§4.3 added; §2.5, §4.1 and §4.2 state that the report and the error returned do not depend on the number of threads, and that memory is that of up to as many requests as there are worker threads). The definition of detection, the report and the error conditions are unchanged
