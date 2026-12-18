@@ -85,6 +85,7 @@ of the same documents are kept under [docs/ja/](docs/ja/).
 - [Loudness component specification](docs/loudness-spec.md)
 - [Silence component specification](docs/silence-spec.md)
 - [Black frame detection component specification](docs/black-spec.md)
+- [Stage 3 seeded-defect probe: method and recorded detection rates](docs/stage3-detection-probe.md)
 - [Probe component specification](docs/probe-spec.md)
 - [Video decode backend contract specification](docs/video-decode-backend-spec.md)
 - [Frame extraction component specification](docs/frame-extract-spec.md)
