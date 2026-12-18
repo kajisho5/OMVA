@@ -1,6 +1,6 @@
 # OMVA Roadmap (Fable)
 
-Created on 2026-12-05 by claude-fable-5; updated 2026-12-09; updated 2026-12-18 for inter-frame decoding in the H.264 backend, and again for the black component. Basis: the OMVA overall design v0.3 (video-editing-engine-overall-design.md) and the state of progress as of 2026-12-09.
+Created on 2026-12-05 by claude-fable-5; updated 2026-12-09; updated 2026-12-18 for inter-frame decoding in the H.264 backend, again for the black component, and again for the Stage 3 seeded-defect probe. Basis: the OMVA overall design v0.3 (video-editing-engine-overall-design.md) and the state of progress as of 2026-12-09.
 
 # OMVA Roadmap
 
@@ -187,7 +187,7 @@ flowchart TD
 - **Dependencies**: Foundation decoding (satisfied; loudness and silence operate on PCM WAV input, consistent with decode's WAV output; black uses the in-house H.264 backend)
 - **Completion conditions**:
   - Measured values pass cross-checking against expected values derived from primary standards (during the transition period, ffmpeg's equivalent functions are also used as differential detectors, but they are not treated as the reference for correct results) — achieved for loudness (v0.1) and silence (v0.1); for black (v0.1) the definition is the specification's own (aligned with ffmpeg `blackdetect` defaults), and the reports agree with an independent computation on the pictures ffmpeg decodes (22 acceptance cases)
-  - With seeded-defect probing (source material with planted defects), measure and record the detection rate for the planted anomalies
+  - With seeded-defect probing (source material with planted defects), measure and record the detection rate for the planted anomalies — **measured and recorded on 2026-12-18** for loudness, silence and black ([stage3-detection-probe.md](stage3-detection-probe.md), probe `tests/detection/run_probe.py`). Every plant inside the definitions was reported (silence 108 of 108 and black 88 of 88 with exact boundaries, loudness 80 of 80 under the probe's declared rule) and nothing unplanted was reported. Plants that the default parameters exclude are reported at 0% with the defaults and at 100% with the adjusted parameter. The material is synthetic and the number of trials per class is 8 to 20 (limits in §10 of that document). One finding is open: loudness reads about 0.04 LU lower than the closed form of BS.1770-5 (§9.3 of that document; not fixed)
   - This stage's measurement components are incorporated into the first layer of cross-cutting verification (self-verification) and can be called from the exit verification of other stages
 - **Axes on which it becomes better than ffmpeg**: Placing the basis for measurement in the text of primary standards (independence of semantics), reusability for verification, structured measurement reports
 
