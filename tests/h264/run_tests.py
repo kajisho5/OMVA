@@ -6,6 +6,13 @@ whole sequence of access units to the backend in one request (through the
 harness in examples/h264_bundle_decode.rs) and compares every returned
 frame byte for byte with ffmpeg's own decode of the same stream.
 
+The coding tools libx264 never emits (picture order count type 1, long-term
+references, memory management control operations, explicit weighted
+bi-prediction, direct_8x8_inference_flag = 0, disable_deblocking_filter_idc
+= 2) come from hand-built streams written by synth.py; ffmpeg must decode
+those without a single warning before they are used. synth.py also supplies
+sequences the backend must refuse, checked against the expected error.
+
 A case also names the coding tools it is there for (NEEDS below). Before the
 comparison the runner checks that the generated stream really contains
 them: header-level tools by parsing the parameter sets and slice headers,
@@ -36,8 +43,15 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.dont_write_bytecode = True  # keep the test directory free of __pycache__
 sys.path.insert(0, HERE)
 import bits  # noqa: E402
+import synth  # noqa: E402
 ROOT = os.path.dirname(os.path.dirname(HERE))
 HARNESS = os.path.join(ROOT, "target", "release", "examples", "h264_bundle_decode")
+
+# The reference decode runs on one thread. With frame threads ffmpeg's output
+# for pictures whose slices differ in direct prediction mode or reference lists
+# depends on the thread count (observed with ffmpeg 6.1.1 on the hand-built
+# streams), so a threaded decode is not a stable reference.
+REFERENCE_THREADS = ["-threads", "1"]
 
 
 class SetupError(Exception):
@@ -481,7 +495,7 @@ def make_fixture(work, name, source, size, frames, profile, params):
     must(["ffmpeg", "-v", "error", "-y", "-i", mp4, "-c", "copy", "-bsf:v", "h264_mp4toannexb", "-f", "h264", h264],
          "annex b extraction")
     ref = os.path.join(work, name + ".ref.yuv")
-    must(["ffmpeg", "-v", "error", "-y", "-f", "h264", "-i", h264, "-fps_mode", "passthrough",
+    must(["ffmpeg", "-v", "error", "-y"] + REFERENCE_THREADS + ["-f", "h264", "-i", h264, "-fps_mode", "passthrough",
           "-f", "rawvideo", "-pix_fmt", "yuv420p", ref], "reference decode")
     with open(h264, "rb") as f:
         nals = split_annexb(f.read())
@@ -534,6 +548,43 @@ def run_case(work, case):
     return problem, unchecked
 
 
+def run_synth_case(work, name):
+    """A stream written by synth.py: ffmpeg must decode it without complaint, then the backend must match."""
+    builder, needs = synth.SCENARIOS[name]
+    s = builder()
+    sps, pps, aus, times, annexb = s.build()
+    size = (s.mb_w * 16, s.mb_h * 16)
+    h264 = os.path.join(work, name + ".h264")
+    with open(h264, "wb") as f:
+        f.write(annexb)
+    ref = os.path.join(work, name + ".ref.yuv")
+    r = must(["ffmpeg", "-v", "warning", "-y"] + REFERENCE_THREADS + ["-f", "h264", "-i", h264, "-fps_mode",
+              "passthrough", "-f", "rawvideo", "-pix_fmt", "yuv420p", ref], "reference decode")
+    said = r.stderr.decode("utf-8", "replace").strip()
+    if said:
+        raise SetupError("%s: ffmpeg does not accept the hand-built stream cleanly:\n%s" % (name, said[-1500:]))
+    missing, unchecked = missing_features(h264, split_annexb(annexb), needs)
+    if missing:
+        return "the generated stream does not contain: %s" % " ".join(missing), unchecked
+    bundle = os.path.join(work, name + ".bundle")
+    write_bundle(bundle, [sps], [pps], aus, times, 12800)
+    return decode_and_compare(work, name, bundle, ref, size, len(aus)), unchecked
+
+
+def run_error_case(work, name):
+    """A sequence the backend must refuse with a given error category and code."""
+    builder, expected = synth.ERROR_SCENARIOS[name]
+    sps, pps, aus, times = builder()
+    bundle = os.path.join(work, name + ".bundle")
+    write_bundle(bundle, [sps], [pps], aus, times, 12800)
+    r = run([HARNESS, bundle, os.path.join(work, name + ".out.yuv")])
+    text = r.stdout.decode("utf-8", "replace").strip()
+    last = text.splitlines()[-1] if text else ""
+    if r.returncode == 1 and last.startswith("error " + expected + " "):
+        return None, []
+    return "expected 'error %s', got exit status %d and '%s'" % (expected, r.returncode, last[:200]), []
+
+
 def decode_and_compare(work, name, bundle, ref, size, frames):
     out = os.path.join(work, name + ".out.yuv")
     r = run([HARNESS, bundle, out])
@@ -573,12 +624,17 @@ def main():
     work = tempfile.mkdtemp(prefix="omva-h264-")
     passed, failed, unchecked_cases = 0, 0, 0
     try:
-        for case in CASES:
+        for case in CASES + [(name,) for name in list(synth.SCENARIOS) + list(synth.ERROR_SCENARIOS)]:
             if args.k not in case[0]:
                 continue
             try:
-                problem, unchecked = run_case(work, case)
-            except SetupError as e:
+                if case[0] in synth.ERROR_SCENARIOS:
+                    problem, unchecked = run_error_case(work, case[0])
+                elif case[0] in synth.SCENARIOS:
+                    problem, unchecked = run_synth_case(work, case[0])
+                else:
+                    problem, unchecked = run_case(work, case)
+            except (SetupError, synth.SynthError) as e:
                 print("cannot run case %s: %s" % (case[0], e))
                 return 2
             note = ""
