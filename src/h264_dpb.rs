@@ -7,23 +7,13 @@
 // picture resets it, and nothing is ever synthesised: a picture that a
 // slice names but the state does not hold is an invalid bitstream.
 
-use std::rc::Rc;
+use std::sync::Arc;
 
-use crate::h264::{Mmco, RefListMod, SliceHeader, SliceKind, Sps};
+use crate::h264::{MbInfo, Mmco, RefListMod, SliceHeader, SliceKind, Sps};
 use crate::{corrupt, io_err, PErr, R};
 
 fn bad(msg: &str) -> PErr {
     corrupt("invalid_bitstream", msg)
-}
-
-/// Motion data of one macroblock of a stored reference picture, kept for
-/// direct prediction in later B slices (8.4.1.2).
-#[derive(Clone)]
-pub struct ColMb {
-    pub intra: bool,
-    pub mv: [[[i16; 2]; 16]; 2],
-    pub ref_idx: [[i8; 4]; 2],
-    pub ref_id: [[i32; 4]; 2],
 }
 
 /// A decoded (deblocked) picture held as a reference. Planes cover the
@@ -38,20 +28,23 @@ pub struct RefPic {
     pub luma: Vec<u8>,
     pub cb: Vec<u8>,
     pub cr: Vec<u8>,
-    pub motion: Vec<ColMb>,
+    /// Per-macroblock data of the picture as decoded; later B slices read
+    /// its motion for direct prediction (8.4.1.2).
+    pub mbs: Vec<MbInfo>,
 }
 
 /// One entry of a reference picture list.
 #[derive(Clone)]
 pub struct RefSlot {
-    pub pic: Rc<RefPic>,
+    pub pic: Arc<RefPic>,
     pub long_term: bool,
     /// PicNum for a short-term entry, LongTermPicNum for a long-term one.
     pub num: i64,
 }
 
+#[derive(Clone)]
 struct Entry {
-    pic: Rc<RefPic>,
+    pic: Arc<RefPic>,
     frame_num: u32,
     long_term: bool,
     long_term_frame_idx: u32,
@@ -81,6 +74,14 @@ pub struct RefState {
     prev_ref_frame_num: u32,
     prev_poc_msb: i64,
     prev_poc_lsb: i64,
+    /// Every stored reference picture, so that its buffers can be taken
+    /// back once no entry and no reference list holds it any more.
+    held: Vec<Arc<RefPic>>,
+    /// Sample planes (luma, Cb, Cr) and macroblock arrays of pictures
+    /// that are no longer referenced, kept for reuse. Their contents are
+    /// stale; every user overwrites them completely.
+    spare_planes: Vec<[Vec<u8>; 3]>,
+    spare_mbs: Vec<Vec<MbInfo>>,
 }
 
 fn max_frame_num(sps: &Sps) -> i64 {
@@ -108,7 +109,104 @@ impl RefState {
             prev_ref_frame_num: 0,
             prev_poc_msb: 0,
             prev_poc_lsb: 0,
+            held: Vec::new(),
+            spare_planes: Vec::new(),
+            spare_mbs: Vec::new(),
         }
+    }
+
+    /// Take back the buffers of stored pictures that nothing refers to
+    /// any more. Called between pictures, when no reference list is alive.
+    pub fn reclaim(&mut self) {
+        let mut i = 0;
+        while i < self.held.len() {
+            if Arc::strong_count(&self.held[i]) == 1 {
+                let rc = self.held.swap_remove(i);
+                if let Ok(pic) = Arc::try_unwrap(rc) {
+                    self.spare_planes.push([pic.luma, pic.cb, pic.cr]);
+                    self.spare_mbs.push(pic.mbs);
+                }
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    /// The reference state without the spare buffers: what a picture
+    /// that is decoded on another thread starts from, and what `restore`
+    /// puts back.
+    pub fn snapshot(&self) -> RefState {
+        RefState {
+            entries: self.entries.clone(),
+            max_long_term_frame_idx: self.max_long_term_frame_idx,
+            prev_frame_num: self.prev_frame_num,
+            prev_frame_num_offset: self.prev_frame_num_offset,
+            prev_ref_frame_num: self.prev_ref_frame_num,
+            prev_poc_msb: self.prev_poc_msb,
+            prev_poc_lsb: self.prev_poc_lsb,
+            held: Vec::new(),
+            spare_planes: Vec::new(),
+            spare_mbs: Vec::new(),
+        }
+    }
+
+    /// Go back to `snap`, a snapshot of this state; spare buffers stay.
+    pub fn restore(&mut self, snap: RefState) {
+        self.entries = snap.entries;
+        self.max_long_term_frame_idx = snap.max_long_term_frame_idx;
+        self.prev_frame_num = snap.prev_frame_num;
+        self.prev_frame_num_offset = snap.prev_frame_num_offset;
+        self.prev_ref_frame_num = snap.prev_ref_frame_num;
+        self.prev_poc_msb = snap.prev_poc_msb;
+        self.prev_poc_lsb = snap.prev_poc_lsb;
+    }
+
+    /// Move one set of spare buffers, if there is one, to `to`.
+    pub fn lend_spares(&mut self, to: &mut RefState) {
+        if let Some(p) = self.spare_planes.pop() {
+            to.spare_planes.push(p);
+        }
+        if let Some(m) = self.spare_mbs.pop() {
+            to.spare_mbs.push(m);
+        }
+    }
+
+    /// Take the spare buffers of `from`, a state that is no longer used.
+    pub fn take_spares(&mut self, from: RefState) {
+        self.spare_planes.extend(from.spare_planes);
+        self.spare_mbs.extend(from.spare_mbs);
+    }
+
+    /// Sample planes of exactly the given lengths from an earlier
+    /// picture, if any are spare. Spare planes of another size (the
+    /// picture size changed) are dropped.
+    pub fn take_planes(&mut self, luma_len: usize, chroma_len: usize) -> Option<[Vec<u8>; 3]> {
+        while let Some(p) = self.spare_planes.pop() {
+            if p[0].len() == luma_len && p[1].len() == chroma_len && p[2].len() == chroma_len {
+                return Some(p);
+            }
+        }
+        None
+    }
+
+    /// A macroblock array of exactly `len` entries from an earlier
+    /// picture, if one is spare.
+    pub fn take_mbs(&mut self, len: usize) -> Option<Vec<MbInfo>> {
+        while let Some(m) = self.spare_mbs.pop() {
+            if m.len() == len {
+                return Some(m);
+            }
+        }
+        None
+    }
+
+    pub fn give_planes(&mut self, planes: [Vec<u8>; 3]) {
+        self.spare_planes.push(planes);
+    }
+
+    /// Hand back the macroblock array of a picture that is not stored.
+    pub fn give_mbs(&mut self, mbs: Vec<MbInfo>) {
+        self.spare_mbs.push(mbs);
     }
 
     /// Start a picture: reset on IDR, check frame_num continuity and
@@ -393,7 +491,7 @@ impl RefState {
         sps: &Sps,
         sh: &SliceHeader,
         start: &PicStart,
-        pic: Option<Rc<RefPic>>,
+        pic: Option<Arc<RefPic>>,
     ) -> R<()> {
         let max_fn = max_frame_num(sps);
         let cur = sh.frame_num as i64;
@@ -403,6 +501,7 @@ impl RefState {
             let pic = pic.ok_or_else(|| {
                 io_err("backend_failure", "reference picture was not stored")
             })?;
+            self.held.push(pic.clone());
             let max_refs = sps.max_num_ref_frames.max(1) as usize;
             let mut cur_long: Option<u32> = None;
 
