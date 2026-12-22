@@ -184,6 +184,13 @@ def main():
     lj = json.loads(lr.stdout)
     check("mp4: loudness == decode+loudness",
           rep["loudness"]["measurement"] == lj["measurement"])
+    # decode shares its AAC decoder with analyze, so a defect in it does not
+    # show above. The WAV that was encoded does not pass through any decoder.
+    source = json.loads(run([LOUD, wav_path]).stdout)["measurement"]
+    check("mp4: loudness is that of the source",
+          abs(rep["loudness"]["measurement"]["integrated_lufs"]
+              - source["integrated_lufs"]) <= 0.1,
+          f"{rep['loudness']['measurement']} vs {source}")
 
     # ---------- (c) chapters ----------
     rep = analyze_json(chap)
@@ -213,6 +220,22 @@ def main():
     lr = run([LOUD, dec_wav])
     lj = json.loads(lr.stdout)
     check("mp3: loudness == decode+loudness",
+          rep["loudness"]["measurement"] == lj["measurement"])
+
+    # ---------- (d) joint stereo pipeline cross-check ----------
+    joint = os.path.join(TD, "joint.m4a")
+    r = run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i",
+             "aevalsrc=0.3*sin(2*PI*220*t)|0.3*sin(2*PI*330*t):s=44100:d=2[tones];"
+             "anoisesrc=c=white:a=0.08:sample_rate=44100:d=2:seed=11,highpass=f=2000,"
+             "pan=stereo|c0=c0|c1=-0.6*c0[noise];[tones][noise]amix=inputs=2:normalize=0",
+             "-c:a", "aac", "-aac_pns", "0", "-b:a", "64k", joint])
+    assert r.returncode == 0, r.stderr
+    rep = analyze_json(joint)
+    dec_wav = os.path.join(TD, "joint-decoded.wav")
+    r = run([DECODE, joint, "--output", dec_wav])
+    assert r.returncode == 0, r.stderr
+    lj = json.loads(run([LOUD, dec_wav]).stdout)
+    check("joint stereo: loudness == decode+loudness",
           rep["loudness"]["measurement"] == lj["measurement"])
 
     # ---------- (f) unavailable conditions ----------

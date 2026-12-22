@@ -6,9 +6,11 @@ Generates known-signal AAC fixtures with ffmpeg, decodes them with the
 sample rate and sample count must match exactly; per-sample error is
 reported and must stay within the stated tolerance (deterministic
 fixtures: max <= 64 LSB, RMS <= 2 LSB; PNS-bearing fixtures are compared
-by per-frame RMS energy instead, because PNS noise is not reproducible
-sample-by-sample by design).
+by the energy per frame and per frequency band instead, because PNS noise
+is not reproducible sample-by-sample by design). The part of a track that
+its edit list presents is checked on files whose edit list is altered.
 """
+import cmath
 import json
 import math
 import os
@@ -97,8 +99,32 @@ def compare(name, src, ref, max_lsb=64, rms_lsb=2.0):
     check(f"{name}: rms err <= {rms_lsb} LSB", rms <= rms_lsb, f"rms={rms:.3f}")
 
 
+def fft(x):
+    if len(x) == 1:
+        return x
+    even, odd = fft(x[::2]), fft(x[1::2])
+    odd = [cmath.exp(-2j * math.pi * k / len(x)) * v for k, v in enumerate(odd)]
+    return [a + b for a, b in zip(even, odd)] + [a - b for a, b in zip(even, odd)]
+
+
+def band_levels(x, bands=16, size=1024):
+    """Mean level in dB of each of `bands` equal parts of the spectrum."""
+    window = [0.5 - 0.5 * math.cos(2 * math.pi * (i + 0.5) / size) for i in range(size)]
+    power = [0.0] * bands
+    for start in range(0, len(x) - size + 1, size):
+        spectrum = fft([v * w for v, w in zip(x[start:start + size], window)])
+        for k in range(size // 2):
+            power[k * bands * 2 // size] += abs(spectrum[k]) ** 2
+    return [10 * math.log10(p + 1) for p in power]
+
+
 def compare_energy(name, src, ref):
-    """PNS-bearing fixture: compare per-frame RMS energy instead of samples."""
+    """PNS-bearing mono fixture: compare the energy instead of the samples.
+
+    One step of the noise energy in the bitstream is 1.5 dB, 19 % of the
+    amplitude. Two correct decoders differ by up to 6 % in the RMS of a frame
+    and up to 0.4 dB in a band, because their random values differ.
+    """
     out = src + ".ours.wav"
     r = run([DEC, src, "--output", out])
     check(f"{name}: exit 0", r.returncode == 0, r.stderr.strip()[:200])
@@ -108,17 +134,79 @@ def compare_energy(name, src, ref):
     c2, s2, b = read_wav(out)
     check(f"{name}: channels/rate/count exact",
           (c1, s1, len(a)) == (c2, s2, len(b)))
-    frame = 1024 * c1
-    worst = 0.0
-    for f in range(len(a) // frame):
-        ra = a[f * frame:(f + 1) * frame]
-        rb = b[f * frame:(f + 1) * frame]
-        ea = math.sqrt(sum(x * x for x in ra) / len(ra))
-        eb = math.sqrt(sum(x * x for x in rb) / len(rb))
-        if ea > 0:
-            worst = max(worst, abs(ea - eb) / ea)
-    print(f"       {name}: worst per-frame RMS rel.diff = {worst:.4f}")
-    check(f"{name}: frame RMS within 5%", worst <= 0.05, f"worst={worst:.4f}")
+    check(f"{name}: samples differ, so there is noise in the file",
+          max(abs(x - y) for x, y in zip(a, b)) > 64)
+    rms = lambda x: math.sqrt(sum(v * v for v in x) / len(x))
+    frames = [(rms(a[i:i + 1024]), rms(b[i:i + 1024]))
+              for i in range(0, len(a) - 1023, 1024)]
+    check(f"{name}: no frame is near silence", min(x for x, _ in frames) > 100)
+    frame = max(abs(x - y) / x for x, y in frames)
+    band = max(abs(x - y) for x, y in zip(band_levels(a), band_levels(b)))
+    print(f"       {name}: worst per-frame RMS rel.diff = {frame:.4f}, worst band {band:.2f} dB")
+    check(f"{name}: frame RMS within 15%", frame <= 0.15, f"worst={frame:.4f}")
+    check(f"{name}: band levels within 0.75 dB", band <= 0.75, f"worst={band:.2f}")
+
+
+def gen_joint_stereo(tmp, name, lavfi, tool, extra):
+    """Stereo fixture that uses the given joint stereo tool of the encoder."""
+    src, ref = gen_fixture(tmp, name, lavfi, ["-aac_pns", "0"] + extra, 2)
+    without, _ = gen_fixture(tmp, name + "_without", lavfi,
+                             ["-aac_pns", "0", tool, "0"] + extra, 2)
+    with open(src, "rb") as f, open(without, "rb") as g:
+        check(f"{name}: the file uses {tool}", f.read() != g.read())
+    return src, ref
+
+
+def alter_edit_list(src, dst, movie_timescale=None, edit=None, rate=0x10000):
+    """Copy an MP4 file with one version 0 edit list entry and replace the
+    movie timescale and (segment_duration, media_time), or remove the list."""
+    with open(src, "rb") as f:
+        d = bytearray(f.read())
+    moov = d.rindex(b"moov")
+    elst, mvhd = d.index(b"elst", moov) + 4, d.index(b"mvhd", moov) + 4
+    assert d[elst:elst + 8] == struct.pack(">II", 0, 1) and d[mvhd] == 0
+    if edit is None:
+        d[elst - 4:elst] = b"free"
+    else:
+        d[mvhd + 12:mvhd + 16] = struct.pack(">I", movie_timescale)
+        d[elst + 8:elst + 20] = struct.pack(">IiI", *edit, rate)
+    with open(dst, "wb") as f:
+        f.write(d)
+    return dst
+
+
+def presented_part(tmp, src):
+    """The output is the part of the decoded frames that the file presents."""
+    def decode(name, **change):
+        r = run([DEC, alter_edit_list(src, os.path.join(tmp, name + ".m4a"), **change),
+                 "--output", os.path.join(tmp, name + ".wav")])
+        return r, os.path.join(tmp, name + ".wav")
+
+    r, path = decode("no_edit_list")
+    check("edit list removed: exit 0", r.returncode == 0, r.stderr.strip()[:200])
+    everything = read_wav(path)[2]
+    n = len(everything)
+    # The end lies less than 1 ms before the end of the media.
+    almost = (n - 1024) * 1000 // 44100
+    assert almost * 44100 != (n - 1024) * 1000
+    for name, scale, edit, start, end in [
+            ("inside the media", 44100, (10000, 5000), 5000, 15000),
+            ("in milliseconds", 1000, (250, 1024), 1024, 1024 + 11025),
+            ("without a duration", 44100, (0, 1024), 1024, n),
+            ("beyond the media", 44100, (n, 1024), 1024, n),
+            ("less than one unit before the end", 1000, (almost, 1024), 1024, n)]:
+        r, path = decode("edit_" + name.replace(" ", "_"), movie_timescale=scale, edit=edit)
+        ok = r.returncode == 0
+        check(f"edit list {name}: exit 0", ok, r.stderr.strip()[:200])
+        if ok:
+            d = json.loads(r.stdout)["decode"]
+            check(f"edit list {name}: exactly the presented samples",
+                  read_wav(path)[2] == everything[start:end])
+            check(f"edit list {name}: both ends are reported",
+                  (d["priming_samples"], d["trailing_samples"]) == (start, n - end), str(d))
+    double = alter_edit_list(src, os.path.join(tmp, "double.m4a"), 44100, (10000, 1024), rate=0x20000)
+    expect_error("edit list at double speed", [double, "--output", os.path.join(tmp, "double.wav")],
+                 "unsupported_edit_list", os.path.join(tmp, "double.wav"))
 
 
 def expect_error(name, args, code, out_path):
@@ -180,12 +268,30 @@ def main():
         [], 1)
     compare("sine-32k-mono", src, ref, max_lsb=128)
 
-    # PNS-bearing fixture: energy comparison.
-    src, ref = gen_fixture(
-        tmp, "hf_pns",
-        "sine=frequency=16000:sample_rate=44100:duration=1,volume=0.9",
-        ["-b:a", "32k"], 1)
-    compare_energy("hf-pns-energy", src, ref)
+    # Joint stereo. The channels differ, so that the encoder codes mid and
+    # side, mid alone, and intensity in phase and out of phase.
+    tones = ("aevalsrc=0.3*sin(2*PI*220*t)*(1+sin(2*PI*3*t))/2+0.1*sin(2*PI*2500*t)"
+             "|0.3*sin(2*PI*330*t)+0.05*sin(2*PI*5200*t):s=44100:d=1.5[tones];"
+             "anoisesrc=c=white:a=0.08:sample_rate=44100:d=1.5:seed=11,highpass=f=2000,"
+             "pan=stereo|c0=c0|c1=%s*c0[noise];[tones][noise]amix=inputs=2:normalize=0")
+    for name, tool, gain in [("ms-stereo", "-aac_ms", "0.6"),
+                             ("intensity-in-phase", "-aac_is", "0.6"),
+                             ("intensity-out-of-phase", "-aac_is", "-0.6")]:
+        src, ref = gen_joint_stereo(tmp, name, tones % gain, tool, ["-b:a", "64k"])
+        compare(name, src, ref)
+    clicks = "aevalsrc=0.8*eq(mod(n\\,6000)\\,0):s=44100:d=1.5,pan=stereo|c0=c0|c1=0.4*c0"
+    src, ref = gen_joint_stereo(tmp, "stereo-clicks", clicks, "-aac_is", ["-b:a", "96k"])
+    compare("stereo-clicks", src, ref)
+
+    # PNS-bearing fixtures: energy comparison.
+    for name, noise in [("pns-white", "anoisesrc=c=white:a=0.2:sample_rate=44100:d=1.5:seed=11"),
+                        ("pns-pink", "anoisesrc=c=pink:a=0.3:sample_rate=44100:d=1.5:seed=11")]:
+        src, ref = gen_fixture(tmp, name, noise, ["-b:a", "24k"], 1)
+        compare_energy(name, src, ref)
+
+    # The presented part of a track.
+    src, _ = gen_fixture(tmp, "edits", sine, ["-aac_pns", "0"], 1)
+    presented_part(tmp, src)
 
     # Existing project fixtures.
     sample_mp4 = os.path.join(SAMPLES, "sample.mp4")
