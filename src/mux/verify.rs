@@ -2,9 +2,10 @@
 //! compared with the inputs. From the writer it takes only the digests of the
 //! samples that were copied and the names of the boxes that were left out.
 
-use super::boxes::{contents, file_type, is_layout, is_quicktime, is_sample_table, Header};
+use super::boxes::{composition_range, contents, file_type, is_layout, is_quicktime, is_sample_table};
+use super::boxes::{movie_timescales, Header};
 use super::{entries, is_fine, length, read_samples, Digest, Names, Part, Plan, Stream, Written};
-use crate::movie::{body, find, name, text, u32_at, Clock, Movie, Runs, Shown, Timeline, Track};
+use crate::movie::{body, find, name, text, u32_at, u64_at, Clock, Group, Movie, Runs, Shown, Timeline, Track};
 use crate::presentation::{Edit, NORMAL_RATE};
 use crate::{json_escape, BoxFull, PErr, R};
 use std::collections::{HashMap, HashSet};
@@ -89,8 +90,8 @@ fn compare(plan: &Plan, path: &str, size: u64, digests: &[String], dropped: &[St
     }
     checks.close("format.duration".to_string(), clock.seconds(end), clock.seconds(length(&output, clock)));
 
-    let (expected, actual) = header_durations(&output, clock)?;
-    checks.same("header_durations".to_string(), expected, actual);
+    let (expected, actual) = header_times(plan, &output, clock)?;
+    checks.same("header_times".to_string(), expected, actual);
     let (expected, actual) = box_versions(plan, &output)?;
     checks.same("box_versions".to_string(), expected, actual);
     let negative = output.tracks.iter().any(|t| t.samples.shifts().runs().iter().any(|r| r.1 < 0));
@@ -152,7 +153,10 @@ fn check_track(
     let mut read = Digest::new();
     read_samples(output, track.samples.iter(), &mut read, |_, _| (), |_| Ok(()))?;
     checks.same(checks.name(index, "payload_digest"), digest, read.finish());
-    let (expected, actual) = compare_samples(plan, parts, track);
+    let (expected, mut actual) = compare_samples(plan, parts, track);
+    if !plan.is_verbatim() && !is_range_right(output, track) {
+        actual += ", with a different cslg";
+    }
     checks.same(checks.name(index, "sample_table"), expected, actual);
 
     let played = compare_presentation(plan, parts, output, index, line);
@@ -238,6 +242,20 @@ fn compare_samples(plan: &Plan, parts: &[Part], track: &Track) -> (String, Strin
     (base.to_string(), actual)
 }
 
+/// Whether `cslg`, if the track has it, states the range of the composition
+/// offsets and times of its samples.
+fn is_range_right(movie: &Movie, track: &Track) -> bool {
+    let Some(b) = find(&track.stbl, b"cslg") else { return true };
+    let d = body(&movie.moov, b);
+    let values = composition_range(&track.samples);
+    let wide = values.iter().any(|&v| i32::try_from(v).is_err());
+    let field = |i: usize| match wide {
+        true => u64_at(d, 4 + 8 * i).map(|v| v as i64),
+        false => u32_at(d, 4 + 4 * i).map(|v| v as i32 as i64),
+    };
+    u32_at(d, 0) == Some((wide as u32) << 24) && values.iter().enumerate().all(|(i, &v)| field(i) == Some(v))
+}
+
 struct Presentation {
     expected: String,
     actual: String,
@@ -283,11 +301,16 @@ fn compare_presentation(plan: &Plan, parts: &[Part], output: &Movie, index: usiz
         lines.push((input, stop, shift, base as i128 - part.samples.start as i128));
         base += part.samples.len();
     }
-    // The timeline does not contain at which speed the edits play the media.
+    // The timeline contains neither the speed at which the edits play the
+    // media nor edits that lie behind its end.
     let edits = output.tracks[index].edits.as_deref().unwrap_or_default();
+    let written = &output.tracks[index].samples;
+    let media = written.extent(0..written.count()).map_or(0..=0, |e| e.first..=e.end);
     let as_planned = match plan.is_verbatim() {
         true => edits == plan.source(&parts[0]).edits.as_deref().unwrap_or_default(),
-        false => edits.iter().all(|e: &Edit| e.media_rate == NORMAL_RATE && e.media_time >= -1),
+        false => edits
+            .iter()
+            .all(|e: &Edit| e.media_rate == NORMAL_RATE && (e.media_time == -1 || media.contains(&e.media_time))),
     };
     // Edits are written in units of the movie timescale, and begin at a unit
     // of the media timescale.
@@ -376,8 +399,9 @@ fn joined(shown: impl Iterator<Item = Shown>) -> impl Iterator<Item = Shown> {
 // ===================== Boxes =====================
 
 /// The durations that the headers of a file have to state according to its
-/// samples and edit lists, and those that they state.
-fn header_durations(movie: &Movie, clock: Clock) -> R<(String, String)> {
+/// samples and edit lists, and those that they state. The timescale of the
+/// movie is one of those that the output can have.
+fn header_times(plan: &Plan, movie: &Movie, clock: Clock) -> R<(String, String)> {
     let stated = |boxes: &[BoxFull], typ| {
         find(boxes, typ).map_or(Ok(0), |b| Header::read(&movie.moov, b).map(|h| h.duration))
     };
@@ -397,8 +421,10 @@ fn header_durations(movie: &Movie, clock: Clock) -> R<(String, String)> {
         expected.push(format!("tkhd {length} mdhd {media}"));
         actual.push(format!("tkhd {} mdhd {}", stated(&track.trak, b"tkhd")?, stated(&track.mdia, b"mdhd")?));
     }
-    expected.insert(0, format!("mvhd {longest}"));
-    actual.insert(0, format!("mvhd {}", stated(&movie.children, b"mvhd")?));
+    let possible = movie_timescales(plan);
+    let timescale = possible.iter().find(|&&t| t == movie.timescale).unwrap_or(&possible[0]);
+    expected.insert(0, format!("mvhd {longest}/{timescale}"));
+    actual.insert(0, format!("mvhd {}/{}", stated(&movie.children, b"mvhd")?, movie.timescale));
     Ok((expected.join(", "), actual.join(", ")))
 }
 
@@ -574,8 +600,11 @@ fn list(plan: &Plan, movie: &Movie, tracks: &[(usize, usize)], all: bool) -> R<V
             visit(plan, &movie.moov, b, &path, all, &mut found)?;
         }
         if !plan.is_verbatim() {
-            let assignment = |typ| (format!("{path}/mdia/minf/stbl/sbgp({})", text(typ)), Vec::new());
-            found.extend(track.groups.iter().map(|g| assignment(&g.typ)));
+            let assignment = |g: &Group| {
+                let parameter = g.parameter.map(|p| p.to_be_bytes().to_vec());
+                (format!("{path}/mdia/minf/stbl/sbgp({})", text(&g.typ)), parameter.unwrap_or_default())
+            };
+            found.extend(track.groups.iter().map(assignment));
         }
     }
     Ok(found)

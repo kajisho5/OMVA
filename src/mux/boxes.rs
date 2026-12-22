@@ -186,22 +186,23 @@ fn common(timescales: impl Iterator<Item = u32>) -> Option<u32> {
     u32::try_from(Clock::new(timescales).rate).ok()
 }
 
-/// A timescale in which all boundaries of the edit lists are whole numbers,
-/// or else the greatest one.
-fn movie_timescale(plan: &Plan, tracks: &[Track]) -> u32 {
+/// The timescales that the movie of the output can have. The last one is for
+/// the case that none of the others states all boundaries of the edit lists.
+pub(super) fn movie_timescales(plan: &Plan) -> Vec<u32> {
     let own = plan.inputs[0].timescale;
     if plan.is_verbatim() {
-        return own;
+        return vec![own];
     }
-    let media = || tracks.iter().map(|t| t.timescale);
-    let movies = || plan.inputs.iter().map(|m| m.timescale);
-    let states_all = |&timescale: &u32| {
-        let boundaries = tracks.iter().flat_map(|t| &t.played).flat_map(|p| [p.start, p.end]);
-        boundaries.into_iter().all(|time| plan.clock.is_whole(time, timescale))
-    };
-    let candidates = [Some(own), common(media()), common(media().chain(movies()))];
-    let greatest = media().chain(movies()).max().unwrap_or(own);
-    candidates.into_iter().flatten().find(states_all).unwrap_or(greatest)
+    let media = || plan.tracks.iter().map(|parts| plan.source(&parts[0]).timescale);
+    let all = || media().chain(plan.inputs.iter().map(|m| m.timescale));
+    [Some(own), common(media()), common(all()), all().max()].into_iter().flatten().collect()
+}
+
+fn movie_timescale(plan: &Plan, tracks: &[Track]) -> u32 {
+    let boundaries = || tracks.iter().flat_map(|t| &t.played).flat_map(|p| [p.start, p.end]);
+    let states_all = |timescale: &&u32| boundaries().all(|time| plan.clock.is_whole(time, **timescale));
+    let candidates = movie_timescales(plan);
+    candidates.iter().find(states_all).or(candidates.last()).copied().unwrap_or(plan.inputs[0].timescale)
 }
 
 /// The entries of the edit list of a track, as length in units of the movie
@@ -571,12 +572,7 @@ impl Builder<'_> {
 
     /// `cslg`: the range of the composition offsets and times.
     fn composition(&mut self, samples: &Samples) -> R<()> {
-        let Some(extent) = samples.extent(0..samples.count()) else {
-            return Ok(());
-        };
-        let shifts = || samples.shifts().runs().iter().map(|r| r.1 as i64);
-        let (least, greatest) = (shifts().min().unwrap_or(0), shifts().max().unwrap_or(0));
-        let values = [(-least).max(0), least, greatest, extent.first, extent.end];
+        let values = composition_range(samples);
         let wide = values.iter().any(|&v| i32::try_from(v).is_err());
         self.boxed(b"cslg", |b| {
             b.u32((wide as u32) << 24);
@@ -637,6 +633,16 @@ impl Builder<'_> {
         }
         Ok(())
     }
+}
+
+/// The fields of `cslg`: the constant that makes all composition offsets
+/// positive, the least and the greatest of them, and when the media starts
+/// and ends.
+pub(super) fn composition_range(samples: &Samples) -> [i64; 5] {
+    let shifts = || samples.shifts().runs().iter().map(|r| r.1 as i64);
+    let (least, greatest) = (shifts().min().unwrap_or(0), shifts().max().unwrap_or(0));
+    let (first, end) = samples.extent(0..samples.count()).map_or((0, 0), |e| (e.first, e.end));
+    [(-least).max(0), least, greatest, first, end]
 }
 
 /// The sample groups of all parts of a track: type and parameter.

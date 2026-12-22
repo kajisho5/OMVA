@@ -145,13 +145,13 @@ fn a_file_written_wrongly_is_rejected() {
         (b"stss", 0, 12, 1, &["track0.sample_table"]),
         (b"elst", 0, 8, -960, &["track0.presentation"]),
         // The media ends before that time.
-        (b"elst", 0, 8, 960, &["header_durations"]),
+        (b"elst", 0, 8, 960, &["header_times"]),
         (b"elst", 0, 12, 512, &["track0.presentation"]),
         (b"mvhd", 0, 12, 1, &["track0.presentation"]),
-        (b"mvhd", 0, 16, 1, &["header_durations"]),
-        (b"tkhd", 1, 20, 1, &["header_durations"]),
+        (b"mvhd", 0, 16, 1, &["header_times"]),
+        (b"tkhd", 1, 20, 1, &["header_times"]),
         (b"mdhd", 1, 12, 1, &["track1.presentation"]),
-        (b"mdhd", 1, 16, 1, &["header_durations"]),
+        (b"mdhd", 1, 16, 1, &["header_times"]),
         (b"tkhd", 0, 40, -1, &["carried_boxes"]),
         (b"hdlr", 1, 8, 1, &["stream1.codec_type"]),
         (b"avcC", 0, 8, 1, &["track0.sample_entries"]),
@@ -189,24 +189,35 @@ fn a_file_written_wrongly_is_rejected() {
 #[test]
 fn every_wrong_byte_is_found() {
     let late = TestTrack { edits: vec![(4800, -1, NORMAL), (3 * 1024, 0, NORMAL)], ..sound(3) };
-    let inputs = open(&[&progressive(&[video(4), late])]);
-    let plan = everything(&inputs);
-    let (_, good, _) = written(&plan).unwrap();
-    let mut missed = Vec::new();
-    for at in 0..good.len() {
-        for change in [0x01, 0x80, 0xFF] {
-            let mut bad = good.clone();
-            bad[at] ^= change;
-            if failed_checks(&plan, &bad, good.len()).is_empty() {
-                missed.push((at, change));
+    let groups = [full(b"sgpd", 1, 0, &[&b"test"[..], &words(&[2, 1]), &[7, 7]].concat()), assigned(4)].concat();
+    let pictures = TestTrack { more: [full(b"cslg", 0, 0, &[0; 20]), groups].concat(), ..video(4) };
+    let content = progressive(&[pictures, late]);
+    let inputs = open(&[&content, &content]);
+    for plan in [everything(&inputs[..1]), joined(&inputs)] {
+        let (_, good, _) = written(&plan).unwrap();
+        assert!(failed_checks(&plan, &good, good.len()).is_empty());
+        let mut missed = Vec::new();
+        for at in 0..good.len() {
+            for change in [0x01, 0x80, 0xFF] {
+                let mut bad = good.clone();
+                bad[at] ^= change;
+                if failed_checks(&plan, &bad, good.len()).is_empty() {
+                    missed.push((at, change));
+                }
             }
         }
+        let describe = |&(at, change): &(usize, u8)| {
+            let near = &good[at.saturating_sub(24)..at];
+            format!("{at} ^{change:02x} behind {:?}", String::from_utf8_lossy(near))
+        };
+        let missed: Vec<String> = missed.iter().map(describe).collect();
+        assert!(missed.is_empty(), "{} missed:\n{}", missed.len(), missed.join("\n"));
     }
-    let describe = |&(at, change): &(usize, u8)| {
-        let near = &good[at.saturating_sub(24)..at];
-        format!("{at} ^{change:02x} behind {:?}", String::from_utf8_lossy(near))
-    };
-    assert!(missed.is_empty(), "{} missed:\n{}", missed.len(), missed.iter().map(describe).collect::<Vec<_>>().join("\n"));
+}
+
+/// An `sbgp` box that assigns all samples but the first to a description.
+fn assigned(count: u32) -> Vec<u8> {
+    full(b"sbgp", 0, 0, &[&b"test"[..], &words(&[2, 1, 0, count - 1, 1])].concat())
 }
 
 /// Sound whose encoder put one frame in front, and whose last frame is not
