@@ -192,6 +192,13 @@ The axes on which this component surpasses them are as follows:
 3. **Non-attainment is not treated as success**: If the ceiling and the target cannot both be satisfied, failure is returned as `target_unreachable`, either before execution or at the exit. A "close enough" value is never silently treated as success
 4. **Processing based on actually measured input preconditions**: The input format and sample count are confirmed by actual measurement at the entry probe before processing. If the declaration and the actual measurement do not match, the operation is rejected before execution
 5. **The structured report is first-class**: The measured values, applied gain, and verification results (checks / verified) are always returned to stdout in structured form
+6. **Speed (Measured)**: Measured on 2026-12-23 with ffmpeg 6.1.1 on a 4-core virtual machine, 48 kHz stereo 16-bit PCM, best of repeated runs. Measuring 20 seconds took 0.15 seconds, against 0.24 seconds for ebur128 with True Peak (`peak=true`) and 0.82 seconds for loudnorm; measuring 300 seconds took 2.5 seconds, against 3.1 and 10.9 seconds. This is a declaration of measured values and is not a conformance condition of the specification
+
+The axes in which this component is inferior are as follows, and are declared without concealment.
+
+- **Memory (Measured)**: The whole input and its filtered copy are held as f64 values, so the peak grows with the length of the input: 497 MB for 300 seconds of 48 kHz stereo, and 992 MB when the normalized file is written as well. ffmpeg processes the audio as a stream and stayed at 54 MB (ebur128) and 108 MB (loudnorm)
+- **Scope of Support**: Only PCM WAV with 1 or 2 channels is supported (§3). ffmpeg measures virtually any format and channel layout
+
 ## 9. Open Issues
 
 1. Final behavior when the target is not reached at the True Peak ceiling: A (stop with an error; provisionally adopted in v0.1) / B (apply the maximum gain within the ceiling and explicitly return that the target was not reached)
@@ -204,7 +211,7 @@ The axes on which this component surpasses them are as follows:
 8. Pre-judgment of clipping when --true-peak is not specified: Currently, non-attainment is judged by exit verification (§5.4). Whether to add a pre-judgment based on the sample peak criterion (returning target_unreachable before execution)
 ## Change History
 
-- v0.4 Draft (2026-12-23): Added the exit check `mismatched_samples` to normalization mode (§5.2). The output file, the measurement and every other field are unchanged
+- v0.4 Draft (2026-12-23): Added the exit check `mismatched_samples` to normalization mode (§5.2). The output file, the measurement and every other field are unchanged. §8 now declares speed and, as axes in which this component is inferior, memory and scope of support
 - v0.3 Draft (2026-12-23): Corrected the second stage of the K-weighting filter in §3.2. v0.2 divided its numerator by a₀ and stated that the result matches the BS.1770 table at 48 kHz; it did not (Table 2 gives 1, −2, 1), and every loudness value came out 0.043 dB low. The finding is recorded in §9.3 of the seeded-defect probe document (stage3-detection-probe.md). The numerator is now V/a₀ · (1, −2, 1), which is the table at 48 kHz and keeps the same passband gain at every other sample rate. The reference implementations of loudness and of analyze follow this revision: Integrated, Momentary and Short-term values rise by 0.04 LU and LRA stays the same, except where a block or a Short-term value crosses the −70 LUFS gate. True Peak and Sample Peak do not change. No other definition changed
 - v0.2 Draft (2026-12-09): Registry migration completion. §7 already used the two-part form; this revision corrects part (2) to declare all codes this specification introduces — target_unreachable and probe_unavailable (§4.6), and decode_required (§4.3, co-introduced with the silence specification). The stale "Known Discrepancies with the Implementation" note is replaced with a conformance note, since the reference implementation now returns write_failed for write/rename failures and probe_unavailable for verification re-measurement failures. The registry name is unified to "OMVA Error Taxonomy Registry". This completes the Registry §7 migration for this specification.
 
