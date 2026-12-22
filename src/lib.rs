@@ -11,6 +11,8 @@
 //!   `frame` component.
 //! - [`presentation`]: which samples of a decoded audio track an MP4 file
 //!   presents, used by `decode` and `analyze`.
+//! - [`sample_entry`]: what the sample entry of an audio track states, used by
+//!   every component that reads MP4 or MOV files.
 //!
 //! `usage.rs` stays out of this crate on purpose.
 
@@ -19,6 +21,7 @@ use std::fmt::Write as _;
 pub mod h264;
 pub mod measure;
 pub mod presentation;
+pub mod sample_entry;
 
 /// Structured, serializable error shared by all migrated binaries.
 ///

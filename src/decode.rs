@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use omva::measure::wav;
 use omva::presentation::{keep, length, read_edit_list, read_sample_delta, Timing};
+use omva::sample_entry::{read_esds, EsdsInfo};
 use omva::{csv_escape, json_escape, parse_boxes_full, xml_escape, BoxFull, BoxRec, PErr, R};
 
 #[path = "usage.rs"]
@@ -185,8 +186,6 @@ pub struct AudioTrackData {
     pub audio_ordinal: usize,
     pub codec_name: String,
     pub object_type_indication: Option<u8>,
-    pub mp4a_channels: u32,
-    pub mp4a_sample_rate: u32,
     pub asc: Vec<u8>,
     pub timing: Timing,
     pub samples: Vec<Vec<u8>>,
@@ -368,123 +367,6 @@ fn read_time_fields(d: &[u8], body_start: usize) -> R<(u32, u64)> {
     }
 }
 
-// ===================== esds / descriptor parsing =====================
-
-fn read_desc_len(d: &[u8], pos: &mut usize, end: usize) -> Option<u32> {
-    let mut len: u32 = 0;
-    let mut count = 0;
-    loop {
-        if *pos >= end || count >= 4 {
-            return None;
-        }
-        let b = d[*pos];
-        *pos += 1;
-        len = (len << 7) | (b & 0x7f) as u32;
-        count += 1;
-        if b & 0x80 == 0 {
-            break;
-        }
-    }
-    Some(len)
-}
-
-struct EsdsInfo {
-    object_type_indication: Option<u8>,
-    asc: Vec<u8>,
-}
-
-fn parse_esds(d: &[u8], cs: usize, ce: usize) -> EsdsInfo {
-    let mut info = EsdsInfo {
-        object_type_indication: None,
-        asc: Vec::new(),
-    };
-    if cs + 4 > ce {
-        return info;
-    }
-    let mut pos = cs + 4; // skip version/flags
-    // Expect tag 0x03 (ES_Descriptor)
-    if pos >= ce {
-        return info;
-    }
-    let tag = d[pos];
-    pos += 1;
-    if tag != 0x03 {
-        return info;
-    }
-    let len = match read_desc_len(d, &mut pos, ce) {
-        Some(l) => l,
-        None => return info,
-    };
-    let es_end = (pos as u64 + len as u64).min(ce as u64) as usize;
-    // ES_ID u16, flags u8
-    if pos + 3 > es_end {
-        return info;
-    }
-    let flags = d[pos + 2];
-    pos += 3;
-    if flags & 0x80 != 0 {
-        // streamDependenceFlag -> dependsOn_ES_ID u16
-        pos += 2;
-    }
-    if flags & 0x40 != 0 {
-        // URL_Flag -> URLlength u8 + URL
-        if pos >= es_end {
-            return info;
-        }
-        let url_len = d[pos] as usize;
-        pos += 1 + url_len;
-    }
-    if flags & 0x20 != 0 {
-        // OCRstreamFlag -> OCR_ES_Id u16
-        pos += 2;
-    }
-    // now parse nested descriptors within [pos, es_end)
-    while pos < es_end {
-        if pos >= d.len() {
-            break;
-        }
-        let dtag = d[pos];
-        pos += 1;
-        let dlen = match read_desc_len(d, &mut pos, es_end) {
-            Some(l) => l,
-            None => break,
-        };
-        let dend = (pos as u64 + dlen as u64).min(es_end as u64) as usize;
-        if dtag == 0x04 {
-            // DecoderConfigDescriptor
-            if pos < dend && pos < d.len() {
-                info.object_type_indication = Some(d[pos]);
-            }
-            // nested DecoderSpecificInfo (tag 0x05) inside this descriptor,
-            // after 13 fixed bytes
-            let inner_start = pos + 13;
-            if inner_start <= dend {
-                let mut ipos = inner_start;
-                while ipos < dend {
-                    if ipos >= d.len() {
-                        break;
-                    }
-                    let itag = d[ipos];
-                    ipos += 1;
-                    let ilen = match read_desc_len(d, &mut ipos, dend) {
-                        Some(l) => l,
-                        None => break,
-                    };
-                    let iend = (ipos as u64 + ilen as u64).min(dend as u64) as usize;
-                    if itag == 0x05 {
-                        if ipos <= iend && iend <= d.len() {
-                            info.asc = d[ipos..iend].to_vec();
-                        }
-                    }
-                    ipos = iend;
-                }
-            }
-        }
-        pos = dend;
-    }
-    info
-}
-
 fn parse_stsd_first_entry(d: &[u8], cs: usize, ce: usize) -> R<(usize, usize, [u8; 4])> {
     if cs + 8 > ce {
         return Err(corrupt("truncated", "stsd truncated"));
@@ -558,29 +440,11 @@ pub fn parse_input(d: &[u8]) -> R<DecodeInput> {
         let fourcc_str = fourcc_to_string(&fourcc);
         let codec_name = map_audio_codec(&fourcc_str);
 
-        let mut mp4a_channels: u32 = 0;
-        let mut mp4a_sample_rate: u32 = 0;
-        let mut object_type_indication: Option<u8> = None;
-        let mut asc: Vec<u8> = Vec::new();
-
-        if fourcc_str == "mp4a" {
-            if let Ok(ch) = ru16(d, es + 24) {
-                mp4a_channels = ch as u32;
-            }
-            if let Ok(sr) = ru32(d, es + 32) {
-                mp4a_sample_rate = sr >> 16;
-            }
-            let child_start = es + 36;
-            if child_start <= ee {
-                if let Ok(entry_children) = parse_boxes_full(d, child_start, ee) {
-                    if let Some(esds) = find_child(&entry_children, b"esds") {
-                        let info = parse_esds(d, esds.body_start, esds.end);
-                        object_type_indication = info.object_type_indication;
-                        asc = info.asc;
-                    }
-                }
-            }
-        }
+        let esds = if fourcc_str == "mp4a" {
+            read_esds(d, d[stsd.body_start], es, ee)
+        } else {
+            EsdsInfo::default()
+        };
 
         let mut edits = Vec::new();
         if let Some(edts) = find_child(&trak_children, b"edts") {
@@ -629,10 +493,8 @@ pub fn parse_input(d: &[u8]) -> R<DecodeInput> {
             track_index,
             audio_ordinal,
             codec_name,
-            object_type_indication,
-            mp4a_channels,
-            mp4a_sample_rate,
-            asc,
+            object_type_indication: esds.object_type_indication,
+            asc: esds.asc,
             timing: Timing {
                 movie_timescale,
                 media_timescale: mdhd_timescale,

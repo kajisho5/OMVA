@@ -4,6 +4,7 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use omva::sample_entry::{read_audio_entry, read_esds};
 use omva::{csv_escape, err_json, json_escape, load_media, parse_boxes_full, xml_escape, BoxFull, LoadedMedia, PErr, R};
 
 #[path = "usage.rs"]
@@ -179,22 +180,6 @@ fn parse_video_entry_dims(d: &[u8], es: usize, ee: usize) -> Option<(u32, u32)> 
     let w = ru16(d, es + 32).ok()? as u32;
     let h = ru16(d, es + 34).ok()? as u32;
     Some((w, h))
-}
-fn parse_audio_entry(d: &[u8], es: usize, ee: usize) -> Option<(u32, u32)> {
-    let version = ru16(d, es + 16).ok()?;
-    if version == 2 {
-        if es + 54 > ee { return None; }
-        let bytes: [u8; 8] = d[es + 42..es + 50].try_into().ok()?;
-        let rate = f64::from_be_bytes(bytes);
-        if !(rate > 0.0) || rate > u32::MAX as f64 { return None; }
-        let ch = ru32(d, es + 50).ok()?;
-        Some((ch, rate as u32))
-    } else {
-        if es + 36 > ee { return None; }
-        let ch = ru16(d, es + 24).ok()? as u32;
-        let sr = ru32(d, es + 32).ok()? >> 16;
-        Some((ch, sr))
-    }
 }
 
 fn read_stss_list(d: &[u8], cs: usize, ce: usize) -> R<Vec<u32>> {
@@ -373,12 +358,12 @@ fn inspect_output_light(path: &str) -> R<LightOutput> {
                     }
                 } else if codec_type == "audio" {
                     codec_name = map_audio_codec(&f);
-                    if let Some((ch, sr)) = parse_audio_entry(&m, es, ee) {
+                    if let Some((ch, sr)) = read_audio_entry(&m, m[stsd.body_start], es, ee) {
                         channels = Some(ch as i64);
                         sample_rate = Some(sr as i64);
                     }
                     if f == "mp4a" {
-                        if let Some(obj) = find_esds_object_type(&m[es..ee]) {
+                        if let Some(obj) = read_esds(&m, m[stsd.body_start], es, ee).object_type_indication {
                             codec_name = match obj {
                                 0x40 => "aac".to_string(),
                                 0x6B | 0x69 => "mp3".to_string(),
@@ -514,9 +499,14 @@ fn scan_track_summaries(d: &[u8]) -> Option<Vec<TrackSummaryInfo>> {
                                     "video" => map_video_codec(&f),
                                     "audio" => {
                                         if &fourcc == b"mp4a" {
-                                            if let Some(obj) = find_esds_object_type(
-                                                &d[entry_body_start..entry_body_end],
-                                            ) {
+                                            if let Some(obj) = read_esds(
+                                                d,
+                                                d[stsd.body_start],
+                                                entry_body_start,
+                                                entry_body_end,
+                                            )
+                                            .object_type_indication
+                                            {
                                                 match obj {
                                                     0x40 => "aac".to_string(),
                                                     0x6B | 0x69 => "mp3".to_string(),
@@ -647,54 +637,6 @@ fn parse_stsd_first_entry(d: &[u8], cs: usize, ce: usize) -> R<(usize, usize, [u
         return Err(corrupt("truncated", "stsd entry runs past end"));
     }
     Ok((entry_start, entry_start + esize, fourcc))
-}
-
-fn find_subslice(h: &[u8], n: &[u8]) -> Option<usize> {
-    if n.len() > h.len() {
-        return None;
-    }
-    for i in 0..=(h.len() - n.len()) {
-        if &h[i..i + n.len()] == n {
-            return Some(i);
-        }
-    }
-    None
-}
-
-fn scan_for_tag4(data: &[u8]) -> Option<u8> {
-    let mut i = 0;
-    while i < data.len() {
-        if data[i] == 0x04 {
-            let mut j = i + 1;
-            let mut cnt = 0;
-            loop {
-                if j >= data.len() || cnt >= 4 {
-                    break;
-                }
-                let more = data[j] & 0x80 != 0;
-                j += 1;
-                cnt += 1;
-                if !more {
-                    break;
-                }
-            }
-            if j < data.len() {
-                return Some(data[j]);
-            }
-        }
-        i += 1;
-    }
-    None
-}
-
-fn find_esds_object_type(data: &[u8]) -> Option<u8> {
-    let pos = find_subslice(data, b"esds")?;
-    let start = pos + 4;
-    if start + 4 > data.len() {
-        return None;
-    }
-    let payload = &data[start + 4..];
-    scan_for_tag4(payload)
 }
 
 fn fourcc_to_string(f: &[u8; 4]) -> String {
@@ -1213,7 +1155,7 @@ fn parse_input(media: &LoadedMedia) -> R<InputParsed> {
                     map_audio_codec(&f)
                 };
                 if codec_type == "audio" && f == "mp4a" {
-                    if let Some(ot) = find_esds_object_type(&d[es..ee]) {
+                    if let Some(ot) = read_esds(d, d[stsd.body_start], es, ee).object_type_indication {
                         codec_name = match ot {
                             0x40 => "aac".to_string(),
                             0x6B | 0x69 => "mp3".to_string(),
