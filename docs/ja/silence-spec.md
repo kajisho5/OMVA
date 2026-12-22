@@ -1,8 +1,8 @@
-# OMVA silence 部品仕様（第3段・2番目の部品）v0.1 ドラフト
+# OMVA silence 部品仕様（第3段・2番目の部品）v0.2 ドラフト
 
-2026-12-05 作成。全体設計 v0.3（video-editing-engine-overall-design.md）§4 の第3段「測る・整える」の2番目の部品 silence の実装仕様。前提資料: loudness 仕様（omva-stage3-loudness-spec.md）、既存部品（probe / remux / cut / extract / join / decode / loudness）の CLI・レポート・エラー分類の実物、ffmpeg 8.1.2 の silencedetect の実測（本書 §8）。
+2026-12-05 作成、2026-12-23 改訂（v0.2）。全体設計 v0.3（video-editing-engine-overall-design.md）§4 の第3段「測る・整える」の2番目の部品 silence の実装仕様。前提資料: loudness 仕様（omva-stage3-loudness-spec.md）、probe 契約仕様 0.3（WAV ファイルの読み方）、既存部品（probe / remux / cut / extract / join / decode / loudness）の CLI・レポート・エラー分類の実物、ffmpeg 8.1.2 の silencedetect の実測（本書 §8）。
 
-状態: ドラフト。未実装。
+状態: ドラフト。参照実装 silence v0.1 は実装済みであり、受け入れテストは tests/silence/run_tests.py にある。v0.2 は、probe 仕様の規則によるファイルの読み取りであり（§3、§7）、参照実装はこれに追随している。
 
 ## 1. 役割と責任
 
@@ -45,11 +45,12 @@
 
 ## 3. 入力インターフェース
 
+- 入力の形式は probe 仕様 §3 で判定し、WAV ファイルは同 §7 に従って読む。loudness と同じである
 - 入力は **PCM の WAV ファイル**に限る。silence は圧縮音声を直接受けない
   - 想定する主経路: 基盤デコード（decode: AAC-LC / MP3 → WAV 出力）の出力 WAV、および loudness と同じ入力範囲。受け付ける PCM 形式は loudness §3 と同一とする（pcm_s16le / pcm_s24le / pcm_s32le / pcm_u8。float WAV は受け付けない）
   - チャンネル: モノラル／ステレオを v0.1 の範囲とする。3チャンネル以上は `unsupported_format` で弾く（loudness v0.1 と同じ制限。未決事項 §9-3）
   - サンプルレート: 任意
-- MP4 や AAC 等の圧縮音声を直接渡された場合は、黙って処理せず `unsupported_format / decode_required` で弾き、「先に decode を通す」ことをメッセージに含める（loudness・extract の前例に倣う）
+- MP4/MOV または MP3 を直接渡された場合は、黙って処理せず `unsupported_format / decode_required` で弾き、「先に decode を通す」ことをメッセージに含める（loudness・extract の前例に倣う）。それ以外の形式は decode も読まないため、すべて `unsupported_format / unsupported_format` とする。probe 仕様 §3 の表にある形式であれば、`details.format` が名前を示す
 
 ## 4. CLI
 
@@ -67,7 +68,7 @@ silence は出力ファイルを作らないため、出口 probe の対象は�
 
 ### 5.1 入口（実行前）
 
-- 自前 probe（WAV パース）で入力を実測し、WAV/PCM であること、sample_rate・channels・総フレーム数（ヘッダ申告値）を取得する
+- probe 仕様 §7 の規則で入力を実測し、WAV/PCM であること、sample_rate・channels・総フレーム数（ヘッダ申告値）を取得する
 
 ### 5.2 内部再測定と突合
 
@@ -109,20 +110,22 @@ silence は出力ファイルを作らないため、出口 probe の対象は�
 
 ## 7. エラー分類
 
-カテゴリおよびコードは OMVA Error Taxonomy Registry 0.1 により定義される。本節では、silence が参照するコードと、silence におけるその発生条件のみを示す。
+カテゴリおよびコードは OMVA Error Taxonomy Registry 0.5 により定義される。本節では、silence が参照するコードと、silence におけるその発生条件のみを示す。
 
 | category | code | Registry § | silence における発生条件 |
 |---|---|---|---|
 | io_error | file_not_found | §4.1 | 入力ファイルが存在しない |
-| io_error | io_error | §4.1 | その他の入出力エラー |
-| unsupported_format | unsupported_format | §4.3 | WAV/PCM でない、対応 PCM 形式の範囲外、3チャンネル以上、float WAV |
-| unsupported_format | decode_required | §4.3 | 圧縮音声（MP4/AAC 等）が直接渡された。先に decode を通す |
-| corrupt_file | invalid_header | §4.4 | WAV ヘッダの値が不正 |
-| corrupt_file | truncated | §4.4 | ファイルが途中で切れている |
+| io_error | io_error | §4.1 | その他の読み取り失敗（パスが通常ファイルを指していない、権限が無い等） |
+| unsupported_format | unsupported_format | §4.3 | WAV、MP4/MOV、MP3 のどれでもない（probe 仕様 §3 の表にある形式なら、`details.format` が名前を示す）、対応 PCM 形式の範囲外、3チャンネル以上、float WAV |
+| unsupported_format | decode_required | §4.3 | MP4/MOV ファイルまたは MP3 が直接渡された。先に decode を通す |
+| corrupt_file | invalid_header | §4.4 | WAV ヘッダの値が不正、または fmt チャンクか data チャンクが2つある |
+| corrupt_file | missing_required_box | §4.4 | fmt チャンクまたは data チャンクが無い |
+| corrupt_file | truncated | §4.4 | fmt チャンクまたは data チャンクがファイルの終端を超えている（`details` が `chunk`、`stated_bytes`、`present_bytes` を示す）、または fmt チャンクが 16 バイト未満 |
+| corrupt_file | no_audio_frames | §4.4 | ファイルが ID3 タグで始まるが、その後ろに読めるものが無い |
 | invalid_argument | invalid_range | §4.5 | パラメータが不正（--threshold が数値でない・正の値、--min-duration が数値でない・負の値、等） |
 | verification_failed | mismatch | §4.6 | 内部再測定の突合不一致（§5.2） |
 
-本仕様で新規に定義するコードはない。上記のコードはすべて OMVA Error Taxonomy Registry 0.1 から参照している。
+本仕様で新規に定義するコードはない。上記のコードはすべて OMVA Error Taxonomy Registry 0.5 から参照している。
 
 ## 8. ffmpeg（silencedetect）より良い点
 
@@ -156,5 +159,6 @@ silence は出力ファイルを作らないため、出口 probe の対象は�
 
 ## 変更履歴
 
+- v0.2 ドラフト（2026-12-23）: 入力の形式の判定と WAV ファイルの読み取りを、probe 仕様 0.3 の規則に合わせた（§3）。変わる点は、loudness 仕様 v0.5 の変更履歴に挙げたものと同じである。検出の定義と、これまで受け付けていたファイルの値は、すべて変わらない。未実装と書いたままだった状態の行を直した
 - v0.1 ドラフト訂正（2026-12-08）: §7（エラー分類）の参照をOMVA Error Taxonomy Registry 0.1（§4.x）に統一し、同レジストリの2部構成（発生条件付き参照コード一覧＋新規コードを定義しない旨の宣言）に合わせて節を再構成。コード・カテゴリ・意味の変更はなし
 - v0.1 ドラフト（2026-12-05）: 初版。第3段の2番目の部品として起草

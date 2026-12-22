@@ -30,8 +30,9 @@ fn err_json(e: &PErr) -> String {
 }
 
 fn err_json_spaced(e: &PErr) -> String {
+    let details = e.details.as_ref().map(|d| format!(", \"details\": {d}")).unwrap_or_default();
     format!(
-        "{{\"error\": {{\"code\": \"{}\", \"category\": \"{}\", \"message\": \"{}\"}}}}",
+        "{{\"error\": {{\"code\": \"{}\", \"category\": \"{}\", \"message\": \"{}\"{details}}}}}",
         json_escape(&e.code),
         json_escape(&e.category),
         json_escape(&e.message)
@@ -228,16 +229,6 @@ fn parse_args(args: &[String]) -> Option<Args> {
         true_peak,
         overwrite,
     })
-}
-
-fn read_input_file(path: &str) -> R<Vec<u8>> {
-    if !Path::new(path).exists() {
-        return Err(io_err(
-            "file_not_found",
-            &format!("input file not found: {}", path),
-        ));
-    }
-    fs::read(path).map_err(|e| io_err("io_error", &format!("failed to read input file: {}", e)))
 }
 
 fn write_wav(path: &str, samples: &[f64], channels: u16, sample_rate: u32, bits_per_sample: u16) -> R<()> {
@@ -781,7 +772,7 @@ fn run(args: &Args) -> R<String> {
         }
     }
 
-    let data = read_input_file(&args.input)?;
+    let data = omva::input::read_file(&args.input)?;
     let wav = parse_wav(&data, "loudness v0.1")?;
 
     let samples_per_channel = wav.samples_per_channel_header;

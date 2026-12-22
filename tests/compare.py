@@ -3,9 +3,11 @@
 
 Usage: compare.py <sample> <ffprobe.json> <probe.json>
 Prints a table: field | ffprobe | probe | verdict.
-Tolerance: duration ±0.15s, bit_rate ±3%, avg_frame_rate ±0.6 (ffprobe
-reports a rational from the stream timebase; probe computes frames/duration).
-Everything else must match exactly.
+Only the way in which both write a number may differ: the last of six decimals
+of a duration, 1 bit/s (ffprobe cuts the fraction off, probe rounds), and the
+three decimals of avg_frame_rate, which ffprobe writes as a fraction.
+Everything else must match exactly. A difference does not say which of the two
+is wrong. The references in tests/samples were written by ffprobe 9.1.
 """
 import json
 import sys
@@ -31,15 +33,10 @@ def fps_of(stream):
         return num(v)
 
 
-def close(a, b, tol_abs=None, tol_rel=None):
+def close(a, b, most):
     if a is None or b is None:
         return a is b
-    d = abs(a - b)
-    if tol_abs is not None and d <= tol_abs:
-        return True
-    if tol_rel is not None and b != 0 and d / abs(b) <= tol_rel:
-        return True
-    return d == 0
+    return abs(a - b) <= most
 
 
 rows = []
@@ -49,11 +46,11 @@ def check(label, ref, got, kind="exact"):
     if kind == "exact":
         ok = (ref == got) or (ref is None and got is None)
     elif kind == "duration":
-        ok = close(num(ref), num(got), tol_abs=0.15)
+        ok = close(num(ref), num(got), 1.1e-6)
     elif kind == "bitrate":
-        ok = close(num(ref), num(got), tol_rel=0.03)
+        ok = close(num(ref), num(got), 1)
     elif kind == "fps":
-        ok = close(ref, got, tol_abs=0.6)
+        ok = close(ref, got, 0.0005)
     else:
         ok = ref == got
     rows.append((label, ref, got, "OK" if ok else "DIFF"))

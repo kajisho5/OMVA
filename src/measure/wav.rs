@@ -4,6 +4,8 @@
 
 use std::ops::Range;
 
+use crate::probe::{self, Kind};
+use crate::wav::{self, Wav};
 use crate::{corrupt, unsupported, R};
 
 pub struct WavInfo {
@@ -18,188 +20,43 @@ pub struct WavInfo {
     pub samples_per_channel_header: u64,
 }
 
-fn detect_container(data: &[u8]) -> Option<&'static str> {
-    if data.len() >= 8 && &data[4..8] == b"ftyp" {
-        return Some("mp4/mov (ftyp)");
+/// What the file states, if it is PCM of 8, 16, 24 or 32 bits with one or two
+/// channels.
+fn read_header(data: &[u8], component: &str) -> R<Wav> {
+    let other = match probe::kind(data)? {
+        Kind::Wav => None,
+        Kind::Movie => Some("MP4/MOV"),
+        Kind::MpegAudio(audio) if audio.header.layer == 3 => Some("MP3"),
+        Kind::MpegAudio(_) => {
+            let message = "the input is MPEG audio of Layer I or II, not PCM WAV; `decode` does not read it either";
+            return Err(unsupported("unsupported_format", message));
+        }
+    };
+    if let Some(name) = other {
+        let message = format!("the input is {name}, not PCM WAV; pass it through `decode` first");
+        return Err(unsupported("decode_required", &message));
     }
-    if data.len() >= 3 && &data[0..3] == b"ID3" {
-        return Some("mp3 (ID3)");
+    let wav = wav::read(data)?;
+    if wav.channels > 2 {
+        let message = format!("channels > 2 are not supported in {component}");
+        return Err(unsupported("unsupported_format", &message));
     }
-    if data.len() >= 2 && data[0] == 0xFF && (data[1] & 0xE0) == 0xE0 {
-        return Some("mp3");
+    if wav.format != 1 {
+        let message = format!("unsupported wav codec: {} (format tag 0x{:04x})", wav.codec(), wav.format);
+        return Err(unsupported("unsupported_format", &message));
     }
-    if data.len() >= 4 && &data[0..4] == b"OggS" {
-        return Some("ogg");
+    if ![8, 16, 24, 32].contains(&wav.bits_per_sample) {
+        return Err(corrupt("invalid_header", "invalid bits_per_sample for PCM"));
     }
-    if data.len() >= 4 && &data[0..4] == b"fLaC" {
-        return Some("flac");
+    if (wav.data.end - wav.data.start) % wav.block_align as u64 != 0 {
+        return Err(corrupt("invalid_header", "data size is not a multiple of block_align"));
     }
-    if data.len() >= 2 && data[0] == 0xFF && (data[1] & 0xF0) == 0xF0 {
-        return Some("aac (adts)");
-    }
-    if data.len() >= 4 && &data[0..4] == b"FORM" {
-        return Some("aiff");
-    }
-    if data.len() >= 4 && &data[0..4] == b"caff" {
-        return Some("caf");
-    }
-    None
+    Ok(wav)
 }
 
-fn map_wav_codec(fmt: u16) -> &'static str {
-    match fmt {
-        0x0001 => "pcm",
-        0x0003 => "ieee_float",
-        0x0006 => "alaw",
-        0x0007 => "mulaw",
-        0x0002 => "ms_adpcm",
-        0x0011 => "ima_adpcm",
-        0x0055 => "mp3",
-        0x2000 => "ac3",
-        0xFFFE => "extensible",
-        _ => "unknown",
-    }
-}
-
-/// What the fmt chunk says, and where the samples are.
-struct Header {
-    audio_format: u16,
-    bits_per_sample: u16,
-    channels: u16,
-    sample_rate: u32,
-    block_align: u16,
-    data: Range<usize>,
-}
-
-fn read_header(data: &[u8], component: &str) -> R<Header> {
-    if data.len() < 12 || &data[0..4] != b"RIFF" || &data[8..12] != b"WAVE" {
-        if let Some(name) = detect_container(data) {
-            return Err(unsupported(
-                "decode_required",
-                &format!(
-                    "input appears to be {}, not PCM WAV; pass it through `decode` first",
-                    name
-                ),
-            ));
-        }
-        return Err(unsupported("unsupported_format", "not a WAV file"));
-    }
-
-    let mut pos = 12usize;
-    let mut fmt_chunk: Option<(u16, u16, u32, u16, u16)> = None;
-    let mut data_chunk: Option<(usize, usize)> = None;
-
-    while pos + 8 <= data.len() {
-        let cid = &data[pos..pos + 4];
-        let csize = u32::from_le_bytes([
-            data[pos + 4],
-            data[pos + 5],
-            data[pos + 6],
-            data[pos + 7],
-        ]) as usize;
-        let body_start = pos + 8;
-        if body_start + csize > data.len() {
-            return Err(corrupt("truncated", "chunk runs past end of file"));
-        }
-        if cid == b"fmt " {
-            if csize < 16 {
-                return Err(corrupt("truncated", "fmt chunk too small"));
-            }
-            let af = u16::from_le_bytes([data[body_start], data[body_start + 1]]);
-            let ch = u16::from_le_bytes([data[body_start + 2], data[body_start + 3]]);
-            let sr = u32::from_le_bytes([
-                data[body_start + 4],
-                data[body_start + 5],
-                data[body_start + 6],
-                data[body_start + 7],
-            ]);
-            let ba = u16::from_le_bytes([data[body_start + 12], data[body_start + 13]]);
-            let bits = u16::from_le_bytes([data[body_start + 14], data[body_start + 15]]);
-            let mut resolved_fmt = af;
-            if af == 0xFFFE && csize >= 40 {
-                let sub_fmt =
-                    u16::from_le_bytes([data[body_start + 24], data[body_start + 25]]);
-                let guid_tail: [u8; 14] = [
-                    0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B,
-                    0x71,
-                ];
-                if &data[body_start + 26..body_start + 40] == &guid_tail[..] {
-                    resolved_fmt = sub_fmt;
-                }
-            }
-            fmt_chunk = Some((resolved_fmt, ch, sr, ba, bits));
-        } else if cid == b"data" {
-            data_chunk = Some((body_start, csize));
-        }
-        let mut adv = csize;
-        if adv % 2 == 1 {
-            adv += 1;
-        }
-        pos = body_start + adv;
-    }
-
-    let (audio_format, channels, sample_rate, block_align, bits_per_sample) =
-        fmt_chunk.ok_or_else(|| corrupt("invalid_header", "missing fmt chunk"))?;
-    let (data_off, data_size) =
-        data_chunk.ok_or_else(|| corrupt("invalid_header", "missing data chunk"))?;
-
-    if channels == 0 {
-        return Err(corrupt("invalid_header", "channels is zero"));
-    }
-    if sample_rate == 0 {
-        return Err(corrupt("invalid_header", "sample rate is zero"));
-    }
-
-    if audio_format == 1 {
-        if ![8u16, 16, 24, 32].contains(&bits_per_sample) {
-            return Err(corrupt(
-                "invalid_header",
-                "invalid bits_per_sample for PCM",
-            ));
-        }
-    }
-
-    let expected_ba = channels * (bits_per_sample / 8);
-    if block_align != expected_ba {
-        return Err(corrupt(
-            "invalid_header",
-            "block_align does not match channels and bits_per_sample",
-        ));
-    }
-
-    if channels > 2 {
-        return Err(unsupported(
-            "unsupported_format",
-            &format!("channels > 2 are not supported in {}", component),
-        ));
-    }
-
-    if audio_format != 1 {
-        let name = map_wav_codec(audio_format);
-        return Err(unsupported(
-            "unsupported_format",
-            &format!(
-                "unsupported wav codec: {} (format tag 0x{:04x})",
-                name, audio_format
-            ),
-        ));
-    }
-
-    if block_align == 0 || data_size % (block_align as usize) != 0 {
-        return Err(corrupt(
-            "invalid_header",
-            "data size is not a multiple of block_align",
-        ));
-    }
-
-    Ok(Header {
-        audio_format,
-        bits_per_sample,
-        channels,
-        sample_rate,
-        block_align,
-        data: data_off..data_off + data_size,
-    })
+/// Where the samples are in the bytes of the file.
+fn place(wav: &Wav) -> Range<usize> {
+    wav.data.start as usize..wav.data.end as usize
 }
 
 /// One stored sample as an integer. 8-bit samples are stored with an offset
@@ -219,29 +76,12 @@ fn stored(bytes: &[u8]) -> i32 {
 ///
 /// `component` names the caller in the message for more than two channels.
 pub fn parse_wav(data: &[u8], component: &str) -> R<WavInfo> {
-    let Header {
-        audio_format,
-        bits_per_sample,
-        channels,
-        sample_rate,
-        block_align,
-        data: place,
-    } = read_header(data, component)?;
-
-    let samples_per_channel_header = (place.len() / block_align as usize) as u64;
-
-    let codec_name = match bits_per_sample {
-        8 => "pcm_u8",
-        16 => "pcm_s16le",
-        24 => "pcm_s24le",
-        32 => "pcm_s32le",
-        _ => "pcm",
-    }
-    .to_string();
+    let wav = read_header(data, component)?;
+    let (bits_per_sample, channels) = (wav.bits_per_sample, wav.channels);
 
     // A power of two, so the product is exact.
     let step = 1.0 / (1u64 << (bits_per_sample - 1)) as f64;
-    let samples: Vec<f64> = data[place]
+    let samples: Vec<f64> = data[place(&wav)]
         .chunks_exact(bits_per_sample as usize / 8)
         .map(|b| stored(b) as f64 * step)
         .collect();
@@ -249,15 +89,15 @@ pub fn parse_wav(data: &[u8], component: &str) -> R<WavInfo> {
     let samples_per_channel_decoded = (samples.len() / channels as usize) as u64;
 
     Ok(WavInfo {
-        audio_format,
+        audio_format: wav.format,
         bits_per_sample,
         channels,
-        sample_rate,
-        block_align,
-        codec_name,
+        sample_rate: wav.sample_rate,
+        block_align: wav.block_align,
+        codec_name: wav.codec(),
         samples,
         samples_per_channel_decoded,
-        samples_per_channel_header,
+        samples_per_channel_header: (wav.data.end - wav.data.start) / wav.block_align as u64,
     })
 }
 
@@ -276,6 +116,9 @@ const ROUNDING: f64 = 0.501;
 /// `frames` and `channels` say how many samples there should be; a sample that
 /// exists on one side only is counted too.
 ///
+/// A file that states less or more than it has is an error, even where other
+/// readers get by with it.
+///
 /// This must not share code with a writer: it is what an exit verification
 /// uses to look at the content of the file and not only at its header.
 pub fn mismatched_samples(
@@ -286,9 +129,14 @@ pub fn mismatched_samples(
     value: impl Fn(usize, usize) -> f64,
 ) -> R<u64> {
     let h = read_header(file, component)?;
-    let file_frames = h.data.len() / h.block_align as usize;
+    let place = place(&h);
+    let stated = file[..place.start].last_chunk().map(|&size| u32::from_le_bytes(size));
+    if h.rest > 0 || stated.map(u64::from) != Some(place.len() as u64) {
+        return Err(corrupt("invalid_header", "the file does not state correctly where its samples end"));
+    }
+    let file_frames = place.len() / h.block_align as usize;
     let mut corresponding = 0u64;
-    for (f, frame) in (0..frames).zip(file[h.data].chunks_exact(h.block_align as usize)) {
+    for (f, frame) in (0..frames).zip(file[place].chunks_exact(h.block_align as usize)) {
         for (c, bytes) in (0..channels).zip(frame.chunks_exact(h.bits_per_sample as usize / 8)) {
             corresponding += ((stored(bytes) as f64 - value(f, c)).abs() <= ROUNDING) as u64;
         }
@@ -334,6 +182,17 @@ mod tests {
             source[f * channels + c]
         })
         .unwrap()
+    }
+
+    #[test]
+    fn only_formats_that_decode_reads_are_sent_to_it() {
+        // Three frames of 384 bytes each: 128 kbit/s at 48 kHz.
+        let frames = |a: u8, b: u8| [&[0xFF, a, b, 0][..], &[0; 380]].concat().repeat(3);
+        let code = |data: &[u8]| parse_wav(data, "test").err().map(|e| e.code).unwrap_or_default();
+        assert_eq!(code(&frames(0xFB, 0x94)), "decode_required", "Layer III");
+        assert_eq!(code(b"\0\0\0\x08moov"), "decode_required");
+        assert_eq!(code(&frames(0xFD, 0x84)), "unsupported_format", "Layer II");
+        assert_eq!(code(b"fLaC\0\0\0\x22"), "unsupported_format");
     }
 
     #[test]
@@ -401,5 +260,52 @@ mod tests {
         for cut in [0, 11, 43, file.len() - 1] {
             assert!(mismatched_samples(&file[..cut], "test", 0, 1, |_, _| 0.0).is_err(), "{cut} bytes");
         }
+    }
+
+    /// The bytes of `file` with `value` in the four bytes at `at`.
+    fn with(file: &[u8], at: usize, value: u32) -> Vec<u8> {
+        let mut file = file.to_vec();
+        file[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        file
+    }
+
+    #[test]
+    fn a_file_that_was_just_written_has_to_state_where_its_samples_end() {
+        let file = wav(16, 1, &[1, 2, 3, 4]);
+        // An unknown size, bytes behind the samples, and samples behind the
+        // data chunk: what is measured is clear, but no writer may do it.
+        for (what, file, samples) in [
+            ("unknown size", with(&file, 40, u32::MAX), 4),
+            ("trailing bytes", [&file[..], b"abc"].concat(), 4),
+            ("samples behind the chunk", with(&file, 40, 6), 3),
+        ] {
+            let info = parse_wav(&file, "test").unwrap();
+            assert_eq!(info.samples_per_channel_decoded, samples, "{what}");
+            let error = mismatched_samples(&file, "test", 4, 1, |f, _| f as f64 + 1.0).unwrap_err();
+            assert_eq!((error.category.as_str(), error.code.as_str()), ("corrupt_file", "invalid_header"), "{what}");
+        }
+    }
+
+    #[test]
+    fn what_is_not_measured_is_refused_with_its_reason() {
+        let file = wav(16, 2, &[1, 2, 3, 4]);
+        let code = |file: &[u8]| parse_wav(file, "test").err().map(|e| e.code).unwrap();
+        let changed = |at: usize, bytes: &[u8]| {
+            let mut file = file.clone();
+            file[at..at + bytes.len()].copy_from_slice(bytes);
+            code(&file)
+        };
+        // Another container, other sound data, and other formats.
+        assert_eq!(code(&crate::test_files::ftyp()), "decode_required");
+        assert_eq!(code(&[&[0xFF, 0xFB, 0x90, 0][..], &[0; 413]].concat().repeat(3)), "decode_required");
+        assert_eq!(code(b"fLaC and more"), "unsupported_format");
+        assert_eq!(code(b"no media at all"), "unsupported_format");
+        // Three channels, float, 12 bits in 16, half a frame at the end.
+        assert_eq!(code(&wav(16, 3, &[1, 2, 3])), "unsupported_format");
+        assert_eq!(changed(20, &[3]), "unsupported_format");
+        assert_eq!(changed(34, &[12]), "invalid_header");
+        assert_eq!(changed(40, &[6]), "invalid_header");
+        assert_eq!(changed(36, b"junk"), "missing_required_box");
+        assert_eq!(code(&file[..file.len() - 1]), "truncated");
     }
 }

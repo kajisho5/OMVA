@@ -358,6 +358,24 @@ def main():
     trunc = os.path.join(tmp, "trunc.wav")
     open(trunc, "wb").write(raw[:len(raw) // 2])
     expect_error("truncated", [trunc], "truncated")
+    # what the error is about, for programs
+    r = run([LOUD, trunc])
+    details = json.loads(r.stderr)["error"].get("details", {})
+    check("truncated: details name the chunk and its sizes",
+          details.get("chunk") == "data"
+          and details["stated_bytes"] > details["present_bytes"], r.stderr[:200])
+    flac = os.path.join(tmp, "other.flac")
+    open(flac, "wb").write(b"fLaC" + bytes(60))
+    expect_error("other-format", [flac], "unsupported_format")
+    r = run([LOUD, flac])
+    check("other-format: details name the format",
+          json.loads(r.stderr)["error"].get("details") == {"format": "flac"},
+          r.stderr[:200])
+    # a WAV without the chunk that holds the samples
+    nodata = os.path.join(tmp, "nodata.wav")
+    open(nodata, "wb").write(b"RIFF" + struct.pack("<I", 28) + b"WAVEfmt "
+                             + struct.pack("<IHHIIHH", 16, 1, 1, 48000, 96000, 2, 16))
+    expect_error("no-data-chunk", [nodata], "missing_required_box")
     # invalid header: a complete, well-formed-length WAV whose fmt chunk
     # declares channels = 0
     fmt = struct.pack("<HHIIHH", 1, 0, 48000, 0, 0, 16)

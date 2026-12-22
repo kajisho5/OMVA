@@ -1,6 +1,5 @@
 #![allow(dead_code)]
 
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use omva::measure::silence::{amp_to_dbfs, scan_blockwise, scan_primary};
@@ -36,8 +35,9 @@ fn err_json(e: &PErr) -> String {
 }
 
 fn err_json_spaced(e: &PErr) -> String {
+    let details = e.details.as_ref().map(|d| format!(", \"details\": {d}")).unwrap_or_default();
     format!(
-        "{{\"error\": {{\"code\": \"{}\", \"category\": \"{}\", \"message\": \"{}\"}}}}",
+        "{{\"error\": {{\"code\": \"{}\", \"category\": \"{}\", \"message\": \"{}\"{details}}}}}",
         json_escape(&e.code),
         json_escape(&e.category),
         json_escape(&e.message)
@@ -136,16 +136,6 @@ fn abs_path(p: &str) -> PathBuf {
 
 fn paths_equal(a: &str, b: &str) -> bool {
     abs_path(a) == abs_path(b)
-}
-
-fn read_input_file(path: &str) -> R<Vec<u8>> {
-    if !Path::new(path).exists() {
-        return Err(io_err(
-            "file_not_found",
-            &format!("input file not found: {}", path),
-        ));
-    }
-    fs::read(path).map_err(|e| io_err("io_error", &format!("failed to read input file: {}", e)))
 }
 
 // ---------------- argument parsing ----------------
@@ -459,7 +449,7 @@ fn render_csv(d: &ReportData) -> String {
 // ---------------- run ----------------
 
 fn run(args: &Args) -> R<String> {
-    let data = read_input_file(&args.input)?;
+    let data = omva::input::read_file(&args.input)?;
     let wav = parse_wav(&data, "silence v0.1")?;
 
     let threshold_db = match &args.threshold {

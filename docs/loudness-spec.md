@@ -1,8 +1,8 @@
-# OMVA loudness Component Specification (Stage 3, First Component) v0.4 Draft
+# OMVA loudness Component Specification (Stage 3, First Component) v0.5 Draft
 
-Created 2026-12-05. Revised 2026-12-07 (v0.2) and 2026-12-23 (v0.3, v0.4). Prerequisite: the implementation specification for loudness, the first component of Stage 3, "Measure and Adjust," in §4 of the overall design v0.3 (video-editing-engine-overall-design.md). Prerequisites: the loudness entry for Stage 3 in §2 of the inventory (video-engine-tool-inventory.md), the actual CLI, report, and error classification of the existing components (probe / remux / cut / extract / join), and the OMVA Error Taxonomy Registry 0.1 (the authoritative source for error classification).
+Created 2026-12-05. Revised 2026-12-07 (v0.2) and 2026-12-23 (v0.3, v0.4, v0.5). Prerequisite: the implementation specification for loudness, the first component of Stage 3, "Measure and Adjust," in §4 of the overall design v0.3 (video-editing-engine-overall-design.md). Prerequisites: the loudness entry for Stage 3 in §2 of the inventory (video-engine-tool-inventory.md), the actual CLI, report, and error classification of the existing components (probe / remux / cut / extract / join), the probe contract specification 0.3 (how a WAV file is read), and the OMVA Error Taxonomy Registry 0.5 (the authoritative source for error classification).
 
-Status: Draft. The reference implementation loudness v0.1 has been implemented (completed 2026-12-06). v0.2 addressed the loudness-related points raised in the Fable review (2026-12-07); v0.3 corrects the second stage of the K-weighting filter (§3.2); v0.4 adds the exit check that compares every written sample (§5.2). The reference implementation follows both. Any remaining discrepancies between the specification and the reference implementation are stated explicitly in §7.
+Status: Draft. The reference implementation loudness v0.1 has been implemented (completed 2026-12-06). v0.2 addressed the loudness-related points raised in the Fable review (2026-12-07); v0.3 corrects the second stage of the K-weighting filter (§3.2); v0.4 adds the exit check that compares every written sample (§5.2); v0.5 reads the file by the rules of the probe specification (§3.1, §7). The reference implementation follows all three. Any remaining discrepancies between the specification and the reference implementation are stated explicitly in §7.
 ## 1. Role and Responsibility
 
 - Performs **measurement** and **normalization** of audio. In light of the principle of one component = one responsibility (overall design §2.1-2), the responsibility of loudness is limited to "actual measurement relating to loudness, and gain adjustment based on that actual measurement." Decoding, encoding, and reading/writing containers are not the responsibility of loudness
@@ -43,6 +43,7 @@ Status: Draft. The reference implementation loudness v0.1 has been implemented (
 
 ### 3.1 Accepted Input
 
+- The format of the input is decided by §3 of the probe specification, and a WAV file is read by §7 there. Among other things, this means that chunks may be in any order, that long files (RF64, BW64) are read, and that a file whose sizes are not stated, as programs write it to a pipe, is measured to its end
 - Input is limited to **PCM WAV files**. loudness does not accept compressed audio directly
   - Assumed main path: the output WAV of the base decode (decode: AAC-LC in MP4/M4A, MP3) is used as input. The contract of decode is defined by the separate Audio Decode Component Specification (separate document). loudness may trust that WAV as "actually measured PCM," but re-confirmation by an entry probe is not omitted (§5)
   - Accepted PCM formats (enumeration on the accepting side): WAV files whose format tag is 1 (PCM) and whose bit depth is 8 / 16 / 24 / 32. These correspond respectively to pcm_u8 / pcm_s16le / pcm_s24le / pcm_s32le in the codec_name that probe returns. WAVE_FORMAT_EXTENSIBLE (0xFFFE) files whose subformat is PCM are also accepted in the same way. **float WAV (format tag 3, or a subformat of float) is not accepted** (`unsupported_format`. This resolves the undecided item §9-3 of v0.1)
@@ -50,8 +51,8 @@ Status: Draft. The reference implementation loudness v0.1 has been implemented (
   - Sample rate: arbitrary. K-weighting filter coefficients are derived for each sample rate by the procedure in §3.2 (fixed coefficients for 48kHz are not reused). Verified sample rates are stated explicitly as test results
   - Channels: mono / stereo (1 to 2 channels) are accepted. **3 or more channels are rejected in v1** (`unsupported_format`. §7). 5.1ch can be measured if the BS.1770 channel weights are implemented, but it will not be called "supported" until verification fixtures are in place; the behavior for such input is fixed as "rejected" (expansion of the future scope of support is an undecided item, §9-2)
 - Handling when non-WAV input such as MP4 or AAC is passed:
-  - Non-WAV containers whose format can be recognized (MP4/MOV, MP3, Ogg, FLAC, ADTS AAC, AIFF, CAF) are rejected with `unsupported_format / decode_required` rather than being silently processed, and the message includes an instruction to "run decode first" (following the precedent of extract returning decode_required in response to a WAV output request)
-  - Input whose format cannot be recognized is treated as `unsupported_format / unsupported_format`
+  - MP4/MOV and MP3 are rejected with `unsupported_format / decode_required` rather than being silently processed, and the message includes an instruction to run decode first (following the precedent of extract returning decode_required in response to a WAV output request)
+  - All other formats are `unsupported_format / unsupported_format`, MP2 and MP1 included. If the format is one of the table in §3 of the probe specification (Ogg, FLAC, ADTS AAC, AIFF and others), `details.format` names it. Until v0.4 this was decode_required for some of them, but decode does not read them either
 
 ### 3.2 Derivation of K-weighting Filter Coefficients
 
@@ -149,19 +150,21 @@ loudness [--format json|xml|csv] <input.wav> --output <out.wav> --target <LUFS> 
 
 The authoritative source for the classification system is the **OMVA Error Taxonomy Registry** (hereafter "the Registry"), and this section follows the format of Registry §6, consisting of two columns: (1) a list of referenced codes, and (2) codes newly defined in this specification. The Registry owns the meaning of each code; the occurrence conditions in this section are specializations of the Registry's definitions.
 
-### (1) List of Referenced Codes (References from Registry 0.1 §4)
+### (1) List of Referenced Codes (References from Registry 0.5 §4)
 
 | category | code | Occurrence Condition in loudness |
 |---|---|---|
 | io_error | file_not_found | The input file does not exist |
-| io_error | io_error | A read failure of the input that cannot be classified under another code (a directory was specified, no permission, etc.) |
+| io_error | io_error | A read failure of the input that cannot be classified under another code (the path does not name a regular file, there is no permission, etc.) |
 | io_error | output_exists | The output destination already exists and `--overwrite` is not given |
 | io_error | output_is_input | The output destination is the same as the input |
 | io_error | write_failed | An I/O failure while writing to the output (temporary file), or a failure in the rename of the temporary file after verification (per Registry §5 Decision D3, write failures are separated out from the io_error code) |
-| unsupported_format | unsupported_format | Not WAV/PCM (an input whose format cannot be recognized), outside the range of supported PCM formats (float WAV, a format tag other than PCM, **3 or more channels**) |
-| unsupported_format | decode_required | A recognizable non-WAV container (MP4/MOV, MP3, Ogg, FLAC, ADTS AAC, AIFF, CAF) was passed directly. It must be passed through decode first |
-| corrupt_file | invalid_header | A value in the WAV header is invalid (the channel count is 0, the sample rate is 0, block_align does not match the value derived from the channel count and bit depth, the data size is not a multiple of block_align, the PCM bit depth is none of 8/16/24/32), or the fmt chunk or data chunk is absent |
-| corrupt_file | truncated | A chunk extends beyond the end of the file, or the fmt chunk is less than 16 bytes |
+| unsupported_format | unsupported_format | None of WAV, MP4/MOV and MP3 (`details.format` names the format if it is one of the table in §3 of the probe specification), outside the range of supported PCM formats (float WAV, a format tag other than PCM, **3 or more channels**) |
+| unsupported_format | decode_required | An MP4/MOV file or MP3 was passed directly. It must be passed through decode first |
+| corrupt_file | invalid_header | A value in the WAV header is invalid (the channel count is 0, the sample rate is 0, block_align does not match the value derived from the channel count and bit depth, the data size is not a multiple of block_align, the PCM bit depth is none of 8/16/24/32), or there are two fmt chunks or two data chunks |
+| corrupt_file | missing_required_box | There is no fmt chunk or no data chunk |
+| corrupt_file | truncated | The fmt chunk or the data chunk extends beyond the end of the file (`details` states `chunk`, `stated_bytes` and `present_bytes`), or the fmt chunk is less than 16 bytes |
+| corrupt_file | no_audio_frames | The file starts with an ID3 tag, but nothing that can be read follows it |
 | invalid_argument | invalid_range | The target value is invalid (`--target` / `--true-peak` is not numeric or is not finite, `--true-peak` is a positive value), a violation of option combination rules (`--target` / `--true-peak` specified without `--output`, `--target` absent with `--output` present) |
 | verification_failed | mismatch | A mismatch in the exit-side cross-check (a failure of a check other than integrated_loudness. §5.2, §5.3) |
 | verification_failed | target_unreachable | The target Integrated and the True Peak ceiling are incompatible and cannot both be reached (the pre-execution determination of §5.1), the input's Integrated cannot be measured and thus cannot be normalized, or the re-measurement at the exit shows Integrated falling short of the target ±0.1 LU (including failure to reach it due to clipping. §5.4) |
@@ -211,6 +214,7 @@ The axes in which this component is inferior are as follows, and are declared wi
 8. Pre-judgment of clipping when --true-peak is not specified: Currently, non-attainment is judged by exit verification (§5.4). Whether to add a pre-judgment based on the sample peak criterion (returning target_unreachable before execution)
 ## Change History
 
+- v0.5 Draft (2026-12-23): The format of the input is decided, and a WAV file is read, by the rules of the probe specification 0.3 (§3.1). What changes: RF64 and BW64 files, files whose sizes are not stated, and files with bytes behind the last chunk are measured instead of refused. A second data chunk is an error; until now the last one was measured without a remark. A missing fmt or data chunk is missing_required_box (was invalid_header). Formats that decode does not read are unsupported_format (some were decode_required), and so is a WAV file with compressed sound inside, such as ADPCM or MP3 (was invalid_header). Errors can have `details` (§7). No measured value changes for files that were accepted before
 - v0.4 Draft (2026-12-23): Added the exit check `mismatched_samples` to normalization mode (§5.2). The output file, the measurement and every other field are unchanged. §8 now declares speed and, as axes in which this component is inferior, memory and scope of support
 - v0.3 Draft (2026-12-23): Corrected the second stage of the K-weighting filter in §3.2. v0.2 divided its numerator by a₀ and stated that the result matches the BS.1770 table at 48 kHz; it did not (Table 2 gives 1, −2, 1), and every loudness value came out 0.043 dB low. The finding is recorded in §9.3 of the seeded-defect probe document (stage3-detection-probe.md). The numerator is now V/a₀ · (1, −2, 1), which is the table at 48 kHz and keeps the same passband gain at every other sample rate. The reference implementations of loudness and of analyze follow this revision: Integrated, Momentary and Short-term values rise by 0.04 LU and LRA stays the same, except where a block or a Short-term value crosses the −70 LUFS gate. True Peak and Sample Peak do not change. No other definition changed
 - v0.2 Draft (2026-12-09): Registry migration completion. §7 already used the two-part form; this revision corrects part (2) to declare all codes this specification introduces — target_unreachable and probe_unavailable (§4.6), and decode_required (§4.3, co-introduced with the silence specification). The stale "Known Discrepancies with the Implementation" note is replaced with a conformance note, since the reference implementation now returns write_failed for write/rename failures and probe_unavailable for verification re-measurement failures. The registry name is unified to "OMVA Error Taxonomy Registry". This completes the Registry §7 migration for this specification.

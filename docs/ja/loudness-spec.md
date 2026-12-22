@@ -1,8 +1,8 @@
-# OMVA loudness 部品仕様（第3段・初号部品）v0.4 ドラフト
+# OMVA loudness 部品仕様（第3段・初号部品）v0.5 ドラフト
 
-2026-12-05 作成、2026-12-07（v0.2）と 2026-12-23（v0.3、v0.4）に改訂。前提資料: 全体設計 v0.3（video-editing-engine-overall-design.md）§4 の第3段「測る・整える」の初号部品 loudness の実装仕様。前提資料: 棚卸し（video-engine-tool-inventory.md）§2 第3段 loudness の項、既存部品（probe / remux / cut / extract / join）の CLI・レポート・エラー分類の実物、OMVA Error Taxonomy Registry 0.1（エラー分類の正本）。
+2026-12-05 作成、2026-12-07（v0.2）と 2026-12-23（v0.3、v0.4、v0.5）に改訂。前提資料: 全体設計 v0.3（video-editing-engine-overall-design.md）§4 の第3段「測る・整える」の初号部品 loudness の実装仕様。前提資料: 棚卸し（video-engine-tool-inventory.md）§2 第3段 loudness の項、既存部品（probe / remux / cut / extract / join）の CLI・レポート・エラー分類の実物、probe 契約仕様 0.3（WAV ファイルの読み方）、OMVA Error Taxonomy Registry 0.5（エラー分類の正本）。
 
-状態: ドラフト。参照実装 loudness v0.1 は実装済み（2026-12-06 完成）。v0.2 は Fable レビュー（2026-12-07）の loudness 関係の指摘への対応、v0.3 は K 特性フィルタの第2段（§3.2）の訂正、v0.4 は書き出した全サンプルを比較する出口の check（§5.2）の追加であり、参照実装はどちらにも追随している。仕様と参照実装の間に残る差異は §7 に明記する。
+状態: ドラフト。参照実装 loudness v0.1 は実装済み（2026-12-06 完成）。v0.2 は Fable レビュー（2026-12-07）の loudness 関係の指摘への対応、v0.3 は K 特性フィルタの第2段（§3.2）の訂正、v0.4 は書き出した全サンプルを比較する出口の check（§5.2）の追加、v0.5 は probe 仕様の規則によるファイルの読み取り（§3.1、§7）であり、参照実装はいずれにも追随している。仕様と参照実装の間に残る差異は §7 に明記する。
 
 ## 1. 役割と責任
 
@@ -46,6 +46,7 @@
 
 ### 3.1 受け付ける入力
 
+- 入力の形式は probe 仕様 §3 で判定し、WAV ファイルは同 §7 に従って読む。したがって、チャンクの順序は自由であり、長いファイル（RF64、BW64）も読む。プログラムがパイプへ書いたファイルのように、サイズが書かれていない場合は、ファイルの終わりまで測る
 - 入力は **PCM の WAV ファイル**に限る。loudness は圧縮音声を直接受けない
   - 想定する主経路: 基盤デコード（decode: AAC-LC in MP4/M4A、MP3）の出力 WAV をそのまま入力にする。decode の契約は音声デコード部品仕様（別文書）が定める。loudness はその WAV を「実測済みの PCM」として信頼してよいが、入口 probe での再確認は省略しない（§5）
   - 受け付ける PCM 形式（受理側の列挙）: WAV の format tag が 1（PCM）で、ビット深度が 8 / 16 / 24 / 32 のもの。それぞれ probe が返す codec_name で pcm_u8 / pcm_s16le / pcm_s24le / pcm_s32le に対応する。WAVE_FORMAT_EXTENSIBLE（0xFFFE）でサブフォーマットが PCM のものも同じく受け付ける。**float WAV（format tag 3、またはサブフォーマットが float）は受け付けない**（`unsupported_format`。v0.1 の未決事項 §9-3 はこの決定で解消した）
@@ -53,8 +54,8 @@
   - サンプルレート: 任意。K 特性フィルタ係数は §3.2 の手順でサンプルレートごとに導出する（48kHz 固定係数の流用はしない）。検証済みサンプルレートはテスト結果として明記する
   - チャンネル: モノラル／ステレオ（1〜2 チャンネル）を受け付ける。**3 チャンネル以上は v1 では弾く**（`unsupported_format`。§7）。5.1ch は BS.1770 のチャンネル重みを実装すれば測れるが、検証フィクスチャが揃うまで「対応」とは言わず、入力時の挙動は「弾く」で確定する（将来の対応範囲の拡張は未決事項 §9-2）
 - MP4 や AAC 等の非 WAV 入力が渡された場合の扱い:
-  - 形式を認識できる非 WAV コンテナ（MP4/MOV、MP3、Ogg、FLAC、ADTS AAC、AIFF、CAF）は、黙って処理せず `unsupported_format / decode_required` で弾き、「先に decode を通す」ことをメッセージに含める（extract が WAV 出力要求に対して decode_required を返した前例に倣う）
-  - 形式を認識できない入力は `unsupported_format / unsupported_format` とする
+  - MP4/MOV と MP3 は、黙って処理せず `unsupported_format / decode_required` で弾き、「先に decode を通す」ことをメッセージに含める（extract が WAV 出力要求に対して decode_required を返した前例に倣う）
+  - それ以外の形式は、MP2 と MP1 も含めて、すべて `unsupported_format / unsupported_format` とする。probe 仕様 §3 の表にある形式（Ogg、FLAC、ADTS AAC、AIFF など）であれば、`details.format` が名前を示す。v0.4 までは、このうちの一部を decode_required としていたが、decode もそれらを読まない
 
 ### 3.2 K 特性フィルタ係数の導出
 
@@ -156,19 +157,21 @@ loudness [--format json|xml|csv] <input.wav> --output <out.wav> --target <LUFS> 
 
 分類体系の正本は **OMVA Error Taxonomy Registry**（以下「レジストリ」）であり、本節はレジストリ §6 の書式に従い、(1) 参照コード一覧と (2) 本仕様で新規に定義するコード、の2欄で構成する。コードの意味はレジストリが所有し、本節の発生条件はレジストリの定義の特殊化である。
 
-### (1) 参照コード一覧（レジストリ 0.1 §4 からの参照）
+### (1) 参照コード一覧（レジストリ 0.5 §4 からの参照）
 
 | category | code | loudness での発生条件 |
 |---|---|---|
 | io_error | file_not_found | 入力ファイルが存在しない |
-| io_error | io_error | 入力の読み取り失敗で、他のコードに分類できないもの（ディレクトリを指定した、権限が無い等） |
+| io_error | io_error | 入力の読み取り失敗で、他のコードに分類できないもの（パスが通常ファイルを指していない、権限が無い等） |
 | io_error | output_exists | 出力先が既にあり --overwrite が無い |
 | io_error | output_is_input | 出力先が入力と同一 |
 | io_error | write_failed | 出力（一時ファイル）への書き込み中の I/O 失敗、および検証後の一時ファイルの rename の失敗（レジストリ §5 決定 D3 により、書き込み失敗は io_error コードから分離する） |
-| unsupported_format | unsupported_format | WAV/PCM でない（形式を認識できない入力）、対応 PCM 形式の範囲外（float WAV、PCM 以外の format tag、**3 チャンネル以上**） |
-| unsupported_format | decode_required | 認識できる非 WAV コンテナ（MP4/MOV、MP3、Ogg、FLAC、ADTS AAC、AIFF、CAF）が直接渡された。先に decode を通す |
-| corrupt_file | invalid_header | WAV ヘッダの値が不正（チャンネル数が 0、サンプルレートが 0、block_align がチャンネル数とビット深度から導かれる値と一致しない、data サイズが block_align の倍数でない、PCM のビット深度が 8/16/24/32 のいずれでもない）、fmt チャンクまたは data チャンクが無い |
-| corrupt_file | truncated | チャンクがファイルの終端を超えている、fmt チャンクが 16 バイト未満 |
+| unsupported_format | unsupported_format | WAV、MP4/MOV、MP3 のどれでもない（probe 仕様 §3 の表にある形式なら、`details.format` が名前を示す）、対応 PCM 形式の範囲外（float WAV、PCM 以外の format tag、**3 チャンネル以上**） |
+| unsupported_format | decode_required | MP4/MOV ファイルまたは MP3 が直接渡された。先に decode を通す |
+| corrupt_file | invalid_header | WAV ヘッダの値が不正（チャンネル数が 0、サンプルレートが 0、block_align がチャンネル数とビット深度から導かれる値と一致しない、data サイズが block_align の倍数でない、PCM のビット深度が 8/16/24/32 のいずれでもない）、fmt チャンクまたは data チャンクが2つある |
+| corrupt_file | missing_required_box | fmt チャンクまたは data チャンクが無い |
+| corrupt_file | truncated | fmt チャンクまたは data チャンクがファイルの終端を超えている（`details` が `chunk`、`stated_bytes`、`present_bytes` を示す）、fmt チャンクが 16 バイト未満 |
+| corrupt_file | no_audio_frames | ファイルが ID3 タグで始まるが、その後ろに読めるものが無い |
 | invalid_argument | invalid_range | 目標値が不正（--target / --true-peak が数値でない・有限でない、--true-peak が正の値）、オプションの組合せ違反（--output 無しで --target / --true-peak を指定、--output 有りで --target が無い） |
 | verification_failed | mismatch | 出口突合の不一致（integrated_loudness 以外の check の失敗。§5.2・§5.3） |
 | verification_failed | target_unreachable | 目標 Integrated と True Peak 天井が両立せず到達できない（§5.1 の実行前判定）、入力の Integrated が測定不能で正規化できない、出口の再測定で Integrated が目標 ±0.1 LU に届かない（クリッピングによる未達を含む。§5.4） |
@@ -219,6 +222,7 @@ loudnorm の値がわずかに低いのは、既定のモードでは 192 kHz �
 
 ## 変更履歴
 
+- v0.5 ドラフト（2026-12-23）: 入力の形式の判定と WAV ファイルの読み取りを、probe 仕様 0.3 の規則に合わせた（§3.1）。変わる点は次のとおりである。RF64 と BW64 のファイル、サイズが書かれていないファイル、最後のチャンクの後ろにバイトがあるファイルを、拒否せずに測る。2つ目の data チャンクはエラーにする。これまでは、最後のものを黙って測っていた。fmt チャンクまたは data チャンクが無い場合は missing_required_box とする（これまでは invalid_header）。decode が読まない形式は unsupported_format とする（一部は decode_required だった）。ADPCM や MP3 などの圧縮音声を持つ WAV ファイルも同じである（これまでは invalid_header）。エラーに `details` が付くことがある（§7）。これまで受け付けていたファイルの測定値は変わらない
 - v0.4 ドラフト（2026-12-23）: 正規化モードの出口に check `mismatched_samples` を追加した（§5.2）。出力ファイル、測定値、ほかの全ての項目は変わらない。§8 に速度と、劣る軸としてメモリと対応範囲を申告した
 - v0.3 ドラフト（2026-12-23）: §3.2 の K 特性フィルタの第2段を訂正した。v0.2 は分子を a₀ で割り、48 kHz で BS.1770 の係数表と一致すると書いていたが、一致していなかった（表2の分子は 1、−2、1）。このためラウドネスの値がすべて 0.043 dB 低く出ていた。この発見は仕込み欠陥プローブの文書（stage3-detection-probe.md）§9.3 に記録している。分子は V/a₀ ·（1、−2、1）とした。48 kHz では係数表と同じになり、ほかのサンプルレートでも通過帯域の利得が変わらない。参照実装は loudness と analyze の両方がこの改訂に追随している。Integrated、Momentary、Short-term の値は 0.04 LU 上がり、LRA は変わらない（−70 LUFS のゲートをまたぐブロックや Short-term の値がある場合を除く）。True Peak と Sample Peak は変わらない。ほかの定義は変えていない
 - v0.2 Draft (2026-12-09): Registryへの移行完了。§7は既に二部構成であったが、本改訂では第2部を修正し、本仕様が導入する全てのコード — target_unreachable及びprobe_unavailable（§4.6）、並びにdecode_required（§4.3、silence 仕様と共同で導入）— を明示した。陳腐化していた「実装との既知の相違」の注記を適合性に関する注記に置き換えた。これは、参照実装が書き込み・リネーム失敗に対してwrite_failedを、検証用再計測の失敗に対してprobe_unavailableを返すようになったためである。レジストリ名を「OMVA Error Taxonomy Registry」に統一した。本仕様についてRegistry §7への移行を完了した。

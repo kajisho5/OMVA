@@ -3440,9 +3440,8 @@ fn run(args: &Args) -> R<String> {
         ));
     }
 
-    let data = std::fs::read(&args.input).map_err(|e| {
-        io_err("read_failed", &format!("failed to read input {}: {}", args.input, e))
-    })?;
+    let data = omva::input::read_file(&args.input)
+        .map_err(|e| io_err("read_failed", &format!("failed to read input {}: {}", args.input, e.message)))?;
 
     if mp3::looks_like_mp3(&data) {
         return run_mp3(args, &data);

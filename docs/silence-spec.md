@@ -1,8 +1,8 @@
-# OMVA silence Component Specification (Stage 3, Second Component) v0.1 Draft
+# OMVA silence Component Specification (Stage 3, Second Component) v0.2 Draft
 
-Created 2026-12-05. The implementation specification for silence, the second component of Stage 3, "Measure and Adjust," in §4 of the overall design v0.3 (video-editing-engine-overall-design.md). Prerequisites: the loudness specification (omva-stage3-loudness-spec.md), the actual CLI, report, and error classification of the existing components (probe / remux / cut / extract / join / decode / loudness), and actual measurements of ffmpeg 8.1.2's silencedetect (§8 of this document).
+Created 2026-12-05. Revised 2026-12-23 (v0.2). The implementation specification for silence, the second component of Stage 3, "Measure and Adjust," in §4 of the overall design v0.3 (video-editing-engine-overall-design.md). Prerequisites: the loudness specification (omva-stage3-loudness-spec.md), the probe contract specification 0.3 (how a WAV file is read), the actual CLI, report, and error classification of the existing components (probe / remux / cut / extract / join / decode / loudness), and actual measurements of ffmpeg 8.1.2's silencedetect (§8 of this document).
 
-Status: Draft. Not yet implemented.
+Status: Draft. The reference implementation silence v0.1 has been implemented; its acceptance tests are in tests/silence/run_tests.py. v0.2 reads the file by the rules of the probe specification (§3, §7), and the reference implementation follows it.
 
 ## 1. Role and Responsibility
 
@@ -45,11 +45,12 @@ Status: Draft. Not yet implemented.
 
 ## 3. Input Interface
 
+- The format of the input is decided by §3 of the probe specification, and a WAV file is read by §7 there, as in loudness
 - Input is limited to **PCM WAV files**. silence does not accept compressed audio directly
   - Assumed main path: the output WAV of the base decode (decode: AAC-LC / MP3 → WAV output), and the same input range as loudness. The accepted PCM formats are the same as in loudness §3 (pcm_s16le / pcm_s24le / pcm_s32le / pcm_u8. float WAV is not accepted)
   - Channels: mono / stereo are the scope of v0.1. 3 channels or more are rejected with `unsupported_format` (the same restriction as loudness v0.1. Open question §9-3)
   - Sample rate: arbitrary
-- If compressed audio such as MP4 or AAC is passed directly, it is not processed silently; it is rejected with `unsupported_format / decode_required`, and the message includes that decode must be run first (following the precedent of loudness and extract)
+- If MP4/MOV or MP3 is passed directly, it is not processed silently; it is rejected with `unsupported_format / decode_required`, and the message includes that decode must be run first (following the precedent of loudness and extract). All other formats, which decode does not read either, are `unsupported_format / unsupported_format`; `details.format` names the format if it is one of the table in §3 of the probe specification
 
 ## 4. CLI
 
@@ -67,7 +68,7 @@ Because silence creates no output file, the target of the exit probe is "the det
 
 ### 5.1 Entry (Before Execution)
 
-- The input is actually measured with silence's own probe (WAV parsing), obtaining that it is WAV/PCM, and the sample_rate, channels, and total number of frames (the value declared in the header)
+- The input is actually measured by the rules of the probe specification §7, obtaining that it is WAV/PCM, and the sample_rate, channels, and total number of frames (the value declared in the header)
 
 ### 5.2 Internal Re-Measurement and Cross-Check
 
@@ -109,20 +110,22 @@ Because silence creates no output file, the target of the exit probe is "the det
 
 ## 7. Error Classification
 
-Categories and codes are defined by the OMVA Error Taxonomy Registry 0.1. This section lists only the codes that silence references, together with their occurrence conditions in silence.
+Categories and codes are defined by the OMVA Error Taxonomy Registry 0.5. This section lists only the codes that silence references, together with their occurrence conditions in silence.
 
 | category | code | Registry § | Occurrence condition in silence |
 |---|---|---|---|
 | io_error | file_not_found | §4.1 | The input file does not exist |
-| io_error | io_error | §4.1 | Other input/output errors |
-| unsupported_format | unsupported_format | §4.3 | Not WAV/PCM, outside the range of supported PCM formats, 3 channels or more, float WAV |
-| unsupported_format | decode_required | §4.3 | Compressed audio (MP4/AAC etc.) was passed directly. Run it through decode first |
-| corrupt_file | invalid_header | §4.4 | A value in the WAV header is invalid |
-| corrupt_file | truncated | §4.4 | The file is cut off in the middle |
+| io_error | io_error | §4.1 | Other read failures (the path does not name a regular file, there is no permission, etc.) |
+| unsupported_format | unsupported_format | §4.3 | None of WAV, MP4/MOV and MP3 (`details.format` names the format if it is one of the table in §3 of the probe specification), outside the range of supported PCM formats, 3 channels or more, float WAV |
+| unsupported_format | decode_required | §4.3 | An MP4/MOV file or MP3 was passed directly. Run it through decode first |
+| corrupt_file | invalid_header | §4.4 | A value in the WAV header is invalid, or there are two fmt chunks or two data chunks |
+| corrupt_file | missing_required_box | §4.4 | There is no fmt chunk or no data chunk |
+| corrupt_file | truncated | §4.4 | The fmt chunk or the data chunk extends beyond the end of the file (`details` states `chunk`, `stated_bytes` and `present_bytes`), or the fmt chunk is less than 16 bytes |
+| corrupt_file | no_audio_frames | §4.4 | The file starts with an ID3 tag, but nothing that can be read follows it |
 | invalid_argument | invalid_range | §4.5 | A parameter is invalid (--threshold is not a number or is a positive value, --min-duration is not a number or is a negative value, etc.) |
 | verification_failed | mismatch | §4.6 | A disagreement in the cross-check by internal re-measurement (§5.2) |
 
-This specification defines no new codes; all codes listed above are referenced from the OMVA Error Taxonomy Registry 0.1.
+This specification defines no new codes; all codes listed above are referenced from the OMVA Error Taxonomy Registry 0.5.
 
 ## 8. Points Better than ffmpeg (silencedetect)
 
@@ -156,5 +159,6 @@ The axes on which this component exceeds it are the following:
 
 ## Change History
 
+- v0.2 draft (2026-12-23): The format of the input is decided, and a WAV file is read, by the rules of the probe specification 0.3 (§3). The consequences are those listed in the change history of the loudness specification v0.5. The definition of detection and all values for files that were accepted before are unchanged. The status line, which still said that the component was not implemented, was corrected
 - v0.1 draft correction (2026-12-08): §7 reference unified to the OMVA Error Taxonomy Registry 0.1 (§4.x); restructured into the Registry's two-part form (referenced-codes list with occurrence conditions + declaration of no newly defined codes). No code, category, or meaning changed.
 - v0.1 draft (2026-12-05): first version. Drafted as the second component of Stage 3

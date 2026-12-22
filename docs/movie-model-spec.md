@@ -1,8 +1,8 @@
-# OMVA Movie Model and Stream-Copy Writer Specification v0.1 Draft
+# OMVA Movie Model and Stream-Copy Writer Specification v0.2 Draft
 
-Created 2026-12-23. This document states what the components share when they read an MP4/MOV file (the movie model, §3 and §4) and what remux, cut, extract and join share when they write one without re-encoding (§5 to §8). What each of these components does with the model is stated in its own specification: stage2-spec.md for remux, cut-extract-join-spec.md for the other three. Error codes are those of the OMVA Error Taxonomy Registry 0.4.
+Created 2026-12-23. This document states what the components share when they read an MP4/MOV file (the movie model, §3 and §4) and what remux, cut, extract and join share when they write one without re-encoding (§5 to §8). What each of these components does with the model is stated in its own specification: stage2-spec.md for remux, cut-extract-join-spec.md for cut, extract and join, probe-spec.md for probe. Error codes are those of the OMVA Error Taxonomy Registry 0.5.
 
-Status: Draft. Reference implementation: `src/movie.rs` (model), `src/mux/` (writer and exit verification) and `src/writer.rs` (what the four programs share). Users in this version: remux, cut, extract and join. probe, decode, frame, black and analyze still have readers of their own (§12-1).
+Status: Draft. Reference implementation: `src/movie.rs` (model), `src/mux/` (writer and exit verification) and `src/writer.rs` (what the four writers share). Users in this version: remux, cut, extract, join and probe, and the info section of analyze, which is the result of probe. decode, frame, black and the rest of analyze still have readers of their own (§12-1).
 
 ## 1. Why This Document Exists
 
@@ -34,15 +34,16 @@ The primary standard is ISO/IEC 14496-12 (ISO base media file format, below "the
 | Position of `tfdt`; first-sample flags together with the flags of every sample | [Quotations of 8.8.8 and 8.8.12](https://github.com/Kato-emb/isobmff-rs/pull/16) |
 | A decode time in `tfdt` that differs from the sum of the durations before it | (behavior) ffmpeg and GStreamer place the samples by `tfdt`; GPAC and mp4box.js use it only in part |
 | An edit of length 0 | (behavior) In a fragmented file it reaches to the end of the media with all readers that were tried. In other files it does with GStreamer and MediaInfo; ffmpeg 9.1 plays nothing |
-| A sample size of 1 for uncompressed sound in QuickTime files | (behavior) ffmpeg, GStreamer and MediaInfo take the size from the sample entry |
+| A sample size of 1 for sound in old QuickTime files | (behavior) ffmpeg, GStreamer and MediaInfo take the size from the sample entry. The fields of its version 1: Apple, [Sound sample description (version 1)](https://developer.apple.com/documentation/quicktime-file-format/sound_sample_description_version_1) |
+| Times in the tables of a track whose tables have no samples | (behavior) ffmpeg 9.1 writes them if it puts PCM into the fragments of a MOV file: an `stts` of 20480 samples beside an empty `stsz`. ffmpeg, GPAC, GStreamer and MediaInfo read these files |
 
 ## 3. Reading a File
 
 ### 3.1 The File
 
-1. The boxes of the file are read one after another. A size of 1 is followed by a 64-bit size; a size of 0 means that the box reaches to the end of the file. A box that ends behind the end of the file is corrupt_file / truncated, a size smaller than the header corrupt_file / invalid_header. Up to 7 bytes behind the last box are not a box and are ignored
+1. The input is a regular file, whose length is taken once (probe-spec.md §2.4). The boxes of the file are read one after another. A size of 1 is followed by a 64-bit size; a size of 0 means that the box reaches to the end of the file. A box that ends behind the end of the file is corrupt_file / truncated, a size smaller than the header corrupt_file / invalid_header. Up to 7 bytes behind the last box are not a box and are ignored
 2. The file is taken for MP4/MOV if one of its first eight boxes is `ftyp`, `styp`, `moov`, `moof`, `mdat`, `sidx`, `free`, `skip`, `wide`, `pnot`, `uuid` or `meta`. Otherwise the result is unsupported_format / unsupported_format
-3. Without a `moov` the result is corrupt_file / missing_required_box. If the file has movie fragments, the message **must** say that the initialization segment is missing
+3. Without a `moov` the result is corrupt_file / missing_required_box. If the file has movie fragments, the message **must** say that the initialization segment is missing. If it has a `meta` and no movie fragments, it contains still images (HEIF, AVIF), and the result is unsupported_format / unsupported_format
 4. A further `moov` is accepted only if its bytes are those of the first one (segments that were appended to each other together with their initialization segment). Otherwise the result is corrupt_file / invalid_header: samples would have to be read by two different descriptions
 5. A `moov` that contains `cmov` (the compressed form of QuickTime) is unsupported_format / unsupported_format
 
@@ -58,17 +59,19 @@ The primary standard is ISO/IEC 14496-12 (ISO base media file format, below "the
 
 Each sample has a position and size in the file, a decode time, a duration, a composition offset, a sync flag, the number of its sample entry, and the byte of `sdtp`.
 
-1. `stsc`, `stco` or `co64`, and `stts` are required if the track has samples (corrupt_file / missing_required_box)
+1. `stsc`, `stco` or `co64`, and `stts` are required if the track has samples (corrupt_file / missing_required_box). If `stsz` or `stz2` states 0 samples, `stts` and `ctts` are not read (behavior)
 2. The tables **must** describe the same number of samples: the chunks of `stsc` and `stco`, the runs of `stts`, and the runs of `ctts` if the box exists. Otherwise the result is corrupt_file / invalid_header. Which sample a shorter or longer table means is unknown
 3. The entries of `stsc` start at chunk 1, ascend, and lie within the chunks. The numbers in `stss` ascend strictly and lie within the samples. The sample entry that a chunk names exists. Otherwise the result is corrupt_file / invalid_header
 4. Without `stss` every sample is a sync sample. An `stss` without entries means that none is
 5. Composition offsets are read as signed 32-bit integers in both versions of `ctts` (behavior: version 0 is unsigned in the standard, but QuickTime files use negative values in it, and values from 2³¹ on do not occur)
 6. An `sdtp` whose length does not match the number of samples is not used and counts as not carried over (§5.4)
 7. Sample groups (`sbgp`): samples behind the end of the table belong to no description. A table for more samples than there are is not used
-8. **Uncompressed sound in QuickTime files.** If all samples of a sound track have the stated size 1, the size follows from the sample entry (behavior)
-   - an entry of version 1 states it as bytes per frame, provided that a packet holds one frame
-   - for an entry of version 0 it is the number of channels times the bytes per value for `sowt`, `twos`, `raw ` and `NONE`, and the number of channels for `ulaw` and `alaw`. For all other types it stays 1
-   - packets of several frames, and entries of one track that lead to different sizes, are unsupported_format / unsupported_combination: no table of sizes describes such samples one by one
+8. **Sound that is counted in frames.** If all samples of a sound track have the stated size 1 and `stsd` has version 0, the tables count frames of sound (one value of each channel). The sample entry states in what they are stored (behavior)
+   - an entry of version 1 states how many frames a packet holds (u32 at offset 36 of the entry) and how many bytes it has (u32 at offset 44)
+   - for an entry of version 0, a packet holds one frame. It has the number of channels times the bytes per value for `sowt`, `twos`, `raw ` and `NONE`, and the number of channels for `ulaw` and `alaw`
+   - for all other entries, and where one of these numbers is 0, a sample is what the tables state
+   - **A packet is one sample of the model**, with the duration of all its frames. All frames **must** have the same duration, and each chunk whole packets; only the last chunk can end inside a packet, whose last frames are then not used. Otherwise the result is corrupt_file / invalid_header
+   - entries of one track with different numbers are unsupported_format / unsupported_format: a sample of the table would then mean something else in every entry
 
 ### 3.4 Samples Described in Movie Fragments
 
@@ -118,6 +121,7 @@ Times are compared as exact fractions. The reference implementation counts all t
 ### 5.1 Input Contract
 
 - Encrypted tracks (sample entries `encv`, `enca`, `encs`, `enct`) are unsupported_format / unsupported_combination. Their samples cannot be used without boxes that contain positions in the file and that are not rebuilt
+- A track whose packets hold more than one frame (§3.3-8) is unsupported_format / unsupported_combination. The writer would state packets and their sizes, beside a sample entry that calls for frames, and it is not known how other readers take that
 - A file in which no track has a sample is unsupported_format / no_samples. An initialization segment alone is such a file. A single track without samples is kept as it is
 - A track that plays a part at another speed (§4.1-2) is unsupported_format / unsupported_edit_list wherever its edit list would have to be written anew. That is always the case for cut and join, and for remux and extract if the input is fragmented
 - The other conditions, among them the types of tracks, are stated in the specification of each component
@@ -227,7 +231,7 @@ The reports of the four writers contain, in addition to the fields of their own 
 
 ## 8. Errors
 
-Codes referenced from the OMVA Error Taxonomy Registry 0.4: `file_not_found`, `io_error`, `output_exists`, `write_failed` (§4.1); `unsupported_format`, `unsupported_combination` (§4.3); `truncated`, `invalid_header`, `missing_required_box` (§4.4); `incompatible_streams` (§4.5); `mismatch` (§4.6). The conditions are those of §3 to §6.
+Codes referenced from the OMVA Error Taxonomy Registry 0.5: `file_not_found`, `io_error`, `output_exists`, `write_failed` (§4.1); `unsupported_format`, `unsupported_combination` (§4.3); `truncated`, `invalid_header`, `missing_required_box` (§4.4); `incompatible_streams` (§4.5); `mismatch` (§4.6). The conditions are those of §3 to §6.
 
 - `io_error`: a failure to read an input or the written file
 - `write_failed`: the output cannot be created, written, flushed or renamed
@@ -260,7 +264,7 @@ A change of a rule in §3 or §4 changes what the components return for the same
 
 ## 12. Open Issues
 
-1. **Five readers remain.** probe, decode, frame, black and analyze move to this model next. Until then they do not read fragmented files, and their treatment of damaged tables differs from §3
+1. **Four readers remain.** decode, frame, black and analyze (apart from its info section) move to this model next. Until then they do not read fragmented files, and their treatment of damaged tables differs from §3
 2. **Recordings that broke off.** A fragmented recording is meant to be readable up to its last complete fragment. This version refuses it as truncated, like any other damaged file. Rescuing it belongs to branch 5 of stage2-spec.md §9 (repair)
 3. **The text of the standard.** The rules marked "(behavior)" and the quotations are to be checked against ISO/IEC 14496-12 itself
 4. **Sample groups in fragments.** If a track fragment brings its own `sgpd`, the sample groups of the track are not carried over but named in the report
@@ -268,4 +272,5 @@ A change of a rule in §3 or §4 changes what the components return for the same
 
 ## Change History
 
+- v0.2 (2026-12-23): probe reads with the model. Packets of compressed sound in old QuickTime files are samples of the model instead of an error (§3.3-8), but the writers refuse them (§5.1). If the sample entries of one track state different packets, the error is unsupported_format instead of unsupported_combination, which the registry defines for the container of an output. The times of a track without samples in its tables are not read (§3.3-1). Files with still images are unsupported_format (§3.1-3)
 - v0.1 (2026-12-23): First version
