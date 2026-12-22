@@ -3,12 +3,12 @@
 | Item | Content |
 |---|---|
 | Document name | OMVA Stage 3 Seeded-Defect Probe |
-| Version | 0.1 (2026-12-18) |
-| Status | **Method fixed, first results recorded**. It answers the Stage 3 completion condition of the roadmap: "With seeded-defect probing (source material with planted defects), measure and record the detection rate for the planted anomalies" |
+| Version | 0.2 (2026-12-23) |
+| Status | **Method fixed, results recorded** (first on 2026-12-18, again on 2026-12-23 after the correction of loudness). It answers the Stage 3 completion condition of the roadmap: "With seeded-defect probing (source material with planted defects), measure and record the detection rate for the planted anomalies" |
 | Probe | `tests/detection/run_probe.py` (Python standard library; ffmpeg with libx264 for the black part) |
 | Components measured | silence v0.1 (`src/silence.rs`), black v0.1 (`src/black.rs`), loudness v0.1 (`src/loudness.rs`) |
 | Primary standard references | ITU-R BS.1770-5 (K-weighting coefficients, gating, the 997 Hz reference reading, the true-peak under-read formula). The definitions of silence and of black are the specifications' own |
-| Referenced documents | Roadmap (Stage 3), silence specification v0.1, black specification 0.2-draft, loudness specification v0.2 |
+| Referenced documents | Roadmap (Stage 3), silence specification v0.1, black specification 0.2-draft, loudness specification v0.3 |
 
 ## 1. Positioning
 
@@ -132,7 +132,7 @@ The target and the ceiling are the kind of values a delivery specification gives
 | marginal_intersample_over | marginal | true peak 0.02 to 0.15 dB above the ceiling (rate/4). Recorded, not an expectation |
 | marginal_under | marginal, compliant | true peak 0.02 to 0.15 dB below the ceiling (rate/4). Recorded, not an expectation |
 
-One more expectation applies to every programme of the first five classes: the measured integrated loudness must be within 0.10 LU of the closed form (the report has two decimals).
+One more expectation applies to every programme of the first five classes: the measured integrated loudness must be within 0.01 LU of the closed form, the largest difference loudness specification §3.2 gives for these sample rates, plus half a step of the report's second decimal. Until 2026-12-18 the bound was 0.10 LU, which let the error of §9.3 pass.
 
 ## 7. Sensitivity Check of the Probe
 
@@ -151,9 +151,18 @@ A probe that reports 100% is only worth something if it would have noticed a bro
 
 All eight were caught. This shows the probe is sensitive to these eight faults; it does not show it is sensitive to every fault.
 
-## 8. Recorded Results (2026-12-18)
+When the bound against the closed form went from 0.10 to 0.01 LU (2026-12-23), two more variants of loudness were measured with it:
 
-Environment: Linux (Ubuntu 24.04, x86-64), rustc 1.97.0, Python 3.13.18, ffmpeg 6.1.1-3ubuntu5 with libx264. Repository state: main at `05a088b` (after the merge of black v0.1). Command: `python3 tests/detection/run_probe.py`. The run takes a few minutes. The probe exited with status 0.
+| Broken variant | Probe exit status | Where the probe caught it |
+|---|---|---|
+| loudness: the numerator of the second filter stage is divided by a₀ (the code before the correction of §9.3) | 1 | the 0.01 LU bound, in all 100 programmes |
+| loudness: the numerator is 1, −2, 1 at every sample rate, as in libebur128 | 1 | the 0.01 LU bound, in 39 of the 100 programmes, all at 32000 or 96000 Hz |
+
+## 8. Recorded Results (2026-12-23)
+
+Environment: Linux (Ubuntu 24.04, x86-64), rustc 1.97.0, Python 3.13.18, ffmpeg 6.1.1-3ubuntu5 with libx264. Repository state: main at `97ddb33` with the correction of loudness (loudness specification v0.3). Command: `python3 tests/detection/run_probe.py`, run as its three parts with `--only`. The run takes a few minutes. The probe exited with status 0.
+
+The first results were recorded on 2026-12-18 with main at `05a088b` (after the merge of black v0.1). Every rate was the same. The only line that differs is the integrated loudness against the closed form, which was min -0.052, mean -0.043, max -0.033 LU (§9.3).
 
 Output header: `seed 20261218; python 3.13.18; ffmpeg version 6.1.1-3ubuntu5`
 
@@ -242,13 +251,13 @@ Output header: `seed 20261218; python 3.13.18; ffmpeg version 6.1.1-3ubuntu5`
 
 - loudness too_loud_between_quiet_passages: without gating the same programmes would read min -0.651, mean +0.023, max +0.956 LU from the target
 - loudness compliant_with_quiet_passages: without gating the same programmes would read min -2.739, mean -1.998, max -1.178 LU from the target
-- loudness: integrated, measured minus closed form over 100 programmes: min -0.052, mean -0.043, max -0.033 LU
+- loudness: integrated, measured minus closed form over 100 programmes: min -0.012, mean -0.001, max +0.011 LU
 - loudness intersample_over: the largest sample was over the ceiling in 0 of 20 programmes
 - loudness: true peak at rate/4, measured minus planted over 55 programmes: min -0.004, mean +0.001, max +0.005 dB (BS.1770-5 gives -0.169 dB as the largest under-read of 4x oversampling at this frequency)
 - loudness: true peak at rate/6, measured minus planted over 11 programmes: min -0.005, mean -0.000, max +0.005 dB (BS.1770-5 gives -0.075 dB as the largest under-read of 4x oversampling at this frequency)
 - loudness: true peak at rate/8, measured minus planted over 14 programmes: min -0.002, mean +0.001, max +0.005 dB (BS.1770-5 gives -0.042 dB as the largest under-read of 4x oversampling at this frequency)
 
-A second run with `--seed 7` (other material) gave the same rates in every class.
+On 2026-12-18 a second run with `--seed 7` (other material) gave the same rates in every class. It was not repeated on 2026-12-23.
 
 Summary:
 
@@ -272,14 +281,13 @@ The out-of-definition classes are reported at 0% with the defaults, as the defin
 - black: black shorter than 2 seconds; black interrupted by a single picture; flat pictures one luma step above the threshold, dark gray; black with a bright area of 5% of the picture; heavy grain
 - With the adjusted parameter every one of these plants was reported exactly
 
-### 9.3 loudness reads about 0.04 LU lower than the closed form of BS.1770-5
+### 9.3 loudness read about 0.04 LU lower than the closed form of BS.1770-5 (corrected on 2026-12-23)
 
-- Over the 100 tone programmes the measured integrated loudness minus the closed form was between −0.052 and −0.033 LU, mean −0.043 LU. Separately, a full-scale 997 Hz sine at 48 kHz (s24, 20 s) reads −3.05 LUFS in one channel and −0.04 LUFS in two, where the Recommendation states −3.01 LKFS for one channel
-- The difference is the same at 32000, 44100, 48000 and 96000 Hz
-- Cause, by reading the code and the specification: loudness specification §3.2 gives the second filter stage (the high-pass) the numerator b₀ = 1/a₀, b₁ = −2/a₀, b₂ = 1/a₀, and `src/loudness.rs` follows it. BS.1770-5 Table 2 gives b₀ = 1.0, b₁ = −2.0, b₂ = 1.0. With the denominator of Table 2, the numerator 1, −2, 1 has a passband gain of 20·log10(4 / (1 + 1.99004745483398 + 0.99007225036621)) = +0.0433 dB; dividing by a₀ removes exactly that gain. The constant −0.691 is defined against the filter with that gain
-- The statement in loudness specification §3.2 that the derivation "matches the BS.1770 coefficient table within the bounds of rounding" at 48 kHz therefore does not hold for stage 2
-- Effect: 0.04 LU is smaller than one step of the first decimal place (0.1 LU) and did not change any judgement in this probe (the planted programmes keep 0.3 LU from the edge of the tolerance). The existing acceptance tests allow 0.2 LU and do not see it
-- **Not fixed here.** A fix changes every loudness value OMVA reports, and the specification text has to change first. It is recorded as an open item for the owner's decision
+- On 2026-12-18 the measured integrated loudness minus the closed form was between −0.052 and −0.033 LU over the 100 tone programmes, mean −0.043 LU. Separately, a full-scale 997 Hz sine at 48 kHz (s24, 20 s) read −3.05 LUFS in one channel and −0.04 LUFS in two, where the Recommendation states −3.01 LKFS for one channel. The difference was the same at 32000, 44100, 48000 and 96000 Hz
+- Cause: loudness specification v0.2 §3.2 gave the second filter stage (the high-pass) the numerator b₀ = 1/a₀, b₁ = −2/a₀, b₂ = 1/a₀, and both copies of the measurement (`src/loudness.rs` and `src/analyze.rs`) followed it. BS.1770-5 Table 2 gives b₀ = 1.0, b₁ = −2.0, b₂ = 1.0. With the denominator of Table 2, the numerator 1, −2, 1 has a passband gain of 20·log10(4 / (1 + 1.99004745483398 + 0.99007225036621)) = +0.0433 dB; dividing by a₀ removed exactly that gain. The constant −0.691 is defined against the filter with that gain
+- Effect: 0.04 LU is smaller than one step of the first decimal place (0.1 LU) and did not change any judgement in this probe (the planted programmes keep 0.3 LU from the edge of the tolerance)
+- Why no test had failed: the acceptance tests allow 0.2 LU, this probe allowed 0.10 LU, and ffmpeg's loudnorm, the closest comparison, reads low by a similar amount for a reason of its own (loudness specification §8)
+- Correction: loudness specification v0.3 gives the numerator of Table 2 at 48 kHz and keeps its passband gain at every other sample rate, and both components follow it. Unit tests in both check the filter against Tables 1 and 2 and the −3.01 reading at 32000, 44100, 48000 and 96000 Hz, and this probe now allows 0.01 LU. The measured difference is now between −0.012 and +0.011 LU, of which ±0.005 is the rounding of the report
 
 ### 9.4 True peak
 
@@ -312,4 +320,5 @@ When a component changes, run the probe again and replace §8 with the new outpu
 
 | Version | Date | Change |
 |---|---|---|
+| 0.2 | 2026-12-23 | The loudness error of §9.3 is corrected (loudness specification v0.3). The bound of §6.3 goes from 0.10 to 0.01 LU, §7 adds the two wrong filters it now catches, §8 records the new run |
 | 0.1 | 2026-12-18 | First version: method, sensitivity check, first recorded results, findings |
