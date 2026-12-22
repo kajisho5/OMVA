@@ -403,34 +403,7 @@ impl Biquad {
     }
 }
 
-struct Biquad2 {
-    b0: f64,
-    b1: f64,
-    b2: f64,
-    a0: f64,
-    a1: f64,
-    a2: f64,
-    x1: f64,
-    x2: f64,
-    y1: f64,
-    y2: f64,
-}
-
-impl Biquad2 {
-    fn process(&mut self, x: f64) -> f64 {
-        let y = (self.b0 * x + self.b1 * self.x1 + self.b2 * self.x2
-            - self.a1 * self.y1
-            - self.a2 * self.y2)
-            / self.a0;
-        self.x2 = self.x1;
-        self.x1 = x;
-        self.y2 = self.y1;
-        self.y1 = y;
-        y
-    }
-}
-
-fn k_weight_filters(fs: f64) -> (Biquad, Biquad2) {
+fn k_weight_filters(fs: f64) -> (Biquad, Biquad) {
     let pi = std::f64::consts::PI;
 
     let f0 = 1681.974450955533;
@@ -450,24 +423,15 @@ fn k_weight_filters(fs: f64) -> (Biquad, Biquad2) {
     let f0b = 38.13547087602444;
     let qb = 0.5003270373238773;
     let kb = (pi * f0b / fs).tan();
-    let b0b = 1.0;
-    let b1b = -2.0;
-    let b2b = 1.0;
-    let a0b = 1.0 + kb / qb + kb * kb;
-    let a1b = 2.0 * (kb * kb - 1.0);
-    let a2b = 1.0 - kb / qb + kb * kb;
-    let stage2 = Biquad2 {
-        b0: b0b,
-        b1: b1b,
-        b2: b2b,
-        a0: a0b,
-        a1: a1b,
-        a2: a2b,
-        x1: 0.0,
-        x2: 0.0,
-        y1: 0.0,
-        y2: 0.0,
-    };
+    let a0_of = |k: f64| 1.0 + k / qb + k * k;
+    let a0b = a0_of(kb);
+    // BS.1770 gives this stage the numerator 1, -2, 1 at 48 kHz, not divided
+    // by a0. That is a passband gain of a0 at 48 kHz (+0.043 dB), which the
+    // constant -0.691 presupposes. The same gain is kept at every sample rate.
+    let n = a0_of((pi * f0b / 48000.0).tan()) / a0b;
+    let a1b = 2.0 * (kb * kb - 1.0) / a0b;
+    let a2b = (1.0 - kb / qb + kb * kb) / a0b;
+    let stage2 = Biquad::new(n, -2.0 * n, n, a1b, a2b);
 
     (stage1, stage2)
 }
@@ -6386,4 +6350,60 @@ fn main() {
     let code = real_main();
     let _ = std::io::Write::flush(&mut std::io::stdout());
     std::process::exit(code);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Tables 1 and 2 of BS.1770 Annex 1 (48 kHz), as b0, b1, b2, a1, a2.
+    const BS1770_STAGE1: [f64; 5] =
+        [1.53512485958697, -2.69169618940638, 1.19839281085285, -1.69065929318241, 0.73248077421585];
+    const BS1770_STAGE2: [f64; 5] = [1.0, -2.0, 1.0, -1.99004745483398, 0.99007225036621];
+
+    /// Response of the K-weighting at half the sample rate for an input of
+    /// alternating sign, that is the passband gain of its second stage times
+    /// the shelf gain of the first (loudness specification §3.2).
+    fn gain_at_half_rate(rate: f64) -> f64 {
+        let (mut s1, mut s2) = k_weight_filters(rate);
+        let mut y = 0.0;
+        for i in 0..rate as usize {
+            y = s2.process(s1.process(if i % 2 == 0 { 1.0 } else { -1.0 }));
+        }
+        y.abs()
+    }
+
+    #[test]
+    fn k_weighting_has_the_gain_of_the_bs1770_tables_at_every_rate() {
+        let gain = |t: [f64; 5]| (t[0] - t[1] + t[2]) / (1.0 - t[3] + t[4]);
+        let table = gain(BS1770_STAGE1) * gain(BS1770_STAGE2);
+        for rate in [8000.0, 22050.0, 32000.0, 44100.0, 48000.0, 96000.0, 192000.0] {
+            let got = gain_at_half_rate(rate);
+            assert!((got - table).abs() < 1e-9, "{} Hz: {} instead of {}", rate, got, table);
+        }
+    }
+
+    #[test]
+    fn k_weighting_at_48_khz_is_the_filter_of_the_bs1770_tables() {
+        // The impulse response of the tables' two biquads, sample by sample.
+        let (mut s1, mut s2) = k_weight_filters(48000.0);
+        let new = |t: [f64; 5]| Biquad::new(t[0], t[1], t[2], t[3], t[4]);
+        let (mut t1, mut t2) = (new(BS1770_STAGE1), new(BS1770_STAGE2));
+        for i in 0..4800 {
+            let x = if i == 0 { 1.0 } else { 0.0 };
+            let (got, want) = (s2.process(s1.process(x)), t2.process(t1.process(x)));
+            assert!((got - want).abs() < 1e-12, "sample {}: {} instead of {}", i, got, want);
+        }
+    }
+
+    /// BS.1770 Annex 1: a full-scale 997 Hz sine in one channel reads -3.01 LKFS.
+    #[test]
+    fn full_scale_997_hz_sine_reads_minus_3_01() {
+        for rate in [32000u32, 44100, 48000, 96000] {
+            let step = 2.0 * std::f64::consts::PI * 997.0 / rate as f64;
+            let samples: Vec<f64> = (0..rate).map(|i| (i as f64 * step).sin()).collect();
+            let got = measure(&samples, 1, rate).integrated_lufs.expect("a measurable signal");
+            assert!((got + 3.01).abs() < 0.01, "{} Hz: {} LUFS", rate, got);
+        }
+    }
 }

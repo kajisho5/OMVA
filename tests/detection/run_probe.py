@@ -904,7 +904,9 @@ def probe_black(res, seed, trials, work):
 # outside (loudness specification, CLI section); the tolerance is the probe's own.
 TARGET_LUFS, TOLERANCE_LU, CEILING_DBTP = -23.0, 1.0, -1.0
 MARGIN = 0.3            # planted programmes stay this far from the edge of the tolerance
-INTEGRATED_ERROR = 0.10  # a measured integrated loudness must be this close to the closed form
+INTEGRATED_ERROR = 0.01  # a measured integrated loudness must be this close to the closed form (the largest
+                         # difference loudness specification §3.2 gives for these rates); half a step of
+                         # the report is added
 LOUD_RATES = [32000, 44100, 48000, 96000]
 LOUD_TONES = [250, 500, 1000, 2000]     # whole numbers of cycles in every 100 ms
 LOUD_FORMATS = {"pcm_s16le": (2, 32768), "pcm_s24le": (3, 8388608), "pcm_s32le": (4, 2147483648)}
