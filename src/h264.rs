@@ -38,11 +38,7 @@ pub mod inter;
 // ---------------------------------------------------------------------------
 
 fn invalid_request(msg: &str) -> PErr {
-    PErr {
-        code: "invalid_request".to_string(),
-        category: "invalid_argument".to_string(),
-        message: msg.to_string(),
-    }
+    PErr::new("invalid_argument", "invalid_request", msg)
 }
 
 fn invalid_bitstream(msg: &str) -> PErr {
@@ -54,11 +50,7 @@ fn truncated(msg: &str) -> PErr {
 }
 
 fn timeout(msg: &str) -> PErr {
-    PErr {
-        code: "timeout".to_string(),
-        category: "aborted".to_string(),
-        message: msg.to_string(),
-    }
+    PErr::new("aborted", "timeout", msg)
 }
 
 fn backend_failure(msg: &str) -> PErr {

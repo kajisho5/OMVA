@@ -1,26 +1,24 @@
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-#[path = "usage.rs"] mod usage;
-#[path = "h264.rs"] mod h264;
+use omva::{h264, PErr, R};
 
-pub struct PErr { pub code: String, pub category: String, pub message: String }
-pub type R<T> = Result<T, PErr>;
+#[path = "usage.rs"] mod usage;
 
 pub fn corrupt(code: &str, msg: &str) -> PErr {
-    PErr { code: code.to_string(), category: "corrupt_file".to_string(), message: msg.to_string() }
+    PErr::new("corrupt_file", code, msg)
 }
 pub fn unsupported(code: &str, msg: &str) -> PErr {
-    PErr { code: code.to_string(), category: "unsupported_format".to_string(), message: msg.to_string() }
+    PErr::new("unsupported_format", code, msg)
 }
 pub fn io_err(code: &str, msg: &str) -> PErr {
-    PErr { code: code.to_string(), category: "io_error".to_string(), message: msg.to_string() }
+    PErr::new("io_error", code, msg)
 }
 pub fn invalid_arg(code: &str, msg: &str) -> PErr {
-    PErr { code: code.to_string(), category: "invalid_argument".to_string(), message: msg.to_string() }
+    PErr::new("invalid_argument", code, msg)
 }
 pub fn verify_failed(code: &str, msg: &str) -> PErr {
-    PErr { code: code.to_string(), category: "verification_failed".to_string(), message: msg.to_string() }
+    PErr::new("verification_failed", code, msg)
 }
 
 fn json_escape(s: &str) -> String {
@@ -1205,7 +1203,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::h264::{decode, AccessUnitIn, Config};
+    use omva::h264::{decode, AccessUnitIn, Config};
 
     #[test]
     fn select_keyframe_normal_case_selects_expected_index() {
