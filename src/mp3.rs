@@ -746,6 +746,7 @@ pub fn decode_mp3(data: &[u8]) -> R<(DecodedTrack, Mp3Info)> {
         pcm,
         frames_decoded: frame_count as usize,
         priming_skipped: start_trim as usize,
+        trailing_skipped: end_trim as usize,
     };
 
     let info = Mp3Info {

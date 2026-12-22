@@ -4,6 +4,7 @@ use std::env;
 use std::path::PathBuf;
 use std::process::Command;
 use omva::measure::wav;
+use omva::presentation::{keep, length, read_edit_list, read_sample_delta, Timing};
 use omva::{csv_escape, json_escape, parse_boxes_full, xml_escape, BoxFull, BoxRec, PErr, R};
 
 #[path = "usage.rs"]
@@ -176,6 +177,9 @@ fn looks_like_mp4(data: &[u8]) -> bool {
 
 // ===================== Shared decode types =====================
 
+/// Samples per channel of one AAC-LC access unit (frameLengthFlag = 0).
+pub const FRAME_LENGTH: usize = 1024;
+
 pub struct AudioTrackData {
     pub track_index: usize,
     pub audio_ordinal: usize,
@@ -183,9 +187,8 @@ pub struct AudioTrackData {
     pub object_type_indication: Option<u8>,
     pub mp4a_channels: u32,
     pub mp4a_sample_rate: u32,
-    pub timescale: u32,
     pub asc: Vec<u8>,
-    pub elst_media_time: i64,
+    pub timing: Timing,
     pub samples: Vec<Vec<u8>>,
 }
 
@@ -497,36 +500,6 @@ fn parse_stsd_first_entry(d: &[u8], cs: usize, ce: usize) -> R<(usize, usize, [u
     Ok((first.hdr_start, first.end, first.typ))
 }
 
-fn parse_elst_media_time(d: &[u8], cs: usize, ce: usize) -> R<i64> {
-    if cs + 8 > ce {
-        return Err(corrupt("truncated", "elst truncated"));
-    }
-    let version = d[cs];
-    let count = ru32(d, cs + 4)?;
-    let mut pos = cs + 8;
-    for _ in 0..count {
-        let media_time: i64 = if version == 1 {
-            if pos + 20 > ce {
-                return Err(corrupt("truncated", "elst entry truncated"));
-            }
-            let mt = ru64(d, pos + 8)? as i64;
-            pos += 20;
-            mt
-        } else {
-            if pos + 12 > ce {
-                return Err(corrupt("truncated", "elst entry truncated"));
-            }
-            let mt = ru32(d, pos + 4)? as i32 as i64;
-            pos += 12;
-            mt
-        };
-        if media_time >= 0 {
-            return Ok(media_time);
-        }
-    }
-    Ok(-1)
-}
-
 // ===================== parse_input (decode) =====================
 
 pub fn parse_input(d: &[u8]) -> R<DecodeInput> {
@@ -544,7 +517,7 @@ pub fn parse_input(d: &[u8]) -> R<DecodeInput> {
 
     let mvhd = find_child(&moov_children, b"mvhd")
         .ok_or_else(|| corrupt("missing_required_box", "mvhd box not found"))?;
-    let (_mvhd_timescale, _mvhd_duration) = read_time_fields(d, mvhd.body_start)?;
+    let (movie_timescale, _mvhd_duration) = read_time_fields(d, mvhd.body_start)?;
 
     let mut audio_tracks: Vec<AudioTrackData> = Vec::new();
     let mut total_streams = 0usize;
@@ -609,11 +582,11 @@ pub fn parse_input(d: &[u8]) -> R<DecodeInput> {
             }
         }
 
-        let mut elst_media_time: i64 = -1;
+        let mut edits = Vec::new();
         if let Some(edts) = find_child(&trak_children, b"edts") {
             if let Ok(edts_children) = parse_boxes_full(d, edts.body_start, edts.end) {
                 if let Some(elst) = find_child(&edts_children, b"elst") {
-                    elst_media_time = parse_elst_media_time(d, elst.body_start, elst.end)?;
+                    edits = read_edit_list(d, elst.body_start, elst.end)?;
                 }
             }
         }
@@ -647,6 +620,10 @@ pub fn parse_input(d: &[u8]) -> R<DecodeInput> {
             samples.push(d[start..end].to_vec());
         }
 
+        let last_delta = find_child(&stbl_children, b"stts").and_then(|stts| {
+            read_sample_delta(d, stts.body_start, stts.end, samples.len().checked_sub(1)?)
+        });
+
         let audio_ordinal = audio_tracks.len() + 1;
         audio_tracks.push(AudioTrackData {
             track_index,
@@ -655,9 +632,13 @@ pub fn parse_input(d: &[u8]) -> R<DecodeInput> {
             object_type_indication,
             mp4a_channels,
             mp4a_sample_rate,
-            timescale: mdhd_timescale,
             asc,
-            elst_media_time,
+            timing: Timing {
+                movie_timescale,
+                media_timescale: mdhd_timescale,
+                last_delta,
+                edits,
+            },
             samples,
         });
     }
@@ -2499,6 +2480,9 @@ pub fn apply_tns(ics: &mut IcsData, sf_index: usize) {
 // M/S and intensity stereo
 // ---------------------------------------------------------------------
 
+/// Joint stereo of a channel pair with a common window (ISO/IEC 14496-3
+/// §4.6.8 and §4.6.13): M/S, intensity and noise that both channels share.
+/// `ms_mask_present` is 0, 1 (`ms_used` was transmitted) or 2 (all bands).
 pub fn apply_ms_intensity(
     left: &mut IcsData,
     right: &mut IcsData,
@@ -2506,74 +2490,61 @@ pub fn apply_ms_intensity(
     ms_used: &[Vec<bool>],
 ) {
     let info = &left.info;
-    let max_sfb = info.max_sfb;
-    let groups = info.group_lengths.len();
     let is_short = info.window_sequence == 2;
 
     let mut win_base = 0usize;
-    for g in 0..groups {
-        let glen = *info.group_lengths.get(g).unwrap_or(&0);
-        if g >= left.sect_cb.len() || g >= right.sect_cb.len() {
-            win_base += glen;
-            continue;
-        }
-        for sfb in 0..max_sfb {
-            if sfb + 1 >= info.swb_offsets.len() {
-                break;
-            }
-            let band_start = info.swb_offsets[sfb] as usize;
-            let band_end = info.swb_offsets[sfb + 1] as usize;
-            let r_cb = *right.sect_cb[g].get(sfb).unwrap_or(&0);
-            let l_cb = *left.sect_cb[g].get(sfb).unwrap_or(&0);
+    for (g, &glen) in info.group_lengths.iter().enumerate() {
+        for sfb in 0..info.max_sfb.min(info.swb_offsets.len().saturating_sub(1)) {
+            let codebook = |ics: &IcsData| ics.sect_cb.get(g).and_then(|row| row.get(sfb)).copied().unwrap_or(0);
+            let factor = |ics: &IcsData| ics.sf.get(g).and_then(|row| row.get(sfb)).copied().unwrap_or(0);
+            let (l_cb, r_cb) = (codebook(left), codebook(right));
+            let used = ms_mask_present == 1 && ms_used.get(g).and_then(|row| row.get(sfb)).copied().unwrap_or(false);
+            let flagged = used || ms_mask_present == 2;
 
-            if r_cb == 14 || r_cb == 15 {
-                let sf_val = *right.sf[g].get(sfb).unwrap_or(&0);
-                let band_ms = ms_mask_present == 2
-                    || (ms_mask_present == 1 && ms_used[g].get(sfb).copied().unwrap_or(false));
-                let mut factor = 2f32.powf(0.25 * (sf_val as f32 - 100.0));
-                if r_cb == 14 {
-                    factor = -factor;
+            // The right channel as a multiple of the left one, or M/S.
+            let gain = match (l_cb, r_cb) {
+                // Intensity. The mask turns the sign around only if it was
+                // transmitted band by band.
+                (_, 14 | 15) => {
+                    let gain = 0.5f32.powf(0.25 * factor(right) as f32);
+                    Some(if (r_cb == 14) != used { -gain } else { gain })
                 }
-                if band_ms {
-                    factor = -factor;
-                }
-                for wi in 0..glen {
-                    let w = win_base + wi;
-                    let base = if is_short { w * 128 } else { 0 };
-                    for k in band_start..band_end {
-                        let idx = base + k;
-                        if idx < 1024 {
-                            right.spec[idx] = left.spec[idx] * factor;
-                        }
-                    }
-                }
-            } else {
-                let do_ms = ms_mask_present == 2
-                    || (ms_mask_present == 1
-                        && ms_used
-                            .get(g)
-                            .and_then(|row| row.get(sfb))
-                            .copied()
-                            .unwrap_or(false));
-                if do_ms && (1..=11).contains(&l_cb) && (1..=11).contains(&r_cb) {
-                    for wi in 0..glen {
-                        let w = win_base + wi;
-                        let base = if is_short { w * 128 } else { 0 };
-                        for k in band_start..band_end {
-                            let idx = base + k;
-                            if idx < 1024 {
-                                let l = left.spec[idx];
-                                let r = right.spec[idx];
-                                left.spec[idx] = l + r;
-                                right.spec[idx] = l - r;
-                            }
-                        }
+                // Noise in both channels: flagged bands share the random
+                // values, each channel keeps its energy.
+                (13, 13) if flagged => Some(2f32.powf(0.25 * (factor(right) - factor(left)) as f32)),
+                // A codebook of 0 stands for a spectrum of zeros, which takes
+                // part in M/S like any other: mid alone is the same signal in
+                // both channels.
+                (0..=11, 0..=11) if flagged => None,
+                _ => continue,
+            };
+
+            let band = info.swb_offsets[sfb] as usize..info.swb_offsets[sfb + 1] as usize;
+            for w in win_base..win_base + glen {
+                let base = if is_short { w * 128 } else { 0 };
+                for i in band.clone().map(|k| base + k).take_while(|&i| i < 1024) {
+                    let l = left.spec[i];
+                    if let Some(gain) = gain {
+                        right.spec[i] = l * gain;
+                    } else {
+                        let r = right.spec[i];
+                        left.spec[i] = l + r;
+                        right.spec[i] = l - r;
                     }
                 }
             }
         }
         win_base += glen;
     }
+}
+
+/// Intensity codebooks stand for the right channel of a pair with a common
+/// window. In any other channel they have no meaning.
+fn refuse_intensity(ics: &IcsData) -> R<()> {
+    if ics.sect_cb.iter().flatten().any(|cb| matches!(cb, 14 | 15)) {
+        return Err(corrupt("invalid_bitstream", "intensity codebook outside the right channel of a pair with a common window"));
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------
@@ -2932,7 +2903,8 @@ fn handle_fill_element(br: &mut BitReader) -> R<()> {
 // ---------------------------------------------------------------------
 
 pub struct DecodedTrack { pub sample_rate: u32, pub channels: usize,
-    pub pcm: Vec<Vec<f32>>, pub frames_decoded: usize, pub priming_skipped: usize }
+    pub pcm: Vec<Vec<f32>>, pub frames_decoded: usize, pub priming_skipped: usize,
+    pub trailing_skipped: usize }
 
 pub fn decode_aac(track: &AudioTrackData) -> R<DecodedTrack> {
     if track.asc.is_empty() {
@@ -2974,6 +2946,7 @@ pub fn decode_aac(track: &AudioTrackData) -> R<DecodedTrack> {
                         return Err(corrupt("invalid_bitstream", "too many channel elements (SCE)"));
                     }
                     let mut ics = decode_ics(&mut br, &cfg, None, &tables, &mut rngs[cursor])?;
+                    refuse_intensity(&ics)?;
                     apply_tns(&mut ics, cfg.sf_index);
                     let pcm = filterbank(&ics, &mut states[cursor]);
                     outputs[cursor].extend_from_slice(&pcm);
@@ -2989,6 +2962,9 @@ pub fn decode_aac(track: &AudioTrackData) -> R<DecodedTrack> {
                     if common != 0 {
                         let info = parse_ics_info(&mut br, &cfg)?;
                         let ms_mask = br.bits(2)? as u8;
+                        if ms_mask == 3 {
+                            return Err(corrupt("invalid_bitstream", "reserved value of ms_mask_present"));
+                        }
                         let groups = info.group_lengths.len();
                         let mut ms_used: Vec<Vec<bool>> = vec![vec![false; info.max_sfb]; groups];
                         if ms_mask == 1 {
@@ -3003,6 +2979,7 @@ pub fn decode_aac(track: &AudioTrackData) -> R<DecodedTrack> {
                         let rng_r = &mut rright[0];
                         let mut ics0 = decode_ics(&mut br, &cfg, Some(info.clone()), &tables, rng_l)?;
                         let mut ics1 = decode_ics(&mut br, &cfg, Some(info), &tables, rng_r)?;
+                        refuse_intensity(&ics0)?;
                         apply_ms_intensity(&mut ics0, &mut ics1, ms_mask, &ms_used);
                         apply_tns(&mut ics0, cfg.sf_index);
                         apply_tns(&mut ics1, cfg.sf_index);
@@ -3016,6 +2993,8 @@ pub fn decode_aac(track: &AudioTrackData) -> R<DecodedTrack> {
                         let rng_r = &mut rright[0];
                         let mut ics0 = decode_ics(&mut br, &cfg, None, &tables, rng_l)?;
                         let mut ics1 = decode_ics(&mut br, &cfg, None, &tables, rng_r)?;
+                        refuse_intensity(&ics0)?;
+                        refuse_intensity(&ics1)?;
                         apply_tns(&mut ics0, cfg.sf_index);
                         apply_tns(&mut ics1, cfg.sf_index);
                         let pcm0 = filterbank(&ics0, &mut states[cursor]);
@@ -3061,16 +3040,10 @@ pub fn decode_aac(track: &AudioTrackData) -> R<DecodedTrack> {
         frames_decoded += 1;
     }
 
-    let skip: usize = if track.elst_media_time > 0 {
-        let ts = track.timescale.max(1) as u64;
-        ((track.elst_media_time as u64) * (cfg.sample_rate as u64) / ts) as usize
-    } else {
-        0
-    };
-
+    let decoded = frames_decoded * FRAME_LENGTH;
+    let parts = track.timing.presented(frames_decoded, FRAME_LENGTH, cfg.sample_rate)?;
     for ch in outputs.iter_mut() {
-        let n = skip.min(ch.len());
-        ch.drain(0..n);
+        keep(ch, &parts);
     }
 
     Ok(DecodedTrack {
@@ -3078,7 +3051,8 @@ pub fn decode_aac(track: &AudioTrackData) -> R<DecodedTrack> {
         channels: cfg.channels,
         pcm: outputs,
         frames_decoded,
-        priming_skipped: skip,
+        priming_skipped: parts[0].start,
+        trailing_skipped: decoded - parts[parts.len() - 1].end,
     })
 }
 // ---------- PART 6: WAV writing, verification, reports, CLI, run(), main() ----------
@@ -3155,6 +3129,7 @@ struct DecodeFacts {
     frames: usize,
     samples_per_channel: usize,
     priming_samples: usize,
+    trailing_samples: usize,
     sample_rate: u32,
     channels: usize,
     peak_abs: f64,
@@ -3195,6 +3170,7 @@ fn render_json_report(
     s.push_str(&format!("    \"frames\": {},\n", decode.frames));
     s.push_str(&format!("    \"samples_per_channel\": {},\n", decode.samples_per_channel));
     s.push_str(&format!("    \"priming_samples\": {},\n", decode.priming_samples));
+    s.push_str(&format!("    \"trailing_samples\": {},\n", decode.trailing_samples));
     s.push_str(&format!("    \"sample_rate\": {},\n", decode.sample_rate));
     s.push_str(&format!("    \"channels\": {},\n", decode.channels));
     s.push_str(&format!("    \"peak_abs\": {},\n", format!("{:.6}", decode.peak_abs)));
@@ -3276,6 +3252,7 @@ fn render_xml_report(
     s.push_str(&format!(" frames=\"{}\"", decode.frames));
     s.push_str(&format!(" samples_per_channel=\"{}\"", decode.samples_per_channel));
     s.push_str(&format!(" priming_samples=\"{}\"", decode.priming_samples));
+    s.push_str(&format!(" trailing_samples=\"{}\"", decode.trailing_samples));
     s.push_str(&format!(" sample_rate=\"{}\"", decode.sample_rate));
     s.push_str(&format!(" channels=\"{}\"", decode.channels));
     s.push_str(&format!(" peak_abs=\"{:.6}\"", decode.peak_abs));
@@ -3330,7 +3307,7 @@ fn render_csv_report(
     ));
     s.push_str(&format!("output,{},{}\n", csv_escape(&output.path), output.size));
     s.push_str(&format!(
-        "decode,{},{},{},{},{},{},{},{},{},{},{:.6},{:.6}\n",
+        "decode,{},{},{},{},{},{},{},{},{},{},{},{:.6},{:.6}\n",
         decode.audio_tracks,
         decode.selected_audio_track,
         decode.selected_stream_index,
@@ -3339,6 +3316,7 @@ fn render_csv_report(
         decode.frames,
         decode.samples_per_channel,
         decode.priming_samples,
+        decode.trailing_samples,
         decode.sample_rate,
         decode.channels,
         decode.peak_abs,
@@ -3458,7 +3436,8 @@ fn verify(
         out_doc.format.duration));
     checks.push(int_check("frames_decoded".to_string(),
         Some(sel.samples.len() as i64), Some(decoded.frames_decoded as i64)));
-    let expected_pcm = (decoded.frames_decoded as i64) * 1024 - (decoded.priming_skipped as i64);
+    let parts = sel.timing.presented(sel.samples.len(), FRAME_LENGTH, decoded.sample_rate)?;
+    let expected_pcm = length(&parts) as i64;
     let actual_pcm = decoded.pcm.get(0).map(|c| c.len()).unwrap_or(0) as i64;
     checks.push(int_check("pcm_samples".to_string(), Some(expected_pcm), Some(actual_pcm)));
 
@@ -3753,6 +3732,7 @@ fn run(args: &Args) -> R<String> {
         frames: decoded.frames_decoded,
         samples_per_channel,
         priming_samples: decoded.priming_skipped,
+        trailing_samples: decoded.trailing_skipped,
         sample_rate: decoded.sample_rate,
         channels: decoded.channels,
         peak_abs: peak,
@@ -4039,6 +4019,7 @@ fn run_mp3(args: &Args, data: &[u8]) -> R<String> {
         frames: decoded.frames_decoded,
         samples_per_channel,
         priming_samples: decoded.priming_skipped,
+        trailing_samples: decoded.trailing_skipped,
         sample_rate: decoded.sample_rate,
         channels: decoded.channels,
         peak_abs,
@@ -4078,7 +4059,7 @@ mod tests {
             (seed as f32 / u32::MAX as f32) * 2.4 - 1.2
         };
         let pcm = (0..2).map(|_| (0..5000).map(|_| next()).collect()).collect();
-        DecodedTrack { sample_rate: 44100, channels: 2, pcm, frames_decoded: 5, priming_skipped: 0 }
+        DecodedTrack { sample_rate: 44100, channels: 2, pcm, frames_decoded: 5, priming_skipped: 0, trailing_skipped: 0 }
     }
 
     /// Samples of the two channels at which the written integers differ.
@@ -4158,5 +4139,211 @@ mod tests {
         std::fs::remove_file(path).unwrap();
         let e = samples_check(path, &d).err().unwrap();
         assert_eq!((e.category.as_str(), e.code.as_str()), ("verification_failed", "probe_unavailable"));
+    }
+
+    fn mp4_box(kind: &[u8; 4], body: &[&[u8]]) -> Vec<u8> {
+        let len = 8 + body.iter().map(|b| b.len()).sum::<usize>();
+        let mut out = (len as u32).to_be_bytes().to_vec();
+        out.extend_from_slice(kind);
+        body.iter().for_each(|b| out.extend_from_slice(b));
+        out
+    }
+
+    fn be(values: &[u32]) -> Vec<u8> {
+        values.iter().flat_map(|v| v.to_be_bytes()).collect()
+    }
+
+    /// An MP4 file with one AAC-LC track of 45 silent frames, 44.1 kHz mono.
+    /// `last` is the `stts` delta of the last frame, `elst` the edit list.
+    fn mp4(movie_timescale: u32, last: u32, elst: &[(u32, i32, u32)]) -> Vec<u8> {
+        const FRAMES: u32 = 45;
+        // One channel element without any spectral data, then the end element.
+        let silence = [0u8, 0, 0, 7].repeat(FRAMES as usize);
+        let ftyp = mp4_box(b"ftyp", &[b"isom", &be(&[0])]);
+        let data_at = ftyp.len() as u32 + 8;
+
+        let esds = [
+            0, 0, 0, 0, 3, 22, 0, 1, 0, 4, 17, 0x40, 0x15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5, 2, 0x12, 0x08,
+        ];
+        let mp4a = mp4_box(b"mp4a", &[
+            &be(&[0, 1, 0, 0]),
+            &[0, 1, 0, 16, 0, 0, 0, 0],
+            &be(&[44100 << 16]),
+            &mp4_box(b"esds", &[&esds]),
+        ]);
+        let stbl = mp4_box(b"stbl", &[
+            &mp4_box(b"stsd", &[&be(&[0, 1]), &mp4a]),
+            &mp4_box(b"stts", &[&be(&[0, 2, FRAMES - 1, 1024, 1, last])]),
+            &mp4_box(b"stsc", &[&be(&[0, 1, 1, FRAMES, 1])]),
+            &mp4_box(b"stsz", &[&be(&[0, 4, FRAMES])]),
+            &mp4_box(b"stco", &[&be(&[0, 1, data_at])]),
+        ]);
+        let mdia = mp4_box(b"mdia", &[
+            &mp4_box(b"mdhd", &[&be(&[0, 0, 0, 44100, 44 * 1024 + last, 0])]),
+            &mp4_box(b"hdlr", &[&be(&[0, 0]), b"soun", &be(&[0, 0, 0])]),
+            &mp4_box(b"minf", &[&stbl]),
+        ]);
+        let entries: Vec<u8> = elst.iter().flat_map(|e| be(&[e.0, e.1 as u32, e.2])).collect();
+        let edts = mp4_box(b"edts", &[&mp4_box(b"elst", &[&be(&[0, elst.len() as u32]), &entries])]);
+        let moov = mp4_box(b"moov", &[
+            &mp4_box(b"mvhd", &[&be(&[0, 0, 0, movie_timescale, 0])]),
+            &mp4_box(b"trak", &[&edts, &mdia]),
+        ]);
+        [ftyp, mp4_box(b"mdat", &[&silence]), moov].concat()
+    }
+
+    /// Decode the only track of the file and return its length in samples.
+    fn decoded_length(file: &[u8]) -> usize {
+        let input = parse_input(file).unwrap();
+        decode_aac(&input.audio_tracks[0]).unwrap().pcm[0].len()
+    }
+
+    #[test]
+    fn the_output_ends_where_the_file_ends_the_audio() {
+        const RATE: u32 = 0x1_0000;
+        // One second as ffmpeg 9.1 writes it, and as ffmpeg 6.1.1 does.
+        assert_eq!(decoded_length(&mp4(44100, 1024, &[(44100, 1024, RATE)])), 44100);
+        assert_eq!(decoded_length(&mp4(1000, 68, &[(1000, 1024, RATE)])), 44100);
+        // No entry in the edit list: only the last frame is shorter.
+        assert_eq!(decoded_length(&mp4(1000, 68, &[])), 44 * 1024 + 68);
+        // Two parts of the media, the later one first.
+        assert_eq!(decoded_length(&mp4(44100, 1024, &[(5000, 30000, RATE), (10000, 5000, RATE)])), 15000);
+    }
+
+    /// A channel with the given codebook, scale factor and value of all
+    /// coefficients per window group and band. Bands are four coefficients
+    /// wide. More than one group makes a channel of eight short windows.
+    fn channel(lengths: &[usize], bands: &[&[(u8, i32, f32)]]) -> IcsData {
+        let short = lengths.len() > 1;
+        let max_sfb = bands[0].len();
+        let mut spec = [0f32; 1024];
+        let mut window = 0;
+        for (row, &len) in bands.iter().zip(lengths) {
+            for w in window..window + len {
+                for (i, band) in row.iter().enumerate() {
+                    spec[w * 128 + i * 4..][..4].fill(band.2);
+                }
+            }
+            window += len;
+        }
+        IcsData {
+            info: IcsInfo {
+                window_sequence: if short { 2 } else { 0 },
+                window_shape: 0,
+                max_sfb,
+                num_windows: window,
+                group_lengths: lengths.to_vec(),
+                swb_offsets: (0..=max_sfb as u16).map(|i| i * 4).collect(),
+            },
+            global_gain: 100,
+            sect_cb: bands.iter().map(|row| row.iter().map(|b| b.0).collect()).collect(),
+            sf: bands.iter().map(|row| row.iter().map(|b| b.1).collect()).collect(),
+            spec,
+            tns: TnsData { present: false, coef_res_bits: 3, filters: Vec::new() },
+        }
+    }
+
+    /// The values of the bands in the long window after joint stereo.
+    fn joint(left: &[(u8, i32, f32)], right: &[(u8, i32, f32)], mask: u8, used: &[bool]) -> Vec<(f32, f32)> {
+        let (mut l, mut r) = (channel(&[1], &[left]), channel(&[1], &[right]));
+        apply_ms_intensity(&mut l, &mut r, mask, &[used.to_vec()]);
+        let bands = left.len();
+        assert!(l.spec[bands * 4..].iter().chain(&r.spec[bands * 4..]).all(|&x| x == 0.0));
+        (0..bands)
+            .map(|b| {
+                let (l, r) = (&l.spec[b * 4..b * 4 + 4], &r.spec[b * 4..b * 4 + 4]);
+                assert!(l.iter().all(|x| x == &l[0]) && r.iter().all(|x| x == &r[0]));
+                (l[0], r[0])
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_band_without_side_or_mid_is_still_ms_coded() {
+        // Mid alone, side alone, both, and mid in a band that is not flagged.
+        let mid = [(5, 100, 0.25), (0, 0, 0.0), (11, 100, 0.25), (5, 100, 0.25)];
+        let side = [(0, 0, 0.0), (5, 100, 0.25), (1, 100, 0.5), (0, 0, 0.0)];
+        let both = [(0.25, 0.25), (0.25, -0.25), (0.75, -0.25)];
+        let used = [true, true, true, false];
+        assert_eq!(joint(&mid, &side, 1, &used), [&both[..], &[(0.25, 0.0)]].concat());
+        assert_eq!(joint(&mid, &side, 2, &[false; 4]), [&both[..], &[(0.25, 0.25)]].concat());
+        assert_eq!(joint(&mid, &side, 0, &[false; 4])[0], (0.25, 0.0));
+    }
+
+    #[test]
+    fn intensity_is_a_multiple_of_the_left_channel() {
+        // Four steps of the intensity position halve the right channel.
+        let left = [(5, 100, 0.5), (5, 100, 0.5), (13, 40, 0.5), (0, 0, 0.0)];
+        let right = [(15, 4, 0.0), (14, -4, 0.0), (15, 0, 0.0), (14, 0, 0.0)];
+        let plain = [(0.5, 0.25), (0.5, -1.0), (0.5, 0.5), (0.0, 0.0)];
+        assert_eq!(joint(&left, &right, 0, &[false; 4]), plain);
+        assert_eq!(joint(&left, &right, 1, &[false; 4]), plain);
+        // Only a mask that was transmitted band by band turns the sign around.
+        assert_eq!(joint(&left, &right, 2, &[false; 4]), plain);
+        assert_eq!(joint(&left, &right, 1, &[true; 4]), plain.map(|(l, r)| (l, -r)));
+    }
+
+    #[test]
+    fn flagged_noise_is_the_same_in_both_channels() {
+        // Noise in both channels, in the left one only, in the right one only.
+        let left = [(13, 40, 0.5), (13, 40, 0.5), (5, 100, 0.5)];
+        let right = [(13, 44, 0.125), (5, 100, 0.125), (13, 44, 0.125)];
+        let own = [(0.5, 0.125); 3];
+        assert_eq!(joint(&left, &right, 0, &[false; 3]), own);
+        assert_eq!(joint(&left, &right, 1, &[false; 3]), own);
+        // The energy of the right channel stays: four steps double the amplitude.
+        assert_eq!(joint(&left, &right, 1, &[true; 3]), [(0.5, 1.0), own[1], own[2]]);
+        assert_eq!(joint(&left, &right, 2, &[false; 3]), [(0.5, 1.0), own[1], own[2]]);
+    }
+
+    #[test]
+    fn joint_stereo_follows_the_window_groups() {
+        let lengths = [3, 5];
+        let mut l = channel(&lengths, &[&[(5, 100, 0.25), (5, 100, 0.25)], &[(5, 100, 0.5), (5, 100, 0.5)]]);
+        let mut r = channel(&lengths, &[&[(0, 0, 0.0), (15, 4, 0.0)], &[(5, 100, 0.125), (14, 0, 0.0)]]);
+        apply_ms_intensity(&mut l, &mut r, 1, &[vec![true, false], vec![false, false]]);
+        for w in 0..8 {
+            let at = |ics: &IcsData, i: usize| ics.spec[w * 128 + i];
+            let expected = if w < 3 { [(0.25, 0.25), (0.25, 0.125)] } else { [(0.5, 0.125), (0.5, -0.5)] };
+            assert_eq!([(at(&l, 0), at(&r, 0)), (at(&l, 7), at(&r, 7))], expected, "window {w}");
+            assert_eq!((at(&l, 8), at(&r, 8)), (0.0, 0.0), "window {w}");
+        }
+    }
+
+    /// Decode one access unit, given as (value, number of bits), as a mono or
+    /// stereo track, and return the code of the error.
+    fn error_of(channels: usize, unit: &[(u32, u32)]) -> String {
+        let bits: Vec<u8> = unit.iter().flat_map(|&(v, n)| (0..n).rev().map(move |i| (v >> i & 1) as u8)).collect();
+        let file = mp4(44100, 1024, &[]);
+        let mut track = parse_input(&file).unwrap().audio_tracks.remove(0);
+        track.samples = vec![bits.chunks(8).map(|b| b.iter().enumerate().fold(0, |x, (i, b)| x | b << (7 - i))).collect()];
+        // AAC-LC, 44.1 kHz, the number of channels.
+        track.asc = vec![0x12, (channels as u8) << 3];
+        decode_aac(&track).err().map(|e| e.code).unwrap_or_default()
+    }
+
+    #[test]
+    fn misplaced_intensity_and_the_reserved_mask_are_errors() {
+        // A long window with one band in one section of the given codebook,
+        // the first Huffman code (delta 0) as its scale factor or intensity
+        // position, and no pulse, TNS or gain control data.
+        let info = [(0, 1), (0, 2), (0, 1), (1, 6), (0, 1)];
+        let bands = |cb| [(cb, 4), (1, 5), (0, 1), (0, 3)];
+        let end = [(7, 3), (0, 8)];
+        let mono = |cb| [&[(0, 3), (0, 4), (100, 8)][..], &info, &bands(cb), &end].concat();
+        assert_eq!(error_of(1, &mono(15)), "invalid_bitstream");
+        assert_eq!(error_of(1, &mono(14)), "invalid_bitstream");
+
+        let pair = |mask, left, right| {
+            let head = [(1, 3), (0, 4), (1, 1)];
+            [&head[..], &info, &[(mask, 2)], &[(100, 8)], &bands(left), &[(100, 8)], &bands(right), &end].concat()
+        };
+        assert_eq!(error_of(2, &pair(0, 14, 15)), "invalid_bitstream");
+        assert_eq!(error_of(2, &pair(3, 15, 15)), "invalid_bitstream");
+        // In the right channel of a pair with a common window it is allowed.
+        // A codebook of 0 has no scale factor: its section ends two bits later.
+        let silence = [(100, 8), (0, 4), (1, 5), (0, 3)];
+        let good = [&[(1, 3), (0, 4), (1, 1)][..], &info, &[(0, 2)], &silence, &[(100, 8)], &bands(15), &end].concat();
+        assert_eq!(error_of(2, &good), "");
     }
 }

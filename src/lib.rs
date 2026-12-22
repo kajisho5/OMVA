@@ -9,6 +9,8 @@
 //!   the exit verification of any component.
 //! - [`h264`]: the video decoder backend, used by `measure::black` and by the
 //!   `frame` component.
+//! - [`presentation`]: which samples of a decoded audio track an MP4 file
+//!   presents, used by `decode` and `analyze`.
 //!
 //! `usage.rs` stays out of this crate on purpose.
 
@@ -16,6 +18,7 @@ use std::fmt::Write as _;
 
 pub mod h264;
 pub mod measure;
+pub mod presentation;
 
 /// Structured, serializable error shared by all migrated binaries.
 ///
