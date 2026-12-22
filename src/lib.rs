@@ -1,14 +1,16 @@
-//! Shared parsing/error/escaping primitives used by the `omva` binaries.
+//! Code shared by the `omva` binaries.
 //!
-//! This crate intentionally carries only what is duplicated identically
-//! (or near-identically, per the migration notes) across the probe/remux/
-//! cut/extract/join/decode/analyze binaries: BMFF box scanning, the
-//! structured-error type + its one-line JSON form, and the JSON/XML/CSV
-//! escapers. `usage.rs` stays out of this crate on purpose.
+//! - Parsing, error and escaping primitives that were duplicated identically
+//!   (or near-identically, per the migration notes) across the probe/remux/
+//!   cut/extract/join/decode/analyze binaries: BMFF box scanning, the
+//!   structured-error type + its one-line JSON form, and the JSON/XML/CSV
+//!   escapers.
+//! - [`measure`]: the measurements of the Stage 3 components, callable from
+//!   the exit verification of any component.
+//! - [`h264`]: the video decoder backend, used by `measure::black` and by the
+//!   `frame` component.
 //!
-//! [`measure`] holds the measurements of the Stage 3 components, callable from
-//! the exit verification of any component. [`h264`] is the video decoder
-//! backend that they and the `frame` component use.
+//! `usage.rs` stays out of this crate on purpose.
 
 use std::fmt::Write as _;
 

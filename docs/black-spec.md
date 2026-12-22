@@ -5,7 +5,7 @@
 | Document name | OMVA black Contract Specification |
 | Version | 0.2-draft (2026-12-18) |
 | Status | **Draft, unpublished**. The third component of Stage 3 (Measure and Adjust) of the Overall Design, and the first component that consumes multi-frame decoding. It stands on the backend contract specification (video-decode-backend-spec) 0.3 |
-| Reference implementation | `src/black.rs` (Rust, no external crates) |
+| Reference implementation | `src/measure/black.rs` (the measurement, a module of the `omva` library) and `src/black.rs` (the command line and the output formats). Rust, no external crates |
 | Primary standard references | ISO/IEC 14496-12 (ISO BMFF), ISO/IEC 14496-15 (avcC and the NAL length format), ITU-T H.264 / ISO/IEC 14496-10 (decoding is delegated to the backend contract specification) |
 | Referenced documents | Overall Design v0.3, frame contract specification 0.2 (container parsing and the time model), backend contract specification 0.3, OMVA Error Taxonomy Registry 0.3, silence specification v0.1 (the model for the verification design and the report) |
 
@@ -227,7 +227,7 @@ Error codes are those of the OMVA Error Taxonomy Registry (0.3) §4. Exit codes 
 
 Two sets of tests exist.
 
-- **Unit tests** in `src/black.rs` (29 tests, run by `cargo test`; they need nothing but cargo). They build their inputs by hand (I_PCM pictures and skipped pictures), so every luma value and every tick is chosen by the test
+- **Unit tests** in `src/measure/black.rs` and `src/black.rs` (30 tests, run by `cargo test`; they need nothing but cargo). They build their inputs by hand (I_PCM pictures and skipped pictures), so every luma value and every tick is chosen by the test
 - **Acceptance tests** in `tests/black/run_tests.py` (22 cases; they need cargo, ffmpeg and ffprobe with libx264, and are not run by the repository's CI). They build their inputs at run time with ffmpeg; nothing is committed. For each input the script decodes the Y planes with ffmpeg (single thread, no range conversion), reads the packet times with ffprobe, rebuilds the **whole report** from the definitions of §3.2 and §5 to §7 in exact rational arithmetic, and compares it with the report of black field by field, including the order of the fields
 
 What the comparison of a whole report covers is what the report exposes: which pictures are black (through the segments, in particular with D = 0, where every run is reported), the total number of black pixels of the track (`black_recount`), `min_black_ratio` of each segment, the positions, ticks and seconds of each segment, the parameters as interpreted, and the summary. The number of black pixels of each single picture is not in the report, so it is confirmed only through these.

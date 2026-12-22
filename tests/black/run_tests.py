@@ -7,7 +7,7 @@ report from those pictures and from ffprobe's timestamps with the code in
 this file: the luma threshold, the black pixels of every picture, which
 pictures are black, the runs, the minimum-duration rule, the seconds and the
 summary. black's report must agree with it field by field. Nothing here
-shares code with src/black.rs, and the arithmetic uses exact fractions.
+shares code with the component, and the arithmetic uses exact fractions.
 
 What the report exposes is compared: with a minimum duration of 0 the
 segments say exactly which pictures black took for black, the black_recount
