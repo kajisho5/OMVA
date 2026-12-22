@@ -132,7 +132,7 @@ The target and the ceiling are the kind of values a delivery specification gives
 | marginal_intersample_over | marginal | true peak 0.02 to 0.15 dB above the ceiling (rate/4). Recorded, not an expectation |
 | marginal_under | marginal, compliant | true peak 0.02 to 0.15 dB below the ceiling (rate/4). Recorded, not an expectation |
 
-One more expectation applies to every programme of the first five classes: the measured integrated loudness must be within 0.01 LU of the closed form, the largest difference loudness specification §3.2 gives for these sample rates, plus half a step of the report's second decimal. Until 2026-12-18 the bound was 0.10 LU, which let the error of §9.3 pass.
+One more expectation applies to every programme of the first five classes: the measured integrated loudness must be within 0.01 LU of the closed form, the largest difference loudness specification §3.2 gives for these sample rates, plus half a step of the report's second decimal. In version 0.1 of this document the bound was 0.10 LU, which let the error of §9.3 pass.
 
 ## 7. Sensitivity Check of the Probe
 

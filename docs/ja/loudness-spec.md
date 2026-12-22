@@ -1,6 +1,6 @@
 # OMVA loudness 部品仕様（第3段・初号部品）v0.3 ドラフト
 
-2026-12-05 作成、2026-12-07（v0.2）と 2026-12-23（v0.3）に改版。前提資料: 全体設計 v0.3（video-editing-engine-overall-design.md）§4 の第3段「測る・整える」の初号部品 loudness の実装仕様。前提資料: 棚卸し（video-engine-tool-inventory.md）§2 第3段 loudness の項、既存部品（probe / remux / cut / extract / join）の CLI・レポート・エラー分類の実物、OMVA Error Taxonomy Registry 0.1（エラー分類の正本）。
+2026-12-05 作成、2026-12-07（v0.2）と 2026-12-23（v0.3）に改訂。前提資料: 全体設計 v0.3（video-editing-engine-overall-design.md）§4 の第3段「測る・整える」の初号部品 loudness の実装仕様。前提資料: 棚卸し（video-engine-tool-inventory.md）§2 第3段 loudness の項、既存部品（probe / remux / cut / extract / join）の CLI・レポート・エラー分類の実物、OMVA Error Taxonomy Registry 0.1（エラー分類の正本）。
 
 状態: ドラフト。参照実装 loudness v0.1 は実装済み（2026-12-06 完成）。v0.2 は Fable レビュー（2026-12-07）の loudness 関係の指摘への対応、v0.3 は K 特性フィルタの第2段（§3.2）の訂正であり、参照実装も追随している。仕様と参照実装の間に残る差異は §7 に明記する。
 
@@ -212,7 +212,7 @@ loudnorm の値がわずかに低いのは、既定のモードでは 192 kHz �
 
 ## 変更履歴
 
-- v0.3 ドラフト（2026-12-23）: §3.2 の K 特性フィルタの第2段を訂正した。v0.2 は分子を a₀ で割り、48 kHz で BS.1770 の係数表と一致すると書いていたが、一致していなかった（表2の分子は 1、−2、1）。このためラウドネスの値がすべて 0.043 dB 低く出ていた。この発見は仕込み欠陥プローブの文書（stage3-detection-probe.md）§9.3 に記録している。分子は V/a₀ ·（1、−2、1）とした。48 kHz では係数表と同じになり、ほかのサンプルレートでも通過帯域の利得が変わらない。参照実装は loudness と analyze の両方が本改版に追随している。Integrated、Momentary、Short-term の値は 0.04 LU 上がり、LRA は変わらない（−70 LUFS のゲートをまたぐブロックや Short-term の値がある場合を除く）。True Peak と Sample Peak は変わらない。ほかの定義は変えていない
+- v0.3 ドラフト（2026-12-23）: §3.2 の K 特性フィルタの第2段を訂正した。v0.2 は分子を a₀ で割り、48 kHz で BS.1770 の係数表と一致すると書いていたが、一致していなかった（表2の分子は 1、−2、1）。このためラウドネスの値がすべて 0.043 dB 低く出ていた。この発見は仕込み欠陥プローブの文書（stage3-detection-probe.md）§9.3 に記録している。分子は V/a₀ ·（1、−2、1）とした。48 kHz では係数表と同じになり、ほかのサンプルレートでも通過帯域の利得が変わらない。参照実装は loudness と analyze の両方がこの改訂に追随している。Integrated、Momentary、Short-term の値は 0.04 LU 上がり、LRA は変わらない（−70 LUFS のゲートをまたぐブロックや Short-term の値がある場合を除く）。True Peak と Sample Peak は変わらない。ほかの定義は変えていない
 - v0.2 Draft (2026-12-09): Registryへの移行完了。§7は既に二部構成であったが、本改訂では第2部を修正し、本仕様が導入する全てのコード — target_unreachable及びprobe_unavailable（§4.6）、並びにdecode_required（§4.3、silence 仕様と共同で導入）— を明示した。陳腐化していた「実装との既知の相違」の注記を適合性に関する注記に置き換えた。これは、参照実装が書き込み・リネーム失敗に対してwrite_failedを、検証用再計測の失敗に対してprobe_unavailableを返すようになったためである。レジストリ名を「OMVA Error Taxonomy Registry」に統一した。本仕様についてRegistry §7への移行を完了した。
 
 - v0.1 ドラフト（2026-12-05）: 初版。第3段の初号部品として起草
