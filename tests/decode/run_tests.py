@@ -78,6 +78,9 @@ def compare(name, src, ref, max_lsb=64, rms_lsb=2.0):
         return
     rep = json.loads(r.stdout)
     check(f"{name}: verified flag", rep.get("verified") is True)
+    check(f"{name}: every written sample compared", rep["checks"][-1] == {
+        "name": "mismatched_samples", "expected": "0", "actual": "0", "ok": True},
+        json.dumps(rep["checks"][-1]))
     c1, s1, a = read_wav(ref)
     c2, s2, b = read_wav(out)
     check(f"{name}: channels/rate/count exact",

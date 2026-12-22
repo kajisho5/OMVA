@@ -252,7 +252,7 @@ def main():
         names = {c["name"]: c for c in rep["checks"]}
         check("normalize: checks present",
               {"integrated_loudness", "true_peak", "sample_count",
-               "sample_rate", "channels"} <= set(names),
+               "sample_rate", "channels", "mismatched_samples"} <= set(names),
               ",".join(names))
         check("normalize: all checks ok",
               all(c["ok"] for c in rep["checks"]))
@@ -267,6 +267,21 @@ def main():
                   f"(target -16, diff {d:.3f})")
             check("normalize: ffmpeg confirms target within 0.3",
                   d <= 0.3, f"d={d:.3f}")
+
+    # the other sample widths: the exit compares every written sample (noise
+    # for 8 bits, because the sine uses only six of the 256 values there and
+    # rounding alone puts it 0.2 dB off the target)
+    noise_u8 = gen(tmp, "noise_u8.wav", ["-i", noise, "-c:a", "pcm_u8"])
+    for bits, src in ((24, sine48_24), (8, noise_u8)):
+        r = run([LOUD, src, "--output", os.path.join(tmp, f"norm{bits}.wav"),
+                 "--target", "-16"])
+        check(f"normalize {bits}-bit: exit 0", r.returncode == 0,
+              r.stderr.strip()[:200])
+        if r.returncode == 0:
+            last = json.loads(r.stdout)["checks"][-1]
+            check(f"normalize {bits}-bit: every written sample compared",
+                  last == {"name": "mismatched_samples", "expected": "0",
+                           "actual": "0", "ok": True}, json.dumps(last))
 
     # normalize without --true-peak -> no true_peak check
     out2 = os.path.join(tmp, "norm2.wav")

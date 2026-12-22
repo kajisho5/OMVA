@@ -4,7 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use omva::measure::loudness::{measure, Measurement};
-use omva::measure::wav::{parse_wav, WavInfo};
+use omva::measure::wav::{mismatched_samples, parse_wav, WavInfo};
 use omva::{PErr, R};
 
 #[path = "usage.rs"]
@@ -298,6 +298,17 @@ fn write_wav(path: &str, samples: &[f64], channels: u16, sample_rate: u32, bits_
     }
 
     fs::write(path, &buf).map_err(|e| io_err("write_failed", &format!("failed to write output file: {}", e)))
+}
+
+/// Counts the samples of the written WAV that are not the input sample of the
+/// same frame and channel times the gain (docs/loudness-spec.md §5.2).
+fn samples_off_the_gain(file: &[u8], input: &WavInfo, linear_gain: f64) -> R<u64> {
+    let channels = input.channels as usize;
+    let full_scale = 2f64.powi(input.bits_per_sample as i32 - 1);
+    mismatched_samples(file, "loudness v0.1", input.samples.len() / channels, channels, |frame, channel| {
+        let gained = input.samples[frame * channels + channel] * linear_gain;
+        (gained * full_scale).clamp(-full_scale, full_scale - 1.0)
+    })
 }
 
 // ---------------- Report rendering ----------------
@@ -843,15 +854,16 @@ fn run(args: &Args) -> R<String> {
         return Err(e);
     }
 
-    let verify_result: R<(WavInfo, Measurement)> = (|| {
+    let verify_result: R<(WavInfo, Measurement, u64)> = (|| {
         let data2 = fs::read(&tmp_path)
             .map_err(|e| io_err("io_error", &format!("failed to read temp file: {}", e)))?;
         let wav2 = parse_wav(&data2, "loudness v0.1")?;
         let m2 = measure(&wav2.samples, wav2.channels as usize, wav2.sample_rate);
-        Ok((wav2, m2))
+        let mismatched = samples_off_the_gain(&data2, &wav, linear_gain)?;
+        Ok((wav2, m2, mismatched))
     })();
 
-    let (wav2, m2) = match verify_result {
+    let (wav2, m2, mismatched) = match verify_result {
         Ok(v) => v,
         Err(_) => {
             let _ = fs::remove_file(&tmp_path);
@@ -917,6 +929,13 @@ fn run(args: &Args) -> R<String> {
         expected: wav.channels.to_string(),
         actual: wav2.channels.to_string(),
         ok: ch_ok,
+    });
+
+    checks.push(CheckResult {
+        name: "mismatched_samples".to_string(),
+        expected: "0".to_string(),
+        actual: mismatched.to_string(),
+        ok: mismatched == 0,
     });
 
     let any_failed = checks.iter().any(|c| !c.ok);
@@ -1003,6 +1022,78 @@ fn real_main() -> i32 {
             eprintln!("{}", err_json_spaced(&e));
             rec.set_end(&e.category, Some(&e.code));
             1
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An input of the given format with a sample at both ends of the range,
+    /// and pseudo-random ones up to half of full scale.
+    fn input(bits: u16, channels: u16) -> WavInfo {
+        let mut seed = 0x1234_5678u32;
+        let mut samples: Vec<f64> = (0..4000)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                let steps = 2f64.powi(bits as i32 - 1);
+                ((seed as f64 / u32::MAX as f64 - 0.5) * steps).round() / steps
+            })
+            .collect();
+        samples[0] = -1.0;
+        samples[1] = 1.0 - 2f64.powi(1 - bits as i32);
+        WavInfo {
+            audio_format: 1,
+            bits_per_sample: bits,
+            channels,
+            sample_rate: 48000,
+            block_align: channels * (bits / 8),
+            codec_name: String::new(),
+            samples_per_channel_decoded: 4000 / channels as u64,
+            samples_per_channel_header: 4000 / channels as u64,
+            samples,
+        }
+    }
+
+    fn written(name: &str, input: &WavInfo, gain: f64) -> Vec<u8> {
+        let path = std::env::temp_dir().join(format!("omva-loudness-{}-{}.wav", name, std::process::id()));
+        let path = path.to_str().unwrap();
+        let gained: Vec<f64> = input.samples.iter().map(|&x| x * gain).collect();
+        write_wav(path, &gained, input.channels, input.sample_rate, input.bits_per_sample).unwrap();
+        let file = fs::read(path).unwrap();
+        fs::remove_file(path).unwrap();
+        file
+    }
+
+    #[test]
+    fn what_the_writer_writes_is_the_input_times_the_gain() {
+        for bits in [8, 16, 24, 32] {
+            for channels in [1, 2] {
+                let input = input(bits, channels);
+                // Up to 12 dB: some samples pass full scale and are limited.
+                for gain in [0.1, 0.7313, 1.0, 1.9371, 4.0] {
+                    let file = written("same", &input, gain);
+                    let n = samples_off_the_gain(&file, &input, gain).unwrap();
+                    assert_eq!(n, 0, "{bits} bits, {channels} channels, gain {gain}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_file_with_another_gain_or_swapped_channels_is_not() {
+        for bits in [8, 16, 24, 32] {
+            let source = input(bits, 2);
+            let file = written("other", &source, 0.7313);
+            assert!(samples_off_the_gain(&file, &source, 0.75).unwrap() > 1000, "{bits} bits");
+
+            let mut swapped = input(bits, 2);
+            swapped.samples.chunks_mut(2).for_each(|f| f.swap(0, 1));
+            let file = written("other", &swapped, 0.7313);
+            assert!(samples_off_the_gain(&file, &source, 0.7313).unwrap() > 3500, "{bits} bits");
         }
     }
 }

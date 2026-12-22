@@ -3,6 +3,7 @@
 use std::env;
 use std::path::PathBuf;
 use std::process::Command;
+use omva::measure::wav;
 use omva::{csv_escape, json_escape, parse_boxes_full, xml_escape, BoxFull, BoxRec, PErr, R};
 
 #[path = "usage.rs"]
@@ -3368,6 +3369,41 @@ fn render_csv_report(
 
 // ---------- Verification ----------
 
+/// Counts the samples of the written WAV that do not correspond to the PCM
+/// they were written from (docs/audio-decode-spec.md §8.2). A PCM value that
+/// is missing or not a finite number corresponds to nothing.
+fn mismatched_samples(file: &[u8], decoded: &DecodedTrack) -> R<u64> {
+    let frames = decoded.pcm.iter().map(|c| c.len()).max().unwrap_or(0);
+    wav::mismatched_samples(file, "decode", frames, decoded.channels, |frame, channel| {
+        match decoded.pcm.get(channel).and_then(|c| c.get(frame)) {
+            Some(x) if x.is_finite() => x.clamp(-1.0, 1.0) as f64 * 32767.0,
+            _ => f64::NAN,
+        }
+    })
+}
+
+/// The last exit check of both decoders: reads the temporary file back and
+/// looks at every sample in it.
+fn samples_check(temp_path: &str, decoded: &DecodedTrack) -> R<CheckResult> {
+    let file = std::fs::read(temp_path).map_err(|e| {
+        PErr::new(
+            "verification_failed",
+            "probe_unavailable",
+            format!("failed to read the temp output back: {}", e),
+        )
+    })?;
+    let count = mismatched_samples(&file, decoded);
+    Ok(CheckResult {
+        name: "mismatched_samples".to_string(),
+        expected: "0".to_string(),
+        ok: matches!(count, Ok(0)),
+        actual: match count {
+            Ok(n) => n.to_string(),
+            Err(e) => e.message,
+        },
+    })
+}
+
 fn verify(
     input_path: &str,
     temp_path: &str,
@@ -3433,6 +3469,8 @@ fn verify(
         actual: out_size.to_string(),
         ok: out_size > 0,
     });
+
+    checks.push(samples_check(temp_path, decoded)?);
 
     Ok(checks)
 }
@@ -3607,12 +3645,11 @@ fn run(args: &Args) -> R<String> {
     }
 
     let decoded = decode_aac(sel)?;
-    let wav_bytes = build_wav(&decoded);
 
     let temp_path = format!("{}.part", args.output);
     let _ = std::fs::remove_file(&temp_path);
 
-    if let Err(e) = std::fs::write(&temp_path, &wav_bytes) {
+    if let Err(e) = std::fs::write(&temp_path, build_wav(&decoded)) {
         let _ = std::fs::remove_file(&temp_path);
         return Err(io_err("write_failed", &format!("failed to write temp output: {}", e)));
     }
@@ -3876,6 +3913,8 @@ fn verify_mp3(
         ok: out_size > 0,
     });
 
+    checks.push(samples_check(temp_path, decoded)?);
+
     Ok(checks)
 }
 
@@ -3896,8 +3935,7 @@ fn run_mp3(args: &Args, data: &[u8]) -> R<String> {
         let _ = std::fs::remove_file(&temp_path);
     }
 
-    let wav_bytes = build_wav(&decoded);
-    if let Err(e) = std::fs::write(&temp_path, &wav_bytes) {
+    if let Err(e) = std::fs::write(&temp_path, build_wav(&decoded)) {
         let _ = std::fs::remove_file(&temp_path);
         return Err(io_err(
             "write_failed",
@@ -4024,4 +4062,101 @@ fn run_mp3(args: &Args, data: &[u8]) -> R<String> {
     };
 
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Two channels of pseudo-random values, some of them beyond full scale.
+    fn decoded() -> DecodedTrack {
+        let mut seed = 0x2545_f491u32;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            (seed as f32 / u32::MAX as f32) * 2.4 - 1.2
+        };
+        let pcm = (0..2).map(|_| (0..5000).map(|_| next()).collect()).collect();
+        DecodedTrack { sample_rate: 44100, channels: 2, pcm, frames_decoded: 5, priming_skipped: 0 }
+    }
+
+    /// Samples of the two channels at which the written integers differ.
+    fn samples_that_differ(a: &[u8], b: &[u8]) -> u64 {
+        a[44..].chunks(2).zip(b[44..].chunks(2)).filter(|(x, y)| x != y).count() as u64
+    }
+
+    #[test]
+    fn what_the_writer_writes_corresponds_to_the_pcm() {
+        let mut d = decoded();
+        // The ends of the range, zeros, and values halfway between two integers.
+        let edges = [1.0, -1.0, 1.5, -7.0, 0.0, -0.0, 0.5 / 32767.0, -2.5 / 32767.0];
+        d.pcm[0][..edges.len()].copy_from_slice(&edges);
+        assert_eq!(mismatched_samples(&build_wav(&d), &d).unwrap(), 0);
+        let mono = DecodedTrack { channels: 1, pcm: vec![d.pcm[0].clone()], ..d };
+        assert_eq!(mismatched_samples(&build_wav(&mono), &mono).unwrap(), 0);
+        let empty = DecodedTrack { pcm: vec![vec![], vec![]], channels: 2, ..mono };
+        assert_eq!(mismatched_samples(&build_wav(&empty), &empty).unwrap(), 0);
+    }
+
+    #[test]
+    fn defects_planted_in_the_written_file_are_counted() {
+        let d = decoded();
+        let good = build_wav(&d);
+
+        let swapped = DecodedTrack { pcm: vec![d.pcm[1].clone(), d.pcm[0].clone()], ..decoded() };
+        let file = build_wav(&swapped);
+        assert_eq!(mismatched_samples(&file, &d).unwrap(), samples_that_differ(&file, &good));
+        assert!(samples_that_differ(&file, &good) > 9000);
+
+        let mut late = good.clone();
+        late.copy_within(44..good.len() - 4, 48);
+        assert_eq!(mismatched_samples(&late, &d).unwrap(), samples_that_differ(&late, &good));
+
+        let mut one = good.clone();
+        one[44 + 2 * 1234] ^= 1;
+        assert_eq!(mismatched_samples(&one, &d).unwrap(), 1);
+
+        let mut short = decoded();
+        short.pcm.iter_mut().for_each(|c| c.truncate(4999));
+        assert_eq!(mismatched_samples(&build_wav(&short), &d).unwrap(), 2);
+        assert_eq!(mismatched_samples(&good, &short).unwrap(), 2);
+
+        // 32768 instead of 32767 moves a sample by up to one step. About half
+        // of those below full scale end on another integer.
+        let mut louder = decoded();
+        louder.pcm.iter_mut().flatten().for_each(|x| *x = x.clamp(-1.0, 1.0) * (32768.0 / 32767.0));
+        assert!(mismatched_samples(&build_wav(&louder), &d).unwrap() > 3500);
+    }
+
+    #[test]
+    fn pcm_that_is_not_finite_or_missing_is_counted() {
+        let mut d = decoded();
+        d.pcm[0][100] = f32::NAN;
+        d.pcm[1][100] = f32::INFINITY;
+        d.pcm[1][101] = f32::NEG_INFINITY;
+        assert_eq!(mismatched_samples(&build_wav(&d), &d).unwrap(), 3);
+
+        let mut uneven = decoded();
+        uneven.pcm[1].truncate(4990);
+        assert_eq!(mismatched_samples(&build_wav(&uneven), &uneven).unwrap(), 10);
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_fails_the_check() {
+        let d = decoded();
+        let path = env::temp_dir().join(format!("omva-decode-test-{}.wav", std::process::id()));
+        let path = path.to_str().unwrap();
+
+        std::fs::write(path, build_wav(&d)).unwrap();
+        let check = samples_check(path, &d).unwrap();
+        assert_eq!((check.name.as_str(), check.actual.as_str(), check.ok), ("mismatched_samples", "0", true));
+
+        std::fs::write(path, &build_wav(&d)[..1000]).unwrap();
+        assert!(!samples_check(path, &d).unwrap().ok);
+
+        std::fs::remove_file(path).unwrap();
+        let e = samples_check(path, &d).err().unwrap();
+        assert_eq!((e.category.as_str(), e.code.as_str()), ("verification_failed", "probe_unavailable"));
+    }
 }

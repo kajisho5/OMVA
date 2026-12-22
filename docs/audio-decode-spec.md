@@ -3,7 +3,7 @@
 | Item | Content |
 |---|---|
 | Document name | OMVA decode Contract Specification |
-| Version | 0.1-draft (2026-12-07) |
+| Version | 0.2-draft (2026-12-23) |
 | Status | **Draft, unpublished**. The reference implementation already exists, and this specification transcribes its current behavior (the order of precedence is reversed compared to probe and others, where the specification preceded the implementation). Drafted in response to Fable review (2026-12-07) finding #2, "Three specifications normatively reference the audio decode component's contract specification even though it does not exist" |
 | Reference implementation | The decode in kajisho5/OMVA (packaged version 0.1.0, Rust, zero external crates). A single binary integrating an AAC-LC decoder (decode v1) and an MP3 decoder (decode v2). The descriptions in this specification are based on verification against the reference implementation's source and the actual binary |
 | Primary Standard References | ISO/IEC 14496-12 (ISO BMFF, the structure of MP4/MOV), ISO/IEC 14496-3 (MPEG-4 Audio, the AAC bitstream and AudioSpecificConfig), ISO/IEC 11172-3 / 13818-3 (MPEG Audio, the frame structure of Layer III), RIFF/WAVE format (Microsoft, the WAVE Format specification; referenced as the output format) |
@@ -254,6 +254,7 @@ probe is executed against the temporary output file, and the following checks ar
 | frames_decoded | Number of samples in the input track | Number of decoded frames | Exact match |
 | pcm_samples | Number of frames × 1024 − number of priming samples removed | Number of samples per channel in the actual PCM | Exact match |
 | output_size | `> 0` | Byte size of the temporary file | Greater than 0 |
+| mismatched_samples | `0` | Number of samples that do not correspond between the temporary file and the decoded PCM | Exactly 0 |
 
 **MP3 Path**: The composition is the same. However, the following points differ.
 
@@ -263,10 +264,19 @@ probe is executed against the temporary output file, and the following checks ar
 
 Details of duration reconciliation: if both values are absent, they are considered a match. If only one is absent, this is considered a mismatch. Otherwise, the tolerance in the table above applies. For integer and string checks, a match is considered to hold only if both values are absent; otherwise, an exact match is required.
 
+Details of mismatched_samples: the implementation **must** read the temporary file back and compare every stored sample with the PCM sample of the same frame and channel. The code that reads the file **must not** share code with the code that wrote it.
+
+- A stored sample s corresponds to the PCM sample x if x is a finite number and |s − 32767 × clamp(x, −1.0, 1.0)| ≤ 0.501. Half a step is what rounding to the nearest integer can leave, so the check does not repeat the rounding rule of §7.2. The remaining 0.001 covers the product x × 32767.0 formed in single precision, whose error is at most 2⁻¹⁰
+- A sample that exists only in the file or only in the PCM does not correspond
+- If the file cannot be interpreted as PCM WAV, the check is not ok
+
+The checks above it compare the header and the counts. This one makes swapped channels, a shift by one sample, a wrong scale, a changed sample and a PCM value that is not a finite number end as a failure instead of as a file that looks right. It does not see an error in the decoding itself, because both sides come from the same decoded PCM (§12-3 and §12-4 cover that by comparison with an independent decoder), nor which of the two neighbors was taken where the value lies halfway between them.
+
 ### 8.3 Verification Failures
 
 - If even one check is not ok, this results in verification_failed / mismatch, and the names of the failed checks are enumerated in the message. The output file is not created (§7.3)
 - If the probe output cannot be interpreted, or if probe fails in a form other than a structured error, this results in verification_failed / mismatch
+- If the temporary file cannot be read back for mismatched_samples, this results in verification_failed / probe_unavailable
 - Success occurs only if all checks are ok, and the report's verified is always `true` on success (since failures are returned as errors rather than in the report, a report with `verified: false` does not exist)
 ## 9. Report
 
@@ -375,7 +385,7 @@ On failure, a single line of JSON (terminated by a trailing newline) of the foll
 | corrupt_file | invalid_bitstream | Excess AAC channel elements or a channel-count mismatch, an unknown element ID, or an abnormal bit-read width |
 | corrupt_file | invalid_data | MP3 path: no frame sync or sync lost partway through, stream parameters (version, sample rate, channel count) changed partway through, not even one frame present, or an out-of-range value in the side information |
 | invalid_argument | track_out_of_range | --track is outside the valid range (MP4 path: 1 through the number of audio tracks. MP3 path: 1 only. §4.3-2) |
-| verification_failed | probe_unavailable | The probe binary cannot be started (§2.5) |
+| verification_failed | probe_unavailable | The probe binary cannot be started (§2.5), or the temporary file cannot be read back (§8.3) |
 | verification_failed | mismatch | A check mismatch under §8.2, the probe's output cannot be interpreted, or probe failed in a form that is not a structured error (§8.3) |
 | verification_failed | selected_audio_stream_missing | The selected audio stream is not found in the entry probe's result (§8.1) |
 
@@ -387,13 +397,14 @@ decode **must** surpass the equivalent ffmpeg operation (`ffmpeg -i input -map 0
 
 - **Always Reporting Signal Information**: The peak (decode.peak_abs) and RMS (decode.rms) of the decoded result are included in the report every time. This is not obtained from ordinary ffmpeg decoding and requires an additional pass such as the astats filter
 - **Deterministic Failure**: Failures are returned as structured errors (category / code / exit code), and no output file remains (§7.3). ffmpeg may return incomplete output while issuing warnings
-- **Built-In Exit Verification**: The output is re-measured with probe and cross-checked down to the sample count (§8). ffmpeg has no equivalent self-verification
+- **Built-In Exit Verification**: The output is re-measured with probe, and every sample in it is compared with the decoded PCM (§8). ffmpeg has no equivalent self-verification
 - **Reporting of Gapless Information**: The number of removed priming samples is explicitly stated in the report (decode.priming_samples)
-- **Speed (Measured)**: In measurements as of 2026-12, for a 10-second 48kHz stereo AAC file, OMVA took 0.155 seconds versus ffmpeg's 0.191 seconds, and for a 5-second stereo MP3 file, OMVA took 0.050 seconds versus ffmpeg's 0.110 seconds; OMVA surpasses ffmpeg in both cases. However, this is a declaration of measured values and is not a conformance condition of the specification
+- **Speed (Measured)**: In measurements as of 2026-12, for a 10-second 48kHz stereo AAC file, OMVA took 0.155 seconds versus ffmpeg's 0.191 seconds, and for a 5-second stereo MP3 file, OMVA took 0.050 seconds versus ffmpeg's 0.110 seconds; OMVA surpasses ffmpeg in both cases. This holds for short inputs only (see the axes of inferiority below). However, this is a declaration of measured values and is not a conformance condition of the specification
 
 The axes in which decode is inferior are as follows, and are declared without concealment.
 
 - **Scope of Support**: Only AAC-LC and MP3 codecs are supported, only 1–2 channels are supported, and only sample rates within the standard table are supported. ffmpeg supports virtually any codec or format
+- **Speed on Long Inputs (Measured)**: For 300 seconds of stereo audio, OMVA took 2.2 seconds against ffmpeg's 1.1 seconds (AAC, 48kHz) and 1.9 seconds against 1.0 seconds (MP3, 44.1kHz). Measured on 2026-12-23 with ffmpeg 6.1.1 on a 4-core virtual machine, best of 5 runs. OMVA needs about twice as long per second of audio; on the short files above it is ahead because ffmpeg takes longer to start
 - **Trailing Gapless Accuracy**: Because iTunSMPB is not read, the trailing padding of AAC files produced by iTunes-family encoders cannot be removed accurately (the LAME tag for MP3 is supported)
 - **Waveform Agreement for PNS**: PNS is deterministic but does not match other decoders at the sample level (it matches only in energy; §12)
 - **Input Containers**: AAC is supported only in ISO BMFF, and MP3 only as a standalone file. AAC in ADTS, MP3 in MP4, and the like are not supported
@@ -419,6 +430,7 @@ Conformance is judged from the following perspectives. The numerical criteria ar
    - Execution without `--overwrite` against an existing output → io_error / output_exists
 6. **Self-Contained Verification**: In a successful run, all checks in §8.2 **must** be ok, and `verified` in the report **must** be true
 7. **Positioning of Byte-Identity**: Exact byte-for-byte agreement of the output WAV with other implementations is not treated as a conformance condition. The complete fixing of internal computation precision and rounding is undecided (§14-1). Judgment is based on the numerical criteria in 2–4
+8. **Planted Defects at the Exit**: When one of the following defects is planted in the file that §8.2 reads back, mismatched_samples **must** count every sample that no longer corresponds: the channels swapped, the samples shifted by one frame, one sample changed by one step, one frame missing or added, the scale 32768 instead of 32767, a PCM value that is NaN or infinite
 ## 13. Divergence from Implementation (Discrepancies Between the Current Reference Implementation and Family Conventions)
 
 The reference implementation was developed prior to the establishment of the probe specification, and there are points where it diverges from family conventions. The following is a record of the current state; which side is to be treated as authoritative is determined by the note for each item.
@@ -449,4 +461,5 @@ The reference implementation was developed prior to the establishment of the pro
 
 | Version | Date | Content |
 |---|---|---|
+| 0.2-draft | 2026-12-23 | Added the exit check mismatched_samples (§8.2), which compares every sample of the written file with the decoded PCM, together with its failure rule (§8.3, §10) and its conformance condition (§12-8). Until 0.1 the exit checks read the header and the counts only. The output file and every other field are unchanged. Added the speed on long inputs to the axes on which decode is inferior to ffmpeg (§11) |
 | 0.1-draft | 2026-12-07 | Initial version. Created based on the current behavior of the reference implementation decode (AAC-LC / MP3), in response to Fable review (2026-12-07) finding #2 |
