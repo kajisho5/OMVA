@@ -200,6 +200,7 @@ impl RefState {
         None
     }
 
+    /// Hand back the sample planes of a picture that is not stored.
     pub fn give_planes(&mut self, planes: [Vec<u8>; 3]) {
         self.spare_planes.push(planes);
     }

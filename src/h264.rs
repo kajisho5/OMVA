@@ -1421,16 +1421,14 @@ pub struct Picture {
 }
 
 impl Picture {
-    /// Working picture for one access unit. A picture that will be stored
-    /// as a reference (`reference`) takes the sample planes of an earlier
-    /// reference picture that is no longer needed, when there are any; a
-    /// picture that will not be stored gets new planes, because they leave
-    /// the decoder as the output frame. Reused planes hold stale samples:
-    /// every macroblock of the picture is reconstructed before anything
-    /// reads them (decode_picture refuses a picture with a macroblock
-    /// missing). The macroblock array is reused the same way, with
-    /// `present` cleared; each macroblock is reset when it is decoded.
-    fn new(sps: &Sps, refstate: &mut dpb::RefState, reference: bool) -> Self {
+    /// Working picture for one access unit. It takes the sample planes of an
+    /// earlier picture that is no longer needed, when there are any. Reused
+    /// planes hold stale samples: every macroblock of the picture is
+    /// reconstructed before anything reads them (decode_picture refuses a
+    /// picture with a macroblock missing). The macroblock array is reused
+    /// the same way, with `present` cleared; each macroblock is reset when
+    /// it is decoded.
+    fn new(sps: &Sps, refstate: &mut dpb::RefState) -> Self {
         let width_mbs = sps.pic_width_in_mbs_minus1 + 1;
         let height_mbs = (2 - sps.frame_mbs_only_flag as u32) * (sps.pic_height_in_map_units_minus1 + 1);
         let luma_w = (width_mbs * 16) as usize;
@@ -1439,7 +1437,6 @@ impl Picture {
         let chroma_h = luma_h / 2;
         let luma_len = luma_w * luma_h;
         let chroma_len = chroma_w * chroma_h;
-        let _ = reference;
         let spare = refstate.take_planes(luma_len, chroma_len);
         let [luma, cb, cr] =
             spare.unwrap_or_else(|| [vec![0u8; luma_len], vec![0u8; chroma_len], vec![0u8; chroma_len]]);
@@ -2337,7 +2334,7 @@ fn decode_picture(
     // Buffers of reference pictures that the previous picture's marking
     // released are free now: no reference list is alive between pictures.
     refstate.reclaim();
-    let pic = Picture::new(&picture_sps, refstate, nal_ref_idc_of(slice_nals[0]) != 0);
+    let pic = Picture::new(&picture_sps, refstate);
     let scaling = resolve_scaling_lists(&picture_sps, &first_pps);
 
     let mut dec = Decoder {
@@ -2516,9 +2513,10 @@ fn decode_picture(
     );
 
     // Store the deblocked picture as a reference when it is one, then
-    // apply reference picture marking (8.2.5). A stored picture keeps its
-    // planes and the frame gets a copy of the display area; a picture that
-    // is not stored gives its planes to the frame.
+    // apply reference picture marking (8.2.5). The frame gets a copy of the
+    // display area; with `defer_copy`, the caller makes that of a stored
+    // picture later. A stored picture keeps its planes until nothing refers
+    // to it any more; a picture that is not stored hands them back at once.
     let mut late = None;
     let (planes, stored) = if first_sh.nal_ref_idc != 0 {
         let planes = if defer_copy {
@@ -2669,7 +2667,7 @@ fn decode_slice(dec: &mut Decoder, br: &mut BitReader, start_mb: usize, end_mb: 
                     cabac::end_of_slice(&mut engine);
                 } else {
                     dec.pic.mbs[mb_addr] = MbInfo::default();
-                let (coeffs, pcm_reinit) = cabac::decode_mb_cabac(dec, &mut engine, mb_addr)?;
+                    let (coeffs, pcm_reinit) = cabac::decode_mb_cabac(dec, &mut engine, mb_addr)?;
                     pred::reconstruct_mb(dec, mb_addr, &coeffs)?;
                     if let Some((bytes, pos)) = pcm_reinit {
                         engine.reinit_after_pcm(bytes, pos)?;
