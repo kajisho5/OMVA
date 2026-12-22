@@ -1,0 +1,176 @@
+# OMVA cut / extract / join Component Specification v0.1 Draft
+
+Created 2026-12-23. The three components of Stage 2 that copy samples without re-encoding, next to remux (stage2-spec.md). Until this version their behavior was described by their code alone. Reading, writing and the exit verification are stated in movie-model-spec.md; this document states what each component does with them. Error codes are those of the OMVA Error Taxonomy Registry 0.4.
+
+Status: Draft. Reference implementation: `src/cut.rs`, `src/extract.rs`, `src/join.rs`.
+
+## 1. Role and Responsibility
+
+| Component | Responsibility |
+|---|---|
+| cut | Copies a range of time out of one file, with all tracks |
+| extract | Copies one audio track into a file of its own |
+| join | Plays several files one after another in one file |
+
+None of them re-encodes. What this makes impossible is stated, not hidden: a cut starts at a sync picture (§4.2), and files with different encoder settings cannot be joined (§6.1).
+
+## 2. Interface
+
+```
+cut     [--format json|xml|csv] [--faststart | --no-faststart] [--overwrite] <input> --output <path> --start <seconds> [--end <seconds> | --duration <seconds>]
+extract [--format json|xml|csv] [--faststart | --no-faststart] [--overwrite] [--track <n>] <input> --output <path>
+join    [--format json|xml|csv] [--faststart | --no-faststart] [--overwrite] <input> <input>... --output <path>
+```
+
+- `--format` selects the notation of the report (default json), `--no-faststart` places `moov` behind the media data, `--overwrite` permits replacing an existing output
+- Times are decimal numbers of seconds that are not negative. `--track` counts the audio tracks from 1 (default 1)
+- An argument that is missing, unknown or not a number, and `--end` together with `--duration`, are usage errors: one line on stderr, exit code 2. A processing failure is one line of JSON on stderr with exit code 1. The report goes to stdout with exit code 0
+
+## 3. Checks Before Anything Is Written
+
+In this order. The first one that fails ends the run.
+
+1. (join) At least two inputs: invalid_argument / too_few_inputs
+2. The output is not an input: io_error / output_is_input
+3. The output does not exist, or `--overwrite` is given: io_error / output_exists
+4. (extract) The output path does not end in `.wav`: unsupported_format / decode_required. The sound would have to be decoded first
+5. The input is read by movie-model-spec.md §3, with the errors stated there
+6. Every track is video or audio: unsupported_format / unsupported_track_type. `details` lists all tracks
+7. There is at least one track: unsupported_format / no_streams
+8. The file is not encrypted and has samples (movie-model-spec.md §5.1)
+9. The checks of §4.1, §5 and §6.1
+
+What depends on the content of the samples or on the pieces to be written, such as another speed (movie-model-spec.md §5.1), a change of parameter sets (§5.2-4 there) and the exit verification, can fail only later. The output does not exist in that case either (§5.6 there).
+
+Unlike remux, the three components do not limit the codecs (stage2-spec.md §4.1): they keep the type of the file, and with it the meaning of its sample entries.
+
+## 4. cut
+
+### 4.1 The Requested Range
+
+- The **length of the input** is the latest time at which a track plays something
+- An end that is not later than the start, and a duration of 0, are invalid_argument / invalid_range. A start that is not earlier than the length of the input is invalid_argument / range_out_of_bounds. An end behind the length of the input is moved to it
+- A requested time that differs by at most 0.5 microseconds from a time at which a picture appears or disappears is taken for that time. The report states times with six decimal places, so a time copied from a report means the picture it came from. The comparisons above are made with the times that result
+
+### 4.2 The Range That Is Cut
+
+The first video track decides:
+
+- **actual_start.** If the video plays something at the requested start, it is the time at which the last sync picture at or before it appears. Decoding can begin only there. Only pictures of the same piece count (movie-model-spec.md §4.1); if the piece has none before the requested start, it is the start of the piece. If the video plays nothing at the requested start, because it begins later or pauses, it is the requested start
+- **actual_end** is the requested end. If a picture is shown at that time, it is the time at which this picture disappears: a picture that has appeared before the requested end is part of the result. It is never later than the length of the input
+
+Without video, both are exactly the requested times.
+
+The pictures between the sync picture and the requested start are played, and the report states actual_start. Hiding them by the edit list would start exactly at the requested time in players that follow it (§11-4).
+
+### 4.3 What Each Track Gets
+
+1. Every track plays in the output at time t exactly what it plays in the input at time actual_start + t, from 0 to actual_end − actual_start. A track that starts later than actual_start starts later in the output as well
+2. The samples that are copied are those from the first to the last one played in the range, in decoding order. In front of them come
+   - for audio, the samples that the decoder needs to be in the right state: as many as the descriptions of the sample groups `roll` and `prol` state, otherwise 1; for MP3, as many as hold 511 bytes (the reach of its bit reservoir) and one more; none for uncompressed sound
+   - for every track, the samples from the last sync sample on
+3. The samples in front, and pictures that are decoded in the range but shown behind it, are hidden by the edit list
+4. If the last picture of the range would disappear earlier than in the input because the next one is not copied, the duration of the last sample is lengthened accordingly
+5. The start within the media is a whole number of units of the track's timescale and is rounded to the nearest one. At 29.97 pictures per second the sound can shift by up to half an audio sample
+6. If a track has samples but plays none of them in the range, the result is invalid_argument / range_out_of_bounds, with the track in `details`
+
+## 5. extract
+
+- Without an audio track the result is unsupported_format / no_audio_track. A `--track` beyond the number of audio tracks, or 0, is invalid_argument / track_out_of_range. `details` lists the audio tracks
+- A track without samples is unsupported_format / no_samples, even if other tracks have some
+- All samples of the track are copied, with the edit list of the track. A track that starts late in the input starts late in the output
+- The output has the brand `M4A `; that of a QuickTime file stays a QuickTime file (movie-model-spec.md §5.4). The length in `mvhd` is the length of the track. The track is marked as enabled and as part of the movie in `tkhd`: some files switch off all audio tracks but one, and players skip a track that is switched off
+
+## 6. join
+
+### 6.1 Compatibility
+
+The inputs **must** have the same number of tracks, and each track the same type, codec, timescale and sample entries as the track with the same number in the first input, and video tracks the same size and matrix in `tkhd` (a rotated recording cannot follow one that is not). Otherwise the result is invalid_argument / incompatible_streams. `details` states the input, the track, the field (`track_count`, `codec_type`, `codec_name`, `timescale`, `stsd` or `display`) and both values; for sample entries it names the boxes that differ (`differs_in`).
+
+The same error with the field `parameter_sets` occurs if the pictures of one input would be decoded with the parameter sets of another (movie-model-spec.md §5.2-4).
+
+Statements about the bit rate do not count as a difference: the box `btrt`, and bufferSizeDB, maxBitrate and avgBitrate in `esds`. Encoders write the measured rates there, so they differ between any two recordings, and no decoder needs them. If they differ, the output states the greatest buffer size and the greatest maximum, and the average over the whole output.
+
+### 6.2 The Timeline
+
+- Input k starts at the time O(k). O(1) is 0, and O(k+1) is O(k) plus the length of input k (§4.1)
+- Every track plays at O(k) + t exactly what it plays in input k at time t. In particular, the samples that an audio encoder puts in front of the sound (priming) and behind it (padding) stay hidden at every joint, so **the sound does not move against the picture, however many files are joined**
+- If the video of an input ends before the input does and another input follows, its last picture stays until that input starts. If the sound ends earlier, there is silence
+- Every audio track with hidden samples gets one edit per input for this. A player that ignores edit lists plays priming and padding as well, and the sound falls behind by typically 20 to 50 milliseconds per joint. The samples cannot be left out instead: the decoder needs them for the first sound behind the joint
+- The video usually is one single edit, since its last picture stays and nothing in it is hidden. A joint then lies at most half a unit of the media timescale from its exact place, without adding up (movie-model-spec.md §5.3)
+- Where an input does not hide the priming of its sound, the first frame of this input overlaps with the last frame of the input before it, as every two frames of AAC do. About 1,000 samples right behind the joint differ from those of the single files. That is inherent to joining without re-encoding
+
+### 6.3 Boxes
+
+`ftyp` and all boxes that movie-model-spec.md §5.4 copies come from the first input, chapter marks included (§11-6). Boxes of the other inputs that differ from those of the first are named in the report. In join, each path in `not_carried_over` starts with `input[k]/`, with k from 0. Creation times, track numbers and the like always differ between recordings and are not named.
+
+## 7. Report
+
+Common to all three: `output` (`path`, `size`, `faststart`), `streams[]` (`index`, `codec_name`, `codec_type`, `samples`, `duration`), `verified`, `checks[]` (`name`, `expected`, `actual`, `ok`), and the fields of movie-model-spec.md §7. `input` (cut, extract) and each element of `inputs[]` (join) have `path`, `format_name`, `duration`, `size`, `streams`, `start_time` and `unreferenced_media_bytes`.
+
+| Component | Section | Fields |
+|---|---|---|
+| cut | `cut` | `requested_start`, `requested_end`, `requested_duration` (null if not given), `actual_start`, `actual_end`, `actual_duration`, `keyframe_before`, `keyframe_after`: the sync pictures around the requested start, null if there is none |
+| extract | `extract` | `audio_tracks`, `selected_audio_track` (from 1), `selected_stream_index` (from 0, over all tracks), `codec_name` |
+| join | `join` | `input_count`, `total_duration`. Each element of `inputs[]` also has `offset`, the time O(k) at which the input starts |
+
+- `duration` of a stream is the time for which the track plays media. Times are in seconds with six decimal places
+- XML: root element `cut_report`, `extract` or `join_report`, the section as the element `cut`, `selection` or `join`
+- CSV: rows with a key in the first column (`input`, `output`, `cut.<field>`, `extract`, `join.<field>`, `stream`, `not_carried_over`, `check`, `verified`). New columns are added at the end of a row only
+
+## 8. Exit Verification
+
+The checks are those of movie-model-spec.md §6. The names of the checks per track start with `stream[i].` in cut and join. In extract, `sample_count`, `payload_digest`, `sample_table`, `presentation` and `sample_entries` start with `track0.`, the others with `stream0.`.
+
+## 9. Comparison with ffmpeg
+
+Measured with ffmpeg 9.1 on 2026-12-23. The expected values are those of the input: the time at which each picture and sound sample is played there.
+
+**cut.** 15 random ranges from three files with B pictures and AAC sound (H.264 at 29.97 and 60 pictures per second, HEVC at 25), one key frame every 2 seconds. ffmpeg with `-c copy`, the start in front of the input (`-ss` before `-i`) and behind it:
+
+| | OMVA | ffmpeg, `-ss` before `-i` | ffmpeg, `-ss` after `-i` |
+|---|---|---|---|
+| First picture, compared with the requested start | 0.009 to 1.749 s earlier, stated as `actual_start` | 0 to 0.031 s later | 0.253 to 1.841 s later; no picture at all in 6 of 15 |
+| Cuts that lack pictures near the end | 0 of 15 | 7 of 15 (1 to 3 pictures each) | 6 of the other 9 |
+| Sound against the picture | 0.00 ms | right in the tables; −31 to 0 ms as ffmpeg reads its own file | within 0.04 ms |
+
+- **Better:** no picture is lost at the end, the sound stays exactly where it was, and the report states what was cut
+- **Not better:** ffmpeg starts exactly at the requested time in players that follow the edit list. OMVA starts up to one key frame interval earlier (§11-4)
+
+**extract.** With `-vn -c copy`, both keep the late start of a sound track (0.348667 s in the test file). The sound ends at 2.670 s in the input and in the output of OMVA, and at 2.674 s in that of ffmpeg.
+
+**join.** Compared with the concat demuxer (`-f concat -c copy`):
+
+- 20 times the same clip of 3 seconds: the tone in each clip is at the exact place in the output of OMVA, sample by sample, and the length is 60.000 s. The output of ffmpeg is 60.023 s long, since the priming of the first clip is played. In both files the sound is at the right place relative to the picture
+- Two clips that do not fit together (320×180 with 48 kHz stereo and 640×360 with 44.1 kHz mono): ffmpeg writes a file that declares the parameters of the first clip for everything and ends with exit code 0. OMVA refuses with incompatible_streams and names what differs
+- Clips whose parameter sets change within the stream (§6.1): OMVA refuses them. ffmpeg repeats the sets in front of each IDR picture and joins them. This is a gap of OMVA (§11-3)
+
+**Reading the results.** ffmpeg plays the rest of the last frame of an edit, although the edit ends earlier. With its decoder, a join of 20 clips therefore gives 2,661,580 samples instead of 2,646,000, with every clip at its right place. With several threads, ffmpeg 9.1 also gives wrong FLAC and ALAC samples behind an edit that starts inside a frame (4,096 and 16,384 samples; none with `-threads 1`). Neither is a property of the file.
+
+## 10. Conformance Testing
+
+1. **Cut at every picture.** For a video with B pictures and for every number n of pictures, the output of a cut that ends between the pictures n and n + 1 decodes to exactly the first n pictures
+2. **Start positions.** The first picture is the sync picture that the report names; the decoded pictures equal those of the input from there on
+3. **Sound after a cut.** The decoded sound of the output equals the decoded sound of the input between actual_start and actual_end, sample by sample. Without the samples in front (§4.3-2) the first 1024 samples of AAC would differ
+4. **Late tracks.** A track that starts 0.48 seconds late does so in the outputs of cut, extract and join
+5. **No drift.** In the output of a join of 20 clips with a tone at the same place in each, the distance of the tones equals the length of the clips, sample by sample
+6. **Joined twice, cut from a join.** The outputs of join are valid inputs of cut and join and give the same pictures and sounds
+7. **Bit rates.** Two files with the same encoder settings and different content can be joined; files whose sample entries differ in any other field cannot
+8. **Parameter sets.** Files whose first picture would be decoded with the sets of another file are refused; files that bring their sets again are not
+9. Refusals: every check of §3, §4.1, §5 and §6.1
+10. The points of movie-model-spec.md §10, for all three components
+
+`tests/writers.rs` runs the programs on files that are built byte by byte and needs no other program. The suites in `tests/cut`, `tests/extract` and `tests/join` use ffmpeg.
+
+## 11. Open Issues
+
+1. **Other tracks.** A file with a timecode, metadata, subtitle or chapter track is refused (unsupported_track_type), even by extract. Many cameras and phones write such tracks, and ffmpeg writes chapters in this way. The model could copy them; what a cut and a join mean for each kind has to be stated first
+2. **A track that plays nothing in the range of a cut** is refused (§4.3-6). The alternatives, an empty track or leaving the track out, are not decided
+3. **Joining files with different settings.** The file format permits several sample entries per track. Many players do not support a change of the entry, so this is not done. For parameter sets alone (§6.1), a second sample entry or repeated sets in front of the first picture would be possible. Different timescales could be converted, with rounding
+4. **Exact start.** ffmpeg starts at the requested time by hiding the pictures in front of it with the edit list. They stay in the file, and a player that ignores edit lists shows them. cut could do the same, and would have to state how much is hidden: a caller who cuts something away has to know that it is still in the file. Whether this becomes an option is not decided. An exact start for every player needs the re-encoding of the pictures up to the next sync picture (Stage 4)
+5. **Parameter sets in front of a cut.** If a stream changes its parameter sets between two sync pictures without repeating them at the next one, a cut from there lacks the new sets. cut does not examine this. None of the test files is of this kind
+6. **Chapters.** cut does not carry over chapter marks (`chpl`) and says so. join keeps those of the first input; marks of the others, moved by their offset, would be right
+
+## Change History
+
+- v0.1 (2026-12-23): First version. Compared with the behavior of the code until 2026-12-22: tracks keep their late start in cut; the last picture of a cut is no longer lost in videos with B pictures; sound does not drift in join; the last picture of an input is held in join; bit rates no longer prevent joining; without video, cut is exact instead of starting at an audio frame; inputs with several edits are accepted

@@ -1,0 +1,380 @@
+use super::*;
+use crate::test_files::*;
+
+fn open(content: &[u8]) -> R<Movie> {
+    Movie::open(TestFile::new(content).path())
+}
+
+/// The model of the samples of a track, with their bytes instead of their
+/// positions.
+fn samples(movie: &Movie, track: usize) -> Vec<(Vec<u8>, i64, u32, i32, bool)> {
+    let samples = movie.tracks[track].samples.iter();
+    let read = |s: Sample| {
+        let mut bytes = vec![0; s.size as usize];
+        movie.read(s.offset, &mut bytes).unwrap();
+        (bytes, s.time, s.duration, s.shift, s.sync)
+    };
+    samples.map(read).collect()
+}
+
+fn stated(track: &TestTrack) -> Vec<(Vec<u8>, i64, u32, i32, bool)> {
+    let mut time = 0;
+    let sample = |(i, s): (usize, &Stated)| {
+        time += s.duration as i64;
+        (track.payload(i), time - s.duration as i64, s.duration, s.shift, s.sync)
+    };
+    track.samples.iter().enumerate().map(sample).collect()
+}
+
+/// The pieces of a track in seconds: start, end, and time in the media.
+fn pieces(movie: &Movie, track: usize) -> Vec<(f64, f64, f64)> {
+    let clock = movie.clock;
+    let seconds = |t| (clock.seconds(t) * 1e6).round() / 1e6;
+    let line = movie.timeline(track, clock);
+    line.pieces.iter().map(|p| (seconds(p.start), seconds(p.end), seconds(p.media))).collect()
+}
+
+fn code(result: R<Movie>) -> String {
+    result.err().map(|e| e.code).unwrap_or_default()
+}
+
+fn replace(content: &mut [u8], from: &[u8], to: &[u8]) {
+    let found: Vec<usize> = (0..content.len()).filter(|&i| content[i..].starts_with(from)).collect();
+    assert_eq!(found.len(), 1, "{:?}", String::from_utf8_lossy(from));
+    content[found[0]..found[0] + to.len()].copy_from_slice(to);
+}
+
+/// The position behind the type of the only box `typ`.
+fn inside(content: &[u8], typ: &[u8; 4]) -> usize {
+    let mut found = (4..content.len()).filter(|&i| content[i..].starts_with(typ));
+    let at = found.next().unwrap() + 4;
+    assert_eq!(found.next(), None);
+    at
+}
+
+fn put(content: &mut [u8], at: usize, value: u32) {
+    content[at..at + 4].copy_from_slice(&value.to_be_bytes());
+}
+
+#[test]
+fn tables_state_the_samples() {
+    let (v, s) = (video(8), sound(6));
+    let movie = open(&progressive(&[v.clone(), s.clone()])).unwrap();
+    assert_eq!((samples(&movie, 0), samples(&movie, 1)), (stated(&v), stated(&s)));
+    assert_eq!((movie.timescale, movie.fragmented, movie.faststart(), movie.start), (48000, false, false, 0));
+    let of = |i: usize| (movie.tracks[i].kind, movie.tracks[i].codec.clone());
+    assert_eq!((of(0), of(1)), (("video", "h264".to_string()), ("audio", "aac".to_string())));
+    assert_eq!((movie.tracks[0].width, movie.tracks[0].height), (Some(320), Some(180)));
+    assert_eq!((movie.tracks[1].sample_rate, movie.tracks[1].channels), (Some(48000), Some(2)));
+    assert_eq!(movie.media_bytes(), (v.data().len() + s.data().len()) as u64);
+    assert_eq!(movie.unreferenced_bytes(), 0);
+    assert_eq!(pieces(&movie, 0), [(0.0, 0.266667, 0.066667)]);
+    assert_eq!(pieces(&movie, 1), [(0.0, 0.128, 0.0)]);
+}
+
+/// Two fragments with both tracks. `addressing` is how they state where the
+/// samples are.
+fn fragmented(addressing: &str) -> (Vec<u8>, TestTrack, TestTrack) {
+    let (v, s) = (video(8), sound(6));
+    let mut file = initialization(&[v.clone(), s.clone()], &[[1, 512, 0, 0], [1, 1024, 0, 0x0200_0000]]);
+    for part in 0..2 {
+        let start = file.len() as u64;
+        let (pictures, frames) = (part * 4..part * 4 + 4, part * 3..part * 3 + 3);
+        let bytes = |t: &TestTrack, r: std::ops::Range<usize>| r.flat_map(|i| t.payload(i)).collect::<Vec<_>>();
+        let (first, second) = (bytes(&v, pictures.clone()), bytes(&s, frames.clone()));
+        let row = |i: usize| {
+            let Stated { size, shift, sync, .. } = v.samples[i];
+            words(&[size, if sync { 0x0200_0000 } else { 0x0101_0000 }, shift as u32])
+        };
+        let rows: Vec<u8> = pictures.clone().flat_map(row).collect();
+        let sizes: Vec<u8> = frames.clone().flat_map(|i| words(&[s.samples[i].size])).collect();
+        let (time, sound_time) = (part as u32 * 2048, part as u32 * 3072);
+        let fragment = |size: u32| {
+            let data = size + 8;
+            let traf = |id: u32, time: u32, offset: u32, fields: u32, rows: &[u8]| {
+                let (base, flags) = match addressing {
+                    "the file" => ([words(&[id]), start.to_be_bytes().to_vec()].concat(), 1),
+                    "the fragment" => (words(&[id]), 0x2_0000),
+                    _ => (words(&[id]), 0),
+                };
+                let count = rows.len() as u32 / 4 / if fields == 0xE00 { 3 } else { 1 };
+                // Without an offset, the samples follow the preceding ones.
+                let follows = addressing == "nothing" && id == 2;
+                // The second track counts from the end of the data of the first.
+                let offset = if addressing == "the preceding track" && id == 2 { 0 } else { offset };
+                let run = if follows { words(&[count]) } else { words(&[count, offset]) };
+                let run = full(b"trun", 0, fields | !follows as u32, &[&run, rows].concat());
+                let tfdt = full(b"tfdt", 0, 0, &words(&[time]));
+                boxed(b"traf", &[full(b"tfhd", 0, flags, &base), tfdt, run].concat())
+            };
+            vec![traf(1, time, data, 0xE00, &rows), traf(2, sound_time, data + first.len() as u32, 0x200, &sizes)]
+        };
+        file.extend(moof(fragment));
+        file.extend(boxed(b"mdat", &[&first[..], &second].concat()));
+    }
+    (file, v, s)
+}
+
+#[test]
+fn fragments_give_the_same_model_as_tables() {
+    for addressing in ["the file", "the fragment", "the preceding track", "nothing"] {
+        let (file, v, s) = fragmented(addressing);
+        let movie = open(&file).unwrap();
+        assert!(movie.fragmented && movie.start == 0, "{addressing}");
+        assert_eq!(samples(&movie, 0), stated(&v), "{addressing}");
+        assert_eq!(samples(&movie, 1), stated(&s), "{addressing}");
+        assert_eq!(movie.unreferenced_bytes(), 0, "{addressing}");
+        assert_eq!(pieces(&movie, 0), [(0.0, 0.266667, 0.066667)], "{addressing}");
+    }
+}
+
+/// A fragment of one track whose samples have 10 bytes. `tfhd` and `trun` are
+/// flags and fields behind the track number and the number of samples.
+fn single(time: Option<u32>, tfhd: (u32, &[u32]), trun: (u32, u32, &[u32])) -> Vec<u8> {
+    let build = |size: u32| {
+        let header = full(b"tfhd", 0, 0x2_0000 | tfhd.0, &words(&[&[1], tfhd.1].concat()));
+        let time = time.map_or(Vec::new(), |t| full(b"tfdt", 0, 0, &words(&[t])));
+        let run = full(b"trun", 0, 1 | trun.0, &words(&[&[trun.1, size + 8], trun.2].concat()));
+        vec![boxed(b"traf", &[header, time, run].concat())]
+    };
+    [moof(build), boxed(b"mdat", &vec![7; 10 * trun.1 as usize])].concat()
+}
+
+fn durations_and_syncs(movie: &Movie) -> Vec<(u32, bool)> {
+    movie.tracks[0].samples.iter().map(|s| (s.duration, s.sync)).collect()
+}
+
+#[test]
+fn a_run_overrides_the_fragment_and_that_overrides_the_movie() {
+    let start = initialization(&[TestTrack { edits: Vec::new(), ..video(0) }], &[[1, 100, 10, 0x0101_0000]]);
+    let with = |tfhd: (u32, &[u32]), trun: (u32, u32, &[u32])| {
+        durations_and_syncs(&open(&[start.clone(), single(None, tfhd, trun)].concat()).unwrap())
+    };
+    assert_eq!(with((0, &[]), (0, 2, &[])), [(100, false), (100, false)]);
+    assert_eq!(with((0x8, &[200]), (0, 2, &[])), [(200, false), (200, false)]);
+    assert_eq!(with((0x28, &[200, 0x0200_0000]), (0, 2, &[])), [(200, true), (200, true)]);
+    // The flags of the first sample, and then a duration per sample.
+    assert_eq!(with((0x8, &[200]), (0x104, 2, &[0x0200_0000, 31, 32])), [(31, true), (32, false)]);
+    assert_eq!(with((0, &[]), (0x400, 2, &[0x0101_0000, 0])), [(100, false), (100, true)]);
+}
+
+#[test]
+fn the_decode_time_of_a_fragment_ends_the_sample_in_front_of_it() {
+    let start = initialization(&[TestTrack { edits: Vec::new(), ..video(0) }], &[[1, 512, 10, 0]]);
+    let after = |time| open(&[start.clone(), single(Some(0), (0, &[]), (0, 2, &[])), single(time, (0, &[]), (0, 1, &[]))].concat());
+    let durations = |time| after(time).unwrap().tracks[0].samples.iter().map(|s| s.duration).collect::<Vec<_>>();
+    assert_eq!(durations(None), [512, 512, 512]);
+    assert_eq!(durations(Some(1024)), [512, 512, 512]);
+    assert_eq!(durations(Some(1000)), [512, 488, 512]);
+    assert_eq!(durations(Some(9000)), [512, 8488, 512]);
+    assert_eq!(code(after(Some(511))), "invalid_header");
+}
+
+#[test]
+fn a_live_recording_begins_at_its_first_sample() {
+    let (mut file, ..) = fragmented("the fragment");
+    let mut at = 0;
+    let hour = [3600 * 15360, 3600 * 48000 + 4800];
+    let mut number = 0;
+    while let Some(next) = (at..file.len() - 4).find(|&i| file[i..].starts_with(b"tfdt")) {
+        let value = u32_at(&file, next + 8).unwrap();
+        put(&mut file, next + 8, value + hour[number % 2]);
+        (at, number) = (next + 12, number + 1);
+    }
+    // The edit list of the video would hide everything.
+    let from = inside(&file, b"edts") - 4;
+    file[from..from + 4].copy_from_slice(b"free");
+    let movie = open(&file).unwrap();
+    // The first picture appears 1024 / 15360 s after its decode time, and the
+    // sound begins 0.1 s after that time.
+    assert_eq!(movie.clock.seconds(movie.start), 3600.0 + 1024.0 / 15360.0);
+    let (picture, sound) = (pieces(&movie, 0)[0].0, pieces(&movie, 1)[0].0);
+    assert_eq!((picture, sound), (0.0, 0.033333));
+}
+
+#[test]
+fn an_edit_list_states_what_is_played_and_when() {
+    let with = |edits: &[(u32, i32, u32)]| {
+        let track = TestTrack { edits: edits.to_vec(), ..sound(10) };
+        let movie = open(&progressive(&[track])).unwrap();
+        (pieces(&movie, 0), movie.tracks[0].changes_speed())
+    };
+    assert_eq!(with(&[(4800, -1, NORMAL), (7200, 1024, NORMAL)]), (vec![(0.1, 0.25, 0.021333)], false));
+    let twice = vec![(0.0, 0.1, 0.1), (0.1, 0.15, 0.0)];
+    assert_eq!(with(&[(4800, 4800, NORMAL), (2400, 0, NORMAL)]), (twice, false));
+    // The length 0 stands for the rest of the media in the last edit only.
+    assert_eq!(with(&[(0, 4800, NORMAL)]), (vec![(0.0, 0.113333, 0.1)], false));
+    assert_eq!(with(&[(0, 4800, NORMAL), (4800, 0, NORMAL)]), (vec![(0.0, 0.1, 0.0)], false));
+    // Nothing is played behind the end of the media.
+    assert_eq!(with(&[(48000, 4800, NORMAL)]), (vec![(0.0, 0.113333, 0.1)], false));
+    assert_eq!(with(&[(48000, 48000, NORMAL)]), (vec![], false));
+    assert_eq!(with(&[(4800, 0, 2 * NORMAL)]), (vec![(0.0, 0.1, 0.0)], true));
+}
+
+#[test]
+fn a_picture_is_shown_until_the_next_one_appears() {
+    // Decoded as 0 1 2 3, shown as 0 2 1 3.
+    let movie = open(&progressive(&[video(8)])).unwrap();
+    let clock = movie.clock;
+    let line = movie.timeline(0, clock);
+    let shown = |line: &Timeline| -> Vec<(usize, i128, i128)> {
+        let units = |t| clock.units(t, 15360) / 512;
+        line.shown().map(|s| (s.sample, units(s.start), units(s.end))).collect()
+    };
+    let order = [0, 2, 1, 3, 4, 6, 5, 7];
+    let expected: Vec<_> = order.iter().enumerate().map(|(i, &sample)| (sample, i as i128, i as i128 + 1)).collect();
+    // The media presents the sample 2 at 1536 and the sample 1 at 2048.
+    assert_eq!(movie.tracks[0].samples.iter().map(|s| s.composition()).collect::<Vec<_>>()[..3], [1024, 2048, 1536]);
+    assert_eq!(shown(&line), expected);
+    assert_eq!((line.last().unwrap().sample, line.span()), (7, Some(0..8)));
+
+    let mut part = movie.timeline(0, clock);
+    let picture = clock.ticks(512, 15360);
+    part.clip(picture * 3 / 2, picture * 5 / 2);
+    assert_eq!((part.last().unwrap().sample, part.span()), (1, Some(1..3)));
+    assert_eq!(part.shown().map(|s| s.sample).collect::<Vec<_>>(), [2, 1]);
+}
+
+#[test]
+fn tables_that_contradict_each_other_are_refused() {
+    let good = progressive(&[video(8)]);
+    let with = |typ: &[u8; 4], offset: usize, value: u32| {
+        let mut file = good.clone();
+        let at = inside(&file, typ) + offset;
+        put(&mut file, at, value);
+        code(open(&file))
+    };
+    assert_eq!(with(b"stts", 8, 2), "invalid_header");
+    assert_eq!(with(b"stts", 4, 9), "truncated");
+    assert_eq!(with(b"ctts", 8, 2), "invalid_header");
+    assert_eq!(with(b"stss", 12, 1), "invalid_header");
+    assert_eq!(with(b"stss", 12, 9), "invalid_header");
+    assert_eq!(with(b"stsc", 12, 2), "invalid_header");
+    assert_eq!(with(b"stsc", 16, 2), "invalid_header");
+    assert_eq!(with(b"stsz", 8, 7), "invalid_header");
+    assert_eq!(with(b"stsz", 4, 1 << 30), "truncated");
+    assert_eq!(with(b"stco", 8, good.len() as u32), "truncated");
+    assert_eq!(with(b"mdhd", 12, 0), "invalid_header");
+    for typ in [b"stsd", b"stts", b"stsc", b"stsz", b"stco", b"tkhd", b"mdhd", b"hdlr", b"mvhd"] {
+        let mut file = good.clone();
+        let at = inside(&file, typ) - 4;
+        file[at..at + 4].copy_from_slice(b"free");
+        assert_eq!(code(open(&file)), "missing_required_box", "{}", text(typ));
+    }
+    let mut file = good.clone();
+    replace(&mut file, b"moov", b"free");
+    assert_eq!(code(open(&file)), "missing_required_box");
+    assert_eq!(code(open(&[&good[..], &boxed(b"moov", &mvhd())].concat())), "invalid_header");
+    assert_eq!(code(open(b"RIFF\x10\0\0\0WAVEfmt \0\0\0\0")), "unsupported_format");
+}
+
+#[test]
+fn quicktime_states_a_size_of_1_for_a_frame_of_sound() {
+    let mut fields = vec![0; 28];
+    fields[7] = 1;
+    fields[17] = 2;
+    fields[19] = 16;
+    fields[24..26].copy_from_slice(&48000u16.to_be_bytes());
+    let one = Stated { size: 1, duration: 1, shift: 0, sync: true };
+    let track = TestTrack { entries: vec![boxed(b"sowt", &fields)], samples: vec![one; 4], ..sound(0) };
+    let mut file = progressive(&[track.clone()]);
+    // One chunk with all samples, and one size for all.
+    let end = file.len();
+    file[end - 8..end - 4].copy_from_slice(&1u32.to_be_bytes());
+    replace(&mut file, &[&b"stsc"[..], &words(&[0, 1, 1, 1])].concat(), &[&b"stsc"[..], &words(&[0, 1, 1, 4])].concat());
+    replace(&mut file, &[&b"stsz"[..], &words(&[0, 0])].concat(), &[&b"stsz"[..], &words(&[0, 1])].concat());
+    let at = inside(&file, b"stco");
+    // A single chunk.
+    put(&mut file, at + 4, 1);
+    let mdat = inside(&file, b"mdat");
+    // Two channels of 16 bits: 16 bytes, of which the file has only 4.
+    assert_eq!(open(&file).unwrap().tracks[0].samples.bytes(0..4), 16);
+    let len = file.len() as u32;
+    put(&mut file, at + 8, len - 8);
+    assert_eq!(code(open(&file)), "truncated");
+    put(&mut file, at + 8, mdat as u32);
+    assert_eq!(open(&file).unwrap().tracks[0].samples.iter().map(|s| s.size).collect::<Vec<_>>(), [4; 4]);
+}
+
+#[test]
+fn bytes_that_belong_to_no_sample_are_counted() {
+    let track = sound(6);
+    let mut file = progressive(&[track.clone()]);
+    let at = inside(&file, b"stco");
+    // The second sample lies where the first one does.
+    let first = u32_at(&file, at + 8).unwrap();
+    put(&mut file, at + 12, first);
+    assert_eq!(open(&file).unwrap().unreferenced_bytes(), track.samples[1].size as u64 - 1);
+}
+
+#[test]
+fn runs_are_compared_and_copied_in_parts() {
+    let runs = |values: &[u32]| {
+        let mut runs = Runs::default();
+        values.iter().for_each(|&v| runs.push(1, v));
+        runs
+    };
+    let (a, b) = (runs(&[1, 1, 1, 2, 2, 3]), runs(&[9, 1, 1, 2, 2, 4]));
+    assert_eq!(a.runs(), [(3, 1), (2, 2), (1, 3)]);
+    assert_eq!(a.difference(1, &b, 1, 4, |x, y| x == y), None);
+    assert_eq!(a.difference(1, &b, 1, 5, |x, y| x == y), Some(4));
+    assert_eq!(a.difference(3, &b, 3, 9, |x, y| x == y), Some(2));
+    // Behind the end of one of them.
+    assert_eq!(a.difference(4, &a, 4, 3, |x, y| x == y), Some(2));
+    let mut c = runs(&[1]);
+    c.append(&a, &(2..5));
+    assert_eq!(c.runs(), [(2, 1), (2, 2)]);
+    assert_eq!((a.sum(1..5), a.sum(0..0), a.count()), (6, 0, 6));
+}
+
+#[test]
+fn sync_points_and_batches() {
+    let movie = open(&progressive(&[video(10)])).unwrap();
+    let samples = &movie.tracks[0].samples;
+    let sync = samples.sync_points();
+    assert_eq!([0, 3, 4, 7, 9].map(|i| sync.before(i)), [Some(0), Some(0), Some(4), Some(4), Some(8)]);
+    assert!(sync.contains(8) && !sync.contains(9));
+    // At most 1100 units: two pictures of 512.
+    let batches = samples.split(1..8, 1100);
+    assert_eq!(batches.iter().map(|b| b.samples.clone()).collect::<Vec<_>>(), [1..3, 3..5, 5..7, 7..8]);
+    assert_eq!(batches[0].bytes, 41 + 42);
+}
+
+#[test]
+fn clocks_count_all_timescales_exactly() {
+    let clock = Clock::new([44100, 15360, 1000]);
+    assert_eq!(clock.rate, 56448000);
+    assert_eq!(clock.units(clock.ticks(12345, 44100), 44100), 12345);
+    assert!(clock.is_whole(clock.ticks(7, 15360), 15360) && !clock.is_whole(clock.ticks(7, 15360), 1000));
+    assert_eq!((clock.units_up(1, 1000), clock.units(1, 1000), clock.units(28224, 1000)), (1, 0, 1));
+    assert_eq!(clock.from_seconds(1.1), clock.rate * 11 / 10);
+    assert_eq!(clock.from_seconds(1e300), LONGEST * clock.rate);
+    // Timescales whose common multiple is too large.
+    let coarse = Clock::new([4294967291, 4294967279, 4294967231]);
+    assert_eq!(coarse.rate, 1_000_000_000_000);
+    assert_eq!(coarse.units(coarse.ticks(5_000_000_000, 4294967291), 4294967291), 5_000_000_000);
+}
+
+/// No damage may lead to a panic, an endless loop or an enormous allocation.
+#[test]
+fn damaged_files_give_a_result_or_an_error() {
+    let (fragments, ..) = fragmented("the fragment");
+    for good in [progressive(&[video(4), sound(3)]), fragments] {
+        let file = TestFile::new(&good);
+        for at in 0..good.len() {
+            for value in [0, 1, 0x7F, 0xFF] {
+                let mut bad = good.clone();
+                bad[at] = value;
+                std::fs::write(&file, &bad).unwrap();
+                if let Ok(movie) = Movie::open(file.path()) {
+                    for i in 0..movie.tracks.len() {
+                        let line = movie.timeline(i, movie.clock);
+                        assert!(line.shown().count() <= 1 << 16);
+                        (line.span(), line.last());
+                    }
+                    movie.unreferenced_bytes();
+                }
+            }
+        }
+    }
+}

@@ -3,6 +3,7 @@
 //! specification, §5.4.
 
 use crate::{parse_boxes, BoxRec};
+use std::ops::Range;
 
 /// What an `esds` box states about the decoder.
 #[derive(Default)]
@@ -10,6 +11,8 @@ pub struct EsdsInfo {
     pub object_type_indication: Option<u8>,
     /// The AudioSpecificConfig. Empty if the box contains none.
     pub asc: Vec<u8>,
+    /// Where the fields of the DecoderConfigDescriptor start.
+    config: Option<usize>,
 }
 
 fn read_desc_len(d: &[u8], pos: &mut usize, end: usize) -> Option<u32> {
@@ -89,6 +92,7 @@ fn parse_esds(d: &[u8], cs: usize, ce: usize) -> EsdsInfo {
             // DecoderConfigDescriptor
             if pos < dend && pos < d.len() {
                 info.object_type_indication = Some(d[pos]);
+                info.config = Some(pos);
             }
             // nested DecoderSpecificInfo (tag 0x05) inside this descriptor,
             // after 13 fixed bytes
@@ -132,15 +136,44 @@ fn bits(d: &[u8], at: &mut usize, len: usize) -> Option<u32> {
     (first..*at).try_fold(0, |v, i| Some(v << 1 | (d.get(i / 8)? >> (7 - i % 8) & 1) as u32))
 }
 
-/// The content of the box `name` in the audio sample entry `entry`.
-fn content<'a>(entry: &'a [u8], stsd_version: u8, name: &[u8; 4]) -> Option<&'a [u8]> {
-    let start = match be(entry, 16, 2)? {
+/// Where the fields of the audio sample entry `entry` end and its boxes start.
+fn boxes_start(entry: &[u8], stsd_version: u8) -> Option<usize> {
+    Some(match be(entry, 16, 2)? {
         // QuickTime: version 1 has four more fields, version 2 states where
         // its fields end.
         1 if stsd_version == 0 => 52,
         2 => be(entry, 36, 4)? as usize,
         _ => 36,
+    })
+}
+
+/// The boxes in a sample entry of a sound or video track.
+pub(crate) fn entry_boxes(entry: &[u8], stsd_version: u8, sound: bool) -> Vec<BoxRec> {
+    let start = if sound { boxes_start(entry, stsd_version) } else { Some(86) };
+    start.and_then(|start| parse_boxes(entry, start, entry.len()).ok()).unwrap_or_default()
+}
+
+/// Where a sample entry states the size of the decoder's buffer, the greatest
+/// bit rate and the average bit rate: in the boxes `btrt` and `esds`.
+pub(crate) fn bit_rates(entry: &[u8], stsd_version: u8, sound: bool) -> Vec<[Range<usize>; 3]> {
+    let mut boxes = entry_boxes(entry, stsd_version, sound);
+    let wave = boxes.iter().find(|b| &b.0 == b"wave").and_then(|b| parse_boxes(entry, b.1, b.2).ok());
+    boxes.extend(wave.unwrap_or_default());
+    let fields = |&(typ, from, to): &BoxRec| {
+        let (at, buffer) = match &typ {
+            b"btrt" => (from, 4),
+            b"esds" => (parse_esds(entry, from, to).config? + 2, 3),
+            _ => return None,
+        };
+        let (greatest, average) = (at + buffer, at + buffer + 4);
+        (average + 4 <= to).then_some([at..greatest, greatest..average, average..average + 4])
     };
+    boxes.iter().filter_map(fields).collect()
+}
+
+/// The content of the box `name` in the audio sample entry `entry`.
+fn content<'a>(entry: &'a [u8], stsd_version: u8, name: &[u8; 4]) -> Option<&'a [u8]> {
+    let start = boxes_start(entry, stsd_version)?;
     let find = |boxes: &[BoxRec], name: &[u8; 4]| boxes.iter().find(|b| &b.0 == name).map(|b| (b.1, b.2));
     let boxes = parse_boxes(entry, start, entry.len()).ok()?;
     let (from, to) = find(&boxes, name).or_else(|| {

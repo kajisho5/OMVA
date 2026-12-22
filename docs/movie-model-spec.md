@@ -1,0 +1,271 @@
+# OMVA Movie Model and Stream-Copy Writer Specification v0.1 Draft
+
+Created 2026-12-23. This document states what the components share when they read an MP4/MOV file (the movie model, §3 and §4) and what remux, cut, extract and join share when they write one without re-encoding (§5 to §8). What each of these components does with the model is stated in its own specification: stage2-spec.md for remux, cut-extract-join-spec.md for the other three. Error codes are those of the OMVA Error Taxonomy Registry 0.4.
+
+Status: Draft. Reference implementation: `src/movie.rs` (model), `src/mux/` (writer and exit verification) and `src/writer.rs` (what the four programs share). Users in this version: remux, cut, extract and join. probe, decode, frame, black and analyze still have readers of their own (§12-1).
+
+## 1. Why This Document Exists
+
+Until 2026-12-22 every component had its own copy of the reader, and each of the four writers its own copy of the writer and of the exit verification. The review of that day found the following with real files. In every case the component reported success, and the writers reported `verified: true`.
+
+| Finding | Cause |
+|---|---|
+| remux and join turned a fragmented MP4 into a file without any sample. probe reported a length of 0 | No reader knew movie fragments |
+| An output in which every sample position was 4 bytes off passed the exit verification of all four writers | The "digest of the output" was computed from the bytes on their way to the file. The positions written into the file were never used |
+| cut played a sound track that starts 0.48 seconds late from the first picture on | The empty edit at the start of the track was discarded |
+| Joining 20 clips of 3 seconds left the sound 0.8 seconds behind the picture | The priming and padding of every sound track were played |
+| cut lost the last picture at 18 of 38 end positions in a video with B pictures | The end was taken from the last sample in decoding order |
+| extract kept a quarter of the uncompressed stereo sound of a QuickTime file | The file states a sample size of 1, which old QuickTime files do for every frame of such sound |
+
+The rules below follow from this:
+
+1. **One reader.** A file gives the same model whether its samples are described in the sample tables or in movie fragments
+2. **Nothing is lost without a word.** Media data that no track refers to, and every box that is not carried over, is stated in the report
+3. **The exit verification judges the file.** It opens the written file anew and compares what the file states and contains with the input. No value that the writer computed for the output takes part in the comparison
+
+## 2. Evidence
+
+The primary standard is ISO/IEC 14496-12 (ISO base media file format, below "the standard"). Its text could not be opened in the environment in which this version was written. The rules on movie fragments are therefore taken from published texts that quote the standard or define a subset of it. Where none of them decides a question, the rule is marked "(behavior)": it follows readers that do not derive from each other (ffmpeg 9.1, GPAC 2.2.1, GStreamer 1.24.2, MediaInfo 24.01, mp4box.js 2.6.0). ffmpeg alone is no evidence, and a difference from ffmpeg is no proof of a defect.
+
+| Question | Source |
+|---|---|
+| Fields of `tfhd` and `trun`, their flags and order, defaults from `tfhd`, the flags of a sample | Microsoft [MS-SSTR] [2.2.4.5](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-sstr/513ea48c-9a57-4792-a32a-fb6202ce2a58), [2.2.4.6](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-sstr/6d796f37-b4f0-475f-becd-13f1c86c2d1f), [2.2.4.7](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-sstr/b487f9a4-9ab7-4140-a78a-2bc22b5ac68c), a strict subset of the standard |
+| The base of the data offsets of a second track fragment that states none | [Quotation of 8.8.7.1](https://github.com/yuroyami/KitePlayer/issues/753) |
+| Position of `tfdt`; first-sample flags together with the flags of every sample | [Quotations of 8.8.8 and 8.8.12](https://github.com/Kato-emb/isobmff-rs/pull/16) |
+| A decode time in `tfdt` that differs from the sum of the durations before it | (behavior) ffmpeg and GStreamer place the samples by `tfdt`; GPAC and mp4box.js use it only in part |
+| An edit of length 0 | (behavior) In a fragmented file it reaches to the end of the media with all readers that were tried. In other files it does with GStreamer and MediaInfo; ffmpeg 9.1 plays nothing |
+| A sample size of 1 for uncompressed sound in QuickTime files | (behavior) ffmpeg, GStreamer and MediaInfo take the size from the sample entry |
+
+## 3. Reading a File
+
+### 3.1 The File
+
+1. The boxes of the file are read one after another. A size of 1 is followed by a 64-bit size; a size of 0 means that the box reaches to the end of the file. A box that ends behind the end of the file is corrupt_file / truncated, a size smaller than the header corrupt_file / invalid_header. Up to 7 bytes behind the last box are not a box and are ignored
+2. The file is taken for MP4/MOV if one of its first eight boxes is `ftyp`, `styp`, `moov`, `moof`, `mdat`, `sidx`, `free`, `skip`, `wide`, `pnot`, `uuid` or `meta`. Otherwise the result is unsupported_format / unsupported_format
+3. Without a `moov` the result is corrupt_file / missing_required_box. If the file has movie fragments, the message **must** say that the initialization segment is missing
+4. A further `moov` is accepted only if its bytes are those of the first one (segments that were appended to each other together with their initialization segment). Otherwise the result is corrupt_file / invalid_header: samples would have to be read by two different descriptions
+5. A `moov` that contains `cmov` (the compressed form of QuickTime) is unsupported_format / unsupported_format
+
+### 3.2 Tracks
+
+- `mvhd` is required. Each `trak` is a track, in the order of the file, and requires `tkhd`, `mdia`, `mdhd`, `hdlr`, `minf`, `stbl`, `stsd` with at least one entry, and `stsz` or `stz2`. Without one of them the result is corrupt_file / missing_required_box, with the box and the track in the message. No track is skipped
+- The type of a track follows from its handler: `vide` is video, `soun` is audio, `text`, `subt` and `sbtl` are subtitles, everything else is data
+- A timescale of 0 in `mvhd` or `mdhd` is corrupt_file / invalid_header
+- If the sample entries of a track refer to a data reference that is not marked as self-contained and that names another file, the result is unsupported_format / external_media_data. The bytes at the stated positions of this file are not those samples
+- A time above 2⁴⁰ seconds (about 35,000 years) or 2⁶¹ units is corrupt_file / invalid_header, wherever it is stated. No recording has such times, and the limit keeps crafted ones from exceeding the integers of the implementation
+
+### 3.3 Samples Described in the Sample Tables
+
+Each sample has a position and size in the file, a decode time, a duration, a composition offset, a sync flag, the number of its sample entry, and the byte of `sdtp`.
+
+1. `stsc`, `stco` or `co64`, and `stts` are required if the track has samples (corrupt_file / missing_required_box)
+2. The tables **must** describe the same number of samples: the chunks of `stsc` and `stco`, the runs of `stts`, and the runs of `ctts` if the box exists. Otherwise the result is corrupt_file / invalid_header. Which sample a shorter or longer table means is unknown
+3. The entries of `stsc` start at chunk 1, ascend, and lie within the chunks. The numbers in `stss` ascend strictly and lie within the samples. The sample entry that a chunk names exists. Otherwise the result is corrupt_file / invalid_header
+4. Without `stss` every sample is a sync sample. An `stss` without entries means that none is
+5. Composition offsets are read as signed 32-bit integers in both versions of `ctts` (behavior: version 0 is unsigned in the standard, but QuickTime files use negative values in it, and values from 2³¹ on do not occur)
+6. An `sdtp` whose length does not match the number of samples is not used and counts as not carried over (§5.4)
+7. Sample groups (`sbgp`): samples behind the end of the table belong to no description. A table for more samples than there are is not used
+8. **Uncompressed sound in QuickTime files.** If all samples of a sound track have the stated size 1, the size follows from the sample entry (behavior)
+   - an entry of version 1 states it as bytes per frame, provided that a packet holds one frame
+   - for an entry of version 0 it is the number of channels times the bytes per value for `sowt`, `twos`, `raw ` and `NONE`, and the number of channels for `ulaw` and `alaw`. For all other types it stays 1
+   - packets of several frames, and entries of one track that lead to different sizes, are unsupported_format / unsupported_combination: no table of sizes describes such samples one by one
+
+### 3.4 Samples Described in Movie Fragments
+
+A file is **fragmented** if it has a `moof`, or an `mvex` in its `moov`. The samples of the `trun` boxes follow those of the sample tables, fragment by fragment in the order of the file.
+
+1. **Track.** `tfhd` names the track. A track that `moov` does not contain is corrupt_file / invalid_header
+2. **Defaults.** The sample entry, duration, size and flags of a sample come from `trun` if it states them, else from `tfhd`, else from the `trex` of the track. If a value is stated nowhere, the result is corrupt_file / missing_required_box (`trex`). The first sample of a run takes the first-sample flags if `trun` states them
+3. **Base.** The base of the data offsets is the base data offset of `tfhd` if it is stated. Otherwise it is the first byte of the `moof` if `tfhd` has the flag default-base-is-moof or if the track fragment is the first of its `moof`, and the end of the data of the preceding track fragment for all others
+4. **Position.** A run starts at the base plus its data offset. Without a data offset it follows the preceding run of the track fragment, and the first run starts at the base
+5. **Composition offsets** are read as signed 32-bit integers in both versions of `trun`, for the reason of §3.3-5
+6. **Flags.** A sample is a sync sample if the flag sample_is_non_sync_sample is 0. The byte of `sdtp` is formed from is_leading, sample_depends_on, sample_is_depended_on and sample_has_redundancy
+7. **Decode time.** Without `tfdt` a fragment continues where the track ends. With `tfdt` its first sample has the stated decode time (behavior). If the track has samples before it, the last of them ends there: its duration becomes longer (a gap) or shorter (an overlap). A decode time before that of the preceding sample is corrupt_file / invalid_header, a gap that no 32-bit duration can state unsupported_format / unsupported_format
+8. **Empty duration.** A track fragment with the flag duration-is-empty and no run lengthens the track by the default duration
+9. **Sample groups.** An `sbgp` in a track fragment continues the assignment of the track. Numbers above 65536 mean descriptions that only this fragment has (`sgpd` in `traf`); such a group is not used and counts as not carried over, as does every other box in a fragment that is not named here
+10. `sidx`, `mfra` and `styp` are not used. They repeat positions that the fragments themselves state
+
+### 3.5 What Must Hold for Every Track
+
+- Every sample lies within the file. Otherwise the result is corrupt_file / truncated
+- A track has at most as many samples as the file has bytes, and at most 2³² − 1. Otherwise the result is corrupt_file / invalid_header. This keeps a crafted count of a few bytes from exhausting memory or time
+- The model is as compact as the tables of the file. It **must not** need memory per sample for tracks whose samples are all alike (PCM has one sample per audio frame, 172.8 million per hour at 48 kHz)
+
+## 4. The Timeline
+
+### 4.1 Presented Parts
+
+The edit list states which parts of the media the movie plays, and when. A **piece** is a part of the media that is played without interruption: a start and an end in movie time, and the media time at its start.
+
+1. An edit with a media_time below 0 is an empty edit: the movie plays nothing for its length
+2. An edit whose media_rate is not 1.0 plays the media at another speed. Its piece lasts as long as the edit. What can be written from such a track is stated in §5.1
+3. An edit of length 0 reaches to the end of the media if it is the last one of the list (behavior). In front of other edits it plays nothing: played to the end, it would lie on top of the edits that follow. No source decides this case
+4. A piece begins at the earliest where the media begins and ends at the latest where it ends. What an edit states beyond that plays nothing
+5. Without an edit list, or with one that has no entries, the track is one piece: the whole media, at the movie time that equals its media time
+
+The media time of a sample is its composition time: decode time plus composition offset. The media begins with the earliest composition time. **A picture is shown until the next one in presentation order appears**; the last one until the latest end of a sample. The duration of a sample is a difference between decode times and says nothing about how long the picture is shown once pictures are reordered. For sound, both readings are the same.
+
+### 4.2 Recordings That Do Not Start at 0
+
+The first fragment of a live recording can state a decode time of hours or, counted from 1970, of decades. A recording has a **start time** if the file is fragmented, `moov` describes no samples, and the first decode time of every track with samples is later than 0. It is the earliest time at which a track plays something. It is subtracted from the movie time of all tracks alike, so their offsets from each other stay. The start time is stated in the report (`start_time`). In all other files it is 0.
+
+### 4.3 Arithmetic
+
+Times are compared as exact fractions. The reference implementation counts all times of an operation in units of 1/n second, where n is the least common multiple of all timescales involved. If n would exceed 2⁶², n is 10¹²; each time is then rounded to 1 picosecond.
+
+## 5. Writing
+
+### 5.1 Input Contract
+
+- Encrypted tracks (sample entries `encv`, `enca`, `encs`, `enct`) are unsupported_format / unsupported_combination. Their samples cannot be used without boxes that contain positions in the file and that are not rebuilt
+- A file in which no track has a sample is unsupported_format / no_samples. An initialization segment alone is such a file. A single track without samples is kept as it is
+- A track that plays a part at another speed (§4.1-2) is unsupported_format / unsupported_edit_list wherever its edit list would have to be written anew. That is always the case for cut and join, and for remux and extract if the input is fragmented
+- The other conditions, among them the types of tracks, are stated in the specification of each component
+
+remux and extract play an input from its start to its end. If it is not fragmented, everything in it that refers to sample numbers or times stays valid. This case is called **verbatim** below.
+
+### 5.2 Samples
+
+1. The bytes of each sample are copied unchanged
+2. Its size, duration, composition offset, sync flag, sample entry and `sdtp` byte stay the same, with two exceptions
+   - The last sample of a part can last longer, so that the media of the next part does not overlap with it, or so that a last picture stays as long as it is to be shown
+   - A constant is added to all composition offsets of a track if its edit list would otherwise have to begin in front of the first decode time
+3. The tables are always written from the model. An input that states the same in another way, such as `stz2` instead of `stsz` or several runs of the same duration, gives the shortest tables. `ctts` is written if an offset is not 0. It has version 0 if none is negative or if the structures are those of QuickTime (§5.4), else version 1. `stss` is written unless all samples are sync samples. `sdtp` is written if one of its bytes is not 0. `co64` replaces `stco` if a position needs more than 32 bits
+4. Where a part of another input follows, a decoder keeps the parameter sets of H.264 and HEVC that arrived with the pictures so far. If an earlier input has replaced a set of the sample entry in this way, the first sample of the next input **must** bring that set again. Otherwise its pictures would be decoded with the parameters of another file, and the result is invalid_argument / incompatible_streams with the field `parameter_sets`
+
+### 5.3 Edit List and Timescale
+
+- In the verbatim case, `elst` is copied byte by byte, and the movie timescale stays
+- Otherwise the edit list is written from the pieces: an empty edit where a track has nothing to play, else the start within the media, rounded to the nearest unit of the media timescale. If the result is what the track plays without an edit list, none is written. A track with samples that plays nothing gets a single empty edit, since without one it would play everything
+- **Joints.** Two pieces that follow each other in time and in the media become one edit, so that a joined video is played without a seek. The joint then lies at a whole unit of the media timescale, at most half a unit from its exact place. This is counted from the start of the merged edit, so errors do not add up from joint to joint. It is done only if the joint is exact or half a unit is at most 1 ms (a timescale of at least 500)
+- The movie timescale is the first of these that states the boundaries of all edits exactly: that of the first input, the least common multiple of the timescales of the tracks, that of the tracks and all inputs, each if it fits into 32 bits. If none does, it is the greatest of all timescales, and each boundary is rounded to the nearest unit by itself
+- `tkhd` states the length of the edit list, or of the media if there is none, `mvhd` the greatest length of all tracks, `mdhd` the sum of the durations. A box gets version 1 if one of its times needs more than 32 bits. All other fields of these boxes stay, among them creation and modification time
+
+### 5.4 Boxes
+
+Nothing is dropped without being named in the report (`not_carried_over`, §7).
+
+| Box | Rule |
+|---|---|
+| `ftyp` | Copied. The output gets a new one if the input has none or is fragmented (brands such as `dash` and `cmfc` promise fragments), and always with extract: `isom`, with extract `M4A `, as major brand, version 512, and the brands `isom`, `iso2`, `avc1` with H.264, `av01` with AV1, `iso4` with negative composition offsets, `mp41` except for extract. A QuickTime file stays a QuickTime file (major brand `qt  `): its sample entries have a structure that an MP4 brand would misstate. Without `ftyp`, the structures are those of QuickTime if the `hdlr` of a track names the component type `mhlr` |
+| `mvex`, `moof`, `styp`, `sidx`, `ssix`, `mfra`, `pdin`, `free`, `skip`, `wide`, `pnot` | Not written. They describe the layout of the input, not its content, and are not named in the report |
+| Top-level `uuid` and `meta` | Copied behind `ftyp`. Cameras store shooting data there |
+| Other boxes at the top level, such as `emsg` and `prft` | Not carried over. They refer to a place between fragments |
+| `meta` that contains `iloc`, at any place | Not carried over. It states positions in the input |
+| `stsd` | Copied byte by byte. For join, cut-extract-join-spec.md §6.1 permits different bit rates |
+| `sbgp`, `sgpd` (sample groups) | Copied in the verbatim case. Otherwise the assignment is rebuilt for the samples of the output, if the descriptions of all inputs are identical and have version 0 or 1 |
+| `cslg` | Copied in the verbatim case, else computed |
+| `tref` | References to tracks that the output does not contain are removed |
+| `saiz`, `saio` | Not carried over. They contain positions in the input |
+| Other boxes in `stbl` | Copied in the verbatim case. Otherwise not carried over, since they refer to sample numbers |
+| `chpl` (chapter marks) | Not carried over by cut: its times would be wrong |
+| All other boxes in `moov`, at any depth | Copied byte by byte. join takes them from the first input |
+
+Tracks that extract does not select are not named one by one; the report states how many tracks the input has.
+
+### 5.5 Layout
+
+- The samples of all tracks are interleaved in the order of time. A chunk holds at most 0.5 seconds of one track, so a player finds the sound near the picture when it reads the file from the start
+- With faststart the order is `ftyp`, copied top-level boxes, `moov`, `mdat`, otherwise `mdat` comes before `moov`. `mdat` contains the samples and nothing else, each one once, without gaps
+- The media is copied in blocks. The memory needed **must not** grow with the size of the media data
+
+### 5.6 Putting the File in Place
+
+1. The output is written to a new file in the folder of the output path. Its name is the output path, the process number and `.part`, with a counter if this name exists. An existing file is never overwritten or deleted for this
+2. After the exit verification (§6) the file is flushed to the storage medium and renamed to the output path. An existing output is replaced by the renaming itself, so there is no moment without either file
+3. If anything fails before that, the new file is deleted, and an existing output stays as it was
+
+## 6. Exit Verification
+
+The written file is opened anew with the reader of §3 and compared with the inputs. If one check fails, or if the written file cannot be read, the result is verification_failed / mismatch, and no output is left behind. `details` lists the failed checks with the expected and the actual value. The checks run in the component itself, without another program, so probe_unavailable does not occur.
+
+Per track:
+
+| Check | Rule |
+|---|---|
+| `codec_type`, `codec_name`, and `width`, `height` or `sample_rate`, `channels` | Those of the input |
+| `samples` or `sample_count` | The number of samples that were to be copied |
+| `payload_digest` | The digest of the bytes of all samples (each with its size in front), read from the written file at the positions that its tables state, equals the digest of the bytes read from the input |
+| `sample_table` | Every sample has the size, duration, composition offset, sync flag, sample entry, `sdtp` byte and sample groups of its original, with the exceptions of §5.2-2. A `cslg` that is written anew states the range of the offsets and times of these samples |
+| `presentation` | Every sample is played at the time at which the input plays it, shifted as the component's specification states. The input side is computed from the edit lists of the inputs, the output side from the edit list of the written file. In the verbatim case the two edit lists are the same; otherwise all edits have the speed 1.0 and begin within the media |
+| `duration` | The time for which the track is to play media, within 0.05 seconds |
+| `sample_entries` | `stsd` has the bytes that the inputs require |
+| `starts_with_keyframe` (cut and join, video) | Whether the first copied sample is a sync sample in the input |
+
+Per file:
+
+| Check | Rule |
+|---|---|
+| `stream_count` | The number of tracks that were to be written |
+| `format.duration` | The length that the output was to have, within 0.05 seconds |
+| `header_times` | `mvhd`, `tkhd` and `mdhd` state the durations that follow from the samples and edit lists of the written file, and the movie timescale is one of those of §5.3 |
+| `box_versions` | The versions of the headers and tables are those that their content requires (§5.2-3, §5.3), and the flags of the tables are 0. The reader of §3 accepts more than other readers do, so a wrong version would not show elsewhere |
+| `file_type` | `ftyp` is as §5.4 states |
+| `carried_boxes` | The boxes that §5.4 copies have the bytes of the input, no box is there that the input does not have, and none is missing except those named in the report |
+| `mdat_payload_size` | The payload of `mdat` equals the sum of all sample sizes |
+| `faststart` (`output.faststart` in cut and join) | `moov` lies before `mdat` exactly if this was requested |
+| `output_size` | The file has as many bytes as were written |
+
+**Tolerance of `presentation`.** The times **must** be equal, except where the file cannot state them: where a boundary of an edit is no whole unit of the movie timescale, by one such unit; where the start within the media or a merged joint is no whole unit of the media timescale, by half a unit of it. A sample that is shown for no longer than this can be missing at such an edge, or be there in addition.
+
+**What is certain.** For a small file with video and sound, and for its join with itself, every single byte of the output was changed in three ways. The verification **must** reject every one of these files (§10-3).
+
+**What this verification cannot find:** a rule of the file format that reader and writer misread alike, and a sample that is damaged in the input. The first is the subject of the conformance tests with programs that do not derive from OMVA (§10-1).
+
+## 7. Report
+
+The reports of the four writers contain, in addition to the fields of their own specifications:
+
+| Field | Meaning |
+|---|---|
+| `start_time` (per input) | The start time of §4.2 in seconds |
+| `unreferenced_media_bytes` (per input) | Bytes in the `mdat` boxes of the input that belong to no sample of any track. Such bytes are not in the output |
+| `not_carried_over` | Paths of the boxes of the input that are not in the output, such as `moov/trak[1]/mdia/minf/stbl/subs`. The number of a track is its index in the input, from 0. `uuid`, `sgpd` and `sbgp` are followed by the identifier or type in parentheses. Empty if there are none |
+
+- XML: `start_time` and `unreferenced_media_bytes` are attributes of `input`; each path is an element `<not_carried_over path="…"/>`
+- CSV: the two values follow at the end of the row `input`; each path is a row `not_carried_over,<path>`
+
+## 8. Errors
+
+Codes referenced from the OMVA Error Taxonomy Registry 0.4: `file_not_found`, `io_error`, `output_exists`, `write_failed` (§4.1); `unsupported_format`, `unsupported_combination` (§4.3); `truncated`, `invalid_header`, `missing_required_box` (§4.4); `incompatible_streams` (§4.5); `mismatch` (§4.6). The conditions are those of §3 to §6.
+
+- `io_error`: a failure to read an input or the written file
+- `write_failed`: the output cannot be created, written, flushed or renamed
+- `unsupported_format` also covers an output that needs a time or size which no field of the format can state
+
+Codes that this specification introduces in the Registry, all unsupported_format: `external_media_data` (§3.2), `no_samples` and `unsupported_edit_list` (§5.1).
+
+## 9. Comparison with ffmpeg
+
+Measured with ffmpeg 9.1 on 2026-12-23. The figures of the components are in stage2-spec.md §11 and cut-extract-join-spec.md §9.
+
+- **Better:** the written file is read back and compared sample by sample; ffmpeg has no such check. Boxes and media data that are left behind are named. A second `moov`, a table that ends early and media in another file are refused instead of being read as far as possible
+- **Not better:** ffmpeg reads damaged files as far as they go, which helps when a recording broke off. OMVA refuses them (§12-2). ffmpeg reads many more containers
+- **Slower:** the exit verification reads the output once more. A file of 4.4 GB took 7.8 seconds with remux and 4.0 seconds with ffmpeg (`-c copy -movflags +faststart`)
+
+## 10. Conformance Testing
+
+1. **Fragments equal the original.** A progressive file and fragmented files made from it by ffmpeg and by GPAC **must** give outputs with the same packets (bytes, decode and composition times), compared with ffprobe and with a second reader that does not derive from ffmpeg. The fragmented files cover: samples in the first fragment only and in `moov` as well, base data offset, default-base-is-moof, one track fragment per `moof`, one fragment per sample, omitted headers, negative composition offsets, and a start time later than 0
+2. **Rules by hand.** For each rule of §3.3, §3.4 and §4.1, a file built byte by byte, with the expected positions and times written down in the test
+3. **Planted writer defects.** Outputs with a wrong chunk position, duration, composition offset, sync sample, sample entry, edit list, timescale, header, brand or media byte **must** each fail the exit verification. In a small output, every single byte is changed
+4. **Refusals.** For each refusal of §3 and §5.1, a file that triggers it
+5. **Long durations.** A movie timescale and length whose product needs more than 32 bits, and an output of more than 4 GiB
+6. **Damaged files.** Files with random damage outside of the media data **must** lead to a stated error or to an output that passes its verification, never to a crash, a hang, or memory beyond the size of the tables. The run for this version covered more than 5 million files
+
+2 to 5 are unit tests of the library and `tests/writers.rs`. They need no other program and run with `cargo test`.
+
+## 11. Versioning
+
+A change of a rule in §3 or §4 changes what the components return for the same file and raises the version of this document and of the components that use it.
+
+## 12. Open Issues
+
+1. **Five readers remain.** probe, decode, frame, black and analyze move to this model next. Until then they do not read fragmented files, and their treatment of damaged tables differs from §3
+2. **Recordings that broke off.** A fragmented recording is meant to be readable up to its last complete fragment. This version refuses it as truncated, like any other damaged file. Rescuing it belongs to branch 5 of stage2-spec.md §9 (repair)
+3. **The text of the standard.** The rules marked "(behavior)" and the quotations are to be checked against ISO/IEC 14496-12 itself
+4. **Sample groups in fragments.** If a track fragment brings its own `sgpd`, the sample groups of the track are not carried over but named in the report
+5. **QuickTime input stays QuickTime.** remux of a MOV file gives a file with the brand `qt  ` and the sample entries of QuickTime, also under a name that ends in `.mp4`. ffmpeg rewrites the entries to those of MP4. Players that accept only MP4 can refuse the output of OMVA
+
+## Change History
+
+- v0.1 (2026-12-23): First version

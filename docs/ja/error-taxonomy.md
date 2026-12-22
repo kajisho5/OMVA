@@ -3,10 +3,10 @@
 | 項目 | 内容 |
 |---|---|
 | 文書名 | OMVA エラー分類レジストリ |
-| 版 | 0.3-draft（2026-12-18） |
+| 版 | 0.4-draft（2026-12-23） |
 | 状態 | **ドラフト・未公開**。OMVA 家族のエラー分類体系の単一の正本として、Fable レビュー（2026-12-07）指摘 #1 への対応として起草した |
 | 参照実装 | なし。本書は分類体系の定義であり、特定の実装の実挙動には従わない。各部品の実装は、各部品仕様と本書の両方に従う |
-| 参照する文書 | 全体設計 v0.3（§2.1 原則4「失敗は分類して返す」）、probe 契約仕様 0.2、第2段仕様（remux）v0.1、loudness 部品仕様 v0.1、silence 部品仕様 v0.1、映像デコードバックエンド契約仕様 0.1、frame 契約仕様 0.1、analyze 契約仕様 0.1、black 契約仕様 0.1 |
+| 参照する文書 | 全体設計 v0.3（§2.1 原則4「失敗は分類して返す」）、probe 契約仕様 0.2、ムービーモデル仕様 v0.1、第2段仕様（remux）v0.3、cut / extract / join 部品仕様 v0.1、decode 契約仕様 0.3、loudness 部品仕様 v0.4、silence 部品仕様 v0.1、映像デコードバックエンド契約仕様 0.4、frame 契約仕様 0.2、analyze 契約仕様 0.1、black 契約仕様 0.2 |
 
 ## 1. この仕様の位置づけ
 
@@ -27,6 +27,7 @@
 ```
 
 - 契約に含まれるのは **category、code、終了コード** である。message は人間向けの説明であり、その文面は契約に含まれない（実装が変えてよい）。ただし §5 の決定で message への記載が義務付けられた事項（例: 解消手段が無いことの明示）は、その限りで契約に含まれる
+- エラーは、フィールド `details` をもう1つ持つことがある。トラックの番号や許される範囲など、失敗の詳細をプログラム向けに示すオブジェクトである。省略できる。どのコードで返し、どのフィールドを持つかは、各部品仕様が定める。失敗の種類を区別するために、呼び出し側が `details` を必要とするようにしてはならない
 - 成功時は構造化エラーを返さない。失敗時にレポート（標準出力）は返さない（部品仕様が別に定める場合を除く）
 
 ### 2.2 終了コード
@@ -115,11 +116,11 @@
 
 | code | 定義 | 発生条件の要旨 | リトライ | 使用部品 | 導入元 |
 |---|---|---|---|---|---|
-| file_not_found | 指定されたパスが存在せず、読み取りが「存在しない」で失敗した | 入力パスが存在しない | 不可 | probe / remux / loudness / silence / frame / black / analyze | probe 仕様 |
-| io_error | 読み取りの失敗で、他のコードに分類できないもの（カテゴリ名と同名の受け皿コード） | ディレクトリを指定した、権限が無い、その他の読み取り失敗 | 原因による | probe / remux / loudness / silence / frame / black / analyze | probe 仕様 |
-| output_exists | 出力先が既に存在し、上書きの許可（`--overwrite`）が無い | 出力先が既存である | 可（引数を直す） | remux / loudness / frame / analyze | 第2段仕様 |
-| output_is_input | 出力先が入力ファイルと同一である | 出力パスが入力と同一である | 可（引数を直す） | remux / loudness / frame / analyze | 第2段仕様 |
-| write_failed | 出力の書き込み中に発生した入出力の失敗 | 書き込み中の I/O 失敗（ディスク不足、権限、書き込み先の消失等） | 原因による | remux / frame / loudness / analyze（§5 決定 D3 で家族共通化） | 第2段仕様 |
+| file_not_found | 指定されたパスが存在せず、読み取りが「存在しない」で失敗した | 入力パスが存在しない | 不可 | probe / remux / cut / extract / join / loudness / silence / frame / black / analyze | probe 仕様 |
+| io_error | 読み取りの失敗で、他のコードに分類できないもの（カテゴリ名と同名の受け皿コード） | ディレクトリを指定した、権限が無い、その他の読み取り失敗 | 原因による | probe / remux / cut / extract / join / loudness / silence / frame / black / analyze | probe 仕様 |
+| output_exists | 出力先が既に存在し、上書きの許可（`--overwrite`）が無い | 出力先が既存である | 可（引数を直す） | remux / cut / extract / join / decode / loudness / frame / analyze | 第2段仕様 |
+| output_is_input | 出力先が入力ファイルと同一である | 出力パスが入力と同一である | 可（引数を直す） | remux / cut / extract / join / decode / loudness / frame / analyze | 第2段仕様 |
+| write_failed | 出力の書き込み中に発生した入出力の失敗 | 書き込み中の I/O 失敗（ディスク不足、権限、書き込み先の消失等） | 原因による | remux / cut / extract / join / decode / frame / loudness / analyze（§5 決定 D3 で家族共通化） | 第2段仕様 |
 | backend_failure | バックエンド内部の失敗で、他のいずれのコードにも分類できないもの | OS フレームワークのエラー等、バックエンド内部で発生した失敗 | 不可 | 映像デコードバックエンド | バックエンド契約仕様 |
 
 ### 4.2 aborted
@@ -133,15 +134,15 @@
 
 | code | 定義 | 発生条件の要旨 | リトライ | 使用部品 | 導入元 |
 |---|---|---|---|---|---|
-| unsupported_format | 形式の判定で、いずれの対応形式にも該当しない（カテゴリ名と同名の受け皿コード） | 形式判定手順で該当なし。部品の受理範囲外の入力形式・PCM 形式・チャンネル構成 | 不可 | probe / remux / loudness / silence / frame / black / analyze（節内でも使う） | probe 仕様 |
-| unsupported_track_type | 対応できない種別のトラックが入力に含まれている | 字幕トラック等、その部品が扱えないトラック種の存在 | 不可 | remux / cut / extract | 家族（probe 仕様 §9 の参考記載） |
-| unsupported_combination | コーデックと格納先コンテナの組み合わせが成立しない | 各コーデックが MP4 に格納できる組み合わせでない | 不可 | remux | 第2段仕様 |
-| no_streams | 映像・音声トラックが1つも無い | 対象トラックの本数が 0 | 不可 | remux | 第2段仕様 |
-| no_audio_track | 音声トラックが無い | 音声を必要とする処理・節に対して、音声ストリームが存在しない | 不可 | extract 系 / analyze（節内） | 家族（probe 仕様 §9 の参考記載） |
+| unsupported_format | 形式の判定で、いずれの対応形式にも該当しない（カテゴリ名と同名の受け皿コード） | 形式判定手順で該当なし。部品の受理範囲外の入力形式・PCM 形式・チャンネル構成 | 不可 | probe / remux / cut / extract / join / decode / loudness / silence / frame / black / analyze（節内でも使う） | probe 仕様 |
+| unsupported_track_type | 対応できない種別のトラックが入力に含まれている | 字幕トラック等、その部品が扱えないトラック種の存在 | 不可 | remux / cut / extract / join | 家族（probe 仕様 §9 の参考記載） |
+| unsupported_combination | コーデックと格納先コンテナの組み合わせが成立しない | 各コーデックが MP4 に格納できる組み合わせでない（remux）。または、部品が作り直さないボックスなしには格納できないサンプル（暗号化）か、どのサンプルテーブルでもサイズを表せないサンプル（古い QuickTime 音声のパケット）である | 不可 | remux / cut / extract / join | 第2段仕様 |
+| no_streams | 映像・音声トラックが1つも無い | 対象トラックの本数が 0 | 不可 | remux / cut / extract / join | 第2段仕様 |
+| no_audio_track | 音声トラックが無い | 音声を必要とする処理・節に対して、音声ストリームが存在しない | 不可 | extract / decode / analyze（節内） | 家族（probe 仕様 §9 の参考記載） |
 | no_video_track | 映像トラックが無い | 映像を必要とする処理に対して、映像トラックが存在しない | 不可 | frame / black | frame 仕様 |
-| decode_required | 処理に必要なデコード済みデータが得られていない。前提としてデコードが必要である | 圧縮音声がデコードを経ずに直接渡された。または、節の導出にデコード済みデータ（画素・サンプル）が必要だが得られていない | 可（前提処理）。ただし解消手段が未実装の場合は、その旨を message で明示しなければならない | loudness / silence / analyze（節内） | loudness / silence 仕様（§5 決定 D1 で定義を一般化） |
-| unsupported_codec | 対象のコーデックが、その部品（または選択可能なバックエンド）の対応範囲に無い | バックエンド: codec を宣言するバックエンドが存在しない。frame / black: 対象サンプルの stsd エントリの fourcc が `avc1` でない。analyze（節内）: ISO BMFF の音声が aac でない | 不可 | 映像デコードバックエンド / frame / black / analyze（節内） | バックエンド契約仕様（§5 決定 D6 で意味を統一） |
-| unsupported_profile | 対象のプロファイルを覆うバックエンドが存在しない | profile_idc を宣言するバックエンドが存在しない（選択規則の第2段） | 不可 | 映像デコードバックエンド | バックエンド契約仕様 |
+| decode_required | 処理に必要なデコード済みデータが得られていない。前提としてデコードが必要である | 圧縮音声がデコードを経ずに直接渡された。extract: 出力に WAV ファイルが指定された。または、節の導出にデコード済みデータ（画素・サンプル）が必要だが得られていない | 可（前提処理）。ただし解消手段が未実装の場合は、その旨を message で明示しなければならない | loudness / silence / extract / analyze（節内） | loudness / silence 仕様（§5 決定 D1 で定義を一般化） |
+| unsupported_codec | 対象のコーデックが、その部品（または選択可能なバックエンド）の対応範囲に無い | バックエンド: codec を宣言するバックエンドが存在しない。frame / black: 対象サンプルの stsd エントリの fourcc が `avc1` でない。decode: 音声トラックが AAC でない。analyze（節内）: ISO BMFF の音声が aac でない | 不可 | 映像デコードバックエンド / frame / black / decode / analyze（節内） | バックエンド契約仕様（§5 決定 D6 で意味を統一） |
+| unsupported_profile | 対象のプロファイルが、その部品（または全バックエンド）の対応範囲に無い | バックエンド: profile_idc を宣言するバックエンドが存在しない（選択規則の第2段）。decode: audioObjectType が AAC-LC でない | 不可 | 映像デコードバックエンド / decode / analyze（節内） | バックエンド契約仕様 |
 | unsupported_chroma_format | 対象のクロマ形式を覆うバックエンドが存在しない | chroma_format_idc を宣言するバックエンドが存在しない（第3段） | 不可 | 映像デコードバックエンド | バックエンド契約仕様 |
 | unsupported_bit_depth | 対象のビット深度を覆うバックエンドが存在しない | luma / chroma のビット深度を宣言するバックエンドが存在しない（第4段） | 不可 | 映像デコードバックエンド | バックエンド契約仕様 |
 | dimensions_exceeded | 符号化フレーム寸法が全バックエンドの宣言上限を超える | 寸法が全バックエンドの max_width / max_height を超える（第5段） | 不可 | 映像デコードバックエンド | バックエンド契約仕様 |
@@ -150,26 +151,37 @@
 | non_idr_start_not_supported | 要求の最初の AU が IDR AU でなく、復号の開始点がない | random_access_only でないバックエンドへの要求で、（復号順で）最初の AU が IDR AU でない。要求より前の参照ピクチャはバックエンドから参照できない | 不可 | 映像デコードバックエンド（frame / black へ伝播する） | バックエンド契約仕様 |
 | unsupported_color_matrix | 色変換で対応できない色行列が指定されている | matrix_coefficients が色変換の対応範囲に無い | 不可 | frame | frame 仕様 |
 | requires_video_decode | `decode_required` に統合した（§5 決定 D1）。再利用してはならない | （analyze 0.1 がシーン節で使用していた） | — | analyze 0.1 のみ（旧版） | analyze 仕様（廃止） |
+| no_samples | ファイルにトラックの記述はあるが、処理するサンプルが無い | メディアセグメントのない初期化セグメントのように、どのトラックにもサンプルが無い。extract: 選択したトラックにサンプルが無い | 不可 | remux / cut / extract / join | ムービーモデル仕様 |
+| external_media_data | トラックのメディアが、入力の参照する別のファイルにある | 使用中のデータ参照が自己完結でなく、別のファイルを指している | 不可 | remux / cut / extract / join | ムービーモデル仕様 |
+| unsupported_edit_list | トラックの編集リストが、部品の再現できない方法でメディアを再生する | 1.0 以外の速度で再生する部分がある。decode: 各部分の長さの合計がメディアより長い場合も含む | 不可 | remux / cut / extract / join / decode / analyze（節内） | decode 仕様 |
+| unsupported_output | 要求された種類のファイルを、その部品は書けない | decode: 出力パスが `.wav` で終わらない | 可（引数を直す） | decode | decode 仕様 |
+| unsupported_sample_rate | サンプルレートが、その部品の対応範囲に無い | AudioSpecificConfig の指標が予約値であるか、標準の表に無いサンプルレートである | 不可 | decode / analyze（節内） | decode 仕様 |
+| unsupported_channel_config | チャンネルの構成が、その部品の対応範囲に無い | AAC の channelConfiguration が 1 でも 2 でもない | 不可 | decode / analyze（節内） | decode 仕様 |
+| unsupported_frame_length | 1フレームのサンプル数が、その部品の対応範囲に無い | 1フレームが 960 サンプルの AAC | 不可 | decode / analyze（節内） | decode 仕様 |
+| unsupported_element | ビットストリームが、その部品の復号しない要素を使っている | AAC の CCE・LFE・PCE 要素 | 不可 | decode / analyze（節内） | decode 仕様 |
+| unsupported_prediction | ビットストリームが、その部品の復号しない予測を使っている | AAC の predictor_present | 不可 | decode / analyze（節内） | decode 仕様 |
+| unsupported_gain_control | ビットストリームが、その部品の復号しないゲイン制御を使っている | AAC の gain_control_present | 不可 | decode / analyze（節内） | decode 仕様 |
+| unsupported_extension | ビットストリームに、復号しないと音声が不完全になる拡張が含まれている | AAC の fill 要素にある SBR のデータ（HE-AAC） | 不可 | decode / analyze（節内） | decode 仕様 |
 
 ### 4.4 corrupt_file
 
 | code | 定義 | 発生条件の要旨 | リトライ | 使用部品 | 導入元 |
 |---|---|---|---|---|---|
-| truncated | 宣言された範囲・長さが実データの終端を超えている、またはファイルが途中で切れている | ボックス範囲・終端の超過、チャンク終端の超過、長さプレフィックスが残量を超える | 不可 | probe / remux / loudness / silence / バックエンド / frame / black / analyze（節内でも使う） | probe 仕様 |
-| invalid_header | ヘッダ・構造の前提が成り立っていない（値の不正、形式の前提違反） | ボックスサイズがヘッダ未満、WAV ヘッダの値が不正、バージョン値の不正、時刻計算の整数超過等 | 不可 | probe / loudness / silence / frame / black | probe 仕様 |
-| missing_required_box | 形式上必須のボックス・チャンクが存在しない | MP4 系で `moov` が無い、WAV で `fmt ` または `data` チャンクが無い、avcC が無い等 | 不可 | probe / frame / black | probe 仕様 |
-| no_audio_frames | 音声形式と判定されたが、有効なフレームが1つも見つからない | MP3 と判定されたが有効なフレームヘッダが1つも無い | 不可 | probe | probe 仕様 |
-| invalid_bitstream | ビットストリームが、対象コーデックの構文に反している | H.264 の構文違反（長さ 0 の NAL、SPS の構文違反、参照先の不在等）。音声デコードの失敗としての定義は仮登録であり、音声 decode 仕様の起草時に確定する（§8 未決事項2） | 不可 | 映像デコードバックエンド / analyze（節内、デコード失敗の伝播先として参照） | バックエンド契約仕様 |
+| truncated | 宣言された範囲・長さが実データの終端を超えている、またはファイルが途中で切れている | ボックス範囲・終端の超過、チャンク終端の超過、長さプレフィックスが残量を超える | 不可 | probe / remux / cut / extract / join / decode / loudness / silence / バックエンド / frame / black / analyze（節内でも使う） | probe 仕様 |
+| invalid_header | ヘッダ・構造の前提が成り立っていない（値の不正、形式の前提違反） | ボックスサイズがヘッダ未満、WAV ヘッダの値が不正、バージョン値の不正、時刻計算の整数超過等 | 不可 | probe / remux / cut / extract / join / decode / loudness / silence / frame / black / analyze（節内でも使う） | probe 仕様 |
+| missing_required_box | 形式上必須のボックス・チャンクが存在しない | MP4 系で `moov` が無い、WAV で `fmt ` または `data` チャンクが無い、avcC が無い等 | 不可 | probe / remux / cut / extract / join / decode / frame / black / analyze（節内でも使う） | probe 仕様 |
+| no_audio_frames | 音声形式と判定されたが、有効なフレームが1つも見つからない | MP3 と判定されたが有効なフレームヘッダが1つも無い | 不可 | probe / analyze | probe 仕様 |
+| invalid_bitstream | ビットストリームが、対象コーデックの構文に反している | H.264 の構文違反（長さ 0 の NAL、SPS の構文違反、参照先の不在等）、または AAC の構文違反（多すぎるチャンネル要素、未知の要素、誤った位置のコードブック等） | 不可 | 映像デコードバックエンド / decode / analyze（節内、デコード失敗の伝播先として参照） | バックエンド契約仕様 |
 | no_keyframe | キーフレーム（同期サンプル）が存在しない | 選択トラックのサンプル数が 0、または（frame のみ）stss のエントリが 0 個 | 不可 | frame / black | frame 仕様 |
 
 ### 4.5 invalid_argument
 
 | code | 定義 | 発生条件の要旨 | リトライ | 使用部品 | 導入元 |
 |---|---|---|---|---|---|
-| invalid_range | 引数の値が、許容範囲の外にある、または数値として解釈できない | 目標値・閾値・時刻等のパラメータが範囲外、または数値でない | 可（引数を直す） | loudness / silence / frame / black | loudness / silence 仕様 |
-| range_out_of_bounds | 指定された範囲が、入力の範囲を超えている | 切り出し範囲等が入力の長さを超える | 可（引数を直す） | cut | 家族（probe 仕様 §9 の参考記載） |
-| track_out_of_range | 指定されたトラック番号が、対象トラックの数を超えている | `--track` が対象トラック数を超える | 可（引数を直す） | frame / black / extract 系 | 家族（probe 仕様 §9 の参考記載） |
-| incompatible_streams | 結合・連結の対象同士で、ストリームの仕様が一致しない | コーデック・寸法・サンプルレート等が入力間で一致しない | 不可 | join | 家族（probe 仕様 §9 の参考記載） |
+| invalid_range | 引数の値が、許容範囲の外にある、または数値として解釈できない | 目標値・閾値・時刻等のパラメータが範囲外、または数値でない | 可（引数を直す） | loudness / silence / frame / black / cut | loudness / silence 仕様 |
+| range_out_of_bounds | 指定された範囲が、入力の範囲を超えている | 切り出し範囲等が入力の終わりより後から始まるか、範囲内で何も再生しないトラックがある | 可（引数を直す） | cut | 家族（probe 仕様 §9 の参考記載） |
+| track_out_of_range | 指定されたトラック番号が、対象トラックの数を超えている | `--track` が対象トラック数を超える | 可（引数を直す） | frame / black / extract / decode | 家族（probe 仕様 §9 の参考記載） |
+| incompatible_streams | 結合・連結の対象同士で、ストリームの仕様が一致しない | コーデック・寸法・サンプルレート・タイムスケール・パラメータセット等が入力間で一致しない | 不可 | join | 家族（probe 仕様 §9 の参考記載） |
 | too_few_inputs | 入力の数が、処理に必要な最小数を満たさない | 連結対象が1つしか無い等 | 可（引数を直す） | join | 家族（probe 仕様 §9 の参考記載） |
 | invalid_request | 要求の構造が不正である（値の欠落・0・列挙外の数値等） | access_units が空、timescale が 0、config の sps / pps が空、nal_length_size が列挙外。codec の値の未定義は含まない（§5 決定 D5） | 可（引数を直す） | 映像デコードバックエンド | バックエンド契約仕様 |
 
@@ -177,9 +189,9 @@
 
 | code | 定義 | 発生条件の要旨 | リトライ | 使用部品 | 導入元 |
 |---|---|---|---|---|---|
-| mismatch | 出口検証（再測定・再導出との突合）が一致しなかった | 検証項目が1つでも外れた | 不可 | remux / loudness / silence / frame / black / analyze | 第2段仕様 |
+| mismatch | 出口検証（再測定・再導出との突合）が一致しなかった | 検証項目が1つでも外れたか、書いたファイルを読み返せなかった | 不可 | remux / cut / extract / join / decode / loudness / silence / frame / black / analyze | 第2段仕様 |
 | target_unreachable | 宣言した目標と制約が両立せず、到達できない | 目標 Integrated と True Peak 天井が両立しない等、実行前または出口の判定で到達不能と分かった | 可（引数を直す） | loudness | loudness 仕様 |
-| probe_unavailable | 検証のための再測定・再導出（検証手段）が実行できなかった | 出口の再測定、または内部の再導出が実行できなかった。検証手段の内訳（外部 probe の実行か内蔵の再計算か）は問わない（§5 決定 D4） | 原因による | loudness / analyze | loudness 仕様 |
+| probe_unavailable | 検証のための再測定・再導出（検証手段）が実行できなかった | 出口の再測定、または内部の再導出が実行できなかった。検証手段の内訳（外部 probe の実行か内蔵の再計算か）は問わない（§5 決定 D4） | 原因による | loudness / decode / analyze | loudness 仕様 |
 
 ## 5. 既知の drift の解消決定
 
@@ -266,7 +278,7 @@
 
 ## 8. バージョニング方針
 
-- 本書の版は `メジャー.マイナー` で表す（本書は 0.3-draft）
+- 本書の版は `メジャー.マイナー` で表す（本書は 0.4-draft）
 - **マイナーを上げる変更**: コードの追加、発生条件の要旨の明確化（意味が変わらない範囲）、使用部品の追加など、既存の利用者が壊れない変更
 - **メジャーを上げる変更**: カテゴリの新設、既存コードの定義・意味の変更、カテゴリ帰属の変更、リトライ可否の変更、コードの廃止、終了コードの変更
 - 既存コードの意味を変えるくらいなら、新しいコードを切ることを優先する（利用者のエラーハンドリングを黙って壊さない）
@@ -276,12 +288,13 @@
 ## 9. 未決事項
 
 1. **本書のガバナンスとライセンス**: 登録の承認を誰がどう行うかの手続きと、文書のライセンスは未定である（probe 仕様 §13 と共通の未決）。提案: draft の間は「部品仕様の改版と同時に登録し、本書の変更履歴に起草元を残す」運用とし、published 化の時点で承認手続きを定める
-2. **音声 decode の失敗コードの確定**: 音声デコード部品の契約仕様が存在しないため（Fable レビュー指摘 #2）、analyze §11.2 が参照する「デコード失敗の code」の音声側の定義は、本書では `invalid_bitstream` の仮登録にとどまる。提案: 音声 decode 仕様の起草時に失敗コードの一覧を確定し、本書へ正規登録する。それまでは、音声デコードの失敗は仮登録コードの範囲で解釈する
-3. **message への機械可読な補足情報**: 現行の契約は category / code / 終了コードのみであり、message は人間向けである。発生条件の詳細（対象トラック番号、境界値等）を機械可読に渡す標準形式（例: details フィールド）の要否は未定である。提案: 部品ごとの独自拡張は禁止したまま、必要になった時点で家族共通の拡張として本書で別途定義する
+2. **登録していない decode のコードが4つある**: decode 仕様は、コードを本書に登録しないまま起草された。0.4 では、独自の意味を持つコードを登録した。残る4つは、登録済みコードの別名であり、§6 が禁じている。`read_failed`（→ `file_not_found`、`io_error`）、`invalid_data`（→ `invalid_bitstream`、`no_audio_frames`）、`missing_decoder_config`（→ `missing_required_box`）、`selected_audio_stream_missing`（→ `mismatch`）である。decode と analyze は、ムービーモデルに移るとき（ムービーモデル仕様 §12-1）に、登録済みコードを返すように直す。それまで、呼び出し側は未登録のコードも想定する必要がある
+3. **message への機械可読な補足情報**: 0.4 で、省略できるフィールド `details`（§2.1）として解決した。フィールドはコードごとに異なる。トラックの番号や許される範囲などに共通の名前が必要かは、返す部品が増えた時点で決める
 4. **節内コードの名前空間**: 現行は全体エラーと節内で同一の台帳を使い、「現れる場所」で区別する（本書の決定）。節内専用コードが増えた場合は、名前空間の分離を再検討する
 
 ## 変更履歴
 
+- 0.4-draft（2026-12-23）: コードを11件登録した。カテゴリは全て unsupported_format である。`no_samples` と `external_media_data`（ムービーモデル仕様 0.1）、`unsupported_edit_list`、`unsupported_output`、`unsupported_sample_rate`、`unsupported_channel_config`、`unsupported_frame_length`、`unsupported_element`、`unsupported_prediction`、`unsupported_gain_control`、`unsupported_extension`（decode 仕様 0.3。登録しないまま使っていた）。省略できるフィールド `details` を加えた（§2.1）。remux・cut・extract・join・decode・analyze の「使用部品」を補った。`unsupported_combination`・`decode_required`・`unsupported_codec`・`unsupported_profile`・`invalid_bitstream`・`range_out_of_bounds`・`incompatible_streams`・`mismatch` の発生条件の要旨を明確にした。`unsupported_profile` の定義は、バックエンドを持たない部品も含む表現にした。登録済みコードに置き換える decode のコード4件を、未決事項2に示した。カテゴリ、終了コード、リトライ可否の変更はない（51件。うち廃止1件）
 - 0.3-draft（2026-12-18）: black 部品（black 契約仕様 0.1）を、black が使うコードの「使用部品」に追加した: `file_not_found`、`io_error`、`unsupported_format`、`no_video_track`、`unsupported_codec`、`non_idr_start_not_supported`（バックエンドから伝播）、`truncated`、`invalid_header`、`missing_required_box`、`no_keyframe`、`invalid_range`、`track_out_of_range`、`mismatch`。`unsupported_codec` と `no_keyframe` の発生条件の要旨に black の条件を追記した。コードの追加は無く、カテゴリ・終了コード・定義の変更も無い（40件。うち廃止1件）
 - 0.2-draft（2026-12-18）: 新規コード `non_idr_start_not_supported`（カテゴリ unsupported_format、§4.3）を1件登録した。映像デコードバックエンド契約仕様 0.3 が、フレーム間（P / B スライス）デコードとあわせて導入する。random_access_only でないバックエンドへの要求で、最初の AU が IDR AU でない場合を表す。既存の `inter_frame_not_supported` の定義と意味は変えていない（§8 に従い、既存コードの意味を変えずに新しいコードを切った）。カテゴリ、終了コード、既存コードの変更はない（40件。うち廃止1件）
 - 0.1-draft（2026-12-07）: 初版。Fable レビュー指摘 #1 への対応として、分類体系の単一の正本を起草した。仕様群に実在する全カテゴリ（7つ。うち aborted は新設）と全コード（39件。うち廃止1件）を洗い出して台帳化し、カテゴリの意味論とリトライ可否を定義した。drift の解消決定として、decode_required への統一（D1）、aborted の新設（D2）、write_failed の家族共通化（D3）、probe_unavailable の定義一般化（D4）、構造検証と選択規則の順序（D5）、同名コードの意味統一モデル（D6）、終了コードの固定（D7）、カテゴリ帰属の確定（D8）を規範として定めた。新規コードの登録手続き（§6）と、各部品仕様への移行手順（§7）を併せて規定した

@@ -1,0 +1,133 @@
+//! What the command lines of the four components have in common.
+
+use super::{check_input, output_exists, Report};
+use crate::movie::Movie;
+use crate::{json_escape, unsupported, PErr, R};
+use std::path::{absolute, Path};
+
+/// The options that have no value. All others have one.
+const SWITCHES: [&str; 3] = ["--faststart", "--no-faststart", "--overwrite"];
+
+/// The notations of a report.
+const FORMATS: [(&str, fn(&Report) -> String); 3] = [("json", Report::json), ("xml", Report::xml), ("csv", Report::csv)];
+
+/// The arguments of a component.
+pub struct Options {
+    pub inputs: Vec<String>,
+    pub output: String,
+    pub faststart: bool,
+    pub overwrite: bool,
+    /// Whether the component has several inputs.
+    pub(super) several: bool,
+    /// Writes the report in the notation that was chosen.
+    pub render: fn(&Report) -> String,
+    values: Vec<(String, String)>,
+}
+
+impl Options {
+    /// Read the arguments of a component that has the options `known`. `None`
+    /// if one of them is unknown, wrong or missing.
+    pub fn parse(args: &[String], known: &[&str], several: bool) -> Option<Options> {
+        let (mut inputs, mut values) = (Vec::new(), Vec::new());
+        let (mut faststart, mut overwrite) = (true, false);
+        let mut args = args.iter();
+        while let Some(arg) = args.next() {
+            match arg.as_str() {
+                "--faststart" => faststart = true,
+                "--no-faststart" => faststart = false,
+                "--overwrite" => overwrite = true,
+                option if option.starts_with('-') => {
+                    let (name, value) = match option.split_once('=') {
+                        Some((name, value)) => (name, value),
+                        None => (option, args.next()?.as_str()),
+                    };
+                    if !known.contains(&name) || SWITCHES.contains(&name) {
+                        return None;
+                    }
+                    values.push((name.to_string(), value.to_string()));
+                }
+                input => inputs.push(input.to_string()),
+            }
+        }
+        if inputs.is_empty() || (inputs.len() > 1 && !several) {
+            return None;
+        }
+        let mut options = Options { inputs, output: String::new(), faststart, overwrite, several, render: Report::json, values };
+        let format = |value: &str| FORMATS.iter().find(|f| f.0 == value).map(|f| f.1);
+        options.render = options.value("--format", format)?.unwrap_or(options.render);
+        options.output = options.value("--output", |path| Some(path.to_string()))??;
+        Some(options)
+    }
+
+    /// The value of the option `name`, read by `read`. The last one counts if
+    /// there are several. `None` if one of them is wrong, `Some(None)` if the
+    /// option is not given.
+    pub fn value<T>(&self, name: &str, read: impl Fn(&str) -> Option<T>) -> Option<Option<T>> {
+        let mut given = self.values.iter().filter(|v| v.0 == name);
+        given.try_fold(None, |_, v| read(&v.1).map(Some))
+    }
+
+    /// The paths of all files.
+    pub fn files(&self) -> Vec<&str> {
+        self.inputs.iter().chain([&self.output]).map(String::as_str).collect()
+    }
+
+    /// Refuse an output that is an input, and one that exists unless it can be
+    /// replaced.
+    pub fn check_output(&self) -> R<()> {
+        if self.inputs.iter().any(|input| is_same_file(input, &self.output)) {
+            return Err(PErr::new("io_error", "output_is_input", "output path must differ from input path"));
+        }
+        if !self.overwrite && Path::new(&self.output).exists() {
+            return Err(output_exists(&self.output));
+        }
+        Ok(())
+    }
+
+    /// Open the inputs. All of them have to contain video and sound only, and
+    /// samples that can be copied.
+    pub fn open(&self) -> R<Vec<Movie>> {
+        let open = |path: &String| {
+            let movie = Movie::open(path)?;
+            for (index, track) in movie.tracks.iter().enumerate() {
+                if !matches!(track.kind, "video" | "audio") {
+                    let handler = String::from_utf8_lossy(&track.handler);
+                    return Err(PErr {
+                        details: Some(describe_tracks(&movie)),
+                        ..unsupported(
+                            "unsupported_track_type",
+                            &format!("track {index} has unsupported handler type '{handler}'"),
+                        )
+                    });
+                }
+            }
+            if movie.tracks.is_empty() {
+                return Err(unsupported("no_streams", "no video or audio track found"));
+            }
+            check_input(&movie)?;
+            Ok(movie)
+        };
+        self.inputs.iter().map(open).collect()
+    }
+}
+
+/// The tracks of a movie, for the details of an error.
+pub fn describe_tracks(movie: &Movie) -> String {
+    let describe = |(index, track): (usize, &crate::movie::Track)| {
+        format!(
+            "{{\"index\":{index},\"handler\":\"{}\",\"codec_type\":\"{}\",\"codec_name\":\"{}\"}}",
+            json_escape(&String::from_utf8_lossy(&track.handler)),
+            track.kind,
+            json_escape(&track.codec)
+        )
+    };
+    let tracks: Vec<String> = movie.tracks.iter().enumerate().map(describe).collect();
+    format!("{{\"tracks\":[{}]}}", tracks.join(","))
+}
+
+fn is_same_file(a: &str, b: &str) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => absolute(a).ok().zip(absolute(b).ok()).map_or(a == b, |(a, b)| a == b),
+    }
+}

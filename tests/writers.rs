@@ -1,0 +1,219 @@
+//! Runs remux, cut, extract and join on small files that are built box by box,
+//! and reads their outputs back. No other program is needed.
+
+use omva::movie::Movie;
+use std::process::{Command, Output};
+
+// Not every test program needs all of it.
+#[allow(dead_code)]
+#[path = "../src/test_files.rs"]
+mod test_files;
+use test_files::*;
+
+fn run(program: &str, arguments: &[&str]) -> Output {
+    let path = match program {
+        "remux" => env!("CARGO_BIN_EXE_remux"),
+        "cut" => env!("CARGO_BIN_EXE_cut"),
+        "extract" => env!("CARGO_BIN_EXE_extract"),
+        _ => env!("CARGO_BIN_EXE_join"),
+    };
+    Command::new(path).args(arguments).env_remove("OMVA_USAGE_LOG").output().unwrap()
+}
+
+/// Run a component that has to succeed. Returns its report and its output.
+fn succeed(program: &str, arguments: &[&str]) -> (String, Movie) {
+    let output = TestFile::new(&[]);
+    let result = run(program, &[arguments, &["--overwrite", "--output", output.path()]].concat());
+    let error = String::from_utf8_lossy(&result.stderr);
+    assert!(result.status.success(), "{program}: {error}");
+    let report = String::from_utf8(result.stdout).unwrap().replace(": ", ":");
+    assert!(report.contains("\"verified\":true"), "{report}");
+    (report, Movie::open(output.path()).unwrap())
+}
+
+/// Run a component that has to fail. Returns the error. The file in its way
+/// stays as it is.
+fn fail(program: &str, arguments: &[&str]) -> String {
+    let output = TestFile::new(b"mine");
+    let result = run(program, &[arguments, &["--overwrite", "--output", output.path()]].concat());
+    assert_eq!((result.status.code(), output.read()), (Some(1), b"mine".to_vec()));
+    assert!(result.stdout.is_empty());
+    String::from_utf8(result.stderr).unwrap()
+}
+
+/// The bytes of all samples of a track, and when the movie plays each of
+/// them, in units of 1 / 48000 s.
+fn played(movie: &Movie, track: usize) -> Vec<(Vec<u8>, i128, i128)> {
+    let samples: Vec<_> = movie.tracks[track].samples.iter().collect();
+    let clock = movie.clock;
+    let line = movie.timeline(track, clock);
+    let read = |s: omva::movie::Shown| {
+        let sample = samples[s.sample];
+        let mut bytes = vec![0; sample.size as usize];
+        movie.read(sample.offset, &mut bytes).unwrap();
+        (bytes, clock.units(s.start, 48000), clock.units(s.end, 48000))
+    };
+    line.shown().map(read).collect()
+}
+
+/// Video and sound in fragments of one group of pictures.
+fn fragments() -> Vec<u8> {
+    let (v, s) = (video(8), sound(12));
+    let mut file = initialization(&[v.clone(), s.clone()], &[[1, 512, 0, 0], [1, 1024, 0, 0]]);
+    for part in 0..2 {
+        let (pictures, frames) = (part * 4..part * 4 + 4, part * 6..part * 6 + 6);
+        let first: Vec<u8> = pictures.clone().flat_map(|i| v.payload(i)).collect();
+        let second: Vec<u8> = frames.clone().flat_map(|i| s.payload(i)).collect();
+        let row = |i: usize| {
+            let Stated { size, sync, shift, .. } = v.samples[i];
+            words(&[size, if sync { 0 } else { 0x1_0000 }, shift as u32])
+        };
+        let rows: Vec<u8> = pictures.clone().flat_map(row).collect();
+        let sizes: Vec<u8> = frames.clone().flat_map(|i| words(&[s.samples[i].size])).collect();
+        file.extend(moof(|size| {
+            let traf = |id: u32, time: usize, offset: u32, count: usize, fields: u32, rows: &[u8]| {
+                let head = full(b"tfhd", 0, 0x2_0000, &words(&[id]));
+                let time = full(b"tfdt", 0, 0, &words(&[time as u32]));
+                let run = full(b"trun", 0, 1 | fields, &[&words(&[count as u32, offset])[..], rows].concat());
+                boxed(b"traf", &[head, time, run].concat())
+            };
+            let behind = size + 8 + first.len() as u32;
+            vec![traf(1, part * 2048, size + 8, 4, 0xE00, &rows), traf(2, part * 6144, behind, 6, 0x200, &sizes)]
+        }));
+        file.extend(boxed(b"mdat", &[&first[..], &second].concat()));
+    }
+    file
+}
+
+#[test]
+fn a_fragmented_file_keeps_its_samples() {
+    let (input, progressive) = (TestFile::new(&fragments()), TestFile::new(&progressive(&[video(8), sound(12)])));
+    let expected = Movie::open(progressive.path()).unwrap();
+    for (program, arguments) in [("remux", &[][..]), ("cut", &["--start", "0"])] {
+        let (_, output) = succeed(program, &[&[input.path()], arguments].concat());
+        for track in 0..2 {
+            assert_eq!(played(&output, track), played(&expected, track), "{program}");
+        }
+    }
+    let (_, output) = succeed("extract", &[input.path()]);
+    assert_eq!(played(&output, 0), played(&expected, 1));
+    let (_, output) = succeed("join", &[input.path(), progressive.path()]);
+    assert_eq!((output.tracks[0].samples.count(), output.tracks[1].samples.count()), (16, 24));
+}
+
+/// The sound begins 0.1 s after the pictures.
+fn late() -> TestTrack {
+    TestTrack { edits: vec![(4800, -1, NORMAL), (12 * 1024, 0, NORMAL)], ..sound(12) }
+}
+
+#[test]
+fn cut_keeps_the_delay_of_the_sound() {
+    let input = TestFile::new(&progressive(&[video(12), late()]));
+    let (_, output) = succeed("cut", &[input.path(), "--start", "0"]);
+    assert_eq!(played(&output, 1)[0].1, 4800);
+    // From the picture 4 at 6400 on, the sound is there from the start.
+    let (report, output) = succeed("cut", &[input.path(), "--start", "0.15"]);
+    assert!(report.contains("\"actual_start\":0.133333"), "{report}");
+    let sound = played(&output, 1);
+    assert_eq!((sound[0].0.clone(), sound[0].1, sound[0].2), (late().payload(1), 0, 448));
+}
+
+#[test]
+fn cut_keeps_every_picture_that_appears_before_the_end() {
+    let input = TestFile::new(&progressive(&[video(12), sound(20)]));
+    // Pictures are shown for 1600 units. They are decoded as 0 1 2 3 and
+    // shown as 0 2 1 3.
+    let order = [0, 2, 1, 3, 4, 6, 5, 7, 8, 10, 9, 11];
+    for (end, count) in [("0.02", 1), ("0.05", 2), ("0.09", 3), ("0.12", 4), ("0.16", 5), ("0.2", 6), ("0.39", 12)] {
+        let (_, output) = succeed("cut", &[input.path(), "--start", "0", "--end", end]);
+        let shown: Vec<_> = played(&output, 0).into_iter().map(|p| (p.0, p.1)).collect();
+        let expected = |(i, &picture): (usize, &usize)| (video(12).payload(picture), i as i128 * 1600);
+        assert_eq!(shown, order[..count].iter().enumerate().map(expected).collect::<Vec<_>>(), "end {end}");
+    }
+}
+
+#[test]
+fn sound_does_not_drift_from_the_pictures_in_a_joined_file() {
+    // The encoder put one frame in front, and the last frame is not full.
+    let clip = TestTrack { edits: vec![(12800, 1024, NORMAL)], ..sound(14) };
+    let input = TestFile::new(&progressive(&[video(8), clip.clone()]));
+    let (report, output) = succeed("join", &[input.path(); 20]);
+    assert!(report.contains("\"total_duration\":5.333333"), "{report}");
+    let (pictures, sound) = (played(&output, 0), played(&output, 1));
+    for i in 0..20 {
+        let start = i as i128 * 12800;
+        assert_eq!((pictures[i * 8].1, &pictures[i * 8].0), (start, &video(8).payload(0)));
+        let first = sound.iter().find(|s| s.1 == start).unwrap();
+        assert_eq!((&first.0, first.2 - first.1), (&clip.payload(1), 1024));
+    }
+}
+
+#[test]
+fn clips_that_state_other_bit_rates_can_be_joined() {
+    let clip = |rate| TestFile::new(&progressive(&[TestTrack { entries: vec![mp4a(rate)], ..sound(9) }]));
+    let (a, b) = (clip(128000), clip(127431));
+    let (_, output) = succeed("join", &[a.path(), b.path()]);
+    assert_eq!(output.tracks[0].samples.count(), 18);
+}
+
+#[test]
+fn a_decoder_must_not_keep_parameter_sets_for_the_next_input() {
+    // The second picture brings another PPS with the number of the first one.
+    let unit = |content: &[u8]| [&words(&[content.len() as u32])[..], content].concat();
+    let picture = unit(&[0x65, 1, 2, 3]);
+    let samples = [picture.clone(), [unit(&[0x68, 0xC0, 8, 8]), picture].concat()];
+    let stated = |s: &Vec<u8>| Stated { size: s.len() as u32, duration: 512, shift: 0, sync: true };
+    let mut file = progressive(&[TestTrack { samples: samples.iter().map(stated).collect(), ..video(2) }]);
+    let data = samples.concat();
+    file[ftyp().len() + 8..][..data.len()].copy_from_slice(&data);
+    let input = TestFile::new(&file);
+    let error = fail("join", &[input.path(), input.path()]);
+    assert!(error.contains("\"incompatible_streams\"") && error.contains("\"field\":\"parameter_sets\""), "{error}");
+}
+
+/// QuickTime states the size 1 for each frame of uncompressed sound.
+#[test]
+fn uncompressed_sound_is_extracted_completely() {
+    let mut fields = vec![0; 28];
+    fields[7] = 1;
+    fields[17] = 2;
+    fields[19] = 16;
+    fields[24..26].copy_from_slice(&48000u16.to_be_bytes());
+    let entry = boxed(b"sowt", &fields);
+    let table = |typ, rows: &[u32]| full(typ, 0, 0, &words(rows));
+    let data: Vec<u8> = (0..4 * 4800u32).map(|i| (i * 31 >> 3) as u8).collect();
+    let track = TestTrack { entries: vec![entry], samples: Vec::new(), ..sound(0) };
+    // The builder states one chunk per sample. Here the tables follow behind
+    // its empty ones, so rename those.
+    let mut file = progressive(&[TestTrack {
+        more: [
+            table(b"stts", &[1, 4800, 1]),
+            table(b"stsc", &[1, 1, 4800, 1]),
+            table(b"stsz", &[1, 4800]),
+            table(b"stco", &[1, ftyp().len() as u32 + 8]),
+        ]
+        .concat(),
+        ..track
+    }]);
+    for typ in [b"stts", b"ctts", b"stsc", b"stsz", b"stco"] {
+        let at = file.windows(4).position(|w| w == typ).unwrap();
+        file[at..at + 4].copy_from_slice(b"free");
+    }
+    // Put the data into the empty `mdat` box.
+    let start = ftyp().len();
+    let moved = [&file[..start], &boxed(b"mdat", &data), &file[start + 8..]].concat();
+    let input = TestFile::new(&moved);
+    let (_, output) = succeed("extract", &[input.path()]);
+    assert_eq!(output.media_bytes(), data.len() as u64);
+    assert_eq!(played(&output, 0).into_iter().flat_map(|p| p.0).collect::<Vec<_>>(), data);
+}
+
+#[test]
+fn a_broken_input_leaves_no_output() {
+    let good = progressive(&[video(8), sound(12)]);
+    let input = TestFile::new(&good[..good.len() - 40]);
+    for (program, arguments) in [("remux", &[][..]), ("cut", &["--start", "0"]), ("extract", &[]), ("join", &[input.path()])] {
+        let error = fail(program, &[&[input.path()], arguments].concat());
+        assert!(error.contains("\"corrupt_file\""), "{error}");
+    }
+}
