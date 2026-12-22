@@ -5,8 +5,13 @@
 //! cut/extract/join/decode/analyze binaries: BMFF box scanning, the
 //! structured-error type + its one-line JSON form, and the JSON/XML/CSV
 //! escapers. `usage.rs` stays out of this crate on purpose.
+//!
+//! [`measure`] holds the measurements of the Stage 3 components, callable from
+//! the exit verification of any component.
 
 use std::fmt::Write as _;
+
+pub mod measure;
 
 /// Structured, serializable error shared by all migrated binaries.
 ///
@@ -137,6 +142,11 @@ pub struct BoxFull {
 /// task's move list.
 fn corrupt(code: &str, message: &str) -> PErr {
     PErr::new("corrupt_file", code, message)
+}
+
+/// Like [`corrupt`], for the category `"unsupported_format"`.
+fn unsupported(code: &str, message: &str) -> PErr {
+    PErr::new("unsupported_format", code, message)
 }
 
 /// Big-endian u32 reader. Only ever called where the caller has already
