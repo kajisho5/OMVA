@@ -109,40 +109,46 @@ fn blackman(w: f64) -> f64 {
     0.42 - 0.5 * (2.0 * std::f64::consts::PI * w).cos() + 0.08 * (4.0 * std::f64::consts::PI * w).cos()
 }
 
+/// Length of the interpolation filter: k = -15..=16 around each position.
+const TAPS: usize = 32;
+
+/// Positions that are interpolated side by side.
+const LANES: usize = 4;
+
 // True-peak estimation: 4x oversampling of the raw (unfiltered) samples per
-// channel using a windowed-sinc interpolator (31-tap sinc, Blackman window),
-// per ITU-R BS.1770 Annex 2 guidance.
+// channel using a windowed-sinc interpolator (Blackman window), per ITU-R
+// BS.1770 Annex 2 guidance; the formula is fixed in loudness specification
+// §2.2.
 fn true_peak_oversample(samples: &[f64], channels: usize, n_per_channel: usize) -> f64 {
+    // sinc and window of the phases 1/4, 2/4 and 3/4 for every k. They do not
+    // depend on the position, so they are computed once. They stay two
+    // factors: x * sinc * window in this order rounds as the formula does.
+    let filter: [[(f64, f64); 3]; TAPS] = std::array::from_fn(|i| {
+        std::array::from_fn(|p| {
+            let t = i as f64 - 15.0 - (p + 1) as f64 / 4.0;
+            (sinc(t), blackman(t / 32.0 + 0.5))
+        })
+    });
     let mut max_abs = 0.0f64;
     for ch in 0..channels {
-        let get = |n: isize| -> f64 {
-            if n < 0 || n as usize >= n_per_channel {
-                0.0
-            } else {
-                samples[n as usize * channels + ch]
-            }
-        };
-        for n in 0..n_per_channel as isize {
-            let x = get(n);
-            if x.abs() > max_abs {
-                max_abs = x.abs();
-            }
-            for p in 1..=3 {
-                let frac = p as f64 / 4.0;
-                let mut y = 0.0;
-                for k in -15..=16 {
-                    let xk = get(n + k);
-                    if xk == 0.0 {
-                        continue;
+        // Sample n is at x[n + 15]; the signal is 0 outside its samples.
+        let mut x = vec![0.0; n_per_channel + TAPS + LANES];
+        for (to, from) in x[15..][..n_per_channel].iter_mut().zip(samples.iter().skip(ch).step_by(channels)) {
+            *to = *from;
+        }
+        max_abs = x.iter().fold(max_abs, |a, x| a.max(x.abs()));
+        for n in (0..n_per_channel).step_by(LANES) {
+            // Each sum still takes its terms in the order of k.
+            let mut y = [[0.0; LANES]; 3];
+            for (taps, x) in filter.iter().zip(x[n..].windows(LANES)) {
+                for (y, (sinc, window)) in y.iter_mut().zip(taps) {
+                    for (y, x) in y.iter_mut().zip(x) {
+                        *y += x * sinc * window;
                     }
-                    let t = k as f64 - frac;
-                    let w = t / 32.0 + 0.5;
-                    y += xk * sinc(t) * blackman(w);
-                }
-                if y.abs() > max_abs {
-                    max_abs = y.abs();
                 }
             }
+            let inside = LANES.min(n_per_channel - n);
+            max_abs = y.iter().flat_map(|y| &y[..inside]).fold(max_abs, |a, y| a.max(y.abs()));
         }
     }
     max_abs
@@ -194,6 +200,9 @@ pub fn measure(samples: &[f64], channels: usize, sample_rate: u32) -> Measuremen
 
     let fs = sample_rate as f64;
     let n_per_channel = samples.len() / channels;
+
+    // Before the filtered copy exists: this one needs a copy of a channel too.
+    let true_peak_linear = true_peak_oversample(samples, channels, n_per_channel);
 
     let mut filtered: Vec<Vec<f64>> = vec![Vec::with_capacity(n_per_channel); channels];
     for ch in 0..channels {
@@ -367,7 +376,6 @@ pub fn measure(samples: &[f64], channels: usize, sample_rate: u32) -> Measuremen
         None
     };
 
-    let true_peak_linear = true_peak_oversample(samples, channels, n_per_channel);
     let true_peak_dbtp = Some(20.0 * true_peak_linear.log10());
 
     Measurement {
@@ -384,6 +392,55 @@ pub fn measure(samples: &[f64], channels: usize, sample_rate: u32) -> Measuremen
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The formula of loudness specification §2.2, term by term.
+    fn true_peak_by_definition(samples: &[f64], channels: usize) -> f64 {
+        let n_per_channel = samples.len() / channels;
+        let mut peak = 0.0f64;
+        for ch in 0..channels {
+            for n in 0..n_per_channel as isize {
+                peak = peak.max(samples[n as usize * channels + ch].abs());
+                for p in 1..=3 {
+                    let mut y = 0.0;
+                    for k in -15..=16isize {
+                        if n + k < 0 || n + k >= n_per_channel as isize {
+                            continue;
+                        }
+                        let t = k as f64 - p as f64 / 4.0;
+                        y += samples[(n + k) as usize * channels + ch] * sinc(t) * blackman(t / 32.0 + 0.5);
+                    }
+                    peak = peak.max(y.abs());
+                }
+            }
+        }
+        peak
+    }
+
+    #[test]
+    fn the_true_peak_is_the_formula_of_the_specification_to_the_last_bit() {
+        let mut seed = 0x9e37_79b9u32;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed as f64 / u32::MAX as f64 * 2.0 - 1.0
+        };
+        // Shorter than the filter, as long, longer; an incomplete last frame.
+        for len in [0, 1, 2, 3, 15, 16, 17, 31, 32, 33, 64, 65, 66, 700, 701] {
+            for channels in [1, 2] {
+                for _ in 0..4 {
+                    // Noise with runs of zeros, so that the peak also falls
+                    // between samples and at the ends.
+                    let samples: Vec<f64> = (0..len)
+                        .map(|i| if (i / 7) % 3 == 0 { 0.0 } else { next() })
+                        .collect();
+                    let expected = true_peak_by_definition(&samples, channels);
+                    let got = true_peak_oversample(&samples, channels, len / channels);
+                    assert_eq!(got.to_bits(), expected.to_bits(), "{len} samples, {channels} channels");
+                }
+            }
+        }
+    }
 
     #[test]
     fn lra_handles_nan_and_infinite_without_panicking() {
