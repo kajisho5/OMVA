@@ -1,20 +1,20 @@
-# 第2段・最初の部品「remux」仕様たたき台（v0.2）
+# 第2段・最初の部品「remux」仕様たたき台（v0.3）
 
-2026-12-05 作成、2026-12-07 改版（v0.2）。対象は棚卸し（『動画編集エンジン：操作の棚卸しと優先順位』）で第2段の1位候補とした **remux（ストリームコピー再多重化）**。本書は設計書レベルの仕様であり、実装は含まない。
+2026-12-05 作成、2026-12-07（v0.2）と 2026-12-23（v0.3）に改訂。対象は棚卸し（『動画編集エンジン：操作の棚卸しと優先順位』）で第2段の1位候補とした **remux（ストリームコピー再多重化）**。本書は設計書レベルの仕様であり、実装は含まない。
 
 ## 1. 部品の目的と位置づけ
 
 - 役割: 入力メディアの全ストリームを、デコードもエンコードもせずサンプル単位でコピーし、MP4 コンテナへ正しく包み直して書き出す
-- 位置づけ: 全体設計の横断部品「書き出す（mux）」の最小実装であり、第2段（cut・抽出・連結）の土台。ここで作る mux ライタを後続部品が共有する
+- 位置づけ: 全体設計の横断部品「書き出す（mux）」の最小実装であり、第2段（cut・抽出・連結）の土台。読み取り、書き出し、出口検証は remux・cut・extract・join が共有し、movie-model-spec.md に定める
 - 既存対応物: ffmpeg-skill の `export.py --preset copy`（`--repair` を含む）
-- 設計思想との対応: 入力は probe の実測値で事前に検証し（思想1・2）、出力は自前 probe で事後検証する（思想3）。失敗は分類して返す（思想4）
+- 設計思想との対応: 入力は書き始める前に実測して検証し（思想1・2）、書いたファイルは読み返して入力と比べる（思想3）。失敗は分類して返す（思想4）
 
 ## 2. スコープ
 
 ### 対象（v1）
 
-- 入力コンテナ: MP4 / MOV（probe v1 の対応範囲と一致させる）
-- 出力コンテナ: MP4 のみ
+- 入力コンテナ: MP4 / MOV。サンプルがサンプルテーブルに書かれているものと、ムービーフラグメントに書かれているもの
+- 出力コンテナ: MP4 のみ。QuickTime ファイル（MOV）の出力は、QuickTime のブランドとサンプルエントリのままになる（movie-model-spec.md §12-5）
 - ストリーム: 映像・音声の全トラックをコピーする（「黙って落とさない」を契約とする。落とす場合は必ずエラーにする）
 - faststart（moov を mdat より前に配置）への対応
 - 壊れた入力の修復的な読み飛ばしは対象に含めるか要判断（§9 の分岐5）
@@ -47,17 +47,21 @@ v1 では部品ごとのバイナリとする（§9 の分岐1 で確定）。�
 
 ## 4. 入力の型（事前契約チェック）
 
-実行前に自前 probe で入力を実測し、次を満たさない場合は書き込みを一切行わずに失敗する。
+書き始める前に、movie-model-spec.md §3 の規則で入力を読む。次の条件のどれかを満たさない場合は、何も書かずに失敗する。
 
 | チェック | 条件 | 失敗時の分類 |
 |---|---|---|
 | ファイル存在 | 入力が存在し読み取れる | `io_error / file_not_found` |
 | コンテナ判定 | MP4/MOV としてパースできる | `unsupported_format / unsupported_format` |
-| 破損判定 | moov と各トラックのサンプルテーブルが最後まで辿れる | `corrupt_file / truncated`、`invalid_header`、`missing_required_box` のいずれか（本部品が返す corrupt_file はこの3コードに限る。§8） |
+| 破損判定 | movie-model-spec.md §3 の条件を満たす。すべてのボックスがファイルの中で終わり、1トラックの全テーブルが同じサンプルを示し、すべてのサンプルがファイルの中にある | `corrupt_file / truncated`、`invalid_header`、`missing_required_box` のいずれか（本部品が返す corrupt_file はこの3コードに限る。§8） |
 | ストリーム有無 | 映像または音声トラックが1本以上ある | `unsupported_format / no_streams`（新設） |
+| メディアの場所 | メディアがそのファイル自身にある | `unsupported_format / external_media_data` |
 | トラック種 | 全トラックが本部品の対応範囲（映像・音声）である | `unsupported_format / unsupported_track_type` |
-| 格納可能性 | 各コーデックが MP4 に格納できる組み合わせである | `unsupported_format / unsupported_combination`（新設） |
-| 出力先 | 出力パスが入力と異なる／既存でないか `--overwrite` がある | `io_error / output_exists`（新設） |
+| サンプルの有無 | 1つ以上のトラックにサンプルがある（初期化セグメントにはない） | `unsupported_format / no_samples` |
+| 格納可能性 | ファイルが暗号化されておらず、各コーデックが MP4 に格納できる組み合わせである（§4.1） | `unsupported_format / unsupported_combination`（新設） |
+| 再生速度 | 入力がフラグメント化されている場合、一部を別の速度で再生するトラックがない（movie-model-spec.md §5.1） | `unsupported_format / unsupported_edit_list` |
+| 出力先 | 出力パスが入力と異なる | `io_error / output_is_input`（新設） |
+| | 出力が既存でないか、`--overwrite` がある | `io_error / output_exists`（新設） |
 
 対応できないトラック種（字幕等）が入力に含まれる場合は、黙って落とさず `unsupported_track_type` で失敗する（§4。§9 の分岐2 で確定）。
 
@@ -77,11 +81,11 @@ v1 では部品ごとのバイナリとする（§9 の分岐1 で確定）。�
 ## 5. 処理仕様
 
 1. **サンプルコピー**: 各トラックについて、サンプル（映像フレーム／音声フレーム）をバイト列のまま新しいチャンク配置へコピーする。サンプルの中身には一切触れない
-2. **サンプルテーブルの再構築**: stts（タイミング）、stsz（サイズ）、stsc/stco（配置）、stss（キーフレーム）を新しい配置に合わせて再生成する
-3. **タイミングの保持**: ctts（B-frame の表示順オフセット）と編集リスト（elst）は、表示タイミングが入力と一致するよう引き継ぐ／再構成する。duration は probe v1 で確立した定義（elst の segment_duration 合計、なければ stts 合計）に揃える
-4. **moov 配置**: 既定（faststart）では moov を mdat の前に置く。`--no-faststart` の場合のみ末尾に置く。サンプルサイズは入力の stsz から事前に全て分かるため、moov のサイズを先に確定でき、単一パスで書ける（この前提が崩れる入力があれば一時ファイルを介する方式へ切り替える — 実装時の分岐として明記）
-5. **アトミックな書き出し**: 出力は一時ファイルへ書き、検証（§7）を通過した後にだけ最終パスへ移動する。途中失敗で中途半端な出力ファイルを残さない
-6. **メタデータ**: タグとチャプタは入力から出力へ引き継ぐ（v1 の既定として確定。§9 の分岐4）
+2. **サンプルテーブルの再構築**: テーブルは、読み取ったサンプルから書く。どのサンプルにも、入力と同じサイズ、長さ、合成オフセット、同期フラグ、サンプルエントリを示す（movie-model-spec.md §5.2）
+3. **タイミングの保持**: 出力は、すべてのサンプルを、入力と同じ時刻に再生する。入力がフラグメント化されていなければ、編集リストをバイト単位でコピーし、フラグメント化されていれば新しく書く（movie-model-spec.md §5.3）。トラックの duration はメディアを再生する時間の長さ、ファイルの duration はいずれかのトラックが何かを再生する最も遅い時刻である
+4. **moov 配置**: 既定（faststart）では moov を mdat の前に置く。`--no-faststart` の場合のみ末尾に置く。サンプルサイズは事前に全て分かるため、moov のサイズを先に確定し、単一パスで書く
+5. **アトミックな書き出し**: 出力は一時ファイルへ書き、検証（§7）を通過した後にだけ最終パスへ移動する。途中失敗で中途半端な出力ファイルを残さない（movie-model-spec.md §5.6）
+6. **メタデータ**: タグとチャプタは入力から出力へ引き継ぐ（v1 の既定として確定。§9 の分岐4）。内容が有効なままのボックスは、ほかもすべて引き継ぐ。引き継がないものはレポートに書く（movie-model-spec.md §5.4）
 
 ## 6. 出力仕様
 
@@ -95,43 +99,40 @@ probe の出力構造と同格の1文書で、少なくとも次を含む。
 
 | フィールド | 内容 |
 |---|---|
-| `input` | 入力パスと入力の probe 要約（format、duration、ストリーム数） |
+| `input` | 入力パス、format、duration、サイズ、ストリーム数、`start_time`、`unreferenced_media_bytes`（movie-model-spec.md §7） |
 | `output` | 出力パス、ファイルサイズ、faststart の有無（moov 先頭かどうか） |
 | `streams[]` | トラックごとのコピー結果（codec、サンプル数、duration） |
+| `not_carried_over` | 入力にあり出力にないボックスのパス（movie-model-spec.md §7） |
 | `verified` | 事後検証（§7）の合否（真偽値） |
 | `checks[]` | 検証項目ごとの期待値・実測値・合否 |
 
 人間向けの要約行（ffmpeg-skill の `wrote` 行のようなもの）は置かない（§9 の分岐6 で確定）。レポートは構造化データのみとし、人間向けの要約は呼び出し側の責務とする。
 
-## 7. 実行後検証（自前 probe での突合）
+## 7. 出口検証
 
-書き出し直後に、出力ファイルを自前 probe で読み、入力の probe 結果と突合する。1項目でも外れたら「検証不一致」として失敗扱いにする（§8）。
+書いたファイルに出力の名前を付ける前に、ファイルを開き直し、入力と同じ規則で読んで、入力と比べる。1項目でも外れたら「検証不一致」として失敗扱いにする（§8）。検査の規則は movie-model-spec.md §6 に定める。レポートでの検査の名前は次のとおりで、i はトラックの番号である。
 
-| 検証項目 | 期待値 | 比較規則 |
-|---|---|---|
-| stream_count | 入力 probe の stream_count | 完全一致。 |
-| codec_type（ストリームごと） | 対応する入力ストリームの codec_type | 文字列の完全一致。 |
-| codec_name（ストリームごと） | 対応する入力ストリームの codec_name | 文字列の完全一致。 |
-| width / height（映像、ストリームごと） | 対応する入力ストリームの width/height | 整数の完全一致。Option 値であり、欠損時の規則は (a) を参照。 |
-| sample_rate / channels（音声、ストリームごと） | 対応する入力ストリームの sample_rate/channels | 整数の完全一致。Option 値であり、欠損時の規則は (a) を参照。 |
-| duration（ストリームごと） | 対応する入力ストリームの duration | 両側とも欠損なら合格、両側とも存在し \|入力 − 出力\| ≤ 0.05秒 なら合格。(a) と (b) を参照。 |
-| format.duration | 入力 probe の format.duration | 両側とも欠損なら合格、両側とも存在し \|入力 − 出力\| ≤ 0.05秒 なら合格。(a) と (b) を参照。 |
-| sample_count（トラックごと） | 入力トラックの sample_count | 完全一致。 |
-| payload digest（トラックごと） | 入力トラックのサンプルバイト列に対するダイジェスト | 出力トラックのサンプルバイト列に対するダイジェストとの完全一致。 |
-| mdat_payload_size | 全トラックのサンプルサイズの合計 | 実際に書き出された mdat ペイロードの総バイト数との完全一致。 |
-| faststart | 今回のリマックスで要求された配置（faststart 要求時は moov が mdat より前） | 要求された配置と実際の出力レイアウトの完全一致。faststart 指定時に限らず、両モードで検査する。 |
-| output_size | 出力ファイルサイズ > 0 | 出力ファイルサイズが 0 より大きければ合格。相対（パーセント）許容は無い。(d) を参照。 |
-| avg_frame_rate, bit_rate | — | v1 では検証項目ではない。(c) を参照。 |
+| 検査 | 規則 |
+|---|---|
+| `stream_count` | 完全一致 |
+| `stream{i}.codec_type`、`stream{i}.codec_name` | 文字列の完全一致 |
+| `stream{i}.width`、`stream{i}.height`（映像）、`stream{i}.sample_rate`、`stream{i}.channels`（音声） | 整数の完全一致。入力にない値は、出力にもあってはならない |
+| `track{i}.sample_count` | 完全一致 |
+| `track{i}.payload_digest` | 全サンプルに対するダイジェストの一致。出力のバイト列は、出力自身のテーブルが示す位置から読む |
+| `track{i}.sample_table` | すべてのサンプルのサイズ、長さ、合成オフセット、同期フラグ、サンプルエントリ、`sdtp` のバイト、サンプルグループが入力と同じである |
+| `track{i}.presentation` | すべてのサンプルが、入力と同じ時刻に再生される |
+| `track{i}.sample_entries` | `stsd` のバイト列が入力と同じである |
+| `stream{i}.duration`、`format.duration` | \|入力 − 出力\| ≤ 0.05秒。(a) を参照 |
+| `header_times`、`box_versions`、`file_type`、`carried_boxes` | movie-model-spec.md §6 |
+| `mdat_payload_size` | mdat の中身の大きさが、全サンプルのサイズの合計と同じである |
+| `faststart` | 要求された場合に限り、moov が mdat より前にある。どちらのモードでも検査する |
+| `output_size` | ファイルの大きさが、書いたバイト数と同じである |
 
-(a) 欠損値の比較規則。ストリームごとの Option 値フィールド（width, height, sample_rate, channels）および duration 系フィールド（ストリームごとの duration と format.duration）については、数値比較に先立って有無を判定する：両側とも欠損であれば合格、片側のみ欠損（入力にあって出力に無い、またはその逆）であれば不合格とする。
+(a) duration の許容差は絶対値であり、境界を含む。この許容差のために見逃すものはない。`presentation` は全サンプルの時刻を、`header_times` はヘッダの長さを、この許容差なしで比べる。
 
-(b) duration の許容誤差。duration の比較（ストリームごとの duration および format.duration）は、probe 出力から解析された binary64 の値に対して、表示用の丸めを行う前の段階で行う。|入力duration − 出力duration| ≤ 0.05秒 であれば合格とする。この境界値は等号を含み（inclusive）、相対（パーセント）ではなく絶対誤差の許容である。
+(b) avg_frame_rate と bit_rate は検証項目としない。どちらも、厳密に比べているサンプルの数、サイズ、長さから決まる値である。
 
-(c) avg_frame_rate と bit_rate は v1 では検証項目としない。両者はいずれも、既に検証済みの量から決定論的に導出される値である：bit_rate はサンプルバイト総量（sample_count・payload digest・mdat_payload_size の完全一致によって固定される）と duration（±0.05秒で検証済み）から定まり、avg_frame_rate は sample_count と duration から定まる。これらの導出値を直接比較しても、既存の検査を超える検出力は得られない。
-
-(d) output_size には相対（パーセント）許容は無く、要件は出力ファイルサイズ > 0 のみである。±5% のようなサイズ許容ガイドラインも検討されたが採用しなかった：moov のサイズは、正しさとは無関係に、サンプルテーブルの再構成（stco と co64 の幅の違い、ボックスレイアウトの違いなど）によって正当に変動し得る一方、入力と出力の構造的な乖離はペイロード検査群（トラックごとの sample_count・payload digest と mdat_payload_size）によって既に厳密に検出されるためである。
-
-検証は probe の責務（読む）と mux の責務（書く）を分けたまま、「書いたものを読み直して確かめる」形にし、ライタ内部の自己申告で `verified` を立てない。
+書き出し処理が、自分で `verified` を立てることはない。出力のために計算した値は、比較に使わない。検証と入力の読み取りは、同じ読み取り処理を使う。そのため、この読み取り処理が誤解しているファイル形式の規則は、ここでは見つからない。それは、独立した読み取り実装を使うテスト（§10）で見つける。
 ## 8. エラー分類
 
 失敗は標準エラーに、次の形の JSON を1行（末尾に改行）で返す:
@@ -140,10 +141,12 @@ probe の出力構造と同格の1文書で、少なくとも次を含む。
 {"error":{"code":"<コード>","category":"<カテゴリ>","message":"<人間向けの説明>"}}
 ```
 
-- 契約に含まれるのは **category、code、終了コード** である。message は人間向けの説明であり、その文面は契約に含まれない（実装が変えてよい）
-- OMVA 家族全体のエラーカテゴリ・コードは **OMVA Error Taxonomy Registry 0.1** が定める。同文書の §6 に従い、本節は (1) remux がレジストリから参照するコードとその remux における発生条件、(2) remux がレジストリに新規登録するコード、の二部構成とする
+エラーは、オブジェクトのフィールド `details` を追加で持つことがある。`unsupported_track_type` では入力のトラック、`mismatch` では失敗した検査とその期待値・実際の値である。
 
-**1. レジストリから参照するコード。** remux が返すカテゴリとコードは以下に限る（OMVA Error Taxonomy Registry 0.1、§4.1、§4.3、§4.4、§4.6）。各コードの発生条件は、以下に、本部品の言葉で定義する
+- 契約に含まれるのは **category、code、終了コード** である。message は人間向けの説明であり、その文面は契約に含まれない（実装が変えてよい）
+- OMVA 家族全体のエラーカテゴリ・コードは **OMVA Error Taxonomy Registry 0.4** が定める。同文書の §6 に従い、本節は (1) remux がレジストリから参照するコードとその remux における発生条件、(2) remux がレジストリに新規登録するコード、の二部構成とする
+
+**1. レジストリから参照するコード。** remux が返すカテゴリとコードは以下に限る（OMVA Error Taxonomy Registry 0.4、§4.1、§4.3、§4.4、§4.6）。各コードの発生条件は、以下に、本部品の言葉で定義する
 
 | category | code | 発生条件 |
 |---|---|---|
@@ -152,21 +155,24 @@ probe の出力構造と同格の1文書で、少なくとも次を含む。
 | io_error | output_exists | 出力先が既存で `--overwrite` が指定されていない |
 | io_error | output_is_input | 出力パスが入力パスと同一である |
 | io_error | write_failed | 書き込み中に I/O 失敗が発生する |
-| unsupported_format | unsupported_format | 入力が MP4/MOV でない |
+| unsupported_format | unsupported_format | 入力が MP4/MOV でない、moov が圧縮されている、またはどのフィールドにも収まらない時刻が必要になる |
 | unsupported_format | unsupported_track_type | 対応できない種別のトラック（字幕等）が含まれている |
-| unsupported_format | unsupported_combination | §4.1 の規範リストに無いサンプルエントリ（または mp4a のオブジェクトタイプ）が存在する |
+| unsupported_format | unsupported_combination | §4.1 の規範リストに無いサンプルエントリ（または mp4a のオブジェクトタイプ）が存在するか、ファイルが暗号化されている |
 | unsupported_format | no_streams | 映像・音声トラックが1つも無い |
+| unsupported_format | no_samples | どのトラックにもサンプルが無い |
+| unsupported_format | external_media_data | トラックのメディアが別のファイルにある |
+| unsupported_format | unsupported_edit_list | 入力がフラグメント化されていて、トラックの一部を別の速度で再生する |
 | corrupt_file | truncated | 入力が途中で切れている、または宣言された範囲・長さが実データの終端を超えている |
 | corrupt_file | invalid_header | ヘッダ・構造の前提が成り立っていない |
 | corrupt_file | missing_required_box | 形式上必須のボックス（moov 等）が存在しない |
-| verification_failed | mismatch | §7 の検証項目が1つでも外れた |
+| verification_failed | mismatch | §7 の検査が1つでも外れたか、書いたファイルを読めない |
 
-- 注意（規定）: 本部品が返す corrupt_file のコードは上記の3コード — `truncated` / `invalid_header` / `missing_required_box` — に限る。MP3 専用の `no_audio_frames` は返さない（OMVA Error Taxonomy Registry 0.1、§7 の移行作業による）
+- 注意（規定）: 本部品が返す corrupt_file のコードは上記の3コード — `truncated` / `invalid_header` / `missing_required_box` — に限る。MP3 専用の `no_audio_frames` は返さない（OMVA Error Taxonomy Registry 0.4、§7 の移行作業による）
 - 注意（規定）: 検証不一致の場合は `verification_failed` として終了コード 1 で失敗する（終了コードは 1 に統一する。レジストリの決定 D7）。出力は §5 の項目5の一時ファイル方式により、検証を通過したものだけが最終パスへ移動するため、不一致のときに中途半端な出力ファイルが最終パスに残ることはない（不一致時は一時ファイルを破棄する）
 
-**2. 本仕様で新規定義するコード。** 上記のコードのうち、以下は本仕様によって導入され、remux を利用部品として OMVA Error Taxonomy Registry 0.1 に登録されている: `output_exists`、`output_is_input`、`write_failed`（OMVA Error Taxonomy Registry 0.1、§4.1）；`unsupported_combination`、`no_streams`（§4.3）；`mismatch`（§4.6）。本仕様はこれら以外のコードを定義しない。上記に残る `file_not_found`、`io_error`（§4.1）、`unsupported_format`、`unsupported_track_type`（§4.3）、`truncated`、`invalid_header`、`missing_required_box`（§4.4）は、OMVA 家族の他所で導入されたコードの参照である
+**2. 本仕様で新規定義するコード。** 上記のコードのうち、以下は本仕様によって導入され、remux を利用部品として OMVA Error Taxonomy Registry 0.4 に登録されている: `output_exists`、`output_is_input`、`write_failed`（OMVA Error Taxonomy Registry 0.4、§4.1）；`unsupported_combination`、`no_streams`（§4.3）；`mismatch`（§4.6）。本仕様はこれら以外のコードを定義しない。上記に残る `file_not_found`、`io_error`（§4.1）、`unsupported_format`、`unsupported_track_type`、`no_samples`、`external_media_data`、`unsupported_edit_list`（§4.3）、`truncated`、`invalid_header`、`missing_required_box`（§4.4）は、OMVA 家族の他所で導入されたコードの参照である
 
-- 注意: OMVA 家族の他部品は追加のカテゴリ・コード（例: `invalid_argument`）を用いる。これらは OMVA Error Taxonomy Registry 0.1 で定義されており、本仕様の契約の範囲外である
+- 注意: OMVA 家族の他部品は追加のカテゴリ・コード（例: `invalid_argument`）を用いる。これらは OMVA Error Taxonomy Registry 0.4 で定義されており、本仕様の契約の範囲外である
 ## 9. 判断の分岐と決定
 
 分岐1〜4と6は v1 の規範として確定し、本文へ反映済みである（確定の根拠は実装の確定した挙動と、OMVA Error Taxonomy Registry (0.1) の決定）。分岐5のみ未決として残す。
@@ -174,20 +180,34 @@ probe の出力構造と同格の1文書で、少なくとも次を含む。
 1. **呼び口の形（確定）**: 部品ごとのバイナリ（`probe`、`remux`、…）とする。単一バイナリ＋サブコマンドへの統合は、プロダクト名の確定と合わせて将来の統合段で扱い、本書の範囲外とする
 2. **対応できないトラック種（字幕 mov_text 等）の扱い（確定）**: v1 では、対応できない種別のトラックが1つでも含まれる入力は `unsupported_track_type` で失敗する。黙って落とすことは禁止であり（既存スキルの #397 の教訓）、「コピーするが verified の対象外とする」ことも v1 では行わない
 3. **faststart のデフォルト（確定）**: 既定は faststart（moov を mdat より前に配置）。`--no-faststart` を指定した場合のみ末尾に配置する
-4. **メタデータ・チャプタの引き継ぎ範囲（確定）**: タグとチャプタは引き継ぐ。引き継ぎに必要な読み取りは probe 側の責務に含まれる
+4. **メタデータ・チャプタの引き継ぎ範囲（確定）**: タグとチャプタは引き継ぐ。ボックスごとの規則は movie-model-spec.md §5.4 に定める
 5. **修復（repair）の範囲（未決）**: `export.py --preset copy --repair` 相当の「壊れた入力の読み飛ばし救済」を v1 に含めるか。含める場合は、破損判定（§4）と矛盾しない設計（どこまで壊れていたら救済し、何を捨てたか報告する）が別途必要になる。本文（§2・§4）は修復を含めない前提で書かれており、この分岐が決まるまでは修復は行わない
 6. **検証不一致時の振る舞い（確定）**: 終了コードは 1 に統一する（レジストリの決定 D7。失敗の種類の区別は category / code で行う）。出力ファイルは一時ファイル方式（§5 の項目5）により検証通過後にのみ最終パスへ移動するため、不一致時に出力ファイルが最終パスに残ることはない。レポートに人間向けの要約行は置かない（§6）
 
 ## 10. テスト観点（実装時に用いる受け入れ条件）
 
-- probe で確立した突合方式を流用する: ffmpeg で生成したサンプル（B-frame あり H.264＋AAC、複数音声トラック、VFR 素材）について、remux 前後の probe 結果が §7 の表を満たすこと
+- probe で確立した突合方式を流用する: ffmpeg で生成したサンプル（B-frame あり H.264＋AAC、複数音声トラック、VFR 素材）について、§7 の検査がすべて合格すること
 - 外部 Issue の再現ケースを回帰テストに含める: 複数音声トラックで第2トラックが落ちないこと（#397 の型）、faststart 指定で moov が先頭に来ること（#275 の型）
 - 異常系: 存在しないファイル、MP4 でないファイル、途中で切れた MP4、出力先既存（`--overwrite` なし）が、§8 の分類どおりに返ること
-- ffprobe との突合（自前 probe だけでなく ffprobe でも出力が読め、主要フィールドが一致すること）を合格条件に含める
+- ffprobe との突合（自前 probe だけでなく ffprobe でも出力が読め、主要フィールドが一致すること）を合格条件に含める。入力と出力のパケット（バイト列、デコード時刻、表示時刻）は、ffmpeg から派生していない読み取り実装でも比べる
+- フラグメント化された入力、書き出し処理に仕込んだ欠陥、壊れたファイル、長い収録: movie-model-spec.md §10
 - §4.1 リストの再現: 許可されている組み合わせ（例: `avc1` 映像 + `mp4a`/AAC 音声）が §4 の格納可能性チェックを通過すること、およびリストに無いサンプルエントリ（例: ProRes 映像サンプルエントリ、PCM 音声サンプルエントリ、`objectTypeIndication` が `0x40`／`0x6B`／`0x69` 以外の `mp4a`）が書き込み前に `unsupported_combination` で拒否されることを検証する。
+
+## 11. ffmpeg との比較
+
+2026-12-23 に ffmpeg 9.1（`-map 0 -c copy -movflags +faststart`）で測定した。時刻は mp4box.js 2.6.0 と GStreamer 1.24.2 で、パケットはダイジェストで判定した。
+
+- **優れる点: 複数の編集を持つ音声。** join の出力の音声トラックは、入力ごとに1つの編集を持つ。ffmpeg は、つなぎ目の前後のパケットを2回以上コピーする。20 本のクリップをつないだファイルでは、AAC の 2,620 パケットが 3,437 パケットになる。ffmpeg 自身でデコードすると、2,661,580 サンプルではなく 3,517,644 サンプルになり、19 秒長い。ffmpeg は警告を出すが、終了コードは 0 である。remux の出力は、入力と同じパケットと編集リストを持つ
+- **優れる点: 負の合成オフセットを持つ、フラグメント化されたファイル**（ffmpeg が `-movflags cmaf` で書くもの）。ffmpeg の出力では、映像が音声に対して1枚分（33 ミリ秒）遅れて始まる。remux の出力では入力と同じになる
+- **優れる点: 残さなかったもの。** ファイルに4つのボックスを加えて試した。`uuid`、`emsg`、`udta/XMP_`、`udta` の中の未知のボックスである。ffmpeg は、4つとも何も知らせずに落とした。remux は3つをコピーし、`emsg` をレポートに書いた
+- **優れる点: 検証。** ffmpeg は、書いたファイルを読み返さない
+- **劣る点: 書けるもの。** ffmpeg は、Opus、FLAC、ALAC、`mov_text` 字幕も MP4 にコピーでき、読めるコンテナもはるかに多い。remux はこれらを拒否する（§4.1）
+- **劣る点: MOV から MP4 への変換。** ffmpeg は、QuickTime のサンプルエントリを MP4 のものに書き換える。remux はそのまま残す（movie-model-spec.md §12-5）
+- **遅い点:** 4.4 GB のファイルで 7.8 秒かかった。ffmpeg は 4.0 秒だった。出口検証が、すべてをもう一度読むためである
 
 ## 変更履歴
 
+- v0.3（2026-12-23）: 読み取り、書き出し、出口検証を movie-model-spec.md に移し、cut・extract・join と共有した。フラグメント化されたファイルを読む（v0.2 までは出力が空になり、`verified` は true だった）。出口検証は、書いたファイルそのものを読む。v0.2 までは、ファイルへ書く途中のバイト列からペイロードのダイジェストを計算していたので、サンプルの位置が誤っていても合格した。検査 `sample_table`・`presentation`・`sample_entries`・`header_times`・`box_versions`・`file_type`・`carried_boxes` を加えた。`output_size` は書いたバイト数と比べる。レポートに `start_time`・`unreferenced_media_bytes`・`not_carried_over` を加えた。エラー `no_samples`・`external_media_data`・`unsupported_edit_list` と、フィールド `details` を加えた。§11 を加えた。レジストリのバージョンは 0.4 とした
 - v0.2 correction (2026-12-09): §8をRegistry §6に定める二部構成へ再編成（第1部：remuxにおいて参照されるコードとその発生条件、第2部：本仕様が導入する6つのコード — output_exists, output_is_input, write_failed, unsupported_combination, no_streams, mismatch）。規範本文中のレジストリ名を「OMVA Error Taxonomy Registry」に統一（一部に「Error Classification Registry」という表記が残存していた）。コード・カテゴリ・発生条件の変更はなく、実装上の変更も不要。本仕様についてRegistry §7への移行を完了した。
 
 - v0.2 訂正（2026-12-08）: §7（検証）を、すべての比較規則が規範的になるよう書き直した。完全一致項目を明示的に列挙（stream_count、ストリームごとの codec_type/codec_name、映像の width/height、音声の sample_rate/channels、トラックごとの sample_count・payload digest と合計の mdat_payload_size）。duration の許容誤差（ストリームごとの duration と format.duration）は、表示丸め前の解析値に対する絶対誤差 0.05秒に固定。欠損値の比較規則（両側欠損は合格、片側のみ欠損は不合格）を定義。avg_frame_rate と bit_rate は、既に完全一致または許容誤差で検証済みの量からの決定論的導出であることを理由に検証項目から除外。出力ファイルサイズの ±5% ガイドラインは、moov サイズがサンプルテーブル再構成により正当に変動し得る一方で構造的乖離はトラックごとのペイロード検査で既に厳密に検出されることを理由に、output_size > 0 の規則に置き換え。faststart の配置検査は faststart 指定時に限らず両モードで行うことを明記。実装の変更は不要であり、本仕様は verify() が既に実装している規則を記述したものである。
