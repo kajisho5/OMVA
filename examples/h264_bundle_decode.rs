@@ -25,25 +25,7 @@
 
 use std::io::Write;
 
-#[path = "../src/h264.rs"]
-mod h264;
-
-pub struct PErr {
-    pub code: String,
-    pub category: String,
-    pub message: String,
-}
-pub type R<T> = Result<T, PErr>;
-
-pub fn corrupt(code: &str, msg: &str) -> PErr {
-    PErr { code: code.to_string(), category: "corrupt_file".to_string(), message: msg.to_string() }
-}
-pub fn unsupported(code: &str, msg: &str) -> PErr {
-    PErr { code: code.to_string(), category: "unsupported_format".to_string(), message: msg.to_string() }
-}
-pub fn io_err(code: &str, msg: &str) -> PErr {
-    PErr { code: code.to_string(), category: "io_error".to_string(), message: msg.to_string() }
-}
+use omva::h264;
 
 struct Cursor<'a> {
     data: &'a [u8],
