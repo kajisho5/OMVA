@@ -3,11 +3,11 @@
 //! specification, §3 and §4. A file gives the same model whether its samples
 //! are described in the sample tables or in movie fragments.
 
+use crate::input::{Input, Source};
+use crate::mpeg_audio;
 use crate::presentation::{read_edit_list, Edit, NORMAL_RATE};
-use crate::sample_entry::{read_audio_entry, read_esds};
+use crate::sample_entry::{self, Description};
 use crate::{corrupt, parse_boxes_full, unsupported, BoxFull, PErr, R};
-use std::fs::File;
-use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::ops::Range;
 
 /// The boxes with which a file of this format can begin.
@@ -689,7 +689,7 @@ pub struct Group {
 
 /// An opened file and the model of its content.
 pub struct Movie {
-    file: File,
+    input: Input,
     pub len: u64,
     /// The boxes of the top level, in the order of the file.
     pub boxes: Vec<FileBox>,
@@ -715,7 +715,7 @@ pub struct Track {
     pub handler: [u8; 4],
     /// `video`, `audio`, `subtitle` or `data`.
     pub kind: &'static str,
-    /// The codec of the first sample entry.
+    /// What the first sample entry states.
     pub codec: String,
     pub width: Option<u32>,
     pub height: Option<u32>,
@@ -725,6 +725,9 @@ pub struct Track {
     /// The entries of the edit list. `None` if the track has none.
     pub edits: Option<Vec<Edit>>,
     pub samples: Samples,
+    /// Whether the tables of the file count the frames of sound, while each
+    /// sample here is a packet of several frames.
+    pub counts_frames: bool,
     pub groups: Vec<Group>,
     pub stsd_version: u8,
     /// The sample entries: their type and position in [`Movie::moov`].
@@ -746,28 +749,16 @@ struct Defaults {
     flags: Option<u32>,
 }
 
-fn file_error(e: std::io::Error, path: &str) -> PErr {
-    match e.kind() {
-        ErrorKind::NotFound => PErr::new("io_error", "file_not_found", format!("file not found: {path}")),
-        _ => PErr::new("io_error", "io_error", format!("io error: {e}")),
-    }
-}
-
-fn read_at(mut file: &File, at: u64, into: &mut [u8]) -> R<()> {
-    file.seek(SeekFrom::Start(at))
-        .and_then(|_| file.read_exact(into))
-        .map_err(|e| PErr::new("io_error", "io_error", format!("io error: {e}")))
-}
-
 /// The type of the box at `at`, the length of its header, and its size as
 /// stated. A size of 0 stands for the rest of the file.
-fn box_header(file: &File, at: u64, len: u64) -> R<([u8; 4], u64, u64)> {
+fn box_header<S: Source + ?Sized>(source: &S, at: u64) -> R<([u8; 4], u64, u64)> {
     let mut d = [0u8; 16];
-    let have = (len - at).min(16) as usize;
-    read_at(file, at, &mut d[..have])?;
+    let left = source.length() - at;
+    let have = left.min(16) as usize;
+    source.read_at(at, &mut d[..have])?;
     let typ = [d[4], d[5], d[6], d[7]];
     Ok(match u32_at(&d, 0) {
-        Some(0) => (typ, 8, len - at),
+        Some(0) => (typ, 8, left),
         Some(1) if have < 16 => return Err(corrupt("truncated", "the file ends inside the header of a box")),
         Some(1) => (typ, 16, u64_at(&d, 8).unwrap_or(0)),
         size => (typ, 8, size.unwrap_or(0) as u64),
@@ -775,13 +766,13 @@ fn box_header(file: &File, at: u64, len: u64) -> R<([u8; 4], u64, u64)> {
 }
 
 /// Whether one of the first eight boxes has a type of this format.
-fn is_recognized(file: &File, len: u64) -> R<bool> {
-    let mut at = 0u64;
+pub fn is_recognized<S: Source + ?Sized>(source: &S) -> R<bool> {
+    let (len, mut at) = (source.length(), 0u64);
     for _ in 0..8 {
         if len - at < 8 {
             break;
         }
-        let (typ, header, size) = match box_header(file, at, len) {
+        let (typ, header, size) = match box_header(source, at) {
             Ok(b) => b,
             Err(e) if e.category == "io_error" => return Err(e),
             Err(_) => break,
@@ -797,13 +788,13 @@ fn is_recognized(file: &File, len: u64) -> R<bool> {
     Ok(false)
 }
 
-fn top_level(file: &File, len: u64) -> R<Vec<FileBox>> {
-    if !is_recognized(file, len)? {
+fn top_level(input: &Input) -> R<Vec<FileBox>> {
+    if !is_recognized(input)? {
         return Err(unsupported("unsupported_format", "unsupported or unrecognized media format"));
     }
-    let (mut boxes, mut at) = (Vec::new(), 0u64);
+    let (len, mut boxes, mut at) = (input.length(), Vec::new(), 0u64);
     while len - at >= 8 {
-        let (typ, header, size) = box_header(file, at, len)?;
+        let (typ, header, size) = box_header(input, at)?;
         if size < header {
             return Err(corrupt("invalid_header", "invalid box size"));
         }
@@ -824,21 +815,18 @@ fn kind(handler: &[u8; 4]) -> &'static str {
     }
 }
 
-fn codec(kind: &str, entry: &[u8; 4], object_type: Option<u8>) -> String {
-    let name = text(entry).trim().to_lowercase();
-    let known = match (kind, name.as_str()) {
-        ("video", "avc1") => "h264",
-        ("video", "hev1" | "hvc1") => "hevc",
-        ("video", "av01") => "av1",
-        ("video", "mp4v") => "mpeg4",
-        ("video", "vp09") => "vp9",
-        ("audio", "mp4a") if matches!(object_type, Some(0x69 | 0x6B)) => "mp3",
-        ("audio", "mp4a") => "aac",
-        ("audio", "ac-3") => "ac3",
-        ("audio", "ec-3") => "eac3",
-        _ => return name,
-    };
-    known.to_string()
+/// The nine numbers of a transformation matrix at `at`: a, b, u, c, d, v, x, y
+/// and w. The last column has 30 fractional bits, the others have 16.
+fn matrix(d: &[u8], at: usize) -> Option<[f64; 9]> {
+    let mut matrix = [0.0; 9];
+    for (i, value) in matrix.iter_mut().enumerate() {
+        *value = fixed(d, at + 4 * i, if i % 3 == 2 { 30 } else { 16 })?;
+    }
+    Some(matrix)
+}
+
+fn fixed(d: &[u8], at: usize, fractional_bits: u32) -> Option<f64> {
+    u32_at(d, at).map(|v| v as i32 as f64 / (1u64 << fractional_bits) as f64)
 }
 
 /// The timescale and the position behind it in `mvhd` and `mdhd`.
@@ -854,14 +842,14 @@ fn timescale(d: &[u8], b: &BoxFull) -> R<u32> {
 
 impl Movie {
     pub fn open(path: &str) -> R<Movie> {
-        let file = File::open(path).map_err(|e| file_error(e, path))?;
-        let len = file.metadata().map_err(|e| file_error(e, path))?.len();
-        let boxes = top_level(&file, len)?;
+        Movie::read_input(Input::open(path)?)
+    }
+
+    pub fn read_input(input: Input) -> R<Movie> {
+        let len = input.length();
+        let boxes = top_level(&input)?;
         let fragments = boxes.iter().filter(|b| &b.typ == b"moof");
-        let read = |b: &FileBox| {
-            let mut bytes = vec![0; (b.end - b.start) as usize];
-            read_at(&file, b.start, &mut bytes).map(|_| bytes)
-        };
+        let read = |b: &FileBox| input.bytes(b.start, (b.end - b.start) as usize);
 
         let mut found = boxes.iter().filter(|b| &b.typ == b"moov");
         let moov = match found.next() {
@@ -871,6 +859,9 @@ impl Movie {
                     "missing_required_box",
                     "the file is a media segment without its initialization segment (moov)",
                 ))
+            }
+            None if boxes.iter().any(|b| &b.typ == b"meta") => {
+                return Err(unsupported("unsupported_format", "the file contains still images (HEIF) and no movie"))
             }
             None => return Err(missing("moov")),
         };
@@ -914,7 +905,7 @@ impl Movie {
         ignored.dedup();
         let clock = Clock::new(tracks.iter().map(|t| t.timescale).chain([movie_timescale]));
         let mut movie = Movie {
-            file,
+            input,
             len,
             boxes,
             moov,
@@ -933,19 +924,42 @@ impl Movie {
             let first = |i| movie.timeline(i, clock).pieces.first().map(|p| p.start);
             movie.start = (0..movie.tracks.len()).filter_map(first).min().unwrap_or(0);
         }
+        for index in 0..movie.tracks.len() {
+            let stated = movie.describe(index, 0)?;
+            let track = &mut movie.tracks[index];
+            track.codec = stated.codec;
+            (track.width, track.height) = (stated.width, stated.height);
+            (track.sample_rate, track.channels) = (stated.sample_rate, stated.channels);
+        }
         Ok(movie)
+    }
+
+    /// What the sample entry `entry` of the track `index` states.
+    pub fn describe(&self, index: usize, entry: usize) -> R<Description> {
+        let track = &self.tracks[index];
+        let content = &self.moov[track.entries[entry].1.clone()];
+        let mut stated = sample_entry::describe(content, track.stsd_version, track.kind);
+        if stated.is_mpeg_audio {
+            // Only the frames state the layer. A sample is a frame.
+            let first = track.samples.chunks().iter().find(|chunk| chunk.entry as usize == entry);
+            let start = first.map_or(Ok(Vec::new()), |chunk| self.input.bytes(chunk.offset, 4))?;
+            if let Some(header) = mpeg_audio::Header::read(&start) {
+                stated.codec = header.codec().to_string();
+                stated.sample_rate = Some(header.sample_rate);
+                stated.channels = Some(header.channels as u32);
+            }
+        }
+        Ok(stated)
     }
 
     /// Read the bytes of the file from the position `at` on.
     pub fn read(&self, at: u64, into: &mut [u8]) -> R<()> {
-        read_at(&self.file, at, into)
+        self.input.read_at(at, into)
     }
 
     /// The bytes of a box of the top level, with its header.
     pub fn read_box(&self, b: &FileBox) -> R<Vec<u8>> {
-        let mut bytes = vec![0; (b.end - b.start) as usize];
-        self.read(b.start, &mut bytes)?;
-        Ok(bytes)
+        self.input.bytes(b.start, (b.end - b.start) as usize)
     }
 
     /// The major brand. `None` if the file has no `ftyp`.
@@ -995,17 +1009,22 @@ impl Movie {
     }
 
     /// How the track `index` is placed in the picture: the numbers a, b, u, c,
-    /// d, v, x, y and w of the matrix, the width and the height.
+    /// d, v, x, y and w of the matrix, the width and the height. The matrix is
+    /// that of the track, followed by that of the movie.
     pub fn display(&self, index: usize) -> Option<([f64; 9], f64, f64)> {
-        let d = body(&self.moov, find(&self.tracks[index].trak, b"tkhd")?);
-        let at = if *d.first()? == 1 { 52 } else { 40 };
-        let fixed = |i: usize, unit: f64| u32_at(d, at + 4 * i).map(|v| v as i32 as f64 / unit);
-        let mut matrix = [0.0; 9];
-        for (i, value) in matrix.iter_mut().enumerate() {
-            // The last column has 30 fractional bits, the others have 16.
-            *value = fixed(i, if i % 3 == 2 { 1073741824.0 } else { 65536.0 })?;
+        let content = |boxes, typ| find(boxes, typ).map(|b| body(&self.moov, b));
+        let is_long = |d: &[u8]| d.first() == Some(&1);
+        let tkhd = content(&self.tracks[index].trak, b"tkhd")?;
+        let at = if is_long(tkhd) { 52 } else { 40 };
+        let mut placed = matrix(tkhd, at)?;
+        if let Some(movie) = content(&self.children, b"mvhd").and_then(|d| matrix(d, if is_long(d) { 48 } else { 36 })) {
+            let track = placed;
+            for (i, value) in placed.iter_mut().enumerate() {
+                let (row, column) = (i / 3 * 3, i % 3);
+                *value = (0..3).map(|k| track[row + k] * movie[3 * k + column]).sum();
+            }
         }
-        Some((matrix, fixed(9, 65536.0)?, fixed(10, 65536.0)?))
+        Some((placed, fixed(tkhd, at + 36, 16)?, fixed(tkhd, at + 40, 16)?))
     }
 
     /// The timescales with which the file states times.
@@ -1050,13 +1069,6 @@ fn read_track(
     check_data_references(d, &minf, &entries)?;
     let kind = kind(&handler);
     let stsd_version = d[stsd.body_start];
-    let (first, at) = entries[0].clone();
-    let sound = kind == "audio";
-    let object_type = (sound && &first == b"mp4a")
-        .then(|| read_esds(d, stsd_version, at.start, at.end).object_type_indication)
-        .flatten();
-    let audio = sound.then(|| read_audio_entry(d, stsd_version, at.start, at.end)).flatten();
-    let picture = |offset| (kind == "video").then(|| u16_at(&d[at.clone()], offset)).flatten().map(u32::from);
 
     let edits = match find(&trak, b"edts") {
         Some(b) => match find(&inside(b)?, b"elst") {
@@ -1071,8 +1083,16 @@ fn read_track(
     }
 
     let mut samples = read_samples(d, &stbl, entries.len(), file_len)?;
-    if sound && samples.size.0.len() == 1 && samples.size.0[0].1 == 1 {
-        samples = with_frame_size(d, samples, &entries, stsd_version, file_len)?;
+    let mut counts_frames = false;
+    if kind == "audio" && stsd_version == 0 && matches!(samples.size.runs(), [(_, 1)]) {
+        let mut packets = entries.iter().map(|(typ, at)| packet(typ, &d[at.clone()]));
+        let first = packets.next().unwrap_or((1, 1));
+        if packets.any(|other| other != first) {
+            let message = "the sample entries of the track have different frame sizes";
+            return Err(unsupported("unsupported_format", message));
+        }
+        samples = in_packets(samples, first, file_len)?;
+        counts_frames = first.0 > 1;
     }
     let mut unused = Vec::new();
     let groups = read_groups(d, &stbl, samples.count, &mut unused)?;
@@ -1084,14 +1104,15 @@ fn read_track(
         id,
         handler,
         kind,
-        codec: codec(kind, &first, object_type),
-        width: picture(32),
-        height: picture(34),
-        sample_rate: audio.map(|a| a.1),
-        channels: audio.map(|a| a.0),
+        codec: String::new(),
+        width: None,
+        height: None,
+        sample_rate: None,
+        channels: None,
         timescale,
         edits,
         samples,
+        counts_frames,
         groups,
         stsd_version,
         entries,
@@ -1161,6 +1182,11 @@ fn read_samples(d: &[u8], stbl: &[BoxFull], entries: usize, file_len: u64) -> R<
     }
 
     let chunks = read_chunks(d, stbl, count, entries)?;
+    if count == 0 {
+        // Times of samples that do not exist. ffmpeg 9.1 leaves them in
+        // `stts` if all samples are in fragments.
+        return Ok(Samples::default());
+    }
     let table = |typ: &[u8; 4], width: usize| match find(stbl, typ) {
         Some(b) => rows(d, b, width).map(Some),
         None => Ok(None),
@@ -1169,8 +1195,7 @@ fn read_samples(d: &[u8], stbl: &[BoxFull], entries: usize, file_len: u64) -> R<
     let mut duration = Runs::default();
     match table(b"stts", 8)? {
         Some(rows) => rows.map(pair).for_each(|(count, value)| duration.push(count, value)),
-        None if count > 0 => return Err(missing("stts")),
-        None => {}
+        None => return Err(missing("stts")),
     }
     same(b"stts", duration.count())?;
 
@@ -1312,49 +1337,54 @@ fn read_chunks(d: &[u8], stbl: &[BoxFull], count: u64, entries: usize) -> R<Vec<
     Ok(chunks)
 }
 
-/// Old QuickTime files state a size of 1 for each frame of sound with a
-/// constant number of bytes. The real size follows from the sample entry.
-fn with_frame_size(
-    d: &[u8],
-    samples: Samples,
-    entries: &[([u8; 4], Range<usize>)],
-    stsd_version: u8,
-    file_len: u64,
-) -> R<Samples> {
-    let mut real = None;
-    for (typ, at) in entries {
-        let entry = &d[at.clone()];
-        let version = u16_at(entry, 16).filter(|_| stsd_version == 0);
-        let channels = u16_at(entry, 24).unwrap_or(0) as u32;
-        let (frames, bytes) = match (version, typ) {
-            // Version 1 states the frames per packet and the bytes per frame.
-            (Some(1), _) => (u32_at(entry, 36).unwrap_or(0), u32_at(entry, 44).unwrap_or(0)),
-            (Some(0), b"sowt" | b"twos" | b"raw " | b"NONE") => {
-                (1, channels * (u16_at(entry, 26).unwrap_or(0) as u32).div_ceil(8))
-            }
-            (Some(0), b"ulaw" | b"alaw") => (1, channels),
-            _ => (1, 1),
-        };
-        let size = match (frames, bytes) {
-            (0, _) | (_, 0) => 1,
-            (1, bytes) => bytes,
-            _ => {
-                return Err(unsupported(
-                    "unsupported_combination",
-                    &format!("the sizes of the samples of '{}' cannot be stated one by one", text(typ)),
-                ))
-            }
-        };
-        if *real.get_or_insert(size) != size {
-            return Err(unsupported(
-                "unsupported_combination",
-                "the sample entries of the track have different frame sizes",
-            ));
+/// How an entry of old QuickTime files stores sound with a constant number of
+/// bytes: how many frames form a packet, and the length of the packet.
+fn packet(typ: &[u8; 4], entry: &[u8]) -> (u32, u32) {
+    let channels = u16_at(entry, 24).unwrap_or(0) as u32;
+    let stated = match (u16_at(entry, 16), typ) {
+        (Some(1), _) => (u32_at(entry, 36).unwrap_or(0), u32_at(entry, 44).unwrap_or(0)),
+        (Some(0), b"sowt" | b"twos" | b"raw " | b"NONE") => {
+            (1, channels * (u16_at(entry, 26).unwrap_or(0) as u32).div_ceil(8))
         }
+        (Some(0), b"ulaw" | b"alaw") => (1, channels),
+        _ => (1, 1),
+    };
+    match stated {
+        (0, _) | (_, 0) => (1, 1),
+        stated => stated,
     }
-    let mut size = Runs::default();
-    size.push(samples.count as u32, real.unwrap_or(1));
-    check_extents(Samples { size, ..samples }, file_len)
+}
+
+/// The samples of a track that counts its frames of sound, each with the size
+/// 1. Packets of `bytes` bytes, which hold `frames` frames, take their place.
+/// The last one can be used in part.
+fn in_packets(samples: Samples, (frames, bytes): (u32, u32), file_len: u64) -> R<Samples> {
+    let each = match samples.duration.runs() {
+        &[(_, each)] => each.checked_mul(frames).map(|_| each),
+        _ => None,
+    };
+    let Some(each) = each.filter(|_| samples.shift.runs().len() == 1 && samples.sync.runs().len() == 1) else {
+        return Err(invalid("frames of sound with the size 1 have different durations".to_string()));
+    };
+    let mut packets = Samples { length: samples.length, ..Samples::default() };
+    for (i, &chunk) in samples.chunks.iter().enumerate() {
+        let end = samples.chunks.get(i + 1).map_or(samples.count, |next| next.first);
+        let held = (end - chunk.first) as u32;
+        let (whole, rest) = (held / frames, held % frames);
+        if rest > 0 && end < samples.count {
+            return Err(invalid(format!("a chunk ends inside a packet of {frames} frames of sound")));
+        }
+        packets.chunks.push(Chunk { first: packets.count, ..chunk });
+        packets.duration.push(whole, each * frames);
+        packets.duration.push((rest > 0) as u32, each * rest);
+        packets.count += held.div_ceil(frames) as usize;
+    }
+    let count = packets.count as u32;
+    packets.size.push(count, bytes);
+    packets.shift.push(count, samples.shift.runs()[0].1);
+    packets.sync.push(count, samples.sync.runs()[0].1);
+    packets.depends.push(count, 0);
+    check_extents(packets, file_len)
 }
 
 /// The assignments of all samples in the `sbgp` boxes of `boxes`, which

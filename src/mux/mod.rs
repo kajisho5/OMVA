@@ -106,6 +106,10 @@ pub fn check_input(movie: &Movie) -> R<()> {
         if track.entries.iter().any(|(typ, _)| matches!(typ, b"encv" | b"enca" | b"encs" | b"enct")) {
             return Err(unsupported("unsupported_combination", "the file is encrypted"));
         }
+        if track.counts_frames {
+            let message = "the file counts the frames of sound and not the packets that contain them";
+            return Err(unsupported("unsupported_combination", message));
+        }
     }
     if movie.tracks.iter().all(|t| t.samples.count() == 0) {
         return Err(unsupported("no_samples", "the file describes tracks, but contains no samples"));

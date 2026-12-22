@@ -3,9 +3,9 @@
 | Item | Content |
 |---|---|
 | Document name | OMVA analyze Contract Specification |
-| Version | 0.1-draft (2026-12-07) |
+| Version | 0.2-draft (2026-12-23) |
 | Status | **Draft, unpublished**. The first implementation specification for "material map," a cross-cutting component that does not belong to any tier of overall design v0.3 §4 |
-| Reference implementation | analyze v1 of kajisho5/OMVA (Rust, zero external crates). The description in this specification is based on the design decisions at the time of drafting and the actual behavior of each referenced component specification (probe 0.2 / decode v1 / silence 0.1 / loudness 0.1) |
+| Reference implementation | analyze v1 of kajisho5/OMVA (Rust, zero external crates). The description in this specification is based on the design decisions at the time of drafting and the actual behavior of each referenced component specification (probe 0.3 / decode 0.3 / silence 0.2 / loudness 0.5) |
 | Primary standards and referenced specifications | ISO/IEC 14496-12 (ISO BMFF; structure of stss / stts / chpl), probe contract specification (definition of basic information), silence component specification (definition of silence intervals), loudness component specification (definition of loudness measurement), actual behavior of the decode component (quantization of AAC-LC / MP3 decoding and WAV export) |
 
 ## 1. Positioning of this specification
@@ -56,13 +56,13 @@ If any of the following applies, the implementation must treat it as a usage err
 - No external process must be launched. Decoding and measurement are all performed by the implementation's own code
 ## 3. Input and Format Determination
 
-- The accepted inputs are the three formats **ISO BMFF (MP4 / MOV / M4A, etc.), MP3, and WAV**
-- The procedure for format determination is identical to probe specification §3 (in the order WAV → ID3 → box scan → frame sync). An input that cannot be determined becomes an overall error of unsupported_format / unsupported_format
+- The accepted inputs are the three formats of the probe specification: **ISO BMFF (MP4 / MOV / M4A, etc.), MPEG audio (MP3, MP2, MP1), and WAV**. Below, "MP3" also stands for the other two layers of MPEG audio; their sound cannot be measured (§7.2)
+- The procedure for format determination is identical to probe specification §3. An input of another format becomes an overall error of unsupported_format / unsupported_format
 - For an input that has been successfully determined, the basic information (§4) is derived first. For an input whose basic information derivation becomes an overall error (no moov, corrupted box structure, etc.), that error becomes the overall error of analyze
 
 ## 4. Basic Information Section (info)
 
-- The `info` section of the report includes, in exactly the same structure, values, and notation, the `streams` and `format` defined in probe specification §5 (ISO BMFF) / §6 (MP3) / §7 (WAV). They are not redefined
+- The `info` section of the report includes, in exactly the same structure, values, and notation, the `streams` and `format` defined in probe specification §5 (ISO BMFF) / §6 (MPEG audio) / §7 (WAV). They are not redefined. In the reference implementation, the section is the result of the same code as probe
 - The field omission rules and the notation and rounding of numeric values (probe specification §8.4) also follow the probe specification
 - The `info` section is always output upon success. The section does not have a `status` (because, as stated in §3, if the basic information cannot be obtained it becomes an overall error)
 ## 5. Keyframe Map Section (keyframes)
@@ -138,8 +138,8 @@ The silence section (§8) and loudness section (§9) are computed against a comm
 
 ### 7.2 Sample Derivation by Format
 
-- **WAV**: Samples are read by the same rules that loudness / silence use to read from WAV. The accepted PCM formats are pcm_s16le / pcm_s24le / pcm_s32le / pcm_u8 (the range of codec_name that probe returns for WAV), and normalization is defined as: for signed n-bit integers, v = raw value / 2^(n-1); for pcm_u8, v = (raw value − 128) / 128. Float WAV and other formats are unmeasurable (§11)
-- **MP3**: Decoding identical to the MP3 decoder of the decode component (decode v2) is performed, obtaining the presentation sample sequence (after gapless correction)
+- **WAV**: Samples are read by the same rules that loudness / silence use to read from WAV. The accepted PCM formats are pcm_s16le / pcm_s24le / pcm_s32le / pcm_u8 (loudness specification §3.1), and normalization is defined as: for signed n-bit integers, v = raw value / 2^(n-1); for pcm_u8, v = (raw value − 128) / 128. Float WAV and other formats are unmeasurable (§11)
+- **MP3**: Decoding identical to the MP3 decoder of the decode component (decode v2) is performed, obtaining the presentation sample sequence (after gapless correction). It decodes Layer III only; for the other layers, it fails with unsupported_format (§11.2)
 - **ISO BMFF**: Only when the codec_name of the measurement target track is `aac`, decoding identical to the AAC-LC decoder of the decode component (decode v1) is performed, obtaining the presentation sample sequence (the part that the file presents, decode specification §5.3). Audio codecs other than aac are unmeasurable (§11, code: `unsupported_codec`)
 - **Quantization of decode results (important)**: The decode results of MP3 / AAC (sample values x in f32) must undergo, prior to measurement, the same quantization that the decode component applies when writing out to WAV. That is, for each sample: "clamp x to [−1.0, 1.0], multiply by 32767.0, round (f32 round, with 0.5 rounding away from zero) to form i16, and set v = i16 value / 32768.0." This makes analyze's measurement samples bit-for-bit identical to "the samples obtained when decode's output WAV is passed to silence / loudness"
 - The channel count and sample rate of the measurement samples are, for WAV, the declared values of fmt, and for decoding, the decoder's output values (for AAC, the values from AudioSpecificConfig; for MP3, the values from the frame header)
@@ -276,35 +276,36 @@ On failure, JSON in the same form as existing components is returned to standard
 {"error":{"code":"<コード>","category":"<カテゴリ>","message":"<人間向けの説明>"}}
 ```
 
-- What is included in the contract is **category, code, and exit code**. The wording of message is not included in the contract.
-- This section follows OMVA Error Taxonomy Registry 0.1 §6: it (1) lists the codes this specification references, together with their occurrence conditions in analyze, and (2) declares the codes this specification newly defines.
+- What is included in the contract is **category, code, and exit code**. The wording of message is not included in the contract. For the errors of the basic information, `details` follows as in the probe specification §9.
+- This section follows OMVA Error Taxonomy Registry 0.5 §6: it (1) lists the codes this specification references, together with their occurrence conditions in analyze, and (2) declares the codes this specification newly defines.
 
 ### 14.1 Referenced codes
 
-The only overall errors that analyze returns are the following. Each code is defined in OMVA Error Taxonomy Registry 0.1 at the section noted; the Condition column states its occurrence condition in analyze specifically.
+The only overall errors that analyze returns are the following. Each code is defined in OMVA Error Taxonomy Registry 0.5 at the section noted; the Condition column states its occurrence condition in analyze specifically.
 
 | category | code | Registry § | Condition |
 |---|---|---|---|
 | io_error | file_not_found | §4.1 | The specified path does not exist, and reading fails as "does not exist" |
-| io_error | io_error | §4.1 | Other read failures (including cases where a directory is specified, or where there is no permission) |
+| io_error | io_error | §4.1 | Other read failures (the path does not name a regular file, there is no permission, and others) |
 | io_error | output_exists | §4.1 | The output destination of --output already exists and --overwrite is not given |
 | io_error | output_is_input | §4.1 | The output destination of --output is identical to the input |
 | io_error | write_failed | §4.1 | Failure to write the report to --output, per the write procedure of §2.1 (writing or renaming the temporary file fails) |
-| unsupported_format | unsupported_format | §4.3 | In the determination procedure of §3, it does not correspond to any format |
+| unsupported_format | unsupported_format | §4.3 | In the determination procedure of §3, it does not correspond to one of the three formats, or it is an MP4/MOV file that is not read (probe specification §9) |
+| unsupported_format | external_media_data | §4.3 | The samples of a track lie in another file (probe specification §9) |
 | corrupt_file | （basic-information derivation's own code; §4.4） | §4.4 | When the derivation of basic information (§4) results in an overall error, that error (one of truncated / invalid_header / missing_required_box / no_audio_frames) is returned as-is |
 | verification_failed | mismatch | §4.6 | A mismatch in the cross-check of §12 |
 | verification_failed | probe_unavailable | §4.6 | The re-derivation performed by the cross-check of §12 — the verification means for this component — could not be executed (including when the write-back verification of §2.1 cannot be executed due to an I/O failure during read-back) |
 
 ### 14.2 Newly defined codes
 
-This specification defines no codes of its own. `decode_required`, formerly defined in this section, is deprecated under OMVA Error Taxonomy Registry 0.1 §5 (Decision D1) and must not be reused; its meaning is now carried by `decode_required` (§4.3 of the Registry).
+This specification defines no codes of its own. `decode_required`, formerly defined in this section, is deprecated under OMVA Error Taxonomy Registry 0.5 §5 (Decision D1) and must not be reused; its meaning is now carried by `decode_required` (§4.3 of the Registry).
 
 - Codes that appear only within a section (i.e., as the `code` of an unavailable section or track element) never become overall errors, and appear nowhere else in the report. The complete enumeration is:
   - keyframes track elements (§5.3): invalid_header / missing_required_box / truncated, per the §5.3 assignment table
   - chapters (§6.3): truncated
   - scenes (§10): decode_required
   - silence / loudness (§11.2): no_audio_track / unsupported_codec / unsupported_format, and — when decoding failed — the code of that failure, retained per §11.2
-- No other code may appear as the `code` of a section or track element. All of these codes are defined in OMVA Error Taxonomy Registry 0.1 (§4.3 for the unsupported_format family, §4.4 for the corrupt_file family). None of them becomes an overall error by appearing in a section; truncated can additionally appear as an overall error via §14.1.
+- No other code may appear as the `code` of a section or track element. All of these codes are defined in OMVA Error Taxonomy Registry 0.5 (§4.3 for the unsupported_format family, §4.4 for the corrupt_file family). None of them becomes an overall error by appearing in a section; truncated can additionally appear as an overall error via §14.1.
 
 ## 15. Advantages over ffmpeg
 
@@ -341,9 +342,11 @@ A declaration of Principle 6 (Overall Design §2.1-6). If one attempts to obtain
 6. 5.1ch support for the loudness section (inheriting the same constraints as loudness specification §9-2)
 7. Whether another chapter representation format (QuickTime chapters via a text track) should be read together with chpl. v0.1 targets only chpl
 8. Whether the keyframe map should also include frame type (I/P/B) and pixel/packet information such as size
+9. **Fragmented files.** Only the info section reads movie fragments. The other sections still have readers of their own that do not: for such a file, the keyframe map has a count of 0 and the audio is reported as empty, although info states its length. They move to the movie model next (movie-model-spec.md §12-1)
 
 ## Change History
 
+- 0.2-draft (2026-12-23): The info section and the decision on the format follow the probe specification 0.3 (§3, §4). The fields that are new there are therefore new here, and `width`, `height`, `codec_name`, `channels` and the lengths can differ from version 0.1 where that one was wrong. Files that probe refuses are refused with the same code and the same `details` (§14); `external_media_data` is new. Open question 9 states what the other sections do not read yet
 - 0.1-draft correction (2026-12-23): the AAC measurement follows version 0.3-draft of the decode specification. Joint stereo is decoded as ISO/IEC 14496-3 defines it (decode specification §5.2). Until now, the right channel of many stereo files was measured as silent or too quiet, so their loudness was reported too low. Samples after the end that the file states are no longer measured (decode specification §5.3), and an edit list that cannot be applied makes the section unmeasurable. §7.2 and the definition of `audio_sample_count` (§12) refer to that specification.
 - 0.1-draft correction (2026-12-09): added the §5.3 code assignment table (invalid_header / missing_required_box / truncated) for per-track unavailable in keyframes; replaced §14.2's final bullet with a complete enumeration of codes that may appear within a section (§5.3, §6.3, §10, §11.2); enumerated the exceptions to "omitted, never null" in §13.2 (loudness measurement fields and the silence section's segment peak_dbfs). The reference implementation already conformed to the §5.3 assignment and was not changed.
 - 0.1-draft correction (2026-12-08): clarified the scope of the byte-identical requirement in section 2.4, distinguishing container-derived sections (which follow probe's arithmetic rules and are fully covered) from measured sections (which are byte-identical only to the extent that quantized decode samples agree across implementations, decoder bit-identity not being guaranteed by the AAC/MP3 primary standards).

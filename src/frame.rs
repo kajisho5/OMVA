@@ -645,16 +645,7 @@ fn run() -> R<String> {
         return Err(invalid_arg("invalid_range", "negative time"));
     }
 
-    let input_data = match std::fs::read(&args.input) {
-        Ok(d) => d,
-        Err(e) => {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                return Err(io_err("file_not_found", "input file not found"));
-            } else {
-                return Err(io_err("io_error", "failed to read input"));
-            }
-        }
-    };
+    let input_data = omva::input::read_file(&args.input)?;
 
     let in_norm = normalize_path(&args.input);
     let out_norm = normalize_path(&args.output);

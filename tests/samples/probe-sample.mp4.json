@@ -8,7 +8,13 @@
       "height": 480,
       "avg_frame_rate": 30,
       "bit_rate": 52562,
-      "duration": 10.000000
+      "duration": 10.000000,
+      "start_time": 0.000000,
+      "display_width": 640,
+      "display_height": 480,
+      "rotation": 0,
+      "mirrored": false,
+      "sample_entries": 1
     },
     {
       "index": 1,
@@ -17,13 +23,17 @@
       "sample_rate": 44100,
       "channels": 1,
       "bit_rate": 96259,
-      "duration": 10.000000
+      "duration": 10.000000,
+      "start_time": 0.000000,
+      "sample_entries": 1
     }
   ],
   "format": {
     "format_name": "mov,mp4,m4a,3gp,3g2,mj2",
     "duration": 10.000000,
     "size": 198589,
-    "bit_rate": 158871
+    "bit_rate": 158871,
+    "start_time": 0.000000,
+    "unrecognized_bytes": 0
   }
 }

@@ -145,6 +145,23 @@ fn durations_and_syncs(movie: &Movie) -> Vec<(u32, bool)> {
 }
 
 #[test]
+fn durations_of_no_samples_are_not_read() {
+    // ffmpeg 9.1 writes this for PCM in fragments of a QuickTime file.
+    let durations = full(b"stts", 0, 0, &words(&[1, 20480, 1]));
+    let track = TestTrack { more: durations, edits: Vec::new(), ..video(0) };
+    let mut start = initialization(&[track], &[[1, 512, 10, 0]]);
+    replace(&mut start, &full(b"stts", 0, 0, &[0; 4]), &boxed(b"free", &[0; 8]));
+    assert_eq!(open(&start).unwrap().tracks[0].samples, Samples::default());
+    // Chunks of samples that are not there are a contradiction.
+    let chunk = [full(b"stsc", 0, 0, &words(&[1, 1, 1, 1])), full(b"stco", 0, 0, &words(&[1, 8]))].concat();
+    let track = TestTrack { more: chunk, edits: Vec::new(), ..video(0) };
+    let mut start = initialization(&[track], &[[1, 512, 10, 0]]);
+    replace(&mut start, &full(b"stsc", 0, 0, &[0; 4]), &boxed(b"free", &[0; 8]));
+    replace(&mut start, &full(b"stco", 0, 0, &[0; 4]), &boxed(b"free", &[0; 8]));
+    assert_eq!(code(open(&start)), "invalid_header");
+}
+
+#[test]
 fn a_run_overrides_the_fragment_and_that_overrides_the_movie() {
     let start = initialization(&[TestTrack { edits: Vec::new(), ..video(0) }], &[[1, 100, 10, 0x0101_0000]]);
     let with = |tfhd: (u32, &[u32]), trun: (u32, u32, &[u32])| {
@@ -294,6 +311,81 @@ fn quicktime_states_a_size_of_1_for_a_frame_of_sound() {
     assert_eq!(code(open(&file)), "truncated");
     put(&mut file, at + 8, mdat as u32);
     assert_eq!(open(&file).unwrap().tracks[0].samples.iter().map(|s| s.size).collect::<Vec<_>>(), [4; 4]);
+}
+
+/// A file whose sound is stored in packets of 6 frames and 8 bytes, with
+/// `chunks` that hold the given numbers of frames. The tables count frames.
+/// There is a sample entry for each of `per_packet`, which states that number
+/// of frames; the first one is used.
+fn packed(chunks: &[u32], per_packet: &[u32]) -> Vec<u8> {
+    let mut fields = vec![0; 44];
+    fields[7] = 1;
+    fields[9] = 1;
+    fields[17] = 2;
+    fields[19] = 16;
+    fields[24..26].copy_from_slice(&48000u16.to_be_bytes());
+    // Frames per packet, bytes per packet of one channel, bytes per frame of
+    // all channels, bytes per value.
+    let entry = |&frames: &u32| {
+        fields[28..].copy_from_slice(&words(&[frames, 4, 8, 2]));
+        boxed(b"ms\0\x11", &fields)
+    };
+    let entries: Vec<u8> = per_packet.iter().flat_map(entry).collect();
+    let count: u32 = chunks.iter().sum();
+    let start = ftyp().len() as u32 + 8;
+    let mut at = start;
+    let offsets: Vec<u32> = chunks.iter().map(|n| (at, at += n.div_ceil(6) * 8).0).collect();
+    let runs: Vec<u32> = chunks.iter().enumerate().flat_map(|(i, &n)| [i as u32 + 1, n, 1]).collect();
+    let table = |typ, rows: &[u32], width| full(typ, 0, 0, &[words(&[rows.len() as u32 / width]), words(rows)].concat());
+    let stsd = full(b"stsd", 0, 0, &[words(&[per_packet.len() as u32]), entries].concat());
+    let stsz = full(b"stsz", 0, 0, &words(&[1, count]));
+    let stbl = [stsd, table(b"stts", &[count, 1], 2), table(b"stsc", &runs, 3), stsz, table(b"stco", &offsets, 1)].concat();
+    // The other boxes are those of a track without samples.
+    let mut file = progressive(&[sound(0)]);
+    let old = inside(&file, b"stbl") - 8;
+    let grown = (stbl.len() + 8) as i64 - (file.len() - old) as i64;
+    for typ in [b"moov", b"trak", b"mdia", b"minf"] {
+        let at = inside(&file, typ) - 8;
+        let size = u32_at(&file, at).unwrap() as i64 + grown;
+        put(&mut file, at, size as u32);
+    }
+    file.truncate(old);
+    file.extend(boxed(b"stbl", &stbl));
+    // The media lies behind `ftyp`.
+    let media = vec![7; (at - start) as usize];
+    let empty = start as usize - 8;
+    [&file[..empty], &boxed(b"mdat", &media), &file[empty + 8..]].concat()
+}
+
+#[test]
+fn a_packet_of_sound_is_one_sample() {
+    // Three chunks. The last packet is used for 4 of its 6 frames.
+    let movie = open(&packed(&[12, 6, 10], &[6])).unwrap();
+    let samples = &movie.tracks[0].samples;
+    assert!(movie.tracks[0].counts_frames);
+    assert_eq!((samples.count(), samples.length(), samples.bytes(0..5)), (5, 28, 40));
+    assert_eq!(samples.durations().runs(), [(4, 6), (1, 4)]);
+    assert_eq!(samples.chunks().iter().map(|c| c.first).collect::<Vec<_>>(), [0, 2, 3]);
+    assert_eq!(movie.unreferenced_bytes(), 0);
+    // Only the last chunk can end inside a packet.
+    assert_eq!(code(open(&packed(&[12, 7, 9], &[6]))), "invalid_header");
+    // The entry states one frame per packet, so each frame is a sample.
+    let mut single = packed(&[12, 6], &[6]);
+    let at = inside(&single, b"ms\0\x11");
+    put(&mut single, at + 28, 1);
+    put(&mut single, at + 36, 1);
+    let movie = open(&single).unwrap();
+    assert_eq!((movie.tracks[0].samples.count(), movie.tracks[0].counts_frames), (18, false));
+    // A file that is too short for the packets.
+    put(&mut single, at + 28, 6);
+    put(&mut single, at + 36, 1 << 20);
+    assert_eq!(code(open(&single)), "truncated");
+    // Such samples are not copied.
+    let refused = crate::mux::check_input(&open(&packed(&[12], &[6])).unwrap()).unwrap_err();
+    assert_eq!(refused.code, "unsupported_combination");
+    // Entries for which the tables would mean different things.
+    assert!(open(&packed(&[12], &[6, 6])).is_ok());
+    assert_eq!(code(open(&packed(&[12], &[6, 5]))), "unsupported_format");
 }
 
 #[test]

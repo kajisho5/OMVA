@@ -193,6 +193,8 @@ def presented_part(tmp, src):
             ("inside the media", 44100, (10000, 5000), 5000, 15000),
             ("in milliseconds", 1000, (250, 1024), 1024, 1024 + 11025),
             ("without a duration", 44100, (0, 1024), 1024, n),
+            # More than the 0.05 s that the duration checks allow.
+            ("without a duration, late", 44100, (0, 9000), 9000, n),
             ("beyond the media", 44100, (n, 1024), 1024, n),
             ("less than one unit before the end", 1000, (almost, 1024), 1024, n)]:
         r, path = decode("edit_" + name.replace(" ", "_"), movie_timescale=scale, edit=edit)

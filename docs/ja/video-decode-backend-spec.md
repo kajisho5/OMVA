@@ -47,7 +47,7 @@
 |---|---|---|
 | backend_id | 文字列 | バックエンドを一意に識別する。小文字 ASCII 英数字とハイフン（`-`）のみからなる。例: `omva-cpu-h264`、`videotoolbox` |
 | kind | 列挙 | `cpu`（自前実装の CPU 復号）/ `os`（OS 基盤への委譲）/ `hw`（ハードウェア復号）のいずれか |
-| codec | 文字列 | 対応コーデック名。probe 契約仕様 §5.5 の codec_name 対応と同一の語彙を使う。本版で定義するのは `h264` のみ |
+| codec | 文字列 | 対応コーデック名。probe 契約仕様 §5.6 の codec_name 対応と同一の語彙を使う。本版で定義するのは `h264` のみ |
 | profiles | 整数の列 | 対応する H.264 profile_idc の列（例: 66 = Baseline、77 = Main、100 = High） |
 | chroma_formats | 整数の列 | 対応する chroma_format_idc の列（0 = モノクロ、1 = 4:2:0、2 = 4:2:2、3 = 4:4:4） |
 | bit_depths | 整数の列 | 対応するビット深度の列。luma と chroma の両方に適用される（§7.3） |

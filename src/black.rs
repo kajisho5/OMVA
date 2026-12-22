@@ -6,10 +6,6 @@ use omva::{PErr, R};
 
 #[path = "usage.rs"] mod usage;
 
-fn io_err(code: &str, msg: &str) -> PErr {
-    PErr::new("io_error", code, msg)
-}
-
 fn json_escape(s: &str) -> String {
     let mut out = String::new();
     for c in s.chars() {
@@ -241,15 +237,7 @@ fn to_csv(path: &str, r: &Report) -> String {
 
 fn run(args: &Args) -> R<String> {
     args.params.validate()?;
-    let data = match std::fs::read(&args.input) {
-        Ok(d) => d,
-        Err(e) => {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                return Err(io_err("file_not_found", "input file not found"));
-            }
-            return Err(io_err("io_error", "failed to read input"));
-        }
-    };
+    let data = omva::input::read_file(&args.input)?;
     let report = detect(&data, &args.params)?;
     Ok(match args.format.as_str() {
         "xml" => to_xml(&args.input, &report),

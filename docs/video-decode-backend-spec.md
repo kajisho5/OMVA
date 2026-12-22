@@ -43,7 +43,7 @@ A backend must declare the following items for each codec. The declaration must 
 |---|---|---|
 | backend_id | String | Uniquely identifies the backend. Consists only of lowercase ASCII alphanumerics and hyphens (`-`). Example: `omva-cpu-h264`, `videotoolbox` |
 | kind | Enumeration | One of `cpu` (in-house CPU decoding implementation) / `os` (delegation to an OS platform) / `hw` (hardware decoding) |
-| codec | String | Name of the supported codec. Uses the same vocabulary as the codec_name mapping in probe contract specification §5.5. Only `h264` is defined in this version |
+| codec | String | Name of the supported codec. Uses the same vocabulary as the codec_name mapping in probe contract specification §5.6. Only `h264` is defined in this version |
 | profiles | Sequence of integers | Sequence of supported H.264 profile_idc values (e.g., 66 = Baseline, 77 = Main, 100 = High) |
 | chroma_formats | Sequence of integers | Sequence of supported chroma_format_idc values (0 = monochrome, 1 = 4:2:0, 2 = 4:2:2, 3 = 4:4:4) |
 | bit_depths | Sequence of integers | Sequence of supported bit depths. Applies to both luma and chroma (§7.3) |
