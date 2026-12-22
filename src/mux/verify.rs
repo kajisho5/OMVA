@@ -1,0 +1,623 @@
+//! The exit verification: the written file is opened like any other file and
+//! compared with the inputs. From the writer it takes only the digests of the
+//! samples that were copied and the names of the boxes that were left out.
+
+use super::boxes::{contents, file_type, is_layout, is_quicktime, is_sample_table, Header};
+use super::{entries, is_fine, length, read_samples, Digest, Names, Part, Plan, Stream, Written};
+use crate::movie::{body, find, name, text, u32_at, Clock, Movie, Runs, Shown, Timeline, Track};
+use crate::presentation::{Edit, NORMAL_RATE};
+use crate::{json_escape, BoxFull, PErr, R};
+use std::collections::{HashMap, HashSet};
+
+/// Durations can differ by this many seconds.
+const TOLERANCE: f64 = 0.05;
+
+/// One comparison of the written file with what it was to contain.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Check {
+    pub name: String,
+    pub expected: String,
+    pub actual: String,
+    pub ok: bool,
+}
+
+struct Checks {
+    names: Names,
+    list: Vec<Check>,
+}
+
+impl Checks {
+    fn same(&mut self, name: String, expected: impl ToString, actual: impl ToString) {
+        let (expected, actual) = (expected.to_string(), actual.to_string());
+        let ok = expected == actual;
+        self.list.push(Check { name, expected, actual, ok });
+    }
+
+    fn close(&mut self, name: String, expected: f64, actual: f64) {
+        let ok = (expected - actual).abs() <= TOLERANCE;
+        self.list.push(Check { name, expected: format!("{expected:.6}"), actual: format!("{actual:.6}"), ok });
+    }
+
+    /// The name of a check of one track.
+    fn name(&self, track: usize, what: &str) -> String {
+        match self.names {
+            Names::Indexed => format!("stream[{track}].{what}"),
+            // What concerns the samples is named after the track.
+            Names::Numbered => match what {
+                "samples" => format!("track{track}.sample_count"),
+                "payload_digest" | "sample_table" | "presentation" | "sample_entries" => {
+                    format!("track{track}.{what}")
+                }
+                _ => format!("stream{track}.{what}"),
+            },
+        }
+    }
+}
+
+fn mismatch(message: String) -> PErr {
+    PErr::new("verification_failed", "mismatch", message)
+}
+
+/// Compare the file at `path`, of which `size` bytes were written, with the
+/// inputs of `plan`. `digests` are those of the copied samples of each track,
+/// `dropped` the paths of the boxes of the first input that were left out.
+pub(super) fn verify(plan: &Plan, path: &str, size: u64, digests: &[String], dropped: &[String]) -> R<Written> {
+    // The inputs were read before, so what cannot be read is the output.
+    compare(plan, path, size, digests, dropped).map_err(|e| match e.category.as_str() {
+        "io_error" | "verification_failed" => e,
+        _ => mismatch(format!("the written file cannot be read: {}", e.message)),
+    })
+}
+
+fn compare(plan: &Plan, path: &str, size: u64, digests: &[String], dropped: &[String]) -> R<Written> {
+    let output = Movie::open(path)?;
+    let clock = Clock::new(plan.inputs.iter().chain([&output]).flat_map(|m| m.timescales()));
+    let mut checks = Checks { names: plan.names, list: Vec::new() };
+
+    checks.same("stream_count".to_string(), plan.tracks.len(), output.tracks.len());
+    let mut streams = Vec::new();
+    let mut end = 0;
+    for (index, track) in output.tracks.iter().enumerate().take(plan.tracks.len()) {
+        let line = output.timeline(index, clock);
+        end = end.max(check_track(plan, &output, index, &line, &digests[index], &mut checks)?);
+        streams.push(Stream {
+            codec: track.codec.clone(),
+            kind: track.kind,
+            samples: track.samples.count(),
+            duration: clock.seconds(line.played()),
+        });
+    }
+    checks.close("format.duration".to_string(), clock.seconds(end), clock.seconds(length(&output, clock)));
+
+    let (expected, actual) = header_durations(&output, clock)?;
+    checks.same("header_durations".to_string(), expected, actual);
+    let (expected, actual) = box_versions(plan, &output)?;
+    checks.same("box_versions".to_string(), expected, actual);
+    let negative = output.tracks.iter().any(|t| t.samples.shifts().runs().iter().any(|r| r.1 < 0));
+    let written = output.boxes.iter().find(|b| &b.typ == b"ftyp").map(|b| output.read_box(b)).transpose()?;
+    let written = written.unwrap_or_default();
+    checks.same("file_type".to_string(), brands(&file_type(plan, negative)?), brands(&written));
+    let boxes = compare_boxes(plan, &output, dropped)?;
+    checks.same("carried_boxes".to_string(), boxes.expected, boxes.actual);
+
+    let copied = plan.tracks.iter().flatten().map(|p| plan.source(p).samples.bytes(p.samples.clone()));
+    checks.same("mdat_payload_size".to_string(), copied.sum::<u64>(), output.media_bytes());
+    let faststart = if plan.names == Names::Indexed { "output.faststart" } else { "faststart" };
+    checks.same(faststart.to_string(), plan.faststart, output.faststart());
+    checks.same("output_size".to_string(), size, output.len);
+
+    let failed: Vec<&Check> = checks.list.iter().filter(|c| !c.ok).collect();
+    if !failed.is_empty() {
+        let names: Vec<&str> = failed.iter().map(|c| c.name.as_str()).collect();
+        let details = failed.iter().map(|c| {
+            let [name, expected, actual] = [&c.name, &c.expected, &c.actual].map(|s| json_escape(s));
+            format!("{{\"name\":\"{name}\",\"expected\":\"{expected}\",\"actual\":\"{actual}\"}}")
+        });
+        return Err(PErr {
+            details: Some(format!("{{\"failed_checks\":[{}]}}", details.collect::<Vec<_>>().join(","))),
+            ..mismatch(format!("verification checks failed: {}", names.join(", ")))
+        });
+    }
+    Ok(Written { size, streams, checks: checks.list, not_carried_over: boxes.missing })
+}
+
+// ===================== Tracks =====================
+
+/// Check the track `index`. Returns when it is to end.
+fn check_track(
+    plan: &Plan,
+    output: &Movie,
+    index: usize,
+    line: &Timeline,
+    digest: &str,
+    checks: &mut Checks,
+) -> R<i128> {
+    let parts = &plan.tracks[index];
+    let source = plan.source(&parts[0]);
+    let track = &output.tracks[index];
+    let optional = |value: Option<u32>| value.map(|v| v.to_string()).unwrap_or_default();
+    checks.same(checks.name(index, "codec_type"), source.kind, track.kind);
+    checks.same(checks.name(index, "codec_name"), &source.codec, &track.codec);
+    if source.kind == "video" {
+        checks.same(checks.name(index, "width"), optional(source.width), optional(track.width));
+        checks.same(checks.name(index, "height"), optional(source.height), optional(track.height));
+    }
+    if source.kind == "audio" {
+        checks.same(checks.name(index, "sample_rate"), optional(source.sample_rate), optional(track.sample_rate));
+        checks.same(checks.name(index, "channels"), optional(source.channels), optional(track.channels));
+    }
+
+    let count: usize = parts.iter().map(|p| p.samples.len()).sum();
+    checks.same(checks.name(index, "samples"), count, track.samples.count());
+    let mut read = Digest::new();
+    read_samples(output, track.samples.iter(), &mut read, |_, _| (), |_| Ok(()))?;
+    checks.same(checks.name(index, "payload_digest"), digest, read.finish());
+    let (expected, actual) = compare_samples(plan, parts, track);
+    checks.same(checks.name(index, "sample_table"), expected, actual);
+
+    let played = compare_presentation(plan, parts, output, index, line);
+    checks.same(checks.name(index, "presentation"), played.expected, played.actual);
+    let (expected, actual) = (line.clock().seconds(played.duration), line.clock().seconds(line.played()));
+    checks.close(checks.name(index, "duration"), expected, actual);
+
+    let digest = |bytes: &[u8]| {
+        let mut digest = Digest::new();
+        digest.update(bytes);
+        digest.finish()
+    };
+    let actual = match entries::fits(plan, parts, (output, index)) {
+        true => digest(entries::stated(output, index)),
+        false => "sample entries that do not fit an input".to_string(),
+    };
+    let expected = digest(&entries::merged(plan, parts, &track.samples));
+    checks.same(checks.name(index, "sample_entries"), expected, actual);
+    if let Some(first) = parts.iter().find(|p| !p.samples.is_empty()) {
+        if source.kind == "video" && plan.names == Names::Indexed {
+            let expected = plan.source(first).samples.sync_points().contains(first.samples.start);
+            let actual = track.samples.syncs().from(0).next().unwrap_or(false);
+            checks.same(checks.name(index, "starts_with_keyframe"), expected, actual);
+        }
+    }
+    Ok(played.end)
+}
+
+/// Compare what the tables state about each sample with the inputs. Returns
+/// the number of samples, and the number of those that are alike in front of
+/// the first difference, with its kind.
+fn compare_samples(plan: &Plan, parts: &[Part], track: &Track) -> (String, String) {
+    let written = &track.samples;
+    let numbers = written.entries();
+    // The writer can add a constant to all composition offsets.
+    let first = parts.iter().find(|p| !p.samples.is_empty());
+    let first = first.and_then(|p| plan.source(p).samples.shifts().from(p.samples.start).next());
+    let delay = match (written.shifts().from(0).next(), first) {
+        (Some(actual), Some(stated)) if !plan.is_verbatim() => (actual as i64 - stated as i64).max(0),
+        _ => 0,
+    };
+
+    let mut difference: Option<(usize, String)> = None;
+    let mut base = 0;
+    for part in parts {
+        let source = &plan.source(part).samples;
+        let (from, count) = (part.samples.start, part.samples.len());
+        let mut note = |at: Option<usize>, what: &str| {
+            if let Some(at) = at.map(|at| base + at) {
+                if difference.as_ref().map_or(true, |d| at < d.0) {
+                    difference = Some((at, what.to_string()));
+                }
+            }
+        };
+        note(written.sizes().difference(base, source.sizes(), from, count, |a, b| a == b), "size");
+        if let Some(last) = count.checked_sub(1) {
+            let (a, b) = (written.durations(), source.durations());
+            note(a.difference(base, b, from, last, |a, b| a == b), "duration");
+            // The last sample of a part can last longer than in the input.
+            let longer = |a, b| if plan.whole { a == b } else { a >= b };
+            note(a.difference(base + last, b, from + last, 1, longer).map(|_| last), "duration");
+        }
+        let shifted = |a: i32, b: i32| a as i64 - b as i64 == delay;
+        note(written.shifts().difference(base, source.shifts(), from, count, shifted), "composition offset");
+        note(written.syncs().difference(base, source.syncs(), from, count, |a, b| a == b), "sync flag");
+        let (a, b) = (written.dependencies(), source.dependencies());
+        note(a.difference(base, b, from, count, |a, b| a == b), "dependency");
+        note(numbers.difference(base, &source.entries(), from, count, |a, b| a == b), "sample entry");
+        for group in &track.groups {
+            let same = plan.source(part).groups.iter().find(|g| (g.typ, g.parameter) == (group.typ, group.parameter));
+            let mut none = Runs::default();
+            none.push(count as u32, 0);
+            let (stated, at) = same.map_or((&none, 0), |g| (&g.descriptions, from));
+            let at = group.descriptions.difference(base, stated, at, count, |a, b| a == b);
+            note(at, &format!("sample group {}", text(&group.typ)));
+        }
+        base += count;
+    }
+    let actual = match difference {
+        Some((at, what)) => format!("{at}, then a different {what}"),
+        None => written.count().to_string(),
+    };
+    (base.to_string(), actual)
+}
+
+struct Presentation {
+    expected: String,
+    actual: String,
+    /// For how long the track is to play something, and until when.
+    duration: i128,
+    end: i128,
+}
+
+/// Compare when each sample is shown. Returns the number of samples that are
+/// to be shown, and the number of those that are shown alike in front of the
+/// first difference, with its description.
+fn compare_presentation(plan: &Plan, parts: &[Part], output: &Movie, index: usize, line: &Timeline) -> Presentation {
+    let clock = line.clock();
+    let unit = |timescale: u32| -(-clock.rate).div_euclid(timescale as i128);
+    let timescale = plan.source(&parts[0]).timescale;
+    let (mut edge, mut inside, mut duration, mut base) = (0, 0, 0, 0);
+    let mut lines = Vec::new();
+    for part in parts {
+        let source = &plan.source(part).samples;
+        let time = |t| clock.convert(t, plan.clock);
+        let (from, to, shift) = (time(part.from), time(part.to), time(part.at) - time(part.from));
+        let mut input = plan.inputs[part.input].timeline(part.track, clock);
+        input.clip(from, to);
+        let mut stop = input.end();
+        // The last picture stays until the next part begins.
+        let last = source.extent(part.samples.clone()).map_or(0, |e| e.last);
+        let holds = |sample: usize| {
+            part.hold && source.range(sample..sample + 1).any(|s| s.composition() == last)
+        };
+        if input.last().map_or(false, |shown| holds(shown.sample)) {
+            stop = to;
+        }
+        for piece in &input.pieces {
+            if ![piece.start, piece.end].iter().all(|&t| clock.is_whole(t + shift, output.timescale)) {
+                edge = unit(output.timescale);
+            }
+            let follows = shift == 0 || !is_fine(timescale) || clock.is_whole(shift, timescale);
+            if !clock.is_whole(piece.media, timescale) || !follows {
+                inside = unit(timescale) / 2 + 1;
+            }
+        }
+        duration += input.played() + stop - input.end();
+        lines.push((input, stop, shift, base as i128 - part.samples.start as i128));
+        base += part.samples.len();
+    }
+    // The timeline does not contain at which speed the edits play the media.
+    let edits = output.tracks[index].edits.as_deref().unwrap_or_default();
+    let as_planned = match plan.is_verbatim() {
+        true => edits == plan.source(&parts[0]).edits.as_deref().unwrap_or_default(),
+        false => edits.iter().all(|e: &Edit| e.media_rate == NORMAL_RATE && e.media_time >= -1),
+    };
+    // Edits are written in units of the movie timescale, and begin at a unit
+    // of the media timescale.
+    let tolerance = if plan.is_verbatim() { 0 } else { edge + inside + clock.error() };
+
+    // The edit list does not contain a piece that begins and ends at the same
+    // unit.
+    let pieces = lines.iter().flat_map(|(input, stop, shift, _)| {
+        let until = input.end();
+        input.pieces.iter().map(move |p| (p.start + shift, if p.end == until { *stop } else { p.end } + shift))
+    });
+    let unit_at = |time| clock.units(time, output.timescale);
+    let rounded = !plan.is_verbatim() && output.tracks[index].edits.is_some();
+    let end = pieces.filter(|&(start, end)| !rounded || unit_at(start) < unit_at(end)).map(|p| p.1).max();
+    let end = end.unwrap_or(0);
+
+    let expected = lines.iter().flat_map(|(input, stop, shift, base)| {
+        let until = input.end();
+        input.shown().map(move |s| Shown {
+            sample: (s.sample as i128 + base) as usize,
+            start: s.start + shift,
+            end: if s.end == until { *stop } else { s.end } + shift,
+        })
+    });
+    let (mut expected, mut actual) = (joined(expected).peekable(), joined(line.shown()).peekable());
+    let mut count = 0;
+    let difference = loop {
+        let alike = |a: &Shown, b: &Shown| {
+            a.sample == b.sample && (a.start - b.start).abs() <= tolerance && (a.end - b.end).abs() <= tolerance
+        };
+        // At an edge that was rounded, a little of the next sample can be
+        // shown on one side only.
+        let brief = |s: &Shown, other: Option<&Shown>| {
+            let elsewhere = |o: &Shown| o.sample != s.sample || (o.start - s.start).abs() > tolerance;
+            s.end - s.start <= tolerance && other.map_or(true, elsewhere)
+        };
+        match (expected.peek(), actual.peek()) {
+            (None, None) => break None,
+            (Some(a), Some(b)) if alike(a, b) => {
+                expected.next();
+                actual.next();
+                count += 1;
+            }
+            (a, Some(b)) if brief(b, a) => {
+                actual.next();
+            }
+            (Some(a), b) if brief(a, b) => {
+                expected.next();
+                count += 1;
+            }
+            (a, b) => {
+                let describe = |s: Option<&Shown>| match s {
+                    Some(s) => format!(
+                        "sample {} from {:.6} to {:.6}",
+                        s.sample,
+                        clock.seconds(s.start),
+                        clock.seconds(s.end)
+                    ),
+                    None => "nothing".to_string(),
+                };
+                break Some(format!("{} instead of {}", describe(b), describe(a)));
+            }
+        }
+    };
+    let actual = match difference {
+        Some(difference) => format!("{count}, then {difference}"),
+        None if !as_planned => format!("{count}, with a different edit list"),
+        None => count.to_string(),
+    };
+    Presentation { expected: (count + expected.count()).to_string(), actual, duration, end }
+}
+
+/// Take pieces of the same sample that follow each other without a gap for
+/// one.
+fn joined(shown: impl Iterator<Item = Shown>) -> impl Iterator<Item = Shown> {
+    let mut shown = shown.peekable();
+    std::iter::from_fn(move || {
+        let mut one = shown.next()?;
+        while let Some(next) = shown.next_if(|n| n.sample == one.sample && n.start == one.end) {
+            one.end = next.end;
+        }
+        Some(one)
+    })
+}
+
+// ===================== Boxes =====================
+
+/// The durations that the headers of a file have to state according to its
+/// samples and edit lists, and those that they state.
+fn header_durations(movie: &Movie, clock: Clock) -> R<(String, String)> {
+    let stated = |boxes: &[BoxFull], typ| {
+        find(boxes, typ).map_or(Ok(0), |b| Header::read(&movie.moov, b).map(|h| h.duration))
+    };
+    let (mut expected, mut actual) = (Vec::new(), Vec::new());
+    let mut longest = 0;
+    for (index, track) in movie.tracks.iter().enumerate() {
+        let media = track.samples.length();
+        let edits = track.edits.as_deref().unwrap_or_default();
+        let sum: u64 = edits.iter().map(|e| e.segment_duration).sum();
+        let played = clock.units_up(movie.timeline(index, clock).end(), movie.timescale) as u64;
+        let length = match edits {
+            [] => clock.units(clock.ticks(media, track.timescale), movie.timescale) as u64,
+            _ if edits.iter().any(|e| e.segment_duration == 0) => sum.max(played),
+            _ => sum,
+        };
+        longest = longest.max(length);
+        expected.push(format!("tkhd {length} mdhd {media}"));
+        actual.push(format!("tkhd {} mdhd {}", stated(&track.trak, b"tkhd")?, stated(&track.mdia, b"mdhd")?));
+    }
+    expected.insert(0, format!("mvhd {longest}"));
+    actual.insert(0, format!("mvhd {}", stated(&movie.children, b"mvhd")?));
+    Ok((expected.join(", "), actual.join(", ")))
+}
+
+/// Compare the versions that the boxes with samples and times need for their
+/// content with those that they state, and with the flags of the tables. This
+/// reader takes what it knows from any version, others do not. Returns the
+/// number of boxes, and the number of those that are right in front of the
+/// first other one.
+fn box_versions(plan: &Plan, output: &Movie) -> R<(String, String)> {
+    let d = &output.moov;
+    let (mut expected, mut actual) = (Vec::new(), Vec::new());
+    let mut header = |boxes: &[BoxFull], typ| {
+        let Some(b) = find(boxes, typ) else { return Ok(()) };
+        let header = Header::read(d, b)?;
+        let wide = [header.created, header.modified, header.duration].iter().any(|&t| t > u32::MAX as u64);
+        expected.push(format!("{} {}", text(typ), wide as u8));
+        actual.push(format!("{} {}", text(typ), body(d, b)[0]));
+        R::Ok(())
+    };
+    header(&output.children, b"mvhd")?;
+    for track in &output.tracks {
+        header(&track.trak, b"tkhd")?;
+        header(&track.mdia, b"mdhd")?;
+    }
+    let quicktime = is_quicktime(output)?;
+    for (parts, track) in plan.tracks.iter().zip(&output.tracks) {
+        let version = |d: &[u8], b: &BoxFull| u32_at(body(d, b), 0).map_or(u32::MAX, |v| v.rotate_left(8));
+        let elst = |movie: &Movie, track: &Track| {
+            let edts = find(&track.trak, b"edts").and_then(|b| contents(&movie.moov, b)).unwrap_or_default();
+            find(&edts, b"elst").map(|b| version(&movie.moov, b))
+        };
+        if let Some(stated) = elst(output, track) {
+            let long = |e: &Edit| e.segment_duration > u32::MAX as u64 || e.media_time > i32::MAX as i64;
+            let needed = match plan.is_verbatim() {
+                true => elst(&plan.inputs[parts[0].input], plan.source(&parts[0])).unwrap_or(u32::MAX),
+                false => track.edits.iter().flatten().any(long) as u32,
+            };
+            expected.push(format!("elst {needed}"));
+            actual.push(format!("elst {stated}"));
+        }
+        let samples = &track.samples;
+        let shifts = samples.shifts().runs();
+        let negative = shifts.iter().any(|r| r.1 < 0) && !quicktime;
+        let tables = [
+            Some(("stts", 0)),
+            Some(("ctts", negative as u32)).filter(|_| shifts.iter().any(|r| r.1 != 0)),
+            Some(("stss", 0)).filter(|_| samples.syncs().runs().iter().any(|r| !r.1)),
+            Some(("sdtp", 0)).filter(|_| samples.dependencies().runs().iter().any(|r| r.1 != 0)),
+            Some(("stsz", 0)),
+            Some(("stsc", 0)),
+            Some((if output.len > u32::MAX as u64 { "co64" } else { "stco" }, 0)),
+        ];
+        expected.extend(tables.into_iter().flatten().map(|(typ, version)| format!("{typ} {version}")));
+        let stated = track.stbl.iter().filter(|b| is_sample_table(&b.typ) && &b.typ != b"stsd");
+        actual.extend(stated.map(|b| format!("{} {}", text(&b.typ), version(d, b))));
+        if !plan.is_verbatim() {
+            for (group, b) in track.groups.iter().zip(track.stbl.iter().filter(|b| &b.typ == b"sbgp")) {
+                expected.push(format!("sbgp {}", group.parameter.is_some() as u32));
+                actual.push(format!("sbgp {}", version(d, b)));
+            }
+        }
+    }
+    let right = expected.iter().zip(&actual).take_while(|(a, b)| a == b).count();
+    let describe = |list: &[String]| list.get(right).cloned().unwrap_or("nothing".to_string());
+    let stated = match right == expected.len().max(actual.len()) {
+        true => right.to_string(),
+        false => format!("{right}, then {} instead of {}", describe(&actual), describe(&expected)),
+    };
+    Ok((expected.len().to_string(), stated))
+}
+
+/// The major brand, version and compatible brands of an `ftyp` box.
+fn brands(ftyp: &[u8]) -> String {
+    let field = |(i, field): (usize, &[u8])| match (i, <[u8; 4]>::try_from(field)) {
+        (1, Ok(version)) => u32::from_be_bytes(version).to_string(),
+        (_, Ok(brand)) => text(&brand),
+        _ => String::new(),
+    };
+    ftyp.get(8..).unwrap_or_default().chunks(4).enumerate().map(field).collect::<Vec<_>>().join(" ")
+}
+
+struct Boxes {
+    expected: String,
+    actual: String,
+    /// The paths of the boxes of all inputs that the output does not have.
+    missing: Vec<String>,
+}
+
+/// Compare all boxes that state neither samples nor when they are played.
+/// Returns the number of those that the output takes over, and the number of
+/// those that it has unchanged, with the path of one that is not as declared.
+fn compare_boxes(plan: &Plan, output: &Movie, dropped: &[String]) -> R<Boxes> {
+    let numbered = |of_output| {
+        let number = move |(i, parts): (usize, &Vec<Part>)| {
+            (if of_output { i } else { parts[0].track }, parts[0].track)
+        };
+        plan.tracks.iter().enumerate().map(number).collect::<Vec<_>>()
+    };
+    let count = |boxes: Vec<(String, Vec<u8>)>| {
+        let mut counts = HashMap::new();
+        boxes.into_iter().for_each(|b| *counts.entry(b).or_insert(0) += 1);
+        counts
+    };
+    let several = plan.inputs.len() > 1;
+    let mut all = Vec::new();
+    // What the output has and the first input does not have.
+    let mut new = HashMap::new();
+    let (mut total, mut own) = (0, Vec::new());
+    for (number, input) in plan.inputs.iter().enumerate() {
+        let is_first = number == 0;
+        let mut found = count(list(plan, output, &numbered(true), is_first)?);
+        let mut missing = Vec::new();
+        for b in list(plan, input, &numbered(false), is_first)? {
+            total += is_first as usize;
+            new.remove(&b);
+            match found.get_mut(&b).filter(|left| **left > 0) {
+                Some(left) => *left -= 1,
+                None => missing.push(b.0),
+            }
+        }
+        if is_first {
+            own = missing.clone();
+            new = found;
+            new.retain(|_, left| *left > 0);
+        }
+        let used = |track: Option<usize>| track.map_or(true, |t| plan.tracks.iter().any(|p| p[0].track == t));
+        // Sample groups are copied as they are, `sdtp` is always written anew.
+        let lost = |path: &str| !plan.is_verbatim() || path.ends_with("/sdtp");
+        missing.extend(input.ignored.iter().filter(|i| used(i.0) && lost(&i.1)).map(|i| i.1.clone()));
+        let prefix = if several { format!("input[{number}]/") } else { String::new() };
+        all.extend(missing.into_iter().map(|path| prefix.clone() + &path));
+    }
+    let mut known = HashSet::new();
+    all.retain(|path| known.insert(path.clone()));
+
+    // Exactly the declared boxes must be missing.
+    let taken_over = total - own.len();
+    let mut declared = dropped.to_vec();
+    own.sort();
+    declared.sort();
+    let odd = own.iter().filter(|path| declared.binary_search(path).is_err());
+    let odd = odd.chain(declared.iter().filter(|path| own.binary_search(path).is_err()));
+    let actual = match odd.chain(new.keys().map(|b| &b.0)).min() {
+        Some(path) => format!("{taken_over}, and {path} is not as in the input"),
+        None => taken_over.to_string(),
+    };
+    Ok(Boxes { expected: total.saturating_sub(declared.len()).to_string(), actual, missing: all })
+}
+
+/// The paths and contents of all boxes that state neither samples nor when
+/// they are played. `tracks` are the numbers of the tracks in the file, and
+/// those that their paths state. `all` is false for a file from which the
+/// output takes samples only: then what tells recordings apart is left out.
+fn list(plan: &Plan, movie: &Movie, tracks: &[(usize, usize)], all: bool) -> R<Vec<(String, Vec<u8>)>> {
+    let mut found = Vec::new();
+    for b in movie.boxes.iter().filter(|b| !is_layout(&b.typ)) {
+        // Other types are never carried over.
+        if !matches!(&b.typ, b"uuid" | b"meta") {
+            found.push((text(&b.typ), Vec::new()));
+            continue;
+        }
+        let bytes = movie.read_box(b)?;
+        let at = BoxFull { typ: b.typ, hdr_start: 0, body_start: (b.body - b.start) as usize, end: bytes.len() };
+        found.push((name(&bytes, &at), body(&bytes, &at).to_vec()));
+    }
+    for b in movie.children.iter().filter(|b| &b.typ != b"trak") {
+        visit(plan, &movie.moov, b, "moov", all, &mut found)?;
+    }
+    for &(index, number) in tracks.iter().filter(|t| t.0 < movie.tracks.len()) {
+        let track = &movie.tracks[index];
+        let path = format!("moov/trak[{number}]");
+        for b in &track.trak {
+            visit(plan, &movie.moov, b, &path, all, &mut found)?;
+        }
+        if !plan.is_verbatim() {
+            let assignment = |typ| (format!("{path}/mdia/minf/stbl/sbgp({})", text(typ)), Vec::new());
+            found.extend(track.groups.iter().map(|g| assignment(&g.typ)));
+        }
+    }
+    Ok(found)
+}
+
+fn visit(plan: &Plan, d: &[u8], b: &BoxFull, path: &str, all: bool, found: &mut Vec<(String, Vec<u8>)>) -> R<()> {
+    // The box around `b`, without the number of the track.
+    let (front, rest) = path.split_once('[').unwrap_or((path, ""));
+    let around = front.to_string() + rest.split_once(']').map_or("", |r| r.1);
+    let is_table = is_sample_table(&b.typ) && around == "moov/trak/mdia/minf/stbl";
+    if is_layout(&b.typ) || is_table || (&b.typ == b"elst" && around == "moov/trak/edts") {
+        return Ok(());
+    }
+    let path = format!("{path}/{}", name(d, b));
+    // Elsewhere, boxes of these types have no meaning.
+    let content = match (&b.typ, around.as_str()) {
+        (b"udta" | b"tref", _)
+        | (b"mdia" | b"edts", "moov/trak")
+        | (b"minf", "moov/trak/mdia")
+        | (b"stbl", "moov/trak/mdia/minf") => {
+            if let Some(children) = contents(d, b) {
+                return children.iter().try_for_each(|child| visit(plan, d, child, &path, all, found));
+            }
+            body(d, b).to_vec()
+        }
+        (b"mvhd", "moov") | (b"tkhd", "moov/trak") | (b"mdhd", "moov/trak/mdia") => {
+            // Without the duration, and without the timescale of the movie.
+            let header = Header::read(d, b)?;
+            let is_movie = &b.typ == b"mvhd";
+            let flags = header.flags | if plan.sound && &b.typ == b"tkhd" { 3 } else { 0 };
+            let times = [header.created, header.modified].map(|t| if all { t } else { 0 });
+            let middle = if is_movie || (&b.typ == b"tkhd" && !all) { &[] } else { header.middle };
+            // The last field of `mvhd` is the number for a next track.
+            let rest = header.rest.len() - if is_movie && !all { 4.min(header.rest.len()) } else { 0 };
+            [&flags.to_be_bytes()[..], &times.map(u64::to_be_bytes).concat(), middle, &header.rest[..rest]].concat()
+        }
+        // Listed with the samples that they describe.
+        (b"sbgp", "moov/trak/mdia/minf/stbl") if !plan.is_verbatim() => return Ok(()),
+        // Computed anew.
+        (b"cslg", "moov/trak/mdia/minf/stbl") if !plan.is_verbatim() => Vec::new(),
+        _ => body(d, b).to_vec(),
+    };
+    found.push((path, content));
+    Ok(())
+}

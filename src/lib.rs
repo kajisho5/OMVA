@@ -9,6 +9,10 @@
 //!   the exit verification of any component.
 //! - [`h264`]: the video decoder backend, used by `measure::black` and by the
 //!   `frame` component.
+//! - [`movie`]: what an MP4 or MOV file contains, whether its samples are
+//!   described in the sample tables or in movie fragments.
+//! - [`mux`]: writing samples of such files into a new file, and checking the
+//!   written file against them, used by `remux`, `cut`, `extract` and `join`.
 //! - [`presentation`]: which samples of a decoded audio track an MP4 file
 //!   presents, used by `decode` and `analyze`.
 //! - [`sample_entry`]: what the sample entry of an audio track states, used by
@@ -20,8 +24,12 @@ use std::fmt::Write as _;
 
 pub mod h264;
 pub mod measure;
+pub mod movie;
+pub mod mux;
 pub mod presentation;
 pub mod sample_entry;
+#[cfg(test)]
+mod test_files;
 
 /// Structured, serializable error shared by all migrated binaries.
 ///

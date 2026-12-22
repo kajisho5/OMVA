@@ -10,7 +10,7 @@ use crate::{corrupt, ru32, ru64, unsupported, R};
 use std::ops::Range;
 
 /// The `media_rate` of a part that is played at normal speed (16.16 fixed point).
-const NORMAL_RATE: u32 = 0x0001_0000;
+pub(crate) const NORMAL_RATE: u32 = 0x0001_0000;
 
 /// One entry of an edit list (`elst`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

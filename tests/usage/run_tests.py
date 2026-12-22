@@ -89,18 +89,15 @@ def main():
     check("on-probe: no filename in lines", "sample.mp4" not in open(log).read())
 
     # 4. ON success (remux): value-taking flags recorded by name, values never.
-    # remux shells out to probe for its entry/exit checks; as in ffmpeg-skill
-    # ("a tool another tool runs writes its own line") each child probe writes
-    # its own line too, and remux's own line comes last.
+    # remux checks its input and output itself and starts no other component,
+    # so there is one line.
     log2 = os.path.join(tmp, "u2.jsonl")
     out_mp4 = os.path.join(tmp, "o.mp4")
     r = run("remux", [sample, "--output", out_mp4, "--format", "json"], {"OMVA_USAGE_LOG": log2})
     check("on-remux: exit 0", r.returncode == 0, r.stderr[:200])
     recs = read_lines(log2)
-    check("on-remux: child probe lines present", len(recs) >= 2 and all(x["tool"] in ("probe", "remux") for x in recs),
-          str([x["tool"] for x in recs]))
+    check("on-remux: 1 line, tool remux", [x["tool"] for x in recs] == ["remux"], str([x["tool"] for x in recs]))
     check_line("on-remux", recs[-1], tmp)
-    check("on-remux: own line last, tool remux", recs[-1]["tool"] == "remux")
     check("on-remux: flags", recs[-1]["flags"] == ["--format", "--output"], str(recs[-1]["flags"]))
     check("on-remux: output value absent", out_mp4 not in open(log2).read())
 
@@ -167,8 +164,7 @@ def main():
     check("not-regular: refusal line", "it is not a regular file" in r.stderr, r.stderr[:300])
     check("not-regular: exit 0", r.returncode == 0)
 
-    # 13. cut / extract / join smoke runs: each tool's own line is the last
-    # line of its run (child probe lines from entry/exit checks precede it)
+    # 13. cut / extract / join smoke runs: each writes one line
     td = os.path.join(ROOT, "tests")
     runs = [
         ("cut", [os.path.join(td, "cut", "cut-src.mp4"), "--start", "1", "--duration", "2",
