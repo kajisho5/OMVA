@@ -209,6 +209,28 @@ def presented_part(tmp, src):
                  "unsupported_edit_list", os.path.join(tmp, "double.wav"))
 
 
+def sample_entries(tmp):
+    """AAC in MP4 and in MOV. ffmpeg writes entries of version 1 into MOV, and
+    of version 2 for rates above 65535 Hz."""
+    for rate, version in ((48000, 1), (88200, 2), (96000, 2)):
+        src, ref = gen_fixture(
+            tmp, f"entry{rate}",
+            f"sine=frequency=1000:sample_rate={rate}:duration=1,volume=0.5", ["-aac_pns", "0"], 2)
+        compare(f"sine-{rate}-mp4", src, ref)
+        mov = os.path.join(tmp, f"entry{rate}.mov")
+        r = run(["ffmpeg", "-y", "-v", "error", "-i", src, "-c", "copy", mov])
+        assert r.returncode == 0, r.stderr
+        with open(mov, "rb") as f:
+            d = f.read()
+        entry = d.index(b"mp4a", d.index(b"stsd")) - 4
+        check(f"mov {rate}: entry of version {version}", d[entry + 16:entry + 18] == bytes([0, version]))
+        r = run([DEC, mov, "--output", mov + ".wav"])
+        check(f"mov {rate}: exit 0", r.returncode == 0, r.stderr.strip()[:200])
+        if r.returncode == 0:
+            with open(mov + ".wav", "rb") as f, open(src + ".ours.wav", "rb") as g:
+                check(f"mov {rate}: the same bytes as from mp4", f.read() == g.read())
+
+
 def expect_error(name, args, code, out_path):
     if out_path and os.path.exists(out_path):
         os.remove(out_path)
@@ -292,6 +314,9 @@ def main():
     # The presented part of a track.
     src, _ = gen_fixture(tmp, "edits", sine, ["-aac_pns", "0"], 1)
     presented_part(tmp, src)
+
+    # The sample entries of ISO and of QuickTime.
+    sample_entries(tmp)
 
     # Existing project fixtures.
     sample_mp4 = os.path.join(SAMPLES, "sample.mp4")

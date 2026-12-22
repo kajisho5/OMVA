@@ -1,6 +1,7 @@
 
 use std::env;
 use std::fs;
+use omva::sample_entry::{read_audio_entry, read_esds};
 use omva::{csv_escape, err_json, json_escape, load_media, parse_boxes, xml_escape, BoxRec, PErr, R};
 
 #[path = "usage.rs"]
@@ -481,31 +482,6 @@ fn parse_video_entry_dims(d: &[u8], es: usize, ee: usize) -> Option<(u32, u32)> 
     Some((w, h))
 }
 
-fn parse_audio_entry(d: &[u8], es: usize, ee: usize) -> Option<(u32, u32)> {
-    let version = ru16(d, es + 16).ok()?;
-    if version == 2 {
-        // QuickTime SoundDescriptionV2: Float64 sample rate at +42, u32 channels at +50.
-        if es + 54 > ee {
-            return None;
-        }
-        let bytes: [u8; 8] = d[es + 42..es + 50].try_into().ok()?;
-        let rate = f64::from_be_bytes(bytes);
-        if !(rate > 0.0) || rate > u32::MAX as f64 {
-            return None;
-        }
-        let ch = ru32(d, es + 50).ok()?;
-        Some((ch, rate as u32))
-    } else {
-        // Version 0/1 layout: u16 channels at +24, 16.16 fixed-point sample rate at +32.
-        if es + 36 > ee {
-            return None;
-        }
-        let ch = ru16(d, es + 24).ok()? as u32;
-        let sr = ru32(d, es + 32).ok()? >> 16;
-        Some((ch, sr))
-    }
-}
-
 fn parse_stts_total(d: &[u8], cs: usize, ce: usize) -> R<u64> {
     if cs + 8 > ce {
         return Err(corrupt("truncated", "stts truncated"));
@@ -596,54 +572,6 @@ fn parse_stsz_total(d: &[u8], cs: usize, ce: usize) -> R<u64> {
         pos += 4;
     }
     Ok(total)
-}
-
-fn find_subslice(h: &[u8], n: &[u8]) -> Option<usize> {
-    if n.len() > h.len() {
-        return None;
-    }
-    for i in 0..=(h.len() - n.len()) {
-        if &h[i..i + n.len()] == n {
-            return Some(i);
-        }
-    }
-    None
-}
-
-fn scan_for_tag4(data: &[u8]) -> Option<u8> {
-    let mut i = 0;
-    while i < data.len() {
-        if data[i] == 0x04 {
-            let mut j = i + 1;
-            let mut cnt = 0;
-            loop {
-                if j >= data.len() || cnt >= 4 {
-                    break;
-                }
-                let more = data[j] & 0x80 != 0;
-                j += 1;
-                cnt += 1;
-                if !more {
-                    break;
-                }
-            }
-            if j < data.len() {
-                return Some(data[j]);
-            }
-        }
-        i += 1;
-    }
-    None
-}
-
-fn find_esds_object_type(data: &[u8]) -> Option<u8> {
-    let pos = find_subslice(data, b"esds")?;
-    let start = pos + 4;
-    if start + 4 > data.len() {
-        return None;
-    }
-    let payload = &data[start + 4..];
-    scan_for_tag4(payload)
 }
 
 fn fourcc_to_string(f: &[u8; 4]) -> String {
@@ -788,12 +716,12 @@ fn parse_mp4(d: &[u8], file_len: u64) -> R<(Vec<Stream>, FormatInfo)> {
                     }
                 } else if codec_type == "audio" {
                     codec_name = map_audio_codec(&fourcc_str);
-                    if let Some((ch, sr)) = parse_audio_entry(d, es, ee) {
+                    if let Some((ch, sr)) = read_audio_entry(d, d[scs], es, ee) {
                         channels = Some(ch);
                         sample_rate = Some(sr);
                     }
                     if fourcc_str == "mp4a" {
-                        if let Some(ot) = find_esds_object_type(&d[es..ee]) {
+                        if let Some(ot) = read_esds(d, d[scs], es, ee).object_type_indication {
                             codec_name = match ot {
                                 0x40 => "aac".to_string(),
                                 0x6B => "mp3".to_string(),

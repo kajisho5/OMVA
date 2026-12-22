@@ -136,6 +136,7 @@ fn xml_attr_opt_num(name: &str, v: Option<f64>, one_decimal: bool) -> String {
 mod probe_impl {
     #![allow(dead_code, unused_imports)]
     pub use omva::PErr;
+    use omva::sample_entry::{read_audio_entry, read_esds};
     use omva::{csv_escape, err_json, json_escape, parse_boxes, xml_escape, BoxRec, R};
     use std::fmt::Write as FmtWrite;
 
@@ -492,31 +493,6 @@ fn parse_video_entry_dims(d: &[u8], es: usize, ee: usize) -> Option<(u32, u32)> 
     Some((w, h))
 }
 
-fn parse_audio_entry(d: &[u8], es: usize, ee: usize) -> Option<(u32, u32)> {
-    let version = ru16(d, es + 16).ok()?;
-    if version == 2 {
-        // QuickTime SoundDescriptionV2: Float64 sample rate at +42, u32 channels at +50.
-        if es + 54 > ee {
-            return None;
-        }
-        let bytes: [u8; 8] = d[es + 42..es + 50].try_into().ok()?;
-        let rate = f64::from_be_bytes(bytes);
-        if !(rate > 0.0) || rate > u32::MAX as f64 {
-            return None;
-        }
-        let ch = ru32(d, es + 50).ok()?;
-        Some((ch, rate as u32))
-    } else {
-        // Version 0/1 layout: u16 channels at +24, 16.16 fixed-point sample rate at +32.
-        if es + 36 > ee {
-            return None;
-        }
-        let ch = ru16(d, es + 24).ok()? as u32;
-        let sr = ru32(d, es + 32).ok()? >> 16;
-        Some((ch, sr))
-    }
-}
-
 fn parse_stts_total(d: &[u8], cs: usize, ce: usize) -> R<u64> {
     if cs + 8 > ce {
         return Err(corrupt("truncated", "stts truncated"));
@@ -607,54 +583,6 @@ fn parse_stsz_total(d: &[u8], cs: usize, ce: usize) -> R<u64> {
         pos += 4;
     }
     Ok(total)
-}
-
-fn find_subslice(h: &[u8], n: &[u8]) -> Option<usize> {
-    if n.len() > h.len() {
-        return None;
-    }
-    for i in 0..=(h.len() - n.len()) {
-        if &h[i..i + n.len()] == n {
-            return Some(i);
-        }
-    }
-    None
-}
-
-fn scan_for_tag4(data: &[u8]) -> Option<u8> {
-    let mut i = 0;
-    while i < data.len() {
-        if data[i] == 0x04 {
-            let mut j = i + 1;
-            let mut cnt = 0;
-            loop {
-                if j >= data.len() || cnt >= 4 {
-                    break;
-                }
-                let more = data[j] & 0x80 != 0;
-                j += 1;
-                cnt += 1;
-                if !more {
-                    break;
-                }
-            }
-            if j < data.len() {
-                return Some(data[j]);
-            }
-        }
-        i += 1;
-    }
-    None
-}
-
-fn find_esds_object_type(data: &[u8]) -> Option<u8> {
-    let pos = find_subslice(data, b"esds")?;
-    let start = pos + 4;
-    if start + 4 > data.len() {
-        return None;
-    }
-    let payload = &data[start + 4..];
-    scan_for_tag4(payload)
 }
 
 fn fourcc_to_string(f: &[u8; 4]) -> String {
@@ -799,12 +727,12 @@ pub fn parse_mp4(d: &[u8]) -> R<(Vec<Stream>, FormatInfo)> {
                     }
                 } else if codec_type == "audio" {
                     codec_name = map_audio_codec(&fourcc_str);
-                    if let Some((ch, sr)) = parse_audio_entry(d, es, ee) {
+                    if let Some((ch, sr)) = read_audio_entry(d, d[scs], es, ee) {
                         channels = Some(ch);
                         sample_rate = Some(sr);
                     }
                     if fourcc_str == "mp4a" {
-                        if let Some(ot) = find_esds_object_type(&d[es..ee]) {
+                        if let Some(ot) = read_esds(d, d[scs], es, ee).object_type_indication {
                             codec_name = match ot {
                                 0x40 => "aac".to_string(),
                                 0x6B => "mp3".to_string(),
@@ -1365,6 +1293,7 @@ mod aac_impl {
     use std::path::{Path, PathBuf};
     pub use omva::PErr;
     use omva::presentation::{keep, read_edit_list, read_sample_delta, Timing};
+    use omva::sample_entry::{read_esds, EsdsInfo};
     use omva::{csv_escape, err_json, json_escape, parse_boxes, parse_boxes_full, xml_escape, BoxFull, BoxRec, R};
 
 
@@ -1534,8 +1463,6 @@ pub struct AudioTrackData {
     pub audio_ordinal: usize,
     pub codec_name: String,
     pub object_type_indication: Option<u8>,
-    pub mp4a_channels: u32,
-    pub mp4a_sample_rate: u32,
     pub asc: Vec<u8>,
     pub timing: Timing,
     pub samples: Vec<Vec<u8>>,
@@ -1717,123 +1644,6 @@ fn read_time_fields(d: &[u8], body_start: usize) -> R<(u32, u64)> {
     }
 }
 
-// ===================== esds / descriptor parsing =====================
-
-fn read_desc_len(d: &[u8], pos: &mut usize, end: usize) -> Option<u32> {
-    let mut len: u32 = 0;
-    let mut count = 0;
-    loop {
-        if *pos >= end || count >= 4 {
-            return None;
-        }
-        let b = d[*pos];
-        *pos += 1;
-        len = (len << 7) | (b & 0x7f) as u32;
-        count += 1;
-        if b & 0x80 == 0 {
-            break;
-        }
-    }
-    Some(len)
-}
-
-struct EsdsInfo {
-    object_type_indication: Option<u8>,
-    asc: Vec<u8>,
-}
-
-fn parse_esds(d: &[u8], cs: usize, ce: usize) -> EsdsInfo {
-    let mut info = EsdsInfo {
-        object_type_indication: None,
-        asc: Vec::new(),
-    };
-    if cs + 4 > ce {
-        return info;
-    }
-    let mut pos = cs + 4; // skip version/flags
-    // Expect tag 0x03 (ES_Descriptor)
-    if pos >= ce {
-        return info;
-    }
-    let tag = d[pos];
-    pos += 1;
-    if tag != 0x03 {
-        return info;
-    }
-    let len = match read_desc_len(d, &mut pos, ce) {
-        Some(l) => l,
-        None => return info,
-    };
-    let es_end = (pos as u64 + len as u64).min(ce as u64) as usize;
-    // ES_ID u16, flags u8
-    if pos + 3 > es_end {
-        return info;
-    }
-    let flags = d[pos + 2];
-    pos += 3;
-    if flags & 0x80 != 0 {
-        // streamDependenceFlag -> dependsOn_ES_ID u16
-        pos += 2;
-    }
-    if flags & 0x40 != 0 {
-        // URL_Flag -> URLlength u8 + URL
-        if pos >= es_end {
-            return info;
-        }
-        let url_len = d[pos] as usize;
-        pos += 1 + url_len;
-    }
-    if flags & 0x20 != 0 {
-        // OCRstreamFlag -> OCR_ES_Id u16
-        pos += 2;
-    }
-    // now parse nested descriptors within [pos, es_end)
-    while pos < es_end {
-        if pos >= d.len() {
-            break;
-        }
-        let dtag = d[pos];
-        pos += 1;
-        let dlen = match read_desc_len(d, &mut pos, es_end) {
-            Some(l) => l,
-            None => break,
-        };
-        let dend = (pos as u64 + dlen as u64).min(es_end as u64) as usize;
-        if dtag == 0x04 {
-            // DecoderConfigDescriptor
-            if pos < dend && pos < d.len() {
-                info.object_type_indication = Some(d[pos]);
-            }
-            // nested DecoderSpecificInfo (tag 0x05) inside this descriptor,
-            // after 13 fixed bytes
-            let inner_start = pos + 13;
-            if inner_start <= dend {
-                let mut ipos = inner_start;
-                while ipos < dend {
-                    if ipos >= d.len() {
-                        break;
-                    }
-                    let itag = d[ipos];
-                    ipos += 1;
-                    let ilen = match read_desc_len(d, &mut ipos, dend) {
-                        Some(l) => l,
-                        None => break,
-                    };
-                    let iend = (ipos as u64 + ilen as u64).min(dend as u64) as usize;
-                    if itag == 0x05 {
-                        if ipos <= iend && iend <= d.len() {
-                            info.asc = d[ipos..iend].to_vec();
-                        }
-                    }
-                    ipos = iend;
-                }
-            }
-        }
-        pos = dend;
-    }
-    info
-}
-
 fn parse_stsd_first_entry(d: &[u8], cs: usize, ce: usize) -> R<(usize, usize, [u8; 4])> {
     if cs + 8 > ce {
         return Err(corrupt("truncated", "stsd truncated"));
@@ -1907,29 +1717,11 @@ pub fn parse_input(d: &[u8]) -> R<DecodeInput> {
         let fourcc_str = fourcc_to_string(&fourcc);
         let codec_name = map_audio_codec(&fourcc_str);
 
-        let mut mp4a_channels: u32 = 0;
-        let mut mp4a_sample_rate: u32 = 0;
-        let mut object_type_indication: Option<u8> = None;
-        let mut asc: Vec<u8> = Vec::new();
-
-        if fourcc_str == "mp4a" {
-            if let Ok(ch) = ru16(d, es + 24) {
-                mp4a_channels = ch as u32;
-            }
-            if let Ok(sr) = ru32(d, es + 32) {
-                mp4a_sample_rate = sr >> 16;
-            }
-            let child_start = es + 36;
-            if child_start <= ee {
-                if let Ok(entry_children) = parse_boxes_full(d, child_start, ee) {
-                    if let Some(esds) = find_child(&entry_children, b"esds") {
-                        let info = parse_esds(d, esds.body_start, esds.end);
-                        object_type_indication = info.object_type_indication;
-                        asc = info.asc;
-                    }
-                }
-            }
-        }
+        let esds = if fourcc_str == "mp4a" {
+            read_esds(d, d[stsd.body_start], es, ee)
+        } else {
+            EsdsInfo::default()
+        };
 
         let mut edits = Vec::new();
         if let Some(edts) = find_child(&trak_children, b"edts") {
@@ -1978,10 +1770,8 @@ pub fn parse_input(d: &[u8]) -> R<DecodeInput> {
             track_index,
             audio_ordinal,
             codec_name,
-            object_type_indication,
-            mp4a_channels,
-            mp4a_sample_rate,
-            asc,
+            object_type_indication: esds.object_type_indication,
+            asc: esds.asc,
             timing: Timing {
                 movie_timescale,
                 media_timescale: mdhd_timescale,

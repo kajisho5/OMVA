@@ -192,6 +192,16 @@ def main():
               - source["integrated_lufs"]) <= 0.1,
           f"{rep['loudness']['measurement']} vs {source}")
 
+    # ---------- (b2) the same tracks in a MOV file ----------
+    mov = os.path.join(TD, "av.mov")
+    r = run(["ffmpeg", "-y", "-v", "error", "-i", av, "-c", "copy", mov])
+    assert r.returncode == 0, r.stderr
+    rep_mov = analyze_json(mov)
+    check("mov: verified", rep_mov["verified"] is True)
+    check("mov: loudness and silence are those of the mp4",
+          rep_mov["loudness"] == rep["loudness"] and rep_mov["silence"] == rep["silence"],
+          f"{rep_mov['loudness']} vs {rep['loudness']}")
+
     # ---------- (c) chapters ----------
     rep = analyze_json(chap)
     chs = rep["chapters"]

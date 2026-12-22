@@ -63,6 +63,18 @@ def main():
         check("remux digest is 128-bit hex",
               len(ch["track0.payload_digest"]["expected"]) == 32)
 
+    # ---------- remux: the fourth track is AAC ----------
+    # Its ES_ID is 4, which is also the tag of the descriptor that holds the
+    # object type.
+    four = os.path.join(td, "four.mp4")
+    gen(four, *[a for f in (440, 550, 660, 880) for a in
+                ("-f", "lavfi", "-i", f"sine=frequency={f}:duration=1")],
+        "-map", "0", "-map", "1", "-map", "2", "-map", "3", "-c:a", "aac")
+    r = run([REMUX, four, "--output", os.path.join(td, "four-out.mp4")])
+    check("remux four aac tracks exit 0", r.returncode == 0, r.stderr[:200])
+    if r.returncode == 0:
+        check("remux four aac tracks verified", json.loads(r.stdout)["verified"] is True)
+
     # ---------- remux: unsupported_track_type details ----------
     r = run([REMUX, SUBS, "--output", os.path.join(td, "x.mp4")])
     check("remux subs exit 1", r.returncode == 1, str(r.returncode))

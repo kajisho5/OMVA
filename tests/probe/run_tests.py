@@ -15,11 +15,15 @@ Covers:
   or substitution (0 and >64 included).
 - 11.3: the XML root element is `omva`, not `ffprobe`.
 - 11.4: QuickTime SoundDescription version 2 audio entries are read with
-  the v2 layout (Float64 sample rate at +42, u32 channels at +50).
+  the v2 layout (Float64 sample rate at +40, u32 channels at +48).
+- 11.9: a sample rate that the entry cannot hold is read from the box that
+  states it. The files are written by ffmpeg from a signal whose rate is
+  known, not checked against another reader.
+- 11.10: the objectTypeIndication is read from the descriptors in esds,
+  also if an ES_ID in front of it looks like a tag.
 
-Fixtures are generated at test time (ffmpeg for the subtitle and channel
-fixtures, a byte-level box builder for the v2 fixture); no binary
-fixtures are stored in the repo.
+Fixtures are generated at test time (ffmpeg, and a byte-level box builder
+for the v2 fixture); no binary fixtures are stored in the repo.
 
 Run: python3 tests/probe/run_tests.py   (expects target/release built)
 """
@@ -77,15 +81,17 @@ def _audio_entry_v2(channels, rate):
     e += struct.pack(">H", 2)      # version = 2
     e += struct.pack(">H", 0)      # revision
     e += struct.pack(">I", 0)      # vendor
-    e += struct.pack(">I", 3)      # always3
+    e += struct.pack(">H", 3)      # always3
     e += struct.pack(">H", 16)     # always16
     e += struct.pack(">h", -2)     # alwaysMinus2
     e += struct.pack(">H", 0)      # always0
     e += struct.pack(">I", 65536)  # always65536
-    tail = struct.pack(">d", float(rate)) + struct.pack(">I", channels)
-    tail += struct.pack(">I", 0) * 5  # reserved3, bitsPerChannel, flags, bytes/pkt, lpcm frames/pkt
-    e += struct.pack(">I", 34 + len(tail))  # sizeOfStructOnly
-    e += tail
+    e += struct.pack(">I", 72)     # sizeOfStructOnly
+    e += struct.pack(">d", float(rate))
+    e += struct.pack(">I", channels)
+    e += struct.pack(">I", 0x7F000000)  # always7F000000
+    e += struct.pack(">I", 0) * 4  # bits/channel, flags, bytes/packet, LPCM frames/packet
+    assert len(e) == 72
     return struct.pack(">I", len(e)) + e[4:]
 
 
@@ -94,14 +100,15 @@ def make_v2_mp4(path, channels, rate):
     mdat = _box(b"mdat", b"\x00" * 20000)
     mdat_content_off = len(ftyp) + 8
     stsd = _full(b"stsd", 0, struct.pack(">I", 1) + _audio_entry_v2(channels, rate))
-    stts = _full(b"stts", 0, struct.pack(">I", 1) + struct.pack(">II", 100, 1024))
+    stts = _full(b"stts", 0, struct.pack(">I", 1) + struct.pack(">II", 100, 2048))
     stsz = _full(b"stsz", 0, struct.pack(">II", 0, 100) + struct.pack(">I", 200) * 100)
     stsc = _full(b"stsc", 0, struct.pack(">I", 1) + struct.pack(">III", 1, 100, 1))
     stco = _full(b"stco", 0, struct.pack(">I", 1) + struct.pack(">I", mdat_content_off))
     stbl = _box(b"stbl", stsd + stts + stsz + stsc + stco)
     minf = _box(b"minf", _full(b"smhd", 0, struct.pack(">HH", 0, 0)) + stbl)
     hdlr = _full(b"hdlr", 0, struct.pack(">I", 0) + b"soun" + b"\x00" * 12 + b"SoundHandle\x00")
-    mdia = _box(b"mdia", _full(b"mdhd", 0, _time_header(rate, 102400)) + hdlr + minf)
+    # Not the sample rate, so that a reader that takes it from here is noticed.
+    mdia = _box(b"mdia", _full(b"mdhd", 0, _time_header(rate * 2, 204800)) + hdlr + minf)
     tkhd_body = struct.pack(">II", 0, 0) + struct.pack(">I", 1) + struct.pack(">I", 0)
     tkhd_body += struct.pack(">I", 10000) + b"\x00" * 8 + struct.pack(">hhhh", 0, 0, 0, 0)
     tkhd_body += b"\x00" * 36 + struct.pack(">II", 0, 0)
@@ -256,12 +263,50 @@ def test_qt_v2(tmp):
               s.get("sample_rate") == rate, str(s))
 
 
+def test_sample_rates(tmp):
+    for codec, ext, rates in [
+            ("aac", "mp4", (48000, 88200, 96000)), ("aac", "mov", (48000, 88200, 96000)),
+            ("flac", "mp4", (48000, 88200, 192000)),
+            ("alac", "m4a", (48000, 96000, 176400)), ("alac", "mov", (48000, 96000)),
+            ("pcm_s16le", "mp4", (48000, 96000)), ("pcm_s24le", "mov", (48000, 96000, 192000)),
+            ("truehd", "mp4", (48000, 96000))]:
+        for rate in rates:
+            name = f"rate: {codec} in {ext} at {rate}"
+            path = os.path.join(tmp, f"{codec}-{rate}.{ext}")
+            r = run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi",
+                     "-i", f"sine=frequency=440:sample_rate={rate}:duration=0.5",
+                     "-ac", "2", "-c:a", codec, "-strict", "-2", path])
+            if r.returncode != 0:
+                check(f"{name}: fixture built", False, r.stderr.strip()[:200])
+                continue
+            s = probe_json(path)["streams"][0]
+            check(name, (s.get("sample_rate"), s.get("channels")) == (rate, 2), str(s))
+
+
+def test_object_type(tmp):
+    # ffmpeg writes the number of the track into the ES_ID. 4 is also the
+    # tag of the descriptor that holds the objectTypeIndication.
+    path = os.path.join(tmp, "five_tracks.mp4")
+    cmd = ["ffmpeg", "-y", "-v", "error"]
+    for f in range(5):
+        cmd += ["-f", "lavfi", "-i", f"sine=frequency={440 + 110 * f}:sample_rate=48000:duration=0.5"]
+    for f in range(5):
+        cmd += ["-map", str(f)]
+    r = run(cmd + ["-c:a", "aac", "-c:a:3", "libmp3lame", path])
+    check("esds: fixture built", r.returncode == 0, r.stderr.strip()[:200])
+    if r.returncode == 0:
+        names = [s["codec_name"] for s in probe_json(path)["streams"]]
+        check("esds: the fourth track is mp3", names == ["aac", "aac", "aac", "mp3", "aac"], str(names))
+
+
 def main():
     with tempfile.TemporaryDirectory() as tmp:
         test_subtitle_track(tmp)
         test_xml_root(tmp)
         test_channels(tmp)
         test_qt_v2(tmp)
+        test_sample_rates(tmp)
+        test_object_type(tmp)
 
     print()
     if FAILURES:
