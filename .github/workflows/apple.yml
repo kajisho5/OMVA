@@ -1,0 +1,21 @@
+name: apple
+
+on:
+  push:
+    branches: [kajisho5/gallant-cerf-uu2nhw]
+  workflow_dispatch:
+
+jobs:
+  apple:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release
+      - run: python3 tests/apple/explore.py "$RUNNER_TEMP/apple" target/release
+      - run: cargo test
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: apple
+          path: ${{ runner.temp }}/apple
