@@ -536,6 +536,16 @@ fn main_data_in_the_frames_before() {
     // Also if the beginning of its own data is missing.
     assert_eq!(are_complete(&[frame(500, 200), frame(200, 167)]), [false, true]);
     assert_eq!(are_complete(&[frame(500, 200), frame(200, 168)]), [false, false]);
+    // The frames are shorter than the data in front of them, so that it reaches
+    // back over more than one. Each has room for 396 bytes.
+    let short = |bytes: usize, begin: u32| {
+        let (mut head, main) = MONO_44.parts(&[filled(bytes)[0].clone(), vec![draft(&[])]], [0; 2], begin);
+        head[2] = 0x90;
+        fill([&head, main.get(begin as usize..).unwrap_or(&[])].concat())
+    };
+    // The data of the first frame ends 50 bytes in front of it.
+    assert_eq!(are_complete(&[short(50, 100), short(400, 446), short(300, 442)]), [false, false, true]);
+    assert_eq!(are_complete(&[short(50, 100), short(400, 446), short(300, 443)]), [false, false, false]);
 }
 
 #[test]

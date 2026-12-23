@@ -56,8 +56,12 @@ fn heard(file: &[u8]) -> R<(Sound, Vec<f32>)> {
     Ok((sound, samples))
 }
 
+/// The code of the error, or nothing. The samples are not kept, since a file
+/// that should be refused can state a day of silence.
 fn code(file: &[u8]) -> String {
-    heard(file).err().map(|error| error.code).unwrap_or_default()
+    let file = TestFile::new(file);
+    let decoded = Sound::open(file.path(), 1).and_then(|sound| sound.decode(|_| Ok(())));
+    decoded.err().map(|error| error.code).unwrap_or_default()
 }
 
 #[test]
@@ -100,6 +104,30 @@ fn a_file_plays_what_its_times_leave() {
     plays(44100, 1024, &[(20000, 1024), (20000, 1024), (20000, 1024)], &[1024..21024, 1024..21024, 1024..21024]);
     // Parts that follow each other in the media.
     plays(44100, 1024, &[(10000, 1024), (20000, 11024)], &[1024..31024]);
+
+    // How exactly the file states the length: to a frame, a unit of each
+    // timescale, and a five-hundredth of the length.
+    let (sound, _) = heard(&movie(1000, &edited(track(45), &[(1000, 1024)]))).unwrap();
+    assert!((sound.tolerance - (1025.0 / 44100.0 + 0.001 + 0.002)).abs() < 1e-9, "{}", sound.tolerance);
+}
+
+#[test]
+fn an_offset_of_all_frames_moves_the_media() {
+    let mut durations = vec![1024; 40];
+    durations[20] += 3000;
+    let source = lasting(40, &durations);
+    let shifted = |edits: &[(u32, i32)]| {
+        let mut track = edited(source.clone(), edits);
+        track.samples.iter_mut().for_each(|sample| sample.shift = 1700);
+        heard(&movie(44100, &track)).unwrap()
+    };
+    let expected = heard(&movie(44100, &source)).unwrap();
+    let (sound, samples) = shifted(&[(0, 1700)]);
+    assert!(samples == expected.1);
+    assert_eq!((sound.silence, sound.priming, sound.trailing, sound.drift), (3000, 0, 0, 0.0));
+    let (sound, samples) = shifted(&[(30000, 1700 + 1024)]);
+    assert!(samples == expected.1[1024..31024]);
+    assert_eq!((sound.silence, sound.priming, sound.trailing), (3000, 1024, 43 * 1024 - 72 - 31024));
 }
 
 #[test]
@@ -113,6 +141,12 @@ fn an_end_that_the_movie_timescale_cannot_state_is_the_end_of_the_media() {
     assert_eq!([1234, 1235, 1236].map(samples), [54444; 3]);
     // More than one unit earlier: 54375.3 samples.
     assert_eq!(samples(1233), 54375);
+    // The next part ends the first one: 232 of 232.2 units are 10231.2 samples.
+    let parts = edited(track(10), &[(232, 0), (100, 1024)]);
+    let (sound, samples) = heard(&movie(1000, &parts)).unwrap();
+    let all = all(&parts);
+    assert!(samples == [&all[..10231], &all[1024..1024 + 4410]].concat());
+    assert!(sound.drift < 1.0 / 44100.0);
 }
 
 #[test]
@@ -147,8 +181,14 @@ fn sound_that_begins_late_has_a_start_time() {
     let late = edited(track(41), &[(4800, -1), (count, 1024)]);
     let (sound, samples) = heard(&movie(48000, &late)).unwrap();
     assert_eq!((sound.start_time, sound.silence, sound.priming), (0.1, 0, 1024));
+    assert!((sound.duration - sound.samples as f64 / 44100.0).abs() < sound.tolerance);
     assert_eq!(samples, all(&late)[1024..1024 + sound.samples as usize]);
-    // Fragments can state it without an edit list.
+    // A part that is too short for a sample plays nothing.
+    let nothing_first = edited(track(41), &[(5, 0), (1_000_000, -1), (100_000, 1024)]);
+    let (sound, samples) = heard(&movie(1_000_000, &nothing_first)).unwrap();
+    assert_eq!((sound.start_time, sound.silence, samples.len()), (1.000005, 0, 4410));
+    // The first fragment of a live recording can have any time. The file begins
+    // with it.
     let (sound, samples) = heard(&fragmented(&track(12), 5, 4410)).unwrap();
     assert_eq!((sound.start_time, samples == all(&track(12))), (0.0, true));
 }
@@ -182,7 +222,7 @@ fn a_pause_in_the_media_is_silence() {
     let (first, second) = (51 * 1024, 54 * 1024);
     let expected = [&all[..first], &[0.0; 44100], &all[first..second], &[0.0; 768], &all[second..]].concat();
     assert!(samples == expected, "{}", samples.len());
-    assert_eq!((sound.silence, sound.needed), (44868, 200));
+    assert_eq!((sound.silence, sound.needed, sound.trailing), (44868, 200, 0));
     assert_eq!((sound.drift * 44100.0).round(), 767.0);
 
     // Parts that begin or end in the pause, and one that lies inside it.
@@ -195,6 +235,22 @@ fn a_pause_in_the_media_is_silence() {
     assert_eq!(part(first + 100, 10000), (10000, 0));
     assert_eq!(part(first + 44000, 1000), (100, 2));
     assert_eq!(part(first - 1024, 44100 + 2048), (44100, 3));
+
+    // The gaps of these tracks: in front of the last frame, one of 800.6
+    // samples, one in front of which most frames are as late as those behind
+    // it, and one that the clock of the frames has made up for.
+    let gaps = |count: usize, timescale: u32, duration: &dyn Fn(usize) -> u32| {
+        let durations: Vec<u32> = (0..count).map(duration).collect();
+        let track = TestTrack { timescale, ..lasting(count, &durations) };
+        let file = TestFile::new(&movie(44100, &track));
+        Sound::open(file.path(), 1).unwrap().silence
+    };
+    assert_eq!(gaps(30, 44100, &|i| if i == 28 { 5000 } else { 1024 }), 3976);
+    assert_eq!(gaps(30, 441_000, &|i| if i == 10 { 18246 } else { 10240 }), 801);
+    let late = |i: usize| match i { 0..=198 => 1030, 199 => 130, 200 => 1924, _ => 1024 };
+    assert_eq!(gaps(400, 44100, &late), 0);
+    let early = |i: usize| match i { 100 => 2024, 1300 => 2124, 300..=1299 => 1022, _ => 1024 };
+    assert_eq!(gaps(1500, 44100, &early), 1000);
 }
 
 /// What the last frame lacks if it lasts so many samples.
@@ -229,12 +285,38 @@ fn a_frame_that_only_comes_late_is_no_pause() {
     let (sound, samples) = heard(&movie(44100, &source)).unwrap();
     assert!(samples == all(&source));
     assert_eq!((sound.silence, (sound.drift * 44100.0).round()), (0, 30.0 * 1024.0));
-    // If most frames last too long, the rate is wrong, and not every frame has
-    // a pause behind it.
-    let (sound, samples) = heard(&movie(44100, &lasting(50, &[2048]))).unwrap();
-    assert!(samples == all(&track(50)));
-    assert_eq!(sound.silence, 0);
-    assert!(sound.drift > 1.0 && sound.duration > 2.0);
+    sound.check_times().unwrap();
+    // Frames that come in twos, and frames that come up to 40 ms late.
+    let late = |i: u32| i * 1024 + i * 7919 % 1764;
+    let arrived: Vec<u32> = (0..300).map(|i| late(i + 1) - late(i)).collect();
+    for durations in [[0, 2048].repeat(150), arrived] {
+        let source = lasting(300, &durations);
+        let (sound, samples) = heard(&movie(44100, &source)).unwrap();
+        assert!(samples == all(&source)[..samples.len()] && samples.len() > 299 * 1024);
+        assert!(sound.silence == 0 && sound.drift > 0.02);
+        sound.check_times().unwrap();
+    }
+}
+
+#[test]
+fn a_wrong_rate_is_refused() {
+    // The rate of the times is not that of the sound: 48 kHz, 40 kHz, and
+    // twice as much. In the first two, the times are rounded to milliseconds.
+    let rounded = |rate: u32| (0..50u32).map(move |i| (i + 1) * 1024000 / rate - i * 1024000 / rate).collect::<Vec<_>>();
+    for (timescale, durations) in [(1000, rounded(48000)), (1000, rounded(40000)), (44100, vec![2048])] {
+        let source = TestTrack { timescale, ..lasting(50, &durations) };
+        let (sound, samples) = heard(&movie(44100, &source)).unwrap();
+        assert!(samples == all(&source)[..samples.len()] && samples.len() > 49 * 1024);
+        assert_eq!(sound.silence, 0);
+        assert_eq!(sound.check_times().unwrap_err().code, "mismatch");
+    }
+    // One frame that is played for a second.
+    let (sound, _) = heard(&movie(44100, &edited(lasting(1, &[44100]), &[(44100, 0)]))).unwrap();
+    assert_eq!((sound.samples, sound.drift), (1024, 0.0));
+    sound.check_times().unwrap();
+    let (sound, _) = heard(&movie(44100, &edited(lasting(2, &[44100]), &[(30000, 0)]))).unwrap();
+    assert_eq!((sound.samples, sound.drift), (1024, 0.0));
+    assert_eq!(sound.check_times().unwrap_err().code, "mismatch");
 }
 
 #[test]
@@ -250,6 +332,16 @@ fn a_clock_that_drifts_loses_no_sound() {
             assert!(sound.drift < sound.tolerance);
         }
     }
+    // Parts that follow each other do so in the output, and the distance is
+    // that of every part, even if no frame begins in it.
+    let source = lasting(400, &[1025]);
+    let parts = edited(source.clone(), &[(200 * 1025, 0), (200 * 1025, 200 * 1025)]);
+    let (sound, samples) = heard(&movie(44100, &parts)).unwrap();
+    assert!(samples == all(&source));
+    assert_eq!((sound.silence, (sound.drift * 44100.0).round()), (0, 399.0));
+    let parts = edited(source, &[(100 * 1025, 0), (300, 50 * 1025 + 200)]);
+    let (sound, _) = heard(&movie(44100, &parts)).unwrap();
+    assert_eq!((sound.silence, (sound.drift * 44100.0).round()), (0, 100.0));
     // Times in milliseconds do not drift.
     let durations: Vec<u32> = (0..400u32).map(|i| (i + 1) * 1024 * 10 / 441 - i * 1024 * 10 / 441).collect();
     let source = TestTrack { timescale: 1000, ..lasting(400, &durations) };
@@ -298,6 +390,13 @@ fn what_cannot_be_presented_is_refused() {
     // More than a day of silence behind the first part.
     let pause = |hours: u32| code(&movie(1, &edited(track(45), &[(1, 0), (hours * 3600, -1), (1, 0)])));
     assert_eq!((pause(1), pause(25)), (String::new(), "unsupported_edit_list".to_string()));
+    let most = |samples: u32| {
+        let edits = [(1024, 0), (24 * 3600 * 44100 + samples, -1), (1024, 1024)];
+        let file = TestFile::new(&movie(44100, &edited(track(3), &edits)));
+        Sound::open(file.path(), 1).map(|sound| sound.samples).map_err(|e| e.code)
+    };
+    assert_eq!(most(1024), Ok(24 * 3600 * 44100 + 3 * 1024));
+    assert_eq!(most(1025), Err("unsupported_edit_list".to_string()));
 
     // Nothing to play: no frames, a part behind the media, and only a pause.
     assert_eq!(code(&movie(44100, &track(0))), "no_samples");
@@ -378,6 +477,15 @@ fn long_sound_is_handed_on_in_blocks() {
     assert_eq!((stopped.unwrap_err().code.as_str(), count), ("write_failed", 1));
 }
 
+#[test]
+fn samples_are_rounded_to_the_nearest_integer() {
+    let halves = [0.5, 1.5, -0.5, -2.5].map(|x| quantized(x / 32767.0));
+    assert_eq!(halves, [1, 2, -1, -3]);
+    let least = [0.49, -0.49, 0.0].map(|x: f32| quantized(x / 32767.0));
+    assert_eq!(least, [0; 3]);
+    assert_eq!([1.0, 2.0, -1.0, f32::NEG_INFINITY].map(quantized), [32767, 32767, -32767, -32767]);
+}
+
 // ===================== MP3 =====================
 
 /// Frames of 44.1 kHz with one channel that all sound different.
@@ -415,6 +523,13 @@ fn a_tag_states_which_samples_an_mp3_file_plays() {
     assert!(samples == all[1105..20 * 1152 - 471]);
     assert_eq!((sound.priming, sound.trailing, sound.frames), (1105, 471, 20));
     assert_eq!(sound.duration, sound.samples as f64 / 44100.0);
+    // Two files in a row: the padding of the first one lies between them.
+    let (sound, samples) = heard(&[layer3_tag(12, 576, 1000), frames.concat()].concat()).unwrap();
+    assert!(samples == [&all[1105..12 * 1152 - 471], &all[12 * 1152..]].concat());
+    assert_eq!((sound.priming, sound.trailing, sound.samples), (1105, 0, samples.len() as u64));
+    let (sound, samples) = heard(&[layer3_tag(1, 576, 1000), frames.concat()].concat()).unwrap();
+    assert!(samples == all[1152..]);
+    assert_eq!((sound.priming, sound.trailing), (1152, 0));
     // Nothing is left.
     let nothing = [layer3_tag(1, 576, 1000), frames[0].clone()].concat();
     assert_eq!(code(&nothing), "no_samples");
@@ -459,6 +574,19 @@ fn a_place_without_sound_in_an_mp3_file_is_named() {
     let mut damaged = frames.clone();
     damaged[5][6..12].fill(0xFF);
     assert_eq!(error(damaged.concat()), named("corrupt_file", "invalid_bitstream", 5 * length));
+    // The time is that of the output: without the samples in front of it, and
+    // for frames of 576 samples at the lower rates.
+    let time = |file: Vec<u8>| error(file).2.split(&[':', ','][..]).nth(3).unwrap().parse::<f64>().unwrap();
+    let tag = layer3_tag(12, 576, 1000);
+    assert_eq!(time([&tag[..], &damaged.concat()].concat()), ((5.0 * 1152.0 - 1105.0) / 44100.0f64 * 1e6).round() / 1e6);
+    let tag = layer3_tag(3, 576, 1000);
+    assert_eq!(time([&tag[..], &damaged.concat()].concat()), ((5.0 * 1152.0 - 1105.0 - 471.0) / 44100.0f64 * 1e6).round() / 1e6);
+    damaged.rotate_left(5);
+    assert_eq!(time([&tag[..], &damaged.concat()].concat()), 0.0);
+    let low = layer3::Kind { rate: 4, ..layer3::MONO_44 };
+    let mut damaged = vec![low.frame(&granules[..1]); 12];
+    damaged[5][6..12].fill(0xFF);
+    assert_eq!(time(damaged.concat()), 5.0 * 576.0 / 24000.0);
     // A tag between two frames has no sound. The frames behind it still count.
     let tag = [&b"ID3\x04\0\0\0\0\0\x14"[..], &[0; 20]].concat();
     let (sound, samples) = heard(&[front, tag, rest].concat()).unwrap();

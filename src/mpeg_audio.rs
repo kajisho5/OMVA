@@ -4,6 +4,7 @@
 
 use crate::input::Source;
 use crate::{corrupt, R};
+use std::ops::Range;
 
 /// The bit rates in kbit/s by index, of MPEG1 layers I to III and of MPEG2
 /// layer I and layers II and III.
@@ -25,7 +26,7 @@ const BIT_RATES: [[u32; 5]; 14] = [
 ];
 
 /// How far the output of a decoder of layer III lags behind, in samples.
-const DECODER_DELAY: i64 = 529;
+const DECODER_DELAY: u64 = 529;
 
 /// The audio has to start within this many bytes.
 const SEARCHED: u64 = 65536;
@@ -168,22 +169,26 @@ pub struct Stream {
 }
 
 impl Stream {
+    /// What is sound of the output of a decoder, in samples: the frames that
+    /// the tag counts without their delay and padding, and all that was
+    /// appended to them.
+    pub fn parts(&self) -> [Range<u64>; 2] {
+        let size = self.header.samples() as u64;
+        let all = self.frames * size;
+        let Some((delay, padding)) = self.info.and_then(|info| info.delay_and_padding) else {
+            return [0..all, all..all];
+        };
+        let stated = self.info.and_then(|info| info.frames);
+        let counted = stated.map_or(all, |frames| frames as u64 * size);
+        let last = counted.min(all);
+        let start = (delay as u64 + DECODER_DELAY).min(last);
+        let end = (counted + DECODER_DELAY).saturating_sub(padding as u64);
+        [start..end.clamp(start, last), last..all]
+    }
+
     /// The number of samples per channel that a decoder is to return.
     pub fn samples(&self) -> u64 {
-        let size = self.header.samples() as i64;
-        let all = self.frames as i64 * size;
-        let Some((delay, padding)) = self.info.and_then(|i| i.delay_and_padding) else {
-            return all as u64;
-        };
-        let padding = (padding as i64).max(DECODER_DELAY);
-        let end = match self.info.and_then(|i| i.frames) {
-            // The end is missing, and the padding with it.
-            Some(stated) if self.frames < stated as u64 => {
-                (all - DECODER_DELAY).min(stated as i64 * size - padding)
-            }
-            _ => all - padding,
-        };
-        (end - delay as i64).max(0) as u64
+        self.parts().iter().map(|part| part.end - part.start).sum()
     }
 
     /// How many of the stated frames the file does not have. `None` if it
@@ -683,13 +688,32 @@ mod tests {
         // than the frames have.
         assert_eq!(samples(383, 384, 792), (383 * 1152 - 576 - 529, Some(1)));
         assert_eq!(samples(383, 384, 2000), (384 * 1152 - 576 - 2000, Some(1)));
-        // More than stated: something was appended.
+        // More than stated: something was appended, and is not shortened.
         assert_eq!(samples(769, 384, 792), (884_520, Some(0)));
+        assert_eq!(samples(5, 1, 4000), (4 * 1152, Some(0)));
         // The end of the sound cannot lie behind the output of the decoder.
         assert_eq!(samples(384, 384, 0), (384 * 1152 - 576 - 529, Some(0)));
         // The program was stopped before it could state the number.
         assert_eq!(samples(10, 0, 0), (11520 - 576 - 529, None));
         assert_eq!(samples(1, 1, 4000), (0, Some(0)));
+    }
+
+    #[test]
+    fn delay_and_padding_belong_to_the_frames_that_the_tag_counts() {
+        let parts = |count: usize, stated: u32, delay: u32, padding: u32| {
+            let file = [info(FRAME, 36, stated, delay, padding), frames(count)].concat();
+            scan(&file[..], |_, _, _| Ok(())).unwrap().unwrap().parts()
+        };
+        assert_eq!(parts(10, 10, 576, 792), [1105..11257, 11520..11520]);
+        assert_eq!(parts(10, 0, 576, 792), [1105..11257, 11520..11520]);
+        assert_eq!(parts(10, 4, 576, 792), [1105..4345, 4608..11520]);
+        assert_eq!(parts(10, 11, 576, 792), [1105..11520, 11520..11520]);
+        assert_eq!(parts(10, 11, 576, 2000), [1105..11201, 11520..11520]);
+        // Without a decoder's delay behind it, the end is at the last frame.
+        assert_eq!(parts(10, 4, 576, 100), [1105..4608, 4608..11520]);
+        // More than one frame has, in front and behind.
+        assert_eq!(parts(10, 1, 4000, 4000), [1152..1152, 1152..11520]);
+        assert_eq!(parts(10, 4, 0, 4095), [529..1042, 4608..11520]);
     }
 
     #[test]

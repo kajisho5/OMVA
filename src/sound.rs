@@ -8,14 +8,15 @@ use crate::mpeg_audio::{self, Damage};
 use crate::probe::{self, Kind};
 use crate::sample_entry::read_esds;
 use crate::{aac, corrupt, mp3, unsupported, PErr, R};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::ops::Range;
 
 /// The samples per channel of a frame of AAC.
 const FRAME: i64 = aac::FRAME as i64;
 /// A pause between two frames has at least this many samples.
 const PAUSE: i64 = FRAME * 3 / 4;
-/// So many frames on each side of a pause have to agree on it.
+/// The times of so many frames on each side of a frame say whether it has a
+/// pause behind it, and whether it only came late.
 const NEIGHBOURS: usize = 128;
 /// How much longer than the sound of the media the output can be, in seconds.
 const MORE: i128 = 24 * 60 * 60;
@@ -57,7 +58,8 @@ pub struct Sound {
 
 enum Coded {
     Aac { movie: Movie, config: aac::Config, layout: Layout, parts: Vec<Part> },
-    Mp3 { input: Input },
+    /// The parts lie in the output of the decoder.
+    Mp3 { input: Input, parts: [Range<u64>; 2] },
 }
 
 /// What was decoded.
@@ -80,12 +82,14 @@ impl Sound {
         }
     }
 
-    /// Refuse sound that the file plays at other times than its frames give.
+    /// Refuse sound that is not where, or not as long as, the file plays it.
     pub fn check_times(&self) -> R<()> {
-        if self.drift <= self.tolerance {
+        let length = self.samples as f64 / self.sample_rate as f64;
+        let distance = self.drift.max((length - self.duration).abs());
+        if distance <= self.tolerance {
             return Ok(());
         }
-        let message = format!("the times of the file differ from its sound by up to {:.3} s", self.drift);
+        let message = format!("the times of the file differ from its sound by up to {distance:.3} s");
         Err(PErr::new("verification_failed", "mismatch", message))
     }
 
@@ -103,7 +107,7 @@ impl Sound {
                 }
                 Decoded { frames, silent_frames: 0 }
             }
-            Coded::Mp3 { input } => self.decode_mpeg_audio(input, &mut blocks)?,
+            Coded::Mp3 { input, parts } => decode_mpeg_audio(input, parts, &mut blocks)?,
         };
         blocks.hand_on(1)?;
         Ok(decoded)
@@ -243,11 +247,18 @@ impl Layout {
         pauses.take_while(|pause| pause.start < range.end).map(|pause| common(pause, range)).map(|p| p.end - p.start).sum()
     }
 
+    /// How much later a frame begins than without any pause: the number of
+    /// samples, times the timescale.
+    fn late(&self, frame: usize) -> i128 {
+        let (time, position) = (self.time(frame) - self.time(0), frame as i64 * FRAME);
+        time as i128 * self.rate as i128 - position as i128 * self.timescale as i128
+    }
+
     /// Find the pauses. Behind one of them, all frames are later than they would
     /// be without it, so the frame in front of it lasts longer.
     fn find_pauses(&self) -> Vec<(usize, i64)> {
-        let (rate, timescale) = (self.rate as i128, self.timescale as i128);
-        let is_long = |duration: u32| duration as i128 * rate >= (FRAME + PAUSE) as i128 * timescale;
+        let timescale = self.timescale as i128;
+        let is_long = |duration: u32| duration as i128 * self.rate as i128 >= (FRAME + PAUSE) as i128 * timescale;
         let ends = self.rows.iter().skip(1).map(|row| row.0).chain([self.count]);
         let long: Vec<Range<usize>> =
             self.rows.iter().zip(ends).filter(|(row, _)| is_long(row.2)).map(|(row, end)| row.0..end).collect();
@@ -255,33 +266,66 @@ impl Layout {
             // The times contradict the sample rate everywhere.
             return Vec::new();
         }
-        // How much later a frame is than without any pause: the number of
-        // samples, times the timescale.
-        let late = |frame: usize| {
-            let (time, position) = (self.time(frame) - self.time(0), frame as i64 * FRAME);
-            time as i128 * rate - position as i128 * timescale
-        };
+        let (mut before, mut behind) = (Least::default(), Least::default());
         let (mut pauses, mut total) = (Vec::new(), 0);
         for frame in long.into_iter().flatten().filter(|frame| frame + 1 < self.count) {
-            let (mut before, mut behind) = (late(frame), late(frame + 1));
-            let is_pause = (0..NEIGHBOURS).all(|distance| {
-                if frame + 1 + distance < self.count {
-                    behind = behind.min(late(frame + 1 + distance));
-                }
-                if let Some(frame) = frame.checked_sub(distance) {
-                    before = before.max(late(frame));
-                }
-                behind - before >= PAUSE as i128 * timescale
-            });
+            let latest_before = -before.over((frame + 1).saturating_sub(NEIGHBOURS)..frame + 1, |frame| -self.late(frame));
+            let behind = behind.over(frame + 1..(frame + 1 + NEIGHBOURS).min(self.count), |frame| self.late(frame));
             // The sound behind it begins at its time, however long the sound in
             // front of it has become.
             let sum = rounded(behind, timescale) as i64;
-            if is_pause && sum > total {
+            if behind - latest_before >= PAUSE as i128 * timescale && sum > total {
                 total = sum;
                 pauses.push((frame + 1, total));
             }
         }
         pauses
+    }
+
+    /// How many samples a frame is later than others both in front of it and
+    /// behind it, at most. The times of a recording are uneven like that if
+    /// they say when its frames arrived. The times of a file with a wrong rate
+    /// go ever further in one direction.
+    fn unevenness(&self) -> i64 {
+        if self.rows.len() < 3 {
+            return 0;
+        }
+        let late = |frame: usize| self.late(frame);
+        let (mut before, mut behind) = (Least::default(), Least::default());
+        let later = (0..self.count).map(|frame| {
+            let before = before.over(frame.saturating_sub(NEIGHBOURS)..frame + 1, late);
+            let behind = behind.over(frame..(frame + 1 + NEIGHBOURS).min(self.count), late);
+            late(frame) - before.max(behind)
+        });
+        rounded(later.max().unwrap_or(0), self.timescale as i128) as i64
+    }
+}
+
+/// The least value in a window that moves over the frames.
+#[derive(Default)]
+struct Least {
+    /// The frames of the window whose values are less than all behind them.
+    frames: VecDeque<(usize, i128)>,
+    /// The end of the window.
+    end: usize,
+}
+
+impl Least {
+    /// Move the window, and return the least value in it. It has at least one
+    /// frame, and neither its start nor its end moves back.
+    fn over(&mut self, window: Range<usize>, value: impl Fn(usize) -> i128) -> i128 {
+        for frame in window.start.max(self.end)..window.end {
+            let value = value(frame);
+            while self.frames.back().is_some_and(|last| last.1 >= value) {
+                self.frames.pop_back();
+            }
+            self.frames.push_back((frame, value));
+        }
+        self.end = window.end;
+        while self.frames.front().is_some_and(|first| first.0 < window.start) {
+            self.frames.pop_front();
+        }
+        self.frames[0].1
     }
 }
 
@@ -345,9 +389,12 @@ fn place(movie: &Movie, index: usize, layout: &Layout) -> R<Placed> {
     let unit = clock.ticks(1, movie.timescale);
     let is_end = |time_of: i128| (time(last) + stated).min(end) - time_of < unit;
 
-    // The sample that is played at a time within the media.
+    // The sample that is played at a time within the media. If several frames
+    // begin at that time, it is the first sample of the first one.
     let sample_at = |at: i128| {
-        let frame = partition(count, |frame| time(frame) <= at).saturating_sub(1);
+        let next = partition(count, |frame| time(frame) < at);
+        let begins = next < count && time(next) == at;
+        let frame = if begins { next } else { next.saturating_sub(1) };
         let start = layout.position(frame);
         let end = if frame < last { layout.position(frame + 1) } else { start + FRAME };
         start + clock.units(at - time(frame), rate).clamp(0, (end - start) as i128) as i64
@@ -410,7 +457,8 @@ fn place(movie: &Movie, index: usize, layout: &Layout) -> R<Placed> {
         duration,
         // Clocks that differ by a thousandth are common, and one pair of them
         // is 1000 : 1001.
-        tolerance: clock.seconds(full + clock.ticks(1, timescale) + unit) + 0.002 * duration,
+        tolerance: clock.seconds(clock.ticks(FRAME + layout.unevenness(), rate) + clock.ticks(1, timescale) + unit)
+            + 0.002 * duration,
     })
 }
 
@@ -549,10 +597,29 @@ impl Sound {
         }
         index_of(track, 1)?;
         let samples = stream.samples();
-        let priming = stream.info.and_then(|info| info.delay_and_padding).map_or(0, |(delay, _)| delay as u64 + 529);
-        let all = stream.frames * header.samples() as u64;
-        let sound = Sound {
-            coded: Coded::Mp3 { input },
+        let parts = stream.parts();
+        let priming = parts.iter().find(|part| !part.is_empty()).map_or(0, |part| part.start);
+        let end = parts.iter().rfind(|part| !part.is_empty()).map_or(0, |part| part.end);
+        let time = |frame| time_of(frame, header, &parts);
+        if let Some((damage, position, frame)) = stream.damage {
+            let e = match damage {
+                Damage::Cut => corrupt("truncated", "the file ends inside the frame"),
+                Damage::Unknown => corrupt("invalid_bitstream", "bytes that belong to nothing lie in front of the frame"),
+                Damage::Other(other) => {
+                    let of = |header: &mpeg_audio::Header| {
+                        format!("{} with {} Hz and {} channel(s)", header.codec(), header.sample_rate, header.channels)
+                    };
+                    let message = format!("the file begins as {}, and goes on as {}", of(header), of(&other));
+                    unsupported("unsupported_format", &message)
+                }
+            };
+            return Err(in_frame(e, frame, time(frame), position));
+        }
+        if samples == 0 {
+            return Err(unsupported("no_samples", "the tag of the file leaves no sample of its frames"));
+        }
+        Ok(Sound {
+            coded: Coded::Mp3 { input, parts },
             codec: "mp3",
             profile: match header.sample_rate {
                 32000.. => "MPEG-1 Layer III",
@@ -568,57 +635,42 @@ impl Sound {
             needed: stream.frames,
             samples,
             priming,
-            trailing: all.saturating_sub(priming + samples),
+            trailing: stream.frames * header.samples() as u64 - end,
             silence: 0,
             start_time: 0.0,
             drift: 0.0,
             duration: samples as f64 / header.sample_rate as f64,
             tolerance: 1e-6,
-        };
-        if let Some((damage, position, frame)) = stream.damage {
-            let e = match damage {
-                Damage::Cut => corrupt("truncated", "the file ends inside the frame"),
-                Damage::Unknown => corrupt("invalid_bitstream", "bytes that belong to nothing lie in front of the frame"),
-                Damage::Other(other) => {
-                    let of = |header: &mpeg_audio::Header| {
-                        format!("{} with {} Hz and {} channel(s)", header.codec(), header.sample_rate, header.channels)
-                    };
-                    let message = format!("the file begins as {}, and goes on as {}", of(header), of(&other));
-                    unsupported("unsupported_format", &message)
-                }
-            };
-            return Err(in_frame(e, frame, sound.time_of(frame), position));
-        }
-        if samples == 0 {
-            return Err(unsupported("no_samples", "the tag of the file leaves no sample of its frames"));
-        }
-        Ok(sound)
+        })
     }
+}
 
-    /// When a frame of an MP3 file is played, in seconds.
-    fn time_of(&self, frame: u64) -> f64 {
-        let size = if self.sample_rate < 32000 { 576 } else { 1152 };
-        (frame as f64 * size as f64 - self.priming as f64) / self.sample_rate as f64
-    }
+/// When a frame of an MP3 file is played, in seconds.
+fn time_of(frame: u64, header: &mpeg_audio::Header, parts: &[Range<u64>; 2]) -> f64 {
+    let at = frame * header.samples() as u64;
+    let played: u64 = parts.iter().map(|part| at.clamp(part.start, part.end) - part.start).sum();
+    played as f64 / header.sample_rate as f64
+}
 
-    fn decode_mpeg_audio(&self, input: &Input, blocks: &mut Blocks) -> R<Decoded> {
-        let mut decoder = mp3::Decoder::new();
-        let (mut decoded, mut at) = (Decoded { frames: 0, silent_frames: 0 }, 0);
-        let part = self.priming as i64..(self.priming + self.samples) as i64;
-        mpeg_audio::scan(input, |position, header, frame| {
-            let from = blocks.len();
-            let is_complete = decoder.decode(frame, &mut blocks.samples);
-            let is_complete = is_complete.map_err(|e| in_frame(e, decoded.frames, self.time_of(decoded.frames), position))?;
-            decoded.frames += 1;
-            decoded.silent_frames += !is_complete as u64;
-            let end = at + header.samples() as i64;
-            let kept = common(at..end, &part);
-            blocks.keep(from, kept.start - at..kept.end - at);
-            at = end;
-            blocks.hand_on(BLOCK)
-        })?;
-        Ok(decoded)
-    }
+fn decode_mpeg_audio(input: &Input, parts: &[Range<u64>; 2], blocks: &mut Blocks) -> R<Decoded> {
+    let mut decoder = mp3::Decoder::new();
+    let mut decoded = Decoded { frames: 0, silent_frames: 0 };
+    mpeg_audio::scan(input, |position, header, frame| {
+        let from = blocks.len();
+        let is_complete = decoder.decode(frame, &mut blocks.samples);
+        let is_complete =
+            is_complete.map_err(|e| in_frame(e, decoded.frames, time_of(decoded.frames, header, parts), position))?;
+        let size = header.samples() as i64;
+        let at = decoded.frames as i64 * size;
+        // The second part begins with a frame.
+        let part = &parts[(at >= parts[1].start as i64) as usize];
+        let kept = common(at..at + size, &(part.start as i64..part.end as i64));
+        blocks.keep(from, kept.start - at..kept.end - at);
+        decoded.frames += 1;
+        decoded.silent_frames += !is_complete as u64;
+        blocks.hand_on(BLOCK)
+    })?;
+    Ok(decoded)
 }
 
 #[cfg(test)]

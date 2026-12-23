@@ -695,16 +695,16 @@ impl Decoder {
         };
         let side = Side::read(side, &frame)?;
 
-        // The main data: it starts in the reservoir, if its beginning is there.
+        // The main data starts in the reservoir, if its beginning is there. It
+        // can even end in front of all that is there.
         let length = side.granules.iter().flatten().map(|granule| granule.length).sum::<usize>().div_ceil(8);
         let start = self.reservoir.len().checked_sub(side.begin);
-        let before = start.map_or(&[][..], |start| &self.reservoir[start..]);
-        let end = if start.is_some() { length } else { length.saturating_sub(side.begin) };
-        let mut main = [before, main].concat();
+        let end = (self.reservoir.len() + length).saturating_sub(side.begin);
+        let mut main = [&self.reservoir[..], main].concat();
         if end > main.len() {
             return Err(invalid("a granule reaches beyond the main data of its frame"));
         }
-        let mut bits = BitReader::new(&main);
+        let mut bits = BitReader::new(&main[start.unwrap_or(0)..]);
         let mut first = [None; 2];
         for (i, granules) in side.granules.iter().enumerate() {
             let mut lines = [[0.0f32; LINES]; 2];
