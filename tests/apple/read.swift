@@ -46,6 +46,56 @@ func sound(_ asset: AVURLAsset, _ track: AVAssetTrack, _ path: String) throws ->
     return result
 }
 
+/// The number that a picture of make.swift shows.
+func number(_ base: UnsafeRawPointer, _ stride: Int, _ width: Int, _ height: Int) -> Int {
+    (0..<8).reduce(0) { sum, bit in
+        let at = stride * (height / 2) + 4 * (width * (2 * bit + 1) / 16) + 1
+        return base.load(fromByteOffset: at, as: UInt8.self) > 128 ? sum | 1 << bit : sum
+    }
+}
+
+/// The decoded pictures: when each of them appears, and its number.
+func pictures(_ asset: AVURLAsset, _ track: AVAssetTrack) throws -> [[Double]] {
+    let reader = try AVAssetReader(asset: asset)
+    let output = AVAssetReaderTrackOutput(track: track, outputSettings: [
+        kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA
+    ])
+    reader.add(output)
+    guard reader.startReading() else { throw reader.error! }
+    var found: [[Double]] = []
+    while let buffer = output.copyNextSampleBuffer() {
+        guard let image = CMSampleBufferGetImageBuffer(buffer) else { continue }
+        CVPixelBufferLockBaseAddress(image, .readOnly)
+        let shown = number(CVPixelBufferGetBaseAddress(image)!, CVPixelBufferGetBytesPerRow(image),
+                           CVPixelBufferGetWidth(image), CVPixelBufferGetHeight(image))
+        CVPixelBufferUnlockBaseAddress(image, .readOnly)
+        found.append([seconds(CMSampleBufferGetOutputPresentationTimeStamp(buffer)), Double(shown)])
+    }
+    if let error = reader.error { throw error }
+    return found
+}
+
+/// The number of the picture that a player shows in the middle of each
+/// thirtieth of a second.
+func shown(_ asset: AVURLAsset, _ duration: Double) -> [Int] {
+    let generator = AVAssetImageGenerator(asset: asset)
+    generator.requestedTimeToleranceBefore = .zero
+    generator.requestedTimeToleranceAfter = .zero
+    let (width, height) = (320, 176)
+    var pixels = [UInt8](repeating: 0, count: 4 * width * height)
+    return (0..<Int((duration * 30).rounded())).map { k in
+        let time = CMTime(value: CMTimeValue(2 * k + 1), timescale: 60)
+        guard let image = try? generator.copyCGImage(at: time, actualTime: nil) else { return -1 }
+        pixels.withUnsafeMutableBytes { bytes in
+            let context = CGContext(data: bytes.baseAddress, width: width, height: height, bitsPerComponent: 8,
+                                    bytesPerRow: 4 * width, space: CGColorSpaceCreateDeviceRGB(),
+                                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+            context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        }
+        return pixels.withUnsafeBytes { number($0.baseAddress!, 4 * width, width, height) }
+    }
+}
+
 var report: [String: Any] = [:]
 do {
     let asset = AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
@@ -64,6 +114,10 @@ do {
         }
         if track.mediaType == .audio {
             entry["sound"] = try sound(asset, track, "\(folder)/\(number).f32")
+        }
+        if track.mediaType == .video {
+            entry["pictures"] = try pictures(asset, track)
+            entry["shown"] = shown(asset, try await asset.load(.duration).seconds)
         }
         tracks.append(entry)
     }

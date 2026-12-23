@@ -1,11 +1,11 @@
-"""What Apple's software writes and reads (exploration)."""
-import array, base64, json, math, os, struct, subprocess, sys, wave
+"""What Apple's software writes and reads (exploration, second round)."""
+import array, base64, json, math, os, random, shutil, struct, subprocess, sys, wave
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 WORK = sys.argv[1]
 BIN = sys.argv[2]
 os.makedirs(WORK, exist_ok=True)
-CONTAINERS = {b"moov", b"trak", b"mdia", b"minf", b"stbl", b"edts", b"udta", b"ilst"}
+CONTAINERS = {b"moov", b"trak", b"mdia", b"minf", b"stbl", b"edts", b"udta", b"ilst", b"moof", b"traf", b"mvex"}
 CLICKS = [1000, 20000, 52000]
 COUNT = 52920
 
@@ -14,11 +14,11 @@ def path(name):
     return os.path.join(WORK, name)
 
 
-def run(*command, show=False):
+def run(*command, show=False, limit=1500):
     p = subprocess.run(command, capture_output=True, text=True)
     if show or p.returncode:
-        print("$", " ".join(command), "-> exit", p.returncode)
-        print((p.stdout + p.stderr).rstrip()[:4000])
+        print("$", " ".join(os.path.basename(c) if "/" in c else c for c in command), "-> exit", p.returncode)
+        print((p.stdout + p.stderr).rstrip()[:limit])
     return p
 
 
@@ -33,10 +33,14 @@ def tree(d, s, e):
             n, h = struct.unpack(">Q", d[s + 8:s + 16])[0], 16
         if n == 0:
             n = e - s
+        if n < h:
+            break
         if t in CONTAINERS:
             out.append([t, b"", tree(d, s + h, s + n)])
-        elif t == b"meta":
+        elif t == b"meta" and d[s + h + 4:s + h + 8] != b"hdlr":
             out.append([t, d[s + h:s + h + 4], tree(d, s + h + 4, s + n)])
+        elif t == b"meta":
+            out.append([t, b"", tree(d, s + h, s + n)])
         else:
             out.append([t, d[s + h:s + n], None])
         s += n
@@ -58,7 +62,6 @@ def find(nodes, *names):
 
 
 def without(nodes, wanted):
-    """The tree without the boxes for which `wanted` is true."""
     return [[t, h, None if i is None else without(i, wanted)] for t, h, i in nodes if not wanted(t, h)]
 
 
@@ -71,7 +74,6 @@ def mdat_at(nodes):
 
 
 def save(name, nodes, before):
-    """Write the file, with the positions of the samples corrected."""
     shift = mdat_at(nodes) - before
     stco = find(nodes, b"moov", b"trak", b"mdia", b"minf", b"stbl", b"stco")
     n = struct.unpack(">I", stco[1][4:8])[0]
@@ -80,11 +82,13 @@ def save(name, nodes, before):
     open(path(name), "wb").write(built(nodes))
 
 
+SHOWN = (b"elst", b"sgpd", b"sbgp", b"mvhd", b"mdhd", b"ftyp", b"stts", b"stsd", b"tref", b"cslg", b"stps", b"tapt",
+         b"tfhd", b"tfdt", b"trex", b"hdlr", b"ctts", b"stss", b"meta", b"sdtp", b"stsz", b"gmhd", b"dinf", b"load")
+
+
 def show(nodes, depth=0):
     for t, h, i in nodes:
-        text = ""
-        if t in (b"elst", b"sgpd", b"sbgp", b"mvhd", b"tkhd", b"mdhd", b"ftyp", b"stts", b"stsd", b"stsz"):
-            text = h[:120].hex()
+        text = h[:90].hex() if t in SHOWN else ""
         if t == b"----":
             text = repr(h)
         print("  " * depth + t.decode("latin1"), len(h), text)
@@ -92,19 +96,13 @@ def show(nodes, depth=0):
             show(i, depth + 1)
 
 
+def layout(name):
+    d = open(path(name), "rb").read()
+    print("--- boxes of", name, len(d))
+    show(tree(d, 0, len(d)))
+
+
 # ---------------------------------------------------------------- sound
-
-def signal(rate=44100, count=COUNT, channels=2):
-    out = array.array("h")
-    for i in range(count):
-        v = 0.1 * math.sin(2 * math.pi * 440 * i / rate)
-        for c in range(channels):
-            w = v * (1 + c) / 2
-            if i in CLICKS:
-                w = 0.8
-            out.append(round(w * 32767))
-    return out
-
 
 def write_wav(name, samples, rate=44100, channels=2):
     with wave.open(path(name), "wb") as w:
@@ -112,6 +110,14 @@ def write_wav(name, samples, rate=44100, channels=2):
         w.setsampwidth(2)
         w.setframerate(rate)
         w.writeframes(samples.tobytes())
+
+
+def signal(rate=44100, count=COUNT, channels=2):
+    out = array.array("h")
+    for i in range(count):
+        v = 0.1 * math.sin(2 * math.pi * 440 * i / rate)
+        out.extend([round((0.8 if i in CLICKS else v * (1 + c) / 2) * 32767) for c in range(channels)])
+    return out
 
 
 def read_wav_f32(name):
@@ -125,23 +131,25 @@ def read_wav_f32(name):
     return array.array("f", data[:len(data) // 4 * 4])
 
 
-def clicks(samples, channels=2):
-    """The positions of the three largest peaks of the left channel."""
+def read_wav_s16(name):
+    with wave.open(path(name)) as w:
+        return array.array("h", w.readframes(w.getnframes())), w.getnchannels()
+
+
+def clicks(samples, channels=2, scale=1.0):
+    """The positions of the samples of the left channel that are far louder than the tone."""
     left = samples[0::channels]
-    order = sorted(range(len(left)), key=lambda i: -abs(left[i]))
     found = []
-    for i in order:
+    for i in sorted((i for i in range(len(left)) if abs(left[i]) > 0.3 * scale), key=lambda i: -abs(left[i])):
         if all(abs(i - f) > 3000 for f in found):
             found.append(i)
-        if len(found) == 3:
-            break
     return sorted(found)
 
 
-def look(name):
-    """Every reader's view of one file."""
-    out = {}
+def look(name, quiet=False):
+    """Every reader's view of one file with sound only."""
     wav = name.rsplit(".", 1)[0]
+    out = {}
     p = run("afconvert", "-f", "WAVE", "-d", "LEF32", path(name), path(wav + ".af.wav"))
     if p.returncode == 0:
         s = read_wav_f32(wav + ".af.wav")
@@ -150,39 +158,21 @@ def look(name):
     p = run(path("read"), path(name), path(wav + ".av"))
     try:
         r = json.loads(p.stdout)
-        out["AVAudioFile"] = r.get("AVAudioFile")
-        out["asset"] = {k: v for k, v in r.items() if k in ("duration", "error")}
-        for t in r.get("tracks", []):
-            b = t.get("sound", {}).get("buffers", [])
-            out["track"] = {k: t[k] for k in ("start", "duration", "segments")}
-            out["buffers"] = b[:3] + ["..."] + b[-2:]
-            f = array.array("f", open(path(wav + ".av/0.f32"), "rb").read())
-            out["AVAssetReader"] = (len(f) // 2, clicks(f), t["sound"].get("error"))
+        t = r["tracks"][0]
+        out["AVAudioFile"] = r["AVAudioFile"]["length"] if isinstance(r["AVAudioFile"], dict) else r["AVAudioFile"]
+        f = array.array("f", open(path(wav + ".av/0.f32"), "rb").read())
+        out["AVAssetReader"] = (len(f) // 2, clicks(f))
+        out["segments"] = [[round(v * 44100) if not isinstance(v, bool) else v for v in s] for s in t["segments"]]
+        if "error" in r or "error" in t["sound"]:
+            out["error"] = (r.get("error"), t["sound"].get("error"))
     except Exception as e:
         out["AVFoundation"] = f"{e}: {p.stdout[:300]} {p.stderr[:300]}"
     p = run(BIN + "/decode", path(name), "--output", path(wav + ".omva.wav"), "--overwrite")
     if p.returncode == 0:
-        with wave.open(path(wav + ".omva.wav")) as w:
-            s = array.array("h", w.readframes(w.getnframes()))
-        out["omva"] = (len(s) // 2, clicks(s))
-    print("=====", name)
-    for k, v in out.items():
-        print("  ", k, v)
+        s, c = read_wav_s16(wav + ".omva.wav")
+        out["omva"] = (len(s) // c, clicks(s, c, 32768))
+    print(f"{name:28}", " ".join(f"{k}={v}" for k, v in out.items()), flush=True)
     return out
-
-
-def compare(name):
-    """The largest difference between Apple's decoder and OMVA's, in steps of 16 bits."""
-    wav = name.rsplit(".", 1)[0]
-    a = read_wav_f32(wav + ".af.wav")
-    with wave.open(path(wav + ".omva.wav")) as w:
-        b = array.array("h", w.readframes(w.getnframes()))
-    for lag in (0, 1024 * 2, -1024 * 2, 2112 * 2, 64 * 2):
-        x, y = (a[lag:], b) if lag >= 0 else (a, b[-lag:])
-        n = min(len(x), len(y))
-        if n:
-            print(f"   {name}: lag {lag // 2}: largest difference {max(abs(x[i] * 32768 - y[i]) for i in range(n)):.3f}"
-                  f" of {n // 2} samples; {len(a) // 2} and {len(b) // 2}")
 
 
 def dump(name):
@@ -196,94 +186,208 @@ def step(f):
     print(f"\n######## {f.__name__}", flush=True)
     try:
         f()
-    except Exception as e:
+    except Exception:
         import traceback
         traceback.print_exc(file=sys.stdout)
     sys.stdout.flush()
 
 
-def versions():
-    run("sw_vers", show=True)
-    run("uname", "-m", show=True)
-    run("xcrun", "swiftc", "--version", show=True)
-    run("xcrun", "swiftc", "-O", os.path.join(HERE, "read.swift"), "-o", path("read"), show=True)
-    run("afconvert", "-hf", show=True)
+def tools():
+    for name in ("read", "make"):
+        run("xcrun", "swiftc", "-O", "-suppress-warnings", f"{HERE}/{name}.swift", "-o", path(name), show=True)
+    run("brew", "info", "ffmpeg", show=True, limit=600)
+    run("brew", "install", "--quiet", "ffmpeg", show=True, limit=400)
+    run("ffmpeg", "-version", show=True, limit=200)
 
 
-def encoders():
+def matrix():
     write_wav("in.wav", signal())
-    for name, options in {
-        "lc.m4a": ["-f", "m4af", "-d", "aac", "-b", "128000"],
-        "lc.mp4": ["-f", "mp4f", "-d", "aac", "-b", "128000"],
-        "vbr.m4a": ["-f", "m4af", "-d", "aac", "-s", "3", "-u", "vbrq", "90"],
-        "he.m4a": ["-f", "m4af", "-d", "aach", "-b", "64000"],
-        "hev2.m4a": ["-f", "m4af", "-d", "aacp", "-b", "32000"],
-        "ld.m4a": ["-f", "m4af", "-d", "aacl", "-b", "128000"],
-        "eld.m4a": ["-f", "m4af", "-d", "aace", "-b", "64000"],
-        "alac.m4a": ["-f", "m4af", "-d", "alac"],
-        "lc.adts": ["-f", "adts", "-d", "aac", "-b", "128000"],
-        "lc.caf": ["-f", "caff", "-d", "aac", "-b", "128000"],
-    }.items():
-        run("afconvert", *options, path("in.wav"), path(name), show=True)
-        if os.path.exists(path(name)):
-            run("afinfo", path(name), show=True)
-            if name.endswith(("m4a", "mp4")):
-                d = open(path(name), "rb").read()
-                show(tree(d, 0, len(d)))
-    dump("lc.m4a")
-
-
-def readers():
-    d = open(path("lc.m4a"), "rb").read()
+    run("afconvert", "-f", "m4af", "-d", "aac", "-b", "128000", path("in.wav"), path("lc.m4a"))
+    run("afconvert", "-f", "mp4f", "-d", "aac", "-b", "128000", path("in.wav"), path("lc.mp4"))
+    m4a = open(path("lc.m4a"), "rb").read()
+    udta = find(tree(m4a, 0, len(m4a)), b"moov", b"udta")
+    d = open(path("lc.mp4"), "rb").read()
     nodes = lambda: tree(d, 0, len(d))
     before = mdat_at(nodes())
-    is_smpb = lambda t, h: t == b"----" and b"iTunSMPB" in h
-    is_edit = lambda t, h: t == b"edts"
-    is_roll = lambda t, h: t in (b"sgpd", b"sbgp")
-    smpb = next((h for t, h, i in find(nodes(), b"moov", b"udta", b"meta", b"ilst")[2] if is_smpb(t, h)), None)
-    print("iTunSMPB:", smpb)
-    look("lc.m4a")
-    compare("lc.m4a")
-    variants = {
-        "none": lambda t, h: is_smpb(t, h) or is_edit(t, h) or is_roll(t, h),
-        "smpb_only": lambda t, h: is_edit(t, h) or is_roll(t, h),
-        "edit_only": lambda t, h: is_smpb(t, h) or is_roll(t, h),
-        "edit_roll": is_smpb,
-        "edit_smpb": is_roll,
-        "smpb_roll": is_edit,
-        "roll_only": lambda t, h: is_smpb(t, h) or is_edit(t, h),
-    }
-    for name, wanted in variants.items():
-        save(name + ".m4a", without(nodes(), wanted), before)
-        look(name + ".m4a")
+    whole = 54 * 1024
 
-    # An edit list that states something else than iTunSMPB does.
-    n = nodes()
-    scale = struct.unpack(">I", find(n, b"moov", b"mvhd")[1][12:16])[0]
-    media = struct.unpack(">I", find(n, b"moov", b"trak", b"mdia", b"mdhd")[1][12:16])[0]
-    print("timescales", scale, media)
+    def variant(name, edits, roll=True, smpb=None, brand=None):
+        n = without(nodes(), lambda t, h: t == b"edts" or (not roll and t in (b"sgpd", b"sbgp")))
+        if edits:
+            elst = struct.pack(">II", 0, len(edits)) + b"".join(struct.pack(">IiI", *e, 65536) for e in edits)
+            find(n, b"moov", b"trak")[2].insert(1, [b"edts", b"", [[b"elst", elst, None]]])
+        if smpb:
+            text = b" 00000000 %08X %08X %016X" % smpb + b" 00000000" * 8
+            old = find([udta], b"udta", b"meta", b"ilst", b"----")[1]
+            item = old[:-len(text)] + text
+            u = tree(built([udta]), 0, len(built([udta])))
+            find(u, b"udta", b"meta", b"ilst", b"----")[1] = item
+            find(n, b"moov")[2].append(u[0])
+        if brand:
+            f = find(n, b"ftyp")
+            f[1] = brand + b"\0\0\2\0" + brand
+        save(name, n, before)
+        look(name)
 
-    def edited(name, edits, drop):
-        n = without(nodes(), lambda t, h: drop(t, h) or is_edit(t, h))
-        elst = struct.pack(">II", 0, len(edits)) + b"".join(struct.pack(">IiI", *e, 65536) for e in edits)
-        trak = find(n, b"moov", b"trak")
-        trak[2].insert(1, [b"edts", b"", [[b"elst", elst, None]]])
-        save(name + ".m4a", n, before)
-        look(name + ".m4a")
+    apple = (2112, 264, 52920)
+    print("whole media:", whole)
+    for roll in (True, False):
+        r = "roll" if roll else "noroll"
+        variant(f"{r}_no_edit.mp4", None, roll)
+        for at in (0, 1024, 2048, 2112, 3000, 12112):
+            variant(f"{r}_edit_{at}.mp4", [(20000, at)], roll)
+        variant(f"{r}_edit_0_whole.mp4", [(whole, 0)], roll)
+        variant(f"{r}_edit_2112_rest.mp4", [(whole - 2112, 2112)], roll)
+        variant(f"{r}_two_edits.mp4", [(10000, 2112), (10000, 22112)], roll)
+        variant(f"{r}_late.mp4", [(10000, -1), (20000, 2112)], roll)
+        variant(f"{r}_smpb.mp4", None, roll, apple)
+        variant(f"{r}_smpb_edit_0_whole.mp4", [(whole, 0)], roll, apple)
+        variant(f"{r}_smpb_edit_2112.mp4", [(52920, 2112)], roll, apple)
+        variant(f"{r}_smpb_edit_12112.mp4", [(20000, 12112)], roll, apple)
+        variant(f"{r}_smpb_edit_1024.mp4", [(20000, 1024)], roll, apple)
+    variant("smpb_2048.mp4", None, False, (2048, whole - 2048 - 50000, 50000))
+    variant("smpb_short_padding.mp4", None, False, (2112, 0, 52920))
+    variant("smpb_long_padding.mp4", None, False, (2112, 5000, 52920))
+    variant("smpb_too_long.mp4", None, False, (2112, 264, 60000))
+    variant("smpb_late_priming.mp4", None, False, (60000, 0, 1000))
+    variant("smpb_zero_total.mp4", None, False, (2112, 264, 0))
+    variant("smpb_zero.mp4", None, False, (0, 0, whole))
+    for roll in (True, False):
+        r = "roll" if roll else "noroll"
+        variant(f"qt_{r}_no_edit.mov", None, roll, None, b"qt  ")
+        variant(f"qt_{r}_edit_0_whole.mov", [(whole, 0)], roll, None, b"qt  ")
+        variant(f"qt_{r}_edit_2112.mov", [(20000, 2112)], roll, None, b"qt  ")
+        variant(f"qt_{r}_edit_1024.mov", [(20000, 1024)], roll, None, b"qt  ")
 
-    keep = lambda t, h: False
-    whole = 56 * 1024 * scale // media
-    part = 20000 * scale // media
-    edited("other_smpb_roll", [(part, 12112)], keep)
-    edited("other_smpb", [(part, 12112)], is_roll)
-    edited("other_roll", [(part, 12112)], is_smpb)
-    edited("other_only", [(part, 12112)], lambda t, h: is_smpb(t, h) or is_roll(t, h))
-    edited("zero_smpb", [(whole, 0)], is_roll)
-    edited("zero_only", [(whole, 0)], lambda t, h: is_smpb(t, h) or is_roll(t, h))
-    edited("zero_smpb_roll", [(whole, 0)], keep)
-    edited("late_smpb_roll", [(scale // 2, -1), (part, 12112)], keep)
+
+def decoders():
+    """OMVA's decoder beside Apple's, on what Apple's encoder writes."""
+    random.seed(1)
+    for name, rate, channels, bits in (("a", 44100, 2, 128000), ("b", 48000, 2, 64000), ("c", 48000, 1, 64000),
+                                       ("d", 32000, 2, 96000), ("e", 22050, 1, 32000), ("f", 44100, 2, 256000),
+                                       ("g", 16000, 1, 24000), ("h", 8000, 1, 16000), ("i", 96000, 2, 256000)):
+        n = 3 * rate
+        out = array.array("h")
+        level = [0.0] * channels
+        for i in range(n):
+            t = i / rate
+            for c in range(channels):
+                level[c] = 0.95 * level[c] + 0.05 * random.uniform(-1, 1)
+                v = 0.2 * math.sin(2 * math.pi * (200 + 900 * t * (c + 1)) * t) + level[c]
+                v += 0.4 * math.exp(-60 * (t * 4 % 1)) * math.sin(2 * math.pi * 3000 * t)
+                out.append(max(-32767, min(32767, round(v * 20000))))
+        write_wav(f"d_{name}.wav", out, rate, channels)
+        run("afconvert", "-f", "mp4f", "-d", "aac", "-b", str(bits), path(f"d_{name}.wav"), path(f"d_{name}.mp4"))
+        run("afconvert", "-f", "WAVE", "-d", "LEF32", path(f"d_{name}.mp4"), path(f"d_{name}.af.wav"))
+        run(BIN + "/decode", path(f"d_{name}.mp4"), "--output", path(f"d_{name}.omva.wav"), "--overwrite")
+        a, (b, _) = read_wav_f32(f"d_{name}.af.wav"), read_wav_s16(f"d_{name}.omva.wav")
+        m = min(len(a), len(b))
+        worst = max(abs(a[i] * 32768 - b[i]) for i in range(m))
+        square = sum((a[i] * 32768 - b[i]) ** 2 for i in range(m)) / m
+        print(f"{rate} Hz, {channels} channels, {bits} bit/s: {len(a) // channels} and {len(b) // channels} samples, "
+              f"largest difference {worst:.2f} steps of 16 bits, effective {square ** 0.5:.3f}", flush=True)
 
 
-step(versions)
-step(encoders)
-step(readers)
+def view(name):
+    os.makedirs(path(name + ".av"), exist_ok=True)
+    p = run(path("read"), path(name), path(name + ".av"))
+    try:
+        return json.loads(p.stdout)
+    except ValueError:
+        return {"error": (p.stdout + p.stderr)[:600]}
+
+
+def check(name, start, end, title=""):
+    """Does Apple's software show what the source shows from `start` to `end`?"""
+    r = view(name)
+    print(f"{name:26} {title} duration={r.get('duration')} error={r.get('error')}")
+    for i, t in enumerate(r.get("tracks", [])):
+        if t["type"] == "vide":
+            expected = [math.floor((start + (k + 0.5) / 30) * 30 + 1e-6) for k in range(round((end - start) * 30))]
+            wrong = [(k, s, e) for k, (s, e) in enumerate(zip(t["shown"], expected)) if s != e % 256]
+            decoded = [(round(p[0] * 30, 3), int(p[1])) for p in t["pictures"]]
+            print(f"   video: start={t['start']} duration={t['duration']} segments={t['segments']}")
+            print(f"      shown: {len(t['shown'])} of {len(expected)}, wrong: {wrong[:6]}")
+            print(f"      decoded: {decoded[:4]} ... {decoded[-2:]}")
+        elif t["type"] == "soun":
+            f = array.array("f", open(path(f"{name}.av/{i}.f32"), "rb").read())
+            found = [c / 48000 for c in clicks(f)]
+            expected = [k + 0.5 - start for k in range(1000) if start <= k + 0.5 < end]
+            off = [round((a - b) * 48000) for a, b in zip(found, expected)]
+            print(f"   sound: start={t['start']} duration={t['duration']} segments={t['segments']}")
+            print(f"      {len(f) // 2} samples, clicks off by {off} samples, {len(found)} of {len(expected)};"
+                  f" buffers {t['sound']['buffers'][:2]}")
+        else:
+            print(f"   {t['type']}: start={t['start']} duration={t['duration']}")
+    sys.stdout.flush()
+
+
+def movies():
+    for name, arguments in {
+        "plain.mov": ["mov", "h264", "4"],
+        "plain.mp4": ["mp4", "h264", "4"],
+        "hevc.mov": ["mov", "hevc", "2"],
+        "fragments.mov": ["mov", "h264", "4", "fragments"],
+        "camera.mov": ["mov", "h264", "2", "timecode", "metadata", "rotated"],
+        "timecode.mov": ["mov", "h264", "2", "timecode"],
+        "metadata.mov": ["mov", "h264", "2", "metadata"],
+        "late.mov": ["mov", "h264", "3", "late"],
+        "sound.m4a": ["m4a", "none", "2"],
+    }.items():
+        p = run(path("make"), path(name), *arguments)
+        if p.returncode or not os.path.exists(path(name)):
+            continue
+        layout(name)
+        for tool in ("probe", "analyze"):
+            p = run(f"{BIN}/{tool}", path(name))
+            if tool == "probe" and p.returncode == 0:
+                j = json.loads(p.stdout)
+                print("   probe:", [{k: s.get(k) for k in ("codec_name", "codec_type", "width", "height", "duration", "start_time")}
+                                    for s in j["streams"]], j["format"]["duration"])
+        run(f"{BIN}/frame", path(name), "--time", "1.0", "--output", path(name + ".png"), "--overwrite")
+        run(f"{BIN}/black", path(name))
+        if name != "sound.m4a":
+            check(name, 0, float(arguments[2]))
+
+
+def edited():
+    sources = [n for n in ("plain.mov", "plain.mp4", "fragments.mov", "late.mov", "camera.mov") if os.path.exists(path(n))]
+    if shutil.which("ffmpeg"):
+        run("ffmpeg", "-v", "error", "-y", "-i", path("plain.mp4"), "-c:v", "libx264", "-bf", "3", "-g", "45", "-c:a", "aac",
+            path("x264.mp4"))
+        check("x264.mp4", 0, 4)
+        sources.append("x264.mp4")
+    for source in sources:
+        length = {"late.mov": 3, "camera.mov": 2}.get(source, 4)
+        base, ext = source.split(".")
+        out = f"{base}_{ext}_remux.{ext}"
+        if run(f"{BIN}/remux", path(source), "--output", path(out), "--overwrite").returncode == 0:
+            check(out, 0, length)
+        for start, end in ((0.0, 1.5), (1.4, 1.9), (0.35, 1.75)):
+            out = f"{base}_{ext}_{start}.{ext}"
+            if run(f"{BIN}/cut", path(source), "--start", str(start), "--end", str(end), "--output", path(out),
+                   "--overwrite").returncode == 0:
+                check(out, start, end)
+        out = f"{base}_{ext}_sound.m4a"
+        if run(f"{BIN}/extract", path(source), "--output", path(out), "--overwrite").returncode == 0:
+            check(out, 0, length)
+    for a, b in (("plain_mov_0.0.mov", "plain_mov_1.4.mov"), ("plain_mp4_0.35.mp4", "plain_mp4_1.4.mp4")):
+        out = "joined_" + a
+        if run(f"{BIN}/join", path(a), path(b), "--output", path(out), "--overwrite").returncode == 0:
+            r = view(out)
+            for i, t in enumerate(r.get("tracks", [])):
+                if t["type"] == "vide":
+                    print(out, "shown", t["shown"])
+                if t["type"] == "soun":
+                    f = array.array("f", open(path(f"{out}.av/{i}.f32"), "rb").read())
+                    print(out, "clicks", [round(c / 48000, 5) for c in clicks(f)], len(f) // 2, t["segments"])
+
+
+def files():
+    for name in ("lc.mp4", "camera.mov", "fragments.mov", "sound.m4a"):
+        if os.path.exists(path(name)) and os.path.getsize(path(name)) < 150000:
+            dump(name)
+
+
+for f in (tools, matrix, decoders, movies, edited, files):
+    step(f)
