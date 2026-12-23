@@ -286,10 +286,11 @@ fn a_frame_that_only_comes_late_is_no_pause() {
     assert!(samples == all(&source));
     assert_eq!((sound.silence, (sound.drift * 44100.0).round()), (0, 30.0 * 1024.0));
     sound.check_times().unwrap();
-    // Frames that come in twos, and frames that come up to 40 ms late.
+    // Frames that come in twos, frames that come up to 40 ms late, and frames
+    // that come more slowly at first and catch up.
     let late = |i: u32| i * 1024 + i * 7919 % 1764;
     let arrived: Vec<u32> = (0..300).map(|i| late(i + 1) - late(i)).collect();
-    for durations in [[0, 2048].repeat(150), arrived] {
+    for durations in [[0, 2048].repeat(150), arrived, [[1060; 150], [988; 150]].concat()] {
         let source = lasting(300, &durations);
         let (sound, samples) = heard(&movie(44100, &source)).unwrap();
         assert!(samples == all(&source)[..samples.len()] && samples.len() > 299 * 1024);

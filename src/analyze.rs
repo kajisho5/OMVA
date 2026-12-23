@@ -1360,7 +1360,7 @@ fn audio_sections(path: &str, data: &[u8], info: &Report) -> (Section<SilenceDat
             if !matches!(codec_name, "pcm_s16le" | "pcm_s24le" | "pcm_s32le" | "pcm_u8") {
                 return unavailable("unsupported_format", format!("unsupported wav codec for measurement: {}", codec_name));
             }
-            parse_wav(data, "loudness v0.1").map(|w| Samples {
+            parse_wav(data, "analyze").map(|w| Samples {
                 interleaved: w.samples,
                 sample_rate: w.sample_rate,
                 channels: w.channels as usize,

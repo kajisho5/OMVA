@@ -287,9 +287,6 @@ impl Layout {
     /// they say when its frames arrived. The times of a file with a wrong rate
     /// go ever further in one direction.
     fn unevenness(&self) -> i64 {
-        if self.rows.len() < 3 {
-            return 0;
-        }
         let late = |frame: usize| self.late(frame);
         let (mut before, mut behind) = (Least::default(), Least::default());
         let later = (0..self.count).map(|frame| {
