@@ -3,10 +3,11 @@
 | Item | Content |
 |---|---|
 | Document name | OMVA decode Contract Specification |
-| Version | 0.3-draft (2026-12-23) |
-| Status | **Draft, unpublished**. The reference implementation already exists, and this specification transcribes its current behavior (the order of precedence is reversed compared to probe and others, where the specification preceded the implementation). Drafted in response to Fable review (2026-12-07) finding #2, "Three specifications normatively reference the audio decode component's contract specification even though it does not exist" |
-| Reference implementation | The decode in kajisho5/OMVA (packaged version 0.1.0, Rust, zero external crates). A single binary integrating an AAC-LC decoder (decode v1) and an MP3 decoder (decode v2). The descriptions in this specification are based on verification against the reference implementation's source and the actual binary |
-| Primary Standard References | ISO/IEC 14496-12 (ISO BMFF, the structure of MP4/MOV), ISO/IEC 14496-3 (MPEG-4 Audio, the AAC bitstream and AudioSpecificConfig), ISO/IEC 11172-3 / 13818-3 (MPEG Audio, the frame structure of Layer III), RIFF/WAVE format (Microsoft, the WAVE Format specification; referenced as the output format) |
+| Version | 0.4-draft (2026-12-23) |
+| Status | **Draft, unpublished**. Up to version 0.3 this specification recorded the behavior of an implementation that was older than it. It was drafted in response to Fable review (2026-12-07) finding #2, "Three specifications normatively reference the audio decode component's contract specification even though it does not exist". Since version 0.4 the specification comes first, and the implementation follows it |
+| Reference implementation | The decode in kajisho5/OMVA (packaged version 0.1.0, Rust, zero external crates). The two decoders (AAC-LC and MP3) and the placement of the sound in time are part of the library crate `omva`. analyze uses the same code |
+| Primary Standard References | ISO/IEC 14496-12 (ISO BMFF, the structure of MP4/MOV), ISO/IEC 14496-3 (MPEG-4 Audio, the AAC bitstream and AudioSpecificConfig), ISO/IEC 11172-3 / 13818-3 (MPEG Audio, the frame structure of Layer III), RIFF/WAVE format (Microsoft, the WAVE Format specification; referenced as the output format), EBU Tech 3306 (RF64, for WAV files above 4 GiB) |
+| Referenced specifications | probe contract specification 0.3 (the format of a file, the frames of MPEG audio, WAV), movie model specification 0.2 (reading MP4/MOV, and when a movie plays what) |
 
 ## 1. Positioning of This Specification
 
@@ -14,8 +15,8 @@
 - The responsibility of decode is limited to "restoring compressed audio to PCM WAV." loudness / silence do not receive compressed audio directly; they take this component's output WAV as input (loudness specification §3, silence specification §3). analyze defines its measured values on the premise of "the same decoding as decode" (analyze specification §7.2). This specification defines here the premise that these three specifications reference normatively
 - Claim of conformance: An implementation that conforms to this version of this specification may claim "OMVA decode Specification (version) Conformant." The method for determining conformance is in §12. However, the waveform criteria in §12 are error-based, and byte-identical output is not included among the conformance conditions (§14-1)
 - The ultimate basis for "correctness" is the primary standards and the definitions in this specification, not agreement with ffmpeg's output. Agreement checking is merely a verification means during the transition period (Overall Design §8, "Independence of Semantics")
-- Normative expressions: provisions in this specification written as "**must**" or "**must not**" are mandatory conditions for conformance. "**Is output**" and "**is omitted**" define the observable behavior of a conformant implementation. Passages written as "In the current reference implementation, ..." are informative and are not provisions
-- This specification transcribes the current behavior of the reference implementation as authoritative. Where this diverges from the conventions of the other components in the family, the implementation is treated as authoritative, and such divergences are consolidated and recorded in §13 "Differences from the Implementation"
+- Normative expressions: provisions in this specification written as "**must**" or "**must not**" are mandatory conditions for conformance. "**Is output**" and "**is omitted**" define the observable behavior of a conformant implementation. Passages written as "In the reference implementation, ..." are informative and are not provisions
+- Where decode departs from the conventions of the other components, §13 says so
 
 ## 2. Interface
 
@@ -39,7 +40,7 @@ If any of the following applies, the implementation must treat it as a usage err
 1. There is no positional argument, or there are two or more
 2. `--output` is absent, or the value of `--output` is not given as a following argument (it is at the end of the argument list)
 3. The value of `--format` is not given as a following argument, or the value is none of `json` / `xml` / `csv` (including the empty string)
-4. The value of `--track` is not given as a following argument, or the value cannot be interpreted as an unsigned integer (including negative numbers, decimals, and non-numeric strings; therefore `--track 0` is not a usage error but rather track_out_of_range in §4.3)
+4. The value of `--track` is not given as a following argument, or the value cannot be interpreted as an unsigned integer (including negative numbers, decimals, and non-numeric strings; therefore `--track 0` is not a usage error but rather track_out_of_range in §4.2)
 5. There is an argument beginning with `--` that is none of `--format` / `--overwrite` / `--track` / `--output` (therefore a file name beginning with `--` cannot be specified; an argument beginning with a single `-` is treated as a positional argument)
 
 ### 2.3 Exit Codes and Output Destinations
@@ -49,78 +50,63 @@ If any of the following applies, the implementation must treat it as a usage err
 | Success | 0 | The report in §9 | Nothing is written |
 | Processing failure | 1 | Nothing is written | The structured error in §10 (one line of JSON) |
 | Argument syntax error | 2 | Nothing is written | One line of usage |
+
 ### 2.4 Order of Pre-checks
 
 After argument interpretation succeeds, the implementation **must** perform the following checks **in this order**. If an earlier check applies, the later checks are not performed, and processing terminates with that error.
 
-1. **output_is_input**: The output path and the input path match (§10). Path comparison is by string equality after making relative paths absolute by joining them with the current directory. Symbolic links are not resolved.
+1. **output_is_input**: The output path and the input path name the same file (§10). If both exist, they are compared after symbolic links have been resolved, otherwise as absolute paths.
 2. **output_exists**: A file exists at the output path and `--overwrite` is not given.
 3. **unsupported_output**: The output path does not end with `.wav` (case-insensitive).
-4. **Reading the input**: The entire input file is read. Any failure here becomes io_error / read_failed (§10, §13-1).
+4. **Opening the input**, by the rules of the probe specification §2.4: file_not_found if it does not exist, io_error if it is not a regular file or cannot be read.
 
 Because of this ordering, even when the input file does not exist, problems on the output side (1 through 3) may be reported first.
 
-### 2.5 Determinism and Environment Dependency
+### 2.5 Determinism, Environment and Memory
 
 - For identical input file content and identical arguments, the output WAV **must** be byte-for-byte identical. The report **must** be identical except for the input/output paths (including the literal strings given as arguments)
-- Processing **must not** use the time of day, OS-derived random numbers, or the network. The random numbers used by PNS (§5.2) are deterministically generated from a seed fixed per channel, and this does not violate this provision
-- **Dependency on an external process**: For entry/exit verification (§8), the implementation launches the bundled probe binary. The probe search order is "`probe` (`probe.exe` on Windows) in the same directory as the decode executable → `probe` on PATH." If probe cannot be launched, this becomes verification_failed / probe_unavailable. The probe component itself does not launch external processes (probe specification §2.4), but decode is the component that combines family components, and this dependency is included in the contract
-- The input file is read in its entirety before processing
+- Processing **must not** use the time of day, OS-derived random numbers, the network or another process. The noise of PNS follows from the bytes of the input (§5.2)
+- The input is read in parts, and the output is written in parts. The memory that decode needs **must not** grow with the length of the sound, apart from the tables with which an MP4 file describes its samples
 
 ### 2.6 Telemetry
 
 - This component is subject to OMVA telemetry recording. The tool name is `decode`, and the recorded items and activation condition (environment variable `OMVA_USAGE_LOG`) follow the OMVA common telemetry rules (not redefined in this specification)
 - Reference (behavior of the current common implementation): What is recorded is only the tool name, version, success/failure, failure classification (kind = error category, reason = error code), the names of options used (whichever of `--format` / `--output` / `--overwrite` / `--track` were actually passed), and elapsed time; file paths and argument values are not recorded. For usage errors, kind is recorded as `usage`. A failure to record does not affect the result or exit code of this processing
 
-## 3. Format Determination and Path Selection
+## 3. Format Determination
 
-Where §3, §4 and §6 refer to the probe specification for the reading of the input, its version **0.2** is meant, until decode reads its input with the movie model, as probe has done since version 0.3 (movie-model-spec.md §12-1). The sample entry (§4.2) is read by the current version. What decode obtains from probe at run time (§8, §9) is what the current version reports.
+The format follows from the content of the input alone, by the procedure of the probe specification §3. The extension is not used. decode **must** agree with probe on what the file is, which streams it has and how long they are.
 
-The format of the input **must** be determined by applying the following procedure **in this order** (after the reading in §2.4).
+| What probe states | What decode does |
+|---|---|
+| MP4 / MOV (`mov,mp4,m4a,3gp,3g2,mj2`) | §4 and §5 |
+| MPEG audio whose first frame is Layer III | §6 |
+| MPEG audio whose first frame is Layer I or II | unsupported_format / unsupported_format |
+| WAV | unsupported_format / unsupported_format. decode does not accept PCM as input |
+| An error | The same error with the same `details`. For a format that probe knows by name, such as Matroska or AAC in ADTS, that is unsupported_format / unsupported_format, and `details` names it |
 
-1. **MP3 path**: If any of the following applies, the MP3 path (§6) is entered
-   - The file length is at least 10 bytes, the first 3 bytes are `ID3`, bytes 3 and 4 are each not 0xFF, and bytes 6 through 9 are all below 0x80 (this has the shape of an ID3v2 header)
-   - The first 4 bytes constitute a valid Layer III header as defined in §6.2
-   - The first 4 bytes are a Layer I or Layer II header (in this case, the MP3 path is entered and then unsupported_format of §6.2 results)
-2. **MP4 path**: If box scanning identical to the third stage of probe specification §3 (the set of known box types, up to 8 boxes, size interpretation) finds a "known box," the MP4 path (§4) is entered as ISO BMFF
-3. If neither applies, an unsupported_format / unsupported_format error results
-
-Boundary conditions for determination:
-
-- Determination is based solely on the file content; the extension is not used
-- **WAV files are out of scope** and result in unsupported_format (decode does not accept PCM as input)
-- Raw AAC in ADTS format, MKV, and other containers are out of scope and result in unsupported_format
-- Because the MP3 path is determined first, MP4-family files that begin with an ID3 header enter the MP3 path and may fail with invalid_data or similar
 ## 4. ISO BMFF Path (MP4 / MOV / M4A)
 
-### 4.1 Container Parsing
+### 4.1 Reading the File
 
-- The general rules for box parsing are identical to probe specification §5.1 (size 1 = 64-bit size, size 0 = to the end of the range, invalid_header if the size is less than the header, truncated if the end is exceeded, and boxes into which parsing descends are limited to top-level, `moov`, `trak`, `mdia`, `minf`, `stbl`, and `edts`)
-- If there is no `moov` at the top level, it becomes unsupported_format / unsupported_format (this differs from the probe specification, where it is missing_required_box. §13-2)
-- If there is no `mvhd` directly under `moov`, it becomes corrupt_file / missing_required_box
-- All `trak` boxes directly under `moov` are processed in order of appearance. A trak without `mdia` and a trak without `hdlr` are silently skipped without being treated as errors
-- A trak whose handler type is not `soun` is out of scope and is silently skipped. **The presence of video, subtitle, or data tracks does not cause an error** (only audio is subject to decoding; other tracks appear only in the total count of input.streams in the report)
-- For a `soun` trak, if any of `mdhd` / `minf` / `stbl` / `stsd` / `stsz` / `stsc` / `stco` or `co64` is missing, it becomes corrupt_file / missing_required_box
-- Only the first entry of `stsd` is used. If there is not even one entry, it becomes corrupt_file / invalid_header
-- The sample sequence is extracted by building the byte range of every sample from `stsz` (the individual size list, including the fixed-size form), `stsc`, and `stco` / `co64`. If a sample's range exceeds the end of the file, it becomes corrupt_file / truncated. Inconsistencies in `stsc` (first_chunk out of range, disordering, etc.) become corrupt_file / invalid_header
+- The file is read with the movie model (movie-model-spec.md §3). Samples that are described in movie fragments are therefore read like those in the sample tables. What the model refuses ends with the same category, code and `details` here. That holds for all tracks of the file, not only for the selected one
+- An **audio track** is a track whose handler type is `soun`. **The presence of video, subtitle, or data tracks does not cause an error**. They appear only in the total count of input.streams in the report
 
-### 4.2 Determination of Codec Name
+### 4.2 Track Selection and Codec Determination
 
-- The codec name of an audio track is determined from the fourcc of the first entry of stsd according to the following mapping: `mp4a` → `aac`, `ac-3` → `ac3`, `ec-3` → `eac3`, `alac` → `alac`, `Opus` / `opus` → `opus`, `twos` / `sowt` → `pcm`; otherwise, the fourcc is stringified (characters other than printable ASCII and space are replaced with `?`)
-- The resolution via esds described in probe specification §5.4 (objectTypeIndication 0x6B / 0x69 → `mp3`) is **not performed** when determining the codec name for decode. `mp4a` is always treated as `aac`, and objectTypeIndication is retained separately for the determination in §4.3
-- If the fourcc is `mp4a`, the box `esds` is looked up by the rules of the probe specification §5.4, which also cover the entries of QuickTime (MOV), and objectTypeIndication and the AudioSpecificConfig (ASC) are read from it. If esds is absent or unreadable, the ASC becomes empty (leading to missing_decoder_config in §4.3). The sample_rate / channels in the output and report are derived from the ASC (§5.1), not from the entry
-
-### 4.3 Track Selection and Codec Determination
-
-After parsing, the implementation **must** perform the following determinations **in this order**.
+The implementation **must** perform the following determinations **in this order**.
 
 1. If there is not even one audio track, it becomes unsupported_format / no_audio_track
 2. If the value of `--track` (default 1) is outside the range of 1 to the number of audio tracks, it becomes invalid_argument / track_out_of_range (the message includes the valid range)
-3. If the codec name of the selected track is not `aac`, it becomes unsupported_format / unsupported_codec
-4. If objectTypeIndication is present and is not 0x40, it becomes unsupported_format / unsupported_codec
-5. If the ASC is empty, it becomes unsupported_format / missing_decoder_config
+3. If a sample entry that samples of the track use is not `mp4a`, or its `esds` states an objectTypeIndication other than 0x40, it becomes unsupported_format / unsupported_codec. MP3 in MP4 (0x6B, 0x69) and encrypted sound (`enca`) are among these. A track without samples is judged by its first entry. `esds` is looked up by the rules of the probe specification §5.4, which also cover the entries of QuickTime (MOV)
+4. If there is no `esds`, or no AudioSpecificConfig (ASC) in it, it becomes corrupt_file / missing_required_box
+5. The ASC is read (§5.1). The sample rate and the number of channels come from it, not from the sample entry. If samples use entries whose ASCs state different sample rates or channels, it becomes unsupported_format / unsupported_format
+6. If the composition offsets of the samples differ from each other, it becomes unsupported_format / unsupported_format. Frames of sound are presented in the order in which they are decoded
+7. If a part of the media is to be played at another speed than 1.0, it becomes unsupported_format / unsupported_edit_list. An edit list is never applied in part
+8. If the track has no samples, or if the movie plays none of them, it becomes unsupported_format / no_samples
 
 Audio tracks that are not selected do not cause an error even if their codec is unsupported (only their count appears in decode.audio_tracks in the report).
+
 ## 5. AAC-LC Decode (Decoding of the MP4 Path)
 
 ### 5.1 Interpretation of AudioSpecificConfig
@@ -153,77 +139,113 @@ Each sample (access unit) is processed as a raw_data_block, with elements proces
 | FIL (fill_element) | 6 | The extension payload is skipped. However, if extension type 13 / 14 (SBR) appears, it becomes unsupported_format / unsupported_extension |
 | END | 7 | Ends that access unit |
 
-- If the total number of channels consumed by the elements within an access unit does not match the channels of the ASC, it becomes corrupt_file / invalid_bitstream. An unknown element ID also becomes invalid_bitstream
+- If the total number of channels consumed by the elements within an access unit does not match the channels of the ASC, it becomes corrupt_file / invalid_bitstream
 - If the remaining bits fall below 3, that access unit is treated as having ended (this is not treated as an error)
 - Within the ICS, if predictor_present is set, it becomes unsupported_format / unsupported_prediction, and if gain_control_present is set, it becomes unsupported_format / unsupported_gain_control
-- The supported tools are MS stereo, intensity stereo, TNS, and PNS (codebook 13). PNS noise generation **must** be deterministic. In the current reference implementation, the seed for channel c is 1 + c, and noise is generated by a linear congruential method (x ← 1664525x + 1013904223, with the value given by ((x >> 8) & 0xFFFF) / 32768 − 1), then normalized to the band's target energy. That it does not match other decoders on a per-sample basis is a premise of the conformance criteria (energy comparison) in §12
+- The supported tools are MS stereo, intensity stereo, TNS, pulses, and PNS (codebook 13)
+- **Noise (PNS).** The random values **must** depend on nothing but the bytes of the access unit and the channel. The same frame then has the same samples after the file was cut or joined without re-encoding, and wherever decoding starts (§5.3). In the reference implementation, the seeds of the two channels are the halves of a 64-bit hash of the access unit, and noise is generated by a linear congruential method (x ← 1664525x + 1013904223, with the value given by ((x >> 8) & 0xFFFF) / 32768 − 1), then normalized to the band's target energy. That it does not match other decoders on a per-sample basis is a premise of the conformance criteria (energy comparison) in §12
+- **Tools that encoders seldom use.** Up to 0.3 the reference implementation departed from other decoders in the following points, or refused the file. The independent decoders of §12 agree on them, except where the table there says otherwise
+  - The first half of the window of a frame has the shape that the frame before it states. With short windows this holds for the first of the eight
+  - The resolution of the TNS coefficients is stated for each window, not once per frame
+  - The band at which pulses start has 6 bits. A pulse is added to the absolute value of its line. A line whose value is 0 becomes negative
+  - The second length of a data stream element has 8 bits, like the first one
 - **Joint stereo.** For a CPE with a common window, every scale factor band of every window group **must** be treated according to exactly one of the following rules, before TNS and the filter bank. A band is flagged if ms_mask_present is 2, or if it is 1 and ms_used is set for the band
   - **Intensity**, if the codebook of the right channel is 15 or 14: R = L × 0.5^(position / 4) for 15, and the negative of that for 14. The position is the accumulated value that the scale factor data gives for the band. The sign is turned around if ms_mask_present is 1 and ms_used is set, but not if ms_mask_present is 2. This also applies if the left channel is coded as noise
   - **Shared noise**, if the band is flagged and the codebook is 13 in both channels: both channels use the same random values, each at its own energy
   - **Mid/side**, if the band is flagged and both codebooks are between 0 and 11: L = M + S and R = M − S, where M and S are what the bitstream gives for the left and the right channel. A codebook of 0 stands for a spectrum of zeros and **must not** exclude the band. An encoder writes it for the side of a signal that is the same in both channels, and the result is that signal in both channels
   - Otherwise the channels stay as they are, also if a flagged band is coded as noise in only one of them
-- An ms_mask_present of 3, and a codebook of 14 or 15 anywhere but in the right channel of a CPE with a common window, become corrupt_file / invalid_bitstream
+- **What cannot be right** ends as corrupt_file / invalid_bitstream, with the number of the frame, its time and its position in `details`: an ms_mask_present of 3; a codebook of 14 or 15 anywhere but in the right channel of a CPE with a common window; the codebook 12; a section that reaches beyond max_sfb; a max_sfb above the number of bands that the sample rate has; the reserved bit of ics_info set; a scale factor outside 0 to 255; pulses with short windows, from a band that does not exist or beyond the last line; an escape value above 8191; a TNS order above 12 (7 with short windows); and values so large that a sample is not a finite number. Up to 0.3 some of these were decoded without a message
+- An access unit that ends in the middle of an element becomes corrupt_file / truncated, with the same `details`
 - The definitions of Huffman decoding, inverse quantization, IMDCT, and the filter bank themselves follow ISO/IEC 14496-3. This specification does not make the precision of internal computation (in the reference implementation, mainly f32, with the IMDCT's FFT in f64) a conformance condition (§14-1)
 
 ### 5.3 Frame Processing and the Presented Part
 
-- All samples of the selected track are decoded in the order in which they appear. One frame is 1024 samples/channel (this applies only when frameLengthFlag = 0; §5.1). The frames are laid end to end, which gives N = number of frames × 1024 samples per channel. The deltas in `stts` before the last one are not used, so no sample is dropped or inserted where they differ from the length of a frame
-- **Only the part that the file presents is output.** An encoder puts samples in front of the audio (priming) and fills up the last frame, and the container states where the audio lies. The rules below are computed in integer arithmetic. An mdhd_timescale of 0 is treated as 1
-- **End of the media (L)**: the sum of the deltas in `stts` is the length of the media, so a last sample that is shorter than a frame ends the media inside that frame. With d as the delta of the last sample, L = N − 1024 + round(d × sample_rate / mdhd_timescale) if d > 0 and (d + 1) × sample_rate ≤ 1024 × mdhd_timescale, that is, if the last sample is short by at least one unit of the media timescale. In every other case L = N: a full frame, a delta of 0, a delta longer than a frame, and an `stts` that is absent, unreadable or has no entry for the last sample
-- **Edit list**: every entry of `edts` / `elst` (version 0 and version 1) with a media_time of 0 or greater presents one part of the media. The output is these parts one after the other, in the order of the list. Without such an entry, the output is the L samples from the beginning. For each entry:
-  - start = floor(media_time × sample_rate / mdhd_timescale), limited to L
-  - length = round(segment_duration × sample_rate / mvhd_timescale). The part runs to L instead if segment_duration or mvhd_timescale is 0, or if (L − start) × mvhd_timescale < (segment_duration + 1) × sample_rate, that is, if its end would lie beyond L or less than one unit of the movie timescale before it
-- Reason for the last condition: segment_duration counts units of the movie timescale, often 1/1000 second, and states the end no more precisely than that, while `stts` states it in units of the media timescale. For example, 54,444 samples at 44.1 kHz are written as a segment_duration of 1234. Taken alone, that is 54,419 samples, and the last 25 samples of the audio would be lost
-- Entries with a negative media_time (empty edits) present no media. They add nothing to the output, and the delay that they express is not represented (§14-8)
-- **An edit list is never applied in part.** If an entry with a media_time of 0 or greater has a media_rate other than 1.0, or if the parts together are longer than L, the result is unsupported_format / unsupported_edit_list. If the `elst` box is too short for its number of entries, the result is corrupt_file / truncated
-- The number of decoded samples before the first part is reported in decode.priming_samples, the number after the last part in decode.trailing_samples. With one part, samples_per_channel + priming_samples + trailing_samples = N
-- Basis: the QuickTime File Format specification, on which ISO/IEC 14496-12 is based (read on 2026-12-23; the text of ISO/IEC 14496-12 itself was not at hand). "The edit list must not extend into the encoder delay or into any remainder samples of the encoded sound track" and "If the media timescale and movie timescale differ, the track duration may not be sample accurate" ([Using track structures to represent encoder delay explicitly](https://developer.apple.com/documentation/quicktime-file-format/using_track_structures_to_represent_encode_delay_explictly)); "the sum of all deltas gives the length of the media in the track" ([Time-to-sample atom](https://developer.apple.com/documentation/quicktime-file-format/time-to-sample_atom))
+**Frames.** The decoder returns 1,024 samples per channel for each frame, whatever time the file states for it (this applies only when frameLengthFlag = 0; §5.1). The windows of neighboring frames overlap, so these samples depend on the frame and on the one in front of it. Each part that is output is therefore decoded from the frame in front of the one in which it begins. The result **must** be the same as if the track had been decoded from its start. Frames that no part needs are not decoded, and damage in them has no effect.
+
+**Only the part that the file presents is output.** An encoder puts samples in front of the audio (priming) and fills up the last frame, and the container states where the audio lies. The *parts* are the pieces of the movie model (movie-model-spec.md §4.1): the parts of the media that the edit list plays, or the whole media without an edit list. The rules below are computed in exact arithmetic (§4.3 there); "round" means to the nearest integer, halves upwards.
+
+**The place of each frame.** Let t(k) be the time that the file states for frame k within the media, k = 0, 1, …, n, in units of the media timescale, and s(k) the position of its first sample in the sound of the media. The frames are laid end to end, apart from pauses: s(k) = 1024 × k + P(k), where P(k) is the length of all pauses in front of frame k.
+
+- **Pauses inside the media.** late(k) = (t(k) − t(0)) × sample_rate / mdhd_timescale − 1024 × k states by how many samples a frame begins later than without any pause. Let *front* be the greatest of late(k−127), …, late(k), and *behind* the least of late(k+1), …, late(k+128), or of as many as there are. There is a pause between frame k and the next one if all of the following hold. P(k+1) is then round(behind), and in every other case P(k+1) = P(k):
+  - the stated duration of frame k is at least 1,792 samples (1.75 frames)
+  - behind − front is at least 768 samples (0.75 frames)
+  - round(behind) is greater than P(k)
+- If more than half of the frames have a stated duration of at least 1,792 samples, no pause is assumed anywhere. Such a file does not have gaps, but contradicts its own sample rate. The verification then fails (§8.2)
+- Reason: where a recorder has lost sound, or a stream was interrupted, the file states a gap in the times. Laid end to end, everything behind it would be too early. The sound behind a pause begins at the time that the file states for it, even if the frames in front of it have moved away from their times. A smaller difference is not a pause: a recorder with a clock of its own states times that drift away from the sample rate, by some seconds per day, and others state when a frame arrived. Such differences are not corrected, but reported (`drift`, below). The 128 frames on both sides, almost three seconds, keep frames that arrive late and then in a burst from being taken for a pause
+- **End of the sound (L).** With d as the stated duration of the last frame n, L = s(n) + round(d × sample_rate / mdhd_timescale) if d > 0 and (d + 1) × sample_rate ≤ 1024 × mdhd_timescale, that is, if it is short by at least one unit of the media timescale. In every other case L = s(n) + 1024: a full frame, a duration of 0, and one longer than a frame. What is stated beyond the last sample is not a pause, because no sound follows
+
+**From times to samples.** A time u of the media belongs to the last frame k that begins at or before u, or to the first one of several that begin exactly at u. It lies at the sample s(k) + round((u − t(k)) × sample_rate / mdhd_timescale), but at s(k+1) at the latest (for the last frame, at s(n) + 1024). A part begins with the sample at which its start lies, and it ends in front of the sample at which its end lies. A part that is too short for a sample is left out.
+
+- A part whose end lies less than one unit of the movie timescale in front of the end of the media, or behind it, runs to L. In both cases it ends where the part that follows it in the list begins, if that is earlier. The end of the media is t(n) + d, or the time of L if that is earlier
+- Reason: the length of an edit counts units of the movie timescale, often 1/1000 second, and states the end no more precisely than that, while `stts` states it in units of the media timescale. For example, 54,444 samples at 44.1 kHz are written as a segment_duration of 1234. Taken alone, that is 54,419 samples, and the last 25 samples of the audio would be lost
+
+**The output** is these parts one after the other, in the order of the list.
+
+- **Pauses between parts.** The movie plays nothing between two parts because of an empty edit, or of an edit that reaches beyond the media. The output has silence there, so that the second part begins at its time: round((start of the part − start of the first part) × sample_rate) − the number of samples in front of it, but not less than 0. Parts that follow each other directly have no silence between them, however far the frames have drifted
+- **What lies in front of the first part** is not written. The time at which the movie plays the first sample of the output is reported in decode.start_time. A user who combines the output with the video again places it there
+- **decode.drift** is the largest distance between the time at which the movie plays a sound and the time at which the output has it, in seconds. It is taken at the start of each part and at every frame that begins within one. It is 0 if all these times are whole numbers of samples and follow from the length of the frames
+- **decode.priming_samples** is the number of samples of the media in front of the first part, **decode.trailing_samples** the number behind the last part, up to s(n) + 1024. **decode.silence_samples** is the number of samples of silence in the output that stand for pauses. With one part, samples_per_channel + priming_samples + trailing_samples = 1024 × number of frames + the pauses inside the media
+- **Limit.** If the output would have more samples than 1024 × number of frames + 24 hours, the result is unsupported_format / unsupported_edit_list. A single damaged time could otherwise fill the storage medium with silence
+- Basis: the QuickTime File Format specification, on which ISO/IEC 14496-12 is based (read on 2026-12-23; the text of ISO/IEC 14496-12 itself was not at hand). "The edit list must not extend into the encoder delay or into any remainder samples of the encoded sound track" and "If the media timescale and movie timescale differ, the track duration may not be sample accurate" ([Using track structures to represent encoder delay explicitly](https://developer.apple.com/documentation/quicktime-file-format/using_track_structures_to_represent_encode_delay_explictly)); "the sum of all deltas gives the length of the media in the track" ([Time-to-sample atom](https://developer.apple.com/documentation/quicktime-file-format/time-to-sample_atom)). None of them says how a decoder is to treat a gap between the times of two frames. The rules on pauses are therefore a decision of this specification: the output **must** have the sound at the time at which the file plays it
 - **iTunSMPB is not read.** The gapless information present in MP4 metadata (`udta` / `meta`) is outside the scope of interpretation. Priming and padding that a file states only there remain in the output (this is stated as an inferior axis in §11)
 - **Nothing is assumed that the file does not state.** Without an edit list the output starts at the first decoded sample, and priming_samples is 0. This also holds for encoders whose delay is known: FAAC writes its name into the bitstream, and ffmpeg 9.1 removes 1,024 samples from such a track (measured with FAAC 1.30)
-- For tracks with a sample count of 0, see §14-3
 
 ## 6. MP3 Decoding (Decoding of the MP3 Path)
 
-### 6.1 Scanning of Tags and Frames
+### 6.1 Finding the Frames
 
-- **ID3v2**: If the beginning is `ID3`, the first 10 bytes constitute the tag header. The tag size is a synchsafe integer in bytes 6–9 (the lower 7 bits of each byte). If bit 0x10 of byte 5 (flags) is set, a 10-byte footer is appended at the end. The entire tag (10 + size + footer) is skipped before frame scanning begins. If any of the synchsafe bytes is 0x80 or greater, or if the end of the tag exceeds the file length, the result is unsupported_format / unsupported_format
-- **ID3v1**: At a frame boundary position, if 128 bytes or more remain and that position begins with `TAG`, the input is treated as having ended there, and decoding is terminated normally
-- **Handling of the end**: If synchronization is not found before the first frame, the result is corrupt_file / invalid_data. If synchronization is lost partway through decoding, the case where the remainder is all 0 bytes and the case where the remainder is less than 128 bytes are both silently treated as the end. In other cases, the result is corrupt_file / invalid_data. If an entire frame does not fit within the file, the result is corrupt_file / truncated
-- If not even one frame has been decoded, the result is corrupt_file / invalid_data
+The tags, the frames and what lies between them are those of the probe specification §6. decode therefore counts the same frames as probe. A tag frame (§6.4 there) is not decoded, and `--track` can only be 1 (invalid_argument / track_out_of_range otherwise).
 
-### 6.2 Conditions for Establishing the Frame Header and Scope of Support
+A file can hold bytes that belong to no frame and no tag. In front of the first frame and behind the last one they do no harm. They are accepted, and the report states their number (input.unrecognized_bytes). In the following cases, however, sound is missing or in doubt, and the file is refused. `details` states the position in the file, the number of the next frame and its time. If several cases apply, the one that comes first in the file is returned.
 
-The conditions for establishing the frame header (the sync word, and the conditions on the version, layer, bitrate index, and sample rate index) are identical to §6.2 of the probe specification. On that basis, the scope of support for decode is as follows.
+- **The last frame is cut off**: a frame of the stream follows directly on a frame or tag, and the audio data ends inside it. Result: corrupt_file / truncated
+- **Bytes between two frames of the stream** that belong to nothing. A download or an editor has damaged the file there. This includes bytes that are 0, which the probe specification §6.6 does not count as unrecognized. Result: corrupt_file / invalid_bitstream
+- **Frames of another stream**, with another sample rate, number of channels, version or layer. Result: unsupported_format / unsupported_format. Until 0.3 this was corrupt_file, but such a file is not damaged: it holds two recordings that do not fit into one WAV file
 
-- **Only Layer III is supported as the layer.** Layer I / Layer II streams result in unsupported_format / unsupported_format (the message is "MPEG Layer I/II not supported")
+Not refused, but reported, is a file that ends with a complete frame, but has fewer frames than its tag frame states (input.missing_frames). Tools that cut MP3 files leave such a number behind.
+
+Tags between two frames are skipped. The reservoir (§6.3) goes on behind them. The segments of a stream (HTTP Live Streaming) each start with a tag, and the frames refer to data in front of it.
+
+### 6.2 Frame Header and Scope of Support
+
+The frame header is that of the probe specification §6.2. On that basis, the scope of support for decode is as follows.
+
+- **Only Layer III is supported as the layer** (§3)
 - **Version and sample rate**: MPEG-1 is {44100, 48000, 32000}, MPEG-2 is {22050, 24000, 16000}, and MPEG-2.5 is {11025, 12000, 8000} (in Hz). The number of samples per frame is 1152 for MPEG-1 and 576 otherwise. The number of granules is 2 for MPEG-1 and 1 otherwise
-- **Bitrate**: Bitrate index 0 (free format) does not satisfy the establishment conditions and is not supported. The bitrate table for indices 1–14 follows ISO/IEC 11172-3 / 13818-3 (the Layer III column of §6.3 of the probe specification). VBR (streams whose bitrate changes from frame to frame) is supported
+- **Bitrate**: it can change from frame to frame (VBR). Bitrate index 0 (free format) is not supported
 - **Channels**: When the channel mode is 3 (single channel), it is 1; otherwise it is 2. MS / intensity processing for joint stereo (mode 1) is supported
-- **CRC**: For frames in which protection_bit is 0, the 2 bytes immediately following the header are skipped as the CRC. CRC verification is not performed
-- Out-of-range values within the bitstream (such as big_values in the side information being out of range, etc.) result in corrupt_file / invalid_data. If bit reading goes beyond the end of the data, reading proceeds treating the bits as 0 (unlike §5.1 of the AAC path, the internal reader of the MP3 path does not treat over-reading as an error)
-### 6.3 Fixing of Stream Parameters
+- **CRC**: For frames in which protection_bit is 0, the 2 bytes behind the header are the CRC, and the side information follows them. It is not verified. The tag of a tag frame does not move by these 2 bytes (probe specification §6.4). Until 0.3 it was looked up 2 bytes later in such files, so the priming stayed in the output, and the file was refused because its length did not fit
 
-- The version, sample rate, and channel count are **fixed at the first frame**. If any of these changes partway through, it becomes corrupt_file / invalid_data
-- The bitrate and padding bit may change from frame to frame
-- The main data reservoir (rewinding via main_data_begin) is processed by retaining the residue from past frames. The retained residue is at most 511 bytes
+### 6.3 Main Data
+
+Decoding follows ISO/IEC 11172-3 and 13818-3. The text of both was not at hand. This section states what decoders do not do alike, or what 0.3 did otherwise. The basis is the comparison of independent decoders in §12.
+
+- **Reservoir.** The main data of a frame can begin in the frames in front of it, by up to 511 bytes (main_data_begin). They are taken from what these frames have left unused behind their own main data. What a frame has used is not available to the next one
+- **Silent frames.** If main_data_begin reaches further back than that, the beginning of the main data is not in the file. This is the case for the first frames of a file that was cut out of a longer one without re-encoding, and where such files were joined. The frame **must** then be decoded as if all its frequency lines were 0, which gives silence of the same length. The number of these frames is reported (decode.silent_frames). Other bytes **must not** be used in place of the missing ones. What the file has behind the main data of this frame **must** stay available to the next ones, so that the sound begins with the first frame whose data is complete
+- **Quadruples.** The values above the big values (count1) are read in groups of four until part2_3_length is reached. If the last group runs beyond it, its values are discarded, and they are 0. The encoder Shine leaves such groups behind. Read as sound, they are wrong by up to 77 steps of 16 bits
+- **Regions with window switching.** The first of the two regions has the lines of the first three short bands if the block type is 2, whether the block is mixed or not (36 lines, 72 at 8000 Hz), and otherwise those of the first eight long bands (36 lines with MPEG-1, 54 with MPEG-2, 108 at 8000 Hz)
+- **Mixed blocks** (mixed_block_flag with block type 2). The two lowest subbands have a long block with the window of block type 0, and long scale factor bands: 8 of them with MPEG-1, 6 with MPEG-2. The short bands begin with number 3 above them. Aliasing is reduced between these two subbands only. Below 16000 Hz (MPEG-2.5), decoders do not agree on what belongs to the long part, and no standard decides it. The result is unsupported_format / unsupported_format there. With the other block types the flag gives the two lowest subbands the window of block type 0
+- **Intensity stereo** applies to the bands above the last one that has a value other than 0 in the right channel. With short blocks this holds for each of the three windows on its own. The highest band, which has no scale factor, takes the position of the band below it. A band whose position says "none" stays M/S or L/R as the header states: 7 with MPEG-1, and with MPEG-2 the largest value that the size of the scale factor can state. A size of 0 bits means the position 0
+- **What cannot be right** ends as corrupt_file / invalid_bitstream, with the number of the frame, its time and its position in `details`: big_values above 288; window switching with block type 0; a region with values that uses the tables 4 or 14, which do not exist; scale factors or big values beyond part2_3_length; a granule that needs more main data than reservoir and frame have; joint stereo with two different types of blocks in the two channels; a second granule that takes over scale factors (scfsi) of a first one with short blocks. Until 0.3, missing bits were read as 0 and the rest was decoded without a message
 
 ### 6.4 Gapless (Xing / Info / LAME)
 
-- For the first frame, it is checked whether a `Xing` or `Info` header is present immediately after the side information (header 4 bytes + 2 bytes if CRC is present + side information). If present, **the decoded output of that frame (the number of samples per frame) is not counted as audio and is removed entirely**
-- Immediately after sequentially skipping over the fields of the Xing / Info header (frame count, byte count, TOC, quality indicator), if there is a tag whose identifier begins with one of `LAME` / `Lavf` / `Lavc`, the encoder delay and padding are read from the 3 bytes at offsets 21–23 of that tag: delay = (b21 << 4) | (b22 >> 4), padding = ((b22 & 0xF) << 8) | b23
-- If the delay and padding can be read, an additional "delay + 529" samples are removed from the start, and "padding − 529" samples (0 if negative) are removed from the end. 529 is a constant used by the reference implementation as the delay of the synthesis filter bank
-- If the total removal (start + end) is greater than or equal to the total sample count, no removal is applied at all and all samples are output as-is
-- The total amount removed from the start is reported in decode.priming_samples of the report, the amount removed from the end in decode.trailing_samples
+- The tag frame and what it states are read as in the probe specification §6.4
+- If it states a delay and a padding, the output begins delay + 529 samples behind the start of the first frame that is not a tag frame. It ends padding − 529 samples (0 if negative) in front of the end of the last frame that the tag counts, but not behind the end of the last frame that is there. 529 samples is how far the output of a decoder lags behind
+- If the file has more frames than the tag counts, another file was appended. All samples of these further frames follow in the output. The padding thus lies between the two files, where it is removed, and nothing is removed from the end of the second one. A tag frame at the start of the second file is a frame like any other here: it is decoded, and gives 1,152 (or 576) samples of silence, as in other decoders
+- The number of samples of the output is therefore `samples` of the probe specification §6.5
+- Without them, the output is everything that the frames contain
+- If no sample remains, the result is unsupported_format / no_samples. Until 0.3, nothing was removed in this case
+- decode.priming_samples is the number of samples in front of the output, decode.trailing_samples the number behind it. A padding between two files counts for neither. The samples of the tag frame no longer count for priming_samples and decode.frames, because it is not decoded
 - **iTunSMPB is not read**. Gapless information from the iTunSMPB frame within ID3 is out of scope for interpretation
-- The frame count and byte count fields of the Xing header are not used to derive the decoded sample count (the sample count is counted by actual decoding; this differs in role from the duration derivation in probe specification §6.5)
 
 ## 7. Output WAV
 
 ### 7.1 Format
 
-- The output is a WAV with only a standard 44-byte header (no extension chunk or fact chunk is attached)
-- Header content: `RIFF` size = 36 + data length; the `fmt ` chunk is 16 bytes with audio_format = 1 (PCM), channels, sample_rate, byte_rate = sample_rate × channels × 2, block_align = channels × 2, bits_per_sample = 16; the `data` chunk is followed by the sample sequence
-- Samples are 16-bit signed little-endian (pcm_s16le), with all channels interleaved per frame
+- The output is a WAV file with 16-bit signed little-endian samples (pcm_s16le), with all channels interleaved per frame. The header is followed by the samples and nothing else
+- **Up to 4 GiB**, the header has 44 bytes: `RIFF` size = 36 + data length; the `fmt ` chunk is 16 bytes with audio_format = 1 (PCM), channels, sample_rate, byte_rate = sample_rate × channels × 2, block_align = channels × 2, bits_per_sample = 16; then the `data` chunk with its length
+- **Above that**, that is, if 36 + data length does not lie below 0xFFFFFFFF, the file is an RF64 file, and the header has 80 bytes: `RF64` with the size 0xFFFFFFFF, `WAVE`, a `ds64` chunk of 28 bytes (the size of the file − 8, the data length and the number of samples per channel, as u64 each, and a table length of 0 as u32), the same `fmt ` chunk, and `data` with the length 0xFFFFFFFF. At 48 kHz stereo this is the case from 6 hours and 12 minutes on. The probe specification §7 reads such files, and so does ffmpeg 9.1
 
 ### 7.2 Quantization
 
@@ -234,64 +256,55 @@ The internal PCM is an f32 sequence per channel. Conversion to output **must** b
 3. Write out s as an i16
 
 Therefore the range of output values is -32767 to 32767, and **-32768 does not appear**. The report's decode.peak_abs / decode.rms (§9) are computed from the f32 values before quantization.
-### 7.3 Write-Out Procedure and Handling of Failures
 
-- The implementation must write the entire WAV to a temporary file with `.part` appended to the output path, then perform the verification in §8, and **only if verification succeeds**, remove the existing output file (if any) and rename the temporary file to the output path
-- If a failure occurs at any stage including verification, only the temporary file must be deleted, and the existing file at the output path must not be modified (even if `--overwrite` is specified, the original file remains until verification is complete)
-- Failures in writing the temporary file, removing the existing output, or renaming result in io_error / write_failed
-- If a file with the same name as the temporary file remains, it is deleted before writing
+### 7.3 Writing the File
+
+- The length of the output is known before the first sample is written (§5.3, §6.4). The header is written once, at the start
+- The output is written to a new file in the folder of the output path, verified (§8), and only then given its name, by the rules of the movie model specification §5.6. An existing file is never deleted or written to for this, and an existing output is replaced by the renaming itself. If anything fails before that, the new file is deleted, and an existing output stays as it was, also with `--overwrite`
+- Failures in writing, reading back or renaming the file result in io_error / write_failed
 
 ## 8. Verification (Entry Probe → Execution → Exit Probe)
 
-Following the flow common to all components (Overall Design §4), decode uses probe at entry and exit to perform measurement and reconciliation. The invocation method for probe and the handling of failures are governed by §2.5.
+Following the flow common to all components (Overall Design §4), decode measures the input before and the output after its work, and compares both. It uses the code of probe for this, within its own process.
 
 ### 8.1 Entry
 
-- probe is executed against the input file, obtaining the measured values of format and streams (the source of the input section of the report; §9)
-- If no input stream corresponding to the selected audio stream is found in the probe result, this results in verification_failed / selected_audio_stream_missing. Method of correspondence: for the AAC path, "among the probe's streams, those with codec_type of audio are counted in order, and the one matching the order of the selected audio track (decode.selected_audio_track)"; for the MP3 path, "the first audio stream"
-- If probe returns a structured error for the input, the failure inherits that category / code
+The input is read as probe reads it. The result is the source of the input section of the report (§9). If probe refuses the file, decode fails with the same error (§3).
 
 ### 8.2 Exit Checks
 
-probe is executed against the temporary output file, and the following checks are reconciled. The checks appear in the report in this order.
-
-**AAC Path**:
+The samples are written in blocks. Each block is read back from the file and compared with the decoded PCM, which is still in memory, and a digest is formed over the bytes that were read. When everything is written, the file is opened anew, its header is read by the rules of the probe specification §7, and the digest is formed again over the samples that the header states. The checks appear in the report in this order. They are the same for AAC and MP3.
 
 | name | expected | actual | Condition for ok |
 |---|---|---|---|
 | stream_count | 1 | Number of streams in the output | Exact match |
 | stream0.codec_type | `audio` | codec_type of output streams[0] | Exact match |
+| stream0.codec_name | `pcm_s16le` | codec_name of output streams[0] | Exact match |
 | stream0.sample_rate | sample_rate of the selected input stream | sample_rate of output streams[0] | Exact match |
 | stream0.channels | channels of the selected input stream | channels of output streams[0] | Exact match |
-| stream0.duration | duration of the selected input stream | duration of output streams[0] | Absolute difference ≤ 0.05 seconds |
-| format.duration | duration of the selected input stream | duration of output format | Absolute difference ≤ 0.05 seconds |
-| frames_decoded | Number of samples in the input track | Number of decoded frames | Exact match |
-| pcm_samples | Number of samples that §5.3 presents for the number of samples in the input track | Number of samples per channel in the actual PCM | Exact match |
-| output_size | `> 0` | Byte size of the temporary file | Greater than 0 |
-| mismatched_samples | `0` | Number of samples that do not correspond between the temporary file and the decoded PCM | Exactly 0 |
+| stream0.duration | How long the input plays the sound | duration of output streams[0] | Difference at most T |
+| format.duration | How long the input plays the sound | duration of output format | Difference at most T |
+| drift | `<= ` and T | decode.drift | At most T |
+| frames_decoded | Number of frames that the parts need | Number of decoded frames | Exact match |
+| pcm_samples | Number of samples that §5.3 / §6.4 state for the input | Number of samples per channel that the header of the output states | Exact match |
+| output_size | Length of the header and the samples | Byte size of the file | Exact match |
+| mismatched_samples | `0` | Number of samples that do not correspond between the file and the decoded PCM | Exactly 0 |
+| data_digest | The digest of the bytes that were compared | The digest of the samples in the finished file | Exact match |
 
-**MP3 Path**: The composition is the same. However, the following points differ.
+- **How long the input plays the sound** is, for MP4, the time from the start of the first part to the end of the last one, with the pauses between them, as the movie states it. With one part this is the duration that probe reports, except that a last frame counts as 1,024 samples at most. For MP3 it is the duration that probe reports
+- **T**, for MP4: the length of one frame, plus the *unevenness* of the times, plus one unit of the media timescale and one of the movie timescale, plus 0.2 % of the duration. Recorders whose clock differs from that of the sound, and a change of speed by 1000/1001, stay below 0.2 %. A sample rate that contradicts the stated times does not. For MP3 it is 0.000001 seconds, the precision of the numbers in the report
+- **The unevenness** is the greatest number of samples by which a frame is later than others both in front of it and behind it: the maximum over all k of late(k) − max(min(late(k−128), …, late(k)), min(late(k), …, late(k+128))), with late as in §5.3. It is 0 for a clock that is only faster or slower. Some recorders of screens and network streams state when a frame arrived, so that their times go back and forth by more than a frame. Their sound is output, and the distance is reported. The times of a file with a wrong sample rate go ever further in one direction, and do not count here
+- **mismatched_samples**: A stored sample s corresponds to the PCM sample x if x is a finite number and |s − 32767 × clamp(x, −1.0, 1.0)| ≤ 0.501. Half a step is what rounding to the nearest integer can leave, so the check does not repeat the rounding rule of §7.2. The remaining 0.001 covers the product x × 32767.0 formed in single precision, whose error is at most 2⁻¹⁰. A sample that exists only in the file or only in the PCM does not correspond
+- The code that reads the file **must not** share code with the code that wrote it
 
-- The name of the second check is `stream0_codec_type` (the notation differs from `stream0.codec_type` in the AAC path; §13-4)
-- The expected value of frames_decoded is the number of decoded frames itself
-- The expected value of pcm_samples is the total sample count after removal as described in §6.4, and is derived from the same decode result as actual (§13-9)
-
-Details of duration reconciliation: if both values are absent, they are considered a match. If only one is absent, this is considered a mismatch. Otherwise, the tolerance in the table above applies. The duration of the input is the one that probe reports. Since version 0.3 of the probe specification, this is how long the track plays by its edit list (§5.5 there), also if the only segment_duration is 0; until then, such a file was refused if the part started more than 0.05 seconds into the media. For integer and string checks, a match is considered to hold only if both values are absent; otherwise, an exact match is required.
-
-Details of mismatched_samples: the implementation **must** read the temporary file back and compare every stored sample with the PCM sample of the same frame and channel. The code that reads the file **must not** share code with the code that wrote it.
-
-- A stored sample s corresponds to the PCM sample x if x is a finite number and |s − 32767 × clamp(x, −1.0, 1.0)| ≤ 0.501. Half a step is what rounding to the nearest integer can leave, so the check does not repeat the rounding rule of §7.2. The remaining 0.001 covers the product x × 32767.0 formed in single precision, whose error is at most 2⁻¹⁰
-- A sample that exists only in the file or only in the PCM does not correspond
-- If the file cannot be interpreted as PCM WAV, the check is not ok
-
-The checks above it compare the header and the counts. This one makes swapped channels, a shift by one sample, a wrong scale, a changed sample and a PCM value that is not a finite number end as a failure instead of as a file that looks right. It does not see an error in the decoding itself, because both sides come from the same decoded PCM (§12-3 and §12-4 cover that by comparison with an independent decoder), nor which of the two neighbors was taken where the value lies halfway between them.
+The checks above mismatched_samples compare the header and the counts. The last two make swapped channels, a shift by one sample, a wrong scale, a changed sample, a PCM value that is not a finite number, and a block that was written to the wrong place or changed later end as a failure instead of as a file that looks right. They do not see an error in the decoding itself, because both sides come from the same decoded PCM (§12-3, §12-4 and §12-15 cover that), nor which of the two neighbors was taken where the value lies halfway between them.
 
 ### 8.3 Verification Failures
 
-- If even one check is not ok, this results in verification_failed / mismatch, and the names of the failed checks are enumerated in the message. The output file is not created (§7.3)
-- If the probe output cannot be interpreted, or if probe fails in a form other than a structured error, this results in verification_failed / mismatch
-- If the temporary file cannot be read back for mismatched_samples, this results in verification_failed / probe_unavailable
+- If even one check is not ok, this results in verification_failed / mismatch, and the names of the failed checks are enumerated in the message. `details` holds these checks with their expected and actual values. The output file is not created (§7.3)
+- If the finished file cannot be read as WAV, this results in verification_failed / mismatch as well, with the reason in the message
 - Success occurs only if all checks are ok, and the report's verified is always `true` on success (since failures are returned as errors rather than in the report, a report with `verified: false` does not exist)
+
 ## 9. Report
 
 ### 9.1 Overall Structure and Field Definitions
@@ -301,10 +314,12 @@ The report consists of six parts: `input` / `output` / `decode` / `streams` / `v
 | Field | Type | Unit | Appearance Condition | How the Value Is Determined |
 |---|---|---|---|---|
 | input.path | String | - | Always | The input path passed as an argument, as-is |
-| input.format_name | String | - | Always | format.format_name from the entry probe |
-| input.duration | Number | seconds | When the entry probe returns format.duration | Value from the entry probe. Notation per §9.3 |
+| input.format_name | String | - | Always | format.format_name of probe |
+| input.duration | Number | seconds | When probe states format.duration | Value of probe. Notation per §9.3 |
 | input.size | Integer | bytes | Always | Number of bytes in the input file |
-| input.streams | Integer | - | Always | Total number of streams from the entry probe (not the count from decode's own container analysis; §13-8) |
+| input.streams | Integer | - | Always | Total number of streams of probe |
+| input.unrecognized_bytes | Integer | bytes | Always | format.unrecognized_bytes of probe: bytes at places where the format has no use for any |
+| input.missing_frames | Integer | - | MP3, and if the file states a number of frames | format.missing_frames of probe: how many of the stated frames the file does not have |
 | output.path | String | - | Always | The output path passed as an argument, as-is |
 | output.size | Integer | bytes | Always | Number of bytes in the output file |
 | decode.audio_tracks | Integer | - | Always | MP4 path: total number of audio tracks. MP3 path: always 1 |
@@ -312,24 +327,29 @@ The report consists of six parts: `input` / `output` / `decode` / `streams` / `v
 | decode.selected_stream_index | Integer (0 or greater) | - | Always | MP4 path: index among all traks (0-based; non-audio tracks are also counted). MP3 path: always 0 |
 | decode.codec_name | String | - | Always | MP4 path: codec name of the selected track (`aac` on success). MP3 path: `mp3` |
 | decode.profile | String | - | Always | AAC path: `LC`. MP3 path: one of `MPEG-1 Layer III` / `MPEG-2 Layer III` / `MPEG-2.5 Layer III` |
-| decode.frames | Integer | - | Always | Number of decoded frames (in the AAC path, this matches the number of access units) |
+| decode.frames | Integer | - | Always | Number of frames of the selected track. A tag frame of MP3 is not counted |
 | decode.samples_per_channel | Integer | samples | Always | Number of samples per channel in the output (§5.3 / §6.4) |
-| decode.priming_samples | Integer | samples | Always | Number of samples removed from the beginning (§5.3 / §6.4). 0 if no removal occurred |
-| decode.trailing_samples | Integer | samples | Always | Number of samples removed from the end (§5.3 / §6.4). 0 if no removal occurred |
+| decode.priming_samples | Integer | samples | Always | Number of samples in front of the output (§5.3 / §6.4) |
+| decode.trailing_samples | Integer | samples | Always | Number of samples behind the output (§5.3 / §6.4) |
 | decode.sample_rate | Integer | Hz | Always | Sample rate of the decoded result (derived from the ASC in the AAC path) |
 | decode.channels | Integer | ch | Always | Number of channels in the decoded result |
 | decode.peak_abs | Number | - | Always | Maximum value of \|x\| across all channels and all samples of the PCM **before quantization**. Notation per §9.3 |
 | decode.rms | Number | - | Always | Root mean square across all channels and all samples of the PCM **before quantization**. Notation per §9.3 |
+| decode.start_time | Number | seconds | Always | When the movie plays the first sample of the output (§5.3). MP3 path: 0. Notation per §9.3 |
+| decode.silence_samples | Integer | samples | Always | Number of samples of silence that were inserted for pauses (§5.3). MP3 path: 0 |
+| decode.drift | Number | seconds | Always | The largest distance between the time at which the movie plays a frame and its time in the output (§5.3). MP3 path: 0. Notation per §9.3 |
+| decode.silent_frames | Integer | - | Always | Number of frames that were decoded as silence because the file does not have the beginning of their data (§6.3). AAC path: 0 |
 | streams[].index | Integer | - | Always | Always 0 (streams has only one element) |
 | streams[].codec_name | String | - | Always | Always `pcm_s16le` (describes the output WAV) |
 | streams[].codec_type | String | - | Always | Always `audio` |
 | streams[].samples | Integer | samples | Always | Same value as decode.samples_per_channel |
-| streams[].duration | Number | seconds | Always in the AAC path. In the MP3 path, when sample_rate is not 0 (effectively always) | samples_per_channel / sample_rate. Notation per §9.3 |
+| streams[].duration | Number | seconds | Always | samples_per_channel / sample_rate. Notation per §9.3 |
 | verified | Boolean | - | Always | Always true on success (§8.3) |
 | checks[].name | String | - | Always | Check name from §8.2 |
 | checks[].expected | String | - | Always | String representation of the expected value (numeric values are also serialized as strings) |
 | checks[].actual | String | - | Always | String representation of the measured value |
 | checks[].ok | Boolean | - | Always | Determined by the condition in §8.2 |
+
 ### 9.2 Representation by Format
 
 #### JSON
@@ -349,43 +369,48 @@ The report consists of six parts: `input` / `output` / `decode` / `streams` / `v
 
 - No header row is attached. Lines end with LF
 - The structure of rows is fixed:
-  - `input, path, format_name, duration, size, streams` (6 columns)
+  - `input, path, format_name, duration, size, streams, unrecognized_bytes, missing_frames` (8 columns)
   - `output, path, size` (3 columns)
-  - `decode, audio_tracks, selected_audio_track, selected_stream_index, codec_name, profile, frames, samples_per_channel, priming_samples, trailing_samples, sample_rate, channels, peak_abs, rms` (14 columns)
+  - `decode, audio_tracks, selected_audio_track, selected_stream_index, codec_name, profile, frames, samples_per_channel, priming_samples, trailing_samples, sample_rate, channels, peak_abs, rms, start_time, silence_samples, drift, silent_frames` (18 columns)
   - `stream, index, codec_name, codec_type, samples, duration` (6 columns. One row per element of streams, but the element is always exactly one)
   - `check, name, expected, actual, ok` (5 columns. One row per element of checks)
   - `verified, true` (2 columns)
 - A field that is omitted becomes a column with an empty string. The value quoting rules are the same as CSV in the probe specification §8.3
+- New fields are added behind the existing ones, so a column keeps its number
 
 ### 9.3 Numeric Notation
 
-- duration (input.duration / streams[].duration) is always output fixed to 6 decimal places (e.g., `10.000000`, `10.007800`)
+- The values in seconds are always output fixed to 6 decimal places (e.g., `10.000000`, `10.007800`)
 - decode.peak_abs / decode.rms are always output fixed to 6 decimal places (e.g., `0.189332`)
 - All other numeric fields are output as integers
 - The above notation is identical across JSON, XML, and CSV
-- A newline is attached to the end of the entire report. In the current reference implementation, in addition to the trailing newline output by the renderer, one more newline is attached, resulting in a blank line at the end (§13-5)
+- The report ends with one newline
+
 ## 10. Error Taxonomy
 
-On failure, a single line of JSON (terminated by a trailing newline) of the following form is returned to standard error (always JSON, regardless of the value of --format):
+On failure, a single line of JSON (terminated by a trailing newline) of the following form is returned to standard error (always JSON, regardless of the value of --format). `details` is omitted if there is nothing to add:
 
 ```
-{"error": {"code": "<code>", "category": "<category>", "message": "<human-oriented description>"}}
+{"error":{"code":"<code>","category":"<category>","message":"<human-oriented description>","details":<JSON value>}}
 ```
 
-- What is included in the contract is the **category, code, and exit code**. The message is a human-oriented description, and its wording is not part of the contract (implementations may change it). The fact that a space follows the colon in the format above is a formatting characteristic of the current reference implementation, and differs from the format in probe spec §9 (no space) (§13-3. The meaning as JSON is identical)
-- The categories and codes returned by decode are limited to the following. The occurrence condition for each code is defined in terms of the input and arguments
+- What is included in the contract is the **category, code, and exit code**. The message is a human-oriented description, and its wording is not part of the contract (implementations may change it)
+- An error in a frame, or in what lies in its place, has `details` with these fields: `frame`, the number of the frame within its track, from 0; `time`, when the file plays it, in seconds (§5.3, §6.4; 0 if it lies in front of what is played); and `position`, where it begins in the file, in bytes. With mismatch, `details` holds the checks that failed (§8.3)
+- The categories and codes returned by decode are limited to the following. All of them are defined in the OMVA Error Taxonomy Registry 0.6. The occurrence condition for each code is defined in terms of the input and arguments
 
 | category | code | Occurrence condition |
 |---|---|---|
-| io_error | output_is_input | Check 1 of §2.4 (the output path matches the input path) |
+| io_error | output_is_input | Check 1 of §2.4 (the output path names the input file) |
 | io_error | output_exists | Check 2 of §2.4 (the output exists and --overwrite is not given) |
-| io_error | read_failed | Reading of the input file failed (**including the case where it does not exist**. No distinction is made for file_not_found. §13-1) |
-| io_error | write_failed | Writing of the temporary file, removal of the existing output, or rename failed |
-| unsupported_format | unsupported_format | None of the paths in the §3 determination apply. There is no moov. The ID3v2 header is invalid (§6.1). The stream is MPEG Layer I / II (§6.2) |
+| io_error | file_not_found | The input does not exist (§2.4) |
+| io_error | io_error | The input is not a regular file, or reading it failed (§2.4) |
+| io_error | write_failed | Writing the new file, reading it back or renaming it failed (§7.3) |
+| unsupported_format | unsupported_format | The format is none that decode reads, among them WAV and MPEG Layer I / II (§3). The sample entries of the track state different sample rates or channels, or its composition offsets differ (§4.2). An MP3 file holds frames of another stream (§6.1), or mixed blocks below 16000 Hz (§6.3). What the movie model refuses with this code |
+| unsupported_format | external_media_data | The samples of a track lie in another file (movie model §3.2) |
 | unsupported_format | unsupported_output | Check 3 of §2.4 (the output path does not end in .wav) |
-| unsupported_format | no_audio_track | On the MP4 path, there is not even one audio track (§4.3-1) |
-| unsupported_format | unsupported_codec | The codec of the selected track is not AAC, or objectTypeIndication is not 0x40 (§4.3-3, 4) |
-| unsupported_format | missing_decoder_config | The mp4a track has no ASC (esds is absent or unreadable. §4.3-5) |
+| unsupported_format | no_audio_track | On the MP4 path, there is not even one audio track (§4.2-1) |
+| unsupported_format | no_samples | The track has no samples, or the movie plays none of them (§4.2-8). The tag of an MP3 file leaves none (§6.4) |
+| unsupported_format | unsupported_codec | The codec of the selected track is not AAC (§4.2-3) |
 | unsupported_format | unsupported_profile | The ASC's audioObjectType is not 2 (§5.1) |
 | unsupported_format | unsupported_sample_rate | The ASC's sample rate index is 12–14, or the explicit rate is not in the standard table (§5.1) |
 | unsupported_format | unsupported_channel_config | The ASC's channelConfiguration is not 1 or 2 (§5.1) |
@@ -394,52 +419,72 @@ On failure, a single line of JSON (terminated by a trailing newline) of the foll
 | unsupported_format | unsupported_prediction | predictor_present is set in the ICS (§5.2) |
 | unsupported_format | unsupported_gain_control | gain_control_present is set in the ICS (§5.2) |
 | unsupported_format | unsupported_extension | An SBR extension (type 13 / 14) appeared in a fill element (§5.2) |
-| unsupported_format | unsupported_edit_list | The edit list of the selected track plays a part at a rate other than 1.0, or its parts together are longer than the media (§5.3) |
-| corrupt_file | truncated | A box range or end-of-box overrun, sample data outside the file range, elst truncation, an overrun while reading an AAC bitstream containing an ASC, or truncation of MP3 frame / side information |
-| corrupt_file | invalid_header | A box size less than the header size, stsc inconsistency, sample offset overflow or inconsistency, or a missing stsd entry |
-| corrupt_file | missing_required_box | Missing mvhd / mdhd / minf / stbl / stsd / stsz / stsc / stco or co64 within the audio track (§4.1) |
-| corrupt_file | invalid_bitstream | Excess AAC channel elements or a channel-count mismatch, an unknown element ID, an abnormal bit-read width, the reserved value of ms_mask_present, or a misplaced intensity codebook (§5.2) |
-| corrupt_file | invalid_data | MP3 path: no frame sync or sync lost partway through, stream parameters (version, sample rate, channel count) changed partway through, not even one frame present, or an out-of-range value in the side information |
-| invalid_argument | track_out_of_range | --track is outside the valid range (MP4 path: 1 through the number of audio tracks. MP3 path: 1 only. §4.3-2) |
-| verification_failed | probe_unavailable | The probe binary cannot be started (§2.5), or the temporary file cannot be read back (§8.3) |
-| verification_failed | mismatch | A check mismatch under §8.2, the probe's output cannot be interpreted, or probe failed in a form that is not a structured error (§8.3) |
-| verification_failed | selected_audio_stream_missing | The selected audio stream is not found in the entry probe's result (§8.1) |
+| unsupported_format | unsupported_edit_list | The edit list of the selected track plays a part at a rate other than 1.0, or pauses and repeated parts add more than 24 hours (§5.3) |
+| corrupt_file | truncated | What the movie model refuses with this code, such as a box or a sample that ends behind the end of the file. An overrun while reading the ASC or an access unit of AAC. An MP3 file that ends inside its last frame (§6.1) |
+| corrupt_file | invalid_header | What the movie model refuses with this code |
+| corrupt_file | missing_required_box | What the movie model refuses with this code. The selected track has no `esds` or no ASC in it (§4.2-4) |
+| corrupt_file | invalid_bitstream | AAC: the cases of §5.2. MP3: bytes between two frames that belong to nothing (§6.1), or main data that cannot be right (§6.3) |
+| corrupt_file | no_audio_frames | An ID3 tag is followed by no MPEG audio, or a tag frame by no other frame (probe specification §9) |
+| invalid_argument | track_out_of_range | --track is outside the valid range (MP4 path: 1 through the number of audio tracks. MP3 path: 1 only) |
+| verification_failed | mismatch | A check of §8.2 is not ok, or the finished file cannot be read (§8.3) |
 
-- Note (normative): if the entry/exit probe returns a structured error for the input or output, that category / code is carried through as-is as the failure (the sole exception to being limited to the codes in the table above)
-- Note (normative): **decode itself does not return decode_required**. decode_required is a code returned by loudness / silence / extract to indicate "run decode first"; for input that decode does not support, what decode returns is unsupported_format (§13-6)
+- Note (normative): **decode itself does not return decode_required**. decode_required is a code returned by loudness / silence / extract to indicate "run decode first"; for input that decode does not support, what decode returns is unsupported_format (§13-1)
+- The codes read_failed, invalid_data, missing_decoder_config, selected_audio_stream_missing and probe_unavailable, which decode returned up to 0.3, are no longer used. The registry names the codes that replace them
+
 ## 11. Comparison with ffmpeg (Declaration of Design §2.1 Principle 6)
 
-decode **must** surpass the equivalent ffmpeg operation (`ffmpeg -i input -map 0:a:N out.wav`, etc.) along the following axes:
+decode is compared with the equivalent operation of ffmpeg 9.1 (`ffmpeg -i input -map 0:a:N out.wav`), measured on 2026-12-23. It is ahead in the following points:
 
 - **Always Reporting Signal Information**: The peak (decode.peak_abs) and RMS (decode.rms) of the decoded result are included in the report every time. This is not obtained from ordinary ffmpeg decoding and requires an additional pass such as the astats filter
-- **Deterministic Failure**: Failures are returned as structured errors (category / code / exit code), and no output file remains (§7.3). ffmpeg may return incomplete output while issuing warnings
-- **Built-In Exit Verification**: The output is re-measured with probe, and every sample in it is compared with the decoded PCM (§8). ffmpeg has no equivalent self-verification
+- **Deterministic Failure**: Failures are returned as structured errors (category / code / exit code) that name the frame, its time and its position, and no output file remains (§7.3). ffmpeg may return incomplete output while issuing warnings
+- **Built-In Exit Verification**: The output is measured again, and every sample in it is compared with the decoded PCM (§8). ffmpeg has no equivalent self-verification
 - **Reporting of Gapless Information**: The numbers of samples removed at the beginning and at the end are explicitly stated in the report (decode.priming_samples, decode.trailing_samples)
-- **Exactness of the Presented Part (Measured)**: The output consists of exactly the samples that the edit list names (§5.3), and a list that cannot be applied is refused. ffmpeg 9.1 departs from the list without a message. For parts of 10,000 and 5,000 samples it outputs 15,360 samples, because the first part runs on to the end of a frame, and the second part starts 720 samples late. For a media timescale of 90,000 at a sample rate of 44,100 Hz it starts 1,066 samples (24 ms) late. Of 54,444 samples in a file with a movie timescale of 1,000 it drops the last 25. A media_rate of 2.0 is ignored. decode outputs 15,000, 44,100 and 54,444 samples from the stated positions and refuses the rate
-- **Memory and Speed on Short Files (Measured)**: For a 5-second stereo MP3 file, OMVA took 0.036 seconds against ffmpeg's 0.051 seconds, and it needed 13 MB of memory against 47 MB. For 10 seconds of AAC it needed 13 MB against 48 MB, but was slower (see the axes of inferiority below). However, this is a declaration of measured values and is not a conformance condition of the specification
+- **Exactness of the Presented Part (Measured)**: The output consists of exactly the samples that the edit list names (§5.3), and a list that cannot be applied is refused. ffmpeg departs from the list without a message. For parts of 10,000 and 5,000 samples it outputs 15,360 samples, because the first part runs on to the end of a frame, and the second part starts 720 samples late. For a media timescale of 90,000 at a sample rate of 44,100 Hz it starts 1,066 samples (24 ms) late. Of 54,444 samples in a file with a movie timescale of 1,000 it drops the last 25. A media_rate of 2.0 is ignored. decode outputs 15,000, 44,100 and 54,444 samples from the stated positions and refuses the rate
+- **Sound at Its Time (Measured)**: Where the file states a pause, the output has silence of the same length, and the delay in front of the sound is reported (§5.3). ffmpeg drops all of this without a message, so everything behind a pause comes too early. For two parts with a pause of one second between them it outputs 100,176 samples instead of 144,100, for a gap of one second between two frames 204,800 instead of 248,900. A constant drift of the times is output as it is by both, but only decode reports it
+- **MP3 Files That Are Not One Plain Stream (Measured)**: ffmpeg returns the following with exit code 0. When frames change between stereo and joint stereo, which the standard allows, it loses up to a third of the samples (in 12 of 18 synthetic streams). In a file without its first frames, it plays the frame whose data is missing with wrong content; decode outputs silence for it and counts it. Behind an APE tag or bytes that are 0 it does not find the tag frame, so that priming and padding stay in the output (2,520 samples more). Of two files with ID3 tags, one behind the other, it loses 1,152 samples in the middle
+- **Files Above 4 GiB (Measured)**: decode writes RF64 (§7.1). In its default setting, ffmpeg writes a RIFF header whose sizes are 0xFFFFFFFF, without a message. Its option `-rf64 auto` avoids this
+- **Memory (Measured)**: 13 MB, whatever the length. ffmpeg needed 46 to 52 MB for the files in the table below
+- **Speed on Short Files (Measured)**: Up to about ten seconds of sound, decode is ahead (table below), because ffmpeg takes longer to start
 
 The axes in which decode is inferior are as follows, and are declared without concealment.
 
 - **Scope of Support**: Only AAC-LC and MP3 codecs are supported, only 1–2 channels are supported, and only sample rates within the standard table are supported. ffmpeg supports virtually any codec or format
-- **Speed (Measured)**: For 300 seconds of stereo audio, OMVA took 2.2 seconds against ffmpeg's 0.50 seconds (AAC, 48 kHz) and 2.1 seconds against 0.55 seconds (MP3, 44.1 kHz), about four times as long. For a 10-second AAC file it took 0.077 seconds against 0.057 seconds. Only on very short files is it ahead, because ffmpeg takes longer to start. Measured on 2026-12-23 with ffmpeg 9.1 on a 4-core virtual machine, best of 5 runs (15 runs for the short files). Until 0.2 this section stated that OMVA is faster on a 10-second AAC file; that was measured against an older ffmpeg
-- **Memory on Long Inputs (Measured)**: The whole decoded track is held in memory. For the 300 seconds above, OMVA needed 178 MB (AAC) and 162 MB (MP3) against ffmpeg's 48 MB, which does not grow with the length
-- **Gapless Information in iTunSMPB (Measured)**: Files that state the priming and the padding only in iTunSMPB, such as those of the encoder fdkaac 1.0.0 in its default setting, are decoded with both. For 52,920 samples at 44.1 kHz the output has 55,296 samples and the audio starts 2,048 samples (46 ms) late. The report does not point this out: priming_samples is 0. ffmpeg 9.1 outputs exactly the 52,920 samples (§14-4)
+- **Speed (Measured)**: For longer sound, decode takes 1.4 to 2.7 times as long. It uses one processor core, reads the output back and compares it. ffmpeg uses several, so that the processor time is much closer:
+
+| Stereo, 44.1 kHz | decode: elapsed / processor time | ffmpeg 9.1: elapsed / processor time |
+|---|---|---|
+| AAC, 5 s | 0.025 s / 0.023 s | 0.055 s / 0.063 s |
+| AAC, 10 s | 0.045 s / 0.042 s | 0.063 s / 0.081 s |
+| AAC, 10 min | 2.44 s / 2.37 s | 0.92 s / 1.94 s |
+| AAC, 1 h | 14.36 s / 13.98 s | 5.38 s / 11.57 s |
+| MP3, 5 s | 0.020 s / 0.018 s | 0.056 s / 0.065 s |
+| MP3, 10 s | 0.038 s / 0.035 s | 0.065 s / 0.083 s |
+| MP3, 10 min | 1.79 s / 1.72 s | 1.26 s / 2.30 s |
+| MP3, 1 h | 10.18 s / 9.79 s | 6.72 s / 13.04 s |
+
+  Measured on a virtual machine with 4 cores, the median of 3 runs (of 31 for the short files). The bit rates were 128 kbit/s for AAC and 192 kbit/s for MP3
+- **Damaged Files**: One damaged frame, or a last frame that is cut off, makes decode refuse the whole file. ffmpeg outputs the rest, with a message (§14-6)
+- **Gapless Information in iTunSMPB (Measured)**: Files that state the priming and the padding only in iTunSMPB, such as those of the encoder fdkaac 1.0.0 in its default setting, are decoded with both. For 52,920 samples at 44.1 kHz the output has 55,296 samples and the audio starts 2,048 samples (46 ms) late. The report does not point this out: priming_samples is 0. ffmpeg 9.1 outputs exactly the 52,920 samples (§14-3)
 - **Waveform Agreement for PNS**: PNS is deterministic but does not match other decoders at the sample level (it matches only in energy; §12)
 - **Input Containers**: AAC is supported only in ISO BMFF, and MP3 only as a standalone file. AAC in ADTS, MP3 in MP4, and the like are not supported
 
 ## 12. Conformance Testing
 
-Conformance is judged from the following perspectives. The numerical criteria are transcribed as primary information from the acceptance criteria actually used during development of the reference implementation (test suite: tests/decode/run_tests.py).
+Conformance is judged from the following perspectives. The test suite is tests/decode/run_tests.py. Expected values come from the standards, from signals that are known beforehand, or from two decoders that do not derive from each other. Agreement with ffmpeg alone is no evidence: where a limit below refers to "the reference decoder", the values of the suite come from ffmpeg 9.1, and FAAD2 2.11.1 (AAC) and mpg123 1.32.5 (MP3) **must** confirm them within the same limits. Where the reference decoders disagree, the standard decides.
 
 1. **Structural Correctness**: The input determination, track selection, and output WAV format in §4–§7 **must** conform to this specification
-2. **Sample Count Agreement**: Compared against the decoding result of ffmpeg 9.1 (pcm_s16le), the output's sample count, channel count, and sample rate **must match exactly** (no tolerance). This is judged on fixtures for which the rules of §5.3 / §6.4 and those of ffmpeg lead to the same part: one entry in the edit list, a media timescale equal to the sample rate, and an end that the movie timescale can state exactly. ffmpeg 6.1.1 does not serve as the reference, because it leaves the padding at the end of AAC tracks in place
-3. **Waveform Agreement (Deterministic Fixtures)**: Compared against the ffmpeg decoding result, the maximum per-sample absolute error **must be 64 LSB or less**, and the RMS error of the waveform difference **must be 2 LSB or less**. For 48kHz stereo and 32kHz mono fixtures, the maximum absolute error criterion is **128 LSB or less** (the RMS error criterion is the same). The fixtures **must** include stereo files whose bands use the rules for joint stereo in §5.2: mid and side, mid alone, intensity in phase and out of phase, in long and in short windows. Shared noise is excepted, because ffmpeg 9.1 does not share it
-4. **Energy Agreement (Fixtures Containing PNS)**: Sample-level comparison is not performed. Compared against the ffmpeg result, the RMS of each 1024-sample frame **must** differ by 15% or less, and the mean level over the file in each of 16 equal parts of the spectrum by 0.75 dB or less. One step of the noise energy in the bitstream is 1.5 dB (19% of the amplitude), so both limits lie below the smallest error in it. They cannot be much lower: ffmpeg 9.1 and FAAD2 2.11.1, which only use different random values, differ by up to 6% in a frame. The fixtures **must** contain noise in a substantial part of the bands and no frame near silence. Until 0.2 the limit was 5% per frame, but the fixture was a tone above the bandwidth of the encoder: almost all of its frames were below one LSB, so that the comparison said nothing about PNS
+2. **Sample Count Agreement**: Compared against the reference decoder (pcm_s16le), the output's sample count, channel count, and sample rate **must match exactly** (no tolerance). This is judged on fixtures for which the rules of §5.3 / §6.4 and those of ffmpeg lead to the same part: one entry in the edit list, a media timescale equal to the sample rate, and an end that the movie timescale can state exactly
+3. **Waveform Agreement (Deterministic Fixtures)**: Compared against the reference decoder, the maximum per-sample absolute error **must be 64 LSB or less**, and the RMS error of the waveform difference **must be 2 LSB or less**. For 48kHz stereo and 32kHz mono fixtures, the maximum absolute error criterion is **128 LSB or less** (the RMS error criterion is the same). The fixtures **must** include stereo files whose bands use the rules for joint stereo in §5.2: mid and side, mid alone, intensity in phase and out of phase, in long and in short windows. Shared noise is excepted, because ffmpeg 9.1 does not share it. For MP3 they **must** include files with the lower sample rates of MPEG-2 and MPEG-2.5
+4. **Energy Agreement (Fixtures Containing PNS)**: Sample-level comparison is not performed. Compared against the reference decoder, the RMS of each 1024-sample frame **must** differ by 15% or less, and the mean level over the file in each of 16 equal parts of the spectrum by 0.75 dB or less. One step of the noise energy in the bitstream is 1.5 dB (19% of the amplitude), so both limits lie below the smallest error in it. They cannot be much lower: ffmpeg 9.1 and FAAD2 2.11.1, which only use different random values, differ by up to 6% in a frame. The fixtures **must** contain noise in a substantial part of the bands and no frame near silence
 5. **Error Agreement**: In each of the following cases, the category / code as specified in the tables of this specification **must** be returned, and no output file **must** remain:
-   - An MPEG Layer II stream → unsupported_format
+   - An MPEG Layer II stream → unsupported_format / unsupported_format
    - An MP3 truncated partway through → corrupt_file / truncated
+   - An MP3 with foreign bytes between two frames → corrupt_file / invalid_bitstream
+   - Two MP3 files with different sample rates, one behind the other → unsupported_format / unsupported_format
+   - An MP3 whose side information contradicts its main data → corrupt_file / invalid_bitstream
    - `--track 2` on the MP3 path → invalid_argument / track_out_of_range
    - WAV input → unsupported_format / unsupported_format
+   - An input that does not exist → io_error / file_not_found
    - A corrupted MP4 → corrupt_file / truncated
    - A video-only MP4 → unsupported_format / no_audio_track
    - An out-of-range `--track` specification → invalid_argument / track_out_of_range
@@ -448,34 +493,54 @@ Conformance is judged from the following perspectives. The numerical criteria ar
    - Execution without `--overwrite` against an existing output → io_error / output_exists
 6. **Self-Contained Verification**: In a successful run, all checks in §8.2 **must** be ok, and `verified` in the report **must** be true
 7. **Positioning of Byte-Identity**: Exact byte-for-byte agreement of the output WAV with other implementations is not treated as a conformance condition. The complete fixing of internal computation precision and rounding is undecided (§14-1). Judgment is based on the numerical criteria in 2–4
-8. **Planted Defects at the Exit**: When one of the following defects is planted in the file that §8.2 reads back, mismatched_samples **must** count every sample that no longer corresponds: the channels swapped, the samples shifted by one frame, one sample changed by one step, one frame missing or added, the scale 32768 instead of 32767, a PCM value that is NaN or infinite
-9. **Presented Part**: For a file whose tables are altered as follows, the output **must** consist of exactly the samples that §5.3 names, taken from the decoding result of the same frames without an edit list: an end inside a frame; a start and an end inside the media; an end less than one unit of the movie timescale before the end of the media; an end slightly beyond the media; a segment_duration of 0; a last sample shorter than a frame without an edit list; a last delta of 0 and one longer than a frame; two parts, also in reverse order; an empty edit in front of the part; a version 1 list; a media timescale other than the sample rate. A media_rate other than 1.0, and parts that together are longer than the media, **must** result in unsupported_format / unsupported_edit_list
+8. **Planted Defects at the Exit**: When one of the following defects is planted in the file that §8.2 reads back, the checks **must** fail: the channels swapped, the samples shifted by one frame, one sample changed by one step, one frame missing or added, the scale 32768 instead of 32767, a PCM value that is NaN or infinite, and a sample changed after its block was compared
+9. **Presented Part**: For a file whose tables are altered as follows, the output **must** consist of exactly the samples that §5.3 names, taken from the decoding result of the same frames without an edit list: an end inside a frame; a start and an end inside the media; an end less than one unit of the movie timescale before the end of the media; an end slightly beyond the media; a segment_duration of 0; a last sample shorter than a frame without an edit list; a last delta of 0 and one longer than a frame; two parts, also in reverse order, and the same part twice; an empty edit in front of the part; a version 1 list; a media timescale other than the sample rate. A media_rate other than 1.0, and pauses of more than 24 hours, **must** result in unsupported_format / unsupported_edit_list
 10. **Sample Entries**: AAC in MP4, and in MOV with entries of version 1 and 2, at 48000, 88200 and 96000 Hz, **must** be decoded. The output for a MOV file **must** be bytewise the same as for the MP4 file with the same frames and the same edit list
+11. **Times**: For a file whose stated times are altered as follows, every sample **must** lie at the place that §5.3 names: a pause between two parts; a gap inside the media, of one frame and longer; frames that arrive in bursts, without a pause; times that drift by 50 millionths in either direction over one hour, with and without an edit list, where no sample is lost; an overlong last delta. Deltas that are twice as long as the frames **must** result in verification_failed / mismatch
+12. **Fragmented Files**: The output for a file with movie fragments **must** be bytewise the same as for the file with sample tables that holds the same frames and times
+13. **Same Frames, Same Samples**: The samples of a frame **must** be the same after the file was cut, extracted or rewritten without re-encoding, also with PNS (§5.2)
+14. **Special MP3 Files**: Of two files in a row, each with a tag frame, all samples **must** be in the output, without the padding between them. A file without its first frames **must** give the samples of the complete one, at the latest from 1,152 samples behind the start of the first frame whose data is in the file; overlap and filter bank reach that far. A file whose frames got checksums **must** give the same samples as without them
+15. **Seldom Used Tools**: The rules of §5.2 and §6.3 **must** hold for streams that are built for each of them, bit by bit. Their output is compared with what the rule states, or with a stream that says the same in another way. For MP3, a signal that is known beforehand, brought into frames with the analysis filter bank and the MDCT of the standard, **must** come back with a signal-to-noise ratio above 60 dB, for long, short and mixed blocks. The tests are part of the library crate (src/aac.rs, src/mp3_tests.rs) and need no other program
+16. **Memory**: The memory for a sound of one hour **must not** exceed that for ten minutes by more than the tables that describe the samples
 
-## 13. Divergence from Implementation (Discrepancies Between the Current Reference Implementation and Family Conventions)
+**Comparison with independent decoders** (informative; measured on 2026-12-23). Real encoders use only a part of the tools. Two generators therefore wrote streams at random that use all of them: for AAC 48 streams of 12 frames for each of 17 combinations of tools, for MP3 18 streams of 12 frames for each of 32, with all sample rates of §5.1 and §6.2. They are not part of the repository. decode agrees with FAAD2 2.11.1 in all AAC streams without noise (largest difference 1e-4 at a peak of 9.1, with TNS; without TNS 2.4e-7). FDK AAC, whose output has 16 bits, agrees to within one step of it wherever the values stay within full scale. In MP3 it agrees with mpg123 1.32.5 in all streams except those named below (largest difference 5e-7). The other decoders were FDK AAC 2.0.2 and symphonia-codec-aac 0.5.5 for AAC, libmad 0.15.1, minimp3 (as its translation nanomp3-core 0.2.0) and symphonia-bundle-mp3 0.5.4 for MP3, and ffmpeg 9.1 for both. They disagree in the following points:
 
-The reference implementation was developed prior to the establishment of the probe specification, and there are points where it diverges from family conventions. The following is a record of the current state; which side is to be treated as authoritative is determined by the note for each item.
+| Point | decode, and who agrees with it | Who departs |
+|---|---|---|
+| AAC: intensity with ms_mask_present 2 | The sign stays: FAAD2, FDK AAC, symphonia | ffmpeg turns it around |
+| AAC: a pulse in a band without a codebook | It counts: FAAD2, FDK AAC | ffmpeg. symphonia departs with all pulses |
+| MP3: groups of values with filling behind them | mpg123, libmad, ffmpeg, symphonia | minimp3 |
+| MP3: stereo and joint stereo from frame to frame | mpg123, minimp3, libmad, symphonia | ffmpeg loses frames |
+| MP3: mixed blocks with MPEG-1 | mpg123, minimp3, libmad, ffmpeg | symphonia |
+| MP3: mixed blocks at 16 to 24 kHz | mpg123, ffmpeg | minimp3, libmad, symphonia |
+| MP3: intensity in these mixed blocks | ffmpeg | mpg123, and the three above |
+| MP3: mixed blocks at 8 to 12 kHz | None: decode refuses them | Three different readings |
+| MP3: the flag for mixed blocks changes between neighboring granules | mpg123, libmad | minimp3, ffmpeg, symphonia |
+| MP3: intensity with short blocks, where the right channel has a value in the highest band | No intensity in this window: minimp3, libmad, ffmpeg | mpg123 |
+| MP3: intensity in the highest band, where the right channel has a value in the band below it | The position of the band below: mpg123, ffmpeg, symphonia | minimp3: the middle. libmad never takes over a position |
+| MP3: intensity with MPEG-2, the position that means "none" | The largest value of its size: minimp3, libmad | mpg123: 7. ffmpeg: from 16 on. symphonia: 31 |
+| MP3: intensity with MPEG-2, a size of 0 bits | Position 0: mpg123, minimp3, ffmpeg, symphonia | libmad |
+| MP3: scale factors taken over from a granule with short blocks | None: decode refuses them | mpg123, ffmpeg and symphonia agree with each other. minimp3 and libmad depart |
 
-1. **Inconsistency between read_failed and file_not_found**: decode treats all input read failures as io_error / read_failed, and does not distinguish the case where the file does not exist. probe specification §9 defines file_not_found as a separate code. Unification across the family as a whole will be decided as part of the development of the canonical error classification (Fable review finding #1). This specification transcribes the current actual behavior (read_failed)
-2. **Asymmetry in codes for a missing moov**: when moov is absent, the result is unsupported_format / unsupported_format, but when mvhd is absent, the result becomes corrupt_file / missing_required_box (§4.1). In probe, a missing moov is also missing_required_box. This stems from the fact that decode's container parsing is a separate implementation from probe's
-3. **Whitespace in error JSON**: the top-level error JSON of decode is output in a format with a space after the colon (§10). The format of probe specification §9 has no space. The meaning as JSON is identical, but users who compare it as a string need to be careful
-4. **Variation in check name notation**: the notation differs between `stream0.codec_type` (dot) on the AAC path and `stream0_codec_type` (underscore) on the MP3 path (§8.2). Consumers of the report need to handle both. Future unification is a matter for consideration
-5. **Trailing blank line in the report**: the report output has an additional newline at the end, ending with a blank line (§9.3). The convention of the probe specification is a single trailing newline
-6. **decode_required is not returned**: decode returns unsupported_format for unsupported input. This also applies to WAV input, and its role differs from decode_required, which loudness / silence return for "input that requires decode" (note in §10)
-7. **invalid_data is a code specific to decode**: corrupt_file / invalid_data on the MP3 path is a code that does not exist in the classification of the probe specification. decode introduced it to represent internal inconsistency within the bitstream
-8. **Origin of input.streams**: input.streams in the report is the total stream count reported by the entry-point probe, not the trak count counted by decode's own container parsing (§9.1). Because the two parsers coexist, for inputs where the two disagree, the value in the report and decode's internal state can fail to match
-9. **The pcm_samples check on the MP3 path is not independent**: because both expected and actual are derived from the same decode result, an error in the derivation of the sample count itself cannot be detected (§8.2). frames_decoded on the AAC path is independent because it is cross-checked against the sample table of the input container
-10. **A non-numeric value for --track is a usage error**: `--track abc` results in a usage error with exit code 2 (§2.2). In loudness / silence, the convention is that an invalid numeric parameter is returned as invalid_argument / invalid_range, which is not aligned within the family
+Where decode follows only a part of the decoders, the text of ISO/IEC 13818-3 has to decide (§14-8). None of the files from the encoders at hand (LAME 3.100, libshine and the encoders of ffmpeg) has these features at the lower sample rates.
+
+## 13. Departures from the Conventions of the Family
+
+1. **decode_required is not returned**: decode returns unsupported_format for unsupported input. This also applies to WAV input, and its role differs from decode_required, which loudness / silence return for "input that requires decode" (note in §10)
+2. **A non-numeric value for --track is a usage error**: `--track abc` results in a usage error with exit code 2 (§2.2). In loudness / silence, the convention is that an invalid numeric parameter is returned as invalid_argument / invalid_range, which is not aligned within the family
+
+The other eight departures that this section listed up to 0.3 no longer exist: the code read_failed, the codes for a missing `moov`, the spaces in the error JSON, the check name `stream0_codec_type` for MP3, the blank line behind the report, the code invalid_data, the two parsers for the input, and a sample count for MP3 that was compared with itself.
+
 ## 14. Open Issues
 
 1. **Computation Precision and Byte Identity**: If the precision of internal computation (the use of f32 / f64), the order of operations, and quantization were completely fixed, byte-identical output across implementations could be required. However, the reference implementation does not fix precision (IMDCT is partly f64, with the rest in f32; dequantization uses a tabulated powf approximation), and this specification does not make byte identity a conformance condition (§12-7). Whether byte identity will be required in a future version is undecided (noted here in response to Fable review finding #5)
-2. **Handling of the WAV Header for Huge Inputs**: When the number of output samples exceeds the range representable by the u32 data length (over approximately 6.8 hours for 44.1kHz stereo), the current reference implementation caps the header's data length at the maximum value of u32 while still writing out all of the samples themselves, causing a mismatch between the header and the actual data. No empirical verification has been obtained for inputs in this range, and the correct handling (whether to treat it as an error, or to use RF64) is undecided
-3. **Audio Tracks with a Sample Count of 0**: For an audio track with 0 frames, it is expected that a 0-sample WAV is output normally, but this has not been confirmed empirically, including the behavior of the exit-validation duration check
-4. **iTunSMPB**: Whether to support it, for AAC files that state the priming and the padding only there, is undecided. If supported, a revision of §5.3 would be required
-5. **Expansion of Supported Scope**: Whether and when to support HE-AAC (SBR / PS), multichannel (e.g., 5.1), and AAC in ADTS is undecided. Any of these would be defined by raising the version of this specification
-6. **Specification Licensing and Governance, and the Location of the Conformance Suite**: This is an open issue shared with probe specification §13, and will be decided there
-7. **Relationship to the Canonical Error Taxonomy**: The code table in §10 is a transcription of the current reference implementation's actual behavior, and may be revised to align with the family-wide canonical error taxonomy (Fable review finding #1) once that is established
-8. **Delay Expressed by an Empty Edit**: An empty edit in front of the audio delays it relative to the other tracks of the file. decode neither writes this delay as silence nor reports it (§5.3), so a user who combines the output with the video again has to take the delay from the input. Whether to report it is undecided
+2. **The text of EBU Tech 3306** was not at hand. The structure of the `ds64` chunk (§7.1) follows from three independent readers and writers of such files (probe specification §7). It is to be compared with the text
+3. **iTunSMPB**: Whether to support it, for AAC files that state the priming and the padding only there, is undecided. If supported, a revision of §5.3 would be required
+4. **Expansion of Supported Scope**: Whether and when to support HE-AAC (SBR / PS), multichannel (e.g., 5.1), AAC in ADTS and MP3 in MP4 is undecided. Any of these would be defined by raising the version of this specification
+5. **Specification Licensing and Governance, and the Location of the Conformance Suite**: This is an open issue shared with probe specification §13, and will be decided there
+6. **Damaged files.** One damaged frame makes decode refuse the whole file. The error states where it is, but OMVA has no component yet that removes it. Rescuing such files belongs to branch 5 of stage2-spec.md §9 (repair)
+7. **Drift.** The sound of a recording whose clock differs from the sample rate is output as it is, and only the distance is reported. Whether to offer an output that is stretched to the stated times is undecided
+8. **The texts of ISO/IEC 14496-3, 11172-3 and 13818-3** were not at hand. §5.2 and §6.3 follow from the independent decoders of §12. Where these disagree on intensity stereo with MPEG-2, and on mixed blocks below 32000 Hz, the text has to decide
 
 ---
 
@@ -483,6 +548,7 @@ The reference implementation was developed prior to the establishment of the pro
 
 | Version | Date | Content |
 |---|---|---|
+| 0.4-draft | 2026-12-23 | **The specification comes first now**, and the implementation was rewritten according to it. **Reading.** decode reads its input with the code of probe and with the movie model (§3, §4), no longer with parsers of its own. Movie fragments are read. The codes read_failed, invalid_data, missing_decoder_config, selected_audio_stream_missing and probe_unavailable are gone, and file_not_found, io_error, no_samples, external_media_data and no_audio_frames are new (§10). An error in a frame names the frame, its time and its position. **Times (§5.3).** Pauses between two parts, and gaps inside the media, become silence; until 0.3 everything behind them came too early, with `verified: true`. A recording whose clock drifts from the sample rate keeps all of its sound; until 0.3 it was refused, or lost its end if it had an edit list (0.18 s of an hour at 50 millionths). The new fields start_time, silence_samples, drift and silent_frames state what the output does not show by itself. The same part of the media can be played more than once, up to 24 hours more than the media holds. **AAC (§5.2).** Frames with pulses were refused, long data stream elements were refused, and the window shape of the first short window and the resolution of TNS were read wrongly. The random values of PNS depend on the frame alone, so the samples of bands with noise differ from those of 0.3. **MP3 (§6).** Files with a CRC, and files with an ID3 tag, an APE tag or zeros at an unexpected place, are decoded; they were refused. A frame whose data begins in front of the file is silent, and the sound begins with the next complete one; it was decoded from other bytes, or the whole file stayed silent. Groups of values that run beyond their granule are dropped, mixed blocks with MPEG-2 are read correctly, and of two files in a row, the end of the second one is no longer cut off by the padding of the first. Two MP3 files with ID3 tags in a row are decoded completely. **Output (§7, §8).** The file is written in blocks and compared while it is written; it gets its name only when it is verified. Above 4 GiB it is an RF64 file. The checks are the same for AAC and MP3; drift and data_digest are new, and pcm_samples no longer compares a number with itself. The report ends with one newline, and the error JSON has no spaces. **Memory** is 13 MB for any length; an hour of AAC needed 1.9 GB. **Evidence (§11, §12).** The comparisons were repeated with ffmpeg 9.1, and with decoders that do not derive from it. §12 names the points on which decoders disagree |
 | 0.3-draft correction | 2026-12-23 | **probe 0.3 (§3, §8.2).** decode still reads its input by version 0.2 of the probe specification, but compares its output with what the current probe reports. An AAC track whose only edit has the length 0 and starts more than 0.05 seconds into the media was refused with verification_failed; it is now decoded, because probe reports how long such a track plays. The number of channels and the length of MP3 files are those of probe 0.3 as well |
 | 0.3-draft correction | 2026-12-23 | **The sample entry (§4.2, §12-10).** AAC was refused in every MOV file, with missing_decoder_config, because `esds` was not looked up where QuickTime puts it. AAC above 65535 Hz was refused with verification_failed, because probe reported another sample rate. Both are now read by the rules of the probe specification §5.4. 275 AAC files from ffmpeg 9.1, FDK AAC and FAAC were copied into MOV; all of them are decoded, 209 to the same bytes as from MP4 and the others without the samples that the edit list of the MOV file leaves out |
 | 0.3-draft | 2026-12-23 | **Joint stereo corrected (§5.2).** The rules were not stated, and the reference implementation departed from ISO/IEC 14496-3 in three ways, each of them with `verified: true`. A flagged band was left as mid and side if either of the two had codebook 0, so that a signal that is the same in both channels came out in the left channel only. The right channel of an intensity band was some 2^25 times too quiet, which is silence, and an ms_mask_present of 2 turned its sign around. Noise in both channels of a flagged band was not shared. The fixtures of the suite, encoded with ffmpeg 6.1.1, contained no such bands, and the exit checks compare the file with the decoded PCM, not with the input. The correction was verified with 281 files from four encoders (ffmpeg 9.1 and 6.1.1, FDK AAC 2.0.2, FAAC 1.30). 223 of them agree with ffmpeg 9.1 to within 1.3 LSB; before the correction, 139 of these did not. The other 58 contain noise. In these, no band level departs by more than 1.3 dB from the nearer of ffmpeg 9.1 and FAAD2 2.11.1. **The presented part.** The output is exactly the part that the file presents (§5.3). The padding at the end of AAC tracks is removed according to the edit list and `stts`, all entries of the edit list are applied, and a list that decode cannot apply is refused (unsupported_edit_list, §10). Until 0.2, everything from the first presented sample to the end of the last frame was output, and a file whose edit list ended more than 0.05 seconds before that failed with verification_failed / mismatch. The number of samples removed at the end is reported in the new field decode.trailing_samples (§9.1), also for MP3 (§6.4). In CSV it is a new column after priming_samples; the row now has the 14 columns that §9.2 stated before, when it had 13. **Comparison.** The comparison with ffmpeg (§11) and the conformance conditions (§12-2 to §12-4, §12-9) refer to ffmpeg 9.1, the latest stable version, instead of 6.1.1. Against it, decode is slower except on very short files |

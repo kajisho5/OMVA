@@ -3,10 +3,10 @@
 | 項目 | 内容 |
 |---|---|
 | 文書名 | OMVA analyze 契約仕様 |
-| 版 | 0.2-draft（2026-12-23） |
+| 版 | 0.3-draft（2026-12-23） |
 | 状態 | **ドラフト・未公開**。全体設計 v0.3 §4 の段に属さない横断部品「素材の地図」の最初の実装仕様 |
-| 参照実装 | kajisho5/OMVA の analyze v1（Rust、外部クレートゼロ）。本仕様の記述は起草時点の設計決定と、参照する各部品仕様（probe 0.3 / decode 0.3 / silence 0.2 / loudness 0.5）の実挙動に基づく |
-| 一次規格・参照仕様への参照 | ISO/IEC 14496-12（ISO BMFF。stss / stts / chpl の構造）、probe 契約仕様（基本情報の定義）、silence 部品仕様（無音区間の定義）、loudness 部品仕様（ラウドネス測定の定義）、decode 部品の実挙動（AAC-LC / MP3 デコードと WAV 書き出しの量子化） |
+| 参照実装 | kajisho5/OMVA の analyze v1（Rust、外部クレートゼロ）。本仕様の記述は起草時点の設計決定と、参照する各部品仕様（probe 0.3 / decode 0.4 / silence 0.2 / loudness 0.5）の実挙動に基づく |
+| 一次規格・参照仕様への参照 | ISO/IEC 14496-12（ISO BMFF。stss / stts / chpl の構造）、probe 契約仕様（基本情報の定義）、silence 部品仕様（無音区間の定義）、loudness 部品仕様（ラウドネス測定の定義）、decode 契約仕様（ファイルが AAC-LC / MP3 のどのサンプルを再生するかと、その量子化） |
 
 ## 1. この仕様の位置づけ
 
@@ -135,21 +135,21 @@ analyze [--format <形式>] [--output <レポートパス>] [--overwrite] <フ�
 
 ### 7.1 測定対象トラックの選択
 
-- 測定対象は、info.streams のうち codec_type が `audio` である**最初の**ストリーム（index が最小のもの）とする。複数音声トラックから任意のものを選ぶ手段は v0.1 では提供しない（未決事項 §17-3）
+- 測定対象は、info.streams のうち codec_type が `audio` である**最初の**ストリーム（index が最小のもの）とする。これは、decode が `--track` の指定なしで選ぶトラックである。複数音声トラックから任意のものを選ぶ手段は、このバージョンでは提供しない（未決事項 §17-3）
 - 音声ストリームが1つも無い入力では、無音節とラウドネス節はともに §11 の unavailable（code: `no_audio_track`）になる
 - WAV / MP3 入力の streams は常に音声1つであり、それが測定対象になる
 
 ### 7.2 形式ごとのサンプル導出
 
 - **WAV**: loudness / silence が WAV から読むのと同じ規則でサンプルを読む。受け付ける PCM 形式は pcm_s16le / pcm_s24le / pcm_s32le / pcm_u8（loudness 仕様 §3.1）とし、正規化は符号付き n ビット整数は v = 生値 / 2^(n-1)、pcm_u8 は v = (生値 − 128) / 128 とする。float WAV、その他の形式は測定不能（§11）とする
-- **MP3**: decode 部品の MP3 デコーダ（decode v2）と同一のデコードを行い、提示サンプル列（ギャップレス補正後）を得る。復号するのは Layer III だけであり、ほかのレイヤは unsupported_format で失敗する（§11.2）
-- **ISO BMFF**: 測定対象トラックの codec_name が `aac` の場合に限り、decode 部品の AAC-LC デコーダ（decode v1）と同一のデコードを行い、提示サンプル列（ファイルが提示する部分。decode 仕様 §5.3）を得る。aac 以外の音声コーデックは測定不能（§11、code: `unsupported_codec`）とする
-- **デコード結果の量子化（重要）**: MP3 / AAC のデコード結果（f32 のサンプル値 x）は、測定に先立ち、decode 部品が WAV に書き出すときと同一の量子化を経なければならない。すなわち、各サンプルについて「x を [−1.0, 1.0] にクランプし、32767.0 を掛け、四捨五入（f32 の round、0.5 は絶対値が増える向き）して i16 化し、v = i16値 / 32768.0 とする」。これにより、analyze の測定サンプルは「decode の出力 WAV を silence / loudness に渡したときのサンプル」とビット単位で同一になる
+- **MP3 と ISO BMFF**: サンプルは、decode が同じファイルに対して書き出すものと同じで**なければならない**（decode 仕様 §4〜§6）。中身は、ファイルが再生する音声である。priming とパディングは含まず、トラックの部分と部分の間、および部分の中にある休止は無音とする。サンプルがムービーフラグメントに書かれている場合も、別の MP3 ファイルが後ろにつながれていて1つ目の終わりより後ろにある場合も同じである。参照実装では、両部品が同じコードを実行する（`omva::sound`）。decode が拒否するものは測定不能とする（§11.2）。aac 以外の ISO BMFF の音声コーデックすべてと、レイヤ I・II の MPEG オーディオを含む
+- **音声と矛盾する時刻**: decode 仕様 §8.2 の check のうち `drift` または `stream0.duration` が不合格になるファイルは、測定不能とする（§11.2、code: `mismatch`）。decode はこのようなファイルに対して出力を書かないため、値が一致すべき相手がない
+- **デコード結果の量子化（重要）**: MP3 / AAC のデコード結果（f32 のサンプル値 x）は、測定に先立ち、decode 部品が WAV に書き出すときと同一の量子化（decode 仕様 §7.2）を経なければならない。すなわち、各サンプルについて「x を [−1.0, 1.0] にクランプし、32767.0 を掛け、四捨五入（f32 の round、0.5 は絶対値が増える向き）して i16 化し、v = i16値 / 32768.0 とする」。これにより、analyze の測定サンプルは「decode の出力 WAV を silence / loudness に渡したときのサンプル」とビット単位で同一になる
 - 測定サンプルのチャンネル数・サンプルレートは、WAV では fmt の宣言値、デコードではデコーダの出力（AAC は AudioSpecificConfig の値、MP3 はフレームヘッダの値）とする
 
 ### 7.3 測定の適用範囲
 
-- チャンネル数が 1 または 2 の場合に限り測定を行う。0 または 3 以上の場合は測定不能（§11、code: `unsupported_format`）とする（silence / loudness v0.1 の範囲と同一）
+- チャンネル数が、silence / loudness の範囲である 1 または 2 の場合に限り測定を行う。WAV のチャンネル数が 0 または 3 以上の場合は、測定不能（§11、code: `unsupported_format`）とする。decode は、このようなストリームを独自のコードで拒否する（§11.2）
 - デコードが途中で失敗した場合（ビットストリームの破損等）は、測定不能とし、その失敗の category / code を節側に保持する（§11）。部分的にデコードできたサンプルだけで測定してはならない
 
 ## 8. 無音節（silence）
@@ -193,8 +193,9 @@ analyze [--format <形式>] [--output <レポートパス>] [--overwrite] <フ�
 | 音声ストリームが無い | no_audio_track |
 | 音声コーデックが aac でない（ISO BMFF） | unsupported_codec |
 | WAV が対応 PCM 形式の範囲外（float を含む） | unsupported_format |
-| チャンネル数が 0 または 3 以上 | unsupported_format |
-| デコードが失敗した | その失敗の code（例: invalid_bitstream） |
+| WAV のチャンネル数が 0 または 3 以上 | unsupported_format |
+| ファイルが示す時刻が音声と矛盾する（§7.2） | mismatch |
+| decode がトラックまたはストリームを拒否するか、デコードが失敗した | その失敗の code（decode 仕様 §10）。例: unsupported_channel_config、no_samples、invalid_bitstream |
 
 - ただし §9 のとおり、全サンプルが 0 の入力で Integrated が測れないことは unavailable ではない（測定は成立し、値が null になる）
 
@@ -203,7 +204,7 @@ analyze [--format <形式>] [--output <レポートパス>] [--overwrite] <フ�
 analyze は出力メディアを作らないため、検証の対象は「地図そのもの」である。各節の導出を独立した第2の方法で再導出し、突合してから報告する（silence 仕様 §5.2 の流儀）。
 
 - 次を `checks`（name / expected / actual / ok）として突合する。形式は既存部品と同一とする:
-  - `audio_sample_count`（音声測定を行った場合のみ）: expected = サンプル源が申告するチャンネルあたりの提示サンプル数、actual = 測定に実際に渡したチャンネルあたりのサンプル数。ok は完全一致。申告値の定義は形式ごとに次のとおり: WAV は data チャンクのフレーム数（data サイズ / block_align）。AAC は、decode 仕様 §5.3 が提示するチャンネルあたりのサンプル数（decode 部品の check である pcm_samples と同一）。MP3 はデコーダが報告する総サンプル数（ギャップレス補正後）
+  - `audio_sample_count`（音声測定を行った場合のみ）: expected = ファイルが示すチャンネルあたりのサンプル数、actual = 測定に実際に渡したチャンネルあたりのサンプル数。ok は完全一致。ファイルが示す値の定義は形式ごとに次のとおり: WAV は data チャンクのフレーム数（data サイズ / block_align）。AAC と MP3 は、decode 仕様がテーブルまたはフレームヘッダから求めるチャンネルあたりのサンプル数（同仕様 §5.3・§6.4）であり、decode 部品の check である pcm_samples の期待値と同じである
   - `silence_segments_rescan`（無音節が ok の場合のみ）: expected = 第1走査の区間列、actual = ブロック単位の集計による第2走査の区間列。ok は区間列（開始・終了サンプルの列）の完全一致
   - `keyframes_rescan`（映像トラックが1つ以上ある場合のみ）: expected = 第1の導出によるキーフレーム時刻列、actual = stss / stts を独立に再読して再導出した時刻列。ok は全トラック分の完全一致
 - 全 check が ok のときのみ `verified: true` として成功を返す。1つでも不一致なら、レポートを返さず `verification_failed / mismatch` で失敗を返す（silence 仕様 §5.2 の読み替え: 検証に失敗したレポートは返さない）
@@ -283,11 +284,11 @@ analyze は出力メディアを作らないため、検証の対象は「地図
 ```
 
 - 契約に含まれるのは **category、code、終了コード** である。message の文面は契約に含まれない。基本情報のエラーには、probe 仕様 §9 のとおり `details` が付く。
-- 本節は OMVA Error Taxonomy Registry 0.5 §6 に従い、(1) 本仕様が参照するコードとその analyze における発生条件、(2) 本仕様が新規に定義するコードの宣言、の2部構成とする。
+- 本節は OMVA Error Taxonomy Registry 0.6 §6 に従い、(1) 本仕様が参照するコードとその analyze における発生条件、(2) 本仕様が新規に定義するコードの宣言、の2部構成とする。
 
 ### 14.1 参照するコード
 
-analyze が全体エラーとして返すのは以下に限る。各コードは OMVA Error Taxonomy Registry 0.5 の記載節で定義され、発生条件欄には analyze に固有の発生条件を記す。
+analyze が全体エラーとして返すのは以下に限る。各コードは OMVA Error Taxonomy Registry 0.6 の記載節で定義され、発生条件欄には analyze に固有の発生条件を記す。
 
 | category | code | Registry § | 発生条件 |
 |---|---|---|---|
@@ -304,14 +305,14 @@ analyze が全体エラーとして返すのは以下に限る。各コードは
 
 ### 14.2 新規に定義するコード
 
-本仕様は新規にコードを定義しない。本節でかつて定義していた `decode_required` は OMVA Error Taxonomy Registry 0.5 §5（決定 D1） により廃止され、再利用してはならない。その意味は `decode_required`（Registry §4.3）に引き継がれている。
+本仕様は新規にコードを定義しない。本節でかつて定義していた `decode_required` は OMVA Error Taxonomy Registry 0.6 §5（決定 D1） により廃止され、再利用してはならない。その意味は `decode_required`（Registry §4.3）に引き継がれている。
 
 - 節の中でだけ現れるコード（すなわち unavailable の節やトラック要素の `code` として現れるコード）は全体エラーにはならず、報告書の他のどこにも現れない。完全な一覧は以下の通り:
   - keyframes のトラック要素（§5.3）: invalid_header / missing_required_box / truncated（§5.3 の割り当て表による）
   - chapters（§6.3）: truncated
   - scenes（§10）: decode_required
-  - silence / loudness（§11.2）: no_audio_track / unsupported_codec / unsupported_format、およびデコードが失敗した場合はその失敗の code（§11.2 により保持される）
-- これ以外のコードが節やトラック要素の `code` として現れることはない。これらのコードはいずれも OMVA Error Taxonomy Registry 0.5 で定義されている（unsupported_format 系列は §4.3、corrupt_file 系列は §4.4）。これらは節の中に現れることによって全体エラーになることはない。ただし truncated は §14.1 により全体エラーとしても現れうる。
+  - silence / loudness（§11.2）: no_audio_track / unsupported_codec / unsupported_format / mismatch、および decode が入力を拒否するかデコードが失敗した場合はその失敗の code（§11.2 により保持される）。後者は、decode 仕様 §10 にある unsupported_format と corrupt_file のカテゴリのコードのうち、unsupported_output を除いたものである
+- これ以外のコードが節やトラック要素の `code` として現れることはない。これらのコードはいずれも OMVA Error Taxonomy Registry 0.6 で定義されている（unsupported_format 系列は §4.3、corrupt_file 系列は §4.4、mismatch は §4.6）。これらは節の中に現れることによって全体エラーになることはない。ただし §14.1 にあるコードは、全体エラーとしても現れうる。
 
 ## 15. ffmpeg より良い点
 
@@ -332,10 +333,10 @@ analyze が全体エラーとして返すのは以下に限る。各コードは
 | §4 基本情報 | info 節が probe の出力（streams / format）と一致すること | フィクスチャ突合 |
 | §5 キーフレーム | 既知の GOP 構造で作ったフィクスチャで、時刻列が stss / stts から手計算した値と一致すること。stss 無しでは全サンプル時刻になること | 定義ベース |
 | §6 チャプター | chpl を持つフィクスチャで start / end / title が一致すること。バージョン 1 以外は無視されること | 定義ベース |
-| §7 パイプライン | MP4 / MP3 入力で、analyze の無音区間が「decode の出力 WAV に対する silence の出力」とサンプル単位で一致し、ラウドネス値が「同じ WAV に対する loudness の出力」と一致すること（丸め後の表記まで同一） | フィクスチャ突合 |
+| §7 パイプライン | MP4 / MP3 入力で、analyze の無音区間が「decode の出力 WAV に対する silence の出力」とサンプル単位で一致し、ラウドネス値が「同じ WAV に対する loudness の出力」と一致すること（丸め後の表記まで同一）。入力には、MP4 ファイルをフラグメント化したもの（元のファイルと同じ無音区間を返さ**なければならない**）、音声の途中に空白のあるファイル、続けてつないだ2つの MP3 ファイルを含める | フィクスチャ突合 |
 | §8・§9 定義参照 | WAV 入力で、analyze の無音区間・ラウドネス値が独立部品の出力と一致すること | フィクスチャ突合 |
 | §10 シーン節 | どの入力でも scenes が unavailable（decode_required）で常に出力されること | 再現 |
-| §11 利用可否 | 音声の無い MP4 で silence / loudness が no_audio_track の unavailable になり、他の節が返ること。aac 以外の音声では unsupported_codec になること | 再現 |
+| §11 利用可否 | 音声の無い MP4 で silence / loudness が no_audio_track の unavailable になり、他の節が返ること。aac 以外の音声では unsupported_codec に、6チャンネルの WAV では unsupported_format に、サンプルレートの3倍遅い時刻が書かれた音声では mismatch になること | 再現 |
 | §12 検証 | checks の各項目が ok で verified が true になること | フィクスチャ突合 |
 | §14 エラー | 存在しないパス → file_not_found、非メディア → unsupported_format、--output の既存ファイル → output_exists 等 | 再現 |
 
@@ -349,10 +350,12 @@ analyze が全体エラーとして返すのは以下に限る。各コードは
 6. ラウドネス節の 5.1ch 対応（loudness 仕様 §9-2 と同じ制約を引き継ぐ）
 7. チャプターのもう1つの表現形式（テキストトラックによる QuickTime チャプター）を chpl と併せて読むか。v0.1 は chpl のみを対象とする
 8. キーフレーム地図にフレーム種別（I/P/B）やサイズ等の画素・パケット情報を併記するか
-9. **フラグメント化されたファイル。** ムービーフラグメントを読むのは info セクションだけである。ほかのセクションは独自の読み取り処理を持ち、フラグメントを読まない。このようなファイルでは、info が長さを示していても、キーフレーム地図の count は 0 になり、音声は空と報告される。次に、これらをムービーモデルに移す（movie-model-spec.md §12-1）
+9. **フラグメント化されたファイル。** info セクションと音声のセクションは、ムービーフラグメントを読む。キーフレームとチャプターのセクションは、まだ独自の読み取り処理を持ち、フラグメントを読まない。このようなファイルでは、キーフレーム地図の count が 0 になる。次に、これらをムービーモデルに移す（movie-model-spec.md §12-1）
+10. **メモリ。** 測定するサンプルと、それにフィルタをかけたコピーを、1値あたり8バイトでメモリに保持する（loudness 仕様 §8）。44.1 kHz ステレオの10分で 0.82 GB を使った（実測）。1時間ではその6倍になる。decode 自体は、音声が長くなってもメモリの使用量が増えない
 
 ## 変更履歴
 
+- 0.3-draft（2026-12-23）: 音声のセクションが、decode 仕様 0.4 のサンプルを測定するようになった（§7.2）。参照実装は、独自のデコーダを持たなくなった。バージョン 0.3 の decode が誤っていた場合に、値が変わる。フラグメント化されたファイルは、空と報告していた。続けてつないだ2つの MP3 ファイルのうち2つ目が ID3 タグで始まる場合は、2つ目を省くか、何も測定していなかった。休止を省いていた。ファイルがどの部分も再生しないトラックを、測定していた。ファイルに書かれた時刻が音声より少し短い収録は、編集リストがある場合、終わりの部分を測定していなかった。一部の MP3 と AAC のストリームは、誤って復号するか、拒否していた（decode 仕様の変更履歴）。時刻の check が不合格の場合のコードは mismatch である（§11.2、§14.2）。`audio_sample_count` は、デコーダから得た数ではなく、ファイルが示す数と比べる（§12）。未決事項 9 はキーフレームとチャプターだけを挙げるようにし、10 を加えた
 - 0.2-draft（2026-12-23）: info セクションと形式の判定を、probe 仕様 0.3 に合わせた（§3、§4）。そこで新しく加わったフィールドは、ここでも新しく加わる。`width`、`height`、`codec_name`、`channels` と長さは、バージョン 0.1 が誤っていた場合に変わることがある。probe が拒否するファイルは、同じコードと同じ `details` で拒否する（§14）。`external_media_data` が加わった。ほかのセクションがまだ読めないものを、未決事項 9 に書いた
 - 0.1-draft 訂正（2026-12-23）: AAC の測定を、decode 仕様の 0.3-draft に合わせた。ジョイントステレオを ISO/IEC 14496-3 の定義どおりに復号する（decode 仕様 §5.2）。これまでは、多くのステレオファイルで右チャンネルを無音または小さすぎる音として測定していたため、ラウドネスが低く報告されていた。ファイルが示す終わりより後ろのサンプルは測定しない（decode 仕様 §5.3）。適用できない編集リストを持つ入力は、測定不能とする。§7.2 と `audio_sample_count` の定義（§12）は、decode 仕様を参照する。
 - 0.1-draft 訂正（2026-12-09）: keyframes のトラック単位 unavailable について、§5.3 にコード割り当て表（invalid_header / missing_required_box / truncated）を追加。§14.2 の最後の箇条書きを、節の中で現れうるコードの完全な一覧（§5.3、§6.3、§10、§11.2）に置き換えた。§13.2 の「省略する、null は返さない」の例外（loudness の測定値フィールドと silence 節のセグメント peak_dbfs）を列挙した。参照実装はすでに §5.3 の割り当てに準拠しており、変更していない。

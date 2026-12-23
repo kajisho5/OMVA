@@ -248,7 +248,67 @@ def main():
     check("joint stereo: loudness == decode+loudness",
           rep["loudness"]["measurement"] == lj["measurement"])
 
+    # ---------- (d) files that are not one plain table or stream ----------
+    def as_components(name, path):
+        rep = analyze_json(path)
+        dec_wav = path + ".decoded.wav"
+        r = run([DECODE, path, "--output", dec_wav])
+        assert r.returncode == 0, r.stderr
+        count = json.loads(r.stdout)["decode"]["samples_per_channel"]
+        check(f"{name}: number of samples", rep["silence"].get("samples") == count,
+              f"{rep['silence'].get('samples')} vs {count}")
+        silence = json.loads(run([SIL, dec_wav]).stdout)
+        check(f"{name}: silence == decode+silence", rep["silence"].get("segments") == silence["segments"])
+        loudness = json.loads(run([LOUD, dec_wav]).stdout)
+        check(f"{name}: loudness == decode+loudness",
+              rep["loudness"].get("measurement") == loudness["measurement"], str(rep["loudness"]))
+        return rep
+
+    fragments = os.path.join(TD, "fragments.mp4")
+    r = run(["ffmpeg", "-y", "-v", "error", "-i", av, "-c", "copy", "-movflags",
+             "frag_keyframe+empty_moov+default_base_moof+delay_moov", fragments])
+    assert r.returncode == 0, r.stderr
+    rep = as_components("fragments", fragments)
+    plain = analyze_json(av)
+    check("fragments: silence is that of the plain file",
+          len(rep["silence"]["segments"]) == 1
+          and rep["silence"]["segments"] == plain["silence"]["segments"], str(rep["silence"]))
+    # The same packets, but the file states other times for the sound.
+    def timed(name, times):
+        path = os.path.join(TD, name)
+        r = run(["ffmpeg", "-y", "-v", "error", "-i", av, "-c", "copy", "-bsf:a", f"setts={times}", path])
+        assert r.returncode == 0, r.stderr
+        return path
+
+    rep = as_components("a gap of a second", timed("gap.mp4", "ts=TS+if(gte(N\\,60)\\,48000\\,0)"))
+    check("a gap of a second: longer by it",
+          rep["silence"]["samples"] == plain["silence"]["samples"] + 48000, str(rep["silence"]))
+    # Two files in a row, each with a tag of 10 bytes and one of LAME.
+    two = os.path.join(TD, "two.mp3")
+    with open(mp3_path, "rb") as f:
+        data = f.read()
+    assert data[:3] == b"ID3"
+    with open(two, "wb") as f:
+        f.write(data * 2)
+    rep = as_components("two mp3 files", two)
+    check("two mp3 files: silence in both", len(rep["silence"]["segments"]) == 2
+          and rep["silence"]["samples"] > 2 * 288000, str(rep["silence"]))
+
     # ---------- (f) unavailable conditions ----------
+    # Three times as slow as its sample rate. decode writes nothing for it.
+    rep = analyze_json(timed("slow.mp4", "ts=N*3072-1024"))
+    check("times contradict the sound: unavailable",
+          rep["silence"].get("code") == rep["loudness"].get("code") == "mismatch", str(rep["loudness"]))
+    check("times contradict the sound: the other sections",
+          rep["verified"] is True and rep["keyframes"] == plain["keyframes"]
+          and [s["codec_name"] for s in rep["info"]["streams"]] == ["h264", "aac"])
+    six = os.path.join(TD, "six.wav")
+    with wave.open(six, "wb") as w:
+        w.setparams((6, 2, 48000, 0, "NONE", ""))
+        w.writeframes(bytes(12 * 4800))
+    rep = analyze_json(six)
+    check("six channels: unavailable", rep["info"]["streams"][0]["channels"] == 6
+          and rep["silence"].get("code") == rep["loudness"].get("code") == "unsupported_format", str(rep["loudness"]))
     rep = analyze_json(vonly)
     check("video-only: silence unavailable",
           rep["silence"]["status"] == "unavailable"

@@ -1,9 +1,9 @@
 //! What the command lines of the four components have in common.
 
-use super::{check_input, output_exists, Report};
+use super::{check_input, Report};
 use crate::movie::Movie;
+use crate::output::{differs_from, is_free};
 use crate::{json_escape, unsupported, PErr, R};
-use std::path::{absolute, Path};
 
 /// The options that have no value. All others have one.
 const SWITCHES: [&str; 3] = ["--faststart", "--no-faststart", "--overwrite"];
@@ -75,11 +75,9 @@ impl Options {
     /// Refuse an output that is an input, and one that exists unless it can be
     /// replaced.
     pub fn check_output(&self) -> R<()> {
-        if self.inputs.iter().any(|input| is_same_file(input, &self.output)) {
-            return Err(PErr::new("io_error", "output_is_input", "output path must differ from input path"));
-        }
-        if !self.overwrite && Path::new(&self.output).exists() {
-            return Err(output_exists(&self.output));
+        differs_from(&self.output, &self.inputs)?;
+        if !self.overwrite {
+            is_free(&self.output)?;
         }
         Ok(())
     }
@@ -123,11 +121,4 @@ pub fn describe_tracks(movie: &Movie) -> String {
     };
     let tracks: Vec<String> = movie.tracks.iter().enumerate().map(describe).collect();
     format!("{{\"tracks\":[{}]}}", tracks.join(","))
-}
-
-fn is_same_file(a: &str, b: &str) -> bool {
-    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => absolute(a).ok().zip(absolute(b).ok()).map_or(a == b, |(a, b)| a == b),
-    }
 }

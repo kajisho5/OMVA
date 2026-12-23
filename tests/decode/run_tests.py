@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Decode v1 acceptance tests. Run from anywhere; paths are absolute.
+"""Decode acceptance tests. Run from anywhere; paths are absolute.
 
 Generates known-signal AAC fixtures with ffmpeg, decodes them with the
 `decode` binary and with ffmpeg, and compares the PCM: channel count,
@@ -7,8 +7,11 @@ sample rate and sample count must match exactly; per-sample error is
 reported and must stay within the stated tolerance (deterministic
 fixtures: max <= 64 LSB, RMS <= 2 LSB; PNS-bearing fixtures are compared
 by the energy per frame and per frequency band instead, because PNS noise
-is not reproducible sample-by-sample by design). The part of a track that
-its edit list presents is checked on files whose edit list is altered.
+is not reproducible sample-by-sample by design).
+
+Which samples are in the output, and where, is not compared with ffmpeg: it
+drops pauses without a message. The expected samples are those of the frames
+of the file, placed as its altered tables state.
 """
 import cmath
 import json
@@ -19,6 +22,7 @@ import subprocess
 import sys
 import tempfile
 import wave
+import xml.etree.ElementTree as ET
 
 ROOT = "/home/hatch/workspace/probe-tool"
 DEC = os.path.join(ROOT, "target/release/decode")
@@ -80,9 +84,9 @@ def compare(name, src, ref, max_lsb=64, rms_lsb=2.0):
         return
     rep = json.loads(r.stdout)
     check(f"{name}: verified flag", rep.get("verified") is True)
-    check(f"{name}: every written sample compared", rep["checks"][-1] == {
-        "name": "mismatched_samples", "expected": "0", "actual": "0", "ok": True},
-        json.dumps(rep["checks"][-1]))
+    check(f"{name}: every written sample compared", rep["checks"][-2] == {
+        "name": "mismatched_samples", "expected": "0", "actual": "0", "ok": True}
+        and rep["checks"][-1]["name"] == "data_digest", json.dumps(rep["checks"][-2:]))
     c1, s1, a = read_wav(ref)
     c2, s2, b = read_wav(out)
     check(f"{name}: channels/rate/count exact",
@@ -211,6 +215,219 @@ def presented_part(tmp, src):
                  "unsupported_edit_list", os.path.join(tmp, "double.wav"))
 
 
+def ffmpeg(*args):
+    r = run(["ffmpeg", "-y", "-v", "error", *args])
+    assert r.returncode == 0, (args, r.stderr)
+
+
+def decoded(src, *args):
+    """The report and the samples, or the error and nothing."""
+    out = src + ".wav"
+    r = run([DEC, src, "--overwrite", "--output", out, *args])
+    if r.returncode:
+        return json.loads(r.stderr)["error"], ()
+    return json.loads(r.stdout), read_wav(out)[2]
+
+
+def with_edits(src, dst, movie_timescale, *edits):
+    """Copy an MP4 file whose moov box is its last one, with these parts:
+    (segment_duration, media_time)."""
+    with open(src, "rb") as f:
+        d = bytearray(f.read())
+    moov = d.rindex(b"moov") - 4
+    trak, edts = d.index(b"trak", moov) - 4, d.index(b"edts", moov) - 4
+    size = lambda at: struct.unpack(">I", d[at:at + 4])[0]
+    assert moov + size(moov) == len(d)
+    mvhd = d.index(b"mvhd", moov) + 4
+    d[mvhd + 12:mvhd + 16] = struct.pack(">I", movie_timescale)
+    entries = b"".join(struct.pack(">IiI", *edit, 0x10000) for edit in edits)
+    box = struct.pack(">I4sI4sII", len(entries) + 24, b"edts", len(entries) + 16, b"elst", 0, len(edits)) + entries
+    more = len(box) - size(edts)
+    for at in (moov, trak):
+        d[at:at + 4] = struct.pack(">I", size(at) + more)
+    d[edts:edts + size(edts)] = box
+    with open(dst, "wb") as f:
+        f.write(d)
+    return dst
+
+
+def times(tmp):
+    """Every sample lies where the file plays it."""
+    path = lambda name: os.path.join(tmp, name)
+    # Three seconds of a rising tone. No part of it sounds like another one.
+    src = path("times.m4a")
+    ffmpeg("-f", "lavfi", "-i", "aevalsrc=0.4*sin(2*PI*(200+150*t)*t):s=44100:d=3",
+           "-c:a", "aac", "-aac_pns", "0", src)
+    every = decoded(with_edits(src, path("whole.m4a"), 44100, (0, 0)))[1]
+    n = len(every) // 1024
+    zeros = (0,) * 44100
+
+    def expect(name, file, samples, **fields):
+        report, found = decoded(file)
+        check(f"times: {name}, samples", found == samples,
+              f"{len(found)} of {len(samples)} {report if 'code' in report else ''}")
+        have = {k: report.get("decode", {}).get(k) for k in fields}
+        check(f"times: {name}, report", have == fields, str(have))
+
+    # Parts of the edit list, with a pause of a second.
+    expect("late", with_edits(src, path("late.m4a"), 44100, (44100, -1), (50000, 1024)),
+           every[1024:51024], start_time=1.0, silence_samples=0)
+    expect("a pause between two parts",
+           with_edits(src, path("pause.m4a"), 44100, (30000, 1024), (44100, -1), (40000, 60000)),
+           every[1024:31024] + zeros + every[60000:100000], start_time=0.0, silence_samples=44100)
+    expect("a part twice", with_edits(src, path("twice.m4a"), 44100, (30000, 5000), (30000, 5000)),
+           every[5000:35000] * 2, silence_samples=0)
+    error, _ = decoded(with_edits(src, path("never.m4a"), 44100, (44100, -1)))
+    check("times: nothing is played", error.get("code") == "no_samples", str(error))
+
+    # Times of the frames. The first one begins at -1024.
+    def timed(name, times):
+        ffmpeg("-i", src, "-c", "copy", "-bsf:a", f"setts={times}", path(name))
+        return path(name)
+
+    end = (n - 1) * 1024
+    half = 60 * 1024
+    file = timed("gap.m4a", "ts=TS+if(gte(N\\,60)\\,44100\\,0)")
+    report, found = decoded(file)
+    check("times: a gap in the media, samples",
+          found[:end + 43076] == every[1024:half] + zeros + every[half:end], str(report)[:300])
+    check("times: a gap in the media, report", report.get("decode", {}).get("silence_samples") == 44100)
+    # A clock that is a thousandth slower or faster than the sound.
+    for each in (1025, 1023):
+        report, found = decoded(timed(f"clock{each}.m4a", f"ts=N*{each}-1024"))
+        start = 1024 if each > 1024 else 1025
+        check(f"times: a frame every {each} samples, all of them",
+              len(found) >= end - 1024 and found == every[start:start + len(found)], f"{len(found)} {str(report)[:300]}")
+        drift = report.get("decode", {}).get("drift", 0)
+        check(f"times: a frame every {each} samples, drift", abs(drift * 44100 - n) < 3, str(drift))
+    # Three times as slow. Nothing says which of the two is right.
+    error, _ = decoded(timed("slow.m4a", "ts=N*3072-1024"))
+    checks = error.get("details", {}).get("checks", [])
+    check("times: too slow by far", error.get("code") == "mismatch"
+          and "drift" in [c["name"] for c in checks] and not any(c["ok"] for c in checks), str(error))
+    # The last frame lasts for a second.
+    report, found = decoded(timed("last.m4a", "ts=TS:duration=if(gte(N\\,%d)\\,44100\\,1024)" % (n - 1)))
+    check("times: a long last frame", found == every[1024:], f"{len(found)} {str(report)[:300]}")
+
+    # The same frames in fragments.
+    parts = path("fragments.mp4")
+    ffmpeg("-i", src, "-c", "copy", "-movflags", "frag_keyframe+empty_moov+default_base_moof+delay_moov",
+           "-frag_duration", "500000", parts)
+    report, found = decoded(parts)
+    plain = decoded(src)[1]
+    check("times: fragments", len(found) >= len(plain) > 0 and found[:len(plain)] == plain
+          and found == every[1024:1024 + len(found)], f"{len(found)} {str(report)[:300]}")
+
+
+def with_checksums(frames):
+    """Put a checksum into each frame of an MP3 file. The frames must hold
+    their own data only, and end with bytes that are not used."""
+    out = []
+    for frame in frames:
+        length = 17 if frame[3] >> 6 == 3 else 32
+        crc = 0xFFFF
+        for byte in frame[2:4 + length]:
+            for bit in range(7, -1, -1):
+                top = crc >> 15 ^ byte >> bit & 1
+                crc = (crc << 1 & 0xFFFF) ^ (0x8005 if top else 0)
+        assert frame[4] == 0 and frame[-2:] in (b"\0\0", b"UU", b"\xaa\xaa"), frame[-8:]
+        out.append(frame[:1] + bytes([frame[1] & 0xFE]) + frame[2:4] + struct.pack(">H", crc) + frame[4:-2])
+    return b"".join(out)
+
+
+def mpeg_audio(tmp):
+    """MP3 files that are not one plain stream from their first byte on."""
+    path = lambda name: os.path.join(tmp, name)
+
+    def make(name, *options, rate=44100, plain=True):
+        plain = ["-write_xing", "0", "-id3v2_version", "0"] if plain else []
+        ffmpeg("-f", "lavfi", "-i", f"aevalsrc=0.4*sin(2*PI*(200+150*t)*t):s={rate}:d=2",
+               "-c:a", "libmp3lame", *options, *plain, path(name))
+        with open(path(name), "rb") as f:
+            return f.read()
+
+    def write(name, *parts):
+        with open(path(name), "wb") as f:
+            f.write(b"".join(parts))
+        return path(name)
+
+    def split(data, bit_rate, rate):
+        """The frames of a stream with a constant bit rate."""
+        out, at = [], 0
+        while at < len(data):
+            length = 144 * bit_rate // rate + (data[at + 2] >> 1 & 1)
+            out.append(data[at:at + length])
+            at += length
+        return out
+
+    def error(name, file, code, frame):
+        found, _ = decoded(file)
+        details = found.get("details", {})
+        check(f"mp3: {name}", found.get("code") == code and details.get("frame") == frame
+              and abs(details.get("time", -1) - frame * 1152 / 44100) < 1e-6 and "position" in details, str(found)[:300])
+
+    plain = make("plain.mp3", "-b:a", "128k")
+    frames = split(plain, 128000, 44100)
+    _, whole = decoded(path("plain.mp3"))
+    n = len(frames)
+    check("mp3: a stream without a tag", len(whole) == 1152 * n)
+
+    # Two files in a row, each with a tag. Both are played.
+    tagged = make("tagged.mp3", "-b:a", "128k", plain=False)
+    assert tagged[:3] == b"ID3"
+    report, found = decoded(write("both.mp3", tagged, tagged))
+    once = decoded(path("tagged.mp3"))[1]
+    # The tag of the second one is played as a frame of silence. Behind it lie
+    # all frames of the plain stream. Only the first one hears what was before.
+    second = len(once) + 1152
+    check("mp3: two files in a row", len(once) == 2 * 44100 and found[:len(once)] == once
+          and len(found) == second + len(whole) and found[second + 1152:] == whole[1152:], f"{len(found)} {len(once)}")
+
+    # The beginning is missing. A frame can use data of the ones before it.
+    for cut in (1, 2, 5, 9):
+        report, found = decoded(write("front.mp3", *frames[cut:]))
+        silent = report.get("decode", {}).get("silent_frames", n)
+        behind = 1152 * (silent + 1)
+        check(f"mp3: without the first {cut} frames", 0 <= silent < 5 and not any(found[:1152 * silent])
+              and found[behind:] == whole[1152 * cut + behind:], f"silent {silent}")
+
+    error("cut in the last frame", write("end.mp3", plain[:-100]), "truncated", n - 1)
+    error("other bytes in the middle", write("middle.mp3", *frames[:40], b"no sound" * 40, *frames[40:]),
+          "invalid_bitstream", 40)
+    other = make("other.mp3", "-b:a", "128k", rate=48000)
+    error("another stream behind it", write("other.mp3", plain, other), "unsupported_format", n)
+
+    # Checksums, in frames of which each holds its own data only.
+    alone = split(make("alone.mp3", "-b:a", "256k", "-reservoir", "0"), 256000, 44100)
+    expected = decoded(path("alone.mp3"))[1]
+    report, found = decoded(write("checksums.mp3", with_checksums(alone)))
+    check("mp3: with checksums", len(expected) > 0 and found == expected, str(report)[:300])
+
+
+def notations(tmp):
+    """The report in all three notations, and the fields that every file has."""
+    src = os.path.join(SAMPLES, "sample.mp4")
+    out = os.path.join(tmp, "notation.wav")
+    r = {n: run([DEC, src, "--overwrite", "--format", n, "--output", out]) for n in ("json", "xml", "csv")}
+    report = json.loads(r["json"].stdout)
+    fields = ["audio_tracks", "selected_audio_track", "selected_stream_index", "codec_name", "profile", "frames",
+              "samples_per_channel", "priming_samples", "trailing_samples", "sample_rate", "channels", "peak_abs",
+              "rms", "start_time", "silence_samples", "drift", "silent_frames"]
+    check("report: fields of decode", list(report["decode"]) == fields, str(list(report["decode"])))
+    checks = ["stream_count", "stream0.codec_type", "stream0.codec_name", "stream0.sample_rate", "stream0.channels",
+              "stream0.duration", "format.duration", "drift", "frames_decoded", "pcm_samples", "output_size",
+              "mismatched_samples", "data_digest"]
+    check("report: checks", [c["name"] for c in report["checks"]] == checks and all(c["ok"] for c in report["checks"]))
+    check("report: size of the output", report["output"]["size"] == os.path.getsize(out))
+    root = ET.fromstring(r["xml"].stdout)
+    check("report: xml", root.tag == "decode" and root.get("verified") == "true"
+          and list(root.find("selection").keys()) == fields and len(root.find("checks")) == len(checks))
+    rows = [line.split(",") for line in r["csv"].stdout.splitlines()]
+    decode = next(row for row in rows if row[0] == "decode")
+    check("report: csv", [row[0] for row in rows] == ["input", "output", "decode", "stream"] + ["check"] * len(checks) + ["verified"]
+          and len(decode) == len(fields) + 1 and decode[5] == "LC", str(rows)[:300])
+
+
 def sample_entries(tmp):
     """AAC in MP4 and in MOV. ffmpeg writes entries of version 1 into MOV, and
     of version 2 for rates above 65535 Hz."""
@@ -317,8 +534,12 @@ def main():
     src, _ = gen_fixture(tmp, "edits", sine, ["-aac_pns", "0"], 1)
     presented_part(tmp, src)
 
+    # Late sound, pauses, clocks that differ, fragments.
+    times(tmp)
+
     # The sample entries of ISO and of QuickTime.
     sample_entries(tmp)
+    notations(tmp)
 
     # Existing project fixtures.
     sample_mp4 = os.path.join(SAMPLES, "sample.mp4")
@@ -389,6 +610,9 @@ def main():
          "-c:a", "pcm_s16le", ref])
     compare("project-sample.mp3", sample_mp3, ref)
 
+    # MP3 files that are more, or less, than one stream.
+    mpeg_audio(tmp)
+
     # Error cases. First create the video-only fixture used below.
     run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi",
          "-i", "testsrc=duration=1:size=320x240:rate=10",
@@ -411,6 +635,9 @@ def main():
     expect_error("truncated-mp3",
                  [trunc, "--output", out],
                  "truncated", out)
+    expect_error("missing-input",
+                 [os.path.join(tmp, "missing.mp4"), "--output", out],
+                 "file_not_found", out)
     expect_error("mp3-track-out-of-range",
                  [os.path.join(tmp, "mp3_sine.mp3"), "--track", "2",
                   "--output", out],

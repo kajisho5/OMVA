@@ -35,11 +35,16 @@ impl Value {
 /// a value is left out, except in CSV.
 pub type Fields = Vec<(&'static str, Option<Value>)>;
 
-fn plain<T: ToString>(value: T) -> Option<Value> {
+pub fn text(value: &str) -> Option<Value> {
+    Some(Value::Text(value.to_string()))
+}
+
+pub fn plain<T: ToString>(value: T) -> Option<Value> {
     Some(Value::Plain(value.to_string()))
 }
 
-fn seconds(value: f64) -> Option<Value> {
+/// A number with six decimals, as for all times.
+pub fn seconds(value: f64) -> Option<Value> {
     plain(format!("{value:.6}"))
 }
 
@@ -72,8 +77,8 @@ impl Stream {
     pub fn fields(&self) -> Fields {
         vec![
             ("index", plain(self.index)),
-            ("codec_name", Some(Value::Text(self.codec_name.clone()))),
-            ("codec_type", Some(Value::Text(self.codec_type.to_string()))),
+            ("codec_name", text(&self.codec_name)),
+            ("codec_type", text(self.codec_type)),
             ("width", self.width.and_then(plain)),
             ("height", self.height.and_then(plain)),
             ("avg_frame_rate", self.avg_frame_rate.and_then(short)),
@@ -105,7 +110,7 @@ impl Format {
     pub fn fields(&self) -> Fields {
         let bit_rate = self.duration.and_then(|duration| bit_rate(self.size, duration));
         vec![
-            ("format_name", Some(Value::Text(self.format_name.to_string()))),
+            ("format_name", text(self.format_name)),
             ("duration", self.duration.and_then(seconds)),
             ("size", plain(self.size)),
             ("bit_rate", bit_rate.and_then(plain)),
@@ -152,7 +157,7 @@ pub fn kind<S: Source + ?Sized>(source: &S) -> R<Kind> {
         let details = format!("{{\"format\":\"{name}\"}}");
         return Err(PErr { details: Some(details), ..refused(&format!("the format of the file is not supported: {name}")) });
     }
-    match mpeg_audio::scan(source, |_, _| ())? {
+    match mpeg_audio::scan(source, |_, _, _| Ok(()))? {
         Some(audio) => Ok(Kind::MpegAudio(audio)),
         None if source.bytes(0, 3)? == b"ID3" => {
             Err(crate::corrupt("no_audio_frames", "there is no MPEG audio behind the ID3 tag"))
@@ -267,6 +272,12 @@ fn of_movie(movie: &Movie) -> R<Report> {
 pub fn json(fields: &Fields, indent: &str) -> String {
     let line = |(name, value): &(&str, Option<Value>)| Some(format!("{indent}  \"{name}\": {}", value.as_ref()?.json()));
     format!("{{\n{}\n{indent}}}", fields.iter().filter_map(line).collect::<Vec<_>>().join(",\n"))
+}
+
+/// The fields as an object of JSON on one line, as in the details of an error.
+pub fn object(fields: &Fields) -> String {
+    let member = |(name, value): &(&str, Option<Value>)| Some(format!("\"{name}\":{}", value.as_ref()?.json()));
+    format!("{{{}}}", fields.iter().filter_map(member).collect::<Vec<_>>().join(","))
 }
 
 /// The fields as attributes of an element of XML, each with a space in front.

@@ -5,37 +5,50 @@
 //!   cut/extract/join/decode/analyze binaries: BMFF box scanning, the
 //!   structured-error type + its one-line JSON form, and the JSON/XML/CSV
 //!   escapers.
-//! - [`measure`]: the measurements of the Stage 3 components, callable from
-//!   the exit verification of any component.
+//! - [`aac`] and [`mp3`]: the audio decoders, used by [`sound`].
+//! - [`digest`]: a digest of the bytes that were written or read back.
+//! - [`edit_list`]: the edit list of a track, as the file has it.
 //! - [`h264`]: the video decoder backend, used by `measure::black` and by the
 //!   `frame` component.
 //! - [`input`]: opening an input and reading parts of it.
+//! - [`measure`]: the measurements of the Stage 3 components, callable from
+//!   the exit verification of any component.
 //! - [`movie`]: what an MP4 or MOV file contains, whether its samples are
 //!   described in the sample tables or in movie fragments.
 //! - [`mpeg_audio`]: which frames an MP3 file contains, and what they state.
 //! - [`mux`]: writing samples of such files into a new file, and checking the
 //!   written file against them, used by `remux`, `cut`, `extract` and `join`.
-//! - [`presentation`]: which samples of a decoded audio track an MP4 file
-//!   presents, used by `decode` and `analyze`.
+//! - [`output`]: a new file that gets the name of the output when it is
+//!   complete and checked.
 //! - [`probe`]: what kind of file an input is and which streams it has. The
 //!   component `probe` prints this, and `analyze` has it in its report.
 //! - [`sample_entry`]: what the sample entry of a track states, used by every
 //!   component that reads MP4 or MOV files.
+//! - [`sound`]: the decoded sound of a file, with every sample at the time at
+//!   which the file plays it, used by `decode` and `analyze`.
 //! - [`wav`]: what the chunks of a WAV file state.
 //!
 //! `usage.rs` stays out of this crate on purpose.
 
 use std::fmt::Write as _;
 
+pub mod aac;
+mod aac_tables;
+mod bits;
+pub mod digest;
+pub mod edit_list;
 pub mod h264;
 pub mod input;
 pub mod measure;
+pub mod mp3;
+mod mp3_tables;
 pub mod movie;
 pub mod mpeg_audio;
 pub mod mux;
-pub mod presentation;
+pub mod output;
 pub mod probe;
 pub mod sample_entry;
+pub mod sound;
 #[cfg(test)]
 mod test_files;
 pub mod wav;

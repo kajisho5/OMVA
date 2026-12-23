@@ -135,14 +135,17 @@ pub fn mismatched_samples(
         return Err(corrupt("invalid_header", "the file does not state correctly where its samples end"));
     }
     let file_frames = place.len() / h.block_align as usize;
-    let mut corresponding = 0u64;
-    for (f, frame) in (0..frames).zip(file[place].chunks_exact(h.block_align as usize)) {
-        for (c, bytes) in (0..channels).zip(frame.chunks_exact(h.bits_per_sample as usize / 8)) {
-            corresponding += ((stored(bytes) as f64 - value(f, c)).abs() <= ROUNDING) as u64;
-        }
-    }
+    let expected = |frame, channel| if frame < frames && channel < channels { value(frame, channel) } else { f64::NAN };
+    let found = corresponding(&file[place], h.bits_per_sample as usize / 8, h.channels as usize, expected);
     let positions = frames.max(file_frames) as u64 * channels.max(h.channels as usize) as u64;
-    Ok(positions - corresponding)
+    Ok(positions - found)
+}
+
+/// Counts the samples in `data`, the content of a `data` chunk, that correspond
+/// to `value(frame, channel)`. A sample has `width` bytes.
+pub fn corresponding(data: &[u8], width: usize, channels: usize, value: impl Fn(usize, usize) -> f64) -> u64 {
+    let corresponds = |(i, bytes): (usize, &[u8])| (stored(bytes) as f64 - value(i / channels, i % channels)).abs() <= ROUNDING;
+    data.chunks_exact(width).enumerate().filter(|sample| corresponds(*sample)).count() as u64
 }
 
 #[cfg(test)]

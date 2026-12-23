@@ -321,9 +321,9 @@ The streams of MPEG audio always has exactly one element (index 0, and codec_typ
 
 - **Number of samples** (below `samples`):
   - without delay and padding: frames × spf
-  - with them: frames × spf − delay − max(padding, 529). A decoder begins delay + 529 samples into its output and ends padding − 529 samples before the end, but not behind it: 529 samples is how far the output of a decoder lags behind
-  - if, with them, frames is smaller than stated, the end is missing and the padding with it: min(frames × spf − 529, stated × spf − max(padding, 529)) − delay
-  - it is not less than 0
+  - with them: a decoder begins delay + 529 samples into its output and ends padding − 529 samples before the end of the frames that the tag frame counts, but not behind the last of them that is there. 529 samples is how far the output of a decoder lags behind. With counted = stated, or frames if the tag frame states no number, and last = min(counted, frames) × spf, the first sample is start = min(delay + 529, last), and the end is end = min(max(counted × spf + 529 − padding, start), last)
+  - if frames is greater than counted, another file was appended. The padding then lies between the two files, and all samples of the further frames are played, too (behavior: mpg123)
+  - samples is therefore end − start + frames × spf − last
 - **duration** (of the stream and of the format): samples / sample rate. **start_time** (of both): 0
 - **stream.bit_rate**: the bitrate of the frames, if it is the same for all. Otherwise round(frame_bytes × 8 / (frames × spf / sample rate))
 - **format.bit_rate**: if duration is greater than 0, round(file size × 8 / duration). Otherwise, it is omitted
@@ -657,6 +657,7 @@ Previously, the byte-identity requirement of section 2.4 was not well-defined ac
 
 ## Change history
 
+- 0.3-draft correction (2026-12-23): §6.5 states which samples of MPEG audio are played, not only how many. If another file was appended, the padding of the first one lies between the two. The number differs from the former one only if this first file is shorter than its delay + max(padding, 529)
 - 0.3-draft (2026-12-23): revision after a comparison of version 0.2 and its implementation with real files and with readers that do not derive from ffmpeg. Every change is a correction of a wrong or missing statement; §11.2 and §11.11 to §11.16 record what was wrong and the evidence
   - Format decision (§3): other formats are recognized and named; MPEG audio needs a chain of frames
   - MP4/MOV (§5): read by the movie model, therefore also in fragments; times are those at which the movie plays; `width` and `height` count pixels; the number of channels comes from the configuration of the decoder; codec names by the tables of the registration authority. Errors that left fields out before are now reported

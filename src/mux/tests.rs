@@ -465,5 +465,5 @@ fn a_file_is_replaced_only_on_demand_and_nothing_else_stays_behind() {
     write(&everything(&inputs), file.path(), true).unwrap();
     assert!(Movie::open(file.path()).is_ok());
     let temporary = format!("{}.{}.part", file.path(), std::process::id());
-    assert!(!Path::new(&temporary).exists());
+    assert!(!std::path::Path::new(&temporary).exists());
 }

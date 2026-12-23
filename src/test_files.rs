@@ -17,6 +17,18 @@ pub fn words(values: &[u32]) -> Vec<u8> {
     values.iter().flat_map(|v| v.to_be_bytes()).collect()
 }
 
+/// The position behind the type of the only box `typ`.
+pub fn inside(content: &[u8], typ: &[u8; 4]) -> usize {
+    let mut found = (4..content.len()).filter(|&i| content[i..].starts_with(typ));
+    let at = found.next().unwrap() + 4;
+    assert_eq!(found.next(), None);
+    at
+}
+
+pub fn put(content: &mut [u8], at: usize, value: u32) {
+    content[at..at + 4].copy_from_slice(&value.to_be_bytes());
+}
+
 /// A file that is deleted at the end of the test.
 pub struct TestFile(PathBuf);
 
@@ -85,6 +97,8 @@ pub struct TestTrack {
     pub edits: Vec<(u32, i32, u32)>,
     /// Further boxes in `stbl`.
     pub more: Vec<u8>,
+    /// The bytes of the samples, if they have a meaning.
+    pub units: Vec<Vec<u8>>,
     /// What tells the bytes of the samples from those of other tracks.
     pub mark: u8,
 }
@@ -104,9 +118,15 @@ pub fn avc1(sps: &[u8], pps: &[u8]) -> Vec<u8> {
 pub const SPS: [u8; 6] = [0x67, 66, 0, 30, 0xA0, 1];
 pub const PPS: [u8; 4] = [0x68, 0xC0, 2, 3];
 
-/// A sample entry for AAC that states `rate` as greatest and average bit rate.
+/// A sample entry for AAC with 48 kHz and two channels that states `rate` as
+/// greatest and average bit rate.
 pub fn mp4a(rate: u32) -> Vec<u8> {
-    let decoder = [&[4, 17, 0x40, 0x15, 0, 0, 0][..], &words(&[rate, rate]), &[5, 2, 0x11, 0x90]].concat();
+    aac([0x11, 0x90], rate)
+}
+
+/// A sample entry for AAC with the AudioSpecificConfig `config`.
+pub fn aac(config: [u8; 2], rate: u32) -> Vec<u8> {
+    let decoder = [&[4, 17, 0x40, 0x15, 0, 0, 0][..], &words(&[rate, rate]), &[5, 2], &config].concat();
     let esds = [&[3, 25, 0, 1, 0][..], &decoder, &[6, 1, 2]].concat();
     let mut fields = vec![0; 28];
     fields[7] = 1;
@@ -125,6 +145,7 @@ pub fn video(count: usize) -> TestTrack {
         samples: pictures(count),
         edits: vec![(count as u32 * 512 * 48000 / 15360, 1024, NORMAL)],
         more: Vec::new(),
+        units: Vec::new(),
         mark: 1,
     }
 }
@@ -138,6 +159,7 @@ pub fn sound(count: usize) -> TestTrack {
         samples: frames(count),
         edits: Vec::new(),
         more: Vec::new(),
+        units: Vec::new(),
         mark: 2,
     }
 }
@@ -145,6 +167,9 @@ pub fn sound(count: usize) -> TestTrack {
 impl TestTrack {
     /// The bytes of the sample `index`. Those of pictures are one NAL unit.
     pub fn payload(&self, index: usize) -> Vec<u8> {
+        if let Some(unit) = self.units.get(index) {
+            return unit.clone();
+        }
         let Stated { size, sync, .. } = self.samples[index];
         let mut bytes: Vec<u8> = (0..size).map(|i| (i as usize * 7 + index * 31) as u8 ^ self.mark << 6).collect();
         if self.handler == b"vide" {

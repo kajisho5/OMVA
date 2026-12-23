@@ -3,10 +3,10 @@
 | Item | Content |
 |---|---|
 | Document name | OMVA analyze Contract Specification |
-| Version | 0.2-draft (2026-12-23) |
+| Version | 0.3-draft (2026-12-23) |
 | Status | **Draft, unpublished**. The first implementation specification for "material map," a cross-cutting component that does not belong to any tier of overall design v0.3 §4 |
-| Reference implementation | analyze v1 of kajisho5/OMVA (Rust, zero external crates). The description in this specification is based on the design decisions at the time of drafting and the actual behavior of each referenced component specification (probe 0.3 / decode 0.3 / silence 0.2 / loudness 0.5) |
-| Primary standards and referenced specifications | ISO/IEC 14496-12 (ISO BMFF; structure of stss / stts / chpl), probe contract specification (definition of basic information), silence component specification (definition of silence intervals), loudness component specification (definition of loudness measurement), actual behavior of the decode component (quantization of AAC-LC / MP3 decoding and WAV export) |
+| Reference implementation | analyze v1 of kajisho5/OMVA (Rust, zero external crates). The description in this specification is based on the design decisions at the time of drafting and the actual behavior of each referenced component specification (probe 0.3 / decode 0.4 / silence 0.2 / loudness 0.5) |
+| Primary standards and referenced specifications | ISO/IEC 14496-12 (ISO BMFF; structure of stss / stts / chpl), probe contract specification (definition of basic information), silence component specification (definition of silence intervals), loudness component specification (definition of loudness measurement), decode contract specification (which samples of AAC-LC / MP3 a file plays, and their quantization) |
 
 ## 1. Positioning of this specification
 
@@ -132,21 +132,21 @@ The silence section (§8) and loudness section (§9) are computed against a comm
 
 ### 7.1 Selection of the Track to Measure
 
-- The measurement target is the **first** stream among info.streams whose codec_type is `audio` (the one with the smallest index). v0.1 does not provide a means of selecting an arbitrary track from multiple audio tracks (Open Question §17-3)
+- The measurement target is the **first** stream among info.streams whose codec_type is `audio` (the one with the smallest index), that is, the track that decode selects without `--track`. This version does not provide a means of selecting an arbitrary track from multiple audio tracks (Open Question §17-3)
 - For inputs with no audio stream at all, both the silence section and loudness section become unavailable per §11 (code: `no_audio_track`)
 - The streams of WAV / MP3 input always consist of a single audio stream, which becomes the measurement target
 
 ### 7.2 Sample Derivation by Format
 
 - **WAV**: Samples are read by the same rules that loudness / silence use to read from WAV. The accepted PCM formats are pcm_s16le / pcm_s24le / pcm_s32le / pcm_u8 (loudness specification §3.1), and normalization is defined as: for signed n-bit integers, v = raw value / 2^(n-1); for pcm_u8, v = (raw value − 128) / 128. Float WAV and other formats are unmeasurable (§11)
-- **MP3**: Decoding identical to the MP3 decoder of the decode component (decode v2) is performed, obtaining the presentation sample sequence (after gapless correction). It decodes Layer III only; for the other layers, it fails with unsupported_format (§11.2)
-- **ISO BMFF**: Only when the codec_name of the measurement target track is `aac`, decoding identical to the AAC-LC decoder of the decode component (decode v1) is performed, obtaining the presentation sample sequence (the part that the file presents, decode specification §5.3). Audio codecs other than aac are unmeasurable (§11, code: `unsupported_codec`)
-- **Quantization of decode results (important)**: The decode results of MP3 / AAC (sample values x in f32) must undergo, prior to measurement, the same quantization that the decode component applies when writing out to WAV. That is, for each sample: "clamp x to [−1.0, 1.0], multiply by 32767.0, round (f32 round, with 0.5 rounding away from zero) to form i16, and set v = i16 value / 32768.0." This makes analyze's measurement samples bit-for-bit identical to "the samples obtained when decode's output WAV is passed to silence / loudness"
+- **MP3 and ISO BMFF**: The samples **must** be those that decode writes for the same file (decode specification §4 to §6). They contain what the file plays: without priming and padding, with silence for the pauses between and inside the parts of a track, also if the samples are described in movie fragments, and also behind the end of the first file if another MP3 file was appended. In the reference implementation, both components run the same code (`omva::sound`). What decode refuses is unmeasurable (§11.2), among it all audio codecs of ISO BMFF other than aac, and MPEG audio of the layers I and II
+- **Times that contradict the sound**: If the checks `drift` or `stream0.duration` of the decode specification §8.2 fail for the file, it is unmeasurable (§11.2, code: `mismatch`). decode writes no output for such a file, so there is nothing with which the values could agree
+- **Quantization of decode results (important)**: The decode results of MP3 / AAC (sample values x in f32) must undergo, prior to measurement, the same quantization that the decode component applies when writing out to WAV (decode specification §7.2). That is, for each sample: "clamp x to [−1.0, 1.0], multiply by 32767.0, round (f32 round, with 0.5 rounding away from zero) to form i16, and set v = i16 value / 32768.0." This makes analyze's measurement samples bit-for-bit identical to "the samples obtained when decode's output WAV is passed to silence / loudness"
 - The channel count and sample rate of the measurement samples are, for WAV, the declared values of fmt, and for decoding, the decoder's output values (for AAC, the values from AudioSpecificConfig; for MP3, the values from the frame header)
 
 ### 7.3 Scope of Measurement
 
-- Measurement is performed only when the channel count is 1 or 2. If it is 0 or 3 or more, it is unmeasurable (§11, code: `unsupported_format`) (identical to the scope of silence / loudness v0.1)
+- Measurement is performed only when the channel count is 1 or 2, the scope of silence / loudness. If a WAV has 0 or 3 or more, it is unmeasurable (§11, code: `unsupported_format`). decode refuses such a stream with a code of its own (§11.2)
 - If decoding fails partway through (e.g., bitstream corruption), it is treated as unmeasurable, and the category / code of that failure is retained on the section side (§11). Measurement must not be performed using only the samples that could be partially decoded
 
 ## 8. Silence Section (silence)
@@ -189,8 +189,9 @@ The silence section and the loudness section become unavailable in the following
 | There is no audio stream | no_audio_track |
 | The audio codec is not aac (ISO BMFF) | unsupported_codec |
 | The WAV is outside the range of supported PCM formats (including float) | unsupported_format |
-| The number of channels is 0 or 3 or more | unsupported_format |
-| Decoding failed | the code of that failure (e.g., invalid_bitstream) |
+| The WAV has 0 channels, or 3 or more | unsupported_format |
+| The times that the file states contradict its sound (§7.2) | mismatch |
+| decode refuses the track or the stream, or decoding fails | the code of that failure (decode specification §10), such as unsupported_channel_config, no_samples or invalid_bitstream |
 
 - However, as stated in §9, the inability to measure Integrated for input in which all samples are 0 is not unavailable (the measurement is established, and the value becomes null)
 
@@ -199,7 +200,7 @@ The silence section and the loudness section become unavailable in the following
 Since analyze does not produce output media, the object of verification is "the map itself". The derivation of each section is re-derived by an independent second method, cross-checked, and then reported (the approach of the silence specification §5.2).
 
 - The following are cross-checked as `checks` (name / expected / actual / ok). The format is identical to the existing component:
-  - `audio_sample_count` (only when audio measurement was performed): expected = the declared presentation sample count per channel from the sample source, actual = the sample count per channel actually passed to the measurement. ok is an exact match. The definition of the declared value is as follows per format: for WAV, the frame count of the data chunk (data size / block_align). For AAC, the number of samples per channel that the decode specification §5.3 presents (identical to the check pcm_samples of the decode component). For MP3, the total sample count reported by the decoder (after gapless correction)
+  - `audio_sample_count` (only when audio measurement was performed): expected = the sample count per channel that the file states, actual = the sample count per channel actually passed to the measurement. ok is an exact match. The definition of the stated value is as follows per format: for WAV, the frame count of the data chunk (data size / block_align). For AAC and MP3, the number of samples per channel that the decode specification derives from the tables or the frame headers (§5.3 and §6.4 there), which is the expected value of the check pcm_samples of the decode component
   - `silence_segments_rescan` (only when the silence section is ok): expected = the segment sequence from the first scan, actual = the segment sequence from a second scan by block-wise aggregation. ok is an exact match of the segment sequence (the sequence of start and end samples)
   - `keyframes_rescan` (only when there is one or more video tracks): expected = the keyframe time sequence from the first derivation, actual = the time sequence re-derived by independently re-reading stss / stts. ok is an exact match across all tracks
 - Only when all checks are ok is success returned with `verified: true`. If even one mismatch occurs, the report is not returned, and failure is returned with `verification_failed / mismatch` (the reinterpretation of the silence specification §5.2: a report that failed verification is not returned)
@@ -277,11 +278,11 @@ On failure, JSON in the same form as existing components is returned to standard
 ```
 
 - What is included in the contract is **category, code, and exit code**. The wording of message is not included in the contract. For the errors of the basic information, `details` follows as in the probe specification §9.
-- This section follows OMVA Error Taxonomy Registry 0.5 §6: it (1) lists the codes this specification references, together with their occurrence conditions in analyze, and (2) declares the codes this specification newly defines.
+- This section follows OMVA Error Taxonomy Registry 0.6 §6: it (1) lists the codes this specification references, together with their occurrence conditions in analyze, and (2) declares the codes this specification newly defines.
 
 ### 14.1 Referenced codes
 
-The only overall errors that analyze returns are the following. Each code is defined in OMVA Error Taxonomy Registry 0.5 at the section noted; the Condition column states its occurrence condition in analyze specifically.
+The only overall errors that analyze returns are the following. Each code is defined in OMVA Error Taxonomy Registry 0.6 at the section noted; the Condition column states its occurrence condition in analyze specifically.
 
 | category | code | Registry § | Condition |
 |---|---|---|---|
@@ -298,14 +299,14 @@ The only overall errors that analyze returns are the following. Each code is def
 
 ### 14.2 Newly defined codes
 
-This specification defines no codes of its own. `decode_required`, formerly defined in this section, is deprecated under OMVA Error Taxonomy Registry 0.5 §5 (Decision D1) and must not be reused; its meaning is now carried by `decode_required` (§4.3 of the Registry).
+This specification defines no codes of its own. `decode_required`, formerly defined in this section, is deprecated under OMVA Error Taxonomy Registry 0.6 §5 (Decision D1) and must not be reused; its meaning is now carried by `decode_required` (§4.3 of the Registry).
 
 - Codes that appear only within a section (i.e., as the `code` of an unavailable section or track element) never become overall errors, and appear nowhere else in the report. The complete enumeration is:
   - keyframes track elements (§5.3): invalid_header / missing_required_box / truncated, per the §5.3 assignment table
   - chapters (§6.3): truncated
   - scenes (§10): decode_required
-  - silence / loudness (§11.2): no_audio_track / unsupported_codec / unsupported_format, and — when decoding failed — the code of that failure, retained per §11.2
-- No other code may appear as the `code` of a section or track element. All of these codes are defined in OMVA Error Taxonomy Registry 0.5 (§4.3 for the unsupported_format family, §4.4 for the corrupt_file family). None of them becomes an overall error by appearing in a section; truncated can additionally appear as an overall error via §14.1.
+  - silence / loudness (§11.2): no_audio_track / unsupported_codec / unsupported_format / mismatch, and — when decode refuses the input or decoding fails — the code of that failure, retained per §11.2. These are the codes of the categories unsupported_format and corrupt_file in the decode specification §10, except unsupported_output
+- No other code may appear as the `code` of a section or track element. All of these codes are defined in OMVA Error Taxonomy Registry 0.6 (§4.3 for the unsupported_format family, §4.4 for the corrupt_file family, §4.6 for mismatch). None of them becomes an overall error by appearing in a section; the codes of §14.1 can additionally appear as overall errors.
 
 ## 15. Advantages over ffmpeg
 
@@ -325,10 +326,10 @@ A declaration of Principle 6 (Overall Design §2.1-6). If one attempts to obtain
 | §4 Basic information | The info section matches the output of probe (streams / format) | Fixture cross-check |
 | §5 Keyframes | For a fixture built with a known GOP structure, the time sequence matches values hand-calculated from stss / stts. Without stss, it must be all sample times | Definition-based |
 | §6 Chapters | For a fixture having chpl, start / end / title match. Versions other than 1 must be ignored | Definition-based |
-| §7 Pipeline | For MP4 / MP3 input, the silent intervals of analyze match, sample by sample, the "output of silence against the output WAV of decode," and the loudness value matches "the output of loudness against the same WAV" (identical down to the post-rounding notation) | Fixture cross-check |
+| §7 Pipeline | For MP4 / MP3 input, the silent intervals of analyze match, sample by sample, the "output of silence against the output WAV of decode," and the loudness value matches "the output of loudness against the same WAV" (identical down to the post-rounding notation). Among the inputs are a fragmented copy of an MP4 file, which **must** give the silent intervals of the original, a file with a gap in its sound, and two MP3 files in a row | Fixture cross-check |
 | §8/§9 Definition reference | For WAV input, analyze's silent intervals and loudness value match the output of the independent components | Fixture cross-check |
 | §10 Scene section | For any input, scenes is always output as unavailable (decode_required) | Reproduction |
-| §11 Availability | For an MP4 without audio, silence / loudness become unavailable with no_audio_track, while other sections are returned. For audio other than aac, unsupported_codec results | Reproduction |
+| §11 Availability | For an MP4 without audio, silence / loudness become unavailable with no_audio_track, while other sections are returned. For audio other than aac, unsupported_codec results. For a WAV with six channels, unsupported_format results. For sound whose stated times are three times as slow as its sample rate, mismatch results | Reproduction |
 | §12 Verification | Each item of checks is ok and verified is true | Fixture cross-check |
 | §14 Errors | A non-existent path → file_not_found, non-media → unsupported_format, an existing file for --output → output_exists, etc. | Reproduction |
 
@@ -342,10 +343,12 @@ A declaration of Principle 6 (Overall Design §2.1-6). If one attempts to obtain
 6. 5.1ch support for the loudness section (inheriting the same constraints as loudness specification §9-2)
 7. Whether another chapter representation format (QuickTime chapters via a text track) should be read together with chpl. v0.1 targets only chpl
 8. Whether the keyframe map should also include frame type (I/P/B) and pixel/packet information such as size
-9. **Fragmented files.** Only the info section reads movie fragments. The other sections still have readers of their own that do not: for such a file, the keyframe map has a count of 0 and the audio is reported as empty, although info states its length. They move to the movie model next (movie-model-spec.md §12-1)
+9. **Fragmented files.** The info section and the audio sections read movie fragments. The sections on keyframes and chapters still have a reader of their own that does not: for such a file, the keyframe map has a count of 0. They move to the movie model next (movie-model-spec.md §12-1)
+10. **Memory.** The measured samples and their filtered copy are held in memory, 8 bytes for each value (loudness specification §8). Ten minutes of stereo at 44.1 kHz took 0.82 GB (measured), and an hour takes six times as much. decode itself needs no more memory for a longer sound
 
 ## Change History
 
+- 0.3-draft (2026-12-23): The audio sections measure the samples of the decode specification 0.4 (§7.2), and the reference implementation no longer has a decoder of its own. The values change where version 0.3 of decode was wrong: fragmented files were reported as empty; if the second of two MP3 files in a row begins with an ID3 tag, it was left out, or nothing was measured; pauses were left out; a track of which the file plays nothing was measured nevertheless; a recording whose stated times are slightly shorter than its sound was measured without its end if it has an edit list; and some MP3 and AAC streams were decoded wrongly or refused (decode specification, change history). A failure of the check on the times has the code mismatch (§11.2, §14.2). `audio_sample_count` compares with what the file states instead of with a number from the decoder (§12). Open question 9 now names only keyframes and chapters, and 10 is new
 - 0.2-draft (2026-12-23): The info section and the decision on the format follow the probe specification 0.3 (§3, §4). The fields that are new there are therefore new here, and `width`, `height`, `codec_name`, `channels` and the lengths can differ from version 0.1 where that one was wrong. Files that probe refuses are refused with the same code and the same `details` (§14); `external_media_data` is new. Open question 9 states what the other sections do not read yet
 - 0.1-draft correction (2026-12-23): the AAC measurement follows version 0.3-draft of the decode specification. Joint stereo is decoded as ISO/IEC 14496-3 defines it (decode specification §5.2). Until now, the right channel of many stereo files was measured as silent or too quiet, so their loudness was reported too low. Samples after the end that the file states are no longer measured (decode specification §5.3), and an edit list that cannot be applied makes the section unmeasurable. §7.2 and the definition of `audio_sample_count` (§12) refer to that specification.
 - 0.1-draft correction (2026-12-09): added the §5.3 code assignment table (invalid_header / missing_required_box / truncated) for per-track unavailable in keyframes; replaced §14.2's final bullet with a complete enumeration of codes that may appear within a section (§5.3, §6.3, §10, §11.2); enumerated the exceptions to "omitted, never null" in §13.2 (loudness measurement fields and the silence section's segment peak_dbfs). The reference implementation already conformed to the §5.3 assignment and was not changed.
