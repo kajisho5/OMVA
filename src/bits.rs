@@ -15,9 +15,11 @@ impl<'a> BitReader<'a> {
         BitReader { data, at: 0, end: data.len() * 8 }
     }
 
-    /// The bits from `at` to `end` of the same data. The end lies within it.
-    pub fn part(&self, at: usize, end: usize) -> BitReader<'a> {
-        BitReader { data: self.data, at, end: end.min(self.data.len() * 8) }
+    /// The next `count` bits, as a reader of their own.
+    pub fn part(&mut self, count: usize) -> R<BitReader<'a>> {
+        let at = self.at;
+        self.skip(count)?;
+        Ok(BitReader { data: self.data, at, end: self.at })
     }
 
     pub fn position(&self) -> usize {
@@ -141,7 +143,9 @@ pub mod tests {
         assert_eq!((bits.read(24).unwrap(), bits.remaining()), (0xABC_DEF, 4));
         assert_eq!((bits.read(5).unwrap_err().code.as_str(), bits.read(4).unwrap()), ("truncated", 0));
         assert!(bits.flag().is_err());
-        let mut part = bits.part(8, 12);
+        let mut bits = BitReader::new(&[0, 0xFF, 0]);
+        bits.skip(8).unwrap();
+        let mut part = bits.part(4).unwrap();
         assert_eq!((part.read(4).unwrap(), part.read(1).is_err()), (15, true));
     }
 

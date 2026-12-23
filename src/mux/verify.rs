@@ -5,8 +5,8 @@
 use super::boxes::{composition_range, contents, file_type, is_layout, is_quicktime, is_sample_table};
 use super::boxes::{movie_timescales, Header};
 use super::{entries, is_fine, length, read_samples, Digest, Names, Part, Plan, Stream, Written};
+use crate::edit_list::{Edit, NORMAL_RATE};
 use crate::movie::{body, find, name, text, u32_at, u64_at, Clock, Group, Movie, Runs, Shown, Timeline, Track};
-use crate::presentation::{Edit, NORMAL_RATE};
 use crate::{json_escape, BoxFull, PErr, R};
 use std::collections::{HashMap, HashSet};
 

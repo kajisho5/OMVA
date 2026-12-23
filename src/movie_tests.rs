@@ -44,18 +44,6 @@ fn replace(content: &mut [u8], from: &[u8], to: &[u8]) {
     content[found[0]..found[0] + to.len()].copy_from_slice(to);
 }
 
-/// The position behind the type of the only box `typ`.
-fn inside(content: &[u8], typ: &[u8; 4]) -> usize {
-    let mut found = (4..content.len()).filter(|&i| content[i..].starts_with(typ));
-    let at = found.next().unwrap() + 4;
-    assert_eq!(found.next(), None);
-    at
-}
-
-fn put(content: &mut [u8], at: usize, value: u32) {
-    content[at..at + 4].copy_from_slice(&value.to_be_bytes());
-}
-
 #[test]
 fn tables_state_the_samples() {
     let (v, s) = (video(8), sound(6));

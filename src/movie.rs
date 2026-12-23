@@ -3,9 +3,9 @@
 //! specification, §3 and §4. A file gives the same model whether its samples
 //! are described in the sample tables or in movie fragments.
 
+use crate::edit_list::{read_edit_list, Edit, NORMAL_RATE};
 use crate::input::{Input, Source};
 use crate::mpeg_audio;
-use crate::presentation::{read_edit_list, Edit, NORMAL_RATE};
 use crate::sample_entry::{self, Description};
 use crate::{corrupt, parse_boxes_full, unsupported, BoxFull, PErr, R};
 use std::ops::Range;

@@ -138,6 +138,17 @@ fn read_info(frame: &[u8], header: &Header) -> Option<Info> {
     Some(Info { frames, delay_and_padding })
 }
 
+/// What a file has in the place of sound.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Damage {
+    /// The file ends inside a frame.
+    Cut,
+    /// Bytes that belong to nothing lie between two frames.
+    Unknown,
+    /// Here begins a stream with this header.
+    Other(Header),
+}
+
 /// The audio of a file.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Stream {
@@ -151,6 +162,9 @@ pub struct Stream {
     /// The bytes that are neither in a frame of the stream nor in a tag nor
     /// padding.
     pub unrecognized: u64,
+    /// The first place at which the sound is not whole: its position, and the
+    /// number of frames in front of it.
+    pub damage: Option<(Damage, u64, u64)>,
 }
 
 impl Stream {
@@ -312,6 +326,8 @@ enum Part {
     Other(Header),
     /// The length of a tag.
     Tag(u64),
+    /// A frame that the end of the audio cuts off.
+    Cut,
     Unknown,
 }
 
@@ -333,7 +349,8 @@ impl<S: Source + ?Sized> Reader<'_, S> {
             return Ok(match header.map_or_else(|| self.chain(at, 2), |h| Ok(Some(h)))? {
                 Some(h) if !h.matches(streams[0]) => Part::Other(h),
                 Some(h) if at + h.length as u64 <= self.end => Part::Frame(h),
-                _ => Part::Unknown,
+                Some(_) => Part::Cut,
+                None => Part::Unknown,
             });
         }
         let Some(end) = self.tag(at)? else { return Ok(Part::Unknown) };
@@ -355,9 +372,12 @@ impl Gap {
 }
 
 /// Find the audio in `source`. `each` is called for every frame of it, with
-/// its position. Returns `None` if this is no file of MPEG audio. The streams
-/// that it returns have at least one frame.
-pub fn scan<S: Source + ?Sized>(source: &S, mut each: impl FnMut(u64, &Header)) -> R<Option<Stream>> {
+/// its position and its bytes. Returns `None` if this is no file of MPEG audio.
+/// The streams that it returns have at least one frame.
+pub fn scan<S: Source + ?Sized>(
+    source: &S,
+    mut each: impl FnMut(u64, &Header, &[u8]) -> R<()>,
+) -> R<Option<Stream>> {
     let mut reader = Reader { source, end: source.length(), at: 0, block: Vec::new() };
     let start = reader.tags(0)?;
     while let Some(end) = reader.tag_at_end(start)? {
@@ -379,7 +399,8 @@ pub fn scan<S: Source + ?Sized>(source: &S, mut each: impl FnMut(u64, &Header)) 
     };
 
     let info = read_info(&source.bytes(at, first.length as usize)?, &first);
-    let mut stream = Stream { header: first, frames: 0, frame_bytes: 0, bit_rate: None, info, unrecognized: 0 };
+    let mut stream =
+        Stream { header: first, frames: 0, frame_bytes: 0, bit_rate: None, info, unrecognized: 0, damage: None };
     let (mut lost, mut others, mut other) = (gap.length(at), 0, first);
     // More that has no meaning than audio: this is something else.
     let is_noise = |lost: u64| lost * 2 > end - start;
@@ -387,15 +408,28 @@ pub fn scan<S: Source + ?Sized>(source: &S, mut each: impl FnMut(u64, &Header)) 
         at += first.length as u64;
     }
     gap = Gap { start: at, is_empty: true };
+    // Where the first bytes behind the last frame are that belong to nothing.
+    let mut unknown = None;
     while at < end {
         reader.go_to(at)?;
-        let length = match reader.part(at, at == gap.start, [&first, &other])? {
+        let part = reader.part(at, at == gap.start, [&first, &other])?;
+        let damage = match part {
+            Part::Frame(_) if stream.frames > 0 => unknown.take().map(|at| (Damage::Unknown, at)),
+            Part::Other(header) => Some((Damage::Other(header), at)),
+            Part::Cut => Some((Damage::Cut, at)),
+            _ => None,
+        };
+        if stream.damage.is_none() {
+            stream.damage = damage.map(|(damage, at)| (damage, at, stream.frames));
+        }
+        let length = match part {
             Part::Frame(header) => {
                 let is_same = stream.frames == 0 || stream.bit_rate == Some(header.bit_rate);
                 stream.bit_rate = is_same.then_some(header.bit_rate);
                 stream.frames += 1;
                 stream.frame_bytes += header.length as u64;
-                each(at, &header);
+                let from = (at - reader.at) as usize;
+                each(at, &header, &reader.block[from..from + header.length as usize])?;
                 header.length as u64
             }
             Part::Other(header) => {
@@ -405,7 +439,8 @@ pub fn scan<S: Source + ?Sized>(source: &S, mut each: impl FnMut(u64, &Header)) 
                 length
             }
             Part::Tag(length) => length,
-            Part::Unknown => {
+            Part::Unknown | Part::Cut => {
+                unknown.get_or_insert(at);
                 gap.is_empty &= reader.get(at)? == Some([0]);
                 at += 1;
                 if is_noise(lost + gap.length(at)) {
@@ -473,7 +508,7 @@ mod tests {
 
     /// The number of frames and of unrecognized bytes.
     fn found(parts: &[Vec<u8>]) -> Option<(u64, u64)> {
-        scan(&parts.concat()[..], |_, _| ()).unwrap().map(|s| (s.frames, s.unrecognized))
+        scan(&parts.concat()[..], |_, _, _| Ok(())).unwrap().map(|s| (s.frames, s.unrecognized))
     }
 
     #[test]
@@ -507,11 +542,16 @@ mod tests {
         let mut at = Vec::new();
         let (small, large) = (frame(FRAME), frame([0xFF, 0xFB, 0xA2, 0]));
         let mixed = [&small[..], &large, &small, &small[..100]].concat();
-        let stream = scan(&mixed[..], |position, _| at.push(position)).unwrap().unwrap();
+        let stream = scan(&mixed[..], |position, header, frame| {
+            assert_eq!(frame, &mixed[position as usize..][..header.length as usize]);
+            at.push(position);
+            Ok(())
+        });
+        let stream = stream.unwrap().unwrap();
         assert_eq!((at, stream.frames, stream.unrecognized), (vec![0, 417, 940], 3, 100));
         assert_eq!((stream.samples(), stream.frame_bytes, stream.bit_rate), (3456, 1357, None));
         assert_eq!((stream.missing_frames(), stream.info), (None, None));
-        let same = scan(&frames(2)[..], |_, _| ()).unwrap().unwrap();
+        let same = scan(&frames(2)[..], |_, _, _| Ok(())).unwrap().unwrap();
         assert_eq!((same.samples(), same.bit_rate), (2304, Some(128_000)));
         // A single frame is enough only where the file begins.
         assert_eq!(found(&[frames(1)]), Some((1, 0)));
@@ -566,6 +606,32 @@ mod tests {
     }
 
     #[test]
+    fn the_first_place_without_sound_is_stated() {
+        let damage = |parts: &[Vec<u8>]| scan(&parts.concat()[..], |_, _, _| Ok(())).unwrap().unwrap().damage;
+        let (three, tag, cut) = (frames(3), id3(7, 0), frames(1)[..300].to_vec());
+        let end = 3 * 417;
+        // Around the audio, bytes that belong to nothing take nothing away.
+        for parts in [vec![vec![9; 50], three.clone(), vec![9; 50]], vec![tag.clone(), three.clone(), tag.clone(), vec![9; 50], id3v1()]] {
+            assert_eq!(damage(&parts), None);
+        }
+        assert_eq!(damage(&[three.clone(), tag.clone(), three.clone()]), None);
+        // Between two frames they do, also if they are zeros or lie at a tag.
+        for bytes in [vec![9; 50], vec![0; 50]] {
+            let expected = Some((Damage::Unknown, end, 3));
+            assert_eq!(damage(&[three.clone(), bytes.clone(), three.clone()]), expected);
+            assert_eq!(damage(&[three.clone(), bytes.clone(), tag.clone(), three.clone(), cut.clone()]), expected);
+            let expected = Some((Damage::Unknown, end + 17, 3));
+            assert_eq!(damage(&[three.clone(), tag.clone(), bytes.clone(), three.clone()]), expected);
+        }
+        assert_eq!(damage(&[three.clone(), cut.clone()]), Some((Damage::Cut, end, 3)));
+        assert_eq!(damage(&[three.clone(), tag.clone(), cut.clone(), id3v1()]), Some((Damage::Cut, end + 17, 3)));
+        assert_eq!(damage(&[three.clone(), vec![9; 50], cut.clone()]), None);
+        let other = Damage::Other(Header::read(&OTHER).unwrap());
+        assert_eq!(damage(&[three.clone(), frame(OTHER).repeat(3), three.clone()]), Some((other, end, 3)));
+        assert_eq!(damage(&[three.clone(), vec![9; 50], frame(OTHER).repeat(3)]), Some((other, end + 50, 3)));
+    }
+
+    #[test]
     fn data_of_another_kind_is_no_audio() {
         let mut seed = 1u64;
         let random = std::iter::repeat_with(|| {
@@ -603,14 +669,14 @@ mod tests {
             ([0xFF, 0xF2, 0x80, 0xC0], 13),
         ] {
             let file = [info(header, at, 384, 576, 792), frame(header).repeat(384)].concat();
-            let stream = scan(&file[..], |_, _| ()).unwrap().unwrap();
+            let stream = scan(&file[..], |_, _, _| Ok(())).unwrap().unwrap();
             let size = stream.header.samples() as u64;
             assert_eq!((stream.frames, stream.samples()), (384, 384 * size - 576 - 792), "{header:x?}");
             assert_eq!((stream.missing_frames(), stream.unrecognized), (Some(0), 0), "{header:x?}");
         }
         let samples = |count: usize, stated: u32, padding: u32| {
             let file = [info(FRAME, 36, stated, 576, padding), frames(count)].concat();
-            let stream = scan(&file[..], |_, _| ()).unwrap().unwrap();
+            let stream = scan(&file[..], |_, _, _| Ok(())).unwrap().unwrap();
             (stream.samples(), stream.missing_frames())
         };
         // The end is missing: the decoder returns all it can, 529 samples less
@@ -630,13 +696,13 @@ mod tests {
     fn a_tag_frame_is_not_audio_itself() {
         let mut vbri = frame(FRAME);
         vbri[36..40].copy_from_slice(b"VBRI");
-        let stream = scan(&[vbri, frames(5)].concat()[..], |_, _| ()).unwrap().unwrap();
+        let stream = scan(&[vbri, frames(5)].concat()[..], |_, _, _| Ok(())).unwrap().unwrap();
         assert_eq!((stream.frames, stream.samples(), stream.missing_frames()), (5, 5760, None));
         // The delay is known only from encoders that state it there.
         let mut other = info(FRAME, 36, 5, 576, 792);
         other[156..160].copy_from_slice(b"XXXX");
-        assert_eq!(scan(&[other, frames(5)].concat()[..], |_, _| ()).unwrap().unwrap().samples(), 5760);
-        assert_eq!(scan(&info(FRAME, 36, 5, 576, 792)[..], |_, _| ()).unwrap_err().code, "no_audio_frames");
+        assert_eq!(scan(&[other, frames(5)].concat()[..], |_, _, _| Ok(())).unwrap().unwrap().samples(), 5760);
+        assert_eq!(scan(&info(FRAME, 36, 5, 576, 792)[..], |_, _, _| Ok(())).unwrap_err().code, "no_audio_frames");
         // Only layer III has such frames.
         let mut layer2 = frame([0xFF, 0xFD, 0x80, 0]);
         layer2[36..40].copy_from_slice(b"Info");

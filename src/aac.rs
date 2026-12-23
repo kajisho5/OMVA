@@ -781,7 +781,7 @@ impl Decoder {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::bits::tests::{is_complete, pack};
 
@@ -856,6 +856,13 @@ mod tests {
         unit.extend(windows_.iter().flat_map(|(lines, _)| pairs(lines)));
         unit.push(END);
         unit
+    }
+
+    /// The configuration of 44.1 kHz with one channel, and a frame for it. The
+    /// frames with different numbers below 169 sound different.
+    pub const MONO_44: [u8; 2] = [0x12, 0x08];
+    pub fn frame(number: usize) -> Vec<u8> {
+        pack(&long(0, 0, [number as i32 % 13, 12 - number as i32 / 13 % 13, -7, 5], &[]))
     }
 
     #[test]
