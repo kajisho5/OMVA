@@ -27,12 +27,17 @@
 
 use std::fmt::Write as _;
 
+pub mod aac;
+mod aac_tables;
+mod bits;
+mod digest;
 pub mod h264;
 pub mod input;
 pub mod measure;
 pub mod movie;
 pub mod mpeg_audio;
 pub mod mux;
+pub mod output;
 pub mod presentation;
 pub mod probe;
 pub mod sample_entry;

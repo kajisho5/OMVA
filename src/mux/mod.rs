@@ -5,20 +5,18 @@
 
 mod boxes;
 mod command;
-mod digest;
 mod entries;
 mod parameters;
 mod report;
 mod verify;
 
+use crate::digest::Digest;
 use crate::movie::{Chunk, Clock, Movie, Sample, Samples};
+use crate::output::{write_failed, Temporary};
 use crate::{unsupported, PErr, R};
-use digest::Digest;
 use parameters::ParameterSets;
-use std::fs::{File, OpenOptions};
-use std::io::{BufWriter, ErrorKind, Write};
+use std::io::{BufWriter, Write};
 use std::ops::Range;
-use std::path::Path;
 
 pub use command::{describe_tracks, Options};
 pub use entries::differences;
@@ -402,53 +400,6 @@ fn copy(plan: &Plan, blocks: &[Block], out: &mut impl Write) -> R<Vec<String>> {
 }
 
 // ===================== The file =====================
-
-fn write_failed(e: std::io::Error) -> PErr {
-    PErr::new("io_error", "write_failed", format!("failed to write the output: {e}"))
-}
-
-fn output_exists(output: &str) -> PErr {
-    PErr::new("io_error", "output_exists", format!("output file already exists: {output}"))
-}
-
-/// A new file next to the output. It is deleted unless it is put in its place.
-struct Temporary {
-    path: String,
-    file: File,
-}
-
-impl Temporary {
-    fn create(output: &str) -> R<Temporary> {
-        let mut number = 0;
-        loop {
-            let suffix = if number == 0 { String::new() } else { format!("-{number}") };
-            let path = format!("{output}.{}{suffix}.part", std::process::id());
-            match OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(file) => return Ok(Temporary { path, file }),
-                Err(e) if e.kind() == ErrorKind::AlreadyExists && number < 1000 => number += 1,
-                Err(e) => return Err(write_failed(e)),
-            }
-        }
-    }
-
-    fn put_in_place(mut self, output: &str, overwrite: bool) -> R<()> {
-        self.file.sync_all().map_err(write_failed)?;
-        if !overwrite && Path::new(output).exists() {
-            return Err(output_exists(output));
-        }
-        std::fs::rename(&self.path, output).map_err(write_failed)?;
-        self.path.clear();
-        Ok(())
-    }
-}
-
-impl Drop for Temporary {
-    fn drop(&mut self) {
-        if !self.path.is_empty() {
-            let _ = std::fs::remove_file(&self.path);
-        }
-    }
-}
 
 /// Write the file that `plan` describes, check it, and only then give it the
 /// name `output`.
