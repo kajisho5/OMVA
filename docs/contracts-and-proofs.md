@@ -79,7 +79,7 @@ Everything else is only tested. Much depends on these parts:
 
 - If the system refuses memory, the process ends without a structured error.
 - The same happens if the stack is too small.
-- A process that is stopped from outside leaves its temporary file behind.
+- A process that is stopped from outside leaves its temporary file behind. On a file system without hard links it can leave an empty file with the name of the output (movie-model-spec.md §5.6).
 - The proofs hold for systems with 64 bits.
 - Kani does not check code that runs in several threads, as in the H.264 decoder and in the detection of black pictures. Rust excludes data races there, but not that threads wait for each other forever.
 

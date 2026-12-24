@@ -41,12 +41,20 @@ pub fn is_free(output: &str) -> R<()> {
 }
 
 /// Take the name of the output with an empty file, if nothing has it.
-fn reserve(output: &str) -> R<()> {
+fn reserve(output: &str) -> R<File> {
     match OpenOptions::new().write(true).create_new(true).open(output) {
-        Ok(_) => Ok(()),
+        Ok(file) => Ok(file),
         Err(e) if e.kind() == ErrorKind::AlreadyExists => Err(exists(output)),
         Err(e) => Err(write_failed(e)),
     }
+}
+
+/// Whether a file has more than one name.
+fn has_second_name(file: &File) -> bool {
+    #[cfg(unix)]
+    return file.metadata().is_ok_and(|m| std::os::unix::fs::MetadataExt::nlink(&m) > 1);
+    #[cfg(not(unix))]
+    return { file; false };
 }
 
 /// A new file next to the output. It is deleted unless it is put in its place.
@@ -84,28 +92,50 @@ impl Temporary {
     }
 
     /// `link` gives a file a second name, unless anything has that name.
-    fn put(mut self, output: &str, overwrite: bool, link: impl Fn(&str, &str) -> io::Result<()>) -> R<()> {
+    fn put(self, output: &str, overwrite: bool, link: impl Fn(&str, &str) -> io::Result<()>) -> R<()> {
         self.file.sync_all().map_err(write_failed)?;
-        if !overwrite {
-            match link(&self.path, output) {
-                Ok(()) => {
-                    // The first name goes with `self`. A program that watches the
-                    // folder waits for a file that is renamed, or closed after
-                    // writing. A second name is neither.
-                    let _ = OpenOptions::new().write(true).open(output);
-                    return Ok(());
-                }
-                Err(e) if e.kind() == ErrorKind::AlreadyExists => return Err(exists(output)),
+        if overwrite {
+            return self.rename(output);
+        }
+        match link(&self.path, output) {
+            // A network drive can repeat a request whose answer was lost, and
+            // then finds the name that the first one has given.
+            Err(e) if e.kind() == ErrorKind::AlreadyExists && !has_second_name(&self.file) => Err(exists(output)),
+            Err(e) if e.kind() != ErrorKind::AlreadyExists => {
                 // Some file systems know no second names, for example exFAT.
-                Err(_) => reserve(output)?,
+                let reserved = reserve(output)?;
+                self.replace(output, reserved)
+            }
+            _ => {
+                // The first name goes with `self`. A program that watches the
+                // folder waits for a file that is renamed, or closed after
+                // writing. A second name is neither.
+                let _ = OpenOptions::new().write(true).open(output);
+                Ok(())
             }
         }
-        if let Err(e) = std::fs::rename(&self.path, output) {
-            if !overwrite {
-                let _ = std::fs::remove_file(output);
-            }
-            return Err(write_failed(e));
+    }
+
+    /// Replace the empty file that has taken the name of the output, but not
+    /// what another program has put there since.
+    fn replace(self, output: &str, reserved: File) -> R<()> {
+        let is_empty = || std::fs::symlink_metadata(output).map_or(true, |m| m.len() == 0);
+        if !is_empty() {
+            return Err(exists(output));
         }
+        // For a program that watches the folder, closing the file says that it
+        // is complete. Windows does not replace an open file.
+        let reserved = (!cfg!(windows)).then_some(reserved);
+        let result = self.rename(output);
+        if result.is_err() && is_empty() {
+            let _ = std::fs::remove_file(output);
+        }
+        drop(reserved);
+        result
+    }
+
+    fn rename(mut self, output: &str) -> R<()> {
+        std::fs::rename(&self.path, output).map_err(write_failed)?;
         self.path.clear();
         Ok(())
     }
@@ -192,6 +222,31 @@ mod tests {
         let temporary = Temporary::containing(&output, b"content").unwrap();
         std::fs::remove_file(&temporary.path).unwrap();
         assert_eq!(temporary.put(&output, false, has_no_second_names).unwrap_err().code, "write_failed");
+        std::fs::remove_dir(&folder).unwrap();
+    }
+
+    #[test]
+    fn what_another_program_puts_in_place_of_the_empty_file_stays() {
+        let folder = new_folder("replaced");
+        let output = folder.join("out").to_string_lossy().into_owned();
+        let temporary = Temporary::containing(&output, b"content").unwrap();
+        let reserved = reserve(&output).unwrap();
+        Temporary::containing(&output, b"other").unwrap().put_in_place(&output, true).unwrap();
+        assert_eq!(temporary.replace(&output, reserved).unwrap_err().code, "output_exists");
+        assert_eq!(std::fs::read(&output).unwrap(), b"other");
+        std::fs::remove_file(&output).unwrap();
+        std::fs::remove_dir(&folder).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_name_that_was_given_in_spite_of_an_error_counts() {
+        let folder = new_folder("repeated");
+        let output = folder.join("out").to_string_lossy().into_owned();
+        let link_twice = |from: &str, to: &str| std::fs::hard_link(from, to).and_then(|_| std::fs::hard_link(from, to));
+        Temporary::containing(&output, b"content").unwrap().put(&output, false, link_twice).unwrap();
+        assert_eq!(std::fs::read(&output).unwrap(), b"content");
+        std::fs::remove_file(&output).unwrap();
         std::fs::remove_dir(&folder).unwrap();
     }
 
