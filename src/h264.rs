@@ -2639,13 +2639,7 @@ fn decode_slice(dec: &mut Decoder, br: &mut BitReader, start_mb: usize, end_mb: 
     if dec.pps.entropy_coding_mode_flag {
         br.align_to_byte();
         let byte_pos = br.pos_bits() / 8;
-        let data = unsafe {
-            // SAFETY: br borrows `dec`'s slice rbsp buffer indirectly via the
-            // caller; here we only need the raw bytes, which `br` already owns
-            // a reference to through its lifetime; reconstruct a byte slice view.
-            std::slice::from_raw_parts(br_data_ptr(br), br_data_len(br))
-        };
-        let mut engine = cabac::CabacEngine::new(data, byte_pos, dec.slice_qp, dec.slice_kind, dec.cabac_init_idc)?;
+        let mut engine = cabac::CabacEngine::new(br.data, byte_pos, dec.slice_qp, dec.slice_kind, dec.cabac_init_idc)?;
         let mut mb_addr = start_mb;
         if dec.slice_kind != SliceKind::I {
             // P and B slices: mb_skip_flag precedes every macroblock and
@@ -2723,15 +2717,6 @@ fn decode_slice(dec: &mut Decoder, br: &mut BitReader, start_mb: usize, end_mb: 
         }
     }
     Ok(())
-}
-
-// Small helpers exposing BitReader internals to construct a byte view for
-// handing off to the CABAC engine at a byte-aligned position.
-fn br_data_ptr(br: &BitReader) -> *const u8 {
-    br.data.as_ptr()
-}
-fn br_data_len(br: &BitReader) -> usize {
-    br.data.len()
 }
 
 /// Display area of a coded picture: where it starts in the coded planes

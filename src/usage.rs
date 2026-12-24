@@ -185,7 +185,7 @@ fn err_line(msg: String) {
 
 impl Usage {
     pub fn start(tool: &'static str, defined_flags: &'static [&'static str]) -> Usage {
-        let args: Vec<String> = env::args().skip(1).collect();
+        let args: Vec<String> = env::args_os().skip(1).map(|arg| arg.to_string_lossy().into_owned()).collect();
         let start = Instant::now();
 
         let log_path = match resolve_configured_path() {

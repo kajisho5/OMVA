@@ -5,7 +5,7 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::{corrupt, h264, unsupported, PErr, R};
+use crate::{corrupt, h264, read_box, unsupported, BadBox, BoxFull, PErr, R};
 
 fn invalid_arg(code: &str, msg: &str) -> PErr {
     PErr::new("invalid_argument", code, msg)
@@ -104,60 +104,22 @@ impl Params {
 
 // ---------- box parsing (frame specification §3) ----------
 
-struct BoxInfo {
-    typ: [u8; 4],
-    content_start: usize,
-    box_end: usize,
+/// The boxes between `start` and `end`. There must be nothing else.
+fn iter_boxes(data: &[u8], start: usize, end: usize) -> R<Vec<BoxFull>> {
+    let (mut boxes, mut at) = (Vec::new(), start);
+    while at < end {
+        let found = read_box(data, at, end).map_err(|bad| match bad {
+            BadBox::CutShort => corrupt("invalid_header", "box header truncated"),
+            BadBox::TooShort => corrupt("invalid_header", "box size smaller than header"),
+            BadBox::TooLong => corrupt("truncated", "box extends beyond region"),
+        })?;
+        at = found.end;
+        boxes.push(found);
+    }
+    Ok(boxes)
 }
 
-fn parse_box(data: &[u8], start: usize, region_end: usize) -> R<BoxInfo> {
-    if start + 8 > region_end {
-        return Err(corrupt("invalid_header", "box header truncated"));
-    }
-    let size32 = u32::from_be_bytes([data[start], data[start + 1], data[start + 2], data[start + 3]]) as u64;
-    let typ = [data[start + 4], data[start + 5], data[start + 6], data[start + 7]];
-    let (header_len, size): (usize, u64);
-    if size32 == 1 {
-        if start + 16 > region_end {
-            return Err(corrupt("invalid_header", "box header truncated"));
-        }
-        let big = u64::from_be_bytes([
-            data[start + 8], data[start + 9], data[start + 10], data[start + 11],
-            data[start + 12], data[start + 13], data[start + 14], data[start + 15],
-        ]);
-        header_len = 16;
-        size = big;
-    } else if size32 == 0 {
-        header_len = 8;
-        size = (region_end - start) as u64;
-    } else {
-        header_len = 8;
-        size = size32;
-    }
-    if size < header_len as u64 {
-        return Err(corrupt("invalid_header", "box size smaller than header"));
-    }
-    // A 64-bit size can exceed the address space; that is a box that extends
-    // beyond its region like any other.
-    let box_end = match (start as u64).checked_add(size) {
-        Some(end) if end <= region_end as u64 => end as usize,
-        _ => return Err(corrupt("truncated", "box extends beyond region")),
-    };
-    Ok(BoxInfo { typ, content_start: start + header_len, box_end })
-}
-
-fn iter_boxes(data: &[u8], start: usize, end: usize) -> R<Vec<BoxInfo>> {
-    let mut v = Vec::new();
-    let mut pos = start;
-    while pos < end {
-        let b = parse_box(data, pos, end)?;
-        pos = b.box_end;
-        v.push(b);
-    }
-    Ok(v)
-}
-
-fn find_box<'a>(boxes: &'a [BoxInfo], typ: &[u8; 4]) -> Option<&'a BoxInfo> {
+fn find_box<'a>(boxes: &'a [BoxFull], typ: &[u8; 4]) -> Option<&'a BoxFull> {
     boxes.iter().find(|b| &b.typ == typ)
 }
 
@@ -228,8 +190,8 @@ fn read_u64(d: &[u8], o: usize) -> R<u64> {
 }
 
 /// One track, read the way frame reads it. `stss` is not read (§3.1).
-fn parse_track(data: &[u8], trak: &BoxInfo, selected: bool) -> R<TrackInfo> {
-    let trak_boxes = iter_boxes(data, trak.content_start, trak.box_end)?;
+fn parse_track(data: &[u8], trak: &BoxFull, selected: bool) -> R<TrackInfo> {
+    let trak_boxes = iter_boxes(data, trak.body_start, trak.end)?;
     let mdia = match find_box(&trak_boxes, b"mdia") {
         Some(m) => m,
         None => {
@@ -237,7 +199,7 @@ fn parse_track(data: &[u8], trak: &BoxInfo, selected: bool) -> R<TrackInfo> {
             return Ok(TrackInfo::bare("data", 0, 0, false));
         }
     };
-    let mdia_boxes = iter_boxes(data, mdia.content_start, mdia.box_end)?;
+    let mdia_boxes = iter_boxes(data, mdia.body_start, mdia.end)?;
 
     let hdlr = match find_box(&mdia_boxes, b"hdlr") {
         Some(h) => h,
@@ -246,7 +208,7 @@ fn parse_track(data: &[u8], trak: &BoxInfo, selected: bool) -> R<TrackInfo> {
             return Ok(TrackInfo::bare("data", 0, 0, false));
         }
     };
-    let hc = &data[hdlr.content_start..hdlr.box_end];
+    let hc = &data[hdlr.body_start..hdlr.end];
     if hc.len() < 12 {
         if selected { return Err(corrupt("truncated", "hdlr truncated")); }
         return Ok(TrackInfo::bare("data", 0, 0, false));
@@ -265,7 +227,7 @@ fn parse_track(data: &[u8], trak: &BoxInfo, selected: bool) -> R<TrackInfo> {
             return Ok(TrackInfo::bare(codec_type, 0, 0, false));
         }
     };
-    let mc = &data[mdhd.content_start..mdhd.box_end];
+    let mc = &data[mdhd.body_start..mdhd.end];
     if mc.is_empty() {
         return Err(corrupt("truncated", "mdhd truncated"));
     }
@@ -281,9 +243,9 @@ fn parse_track(data: &[u8], trak: &BoxInfo, selected: bool) -> R<TrackInfo> {
     // E: the media_time of the first non-empty edit (frame specification §4.2).
     let mut e: i64 = 0;
     if let Some(edts) = find_box(&trak_boxes, b"edts") {
-        let edts_boxes = iter_boxes(data, edts.content_start, edts.box_end)?;
+        let edts_boxes = iter_boxes(data, edts.body_start, edts.end)?;
         if let Some(elst) = find_box(&edts_boxes, b"elst") {
-            let ec = &data[elst.content_start..elst.box_end];
+            let ec = &data[elst.body_start..elst.end];
             if ec.is_empty() { return Err(corrupt("truncated", "elst truncated")); }
             let ver = ec[0];
             let count = read_u32(ec, 4)?;
@@ -313,12 +275,12 @@ fn parse_track(data: &[u8], trak: &BoxInfo, selected: bool) -> R<TrackInfo> {
     }
 
     let minf = find_box(&mdia_boxes, b"minf").ok_or_else(|| corrupt("missing_required_box", "missing minf"))?;
-    let minf_boxes = iter_boxes(data, minf.content_start, minf.box_end)?;
+    let minf_boxes = iter_boxes(data, minf.body_start, minf.end)?;
     let stbl = find_box(&minf_boxes, b"stbl").ok_or_else(|| corrupt("missing_required_box", "missing stbl"))?;
-    let stbl_boxes = iter_boxes(data, stbl.content_start, stbl.box_end)?;
+    let stbl_boxes = iter_boxes(data, stbl.body_start, stbl.end)?;
 
     let stsd = find_box(&stbl_boxes, b"stsd").ok_or_else(|| corrupt("missing_required_box", "missing stsd"))?;
-    let sc = &data[stsd.content_start..stsd.box_end];
+    let sc = &data[stsd.body_start..stsd.end];
     if sc.len() < 8 { return Err(corrupt("truncated", "stsd truncated")); }
     let entry_count = read_u32(sc, 4)?;
     let mut stsd_entries = Vec::new();
@@ -328,12 +290,12 @@ fn parse_track(data: &[u8], trak: &BoxInfo, selected: bool) -> R<TrackInfo> {
         let esize = read_u32(sc, pos)? as usize;
         let fourcc = [sc[pos + 4], sc[pos + 5], sc[pos + 6], sc[pos + 7]];
         if esize < 8 || pos + esize > sc.len() { return Err(corrupt("truncated", "stsd entry truncated")); }
-        stsd_entries.push((stsd.content_start + pos, esize, fourcc));
+        stsd_entries.push((stsd.body_start + pos, esize, fourcc));
         pos += esize;
     }
 
     let stts_box = find_box(&stbl_boxes, b"stts").ok_or_else(|| corrupt("missing_required_box", "missing stts"))?;
-    let tc = &data[stts_box.content_start..stts_box.box_end];
+    let tc = &data[stts_box.body_start..stts_box.end];
     if tc.len() < 8 { return Err(corrupt("truncated", "stts truncated")); }
     let scount = read_u32(tc, 4)?;
     if 8usize + (scount as usize).saturating_mul(8) > tc.len() { return Err(corrupt("truncated", "stts truncated")); }
@@ -346,7 +308,7 @@ fn parse_track(data: &[u8], trak: &BoxInfo, selected: bool) -> R<TrackInfo> {
 
     let mut ctts = Vec::new();
     if let Some(cb) = find_box(&stbl_boxes, b"ctts") {
-        let cc = &data[cb.content_start..cb.box_end];
+        let cc = &data[cb.body_start..cb.end];
         if cc.is_empty() { return Err(corrupt("truncated", "ctts truncated")); }
         let ver = cc[0];
         if ver != 0 && ver != 1 { return Err(corrupt("invalid_header", "bad ctts version")); }
@@ -360,7 +322,7 @@ fn parse_track(data: &[u8], trak: &BoxInfo, selected: bool) -> R<TrackInfo> {
     }
 
     let stsc_box = find_box(&stbl_boxes, b"stsc").ok_or_else(|| corrupt("missing_required_box", "missing stsc"))?;
-    let scc = &data[stsc_box.content_start..stsc_box.box_end];
+    let scc = &data[stsc_box.body_start..stsc_box.end];
     if scc.len() < 8 { return Err(corrupt("truncated", "stsc truncated")); }
     let cnt = read_u32(scc, 4)?;
     if 8usize + (cnt as usize).saturating_mul(12) > scc.len() { return Err(corrupt("truncated", "stsc truncated")); }
@@ -376,7 +338,7 @@ fn parse_track(data: &[u8], trak: &BoxInfo, selected: bool) -> R<TrackInfo> {
     }
 
     let stsz_box = find_box(&stbl_boxes, b"stsz").ok_or_else(|| corrupt("missing_required_box", "missing stsz"))?;
-    let zc = &data[stsz_box.content_start..stsz_box.box_end];
+    let zc = &data[stsz_box.body_start..stsz_box.end];
     if zc.len() < 12 { return Err(corrupt("truncated", "stsz truncated")); }
     let sample_size = read_u32(zc, 4)?;
     let sample_count = read_u32(zc, 8)?;
@@ -395,7 +357,7 @@ fn parse_track(data: &[u8], trak: &BoxInfo, selected: bool) -> R<TrackInfo> {
 
     let mut chunk_offsets = Vec::new();
     if let Some(cb) = find_box(&stbl_boxes, b"stco") {
-        let cc = &data[cb.content_start..cb.box_end];
+        let cc = &data[cb.body_start..cb.end];
         if cc.len() < 8 { return Err(corrupt("truncated", "stco truncated")); }
         let cnt = read_u32(cc, 4)?;
         if 8usize + (cnt as usize).saturating_mul(4) > cc.len() { return Err(corrupt("truncated", "stco truncated")); }
@@ -405,7 +367,7 @@ fn parse_track(data: &[u8], trak: &BoxInfo, selected: bool) -> R<TrackInfo> {
             p += 4;
         }
     } else if let Some(cb) = find_box(&stbl_boxes, b"co64") {
-        let cc = &data[cb.content_start..cb.box_end];
+        let cc = &data[cb.body_start..cb.end];
         if cc.len() < 8 { return Err(corrupt("truncated", "co64 truncated")); }
         let cnt = read_u32(cc, 4)?;
         if 8usize + (cnt as usize).saturating_mul(8) > cc.len() { return Err(corrupt("truncated", "co64 truncated")); }
@@ -545,7 +507,7 @@ fn read_avcc(data: &[u8], entry_off: usize, entry_size: usize) -> R<h264::Config
     }
     let child_boxes = iter_boxes(data, entry_off + 86, entry_off + entry_size)?;
     let avcc = find_box(&child_boxes, b"avcC").ok_or_else(|| corrupt("missing_required_box", "no avcC"))?;
-    let ac = &data[avcc.content_start..avcc.box_end];
+    let ac = &data[avcc.body_start..avcc.end];
     if ac.len() < 6 {
         return Err(corrupt("truncated", "avcC truncated"));
     }
@@ -983,8 +945,8 @@ fn detect_with_workers(data: &[u8], params: &Params, workers: usize) -> R<Report
         return Err(unsupported("unsupported_format", "not a recognized container"));
     }
     let moov = find_box(&top_boxes, b"moov").ok_or_else(|| corrupt("missing_required_box", "missing moov"))?;
-    let moov_boxes = iter_boxes(data, moov.content_start, moov.box_end)?;
-    let traks: Vec<&BoxInfo> = moov_boxes.iter().filter(|b| &b.typ == b"trak").collect();
+    let moov_boxes = iter_boxes(data, moov.body_start, moov.end)?;
+    let traks: Vec<&BoxFull> = moov_boxes.iter().filter(|b| &b.typ == b"trak").collect();
 
     let mut video_stream_indices: Vec<usize> = Vec::new();
     for (i, t) in traks.iter().enumerate() {

@@ -1,15 +1,14 @@
 //! The main function of the components that write MP4 and MOV files: remux,
 //! cut, extract and join. Each of them compiles this file as a module, like
-//! `usage.rs`.
+//! `component.rs`.
 
 use omva::mux::{Options, Report};
-use omva::{err_json, R};
-use std::io::Write;
+use omva::R;
 
-#[path = "usage.rs"]
-mod usage;
+#[path = "component.rs"]
+mod component;
 
-pub struct Component {
+pub struct Component<A> {
     pub name: &'static str,
     /// All options.
     pub options: &'static [&'static str],
@@ -17,34 +16,22 @@ pub struct Component {
     pub arguments: &'static str,
     /// Whether there can be more than one input.
     pub several_inputs: bool,
+    /// What the component needs besides the options of all writers. `None` if
+    /// the value of an option is wrong.
+    pub request: fn(&Options) -> Option<A>,
+    pub run: fn(&Options, &A) -> R<Report>,
 }
 
-/// Run a component with the arguments of the process. `run` returns `None` if
-/// the value of an option is wrong.
-pub fn main(component: Component, run: impl FnOnce(&Options) -> Option<R<Report>>) {
-    let mut record = usage::Usage::start(component.name, component.options);
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let options = Options::parse(&args, component.options, component.several_inputs);
-    if let Some(options) = &options {
-        record.set_files(&options.files());
-    }
-    let code = match options.as_ref().and_then(|options| Some((options, run(options)?))) {
-        Some((options, Ok(report))) => {
-            print!("{}", (options.render)(&report));
-            0
-        }
-        Some((_, Err(e))) => {
-            eprintln!("{}", err_json(&e));
-            record.set_end(&e.category, Some(&e.code));
-            1
-        }
-        None => {
-            eprintln!("Usage: {} {}", component.name, component.arguments);
-            record.set_end("usage", None);
-            2
-        }
+pub fn main<A>(writer: Component<A>) {
+    let parse = |args: &[String]| {
+        let options = Options::parse(args, writer.options, writer.several_inputs)?;
+        let request = (writer.request)(&options)?;
+        Some((options, request))
     };
-    let _ = std::io::stdout().flush();
-    drop(record);
-    std::process::exit(code);
+    let run = |(options, request): &(Options, A)| {
+        let report = (writer.run)(options, request)?;
+        Ok((options.render)(&report))
+    };
+    let component = component::Component { name: writer.name, options: writer.options, arguments: writer.arguments };
+    component::main(component, parse, |(options, _)| options.files(), run)
 }

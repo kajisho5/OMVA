@@ -397,7 +397,7 @@ On failure, a single line of JSON (terminated by a trailing newline) of the foll
 
 - What is included in the contract is the **category, code, and exit code**. The message is a human-oriented description, and its wording is not part of the contract (implementations may change it)
 - An error in a frame, or in what lies in its place, has `details` with these fields: `frame`, the number of the frame within its track, from 0; `time`, when the file plays it, in seconds (§5.3, §6.4; 0 if it lies in front of what is played); and `position`, where it begins in the file, in bytes. With mismatch, `details` holds the checks that failed (§8.3)
-- The categories and codes returned by decode are limited to the following. All of them are defined in the OMVA Error Taxonomy Registry 0.6. The occurrence condition for each code is defined in terms of the input and arguments
+- The categories and codes returned by decode are limited to the following. All of them are defined in the OMVA Error Taxonomy Registry 0.7. The occurrence condition for each code is defined in terms of the input and arguments
 
 | category | code | Occurrence condition |
 |---|---|---|

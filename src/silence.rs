@@ -1,14 +1,12 @@
 #![allow(dead_code)]
 
-use std::path::{Path, PathBuf};
-
 use omva::math::from_decibels;
 use omva::measure::silence::{amp_to_dbfs, scan_blockwise, scan_primary};
 use omva::measure::wav::parse_wav;
 use omva::{PErr, R};
 
-#[path = "usage.rs"]
-mod usage;
+#[path = "component.rs"]
+mod component;
 
 pub fn corrupt(code: &str, msg: &str) -> PErr {
     PErr::new("corrupt_file", code, msg)
@@ -24,25 +22,6 @@ pub fn invalid_argument(code: &str, msg: &str) -> PErr {
 }
 pub fn verification_failed(code: &str, msg: &str) -> PErr {
     PErr::new("verification_failed", code, msg)
-}
-
-fn err_json(e: &PErr) -> String {
-    format!(
-        "{{\"error\":{{\"code\":\"{}\",\"category\":\"{}\",\"message\":\"{}\"}}}}",
-        json_escape(&e.code),
-        json_escape(&e.category),
-        json_escape(&e.message)
-    )
-}
-
-fn err_json_spaced(e: &PErr) -> String {
-    let details = e.details.as_ref().map(|d| format!(", \"details\": {d}")).unwrap_or_default();
-    format!(
-        "{{\"error\": {{\"code\": \"{}\", \"category\": \"{}\", \"message\": \"{}\"{details}}}}}",
-        json_escape(&e.code),
-        json_escape(&e.category),
-        json_escape(&e.message)
-    )
 }
 
 fn json_escape(s: &str) -> String {
@@ -121,22 +100,6 @@ fn opt_num2_csv(v: Option<f64>) -> String {
         Some(x) => fmt_num2(x),
         None => "".to_string(),
     }
-}
-
-fn abs_path(p: &str) -> PathBuf {
-    let path = Path::new(p);
-    if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        match std::env::current_dir() {
-            Ok(cwd) => cwd.join(path),
-            Err(_) => path.to_path_buf(),
-        }
-    }
-}
-
-fn paths_equal(a: &str, b: &str) -> bool {
-    abs_path(a) == abs_path(b)
 }
 
 // ---------------- argument parsing ----------------
@@ -603,39 +566,10 @@ fn run(args: &Args) -> R<String> {
 // ---------------- main ----------------
 
 fn main() {
-    let code = real_main();
-    let _ = std::io::Write::flush(&mut std::io::stdout());
-    std::process::exit(code);
-}
-
-fn real_main() -> i32 {
-    let mut rec = usage::Usage::start(
-        "silence",
-        &["--format", "--threshold", "--min-duration"],
-    );
-    let raw_args: Vec<String> = std::env::args().skip(1).collect();
-    let args = match parse_args(&raw_args) {
-        Some(a) => a,
-        None => {
-            eprintln!(
-                "Usage: silence [--format json|xml|csv] <input.wav> [--threshold <dB>] [--min-duration <seconds>]"
-            );
-            rec.set_end("usage", None);
-            return 2;
-        }
+    let component = component::Component {
+        name: "silence",
+        options: &["--format", "--threshold", "--min-duration"],
+        arguments: "[--format json|xml|csv] <input.wav> [--threshold <dB>] [--min-duration <seconds>]",
     };
-
-    rec.set_files(&[args.input.as_str()]);
-
-    match run(&args) {
-        Ok(report) => {
-            println!("{}", report);
-            0
-        }
-        Err(e) => {
-            eprintln!("{}", err_json_spaced(&e));
-            rec.set_end(&e.category, Some(&e.code));
-            1
-        }
-    }
+    component::main(component, parse_args, |args| vec![&args.input], |args| Ok(run(args)? + "\n"))
 }

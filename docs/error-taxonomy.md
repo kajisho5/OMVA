@@ -3,7 +3,7 @@
 | Item | Content |
 |---|---|
 | Document name | OMVA Error Taxonomy Registry |
-| Version | 0.6-draft (2026-12-23) |
+| Version | 0.7-draft (2026-12-24) |
 | Status | **Draft, unpublished**. Drafted as the single source of truth for the error taxonomy of the OMVA family, in response to Fable review (2026-12-07) finding #1 |
 | Reference implementation | None. This document defines the taxonomy and does not follow the actual behavior of any specific implementation; each component's implementation must conform to both its own component specification and this document. As of this writing, the component implementations already return the categories and codes registered here as structured errors |
 | Referenced documents | Overall Design v0.3 (§2.1 Principle 4 "Failures are classified and returned"), probe contract specification 0.3, movie model specification v0.2, Stage 2 specification (remux) v0.3, cut / extract / join component specification v0.1, decode contract specification 0.4, loudness component specification v0.5, silence component specification v0.2, video decode backend contract specification 0.4, frame contract specification 0.2, analyze contract specification 0.3, black contract specification 0.2 |
@@ -29,6 +29,8 @@
 - What is included in the contract is **category, code, and exit code**. The message is a human-readable explanation, and its wording is not part of the contract (implementations may vary it). However, matters that §5 decisions have made mandatory to state in the message (e.g., explicitly stating that no resolution exists) are part of the contract to that extent
 - An error can have one more field, `details`: an object with the particulars of the failure for programs, such as the number of the track or the permitted range. It is optional. Each component specification states for which codes it returns `details` and which fields it has. A caller must not need it to tell the type of failure
 - On success, a structured error is not returned. On failure, the report (standard output) is not returned (except where a component specification provides otherwise)
+- **Every failure is returned in this form**, also a defect of the component itself (`internal_error`) and a report that cannot be written (`write_failed`). A component must not end with another exit code than those of §2.2, and must not write anything else about the failure to standard error. The exceptions are the cases in which the operating system ends the process: the memory or the stack is exhausted, or a signal arrives
+- **A failure leaves no output behind.** What was written until then is a temporary file, which is deleted. The only exception is a report that cannot be written after the output file is complete: the file has been checked and stays
 
 ### 2.2 Exit Codes
 
@@ -47,6 +49,7 @@
 - **Overall error**: returned in the form shown in §2.1 as a failure of the component as a whole
 - **Within a section**: for components that return partial results, such as analyze, appearing as the reason for `unavailable` for a section or element. A code within a section does not become an overall error
 - Regardless of which location it appears in, the meaning of a code must be identical to the definition in this document. In the registry (§4), the "Used by components" column must explicitly note cases where the code appears within a section
+- Two codes can be returned by every component as an overall error, for the same reason in each: `not_unicode` and `internal_error`. The component specifications do not repeat them
 
 ### 2.4 Notation for Retry Eligibility
 
@@ -96,7 +99,7 @@ Categories are limited to the following 7. The establishment of new categories i
 
 ### 3.6 verification_failed (Verification Failure)
 
-- **Meaning**: A failure in which processing itself could be executed, but its correctness cannot be guaranteed. Includes discrepancies in exit verification (cross-checking against remeasurement/re-derivation), unreachability of the target, and inability to execute the verification means itself
+- **Meaning**: A failure in which processing itself could be executed, but its correctness cannot be guaranteed. Includes discrepancies in exit verification (cross-checking against remeasurement/re-derivation), unreachability of the target, inability to execute the verification means itself, and the checks that a component makes of its own work while it runs (`internal_error`)
 - **Attribution decision**: `target_unreachable` (the target and constraints are incompatible) is placed in this category. Reason: the determination of reachability is, by nature, performed within the exit verification of normalization (cross-checking via remeasurement), and falls within the semantics of this category, namely "processing ran, but the deliverable matching the declared target cannot be guaranteed" (response to the point raised in Fable review comment #1)
 - **Retry principle**: Not possible under the same conditions. With deterministic processing, the same discrepancy will recur. mismatch is treated as suspected of being an implementation defect, unless the component specification names an input that contradicts itself as the cause (decode: times that do not fit the sample rate)
 
@@ -120,7 +123,7 @@ Categories are limited to the following 7. The establishment of new categories i
 | io_error | A read failure that cannot be classified into another code (a catch-all code with the same name as the category) | The path does not name a regular file (a directory, a named pipe, a device), there is no permission, or another read failure | Depends on cause | probe / remux / cut / extract / join / decode / loudness / silence / frame / black / analyze | probe specification |
 | output_exists | The output destination already exists and overwrite permission (`--overwrite`) is not given | The output destination already exists | Possible (fix the argument) | remux / cut / extract / join / decode / loudness / frame / analyze | Stage 2 specification |
 | output_is_input | The output destination is identical to the input file | The output path is identical to the input | Possible (fix the argument) | remux / cut / extract / join / decode / loudness / frame / analyze | Stage 2 specification |
-| write_failed | An I/O failure that occurred while writing the output | I/O failure during writing (disk full, permission, loss of write destination, etc.) | Depends on cause | remux / cut / extract / join / decode / frame / loudness / analyze (unified across the family by §5 Decision D3) | Stage 2 specification |
+| write_failed | An I/O failure that occurred while writing the output | I/O failure during writing (disk full, permission, loss of write destination, etc.). Also if the report cannot be written to standard output, for example because nobody reads it anymore | Depends on cause | All (unified across the family by §5 Decision D3) | Stage 2 specification |
 | backend_failure | An internal backend failure that cannot be classified into any other code | A failure that occurred inside the backend, such as an OS framework error | Not possible | Video decode backend | Backend contract specification |
 
 ### 4.2 aborted
@@ -183,6 +186,7 @@ Categories are limited to the following 7. The establishment of new categories i
 | track_out_of_range | The specified track number exceeds the number of target tracks | `--track` exceeds the number of target tracks | Possible (fix the argument) | frame / black / extract / decode | Family (reference note in probe specification §9) |
 | incompatible_streams | The stream specifications do not match between the targets of joining/concatenation | Codec, dimensions, sample rate, timescale, parameter sets, etc., do not match between inputs | Not possible | join | Family (reference note in probe specification §9) |
 | too_few_inputs | The number of inputs does not satisfy the minimum required for processing | Only one target for concatenation, etc. | Possible (fix the argument) | join | Family (reference note in probe specification §9) |
+| not_unicode | An argument is not Unicode text | An argument, usually a file name, contains bytes that are not UTF-8 (on Windows: surrogates without their counterpart). Such a name cannot be stated in a report | Possible (fix the argument) | All | This document |
 | invalid_request | The structure of the request is invalid (missing value, 0, value outside the enumeration, etc.) | `access_units` is empty, `timescale` is 0, `sps` / `pps` in `config` is empty, `nal_length_size` is outside the enumeration. Does not include undefined values of `codec` (§5 Decision D5) | Possible (fix the argument) | video decoding backend | backend contract specification |
 
 ### 4.6 verification_failed
@@ -191,6 +195,7 @@ Categories are limited to the following 7. The establishment of new categories i
 |---|---|---|---|---|---|
 | mismatch | Exit verification (cross-check against re-measurement/re-derivation) did not match | Even one verification item was off, or the written file cannot be read back. decode: also if the times that the input states contradict its sample rate | Not possible | remux / cut / extract / join / decode / loudness / silence / frame / black / analyze (also within sections) | Stage 2 specification |
 | target_unreachable | The declared target and constraints are mutually incompatible and cannot be reached | The target Integrated and the True Peak ceiling are mutually incompatible, etc., determined to be unreachable either before execution or at the exit-check | Possible (fix the argument) | loudness | loudness specification |
+| internal_error | The component found that a rule on which it relies does not hold, and stopped | A check in the component failed: a calculation left the range of its numbers, or an access lay outside of its data. This is always a defect of the component. The message names the place in the source code | Not possible | All | This document |
 | probe_unavailable | The re-measurement/re-derivation for verification (verification means) could not be executed | The exit re-measurement, or an internal re-derivation, could not be executed. The specifics of the verification means (whether an external probe execution or an internal recomputation) are not at issue (§5 Decision D4) | Depends on the cause | loudness / analyze | loudness specification |
 
 ## 5. Resolution Decisions for Known Drift
@@ -278,7 +283,7 @@ Main migration work for each specification:
 
 ## 8. Versioning Policy
 
-- The version of this document is expressed as `major.minor` (this document is 0.6-draft)
+- The version of this document is expressed as `major.minor` (this document is 0.7-draft)
 - **Changes that raise the minor version**: changes that do not break existing users, such as adding codes, clarifying the gist of occurrence conditions (within a range that does not change the meaning), or adding components used by components
 - **Changes that raise the major version**: establishment of a new category, changes to the definition/meaning of an existing code, changes to category membership, changes to retryability, deprecation of a code, changes to exit codes
 - Rather than changing the meaning of an existing code, priority is given to cutting a new code (so as not to silently break the error handling of users)
@@ -294,6 +299,7 @@ Main migration work for each specification:
 
 ## Change History
 
+- 0.7-draft (2026-12-24): Registered two codes that every component can return: `not_unicode` (invalid_argument) and `internal_error` (verification_failed). Until now such a run ended with exit code 101 and a message that was not JSON. §2.1 states that every failure is returned as a structured error and leaves no output behind, and which exceptions remain. `write_failed` covers a report that cannot be written; "Used by components" is now all of them. No category, exit code or definition changed (53 entries, of which 1 is deprecated)
 - 0.6-draft (2026-12-23): decode and the audio sections of analyze read files with the same code as the other components (decode contract specification 0.4, analyze contract specification 0.3). Added to "Used by components": decode for `file_not_found`, `io_error`, `external_media_data` and `no_audio_frames`, decode and analyze (within sections) for `no_samples`, and analyze (within sections) for `mismatch`. Removed: decode from `probe_unavailable`. Clarified the summaries of `unsupported_format`, `no_samples`, `unsupported_edit_list`, `truncated`, `missing_required_box`, `invalid_bitstream` and `mismatch`, and the retry principle of §3.6. Open issue 2 is resolved: decode no longer returns codes that are not registered. No code was added, and no category, exit code, definition or retry eligibility changed (51 entries, of which 1 is deprecated)
 - 0.5-draft (2026-12-23): probe, loudness, silence and the info section of analyze now read files with the same code (probe contract specification 0.3). Added to "Used by components": probe and analyze for `external_media_data`, loudness and silence for `missing_required_box` and `no_audio_frames`. loudness and silence return `decode_required` only for formats that decode reads; for FLAC, Ogg and others it had sent the caller to a component that refuses them. Clarified the summaries of `io_error`, `unsupported_format`, `unsupported_combination`, `decode_required` and `no_audio_frames`. No code was added, and no category, exit code, definition or retry eligibility changed (51 entries, of which 1 is deprecated)
 - 0.4-draft (2026-12-23): Registered 11 codes, all in unsupported_format: `no_samples` and `external_media_data` (movie model specification 0.1), `unsupported_edit_list`, `unsupported_output`, `unsupported_sample_rate`, `unsupported_channel_config`, `unsupported_frame_length`, `unsupported_element`, `unsupported_prediction`, `unsupported_gain_control` and `unsupported_extension` (decode specification 0.3, which had used them without registration). Added the optional field `details` (§2.1). Completed "Used by components" for remux, cut, extract, join, decode and analyze. Clarified the summaries of `unsupported_combination`, `decode_required`, `unsupported_codec`, `unsupported_profile`, `invalid_bitstream`, `range_out_of_bounds`, `incompatible_streams` and `mismatch`; the definition of `unsupported_profile` now covers components without backends. Open issue 2 names four codes of decode that are to be replaced by registered ones. No category, exit code or retry eligibility changed (51 entries, of which 1 is deprecated)

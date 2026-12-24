@@ -27,7 +27,7 @@ analyze [--format <形式>] [--output <レポートパス>] [--overwrite] <フ�
 - `<形式>` must be one of `json` / `xml` / `csv` (case-sensitive). If omitted, it defaults to `json`
 - `--format` can be specified multiple times. In that case, the **last specification** takes effect
 - When `--output` is specified, the report is written to that file instead of standard output, and nothing is written to standard output. If the value given for `--output` specifies the same path as the input file, it becomes io_error / output_is_input. If the output destination already exists and `--overwrite` is not given, it becomes io_error / output_exists (following the convention of existing components). These checks are performed before execution of the processing, and if they fail, no report is created
-- When writing to --output, analyze first writes the generated report to a temporary file obtained by appending `.part` to the output path, located in the same directory as the output path; if a stale temporary file from a previous run already exists at that path, it is removed before writing begins. After the write completes, the temporary file is read back and verified byte-for-byte against the generated report; only once this verification succeeds is the temporary file renamed onto the output path. Until the rename succeeds, the output path itself is never touched, so on any failure — whether or not --overwrite was given — a pre-existing file at the output path retains its original contents. Failure to write the temporary file, or failure to rename it onto the output path, is reported as io_error / write_failed; failure of the read-back itself due to an I/O error is reported as verification_failed / probe_unavailable (the verification means could not be executed); a content mismatch found by the read-back is reported as verification_failed / mismatch. In every failure case, the temporary file is removed.
+- When writing to --output, analyze first writes the generated report to a new file in the folder of the output path, the temporary file. Its name is the output path, the process number and `.part`, with a counter if this name exists. An existing file is never overwritten or deleted for this (movie model specification, §5.6). After the write completes, the temporary file is read back and verified byte-for-byte against the generated report; only once this verification succeeds is the temporary file renamed onto the output path. Until the rename succeeds, the output path itself is never touched, so on any failure — whether or not --overwrite was given — a pre-existing file at the output path retains its original contents. Failure to write the temporary file, or failure to rename it onto the output path, is reported as io_error / write_failed; failure of the read-back itself due to an I/O error is reported as verification_failed / probe_unavailable (the verification means could not be executed); a content mismatch found by the read-back is reported as verification_failed / mismatch. In every failure case, the temporary file is removed.
 - `--overwrite` has no effect when `--output` is absent, and this is not treated as an error
 - There must be exactly one positional argument (the file path). The order of options and the positional argument is free
 
@@ -278,11 +278,11 @@ On failure, JSON in the same form as existing components is returned to standard
 ```
 
 - What is included in the contract is **category, code, and exit code**. The wording of message is not included in the contract. For the errors of the basic information, `details` follows as in the probe specification §9.
-- This section follows OMVA Error Taxonomy Registry 0.6 §6: it (1) lists the codes this specification references, together with their occurrence conditions in analyze, and (2) declares the codes this specification newly defines.
+- This section follows OMVA Error Taxonomy Registry 0.7 §6: it (1) lists the codes this specification references, together with their occurrence conditions in analyze, and (2) declares the codes this specification newly defines.
 
 ### 14.1 Referenced codes
 
-The only overall errors that analyze returns are the following. Each code is defined in OMVA Error Taxonomy Registry 0.6 at the section noted; the Condition column states its occurrence condition in analyze specifically.
+The only overall errors that analyze returns are the following. Each code is defined in OMVA Error Taxonomy Registry 0.7 at the section noted; the Condition column states its occurrence condition in analyze specifically.
 
 | category | code | Registry § | Condition |
 |---|---|---|---|
@@ -299,14 +299,14 @@ The only overall errors that analyze returns are the following. Each code is def
 
 ### 14.2 Newly defined codes
 
-This specification defines no codes of its own. `decode_required`, formerly defined in this section, is deprecated under OMVA Error Taxonomy Registry 0.6 §5 (Decision D1) and must not be reused; its meaning is now carried by `decode_required` (§4.3 of the Registry).
+This specification defines no codes of its own. `decode_required`, formerly defined in this section, is deprecated under OMVA Error Taxonomy Registry 0.7 §5 (Decision D1) and must not be reused; its meaning is now carried by `decode_required` (§4.3 of the Registry).
 
 - Codes that appear only within a section (i.e., as the `code` of an unavailable section or track element) never become overall errors, and appear nowhere else in the report. The complete enumeration is:
   - keyframes track elements (§5.3): invalid_header / missing_required_box / truncated, per the §5.3 assignment table
   - chapters (§6.3): truncated
   - scenes (§10): decode_required
   - silence / loudness (§11.2): no_audio_track / unsupported_codec / unsupported_format / mismatch, and — when decode refuses the input or decoding fails — the code of that failure, retained per §11.2. These are the codes of the categories unsupported_format and corrupt_file in the decode specification §10, except unsupported_output
-- No other code may appear as the `code` of a section or track element. All of these codes are defined in OMVA Error Taxonomy Registry 0.6 (§4.3 for the unsupported_format family, §4.4 for the corrupt_file family, §4.6 for mismatch). None of them becomes an overall error by appearing in a section; the codes of §14.1 can additionally appear as overall errors.
+- No other code may appear as the `code` of a section or track element. All of these codes are defined in OMVA Error Taxonomy Registry 0.7 (§4.3 for the unsupported_format family, §4.4 for the corrupt_file family, §4.6 for mismatch). None of them becomes an overall error by appearing in a section; the codes of §14.1 can additionally appear as overall errors.
 
 ## 15. Advantages over ffmpeg
 
@@ -348,6 +348,7 @@ A declaration of Principle 6 (Overall Design §2.1-6). If one attempts to obtain
 
 ## Change History
 
+- 0.3-draft correction (2026-12-24): the temporary file has a name of its own (§2.1). Until now it was always called like the output with `.part` behind it, and a file of the user with this name was deleted
 - 0.3-draft (2026-12-23): The audio sections measure the samples of the decode specification 0.4 (§7.2), and the reference implementation no longer has a decoder of its own. The values change where version 0.3 of decode was wrong: fragmented files were reported as empty; if the second of two MP3 files in a row begins with an ID3 tag, it was left out, or nothing was measured; pauses were left out; a track of which the file plays nothing was measured nevertheless; a recording whose stated times are slightly shorter than its sound was measured without its end if it has an edit list; and some MP3 and AAC streams were decoded wrongly or refused (decode specification, change history). A failure of the check on the times has the code mismatch (§11.2, §14.2). `audio_sample_count` compares with what the file states instead of with a number from the decoder (§12). Open question 9 now names only keyframes and chapters, and 10 is new
 - 0.2-draft (2026-12-23): The info section and the decision on the format follow the probe specification 0.3 (§3, §4). The fields that are new there are therefore new here, and `width`, `height`, `codec_name`, `channels` and the lengths can differ from version 0.1 where that one was wrong. Files that probe refuses are refused with the same code and the same `details` (§14); `external_media_data` is new. Open question 9 states what the other sections do not read yet
 - 0.1-draft correction (2026-12-23): the AAC measurement follows version 0.3-draft of the decode specification. Joint stereo is decoded as ISO/IEC 14496-3 defines it (decode specification §5.2). Until now, the right channel of many stereo files was measured as silent or too quiet, so their loudness was reported too low. Samples after the end that the file states are no longer measured (decode specification §5.3), and an edit list that cannot be applied makes the section unmeasurable. §7.2 and the definition of `audio_sample_count` (§12) refer to that specification.

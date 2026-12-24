@@ -7,12 +7,12 @@ use omva::measure::wav::corresponding;
 use omva::output::{differs_from, is_free, write_failed, Temporary};
 use omva::probe::{self, plain, seconds, text, Fields};
 use omva::sound::{quantized, Sound};
-use omva::{err_json, wav, PErr, R};
+use omva::{wav, PErr, R};
 use std::fs::File;
 use std::io::{Read, Write};
 
-#[path = "usage.rs"]
-mod usage;
+#[path = "component.rs"]
+mod component;
 
 /// So many bytes of the finished file are read at once.
 const RUN: u64 = 1 << 20;
@@ -390,31 +390,12 @@ fn run(args: &Args) -> R<String> {
 }
 
 fn main() {
-    let code = real_main();
-    let _ = std::io::stdout().flush();
-    std::process::exit(code);
-}
-
-fn real_main() -> i32 {
-    let mut usage = usage::Usage::start("decode", &["--format", "--output", "--overwrite", "--track"]);
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let Some(args) = parse_args(&args) else {
-        eprintln!("Usage: decode [--format json|xml|csv] [--overwrite] [--track <n>] <input> --output <path>");
-        usage.set_end("usage", None);
-        return 2;
+    let component = component::Component {
+        name: "decode",
+        options: &["--format", "--output", "--overwrite", "--track"],
+        arguments: "[--format json|xml|csv] [--overwrite] [--track <n>] <input> --output <path>",
     };
-    usage.set_files(&[&args.input, &args.output]);
-    match run(&args) {
-        Ok(report) => {
-            print!("{report}");
-            0
-        }
-        Err(e) => {
-            eprintln!("{}", err_json(&e));
-            usage.set_end(&e.category, Some(&e.code));
-            1
-        }
-    }
+    component::main(component, parse_args, |args| vec![&args.input, &args.output], run)
 }
 
 #[cfg(test)]

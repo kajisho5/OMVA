@@ -10,14 +10,15 @@ use omva::{json_escape, PErr, R};
 mod writer;
 
 fn main() {
-    let component = writer::Component {
+    writer::main(writer::Component {
         name: "join",
         options: &["--format", "--faststart", "--no-faststart", "--output", "--overwrite"],
         arguments: "[--format json|xml|csv] [--faststart | --no-faststart] [--overwrite] <input1> <input2> \
                     [more inputs ...] --output <path>",
         several_inputs: true,
-    };
-    writer::main(component, |options| Some(run(options)))
+        request: |_| Some(()),
+        run: |options, _| run(options),
+    })
 }
 
 fn run(options: &Options) -> R<Report> {

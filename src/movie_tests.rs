@@ -429,6 +429,14 @@ fn clocks_count_all_timescales_exactly() {
     assert_eq!((clock.units_up(1, 1000), clock.units(1, 1000), clock.units(28224, 1000)), (1, 0, 1));
     assert_eq!(clock.from_seconds(1.1), clock.rate * 11 / 10);
     assert_eq!(clock.from_seconds(1e300), LONGEST * clock.rate);
+    // The longest time, and a timescale that the clock does not divide.
+    let fine = Clock::new([2147483647, 2147483629]);
+    let (longest, other) = (LONGEST * fine.rate, 4294967291);
+    assert!(fine.rate > 1 << 61);
+    assert_eq!((fine.units(longest, other), fine.units(-longest, other)), (LONGEST * other as i128, -LONGEST * other as i128));
+    assert_eq!((fine.units_up(longest, other), fine.units_up(longest - 1, other)), (LONGEST * other as i128, LONGEST * other as i128));
+    let (late, tick) = (LONGEST * clock.rate + 1, (2 * fine.rate + clock.rate) / (2 * clock.rate));
+    assert_eq!(fine.convert(late, clock), longest + tick);
     // Timescales whose common multiple is too large.
     let coarse = Clock::new([4294967291, 4294967279, 4294967231]);
     assert_eq!(coarse.rate, 1_000_000_000_000);
