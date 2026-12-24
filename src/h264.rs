@@ -12,6 +12,7 @@
 //! reach back into this module via `crate::h264::...`.
 
 use std::collections::HashMap;
+use std::iter::Peekable;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -1652,7 +1653,7 @@ pub fn decode(
 
 /// Decode the access units like [`decode`], but return only the frame of the
 /// last one (`last_only`, backend contract §6.1). They are taken one after the
-/// other, so that the memory does not grow with their number.
+/// other, as by [`Frames`].
 pub fn decode_last(
     codec: &str,
     config: &Config,
@@ -1660,31 +1661,83 @@ pub fn decode_last(
     timescale: u32,
     deadline_ms: Option<u64>,
 ) -> R<(String, DecodedFrame)> {
-    let start = Instant::now();
-    let mut access_units = access_units.into_iter().peekable();
-    check_request(codec, config, access_units.peek().is_none(), timescale, deadline_ms)?;
-    let (mut sps_map, mut pps_map) = parameter_sets(config)?;
-    let caps = capabilities();
-    let mut refstate = dpb::RefState::new();
-    let mut au_index = 0u32;
-    while let Some(au) = access_units.next() {
-        let au = au?;
-        if au_index == 0 {
-            check_first_picture(config, &au, &mut sps_map, &mut pps_map, &caps)?;
+    let mut frames = Frames::new(codec, config, access_units.into_iter(), timescale, deadline_ms)?;
+    while let Some(frame) = frames.decode_next(true) {
+        let frame = frame?;
+        if frames.access_units.peek().is_none() {
+            return Ok((frames.backend_id().to_string(), frame));
         }
-        check_deadline(start, deadline_ms)?;
-        let (slice_nals, _) = slices_of(&au, au_index == 0, config, &mut sps_map, &mut pps_map)?;
-        let is_last = access_units.peek().is_none();
-        // The planes of a reference picture are copied for the frame alone.
-        let defer_copy = !is_last;
-        let (frame, _) =
-            decode_picture(&sps_map, &pps_map, &slice_nals, &caps, au_index, au.pts, &mut refstate, defer_copy)?;
-        if is_last {
-            return Ok((caps.backend_id.to_string(), frame));
-        }
-        au_index += 1;
     }
     Err(backend_failure("the request has no last access unit"))
+}
+
+/// The sequential form of a request (backend contract §6.3): the frames one
+/// after the other, in decoding order. An access unit is decoded when its frame
+/// is asked for, so that the memory does not grow with their number. The first
+/// error is the last item.
+pub struct Frames<'a, I: Iterator<Item = R<AccessUnitIn>>> {
+    config: &'a Config,
+    access_units: Peekable<I>,
+    deadline_ms: Option<u64>,
+    start: Instant,
+    caps: Capabilities,
+    sps_map: HashMap<u32, Sps>,
+    pps_map: HashMap<u32, Pps>,
+    refstate: dpb::RefState,
+    /// The number of the next access unit.
+    next: u32,
+    has_failed: bool,
+}
+
+impl<'a, I: Iterator<Item = R<AccessUnitIn>>> Frames<'a, I> {
+    pub fn new(codec: &str, config: &'a Config, access_units: I, timescale: u32, deadline_ms: Option<u64>) -> R<Self> {
+        let start = Instant::now();
+        let mut access_units = access_units.peekable();
+        check_request(codec, config, access_units.peek().is_none(), timescale, deadline_ms)?;
+        let (sps_map, pps_map) = parameter_sets(config)?;
+        let (caps, refstate) = (capabilities(), dpb::RefState::new());
+        Ok(Frames { config, access_units, deadline_ms, start, caps, sps_map, pps_map, refstate, next: 0, has_failed: false })
+    }
+
+    pub fn backend_id(&self) -> &'static str {
+        self.caps.backend_id
+    }
+
+    /// Decodes the next access unit. With `last_only`, only the frame of the
+    /// last one is sure to have its planes.
+    fn decode_next(&mut self, last_only: bool) -> Option<R<DecodedFrame>> {
+        if self.has_failed {
+            return None;
+        }
+        let access_unit = self.access_units.next()?;
+        // The planes of a reference picture are copied for the frame alone.
+        let defer_copy = last_only && self.access_units.peek().is_some();
+        let frame = access_unit.and_then(|access_unit| self.decode_picture(access_unit, defer_copy));
+        self.has_failed = frame.is_err();
+        Some(frame)
+    }
+
+    fn decode_picture(&mut self, au: AccessUnitIn, defer_copy: bool) -> R<DecodedFrame> {
+        let (config, sps_map, pps_map) = (self.config, &mut self.sps_map, &mut self.pps_map);
+        let number = self.next;
+        if number == 0 {
+            check_first_picture(config, &au, sps_map, pps_map, &self.caps)?;
+        }
+        check_deadline(self.start, self.deadline_ms)?;
+        let (slice_nals, _) = slices_of(&au, number == 0, config, sps_map, pps_map)?;
+        let (frame, _) =
+            decode_picture(sps_map, pps_map, &slice_nals, &self.caps, number, au.pts, &mut self.refstate, defer_copy)?;
+        self.next += 1;
+        Ok(frame)
+    }
+}
+
+impl<I: Iterator<Item = R<AccessUnitIn>>> Iterator for Frames<'_, I> {
+    type Item = R<DecodedFrame>;
+
+    fn next(&mut self) -> Option<R<DecodedFrame>> {
+        self.decode_next(false)
+    }
 }
 
 /// `decode` with an explicit number of worker threads. The response does
@@ -2985,6 +3038,35 @@ mod tests {
         }
     }
 
+    /// The frames one after the other, in the same form. Also returns how many
+    /// access units had been taken when each one came.
+    fn answer_in_turn(config: &Config, aus: &[AccessUnitIn]) -> (Answer, Vec<usize>) {
+        let (taken, mut when, mut frames) = (std::cell::Cell::new(0), Vec::new(), Vec::new());
+        let units = aus.iter().map(|au| {
+            taken.set(taken.get() + 1);
+            Ok(AccessUnitIn { data: au.data.clone(), ..*au })
+        });
+        let error = |e: PErr| (e.category, e.code, e.message);
+        let mut request = match Frames::new("h264", config, units, 90000, None) {
+            Ok(request) => request,
+            Err(e) => return (Err(error(e)), when),
+        };
+        while let Some(frame) = request.next() {
+            when.push(taken.get());
+            match frame {
+                Ok(f) => {
+                    let planes = f.planes.iter().map(|p| (p.data.clone(), p.stride)).collect();
+                    frames.push((f.source_index, f.pts, f.random_access, f.width, f.height, planes));
+                }
+                Err(e) => {
+                    assert!(request.next().is_none(), "nothing comes behind an error");
+                    return (Err(error(e)), when);
+                }
+            }
+        }
+        (Ok(frames), when)
+    }
+
     /// The last frame alone, in the same form.
     fn last_answer(config: &Config, aus: &[&AccessUnitIn]) -> Answer {
         let copies = aus.iter().map(|au| Ok(AccessUnitIn { data: au.data.clone(), ..**au }));
@@ -3212,6 +3294,40 @@ mod tests {
                     assert!(last_answer(&config, &units) == Ok(vec![expected]), "{request:?}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn frames_in_turn_are_those_of_the_whole_response() {
+        for idr_every in [1000usize, 11] {
+            let (config, mut aus) = mixed_request(41, idr_every);
+            // Presented in another order than decoded.
+            for (i, au) in aus.iter_mut().enumerate() {
+                au.pts += [0, 250, -100, 0][i % 4];
+            }
+            let whole = answer(&config, &aus, 1).ok().expect("the hand-built stream decodes");
+            let (frames, when) = answer_in_turn(&config, &aus);
+            let mut frames = frames.ok().unwrap();
+            assert!(frames.iter().map(|f| f.0).eq(0..41));
+            // An access unit is taken when its frame is asked for.
+            assert!(when.into_iter().eq(1..=41));
+            frames.sort_by_key(|f| (f.1, f.0));
+            assert!(frames == whole);
+            assert!(!whole.iter().map(|f| f.0).is_sorted());
+        }
+    }
+
+    #[test]
+    fn a_request_in_turn_ends_at_the_first_error() {
+        let (config, mut aus) = mixed_request(12, 1000);
+        aus[6] = no_slice_access_unit(6);
+        // How many items come: the frames in front of the error, and itself. A
+        // request without access units is refused as a whole.
+        for (start, end, items) in [(0, 0, 0), (0, 12, 7), (1, 3, 1), (6, 7, 1)] {
+            let expected = answer(&config, &aus[start..end], 1);
+            let (result, when) = answer_in_turn(&config, &aus[start..end]);
+            assert!(expected.is_err() && result == expected, "{start}..{end}");
+            assert_eq!(when.len(), items);
         }
     }
 

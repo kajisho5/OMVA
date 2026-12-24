@@ -1,19 +1,18 @@
 // Test harness for the in-house H.264 backend (`omva-cpu-h264`), not a
-// shipped component. It feeds a whole sequence of access units to
-// `h264::decode` in one request, which the `frame` component (a single
-// keyframe per request) never does, and writes the returned frames as raw
-// yuv420p so that tests/h264/run_tests.py can compare them byte for byte
-// with a reference decoder.
+// shipped component. It feeds a whole sequence of access units to the backend
+// in one request and writes the returned frames as raw yuv420p, so that
+// tests/h264/run_tests.py can compare them byte for byte with a reference
+// decoder.
 //
-// Usage: h264_bundle_decode <bundle> <out.yuv> [workers | last]
+// Usage: h264_bundle_decode <bundle> <out.yuv> [workers | each | last]
 //
 // With `workers` the request is decoded on that many threads (1 = the
-// serial loop); without it the backend picks the count itself. With `last`
-// every picture is decoded in requests of its own that ask for the last
-// frame alone, once with all access units from the nearest IDR picture on and
-// once without those that nothing refers to. The output has to be the same.
-// (An IDR picture that relies on parameter sets of an earlier access unit is
-// no start for a request.)
+// serial loop); without it the backend picks the count itself. With `each`
+// the frames are taken one after the other. With `last` every picture is
+// decoded in requests of its own that ask for the last frame alone, once with
+// all access units from the nearest IDR picture on and once without those that
+// nothing refers to. The output has to be the same. (An IDR picture that relies
+// on parameter sets of an earlier access unit is no start for a request.)
 //
 // Bundle layout (big-endian), written by tests/h264/run_tests.py:
 //   "OMVB1\n"
@@ -116,15 +115,34 @@ fn nal_headers(au: &[u8], nal_length_size: usize) -> Vec<u8> {
     headers
 }
 
+impl Bundle {
+    /// The access units with these numbers, one after the other.
+    fn units(&self, indices: Vec<usize>) -> impl Iterator<Item = omva::R<h264::AccessUnitIn>> + '_ {
+        indices.into_iter().map(|i| {
+            let h264::AccessUnitIn { data, pts, dts } = &self.access_units[i];
+            Ok(h264::AccessUnitIn { data: data.clone(), pts: *pts, dts: *dts })
+        })
+    }
+}
+
+/// Every frame as soon as it is decoded.
+fn decode_in_turn(bundle: &Bundle) -> omva::R<Vec<h264::DecodedFrame>> {
+    let units = bundle.units((0..bundle.access_units.len()).collect());
+    let frames = h264::Frames::new("h264", &bundle.config, units, bundle.timescale, None)?;
+    let mut frames = frames.collect::<omva::R<Vec<_>>>()?;
+    if !frames.iter().map(|f| f.source_index).eq(0..bundle.access_units.len() as u32) {
+        return Err(omva::PErr::new("test", "source_index", "the frames are not in decoding order"));
+    }
+    frames.sort_by_key(|f| (f.pts, f.source_index));
+    Ok(frames)
+}
+
 /// Every frame from requests that ask for the last one alone.
 fn decode_each_as_last(bundle: &Bundle) -> Result<omva::R<Vec<h264::DecodedFrame>>, String> {
     let aus = &bundle.access_units;
     let headers: Vec<Vec<u8>> = aus.iter().map(|au| nal_headers(&au.data, bundle.config.nal_length_size)).collect();
     let request = |indices: &[usize]| {
-        let units = indices.iter().map(|&i| {
-            let h264::AccessUnitIn { data, pts, dts } = &aus[i];
-            Ok(h264::AccessUnitIn { data: data.clone(), pts: *pts, dts: *dts })
-        });
+        let units = bundle.units(indices.to_vec());
         let (_, frame) = h264::decode_last("h264", &bundle.config, units, bundle.timescale, None)?;
         if frame.source_index as usize != indices.len() - 1 {
             return Err(omva::PErr::new("test", "source_index", "not that of the last access unit"));
@@ -163,6 +181,7 @@ fn decode_each_as_last(bundle: &Bundle) -> Result<omva::R<Vec<h264::DecodedFrame
 
 enum Mode {
     Workers(Option<usize>),
+    Each,
     Last,
 }
 
@@ -173,6 +192,7 @@ fn run(bundle_path: &str, out_path: &str, mode: Mode) -> Result<i32, String> {
     let result = match mode {
         Mode::Workers(Some(n)) => h264::decode_with_workers("h264", config, access_units, *timescale, None, n).map(|r| r.1),
         Mode::Workers(None) => h264::decode("h264", config, access_units, *timescale, None).map(|r| r.1),
+        Mode::Each => decode_in_turn(&bundle),
         Mode::Last => decode_each_as_last(&bundle)?,
     };
     let frames = match result {
@@ -207,6 +227,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let mode = match args.len() {
         3 => Mode::Workers(None),
+        4 if args[3] == "each" => Mode::Each,
         4 if args[3] == "last" => Mode::Last,
         4 => match args[3].parse::<usize>() {
             Ok(n) if n >= 1 => Mode::Workers(Some(n)),
@@ -216,7 +237,7 @@ fn main() {
             }
         },
         _ => {
-            eprintln!("usage: h264_bundle_decode <bundle> <out.yuv> [workers | last]");
+            eprintln!("usage: h264_bundle_decode <bundle> <out.yuv> [workers | each | last]");
             std::process::exit(2);
         }
     };
