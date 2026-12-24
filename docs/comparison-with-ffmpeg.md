@@ -3,7 +3,7 @@
 | Item | Content |
 |---|---|
 | Document name | OMVA Comparison with ffmpeg |
-| Version | 0.4-draft (2026-12-25) |
+| Version | 0.5-draft (2026-12-25) |
 | Status | Draft |
 | Scope | How every change of OMVA is compared with ffmpeg, and where OMVA is ahead and behind |
 
@@ -34,7 +34,7 @@ A new entry and a higher limit need a reason in the pull request. A change that 
 
 ## 4. State
 
-Measured on 2026-12-25 with ffmpeg 9.1 on Linux with 4 processors (Intel Xeon, 2.80 GHz). The summary of the latest run of the CI has the present figures. The computers of the CI are newer, and ffmpeg gains more from that: where OMVA needs more time, it was up to 1.2 times as far behind there (run of 2026-12-25).
+Measured on 2026-12-25 with ffmpeg 9.1 on Linux with 4 processors (Intel Xeon, 2.80 GHz). The summary of the latest run of the CI has the present figures. The computers of the CI are newer, and ffmpeg gains more from that. OMVA is ahead and behind in the same jobs there, but by other factors: 5.1 times faster instead of 9.7 for the loudness of 10 minutes, and 3.3 times slower instead of 2.5 for AAC (run of 2026-12-25).
 
 | | OMVA | ffmpeg |
 |---|---|---|
@@ -125,7 +125,10 @@ The right column says what else can be asked of ffmpeg 9.1, as tried on 2026-12-
 | frame | Between two changes, the next picture is written instead of the one on the screen | `select='lte(t,1.51)'` with `-update 1`, which decodes the movie from its beginning |
 | frame | For the time of the last picture there is no file, with exit code 0 | The same |
 
-Found outside the questions: if ffmpeg 9.1 writes a movie with B pictures with `-movflags frag_every_frame`, some pictures get wrong times. Of 200 pictures that were copied in this way, ffmpeg itself showed 196, with exit code 0. With `frag_keyframe` all 200 were right.
+Found outside the questions:
+
+- If ffmpeg 9.1 writes a movie with B pictures with `-movflags frag_every_frame`, some pictures get wrong times. Of 200 pictures that were copied in this way, ffmpeg itself showed 196, with exit code 0. With `frag_keyframe` all 200 were right
+- Four runs at a time wrote the same output with ffmpeg 9.1, each with `-n`, which forbids overwriting. In 16 of 100 rounds more than one of them ended with exit code 0, and in 9 rounds the output was none of the four files. With OMVA one run reports success in every round, and the output is its file (movie-model-spec.md §5.6)
 
 ### 4.3 What the figures do not say
 
@@ -142,3 +145,4 @@ Found outside the questions: if ffmpeg 9.1 writes a movie with B pictures with `
 | 0.2-draft | 2026-12-25 | black and frame measured again after the H.264 decoder became faster. Movies with few key frames added to §4.1 |
 | 0.3-draft | 2026-12-25 | Measured again with a build of ffmpeg that starts four times as fast and needs less memory (§2-7). OMVA is no longer ahead in time for probe and analyze by the margin of §2-6 |
 | 0.4-draft | 2026-12-25 | Measured again after loudness, silence and analyze have learned to read the sound part by part. OMVA is ahead in time and in memory in every job that measures sound |
+| 0.5-draft | 2026-12-25 | Several runs that write the same output at the same time (§4.2). The figures of the CI in §4 corrected: they had been those from before 0.4-draft |
