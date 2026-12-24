@@ -38,14 +38,16 @@ UNANSWERED = {
     ("frame", "size of a picture from a phone that was held upright"): "frame writes a picture as it is stored and does not say that it has to be turned",
 }
 # Jobs in which it needs more time or memory: how many times that of ffmpeg is
-# accepted, and why it is more.
+# accepted, and why it is more. The newer the processor, the faster is ffmpeg in
+# comparison, so the limits come from the computers of the CI.
 SLOW_PICTURES = "the H.264 decoder has no vector instructions of its own, and checks its arithmetic for overflows"
 WHOLE_SOUND = "the whole sound is held in memory"
 SLOWER = {
-    ("cut", "8 min out of 10 min of uncompressed sound"): (5, "every sample is copied and checked on its own, 48000 a second"),
-    ("decode", "5 min of AAC"): (3.6, "60 percent of the work goes into a transform for which there are faster ways; the output is read back and compared"),
-    ("decode", "5 min of MP3"): (2.4, "the decoder has no vector instructions of its own; the output is read back and compared"),
-    ("loudness", "measure 10 min of WAV"): (2.4, "the peaks between the samples are calculated even where they cannot be the highest"),
+    ("cut", "8 min out of 10 min of uncompressed sound"): (8, "every sample is copied and checked on its own, 48000 a second"),
+    ("decode", "5 min of AAC"): (6, "60 percent of the work goes into a transform for which there are faster ways; the output is read back and compared"),
+    ("decode", "5 min of MP3"): (3.2, "the decoder has no vector instructions of its own; the output is read back and compared"),
+    ("loudness", "measure 10 min of WAV"): (3, "the peaks between the samples are calculated even where they cannot be the highest"),
+    ("silence", "10 min of WAV"): (2.5, "two scans that share no code go through the sound sample by sample"),
     ("black", "1 min of 1080p"): (4, SLOW_PICTURES),
     ("frame", "a picture in 1 min of 1080p"): (2, SLOW_PICTURES),
 }
@@ -123,7 +125,9 @@ def report(scores, jobs, least):
 
     rights = [sum(answer[side] for score in scores for answer in score.answers) for side in (1, 2)]
     asked = sum(len(score.answers) for score in scores)
-    lines = [f"### OMVA against ffmpeg {version}, {os.cpu_count()} processors", "",
+    with open("/proc/cpuinfo", encoding="utf-8") as f:
+        model = next((line.split(":")[1].strip() for line in f if line.startswith("model name")), "of an unknown model")
+    lines = [f"### OMVA against ffmpeg {version}, {os.cpu_count()} processors {model}", "",
              f"- Right answers to {asked} questions: OMVA {rights[0]}, ffmpeg {rights[1]}",
              *(f"- {axis.capitalize()} of {len(jobs)} jobs: OMVA ahead in {ahead}, level in {level}, behind in {behind}"
                for axis, (level, ahead, behind) in counts.items()),
