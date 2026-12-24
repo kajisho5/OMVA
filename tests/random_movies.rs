@@ -145,10 +145,8 @@ fn answers(seed: u64) -> Vec<(String, String)> {
         let time = |time: u64| format!("{}", time as f64 / 1e6);
         let mut arguments = vec!["--start".to_string(), time(start)];
         arguments.extend(end.iter().flat_map(|&end| ["--end".to_string(), time(end)]));
-        for lead_in in ["hide", "show"] {
-            let all: Vec<&str> = [paths[0], "--lead-in", lead_in].into_iter().chain(arguments.iter().map(String::as_str)).collect();
-            note(format!("cut {}", all[1..].join(" ")), run("cut", env!("CARGO_BIN_EXE_cut"), &all));
-        }
+        let all: Vec<&str> = [paths[0]].into_iter().chain(arguments.iter().map(String::as_str)).collect();
+        note(format!("cut {}", arguments.join(" ")), run("cut", env!("CARGO_BIN_EXE_cut"), &all));
     }
     if paths.len() > 1 {
         note("join".to_string(), run("join", env!("CARGO_BIN_EXE_join"), &paths));
