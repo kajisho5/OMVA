@@ -199,6 +199,8 @@ fn assemble(plan: &Plan, parts: &[Part]) -> R<Track> {
             continue;
         };
         let mut line = plan.inputs[part.input].timeline(part.track, clock);
+        // The verification compares every sample that is shown.
+        line.check_repeats()?;
         line.clip(part.from, part.to);
         let shift = part.at - part.from;
 

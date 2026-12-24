@@ -40,7 +40,7 @@ In this order. The first one that fails ends the run.
 8. The file is not encrypted and has samples (movie-model-spec.md §5.1)
 9. The checks of §4.1, §5 and §6.1
 
-What depends on the content of the samples or on the pieces to be written, such as another speed (movie-model-spec.md §5.1), a change of parameter sets (§5.2-4 there) and the exit verification, can fail only later. The output does not exist in that case either (§5.6 there).
+What depends on the content of the samples or on the pieces to be written, such as another speed (movie-model-spec.md §5.1), an edit list that repeats the media too often (§4.4 there), a change of parameter sets (§5.2-4 there) and the exit verification, can fail only later. The output does not exist in that case either (§5.6 there).
 
 Unlike remux, the three components do not limit the codecs (stage2-spec.md §4.1): they keep the type of the file, and with it the meaning of its sample entries.
 
@@ -174,5 +174,5 @@ Measured with ffmpeg 9.1 on 2026-12-23 and 2026-12-24. The expected values are t
 
 ## Change History
 
-- v0.2 (2026-12-24): follows movie-model-spec.md v0.3. If a file states only in `iTunSMPB` which part of its sound is the recording, cut and join take only that part, and the item is not copied. Until v0.1, the samples of the encoder were played, and the item stayed in the output with numbers that did not fit. An output whose inputs state where AAC begins has an edit list and sample groups that state it as well
+- v0.2 (2026-12-24): follows movie-model-spec.md v0.4. An edit list that repeats the media millions of times is refused (§4.4 there). If a file states only in `iTunSMPB` which part of its sound is the recording, cut and join take only that part, and the item is not copied. Until v0.1, the samples of the encoder were played, and the item stayed in the output with numbers that did not fit. An output whose inputs state where AAC begins has an edit list and sample groups that state it as well
 - v0.1 (2026-12-23): First version. Compared with the behavior of the code until 2026-12-22: tracks keep their late start in cut; the last picture of a cut is no longer lost in videos with B pictures; sound does not drift in join; the last picture of an input is held in join; bit rates no longer prevent joining; without video, cut is exact instead of starting at an audio frame; inputs with several edits are accepted

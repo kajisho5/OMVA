@@ -287,6 +287,104 @@ fn a_picture_is_shown_until_the_next_one_appears() {
     assert_eq!(part.shown().map(|s| s.sample).collect::<Vec<_>>(), [2, 1]);
 }
 
+/// Compares it with the definition: the last one that begins by then.
+#[test]
+fn the_picture_at_a_time_is_the_last_one_that_appeared() {
+    let edits: [&[(u32, i32, u32)]; 7] = [
+        &[],
+        // Later than the first picture, which stays hidden.
+        &[(8000, 2600, NORMAL)],
+        // A late start, and a pause.
+        &[(4800, -1, NORMAL), (4800, 1024, NORMAL), (9600, -1, NORMAL), (3200, 512, NORMAL)],
+        // The same part twice, and a part of less than a picture.
+        &[(4800, 3000, NORMAL), (4800, 3000, NORMAL), (160, 3100, NORMAL), (0, 0, NORMAL)],
+        &[(1600, 1024, NORMAL), (160, -1, NORMAL), (1600, 100_000, NORMAL)],
+        &[(1601, 1024, NORMAL), (1601, 2047, NORMAL), (1601, 3071, NORMAL)],
+        &[(1600, 100_000, NORMAL)],
+    ];
+    let stated = |durations: &[u32], shifts: &[i32]| -> Vec<Stated> {
+        let pairs = durations.iter().zip(shifts.iter().cycle());
+        pairs.map(|(&duration, &shift)| Stated { size: 9, duration, shift, sync: true }).collect()
+    };
+    let media = [
+        pictures(8),
+        stated(&[512; 8], &[1024]),
+        // Samples that last for no time, at the ends and in between.
+        stated(&[0, 0, 500, 500, 0, 7, 1000, 1000, 1000, 0, 0, 2000, 0], &[0]),
+        // The same composition time for several samples.
+        stated(&[512; 8], &[1024, 512, 0, 1024]),
+        stated(&[0, 300, 0, 0, 900, 0], &[600, 0, 700, 0]),
+    ];
+    for (samples, edits) in media.iter().flat_map(|m| edits.iter().map(move |e| (m, e))) {
+        // The second timescale leads to the clock that rounds.
+        for timescale in [15360, 4294967291] {
+            let track = TestTrack { samples: samples.clone(), edits: edits.to_vec(), timescale, ..video(0) };
+            let movie = open(&progressive(&[track])).unwrap();
+            let clock = match timescale {
+                15360 => movie.clock,
+                _ => Clock::new([4294967291, 4294967279, 4294967231]),
+            };
+            let line = movie.timeline(0, clock);
+            let shown: Vec<Shown> = line.shown().collect();
+            assert!(shown.iter().all(|s| s.start < s.end));
+            assert!(shown.windows(2).all(|s| s[0].end <= s[1].start), "{shown:?}");
+            assert_eq!(shown.iter().map(|s| s.end - s.start).sum::<i128>(), line.played());
+            let edges = shown.iter().flat_map(|s| [s.start - 1, s.start, s.start + 1, s.end - 1, s.end, s.end + 1]);
+            for time in edges.chain([i128::MIN / 4, -1, 0, i128::MAX]) {
+                let expected = shown.iter().filter(|s| s.start <= time).last();
+                assert_eq!(line.shown_by(time).as_ref(), expected, "{time} {edits:?} {samples:?}");
+            }
+            assert_eq!(line.last().as_ref(), shown.last());
+        }
+    }
+}
+
+#[test]
+fn a_picture_that_is_replaced_at_once_is_not_shown() {
+    let shown = |rows: &[(u32, i32)]| -> Vec<(usize, i128, i128)> {
+        let samples = rows.iter().map(|&(duration, shift)| Stated { size: 9, duration, shift, sync: true }).collect();
+        let movie = open(&progressive(&[TestTrack { samples, edits: Vec::new(), ..video(0) }])).unwrap();
+        let clock = movie.clock;
+        let units = |t| clock.units(t, 15360);
+        movie.timeline(0, clock).shown().map(|s| (s.sample, units(s.start), units(s.end))).collect()
+    };
+    assert_eq!(shown(&[(0, 0), (0, 0), (5, 0), (0, 0), (7, 0)]), [(2, 0, 5), (4, 5, 12)]);
+    // The times are 6, 6, 3, 6 and 9: of the samples at 6, the last one stays.
+    assert_eq!(shown(&[(1, 6), (1, 5), (1, 1), (1, 3), (1, 5)]), [(2, 3, 6), (3, 6, 9), (4, 9, 10)]);
+}
+
+#[test]
+fn the_picture_for_a_requested_time() {
+    // 30000 / 1001 pictures a second in presentation order 0 2 1 3, shown from
+    // 0.1 s on.
+    let samples = pictures(8).iter().map(|s| Stated { duration: 1001, shift: s.shift / 512 * 1001, ..*s }).collect();
+    let edits = vec![(4800, -1, NORMAL), (48000, 2002, NORMAL)];
+    let movie = open(&progressive(&[TestTrack { samples, edits, timescale: 30000, ..video(0) }])).unwrap();
+    let line = movie.timeline(0, movie.clock);
+    let at = |time: &str| line.picture_at(&crate::decimal::parse_dec(time).unwrap()).unwrap().sample;
+    // In front of the first picture, that one.
+    assert_eq!([at("0"), at("0.099"), at("0.1"), at("0.13")], [0, 0, 0, 0]);
+    // The second one appears at 0.1333666..., and is reported as 0.133367.
+    assert_eq!([at("0.133366"), at("0.133367"), at("0.1333662"), at("0.15")], [0, 2, 2, 2]);
+    assert_eq!([at("0.166732"), at("0.166733"), at("0.3"), at("999999999999")], [2, 1, 6, 7]);
+}
+
+#[test]
+fn an_edit_list_that_repeats_too_often_is_noticed() {
+    let movie = |edits: usize| {
+        let edits = vec![(12800, 1024, NORMAL); edits];
+        open(&progressive(&[TestTrack { edits, ..video(8) }])).unwrap()
+    };
+    // Eight pictures, ten times.
+    let ten = movie(10);
+    let line = ten.timeline(0, ten.clock);
+    assert_eq!(line.shown().count(), 80);
+    assert!(line.repeats_more_than(71) && !line.repeats_more_than(72) && !line.repeats_more_than(usize::MAX / 2));
+    assert!(line.check_repeats().is_ok());
+    let once = movie(1);
+    assert!(!once.timeline(0, once.clock).repeats_more_than(0));
+}
+
 #[test]
 fn tables_that_contradict_each_other_are_refused() {
     let good = progressive(&[video(8)]);

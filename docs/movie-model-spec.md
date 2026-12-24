@@ -123,9 +123,9 @@ The first fragment of a live recording can state a decode time of hours or, coun
 
 Times are compared as exact fractions. The reference implementation counts all times of an operation in units of 1/n second, where n is the least common multiple of all timescales involved. If n would exceed 2⁶², n is 10¹²; each time is then rounded to 1 picosecond.
 
-### 4.4 Components That Go Through All Pictures
+### 4.4 Components That Go Through All Samples Shown
 
-An edit list can repeat the media as often as it has entries. A small file can therefore show more pictures than any program can go through. A component whose work grows with the number of shown pictures (black, and the key frame map of analyze) **must** refuse a track as unsupported_format / unsupported_edit_list if the movie shows more than 2²⁴ (16,777,216) pictures more than the track has samples. This is 77 hours at 60 pictures per second in repeated parts alone.
+An edit list can repeat the media as often as it has entries. A small file can therefore show more samples than any program can go through. A component whose work grows with the number of samples shown (black, the key frame map of analyze, and the components that write files, whose exit verification compares all of them) **must** refuse a track as unsupported_format / unsupported_edit_list if the movie shows more than 2²⁴ (16,777,216) samples more than the track has. For pictures, this is 77 hours at 60 per second in repeated parts alone.
 
 ## 5. Writing
 
@@ -288,7 +288,7 @@ A change of a rule in §3 or §4 changes what the components return for the same
 
 ## Change History
 
-- v0.4 (2026-12-24): frame, black and the key frames of analyze read with the model (frame-extract-spec.md 0.3, black-spec.md 0.3, analyze-spec.md 0.5), so that no component has a reader of its own any more. New rule for components that go through all pictures (§4.4). Nothing changed for the other components
+- v0.4 (2026-12-24): frame, black and the key frames of analyze read with the model (frame-extract-spec.md 0.3, black-spec.md 0.3, analyze-spec.md 0.5), so that no component has a reader of its own any more. New rule for components that go through all samples shown (§4.4); remux, cut, extract and join refuse such edit lists as well, which could keep them busy without end. Nothing else changed for the other components
 - v0.3 (2026-12-24): `iTunSMPB` states which part of the media is the recording (§4.1-6). Until v0.2 it was not read: the sound of `.m4a` files that `afconvert` and fdkaac write began 2112 or 2048 samples (48 or 46 ms) late, and cut and join left an item in their output that described other samples. ffmpeg 9.1 therefore played 5,952 of 6,400 samples of a cut. An output of cut, join, or remux of a fragmented file states where AAC begins in the way that Apple's software requires (§5.3). Without that, this software leaves out the first 2112 samples of the recording
 - v0.2 correction (2026-12-23): decode and the audio sections of analyze read with the model now (audio-decode-spec.md, version 0.4). §12-1 names the three readers that remain. No rule changed
 - v0.2 (2026-12-23): probe reads with the model. Packets of compressed sound in old QuickTime files are samples of the model instead of an error (§3.3-8), but the writers refuse them (§5.1). If the sample entries of one track state different packets, the error is unsupported_format instead of unsupported_combination, which the registry defines for the container of an output. The times of a track without samples in its tables are not read (§3.3-1). Files with still images are unsupported_format (§3.1-3)

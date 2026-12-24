@@ -131,6 +131,7 @@ fn find_range(movie: &Movie, clock: Clock, length: i128, request: &Request) -> R
     let mut found = Found { start, end, sync_before: None, sync_after: None };
     if let Some(track) = movie.tracks.iter().position(|t| t.kind == "video") {
         let line = movie.timeline(track, clock);
+        line.check_repeats()?;
         start = nearby(&line, start);
         end = nearby(&line, end);
         let syncs = movie.tracks[track].samples.sync_points();

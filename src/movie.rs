@@ -3,6 +3,7 @@
 //! specification, §3 and §4. A file gives the same model whether its samples
 //! are described in the sample tables or in movie fragments.
 
+use crate::decimal::Dec;
 use crate::edit_list::{read_edit_list, Edit, NORMAL_RATE};
 use crate::gapless;
 use crate::input::{Input, Source};
@@ -578,22 +579,17 @@ impl Samples {
         Ok(())
     }
 
-    /// The number and decode time of the sample that is decoded at `time`, or
-    /// of the first or last one.
-    fn at(&self, time: i64) -> (usize, i64) {
-        let (mut index, mut at) = (0, self.start);
-        let mut last = (0, self.start);
+    /// The samples that last for some time.
+    fn stretches(&self) -> Vec<Stretch> {
+        let (mut stretches, mut first, mut time) = (Vec::new(), 0, self.start);
         for &(count, duration) in &self.duration.0 {
-            let (count, duration) = (count as i64, duration as i64);
-            if duration > 0 && time < at + count * duration {
-                let within = (time - at).max(0) / duration;
-                return (index + within as usize, at + within * duration);
+            if duration > 0 {
+                stretches.push(Stretch { first, time, count, duration });
             }
-            last = (index + count as usize - 1, at + (count - 1) * duration);
-            at += count * duration;
-            index += count as usize;
+            first += count as usize;
+            time += count as i64 * duration as i64;
         }
-        last
+        stretches
     }
 
     /// The ranges of consecutive sync samples.
@@ -1800,6 +1796,10 @@ pub struct Piece {
     pub media: i128,
 }
 
+/// How many samples more than the track has a movie can show, if a component
+/// has to go through all of them (§4.4).
+const REPEATED: usize = 1 << 24;
+
 /// When the movie shows a sample, in ticks.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Shown {
@@ -1809,10 +1809,20 @@ pub struct Shown {
     pub end: i128,
 }
 
+/// Consecutive samples with the same duration, which is not 0.
+struct Stretch {
+    /// The number of the first sample, and its decode time.
+    first: usize,
+    time: i64,
+    count: u32,
+    duration: u32,
+}
+
+/// The samples that the media shows for some time, in presentation order.
 enum Order {
     /// The samples are presented in decoding order, all with this offset.
-    Decoding(i64),
-    /// The composition times and numbers of all samples, sorted.
+    Decoding(i64, Vec<Stretch>),
+    /// The composition times and numbers of the samples, sorted.
     Sorted(Vec<(i64, u32)>),
 }
 
@@ -1839,12 +1849,18 @@ impl<'a> Timeline<'a> {
         clock: Clock,
     ) -> Timeline<'a> {
         let order = match samples.shift.runs() {
-            [] => Order::Decoding(0),
-            [(_, shift)] => Order::Decoding(*shift as i64),
+            [] => Order::Decoding(0, samples.stretches()),
+            [(_, shift)] => Order::Decoding(*shift as i64, samples.stretches()),
             _ => {
                 let mut times: Vec<(i64, u32)> =
                     samples.iter().enumerate().map(|(i, s)| (s.composition(), i as u32)).collect();
                 times.sort_unstable();
+                // Of samples with the same time, the last one replaces the
+                // others at once.
+                times.dedup_by(|next, kept| next.0 == kept.0 && {
+                    kept.1 = next.1;
+                    true
+                });
                 Order::Sorted(times)
             }
         };
@@ -1923,7 +1939,7 @@ impl<'a> Timeline<'a> {
             let shown = |s: &(usize, i128, i128)| s.1 < end && s.2 > piece.media && s.1 < s.2;
             match self.order {
                 // All samples between the first and the last one are shown.
-                Order::Decoding(_) => {
+                Order::Decoding(..) => {
                     self.from(piece.media).find(shown).into_iter().for_each(|s| add(s.0));
                     self.from(end).take_while(|s| s.1 < end).filter(shown).for_each(|s| add(s.0));
                 }
@@ -1937,25 +1953,56 @@ impl<'a> Timeline<'a> {
 
     /// The sample that is shown last.
     pub fn last(&self) -> Option<Shown> {
-        let piece = self.pieces.last()?;
-        let stop = piece.media + piece.end - piece.start;
-        let last = self.from(stop).take_while(|s| s.1 < stop).filter(|s| s.2 > piece.media && s.1 < s.2).last();
-        last.map(|(sample, from, _)| Shown { sample, start: piece.start + (from - piece.media).max(0), end: piece.end })
+        self.shown_by(i128::MAX)
+    }
+
+    /// The last sample that appears at `time` or earlier: the one that is shown
+    /// at `time`, or if the movie shows none then, the one that was shown last.
+    pub fn shown_by(&self, time: i128) -> Option<Shown> {
+        let piece = &self.pieces[..self.pieces.partition_point(|p| p.start <= time)].last()?;
+        let within = time.min(piece.end - 1) - piece.start;
+        self.shown_in(piece, piece.media + within).take_while(|s| s.start <= piece.start + within).last()
+    }
+
+    /// The sample that is shown when a user asks for the picture at `time`
+    /// seconds (frame specification, §4.3).
+    pub fn picture_at(&self, time: &Dec) -> Option<Shown> {
+        self.shown_by(time.last_tick(self.clock.rate)).or_else(|| self.shown().next())
     }
 
     /// The samples that the movie shows, in the order of the pieces. A sample
     /// is shown until the next one in presentation order appears.
     pub fn shown(&self) -> impl Iterator<Item = Shown> + '_ {
-        self.pieces.iter().flat_map(move |piece| {
-            self.from(piece.media)
-                .map(move |(sample, from, to)| Shown {
-                    sample,
-                    start: (piece.start + from - piece.media).max(piece.start),
-                    end: (piece.start + to - piece.media).min(piece.end),
-                })
-                .take_while(move |s| s.start < piece.end)
-                .filter(|s| s.start < s.end)
-        })
+        self.pieces.iter().flat_map(|piece| self.shown_in(piece, piece.media))
+    }
+
+    /// The samples that the movie shows in `piece`, from the media time `time`
+    /// on.
+    fn shown_in<'b>(&'b self, piece: &'b Piece, time: i128) -> impl Iterator<Item = Shown> + 'b {
+        self.from(time)
+            .map(|(sample, from, to)| Shown {
+                sample,
+                start: (piece.start + from - piece.media).max(piece.start),
+                end: (piece.start + to - piece.media).min(piece.end),
+            })
+            .take_while(|s| s.start < piece.end)
+            .filter(|s| s.start < s.end)
+    }
+
+    /// Refuse an edit list that repeats the media so often that nothing can go
+    /// through all samples that it shows (§4.4).
+    pub fn check_repeats(&self) -> R<()> {
+        match self.repeats_more_than(REPEATED) {
+            false => Ok(()),
+            true => Err(unsupported("unsupported_edit_list", "the edit list repeats the media too often")),
+        }
+    }
+
+    /// Whether the movie shows more than `most` samples more than there are.
+    fn repeats_more_than(&self, most: usize) -> bool {
+        let count = self.samples.count;
+        // A piece shows no sample twice.
+        self.pieces.len().saturating_mul(count) > count + most && self.shown().nth(count + most).is_some()
     }
 
     /// The samples from the one that is presented at the media time `time`
@@ -1969,12 +2016,17 @@ impl<'a> Timeline<'a> {
         // A unit earlier, since the time can be rounded.
         let units = (self.clock.units(time, self.timescale) - 1).clamp(i64::MIN as i128, i64::MAX as i128) as i64;
         match &self.order {
-            Order::Decoding(shift) => {
-                let (first, mut at) = self.samples.at(units.saturating_sub(*shift));
-                Box::new(self.samples.duration.from(first).enumerate().map(move |(i, duration)| {
-                    let from = at + shift;
-                    at += duration as i64;
-                    (first + i, ticks(from), ticks(from + duration as i64))
+            Order::Decoding(shift, stretches) => {
+                let time = units.saturating_sub(*shift);
+                let rest = &stretches[stretches.partition_point(|s| s.time <= time).saturating_sub(1)..];
+                let skip = |s: &Stretch| (time.saturating_sub(s.time) / s.duration as i64).clamp(0, s.count as i64 - 1);
+                let first = rest.first().map_or(0, skip);
+                Box::new(rest.iter().enumerate().flat_map(move |(n, s)| {
+                    let duration = s.duration as i64;
+                    (if n == 0 { first } else { 0 }..s.count as i64).map(move |i| {
+                        let from = s.time + i * duration + shift;
+                        (s.first + i as usize, ticks(from), ticks(from + duration))
+                    })
                 }))
             }
             Order::Sorted(times) => {

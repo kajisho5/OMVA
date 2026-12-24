@@ -208,6 +208,18 @@ fn uncompressed_sound_is_extracted_completely() {
     assert_eq!(played(&output, 0).into_iter().flat_map(|p| p.0).collect::<Vec<_>>(), data);
 }
 
+/// An edit list of a few kilobytes can ask for more samples than any program
+/// gets through.
+#[test]
+fn an_edit_list_that_repeats_the_media_without_end_is_refused() {
+    let all = video(4096).edits[0];
+    let input = TestFile::new(&progressive(&[TestTrack { edits: vec![all; 4100], ..video(4096) }]));
+    for (program, arguments) in [("remux", &[][..]), ("cut", &["--start", "1"])] {
+        let error = fail(program, &[&[input.path()], arguments].concat());
+        assert!(error.contains("\"unsupported_edit_list\""), "{error}");
+    }
+}
+
 #[test]
 fn a_broken_input_leaves_no_output() {
     let good = progressive(&[video(8), sound(12)]);

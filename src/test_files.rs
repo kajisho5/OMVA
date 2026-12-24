@@ -178,13 +178,15 @@ pub fn aac(config: [u8; 2], rate: u32) -> Vec<u8> {
 }
 
 pub fn video(count: usize) -> TestTrack {
+    // How long the movie shows a picture, in units of its own timescale.
+    let duration = 512 * 48000 / 15360;
     TestTrack {
         handler: b"vide",
         entries: vec![avc1(&SPS, &PPS)],
         second_from: usize::MAX,
         timescale: 15360,
         samples: pictures(count),
-        edits: vec![(count as u32 * 512 * 48000 / 15360, 1024, NORMAL)],
+        edits: vec![(count as u32 * duration, 1024, NORMAL)],
         more: Vec::new(),
         units: Vec::new(),
         mark: 1,
