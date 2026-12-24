@@ -477,17 +477,30 @@ impl Samples {
         self.range(0..self.count)
     }
 
-    /// The samples `range`, in decoding order.
-    pub fn range(&self, range: Range<usize>) -> Iter<'_> {
+    /// Where the samples `range` lie in the file.
+    pub fn places(&self, range: Range<usize>) -> Places<'_> {
         let from = range.start;
         let chunk = self.chunks.partition_point(|c| c.first <= from).saturating_sub(1);
         let chunks = &self.chunks[chunk.min(self.chunks.len())..];
-        Iter {
+        Places {
             index: from,
-            end: range.end.min(self.count),
+            end: range.end.min(self.count).max(from),
             offset: chunks.first().map_or(0, |c| c.offset + self.bytes(c.first..from)),
-            time: self.time(from),
             size: self.size.from(from),
+            chunks,
+        }
+    }
+
+    /// The samples `range`, in decoding order.
+    pub fn range(&self, range: Range<usize>) -> Iter<'_> {
+        let from = range.start;
+        let Places { index, end, offset, size, chunks } = self.places(range);
+        Iter {
+            index,
+            end,
+            offset,
+            time: self.time(from),
+            size,
             duration: self.duration.from(from),
             shift: self.shift.from(from),
             sync: self.sync.from(from),
@@ -617,6 +630,62 @@ impl SyncPoints {
 
     pub fn contains(&self, index: usize) -> bool {
         self.before(index) == Some(index)
+    }
+}
+
+/// Samples of a track that lie next to each other in the file.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Row {
+    pub offset: u64,
+    pub count: usize,
+    pub bytes: u64,
+}
+
+/// Where consecutive samples of a track lie in the file.
+#[derive(Clone)]
+pub struct Places<'a> {
+    index: usize,
+    end: usize,
+    offset: u64,
+    size: Values<'a, u32>,
+    chunks: &'a [Chunk],
+}
+
+impl<'a> Places<'a> {
+    /// The sizes of the samples that follow.
+    pub fn sizes(&self) -> Values<'a, u32> {
+        self.size.clone()
+    }
+
+    /// The next samples that lie next to each other, at most `most` with
+    /// together at most `limit` bytes, but at least one. Samples without bytes
+    /// always fit. `None` at the end.
+    pub fn next_row(&mut self, limit: u64, most: usize) -> Option<Row> {
+        let end = self.index + most.min(self.end - self.index);
+        let mut row = Row { offset: self.offset, count: 0, bytes: 0 };
+        while self.index < end {
+            let next = self.chunks.get(1);
+            if let Some(next) = next.filter(|c| c.first <= self.index) {
+                self.offset = next.offset;
+                self.chunks = &self.chunks[1..];
+                continue;
+            }
+            if row.count == 0 {
+                row.offset = self.offset;
+            }
+            let (_, size) = self.size.run()?;
+            let is_full = size > 0 && row.bytes + size as u64 > limit;
+            if row.count > 0 && (self.offset != row.offset + row.bytes || is_full) {
+                break;
+            }
+            let chunk_end = next.map_or(end, |c| c.first.min(end));
+            let (count, bytes) = self.size.take_within(limit - row.bytes.min(limit), chunk_end - self.index);
+            self.index += count;
+            self.offset += bytes;
+            row.count += count;
+            row.bytes += bytes;
+        }
+        Some(row).filter(|row| row.count > 0)
     }
 }
 

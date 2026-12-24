@@ -6,7 +6,7 @@
 | Version | 0.6-draft (2026-12-25) |
 | Status | **Draft, unpublished**. The first implementation specification for "material map," a cross-cutting component that does not belong to any tier of overall design v0.3 §4 |
 | Reference implementation | analyze v1 of kajisho5/OMVA (Rust, zero external crates). The description in this specification is based on the design decisions at the time of drafting and the actual behavior of each referenced component specification (probe 0.4 / decode 0.5 / silence 0.3 / loudness 0.6) |
-| Primary standards and referenced specifications | ISO/IEC 14496-12 (ISO BMFF; structure of chpl), movie model specification v0.5 (key frames, and when the movie shows them), probe contract specification (definition of basic information), silence component specification (definition of silence intervals), loudness component specification (definition of loudness measurement), decode contract specification (which samples of AAC-LC / MP3 a file plays, and their quantization) |
+| Primary standards and referenced specifications | ISO/IEC 14496-12 (ISO BMFF; structure of chpl), movie model specification v0.6 (key frames, and when the movie shows them), probe contract specification (definition of basic information), silence component specification (definition of silence intervals), loudness component specification (definition of loudness measurement), decode contract specification (which samples of AAC-LC / MP3 a file plays, and their quantization) |
 
 ## 1. Positioning of this specification
 

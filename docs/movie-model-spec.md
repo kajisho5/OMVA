@@ -1,4 +1,4 @@
-# OMVA Movie Model and Stream-Copy Writer Specification v0.5 Draft
+# OMVA Movie Model and Stream-Copy Writer Specification v0.6 Draft
 
 Created 2026-12-23. This document states what the components share when they read an MP4/MOV file (the movie model, §3 and §4) and what remux, cut, extract and join share when they write one without re-encoding (§5 to §8). What each of these components does with the model is stated in its own specification: stage2-spec.md for remux, cut-extract-join-spec.md for cut, extract and join, probe-spec.md for probe, audio-decode-spec.md for decode, frame-extract-spec.md for frame, black-spec.md for black, analyze-spec.md for analyze. Error codes are those of the OMVA Error Taxonomy Registry 0.8.
 
@@ -214,7 +214,7 @@ Per track:
 |---|---|
 | `codec_type`, `codec_name`, and `width`, `height` or `sample_rate`, `channels` | Those of the input |
 | `samples` or `sample_count` | The number of samples that were to be copied |
-| `payload_digest` | The digest of the bytes of all samples (each with its size in front), read from the written file at the positions that its tables state, equals the digest of the bytes read from the input |
+| `payload_digest` | The digest of the bytes of all samples, one after the other, read from the written file at the positions that its tables state, equals the digest of the bytes read from the input. `sample_table` compares the sizes, so that together the two checks compare every sample |
 | `sample_table` | Every sample has the size, duration, composition offset, sync flag, sample entry, `sdtp` byte and sample groups of its original, with the exceptions of §5.2-2. New groups of the type `roll` (§5.4) apply to all samples. A `cslg` that is written anew states the range of the offsets and times of these samples |
 | `presentation` | Every sample is played at the time at which the input plays it, shifted as the component's specification states. The input side is computed from the edit lists of the inputs, the output side from the edit list of the written file. If the last edit ends exactly when a last picture without a duration appears, the check fails, since readers differ there (§5.3). In the verbatim case the two edit lists are the same; otherwise all edits have the speed 1.0 and begin within the media, and there is an edit list where §5.3 requires one |
 | `duration` | The time for which the track is to play media, within 0.05 seconds |
@@ -306,6 +306,7 @@ A change of a rule in §3 or §4 changes what the components return for the same
 
 ## Change History
 
+- v0.6 (2026-12-25): The digest of the samples no longer contains their sizes, which `sample_table` compares anyway (§6). Samples that lie next to each other can therefore be read, copied and compared at once. For uncompressed sound, which has a sample per audio frame, cut needs about a thirteenth of the time. The files written are the same, the digests in the report are others
 - v0.5 (2026-12-25): The check that the output does not exist and the naming are one operation (§5.6). Until now they were two, so that several programs that finished the same output at the same time could all report success although only the file of the last one was there. With four programs at a time this happened in 3 of 300 rounds in memory and in 91 of 300 on a volume with exFAT, and now in none
 - v0.4 (2026-12-24): frame, black and the key frames of analyze read with the model (frame-extract-spec.md 0.3, black-spec.md 0.3, analyze-spec.md 0.5), so that no component has a reader of its own any more. New rule for components that go through all samples shown (§4.4); remux, cut, extract and join refuse such edit lists as well, which could keep them busy without end. New rule for a last picture without a duration (§4.1, §5.3): until now the model did not contain it, so that cut and join lost it without a word. The exit verification no longer refuses correct outputs of files whose edit list has several parts (§6)
 - v0.3 (2026-12-24): `iTunSMPB` states which part of the media is the recording (§4.1-6). Until v0.2 it was not read: the sound of `.m4a` files that `afconvert` and fdkaac write began 2112 or 2048 samples (48 or 46 ms) late, and cut and join left an item in their output that described other samples. ffmpeg 9.1 therefore played 5,952 of 6,400 samples of a cut. An output of cut, join, or remux of a fragmented file states where AAC begins in the way that Apple's software requires (§5.3). Without that, this software leaves out the first 2112 samples of the recording

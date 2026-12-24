@@ -709,6 +709,54 @@ fn sync_points_and_batches() {
     assert_eq!(batches[0].bytes, 41 + 42);
 }
 
+/// Samples of random sizes in chunks, some of which follow the preceding one
+/// without a gap.
+fn scattered(random: &mut Random) -> Samples {
+    let (mut samples, mut offset) = (Samples::default(), 0);
+    for _ in 0..random.below(8) {
+        offset += random.one_of(&[0, 0, 5]);
+        samples.chunks.push(Chunk { offset, first: samples.count, entry: 0 });
+        for _ in 0..1 + random.below(4) {
+            let (count, size) = (1 + random.below(3) as u32, random.one_of(&[0, 1, 4, 4, 30]));
+            samples.size.push(count, size);
+            samples.count += count as usize;
+            offset += count as u64 * size as u64;
+        }
+    }
+    let count = samples.count as u32;
+    samples.duration.push(count, 1);
+    samples.shift.push(count, 0);
+    samples.sync.push(count, true);
+    samples.depends.push(count, 0);
+    samples
+}
+
+#[test]
+fn samples_next_to_each_other_are_taken_at_once() {
+    let mut random = Random(7);
+    for _ in 0..20_000 {
+        let samples = scattered(&mut random);
+        let from = random.below(samples.count as u64 + 1) as usize;
+        let range = from..from + random.below((samples.count - from) as u64 + 1) as usize;
+        let (limit, most) = (random.one_of(&[1, 4, 9, 40, 1000]), random.one_of(&[1, 2, 5, 1000]));
+        let (mut places, mut rest) = (samples.places(range.clone()), samples.range(range).peekable());
+        // One sample after the other.
+        while let Some(first) = rest.next() {
+            let mut row = Row { offset: first.offset, count: 1, bytes: first.size as u64 };
+            let fits = |row: &Row, s: &Sample| {
+                let fits = s.size == 0 || row.bytes + s.size as u64 <= limit;
+                row.count < most && s.offset == row.offset + row.bytes && fits
+            };
+            while let Some(next) = rest.next_if(|s| fits(&row, s)) {
+                row = Row { count: row.count + 1, bytes: row.bytes + next.size as u64, ..row };
+            }
+            assert!(places.sizes().next() == Some(first.size));
+            assert_eq!(places.next_row(limit, most), Some(row));
+        }
+        assert_eq!(places.next_row(limit, most), None);
+    }
+}
+
 #[test]
 fn clocks_count_all_timescales_exactly() {
     let clock = Clock::new([44100, 15360, 1000]);

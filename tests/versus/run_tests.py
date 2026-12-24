@@ -66,7 +66,6 @@ UNANSWERED = {
 # comparison, so the limits come from the computers of the CI.
 SLOW_PICTURES = "the H.264 decoder reads and transforms the coefficients one by one, and checks its arithmetic for overflows"
 SLOWER = {
-    ("cut", "8 min out of 10 min of uncompressed sound"): (8, "every sample is copied and checked on its own, 48000 a second"),
     ("decode", "5 min of AAC"): (6, "60 percent of the work goes into a transform for which there are faster ways; the output is read back and compared"),
     ("decode", "5 min of MP3"): (3.2, "the decoder has no vector instructions of its own; the output is read back and compared"),
     ("black", "1 min of 1080p"): (3.5, SLOW_PICTURES),
