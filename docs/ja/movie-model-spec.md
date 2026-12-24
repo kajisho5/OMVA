@@ -2,7 +2,7 @@
 
 2026-12-23 作成。MP4/MOV を読むときに各部品が共有する内容（ムービーモデル。§3・§4）と、remux・cut・extract・join が再エンコードなしで MP4/MOV を書くときに共有する内容（§5〜§8）を定める。各部品がこのモデルを使って何をするかは、それぞれの仕様に書く。remux は stage2-spec.md、cut・extract・join は cut-extract-join-spec.md、probe は probe-spec.md、decode は audio-decode-spec.md である。エラーコードは OMVA エラー分類レジストリ 0.5 に従う。
 
-状態: ドラフト。参照実装は `src/movie.rs`（モデル）、`src/mux/`（書き出しと出口検証）、`src/writer.rs`（書き出す4部品に共通の処理）である。このバージョンで使うのは、remux・cut・extract・join・probe・decode と、analyze の info セクションと音声のセクションである。この2つのセクションは、probe の結果と decode のデコーダの結果をそのまま使う。frame・black と、analyze のそれ以外の部分は、まだ独自の読み取り処理を持つ（§12-1）。
+状態: ドラフト。参照実装は `src/movie.rs`（モデル）、`src/gapless.rs`（`iTunSMPB`）、`src/mux/`（書き出しと出口検証）、`src/writer.rs`（書き出す4部品に共通の処理）である。このバージョンで使うのは、remux・cut・extract・join・probe・decode と、analyze の info セクションと音声のセクションである。この2つのセクションは、probe の結果と decode のデコーダの結果をそのまま使う。frame・black と、analyze のそれ以外の部分は、まだ独自の読み取り処理を持つ（§12-1）。
 
 ## 1. この仕様がある理由
 
@@ -36,7 +36,7 @@
 | 長さ 0 の編集 | （挙動）フラグメント化されたファイルでは、試したすべての読み取り実装で、メディアの終わりまで続く。それ以外のファイルでは、GStreamer と MediaInfo が同じ動作をし、ffmpeg 9.1 は何も再生しない |
 | 古い QuickTime ファイルの音声で、サンプルのサイズが 1 の場合 | （挙動）ffmpeg・GStreamer・MediaInfo は、サイズをサンプルエントリから求める。バージョン 1 のフィールドは、Apple の [Sound sample description (version 1)](https://developer.apple.com/documentation/quicktime-file-format/sound_sample_description_version_1) による |
 | テーブルにサンプルのないトラックで、テーブルに書かれた時刻 | （挙動）ffmpeg 9.1 は、MOV ファイルのフラグメントに PCM を入れるときにこれを書く。空の `stsz` と並んで、20480 サンプルの `stts` がある。ffmpeg・GPAC・GStreamer・MediaInfo は、このファイルを読む |
-| 種別 `roll` のサンプルグループがないトラックで、AAC のどこが収録した音か | Apple の [Using track structures to represent encode delay explicitly](https://developer.apple.com/documentation/quicktime-file-format/using_track_structures_to_represent_encode_delay_explictly) と [Historical solution: implicit encoder delay](https://developer.apple.com/documentation/quicktime-file-format/historical_solution_implicit_encoder_delay)。編集リストとこのサンプルグループの両方があって、初めて完全な記述になる。サンプルグループがなければ、編集リストはエンコーダの遅延の先頭から始まり、遅延の長さは 2112 サンプルとみなす |
+| 種別 `roll` のサンプルグループがないトラックで、AAC のどこが収録した音か | Apple の [Using track structures to represent encode delay explicitly](https://developer.apple.com/documentation/quicktime-file-format/using_track_structures_to_represent_encode_delay_explictly) と [Historical solution: implicit encoder delay](https://developer.apple.com/documentation/quicktime-file-format/historical_solution_implicit_encoder_delay)。編集リストとこのサンプルグループの両方があって、初めて完全な記述になる。サンプルグループがなければ、編集リストはエンコーダの遅延の先頭から始まり、遅延の長さは 2112 サンプルとみなす。macOS 26.7.3 の AVFoundation は、MP4 でも MOV でもこのとおりに動く。サンプルグループがあれば編集リストのとおりに再生し、なければ音声が 2112 サンプル後ろから始まる |
 | `iTunSMPB` の意味 | （挙動）公開された仕様は見つかっていない。macOS 26.7.3 の `afconvert` は、`.m4a` ファイルに、編集リストなしでこれを書く。同じ OS のフレームワークは、これを使って再生する。AAC-LC・HE-AAC・AAC-LD・AAC-ELD・Apple Lossless のどれでも、値の単位はメディアのタイムスケールであり、合計はメディアの長さと同じになる。fdkaac 1.0.0 のファイルでも同じである |
 
 ## 3. ファイルの読み取り
@@ -265,7 +265,7 @@ OMVA エラー分類レジストリ 0.5 から参照するコード: `file_not_f
 4. **拒否。** §3 と §5.1 の拒否ごとに、それを起こすファイルを使う
 5. **長い収録。** ムービーのタイムスケールと長さの積が32ビットに収まらないファイルと、4 GiB を超える出力
 6. **壊れたファイル。** メディアデータ以外を無作為に壊したファイルは、定められたエラーになるか、検証を通る出力になら**なければならない**。異常終了、停止、テーブルの大きさを超えるメモリの使用が起きてはならない。このバージョンでは500万個を超えるファイルで確かめた
-7. **Apple のソフトウェア。** macOS の `afconvert` が書いたファイルと、それを使った各部品の出力は、AVFoundation でも decode でも、最初のサンプルから最後のサンプルまで同じに再生され**なければならない**。§4.1-6 と §5.3 の各場合を含める
+7. **Apple のソフトウェア。** macOS の `afconvert` が書いたファイルと、それを使った各部品の出力は、AVFoundation でも decode でも、最初のサンプルから最後のサンプルまで同じに再生され**なければならない**。§4.1-6 と §5.3 の各場合を含める。ffmpeg のファイルから作った出力では、音声の長さと位置が両者で同じで**なければならない**
 
 2〜5 は、ライブラリの単体テストと `tests/writers.rs` である。ほかのプログラムを必要とせず、`cargo test` で動く。7 は `tests/apple/run_tests.py` で、macOS でだけ動く。
 
@@ -280,7 +280,7 @@ OMVA エラー分類レジストリ 0.5 から参照するコード: `file_not_f
 3. **規格の本文。** 「（挙動）」と付けた規則と引用は、ISO/IEC 14496-12 の本文と照合する必要がある
 4. **フラグメントのサンプルグループ。** トラックフラグメントが独自の `sgpd` を持つ場合、そのトラックのサンプルグループは引き継がず、レポートに書く
 5. **QuickTime の入力は QuickTime のままになる。** MOV ファイルを remux すると、名前が `.mp4` で終わっていても、ブランドが `qt  ` で、QuickTime のサンプルエントリを持つファイルになる。ffmpeg は、エントリを MP4 のものに書き換える。MP4 だけを受け入れるプレーヤーは、OMVA の出力を拒否することがある
-6. **どこにも書かれていないエンコーダのサンプル。** AAC のトラックに編集リストも `iTunSMPB` もない場合、Apple のソフトウェアは 2112 サンプルを落とす。OMVA はそれも再生する。前に足すサンプルの数はエンコーダによって違い（ffmpeg は 1024、fdkaac は 2048）、どのエンコーダだったかはファイルに書かれていないためである。decode は、ファイルが何も示していないことを報告する（`trim_source`）。数を選ぶオプションを設けるかは決めていない
+6. **どこにも書かれていないエンコーダのサンプル。** AAC のトラックに編集リストも `iTunSMPB` もない場合、Apple のソフトウェアは 2112 サンプルを落とす。OMVA はそれも再生する。前に足すサンプルの数はエンコーダによって違い（ffmpeg は 1024、fdkaac は 2048）、どのエンコーダだったかはファイルに書かれていないためである。decode は、ファイルが何も示していないことを報告する（`trim_source`）。数を選ぶオプションを設けるかは決めていない。編集リストだけがあって、サンプルグループがない場合も似ている。Apple のソフトウェアは、編集リストが示すより 2112 サンプル多く落とす。OMVA と ffmpeg は編集リストに従う。ffmpeg 9.1 は、フラグメント化されたファイルをこのように書く。そのため、Apple のソフトウェアでは 44.1 kHz の音声が 48 ミリ秒早く再生される。remux の出力では正しい位置になる（§5.3）
 
 ## 変更履歴
 

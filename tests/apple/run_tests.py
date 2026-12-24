@@ -184,9 +184,10 @@ def encoder():
         for form, extension, source in (("m4af", "m4a", "itunsmpb"), ("mp4f", "mp4", "edit_list")):
             run("afconvert", "-f", form, "-d", "aac", "-b", str(1000 * bits), "noisy.wav", f"noisy.{extension}")
             sound = Sound(f"noisy.{extension}")
+            # With few bits, Apple's encoder lowers the sample rate.
             check(f"{rate} Hz, {channels} channels, {bits} kbit/s, {extension}",
-                  sound.lengths() == [2 * rate] * 2 and sound.distance() <= 1 and sound.report["trim_source"] == source,
-                  f"{sound.lengths()} samples, {sound.distance():.2f} steps apart, {sound.report['trim_source']}")
+                  sound.lengths() == [2 * sound.rate] * 2 and sound.distance() <= 1 and sound.report["trim_source"] == source,
+                  f"{sound.lengths()} samples at {sound.rate} Hz, {sound.distance():.2f} steps apart, {sound.report['trim_source']}")
 
 
 def statements():
@@ -254,80 +255,6 @@ def other_encoders(folder):
               f"{sound.lengths()} samples, {lag} samples apart")
 
 
-def notes(folder):
-    """What Apple's software does in cases for which nothing is required yet."""
-    def note(name, f):
-        try:
-            print("note", name, f(), flush=True)
-        except Exception as e:
-            print("note", name, type(e).__name__, str(e)[:500], flush=True)
-
-    def by_file_api(path):
-        run("afconvert", "-f", "WAVE", "-d", "LEI16", path, "api.wav")
-        with wave.open("api.wav") as w:
-            samples = array.array("h", w.readframes(w.getnframes()))
-            return len(samples) // w.getnchannels(), clicks(samples, w.getnchannels())
-
-    def write(component, *arguments):
-        run(f"{PROGRAMS}/{component}", *arguments, "--output", "n.m4a", "--overwrite")
-        return by_file_api("n.m4a")
-
-    for source in ("known.m4a", "known.mp4"):
-        note(f"afconvert, {source}", lambda: by_file_api(source))
-        note(f"afconvert, extract of {source}", lambda: write("extract", source))
-        note(f"afconvert, middle of {source}", lambda: write("cut", source, "--start", "0.2", "--end", "0.9"))
-        note(f"afconvert, join of {source}", lambda: write("join", source, source, source))
-    for data in ("aac ", "aach", "aacp", "aacl", "aace", "alac"):
-        def boxes_of(form):
-            run("afconvert", "-f", form, "-d", data, "known.wav", "other.m4a")
-            with open("other.m4a", "rb") as f:
-                track = find(tree(f.read()), b"moov", b"trak")
-            table = find(track[2], b"mdia", b"minf", b"stbl")
-            found = [(typ.decode(), content.hex()[:80]) for typ, content, _ in track[2] + table[2] + find(track[2], b"mdia")[2]
-                     if typ in (b"edts", b"sgpd", b"sbgp", b"stts", b"mdhd")]
-            return found, Sound("other.m4a").lengths() if data in ("aac ",) else None
-        note(f"{data} in mp4f", lambda: boxes_of("mp4f"))
-        note(f"{data} in m4af", lambda: boxes_of("m4af"))
-
-    def onset(samples, channels):
-        left = samples[::channels]
-        first = next(i for i, value in enumerate(left) if abs(value) > 600)
-        pause = next(i for i in range(first + 44100, len(left), 16) if max(map(abs, left[i:i + 800])) < 60)
-        return len(left), first, pause
-
-    def movie(source, keep_edits, keep_groups, item):
-        with open(os.path.join(folder, source), "rb") as f:
-            boxes = tree(f.read())
-        with open("known.m4a", "rb") as f:
-            udta = find(tree(f.read()), b"moov", b"udta")
-        track = next(b for b in find(boxes, b"moov")[2] if b[0] == b"trak" and b"soun" in built([b]))
-        table = find(track[2], b"mdia", b"minf", b"stbl")
-        if not keep_edits:
-            track[2] = [b for b in track[2] if b[0] != b"edts"]
-        if not keep_groups:
-            table[2] = [b for b in table[2] if b[0] not in (b"sgpd", b"sbgp")]
-        units = struct.unpack(">I", find(track[2], b"mdia", b"mdhd")[1][16:20])[0]
-        if item:
-            inner = find([udta], b"udta", b"meta", b"ilst", b"----")
-            text = b" 00000000 %08X %08X %016X" % (1024, 0, units - 1024) + b" 00000000" * 8
-            inner[1] = inner[1][:-len(text)] + text
-            find(boxes, b"moov")[2] = [b for b in find(boxes, b"moov")[2] if b[0] != b"udta"] + [udta]
-        name = "movie" + os.path.splitext(source)[1]
-        with open(name, "wb") as f:
-            f.write(built(boxes))
-        s = Sound(name)
-        return units, s.report["start_time"], s.report["trim_source"], [onset(x, s.channels) for x in (s.omva, s.apple)]
-
-    if folder:
-        for source in ("av.mp4", "av.mov"):
-            for edits in (True, False):
-                for groups in (True, False):
-                    for item in (False, True):
-                        note(f"{source}, edit list {edits}, groups {groups}, item {item}", lambda: movie(source, edits, groups, item))
-        for source in ("av.mp4", "av.mov", "fragments.mp4", "mono.m4a"):
-            note(f"{source} as it is", lambda: Sound(os.path.join(folder, source)).lengths())
-
-
 def main():
     write_wav("known.wav", signal(), 44100, 2)
     run("afconvert", "-f", "m4af", "-d", "aac", "-b", "128000", "known.wav", "known.m4a")
@@ -337,7 +264,6 @@ def main():
     writers()
     if len(sys.argv) > 2:
         other_encoders(FOLDER)
-    notes(FOLDER)
     print(f"{len(failures)} failures")
     return 1 if failures else 0
 
