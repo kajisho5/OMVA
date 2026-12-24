@@ -111,6 +111,7 @@ If processing fails partway through, the output of that run must not appear at t
   - If the declared length exceeds the range of avcC, it is corrupt_file / truncated
   - If there are 0 SPS entries, it is corrupt_file / missing_required_box
 - The extracted { sps, pps, nal_length_size } is passed to the backend as the config in backend contract specification §7.1
+- Parameter sets in the samples that are passed to the backend (§4.4) apply as well, from their place in decoding order on (backend contract specification §7.5). Files that ffmpeg joins from several recordings have one configuration record, and the parameter sets of each recording in its IDR pictures
 
 ## 4. Selecting the Picture
 
@@ -309,6 +310,7 @@ Conformance is judged by whether each provision can be tested according to the f
 - **Batch Extraction of Multiple Times**: This version extracts only a single frame per invocation. A format for processing multiple times within a single process (including arraying the report) will be considered together with the design of the planning layer
 - **Addition of Output Formats**: Formats other than PNG (e.g., JPEG) presuppose an encoding backend contract, and are therefore out of scope for this specification and deferred to a future version
 - **Starting at Other Pictures than IDR Pictures**: Some encoders write an IDR picture only at the beginning of a file and other I pictures after it (open GOP). frame then decodes everything from the beginning on, whereas ffmpeg starts at the nearest sync sample of the file. To be resolved together with the open issue of the backend contract specification on non-IDR I pictures (§14 there)
+- **Parameter Sets in Front of the Samples to Be Decoded**: If an IDR picture relies on parameter sets that stand in an earlier sample, and neither in the configuration record nor in its own sample, frame decodes with the wrong ones, as a player does after a jump to this picture. The picture can then be wrong without an error. For the sample entry `avc1`, ISO/IEC 14496-15 puts all parameter sets into the configuration record (from memory, not verified against its text), so that such a file is damaged. To recognize it, all samples in front of the picture would have to be read
 - **Decoding on One Thread**: The pictures in front of the selected one are decoded one after another, because each of them can refer to the one before it
 - **Pictures at Another Speed**: The movie model states how long a part at another speed lasts, but not when each of its pictures appears. Such tracks are refused (§3.2). No file with one was available
 - **Finalization of the Component Name `frame`**: The component name will be finalized together with the finalization of the official OMVA name (an open question in Overall Design §10)
