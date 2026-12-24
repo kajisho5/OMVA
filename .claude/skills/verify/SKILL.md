@@ -13,7 +13,7 @@ The worst failure here is wrong output that reports success. A green `cargo test
    python3 .claude/skills/verify/check.py black cut
    ```
 
-   It builds the release binaries, gets the ffmpeg version that CI uses, writes the media that is not in the repository, and runs `tests/<component>/run_tests.py`. The first run takes about two minutes, a later one a minute at most. With the ffmpeg of the system (6.1) `probe`, `frame` and `h264` fail for reasons that are not ours, so don't run the scripts without it.
+   It builds the release binaries, gets the ffmpeg version that CI uses, writes the media that is not in the repository, and runs `tests/<component>/run_tests.py`. The first run takes about two minutes, a later one of everything about one. With the ffmpeg of the system (6.1) `probe`, `frame` and `h264` fail for reasons that are not ours, so don't run the scripts without it.
 
    Code that several components share (readers, `src/mux`, `src/sound.rs`, the H.264 backend) touches all of them.
 
@@ -30,6 +30,8 @@ The worst failure here is wrong output that reports success. A green `cargo test
 
    A change that makes a component slower needs a reason in the pull request.
 
-4. **Say what you ran and what it showed**, with both times and the number of cores. If something did not build or run, give the error. "It matched" is not enough to call a component done (docs/handover.md §6).
+4. **Have the diff reviewed before it goes to main**: `/code-review medium`, once. Fix what it marks Important. No other reviewer reads the pull requests: the review bot skips this repository.
+
+5. **Say what you ran and what it showed**, with both times and the number of cores. If something did not build or run, give the error. "It matched" is not enough to call a component done (docs/handover.md §6).
 
 CI repeats the build on macOS and Windows and compares the bytes there, so leave that part to it.
