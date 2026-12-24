@@ -20,7 +20,7 @@ import sys
 import tempfile
 import wave
 
-ROOT = "/home/hatch/workspace/probe-tool"
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 SIL = os.path.join(ROOT, "target/release/silence")
 SAMPLES = os.path.join(ROOT, "tests/samples")
 FAILURES = []

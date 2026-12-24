@@ -1,2 +1,0 @@
-file '/home/hatch/workspace/probe-tool/tests/join/seg-a.mp4'
-file '/home/hatch/workspace/probe-tool/tests/join/seg-b.mp4'
