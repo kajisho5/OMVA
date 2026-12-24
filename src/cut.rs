@@ -22,16 +22,23 @@ fn main() {
             "--start",
             "--end",
             "--duration",
+            "--lead-in",
         ],
-        arguments: "[--format json|xml|csv] [--faststart | --no-faststart] [--overwrite] <input> --output <path> \
-                    --start <seconds> [--end <seconds> | --duration <seconds>]",
+        arguments: "[--format json|xml|csv] [--faststart | --no-faststart] [--overwrite] [--lead-in hide|show] \
+                    <input> --output <path> --start <seconds> [--end <seconds> | --duration <seconds>]",
         several_inputs: false,
         request: |options| {
             let seconds = |value: &str| value.parse().ok().filter(|&s: &f64| s.is_finite() && s >= 0.0);
+            let shows = |value: &str| match value {
+                "hide" => Some(false),
+                "show" => Some(true),
+                _ => None,
+            };
             let request = Request {
                 start: options.value("--start", seconds)??,
                 end: options.value("--end", seconds)?,
                 duration: options.value("--duration", seconds)?,
+                shows_lead_in: options.value("--lead-in", shows)?.unwrap_or(false),
             };
             (request.end.is_none() || request.duration.is_none()).then_some(request)
         },
@@ -44,19 +51,20 @@ struct Request {
     start: f64,
     end: Option<f64>,
     duration: Option<f64>,
+    /// Whether the pictures that only the decoder needs are played.
+    shows_lead_in: bool,
 }
 
 impl Request {
-    /// An error about the range. `track` is the track it is about.
-    fn refuse(&self, code: &str, message: String, length: f64, track: Option<usize>) -> PErr {
-        let track = track.map_or(String::new(), |track| format!("\"track\":{track},"));
+    /// An error about the range.
+    fn refuse(&self, code: &str, message: String, length: f64) -> PErr {
         let end = match (self.end, self.duration) {
             (_, Some(duration)) => format!("\"requested_duration\":{duration}"),
             (Some(end), _) => format!("\"requested_end\":{end}"),
             _ => "\"requested_end\":null".to_string(),
         };
         let details = format!(
-            "{{{track}\"requested_start\":{},{end},\"input_duration\":{length},\"valid_start\":0,\"valid_end\":{length}}}",
+            "{{\"requested_start\":{},{end},\"input_duration\":{length},\"valid_start\":0,\"valid_end\":{length}}}",
             self.start
         );
         PErr::with_details("invalid_argument", code, message, details)
@@ -72,17 +80,21 @@ fn run(options: &Options, request: &Request) -> R<Report> {
     let range = find_range(movie, clock, length, request)?;
 
     let part = |track: usize| {
-        let samples = select(movie, track, clock, &range)?.ok_or_else(|| {
-            let message = format!("track {track} has zero selected samples");
-            request.refuse("range_out_of_bounds", message, clock.seconds(length), Some(track))
-        })?;
+        let samples = select(movie, track, clock, &range)?;
         let Found { start, end, closed, .. } = range;
         Ok(vec![Part { input: 0, track, samples, from: start, to: end, at: 0, hold: false, closed }])
     };
+    let tracks: Vec<Vec<Part>> = (0..movie.tracks.len()).map(part).collect::<R<_>>()?;
+    if tracks.iter().flatten().all(|part| part.samples.is_empty()) {
+        let message = "no track plays anything in this range".to_string();
+        return Err(request.refuse("range_out_of_bounds", message, clock.seconds(length)));
+    }
+    let unplayed: Vec<[i128; 2]> = tracks.iter().flatten().filter_map(|part| unplayed(movie, clock, part)).collect();
+    let [before, after] = [0, 1].map(|side| unplayed.iter().map(|time| time[side]).max().unwrap_or(0));
     let plan = Plan {
         inputs: &inputs,
         clock,
-        tracks: (0..movie.tracks.len()).map(part).collect::<R<_>>()?,
+        tracks,
         whole: false,
         sound: false,
         faststart: options.faststart,
@@ -102,6 +114,8 @@ fn run(options: &Options, request: &Request) -> R<Report> {
             ("actual_duration", seconds(range.end - range.start).into()),
             ("keyframe_before", range.sync_before.map(seconds).into()),
             ("keyframe_after", range.sync_after.map(seconds).into()),
+            ("hidden_before", seconds(before).into()),
+            ("hidden_after", seconds(after).into()),
         ],
         row_per_field: true,
     };
@@ -113,6 +127,9 @@ const NANOSECONDS: u32 = 1_000_000_000;
 
 /// The range that is cut, in ticks.
 struct Found {
+    /// The output contains the input from here on, and plays it from `start`
+    /// on. Decoding can begin only at a sync picture.
+    lead: i128,
     start: i128,
     end: i128,
     /// Whether a picture that appears at its end is part of it.
@@ -125,7 +142,7 @@ struct Found {
 /// The range that is cut for `request` from a movie that is `length` ticks
 /// long. The first video track decides.
 fn find_range(movie: &Movie, clock: Clock, length: i128, request: &Request) -> R<Found> {
-    let refuse = |code: &str, message: &str| Err(request.refuse(code, message.to_string(), clock.seconds(length), None));
+    let refuse = |code: &str, message: &str| Err(request.refuse(code, message.to_string(), clock.seconds(length)));
     // The clock of the file can be much coarser than the half microsecond that
     // decides which picture is meant. If a clock that counts nanoseconds as
     // well would be too fast, that of the file has shorter ticks than those.
@@ -139,7 +156,7 @@ fn find_range(movie: &Movie, clock: Clock, length: i128, request: &Request) -> R
         (_, Some(duration)) => start + fine.from_seconds(duration),
         _ => whole,
     };
-    let mut found = Found { start, end, closed: false, sync_before: None, sync_after: None };
+    let mut found = Found { lead: start, start, end, closed: false, sync_before: None, sync_after: None };
     if let Some(track) = movie.tracks.iter().position(|t| t.kind == "video") {
         let line = movie.timeline(track, fine);
         line.check_repeats()?;
@@ -149,11 +166,14 @@ fn find_range(movie: &Movie, clock: Clock, length: i128, request: &Request) -> R
         let is_sync = |shown: &Shown| syncs.contains(shown.sample);
         found.sync_before = line.shown().filter(is_sync).map(|s| s.start).filter(|&t| t <= start).max();
         found.sync_after = line.shown().filter(is_sync).map(|s| s.start).filter(|&t| t > start).min();
-        found.start = start;
+        (found.lead, found.start) = (start, start);
         found.closed = end >= whole;
         if let Some(piece) = line.piece_at(start) {
-            // Decoding can begin only at a sync picture.
-            found.start = found.sync_before.map_or(piece.start, |t| t.max(piece.start));
+            found.lead = found.sync_before.map_or(piece.start, |t| t.max(piece.start));
+            // The picture that is on the screen then is part of the output from
+            // its start on. Not every player shows the rest of a picture.
+            let shown = line.shown_by(start).map_or(start, |shown| shown.start);
+            found.start = if request.shows_lead_in { found.lead } else { shown };
         }
         // A picture that has appeared stays as long as in the input.
         let last = line.shown().filter(|s| s.start < end).map(|s| s.end).max();
@@ -163,12 +183,12 @@ fn find_range(movie: &Movie, clock: Clock, length: i128, request: &Request) -> R
     // rounded to one.
     let ticks = |time: i128| clock.convert(time, fine);
     let (sync_before, sync_after) = (found.sync_before.map(ticks), found.sync_after.map(ticks));
-    let (start_tick, end_tick) = (ticks(found.start), ticks(found.end).min(length));
+    let (lead, start_tick, end_tick) = (ticks(found.lead), ticks(found.start), ticks(found.end).min(length));
     // What appears at the end is part of the range if only rounding has put the
     // end there.
     let closed = found.closed || fine.convert(end_tick, clock) < found.end;
-    let found = Found { start: start_tick, end: end_tick, closed, sync_before, sync_after };
-    if found.start >= length {
+    let found = Found { lead, start: start_tick, end: end_tick, closed, sync_before, sync_after };
+    if start >= whole || found.start >= length {
         let message = format!("start {} is at or beyond input duration {}", request.start, clock.seconds(length));
         return refuse("range_out_of_bounds", &message);
     }
@@ -189,18 +209,17 @@ fn nearby(line: &Timeline, time: i128) -> i128 {
     }
 }
 
-/// The samples of a track that are needed to play it in `range`. `None` if it
-/// has samples, but plays none of them there.
-fn select(movie: &Movie, track: usize, clock: Clock, range: &Found) -> R<Option<Range<usize>>> {
+/// The samples of a track that are needed to play it in `range`, and those of
+/// the lead-in. None if it plays nothing in `range`.
+fn select(movie: &Movie, track: usize, clock: Clock, range: &Found) -> R<Range<usize>> {
     let mut line = movie.timeline(track, clock);
+    line.clip(range.lead, range.end, range.closed);
+    line.check_repeated_runs()?;
+    let copied = line.span();
+    line.clip(range.start, range.end, range.closed);
+    let Some(span) = line.span().and(copied) else { return Ok(0..0) };
     let track = &movie.tracks[track];
     let samples = &track.samples;
-    if samples.count() == 0 {
-        return Ok(Some(0..0));
-    }
-    line.clip(range.start, range.end, range.closed);
-    line.check_repeated_runs()?;
-    let Some(span) = line.span() else { return Ok(None) };
     let first = match track.preroll(&movie.moov) {
         Preroll::Samples(count) => span.start.saturating_sub(count),
         Preroll::Bytes(bytes) => {
@@ -211,5 +230,19 @@ fn select(movie: &Movie, track: usize, clock: Clock, range: &Found) -> R<Option<
             first.saturating_sub(1)
         }
     };
-    Ok(Some(samples.sync_points().before(first).unwrap_or(0)..span.end))
+    Ok(samples.sync_points().before(first).unwrap_or(0)..span.end)
+}
+
+/// For how long the media of a part would play that is copied but not played:
+/// what lies in front of the media that is played, and what lies behind it.
+/// `None` if the part has no samples.
+fn unplayed(movie: &Movie, clock: Clock, part: &Part) -> Option<[i128; 2]> {
+    let track = &movie.tracks[part.track];
+    let copied = track.samples.extent(part.samples.clone())?;
+    let mut line = movie.timeline(part.track, clock);
+    line.clip(part.from, part.to, part.closed);
+    let first = line.pieces.iter().map(|piece| piece.media).min()?;
+    let last = line.pieces.iter().map(|piece| piece.media + piece.end - piece.start).max()?;
+    let [begin, end] = [copied.first, copied.end].map(|time| clock.ticks(time, track.timescale));
+    Some([first - begin, end - last].map(|time| time.max(0)))
 }
