@@ -94,6 +94,7 @@ of the same documents are kept under [docs/ja/](docs/ja/).
 - [Error taxonomy registry](docs/error-taxonomy.md)
 - [Stage-2 components specification](docs/stage2-spec.md)
 - [Audio decode component specification](docs/audio-decode-spec.md)
+- [Contracts and proofs](docs/contracts-and-proofs.md)
 
 ## Tests
 

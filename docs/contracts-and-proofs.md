@@ -1,0 +1,87 @@
+# OMVA Contracts and Proofs
+
+| Item | Content |
+|---|---|
+| Document name | OMVA Contracts and Proofs |
+| Version | 0.1-draft (2026-12-24) |
+| Status | Draft |
+| Scope | What functions of OMVA guarantee to each other, what of it is proven, and what is not |
+
+## 1. Decision
+
+The owner decided on 2026-12-24 that OMVA is written in Rust, runs on Linux, macOS and Windows, and follows [Rattle](https://github.com/anthropics/rattle), Anthropic's language for programs that are proven down to the machine code, as far as that is possible.
+
+OMVA does not use Rattle itself. Its README (commit 3237c14 of 2026-12-17, read on 2026-12-24) gives two reasons:
+
+- "We currently only support x86-64 Linux with no glibc."
+- "AnTT and Rattle both have known holes, and there may be more. Please do not use either for production use cases."
+
+The question is open again when Rattle supports the three systems and is meant for production. Until then its ideas are followed in Rust:
+
+| Idea of Rattle | In OMVA |
+|---|---|
+| A function states what it guarantees, and its callers rely on nothing else | The comment of the function says it, and the proof beside the function states it exactly |
+| The claim is checked by a program, not by its author | [Kani](https://github.com/model-checking/kani), a model checker for Rust, checks it for all inputs within stated limits |
+| Every operation has to be shown to be harmless | Each proof also shows that nothing overflows, that no index lies outside and that nothing panics. The released programs check for overflows as well, and `unsafe` is forbidden |
+| What is trusted and which holes are known is written down | §4 and §5 |
+
+A proof of the executable itself is not possible in Rust. Two other checks take its place: every run that writes a file reads the file again and compares it with the plan, and the automated tests compare what each component writes on the three systems byte for byte.
+
+## 2. Rules
+
+1. A function on which others depend says in its comment what they can rely on, and has a proof in `mod proofs` of the same file. If the prover needs more than about a minute, a test takes the place of the proof, and §3.2 names the function.
+2. The comment of a proof and §3.1 state for which inputs it holds. Every `kani::assume` and every fixed length is such a limit.
+3. A claim is never weakened to make a proof pass. It changes only together with the specification behind it.
+4. A new proof has to fail for a planted mistake before it counts.
+5. Only stable features of Kani are used. Its function contracts are experimental. With them the proof of `read_box` did not end within 115 seconds, without them it takes 15 (Kani 0.69.0).
+
+## 3. State
+
+### 3.1 Proven
+
+| Function | Claim | Inputs |
+|---|---|---|
+| `box_lengths` in `src/lib.rs` | A box that is returned has a complete header and does not reach behind its region. Any other box is refused | All |
+| `read_box` in `src/lib.rs` | The box lies inside its region, and what follows it is at least 8 bytes further. So each scan of boxes ends | Data of less than 2⁴⁰ bytes, any bytes at any position, any region |
+| `BitReader::read` in `src/bits.rs` | The value consists of the next bits in their order. If there are too few, there is an error and the position stays | Data of up to 10 bytes (8 are read at once), any position, any end, 0 to 32 bits |
+| `Header::read` in `src/mpeg_audio.rs` | A header that is accepted has a sample rate of the standard, 8 to 448 kbit/s, and a frame of 4 to 2881 bytes | All 2³² headers |
+| `quantized` in `src/sound.rs` | A sample becomes the nearest step of 16 bits. Louder ones become ±32767, NaN becomes 0 | All 2³² samples |
+
+### 3.2 Only tested
+
+Everything else is only tested. Much depends on these parts:
+
+| Part | Why there is no proof, and what takes its place |
+|---|---|
+| Conversion between timescales (`rescale` and `Clock` in `src/movie.rs`) | The division of 128-bit numbers is too hard for the prover. A test tries all small numbers, and larger ones take the same steps. The comment says why nothing overflows |
+| Configuration of the AAC decoder (`src/sample_entry.rs`) | For 6 bytes the proof ends only with a bit reader that is written for it, after 88 seconds, and for 16 bytes not at all. Tests read configurations of several encoders and damaged ones |
+| Movie model, decoders, chunks of WAV | Too large for one proof, and not yet divided into functions that can be proven one by one. Tests use known signals, files of other programs and damaged files |
+| Writing of files | Each run checks its own output |
+
+## 4. What Is Trusted
+
+- The Rust compiler, its standard library, the operating system and the processor.
+- Kani, and CBMC behind it.
+- The claims. A proof shows that a function does what the claim says, not that the claim is what a standard means. That rests on the specifications of the components, and on tests with known signals and with implementations that do not descend from each other.
+
+## 5. Known Holes
+
+- If the system refuses memory, the process ends without a structured error. `analyze` needs memory in proportion to the length of the sound, so a small file that states many hours of pauses can lead to this.
+- The same happens if the stack is too small.
+- A process that is stopped from outside leaves its temporary file behind.
+- The proofs hold for systems with 64 bits.
+- Kani does not check code that runs in several threads, as in the H.264 decoder and in the detection of black pictures. Rust excludes data races there, but not that threads wait for each other forever.
+
+## 6. How to Run the Proofs
+
+```sh
+cargo install --locked kani-verifier@0.69.0
+cargo kani setup
+cargo kani
+```
+
+This works on Linux and macOS. The automated tests do the same on Linux for every change.
+
+## 7. Change History
+
+- 0.1-draft (2026-12-24): First version
