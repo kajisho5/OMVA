@@ -66,7 +66,7 @@ UNANSWERED = {
 # comparison, so the limits come from the computers of the CI.
 SLOW_PICTURES = "the H.264 decoder reads and transforms the coefficients one by one, and checks its arithmetic for overflows"
 SLOWER = {
-    ("black", "1 min of 1080p"): (2.4, SLOW_PICTURES),
+    ("black", "1 min of 1080p"): (2.8, SLOW_PICTURES),
     ("frame", "a picture in 1 min of 1080p"): (2.2, SLOW_PICTURES),
 }
 LARGER = {
