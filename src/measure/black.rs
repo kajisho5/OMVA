@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use crate::decimal::{fixed6, Dec};
 use crate::h264::{self, Luma};
 use crate::input::Input;
-use crate::movie::{Iter, Movie, Sample, Shown};
+use crate::movie::{Iter, Movie, Sample, Shown, Timeline};
 use crate::{picture, unsupported, PErr, R};
 
 fn invalid_range(message: &str) -> PErr {
@@ -63,93 +63,116 @@ impl Params {
 
 // ---------- what the movie shows (§3.2) ----------
 
-/// The pictures that the movie shows of a track, in presentation order. Times
-/// are in ticks.
-struct Presentation {
-    /// The sample of each picture, by its position, and when it appears.
-    samples: Vec<usize>,
-    starts: Vec<i128>,
-    /// The stretches without a pause: the position behind the last picture of
-    /// each, and when this picture disappears.
-    stretches: Vec<(usize, i128)>,
-    /// The positions in the order of their samples.
-    by_sample: Vec<usize>,
+/// The pictures that the movie shows of a track. Times are in ticks.
+struct Presentation<'a> {
+    line: Timeline<'a>,
+    /// How many there are. A picture that is shown twice counts twice.
+    count: usize,
     /// Whether the movie shows a sample, by its number in decoding order.
     shown: Vec<bool>,
     /// How many ticks a second has: the timescale of the track if all times are
     /// whole numbers of its units.
     timescale: i128,
+    is_whole: bool,
+    /// `None` if there are too many (§4.4).
+    list: Option<List>,
 }
 
-impl Presentation {
-    fn new(movie: &Movie, index: usize) -> R<Presentation> {
+impl<'a> Presentation<'a> {
+    fn new(movie: &'a Movie, index: usize) -> R<Presentation<'a>> {
         let line = picture::timeline(movie, index)?;
         line.check_repeats()?;
         let (clock, track) = (line.clock(), &movie.tracks[index]);
-        let is_whole = line.shown().all(|p| [p.start, p.end].iter().all(|&t| clock.is_whole(t, track.timescale)));
-        let tick = |time| if is_whole { clock.units(time, track.timescale) } else { time };
-
-        let (mut samples, mut starts) = (Vec::new(), Vec::new());
-        let mut stretches: Vec<(usize, i128)> = Vec::new();
+        let (mut count, mut is_whole) = (0, true);
         let mut shown = vec![false; track.samples.count()];
         for Shown { sample, start, end } in line.shown() {
-            let (start, end) = (tick(start), tick(end));
-            match stretches.last_mut().filter(|(_, until)| *until == start) {
-                Some(stretch) => *stretch = (samples.len() + 1, end),
-                None => stretches.push((samples.len() + 1, end)),
-            }
-            samples.push(sample);
-            starts.push(start);
+            count += 1;
+            is_whole &= [start, end].iter().all(|&t| clock.is_whole(t, track.timescale));
             shown[sample] = true;
         }
-        if samples.is_empty() {
+        if count == 0 {
             return Err(picture::nothing_shown());
         }
-        let mut by_sample: Vec<usize> = (0..samples.len()).collect();
-        by_sample.sort_by_key(|&position| samples[position]);
         let timescale = if is_whole { track.timescale as i128 } else { clock.rate };
-        Ok(Presentation { samples, starts, stretches, by_sample, shown, timescale })
+        let mut presentation = Presentation { line, count, shown, timescale, is_whole, list: None };
+        if count <= 2 * track.samples.count() + REPEATED {
+            presentation.list = List::of(presentation.pictures());
+        }
+        Ok(presentation)
+    }
+
+    /// The pictures in presentation order.
+    fn pictures(&self) -> impl Iterator<Item = Shown> + '_ {
+        let clock = self.line.clock();
+        let tick = move |time| if self.is_whole { clock.units(time, self.timescale as u32) } else { time };
+        self.line.shown().map(move |Shown { sample, start, end }| Shown { sample, start: tick(start), end: tick(end) })
+    }
+}
+
+/// How many pictures a movie may show beyond twice the number of samples until
+/// black does without a `List`. Its size depends on that of the file then.
+const REPEATED: usize = 1 << 16;
+
+/// The pictures in presentation order, in a form in which the neighbours of a
+/// picture can be found.
+struct List {
+    /// The sample of each picture, by its position, and when it appears.
+    samples: Vec<u32>,
+    starts: Vec<i64>,
+    /// The stretches without a pause: the position behind the last picture of
+    /// each, and when this picture disappears.
+    stretches: Vec<(usize, i64)>,
+    /// The positions in the order of their samples.
+    by_sample: Vec<u32>,
+}
+
+impl List {
+    /// `None` if a number is too large.
+    fn of(pictures: impl Iterator<Item = Shown>) -> Option<List> {
+        let (mut samples, mut starts, mut stretches) = (Vec::new(), Vec::new(), Vec::<(usize, i64)>::new());
+        for Shown { sample, start, end } in pictures {
+            let (start, end) = (i64::try_from(start).ok()?, i64::try_from(end).ok()?);
+            samples.push(u32::try_from(sample).ok()?);
+            starts.push(start);
+            match stretches.last_mut().filter(|(_, until)| *until == start) {
+                Some(stretch) => *stretch = (samples.len(), end),
+                None => stretches.push((samples.len(), end)),
+            }
+        }
+        let mut by_sample: Vec<u32> = (0..u32::try_from(samples.len()).ok()?).collect();
+        by_sample.sort_by_key(|&position| samples[position as usize]);
+        Some(List { samples, starts, stretches, by_sample })
     }
 
     /// The stretch in which a position lies: its positions, and when it ends.
-    fn stretch(&self, position: usize) -> (Range<usize>, i128) {
+    fn stretch(&self, position: usize) -> (Range<usize>, i64) {
         let at = self.stretches.partition_point(|&(behind, _)| behind <= position);
         let begin = if at == 0 { 0 } else { self.stretches[at - 1].0 };
         (begin..self.stretches[at].0, self.stretches[at].1)
     }
 
-    /// The pictures in presentation order.
-    fn pictures(&self) -> impl Iterator<Item = Shown> + '_ {
-        let mut stretches = self.stretches.iter().peekable();
-        self.samples.iter().enumerate().map(move |(position, &sample)| {
-            stretches.next_if(|(behind, _)| *behind <= position);
-            let last = stretches.peek().filter(|(behind, _)| *behind == position + 1);
-            Shown { sample, start: self.starts[position], end: last.map_or_else(|| self.starts[position + 1], |s| s.1) }
-        })
-    }
-
     /// When the picture at a position disappears.
-    fn end(&self, position: usize) -> i128 {
+    fn end(&self, position: usize) -> i64 {
         let (stretch, end) = self.stretch(position);
         if position + 1 < stretch.end { self.starts[position + 1] } else { end }
     }
 
     /// The positions at which the movie shows a sample, in ascending order.
-    fn positions(&self, sample: usize) -> &[usize] {
-        let begin = self.by_sample.partition_point(|&position| self.samples[position] < sample);
-        let count = self.by_sample[begin..].partition_point(|&position| self.samples[position] == sample);
-        &self.by_sample[begin..begin + count]
+    fn positions(&self, sample: usize) -> impl Iterator<Item = usize> + '_ {
+        let sample_at = |&position: &u32| self.samples[position as usize] as usize;
+        let begin = self.by_sample.partition_point(|position| sample_at(position) < sample);
+        self.by_sample[begin..].iter().take_while(move |position| sample_at(position) == sample).map(|&p| p as usize)
     }
 
     /// Whether the picture at a position cannot be part of a segment, whatever
     /// it shows (§4.4): the pictures at the positions `others` are not black, and
     /// between the nearest ones of them there is less time than D.
-    fn is_settled(&self, position: usize, others: &BTreeSet<usize>, d: &Dec) -> bool {
+    fn is_settled(&self, position: usize, others: &BTreeSet<usize>, d: &Dec, timescale: i128) -> bool {
         let (stretch, end) = self.stretch(position);
         // The picture behind one that is not black appears when that disappears.
         let begin = others.range(stretch.start..=position).next_back().map_or(stretch.start, |&other| other + 1);
         let until = others.range(position..stretch.end).next().map_or(end, |&other| self.starts[other]);
-        begin > position || !lasts(until - self.starts[begin], d, self.timescale)
+        begin > position || !lasts(until as i128 - self.starts[begin] as i128, d, timescale)
     }
 }
 
@@ -233,7 +256,7 @@ struct Begun<'a> {
 
 /// Finds the groups one after the other.
 struct Groups<'a> {
-    presentation: &'a Presentation,
+    presentation: &'a Presentation<'a>,
     min_dur: Dec,
     requests: Peekable<Requests<'a>>,
     next: Option<R<Arc<Beginning<'a>>>>,
@@ -247,10 +270,12 @@ impl<'a> Groups<'a> {
     /// Whether everything between the first pictures of two requests is settled
     /// if neither of them is black. `other` stands behind `begin`.
     fn is_near(presentation: &Presentation, min_dur: &Dec, begin: &Request, other: &Request) -> bool {
-        let position = |request: &Request| presentation.positions(request.first).first().copied();
+        let Some(list) = &presentation.list else { return false };
+        let position = |request: &Request| list.positions(request.first).next();
         let (Some(from), Some(to)) = (position(begin), position(other)) else { return false };
-        let in_front = from < to && to < presentation.stretch(from).0.end;
-        in_front && !lasts(presentation.starts[to] - presentation.end(from), min_dur, presentation.timescale)
+        let between = list.starts[to] as i128 - list.end(from) as i128;
+        let in_front = from < to && to < list.stretch(from).0.end;
+        in_front && !lasts(between, min_dur, presentation.timescale)
     }
 }
 
@@ -388,7 +413,7 @@ struct Examiner<'a> {
     movie: &'a Movie,
     timescale: u32,
     config: &'a h264::Config,
-    presentation: &'a Presentation,
+    presentation: &'a Presentation<'a>,
     params: Params,
 }
 
@@ -467,7 +492,7 @@ impl<'a> Look<'a, '_> {
         same_format(&mut self.format, seen.format)?;
         let pixels = seen.format.0 as u128 * seen.format.1 as u128;
         if seen.counts.is_some_and(|counts| !is_black_picture(counts.0, &self.examiner.params.ratio, pixels)) {
-            self.others.extend(self.examiner.presentation.positions(sample));
+            self.others.extend(self.examiner.presentation.list.iter().flat_map(|list| list.positions(sample)));
         }
         Ok(())
     }
@@ -483,8 +508,11 @@ impl<'a> Look<'a, '_> {
     /// examined.
     fn is_open(&self, sample: usize) -> bool {
         let Examiner { presentation, params, .. } = self.examiner;
-        let settled = |&position: &usize| presentation.is_settled(position, &self.others, &params.min_dur);
-        presentation.shown[sample] && !presentation.positions(sample).iter().all(settled)
+        let is_settled = |list: &List| {
+            let mut positions = list.positions(sample);
+            positions.all(|p| list.is_settled(p, &self.others, &params.min_dur, presentation.timescale))
+        };
+        presentation.shown[sample] && !presentation.list.as_ref().is_some_and(is_settled)
     }
 
     fn last_open(&self, samples: Range<usize>) -> Option<usize> {
@@ -709,13 +737,25 @@ impl Report {
 /// report depends on them (§7). `is_black` states what is known of a sample. A
 /// run of pictures that are black or unknown must not be long enough for a
 /// segment if one of them is unknown.
-fn missing_samples(presentation: &Presentation, is_black: impl Fn(usize) -> Option<bool>, d: &Dec) -> usize {
-    let possible = presentation.pictures().map(|Shown { sample, start, end }| {
+fn missing_samples<I: Iterator<Item = Shown>>(
+    pictures: impl Fn() -> I,
+    is_black: impl Fn(usize) -> Option<bool>,
+    d: &Dec,
+    timescale: i128,
+) -> usize {
+    let possible = pictures().map(|Shown { sample, start, end }| {
         Position { is_black: is_black(sample).unwrap_or(true), count: 0, start, end }
     });
-    let runs = rescan_runs(possible, d, presentation.timescale);
-    let samples = runs.iter().flat_map(|&(start, end)| &presentation.samples[start..end]);
-    samples.filter(|&&sample| is_black(sample).is_none()).collect::<BTreeSet<_>>().len()
+    let runs = rescan_runs(possible, d, timescale);
+    let mut ahead = runs.iter().peekable();
+    let mut missing = BTreeSet::new();
+    for (position, Shown { sample, .. }) in pictures().enumerate() {
+        ahead.next_if(|(_, end)| *end <= position);
+        if ahead.peek().is_some_and(|(start, _)| *start <= position) && is_black(sample).is_none() {
+            missing.insert(sample);
+        }
+    }
+    missing.len()
 }
 
 // ---------- detection on a file (§2.4) ----------
@@ -810,7 +850,7 @@ fn detect_with_workers(input: Input, params: &Params, workers: usize) -> R<Repor
         height,
         full_range,
         timescale,
-        frames: presentation.samples.len(),
+        frames: presentation.count,
         examined,
         shown_ticks: pictures().map(|p| p.end - p.start).sum(),
         luma_threshold: luma_threshold(&params.pixel, full_range),
@@ -821,7 +861,7 @@ fn detect_with_workers(input: Input, params: &Params, workers: usize) -> R<Repor
 
     // Verification (§7).
     let expected = shown.iter().filter(|&&is_shown| is_shown).count();
-    let accounted = expected - missing_samples(&presentation, is_black, &params.min_dur);
+    let accounted = expected - missing_samples(|| presentation.pictures(), is_black, &params.min_dur, timescale);
     let rerun = rescan_runs(pictures(), &params.min_dur, timescale);
     let consistent = segments_consistent(&report.segments, pictures(), report.black_frames());
     report.checks = vec![
@@ -1254,37 +1294,34 @@ mod tests {
         for _ in 0..4000 {
             // Pictures of different lengths, with pauses between some of them.
             let count = 1 + next(12) as usize;
-            let (mut samples, mut starts, mut stretches, mut time) = (Vec::new(), Vec::new(), Vec::new(), 0);
-            for position in 0..count {
-                samples.push(position);
-                starts.push(time);
+            let mut time = 0;
+            let mut pictures = Vec::new();
+            for sample in 0..count {
+                let start = time;
                 time += next(4) as i128;
-                if position + 1 == count || next(6) == 0 {
-                    stretches.push((position + 1, time));
-                    time += 1 + next(3) as i128;
-                }
+                pictures.push(Shown { sample, start, end: time });
+                time += if next(6) == 0 { 1 + next(3) as i128 } else { 0 };
             }
-            let by_sample = samples.clone();
-            let line = Presentation { samples, starts, stretches, by_sample, shown: vec![true; count], timescale: 10 };
+            let line = List::of(pictures.iter().copied()).expect("a list");
             // What is known of each: nothing, black, not black.
             let known: Vec<u32> = (0..count).map(|_| next(3)).collect();
             let others: BTreeSet<usize> = (0..count).filter(|&position| known[position] == 2).collect();
             let d = dec(["0", "0.1", "0.3", "0.55", "1"][next(5) as usize]);
 
             // The segments if everything is black that is not known to be otherwise.
-            let pictures = line.pictures().map(|Shown { sample, start, end }| {
+            let possible = pictures.iter().map(|&Shown { sample, start, end }| {
                 Position { is_black: known[sample] != 2, count: 0, start, end }
             });
-            let possible = scan_runs(pictures, &d, line.timescale);
+            let possible = scan_runs(possible, &d, 10);
             for position in 0..count {
                 let is_possible = possible.iter().any(|s| (s.start..s.end).contains(&position));
-                assert_eq!(line.is_settled(position, &others, &d), !is_possible, "{position} {known:?} {:?}", line.starts);
+                assert_eq!(line.is_settled(position, &others, &d, 10), !is_possible, "{position} {known:?} {:?}", line.starts);
                 seen[is_possible as usize] += 1;
             }
             // The check of the finished result counts those that are unknown.
             let is_black = |sample: usize| [None, Some(true), Some(false)][known[sample] as usize];
-            let missing = (0..count).filter(|&p| known[p] == 0 && !line.is_settled(p, &others, &d)).count();
-            assert_eq!(missing_samples(&line, is_black, &d), missing, "{known:?} {:?}", line.starts);
+            let missing = (0..count).filter(|&p| known[p] == 0 && !line.is_settled(p, &others, &d, 10)).count();
+            assert_eq!(missing_samples(|| pictures.iter().copied(), is_black, &d, 10), missing, "{known:?} {:?}", line.starts);
         }
         assert!(seen.iter().all(|&n| n > 5000), "{seen:?}");
     }
@@ -1316,6 +1353,17 @@ mod tests {
         runs[6] = (BRIGHT, 5);
         let r = report_of(&clip_of_runs(&runs), &[]);
         assert_eq!((spans(&r), r.checks[0].actual.as_str()), (vec![], "100"));
+    }
+
+    #[test]
+    fn a_movie_that_repeats_its_pictures_too_often_is_examined_as_a_whole() {
+        // 0.5 s of black in the middle of 2 s, again and again.
+        let clip = clip_of_runs(&[(BRIGHT, 5), (BRIGHT, 3), (BLACK, 5), (BRIGHT, 5), (BRIGHT, 2)]);
+        for (times, examined) in [(REPEATED / 20 + 2, 12), (REPEATED / 20 + 3, 20)] {
+            let r = report_of(&TestTrack { edits: vec![edit(20, 0); times], ..clip.clone() }, &[("min_dur", "0.5")]);
+            assert_eq!((r.frames, r.examined, r.segments.len()), (20 * times, examined, times));
+            assert_eq!(spans(&r)[times - 1], (20 * times - 12, 20 * times - 7));
+        }
     }
 
     #[test]
