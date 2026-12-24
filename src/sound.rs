@@ -10,6 +10,7 @@ use crate::sample_entry::read_esds;
 use crate::{aac, corrupt, mp3, parallel, unsupported, PErr, R};
 use std::collections::{BTreeSet, VecDeque};
 use std::ops::Range;
+use std::sync::Arc;
 
 /// The samples per channel of a frame of AAC.
 const FRAME: i64 = aac::FRAME as i64;
@@ -22,8 +23,12 @@ const NEIGHBOURS: usize = 128;
 const MORE: i128 = 24 * 60 * 60;
 /// The output is handed on in blocks of about this many samples per channel.
 const BLOCK: usize = 1 << 16;
-/// So many frames are decoded by a thread in one go.
+/// So many frames are decoded by a thread in one go, or fewer if they have at
+/// least so many bytes. Frames that the standards allow never have.
 const PIECE: usize = 64;
+const LARGE: usize = 1 << 17;
+/// So many bytes at most are read at once, or as many as one frame has.
+const ROW: u64 = 1 << 16;
 /// More threads than this would only wait for the one that takes their samples.
 const WORKERS: usize = 8;
 
@@ -163,6 +168,7 @@ fn in_frame(e: PErr, frame: u64, time: f64, position: u64) -> PErr {
 #[derive(Clone)]
 struct Coming<U> {
     unit: U,
+    size: usize,
     number: u64,
     time: f64,
     position: u64,
@@ -213,18 +219,23 @@ fn decode_frames<U: Clone + Send, D>(
     parallel::in_order(workers, job, sink, |push| {
         let mut next = Piece { run_up: 0, frames: Vec::new() };
         let mut has_failed = false;
+        let bytes = |piece: &Piece<U>| piece.frames.iter().map(|frame| frame.size).sum::<usize>();
         let fed = feed(&mut |frame| {
-            if next.frames.len() - next.run_up == piece || frame.is_first && !next.frames.is_empty() {
+            let count = next.frames.len() - next.run_up;
+            let is_full = count == piece || count > 0 && bytes(&next) >= LARGE;
+            if is_full || frame.is_first && !next.frames.is_empty() {
                 let last = if frame.is_first { next.frames.len() } else { next.frames.len().saturating_sub(run_up) };
                 let frames = next.frames[last..].to_vec();
                 let full = std::mem::replace(&mut next, Piece { run_up: frames.len(), frames });
-                push(full).inspect_err(|_| has_failed = true)?;
+                let size = bytes(&full);
+                push(full, size).inspect_err(|_| has_failed = true)?;
             }
             next.frames.push(frame);
             Ok(())
         });
         if !has_failed && next.frames.len() > next.run_up {
-            push(next)?;
+            let size = bytes(&next);
+            push(next, size)?;
         }
         fed
     })
@@ -682,6 +693,13 @@ impl Playing<'_, '_> {
     }
 }
 
+/// A frame among others that were read together.
+#[derive(Clone)]
+struct InRow {
+    row: Arc<Vec<u8>>,
+    place: Range<usize>,
+}
+
 fn decode_aac(
     movie: &Movie,
     samples: &Samples,
@@ -693,26 +711,31 @@ fn decode_aac(
 ) -> R<Decoded> {
     let mut playing = Playing { layout, parts: parts.iter(), now: None, blocks };
     let sizes = [config.channels, FRAME as usize, aac::RUN_UP];
-    let decode = |decoder: &mut aac::Decoder, unit: &Vec<u8>, out: &mut [Vec<f32>]| decoder.decode(unit, out);
+    let decode = |decoder: &mut aac::Decoder, unit: &InRow, out: &mut [Vec<f32>]| {
+        decoder.decode(&unit.row[unit.place.clone()], out)
+    };
     let take = |samples: &[Vec<f32>], range| playing.frame(samples, range);
     decode_frames(threads, sizes, || aac::Decoder::new(config), decode, take, |push| {
         for part in parts {
             let mut frames = samples.range(part.frames.clone()).enumerate().peekable();
-            let mut bytes = Vec::new();
             while let Some(first) = frames.next() {
-                // Read the frames of a piece together that lie one behind the
-                // other.
-                let (mut row, start) = (vec![first], first.1.offset);
+                // Read frames together that lie one behind the other.
+                let (mut found, start) = (vec![first], first.1.offset);
                 let mut end = start + first.1.size as u64;
-                while let Some(next) = frames.next_if(|(i, next)| next.offset == end && i - first.0 < threads[1]) {
+                while let Some(next) =
+                    frames.next_if(|(_, next)| next.offset == end && end - start + next.size as u64 <= ROW)
+                {
                     end += next.1.size as u64;
-                    row.push(next);
+                    found.push(next);
                 }
-                bytes.resize((end - start) as usize, 0);
-                movie.read(start, &mut bytes)?;
-                for (i, frame) in row {
+                let mut row = vec![0; (end - start) as usize];
+                movie.read(start, &mut row)?;
+                let row = Arc::new(row);
+                for (i, frame) in found {
+                    let at = (frame.offset - start) as usize;
                     push(Coming {
-                        unit: bytes[(frame.offset - start) as usize..][..frame.size as usize].to_vec(),
+                        unit: InRow { row: row.clone(), place: at..at + frame.size as usize },
+                        size: frame.size as usize,
                         number: (part.frames.start + i) as u64,
                         time: part.delay + frame.composition() as f64 / layout.timescale as f64,
                         position: frame.offset,
@@ -824,7 +847,7 @@ fn decode_mpeg_audio(
             let unit = reservoir.next(frame).map_err(|e| in_frame(e, number, time, position))?;
             decoded.frames += 1;
             decoded.silent_frames += !unit.is_complete() as u64;
-            push(Coming { unit, number, time, position, is_first: number == 0 })
+            push(Coming { unit, size: frame.len(), number, time, position, is_first: number == 0 })
         })?;
         Ok(())
     })?;

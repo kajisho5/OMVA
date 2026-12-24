@@ -617,6 +617,13 @@ fn the_division_among_threads_changes_nothing() {
     without[0][4] = 1;
     let mut broken = second.clone();
     broken[133].truncate(100);
+    // What a frame has behind its end does not count, but takes space.
+    let mut large = track(130);
+    for (i, unit) in large.units.iter_mut().enumerate() {
+        unit.resize(if i % 5 == 1 { 1 << 18 } else { 50000 }, 0);
+        large.samples[i].size = unit.len() as u32;
+    }
+    assert!(all(&large) == all(&track(130)));
     let files = [
         movie(44100, &edited(track(150), &edits)),
         movie(44100, &pausing),
@@ -625,6 +632,7 @@ fn the_division_among_threads_changes_nothing() {
         without.concat(),
         second.concat(),
         broken.concat(),
+        movie(44100, &large),
     ];
     for (number, file) in files.iter().enumerate() {
         let file = TestFile::new(file);
@@ -641,6 +649,35 @@ fn the_division_among_threads_changes_nothing() {
         }
         let (blocks, end) = divided(&sound, 4, 7, 1);
         assert!(blocks == expected.0[..1] && end.contains("no space"), "file {number}: {end}");
+    }
+}
+
+#[test]
+fn few_bytes_are_ahead_of_the_output() {
+    // Frames of this size, and how many of them can be in the memory: small
+    // ones as many as six pieces and the next one have, large ones few.
+    for (size, most) in [(100, 7 * 64 + 1), (3000, 420), (1 << 17, 13), (1 << 20, 4), (1 << 24, 4)] {
+        for workers in [1, 4] {
+            let mut frames = Vec::new();
+            let mut largest = 0;
+            let end = decode_frames(
+                [workers, PIECE],
+                [1, 1, 1],
+                || (),
+                |_, _: &Arc<()>, out| Ok(out[0].push(0.0)),
+                |_, _| Ok(()),
+                |push| {
+                    for number in 0..700 {
+                        let unit = Arc::new(());
+                        frames.push(Arc::downgrade(&unit));
+                        push(Coming { unit, size, number, time: 0.0, position: 0, is_first: number == 0 })?;
+                        largest = largest.max(frames.iter().filter(|frame| frame.strong_count() > 0).count());
+                    }
+                    Ok(())
+                },
+            );
+            assert!(end.is_ok() && largest <= most, "{size} bytes, {workers} threads: {largest} frames");
+        }
     }
 }
 
