@@ -1,6 +1,6 @@
-# OMVA cut / extract / join Component Specification v0.1 Draft
+# OMVA cut / extract / join Component Specification v0.2 Draft
 
-Created 2026-12-23. The three components of Stage 2 that copy samples without re-encoding, next to remux (stage2-spec.md). Until this version their behavior was described by their code alone. Reading, writing and the exit verification are stated in movie-model-spec.md; this document states what each component does with them. Error codes are those of the OMVA Error Taxonomy Registry 0.4.
+Created 2026-12-23, revised 2026-12-24 (v0.2). The three components of Stage 2 that copy samples without re-encoding, next to remux (stage2-spec.md). Until this version their behavior was described by their code alone. Reading, writing and the exit verification are stated in movie-model-spec.md; this document states what each component does with them. Error codes are those of the OMVA Error Taxonomy Registry 0.4.
 
 Status: Draft. Reference implementation: `src/cut.rs`, `src/extract.rs`, `src/join.rs`.
 
@@ -102,7 +102,7 @@ Statements about the bit rate do not count as a difference: the box `btrt`, and 
 
 ### 6.3 Boxes
 
-`ftyp` and all boxes that movie-model-spec.md §5.4 copies come from the first input, chapter marks included (§11-6). Boxes of the other inputs that differ from those of the first are named in the report. In join, each path in `not_carried_over` starts with `input[k]/`, with k from 0. Creation times, track numbers and the like always differ between recordings and are not named.
+`ftyp` and all boxes that movie-model-spec.md §5.4 copies come from the first input, chapter marks included (§11-6). `iTunSMPB` is not among them, as its numbers describe one input only. Boxes of the other inputs that differ from those of the first are named in the report. In join, each path in `not_carried_over` starts with `input[k]/`, with k from 0. Creation times, track numbers and the like always differ between recordings and are not named.
 
 ## 7. Report
 
@@ -124,7 +124,7 @@ The checks are those of movie-model-spec.md §6. The names of the checks per tra
 
 ## 9. Comparison with ffmpeg
 
-Measured with ffmpeg 9.1 on 2026-12-23. The expected values are those of the input: the time at which each picture and sound sample is played there.
+Measured with ffmpeg 9.1 on 2026-12-23 and 2026-12-24. The expected values are those of the input: the time at which each picture and sound sample is played there.
 
 **cut.** 15 random ranges from three files with B pictures and AAC sound (H.264 at 29.97 and 60 pictures per second, HEVC at 25), one key frame every 2 seconds. ffmpeg with `-c copy`, the start in front of the input (`-ss` before `-i`) and behind it:
 
@@ -144,8 +144,9 @@ Measured with ffmpeg 9.1 on 2026-12-23. The expected values are those of the inp
 - 20 times the same clip of 3 seconds: the tone in each clip is at the exact place in the output of OMVA, sample by sample, and the length is 60.000 s. The output of ffmpeg is 60.023 s long, since the priming of the first clip is played. In both files the sound is at the right place relative to the picture
 - Two clips that do not fit together (320×180 with 48 kHz stereo and 640×360 with 44.1 kHz mono): ffmpeg writes a file that declares the parameters of the first clip for everything and ends with exit code 0. OMVA refuses with incompatible_streams and names what differs
 - Clips whose parameter sets change within the stream (§6.1): OMVA refuses them. ffmpeg repeats the sets in front of each IDR picture and joins them. This is a gap of OMVA (§11-3)
+- Three times the same `.m4a` file of Apple's `afconvert`, 1.2 seconds long, which states the samples of the encoder in `iTunSMPB`: the output of OMVA has 158,760 samples, and every sound is at its exact place. ffmpeg plays the samples of the encoder at each joint. Its output has 165,624 samples, and the third clip is 6,864 samples (0.16 s) late
 
-**Reading the results.** ffmpeg plays the rest of the last frame of an edit, although the edit ends earlier. With its decoder, a join of 20 clips therefore gives 2,661,580 samples instead of 2,646,000, with every clip at its right place. With several threads, ffmpeg 9.1 also gives wrong FLAC and ALAC samples behind an edit that starts inside a frame (4,096 and 16,384 samples; none with `-threads 1`). Neither is a property of the file.
+**Reading the results.** ffmpeg plays the rest of the last frame of an edit, although the edit ends earlier. With its decoder, a join of 20 clips therefore gives 2,661,580 samples instead of 2,646,000, with every clip at its right place. With several threads, ffmpeg 9.1 also gives wrong FLAC and ALAC samples behind an edit that starts inside a frame (4,096 and 16,384 samples; none with `-threads 1`). Neither is a property of the file. If an edit behind the first one begins inside a frame, ffmpeg leaves out this frame and plays the next one in its place. In joined files with sound of Apple's encoder, whose 2,112 samples of priming are no whole number of frames, it therefore plays every clip but the first 960 samples (22 ms) early. The distance does not add up as long as a player follows the times of the packets. Apple's software plays such files correctly
 
 ## 10. Conformance Testing
 
@@ -173,4 +174,5 @@ Measured with ffmpeg 9.1 on 2026-12-23. The expected values are those of the inp
 
 ## Change History
 
+- v0.2 (2026-12-24): follows movie-model-spec.md v0.3. If a file states only in `iTunSMPB` which part of its sound is the recording, cut and join take only that part, and the item is not copied. Until v0.1, the samples of the encoder were played, and the item stayed in the output with numbers that did not fit. An output whose inputs state where AAC begins has an edit list and sample groups that state it as well
 - v0.1 (2026-12-23): First version. Compared with the behavior of the code until 2026-12-22: tracks keep their late start in cut; the last picture of a cut is no longer lost in videos with B pictures; sound does not drift in join; the last picture of an input is held in join; bit rates no longer prevent joining; without video, cut is exact instead of starting at an audio frame; inputs with several edits are accepted

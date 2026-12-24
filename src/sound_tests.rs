@@ -111,6 +111,36 @@ fn a_file_plays_what_its_times_leave() {
     assert!((sound.tolerance - (1025.0 / 44100.0 + 0.001 + 0.002)).abs() < 1e-9, "{}", sound.tolerance);
 }
 
+/// 2,112 samples of the encoder, 9,000 of the recording, and 152 behind it.
+#[test]
+fn what_an_encoder_adds_is_no_sound_if_the_file_states_it() {
+    let source = track(11);
+    let all = all(&source);
+    let mut stated = movie(44100, &source);
+    insert(&mut stated, &[b"moov"], &metadata(&[smpb(2112, 152, 9000)]));
+    let (sound, samples) = heard(&stated).unwrap();
+    assert!(samples == all[2112..11112]);
+    assert_eq!((sound.priming, sound.trailing, sound.trim_source), (2112, 152, "itunsmpb"));
+    assert_eq!((sound.duration, sound.start_time, sound.drift), (9000.0 / 44100.0, 0.0, 0.0));
+    // Less than a unit of the movie timescale behind the recording, and an
+    // edit that ends less than a unit in front of its end.
+    for edits in [&[][..], &[(153, 0)], &[(123, 0)]] {
+        let mut stated = movie(600, &edited(source.clone(), edits));
+        insert(&mut stated, &[b"moov"], &metadata(&[smpb(2112, 52, 9100)]));
+        let (sound, samples) = heard(&stated).unwrap();
+        assert!(samples == all[2112..11212], "{edits:?}");
+        assert_eq!(sound.trailing, 52);
+    }
+
+    // Nothing is left out that the file does not state.
+    let (sound, samples) = heard(&movie(44100, &source)).unwrap();
+    assert!(samples == all);
+    assert_eq!((sound.priming, sound.trailing, sound.trim_source), (0, 0, "none"));
+    let (sound, samples) = heard(&movie(44100, &edited(source.clone(), &[(9000, 2112)]))).unwrap();
+    assert!(samples == all[2112..11112]);
+    assert_eq!((sound.priming, sound.trailing, sound.trim_source), (2112, 152, "edit_list"));
+}
+
 #[test]
 fn an_offset_of_all_frames_moves_the_media() {
     let mut durations = vec![1024; 40];
@@ -519,10 +549,11 @@ fn a_tag_states_which_samples_an_mp3_file_plays() {
     assert!(samples == all);
     assert_eq!((sound.codec, sound.profile, sound.frames, sound.needed), ("mp3", "MPEG-1 Layer III", 20, 20));
     assert_eq!((sound.priming, sound.trailing, sound.silence, sound.start_time), (0, 0, 0, 0.0));
+    assert_eq!(sound.trim_source, "none");
 
     let (sound, samples) = heard(&[layer3_tag(20, 576, 1000), frames.concat()].concat()).unwrap();
     assert!(samples == all[1105..20 * 1152 - 471]);
-    assert_eq!((sound.priming, sound.trailing, sound.frames), (1105, 471, 20));
+    assert_eq!((sound.priming, sound.trailing, sound.frames, sound.trim_source), (1105, 471, 20, "info_tag"));
     assert_eq!(sound.duration, sound.samples as f64 / 44100.0);
     // Two files in a row: the padding of the first one lies between them.
     let (sound, samples) = heard(&[layer3_tag(12, 576, 1000), frames.concat()].concat()).unwrap();

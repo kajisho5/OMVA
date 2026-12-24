@@ -1,6 +1,6 @@
-# Phase 2, First Component "remux" Specification Draft (v0.3)
+# Phase 2, First Component "remux" Specification Draft (v0.4)
 
-Created 2026-12-05, revised 2026-12-07 (v0.2) and 2026-12-23 (v0.3). The subject is **remux (stream-copy remultiplexing)**, selected as the top candidate for Phase 2 in the inventory ("Video Editing Engine: Inventory and Prioritization of Operations"). This document is a design-level specification and does not include implementation.
+Created 2026-12-05, revised 2026-12-07 (v0.2), 2026-12-23 (v0.3) and 2026-12-24 (v0.4). The subject is **remux (stream-copy remultiplexing)**, selected as the top candidate for Phase 2 in the inventory ("Video Editing Engine: Inventory and Prioritization of Operations"). This document is a design-level specification and does not include implementation.
 ## 1. Purpose and Positioning of the Component
 
 - Role: Copies all streams of the input media sample by sample, without decoding or encoding, and re-wraps them correctly into an MP4 container for output
@@ -208,6 +208,7 @@ Measured with ffmpeg 9.1 (`-map 0 -c copy -movflags +faststart`) on 2026-12-23. 
 
 ## Change History
 
+- v0.4 (2026-12-24): follows movie-model-spec.md v0.3. If a fragmented input states where AAC begins, so does the output, in the way that Apple's software requires (§5.3 there). The report states the length of the recording for a file with `iTunSMPB`. For inputs that are not fragmented, the output stays the same byte by byte
 - v0.3 (2026-12-23): Reading, writing and exit verification are now stated in movie-model-spec.md, which cut, extract and join use as well. Fragmented files are read (until v0.2 the output was empty and `verified` was true). The exit verification reads the written file itself: until v0.2 the payload digest was computed from the bytes on their way to the file, so wrong sample positions passed. New checks `sample_table`, `presentation`, `sample_entries`, `header_times`, `box_versions`, `file_type` and `carried_boxes`; `output_size` compares with the number of bytes written. The report states `start_time`, `unreferenced_media_bytes` and `not_carried_over`. New errors `no_samples`, `external_media_data` and `unsupported_edit_list`, and the field `details`. §11 added. Version of the registry: 0.4
 - v0.2 correction (2026-12-09): §8 restructured into the Registry §6 two-part form (part 1: codes referenced from the OMVA Error Taxonomy Registry with their occurrence conditions in remux; part 2: the six codes this specification introduces — output_exists, output_is_input, write_failed, unsupported_combination, no_streams, mismatch); unified the registry name to "OMVA Error Taxonomy Registry" throughout the normative text (previously inconsistent with "Error Classification Registry" in places); no code, category, or occurrence condition changed, and no implementation change is required. This completes the Registry §7 migration for this specification.
 

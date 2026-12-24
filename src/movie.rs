@@ -4,6 +4,7 @@
 //! are described in the sample tables or in movie fragments.
 
 use crate::edit_list::{read_edit_list, Edit, NORMAL_RATE};
+use crate::gapless;
 use crate::input::{Input, Source};
 use crate::mpeg_audio;
 use crate::sample_entry::{self, Description};
@@ -56,6 +57,7 @@ pub(crate) fn name(d: &[u8], b: &BoxFull) -> String {
         }
         // Behind version and flags: the type of the grouping.
         (b"sgpd" | b"sbgp", &[_, _, _, _, a, b, c, d, ..]) => format!("{typ}({})", text(&[a, b, c, d])),
+        (b"----", _) if gapless::is_item(d, b) => format!("{typ}(iTunSMPB)"),
         _ => typ,
     }
 }
@@ -724,10 +726,17 @@ pub struct Track {
     pub timescale: u32,
     /// The entries of the edit list. `None` if the track has none.
     pub edits: Option<Vec<Edit>>,
+    /// The part of the media that is the recording according to `iTunSMPB`, in
+    /// units of `timescale`. `None` if the file has no such item, or if it
+    /// does not decide what the movie plays.
+    pub recording: Option<Range<i64>>,
     pub samples: Samples,
     /// Whether the tables of the file count the frames of sound, while each
     /// sample here is a packet of several frames.
     pub counts_frames: bool,
+    /// Whether the file states for samples of the track how many samples in
+    /// front of them a decoder needs (sample groups of the type `roll`).
+    pub has_roll: bool,
     pub groups: Vec<Group>,
     pub stsd_version: u8,
     /// The sample entries: their type and position in [`Movie::moov`].
@@ -886,7 +895,7 @@ impl Movie {
             }
         }
         for (index, track) in tracks.iter_mut().enumerate() {
-            in_track(index, track.finish())?;
+            in_track(index, track.finish(&moov))?;
         }
         ignored.sort();
         ignored.dedup();
@@ -911,6 +920,9 @@ impl Movie {
             let first = |i| movie.timeline(i, clock).pieces.first().map(|p| p.start);
             movie.start = (0..movie.tracks.len()).filter_map(first).min().unwrap_or(0);
         }
+        if let Some((index, recording)) = movie.find_recording() {
+            movie.tracks[index].recording = Some(recording);
+        }
         for index in 0..movie.tracks.len() {
             let stated = movie.describe(index, 0)?;
             let track = &mut movie.tracks[index];
@@ -919,6 +931,25 @@ impl Movie {
             (track.sample_rate, track.channels) = (stated.sample_rate, stated.channels);
         }
         Ok(movie)
+    }
+
+    /// The track to which `iTunSMPB` applies, and which part of its media is
+    /// the recording.
+    fn find_recording(&self) -> Option<(usize, Range<i64>)> {
+        let mut sound = (0..self.tracks.len()).filter(|&index| self.tracks[index].kind == "audio");
+        // The item does not say which track it is about.
+        let index = sound.next().filter(|_| sound.next().is_none())?;
+        let track = &self.tracks[index];
+        let Extent { first, end, .. } = track.samples.extent(0..track.samples.count)?;
+        // An edit list decides on its own, unless it only says that the media
+        // is played from its start.
+        let begins = self.clock.ticks(first, track.timescale);
+        let from_start = matches!(self.timeline(index, self.clock).pieces[..], [piece] if piece.media == begins);
+        let is_edited = track.edits.iter().any(|edits| !edits.is_empty());
+        if is_edited && (track.has_roll || track.changes_speed()) || !from_start {
+            return None;
+        }
+        Some((index, gapless::find_stated(&self.moov, &self.children)?.within(&(first..end))?))
     }
 
     /// What the sample entry `entry` of the track `index` states.
@@ -1023,7 +1054,14 @@ impl Movie {
     pub fn timeline(&self, index: usize, clock: Clock) -> Timeline<'_> {
         let track = &self.tracks[index];
         let origin = clock.convert(self.start, self.clock);
-        Timeline::new(&track.samples, track.edits.as_deref(), track.timescale, self.timescale, origin, clock)
+        let mut line =
+            Timeline::new(&track.samples, track.edits.as_deref(), track.timescale, self.timescale, origin, clock);
+        if let (Some(recording), [piece]) = (&track.recording, &mut line.pieces[..]) {
+            // The movie plays the recording when it would play the media.
+            let [start, end] = [recording.start, recording.end].map(|units| clock.ticks(units, track.timescale));
+            *piece = Piece { start: piece.start, end: piece.end.min(piece.start + end - start), media: start };
+        }
+        line
     }
 }
 
@@ -1098,8 +1136,10 @@ fn read_track(
         channels: None,
         timescale,
         edits,
+        recording: None,
         samples,
         counts_frames,
+        has_roll: false,
         groups,
         stsd_version,
         entries,
@@ -1579,11 +1619,14 @@ impl Track {
     }
 
     /// Check what holds for every track, however its samples are described.
-    fn finish(&mut self) -> R<()> {
+    /// `d` is the `moov` box.
+    fn finish(&mut self, d: &[u8]) -> R<()> {
         for group in &mut self.groups {
             let missing = self.samples.count as u64 - group.descriptions.count();
             group.descriptions.push(missing as u32, 0);
         }
+        let mut described = self.stbl.iter().filter(|b| &b.typ == b"sgpd").map(|b| body(d, b));
+        self.has_roll = described.any(|d| d.get(4..8) == Some(b"roll")) || self.groups.iter().any(|g| &g.typ == b"roll");
         self.groups.retain(|g| g.descriptions.0.iter().all(|r| r.1 <= 0x1_0000));
         if self.samples.start as i128 + self.samples.length as i128 > latest(self.timescale) {
             return Err(invalid("the samples state an impossible length".to_string()));

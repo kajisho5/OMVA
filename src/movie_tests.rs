@@ -216,6 +216,53 @@ fn an_edit_list_states_what_is_played_and_when() {
     assert_eq!(with(&[(4800, 0, 2 * NORMAL)]), (vec![(0.0, 0.1, 0.0)], true));
 }
 
+/// The media has 10,240 units. The item states that 8,000 of them are the
+/// recording, with 2,112 in front of it.
+#[test]
+fn the_item_of_itunes_states_the_recording() {
+    let good = [smpb(2112, 128, 8000)];
+    let plays = |tracks: &[TestTrack], udta: &[u8]| -> Vec<[i64; 3]> {
+        let mut file = progressive(tracks);
+        insert(&mut file, &[b"moov"], udta);
+        let movie = open(&file).unwrap();
+        let units = |(start, end, media)| [start, end, media].map(|t: f64| (t * 48000.0).round() as i64);
+        (0..tracks.len()).flat_map(|i| pieces(&movie, i)).map(units).collect()
+    };
+    let edited = |edits: &[(u32, i32, u32)], more: Vec<u8>| TestTrack { edits: edits.to_vec(), more, ..sound(10) };
+    let with = |edits: &[(u32, i32, u32)]| plays(&[edited(edits, Vec::new())], &metadata(&good));
+
+    // Without an edit list, and with one that only plays from the start.
+    assert_eq!(with(&[]), [[0, 8000, 2112]]);
+    assert_eq!(with(&[(10240, 0, NORMAL)]), [[0, 8000, 2112]]);
+    assert_eq!(with(&[(0, 0, NORMAL)]), [[0, 8000, 2112]]);
+    assert_eq!(with(&[(5000, 0, NORMAL)]), [[0, 5000, 2112]]);
+    assert_eq!(with(&[(4800, -1, NORMAL), (10240, 0, NORMAL)]), [[4800, 12800, 2112]]);
+    // An edit list that states more decides on its own.
+    assert_eq!(with(&[(8000, 2112, NORMAL)]), [[0, 8000, 2112]]);
+    assert_eq!(with(&[(5000, 1024, NORMAL)]), [[0, 5000, 1024]]);
+    assert_eq!(with(&[(4800, 0, NORMAL), (2400, 0, NORMAL)]), [[0, 4800, 0], [4800, 7200, 0]]);
+    assert_eq!(with(&[(5000, 0, 2 * NORMAL)]), [[0, 5000, 0]]);
+    // With the sample groups, an edit list is a complete statement.
+    assert_eq!(plays(&[edited(&[(10240, 0, NORMAL)], roll(10, 1))], &metadata(&good)), [[0, 10240, 0]]);
+    assert_eq!(plays(&[edited(&[], roll(10, 1))], &metadata(&good)), [[0, 8000, 2112]]);
+
+    // Numbers that do not describe this media, or not without doubt.
+    let whole = [[0, 10240, 0]];
+    let largest = smpb(u64::MAX, u64::MAX, u64::MAX);
+    for wrong in [smpb(2112, 0, 8000), smpb(2112, 5000, 8000), smpb(2112, 8128, 0), smpb(60000, 0, 1000), largest] {
+        assert_eq!(plays(&[sound(10)], &metadata(&[wrong])), whole);
+    }
+    assert_eq!(plays(&[sound(10)], &metadata(&[good.concat(), good.concat()])), whole);
+    assert_eq!(plays(&[sound(10)], &metadata(&[item("iTunNORM", "0 840 80 1F40")])), whole);
+    assert_eq!(plays(&[sound(10)], &metadata(&[item("iTunSMPB", "0 840 80 1F40")])), [[0, 8000, 2112]]);
+    assert_eq!(plays(&[sound(10), sound(10)], &metadata(&good)), [[0, 10240, 0]; 2]);
+    // The picture stays where it is.
+    assert_eq!(plays(&[video(8), sound(10)], &metadata(&good)), [[0, 12800, 3200], [0, 8000, 2112]]);
+    // QuickTime has no version and flags in front of the boxes in `meta`.
+    let quicktime = boxed(b"udta", &boxed(b"meta", &boxed(b"ilst", &good.concat())));
+    assert_eq!(plays(&[sound(10)], &quicktime), [[0, 8000, 2112]]);
+}
+
 #[test]
 fn a_picture_is_shown_until_the_next_one_appears() {
     // Decoded as 0 1 2 3, shown as 0 2 1 3.

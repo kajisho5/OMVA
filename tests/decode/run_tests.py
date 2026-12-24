@@ -412,7 +412,7 @@ def notations(tmp):
     report = json.loads(r["json"].stdout)
     fields = ["audio_tracks", "selected_audio_track", "selected_stream_index", "codec_name", "profile", "frames",
               "samples_per_channel", "priming_samples", "trailing_samples", "sample_rate", "channels", "peak_abs",
-              "rms", "start_time", "silence_samples", "drift", "silent_frames"]
+              "rms", "start_time", "silence_samples", "drift", "silent_frames", "trim_source"]
     check("report: fields of decode", list(report["decode"]) == fields, str(list(report["decode"])))
     checks = ["stream_count", "stream0.codec_type", "stream0.codec_name", "stream0.sample_rate", "stream0.channels",
               "stream0.duration", "format.duration", "drift", "frames_decoded", "pcm_samples", "output_size",

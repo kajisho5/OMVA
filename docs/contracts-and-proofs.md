@@ -3,7 +3,7 @@
 | Item | Content |
 |---|---|
 | Document name | OMVA Contracts and Proofs |
-| Version | 0.1-draft (2026-12-24) |
+| Version | 0.2-draft (2026-12-24) |
 | Status | Draft |
 | Scope | What functions of OMVA guarantee to each other, what of it is proven, and what is not |
 
@@ -46,6 +46,7 @@ A proof of the executable itself is not possible in Rust. Two other checks take 
 | `BitReader::read` in `src/bits.rs` | The value consists of the next bits in their order. If there are too few, there is an error and the position stays | Data of up to 10 bytes (8 are read at once), any position, any end, 0 to 32 bits |
 | `Header::read` in `src/mpeg_audio.rs` | A header that is accepted has a sample rate of the standard, 8 to 448 kbit/s, and a frame of 4 to 2881 bytes | All 2³² headers |
 | `quantized` in `src/sound.rs` | A sample becomes the nearest step of 16 bits. Louder ones become ±32767, NaN becomes 0 | All 2³² samples |
+| `Stated::within` in `src/gapless.rs` | The recording that is returned is not empty, and the samples in front of it, in it and behind it are as many as `iTunSMPB` states. It is refused only if the numbers do not fit the media | All |
 
 ### 3.2 Only tested
 
@@ -84,4 +85,5 @@ This works on Linux and macOS. The automated tests do the same on Linux for ever
 
 ## 7. Change History
 
+- 0.2-draft (2026-12-24): §3.1 has the proof for `iTunSMPB`
 - 0.1-draft (2026-12-24): First version
