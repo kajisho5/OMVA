@@ -83,14 +83,19 @@ fn read_configuration(d: &[u8]) -> R<Config> {
         }
         Ok(sets)
     };
+    let missing = |what| Err(corrupt("missing_required_box", &format!("the avcC box has no {what} parameter set")));
     let mut at = 6;
     let sps = take(&mut at, d[5] & 0x1F)?;
     if sps.is_empty() {
-        return Err(corrupt("missing_required_box", "the avcC box has no sequence parameter set"));
+        return missing("sequence");
     }
     let count = *d.get(at).ok_or_else(short)?;
     at += 1;
-    Ok(Config { sps, pps: take(&mut at, count)?, nal_length_size })
+    let pps = take(&mut at, count)?;
+    if pps.is_empty() {
+        return missing("picture");
+    }
+    Ok(Config { sps, pps, nal_length_size })
 }
 
 /// The NAL unit whose length field stands at `at` in a sample of `size` bytes.
@@ -295,7 +300,7 @@ mod tests {
         assert_eq!(changed(record + 6, &[1, 0]), "corrupt_file/truncated");
         assert_eq!(changed(record + 8 + SPS.len() + 1, &[0, 5]), "corrupt_file/truncated");
         assert_eq!(changed(record + 8 + SPS.len(), &[2]), "corrupt_file/truncated");
-        assert_eq!(changed(record + 8 + SPS.len(), &[0]), "");
+        assert_eq!(changed(record + 8 + SPS.len(), &[0]), "corrupt_file/missing_required_box");
         for length in 0..6 {
             assert_eq!(code(read_configuration(&[1, 66, 0, 30, 0xFF, 0xE1][..length])), "corrupt_file/truncated");
         }

@@ -109,7 +109,7 @@ If processing fails partway through, the output of that run must not appear at t
   - If configurationVersion is not 1, it is corrupt_file / invalid_header
   - If lengthSizeMinusOne is **2**, it is corrupt_file / invalid_header (a length of 3 is a reserved value and is not used). The NAL length size is lengthSizeMinusOne + 1
   - If the declared length exceeds the range of avcC, it is corrupt_file / truncated
-  - If there are 0 SPS entries, it is corrupt_file / missing_required_box
+  - If there are 0 SPS entries or 0 PPS entries, it is corrupt_file / missing_required_box
 - The extracted { sps, pps, nal_length_size } is passed to the backend as the config in backend contract specification §7.1
 - Parameter sets in the samples that are passed to the backend (§4.4) apply as well, from their place in decoding order on (backend contract specification §7.5). Files that ffmpeg joins from several recordings have one configuration record, and the parameter sets of each recording in its IDR pictures
 
@@ -261,7 +261,7 @@ On failure, standard error returns a single line of JSON (with a trailing newlin
 | unsupported_format | unsupported_color_matrix | A matrix_coefficients value not supported by color conversion is specified (§6.1) |
 | corrupt_file | truncated | What the movie model refuses with this code, such as a box or a sample that ends behind the end of the file. A length in avcC exceeds the box (§3.3) |
 | corrupt_file | invalid_header | What the movie model refuses with this code, such as tables that contradict each other. The configurationVersion of avcC is not 1, or its lengthSizeMinusOne is 2 (§3.3) |
-| corrupt_file | missing_required_box | What the movie model refuses with this code. avcC is absent, or has 0 SPS entries (§3.3) |
+| corrupt_file | missing_required_box | What the movie model refuses with this code. avcC is absent, or has 0 SPS or 0 PPS entries (§3.3) |
 | invalid_argument | invalid_range | The value of `--time` is negative (§4.1) |
 | invalid_argument | track_out_of_range | `--track` exceeds the number of video tracks (§3.2) |
 | verification_failed | mismatch | A mismatch in exit verification (§9), or the backend's response is not the one frame that was requested (§5) |
@@ -282,7 +282,7 @@ Conformance is judged by whether each provision can be tested according to the f
 | §2.5 Determinism | Running the same input twice, the PNG and the report must match byte-for-byte | Fixture match |
 | §3.1 Reading | A fragmented file must give the same PNG and the same times as the file that it was made from. WAV and MP3 → unsupported_format | Definition-based, Reproduction |
 | §3.2 Track selection | For an input with 2 video tracks, --track 2 must select the latter. Out of range → track_out_of_range. No video track → no_video_track. No picture shown → no_samples. Another speed → unsupported_edit_list | Definition-based, Reproduction |
-| §3.3 avcC | No avcC → missing_required_box. lengthSizeMinusOne = 2 → invalid_header. An entry other than avc1 → unsupported_codec | Reproduction |
+| §3.3 avcC | No avcC, no SPS or no PPS → missing_required_box. lengthSizeMinusOne = 2 → invalid_header. An entry other than avc1 → unsupported_codec | Reproduction |
 | §4.2, §4.3 Times and selection rule | For inputs with B pictures, unequal durations, an empty edit in front, a pause, a repeated part, and an edit list that hides the key frame: for times in front of, at, between and behind the pictures, sample_index, actual_time and end_time must be those that follow from the definition. A time copied from the report of another component must yield the picture it came from | Definition-based |
 | §4.4 Samples to be decoded | For every picture of streams with P and B pictures, the pixels must be those of the same picture when the whole stream is decoded. The same for streams with non-IDR I pictures marked as sync samples (open GOP) | Fixture match |
 | §5 Decoding delegation | For an input without an IDR picture → non_idr_start_not_supported must propagate. Backend errors must be returned without altering category / code | Reproduction |
@@ -320,7 +320,7 @@ Conformance is judged by whether each provision can be tested according to the f
   - Input (§3): the file is read with the movie model instead of the rules of version 0.2 of the probe specification. Fragmented files are read (until now corrupt_file / no_keyframe), all parts of an edit list apply, and an empty edit in front of the first picture delays it (its length was read wrongly, so that the times were wrong). Only the needed parts of the file are read
   - Decoding (§4.4, §5): frame passes all samples from the IDR picture on to the backend, with last_only of the backend contract specification 0.5. Files whose sync samples are not IDR pictures (open GOP) no longer fail with non_idr_start_not_supported
   - Report (§8): new field end_time, as the last one in every format. actual_time and sample_index are those of the picture that is shown
-  - Errors (§10): no_samples replaces no_keyframe; unsupported_edit_list and external_media_data are new
+  - Errors (§10): no_samples replaces no_keyframe; unsupported_edit_list and external_media_data are new. An avcC without a PPS is corrupt_file / missing_required_box; until now it was invalid_argument / invalid_request, as if the caller had made a mistake
 - 0.2-draft (2026-12-24): no provision changed, but the reference implementation now keeps to §2.4: the temporary file does not collide with an existing file. Until now it was always called like the output with `.part` behind it, and a file of the user with this name was overwritten
 - 0.2-draft correction (2026-12-23): §1 states that the references to the probe contract specification mean its version 0.2, whose container parsing this component still follows. An input that is not a regular file is io_error instead of waiting for ever. No other provision changed
 - 0.2-draft (2026-12-18): Follow-up to backend contract specification 0.3 (inter-frame decoding). The error for a selected keyframe that is not an IDR AU, which this component propagates unaltered from the backend, is now `non_idr_start_not_supported` (registered in OMVA Error Taxonomy Registry 0.2) instead of `inter_frame_not_supported`, because the v1 backend is no longer random_access_only. §5 and the §11 conformance row were updated accordingly. The codes defined by this specification, the report, and the selection rule are unchanged; this component still passes a single keyframe AU to the backend

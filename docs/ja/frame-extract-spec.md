@@ -110,7 +110,7 @@ frame [--format <形式>] [--time <秒>] [--track <n>] [--overwrite] <入力フ�
   - configurationVersion が 1 でない場合は corrupt_file / invalid_header とする
   - lengthSizeMinusOne が **2** の場合は corrupt_file / invalid_header とする（長さ 3 は予約値であり使われない）。NAL 長さサイズは lengthSizeMinusOne + 1
   - 宣言された長さが avcC の範囲を超える場合は corrupt_file / truncated とする
-  - SPS が 0 個の場合は corrupt_file / missing_required_box とする
+  - SPS または PPS が 0 個の場合は corrupt_file / missing_required_box とする
 - 抽出した { sps, pps, nal_length_size } を、バックエンド契約仕様 §7.1 の config としてバックエンドへ渡す
 - バックエンドへ渡すサンプル（§4.4）の中にあるパラメータセットも、復号順でその位置から後に適用される（バックエンド契約仕様 §7.5）。ffmpeg が複数の収録を結合したファイルは、構成レコードを1つだけ持ち、それぞれの収録のパラメータセットを、その収録の IDR ピクチャのサンプルに持つ
 
@@ -266,7 +266,7 @@ PNG を一時ファイル（§2.4 第10段）に書き出した後、成功を�
 | unsupported_format | unsupported_color_matrix | 色変換で対応できない matrix_coefficients が指定された（§6.1） |
 | corrupt_file | truncated | ムービーモデルがこのコードで拒否するもの。ファイルの終わりを超えるボックスやサンプルなど。avcC の中の長さがボックスを超える（§3.3） |
 | corrupt_file | invalid_header | ムービーモデルがこのコードで拒否するもの。互いに矛盾するテーブルなど。avcC の configurationVersion が 1 でない、または lengthSizeMinusOne が 2（§3.3） |
-| corrupt_file | missing_required_box | ムービーモデルがこのコードで拒否するもの。avcC が無い、または avcC の SPS が 0 個（§3.3） |
+| corrupt_file | missing_required_box | ムービーモデルがこのコードで拒否するもの。avcC が無い、または avcC の SPS か PPS が 0 個（§3.3） |
 | invalid_argument | invalid_range | `--time` の値が負数である（§4.1） |
 | invalid_argument | track_out_of_range | `--track` が映像トラックの数を超える（§3.2） |
 | verification_failed | mismatch | 出口検証（§9）の不一致、またはバックエンドの応答が、要求した1枚でない（§5） |
@@ -287,7 +287,7 @@ PNG を一時ファイル（§2.4 第10段）に書き出した後、成功を�
 | §2.5 決定性 | 同一入力を2回実行し、PNG とレポートがバイト単位で一致すること | フィクスチャ突合 |
 | §3.1 読み取り | フラグメント化されたファイルが、元のファイルと同じ PNG と同じ時刻になること。WAV と MP3 → unsupported_format | 定義ベース・再現 |
 | §3.2 トラック選択 | 映像トラックが2つある入力で --track 2 が後者を選ぶこと。範囲外 → track_out_of_range。映像トラック無し → no_video_track。表示する画像が無い → no_samples。別の速度 → unsupported_edit_list | 定義ベース・再現 |
-| §3.3 avcC | avcC 無し → missing_required_box。lengthSizeMinusOne = 2 → invalid_header。エントリが avc1 でない → unsupported_codec | 再現 |
+| §3.3 avcC | avcC、SPS、PPS のいずれかが無い → missing_required_box。lengthSizeMinusOne = 2 → invalid_header。エントリが avc1 でない → unsupported_codec | 再現 |
 | §4.2、§4.3 時刻と選択規則 | B ピクチャ、等しくない長さ、先頭の空の編集、休止、繰り返し、キーフレームを隠す編集リストを持つ入力について、画像の前・ちょうど・間・後ろの時刻で、sample_index、actual_time、end_time が定義から求めたものと一致すること。別の部品のレポートから写した時刻が、元の画像を選ぶこと | 定義ベース |
 | §4.4 デコードするサンプル | P / B ピクチャを含むストリームの全画像について、ストリーム全体をデコードした場合の同じ画像と画素が一致すること。非 IDR の I ピクチャに同期サンプルの印があるストリーム（オープン GOP）でも同じであること | フィクスチャ突合 |
 | §5 デコード委譲 | IDR ピクチャの無い入力 → non_idr_start_not_supported が伝播すること。バックエンドのエラーが category / code を変えずに返ること | 再現 |
@@ -328,7 +328,7 @@ PNG を一時ファイル（§2.4 第10段）に書き出した後、成功を�
   - 入力（§3）: probe 仕様バージョン 0.2 の規則ではなく、ムービーモデルで読む。フラグメント化されたファイルを読める（これまでは corrupt_file / no_keyframe）。編集リストの全ての部分が反映される。最初の画像の前にある空の編集で、画像が遅れて始まる（これまでは長さを正しく読めず、時刻が誤っていた）。ファイルの必要な部分だけを読む
   - デコード（§4.4、§5）: IDR ピクチャからの全サンプルを、バックエンド契約仕様 0.5 の last_only とともにバックエンドへ渡す。同期サンプルが IDR ピクチャでないファイル（オープン GOP）が、non_idr_start_not_supported で失敗しなくなった
   - レポート（§8）: 新しいフィールド end_time を、どの形式でも最後に加えた。actual_time と sample_index は、表示されている画像のものである
-  - エラー（§10）: no_keyframe の代わりに no_samples を返す。unsupported_edit_list と external_media_data を加えた
+  - エラー（§10）: no_keyframe の代わりに no_samples を返す。unsupported_edit_list と external_media_data を加えた。PPS のない avcC は corrupt_file / missing_required_box とする。これまでは invalid_argument / invalid_request、つまり呼び出し側の誤りとして返していた
 - 0.2-draft（2026-12-24）: 規定の変更はないが、参照実装が §2.4 のとおりになった。一時ファイルは既存のファイルと衝突しない。これまでは常に出力パスに `.part` を付けた名前で、ユーザーが同じ名前のファイルを持っていると、それを上書きしていた
 - 0.2-draft 訂正（2026-12-23）: probe 契約仕様への参照がバージョン 0.2 を指すことを §1 に書いた。この部品のコンテナの解析は、今もそのバージョンに従っている。通常ファイルでない入力は、待ち続けずに io_error になる。ほかの規定は変えていない
 - 0.2-draft（2026-12-18）: バックエンド契約仕様 0.3（フレーム間デコード）への追従。選択したキーフレームが IDR AU でない場合に、本部品がバックエンドからそのまま伝播するエラーは、`inter_frame_not_supported` ではなく `non_idr_start_not_supported`（OMVA Error Taxonomy Registry 0.2 に登録）になった。v1 のバックエンドが random_access_only でなくなったためである。§5 と §11 の適合性テストの行を合わせて更新した。本仕様が定義するコード、レポート、選択規則は変えていない。本部品がバックエンドに渡すのは、引き続きキーフレームの AU 1つである
