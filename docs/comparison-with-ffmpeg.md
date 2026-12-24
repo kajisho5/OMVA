@@ -3,7 +3,7 @@
 | Item | Content |
 |---|---|
 | Document name | OMVA Comparison with ffmpeg |
-| Version | 0.1-draft (2026-12-25) |
+| Version | 0.2-draft (2026-12-25) |
 | Status | Draft |
 | Scope | How every change of OMVA is compared with ffmpeg, and where OMVA is ahead and behind |
 
@@ -45,7 +45,7 @@ Measured on 2026-12-25 with ffmpeg 9.1 on Linux with 4 processors (Intel Xeon, 2
 
 | 15 jobs | OMVA ahead | level | OMVA behind |
 |---|---|---|---|
-| time | 8 | 1 | 6 |
+| time | 8 | 2 | 5 |
 | memory | 10 | 0 | 5 |
 
 | job | time | memory | time, OMVA / ffmpeg | memory, OMVA / ffmpeg |
@@ -62,8 +62,8 @@ Measured on 2026-12-25 with ffmpeg 9.1 on Linux with 4 processors (Intel Xeon, 2
 | loudness: measure 10 min of WAV | 1.6 times slower | 19 times more | 6.12 / 3.93 s | 992 / 51 MB |
 | loudness: make 1 min of WAV louder | **2.8 times faster** | 2.6 times more | 1.26 / 3.50 s | 238 / 91 MB |
 | silence: 10 min of WAV | level | 12 times more | 0.68 / 0.78 s | 552 / 48 MB |
-| black: 1 min of 1080p | 3.1 times slower | 1.2 times more | 9.99 / 3.22 s | 130 / 110 MB |
-| frame: a picture in 1 min of 1080p | 1.4 times slower | **2.9 times less** | 0.20 / 0.15 s | 42 / 120 MB |
+| black: 1 min of 1080p | 2.4 times slower | 1.2 times more | 8.70 / 3.63 s | 130 / 110 MB |
+| frame: a picture in 1 min of 1080p | level | **2.9 times less** | 0.19 / 0.17 s | 42 / 120 MB |
 | analyze: 1 min of 1080p | **1.2 times faster** | 1.8 times more | 0.92 / 1.11 s | 107 / 60 MB |
 
 | right answers | OMVA | ffmpeg | questions |
@@ -102,7 +102,8 @@ Measured on 2026-12-25 with ffmpeg 9.1 on Linux with 4 processors (Intel Xeon, 2
 | loudness | 1.6 times the time for 10 minutes (CI: 2.5 and 2.1) | The peaks between the samples are calculated even where they cannot be the highest |
 | silence | On the CI 1.3 and 1.8 times the time for 10 minutes | Two scans that share no code go through the sound sample by sample |
 | loudness, silence, analyze | 1.8 to 19 times the memory | The whole sound is held in memory |
-| black, frame | 3.1 times and 1.4 times the time (CI: 2.8 and 2.8, 1.6 and 1.5) | The H.264 decoder has no vector instructions of its own, and checks its arithmetic for overflows |
+| black, frame | 2.4 times the time for black (CI: 2.7), and on the CI 1.3 times for frame | The H.264 decoder reads and transforms the coefficients one by one, and checks its arithmetic for overflows |
+| black, frame | More for movies with few key frames. Two movies of 10 s and 15 s in 832x480, with one and two key frames, take 3.3 and 2.3 times the time in black, 1.5 and 1.2 times in frame | The work is divided among threads at key frames. Between them only pictures that no other picture needs are decoded side by side, and frame decodes on one thread |
 | black | 1.2 times the memory | Pictures are decoded ahead on several threads |
 
 ### 4.2 Where ffmpeg answers wrongly
@@ -139,3 +140,4 @@ The right column says what else can be asked of ffmpeg 9.1, as tried on 2026-12-
 | Version | Date | Change |
 |---|---|---|
 | 0.1-draft | 2026-12-25 | First version, with ffmpeg 9.1 |
+| 0.2-draft | 2026-12-25 | black and frame measured again after the H.264 decoder became faster. Movies with few key frames added to §4.1 |

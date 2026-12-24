@@ -3,7 +3,7 @@
 | Item | Content |
 |---|---|
 | Document name | OMVA Contracts and Proofs |
-| Version | 0.3-draft (2026-12-24) |
+| Version | 0.4-draft (2026-12-25) |
 | Status | Draft |
 | Scope | What functions of OMVA guarantee to each other, what of it is proven, and what is not |
 
@@ -48,6 +48,10 @@ A proof of the executable itself is not possible in Rust. Two other checks take 
 | `quantized` in `src/sound.rs` | A sample becomes the nearest step of 16 bits. Louder ones become ±32767, NaN becomes 0 | All 2³² samples |
 | `Stated::within` in `src/gapless.rs` | The recording that is returned is not empty, and the samples in front of it, in it and behind it are as many as `iTunSMPB` states. It is refused only if the numbers do not fit the media | All |
 | `unit` in `src/picture.rs` | A NAL unit that is returned lies directly behind its length field, has the stated length and at least one byte, and ends within its sample. So each scan of a sample ends. It is refused only if it is empty or does not fit | All |
+| `luma_normal`, `luma_strong`, `chroma_normal`, `chroma_strong` in `src/h264_deblock.rs` | The samples on both sides of an edge become those that the formulas of the standard give in exact arithmetic (8.7.2.2 to 8.7.2.4) | All samples, `alpha` and `beta`, and each `tC0` up to 25, the largest of the standard |
+| `tap6` with `half`, `centre` and `average` in `src/h264_mc.rs` | A sample between two others, in the centre of four, or in the middle of two of these is the one that the standard defines (8.4.2.2.1), although the sums are kept in 16 bits | All samples. For `centre` all sums that six samples can have |
+| `between` in `src/h264_mc.rs` | A chroma sample between four others is the one that the standard defines (8.4.2.2.2) | All samples and all 64 positions |
+| `weight_one`, `weight_two`, `weight_two16` in `src/h264_mc.rs` | A sample with weights is the one that the standard defines (8.4.2.3). `narrow` lets no weights through to `weight_two16` that need more than 16 bits | All samples, weights and offsets of the standard, except for `weight_one` with a weight of 128, which the decoder never asks for |
 
 ### 3.2 Only tested
 
@@ -58,7 +62,8 @@ Everything else is only tested. Much depends on these parts:
 | Conversion between timescales (`rescale` and `Clock` in `src/movie.rs`) | The division of 128-bit numbers is too hard for the prover. A test tries all small numbers, and larger ones take the same steps. The comment says why nothing overflows |
 | The picture on the screen at a time (`last_tick` in `src/decimal.rs`, `shown_by` in `src/movie.rs`) | The same division, and tables of any length. A test compares each result with the definition, a search through all pictures, for 56 combinations of samples and edit lists in two clocks, one tick in front of, at and behind each beginning and end |
 | Configuration of the AAC decoder (`src/sample_entry.rs`) | For 6 bytes the proof ends only with a bit reader that is written for it, after 88 seconds, and for 16 bytes not at all. Tests read configurations of several encoders and damaged ones |
-| Movie model, decoders, chunks of WAV | Too large for one proof, and not yet divided into functions that can be proven one by one. Tests use known signals, files of other programs and damaged files |
+| Which samples the decoder of H.264 filters and predicts, and from where (the rest of `src/h264_deblock.rs` and `src/h264_mc.rs`) | Whole blocks and edges at once are too large for the prover. Tests compare them with the definition for one sample or one block, for every size and position |
+| Movie model, the rest of the decoders, chunks of WAV | Too large for one proof, and not yet divided into functions that can be proven one by one. Tests use known signals, files of other programs and damaged files |
 | Writing of files | Each run checks its own output |
 
 ## 4. What Is Trusted
@@ -87,6 +92,7 @@ This works on Linux and macOS. The automated tests do the same on Linux for ever
 
 ## 7. Change History
 
+- 0.4-draft (2026-12-25): The filters at the edges of blocks and the prediction of samples in H.264 are in §3.1
 - 0.3-draft (2026-12-24): §3.1 has the proof for the NAL units of a sample. §3.2 names the picture on the screen
 - 0.2-draft (2026-12-24): §3.1 has the proof for `iTunSMPB`
 - 0.1-draft (2026-12-24): First version
