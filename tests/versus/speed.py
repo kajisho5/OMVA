@@ -1,13 +1,13 @@
 """One or two long jobs for each component, and what they need in time and memory."""
+import json
 import os
 import subprocess
 import sys
+import time
 
 import media
 from media import ffmpeg, write
 from questions import PROGRAMS
-
-ROUNDS = 3
 
 # {in} is the material and {out} the file to write. If ffmpeg needs more than one
 # command, their times add up. It writes movies that can start while they load, as
@@ -59,37 +59,51 @@ def make(name, path):
 
 
 # Linux counts the memory of the program that starts another one as memory of the
-# other one. So a small program starts them.
+# other one. So a small program starts them. What they print goes into a file.
 STARTER = """
 import os, sys, time
 null = os.open(os.devnull, os.O_RDWR)
+files = [(os.POSIX_SPAWN_DUP2, null, 0), (os.POSIX_SPAWN_OPEN, 1, sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), (os.POSIX_SPAWN_DUP2, null, 2)]
 for line in sys.stdin:
     command = line.rstrip("\\n").split("\\0")
     begin = time.monotonic()
-    pid = os.posix_spawnp(command[0], command, os.environ, file_actions=[(os.POSIX_SPAWN_DUP2, null, i) for i in range(3)])
+    pid = os.posix_spawnp(command[0], command, os.environ, file_actions=files)
     _, status, usage = os.wait4(pid, 0)
     print(time.monotonic() - begin, usage.ru_maxrss, os.waitstatus_to_exitcode(status), flush=True)
 """
 
 
+def is_json(path):
+    with open(path, encoding="utf-8", errors="replace") as f:
+        try:
+            json.load(f)
+        except ValueError:
+            return False
+    return True
+
+
 class Stopwatch:
-    def __init__(self):
-        self.starter = subprocess.Popen([sys.executable, "-I", "-S", "-c", STARTER], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    def __init__(self, folder):
+        self.printed = folder("printed.txt")
+        self.starter = subprocess.Popen([sys.executable, "-I", "-S", "-c", STARTER, self.printed],
+                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
         # What a program without any memory of its own seems to need.
         self.least = self.run(["true"])[1]
 
     def run(self, command):
-        """The seconds and the megabytes that a program needs."""
+        """The seconds and the megabytes that a program needs, and whether it prints
+        its result in JSON."""
         self.starter.stdin.write("\0".join(command) + "\n")
         self.starter.stdin.flush()
         seconds, kilobytes, code = self.starter.stdout.readline().split()
         if code != "0":
             raise RuntimeError(f"exit code {code}: {' '.join(command)}")
-        return float(seconds), int(kilobytes) / 1024
+        return float(seconds), int(kilobytes) / 1024, is_json(self.printed)
 
     def job(self, component, folder, name, ours, theirs):
-        """(seconds, megabytes) of OMVA and of ffmpeg: the best time of the
-        rounds, and the memory of the program that needs most."""
+        """What OMVA and ffmpeg need for a job, as two dictionaries: the best time of
+        three rounds, or of up to ten if they are short, the memory of the program
+        that needs most, the number of commands, and whether all of them print JSON."""
         source = folder("long-" + name, lambda path: make(name, path))
         files = {"{in}": source, "{list}": folder("again.txt"), "{out}": folder("out" + os.path.splitext(name)[1])}
         write(files["{list}"], f"file '{source}'\n".encode() * 3)
@@ -103,6 +117,9 @@ class Stopwatch:
         sides = [[[os.path.join(PROGRAMS, component), *filled(ours)]], [filled(line) for line in theirs]]
         if "{out}" in ours:
             sides[0][0].append("--overwrite")
-        rounds = [[[self.run(command) for command in side] for side in sides] for _ in range(ROUNDS)]
-        return [(min(sum(seconds for seconds, _ in each[side]) for each in rounds),
-                 max(megabytes for each in rounds for _, megabytes in each[side])) for side in (0, 1)]
+        rounds, begin = [], time.monotonic()
+        while len(rounds) < 3 or len(rounds) < 10 and time.monotonic() - begin < 2:
+            rounds.append([[self.run(command) for command in side] for side in sides])
+        return [{"time": min(sum(run[0] for run in each[side]) for each in rounds),
+                 "memory": max(run[1] for each in rounds for run in each[side]),
+                 "commands": len(sides[side]), "json": all(run[2] for run in rounds[0][side])} for side in (0, 1)]

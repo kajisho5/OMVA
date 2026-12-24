@@ -43,7 +43,9 @@ def tool(name, *arguments):
 
 
 class Score:
-    """The questions about one component, and who answers them rightly."""
+    """The questions about one component. For each of them, `answers` has how OMVA
+    and ffmpeg answer it: "right", "refused", or "wrong", which is a wrong answer
+    that is reported as success."""
 
     def __init__(self, component, folder):
         self.component, self.folder, self.answers = component, folder, []
@@ -57,11 +59,11 @@ class Score:
             return (not isinstance(expected, list) or len(answer) == len(expected)) and all(
                 a == b if isinstance(b, str) else abs(a - b) <= within for a, b in pairs)
 
-        right = [is_right(answer) for answer in (ours, theirs)]
-        self.answers.append((question, *right))
-        said = "".join(f"; {name} says {str(answer)[:150]}" for name, answer, is_so in
-                       zip(("OMVA", "ffmpeg"), (ours, theirs), right) if not is_so)
-        print(f"  {'right' if right[0] else 'WRONG'} {'right' if right[1] else 'WRONG'}  {question}: {str(expected)[:150]}{said}", flush=True)
+        verdicts = ["right" if is_right(answer) else "refused" if answer == "refused" else "wrong" for answer in (ours, theirs)]
+        self.answers.append((question, *verdicts))
+        said = "".join(f"; {name} says {str(answer)[:150]}" for name, answer, verdict in
+                       zip(("OMVA", "ffmpeg"), (ours, theirs), verdicts) if verdict != "right")
+        print(f"  {verdicts[0]:7} {verdicts[1]:7}  {question}: {str(expected)[:150]}{said}", flush=True)
 
     def ask_of_files(self, question, expected, look, name, ours, theirs, within=0):
         """Both programs write a file, and `look` says what is in it."""
@@ -89,7 +91,10 @@ def probe(score, folder):
     def ask(question, expected, path, kind, *fields, within=0):
         answers = []
         for report in (omva("probe", path), json.loads(tool("ffprobe", "-show_streams", "-of", "json", path) or "null")):
-            stream = next((s for s in (report or {"streams": []})["streams"] if s["codec_type"] == kind), None)
+            if report is None:
+                answers.append("refused")
+                continue
+            stream = next((s for s in report["streams"] if s["codec_type"] == kind), None)
             if stream and "rotation" in fields:
                 turned = [side["rotation"] for side in stream.get("side_data_list", []) if "rotation" in side]
                 stream["rotation"] = stream.get("rotation", turned[0] if turned else 0)
@@ -116,7 +121,7 @@ def probe(score, folder):
     archive = folder("archive.zip")
     with zipfile.ZipFile(archive, "w") as f:
         f.write(indexed, "sound.mp3")
-    ask("a ZIP archive with an MP3 in it", "no audio", archive, "audio", "codec_name")
+    ask("a ZIP archive with an MP3 in it", "refused", archive, "audio", "codec_name")
 
 
 # ---------- copying ----------
