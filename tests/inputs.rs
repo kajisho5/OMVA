@@ -1,7 +1,5 @@
 //! What every component does with inputs that are no regular files. A pipe to
-//! which nobody writes must not keep it waiting.
-
-#![cfg(unix)]
+//! which nobody writes, or a console, must not keep it waiting.
 
 use std::io::Read;
 use std::process::{Command, Stdio};
@@ -21,16 +19,23 @@ const COMPONENTS: [(&str, &str, &[&str]); 11] = [
     ("join", env!("CARGO_BIN_EXE_join"), &["other.mp4", "--output", "out.mp4"]),
 ];
 
+/// Inputs that are no regular files. Windows has names that stand for devices
+/// in every folder.
+#[cfg(unix)]
+const INPUTS: [&str; 3] = ["folder.mp4", "missing.mp4", "pipe.mp4"];
+#[cfg(windows)]
+const INPUTS: [&str; 5] = ["folder.mp4", "missing.mp4", "NUL", "CON", "COM1"];
+
 #[test]
-fn a_pipe_or_a_folder_is_refused_at_once() {
+fn only_a_regular_file_is_read() {
     let folder = std::env::temp_dir().join(format!("omva-test-inputs-{}", std::process::id()));
     std::fs::create_dir_all(folder.join("folder.mp4")).unwrap();
-    let made = Command::new("mkfifo").arg(folder.join("pipe.mp4")).status().unwrap();
-    assert!(made.success());
+    #[cfg(unix)]
+    assert!(Command::new("mkfifo").arg(folder.join("pipe.mp4")).status().unwrap().success());
 
     let mut failures = Vec::new();
     for (component, program, arguments) in COMPONENTS {
-        for input in ["pipe.mp4", "folder.mp4", "missing.mp4"] {
+        for input in INPUTS {
             let mut child = Command::new(program)
                 .arg(input)
                 .args(arguments)
