@@ -17,6 +17,7 @@ import cmath
 import json
 import math
 import os
+import shutil
 import struct
 import subprocess
 import sys
@@ -541,8 +542,8 @@ def main():
     sample_entries(tmp)
     notations(tmp)
 
-    # Existing project fixtures.
-    sample_mp4 = os.path.join(SAMPLES, "sample.mp4")
+    # Existing project fixtures. The outputs lie beside them, so use copies.
+    sample_mp4 = shutil.copy(os.path.join(SAMPLES, "sample.mp4"), tmp)
     ref = os.path.join(tmp, "sample_ref.wav")
     run(["ffmpeg", "-y", "-v", "error", "-i", sample_mp4, "-map", "0:a:0",
          "-c:a", "pcm_s16le", ref])
@@ -604,7 +605,7 @@ def main():
     compare("mp3-id3-mono", src, ref)
 
     # Project MP3 fixture (ID3v2.4-tagged 128 kbps mono file).
-    sample_mp3 = os.path.join(SAMPLES, "sample.mp3")
+    sample_mp3 = shutil.copy(os.path.join(SAMPLES, "sample.mp3"), tmp)
     ref = os.path.join(tmp, "samplemp3_ref.wav")
     run(["ffmpeg", "-y", "-v", "error", "-i", sample_mp3,
          "-c:a", "pcm_s16le", ref])
