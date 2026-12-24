@@ -1650,6 +1650,43 @@ pub fn decode(
     decode_with_workers(codec, config, access_units, timescale, deadline_ms, workers)
 }
 
+/// Decode the access units like [`decode`], but return only the frame of the
+/// last one (`last_only`, backend contract §6.1). They are taken one after the
+/// other, so that the memory does not grow with their number.
+pub fn decode_last(
+    codec: &str,
+    config: &Config,
+    access_units: impl IntoIterator<Item = R<AccessUnitIn>>,
+    timescale: u32,
+    deadline_ms: Option<u64>,
+) -> R<(String, DecodedFrame)> {
+    let start = Instant::now();
+    let mut access_units = access_units.into_iter().peekable();
+    check_request(codec, config, access_units.peek().is_none(), timescale, deadline_ms)?;
+    let (mut sps_map, mut pps_map) = parameter_sets(config)?;
+    let caps = capabilities();
+    let mut refstate = dpb::RefState::new();
+    let mut au_index = 0u32;
+    while let Some(au) = access_units.next() {
+        let au = au?;
+        if au_index == 0 {
+            check_first_picture(config, &au, &mut sps_map, &mut pps_map, &caps)?;
+        }
+        check_deadline(start, deadline_ms)?;
+        let (slice_nals, _) = slices_of(&au, au_index == 0, config, &mut sps_map, &mut pps_map)?;
+        let is_last = access_units.peek().is_none();
+        // The planes of a reference picture are copied for the frame alone.
+        let defer_copy = !is_last;
+        let (frame, _) =
+            decode_picture(&sps_map, &pps_map, &slice_nals, &caps, au_index, au.pts, &mut refstate, defer_copy)?;
+        if is_last {
+            return Ok((caps.backend_id.to_string(), frame));
+        }
+        au_index += 1;
+    }
+    Err(backend_failure("the request has no last access unit"))
+}
+
 /// `decode` with an explicit number of worker threads. The response does
 /// not depend on `workers` (backend contract §8): 1 decodes the request
 /// serially, more than 1 decodes the IDR-bounded parts of the request
@@ -1663,83 +1700,11 @@ pub fn decode_with_workers(
     workers: usize,
 ) -> Result<(String, Vec<DecodedFrame>), PErr> {
     let start = Instant::now();
-
-    // --- 1. request validation -------------------------------------------------
-    if codec != "h264" {
-        return Err(crate::unsupported("unsupported_codec", &format!("codec '{}' is not supported", codec)));
-    }
-    if access_units.is_empty() {
-        return Err(invalid_request("access_units must not be empty"));
-    }
-    if timescale == 0 {
-        return Err(invalid_request("timescale must not be zero"));
-    }
-    if config.sps.is_empty() || config.pps.is_empty() {
-        return Err(invalid_request("config.sps/config.pps must not be empty"));
-    }
-    if !matches!(config.nal_length_size, 1 | 2 | 4) {
-        return Err(invalid_request("nal_length_size must be 1, 2 or 4"));
-    }
-    if let Some(0) = deadline_ms {
-        return Err(timeout("deadline already exceeded"));
-    }
-
-    // --- 2. parse config SPS/PPS -------------------------------------------------
-    let mut sps_map: HashMap<u32, Sps> = HashMap::new();
-    let mut pps_map: HashMap<u32, Pps> = HashMap::new();
-
-    for raw in &config.sps {
-        if raw.is_empty() {
-            return Err(invalid_bitstream("zero-length SPS NAL"));
-        }
-        let data = rbsp(&raw[1..]);
-        let sps = parse_sps(&data)?;
-        sps_map.insert(sps.id, sps);
-    }
-    for raw in &config.pps {
-        if raw.is_empty() {
-            return Err(invalid_bitstream("zero-length PPS NAL"));
-        }
-        let data = rbsp(&raw[1..]);
-        let pps = parse_pps(&data, &sps_map)?;
-        pps_map.insert(pps.id, pps);
-    }
-
+    check_request(codec, config, access_units.is_empty(), timescale, deadline_ms)?;
+    let (mut sps_map, mut pps_map) = parameter_sets(config)?;
     let caps = capabilities();
+    check_first_picture(config, &access_units[0], &mut sps_map, &mut pps_map, &caps)?;
 
-    // --- 3. determine capability requirements from the first AU's first picture --
-    {
-        let first_au = &access_units[0];
-        let nals = split_nals(&first_au.data, config.nal_length_size)?;
-        let mut probe_sps_map = sps_map.clone();
-        let mut probe_pps_map = pps_map.clone();
-        let mut found: Option<u32> = None; // pps_id
-        for nal in &nals {
-            let nt = nal_type_of(nal)?;
-            if nt == 7 || nt == 8 {
-                add_inband_params(nal, &mut probe_sps_map, &mut probe_pps_map)?;
-                continue;
-            }
-            if nt == 1 || nt == 5 {
-                found = Some(peek_pps_id(nal)?);
-                break;
-            }
-        }
-        let pps_id = found.ok_or_else(|| invalid_bitstream("first access unit contains no slice NAL"))?;
-        let pps = probe_pps_map
-            .get(&pps_id)
-            .ok_or_else(|| invalid_bitstream("slice references a missing PPS"))?;
-        let sps = probe_sps_map
-            .get(&pps.sps_id)
-            .ok_or_else(|| invalid_bitstream("PPS references a missing SPS"))?;
-        let reqs = requirements_of(sps);
-        check_capabilities(&reqs, &caps)?;
-        // make the newly observed in-band params visible going forward
-        sps_map = probe_sps_map;
-        pps_map = probe_pps_map;
-    }
-
-    // --- 4/5. decode each AU -------------------------------------------------
     let mut frames = match plan_chunks(config, access_units, &sps_map, &pps_map, workers) {
         Some(chunks) => decode_chunks(config, access_units, &caps, &chunks, start, deadline_ms, workers)?,
         None => {
@@ -1759,11 +1724,146 @@ pub fn decode_with_workers(
         }
     };
 
-    let _ = timescale; // timescale only participates in request validation here
-
     frames.sort_by(|a, b| (a.pts, a.source_index).cmp(&(b.pts, b.source_index)));
 
     Ok((caps.backend_id.to_string(), frames))
+}
+
+/// The fields of a request that do not depend on the content of its access
+/// units. The timescale only takes part here.
+fn check_request(codec: &str, config: &Config, is_empty: bool, timescale: u32, deadline_ms: Option<u64>) -> R<()> {
+    if codec != "h264" {
+        return Err(crate::unsupported("unsupported_codec", &format!("codec '{}' is not supported", codec)));
+    }
+    if is_empty {
+        return Err(invalid_request("access_units must not be empty"));
+    }
+    if timescale == 0 {
+        return Err(invalid_request("timescale must not be zero"));
+    }
+    if config.sps.is_empty() || config.pps.is_empty() {
+        return Err(invalid_request("config.sps/config.pps must not be empty"));
+    }
+    if !matches!(config.nal_length_size, 1 | 2 | 4) {
+        return Err(invalid_request("nal_length_size must be 1, 2 or 4"));
+    }
+    if let Some(0) = deadline_ms {
+        return Err(timeout("deadline already exceeded"));
+    }
+    Ok(())
+}
+
+/// The parameter sets of the configuration record.
+fn parameter_sets(config: &Config) -> R<(HashMap<u32, Sps>, HashMap<u32, Pps>)> {
+    let mut sps_map: HashMap<u32, Sps> = HashMap::new();
+    let mut pps_map: HashMap<u32, Pps> = HashMap::new();
+
+    for raw in &config.sps {
+        if raw.is_empty() {
+            return Err(invalid_bitstream("zero-length SPS NAL"));
+        }
+        let data = rbsp(&raw[1..]);
+        let sps = parse_sps(&data)?;
+        sps_map.insert(sps.id, sps);
+    }
+    for raw in &config.pps {
+        if raw.is_empty() {
+            return Err(invalid_bitstream("zero-length PPS NAL"));
+        }
+        let data = rbsp(&raw[1..]);
+        let pps = parse_pps(&data, &sps_map)?;
+        pps_map.insert(pps.id, pps);
+    }
+    Ok((sps_map, pps_map))
+}
+
+/// Check that the backend can decode the first picture of a request. The
+/// parameter sets in front of it are added to the maps.
+fn check_first_picture(
+    config: &Config,
+    first_au: &AccessUnitIn,
+    sps_map: &mut HashMap<u32, Sps>,
+    pps_map: &mut HashMap<u32, Pps>,
+    caps: &Capabilities,
+) -> R<()> {
+    let nals = split_nals(&first_au.data, config.nal_length_size)?;
+    let mut found: Option<u32> = None; // pps_id
+    for nal in &nals {
+        let nt = nal_type_of(nal)?;
+        if nt == 7 || nt == 8 {
+            add_inband_params(nal, sps_map, pps_map)?;
+            continue;
+        }
+        if nt == 1 || nt == 5 {
+            found = Some(peek_pps_id(nal)?);
+            break;
+        }
+    }
+    let pps_id = found.ok_or_else(|| invalid_bitstream("first access unit contains no slice NAL"))?;
+    let pps = pps_map.get(&pps_id).ok_or_else(|| invalid_bitstream("slice references a missing PPS"))?;
+    let sps = sps_map.get(&pps.sps_id).ok_or_else(|| invalid_bitstream("PPS references a missing SPS"))?;
+    check_capabilities(&requirements_of(sps), caps)
+}
+
+/// The check of the deadline at an access unit boundary (backend contract §10).
+fn check_deadline(start: Instant, deadline_ms: Option<u64>) -> R<()> {
+    match deadline_ms {
+        Some(ms) if start.elapsed() >= std::time::Duration::from_millis(ms) => Err(timeout("decode deadline exceeded")),
+        _ => Ok(()),
+    }
+}
+
+/// The slices of an access unit, after its parameter sets have been added to
+/// the maps. The second value says whether there were any.
+fn slices_of<'a>(
+    au: &'a AccessUnitIn,
+    is_first: bool,
+    config: &Config,
+    sps_map: &mut HashMap<u32, Sps>,
+    pps_map: &mut HashMap<u32, Pps>,
+) -> R<(Vec<&'a [u8]>, bool)> {
+    let nals = split_nals(&au.data, config.nal_length_size)?;
+
+    // register in-band parameter sets first
+    let mut changed = false;
+    for nal in &nals {
+        let nt = nal_type_of(nal)?;
+        if nt == 7 || nt == 8 {
+            add_inband_params(nal, sps_map, pps_map)?;
+            changed = true;
+        }
+    }
+
+    // collect slice NALs, verify presence
+    let mut slice_nals: Vec<&'a [u8]> = Vec::new();
+    let mut any_idr = false;
+    let mut any_non_idr = false;
+    for nal in &nals {
+        let nt = nal_type_of(nal)?;
+        if nt == 1 || nt == 5 {
+            if nt == 5 {
+                any_idr = true;
+            } else {
+                any_non_idr = true;
+            }
+            slice_nals.push(nal);
+        }
+    }
+    if slice_nals.is_empty() {
+        return Err(invalid_bitstream("access unit contains no slice NAL"));
+    }
+    if any_idr && any_non_idr {
+        return Err(invalid_bitstream("access unit mixes IDR and non-IDR slice NAL units"));
+    }
+    if is_first && any_non_idr {
+        // Decoding starts from an empty reference state, so the first
+        // access unit has to be an IDR picture (backend contract 7.7).
+        return Err(crate::unsupported(
+            "non_idr_start_not_supported",
+            "the first access unit is not an IDR picture; decoding must start at an IDR access unit",
+        ));
+    }
+    Ok((slice_nals, changed))
 }
 
 // ---------------------------------------------------------------------------
@@ -1853,12 +1953,7 @@ impl RangeCtx<'_, '_> {
         if self.stop.0.load(Ordering::Relaxed) < self.stop.1 {
             return Err(backend_failure("abandoned after an earlier part of the request failed"));
         }
-        if let Some(ms) = self.deadline_ms {
-            if self.start.elapsed() >= std::time::Duration::from_millis(ms) {
-                return Err(timeout("decode deadline exceeded"));
-            }
-        }
-        Ok(())
+        check_deadline(self.start, self.deadline_ms)
     }
 }
 
@@ -2043,46 +2138,9 @@ fn decode_access_unit<'a>(
     let au = &ctx.access_units[au_index];
     let slot = au_index - base;
     ctx.check_boundary()?;
-
-    let nals = split_nals(&au.data, ctx.config.nal_length_size)?;
-
-    // register in-band parameter sets first
-    for nal in &nals {
-        let nt = nal_type_of(nal)?;
-        if nt == 7 || nt == 8 {
-            add_inband_params(nal, sps_map, pps_map)?;
-            *shared_params = None;
-        }
-    }
-
-    // collect slice NALs, verify presence
-    let mut slice_nals: Vec<&'a [u8]> = Vec::new();
-    let mut any_idr = false;
-    let mut any_non_idr = false;
-    for nal in &nals {
-        let nt = nal_type_of(nal)?;
-        if nt == 1 || nt == 5 {
-            if nt == 5 {
-                any_idr = true;
-            } else {
-                any_non_idr = true;
-            }
-            slice_nals.push(nal);
-        }
-    }
-    if slice_nals.is_empty() {
-        return Err(invalid_bitstream("access unit contains no slice NAL"));
-    }
-    if any_idr && any_non_idr {
-        return Err(invalid_bitstream("access unit mixes IDR and non-IDR slice NAL units"));
-    }
-    if au_index == 0 && any_non_idr {
-        // Decoding starts from an empty reference state, so the first
-        // access unit has to be an IDR picture (backend contract 7.7).
-        return Err(crate::unsupported(
-            "non_idr_start_not_supported",
-            "the first access unit is not an IDR picture; decoding must start at an IDR access unit",
-        ));
+    let (slice_nals, changed) = slices_of(au, au_index == 0, ctx.config, sps_map, pps_map)?;
+    if changed {
+        *shared_params = None;
     }
 
     let Some(side) = side.as_mut() else {
@@ -2927,6 +2985,18 @@ mod tests {
         }
     }
 
+    /// The last frame alone, in the same form.
+    fn last_answer(config: &Config, aus: &[&AccessUnitIn]) -> Answer {
+        let copies = aus.iter().map(|au| Ok(AccessUnitIn { data: au.data.clone(), ..**au }));
+        match decode_last("h264", config, copies, 90000, None) {
+            Ok((_, f)) => {
+                let planes = f.planes.iter().map(|p| (p.data.clone(), p.stride)).collect();
+                Ok(vec![(f.source_index, f.pts, f.random_access, f.width, f.height, planes)])
+            }
+            Err(e) => Err((e.category, e.code, e.message)),
+        }
+    }
+
     /// An access unit with no slice NAL unit (a lone SEI): refused by the backend.
     fn no_slice_access_unit(picture: usize) -> AccessUnitIn {
         let sei = [0x06u8, 0x05, 0x01, 0x00, 0x80];
@@ -3120,6 +3190,65 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_last_frame_alone_is_that_of_the_whole_response() {
+        for idr_every in [1000usize, 11] {
+            let (config, aus) = mixed_request(41, idr_every);
+            let whole = answer(&config, &aus, 1).ok().expect("the hand-built stream decodes");
+            for last in 0..aus.len() {
+                let idr = last - last % idr_every;
+                // From the start, from the nearest IDR picture, and from there
+                // without the pictures that nothing refers to.
+                let all: Vec<usize> = (0..=last).collect();
+                let near = all[idr..].to_vec();
+                let needed: Vec<usize> =
+                    near.iter().copied().filter(|&i| i == last || mixed_plan(i, idr_every).1).collect();
+                for request in [all, near, needed] {
+                    let units: Vec<&AccessUnitIn> = request.iter().map(|&i| &aus[i]).collect();
+                    let mut expected = whole[last].clone();
+                    expected.0 = request.len() as u32 - 1;
+                    assert!(last_answer(&config, &units) == Ok(vec![expected]), "{request:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_request_for_the_last_frame_fails_like_one_for_all_frames() {
+        let (config, mut aus) = mixed_request(12, 1000);
+        aus[4] = p_access_unit(4, true, 2, Mb::Pcm, 0, Some(100));
+        aus[6] = no_slice_access_unit(6);
+        aus[9] = idr_access_unit(9);
+        for (start, end) in [(0, 0), (0, 4), (0, 5), (0, 7), (0, 12), (1, 3), (5, 7), (6, 7), (9, 10), (9, 12)] {
+            let all = answer(&config, &aus[start..end], 1);
+            let expected = all.map(|frames| frames.into_iter().last().into_iter().collect());
+            let units: Vec<&AccessUnitIn> = aus[start..end].iter().collect();
+            assert!(last_answer(&config, &units) == expected, "{start}..{end}");
+        }
+
+        // The fields of the request, and an access unit that cannot be read.
+        type Fields = (&'static str, usize, u32, Option<u64>);
+        let good: Fields = ("h264", 4, 90000, None);
+        let same = |fields: Fields| {
+            let (codec, nal_length_size, timescale, deadline) = fields;
+            let request = || (Config { nal_length_size, ..tiny_request(1).0 }, tiny_request(3).1);
+            let (config, aus) = request();
+            let whole = decode_with_workers(codec, &config, &aus, timescale, deadline, 1).err();
+            let last = decode_last(codec, &config, request().1.into_iter().map(Ok), timescale, deadline).err();
+            let [whole, last] = [whole, last].map(|e| e.map(|e| (e.category, e.code, e.message)));
+            assert_eq!(whole, last);
+            whole.map(|e| e.1)
+        };
+        assert_eq!(same(good), None);
+        assert!(same(("hevc", good.1, good.2, None)).is_some());
+        assert!(same((good.0, 3, good.2, None)).is_some());
+        assert!(same((good.0, good.1, 0, None)).is_some());
+        assert!(same((good.0, good.1, good.2, Some(0))).is_some());
+        let unreadable = tiny_request(3).1.into_iter().map(|au| if au.pts == 100 { Err(timeout("read")) } else { Ok(au) });
+        let e = decode_last("h264", &tiny_request(1).0, unreadable, 90000, None).err().unwrap();
+        assert_eq!((e.code.as_str(), e.message.as_str()), ("timeout", "read"));
     }
 
     #[test]

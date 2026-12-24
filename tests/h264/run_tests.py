@@ -19,9 +19,10 @@ them: header-level tools by parsing the parameter sets and slice headers,
 macroblock-level tools from ffmpeg's "-debug mb_type" dump. A stream that
 lacks a tool its case names fails the case.
 
-Every case is decoded three times: with the worker count the backend picks
-by itself, on one thread (the serial loop) and on three threads. All three
-have to give the same answer (backend contract 8). The idr_chunks cases are
+Every case is decoded four times: with the worker count the backend picks
+by itself, on one thread (the serial loop), on three threads, and with every
+picture as the last one of requests that ask for the last frame alone. All
+have to give the same answer (backend contract 6.2 and 8). The idr_chunks cases are
 there for that: requests with several IDR access units, which the backend
 decodes side by side, one of them with parameter sets that change in the
 middle of the request, and damaged ones whose error has to be the error the
@@ -62,8 +63,8 @@ HARNESS = os.path.join(ROOT, "target", "release", "examples", "h264_bundle_decod
 REFERENCE_THREADS = ["-threads", "1"]
 
 # Worker counts every case is decoded with: None lets the backend choose,
-# "1" is the serial loop.
-WORKER_COUNTS = [None, "1", "3"]
+# "1" is the serial loop. "last" asks for each picture on its own.
+WORKER_COUNTS = [None, "1", "3", "last"]
 
 
 def harness(bundle, out, workers):
