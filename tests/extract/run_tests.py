@@ -6,7 +6,7 @@ import struct
 import subprocess
 import sys
 
-ROOT = "/home/hatch/workspace/probe-tool"
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 EXTRACT = os.path.join(ROOT, "target/release/extract")
 PROBE = os.path.join(ROOT, "target/release/probe")
 TD = os.path.join(ROOT, "tests/extract")

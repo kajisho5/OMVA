@@ -24,7 +24,7 @@ import tempfile
 import wave
 import xml.etree.ElementTree as ET
 
-ROOT = "/home/hatch/workspace/probe-tool"
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 DEC = os.path.join(ROOT, "target/release/decode")
 SAMPLES = os.path.join(ROOT, "tests/samples")
 FAILURES = []

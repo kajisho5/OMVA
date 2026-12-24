@@ -103,6 +103,9 @@ fixtures (and the outputs the scripts generate, `out-*` / `ffmpeg-*`)
 are not stored in this repository; the scripts regenerate their
 outputs when run with the fixtures present.
 
+On Linux, `python3 .claude/skills/verify/check.py` writes the fixtures,
+gets the ffmpeg version they need and runs all of these scripts.
+
 ## License
 
 MIT — see [LICENSE](LICENSE).
