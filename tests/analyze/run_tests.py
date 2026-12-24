@@ -4,7 +4,9 @@
 Builds fixtures with Python (exact-sample WAV) and ffmpeg (MP4/MP3),
 runs the `analyze` binary, and checks:
 (a) the info section equals the probe binary's output,
-(b) keyframe times against the known GOP structure of the fixture,
+(b) keyframe times against the known GOP structure of the fixture, also in
+    files with B pictures, edit lists and fragments; `frame` and `cut` must
+    find a key frame at each of the times,
 (c) chapters against the FFMETADATA ground truth,
 (d) the cross-checks required by the analyze spec section 16: for WAV,
     MP4(AAC) and MP3 inputs, analyze's silence segments must equal the
@@ -32,6 +34,8 @@ PROBE = os.path.join(ROOT, "target/release/probe")
 DECODE = os.path.join(ROOT, "target/release/decode")
 SIL = os.path.join(ROOT, "target/release/silence")
 LOUD = os.path.join(ROOT, "target/release/loudness")
+FRAME = os.path.join(ROOT, "target/release/frame")
+CUT = os.path.join(ROOT, "target/release/cut")
 TD = os.path.join(ROOT, "tests/analyze/work")
 FAILURES = []
 
@@ -201,6 +205,50 @@ def main():
     check("mov: loudness and silence are those of the mp4",
           rep_mov["loudness"] == rep["loudness"] and rep_mov["silence"] == rep["silence"],
           f"{rep_mov['loudness']} vs {rep['loudness']}")
+
+    # ---------- (b3) keyframes as the movie shows them ----------
+    # Ten pictures a second with B pictures, and a key frame every two seconds.
+    ten = os.path.join(TD, "ten.mp4")
+    r = run(["ffmpeg", "-y", "-v", "error",
+             "-f", "lavfi", "-i", "testsrc2=duration=6:size=128x96:rate=10",
+             "-c:v", "libx264", "-bf", "3",
+             "-x264-params", "keyint=20:min-keyint=20:scenecut=0", ten])
+    assert r.returncode == 0, r.stderr
+
+    def copied(name, options, more=()):
+        path = os.path.join(TD, name)
+        r = run(["ffmpeg", "-y", "-v", "error", *options, "-i", ten, "-c", "copy", *more, path])
+        assert r.returncode == 0, r.stderr
+        return path
+
+    def keyframes_at(name, path, expected):
+        rep = analyze_json(path)
+        track, = rep["keyframes"]["tracks"]
+        check(f"{name}: keyframe times", track["times"] == expected and track["count"] == len(expected), str(track))
+        check(f"{name}: keyframes_rescan check",
+              [c for c in rep["checks"] if c["name"] == "keyframes_rescan"]
+              == [{"name": "keyframes_rescan", "expected": str(len(expected)),
+                   "actual": str(len(expected)), "ok": True}], str(rep["checks"]))
+        r = run(["ffprobe", "-v", "error", "-select_streams", "v", "-show_entries", "packet=flags", "-of", "csv=p=0", path])
+        is_key = [flags.startswith("K") for flags in r.stdout.split()]
+        for time in track["times"]:
+            r = run([FRAME, "--time", f"{time:.6f}", "--overwrite", "--output", os.path.join(TD, "key.png"), path])
+            shown = json.loads(r.stdout)["frame"] if r.returncode == 0 else {}
+            found = shown.get("actual_time") == time and is_key[shown["sample_index"]]
+            check(f"{name}: frame at {time} is this keyframe", found, "" if found else f"{shown} {r.stderr}")
+            r = run([CUT, "--start", f"{time:.6f}", "--overwrite", "--output", os.path.join(TD, "key.mp4"), path])
+            result = json.loads(r.stdout)["cut"] if r.returncode == 0 else {}
+            begins = abs(result.get("actual_start", -1) - time) < 1e-6
+            check(f"{name}: cut at {time} begins with it", begins, "" if begins else f"{result} {r.stderr}")
+
+    keyframes_at("B pictures", ten, [0.0, 2.0, 4.0])
+    # The movie begins within the sixth picture behind the second key frame.
+    keyframes_at("cut within a group", copied("hidden.mp4", ["-ss", "2.55"]), [1.45])
+    keyframes_at("cut at a keyframe", copied("at-key.mp4", ["-ss", "2"]), [0.0, 2.0])
+    keyframes_at("late start", copied("late.mp4", ["-itsoffset", "1.25"], ["-copyts"]), [1.25, 3.25, 5.25])
+    keyframes_at("fragments with B pictures",
+                 copied("ten-fragments.mp4", [], ["-movflags", "frag_keyframe+delay_moov+default_base_moof"]),
+                 [0.0, 2.0, 4.0])
 
     # ---------- (c) chapters ----------
     rep = analyze_json(chap)
