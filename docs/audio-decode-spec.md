@@ -447,26 +447,25 @@ decode is compared with the equivalent operation of ffmpeg 9.1 (`ffmpeg -i input
 - **Sound at Its Time (Measured)**: Where the file states a pause, the output has silence of the same length, and the delay in front of the sound is reported (§5.3). ffmpeg drops all of this without a message, so everything behind a pause comes too early. For two parts with a pause of one second between them it outputs 100,176 samples instead of 144,100, for a gap of one second between two frames 204,800 instead of 248,900. A constant drift of the times is output as it is by both, but only decode reports it
 - **MP3 Files That Are Not One Plain Stream (Measured)**: ffmpeg returns the following with exit code 0. When frames change between stereo and joint stereo, which the standard allows, it loses up to a third of the samples (in 12 of 18 synthetic streams). In a file without its first frames, it plays the frame whose data is missing with wrong content; decode outputs silence for it and counts it. Behind an APE tag or bytes that are 0 it does not find the tag frame, so that priming and padding stay in the output (2,520 samples more). Of two files with ID3 tags, one behind the other, it loses 1,152 samples in the middle
 - **Files Above 4 GiB (Measured)**: decode writes RF64 (§7.1). In its default setting, ffmpeg writes a RIFF header whose sizes are 0xFFFFFFFF, without a message. Its option `-rf64 auto` avoids this
-- **Memory (Measured)**: 13 MB, whatever the length. ffmpeg needed 46 to 52 MB for the files in the table below
-- **Speed on Short Files (Measured)**: Up to about ten seconds of sound, decode is ahead (table below), because ffmpeg takes longer to start
+- **Memory (Measured)**: 13 MB, whatever the length. ffmpeg needed 34 to 41 MB for the files in the table below
 
 The axes in which decode is inferior are as follows, and are declared without concealment.
 
 - **Scope of Support**: Only AAC-LC and MP3 codecs are supported, only 1–2 channels are supported, and only sample rates within the standard table are supported. ffmpeg supports virtually any codec or format
-- **Speed (Measured)**: For longer sound, decode takes 1.4 to 2.7 times as long. It uses one processor core, reads the output back and compares it. ffmpeg uses several, so that the processor time is much closer:
+- **Speed (Measured)**: For five seconds of sound, both need about the same time. For longer sound, decode takes up to 3.3 times as long. It uses one processor core, reads the output back and compares it. ffmpeg uses several, so that the processor time is closer:
 
 | Stereo, 44.1 kHz | decode: elapsed / processor time | ffmpeg 9.1: elapsed / processor time |
 |---|---|---|
-| AAC, 5 s | 0.025 s / 0.023 s | 0.055 s / 0.063 s |
-| AAC, 10 s | 0.045 s / 0.042 s | 0.063 s / 0.081 s |
-| AAC, 10 min | 2.44 s / 2.37 s | 0.92 s / 1.94 s |
-| AAC, 1 h | 14.36 s / 13.98 s | 5.38 s / 11.57 s |
-| MP3, 5 s | 0.020 s / 0.018 s | 0.056 s / 0.065 s |
-| MP3, 10 s | 0.038 s / 0.035 s | 0.065 s / 0.083 s |
-| MP3, 10 min | 1.79 s / 1.72 s | 1.26 s / 2.30 s |
-| MP3, 1 h | 10.18 s / 9.79 s | 6.72 s / 13.04 s |
+| AAC, 5 s | 0.038 s / 0.037 s | 0.034 s / 0.048 s |
+| AAC, 10 s | 0.071 s / 0.070 s | 0.048 s / 0.075 s |
+| AAC, 10 min | 3.87 s / 3.87 s | 1.36 s / 2.91 s |
+| AAC, 1 h | 24.32 s / 24.21 s | 7.32 s / 15.52 s |
+| MP3, 5 s | 0.030 s / 0.029 s | 0.035 s / 0.050 s |
+| MP3, 10 s | 0.056 s / 0.054 s | 0.050 s / 0.078 s |
+| MP3, 10 min | 3.07 s / 3.03 s | 1.71 s / 3.23 s |
+| MP3, 1 h | 19.00 s / 18.95 s | 9.80 s / 18.32 s |
 
-  Measured on a virtual machine with 4 cores, the median of 3 runs (of 31 for the short files). The bit rates were 128 kbit/s for AAC and 192 kbit/s for MP3
+  Measured on 2026-12-25 on a virtual machine with 4 cores, with the files in memory, the median of 3 runs (of 5 for ten minutes, of 31 for the short files). The bit rates were 128 kbit/s for AAC and 192 kbit/s for MP3
 - **Damaged Files**: One damaged frame, or a last frame that is cut off, makes decode refuse the whole file. ffmpeg outputs the rest, with a message (§14-6)
 - **Samples of the Encoder That No File States (Measured)**: They stay in the output (§5.3). For the encoder FAAC, ffmpeg removes 1,024 samples. For others it does the same as decode, but does not say so
 - **Waveform Agreement for PNS**: PNS is deterministic but does not match other decoders at the sample level (it matches only in energy; §12)
@@ -553,6 +552,7 @@ The other eight departures that this section listed up to 0.3 no longer exist: t
 
 | Version | Date | Content |
 |---|---|---|
+| 0.5-draft correction | 2026-12-25 | **Speed and memory beside ffmpeg measured again (§11),** with a build of ffmpeg that starts in 13 ms instead of 52 ms. That decode is faster for short files was a property of the other build. The provisions are unchanged |
 | 0.5-draft | 2026-12-24 | **iTunSMPB (§5.3).** Files that state only there which part of the sound is the recording are decoded without the samples of the encoder. `afconvert` of macOS and fdkaac write such files with the extension `.m4a`. Until 0.4 all samples were output, so the sound began 2,112 or 2,048 samples (48 or 46 ms) late and had silence at its end, and the report did not say so. The new field decode.trim_source names what states the samples that are not output, or that the file states nothing (§9.1). In CSV it is a new last column of the row `decode` |
 | 0.4-draft correction | 2026-12-24 | **The same samples on every system (§2.5).** The tables of the decoders were made with the mathematical functions of the system. Of 529,200 samples, 4 to 27 were one step higher or lower on macOS than on Linux and Windows. The new tables differ from the old ones by rounding only |
 | 0.4-draft | 2026-12-23 | **The specification comes first now**, and the implementation was rewritten according to it. **Reading.** decode reads its input with the code of probe and with the movie model (§3, §4), no longer with parsers of its own. Movie fragments are read. The codes read_failed, invalid_data, missing_decoder_config, selected_audio_stream_missing and probe_unavailable are gone, and file_not_found, io_error, no_samples, external_media_data and no_audio_frames are new (§10). An error in a frame names the frame, its time and its position. **Times (§5.3).** Pauses between two parts, and gaps inside the media, become silence; until 0.3 everything behind them came too early, with `verified: true`. A recording whose clock drifts from the sample rate keeps all of its sound; until 0.3 it was refused, or lost its end if it had an edit list (0.18 s of an hour at 50 millionths). The new fields start_time, silence_samples, drift and silent_frames state what the output does not show by itself. The same part of the media can be played more than once, up to 24 hours more than the media holds. **AAC (§5.2).** Frames with pulses were refused, long data stream elements were refused, and the window shape of the first short window and the resolution of TNS were read wrongly. The random values of PNS depend on the frame alone, so the samples of bands with noise differ from those of 0.3. **MP3 (§6).** Files with a CRC, and files with an ID3 tag, an APE tag or zeros at an unexpected place, are decoded; they were refused. A frame whose data begins in front of the file is silent, and the sound begins with the next complete one; it was decoded from other bytes, or the whole file stayed silent. Groups of values that run beyond their granule are dropped, mixed blocks with MPEG-2 are read correctly, and of two files in a row, the end of the second one is no longer cut off by the padding of the first. Two MP3 files with ID3 tags in a row are decoded completely. **Output (§7, §8).** The file is written in blocks and compared while it is written; it gets its name only when it is verified. Above 4 GiB it is an RF64 file. The checks are the same for AAC and MP3; drift and data_digest are new, and pcm_samples no longer compares a number with itself. The report ends with one newline, and the error JSON has no spaces. **Memory** is 13 MB for any length; an hour of AAC needed 1.9 GB. **Evidence (§11, §12).** The comparisons were repeated with ffmpeg 9.1, and with decoders that do not derive from it. §12 names the points on which decoders disagree |

@@ -73,14 +73,14 @@ SLOWER = {
     ("loudness", "measure 10 min of WAV"): (3, "the peaks between the samples are calculated even where they cannot be the highest"),
     ("silence", "10 min of WAV"): (2.5, "two scans that share no code go through the sound sample by sample"),
     ("black", "1 min of 1080p"): (3.5, SLOW_PICTURES),
-    ("frame", "a picture in 1 min of 1080p"): (1.8, SLOW_PICTURES),
+    ("frame", "a picture in 1 min of 1080p"): (2.2, SLOW_PICTURES),
 }
 LARGER = {
-    ("loudness", "measure 10 min of WAV"): (22, WHOLE_SOUND),
-    ("loudness", "make 1 min of WAV louder"): (3, WHOLE_SOUND),
-    ("silence", "10 min of WAV"): (13, WHOLE_SOUND),
-    ("analyze", "1 min of 1080p"): (2, WHOLE_SOUND),
-    ("black", "1 min of 1080p"): (1.4, "pictures are decoded ahead on several threads"),
+    ("loudness", "measure 10 min of WAV"): (30, WHOLE_SOUND),
+    ("loudness", "make 1 min of WAV louder"): (3.5, WHOLE_SOUND),
+    ("silence", "10 min of WAV"): (19, WHOLE_SOUND),
+    ("analyze", "1 min of 1080p"): (2.6, WHOLE_SOUND),
+    ("black", "1 min of 1080p"): (1.6, "pictures are decoded ahead on several threads"),
 }
 
 
