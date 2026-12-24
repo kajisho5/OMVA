@@ -3,10 +3,10 @@
 //! decode specification, §6.
 
 use crate::bits::{BitReader, PrefixCode};
+use crate::math::{cos_pi, exp2, power_4_3, sin_pi};
 use crate::mp3_tables::*;
 use crate::mpeg_audio::Header;
 use crate::{corrupt, unsupported, PErr, R};
-use std::f64::consts::PI;
 use std::ops::Range;
 use std::sync::OnceLock;
 
@@ -52,14 +52,13 @@ struct Tables {
 }
 
 /// The largest absolute value of a line: 15 and 13 more bits.
-const LARGEST: usize = 15 + (1 << 13) - 1;
+const LARGEST: u32 = 15 + (1 << 13) - 1;
 
 fn tables() -> &'static Tables {
     static TABLES: OnceLock<Tables> = OnceLock::new();
     TABLES.get_or_init(|| {
         let cosine = |lines: usize, sample: usize, line: usize| {
-            let angle = (2 * sample + 1 + lines) as f64 * (2 * line + 1) as f64;
-            (PI / (4 * lines) as f64 * angle).cos() as f32
+            cos_pi(((2 * sample + 1 + lines) * (2 * line + 1)) as f64 / (4 * lines) as f64) as f32
         };
         Tables {
             pairs: CODES
@@ -67,7 +66,7 @@ fn tables() -> &'static Tables {
                 .map(|code| code.map(|((base, codes), more)| (PrefixCode::new(codes.iter().copied()), base, more)))
                 .collect(),
             groups: GROUPS.map(PrefixCode::new),
-            powers: (0..=LARGEST).map(|x| (x as f32).powf(4.0 / 3.0)).collect(),
+            powers: (0..=LARGEST).map(|x| power_4_3(x) as f32).collect(),
             bands: (0..SAMPLE_RATES.len()).map(|rate| [bands(rate, 22, 13), bands(rate, 0, 0), bands(rate, long_bands(rate), 3)]).collect(),
             long: std::array::from_fn(|line| std::array::from_fn(|sample| cosine(18, sample, line))),
             short: std::array::from_fn(|line| std::array::from_fn(|sample| cosine(6, sample, line))),
@@ -95,7 +94,7 @@ fn bands(rate: usize, long: usize, short: usize) -> Vec<Band> {
 
 /// The window for a sample of a block.
 fn window(block: usize, sample: usize) -> f64 {
-    let sine = |length: usize, sample: usize| (PI / (2 * length) as f64 * (sample as f64 + 0.5)).sin();
+    let sine = |length: usize, sample: usize| sin_pi((2 * sample + 1) as f64 / (4 * length) as f64);
     match (block, sample) {
         (1, 18..24) | (3, 12..18) => 1.0,
         (1, 24..30) => sine(6, sample - 18),
@@ -388,7 +387,7 @@ fn scaled(whole: &[i32; LINES], granule: &Granule, factors: &Factors, bands: &[B
         };
         let whole = &whole[band.lines.clone()];
         if whole.iter().any(|&value| value != 0) {
-            let scale = 2f32.powf((granule.gain - steps) as f32 * 0.25);
+            let scale = exp2(0.25 * (granule.gain - steps) as f64) as f32;
             for (line, &value) in lines[band.lines.clone()].iter_mut().zip(whole) {
                 let size = powers[value.unsigned_abs() as usize] * scale;
                 *line = if value < 0 { -size } else { size };
@@ -438,7 +437,7 @@ fn separate(
                 true => (PAN[position], PAN[6 - position]),
                 false => {
                     let step = -(1 + (granule.sizes & 1) as i32) * position.div_ceil(2) as i32;
-                    let factor = 2f32.powf(step as f32 * 0.25);
+                    let factor = exp2(0.25 * step as f64) as f32;
                     if position % 2 == 1 { (factor, 1.0) } else { (1.0, factor) }
                 }
             };

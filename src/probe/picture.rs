@@ -1,5 +1,7 @@
 //! How a picture is shown (probe specification, §5.7).
 
+use crate::math::degrees;
+
 /// What has to be done with the stored picture before it is shown.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Turn {
@@ -17,14 +19,13 @@ const RIGHT_ANGLE: f64 = 1e-3;
 /// does something else with the picture.
 fn turn(m: &[f64; 9]) -> Option<(Turn, f64)> {
     let [a, b, u, c, d, v, ..] = *m;
-    let (across, down) = (a.hypot(b), c.hypot(d));
+    let (across, down) = ((a * a + b * b).sqrt(), (c * c + d * d).sqrt());
     let area = a * d - b * c;
     if u != 0.0 || v != 0.0 || area == 0.0 || (a * c + b * d).abs() > RIGHT_ANGLE * across * down {
         return None;
     }
     let mirrored = area < 0.0;
-    let angle = if mirrored { (-b).atan2(-a) } else { b.atan2(a) };
-    let rotation = angle.to_degrees().rem_euclid(360.0);
+    let rotation = if mirrored { degrees(-a, -b) } else { degrees(a, b) }.rem_euclid(360.0);
     // What is written has three decimals.
     let rotation = if rotation >= 359.9995 { 0.0 } else { rotation };
     Some((Turn { rotation, mirrored }, across / down))

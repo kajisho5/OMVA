@@ -70,7 +70,8 @@ unaffected.
 cargo build --release
 ```
 
-Binaries are written to `target/release/`.
+Binaries are written to `target/release/`. They run on Linux, macOS and
+Windows, and write the same bytes on each of them.
 
 ## Documentation
 

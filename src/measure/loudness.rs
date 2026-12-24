@@ -1,5 +1,7 @@
 //! Loudness by BS.1770 and EBU R128 (loudness specification §2 and §3.2).
 
+use crate::math::{cos_pi, from_decibels, log10, sin_pi, turn};
+
 pub struct Measurement {
     pub integrated_lufs: Option<f64>,
     pub true_peak_dbtp: Option<f64>,
@@ -51,14 +53,17 @@ impl Biquad {
 // behind the coefficient tables of BS.1770, mapped to the actual sample rate
 // (not hardcoded to 48 kHz).
 fn k_weight_filters(fs: f64) -> (Biquad, Biquad) {
-    let pi = std::f64::consts::PI;
+    let tangent = |frequency: f64, rate: f64| {
+        let (cos, sin) = turn(frequency / rate);
+        sin / cos
+    };
 
     let f0 = 1681.974450955533;
     let g = 3.999843853973347;
     let q = 0.7071752369554196;
-    let k = (pi * f0 / fs).tan();
-    let vh = 10f64.powf(g / 20.0);
-    let vb = vh.powf(0.4996667741545416);
+    let k = tangent(f0, fs);
+    let vh = from_decibels(g);
+    let vb = from_decibels(g * 0.4996667741545416);
     let a0 = 1.0 + k / q + k * k;
     let b0 = (vh + vb * k / q + k * k) / a0;
     let b1 = 2.0 * (k * k - vh) / a0;
@@ -69,13 +74,13 @@ fn k_weight_filters(fs: f64) -> (Biquad, Biquad) {
 
     let f0b = 38.13547087602444;
     let qb = 0.5003270373238773;
-    let kb = (pi * f0b / fs).tan();
+    let kb = tangent(f0b, fs);
     let a0_of = |k: f64| 1.0 + k / qb + k * k;
     let a0b = a0_of(kb);
     // BS.1770 gives this stage the numerator 1, -2, 1 at 48 kHz, not divided
     // by a0. That is a passband gain of a0 at 48 kHz (+0.043 dB), which the
     // constant -0.691 presupposes. The same gain is kept at every sample rate.
-    let n = a0_of((pi * f0b / 48000.0).tan()) / a0b;
+    let n = a0_of(tangent(f0b, 48000.0)) / a0b;
     let a1b = 2.0 * (kb * kb - 1.0) / a0b;
     let a2b = (1.0 - kb / qb + kb * kb) / a0b;
     let stage2 = Biquad::new(n, -2.0 * n, n, a1b, a2b);
@@ -102,11 +107,11 @@ fn sinc(t: f64) -> f64 {
     if t == 0.0 {
         1.0
     } else {
-        (std::f64::consts::PI * t).sin() / (std::f64::consts::PI * t)
+        sin_pi(t) / (std::f64::consts::PI * t)
     }
 }
 fn blackman(w: f64) -> f64 {
-    0.42 - 0.5 * (2.0 * std::f64::consts::PI * w).cos() + 0.08 * (4.0 * std::f64::consts::PI * w).cos()
+    0.42 - 0.5 * cos_pi(2.0 * w) + 0.08 * cos_pi(4.0 * w)
 }
 
 /// Length of the interpolation filter: k = -15..=16 around each position.
@@ -242,7 +247,7 @@ pub fn measure(samples: &[f64], channels: usize, sample_rate: u32) -> Measuremen
             }
             block_zs.push(z);
             let l = if z > 0.0 {
-                -0.691 + 10.0 * z.log10()
+                -0.691 + 10.0 * log10(z)
             } else {
                 f64::NEG_INFINITY
             };
@@ -269,7 +274,7 @@ pub fn measure(samples: &[f64], channels: usize, sample_rate: u32) -> Measuremen
         }
         block_zs.push(z);
         let l = if z > 0.0 {
-            -0.691 + 10.0 * z.log10()
+            -0.691 + 10.0 * log10(z)
         } else {
             f64::NEG_INFINITY
         };
@@ -292,7 +297,7 @@ pub fn measure(samples: &[f64], channels: usize, sample_rate: u32) -> Measuremen
             )
         } else {
             let mean_abs = abs_gated.iter().sum::<f64>() / abs_gated.len() as f64;
-            let l_abs = -0.691 + 10.0 * mean_abs.log10();
+            let l_abs = -0.691 + 10.0 * log10(mean_abs);
             let threshold = l_abs - 10.0;
             let final_set: Vec<f64> = block_zs
                 .iter()
@@ -308,7 +313,7 @@ pub fn measure(samples: &[f64], channels: usize, sample_rate: u32) -> Measuremen
                 )
             } else {
                 let mean_final = final_set.iter().sum::<f64>() / final_set.len() as f64;
-                let integ = -0.691 + 10.0 * mean_final.log10();
+                let integ = -0.691 + 10.0 * log10(mean_final);
                 (Some(integ), None, Some(l_abs))
             }
         };
@@ -342,7 +347,7 @@ pub fn measure(samples: &[f64], channels: usize, sample_rate: u32) -> Measuremen
                 z += weights[ch] * mean_sq;
             }
             let st = if z > 0.0 {
-                -0.691 + 10.0 * z.log10()
+                -0.691 + 10.0 * log10(z)
             } else {
                 f64::NEG_INFINITY
             };
@@ -371,12 +376,12 @@ pub fn measure(samples: &[f64], channels: usize, sample_rate: u32) -> Measuremen
 
     let peak = samples.iter().fold(0.0f64, |a, &x| a.max(x.abs()));
     let sample_peak_dbfs = if peak > 0.0 {
-        Some(20.0 * peak.log10())
+        Some(20.0 * log10(peak))
     } else {
         None
     };
 
-    let true_peak_dbtp = Some(20.0 * true_peak_linear.log10());
+    let true_peak_dbtp = Some(20.0 * log10(true_peak_linear));
 
     Measurement {
         integrated_lufs: integrated,

@@ -21,6 +21,17 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test
 
+  # The rules in clippy.toml.
+  rules:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - run: cargo clippy
+
   # Linux writes the inputs and keeps what the components make of them. The
   # other systems repeat it and have to come to the same bytes.
   reference:
