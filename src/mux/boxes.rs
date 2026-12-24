@@ -1,7 +1,7 @@
 //! The boxes of the output: which ones are copied from the first input, which
 //! ones are written anew, and which ones are left out.
 
-use super::{entries, too_long, Part, Plan, Track};
+use super::{entries, is_fine, too_long, Part, Plan, Track, FINE};
 use crate::gapless;
 use crate::movie::{body, name, text, u32_at, u64_at, Clock, Movie, Preroll, Runs, Samples};
 use crate::{corrupt, parse_boxes_full, BoxFull, R};
@@ -255,14 +255,18 @@ pub(super) fn movie_timescales(plan: &Plan) -> Vec<u32> {
     }
     let media = || plan.tracks.iter().map(|parts| plan.source(&parts[0]).timescale);
     let all = || media().chain(plan.inputs.iter().map(|m| m.timescale));
-    [Some(own), common(media()), common(all()), all().max()].into_iter().flatten().collect()
+    let fine = common(all()).map(|timescale| timescale * FINE.div_ceil(timescale));
+    [Some(own), common(media()), common(all()), fine, all().max()].into_iter().flatten().collect()
 }
 
 fn movie_timescale(plan: &Plan, tracks: &[Track]) -> u32 {
     let boundaries = || tracks.iter().flat_map(|t| &t.played).flat_map(|p| [p.start, p.end]);
-    let states_all = |timescale: &&u32| boundaries().all(|time| plan.clock.is_whole(time, **timescale));
+    // The last edit is a unit longer if a picture without a duration follows.
+    let is_short = |timescale| is_fine(timescale) || tracks.iter().all(|t| !t.moment);
+    let states_all = |timescale| boundaries().all(|time| plan.clock.is_whole(time, timescale));
     let candidates = movie_timescales(plan);
-    candidates.iter().find(states_all).or(candidates.last()).copied().unwrap_or(plan.inputs[0].timescale)
+    let best = candidates.iter().find(|&&timescale| is_short(timescale) && states_all(timescale));
+    best.or(candidates.last()).copied().unwrap_or(plan.inputs[0].timescale)
 }
 
 /// The entries of the edit list of a track, as length in units of the movie
@@ -283,8 +287,15 @@ fn edit_list(
         }
     }
     let (mut edits, mut at) = (Vec::new(), 0);
-    for played in &track.played {
-        let (start, end) = (clock.units(played.start, timescale), clock.units(played.end, timescale));
+    for (number, played) in track.played.iter().enumerate() {
+        let start = clock.units(played.start, timescale);
+        let mut end = clock.units(played.end, timescale);
+        if track.moment && number + 1 == track.played.len() {
+            // Not every player shows a picture that appears when the last edit
+            // ends. So this one ends a little later.
+            let appears = clock.ticks(extent.last - played.media, track.timescale);
+            end = start + clock.units_up(appears, timescale) + 1;
+        }
         if start > at {
             edits.push(((start - at) as u64, -1));
         }

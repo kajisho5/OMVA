@@ -1050,8 +1050,7 @@ impl Movie {
     pub fn timeline(&self, index: usize, clock: Clock) -> Timeline<'_> {
         let track = &self.tracks[index];
         let origin = clock.convert(self.start, self.clock);
-        let mut line =
-            Timeline::new(&track.samples, track.edits.as_deref(), track.timescale, self.timescale, origin, clock);
+        let mut line = Timeline::new(track, self.timescale, origin, clock);
         if let (Some(recording), [piece]) = (&track.recording, &mut line.pieces[..]) {
             // The movie plays the recording when it would play the media.
             let [start, end] = [recording.start, recording.end].map(|units| clock.ticks(units, track.timescale));
@@ -1636,6 +1635,13 @@ impl Track {
         edits.any(|e| e.media_time >= 0 && e.media_rate != NORMAL_RATE)
     }
 
+    /// Whether the last of these pictures has no duration: it appears when their
+    /// media ends. A picture stays on the screen then, but sound that lasts for
+    /// no time is not heard.
+    pub fn ends_with_moment(&self, samples: Range<usize>) -> bool {
+        self.kind == "video" && self.samples.extent(samples).is_some_and(|e| e.last == e.end)
+    }
+
     /// The number of samples in front of a sample that a decoder needs to be
     /// in the right state for it. For video, that follows from the sync
     /// samples alone.
@@ -1809,6 +1815,61 @@ pub struct Shown {
     pub end: i128,
 }
 
+/// Samples that are shown one after another, each for the same time.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Run {
+    pub first: Shown,
+    /// How many there are. Their numbers follow each other.
+    pub count: usize,
+}
+
+impl Run {
+    fn single(first: Shown) -> Run {
+        Run { first, count: 1 }
+    }
+
+    /// The sample `index` of the run, from 0.
+    fn sample(&self, index: usize) -> Shown {
+        let Shown { sample, start, end } = self.first;
+        let later = (end - start) * index as i128;
+        Shown { sample: sample + index, start: start + later, end: end + later }
+    }
+
+    fn samples(self) -> impl Iterator<Item = Shown> {
+        (0..self.count).map(move |index| self.sample(index))
+    }
+
+    /// What follows the first `count` samples.
+    pub fn behind(&self, count: usize) -> Option<Run> {
+        (count < self.count).then(|| Run { first: self.sample(count), count: self.count - count })
+    }
+
+    /// What is shown of the run from `from` to `to`. The first and the last
+    /// sample become runs of their own, since they can be cut.
+    fn within(self, from: i128, to: i128) -> impl Iterator<Item = Run> {
+        let Shown { start, end, .. } = self.first;
+        // The samples that end behind `from` and begin in front of `to`.
+        let shown = match self.count {
+            1 => 0..1,
+            count => {
+                let whole = |time: i128| time.div_euclid(end - start).clamp(0, count as i128) as usize;
+                whole(from - start)..whole(to - start + (end - start - 1))
+            }
+        };
+        let cut = move |index| {
+            let shown = self.sample(index);
+            Run::single(Shown { start: shown.start.max(from), end: shown.end.min(to), ..shown })
+        };
+        let inner = (shown.len() > 2).then(|| Run { first: self.sample(shown.start + 1), count: shown.len() - 2 });
+        let runs = [
+            (!shown.is_empty()).then(|| cut(shown.start)),
+            inner,
+            (shown.len() > 1).then(|| cut(shown.end - 1)),
+        ];
+        runs.into_iter().flatten().filter(|run| run.first.start < run.first.end)
+    }
+}
+
 /// Consecutive samples with the same duration, which is not 0.
 struct Stretch {
     /// The number of the first sample, and its decode time.
@@ -1831,6 +1892,10 @@ pub struct Timeline<'a> {
     pub pieces: Vec<Piece>,
     samples: &'a Samples,
     order: Order,
+    /// The last picture, if it has no duration: it appears when the media ends.
+    momentary: Option<usize>,
+    /// It is not shown at this time or later.
+    limit: i128,
     /// The end of the media, in units of the timescale.
     end: i64,
     timescale: u32,
@@ -1840,14 +1905,9 @@ pub struct Timeline<'a> {
 }
 
 impl<'a> Timeline<'a> {
-    fn new(
-        samples: &'a Samples,
-        edits: Option<&[Edit]>,
-        timescale: u32,
-        movie_timescale: u32,
-        origin: i128,
-        clock: Clock,
-    ) -> Timeline<'a> {
+    fn new(track: &'a Track, movie_timescale: u32, origin: i128, clock: Clock) -> Timeline<'a> {
+        let Track { samples, timescale, .. } = track;
+        let timescale = *timescale;
         let order = match samples.shift.runs() {
             [] => Order::Decoding(0, samples.stretches()),
             [(_, shift)] => Order::Decoding(*shift as i64, samples.stretches()),
@@ -1866,6 +1926,11 @@ impl<'a> Timeline<'a> {
         };
         let extent = samples.extent(0..samples.count).unwrap_or(Extent { first: 0, last: 0, end: 0 });
         let media = clock.ticks(extent.first, timescale)..clock.ticks(extent.end, timescale);
+        let last = match &order {
+            Order::Decoding(..) => samples.count.checked_sub(1),
+            Order::Sorted(times) => times.last().map(|time| time.1 as usize),
+        };
+        let momentary = last.filter(|_| track.ends_with_moment(0..samples.count));
 
         let mut pieces = Vec::new();
         let mut add = |start: i128, length: Option<i128>, from: i128, normal: bool| {
@@ -1877,11 +1942,11 @@ impl<'a> Timeline<'a> {
                 Some(length) => begin + length,
                 None => media.end,
             };
-            if samples.count > 0 && stop > begin {
+            if samples.count > 0 && stop >= begin && length != Some(0) {
                 pieces.push(Piece { start: start + begin - from, end: start + stop - from, media: begin });
             }
         };
-        match edits.filter(|e| !e.is_empty()) {
+        match track.edits.as_deref().filter(|e| !e.is_empty()) {
             None => add(-origin, None, 0, true),
             Some(edits) => {
                 let mut at = -origin;
@@ -1899,7 +1964,21 @@ impl<'a> Timeline<'a> {
             }
         }
         let unit = Some(clock.rate / timescale as i128).filter(|unit| unit * timescale as i128 == clock.rate);
-        Timeline { pieces, samples, order, end: extent.end, timescale, clock, unit }
+        let (limit, end) = (i128::MAX, extent.end);
+        let mut line = Timeline { pieces, samples, order, momentary, limit, end, timescale, clock, unit };
+        line.drop_empty_pieces();
+        line
+    }
+
+    /// Drop the pieces that play nothing. The last one can consist of nothing
+    /// but the time at which the last picture appears.
+    fn drop_empty_pieces(&mut self) {
+        let end = self.momentary.map(|_| self.clock.ticks(self.end, self.timescale));
+        let is_moment = |p: &Piece| p.start == p.end && Some(p.media) == end && p.start < self.limit;
+        self.pieces.retain(|p| p.start < p.end || is_moment(p));
+        let last = self.pieces.pop();
+        self.pieces.retain(|p| p.start < p.end);
+        self.pieces.extend(last);
     }
 
     /// The clock whose ticks the times of the timeline are.
@@ -1917,38 +1996,31 @@ impl<'a> Timeline<'a> {
         self.pieces.iter().map(|p| p.end - p.start).sum()
     }
 
-    /// Restrict the timeline to the time from `from` to `to`.
-    pub fn clip(&mut self, from: i128, to: i128) {
+    /// Restrict the timeline to the time from `from` to `to`. A last picture
+    /// without a duration that appears at `to` belongs to it if it is `closed`.
+    pub fn clip(&mut self, from: i128, to: i128, closed: bool) {
         for piece in &mut self.pieces {
             let start = piece.start.max(from);
             *piece = Piece { start, end: piece.end.min(to), media: piece.media + start - piece.start };
         }
-        self.pieces.retain(|p| p.start < p.end);
+        if !closed {
+            self.limit = self.limit.min(to);
+        }
+        self.drop_empty_pieces();
     }
 
     /// From the first to the last sample that the movie shows, in decoding
     /// order. `None` if it shows none.
     pub fn span(&self) -> Option<Range<usize>> {
-        let mut span: Option<Range<usize>> = None;
-        let mut add = |sample: usize| {
-            let range = span.get_or_insert(sample..sample + 1);
-            *range = range.start.min(sample)..range.end.max(sample + 1);
-        };
-        for piece in &self.pieces {
-            let end = piece.media + piece.end - piece.start;
-            let shown = |s: &(usize, i128, i128)| s.1 < end && s.2 > piece.media && s.1 < s.2;
-            match self.order {
-                // All samples between the first and the last one are shown.
-                Order::Decoding(..) => {
-                    self.from(piece.media).find(shown).into_iter().for_each(|s| add(s.0));
-                    self.from(end).take_while(|s| s.1 < end).filter(shown).for_each(|s| add(s.0));
-                }
-                Order::Sorted(_) => {
-                    self.from(piece.media).take_while(|s| s.1 < end).filter(shown).for_each(|s| add(s.0))
-                }
-            }
-        }
-        span
+        let samples = self.runs().map(|run| run.first.sample..run.first.sample + run.count);
+        samples.reduce(|all, these| all.start.min(these.start)..all.end.max(these.end))
+    }
+
+    /// The piece that shows something at `time`.
+    pub fn piece_at(&self, time: i128) -> Option<&Piece> {
+        let piece = self.pieces[..self.pieces.partition_point(|p| p.start <= time)].last()?;
+        let is_moment = || self.moment().is_some_and(|shown| shown.start == time);
+        Some(piece).filter(|piece| time < piece.end || is_moment())
     }
 
     /// The sample that is shown last.
@@ -1961,7 +2033,10 @@ impl<'a> Timeline<'a> {
     pub fn shown_by(&self, time: i128) -> Option<Shown> {
         let piece = &self.pieces[..self.pieces.partition_point(|p| p.start <= time)].last()?;
         let within = time.min(piece.end - 1) - piece.start;
-        self.shown_in(piece, piece.media + within).take_while(|s| s.start <= piece.start + within).last()
+        self.moment().filter(|s| s.start <= time).or_else(|| {
+            let shown = self.runs_in(piece, piece.media + within).flat_map(Run::samples);
+            shown.take_while(|s| s.start <= piece.start + within).last()
+        })
     }
 
     /// The sample that is shown when a user asks for the picture at `time`
@@ -1971,47 +2046,76 @@ impl<'a> Timeline<'a> {
     }
 
     /// The samples that the movie shows, in the order of the pieces. A sample
-    /// is shown until the next one in presentation order appears.
+    /// is shown until the next one in presentation order appears. A last picture
+    /// without a duration begins and ends at the same time.
     pub fn shown(&self) -> impl Iterator<Item = Shown> + '_ {
-        self.pieces.iter().flat_map(|piece| self.shown_in(piece, piece.media))
+        self.runs().flat_map(Run::samples)
     }
 
-    /// The samples that the movie shows in `piece`, from the media time `time`
-    /// on.
-    fn shown_in<'b>(&'b self, piece: &'b Piece, time: i128) -> impl Iterator<Item = Shown> + 'b {
+    /// The same samples in runs. Few runs are enough for a long recording of
+    /// sound.
+    pub fn runs(&self) -> impl Iterator<Item = Run> + '_ {
+        let shown = self.pieces.iter().flat_map(|piece| self.runs_in(piece, piece.media));
+        shown.chain(self.moment().map(Run::single))
+    }
+
+    /// The samples that the movie shows for some time in `piece`, from the
+    /// media time `time` on.
+    fn runs_in<'b>(&'b self, piece: &'b Piece, time: i128) -> impl Iterator<Item = Run> + 'b {
+        let time_of = |media: i128| piece.start + media - piece.media;
         self.from(time)
-            .map(|(sample, from, to)| Shown {
-                sample,
-                start: (piece.start + from - piece.media).max(piece.start),
-                end: (piece.start + to - piece.media).min(piece.end),
+            .map(move |Run { first, count }| {
+                Run { first: Shown { start: time_of(first.start), end: time_of(first.end), ..first }, count }
             })
-            .take_while(|s| s.start < piece.end)
-            .filter(|s| s.start < s.end)
+            .take_while(|run| run.first.start < piece.end)
+            .flat_map(|run| run.within(piece.start, piece.end))
+    }
+
+    /// The last picture, if it has no duration and the movie shows it at the
+    /// very end. Nothing follows there, so it stays on the screen. At the end
+    /// of another piece, the next one or a pause replaces it at once.
+    pub fn moment(&self) -> Option<Shown> {
+        let (sample, &Piece { start, end, media }) = (self.momentary?, self.pieces.last()?);
+        let is_whole = media + end - start == self.clock.ticks(self.end, self.timescale);
+        (is_whole && end < self.limit).then_some(Shown { sample, start: end, end })
     }
 
     /// Refuse an edit list that repeats the media so often that nothing can go
     /// through all samples that it shows (§4.4).
     pub fn check_repeats(&self) -> R<()> {
-        match self.repeats_more_than(REPEATED) {
+        self.repeats_at_most(REPEATED, |run| run.count)
+    }
+
+    /// The same for what goes through the runs of these samples.
+    pub fn check_repeated_runs(&self) -> R<()> {
+        self.repeats_at_most(REPEATED, |_| 1)
+    }
+
+    /// Check that the movie shows at most `most` samples more than there are,
+    /// if a run counts as many as `size` states.
+    fn repeats_at_most(&self, most: usize, size: impl Fn(&Run) -> usize) -> R<()> {
+        let (limit, mut shown) = (self.samples.count + most, 0);
+        let mut goes_beyond = |run: Run| {
+            shown += size(&run);
+            shown > limit
+        };
+        // A piece shows no sample twice.
+        match self.pieces.len().saturating_mul(self.samples.count) > limit && self.runs().any(&mut goes_beyond) {
             false => Ok(()),
             true => Err(unsupported("unsupported_edit_list", "the edit list repeats the media too often")),
         }
     }
 
-    /// Whether the movie shows more than `most` samples more than there are.
-    fn repeats_more_than(&self, most: usize) -> bool {
-        let count = self.samples.count;
-        // A piece shows no sample twice.
-        self.pieces.len().saturating_mul(count) > count + most && self.shown().nth(count + most).is_some()
-    }
-
-    /// The samples from the one that is presented at the media time `time`
-    /// on, in presentation order: number, and media times at which each
-    /// appears and disappears.
-    fn from(&self, time: i128) -> Box<dyn Iterator<Item = (usize, i128, i128)> + '_> {
+    /// The samples from the one that is presented at the media time `time` on,
+    /// in presentation order, with the media times at which they appear and
+    /// disappear.
+    fn from(&self, time: i128) -> Box<dyn Iterator<Item = Run> + '_> {
         let ticks = move |units: i64| match self.unit {
             Some(unit) => units as i128 * unit,
             None => self.clock.ticks(units, self.timescale),
+        };
+        let run = move |sample: usize, from: i64, to: i64, count: usize| {
+            Run { first: Shown { sample, start: ticks(from), end: ticks(to) }, count }
         };
         // A unit earlier, since the time can be rounded.
         let units = (self.clock.units(time, self.timescale) - 1).clamp(i64::MIN as i128, i64::MAX as i128) as i64;
@@ -2020,12 +2124,15 @@ impl<'a> Timeline<'a> {
                 let time = units.saturating_sub(*shift);
                 let rest = &stretches[stretches.partition_point(|s| s.time <= time).saturating_sub(1)..];
                 let skip = |s: &Stretch| (time.saturating_sub(s.time) / s.duration as i64).clamp(0, s.count as i64 - 1);
-                let first = rest.first().map_or(0, skip);
+                let first = rest.first().map_or(0, skip) as usize;
                 Box::new(rest.iter().enumerate().flat_map(move |(n, s)| {
-                    let duration = s.duration as i64;
-                    (if n == 0 { first } else { 0 }..s.count as i64).map(move |i| {
-                        let from = s.time + i * duration + shift;
-                        (s.first + i as usize, ticks(from), ticks(from + duration))
+                    let (first, duration) = (if n == 0 { first } else { 0 }, s.duration as i64);
+                    let count = s.count as usize;
+                    // If times are rounded, each sample has its own length.
+                    let alike = if self.unit.is_some() { count - first } else { 1 };
+                    (first..count).step_by(alike).map(move |i| {
+                        let from = s.time + i as i64 * duration + shift;
+                        run(s.first + i, from, from + duration, alike)
                     })
                 }))
             }
@@ -2033,7 +2140,7 @@ impl<'a> Timeline<'a> {
                 let first = times.partition_point(|t| t.0 <= units).saturating_sub(1);
                 Box::new((first..times.len()).map(move |i| {
                     let next = times.get(i + 1).map_or(self.end, |t| t.0);
-                    (times[i].1 as usize, ticks(times[i].0), ticks(next))
+                    run(times[i].1 as usize, times[i].0, next, 1)
                 }))
             }
         }

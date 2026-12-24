@@ -57,8 +57,9 @@ fn look_up(movie: &Movie, track: usize) -> Vec<i128> {
     // Pictures with the same time stay in decoding order: only the last of them
     // is seen.
     pictures.sort_by_key(|p| p.0);
-    let end = track.samples.iter().map(|s| s.composition() + s.duration as i64).max();
-    pictures.extend(end.map(|end| (end, false)));
+    let Some(end) = track.samples.iter().map(|s| s.composition() + s.duration as i64).max() else { return Vec::new() };
+    let (first, last) = (pictures[0], pictures[pictures.len() - 1]);
+    pictures.push((end, false));
     let keys: Vec<(i128, i128)> = pictures
         .windows(2)
         .filter(|pair| pair[0].1)
@@ -66,20 +67,34 @@ fn look_up(movie: &Movie, track: usize) -> Vec<i128> {
         .filter(|(from, to)| from < to)
         .collect();
 
+    // What each edit plays: from when on, and from where to where in the media.
+    // It can be nothing but a last picture that has no duration.
     let whole = [Edit { segment_duration: 0, media_time: 0, media_rate: NORMAL_RATE }];
     let edits = track.edits.as_deref().filter(|edits| !edits.is_empty()).unwrap_or(&whole);
-    let (mut at, mut shown) = (-movie.start, Vec::new());
+    let (mut at, mut played) = (-movie.start, Vec::new());
     for (i, edit) in edits.iter().enumerate() {
         let length = movie.clock.ticks(edit.segment_duration as i64, movie.timescale);
-        if edit.media_time >= 0 {
-            let is_open = edit.segment_duration == 0 && i + 1 == edits.len();
+        if edit.media_time >= 0 && (length > 0 || i + 1 == edits.len()) {
             let begin = ticks(edit.media_time);
-            let stop = if is_open { i128::MAX } else { begin + length };
-            let first = keys.partition_point(|key| key.1 <= begin);
-            let seen = keys[first..].iter().take_while(|key| key.0 < stop && begin < stop);
-            shown.extend(seen.map(|key| at + key.0.max(begin) - begin));
+            let stop = if length > 0 { begin + length } else { i128::MAX };
+            let (from, to) = (begin.max(ticks(first.0)), stop.min(ticks(end)));
+            if from < to || (from == to && to == ticks(end) && last.0 == end) {
+                played.push((at + from - begin, from, to));
+            }
         }
         at += length;
+    }
+
+    let mut shown = Vec::new();
+    for &(start, from, to) in &played {
+        let seen = keys[keys.partition_point(|key| key.1 <= from)..].iter().take_while(|key| key.0 < to);
+        shown.extend(seen.map(|key| start + key.0.max(from) - from));
+    }
+    // A last picture without a duration is seen if nothing follows it.
+    if let Some(&(start, from, to)) = played.last() {
+        if last == (end, true) && to == ticks(end) {
+            shown.push(start + to - from);
+        }
     }
     shown
 }
@@ -165,9 +180,32 @@ mod tests {
         };
         let still = |last| of([(512, 0, true), (last, 0, true), (512, 0, false), (last, 0, true)]);
         assert_eq!(still(512), ["0.000000", "0.033333", "0.100000"]);
-        assert_eq!(still(0), ["0.000000"]);
+        assert_eq!(still(0), ["0.000000", "0.066667"]);
         // The key frame that is shown last is not the last sample.
         assert_eq!(of([(512, 0, true), (512, 1024, true), (512, -512, false), (512, -512, false)]), ["0.000000", "0.100000"]);
+        assert_eq!(of([(512, 0, true), (512, 1536, true), (512, -512, false), (512, -512, false)]), ["0.000000", "0.133333"]);
+    }
+
+    #[test]
+    fn a_last_key_frame_without_a_duration_has_a_time_if_nothing_follows() {
+        // Two pictures, at 1024 and at 1536 units. The media ends there.
+        let of = |sync, edits: &[(u32, i32)]| {
+            let state = |(duration, sync)| Stated { size: 40, duration, shift: 1024, sync };
+            let edits = edits.iter().map(|e| (e.0, e.1, NORMAL)).collect();
+            times(TestTrack { samples: [(512, true), (0, sync)].map(state).to_vec(), edits, ..video(2) })
+        };
+        let whole = (1600, 1024);
+        assert_eq!(of(true, &[whole]), ["0.000000", "0.033333"]);
+        assert_eq!(of(false, &[whole]), ["0.000000"]);
+        // In front of the end, only the last picture, and nothing.
+        assert_eq!(of(true, &[(1599, 1024)]), ["0.000000"]);
+        assert_eq!(of(true, &[(1600, 1536)]), ["0.000000"]);
+        assert_eq!(of(true, &[(1600, 1537)]), [""; 0]);
+        // It stays only at the end of the last part that plays something.
+        assert_eq!(of(true, &[whole, whole]), ["0.000000", "0.033333", "0.066667"]);
+        assert_eq!(of(true, &[whole, (3200, 0)]), ["0.000000", "0.033333"]);
+        assert_eq!(of(true, &[whole, (0, 1536), (1600, -1)]), ["0.000000", "0.033333"]);
+        assert_eq!(of(true, &[(0, 1536), (1600, -1)]), [""; 0]);
     }
 
     #[test]

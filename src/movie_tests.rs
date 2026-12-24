@@ -282,12 +282,36 @@ fn a_picture_is_shown_until_the_next_one_appears() {
 
     let mut part = movie.timeline(0, clock);
     let picture = clock.ticks(512, 15360);
-    part.clip(picture * 3 / 2, picture * 5 / 2);
+    part.clip(picture * 3 / 2, picture * 5 / 2, true);
     assert_eq!((part.last().unwrap().sample, part.span()), (1, Some(1..3)));
     assert_eq!(part.shown().map(|s| s.sample).collect::<Vec<_>>(), [2, 1]);
 }
 
-/// Compares it with the definition: the last one that begins by then.
+/// The definition of what is shown: goes through all samples for each piece.
+fn by_definition(track: &TestTrack, line: &Timeline) -> Vec<Shown> {
+    let (mut time, mut end, mut order) = (0, i64::MIN, Vec::new());
+    for (i, s) in track.samples.iter().enumerate() {
+        order.push((time + s.shift as i64, i));
+        time += s.duration as i64;
+        end = end.max(time + s.shift as i64);
+    }
+    order.sort();
+    let mut shown = Vec::new();
+    for (number, piece) in line.pieces.iter().enumerate() {
+        let time_of = |units| piece.start + line.clock().ticks(units, track.timescale) - piece.media;
+        for (k, &(appears, sample)) in order.iter().enumerate() {
+            let next = order.get(k + 1).map_or(end, |next| next.0);
+            let (start, stop) = (time_of(appears).max(piece.start), time_of(next).min(piece.end));
+            // A last picture without a duration stays if nothing follows.
+            let is_last = (k + 1, number + 1) == (order.len(), line.pieces.len());
+            if start < stop || (is_last && appears == end && time_of(end) == piece.end) {
+                shown.push(Shown { sample, start, end: stop });
+            }
+        }
+    }
+    shown
+}
+
 #[test]
 fn the_picture_at_a_time_is_the_last_one_that_appeared() {
     let edits: [&[(u32, i32, u32)]; 7] = [
@@ -311,6 +335,9 @@ fn the_picture_at_a_time_is_the_last_one_that_appeared() {
         stated(&[512; 8], &[1024]),
         // Samples that last for no time, at the ends and in between.
         stated(&[0, 0, 500, 500, 0, 7, 1000, 1000, 1000, 0, 0, 2000, 0], &[0]),
+        stated(&[500, 500, 500, 500, 500, 0, 0], &[1024]),
+        stated(&[512, 512, 512, 0], &[0, 512, -512, 0]),
+        stated(&[0], &[1100]),
         // The same composition time for several samples.
         stated(&[512; 8], &[1024, 512, 0, 1024]),
         stated(&[0, 300, 0, 0, 900, 0], &[600, 0, 700, 0]),
@@ -319,15 +346,15 @@ fn the_picture_at_a_time_is_the_last_one_that_appeared() {
         // The second timescale leads to the clock that rounds.
         for timescale in [15360, 4294967291] {
             let track = TestTrack { samples: samples.clone(), edits: edits.to_vec(), timescale, ..video(0) };
-            let movie = open(&progressive(&[track])).unwrap();
+            let movie = open(&progressive(&[track.clone()])).unwrap();
             let clock = match timescale {
                 15360 => movie.clock,
                 _ => Clock::new([4294967291, 4294967279, 4294967231]),
             };
-            let line = movie.timeline(0, clock);
+            let mut line = movie.timeline(0, clock);
             let shown: Vec<Shown> = line.shown().collect();
-            assert!(shown.iter().all(|s| s.start < s.end));
-            assert!(shown.windows(2).all(|s| s[0].end <= s[1].start), "{shown:?}");
+            assert_eq!(shown, by_definition(&track, &line), "{edits:?} {samples:?}");
+            assert!(shown.windows(2).all(|s| s[0].end <= s[1].start && s[0].start < s[1].start), "{shown:?}");
             assert_eq!(shown.iter().map(|s| s.end - s.start).sum::<i128>(), line.played());
             let edges = shown.iter().flat_map(|s| [s.start - 1, s.start, s.start + 1, s.end - 1, s.end, s.end + 1]);
             for time in edges.chain([i128::MIN / 4, -1, 0, i128::MAX]) {
@@ -335,8 +362,124 @@ fn the_picture_at_a_time_is_the_last_one_that_appeared() {
                 assert_eq!(line.shown_by(time).as_ref(), expected, "{time} {edits:?} {samples:?}");
             }
             assert_eq!(line.last().as_ref(), shown.last());
+            let numbers = |shown: &[Shown]| shown.iter().map(|s| s.sample).min().zip(shown.iter().map(|s| s.sample + 1).max());
+            assert_eq!(line.span().map(|s| (s.start, s.end)), numbers(&shown));
+
+            // A part of it, whose ends lie next to those of the pictures.
+            for (i, s) in shown.iter().enumerate() {
+                let to = shown[(i + 2).min(shown.len() - 1)].end;
+                for (from, to) in [(s.start, to), (s.start + 1, to), (s.end, to + 1), (s.end - 1, to - 1)] {
+                    let mut part = movie.timeline(0, clock);
+                    part.clip(from, to, true);
+                    let left: Vec<Shown> = part.shown().collect();
+                    assert_eq!(left, by_definition(&track, &part), "{from} {to} {edits:?} {samples:?}");
+                    let cut = |s: &Shown| Shown { start: s.start.max(from), end: s.end.min(to), ..*s };
+                    let seen = shown.iter().map(cut).filter(|s| s.start < s.end);
+                    assert!(seen.eq(left.iter().copied().filter(|s| s.start < s.end)), "{from} {to} {left:?}");
+                    let moment = |s: &&Shown| s.start == s.end && from <= s.start && s.start <= to;
+                    assert_eq!(left.iter().find(moment), shown.iter().find(moment).or(by_definition(&track, &part).iter().find(moment)));
+                }
+            }
+            line.clip(i128::MIN / 4, i128::MAX / 4, true);
+            assert!(line.shown().eq(shown));
         }
     }
+}
+
+#[test]
+fn a_last_sample_without_a_duration_appears_when_the_media_ends() {
+    let shown = |rows: &[(u32, i32)], edits: &[(u32, i32)], part: Option<(i128, i128)>| -> Vec<(usize, i128, i128)> {
+        let state = |&(duration, shift)| Stated { size: 9, duration, shift, sync: true };
+        let edits = edits.iter().map(|e| (e.0, e.1, NORMAL)).collect();
+        let track = TestTrack { samples: rows.iter().map(state).collect(), edits, ..video(0) };
+        let movie = open(&progressive(&[track])).unwrap();
+        let clock = movie.clock;
+        let mut line = movie.timeline(0, clock);
+        part.into_iter().for_each(|(from, to)| line.clip(from, to, true));
+        let unit = clock.ticks(1, 15360);
+        assert!(line.shown().all(|s| s.start % unit == 0 && s.end % unit == 0) || part.is_some());
+        // Only the last piece can consist of nothing but that time.
+        assert!(line.pieces.iter().rev().skip(1).all(|p| p.start < p.end));
+        line.shown().map(|s| (s.sample, s.start / unit, s.end / unit)).collect()
+    };
+    // A unit has 1/15360 s, one of the edit list 1/48000 s.
+    let rows = [(512, 0), (512, 0), (0, 0)];
+    let all = [(0, 0, 512), (1, 512, 1024), (2, 1024, 1024)];
+    assert_eq!(shown(&rows, &[], None), all);
+    assert_eq!(shown(&[(0, 0)], &[], None), [(0, 0, 0)]);
+    assert_eq!(shown(&[(0, 700)], &[(0, 700)], None), [(0, 0, 0)]);
+    // It is the last one in presentation order: 0, 2, 1, 3.
+    let reordered = [(512, 0), (512, 512), (512, -512), (0, 0)];
+    assert_eq!(shown(&reordered, &[], None), [(0, 0, 512), (2, 512, 1024), (1, 1024, 1536), (3, 1536, 1536)]);
+    // The edit list ends with the media, behind it, and in front of its end.
+    assert_eq!(shown(&rows, &[(3200, 0)], None), all);
+    assert_eq!(shown(&rows, &[(9600, 0)], None), all);
+    assert_eq!(shown(&rows, &[(3150, 0)], None), [(0, 0, 512), (1, 512, 1008)]);
+    // What follows replaces it, even if that is a pause.
+    let again = |by| [(0, by, by + 512), (1, by + 512, by + 1024), (2, by + 1024, by + 1024)];
+    assert_eq!(shown(&rows, &[(3200, 0), (3200, 0)], None), [&all[..2], &again(1024)].concat());
+    assert_eq!(shown(&rows, &[(3200, 0), (1600, -1), (3200, 0)], None), [&all[..2], &again(1536)].concat());
+    // Nothing but this sample, and nothing at all.
+    assert_eq!(shown(&rows, &[(1600, 1024)], None), [(2, 0, 0)]);
+    assert_eq!(shown(&rows, &[(1600, 1025)], None), []);
+    // Such an edit in front of another one shows nothing.
+    assert_eq!(shown(&rows, &[(0, 1024), (3200, 0)], None), all);
+    assert_eq!(shown(&rows, &[(1600, 0), (0, 1024), (1600, -1)], None), all[..1]);
+    assert_eq!(shown(&rows, &[(0, 1024), (1600, -1)], None), []);
+    assert_eq!(shown(&rows, &[(1600, 1024), (3200, 0)], None), again(512));
+    assert_eq!(shown(&rows, &[(1600, 1024), (1600, 1025)], None), [(2, 0, 0)]);
+
+    let unit = open(&progressive(&[video(1)])).unwrap().clock.ticks(1, 15360);
+    assert_eq!(shown(&rows, &[], Some((0, 1024 * unit))), all);
+    assert_eq!(shown(&rows, &[], Some((512 * unit, 2000 * unit))), all[1..]);
+    assert_eq!(shown(&rows, &[], Some((1024 * unit, 2000 * unit))), all[2..]);
+    assert_eq!(shown(&rows, &[], Some((0, 1023 * unit))), [all[0], (1, 512, 1023)]);
+    assert_eq!(shown(&rows, &[], Some((1024 * unit + 1, 2000 * unit))), []);
+    // It can be left out where it appears, but not in front of that.
+    let movie = open(&progressive(&[TestTrack {
+        samples: rows.iter().map(|r| Stated { size: 9, duration: r.0, shift: r.1, sync: true }).collect(),
+        edits: Vec::new(),
+        ..video(0)
+    }]))
+    .unwrap();
+    for (from, to, count) in [(0, 1024, 2), (1024, 1024, 0), (0, 1025, 3), (1024, 1025, 1)] {
+        let mut line = movie.timeline(0, movie.clock);
+        line.clip(from * unit, to * unit, false);
+        assert_eq!((line.shown().count(), line.span().map_or(0, |s| s.end)), (count, if count == 2 { 2 } else { 3 * count.min(1) }));
+        assert_eq!(line.piece_at(1024 * unit).is_some(), to > 1024);
+        assert!(line.piece_at(1025 * unit).is_none());
+    }
+    // Behind the first of two edits, there is a pause of 512 units.
+    let pause = [(3200, 0), (1600, -1), (3200, 0)];
+    assert_eq!(shown(&rows, &pause, Some((1024 * unit, 1600 * unit))), [(0, 1536, 1600)]);
+    assert_eq!(shown(&rows, &pause, Some((1024 * unit, 1500 * unit))), [(2, 1024, 1024)]);
+
+    // Sound that lasts for no time is not heard.
+    let frame = |duration| Stated { size: 9, duration, shift: 0, sync: true };
+    let track = TestTrack { samples: vec![frame(1024), frame(0)], ..sound(0) };
+    let movie = open(&progressive(&[TestTrack { edits: Vec::new(), ..track }])).unwrap();
+    let line = movie.timeline(0, movie.clock);
+    assert_eq!((line.shown().count(), line.span(), line.end()), (1, Some(0..1), movie.clock.ticks(1024, 48000)));
+}
+
+#[test]
+fn few_runs_describe_a_long_recording() {
+    // Two seconds whose samples are single values, played three times.
+    let samples = vec![Stated { size: 2, duration: 1, shift: 0, sync: true }; 96_000];
+    let track = |edits| TestTrack { samples: samples.clone(), edits, ..sound(0) };
+    let whole = open(&progressive(&[track(Vec::new())])).unwrap();
+    let line = whole.timeline(0, whole.clock);
+    assert_eq!((line.runs().count(), line.shown().count(), line.span()), (3, 96_000, Some(0..96_000)));
+    let edits = vec![(96_000, 0, NORMAL), (1000, -1, NORMAL), (48_000, 24_000, NORMAL), (96_000, 0, NORMAL)];
+    let parts = open(&progressive(&[track(edits)])).unwrap();
+    let line = parts.timeline(0, parts.clock);
+    assert_eq!((line.runs().count(), line.shown().count()), (9, 240_000));
+    let runs: Vec<(usize, usize)> = line.runs().map(|r| (r.first.sample, r.count)).collect();
+    assert_eq!(runs[3..6], [(24_000, 1), (24_001, 47_998), (71_999, 1)]);
+    // Samples count for one component, and runs for another.
+    assert!(line.repeats_at_most(143_999, |run| run.count).is_err());
+    assert!(line.repeats_at_most(144_000, |run| run.count).is_ok());
+    assert!(line.repeats_at_most(0, |_| 1).is_ok());
 }
 
 #[test]
@@ -379,10 +522,11 @@ fn an_edit_list_that_repeats_too_often_is_noticed() {
     let ten = movie(10);
     let line = ten.timeline(0, ten.clock);
     assert_eq!(line.shown().count(), 80);
-    assert!(line.repeats_more_than(71) && !line.repeats_more_than(72) && !line.repeats_more_than(usize::MAX / 2));
+    let repeats = |line: &Timeline, most| line.repeats_at_most(most, |run| run.count).is_ok();
+    assert!(!repeats(&line, 71) && repeats(&line, 72) && repeats(&line, usize::MAX / 2));
     assert!(line.check_repeats().is_ok());
     let once = movie(1);
-    assert!(!once.timeline(0, once.clock).repeats_more_than(0));
+    assert!(repeats(&once.timeline(0, once.clock), 0));
 }
 
 #[test]

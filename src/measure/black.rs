@@ -508,7 +508,8 @@ impl Report {
     pub fn secs(&self, ticks: i128) -> String { fixed6(ticks, self.timescale) }
     pub fn black_frames(&self) -> u64 { self.segments.iter().map(|s| (s.end - s.start) as u64).sum() }
     pub fn black_ticks(&self) -> i128 { self.segments.iter().map(|s| s.end_tick - s.start_tick).sum() }
-    pub fn black_ratio(&self) -> String { fixed6(self.black_ticks(), self.shown_ticks) }
+    /// 0 if the movie shows nothing but a picture without a duration.
+    pub fn black_ratio(&self) -> String { fixed6(self.black_ticks(), self.shown_ticks.max(1)) }
     /// The values of one segment, in the column order of §6.
     pub fn segment_values(&self, s: &Segment) -> [String; 9] {
         [

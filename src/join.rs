@@ -47,6 +47,7 @@ fn run(options: &Options) -> R<Report> {
         to: lengths[input],
         at: offsets[input],
         hold: inputs[input].tracks[track].kind == "video" && input + 1 < count,
+        closed: input + 1 == count,
     };
     let plan = Plan {
         inputs: &inputs,

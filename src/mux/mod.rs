@@ -11,7 +11,7 @@ mod report;
 mod verify;
 
 use crate::digest::Digest;
-use crate::movie::{Chunk, Clock, Movie, Sample, Samples};
+use crate::movie::{Chunk, Clock, Movie, Sample, Samples, Shown, Timeline};
 use crate::output::{write_failed, Temporary};
 use crate::{unsupported, PErr, R};
 use parameters::ParameterSets;
@@ -42,6 +42,9 @@ pub struct Part {
     pub at: i128,
     /// Whether the last picture stays until the end of the part.
     pub hold: bool,
+    /// Whether a last picture that appears at the time `to`, and states no
+    /// duration, belongs to the part.
+    pub closed: bool,
 }
 
 /// How the names of the checks refer to a track.
@@ -92,6 +95,14 @@ impl Plan<'_> {
         &self.inputs[part.input].tracks[part.track]
     }
 
+    /// What a part plays, in ticks of `clock`.
+    fn line(&self, part: &Part, clock: Clock) -> Timeline<'_> {
+        let mut line = self.inputs[part.input].timeline(part.track, clock);
+        let [from, to] = [part.from, part.to].map(|time| clock.convert(time, self.clock));
+        line.clip(from, to, part.closed);
+        line
+    }
+
     /// Whether tables and edit lists of the input can be used as they are.
     fn is_verbatim(&self) -> bool {
         self.whole && !self.inputs[0].fragmented
@@ -136,6 +147,8 @@ struct Track {
     samples: Samples,
     timescale: u32,
     played: Vec<Played>,
+    /// Whether the movie shows a last picture without a duration at its end.
+    moment: bool,
     /// The sum of a decode time of the input, in ticks, and this is about the
     /// time at which the output plays the sample. One value per part.
     shifts: Vec<i128>,
@@ -145,10 +158,12 @@ fn too_long() -> PErr {
     unsupported("unsupported_format", "a time of the output does not fit into its field")
 }
 
-/// Whether a time that is rounded to a unit of the timescale is off by at most
-/// a millisecond.
+/// A time that is rounded to a unit of this timescale is off by at most a
+/// millisecond.
+const FINE: u32 = 500;
+
 fn is_fine(timescale: u32) -> bool {
-    timescale >= 500
+    timescale >= FINE
 }
 
 impl Track {
@@ -166,16 +181,20 @@ impl Track {
         self.played.push(next);
     }
 
-    /// Where the media of the last piece has to end. `next` is the time at
-    /// which the movie plays the next one.
+    /// Where the media of all pieces has to end. `next` is the time at which
+    /// the movie plays the next one.
     fn stop(&self, clock: Clock, next: Option<i128>) -> R<i64> {
-        let Some(last) = self.played.last() else { return Ok(0) };
-        let length = last.end - last.start;
-        let units = match next == Some(last.end) && is_fine(self.timescale) {
-            true => clock.units(length, self.timescale),
-            false => clock.units_up(length, self.timescale),
-        };
-        i64::try_from(last.media as i128 + units).map_err(|_| too_long())
+        let last = self.played.len().saturating_sub(1);
+        let stops = self.played.iter().enumerate().map(|(number, piece)| {
+            let length = piece.end - piece.start;
+            let goes_on = number == last && next == Some(piece.end) && is_fine(self.timescale);
+            let units = match goes_on {
+                true => clock.units(length, self.timescale),
+                false => clock.units_up(length, self.timescale),
+            };
+            piece.media as i128 + units
+        });
+        i64::try_from(stops.max().unwrap_or(0)).map_err(|_| too_long())
     }
 }
 
@@ -183,9 +202,11 @@ fn assemble(plan: &Plan, parts: &[Part]) -> R<Track> {
     let clock = plan.clock;
     let timescale = plan.source(&parts[0]).timescale;
     let ticks = |units: i64| clock.ticks(units, timescale);
-    let mut track = Track { samples: Samples::default(), timescale, played: Vec::new(), shifts: Vec::new() };
+    let (played, shifts) = (Vec::new(), Vec::new());
+    let mut track = Track { samples: Samples::default(), timescale, played, moment: false, shifts };
     // Where the media of the parts so far ends, and the last sample of them.
-    let (mut end, mut tail) = (0, 0);
+    // And whether the last picture has no duration.
+    let (mut end, mut tail, mut is_open) = (0, 0, false);
     for part in parts {
         if plan.source(part).changes_speed() && !plan.is_verbatim() {
             let (input, track) = (part.input, part.track);
@@ -198,10 +219,9 @@ fn assemble(plan: &Plan, parts: &[Part]) -> R<Track> {
             track.shifts.push(part.at - ticks(origin));
             continue;
         };
-        let mut line = plan.inputs[part.input].timeline(part.track, clock);
-        // The verification compares every sample that is shown.
-        line.check_repeats()?;
-        line.clip(part.from, part.to);
+        let mut line = plan.line(part, clock);
+        // The verification compares everything that is shown.
+        line.check_repeated_runs()?;
         let shift = part.at - part.from;
 
         // The media of a part begins where that of the preceding part ends.
@@ -214,29 +234,32 @@ fn assemble(plan: &Plan, parts: &[Part]) -> R<Track> {
         track.samples.append(source, part.samples.clone());
         end = base + extent.end;
         tail = base + source.extent(part.samples.end - 1..part.samples.end).map_or(0, |e| e.end);
+        is_open = plan.source(part).ends_with_moment(part.samples.clone());
 
         let first = line.pieces.first().map_or(part.from - ticks(origin), |p| p.start - p.media);
         track.shifts.push(first + shift);
-        if let Some(last) = line.pieces.last_mut() {
-            // Only the last picture can stay, not one that hidden pictures
-            // follow.
-            if part.hold && last.media + last.end - last.start > ticks(extent.last) {
-                last.end = part.to;
-            }
+        // Only the last picture can stay, not one that hidden pictures follow.
+        let time = |s: Shown| source.extent(s.sample..s.sample + 1).map(|e| e.first);
+        if part.hold && line.last().and_then(time) == Some(extent.last) {
+            line.pieces.last_mut().into_iter().for_each(|piece| piece.end = part.to);
         }
         for piece in &line.pieces {
             let media = clock.units(piece.media, timescale) as i64 + base;
             track.play(Played { start: piece.start + shift, end: piece.end + shift, media }, clock);
         }
+        track.moment = line.moment().is_some();
     }
     if plan.is_verbatim() {
         // The edit list stays as it is, even where it refers to times without
         // samples.
         return Ok(track);
     }
-    let stop = track.stop(clock, None)?;
+    // A picture can stay longer than the samples state, because the one that
+    // follows is not part of the output. And if a last picture without a
+    // duration is not shown, it gets one: then it appears in front of the end
+    // of the media, and all players leave it out alike.
+    let stop = track.stop(clock, None)?.max(end + (is_open && !track.moment) as i64);
     if stop > end {
-        // The last picture stays longer than the samples state.
         track.samples.lengthen(stop - tail).ok_or_else(too_long)?;
     }
 

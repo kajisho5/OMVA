@@ -6,7 +6,7 @@ use super::boxes::{composition_range, contents, copied_singly, file_type, is_lay
 use super::boxes::{is_sample_table, movie_timescales, own_roll, refers_to_output, states_start, Header};
 use super::{entries, is_fine, length, read_samples, Digest, Names, Part, Plan, Stream, Written};
 use crate::edit_list::{Edit, NORMAL_RATE};
-use crate::movie::{body, find, name, text, u32_at, u64_at, Clock, Group, Movie, Runs, Shown, Timeline, Track};
+use crate::movie::{body, find, name, text, u32_at, u64_at, Clock, Group, Movie, Run, Runs, Shown, Timeline, Track};
 use crate::{json_escape, BoxFull, PErr, R};
 use std::collections::{HashMap, HashSet};
 
@@ -79,7 +79,13 @@ fn compare(plan: &Plan, path: &str, size: u64, digests: &[String], dropped: &[St
     let mut streams = Vec::new();
     let mut end = 0;
     for (index, track) in output.tracks.iter().enumerate().take(plan.tracks.len()) {
-        let line = output.timeline(index, clock);
+        let mut line = output.timeline(index, clock);
+        if let (Some(edits), false) = (track.edits.as_deref(), plan.is_verbatim()) {
+            // Not every player shows a picture that appears when the last edit
+            // ends.
+            let length: i128 = edits.iter().map(|e| clock.ticks(e.segment_duration as i64, output.timescale)).sum();
+            line.clip(0, length, false);
+        }
         end = end.max(check_track(plan, &output, index, &line, &digests[index], &mut checks)?);
         streams.push(Stream {
             codec: track.codec.clone(),
@@ -216,8 +222,11 @@ fn compare_samples(plan: &Plan, parts: &[Part], track: &Track) -> (String, Strin
         if let Some(last) = count.checked_sub(1) {
             let (a, b) = (written.durations(), source.durations());
             note(a.difference(base, b, from, last, |a, b| a == b), "duration");
-            // The last sample of a part can last longer than in the input.
-            let longer = |a, b| if plan.whole { a == b } else { a >= b };
+            // The last sample of a part can last longer than in the input. If
+            // everything is copied, only a last picture without a duration is a
+            // reason for that.
+            let is_open = !plan.is_verbatim() && plan.source(part).ends_with_moment(part.samples.clone());
+            let longer = |a, b| if plan.whole && !is_open { a == b } else { a >= b };
             note(a.difference(base + last, b, from + last, 1, longer).map(|_| last), "duration");
         }
         let shifted = |a: i32, b: i32| a as i64 - b as i64 == delay;
@@ -275,32 +284,34 @@ fn compare_presentation(plan: &Plan, parts: &[Part], output: &Movie, index: usiz
     let unit = |timescale: u32| -(-clock.rate).div_euclid(timescale as i128);
     let timescale = plan.source(&parts[0]).timescale;
     let (mut edge, mut inside, mut duration, mut base) = (0, 0, 0, 0);
-    let mut lines = Vec::new();
+    let (mut lines, mut pieces) = (Vec::new(), Vec::<(i128, i128)>::new());
+    let mut origin = 0;
     for part in parts {
         let source = &plan.source(part).samples;
         let time = |t| clock.convert(t, plan.clock);
-        let (from, to, shift) = (time(part.from), time(part.to), time(part.at) - time(part.from));
-        let mut input = plan.inputs[part.input].timeline(part.track, clock);
-        input.clip(from, to);
-        let mut stop = input.end();
+        let (to, shift) = (time(part.to), time(part.at) - time(part.from));
+        let input = plan.line(part, clock);
         // The last picture stays until the next part begins.
-        let last = source.extent(part.samples.clone()).map_or(0, |e| e.last);
-        let holds = |sample: usize| {
-            part.hold && source.range(sample..sample + 1).any(|s| s.composition() == last)
-        };
-        if input.last().map_or(false, |shown| holds(shown.sample)) {
-            stop = to;
-        }
-        for piece in &input.pieces {
-            if ![piece.start, piece.end].iter().all(|&t| clock.is_whole(t + shift, output.timescale)) {
+        let last = source.extent(part.samples.clone()).map(|e| e.last);
+        let time = |s: Shown| source.extent(s.sample..s.sample + 1).map(|e| e.first);
+        let stays = part.hold && input.last().is_some_and(|shown| time(shown) == last);
+        let stop = stays.then_some(to);
+        for (number, piece) in input.pieces.iter().enumerate() {
+            let end = stop.filter(|_| number + 1 == input.pieces.len()).unwrap_or(piece.end);
+            let (start, end) = (piece.start + shift, end + shift);
+            if ![start, end].iter().all(|&t| clock.is_whole(t, output.timescale)) {
                 edge = unit(output.timescale);
             }
-            let follows = shift == 0 || !is_fine(timescale) || clock.is_whole(shift, timescale);
-            if !clock.is_whole(piece.media, timescale) || !follows {
+            // The edit list does not state a piece that goes on with the media
+            // of the one in front of it. That one can end inside a unit.
+            let before = std::mem::replace(&mut origin, start - piece.media);
+            let goes_on = pieces.last().is_some_and(|p| p.1 == start) && is_fine(timescale);
+            if !clock.is_whole(piece.media, timescale) || goes_on && !clock.is_whole(origin - before, timescale) {
                 inside = unit(timescale) / 2 + 1;
             }
+            pieces.push((start, end));
         }
-        duration += input.played() + stop - input.end();
+        duration += input.played() + stop.map_or(0, |stop| stop - input.end());
         lines.push((input, stop, shift, base as i128 - part.samples.start as i128));
         base += part.samples.len();
     }
@@ -322,83 +333,135 @@ fn compare_presentation(plan: &Plan, parts: &[Part], output: &Movie, index: usiz
     let tolerance = if plan.is_verbatim() { 0 } else { edge + inside + clock.error() };
 
     // The edit list does not contain a piece that begins and ends at the same
-    // unit.
-    let pieces = lines.iter().flat_map(|(input, stop, shift, _)| {
-        let until = input.end();
-        input.pieces.iter().map(move |p| (p.start + shift, if p.end == until { *stop } else { p.end } + shift))
-    });
+    // unit, unless it has no length because it is that of a last picture.
     let unit_at = |time| clock.units(time, output.timescale);
     let rounded = !plan.is_verbatim() && output.tracks[index].edits.is_some();
-    let end = pieces.filter(|&(start, end)| !rounded || unit_at(start) < unit_at(end)).map(|p| p.1).max();
+    let is_stated = |&(start, end): &(i128, i128)| !rounded || start == end || unit_at(start) < unit_at(end);
+    let end = pieces.into_iter().filter(is_stated).map(|p| p.1).max();
     let end = end.unwrap_or(0);
 
     let expected = lines.iter().flat_map(|(input, stop, shift, base)| {
-        let until = input.end();
-        input.shown().map(move |s| Shown {
-            sample: (s.sample as i128 + base) as usize,
-            start: s.start + shift,
-            end: if s.end == until { *stop } else { s.end } + shift,
+        let last = input.last();
+        input.runs().map(move |Run { first: shown, count }| {
+            let end = stop.filter(|_| Some(shown) == last).unwrap_or(shown.end);
+            let sample = (shown.sample as i128 + base) as usize;
+            Run { first: Shown { sample, start: shown.start + shift, end: end + shift }, count }
         })
     });
-    let (mut expected, mut actual) = (joined(expected).peekable(), joined(line.shown()).peekable());
+    let (mut expected, mut actual) = (Queue::new(expected), Queue::new(line.runs()));
     let mut count = 0;
+    // For how long samples were left out on each side since the last one that
+    // is alike.
+    let mut left_out = [0; 2];
+    // At an edge that was rounded, a little of the next sample can be shown on
+    // one side only. Two pieces have an edge each.
+    // But a last picture without a duration is seen.
+    let brief = |run: Option<Run>, left_out: i128| {
+        run.map(|run| run.first).filter(|&Shown { start, end, .. }| {
+            end > start && end - start <= tolerance && end - start + left_out <= 2 * tolerance
+        })
+    };
     let difference = loop {
-        let alike = |a: &Shown, b: &Shown| {
-            a.sample == b.sample && (a.start - b.start).abs() <= tolerance && (a.end - b.end).abs() <= tolerance
-        };
-        // At an edge that was rounded, a little of the next sample can be
-        // shown on one side only.
-        let brief = |s: &Shown, other: Option<&Shown>| {
-            let elsewhere = |o: &Shown| o.sample != s.sample || (o.start - s.start).abs() > tolerance;
-            s.end - s.start <= tolerance && other.map_or(true, elsewhere)
-        };
-        match (expected.peek(), actual.peek()) {
+        let (a, b) = (expected.peek(), actual.peek());
+        match (a, b) {
             (None, None) => break None,
-            (Some(a), Some(b)) if alike(a, b) => {
-                expected.next();
-                actual.next();
-                count += 1;
+            (Some(Run { first: a, count: most }), Some(Run { first: b, count: available }))
+                if a.sample == b.sample && (a.start - b.start).abs() <= tolerance =>
+            {
+                left_out = [0; 2];
+                // The last edit ends a little later than a last picture
+                // without a duration appears.
+                let more = if a.start == a.end { 2 * unit(output.timescale) } else { 0 };
+                let later = b.end - a.end;
+                if later < -tolerance {
+                    // The next piece goes on with the sample.
+                    actual.skip(1);
+                    expected.shorten(b.end);
+                } else if later > tolerance + more {
+                    expected.skip(1);
+                    actual.shorten(a.end);
+                    count += 1;
+                } else {
+                    // Samples of the same length stay alike.
+                    let same = if later == b.start - a.start { most.min(available) } else { 1 };
+                    expected.skip(same);
+                    actual.skip(same);
+                    count += same;
+                }
             }
-            (a, Some(b)) if brief(b, a) => {
-                actual.next();
-            }
-            (Some(a), b) if brief(a, b) => {
-                expected.next();
-                count += 1;
-            }
-            (a, b) => {
-                let describe = |s: Option<&Shown>| match s {
-                    Some(s) => format!(
-                        "sample {} from {:.6} to {:.6}",
-                        s.sample,
-                        clock.seconds(s.start),
-                        clock.seconds(s.end)
-                    ),
+            _ => {
+                match (brief(a, left_out[0]), brief(b, left_out[1])) {
+                    (Some(a), b) if b.map_or(true, |b| a.end <= b.end) => {
+                        expected.skip(1);
+                        left_out[0] += a.end - a.start;
+                        count += 1;
+                        continue;
+                    }
+                    (_, Some(b)) => {
+                        actual.skip(1);
+                        left_out[1] += b.end - b.start;
+                        continue;
+                    }
+                    _ => {}
+                }
+                let describe = |run: Option<Run>| match run {
+                    Some(Run { first: Shown { sample, start, end }, .. }) => {
+                        format!("sample {sample} from {:.6} to {:.6}", clock.seconds(start), clock.seconds(end))
+                    }
                     None => "nothing".to_string(),
                 };
                 break Some(format!("{} instead of {}", describe(b), describe(a)));
             }
         }
     };
+    let is_clear = plan.is_verbatim() || output.timeline(index, clock).moment() == line.moment();
     let actual = match difference {
         Some(difference) => format!("{count}, then {difference}"),
         None if !as_planned => format!("{count}, with a different edit list"),
+        None if !is_clear => format!("{count}, then a last picture that not every player shows"),
         None => count.to_string(),
     };
     Presentation { expected: (count + expected.count()).to_string(), actual, duration, end }
 }
 
-/// Take pieces of the same sample that follow each other without a gap for
-/// one.
-fn joined(shown: impl Iterator<Item = Shown>) -> impl Iterator<Item = Shown> {
-    let mut shown = shown.peekable();
-    std::iter::from_fn(move || {
-        let mut one = shown.next()?;
-        while let Some(next) = shown.next_if(|n| n.sample == one.sample && n.start == one.end) {
-            one.end = next.end;
+/// What is shown one after another.
+struct Queue<I> {
+    /// What comes next, the first one at the end.
+    next: Vec<Run>,
+    runs: I,
+}
+
+impl<I: Iterator<Item = Run>> Queue<I> {
+    fn new(runs: I) -> Queue<I> {
+        Queue { next: Vec::new(), runs }
+    }
+
+    fn peek(&mut self) -> Option<Run> {
+        if self.next.is_empty() {
+            self.next.extend(self.runs.next());
         }
-        Some(one)
-    })
+        self.next.last().copied()
+    }
+
+    /// Go on behind the next `count` samples, which belong to the same run.
+    fn skip(&mut self, count: usize) {
+        if let Some(run) = self.next.pop() {
+            self.next.extend(run.behind(count));
+        }
+    }
+
+    /// Go on with the rest of the next sample, which begins at `start`.
+    fn shorten(&mut self, start: i128) {
+        if let Some(run) = self.next.pop() {
+            self.next.extend(run.behind(1));
+            self.next.push(Run { first: Shown { start, ..run.first }, count: 1 });
+        }
+    }
+
+    /// The number of samples that are left.
+    fn count(self) -> usize {
+        self.next.into_iter().chain(self.runs).map(|run| run.count).sum()
+    }
 }
 
 // ===================== Boxes =====================

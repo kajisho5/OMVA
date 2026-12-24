@@ -45,7 +45,7 @@ fn run(options: &Options, number: usize) -> R<Report> {
     let plan = Plan {
         inputs: &inputs,
         clock,
-        tracks: vec![vec![Part { input: 0, track, samples, from: 0, to, at: 0, hold: false }]],
+        tracks: vec![vec![Part { input: 0, track, samples, from: 0, to, at: 0, hold: false, closed: true }]],
         whole: true,
         sound: true,
         faststart: options.faststart,
