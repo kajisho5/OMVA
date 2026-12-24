@@ -177,8 +177,22 @@ fn fill(mut frame: Vec<u8>) -> Vec<u8> {
     frame
 }
 
+/// A decoder that gets the frames as they lie in the file.
+#[derive(Default)]
+pub struct All(Reservoir, Decoder);
+
+impl All {
+    /// Returns whether the data of the frame is complete.
+    pub fn decode(&mut self, frame: &[u8], out: &mut [Vec<f32>]) -> R<bool> {
+        let unit = self.0.next(frame)?;
+        self.1.decode(&unit, out)?;
+        Ok(unit.is_complete())
+    }
+}
+
 fn decode(frames: &[Vec<u8>]) -> R<Vec<Vec<f32>>> {
-    let (mut decoder, mut out) = (Decoder::new(), vec![Vec::new(); Frame::read(&frames[0])?.channels]);
+    let mut decoder = All::default();
+    let mut out = vec![Vec::new(); Frame::read(&frames[0])?.channels];
     for frame in frames {
         assert!(decoder.decode(frame, &mut out)?);
     }
@@ -513,7 +527,7 @@ fn main_data_in_the_frames_before() {
         assert_eq!(decode(&frames).unwrap(), expected);
 
         // Without the first frame, the second one is silent, but the third is not.
-        let (mut decoder, mut out) = (Decoder::new(), vec![Vec::new()]);
+        let (mut decoder, mut out) = (All::default(), vec![Vec::new()]);
         let complete: Vec<bool> = frames[1..].iter().map(|frame| decoder.decode(frame, &mut out).unwrap()).collect();
         assert_eq!((complete, largest(&out[0][..1152])), (vec![false, true], 0.0));
         let (alone, silent) = (decode(&[MONO_44.frame(&three)]).unwrap(), &out[0][1152..]);
@@ -528,7 +542,7 @@ fn main_data_in_the_frames_before() {
         fill([&head, &main[begin as usize..]].concat())
     };
     let are_complete = |frames: &[Vec<u8>]| {
-        let (mut decoder, mut out) = (Decoder::new(), vec![Vec::new()]);
+        let (mut decoder, mut out) = (All::default(), vec![Vec::new()]);
         frames.iter().map(|frame| decoder.decode(frame, &mut out).unwrap()).collect::<Vec<bool>>()
     };
     assert_eq!(are_complete(&[frame(300, 0), frame(200, 167)]), [true, true]);
@@ -617,8 +631,8 @@ fn what_cannot_be_right() {
     let frame = MONO_44.frame(&[vec![draft(&[])], vec![draft(&[])]]);
     let mut other = frame.clone();
     other[1] = 0xFD;
-    assert_eq!(Decoder::new().decode(&other, &mut [Vec::new()]).unwrap_err().code, "unsupported_format");
-    assert_eq!(Decoder::new().decode(&frame[..500], &mut [Vec::new()]).unwrap_err().code, "unsupported_format");
+    assert_eq!(All::default().decode(&other, &mut [Vec::new()]).unwrap_err().code, "unsupported_format");
+    assert_eq!(All::default().decode(&frame[..500], &mut [Vec::new()]).unwrap_err().code, "unsupported_format");
 }
 
 // ===================== A known signal =====================

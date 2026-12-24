@@ -7,7 +7,7 @@ use crate::movie::{Clock, Movie, Samples};
 use crate::mpeg_audio::{self, Damage};
 use crate::probe::{self, Kind};
 use crate::sample_entry::read_esds;
-use crate::{aac, corrupt, mp3, unsupported, PErr, R};
+use crate::{aac, corrupt, mp3, parallel, unsupported, PErr, R};
 use std::collections::{BTreeSet, VecDeque};
 use std::ops::Range;
 
@@ -22,8 +22,10 @@ const NEIGHBOURS: usize = 128;
 const MORE: i128 = 24 * 60 * 60;
 /// The output is handed on in blocks of about this many samples per channel.
 const BLOCK: usize = 1 << 16;
-/// So many bytes are read at once, if the frames lie one behind the other.
-const RUN: u64 = 1 << 20;
+/// So many frames are decoded by a thread in one go.
+const PIECE: usize = 64;
+/// More threads than this would only wait for the one that takes their samples.
+const WORKERS: usize = 8;
 
 /// The sound of a file, before it is decoded.
 pub struct Sound {
@@ -62,7 +64,7 @@ pub struct Sound {
 enum Coded {
     Aac { movie: Movie, config: aac::Config, layout: Layout, parts: Vec<Part> },
     /// The parts lie in the output of the decoder.
-    Mp3 { input: Input, parts: [Range<u64>; 2] },
+    Mp3 { input: Input, header: mpeg_audio::Header, parts: [Range<u64>; 2] },
 }
 
 /// What was decoded.
@@ -98,19 +100,22 @@ impl Sound {
 
     /// Decode the sound. `sink` gets the samples of the output in blocks, with
     /// a vector for each channel.
-    pub fn decode(&self, mut sink: impl FnMut(&[Vec<f32>]) -> R<()>) -> R<Decoded> {
+    pub fn decode(&self, sink: impl FnMut(&[Vec<f32>]) -> R<()>) -> R<Decoded> {
+        self.decode_with(parallel::processors().min(WORKERS), PIECE, sink)
+    }
+
+    /// Decode on so many threads, of which each gets `piece` frames at a time.
+    /// Neither number changes the result.
+    fn decode_with(&self, workers: usize, piece: usize, mut sink: impl FnMut(&[Vec<f32>]) -> R<()>) -> R<Decoded> {
         let mut blocks = Blocks { samples: vec![Vec::new(); self.channels], sink: &mut sink };
         let decoded = match &self.coded {
             Coded::Aac { movie, config, layout, parts } => {
                 let samples = &movie.tracks[self.stream_index].samples;
-                let mut frames = 0;
-                for part in parts {
-                    blocks.pause(part.pause)?;
-                    frames += decode_part(movie, samples, *config, layout, part, &mut blocks)?;
-                }
-                Decoded { frames, silent_frames: 0 }
+                decode_aac(movie, samples, *config, layout, parts, [workers, piece], &mut blocks)?
             }
-            Coded::Mp3 { input, parts } => decode_mpeg_audio(input, parts, &mut blocks)?,
+            Coded::Mp3 { input, header, parts } => {
+                decode_mpeg_audio(input, header, parts, [workers, piece], &mut blocks)?
+            }
         };
         blocks.hand_on(1)?;
         Ok(decoded)
@@ -119,10 +124,24 @@ impl Sound {
 
 /// A sample as the nearest integer of 16 bits: 1 becomes 32767, as does
 /// everything above it. NaN becomes 0.
+#[inline]
 pub fn quantized(sample: f32) -> i16 {
-    let scaled = (sample.clamp(-1.0, 1.0) * 32767.0) as f64;
-    // Rounds to the nearest integer, halves away from zero.
-    (scaled + 0.5f64.copysign(scaled)) as i16
+    // From 2²³ to 2²⁴ the last bit of a number counts 1. The sum is therefore
+    // the nearest integer, and its last bits are that integer. This takes no
+    // conversion, so that a processor can do it for several samples at once.
+    const SHIFT: f32 = 12582912.0;
+    let scaled = sample.clamp(-1.0, 1.0) * 32767.0;
+    let sum = scaled + SHIFT;
+    // A half goes to the even neighbour in the sum. It has to go away from
+    // zero.
+    let rest = scaled - (sum - SHIFT);
+    let away = (rest == 0.5 && scaled > 0.0) as i32 - (rest == -0.5 && scaled < 0.0) as i32;
+    let step = (sum.to_bits() as i32).wrapping_add(away) as i16;
+    if scaled.is_nan() {
+        0
+    } else {
+        step
+    }
 }
 
 /// The index of the track with the number `track` of `count` ones.
@@ -138,6 +157,77 @@ fn in_frame(e: PErr, frame: u64, time: f64, position: u64) -> PErr {
     let time = time.max(0.0);
     let details = format!("{{\"frame\":{frame},\"time\":{time:.6},\"position\":{position}}}");
     PErr { message: format!("frame {frame} at {time:.3} s: {}", e.message), details: Some(details), ..e }
+}
+
+/// A coded frame, and what an error about it states.
+#[derive(Clone)]
+struct Coming<U> {
+    unit: U,
+    number: u64,
+    time: f64,
+    position: u64,
+    /// Whether decoding begins anew with it.
+    is_first: bool,
+}
+
+/// Frames that a thread decodes in one go.
+struct Piece<U> {
+    /// The first ones only prepare the decoder.
+    run_up: usize,
+    frames: Vec<Coming<U>>,
+}
+
+/// Decode the frames that `feed` hands over on several threads. `take` gets the
+/// samples of each frame, `size` in each channel, in the order of the frames.
+///
+/// The samples of a frame depend on the `run_up` frames in front of it and on no
+/// others. So a new decoder that has decoded those goes on like one that has
+/// decoded everything.
+fn decode_frames<U: Clone + Send, D>(
+    [workers, piece]: [usize; 2],
+    [channels, size, run_up]: [usize; 3],
+    decoder: impl Fn() -> D + Sync,
+    decode: impl Fn(&mut D, &U, &mut [Vec<f32>]) -> R<()> + Sync,
+    mut take: impl FnMut(&[Vec<f32>], Range<usize>) -> R<()>,
+    feed: impl FnOnce(&mut dyn FnMut(Coming<U>) -> R<()>) -> R<()>,
+) -> R<()> {
+    // The samples up to the first error, and that error.
+    let job = |piece: Piece<U>| {
+        let (mut decoder, mut samples) = (decoder(), vec![Vec::with_capacity(piece.frames.len() * size); channels]);
+        for (i, frame) in piece.frames.iter().enumerate() {
+            if i == piece.run_up {
+                samples.iter_mut().for_each(Vec::clear);
+            }
+            if let Err(e) = decode(&mut decoder, &frame.unit, &mut samples) {
+                // An error of the run-up has already ended the piece before.
+                let done = i.saturating_sub(piece.run_up);
+                return (samples, done, Err(in_frame(e, frame.number, frame.time, frame.position)));
+            }
+        }
+        (samples, piece.frames.len() - piece.run_up, Ok(()))
+    };
+    let sink = |(samples, count, end): (Vec<Vec<f32>>, usize, R<()>)| {
+        (0..count).try_for_each(|i| take(&samples, i * size..(i + 1) * size))?;
+        end
+    };
+    parallel::in_order(workers, job, sink, |push| {
+        let mut next = Piece { run_up: 0, frames: Vec::new() };
+        let mut has_failed = false;
+        let fed = feed(&mut |frame| {
+            if next.frames.len() - next.run_up == piece || frame.is_first && !next.frames.is_empty() {
+                let last = if frame.is_first { next.frames.len() } else { next.frames.len().saturating_sub(run_up) };
+                let frames = next.frames[last..].to_vec();
+                let full = std::mem::replace(&mut next, Piece { run_up: frames.len(), frames });
+                push(full).inspect_err(|_| has_failed = true)?;
+            }
+            next.frames.push(frame);
+            Ok(())
+        });
+        if !has_failed && next.frames.len() > next.run_up {
+            push(next)?;
+        }
+        fed
+    })
 }
 
 /// Collects samples and hands them on in blocks.
@@ -160,12 +250,12 @@ impl Blocks<'_> {
         Ok(())
     }
 
-    /// Of the samples from `from` on, keep only `range`.
-    fn keep(&mut self, from: usize, range: Range<i64>) {
-        for samples in &mut self.samples {
-            samples.truncate(from + range.end as usize);
-            samples.drain(from..from + range.start as usize);
+    /// Take over the samples in `range`.
+    fn add(&mut self, samples: &[Vec<f32>], range: Range<usize>) -> R<()> {
+        for (all, samples) in self.samples.iter_mut().zip(samples) {
+            all.extend_from_slice(&samples[range.clone()]);
         }
+        self.hand_on(BLOCK)
     }
 
     fn pause(&mut self, mut count: i64) -> R<()> {
@@ -543,56 +633,99 @@ impl Sound {
     }
 }
 
-/// Decode the frames of a part and hand on its samples and pauses. Returns the
-/// number of frames.
-fn decode_part(
+/// What a part plays of the samples in `range`, counted from its start.
+fn played(part: &Part, range: Range<i64>) -> Range<i64> {
+    let start = range.start;
+    let common = common(range, &part.samples);
+    common.start - start..common.end - start
+}
+
+/// The samples and the pauses of the parts, in the order in which they are
+/// played.
+struct Playing<'a, 'b> {
+    layout: &'a Layout,
+    /// The parts that have not begun yet.
+    parts: std::slice::Iter<'a, Part>,
+    /// The part that is played, and the number of its next frame.
+    now: Option<(&'a Part, usize)>,
+    blocks: &'a mut Blocks<'b>,
+}
+
+impl Playing<'_, '_> {
+    /// Go on to the next part that has frames.
+    fn begin_part(&mut self) -> R<()> {
+        while self.now.is_none() {
+            let Some(part) = self.parts.next() else { break };
+            self.blocks.pause(part.pause)?;
+            if part.frames.is_empty() {
+                self.blocks.pause(part.samples.end - part.samples.start)?;
+            } else {
+                self.now = Some((part, part.frames.start));
+            }
+        }
+        Ok(())
+    }
+
+    /// Play the next frame.
+    fn frame(&mut self, samples: &[Vec<f32>], range: Range<usize>) -> R<()> {
+        self.begin_part()?;
+        let Some((part, number)) = self.now else { return Ok(()) };
+        let start = self.layout.position(number);
+        let kept = played(part, start..start + FRAME);
+        self.blocks.add(samples, range.start + kept.start as usize..range.start + kept.end as usize)?;
+        if number + 1 < self.layout.count {
+            let pause = played(part, start + FRAME..self.layout.position(number + 1));
+            self.blocks.pause(pause.end - pause.start)?;
+        }
+        self.now = (number + 1 < part.frames.end).then_some((part, number + 1));
+        Ok(())
+    }
+}
+
+fn decode_aac(
     movie: &Movie,
     samples: &Samples,
     config: aac::Config,
     layout: &Layout,
-    part: &Part,
+    parts: &[Part],
+    threads: [usize; 2],
     blocks: &mut Blocks,
-) -> R<u64> {
-    let within = |range: Range<i64>| {
-        let start = range.start;
-        let common = common(range, &part.samples);
-        common.start - start..common.end - start
-    };
-    if part.frames.is_empty() {
-        blocks.pause(part.samples.end - part.samples.start)?;
-    }
-    let mut decoder = aac::Decoder::new(config);
-    let mut frames = samples.range(part.frames.clone()).peekable();
-    let mut number = part.frames.start;
-    let mut bytes = Vec::new();
-    while let Some(first) = frames.next() {
-        // Read the frames that lie one behind the other together.
-        let mut row = vec![first];
-        let mut end = first.offset + first.size as u64;
-        while let Some(next) = frames.next_if(|next| next.offset == end && end - first.offset + next.size as u64 <= RUN) {
-            end += next.size as u64;
-            row.push(next);
-        }
-        bytes.resize((end - first.offset) as usize, 0);
-        movie.read(first.offset, &mut bytes)?;
-        for frame in row {
-            let unit = &bytes[(frame.offset - first.offset) as usize..][..frame.size as usize];
-            let from = blocks.len();
-            decoder.decode(unit, &mut blocks.samples).map_err(|e| {
-                let time = part.delay + frame.composition() as f64 / layout.timescale as f64;
-                in_frame(e, number as u64, time, frame.offset)
-            })?;
-            let start = layout.position(number);
-            blocks.keep(from, within(start..start + FRAME));
-            number += 1;
-            if number < layout.count {
-                let pause = within(start + FRAME..layout.position(number));
-                blocks.pause(pause.end - pause.start)?;
+) -> R<Decoded> {
+    let mut playing = Playing { layout, parts: parts.iter(), now: None, blocks };
+    let sizes = [config.channels, FRAME as usize, aac::RUN_UP];
+    let decode = |decoder: &mut aac::Decoder, unit: &Vec<u8>, out: &mut [Vec<f32>]| decoder.decode(unit, out);
+    let take = |samples: &[Vec<f32>], range| playing.frame(samples, range);
+    decode_frames(threads, sizes, || aac::Decoder::new(config), decode, take, |push| {
+        for part in parts {
+            let mut frames = samples.range(part.frames.clone()).enumerate().peekable();
+            let mut bytes = Vec::new();
+            while let Some(first) = frames.next() {
+                // Read the frames of a piece together that lie one behind the
+                // other.
+                let (mut row, start) = (vec![first], first.1.offset);
+                let mut end = start + first.1.size as u64;
+                while let Some(next) = frames.next_if(|(i, next)| next.offset == end && i - first.0 < threads[1]) {
+                    end += next.1.size as u64;
+                    row.push(next);
+                }
+                bytes.resize((end - start) as usize, 0);
+                movie.read(start, &mut bytes)?;
+                for (i, frame) in row {
+                    push(Coming {
+                        unit: bytes[(frame.offset - start) as usize..][..frame.size as usize].to_vec(),
+                        number: (part.frames.start + i) as u64,
+                        time: part.delay + frame.composition() as f64 / layout.timescale as f64,
+                        position: frame.offset,
+                        is_first: i == 0,
+                    })?;
+                }
             }
-            blocks.hand_on(BLOCK)?;
         }
-    }
-    Ok(part.frames.len() as u64)
+        Ok(())
+    })?;
+    // Behind the last frame there can be pauses.
+    playing.begin_part()?;
+    Ok(Decoded { frames: parts.iter().map(|part| part.frames.len() as u64).sum(), silent_frames: 0 })
 }
 
 // ===================== MP3 =====================
@@ -628,7 +761,7 @@ impl Sound {
             return Err(unsupported("no_samples", "the tag of the file leaves no sample of its frames"));
         }
         Ok(Sound {
-            coded: Coded::Mp3 { input, parts },
+            coded: Coded::Mp3 { input, header: stream.header, parts },
             codec: "mp3",
             profile: match header.sample_rate {
                 32000.. => "MPEG-1 Layer III",
@@ -665,23 +798,35 @@ fn time_of(frame: u64, header: &mpeg_audio::Header, parts: &[Range<u64>; 2]) -> 
     played as f64 / header.sample_rate as f64
 }
 
-fn decode_mpeg_audio(input: &Input, parts: &[Range<u64>; 2], blocks: &mut Blocks) -> R<Decoded> {
-    let mut decoder = mp3::Decoder::new();
+fn decode_mpeg_audio(
+    input: &Input,
+    header: &mpeg_audio::Header,
+    parts: &[Range<u64>; 2],
+    threads: [usize; 2],
+    blocks: &mut Blocks,
+) -> R<Decoded> {
+    let size = header.samples() as i64;
     let mut decoded = Decoded { frames: 0, silent_frames: 0 };
-    mpeg_audio::scan(input, |position, header, frame| {
-        let from = blocks.len();
-        let is_complete = decoder.decode(frame, &mut blocks.samples);
-        let is_complete =
-            is_complete.map_err(|e| in_frame(e, decoded.frames, time_of(decoded.frames, header, parts), position))?;
-        let size = header.samples() as i64;
-        let at = decoded.frames as i64 * size;
+    let mut at = 0;
+    let take = |samples: &[Vec<f32>], range: Range<usize>| {
         // The second part begins with a frame.
         let part = &parts[(at >= parts[1].start as i64) as usize];
         let kept = common(at..at + size, &(part.start as i64..part.end as i64));
-        blocks.keep(from, kept.start - at..kept.end - at);
-        decoded.frames += 1;
-        decoded.silent_frames += !is_complete as u64;
-        blocks.hand_on(BLOCK)
+        let kept = range.start + (kept.start - at) as usize..range.start + (kept.end - at) as usize;
+        at += size;
+        blocks.add(samples, kept)
+    };
+    let sizes = [header.channels as usize, size as usize, mp3::RUN_UP];
+    decode_frames(threads, sizes, mp3::Decoder::new, mp3::Decoder::decode, take, |push| {
+        let mut reservoir = mp3::Reservoir::default();
+        mpeg_audio::scan(input, |position, _, frame| {
+            let (number, time) = (decoded.frames, time_of(decoded.frames, header, parts));
+            let unit = reservoir.next(frame).map_err(|e| in_frame(e, number, time, position))?;
+            decoded.frames += 1;
+            decoded.silent_frames += !unit.is_complete() as u64;
+            push(Coming { unit, number, time, position, is_first: number == 0 })
+        })?;
+        Ok(())
     })?;
     Ok(decoded)
 }

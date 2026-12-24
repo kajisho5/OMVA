@@ -3,7 +3,7 @@
 | Item | Content |
 |---|---|
 | Document name | OMVA decode Contract Specification |
-| Version | 0.5-draft (2026-12-24) |
+| Version | 0.6-draft (2026-12-25) |
 | Status | **Draft, unpublished**. Up to version 0.3 this specification recorded the behavior of an implementation that was older than it. It was drafted in response to Fable review (2026-12-07) finding #2, "Three specifications normatively reference the audio decode component's contract specification even though it does not exist". Since version 0.4 the specification comes first, and the implementation follows it |
 | Reference implementation | The decode in kajisho5/OMVA (packaged version 0.1.0, Rust, zero external crates). The two decoders (AAC-LC and MP3) and the placement of the sound in time are part of the library crate `omva`. analyze uses the same code |
 | Primary Standard References | ISO/IEC 14496-12 (ISO BMFF, the structure of MP4/MOV), ISO/IEC 14496-3 (MPEG-4 Audio, the AAC bitstream and AudioSpecificConfig), ISO/IEC 11172-3 / 13818-3 (MPEG Audio, the frame structure of Layer III), RIFF/WAVE format (Microsoft, the WAVE Format specification; referenced as the output format), EBU Tech 3306 (RF64, for WAV files above 4 GiB) |
@@ -67,6 +67,7 @@ Because of this ordering, even when the input file does not exist, problems on t
 - For identical input file content and identical arguments, the output WAV **must** be byte-for-byte identical, on every system and processor for which the implementation exists. The report **must** be identical except for the input/output paths (including the literal strings given as arguments)
 - The mathematical functions of a system (sine, powers) are therefore no basis for the tables of a decoder: their last digits differ between systems, and this is enough to change samples. The implementation needs functions of its own for them
 - Processing **must not** use the time of day, OS-derived random numbers, the network or another process. The noise of PNS follows from the bytes of the input (§5.2)
+- Several threads may decode frames at the same time. Their number and the division of the frames **must not** change anything: neither a sample, nor the report, nor which error is reported. A thread therefore first decodes as many frames in front of its own as the decoder keeps something of: one for AAC, two for MP3, whose main data is put together in the order of the frames before that. Of several errors, the one that comes first in the order of the frames is reported
 - The input is read in parts, and the output is written in parts. The memory that decode needs **must not** grow with the length of the sound, apart from the tables with which an MP4 file describes its samples
 
 ### 2.6 Telemetry
@@ -447,25 +448,26 @@ decode is compared with the equivalent operation of ffmpeg 9.1 (`ffmpeg -i input
 - **Sound at Its Time (Measured)**: Where the file states a pause, the output has silence of the same length, and the delay in front of the sound is reported (§5.3). ffmpeg drops all of this without a message, so everything behind a pause comes too early. For two parts with a pause of one second between them it outputs 100,176 samples instead of 144,100, for a gap of one second between two frames 204,800 instead of 248,900. A constant drift of the times is output as it is by both, but only decode reports it
 - **MP3 Files That Are Not One Plain Stream (Measured)**: ffmpeg returns the following with exit code 0. When frames change between stereo and joint stereo, which the standard allows, it loses up to a third of the samples (in 12 of 18 synthetic streams). In a file without its first frames, it plays the frame whose data is missing with wrong content; decode outputs silence for it and counts it. Behind an APE tag or bytes that are 0 it does not find the tag frame, so that priming and padding stay in the output (2,520 samples more). Of two files with ID3 tags, one behind the other, it loses 1,152 samples in the middle
 - **Files Above 4 GiB (Measured)**: decode writes RF64 (§7.1). In its default setting, ffmpeg writes a RIFF header whose sizes are 0xFFFFFFFF, without a message. Its option `-rf64 auto` avoids this
-- **Memory (Measured)**: 13 MB, whatever the length. ffmpeg needed 34 to 41 MB for the files in the table below
+- **Speed (Measured)**: decode is 1.8 to 2.6 times as fast as ffmpeg, whatever the length, although it reads its output back and compares it. It decodes on all processor cores at the same time (§2.5). It also needs less processor time in all:
+
+| Stereo, 44.1 kHz | decode: elapsed / processor time | ffmpeg 9.1: elapsed / processor time |
+|---|---|---|
+| AAC, 5 s | 0.014 s / 0.024 s | 0.037 s / 0.049 s |
+| AAC, 10 s | 0.019 s / 0.043 s | 0.047 s / 0.075 s |
+| AAC, 10 min | 0.64 s / 2.15 s | 1.40 s / 3.04 s |
+| AAC, 1 h | 3.93 s / 12.55 s | 8.78 s / 18.69 s |
+| MP3, 5 s | 0.017 s / 0.036 s | 0.036 s / 0.051 s |
+| MP3, 10 s | 0.027 s / 0.067 s | 0.056 s / 0.083 s |
+| MP3, 10 min | 1.04 s / 3.50 s | 1.92 s / 3.71 s |
+| MP3, 1 h | 6.07 s / 20.38 s | 11.33 s / 21.70 s |
+
+  Measured on 2026-12-25 on a virtual machine with 4 cores, with the files in memory, the median of 3 runs (of 5 for ten minutes, of 31 for the short files). The bit rates were 128 kbit/s for AAC and 192 kbit/s for MP3.
+- **Memory (Measured)**: 13 MB, whatever the length. ffmpeg needed 34 to 41 MB for the files in the table above
 
 The axes in which decode is inferior are as follows, and are declared without concealment.
 
 - **Scope of Support**: Only AAC-LC and MP3 codecs are supported, only 1–2 channels are supported, and only sample rates within the standard table are supported. ffmpeg supports virtually any codec or format
-- **Speed (Measured)**: For five seconds of sound, both need about the same time. For longer sound, decode takes up to 3.3 times as long. It uses one processor core, reads the output back and compares it. ffmpeg uses several, so that the processor time is closer:
-
-| Stereo, 44.1 kHz | decode: elapsed / processor time | ffmpeg 9.1: elapsed / processor time |
-|---|---|---|
-| AAC, 5 s | 0.038 s / 0.037 s | 0.034 s / 0.048 s |
-| AAC, 10 s | 0.071 s / 0.070 s | 0.048 s / 0.075 s |
-| AAC, 10 min | 3.87 s / 3.87 s | 1.36 s / 2.91 s |
-| AAC, 1 h | 24.32 s / 24.21 s | 7.32 s / 15.52 s |
-| MP3, 5 s | 0.030 s / 0.029 s | 0.035 s / 0.050 s |
-| MP3, 10 s | 0.056 s / 0.054 s | 0.050 s / 0.078 s |
-| MP3, 10 min | 3.07 s / 3.03 s | 1.71 s / 3.23 s |
-| MP3, 1 h | 19.00 s / 18.95 s | 9.80 s / 18.32 s |
-
-  Measured on 2026-12-25 on a virtual machine with 4 cores, with the files in memory, the median of 3 runs (of 5 for ten minutes, of 31 for the short files). The bit rates were 128 kbit/s for AAC and 192 kbit/s for MP3
+- **Speed on One Core (Measured)**: If both may use only one processor core, decode takes 1.4 times as long as ffmpeg for ten minutes of AAC (1.45 and 1.05 s), and 1.6 times as long for MP3 (2.36 and 1.45 s). It reads its output back and compares it, and its decoders have few vector instructions
 - **Damaged Files**: One damaged frame, or a last frame that is cut off, makes decode refuse the whole file. ffmpeg outputs the rest, with a message (§14-6)
 - **Samples of the Encoder That No File States (Measured)**: They stay in the output (§5.3). For the encoder FAAC, ffmpeg removes 1,024 samples. For others it does the same as decode, but does not say so
 - **Waveform Agreement for PNS**: PNS is deterministic but does not match other decoders at the sample level (it matches only in energy; §12)
@@ -506,6 +508,7 @@ Conformance is judged from the following perspectives. The test suite is tests/d
 15. **Seldom Used Tools**: The rules of §5.2 and §6.3 **must** hold for streams that are built for each of them, bit by bit. Their output is compared with what the rule states, or with a stream that says the same in another way. For MP3, a signal that is known beforehand, brought into frames with the analysis filter bank and the MDCT of the standard, **must** come back with a signal-to-noise ratio above 60 dB, for long, short and mixed blocks. The tests are part of the library crate (src/aac.rs, src/mp3_tests.rs) and need no other program
 16. **Memory**: The memory for a sound of one hour **must not** exceed that for ten minutes by more than the tables that describe the samples
 17. **Samples of the Encoder**: For each case of the movie model specification §4.1-6, the output **must** have exactly the samples that are stated there, and decode.trim_source **must** name what decided. For files that Apple's `afconvert` writes, the output **must** begin and end with the recording, and no sample may be more than one step away from that of Apple's decoder (tests/apple/run_tests.py, on macOS only)
+18. **Threads**: One thread and several, with pieces of different lengths, **must** give the same samples and the same error (§2.5). The files of this test have several parts, pauses, MP3 frames that lack their data, and damaged frames (src/sound_tests.rs)
 
 **Comparison with independent decoders** (informative; measured on 2026-12-23). Real encoders use only a part of the tools. Two generators therefore wrote streams at random that use all of them: for AAC 48 streams of 12 frames for each of 17 combinations of tools, for MP3 18 streams of 12 frames for each of 32, with all sample rates of §5.1 and §6.2. They are not part of the repository. decode agrees with FAAD2 2.11.1 in all AAC streams without noise (largest difference 1e-4 at a peak of 9.1, with TNS; without TNS 2.4e-7). FDK AAC, whose output has 16 bits, agrees to within one step of it wherever the values stay within full scale. In MP3 it agrees with mpg123 1.32.5 in all streams except those named below (largest difference 5e-7). The other decoders were FDK AAC 2.0.2 and symphonia-codec-aac 0.5.5 for AAC, libmad 0.15.1, minimp3 (as its translation nanomp3-core 0.2.0) and symphonia-bundle-mp3 0.5.4 for MP3, and ffmpeg 9.1 for both. They disagree in the following points:
 
@@ -552,6 +555,7 @@ The other eight departures that this section listed up to 0.3 no longer exist: t
 
 | Version | Date | Content |
 |---|---|---|
+| 0.6-draft | 2026-12-25 | **Several threads (§2.5, §12-18).** Frames may be decoded side by side. The rules say what a thread has to decode in front of its own frames, and that nothing may depend on the number of threads. The samples are those of 0.5. **Speed measured again (§11):** decode was up to 3.3 times slower than ffmpeg for long sound, and is now ahead at every length |
 | 0.5-draft correction | 2026-12-25 | **Speed and memory beside ffmpeg measured again (§11),** with a build of ffmpeg that starts in 13 ms instead of 52 ms. That decode is faster for short files was a property of the other build. The provisions are unchanged |
 | 0.5-draft | 2026-12-24 | **iTunSMPB (§5.3).** Files that state only there which part of the sound is the recording are decoded without the samples of the encoder. `afconvert` of macOS and fdkaac write such files with the extension `.m4a`. Until 0.4 all samples were output, so the sound began 2,112 or 2,048 samples (48 or 46 ms) late and had silence at its end, and the report did not say so. The new field decode.trim_source names what states the samples that are not output, or that the file states nothing (§9.1). In CSV it is a new last column of the row `decode` |
 | 0.4-draft correction | 2026-12-24 | **The same samples on every system (§2.5).** The tables of the decoders were made with the mathematical functions of the system. Of 529,200 samples, 4 to 27 were one step higher or lower on macOS than on Linux and Windows. The new tables differ from the old ones by rounding only |

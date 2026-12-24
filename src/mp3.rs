@@ -108,6 +108,7 @@ fn window(block: usize, sample: usize) -> f64 {
 // ===================== Side information =====================
 
 /// What the header of a frame states, as far as decoding needs it.
+#[derive(Clone)]
 struct Frame {
     /// The place of the sample rate in [`SAMPLE_RATES`]. From 3 on it is MPEG-2.
     rate: usize,
@@ -154,7 +155,7 @@ impl Frame {
 }
 
 /// How a channel of a granule is coded.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Granule {
     /// The length of its main data in bits.
     length: usize,
@@ -226,6 +227,7 @@ impl Granule {
 }
 
 /// The side information of a frame.
+#[derive(Clone)]
 struct Side {
     /// How many bytes in front of the frame its main data begins.
     begin: usize,
@@ -665,9 +667,57 @@ fn eighth(x: [f32; 8]) -> [f32; 8] {
 
 // ===================== The decoder =====================
 
+/// The main data that the frames so far have left unused.
+#[derive(Default)]
+pub struct Reservoir(Vec<u8>);
+
+/// A frame with all of its data.
+#[derive(Clone)]
+pub struct Unit {
+    frame: Frame,
+    side: Side,
+    /// `None` if the beginning is not in the frames so far.
+    main: Option<Vec<u8>>,
+}
+
+impl Unit {
+    pub fn is_complete(&self) -> bool {
+        self.main.is_some()
+    }
+}
+
+impl Reservoir {
+    /// Collect the data of the next frame. It can lie in many frames before.
+    pub fn next(&mut self, data: &[u8]) -> R<Unit> {
+        let frame = Frame::read(data)?;
+        let main = frame.side + frame.side_length();
+        let (Some(side), Some(main)) = (data.get(frame.side..main), data.get(main..)) else {
+            return Err(invalid("a frame that is too short for its side information"));
+        };
+        let side = Side::read(side, &frame)?;
+
+        // The main data starts in the reservoir, if its beginning is there. It
+        // can even end in front of all that is there.
+        let length = side.granules.iter().flatten().map(|granule| granule.length).sum::<usize>().div_ceil(8);
+        let start = self.0.len().checked_sub(side.begin);
+        let end = (self.0.len() + length).saturating_sub(side.begin);
+        self.0.extend_from_slice(main);
+        if end > self.0.len() {
+            return Err(invalid("a granule reaches beyond the main data of its frame"));
+        }
+        let main = start.map(|start| self.0[start..end].to_vec());
+        // The next frame can refer to what lies behind this one.
+        self.0.drain(..end);
+        Ok(Unit { frame, side, main })
+    }
+}
+
+/// How many frames in front of a frame its samples depend on, apart from their
+/// main data. The lines of a granule reach into the next one, and its samples
+/// into the one behind that. A frame can have only one granule.
+pub const RUN_UP: usize = 2;
+
 pub struct Decoder {
-    /// The main data that the frames so far have left unused.
-    reservoir: Vec<u8>,
     channels: [State; 2],
 }
 
@@ -680,40 +730,24 @@ impl Default for Decoder {
 impl Decoder {
     pub fn new() -> Decoder {
         let state = || State { overlap: [0.0; LINES], rows: [0.0; 15 * ROW] };
-        Decoder { reservoir: Vec::new(), channels: [state(), state()] }
+        Decoder { channels: [state(), state()] }
     }
 
     /// Decode a frame. Adds 576 samples per granule to each channel of `out`.
-    /// Returns false if the beginning of its main data is not in the frames so
-    /// far: its lines are 0 then.
-    pub fn decode(&mut self, data: &[u8], out: &mut [Vec<f32>]) -> R<bool> {
-        let frame = Frame::read(data)?;
-        let main = frame.side + frame.side_length();
-        let (Some(side), Some(main)) = (data.get(frame.side..main), data.get(main..)) else {
-            return Err(invalid("a frame that is too short for its side information"));
-        };
-        let side = Side::read(side, &frame)?;
-
-        // The main data starts in the reservoir, if its beginning is there. It
-        // can even end in front of all that is there.
-        let length = side.granules.iter().flatten().map(|granule| granule.length).sum::<usize>().div_ceil(8);
-        let start = self.reservoir.len().checked_sub(side.begin);
-        let end = (self.reservoir.len() + length).saturating_sub(side.begin);
-        let mut main = [&self.reservoir[..], main].concat();
-        if end > main.len() {
-            return Err(invalid("a granule reaches beyond the main data of its frame"));
-        }
-        let mut bits = BitReader::new(&main[start.unwrap_or(0)..]);
+    /// Without its data its lines are 0.
+    pub fn decode(&mut self, unit: &Unit, out: &mut [Vec<f32>]) -> R<()> {
+        let Unit { frame, side, main } = unit;
+        let mut bits = BitReader::new(main.as_deref().unwrap_or_default());
         let mut first = [None; 2];
         for (i, granules) in side.granules.iter().enumerate() {
             let mut lines = [[0.0f32; LINES]; 2];
             let mut factors = [None; 2];
-            for (channel, granule) in granules[..frame.channels].iter().enumerate().filter(|_| start.is_some()) {
+            for (channel, granule) in granules[..frame.channels].iter().enumerate().filter(|_| unit.is_complete()) {
                 let mut part = bits.part(granule.length)?;
                 let is_position = channel == 1 && frame.is_intensity;
                 let shared = (first[channel].as_ref(), if i == 1 { side.shared[channel] } else { 0 });
-                let read = read_factors(&mut part, granule, &frame, shared, is_position).and_then(|factors| {
-                    Ok((scaled(&read_lines(&mut part, granule)?, granule, &factors, granule.bands(&frame)), factors))
+                let read = read_factors(&mut part, granule, frame, shared, is_position).and_then(|factors| {
+                    Ok((scaled(&read_lines(&mut part, granule)?, granule, &factors, granule.bands(frame)), factors))
                 });
                 let (values, read) = read.map_err(|e| match e.code.as_str() {
                     "truncated" => invalid("scale factors or values beyond the end of their granule"),
@@ -723,21 +757,19 @@ impl Decoder {
                 factors[channel] = Some(read);
             }
             if let (Some(factors), true) = (&factors[1], frame.is_ms || frame.is_intensity) {
-                separate(&mut lines, &frame, &granules[1], factors, granules[1].bands(&frame));
+                separate(&mut lines, frame, &granules[1], factors, granules[1].bands(frame));
             }
             // Only those of long bands can hold for the second granule, too.
             first = std::array::from_fn(|channel| factors[channel].filter(|_| granules[channel].block != SHORT));
             for (channel, out) in out[..frame.channels].iter_mut().enumerate() {
                 let (granule, lines) = (&granules[channel], &mut lines[channel]);
-                interleave(lines, granule.bands(&frame));
+                interleave(lines, granule.bands(frame));
                 reduce_aliases(lines, granule);
                 let mut samples = self.channels[channel].subbands(lines, granule);
                 self.channels[channel].synthesize(&mut samples, out);
             }
         }
-        // The next frame can refer to what lies behind this one.
-        self.reservoir = main.split_off(end);
-        Ok(start.is_some())
+        Ok(())
     }
 }
 

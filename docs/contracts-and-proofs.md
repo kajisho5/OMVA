@@ -3,7 +3,7 @@
 | Item | Content |
 |---|---|
 | Document name | OMVA Contracts and Proofs |
-| Version | 0.5-draft (2026-12-25) |
+| Version | 0.6-draft (2026-12-25) |
 | Status | Draft |
 | Scope | What functions of OMVA guarantee to each other, what of it is proven, and what is not |
 
@@ -67,6 +67,8 @@ Everything else is only tested. Much depends on these parts:
 | Values of the true peak that are not calculated (`TruePeak` in `src/measure/loudness.rs`) | Sums of 32 products of real numbers are too hard for the prover. The bound is derived in the loudness specification (§2.2.1). Tests show that samples can reach it, but not exceed it, and compare the result with the formula, to the last bit |
 | Silent segments (`Runs` and `Gaps` in `src/measure/silence.rs`), blocks and windows of loudness (`Energy` in `src/measure/loudness.rs`) | Sounds of any length. Each run finds the segments in two ways that have nothing in common, and compares them. Tests compare all of them with the definitions |
 | Movie model, the rest of the decoders, chunks of WAV | Too large for one proof, and not yet divided into functions that can be proven one by one. Tests use known signals, files of other programs and damaged files |
+| Sound that several threads decode (`in_order` in `src/parallel.rs`, `decode_with` in `src/sound.rs`) | Kani does not support threads. The results are handed on by one thread, in the order of the work. Tests compare one thread with several, for different divisions of files with pauses, missing data and damage |
+| Transforms of the AAC decoder (`src/imdct.rs`) | Sums of many products of real numbers are too hard for the prover. A test compares every sample with the definition in ISO/IEC 14496-3 |
 | Writing of files | Each run checks its own output |
 
 ## 4. What Is Trusted
@@ -95,6 +97,7 @@ This works on Linux and macOS. The automated tests do the same on Linux for ever
 
 ## 7. Change History
 
+- 0.6-draft (2026-12-25): The threads that decode sound and the transforms of AAC are in §3.2
 - 0.5-draft (2026-12-25): The comparison with the threshold of silence is in §3.1, and the measurement of sound in §3.2. No component needs memory in proportion to the length of the sound any more (§5)
 - 0.4-draft (2026-12-25): The filters at the edges of blocks and the prediction of samples in H.264 are in §3.1
 - 0.3-draft (2026-12-24): §3.1 has the proof for the NAL units of a sample. §3.2 names the picture on the screen
