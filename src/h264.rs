@@ -33,6 +33,8 @@ pub mod deblock;
 pub mod dpb;
 #[path = "h264_inter.rs"]
 pub mod inter;
+#[path = "h264_mc.rs"]
+pub mod mc;
 
 // ---------------------------------------------------------------------------
 // Local error helper (root crate does not provide `invalid_arg`).
@@ -1358,7 +1360,8 @@ pub struct MbInfo {
     /// or a B_Direct_8x8 sub-macroblock).
     pub direct: [bool; 4],
     /// Motion vectors per list and 4x4 block (raster by*4+bx), in
-    /// quarter-sample units.
+    /// quarter-sample units. Zero when the list is unused: the deblocking
+    /// filter compares all of them.
     pub mv: [[[i16; 2]; 16]; 2],
     /// Reference index per list and 8x8 quadrant; -1 when the list is unused.
     pub ref_idx: [[i8; 4]; 2],
