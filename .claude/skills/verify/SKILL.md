@@ -19,19 +19,16 @@ The worst failure here is wrong output that reports success. A green `cargo test
 
 2. **Try to break the change** on files the tests don't have: cut off in the middle, empty, a name with Japanese and spaces, two audio tracks, subtitles, a time past the end, an output that already exists or is the input itself. Each run has to end in one of two ways: a verified output, or exit code 1 with one JSON error on stderr and no output file.
 
-3. **Time it against ffmpeg.** Speed is a goal of the project, not a bonus. Use at least a minute of 1080p and the best of three runs, for example:
+3. **Compare it with ffmpeg**: right answers, time and memory, for the components that the change touches or for all of them.
 
    ```sh
-   ffmpeg=~/.cache/omva-verify/media/bin/ffmpeg
-   $ffmpeg -v error -f lavfi -i testsrc2=size=1920x1080:rate=30:duration=60 -c:v libx264 -preset veryfast -pix_fmt yuv420p -g 30 /tmp/long.mp4
-   time target/release/black /tmp/long.mp4 > /dev/null
-   time $ffmpeg -v error -i /tmp/long.mp4 -an -vf blackdetect=d=0.1:pic_th=0.98:pix_th=0.10 -f null -
+   PATH=~/.cache/omva-verify/media/bin:$PATH python3 tests/versus/run_tests.py black cut
    ```
 
-   A change that makes a component slower needs a reason in the pull request.
+   It fails if OMVA is behind in something that its list does not explain (docs/comparison-with-ffmpeg.md). A change that makes a component slower or larger needs a reason in the pull request. A change that makes it faster or smaller lowers the limit in the list.
 
 4. **Have the diff reviewed before it goes to main**: `/code-review medium`, once. Fix what it marks Important. No other reviewer reads the pull requests: the review bot skips this repository.
 
 5. **Say what you ran and what it showed**, with both times and the number of cores. If something did not build or run, give the error. "It matched" is not enough to call a component done (docs/handover.md §6).
 
-CI repeats the build on macOS and Windows, compares the bytes there, and runs `tests/apple` on macOS. Leave that part to it.
+CI repeats the comparison with ffmpeg for all components, repeats the build on macOS and Windows, compares the bytes there, and runs `tests/apple` on macOS. Leave that part to it.

@@ -18,9 +18,10 @@ import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 CACHE = os.environ.get("OMVA_VERIFY_CACHE", os.path.expanduser("~/.cache/omva-verify"))
-# CI has these: one compares three systems, the other needs macOS.
-ELSEWHERE = {"systems", "apple"}
-# Keep these two as in .github/workflows/test.yml.
+# CI has these. One compares three systems, one needs macOS, and versus, the
+# comparison with ffmpeg, takes four minutes and is a step of its own.
+ELSEWHERE = {"systems", "apple", "versus"}
+# Keep these two as in .github/actions/ffmpeg/action.yml.
 MICROMAMBA = "https://conda.anaconda.org/conda-forge/linux-64/micromamba-2.10.0-1.tar.bz2"
 FFMPEG = "ffmpeg=9.1"
 
