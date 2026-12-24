@@ -3,7 +3,7 @@
 | Item | Content |
 |---|---|
 | Document name | OMVA Video Decode Backend Contract Specification |
-| Version | 0.5-draft (2026-12-25) |
+| Version | 0.6-draft (2026-12-25) |
 | Status | **Draft, unpublished**. The first contract specification for the decode infrastructure, based on Overall Design v0.3 §5 (Codec and Backend Policy) and §8 (OMVA as a Standard) |
 | Reference implementation | `src/h264.rs` with the modules it names (backend_id `omva-cpu-h264`): a pure Rust, CPU backend conforming to the v1 conformance profile in §12 |
 | Primary standard references | ITU-T H.264 / ISO/IEC 14496-10 (H.264 encoding/decoding process), ISO/IEC 14496-15 (avcC / AVCDecoderConfigurationRecord and NAL length format), ISO/IEC 14496-12 (ISO BMFF; container-side reading is specified by the probe contract specification §5) |
@@ -148,7 +148,8 @@ The sequential form is for a component that examines the frames one after the ot
 
 - The backend must return the frames in **decoding order**: the n-th frame is that of the n-th AU, so that source_index counts up from 0. Sorting into display order is the component's job in this form
 - Each frame must be, in all its fields, the frame that the response of the batch form contains for the same AU
-- The backend must take an AU only when the component asks for its frame. The first one is an exception: it may be taken when the request is made. The component can therefore read the AUs from a file as they are needed, and can stop at any point without having decoded the rest
+- The backend must take an AU only when the component asks for its frame. The first one is an exception: it may be taken when the request is made. The component can therefore read the AUs from a file as they are needed, can choose the next one by what it has found in the frames so far (which ones may be left out: §7.7), and can stop at any point without having decoded the rest
+- A component that needs only the luma plane may ask for that alone. The backend then lends it the plane of the decoded picture for as long as the component examines it, instead of handing over a copy. The samples, width, height and full_range must be those of the frame. The last row may end behind its last sample, so that the plane has at least stride × (height − 1) + width bytes
 - The memory in use must not grow with the number of AUs: a backend holds no more than the reference pictures of its reference state (§7.7) and the frame that it returns
 - If an error occurs, it must take the place of the frame of its AU, and it must be the last element that the backend returns. It is the error that the batch form returns for the same request. The frames in front of it have already been handed over; the component must not report anything derived from them as a success. This is how a request stays all-or-nothing (§3)
 - If the component's own sequence of AUs fails (for example because the file cannot be read), the backend must pass that error on unaltered in the place of the frame, and end there
@@ -333,6 +334,7 @@ The first implementation (reference backend) is defined as having the following 
 - **Response Model Extension**: Extending the §6.2 response model (a pixel_format enumeration and per-format plane rules, e.g. 2 planes for monochrome, other bit depths) is future work. Capability declarations (§4) are to broaden beyond chroma_formats = {1} / bit_depths = {8} only together with that extension
 ## Change History
 
+- 0.6-draft (2026-12-25): In the sequential form, the component may choose each AU by the frames so far, and may ask for the luma plane alone, which is lent without a copy (§6.3). black uses both from its version 0.4 on
 - 0.5-draft (2026-12-25): §12 records that the deblocking filter and the prediction from other pictures were written anew for speed, and how this was verified. The contract is unchanged
 - 0.5-draft (2026-12-24): The sequential form. A request can hand over its AUs and take its frames one after the other (new §6.3, with changes to §3 and §10, a conformance row in §11, the record of the reference backend in §12 and the resolution of an open issue in §14). black needs it since its version 0.3, so that its memory does not grow with the distance between two IDR pictures. The batch form is unchanged
 - 0.5-draft (2026-12-24): A request can ask for its last picture alone. New optional request field last_only (§6.1), with the response that belongs to it (§6.2) and a conformance row (§11). §7.7 states which AUs a component may leave out of a request because nothing refers to them. frame needs both since its version 0.3, to return any picture and not only key frames. The header names the reference implementation, which has existed since version 0.2. A request without the new field has the same response as before; no error code, category or selection priority changed

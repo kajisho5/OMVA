@@ -16,7 +16,9 @@ from ffmpeg or ffprobe.
 What the report exposes is compared: with a minimum duration of 0 the
 segments say exactly which pictures black took for black, the black_recount
 check carries the total number of black pixels, and min_black_ratio carries
-the smallest count of each segment.
+the smallest count of each segment. With another minimum duration, black leaves
+out pictures that no segment can contain (section 4.4). How many it examined and
+their black pixels then have to lie within the limits given by the definition.
 
 A case also names what its clip must contain (pictures out of decoding
 order, several IDR access units, a single one, non-IDR I pictures, full
@@ -301,8 +303,11 @@ def expected_report(clip, work, track_index, p, r, d):
         j = e
     black_ticks = sum(int(s["end_pts"]) - int(s["start_pts"]) for s in segments)
     span = sum(b - a for a, b in zip(start, end))
-    # Each picture is decoded and counted once, however often the movie shows it.
+    # Each picture counts once, however often the movie shows it. All of them are
+    # examined, or at least those of the segments.
     total, decoded = str(sum(shown.values())), str(len(shown))
+    inside = {clip.shows[k][2] for s in segments for k in range(int(s["start_frame"]), int(s["end_frame"]))}
+    least = (len(inside), sum(shown[number] for number in inside))
     return {
         "input": {"path": clip.path, "track_index": str(track_index), "codec_name": "h264",
                   "backend_id": "omva-cpu-h264", "width": str(w), "height": str(h),
@@ -315,7 +320,8 @@ def expected_report(clip, work, track_index, p, r, d):
         "summary": {"segment_count": str(len(segments)),
                     "black_frames": str(sum(int(s["frames"]) for s in segments)),
                     "total_black_duration": fixed6(Fraction(black_ticks, ts)),
-                    "black_ratio": fixed6(Fraction(black_ticks, span) if span else Fraction(0))},
+                    "black_ratio": fixed6(Fraction(black_ticks, span) if span else Fraction(0)),
+                    "examined_frames": decoded},
         "verified": True,
         "checks": [
             {"name": "frame_count", "expected": decoded, "actual": decoded, "ok": True},
@@ -323,7 +329,22 @@ def expected_report(clip, work, track_index, p, r, d):
             {"name": "segments_rescan", "expected": str(len(segments)), "actual": str(len(segments)), "ok": True},
             {"name": "segments_consistency", "expected": "consistent", "actual": "consistent", "ok": True},
         ],
-    }, is_black
+    }, is_black, least
+
+
+def take_examined(expected, least, actual, d):
+    """Take what depends on the choice of the examined pictures from the report if
+    it is within its limits. With a minimum duration of 0, all are examined."""
+    try:
+        frames, recount = actual["summary"]["examined_frames"], actual["checks"][1]
+        pixels = recount["expected"]
+        limits = [(least[0], int(expected["summary"]["examined_frames"]), int(frames)),
+                  (least[1], int(expected["checks"][1]["expected"]), int(pixels))]
+    except (KeyError, IndexError, TypeError, ValueError):
+        return
+    if Fraction(d) > 0 and all(low <= value <= high for low, high, value in limits):
+        expected["summary"]["examined_frames"] = frames
+        expected["checks"][1].update(expected=pixels, actual=pixels)
 
 
 def parse_report(text):
@@ -376,11 +397,12 @@ def compare_with_definition(work, clip, settings, track_index=0, track_arg=None)
             return "%s: exit status %d: %s" % (label, code, err.strip()[:300])
         if err:
             return "%s: unexpected stderr: %s" % (label, err.strip()[:300])
-        expected, _ = expected_report(clip, work, track_index, p or DEFAULT_P, r or DEFAULT_R, d or DEFAULT_D)
+        expected, _, least = expected_report(clip, work, track_index, p or DEFAULT_P, r or DEFAULT_R, d or DEFAULT_D)
         try:
             actual = parse_report(out)
         except ValueError as e:
             return "%s: the report is not JSON: %s" % (label, e)
+        take_examined(expected, least, actual, d or DEFAULT_D)
         d = difference(expected, actual)
         if d:
             return "%s: %s" % (label, d)
@@ -425,14 +447,14 @@ def base_clip(work, cache):
 
 def case_runs(work, cache):
     clip = base_clip(work, cache)
-    _, is_black = expected_report(clip, work, 0, DEFAULT_P, DEFAULT_R, "0")
+    _, is_black, _ = expected_report(clip, work, 0, DEFAULT_P, DEFAULT_R, "0")
     require(black_runs(is_black) == RUNS, "black runs %s, found %s" % (RUNS, black_runs(is_black)))
     return compare_with_definition(work, clip, RUN_SETTINGS)
 
 
 def case_all_black(work, cache):
     clip = Clip(encode(work, "all_black", src_black(176, 144, "25"), 40, ["-bf", "2"]))
-    _, is_black = expected_report(clip, work, 0, DEFAULT_P, DEFAULT_R, "0")
+    _, is_black, _ = expected_report(clip, work, 0, DEFAULT_P, DEFAULT_R, "0")
     require(all(is_black), "only black pictures")
     return compare_with_definition(work, clip, [(None, None, None), (None, None, "0"), (None, None, "1.6"),
                                                 (None, None, "1.600001"), ("0", "1", "0")])
@@ -440,7 +462,7 @@ def case_all_black(work, cache):
 
 def case_no_black(work, cache):
     clip = Clip(encode(work, "no_black", src_pattern(176, 144, "25"), 40, ["-bf", "2"]))
-    _, is_black = expected_report(clip, work, 0, DEFAULT_P, DEFAULT_R, "0")
+    _, is_black, _ = expected_report(clip, work, 0, DEFAULT_P, DEFAULT_R, "0")
     require(not any(is_black), "no black picture")
     # r = 0 makes every picture black whatever it shows.
     return compare_with_definition(work, clip, [(None, None, None), (None, None, "0"), (None, "0", "0"),
@@ -454,7 +476,7 @@ def case_presentation_order(work, cache):
                        ["-bf", "3", "-x264-params", "b-pyramid=normal:b-adapt=0:scenecut=0"]))
     require(any(a > b for a, b in zip(clip.pts, clip.pts[1:])), "pictures out of decoding order")
     require(min(clip.pts) == 0, "a first picture at time 0 (edit list applied)")
-    _, is_black = expected_report(clip, work, 0, DEFAULT_P, DEFAULT_R, "0")
+    _, is_black, _ = expected_report(clip, work, 0, DEFAULT_P, DEFAULT_R, "0")
     require(black_runs(is_black) == runs, "black runs %s, found %s" % (runs, black_runs(is_black)))
     in_decoding_order = [is_black[sorted(range(clip.count), key=lambda i: (clip.pts[i], i)).index(i)]
                          for i in range(clip.count)]
@@ -493,7 +515,7 @@ def case_full_range(work, cache):
     clip = Clip(encode(work, "full_range", src_ramp_full(176, 144, "25"), 60,
                        ["-bf", "2", "-crf", "12", "-color_range", "pc"], pix_fmt="yuvj420p"))
     require(clip.full, "full range")
-    _, is_black = expected_report(clip, work, 0, DEFAULT_P, "0.5", "0")
+    _, is_black, _ = expected_report(clip, work, 0, DEFAULT_P, "0.5", "0")
     require(any(is_black) and not all(is_black), "black and other pictures at the full-range threshold")
     return compare_with_definition(work, clip, [(None, None, "0"), (None, "0.5", "0"), ("0.05", "0.5", "0"),
                                                 ("0.2", "0.9", "0.4"), ("1", "1", "0"), ("0", "0.01", "0")])
@@ -651,7 +673,7 @@ def edit_clip(work, cache):
         runs = [(0, 3), (12, 20), (24, 29), (40, 45)]
         clip = Clip(encode(work, "edit", src_runs(176, 144, "10", runs), 45,
                            ["-bf", "3", "-x264-params", "keyint=20:min-keyint=20:b-adapt=0:scenecut=0"]))
-        _, is_black = expected_report(clip, work, 0, DEFAULT_P, DEFAULT_R, "0")
+        _, is_black, _ = expected_report(clip, work, 0, DEFAULT_P, DEFAULT_R, "0")
         require(black_runs(is_black) == runs, "black runs %s, found %s" % (runs, black_runs(is_black)))
         require(clip.shows == shown_from(0, 5), "ten pictures per second from time 0 on")
         require(picture_starts(work, clip.path).count("idr") == 3, "three IDR access units")
@@ -661,7 +683,7 @@ def edit_clip(work, cache):
 
 def around_each_run(work, clip):
     """Settings with a minimum duration of 0, of each run, and of just more than it."""
-    report, _ = expected_report(clip, work, 0, DEFAULT_P, DEFAULT_R, "0")
+    report, _, _ = expected_report(clip, work, 0, DEFAULT_P, DEFAULT_R, "0")
     ticks = {int(s["end_pts"]) - int(s["start_pts"]) for s in report["segments"]}
     settings = [(None, None, "0"), (None, None, None)]
     for length in sorted(ticks):
@@ -690,7 +712,7 @@ def case_hidden_pictures(work, cache):
     theirs = blackdetect(path, "0")
     if [(a, b) for a, b, _ in theirs] != [(0, 0.3), (1.4, 1.8)]:
         raise SetupError("ffmpeg blackdetect does not behave as section 10 describes for this version: %s" % theirs)
-    report, _ = expected_report(hidden, work, 0, DEFAULT_P, DEFAULT_R, "0")
+    report, _, _ = expected_report(hidden, work, 0, DEFAULT_P, DEFAULT_R, "0")
     require([(s["start"], s["end"]) for s in report["segments"]] == [("0.000000", "0.350000"), ("1.450000", "1.950000")],
             "black from 0 to 0.35 s and from 1.45 s to the end")
     return compare_with_definition(work, hidden, around_each_run(work, hidden))
@@ -701,7 +723,7 @@ def case_late_start(work, cache):
     clip = edit_clip(work, cache)
     late = clip.edited(work, stream_copy(work, "late.mp4", clip.path, before=["-itsoffset", "0.5"]),
                        shown_from(0, 5, movie=5 * TENTH))
-    report, _ = expected_report(late, work, 0, DEFAULT_P, DEFAULT_R, "0")
+    report, _, _ = expected_report(late, work, 0, DEFAULT_P, DEFAULT_R, "0")
     require(report["segments"][0]["start"] == "0.500000" and report["input"]["duration"] == "4.500000",
             "a black run at 0.5 s, and pauses that do not count")
     return compare_with_definition(work, late, around_each_run(work, late))
@@ -736,7 +758,7 @@ def case_parts(work, cache):
     # belong together, and also if they are the same ones.
     joined = edited("parts", [(500, None), (200, 0), (300, None), (300, "1.2"), (400, "4.1"), (100, "3.0"),
                               (600, "1.3"), (600, "1.3")])
-    report, _ = expected_report(joined, work, 0, DEFAULT_P, DEFAULT_R, "0")
+    report, _, _ = expected_report(joined, work, 0, DEFAULT_P, DEFAULT_R, "0")
     spans = [(s["start_frame"], s["end_frame"], s["start"], s["end"]) for s in report["segments"]]
     require(spans == [("0", "2", "0.500000", "0.700000"), ("2", "9", "1.000000", "1.700000"),
                       ("10", "22", "1.800000", "3.000000")], "runs that begin and end at pauses, found %s" % spans)
@@ -784,10 +806,28 @@ def case_joined(work, cache):
     joined = clip.edited(work, path, shown_from(0, 7, count=70))
     joined._planes = clip.luma_planes(work) + other.luma_planes(work)
     # The black at the end of the first one goes on in the second one.
-    report, _ = expected_report(joined, work, 0, DEFAULT_P, DEFAULT_R, "0")
+    report, _, _ = expected_report(joined, work, 0, DEFAULT_P, DEFAULT_R, "0")
     require(any((s["start_frame"], s["end_frame"]) == ("40", "49") for s in report["segments"]),
             "a black run from picture 40 to picture 48")
     return compare_with_definition(work, joined, around_each_run(work, joined))
+
+
+def case_left_out(work, cache):
+    # 300 pictures with a key frame in every 15th. Between those at 2 s, 4 s, ...
+    # there is less time than the default minimum duration.
+    path = encode(work, "left_out", src_runs(176, 144, "30", [(100, 165), (200, 210)]), 300,
+                  ["-g", "15", "-keyint_min", "15", "-bf", "2", "-x264-params", "scenecut=0"])
+    clip = Clip(path)
+    examined = {}
+    for d in ("0", "0.2", "2"):
+        failure = compare_with_definition(work, clip, [(None, None, d)])
+        if failure:
+            return failure
+        examined[d] = int(parse_report(black(["--min-duration", d, clip.path])[1])["summary"]["examined_frames"])
+    # The 65 pictures of the segment have to be examined in any case.
+    if not (examined["0"] == 300 and 65 < examined["2"] < 120 < examined["0.2"] < 300):
+        return "examined pictures: %s" % examined
+    return None
 
 
 def case_memory(work, cache):
@@ -796,7 +836,7 @@ def case_memory(work, cache):
     clip = Clip(encode(work, "long", src_runs(1280, 720, "30", [(150, 200)]), 200,
                        ["-g", "1000", "-preset", "ultrafast"]))
     require(picture_starts(work, clip.path).count("idr") == 1, "exactly one IDR access unit")
-    p = subprocess.Popen([BLACK, "--min-duration", "1", clip.path], stdout=subprocess.PIPE)
+    p = subprocess.Popen([BLACK, "--min-duration", "0", clip.path], stdout=subprocess.PIPE)
     segments = parse_report(p.stdout.read().decode("utf-8"))["segments"]
     _, status, usage = os.wait4(p.pid, 0)
     p.returncode = status
@@ -1085,6 +1125,7 @@ CASES = [
     ("parts_and_pauses", case_parts),
     ("fragments", case_fragments),
     ("joined_by_ffmpeg", case_joined),
+    ("left_out", case_left_out),
     ("memory", case_memory),
     ("formats", case_formats),
     ("repeatable", case_repeatable),
