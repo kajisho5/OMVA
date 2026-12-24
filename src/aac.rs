@@ -5,8 +5,8 @@ use crate::aac_tables::{
     BOOKS, LONG_BANDS, LONG_TNS_BANDS, SAMPLE_RATES, SF_HUFF, SHORT_BANDS, SHORT_TNS_BANDS, TNS_COEFFICIENTS,
 };
 use crate::bits::{BitReader, PrefixCode};
-use crate::math::{exp2, power_4_3, sin_pi, turn};
-use crate::{corrupt, unsupported, PErr, R};
+use crate::math::{exp2, power_4_3, sin_pi};
+use crate::{corrupt, imdct, unsupported, PErr, R};
 use std::f64::consts::PI;
 use std::ops::Range;
 use std::sync::OnceLock;
@@ -81,8 +81,8 @@ struct Tables {
     /// The rising halves of the windows, first sine, then KBD.
     long: [Vec<f32>; 2],
     short: [Vec<f32>; 2],
-    long_transform: Transform,
-    short_transform: Transform,
+    long_transform: imdct::Long,
+    short_transform: imdct::Short,
 }
 
 /// The largest absolute value of a line, and what four pulses can add to it.
@@ -106,8 +106,8 @@ fn tables() -> &'static Tables {
         powers: (0..=LARGEST).map(|x| power_4_3(x) as f32).collect(),
         long: [sine_slope(FRAME), kbd_slope(FRAME, 4.0)],
         short: [sine_slope(WINDOW), kbd_slope(WINDOW, 6.0)],
-        long_transform: Transform::new(FRAME),
-        short_transform: Transform::new(WINDOW),
+        long_transform: imdct::Transform::new(),
+        short_transform: imdct::Transform::new(),
     })
 }
 
@@ -547,59 +547,6 @@ fn separate(left: &mut Channel, right: &mut Channel, mask: &Mask) -> R<()> {
 
 // ===================== The filter bank =====================
 
-/// The inverse MDCT for a number of lines that is a power of 2, by means of a
-/// Fourier transform of twice that length.
-struct Transform {
-    lines: usize,
-    /// Factors for each line, and for each sample.
-    before: Vec<(f64, f64)>,
-    after: Vec<(f64, f64)>,
-    /// Factors for each step of the Fourier transform, one after the other.
-    steps: Vec<(f64, f64)>,
-}
-
-impl Transform {
-    fn new(lines: usize) -> Transform {
-        // (cos, sin) of `part` / `whole` · π
-        let turn = |part: usize, whole: usize| turn(part as f64 / whole as f64);
-        let sizes = std::iter::successors(Some(2), |size| Some(size * 2)).take_while(|&size| size <= 2 * lines);
-        Transform {
-            lines,
-            before: (0..lines).map(|k| turn((lines + 1) * k, 2 * lines)).collect(),
-            after: (0..2 * lines).map(|n| turn(lines + 1 + 2 * n, 4 * lines)).collect(),
-            steps: sizes.flat_map(|size| (0..size / 2).map(move |k| turn(2 * k, size))).collect(),
-        }
-    }
-
-    /// The samples of a window from its lines, scaled so that full scale is 1.
-    fn run(&self, lines: &[f32], out: &mut [f32]) {
-        let length = 2 * self.lines;
-        let shift = usize::BITS - length.trailing_zeros();
-        let mut values = vec![(0.0f64, 0.0f64); length];
-        for (i, (&line, &(re, im))) in lines.iter().zip(&self.before).enumerate() {
-            values[i.reverse_bits() >> shift] = (line as f64 * re, line as f64 * im);
-        }
-        let mut steps = &self.steps[..];
-        let mut half = 1;
-        while half < length {
-            let (step, rest) = steps.split_at(half);
-            steps = rest;
-            for block in values.chunks_exact_mut(2 * half) {
-                let (low, high) = block.split_at_mut(half);
-                for ((low, high), &(re, im)) in low.iter_mut().zip(high).zip(step) {
-                    let turned = (high.0 * re - high.1 * im, high.0 * im + high.1 * re);
-                    (*low, *high) = ((low.0 + turned.0, low.1 + turned.1), (low.0 - turned.0, low.1 - turned.1));
-                }
-            }
-            half *= 2;
-        }
-        let scale = (2.0 / length as f64) * (1.0 / 32768.0);
-        for ((out, value), &(re, im)) in out.iter_mut().zip(&values).zip(&self.after) {
-            *out = (scale * (re * value.0 - im * value.1)) as f32;
-        }
-    }
-}
-
 /// What a channel hands over to the next frame.
 struct State {
     /// The shape of the last window.
@@ -660,6 +607,9 @@ impl State {
 }
 
 // ===================== The decoder =====================
+
+/// How many frames in front of a frame its samples depend on.
+pub const RUN_UP: usize = 1;
 
 pub struct Decoder {
     config: Config,

@@ -44,18 +44,6 @@ fn read_header<S: Source + ?Sized>(data: &S, component: &str) -> R<Wav> {
     Ok(wav)
 }
 
-/// One stored sample as an integer. 8-bit samples are stored with an offset
-/// of 128, which is taken off.
-fn stored(bytes: &[u8]) -> i32 {
-    match *bytes {
-        [a] => a as i32 - 128,
-        [a, b] => i16::from_le_bytes([a, b]) as i32,
-        [a, b, c] => i32::from_le_bytes([0, a, b, c]) >> 8,
-        [a, b, c, d] => i32::from_le_bytes([a, b, c, d]),
-        _ => unreachable!("read_header accepts 8, 16, 24 and 32 bits only"),
-    }
-}
-
 /// The integers of samples that are stored in `width` bytes each.
 fn integers(bytes: &[u8], width: usize) -> Vec<i32> {
     // A loop of its own for each width, so that a processor can take several
@@ -138,15 +126,9 @@ const ROUNDING: f64 = 0.501;
 
 /// Whether the integer `stored` can have been written from `value`, which is in
 /// steps of the integer.
+#[inline]
 pub fn is_rounded(value: f64, stored: i32) -> bool {
     (stored as f64 - value).abs() <= ROUNDING
-}
-
-/// Counts the samples in `data`, the content of a `data` chunk, that correspond
-/// to `value(frame, channel)`. A sample has `width` bytes.
-pub fn corresponding(data: &[u8], width: usize, channels: usize, value: impl Fn(usize, usize) -> f64) -> u64 {
-    let corresponds = |(i, bytes): (usize, &[u8])| is_rounded(value(i / channels, i % channels), stored(bytes));
-    data.chunks_exact(width).enumerate().filter(|sample| corresponds(*sample)).count() as u64
 }
 
 #[cfg(test)]
@@ -224,12 +206,10 @@ mod tests {
 
     #[test]
     fn a_sample_may_be_half_a_step_away_and_no_more() {
-        for bits in WIDTHS {
-            let file = wav(bits, 1, &[-3, 0, 3]);
-            for (off, right) in [(0.0, 3), (0.5, 3), (-0.5, 3), (0.502, 0), (-0.502, 0), (1.0, 0), (f64::NAN, 0)] {
-                let source = [-3.0 + off, off, 3.0 + off];
-                let found = corresponding(&file[44..], bits as usize / 8, 1, |frame, _| source[frame]);
-                assert_eq!(found, right, "{bits} bits, {off} step away");
+        for step in [-32768, -3, 0, 3, i32::MAX] {
+            for (off, is_right) in [(0.0, true), (0.5, true), (0.502, false), (1.0, false), (f64::NAN, false)] {
+                let found = [off, -off].map(|off| is_rounded(step as f64 + off, step));
+                assert_eq!(found, [is_right; 2], "{step}, {off} step away");
             }
         }
     }

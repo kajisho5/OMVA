@@ -3,7 +3,7 @@
 
 use omva::digest::Digest;
 use omva::input::{Input, Source};
-use omva::measure::wav::corresponding;
+use omva::measure::wav::is_rounded;
 use omva::output::{differs_from, is_free, write_failed, Temporary};
 use omva::probe::{self, plain, seconds, text, Fields};
 use omva::sound::{quantized, Sound};
@@ -19,16 +19,82 @@ const RUN: u64 = 1 << 20;
 
 // ===================== Writing =====================
 
-/// The samples of a block as they lie in the file.
-fn stored(block: &[Vec<f32>]) -> Vec<u8> {
-    let frame = 2 * block.len();
-    let mut bytes = vec![0; frame * block[0].len()];
-    for (channel, samples) in block.iter().enumerate() {
-        for (bytes, sample) in bytes.chunks_exact_mut(frame).zip(samples) {
-            bytes[2 * channel..][..2].copy_from_slice(&quantized(*sample).to_le_bytes());
+/// So many samples of a channel are taken at once. The loops over them have a
+/// fixed length and no branches, so that a processor can do several steps of
+/// them together.
+const PART: usize = 512;
+
+/// Hand the samples of a block, which has C channels, and their bytes in the
+/// file to `each`, part by part. Behind the end of the block are zeros.
+fn parts<const C: usize>(
+    block: &[Vec<f32>],
+    bytes: &mut [u8],
+    mut each: impl FnMut([&[f32; PART]; C], &mut [[[u8; 2]; C]; PART]),
+) {
+    let (parts, rest) = bytes.as_chunks_mut::<2>().0.as_chunks_mut::<C>().0.as_chunks_mut::<PART>();
+    for (n, frames) in parts.iter_mut().enumerate() {
+        each(std::array::from_fn(|channel| &block[channel].as_chunks().0[n]), frames);
+    }
+    if !rest.is_empty() {
+        let (mut samples, mut frames) = ([[0.0; PART]; C], [[[0; 2]; C]; PART]);
+        for (samples, channel) in samples.iter_mut().zip(block) {
+            samples[..rest.len()].copy_from_slice(channel.as_chunks::<PART>().1);
+        }
+        frames[..rest.len()].copy_from_slice(rest);
+        each(samples.each_ref(), &mut frames);
+        rest.copy_from_slice(&frames[..rest.len()]);
+    }
+}
+
+/// Put the samples of a block into `bytes` as they lie in the file.
+fn store<const C: usize>(block: &[Vec<f32>], bytes: &mut [u8]) {
+    parts::<C>(block, bytes, |samples, frames| {
+        let mut steps = [[0; PART]; C];
+        for (steps, samples) in steps.iter_mut().zip(samples) {
+            for i in 0..PART {
+                steps[i] = quantized(samples[i]);
+            }
+        }
+        for i in 0..PART {
+            for channel in 0..C {
+                frames[i][channel] = steps[channel][i].to_le_bytes();
+            }
+        }
+    });
+}
+
+/// How many of the samples in `bytes` cannot have been written from those of
+/// the block. What is not a finite number corresponds to nothing.
+fn mismatched<const C: usize>(block: &[Vec<f32>], bytes: &mut [u8]) -> u64 {
+    let mut count = 0;
+    parts::<C>(block, bytes, |samples, frames| {
+        for (channel, samples) in samples.into_iter().enumerate() {
+            let mut right = 0u32;
+            for i in 0..PART {
+                let value = samples[i].clamp(-1.0, 1.0) as f64 * 32767.0;
+                let is_right = is_rounded(value, i16::from_le_bytes(frames[i][channel]) as i32) & samples[i].is_finite();
+                right = right.wrapping_add(is_right as u32);
+            }
+            count += PART as u64 - right as u64;
+        }
+    });
+    count
+}
+
+/// The largest sample without its sign, and the sum of the squares.
+fn level(samples: &[f32]) -> (f64, f64) {
+    let (mut peaks, mut squares) = ([0.0f32; 4], [0.0f64; 4]);
+    let (rows, rest) = samples.as_chunks::<4>();
+    let mut last = [0.0; 4];
+    last[..rest.len()].copy_from_slice(rest);
+    for row in rows.iter().chain([&last]) {
+        for i in 0..4 {
+            let (size, sample) = (row[i].abs(), row[i] as f64);
+            peaks[i] = if size > peaks[i] { size } else { peaks[i] };
+            squares[i] += sample * sample;
         }
     }
-    bytes
+    (peaks.into_iter().fold(0.0, f32::max) as f64, squares.iter().sum())
 }
 
 /// What the output has to be by what its input states.
@@ -55,8 +121,10 @@ struct Output {
     /// Of the bytes that have been compared.
     digest: Digest,
     peak: f64,
-    /// The sum of the squares in each channel.
-    squares: Vec<f64>,
+    /// The sum of the squares of all samples.
+    squares: f64,
+    /// The bytes of a block.
+    bytes: Vec<u8>,
 }
 
 impl Output {
@@ -75,39 +143,44 @@ impl Output {
             mismatched: 0,
             digest: Digest::new(),
             peak: 0.0,
-            squares: vec![0.0; channels],
+            squares: 0.0,
+            bytes: Vec::new(),
         })
     }
 
     fn write(&mut self, block: &[Vec<f32>]) -> R<()> {
-        self.temporary.file.write_all(&stored(block)).map_err(write_failed)?;
-        for (samples, squares) in block.iter().zip(&mut self.squares) {
-            for sample in samples.iter().map(|&sample| sample as f64) {
-                self.peak = self.peak.max(sample.abs());
-                *squares += sample * sample;
-            }
+        self.bytes.resize(2 * self.channels * block[0].len(), 0);
+        match self.channels {
+            1 => store::<1>(block, &mut self.bytes),
+            2 => store::<2>(block, &mut self.bytes),
+            other => unreachable!("decoded sound has one or two channels, not {other}"),
+        }
+        self.temporary.file.write_all(&self.bytes).map_err(write_failed)?;
+        for (peak, squares) in block.iter().map(|samples| level(samples)) {
+            self.peak = self.peak.max(peak);
+            self.squares += squares;
         }
         self.compare(block)
     }
 
     /// Read a block back, and compare it with the samples it was written from.
     fn compare(&mut self, block: &[Vec<f32>]) -> R<()> {
-        let count = self.channels * block[0].len();
-        let mut bytes = vec![0; 2 * count];
-        self.reader.read_exact(&mut bytes).map_err(write_failed)?;
-        let value = |frame: usize, channel: usize| match block[channel][frame] {
-            sample if sample.is_finite() => sample.clamp(-1.0, 1.0) as f64 * 32767.0,
-            _ => f64::NAN,
+        // The bytes that were written must not be taken for those of the file.
+        self.bytes.clear();
+        self.bytes.resize(2 * self.channels * block[0].len(), 0);
+        self.reader.read_exact(&mut self.bytes).map_err(write_failed)?;
+        self.digest.update(&self.bytes);
+        self.mismatched += match self.channels {
+            1 => mismatched::<1>(block, &mut self.bytes),
+            _ => mismatched::<2>(block, &mut self.bytes),
         };
-        self.mismatched += count as u64 - corresponding(&bytes, 2, self.channels, value);
-        self.digest.update(&bytes);
         self.samples += block[0].len() as u64;
         Ok(())
     }
 
     fn rms(&self) -> f64 {
         let count = self.samples * self.channels as u64;
-        (self.squares.iter().sum::<f64>() / count.max(1) as f64).sqrt()
+        (self.squares / count.max(1) as f64).sqrt()
     }
 
     /// Open the finished file anew and check it. `frames` have been decoded.
@@ -391,6 +464,13 @@ mod tests {
             (seed as f32 / u32::MAX as f32) * 2.4 - 1.2
         };
         (0..2).map(|_| (0..count).map(|_| next()).collect()).collect()
+    }
+
+    /// The bytes of a block of two channels in the file.
+    fn stored(block: &[Vec<f32>]) -> Vec<u8> {
+        let mut bytes = vec![1; 4 * block[0].len()];
+        store::<2>(block, &mut bytes);
+        bytes
     }
 
     fn output(channels: usize, samples: u64) -> Output {

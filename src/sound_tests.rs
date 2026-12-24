@@ -495,9 +495,16 @@ fn long_sound_is_handed_on_in_blocks() {
     let source = edited(track(169), &[(1024 * 169, 0), (400000, -1), (1024 * 169, 0)]);
     let file = TestFile::new(&movie(44100, &source));
     let sound = Sound::open(file.path(), 1).unwrap();
-    let mut blocks = Vec::new();
-    sound.decode(|block| Ok(blocks.push(block[0].len()))).unwrap();
+    let (mut blocks, mut samples) = (Vec::new(), Vec::<f32>::new());
+    let received = sound.decode(|block| {
+        blocks.push(block[0].len());
+        samples.extend(&block[0]);
+        Ok(())
+    });
+    received.unwrap();
     assert_eq!(blocks.iter().sum::<usize>(), 2 * 169 * 1024 + 400000);
+    // The second part begins anew.
+    assert!(samples[..169 * 1024] == samples[169 * 1024 + 400000..]);
     assert!(blocks.len() > 8 && blocks.iter().all(|length| (1..=2 * BLOCK).contains(length)));
     // What receives the blocks can stop.
     let mut count = 0;
@@ -515,6 +522,7 @@ fn samples_are_rounded_to_the_nearest_integer() {
     let least = [0.49, -0.49, 0.0].map(|x: f32| quantized(x / 32767.0));
     assert_eq!(least, [0; 3]);
     assert_eq!([1.0, 2.0, -1.0, f32::NEG_INFINITY].map(quantized), [32767, 32767, -32767, -32767]);
+    assert_eq!([f32::NAN, f32::from_bits(0x7FC0_1234), f32::from_bits(0xFFC0_4321)].map(quantized), [0; 3]);
 }
 
 // ===================== MP3 =====================
@@ -526,7 +534,7 @@ fn layer3_frames(count: usize) -> Vec<Vec<u8>> {
 }
 
 fn layer3_sound(frames: &[Vec<u8>]) -> Vec<f32> {
-    let (mut decoder, mut out) = (mp3::Decoder::new(), vec![Vec::new()]);
+    let (mut decoder, mut out) = (mp3::tests::All::default(), vec![Vec::new()]);
     frames.iter().for_each(|frame| assert!(decoder.decode(frame, &mut out).unwrap()));
     out.remove(0)
 }
@@ -579,6 +587,98 @@ fn the_first_frames_can_lack_their_data() {
     assert_eq!(decoded, Decoded { frames: 6, silent_frames: 1 });
     assert_eq!(samples.len(), 6 * 1152);
     assert!(samples[..1152].iter().all(|sample| *sample == 0.0));
+}
+
+/// What `decode` hands on and returns, with so many threads and frames for
+/// each. The block with the number `last` cannot be written.
+fn divided(sound: &Sound, workers: usize, piece: usize, last: usize) -> (Vec<Vec<u32>>, String) {
+    let mut blocks = Vec::new();
+    let decoded = sound.decode_with(workers, piece, |block| match blocks.len() == last {
+        true => Err(corrupt("write_failed", "no space")),
+        false => Ok(blocks.push(block.iter().flatten().map(|sample| sample.to_bits()).collect())),
+    });
+    (blocks, format!("{decoded:?}"))
+}
+
+#[test]
+fn the_division_among_threads_changes_nothing() {
+    let mut damaged = track(150);
+    damaged.units[131][0] = 0xFF;
+    let edits = [(4410, -1), (44100, 1024), (0, 0), (30 * 1024, 100 * 1024), (900, -1), (5000, 700), (300, -1)];
+    let mut pausing = lasting(150, &[1024, 1024, 9000, 1024, 1024, 40000, 1024]);
+    pausing.samples[90].duration = 5000;
+    let (first, second) = (layer3_frames(150), layer3::MONO_44);
+    // One granule in a frame.
+    let second = layer3::Kind { rate: 4, ..second };
+    let lines = |i: usize| layer3::draft(&[(i * 7 % 50) as i32 + 3, -2, 9, 4]);
+    let second: Vec<Vec<u8>> = (0..150).map(|i| second.frame(&[vec![lines(i)]])).collect();
+    let mut without = first.clone();
+    // The data of the first frame begins in front of the file.
+    without[0][4] = 1;
+    let mut broken = second.clone();
+    broken[133].truncate(100);
+    // What a frame has behind its end does not count, but takes space.
+    let mut large = track(130);
+    for (i, unit) in large.units.iter_mut().enumerate() {
+        unit.resize(if i % 5 == 1 { 1 << 18 } else { 50000 }, 0);
+        large.samples[i].size = unit.len() as u32;
+    }
+    assert!(all(&large) == all(&track(130)));
+    let files = [
+        movie(44100, &edited(track(150), &edits)),
+        movie(44100, &pausing),
+        movie(44100, &damaged),
+        [layer3_tag(80, 576, 1000), first.concat()].concat(),
+        without.concat(),
+        second.concat(),
+        broken.concat(),
+        movie(44100, &large),
+    ];
+    for (number, file) in files.iter().enumerate() {
+        let file = TestFile::new(file);
+        let Ok(sound) = Sound::open(file.path(), 1) else {
+            assert_eq!(number, 6);
+            continue;
+        };
+        let expected = divided(&sound, 1, usize::MAX, usize::MAX);
+        let is_right = expected.0.len() > 1 && expected.1.starts_with(if number == 2 { "Err" } else { "Ok" });
+        assert!(is_right, "file {number}: {} blocks, {}", expected.0.len(), expected.1);
+        for (workers, piece) in [(1, 1), (1, 64), (2, 3), (3, 2), (4, 64), (8, 7)] {
+            let found = divided(&sound, workers, piece, usize::MAX);
+            assert!(found == expected, "file {number}, {workers} threads, {piece} frames each: {}", found.1);
+        }
+        let (blocks, end) = divided(&sound, 4, 7, 1);
+        assert!(blocks == expected.0[..1] && end.contains("no space"), "file {number}: {end}");
+    }
+}
+
+#[test]
+fn few_bytes_are_ahead_of_the_output() {
+    // Frames of this size, and how many of them can be in the memory: small
+    // ones as many as six pieces and the next one have, large ones few.
+    for (size, most) in [(100, 7 * 64 + 1), (3000, 420), (1 << 17, 13), (1 << 20, 4), (1 << 24, 4)] {
+        for workers in [1, 4] {
+            let mut frames = Vec::new();
+            let mut largest = 0;
+            let end = decode_frames(
+                [workers, PIECE],
+                [1, 1, 1],
+                || (),
+                |_, _: &Arc<()>, out| Ok(out[0].push(0.0)),
+                |_, _| Ok(()),
+                |push| {
+                    for number in 0..700 {
+                        let unit = Arc::new(());
+                        frames.push(Arc::downgrade(&unit));
+                        push(Coming { unit, size, number, time: 0.0, position: 0, is_first: number == 0 })?;
+                        largest = largest.max(frames.iter().filter(|frame| frame.strong_count() > 0).count());
+                    }
+                    Ok(())
+                },
+            );
+            assert!(end.is_ok() && largest <= most, "{size} bytes, {workers} threads: {largest} frames");
+        }
+    }
 }
 
 #[test]

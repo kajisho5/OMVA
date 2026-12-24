@@ -411,9 +411,19 @@ impl Meter {
         // Copies, which a processor can keep in its registers.
         let [mut first, mut second] = self.weighting;
         let mut energy = self.energy.open;
-        for frame in frames {
-            let y = second.process(first.process(frame.map(|x| x as f64 * self.step)));
-            energy = [energy[0] + y[0] * y[0], energy[1] + y[1] * y[1]];
+        // Converted some at a time. The compiler (Rust 1.101) calculates both
+        // channels together only if they come from the memory together.
+        let mut inputs = frames.map(|frame| frame.map(|x| x as f64 * self.step));
+        let mut some = [[0.0; 2]; 256];
+        loop {
+            let count = some.iter_mut().zip(&mut inputs).map(|(place, input)| *place = input).count();
+            for x in &some[..count] {
+                let y = second.process(first.process(*x));
+                energy = [energy[0] + y[0] * y[0], energy[1] + y[1] * y[1]];
+            }
+            if count < some.len() {
+                break;
+            }
         }
         self.weighting = [first, second];
         self.weighting.iter_mut().for_each(Biquad::forget_what_has_faded);
