@@ -114,7 +114,8 @@ impl Sound {
     }
 }
 
-/// A sample as an integer of 16 bits.
+/// A sample as the nearest integer of 16 bits: 1 becomes 32767, as does
+/// everything above it. NaN becomes 0.
 pub fn quantized(sample: f32) -> i16 {
     let scaled = (sample.clamp(-1.0, 1.0) * 32767.0) as f64;
     // Rounds to the nearest integer, halves away from zero.
@@ -668,6 +669,23 @@ fn decode_mpeg_audio(input: &Input, parts: &[Range<u64>; 2], blocks: &mut Blocks
         blocks.hand_on(BLOCK)
     })?;
     Ok(decoded)
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// All 2³² samples.
+    #[kani::proof]
+    fn a_sample_becomes_the_nearest_step() {
+        let sample: f32 = kani::any();
+        let step = quantized(sample);
+        if sample >= -1.0 && sample <= 1.0 {
+            assert!(((sample * 32767.0) as f64 - step as f64).abs() <= 0.5);
+        } else {
+            assert!(step == if sample.is_nan() { 0 } else if sample > 0.0 { 32767 } else { -32767 });
+        }
+    }
 }
 
 #[cfg(test)]

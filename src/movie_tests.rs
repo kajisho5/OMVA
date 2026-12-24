@@ -443,6 +443,21 @@ fn clocks_count_all_timescales_exactly() {
     assert_eq!(coarse.units(coarse.ticks(5_000_000_000, 4294967291), 4294967291), 5_000_000_000);
 }
 
+/// All small numbers. Larger ones take the same steps.
+#[test]
+fn a_converted_time_is_the_nearest_one() {
+    for (from, to) in (1..=24).flat_map(|from| (0..=24).map(move |to| (from, to))) {
+        for time in -100..=100 {
+            let apart = 2 * (rescale(time, from, to) * from - time * to);
+            assert!(-from < apart && apart <= from, "{time} {from} {to}");
+            if to > 0 {
+                let apart = Clock { rate: from }.units_up(time, to as u32) * from - time * to;
+                assert!(0 <= apart && apart < from, "{time} {from} {to}");
+            }
+        }
+    }
+}
+
 /// No damage may lead to a panic, an endless loop or an enormous allocation.
 #[test]
 fn damaged_files_give_a_result_or_an_error() {

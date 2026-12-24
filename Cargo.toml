@@ -59,6 +59,11 @@ overflow-checks = true
 
 [lints.rust]
 unsafe_code = "forbid"
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
+
+# `cargo kani` runs the proofs: docs/contracts-and-proofs.md
+[package.metadata.kani.flags]
+lib = true
 
 # `cargo clippy` checks only what the documents demand. The methods are in
 # clippy.toml.

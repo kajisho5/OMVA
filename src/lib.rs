@@ -259,7 +259,8 @@ pub fn box_lengths(size: u32, large: Option<u64>, left: u64) -> Result<(u64, u64
     }
 }
 
-/// The box that starts at `at`, inside of what ends at `end`.
+/// The box that starts at `at`, inside of what ends at `end`. What follows it
+/// is at least 8 bytes further.
 pub fn read_box(d: &[u8], at: usize, end: usize) -> Result<BoxFull, BadBox> {
     let d = d.get(at..end).ok_or(BadBox::CutShort)?;
     let (size, rest) = d.split_first_chunk().ok_or(BadBox::CutShort)?;
@@ -292,6 +293,42 @@ pub fn parse_boxes_full(d: &[u8], start: usize, end: usize) -> R<Vec<BoxFull>> {
 pub fn parse_boxes(d: &[u8], start: usize, end: usize) -> R<Vec<BoxRec>> {
     let boxes = parse_boxes_full(d, start, end)?;
     Ok(boxes.iter().map(|b| (b.typ, b.body_start, b.end)).collect())
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// All values of all three fields.
+    #[kani::proof]
+    fn a_box_never_ends_before_it_starts() {
+        let (size, large, left): (u32, Option<u64>, u64) = kani::any();
+        let (header, whole) = match (size, large) {
+            (0, _) => (8, left),
+            (1, Some(large)) => (16, large),
+            (1, None) => return assert!(box_lengths(size, large, left) == Err(BadBox::CutShort)),
+            _ => (8, size as u64),
+        };
+        let (found, is_inside) = (box_lengths(size, large, left), header <= whole && whole <= left);
+        assert!(found.ok() == is_inside.then_some((header, whole)));
+        assert!((found == Err(BadBox::CutShort)) == (left < header));
+    }
+
+    /// Data of less than 2⁴⁰ bytes, any bytes at any place in it, and any region.
+    #[kani::proof]
+    fn a_box_lies_inside_its_region() {
+        let (length, at, end, head): (usize, usize, usize, [u8; 16]) = kani::any();
+        kani::assume(length < 1 << 40);
+        let mut d = vec![0; length];
+        if let Some(place) = d.get_mut(at..) {
+            let count = place.len().min(16);
+            place[..count].copy_from_slice(&head[..count]);
+        }
+        if let Ok(b) = read_box(&d, at, end) {
+            assert!(b.hdr_start == at && at + 8 <= b.body_start);
+            assert!(b.body_start <= b.end && b.end <= end && end <= length);
+        }
+    }
 }
 
 #[cfg(test)]
