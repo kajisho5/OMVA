@@ -132,6 +132,36 @@ fn cut_keeps_every_picture_that_appears_before_the_end() {
     }
 }
 
+/// The file counts time in units of 2.6 microseconds. A requested time 0.8
+/// microseconds from the appearance of a picture is another time all the same.
+#[test]
+fn cut_distinguishes_times_that_the_file_cannot_state() {
+    let input = TestFile::new(&progressive(&[video(12), sound(20)]));
+    let sound = TestFile::new(&progressive(&[sound(20)]));
+    let cases = [
+        // The second sync picture appears at 4 / 30 s.
+        (&input, "0.1333325", "--end", "0.2", "0.000000", "0.200000"),
+        (&input, "0.1333329", "--end", "0.2", "0.133333", "0.200000"),
+        // A picture appears at 0.1 s.
+        (&input, "0", "--end", "0.1000004", "0.000000", "0.100000"),
+        (&input, "0", "--end", "0.1000008", "0.000000", "0.133333"),
+        (&input, "0.0000013", "--duration", "0.0999995", "0.000000", "0.133333"),
+        // 0.48 and 0.96 units of 1 / 48000 s.
+        (&sound, "0.00001", "--duration", "0.00001", "0.000000", "0.000021"),
+    ];
+    for (input, start, option, value, from, to) in cases {
+        let (report, _) = succeed("cut", &[input.path(), "--start", start, option, value]);
+        let expected = [format!("\"actual_start\":{from}"), format!("\"actual_end\":{to}")];
+        assert!(expected.iter().all(|e| report.contains(e)), "{start} {option} {value}: {report}");
+    }
+    // A range without a unit, and one that begins less than half a unit before
+    // the end of the file.
+    for (start, end, code) in [("0.1", "0.100001", "invalid_range"), ("0.426666", "0.43", "range_out_of_bounds")] {
+        let error = fail("cut", &[sound.path(), "--start", start, "--end", end]);
+        assert!(error.contains(&format!("\"{code}\"")), "{error}");
+    }
+}
+
 #[test]
 fn sound_does_not_drift_from_the_pictures_in_a_joined_file() {
     // The encoder put one frame in front, and the last frame is not full.

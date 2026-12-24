@@ -107,6 +107,9 @@ fn run(options: &Options, request: &Request) -> R<Report> {
     Ok(Report::new("cut_report", options, &inputs, Some(section), written))
 }
 
+/// The timescale in which requested times are compared with those of pictures.
+const NANOSECONDS: u32 = 1_000_000_000;
+
 /// The range that is cut, in ticks.
 struct Found {
     start: i128,
@@ -120,17 +123,21 @@ struct Found {
 /// long. The first video track decides.
 fn find_range(movie: &Movie, clock: Clock, length: i128, request: &Request) -> R<Found> {
     let refuse = |code: &str, message: &str| Err(request.refuse(code, message.to_string(), clock.seconds(length), None));
-    let mut start = clock.from_seconds(request.start);
+    // The clock of the file can be much coarser than the half microsecond that
+    // decides which picture is meant. If a clock that counts nanoseconds as
+    // well would be too fast, that of the file has shorter ticks than those.
+    let fine = Some(Clock::new(movie.timescales().chain([NANOSECONDS]))).filter(|c| c.error() == 0).unwrap_or(clock);
+    let mut start = fine.from_seconds(request.start);
     let mut end = match (request.end, request.duration) {
         (Some(end), _) if end <= request.start => return refuse("invalid_range", "end must be greater than start"),
         (_, Some(duration)) if duration <= 0.0 => return refuse("invalid_range", "duration must be positive"),
-        (Some(end), _) => clock.from_seconds(end),
-        (_, Some(duration)) => start + clock.from_seconds(duration),
-        _ => length,
+        (Some(end), _) => fine.from_seconds(end),
+        (_, Some(duration)) => start + fine.from_seconds(duration),
+        _ => fine.convert(length, clock),
     };
     let mut found = Found { start, end, sync_before: None, sync_after: None };
     if let Some(track) = movie.tracks.iter().position(|t| t.kind == "video") {
-        let line = movie.timeline(track, clock);
+        let line = movie.timeline(track, fine);
         line.check_repeats()?;
         start = nearby(&line, start);
         end = nearby(&line, end);
@@ -147,14 +154,18 @@ fn find_range(movie: &Movie, clock: Clock, length: i128, request: &Request) -> R
         let last = line.shown().filter(|s| s.start < end).map(|s| s.end).max();
         found.end = last.map_or(end, |t| t.max(end));
     }
-    if start >= length {
+    // The times of pictures are ticks of the clock of the file. Others are
+    // rounded to one.
+    let ticks = |time: i128| clock.convert(time, fine);
+    let (sync_before, sync_after) = (found.sync_before.map(ticks), found.sync_after.map(ticks));
+    let found = Found { start: ticks(found.start), end: ticks(found.end).min(length), sync_before, sync_after };
+    if found.start >= length {
         let message = format!("start {} is at or beyond input duration {}", request.start, clock.seconds(length));
         return refuse("range_out_of_bounds", &message);
     }
-    if end <= start {
+    if end <= start || found.end <= found.start {
         return refuse("invalid_range", "end must be greater than start");
     }
-    found.end = found.end.min(length);
     Ok(found)
 }
 
