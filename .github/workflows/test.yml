@@ -83,3 +83,18 @@ jobs:
           name: systems
           path: systems
       - run: python tests/systems/run_tests.py compare systems
+
+  # Apple's encoder and AVFoundation, which do not derive from ffmpeg.
+  apple:
+    needs: reference
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release
+      - uses: actions/download-artifact@v4
+        with:
+          name: systems
+          path: systems
+      - run: python3 tests/apple/run_tests.py target/release systems
