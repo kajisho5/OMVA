@@ -2,7 +2,11 @@ name: test
 
 on:
   push:
+    branches: [main]
   pull_request:
+
+env:
+  PYTHONUTF8: 1
 
 jobs:
   test:
@@ -16,3 +20,41 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test
+
+  # Linux writes the inputs and keeps what the components make of them. The
+  # other systems repeat it and have to come to the same bytes.
+  reference:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release
+      - run: '"$CONDA/bin/conda" create --quiet --yes --prefix "$RUNNER_TEMP/media" --override-channels --channel conda-forge ffmpeg=9.1'
+      - run: PATH="$RUNNER_TEMP/media/bin:$PATH" python3 tests/systems/run_tests.py make systems
+      - uses: actions/upload-artifact@v4
+        with:
+          name: systems
+          path: systems
+          retention-days: 3
+
+  same:
+    needs: reference
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: cargo build --release
+      - uses: actions/download-artifact@v4
+        with:
+          name: systems
+          path: systems
+      - run: python tests/systems/run_tests.py compare systems
