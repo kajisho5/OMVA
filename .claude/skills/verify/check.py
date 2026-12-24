@@ -18,6 +18,8 @@ import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 CACHE = os.environ.get("OMVA_VERIFY_CACHE", os.path.expanduser("~/.cache/omva-verify"))
+# CI has these: one compares three systems, the other needs macOS.
+ELSEWHERE = {"systems", "apple"}
 # Keep these two as in .github/workflows/test.yml.
 MICROMAMBA = "https://conda.anaconda.org/conda-forge/linux-64/micromamba-2.10.0-1.tar.bz2"
 FFMPEG = "ffmpeg=9.1"
@@ -54,13 +56,18 @@ def get_ffmpeg():
 
 def write_media():
     join = os.path.join(ROOT, "tests", "join")
-    if all(os.path.exists(os.path.join(join, name)) for name in STAND_INS):
+    written = ["no-audio.mp4", "seg-a.mp4", "seg-b.mp4"]  # OMVA's own cut writes the last two
+
+    def lacking(names):
+        return [name for name in names if not os.path.exists(os.path.join(join, name))]
+
+    if not lacking([*written, *STAND_INS]):
         return
     # It ends with 1 because the checksums are those of another encoder.
     result = subprocess.run(["bash", "tests/fixtures-regen.sh", ROOT, "/nonexistent"], cwd=ROOT,
                             env={**os.environ, "OMVA_REPO": ROOT}, capture_output=True, text=True)
     missing = [line for line in result.stdout.splitlines() if line.startswith("[NG]") and "SHA-256" not in line]
-    if missing or not os.path.exists(os.path.join(join, "no-audio.mp4")):
+    if missing or lacking(written):
         sys.exit("The media could not be written:\n" + result.stdout + result.stderr)
     for name, arguments in STAND_INS.items():
         subprocess.run(["ffmpeg", "-y", "-v", "error", *arguments, name], cwd=join, check=True)
@@ -95,12 +102,13 @@ def run(component):
 
 
 def main():
-    everything = sorted(path.split(os.sep)[-2] for path in glob.glob(os.path.join(ROOT, "tests", "*", "run_tests.py")))
-    everything.remove("systems")  # it compares three systems, in CI
+    everything = {path.split(os.sep)[-2] for path in glob.glob(os.path.join(ROOT, "tests", "*", "run_tests.py"))}
+    everything = sorted(everything - ELSEWHERE)
     components = sys.argv[1:] or everything
     unknown = set(components) - set(everything)
     if unknown:
         sys.exit(f"No tests for {', '.join(sorted(unknown))}. There are tests for {', '.join(everything)}.")
+    os.environ.pop("CARGO_TARGET_DIR", None)  # the tests look in target/
     subprocess.run(["cargo", "build", "--release", "--quiet"], cwd=ROOT, check=True)
     get_ffmpeg()
     write_media()

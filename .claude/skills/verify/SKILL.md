@@ -34,4 +34,4 @@ The worst failure here is wrong output that reports success. A green `cargo test
 
 5. **Say what you ran and what it showed**, with both times and the number of cores. If something did not build or run, give the error. "It matched" is not enough to call a component done (docs/handover.md §6).
 
-CI repeats the build on macOS and Windows and compares the bytes there, so leave that part to it.
+CI repeats the build on macOS and Windows, compares the bytes there, and runs `tests/apple` on macOS. Leave that part to it.
