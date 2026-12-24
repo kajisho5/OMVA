@@ -1,8 +1,9 @@
 #![allow(dead_code)]
 
 use omva::math::from_decibels;
-use omva::measure::silence::{amp_to_dbfs, scan_blockwise, scan_primary};
-use omva::measure::wav::parse_wav;
+use omva::input::Input;
+use omva::measure::silence::{amp_to_dbfs, Detector, Segment};
+use omva::measure::wav::Pcm;
 use omva::{PErr, R};
 
 #[path = "component.rs"]
@@ -188,12 +189,6 @@ fn parse_min_duration(s: &str) -> R<f64> {
     }
 }
 
-struct Segment {
-    start: u64,
-    end: u64,
-    peak: Option<f64>,
-}
-
 struct ReportData {
     path: String,
     codec: String,
@@ -251,7 +246,7 @@ fn render_json(d: &ReportData) -> String {
                 fmt_duration(start_t),
                 fmt_duration(end_t),
                 fmt_duration(dur_t),
-                opt_num2_json(seg.peak),
+                opt_num2_json(amp_to_dbfs(seg.peak)),
                 if i + 1 < d.segments.len() { "," } else { "" }
             ));
         }
@@ -325,7 +320,7 @@ fn render_xml(d: &ReportData) -> String {
                 fmt_duration(end_t),
                 fmt_duration(dur_t)
             );
-            if let Some(p) = seg.peak {
+            if let Some(p) = amp_to_dbfs(seg.peak) {
                 line.push_str(&format!(" peak_dbfs=\"{}\"", fmt_num2(p)));
             }
             line.push_str("/>\n");
@@ -387,7 +382,7 @@ fn render_csv(d: &ReportData) -> String {
             fmt_duration(start_t),
             fmt_duration(end_t),
             fmt_duration(dur_t),
-            opt_num2_csv(seg.peak)
+            opt_num2_csv(amp_to_dbfs(seg.peak))
         ));
     }
     lines.push(format!(
@@ -413,8 +408,8 @@ fn render_csv(d: &ReportData) -> String {
 // ---------------- run ----------------
 
 fn run(args: &Args) -> R<String> {
-    let data = omva::input::read_file(&args.input)?;
-    let wav = parse_wav(&data, "silence v0.1")?;
+    let pcm = Pcm::open(Input::open(&args.input)?, "silence v0.1")?;
+    let wav = &pcm.wav;
 
     let threshold_db = match &args.threshold {
         Some(s) => parse_threshold(s)?,
@@ -433,78 +428,34 @@ fn run(args: &Args) -> R<String> {
         min_samples_f as u64
     };
 
-    let channels = wav.channels as usize;
-    let frames = wav.samples_per_channel_decoded as usize;
-
-    let mut sample_peak = 0.0f64;
-    for &v in &wav.samples {
-        let a = v.abs();
-        if a > sample_peak {
-            sample_peak = a;
-        }
+    let mut detector = Detector::new(wav.channels as usize, wav.bits_per_sample, amp, min_samples);
+    for part in pcm.parts() {
+        detector.push(&part?);
     }
-    let sample_peak_dbfs = amp_to_dbfs(sample_peak);
-
-    let segments1 = scan_primary(&wav.samples, channels, frames, amp, min_samples);
-    let segments2 = scan_blockwise(&wav.samples, channels, frames, amp, min_samples);
-
-    let total_silent_samples: u64 = segments1.iter().map(|s| s.1 - s.0).sum();
+    let found = detector.finish();
+    let frames = found.frames;
+    let total_silent_samples: u64 = found.rescan.iter().map(|(start, end)| end - start).sum();
 
     let check1 = CheckResult {
         name: "sample_count".to_string(),
-        expected: wav.samples_per_channel_header.to_string(),
-        actual: wav.samples_per_channel_decoded.to_string(),
-        ok: wav.samples_per_channel_header == wav.samples_per_channel_decoded,
+        expected: pcm.frames().to_string(),
+        actual: frames.to_string(),
+        ok: pcm.frames() == frames,
     };
-
-    let seg2_match = segments1.len() == segments2.len()
-        && segments1
-            .iter()
-            .zip(segments2.iter())
-            .all(|(a, b)| a.0 == b.0 && a.1 == b.1);
     let check2 = CheckResult {
         name: "segments_rescan".to_string(),
-        expected: segments1.len().to_string(),
-        actual: segments2.len().to_string(),
-        ok: seg2_match,
+        expected: found.segments.len().to_string(),
+        actual: found.rescan.len().to_string(),
+        ok: found.is_confirmed(),
     };
-
-    let consistent = {
-        let mut ok = true;
-        let mut prev_end = 0u64;
-        let mut first = true;
-        for &(s, e, _) in &segments1 {
-            if !(s < e) {
-                ok = false;
-                break;
-            }
-            if e > frames as u64 {
-                ok = false;
-                break;
-            }
-            if !first && s < prev_end {
-                ok = false;
-                break;
-            }
-            prev_end = e;
-            first = false;
-        }
-        if ok {
-            let sum: u64 = segments1.iter().map(|&(s, e, _)| e - s).sum();
-            if sum != total_silent_samples {
-                ok = false;
-            }
-        }
-        ok
-    };
+    let segments = found.segments;
+    let consistent = segments.iter().all(|s| s.start < s.end && s.end <= frames)
+        && segments.windows(2).all(|s| s[0].end <= s[1].start)
+        && segments.iter().map(|s| s.end - s.start).sum::<u64>() == total_silent_samples;
     let check3 = CheckResult {
         name: "segments_consistency".to_string(),
         expected: "consistent".to_string(),
-        actual: if consistent {
-            "consistent".to_string()
-        } else {
-            "inconsistent".to_string()
-        },
+        actual: if consistent { "consistent" } else { "inconsistent" }.to_string(),
         ok: consistent,
     };
 
@@ -518,15 +469,6 @@ fn run(args: &Args) -> R<String> {
         ));
     }
 
-    let segments: Vec<Segment> = segments1
-        .iter()
-        .map(|&(s, e, peak)| Segment {
-            start: s,
-            end: e,
-            peak: amp_to_dbfs(peak),
-        })
-        .collect();
-
     let segment_count = segments.len() as u64;
     let total_silent_duration = total_silent_samples as f64 / wav.sample_rate as f64;
     let silent_ratio = if frames == 0 {
@@ -538,12 +480,12 @@ fn run(args: &Args) -> R<String> {
 
     let report = ReportData {
         path: args.input.clone(),
-        codec: wav.codec_name.clone(),
+        codec: wav.codec(),
         sample_rate: wav.sample_rate,
         channels: wav.channels,
-        frames: frames as u64,
+        frames,
         duration,
-        sample_peak_dbfs,
+        sample_peak_dbfs: amp_to_dbfs(found.peak),
         threshold_db,
         threshold_amp: amp,
         min_duration,

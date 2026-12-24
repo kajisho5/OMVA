@@ -292,6 +292,27 @@ def main():
                   last == {"name": "mismatched_samples", "expected": "0",
                            "actual": "0", "ok": True}, json.dumps(last))
 
+    # an odd number of 8-bit samples: the samples end in the middle of a word,
+    # and RIFF wants a byte behind them that only the size of the file counts
+    odd = os.path.join(tmp, "odd.wav")
+    values = bytes(128 + (n * 37 % 101) - 50 for n in range(48001))
+    with open(odd, "wb") as f:
+        f.write(b"RIFF" + struct.pack("<I", 36 + 48001 + 1) + b"WAVEfmt "
+                + struct.pack("<IHHIIHH", 16, 1, 1, 48000, 48000, 1, 8)
+                + b"data" + struct.pack("<I", 48001) + values + b"\0")
+    odd_out = os.path.join(tmp, "norm-odd.wav")
+    r = run([LOUD, odd, "--output", odd_out, "--target", "-20"])
+    check("normalize an odd number of samples: exit 0", r.returncode == 0,
+          r.stderr.strip()[:200])
+    if r.returncode == 0:
+        with open(odd_out, "rb") as f:
+            written = f.read()
+        sizes = (len(written), struct.unpack_from("<I", written, 4)[0],
+                 struct.unpack_from("<I", written, 40)[0])
+        check("normalize an odd number of samples: padded, and all sizes right",
+              sizes == (44 + 48001 + 1, 36 + 48001 + 1, 48001)
+              and written[-1] == 0, str(sizes))
+
     # normalize without --true-peak -> no true_peak check
     out2 = os.path.join(tmp, "norm2.wav")
     r = run([LOUD, sine48, "--output", out2, "--target", "-20"])

@@ -89,6 +89,16 @@ impl Source for [u8] {
     }
 }
 
+impl<S: Source + ?Sized> Source for &S {
+    fn length(&self) -> u64 {
+        (**self).length()
+    }
+
+    fn read_at(&self, at: u64, into: &mut [u8]) -> R<()> {
+        (**self).read_at(at, into)
+    }
+}
+
 /// The content of the file at `path`, which has to be a regular file.
 pub fn read_file(path: &str) -> R<Vec<u8>> {
     Input::open(path)?.read_all()

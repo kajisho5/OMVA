@@ -1,8 +1,8 @@
-# OMVA silence Component Specification (Stage 3, Second Component) v0.2 Draft
+# OMVA silence Component Specification (Stage 3, Second Component) v0.3 Draft
 
-Created 2026-12-05. Revised 2026-12-23 (v0.2). The implementation specification for silence, the second component of Stage 3, "Measure and Adjust," in §4 of the overall design v0.3 (video-editing-engine-overall-design.md). Prerequisites: the loudness specification (omva-stage3-loudness-spec.md), the probe contract specification 0.3 (how a WAV file is read), the actual CLI, report, and error classification of the existing components (probe / remux / cut / extract / join / decode / loudness), and actual measurements of ffmpeg 8.1.2's silencedetect (§8 of this document).
+Created 2026-12-05. Revised 2026-12-23 (v0.2) and 2026-12-25 (v0.3). The implementation specification for silence, the second component of Stage 3, "Measure and Adjust," in §4 of the overall design v0.3 (video-editing-engine-overall-design.md). Prerequisites: the loudness specification (omva-stage3-loudness-spec.md), the probe contract specification 0.3 (how a WAV file is read), the actual CLI, report, and error classification of the existing components (probe / remux / cut / extract / join / decode / loudness), and actual measurements of the silencedetect filter of ffmpeg 9.1 (§8 of this document).
 
-Status: Draft. The reference implementation silence v0.1 has been implemented; its acceptance tests are in tests/silence/run_tests.py. v0.2 reads the file by the rules of the probe specification (§3, §7), and the reference implementation follows it.
+Status: Draft. The reference implementation silence v0.1 has been implemented; its acceptance tests are in tests/silence/run_tests.py. v0.2 reads the file by the rules of the probe specification (§3, §7); v0.3 takes the sound part by part and changes how the two scans go through it (§5.2). The reference implementation follows both.
 
 ## 1. Role and Responsibility
 
@@ -72,12 +72,14 @@ Because silence creates no output file, the target of the exit probe is "the det
 
 ### 5.2 Internal Re-Measurement and Cross-Check
 
-- First scan: frames are scanned in order from the beginning, and segments are detected exactly as defined in §2
-- Second scan (re-measurement): segments are re-derived by an independent scan based on block-wise aggregation, and it is confirmed that they agree completely with the sequence of segments of the first scan (the sequence of s / e). To avoid a common-cause failure due to a difference in implementation method, the second scan differs from the first scan in scan unit and aggregation method
+- Both scans take the sound part by part, as it is read. It is never in memory as a whole, and the result does not depend on the parts
+- First scan: goes through the sound in blocks and takes the largest absolute value of each. No block is longer than M (§2.4). A run that begins and ends within one block is therefore too short, and of a block that is not silent as a whole only the first and the last frame above the threshold matter. The values are compared as the integers that are stored: |raw value| <= floor(A × 2^(n-1)). This decides exactly as §2.2 does, because the product with a power of two is exact
+- Second scan (re-measurement): compares the amplitudes as §2.2 states it, and goes through the sound in jumps. Behind the last frame that is known to be above the threshold, a segment needs M silent frames. The scan looks at the last of these first and goes backwards. If one of them is above the threshold, no segment begins in front of it, the frames in front of it need not be looked at, and the scan goes on behind it. If none is, a segment has been found, and its end is the next frame above the threshold. The idea is that of Boyer and Moore for finding a word in a text: what cannot be a part of the word is passed over
+- It is confirmed that both have found the same sequence of segments (the sequence of s / e). To avoid a common-cause failure, the two have nothing in common but the samples: neither the comparison, nor the order in which they look at the frames, nor what they keep
 - The following are cross-checked as `checks` (name / expected / actual / ok). The format is the same as in the existing components
   - `sample_count`: expected = the number of frames declared in the header, actual = the number of frames actually read. ok is exact agreement
   - `segments_rescan`: expected = the number of segments of the first scan, actual = the number of segments and the sequence of boundaries of the second scan. ok is complete agreement of the segment sequences
-  - `segments_consistency`: the segments are in ascending order and non-overlapping, all lie within the range 0 <= s < e <= total number of frames, and the sum of the segment lengths agrees with total_silent_samples of the summary
+  - `segments_consistency`: the segments are in ascending order and non-overlapping, all lie within the range 0 <= s < e <= total number of frames, and the sum of the segment lengths agrees with total_silent_samples of the summary, which is formed from the segments of the second scan
 - Success is returned as `verified: true` only when every check is ok. If even one disagrees, no report is returned, and failure is returned as `verification_failed / mismatch` (the rule of overall design §2.2-8, "output that fails verification is not left behind," is read for this component, whose output is a report, as "a report that fails verification is not returned")
 
 ## 6. Report Format
@@ -129,23 +131,33 @@ This specification defines no new codes; all codes listed above are referenced f
 
 ## 8. Points Better than ffmpeg (silencedetect)
 
-A declaration under principle 6 (overall design §2.1-6). The behavior of the comparison target is that of ffmpeg 8.1.2's silencedetect, actually measured in this environment on 2026-12-05:
+A declaration under principle 6 (overall design §2.1-6). The behavior of the comparison target is that of silencedetect in ffmpeg 9.1, measured on 2026-12-25 (until v0.2: ffmpeg 8.1.2):
 
-The measured behavior of silencedetect:
 - The parameters are noise (an amplitude ratio, default 0.001 = -60 dBFS), duration (default 2 seconds), and mono (default false = judgment over all channels)
-- The output is only text lines to stderr (`silence_start: 1` / `silence_end: 3.500021 | silence_duration: 2.500021`). No machine-readable structured data is returned
-- The end position is expressed as the time of the first frame that exceeds the threshold. In the measurement, for input in which a sine wave starting from a zero crossing follows immediately after digital silence [1.0, 3.5), silence_end was reported as 3.500021 (+1 sample from the true end). The end shifts depending on how the signal rises, and the sample position behind it cannot be recovered from the log
-- Silence shorter than duration never appears in the log at all. "There is no silence" and "there is silence but it is short" cannot be distinguished from the log
-- The parameters used, the measured values of the input (sample count, peak), the totals of the segments, and so on are not reported at all
+- The output is lines of text on stderr (`silence_start: 1` / `silence_end: 3.500021 | silence_duration: 2.500021`). With the further filter `ametadata=mode=print:file=-` the same values appear on stdout as `lavfi.silence_start=1`
+- **The positions are those of this component.** The end is the time of the first frame that exceeds the threshold, as in §2.4. If a sine wave that starts from a zero crossing follows digital silence [1.0, 3.5), both report 3.500021, one sample behind the end of the digital silence, because the first sample of the sine is 0. Both state a time of 2000.125375 seconds with all six decimals. Until v0.2, this section called the position of ffmpeg inexact, which was wrong
+- Silence shorter than duration never appears. "There is no silence" and "there is silence but it is short" cannot be distinguished
+- The parameters used, the measured values of the input (sample count, peak), the totals of the segments, and so on are not reported
 
 The axes on which this component exceeds it are the following:
 
-1. **The structured report is first-class**: segments, parameters, measured input values, and verification results are always returned structured, on stdout. silencedetect has only a text log on stderr, and the user side is forced to parse the strings of the log
-2. **Sample-exact boundaries**: segment boundaries are reported alongside as integer sample indices (start_sample / end_sample), and seconds are derived from them. silencedetect has only decimal seconds, and it was confirmed by measurement that its end shifts by ±a few samples depending on how the signal rises, with no way to see the breakdown
+1. **The structured report is first-class**: segments, parameters, measured input values, and verification results are always returned structured, on stdout. silencedetect returns single values, on stderr or through a second filter, and the user side puts them together
+2. **Boundaries as sample indices**: segment boundaries are reported as integer sample indices (start_sample / end_sample) as well, and seconds are derived from them. With silencedetect, the index has to be calculated from the seconds and the sample rate
 3. **Measured values reported alongside**: the measured input (sample count, peak), the peak of each segment, and the total and ratio of silence are in the same report. With silencedetect, these cannot be obtained without separately running astats or probe
 4. **Built-in verification**: detection is re-derived by an independent second scan, and success is returned only after the sequence of boundaries, the ranges, and the totals are cross-checked. silencedetect has no verification mechanism
 5. **Self-descriptiveness**: because the parameters used (the threshold in dB and its conversion to amplitude, the minimum duration and its conversion to samples) remain in the report, the execution conditions can be reproduced from the result alone. No parameters remain in the log lines of silencedetect
 6. **Structured failure**: if compressed audio is passed, decode_required is returned, and so on; failures are returned with a classification
+7. **Speed and memory (Measured)**: see the table. The shortest of repeated runs, on 2026-12-25 on a virtual machine with 4 cores, 48 kHz stereo 16-bit PCM with the files in memory, ffmpeg 9.1 as a single program that needs 13 ms to start. These are measured values and no conformance condition
+
+| Length | silence | silencedetect |
+|---|---|---|
+| 20 seconds | 0.006 s, 13 MB | 0.081 s, 31 MB |
+| 5 minutes | 0.06 s, 13 MB | 0.44 s, 31 MB |
+| 1 hour | 0.97 s, 13 MB | 4.4 s, 31 MB |
+
+The axis in which this component is inferior is declared without concealment:
+
+- **Scope of support**: only PCM WAV with 1 or 2 channels is supported, and a frame is judged over all channels together (§2.2, §3). ffmpeg accepts virtually any format and can also judge each channel on its own
 
 ## 9. Open Questions
 
@@ -159,6 +171,7 @@ The axes on which this component exceeds it are the following:
 
 ## Change History
 
+- v0.3 draft (2026-12-25): The sound is taken part by part, and both scans were rewritten (§5.2). Until now the first one went frame by frame, the second one block by block, and the whole sound lay in memory as numbers of 8 bytes. The definition of detection is unchanged; in 896 runs over 448 files, every report was the same as before. §8 was measured anew with ffmpeg 9.1. It states speed, memory, and where this component is behind, and no longer claims that ffmpeg reports the end of a silence less exactly: both report the same position
 - v0.2 draft (2026-12-23): The format of the input is decided, and a WAV file is read, by the rules of the probe specification 0.3 (§3). The consequences are those listed in the change history of the loudness specification v0.5. The definition of detection and all values for files that were accepted before are unchanged. The status line, which still said that the component was not implemented, was corrected
 - v0.1 draft correction (2026-12-08): §7 reference unified to the OMVA Error Taxonomy Registry 0.1 (§4.x); restructured into the Registry's two-part form (referenced-codes list with occurrence conditions + declaration of no newly defined codes). No code, category, or meaning changed.
 - v0.1 draft (2026-12-05): first version. Drafted as the second component of Stage 3

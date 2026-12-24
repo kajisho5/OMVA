@@ -1,8 +1,28 @@
 //! Small MP4 files for the unit tests. They are built box by box, so that
-//! every field in them is known.
+//! every field in them is known. And numbers that look random, but are the same
+//! in every run.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
+
+pub struct Random(pub u64);
+
+impl Random {
+    /// From 0 to the number below `limit`, which has at most 31 bits.
+    pub fn below(&mut self, limit: u64) -> u64 {
+        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (self.0 >> 33) % limit
+    }
+
+    /// From -1 to 1.
+    pub fn value(&mut self) -> f64 {
+        self.below(1 << 31) as f64 / (1u64 << 30) as f64 - 1.0
+    }
+
+    pub fn one_of<T: Copy>(&mut self, values: &[T]) -> T {
+        values[self.below(values.len() as u64) as usize]
+    }
+}
 
 pub fn boxed(typ: &[u8; 4], content: &[u8]) -> Vec<u8> {
     [&(content.len() as u32 + 8).to_be_bytes(), &typ[..], content].concat()

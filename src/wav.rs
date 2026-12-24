@@ -5,6 +5,38 @@ use crate::input::Source;
 use crate::{corrupt, PErr, R};
 use std::ops::Range;
 
+/// What a WAV file has in front of its samples: `samples` of them in each
+/// channel, as integers of `bits` bits. A file that is too long for the 32 bits
+/// of its sizes is an RF64 file. Behind the samples follows their [`padding`].
+pub fn header(sample_rate: u32, channels: u16, bits: u16, samples: u64) -> Vec<u8> {
+    let frame = channels as u32 * (bits / 8) as u32;
+    let length = samples * frame as u64;
+    let padded = length + padding(length).len() as u64;
+    let format = [
+        &b"fmt \x10\0\0\0\x01\0"[..],
+        &channels.to_le_bytes(),
+        &sample_rate.to_le_bytes(),
+        &sample_rate.saturating_mul(frame).to_le_bytes(),
+        &(frame as u16).to_le_bytes(),
+        &bits.to_le_bytes(),
+        b"data",
+    ];
+    let format = format.concat();
+    if 36 + padded < u32::MAX as u64 {
+        let sizes = [36 + padded, length].map(|size| (size as u32).to_le_bytes());
+        [&b"RIFF"[..], &sizes[0], b"WAVE", &format, &sizes[1]].concat()
+    } else {
+        let sizes = [72 + padded, length, samples].map(u64::to_le_bytes).concat();
+        [&b"RF64\xFF\xFF\xFF\xFFWAVEds64\x1C\0\0\0"[..], &sizes, &[0; 4], &format, &[0xFF; 4]].concat()
+    }
+}
+
+/// What a chunk with `length` bytes of content has behind them: a chunk begins at
+/// an even position.
+pub fn padding(length: u64) -> &'static [u8] {
+    &[0][..(length % 2) as usize]
+}
+
 /// The size of a chunk that is stated elsewhere, or not at all.
 const UNKNOWN: u32 = u32::MAX;
 
@@ -293,6 +325,61 @@ mod tests {
             // Written to a pipe: both sizes are 0.
             assert_eq!(facts(&file(kind, &[size(0), fmt(1, 1, 8000, 16), data.clone()])).0, Some(1.0));
         }
+    }
+
+    /// A file of `length` bytes that begins with `start`.
+    struct Sparse {
+        start: Vec<u8>,
+        length: u64,
+    }
+
+    impl Source for Sparse {
+        fn length(&self) -> u64 {
+            self.length
+        }
+
+        fn read_at(&self, at: u64, into: &mut [u8]) -> R<()> {
+            into.fill(0);
+            let at = (at as usize).min(self.start.len());
+            into.iter_mut().zip(&self.start[at..]).for_each(|(into, byte)| *into = *byte);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_header_states_what_follows_it() {
+        let written = |channels: u16, bits: u16, samples: u64| {
+            let start = header(48000, channels, bits, samples);
+            let frame = channels as u64 * bits as u64 / 8;
+            let end = start.len() as u64 + samples * frame;
+            let source = Sparse { start: start.clone(), length: end + padding(samples * frame).len() as u64 };
+            assert_eq!(source.length % 2, 0);
+            let wav = read(&source).unwrap();
+            assert_eq!((wav.samples(), wav.rest, wav.data.end), (Some(samples), 0, end));
+            assert_eq!((wav.codec(), wav.channels, wav.sample_rate), (codec(1, bits as u32 / 8), channels, 48000));
+            assert_eq!((wav.byte_rate as u64, wav.block_align as u64), (48000 * frame, frame));
+            // An exit verification also looks at the size of the whole file.
+            assert!(crate::measure::wav::Pcm::written(source, "test").is_ok());
+            (start[..4].to_vec(), start.len())
+        };
+        let (short, long) = ((b"RIFF".to_vec(), 44), (b"RF64".to_vec(), 80));
+        for bits in [8, 16, 24, 32] {
+            for samples in [0, 1, 2, 3, 48000] {
+                assert_eq!(written(1, bits, samples), short);
+                assert_eq!(written(2, bits, samples), short);
+            }
+            // Ten hours.
+            assert_eq!(written(2, bits, 48000 * 36000), if bits == 8 { short.clone() } else { long.clone() });
+        }
+        // The longest file that a short header can state.
+        for (channels, bits, most) in [(1, 16, 2147483629), (2, 16, 1073741814), (1, 8, 4294967258)] {
+            assert_eq!(written(channels, bits, most), short);
+            assert_eq!(written(channels, bits, most + 1), long);
+        }
+        // The size of the file without its first 8 bytes.
+        let long = header(48000, 2, 16, 1 << 40);
+        assert_eq!(long[20..28], (72 + (4u64 << 40)).to_le_bytes());
+        assert_eq!(long[36..44], (1u64 << 40).to_le_bytes());
     }
 
     #[test]

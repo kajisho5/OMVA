@@ -19,30 +19,6 @@ const RUN: u64 = 1 << 20;
 
 // ===================== Writing =====================
 
-/// What a WAV file has in front of its samples. A file that is too long for
-/// the 32 bits of its sizes is an RF64 file.
-fn header(sample_rate: u32, channels: usize, samples: u64) -> Vec<u8> {
-    let frame = 2 * channels as u32;
-    let length = samples * frame as u64;
-    let format = [
-        &b"fmt \x10\0\0\0\x01\0"[..],
-        &(channels as u16).to_le_bytes(),
-        &sample_rate.to_le_bytes(),
-        &(sample_rate * frame).to_le_bytes(),
-        &(frame as u16).to_le_bytes(),
-        &16u16.to_le_bytes(),
-        b"data",
-    ];
-    let format = format.concat();
-    if 36 + length < u32::MAX as u64 {
-        let sizes = [36 + length, length].map(|size| (size as u32).to_le_bytes());
-        [&b"RIFF"[..], &sizes[0], b"WAVE", &format, &sizes[1]].concat()
-    } else {
-        let sizes = [72 + length, length, samples].map(u64::to_le_bytes).concat();
-        [&b"RF64\xFF\xFF\xFF\xFFWAVEds64\x1C\0\0\0"[..], &sizes, &[0; 4], &format, &[0xFF; 4]].concat()
-    }
-}
-
 /// The samples of a block as they lie in the file.
 fn stored(block: &[Vec<f32>]) -> Vec<u8> {
     let frame = 2 * block.len();
@@ -86,7 +62,7 @@ struct Output {
 impl Output {
     fn create(path: &str, sample_rate: u32, channels: usize, samples: u64) -> R<Output> {
         let mut temporary = Temporary::create(path)?;
-        let mut header = header(sample_rate, channels, samples);
+        let mut header = wav::header(sample_rate, channels as u16, 16, samples);
         temporary.file.write_all(&header).map_err(write_failed)?;
         let mut reader = File::open(&temporary.path).map_err(write_failed)?;
         reader.read_exact(&mut header).map_err(write_failed)?;
@@ -555,48 +531,6 @@ mod tests {
         let details = error.details.unwrap();
         assert!(details.starts_with("{\"checks\":[{\"name\":\"stream0.sample_rate\",\"expected\":\"\",\"actual\":\"44100\",\"ok\":false},"));
         assert!(details.contains("{\"name\":\"drift\",\"expected\":\"<= 0.000200\",\"actual\":\"0.000300\",\"ok\":false}"));
-    }
-
-    /// A file of `length` bytes that begins with `start`.
-    struct Sparse {
-        start: Vec<u8>,
-        length: u64,
-    }
-
-    impl Source for Sparse {
-        fn length(&self) -> u64 {
-            self.length
-        }
-
-        fn read_at(&self, at: u64, into: &mut [u8]) -> R<()> {
-            into.fill(0);
-            let at = (at as usize).min(self.start.len());
-            into.iter_mut().zip(&self.start[at..]).for_each(|(into, byte)| *into = *byte);
-            Ok(())
-        }
-    }
-
-    #[test]
-    fn a_long_file_has_a_header_with_sizes_of_64_bits() {
-        let read = |channels: usize, samples: u64| {
-            let start = header(48000, channels, samples);
-            let length = start.len() as u64 + samples * 2 * channels as u64;
-            let read = wav::read(&Sparse { start: start.clone(), length }).unwrap();
-            assert_eq!((read.samples(), read.rest, read.data.end), (Some(samples), 0, length));
-            assert_eq!((read.codec().as_str(), read.channels as usize, read.sample_rate), ("pcm_s16le", channels, 48000));
-            assert_eq!((read.byte_rate, read.block_align), (96000 * channels as u32, 2 * channels as u16));
-            (start[..4].to_vec(), start.len())
-        };
-        // Ten hours, and the longest file that a short header can state.
-        assert_eq!(read(2, 48000 * 36000), (b"RF64".to_vec(), 80));
-        for (channels, most) in [(1, 2147483629), (2, 1073741814)] {
-            assert_eq!(read(channels, most), (b"RIFF".to_vec(), 44));
-            assert_eq!(read(channels, most + 1), (b"RF64".to_vec(), 80));
-        }
-        // The size of the file without its first 8 bytes.
-        let long = header(48000, 2, 1 << 40);
-        assert_eq!(long[20..28], (72 + (4u64 << 40)).to_le_bytes());
-        assert_eq!(long[36..44], (1u64 << 40).to_le_bytes());
     }
 
     #[test]

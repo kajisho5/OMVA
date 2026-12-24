@@ -3,7 +3,7 @@
 | Item | Content |
 |---|---|
 | Document name | OMVA Contracts and Proofs |
-| Version | 0.4-draft (2026-12-25) |
+| Version | 0.5-draft (2026-12-25) |
 | Status | Draft |
 | Scope | What functions of OMVA guarantee to each other, what of it is proven, and what is not |
 
@@ -46,6 +46,7 @@ A proof of the executable itself is not possible in Rust. Two other checks take 
 | `BitReader::read` in `src/bits.rs` | The value consists of the next bits in their order. If there are too few, there is an error and the position stays | Data of up to 10 bytes (8 are read at once), any position, any end, 0 to 32 bits |
 | `Header::read` in `src/mpeg_audio.rs` | A header that is accepted has a sample rate of the standard, 8 to 448 kbit/s, and a frame of 4 to 2881 bytes | All 2³² headers |
 | `quantized` in `src/sound.rs` | A sample becomes the nearest step of 16 bits. Louder ones become ±32767, NaN becomes 0 | All 2³² samples |
+| `largest_silent` in `src/measure/silence.rs` | A sample is not larger than this integer exactly if its amplitude is not larger than the threshold, as §2.2 of the silence specification compares them | All samples of 8, 16, 24 and 32 bits, all thresholds |
 | `Stated::within` in `src/gapless.rs` | The recording that is returned is not empty, and the samples in front of it, in it and behind it are as many as `iTunSMPB` states. It is refused only if the numbers do not fit the media | All |
 | `unit` in `src/picture.rs` | A NAL unit that is returned lies directly behind its length field, has the stated length and at least one byte, and ends within its sample. So each scan of a sample ends. It is refused only if it is empty or does not fit | All |
 | `luma_normal`, `luma_strong`, `chroma_normal`, `chroma_strong` in `src/h264_deblock.rs` | The samples on both sides of an edge become those that the formulas of the standard give in exact arithmetic (8.7.2.2 to 8.7.2.4) | All samples, `alpha` and `beta`, and each `tC0` up to 25, the largest of the standard |
@@ -63,6 +64,8 @@ Everything else is only tested. Much depends on these parts:
 | The picture on the screen at a time (`last_tick` in `src/decimal.rs`, `shown_by` in `src/movie.rs`) | The same division, and tables of any length. A test compares each result with the definition, a search through all pictures, for 56 combinations of samples and edit lists in two clocks, one tick in front of, at and behind each beginning and end |
 | Configuration of the AAC decoder (`src/sample_entry.rs`) | For 6 bytes the proof ends only with a bit reader that is written for it, after 88 seconds, and for 16 bytes not at all. Tests read configurations of several encoders and damaged ones |
 | Which samples the decoder of H.264 filters and predicts, and from where (the rest of `src/h264_deblock.rs` and `src/h264_mc.rs`) | Whole blocks and edges at once are too large for the prover. Tests compare them with the definition for one sample or one block, for every size and position |
+| Values of the true peak that are not calculated (`TruePeak` in `src/measure/loudness.rs`) | Sums of 32 products of real numbers are too hard for the prover. The bound is derived in the loudness specification (§2.2.1). Tests show that samples can reach it, but not exceed it, and compare the result with the formula, to the last bit |
+| Silent segments (`Runs` and `Gaps` in `src/measure/silence.rs`), blocks and windows of loudness (`Energy` in `src/measure/loudness.rs`) | Sounds of any length. Each run finds the segments in two ways that have nothing in common, and compares them. Tests compare all of them with the definitions |
 | Movie model, the rest of the decoders, chunks of WAV | Too large for one proof, and not yet divided into functions that can be proven one by one. Tests use known signals, files of other programs and damaged files |
 | Writing of files | Each run checks its own output |
 
@@ -74,7 +77,7 @@ Everything else is only tested. Much depends on these parts:
 
 ## 5. Known Holes
 
-- If the system refuses memory, the process ends without a structured error. `analyze` needs memory in proportion to the length of the sound, so a small file that states many hours of pauses can lead to this.
+- If the system refuses memory, the process ends without a structured error.
 - The same happens if the stack is too small.
 - A process that is stopped from outside leaves its temporary file behind.
 - The proofs hold for systems with 64 bits.
@@ -92,6 +95,7 @@ This works on Linux and macOS. The automated tests do the same on Linux for ever
 
 ## 7. Change History
 
+- 0.5-draft (2026-12-25): The comparison with the threshold of silence is in §3.1, and the measurement of sound in §3.2. No component needs memory in proportion to the length of the sound any more (§5)
 - 0.4-draft (2026-12-25): The filters at the edges of blocks and the prediction of samples in H.264 are in §3.1
 - 0.3-draft (2026-12-24): §3.1 has the proof for the NAL units of a sample. §3.2 names the picture on the screen
 - 0.2-draft (2026-12-24): §3.1 has the proof for `iTunSMPB`
