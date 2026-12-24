@@ -9,6 +9,10 @@ pictures are black, the runs, the minimum-duration rule, the seconds and the
 summary. black's report must agree with it field by field. Nothing here
 shares code with the component, and the arithmetic uses exact fractions.
 
+Files with an edit list are made from such a clip. When they show which of its
+pictures is calculated from the numbers the edit list was made with, not taken
+from ffmpeg or ffprobe.
+
 What the report exposes is compared: with a minimum duration of 0 the
 segments say exactly which pictures black took for black, the black_recount
 check carries the total number of black pixels, and min_black_ratio carries
@@ -35,12 +39,15 @@ could not run (missing tool, fixture generation failed).
 """
 
 import argparse
+import copy
 import csv
 import io
 import json
+import math
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -159,6 +166,21 @@ class Clip:
         self.count = len(self.pts)
         self.stream = stream
         self._planes = None
+        # When the movie shows which picture: (from, until, number in
+        # presentation order), in seconds, and in which unit the report counts.
+        order = sorted(range(self.count), key=lambda i: (self.pts[i], i))
+        ticks = [self.pts[i] for i in order]
+        ticks.append(ticks[-1] + self.dur[order[-1]])
+        seconds = [Fraction(t, self.timescale) for t in ticks]
+        self.shows = list(zip(seconds, seconds[1:], range(self.count)))
+        self.unit = self.timescale
+
+    def edited(self, work, path, shows, unit=None):
+        """Another file with the same pictures, which the movie shows as `shows` says."""
+        self.luma_planes(work)
+        other = copy.copy(self)
+        other.path, other.shows, other.unit = path, shows, unit or self.timescale
+        return other
 
     def luma_planes(self, work):
         """The Y plane of every picture ffmpeg decodes, in presentation order."""
@@ -243,19 +265,21 @@ def ceil_fraction(value):
 
 def expected_report(clip, work, track_index, p, r, d):
     planes = clip.luma_planes(work)
-    w, h, n, ts = clip.width, clip.height, clip.count, clip.timescale
+    w, h, n, ts = clip.width, clip.height, len(clip.shows), clip.unit
     fp, fr, fd = Fraction(p), Fraction(r), Fraction(d)
     if clip.full:
         threshold = (fp * 255).numerator // (fp * 255).denominator
     else:
         threshold = 16 + (fp * 219).numerator // (fp * 219).denominator
     brighter = bytes(range(threshold + 1, 256))
-    counts = [len(y.translate(None, brighter)) for y in planes]   # what is left has a value of T or less
+    # What is left has a value of T or less.
+    shown = {number: len(planes[number].translate(None, brighter)) for _, _, number in clip.shows}
+    counts = [shown[number] for _, _, number in clip.shows]
     is_black = [Fraction(b, w * h) >= fr for b in counts]
-
-    order = sorted(range(n), key=lambda i: (clip.pts[i], i))
-    ticks = [clip.pts[i] for i in order]
-    ticks.append(ticks[-1] + clip.dur[order[-1]])
+    start = [a * ts for a, _, _ in clip.shows]
+    end = [b * ts for _, b, _ in clip.shows]
+    if any(t.denominator != 1 for t in start + end):
+        raise SetupError("%s: a time is not a whole number of units of 1/%d s" % (clip.path, ts))
 
     segments = []
     j = 0
@@ -263,21 +287,22 @@ def expected_report(clip, work, track_index, p, r, d):
         if not is_black[j]:
             j += 1
             continue
-        e = j
-        while e < n and is_black[e]:
+        e = j + 1
+        while e < n and is_black[e] and start[e] == end[e - 1]:
             e += 1
-        if Fraction(ticks[e] - ticks[j], ts) >= fd:
+        if (end[e - 1] - start[j]) / ts >= fd:
             segments.append({
                 "start_frame": str(j), "end_frame": str(e), "frames": str(e - j),
-                "start_pts": str(ticks[j]), "end_pts": str(ticks[e]),
-                "start": fixed6(Fraction(ticks[j], ts)), "end": fixed6(Fraction(ticks[e], ts)),
-                "duration": fixed6(Fraction(ticks[e] - ticks[j], ts)),
+                "start_pts": str(start[j]), "end_pts": str(end[e - 1]),
+                "start": fixed6(start[j] / ts), "end": fixed6(end[e - 1] / ts),
+                "duration": fixed6((end[e - 1] - start[j]) / ts),
                 "min_black_ratio": fixed6(min(Fraction(counts[k], w * h) for k in range(j, e))),
             })
         j = e
     black_ticks = sum(int(s["end_pts"]) - int(s["start_pts"]) for s in segments)
-    span = ticks[n] - ticks[0]
-    total = str(sum(counts))
+    span = sum(b - a for a, b in zip(start, end))
+    # Each picture is decoded and counted once, however often the movie shows it.
+    total, decoded = str(sum(shown.values())), str(len(shown))
     return {
         "input": {"path": clip.path, "track_index": str(track_index), "codec_name": "h264",
                   "backend_id": "omva-cpu-h264", "width": str(w), "height": str(h),
@@ -293,7 +318,7 @@ def expected_report(clip, work, track_index, p, r, d):
                     "black_ratio": fixed6(Fraction(black_ticks, span) if span else Fraction(0))},
         "verified": True,
         "checks": [
-            {"name": "frame_count", "expected": str(n), "actual": str(n), "ok": True},
+            {"name": "frame_count", "expected": decoded, "actual": decoded, "ok": True},
             {"name": "black_recount", "expected": total, "actual": total, "ok": True},
             {"name": "segments_rescan", "expected": str(len(segments)), "actual": str(len(segments)), "ok": True},
             {"name": "segments_consistency", "expected": "consistent", "actual": "consistent", "ok": True},
@@ -569,6 +594,221 @@ def case_second_video_track(work, cache):
 
 
 # --------------------------------------------------------------------------
+# Cases: files with an edit list, and fragmented ones
+# --------------------------------------------------------------------------
+
+TENTH = Fraction(1, 10)
+
+
+def box_at(data, typ):
+    """The position and the size of the first box `typ`."""
+    at = data.index(typ) - 4
+    return at, struct.unpack_from(">I", data, at)[0]
+
+
+def with_edits(src, dst, edits):
+    """Give the only track of `src` the edit list `edits`: (duration in units of
+    the movie, media time, speed). The samples lie in front of moov, so that
+    their positions stay."""
+    data = open(src, "rb").read()
+    require(data.index(b"mdat") < data.index(b"moov"), "samples in front of moov")
+    table = b"".join(struct.pack(">Iihh", d, m, speed, 0) for d, m, speed in edits)
+    elst = struct.pack(">I4sII", 16 + len(table), b"elst", 0, len(edits)) + table
+    edts = struct.pack(">I4s", 8 + len(elst), b"edts") + elst
+    old, size = box_at(data, b"edts")
+    moov, trak = box_at(data, b"moov")[0], box_at(data, b"trak")[0]
+    data = bytearray(data[:old] + edts + data[old + size:])
+    for at in (moov, trak):
+        length = struct.unpack_from(">I", data, at)[0]
+        struct.pack_into(">I", data, at, length + len(edts) - size)
+    with open(dst, "wb") as f:
+        f.write(data)
+    return dst
+
+
+def stream_copy(work, name, src, before=(), after=()):
+    path = os.path.join(work, name)
+    must(["ffmpeg", "-v", "error", "-y"] + list(before) + ["-i", src, "-c", "copy"] + list(after) + [path],
+         "copying " + name)
+    return path
+
+
+def shown_from(begin, until, movie=Fraction(0), count=45):
+    """What a part of the media from `begin` to `until` shows if it begins at
+    `movie` and there are ten pictures per second."""
+    shows = []
+    for number in range(count):
+        a, b = max(number * TENTH, begin), min((number + 1) * TENTH, until)
+        if a < b:
+            shows.append((movie + a - begin, movie + b - begin, number))
+    return shows
+
+
+def edit_clip(work, cache):
+    """45 pictures at 10 per second, with an IDR access unit every 20 and B
+    pictures. Its black runs lie across the places at which it is cut."""
+    if "edit" not in cache:
+        runs = [(0, 3), (12, 20), (24, 29), (40, 45)]
+        clip = Clip(encode(work, "edit", src_runs(176, 144, "10", runs), 45,
+                           ["-bf", "3", "-x264-params", "keyint=20:min-keyint=20:b-adapt=0:scenecut=0"]))
+        _, is_black = expected_report(clip, work, 0, DEFAULT_P, DEFAULT_R, "0")
+        require(black_runs(is_black) == runs, "black runs %s, found %s" % (runs, black_runs(is_black)))
+        require(clip.shows == shown_from(0, 5), "ten pictures per second from time 0 on")
+        require(picture_starts(work, clip.path).count("idr") == 3, "three IDR access units")
+        cache["edit"] = clip
+    return cache["edit"]
+
+
+def around_each_run(work, clip):
+    """Settings with a minimum duration of 0, of each run, and of just more than it."""
+    report, _ = expected_report(clip, work, 0, DEFAULT_P, DEFAULT_R, "0")
+    ticks = {int(s["end_pts"]) - int(s["start_pts"]) for s in report["segments"]}
+    settings = [(None, None, "0"), (None, None, None)]
+    for length in sorted(ticks):
+        scaled = Fraction(length, clip.unit) * 10 ** 18
+        require(scaled.denominator == 1, "durations that are decimal numbers")
+        for d in (scaled.numerator, scaled.numerator + 1):
+            settings.append((None, None, "%d.%018d" % (d // 10 ** 18, d % 10 ** 18)))
+    return settings
+
+
+def case_hidden_pictures(work, cache):
+    # Cut without re-encoding: the file has the pictures from the IDR access unit
+    # at 2.0 s on, and hides those in front of 2.55 s.
+    clip = edit_clip(work, cache)
+    path = stream_copy(work, "hidden.mp4", clip.path, before=["-ss", "2.55"])
+    packets = Clip(path)
+    data = open(path, "rb").read()
+    media_time = struct.unpack_from(">i", data, box_at(data, b"elst")[0] + 20)[0]
+    # The first picture has a composition offset of two pictures.
+    require(packets.count == 25 and media_time == Fraction("0.75") * packets.timescale,
+            "25 pictures, and a movie that begins 0.55 s behind the first one")
+    hidden = clip.edited(work, path, shown_from(Fraction("2.55"), 5))
+    require(hidden.shows[0] == (0, TENTH / 2, 25) and len(hidden.shows) == 20, "20 pictures, the first one for 0.05 s")
+    # Specification section 10, point 2: ffmpeg leaves out the picture within
+    # which the movie begins, and shows all others 0.05 s too early.
+    theirs = blackdetect(path, "0")
+    if [(a, b) for a, b, _ in theirs] != [(0, 0.3), (1.4, 1.8)]:
+        raise SetupError("ffmpeg blackdetect does not behave as section 10 describes for this version: %s" % theirs)
+    report, _ = expected_report(hidden, work, 0, DEFAULT_P, DEFAULT_R, "0")
+    require([(s["start"], s["end"]) for s in report["segments"]] == [("0.000000", "0.350000"), ("1.450000", "1.950000")],
+            "black from 0 to 0.35 s and from 1.45 s to the end")
+    return compare_with_definition(work, hidden, around_each_run(work, hidden))
+
+
+def case_late_start(work, cache):
+    # Nothing for half a second, as if the sound began earlier.
+    clip = edit_clip(work, cache)
+    late = clip.edited(work, stream_copy(work, "late.mp4", clip.path, before=["-itsoffset", "0.5"]),
+                       shown_from(0, 5, movie=5 * TENTH))
+    report, _ = expected_report(late, work, 0, DEFAULT_P, DEFAULT_R, "0")
+    require(report["segments"][0]["start"] == "0.500000" and report["input"]["duration"] == "4.500000",
+            "a black run at 0.5 s, and pauses that do not count")
+    return compare_with_definition(work, late, around_each_run(work, late))
+
+
+def case_parts(work, cache):
+    clip = edit_clip(work, cache)
+    data = open(clip.path, "rb").read()
+    movie = struct.unpack_from(">I", data, box_at(data, b"mvhd")[0] + 20)[0]
+    require(movie == 1000, "a movie timescale of 1000")
+    # The encoder's delay in front of the first picture.
+    first = struct.unpack_from(">i", data, box_at(data, b"elst")[0] + 20)[0]
+
+    def edited(name, parts, unit=None):
+        """`parts`: (milliseconds, where they begin in the media in seconds, None for nothing)."""
+        edits, shows, at = [], [], Fraction(0)
+        for length, begin in parts:
+            seconds = Fraction(length, 1000)
+            if begin is None:
+                edits.append((length, -1, 1))
+            else:
+                begin = Fraction(begin)
+                media = begin * clip.timescale
+                require(media.denominator == 1, "parts that begin at whole units")
+                edits.append((length, first + int(media), 1))
+                shows += shown_from(begin, begin + seconds, movie=at)
+            at += seconds
+        return clip.edited(work, with_edits(clip.path, os.path.join(work, name + ".mp4"), edits), shows, unit)
+
+    # A pause within a black run ends it, also if black follows. Two parts
+    # without a pause between them are one run, also if the pictures did not
+    # belong together, and also if they are the same ones.
+    joined = edited("parts", [(500, None), (200, 0), (300, None), (300, "1.2"), (400, "4.1"), (100, "3.0"),
+                              (600, "1.3"), (600, "1.3")])
+    report, _ = expected_report(joined, work, 0, DEFAULT_P, DEFAULT_R, "0")
+    spans = [(s["start_frame"], s["end_frame"], s["start"], s["end"]) for s in report["segments"]]
+    require(spans == [("0", "2", "0.500000", "0.700000"), ("2", "9", "1.000000", "1.700000"),
+                      ("10", "22", "1.800000", "3.000000")], "runs that begin and end at pauses, found %s" % spans)
+    problem = compare_with_definition(work, joined, around_each_run(work, joined))
+    if problem:
+        return problem
+
+    # 0.73 s is not a whole number of units of the track's timescale, so the
+    # report counts in the smallest unit that movie and track have in common.
+    unit = math.lcm(movie, clip.timescale)
+    require(unit != clip.timescale, "timescales that do not divide one another")
+    finer = edited("finer", [(730, "1.25"), (470, "1.25")], unit)
+    problem = compare_with_definition(work, finer, around_each_run(work, finer))
+    if problem:
+        return problem
+
+    # Nothing, and a part at double speed.
+    for name, edits, code in [("nothing", [(1000, -1, 1)], "no_samples"),
+                              ("speed", [(500, first, 1), (500, first, 2)], "unsupported_edit_list")]:
+        path = with_edits(clip.path, os.path.join(work, name + ".mp4"), edits)
+        problem = expect_error(*black([path]), "unsupported_format", code)
+        if problem:
+            return "%s: %s" % (name, problem)
+    return None
+
+
+def case_fragments(work, cache):
+    clip = edit_clip(work, cache)
+    path = stream_copy(work, "fragments.mp4", clip.path,
+                       after=["-movflags", "frag_keyframe+delay_moov+default_base_moof"])
+    require(open(path, "rb").read().count(b"moof") >= 3, "three fragments")
+    return compare_with_definition(work, clip.edited(work, path, clip.shows), RUN_SETTINGS)
+
+
+def case_joined(work, cache):
+    # Two recordings that ffmpeg joins: there is one configuration record, and
+    # the samples have the parameter sets of the second recording.
+    clip = edit_clip(work, cache)
+    other = Clip(encode(work, "other", src_runs(176, 144, "10", [(0, 4), (15, 25)]), 25,
+                        ["-bf", "0", "-x264-params", "keyint=10:min-keyint=10:cabac=0:ref=1:scenecut=0"]))
+    names = os.path.join(work, "names.txt")
+    with open(names, "w") as f:
+        f.writelines("file '%s'\n" % c.path for c in (clip, other))
+    path = stream_copy(work, "joined.mp4", names, before=["-f", "concat", "-safe", "0"])
+    joined = clip.edited(work, path, shown_from(0, 7, count=70))
+    joined._planes = clip.luma_planes(work) + other.luma_planes(work)
+    # The black at the end of the first one goes on in the second one.
+    report, _ = expected_report(joined, work, 0, DEFAULT_P, DEFAULT_R, "0")
+    require(any((s["start_frame"], s["end_frame"]) == ("40", "49") for s in report["segments"]),
+            "a black run from picture 40 to picture 48")
+    return compare_with_definition(work, joined, around_each_run(work, joined))
+
+
+def case_memory(work, cache):
+    # One IDR access unit in front of 200 pictures. All of them together take
+    # 276 MB.
+    clip = Clip(encode(work, "long", src_runs(1280, 720, "30", [(150, 200)]), 200,
+                       ["-g", "1000", "-preset", "ultrafast"]))
+    require(picture_starts(work, clip.path).count("idr") == 1, "exactly one IDR access unit")
+    p = subprocess.Popen([BLACK, "--min-duration", "1", clip.path], stdout=subprocess.PIPE)
+    segments = parse_report(p.stdout.read().decode("utf-8"))["segments"]
+    _, status, usage = os.wait4(p.pid, 0)
+    p.returncode = status
+    if status != 0 or [(s["start_frame"], s["end_frame"]) for s in segments] != [("150", "200")]:
+        return "exit status %d, segments %s" % (status, segments)
+    megabytes = usage.ru_maxrss / (1 << 20 if sys.platform == "darwin" else 1 << 10)
+    # Each thread may hold a picture, and the decoder its reference pictures.
+    allowed = 60 + 2 * len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else 100
+    return "%.0f MB in use, expected at most %d" % (megabytes, allowed) if megabytes > allowed else None
+
+
+# --------------------------------------------------------------------------
 # Cases: formats, repeatability, errors, usage record, ffmpeg blackdetect
 # --------------------------------------------------------------------------
 
@@ -649,7 +889,8 @@ def expect_error(code, out, err, category, name):
         e = json.loads(lines[0])["error"]
     except (ValueError, KeyError, TypeError):
         return "stderr is not an error object: %r" % lines[0][:300]
-    if (e.get("category"), e.get("code")) != (category, name) or sorted(e) != ["category", "code", "message"]:
+    fields = sorted(set(e) - {"details"})
+    if (e.get("category"), e.get("code")) != (category, name) or fields != ["category", "code", "message"]:
         return "expected %s / %s, got %r" % (category, name, lines[0][:300])
     return None
 
@@ -713,6 +954,11 @@ def case_input_errors(work, cache):
     must(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=1", "-c:a", "aac", tone],
          "encoding the audio-only file")
     checks.append(("a file without a video track", tone, "unsupported_format", "no_video_track"))
+    for ext in ("wav", "mp3", "mkv"):
+        other = os.path.join(work, "tone." + ext)
+        must(["ffmpeg", "-v", "error", "-y", "-i", tone] + (["-c:a", "pcm_s16le"] if ext != "mp3" else []) + [other],
+             "writing the %s file" % ext)
+        checks.append(("a file that is not MP4 or MOV (%s)" % ext, other, "unsupported_format", "unsupported_format"))
 
     other = os.path.join(work, "other_codec.mp4")
     must(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", src_pattern(176, 144, "25"), "-frames:v", "10",
@@ -834,6 +1080,12 @@ CASES = [
     ("variable_durations", case_variable_durations),
     ("mov_container", case_mov),
     ("second_video_track", case_second_video_track),
+    ("hidden_pictures", case_hidden_pictures),
+    ("late_start", case_late_start),
+    ("parts_and_pauses", case_parts),
+    ("fragments", case_fragments),
+    ("joined_by_ffmpeg", case_joined),
+    ("memory", case_memory),
     ("formats", case_formats),
     ("repeatable", case_repeatable),
     ("usage_errors", case_usage_errors),

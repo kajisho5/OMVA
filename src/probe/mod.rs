@@ -172,11 +172,19 @@ pub fn probe(path: &str) -> R<Report> {
 }
 
 pub fn read(input: Input) -> R<Report> {
+    Ok(open(input)?.0)
+}
+
+/// Read a file, and return the movie with the report if it is one.
+pub fn open(input: Input) -> R<(Report, Option<Movie>)> {
     let size = input.length();
     match kind(&input)? {
-        Kind::Wav => Ok(of_wav(&wav::read(&input)?, size)),
-        Kind::Movie => of_movie(&Movie::read_input(input)?),
-        Kind::MpegAudio(audio) => Ok(of_mpeg_audio(&audio, size)),
+        Kind::Wav => Ok((of_wav(&wav::read(&input)?, size), None)),
+        Kind::Movie => {
+            let movie = Movie::read_input(input)?;
+            Ok((of_movie(&movie)?, Some(movie)))
+        }
+        Kind::MpegAudio(audio) => Ok((of_mpeg_audio(&audio, size), None)),
     }
 }
 

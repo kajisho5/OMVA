@@ -3,67 +3,23 @@
 //! Contract: docs/black-spec.md. Section numbers in comments refer to it. The
 //! `black` component is a command line around [`detect`].
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 
-use crate::{corrupt, h264, read_box, unsupported, BadBox, BoxFull, PErr, R};
+use crate::decimal::{fixed6, Dec};
+use crate::h264::{self, DecodedFrame};
+use crate::input::Input;
+use crate::movie::{Iter, Movie, Shown, Timeline};
+use crate::{picture, unsupported, PErr, R};
 
-fn invalid_arg(code: &str, msg: &str) -> PErr {
-    PErr::new("invalid_argument", code, msg)
+fn invalid_range(message: &str) -> PErr {
+    PErr::new("invalid_argument", "invalid_range", message)
 }
-fn verify_failed(code: &str, msg: &str) -> PErr {
-    PErr::new("verification_failed", code, msg)
+fn mismatch(message: &str) -> PErr {
+    PErr::new("verification_failed", "mismatch", message)
 }
 
 // ---------- parameters (§5.2) ----------
-
-/// A decimal number as written on the command line: (a + b / 10^k), with an
-/// optional leading minus. Every judgment is made on these integers (§5.1).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Dec { neg: bool, a: u128, b: u128, k: u32 }
-
-impl Dec {
-    /// 10^k. k is 18 or less.
-    fn pow(&self) -> u128 { 10u128.pow(self.k) }
-    /// The value times 10^k. a has at most 12 digits, so this is below 10^31.
-    fn num(&self) -> u128 { self.a * self.pow() + self.b }
-    /// The value written without loss (§6): no leading zeros, no trailing
-    /// fractional zeros, at least one fractional digit. The sign is not written.
-    pub fn canonical(&self) -> String {
-        let mut frac = if self.k == 0 { String::new() } else { format!("{:0width$}", self.b, width = self.k as usize) };
-        while frac.ends_with('0') { frac.pop(); }
-        if frac.is_empty() { frac.push('0'); }
-        format!("{}.{}", self.a, frac)
-    }
-}
-
-/// The numeric grammar of §2.2 item 5. It is the only way to make a [`Dec`], so
-/// that the integers stay within the ranges the arithmetic below relies on.
-pub fn parse_dec(s: &str) -> Option<Dec> {
-    let mut chars = s.as_bytes();
-    let mut neg = false;
-    if chars.first() == Some(&b'-') {
-        neg = true;
-        chars = &chars[1..];
-    }
-    let mut i = 0;
-    while i < chars.len() && chars[i].is_ascii_digit() { i += 1; }
-    if i == 0 || i > 12 { return None; }
-    let a: u128 = std::str::from_utf8(&chars[..i]).ok()?.parse().ok()?;
-    let mut rest = &chars[i..];
-    let mut b: u128 = 0;
-    let mut k: u32 = 0;
-    if !rest.is_empty() {
-        if rest[0] != b'.' { return None; }
-        rest = &rest[1..];
-        let mut j = 0;
-        while j < rest.len() && rest[j].is_ascii_digit() { j += 1; }
-        if j == 0 || j > 18 { return None; }
-        if j != rest.len() { return None; }
-        k = j as u32;
-        b = std::str::from_utf8(&rest[..j]).ok()?.parse().ok()?;
-    }
-    Some(Dec { neg, a, b, k })
-}
 
 /// What to look for (§5.2), and in which video track (1-based, §3.1).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -81,7 +37,7 @@ impl Default for Params {
             track: 1,
             pixel: Dec { neg: false, a: 0, b: 10, k: 2 },
             ratio: Dec { neg: false, a: 0, b: 98, k: 2 },
-            min_dur: Dec { neg: false, a: 2, b: 0, k: 1 },
+            min_dur: Dec::whole(2),
         }
     }
 }
@@ -89,485 +45,112 @@ impl Default for Params {
 impl Params {
     /// Validation of argument values (§2.4 step 2).
     pub fn validate(&self) -> R<()> {
-        if self.pixel.neg || self.ratio.neg || self.min_dur.neg {
-            return Err(invalid_arg("invalid_range", "negative value"));
+        if [self.pixel, self.ratio, self.min_dur].iter().any(Dec::is_negative) {
+            return Err(invalid_range("negative value"));
         }
         if self.pixel.num() > self.pixel.pow() {
-            return Err(invalid_arg("invalid_range", "pixel threshold above 1"));
+            return Err(invalid_range("pixel threshold above 1"));
         }
         if self.ratio.num() > self.ratio.pow() {
-            return Err(invalid_arg("invalid_range", "picture ratio above 1"));
+            return Err(invalid_range("picture ratio above 1"));
         }
         Ok(())
     }
 }
 
-// ---------- box parsing (frame specification §3) ----------
+// ---------- what the movie shows (§3.2) ----------
 
-/// The boxes between `start` and `end`. There must be nothing else.
-fn iter_boxes(data: &[u8], start: usize, end: usize) -> R<Vec<BoxFull>> {
-    let (mut boxes, mut at) = (Vec::new(), start);
-    while at < end {
-        let found = read_box(data, at, end).map_err(|bad| match bad {
-            BadBox::CutShort => corrupt("invalid_header", "box header truncated"),
-            BadBox::TooShort => corrupt("invalid_header", "box size smaller than header"),
-            BadBox::TooLong => corrupt("truncated", "box extends beyond region"),
-        })?;
-        at = found.end;
-        boxes.push(found);
-    }
-    Ok(boxes)
+/// The pictures that the movie shows of a track.
+struct Presentation<'a> {
+    line: Timeline<'a>,
+    /// Whether the movie shows a sample, by its number in decoding order.
+    shown: Vec<bool>,
+    /// N, the number of pictures.
+    count: usize,
+    /// The timescale of the track, if all times are whole numbers of its units.
+    whole: Option<u32>,
 }
 
-fn find_box<'a>(boxes: &'a [BoxFull], typ: &[u8; 4]) -> Option<&'a BoxFull> {
-    boxes.iter().find(|b| &b.typ == typ)
-}
-
-struct SttsEntry { count: u32, delta: u32 }
-struct CttsEntry { count: u32, offset: i32 }
-struct StscEntry { first_chunk: u32, samples_per_chunk: u32, sdi: u32 }
-
-/// Sample sizes as `stsz` declares them. A uniform size is not expanded, so
-/// a table that declares more samples than the file can hold costs nothing
-/// until the samples are located.
-enum SampleSizes {
-    Table(Vec<u32>),
-    Uniform { size: u32, count: u32 },
-}
-
-impl SampleSizes {
-    fn len(&self) -> usize {
-        match self {
-            SampleSizes::Table(v) => v.len(),
-            SampleSizes::Uniform { count, .. } => *count as usize,
+impl Presentation<'_> {
+    fn new(movie: &Movie, index: usize) -> R<Presentation<'_>> {
+        let line = picture::timeline(movie, index)?;
+        line.check_repeats()?;
+        let (clock, track) = (line.clock(), &movie.tracks[index]);
+        let (mut shown, mut count, mut is_whole) = (vec![false; track.samples.count()], 0, true);
+        for picture in line.shown() {
+            shown[picture.sample] = true;
+            count += 1;
+            is_whole = is_whole && [picture.start, picture.end].iter().all(|&t| clock.is_whole(t, track.timescale));
         }
-    }
-    fn get(&self, i: usize) -> u32 {
-        match self {
-            SampleSizes::Table(v) => v[i],
-            SampleSizes::Uniform { size, .. } => *size,
+        if count == 0 {
+            return Err(picture::nothing_shown());
         }
-    }
-}
-
-struct TrackInfo {
-    codec_type: String,
-    timescale: u32,
-    e: i64,
-    stsd_entries: Vec<(usize, usize, [u8; 4])>, // offset (absolute), size, fourcc
-    stts: Vec<SttsEntry>,
-    ctts: Vec<CttsEntry>,
-    stsc: Vec<StscEntry>,
-    sizes: SampleSizes,
-    chunk_offsets: Vec<u64>,
-    usable: bool,
-}
-
-impl TrackInfo {
-    fn bare(codec_type: &str, timescale: u32, e: i64, usable: bool) -> TrackInfo {
-        TrackInfo {
-            codec_type: codec_type.to_string(),
-            timescale,
-            e,
-            stsd_entries: Vec::new(),
-            stts: Vec::new(),
-            ctts: Vec::new(),
-            stsc: Vec::new(),
-            sizes: SampleSizes::Table(Vec::new()),
-            chunk_offsets: Vec::new(),
-            usable,
-        }
-    }
-}
-
-fn read_u32(d: &[u8], o: usize) -> R<u32> {
-    if o + 4 > d.len() { return Err(corrupt("truncated", "truncated field")); }
-    Ok(u32::from_be_bytes([d[o], d[o + 1], d[o + 2], d[o + 3]]))
-}
-fn read_u64(d: &[u8], o: usize) -> R<u64> {
-    if o + 8 > d.len() { return Err(corrupt("truncated", "truncated field")); }
-    Ok(u64::from_be_bytes([d[o], d[o + 1], d[o + 2], d[o + 3], d[o + 4], d[o + 5], d[o + 6], d[o + 7]]))
-}
-
-/// One track, read the way frame reads it. `stss` is not read (§3.1).
-fn parse_track(data: &[u8], trak: &BoxFull, selected: bool) -> R<TrackInfo> {
-    let trak_boxes = iter_boxes(data, trak.body_start, trak.end)?;
-    let mdia = match find_box(&trak_boxes, b"mdia") {
-        Some(m) => m,
-        None => {
-            if selected { return Err(corrupt("missing_required_box", "missing mdia")); }
-            return Ok(TrackInfo::bare("data", 0, 0, false));
-        }
-    };
-    let mdia_boxes = iter_boxes(data, mdia.body_start, mdia.end)?;
-
-    let hdlr = match find_box(&mdia_boxes, b"hdlr") {
-        Some(h) => h,
-        None => {
-            if selected { return Err(corrupt("missing_required_box", "missing hdlr")); }
-            return Ok(TrackInfo::bare("data", 0, 0, false));
-        }
-    };
-    let hc = &data[hdlr.body_start..hdlr.end];
-    if hc.len() < 12 {
-        if selected { return Err(corrupt("truncated", "hdlr truncated")); }
-        return Ok(TrackInfo::bare("data", 0, 0, false));
-    }
-    let codec_type = match &hc[8..12] {
-        b"vide" => "video",
-        b"soun" => "audio",
-        b"text" | b"subt" | b"sbtl" => "subtitle",
-        _ => "data",
-    };
-
-    let mdhd = match find_box(&mdia_boxes, b"mdhd") {
-        Some(m) => m,
-        None => {
-            if selected { return Err(corrupt("missing_required_box", "missing mdhd")); }
-            return Ok(TrackInfo::bare(codec_type, 0, 0, false));
-        }
-    };
-    let mc = &data[mdhd.body_start..mdhd.end];
-    if mc.is_empty() {
-        return Err(corrupt("truncated", "mdhd truncated"));
-    }
-    let timescale = match mc[0] {
-        0 => read_u32(mc, 12)?,
-        1 => read_u32(mc, 20)?,
-        _ => return Err(corrupt("invalid_header", "bad mdhd version")),
-    };
-    if timescale == 0 {
-        return Err(corrupt("invalid_header", "zero timescale"));
+        Ok(Presentation { line, shown, count, whole: is_whole.then_some(track.timescale) })
     }
 
-    // E: the media_time of the first non-empty edit (frame specification §4.2).
-    let mut e: i64 = 0;
-    if let Some(edts) = find_box(&trak_boxes, b"edts") {
-        let edts_boxes = iter_boxes(data, edts.body_start, edts.end)?;
-        if let Some(elst) = find_box(&edts_boxes, b"elst") {
-            let ec = &data[elst.body_start..elst.end];
-            if ec.is_empty() { return Err(corrupt("truncated", "elst truncated")); }
-            let ver = ec[0];
-            let count = read_u32(ec, 4)?;
-            let mut off = 8usize;
-            let mut found = false;
-            for _ in 0..count {
-                let media_time: i64;
-                if ver == 1 {
-                    if off + 16 > ec.len() { return Err(corrupt("truncated", "elst truncated")); }
-                    media_time = read_u64(ec, off + 8)? as i64;
-                    off += 16;
-                } else {
-                    if off + 8 > ec.len() { return Err(corrupt("truncated", "elst truncated")); }
-                    media_time = read_u32(ec, off + 4)? as i32 as i64;
-                    off += 8;
-                }
-                if !found && media_time >= 0 {
-                    e = media_time;
-                    found = true;
-                }
-            }
-        }
+    /// How many ticks a second has.
+    fn timescale(&self) -> i128 {
+        self.whole.map_or(self.line.clock().rate, |timescale| timescale as i128)
     }
 
-    if !selected {
-        return Ok(TrackInfo::bare(codec_type, timescale, e, true));
+    /// The pictures in presentation order, with their times in ticks.
+    fn pictures(&self) -> impl Iterator<Item = Shown> + '_ {
+        let clock = self.line.clock();
+        let tick = move |time| self.whole.map_or(time, |timescale| clock.units(time, timescale));
+        self.line.shown().map(move |s| Shown { start: tick(s.start), end: tick(s.end), ..s })
     }
-
-    let minf = find_box(&mdia_boxes, b"minf").ok_or_else(|| corrupt("missing_required_box", "missing minf"))?;
-    let minf_boxes = iter_boxes(data, minf.body_start, minf.end)?;
-    let stbl = find_box(&minf_boxes, b"stbl").ok_or_else(|| corrupt("missing_required_box", "missing stbl"))?;
-    let stbl_boxes = iter_boxes(data, stbl.body_start, stbl.end)?;
-
-    let stsd = find_box(&stbl_boxes, b"stsd").ok_or_else(|| corrupt("missing_required_box", "missing stsd"))?;
-    let sc = &data[stsd.body_start..stsd.end];
-    if sc.len() < 8 { return Err(corrupt("truncated", "stsd truncated")); }
-    let entry_count = read_u32(sc, 4)?;
-    let mut stsd_entries = Vec::new();
-    let mut pos = 8usize;
-    for _ in 0..entry_count {
-        if pos + 8 > sc.len() { return Err(corrupt("truncated", "stsd entry truncated")); }
-        let esize = read_u32(sc, pos)? as usize;
-        let fourcc = [sc[pos + 4], sc[pos + 5], sc[pos + 6], sc[pos + 7]];
-        if esize < 8 || pos + esize > sc.len() { return Err(corrupt("truncated", "stsd entry truncated")); }
-        stsd_entries.push((stsd.body_start + pos, esize, fourcc));
-        pos += esize;
-    }
-
-    let stts_box = find_box(&stbl_boxes, b"stts").ok_or_else(|| corrupt("missing_required_box", "missing stts"))?;
-    let tc = &data[stts_box.body_start..stts_box.end];
-    if tc.len() < 8 { return Err(corrupt("truncated", "stts truncated")); }
-    let scount = read_u32(tc, 4)?;
-    if 8usize + (scount as usize).saturating_mul(8) > tc.len() { return Err(corrupt("truncated", "stts truncated")); }
-    let mut stts = Vec::new();
-    let mut p = 8usize;
-    for _ in 0..scount {
-        stts.push(SttsEntry { count: read_u32(tc, p)?, delta: read_u32(tc, p + 4)? });
-        p += 8;
-    }
-
-    let mut ctts = Vec::new();
-    if let Some(cb) = find_box(&stbl_boxes, b"ctts") {
-        let cc = &data[cb.body_start..cb.end];
-        if cc.is_empty() { return Err(corrupt("truncated", "ctts truncated")); }
-        let ver = cc[0];
-        if ver != 0 && ver != 1 { return Err(corrupt("invalid_header", "bad ctts version")); }
-        let count = read_u32(cc, 4)?;
-        if 8usize + (count as usize).saturating_mul(8) > cc.len() { return Err(corrupt("truncated", "ctts truncated")); }
-        let mut p = 8usize;
-        for _ in 0..count {
-            ctts.push(CttsEntry { count: read_u32(cc, p)?, offset: read_u32(cc, p + 4)? as i32 });
-            p += 8;
-        }
-    }
-
-    let stsc_box = find_box(&stbl_boxes, b"stsc").ok_or_else(|| corrupt("missing_required_box", "missing stsc"))?;
-    let scc = &data[stsc_box.body_start..stsc_box.end];
-    if scc.len() < 8 { return Err(corrupt("truncated", "stsc truncated")); }
-    let cnt = read_u32(scc, 4)?;
-    if 8usize + (cnt as usize).saturating_mul(12) > scc.len() { return Err(corrupt("truncated", "stsc truncated")); }
-    let mut stsc = Vec::new();
-    let mut p = 8usize;
-    for _ in 0..cnt {
-        stsc.push(StscEntry {
-            first_chunk: read_u32(scc, p)?,
-            samples_per_chunk: read_u32(scc, p + 4)?,
-            sdi: read_u32(scc, p + 8)?,
-        });
-        p += 12;
-    }
-
-    let stsz_box = find_box(&stbl_boxes, b"stsz").ok_or_else(|| corrupt("missing_required_box", "missing stsz"))?;
-    let zc = &data[stsz_box.body_start..stsz_box.end];
-    if zc.len() < 12 { return Err(corrupt("truncated", "stsz truncated")); }
-    let sample_size = read_u32(zc, 4)?;
-    let sample_count = read_u32(zc, 8)?;
-    let sizes = if sample_size == 0 {
-        if 12usize + (sample_count as usize).saturating_mul(4) > zc.len() { return Err(corrupt("truncated", "stsz truncated")); }
-        let mut v = Vec::with_capacity(sample_count as usize);
-        let mut p = 12usize;
-        for _ in 0..sample_count {
-            v.push(read_u32(zc, p)?);
-            p += 4;
-        }
-        SampleSizes::Table(v)
-    } else {
-        SampleSizes::Uniform { size: sample_size, count: sample_count }
-    };
-
-    let mut chunk_offsets = Vec::new();
-    if let Some(cb) = find_box(&stbl_boxes, b"stco") {
-        let cc = &data[cb.body_start..cb.end];
-        if cc.len() < 8 { return Err(corrupt("truncated", "stco truncated")); }
-        let cnt = read_u32(cc, 4)?;
-        if 8usize + (cnt as usize).saturating_mul(4) > cc.len() { return Err(corrupt("truncated", "stco truncated")); }
-        let mut p = 8usize;
-        for _ in 0..cnt {
-            chunk_offsets.push(read_u32(cc, p)? as u64);
-            p += 4;
-        }
-    } else if let Some(cb) = find_box(&stbl_boxes, b"co64") {
-        let cc = &data[cb.body_start..cb.end];
-        if cc.len() < 8 { return Err(corrupt("truncated", "co64 truncated")); }
-        let cnt = read_u32(cc, 4)?;
-        if 8usize + (cnt as usize).saturating_mul(8) > cc.len() { return Err(corrupt("truncated", "co64 truncated")); }
-        let mut p = 8usize;
-        for _ in 0..cnt {
-            chunk_offsets.push(read_u64(cc, p)?);
-            p += 8;
-        }
-    } else {
-        return Err(corrupt("missing_required_box", "missing stco/co64"));
-    }
-
-    Ok(TrackInfo {
-        codec_type: codec_type.to_string(),
-        timescale,
-        e,
-        stsd_entries,
-        stts,
-        ctts,
-        stsc,
-        sizes,
-        chunk_offsets,
-        usable: true,
-    })
-}
-
-// ---------- sample locations (§3.3) ----------
-
-struct SampleLoc { offset: u64, size: u32, sdi: u32 }
-
-/// The byte range and sample description index of every sample, by one walk
-/// over the chunks. The `stsc` entry that applies to chunk c is the last
-/// entry in table order whose first_chunk is c or less.
-fn locate_all(ti: &TrackInfo, file_len: u64) -> R<Vec<SampleLoc>> {
-    let n = ti.sizes.len();
-    // Entries in ascending first_chunk. While the chunk number rises, the
-    // entry that applies is the largest table index among those passed.
-    let mut by_first: Vec<usize> = (0..ti.stsc.len()).collect();
-    by_first.sort_by_key(|&i| (ti.stsc[i].first_chunk, i));
-    let mut passed = 0usize;
-    let mut applies: Option<usize> = None;
-
-    let mut out: Vec<SampleLoc> = Vec::new();
-    let mut chunk: u64 = 1;
-    while out.len() < n {
-        if chunk > ti.chunk_offsets.len() as u64 {
-            return Err(corrupt("truncated", "sample location beyond chunks"));
-        }
-        while passed < by_first.len() && (ti.stsc[by_first[passed]].first_chunk as u64) <= chunk {
-            let idx = by_first[passed];
-            applies = Some(match applies { Some(a) => a.max(idx), None => idx });
-            passed += 1;
-        }
-        let (spc, sdi) = match applies {
-            Some(a) => (ti.stsc[a].samples_per_chunk, ti.stsc[a].sdi),
-            None => (1, 1),
-        };
-        let mut off = ti.chunk_offsets[(chunk - 1) as usize];
-        let mut in_chunk = 0u32;
-        while in_chunk < spc && out.len() < n {
-            let size = ti.sizes.get(out.len());
-            let end = match off.checked_add(size as u64) {
-                Some(end) if end <= file_len => end,
-                _ => return Err(corrupt("truncated", "sample data beyond file")),
-            };
-            out.push(SampleLoc { offset: off, size, sdi });
-            off = end;
-            in_chunk += 1;
-        }
-        chunk += 1;
-    }
-    Ok(out)
-}
-
-// ---------- presentation times (§3.2) ----------
-
-struct Times {
-    dts: Vec<i64>,
-    raw_pts: Vec<i64>,
-    /// Positions in presentation order: order[j] is the sample index σ(j).
-    order: Vec<usize>,
-    /// t_0 .. t_N in units of 1/timescale.
-    ticks: Vec<i64>,
-}
-
-fn presentation_times(ti: &TrackInfo, n: usize) -> R<Times> {
-    let mut dts: Vec<i64> = Vec::with_capacity(n);
-    let mut delta: Vec<u32> = Vec::with_capacity(n);
-    let mut cur: i64 = 0;
-    'stts: for e in &ti.stts {
-        for _ in 0..e.count {
-            if dts.len() >= n { break 'stts; }
-            dts.push(cur);
-            delta.push(e.delta);
-            cur = cur.checked_add(e.delta as i64).ok_or_else(|| corrupt("invalid_header", "dts overflow"))?;
-        }
-    }
-    // Samples that stts does not cover repeat the last time, with delta 0.
-    while dts.len() < n {
-        dts.push(cur);
-        delta.push(0);
-    }
-
-    let mut cto: Vec<i64> = vec![0i64; n];
-    let mut idx = 0usize;
-    'ctts: for e in &ti.ctts {
-        for _ in 0..e.count {
-            if idx >= n { break 'ctts; }
-            cto[idx] = e.offset as i64;
-            idx += 1;
-        }
-    }
-
-    let mut raw_pts: Vec<i64> = Vec::with_capacity(n);
-    for i in 0..n {
-        raw_pts.push(dts[i].checked_add(cto[i]).ok_or_else(|| corrupt("invalid_header", "pts overflow"))?);
-    }
-
-    let mut order: Vec<usize> = (0..n).collect();
-    order.sort_by_key(|&i| (raw_pts[i], i));
-
-    let mut ticks: Vec<i64> = Vec::with_capacity(n + 1);
-    for &i in &order {
-        ticks.push(raw_pts[i].checked_sub(ti.e).ok_or_else(|| corrupt("invalid_header", "pts overflow"))?);
-    }
-    let last = order[n - 1];
-    ticks.push(ticks[n - 1].checked_add(delta[last] as i64).ok_or_else(|| corrupt("invalid_header", "pts overflow"))?);
-
-    Ok(Times { dts, raw_pts, order, ticks })
-}
-
-// ---------- configuration record (frame specification §3.5) ----------
-
-fn read_avcc(data: &[u8], entry_off: usize, entry_size: usize) -> R<h264::Config> {
-    if entry_size < 86 {
-        return Err(corrupt("missing_required_box", "no avcC"));
-    }
-    let child_boxes = iter_boxes(data, entry_off + 86, entry_off + entry_size)?;
-    let avcc = find_box(&child_boxes, b"avcC").ok_or_else(|| corrupt("missing_required_box", "no avcC"))?;
-    let ac = &data[avcc.body_start..avcc.end];
-    if ac.len() < 6 {
-        return Err(corrupt("truncated", "avcC truncated"));
-    }
-    if ac[0] != 1 {
-        return Err(corrupt("invalid_header", "bad avcC version"));
-    }
-    let length_size_minus_one = ac[4] & 0x03;
-    if length_size_minus_one == 2 {
-        return Err(corrupt("invalid_header", "bad nal length size"));
-    }
-    let sps_count = ac[5] & 0x1F;
-    if sps_count == 0 {
-        return Err(corrupt("missing_required_box", "no SPS"));
-    }
-    let mut p = 6usize;
-    let mut sps = Vec::new();
-    for _ in 0..sps_count {
-        if p + 2 > ac.len() { return Err(corrupt("truncated", "avcC truncated")); }
-        let len = u16::from_be_bytes([ac[p], ac[p + 1]]) as usize;
-        p += 2;
-        if p + len > ac.len() { return Err(corrupt("truncated", "avcC truncated")); }
-        sps.push(ac[p..p + len].to_vec());
-        p += len;
-    }
-    if p >= ac.len() { return Err(corrupt("truncated", "avcC truncated")); }
-    let pps_count = ac[p];
-    p += 1;
-    let mut pps = Vec::new();
-    for _ in 0..pps_count {
-        if p + 2 > ac.len() { return Err(corrupt("truncated", "avcC truncated")); }
-        let len = u16::from_be_bytes([ac[p], ac[p + 1]]) as usize;
-        p += 2;
-        if p + len > ac.len() { return Err(corrupt("truncated", "avcC truncated")); }
-        pps.push(ac[p..p + len].to_vec());
-        p += len;
-    }
-    Ok(h264::Config { sps, pps, nal_length_size: (length_size_minus_one + 1) as usize })
 }
 
 // ---------- requests (§4.1) ----------
 
-/// Whether the sample contains a NAL unit of type 5, walking it as
-/// length-prefixed NAL units. The walk stops at the end of the sample, at a
-/// length of 0, or at a length that extends beyond the sample.
-fn contains_idr_nal(sample: &[u8], nal_length_size: usize) -> bool {
-    let mut p = 0usize;
-    loop {
-        if sample.len() - p < nal_length_size { return false; }
-        let mut len = 0usize;
-        for &b in &sample[p..p + nal_length_size] {
-            len = (len << 8) | b as usize;
+/// Consecutive samples that are decoded together: `count` of them from the
+/// sample `first` on, which is the next one of `samples`.
+struct Request<'a> {
+    first: usize,
+    count: usize,
+    samples: Iter<'a>,
+}
+
+/// Finds the requests one after the other, so that no list of them is needed.
+struct Requests<'a> {
+    movie: &'a Movie,
+    nal_length_size: usize,
+    /// Whether the movie shows a sample.
+    shown: &'a [bool],
+    /// The samples up to the last one that the movie shows, and the number of
+    /// the next one to look at.
+    samples: Iter<'a>,
+    next: usize,
+    /// The request to which the sample in front of that one belongs.
+    begun: Option<Request<'a>>,
+}
+
+impl<'a> Iterator for Requests<'a> {
+    type Item = R<Request<'a>>;
+
+    fn next(&mut self) -> Option<R<Request<'a>>> {
+        loop {
+            let samples = self.samples.clone();
+            let Some(sample) = self.samples.next() else { return self.begun.take().map(Ok) };
+            let number = self.next;
+            self.next += 1;
+            let begins = number == 0
+                || match picture::content(self.movie, &sample, self.nal_length_size) {
+                    Ok(content) => content.idr,
+                    Err(e) => return Some(Err(e)),
+                };
+            let done = if begins { self.begun.replace(Request { first: number, count: 0, samples }) } else { None };
+            if let Some(request) = self.begun.as_mut().filter(|_| self.shown[number]) {
+                request.count = number + 1 - request.first;
+            }
+            if let Some(done) = done.filter(|r| r.count > 0) {
+                return Some(Ok(done));
+            }
         }
-        p += nal_length_size;
-        if len == 0 || len > sample.len() - p { return false; }
-        if sample[p] & 0x1f == 5 { return true; }
-        p += len;
     }
 }
 
-// ---------- detection (§5) ----------
+// ---------- black pixels and pictures (§5.1) ----------
 
 /// The luma threshold T (§5.1).
 fn luma_threshold(p: &Dec, full_range: bool) -> u32 {
@@ -595,12 +178,9 @@ fn count_direct(y: &[u8], stride: usize, w: usize, h: usize, t: u32) -> u64 {
         return (w as u64) * (h as u64); // every 8-bit value is <= T
     }
     let t = t as u8;
-    let mut n = 0u64;
-    for row in 0..h {
-        let line = &y[row * stride..row * stride + w];
-        n += line.iter().filter(|&&v| v <= t).count() as u64;
-    }
-    n
+    // In parts whose count fits in a byte, which a processor adds up quickly.
+    let part = |part: &[u8]| part.iter().fold(0u8, |n, &v| n.wrapping_add((v <= t) as u8)) as u64;
+    (0..h).flat_map(|row| y[row * stride..row * stride + w].chunks(255)).map(part).sum()
 }
 
 /// Second count: a 256-bin histogram, then the sum of the bins 0 to T.
@@ -647,212 +227,248 @@ fn fold_partial_tables(hist: &mut [u64; 256], part: &mut [[u32; 256]; 4]) {
 
 // ---------- worker threads (§4.3) ----------
 
-/// Runs `job(i)` for every i in 0..n on up to `workers` threads, the
-/// calling thread included, and returns the results by index.
+/// Runs `job` for each of `inputs` on up to `workers` threads, the calling
+/// thread included, and returns the results in the order of the inputs.
 ///
-/// When `ends(&result)` holds for a result, the jobs after it need not run
-/// and may be left as None; every job before it still runs to its end. A
-/// helper thread that cannot be started is not an error: the others do its
-/// work.
-fn run_side_by_side<T, J, E>(n: usize, workers: usize, job: J, ends: E) -> Vec<Option<T>>
+/// When `ends(&result)` holds for a result, no further job begins. Those of the
+/// inputs in front of it have begun before, and run to their end. A helper
+/// thread that cannot be started is not an error: the others do its work.
+fn run_side_by_side<I, T, J, E>(inputs: impl Iterator<Item = I> + Send, workers: usize, job: J, ends: E) -> Vec<T>
 where
+    I: Send,
     T: Send,
-    J: Fn(usize) -> T + Sync,
+    J: Fn(I) -> T + Sync,
     E: Fn(&T) -> bool + Sync,
 {
-    let next = AtomicUsize::new(0);
-    let first_end = AtomicUsize::new(usize::MAX);
+    let inputs = Mutex::new(inputs.enumerate());
+    let ended = AtomicBool::new(false);
     let run = || -> Vec<(usize, T)> {
         let mut done = Vec::new();
-        loop {
-            let i = next.fetch_add(1, Ordering::Relaxed);
-            if i >= n || first_end.load(Ordering::Relaxed) < i {
-                break;
-            }
-            let result = job(i);
+        while !ended.load(Ordering::Relaxed) {
+            // The lock fails if another thread has panicked.
+            let next = inputs.lock().ok().and_then(|mut inputs| inputs.next());
+            let Some((number, input)) = next else { break };
+            let result = job(input);
             if ends(&result) {
-                first_end.fetch_min(i, Ordering::Relaxed);
+                ended.store(true, Ordering::Relaxed);
             }
-            done.push((i, result));
+            done.push((number, result));
         }
         done
     };
 
-    let mut results: Vec<Option<T>> = Vec::new();
-    results.resize_with(n, || None);
-    let helpers = workers.min(n).saturating_sub(1);
-    std::thread::scope(|scope| {
-        let mut handles = Vec::new();
-        for _ in 0..helpers {
-            // The stack size a main thread usually has, so that a helper can
-            // decode whatever the calling thread can.
-            if let Ok(h) = std::thread::Builder::new().stack_size(8 << 20).spawn_scoped(scope, &run) {
-                handles.push(h);
-            }
+    let mut results = std::thread::scope(|scope| {
+        // The stack size a main thread usually has, so that a helper can
+        // decode whatever the calling thread can.
+        let helper = || std::thread::Builder::new().stack_size(8 << 20).spawn_scoped(scope, &run).ok();
+        let helpers: Vec<_> = (1..workers).filter_map(|_| helper()).collect();
+        let mut results = run();
+        for helper in helpers {
+            results.extend(helper.join().unwrap_or_else(|payload| std::panic::resume_unwind(payload)));
         }
-        for (i, result) in run() {
-            results[i] = Some(result);
-        }
-        for h in handles {
-            match h.join() {
-                Ok(list) => {
-                    for (i, result) in list {
-                        results[i] = Some(result);
-                    }
-                }
-                Err(payload) => std::panic::resume_unwind(payload),
-            }
-        }
+        results
     });
-    results
+    results.sort_unstable_by_key(|r| r.0);
+    results.into_iter().map(|r| r.1).collect()
 }
 
 /// (width, height, full_range) of a decoded picture.
-type Picture = (u32, u32, bool);
+type Format = (u32, u32, bool);
 
-/// The two counts of one picture: (first count, second count, whether the
-/// histogram summed to W x H).
-type Counts = (u64, u64, bool);
-
-/// What processing one request (§4.2) gave.
-struct RequestOutcome {
-    /// The first frame of the response, once it has passed its own checks.
-    /// The caller compares it with the first frame of the track.
-    first_picture: Option<Picture>,
-    /// The backend id and the counts by source index, or the first error.
-    result: R<(String, Vec<Counts>)>,
+/// What the pictures of a track are examined with.
+struct Examiner<'a> {
+    movie: &'a Movie,
+    timescale: u32,
+    config: &'a h264::Config,
+    /// Whether the movie shows a sample.
+    shown: &'a [bool],
+    pixel: Dec,
 }
 
-/// Checks a response (§4.2) frame by frame in the order the backend
-/// returned it, then counts the black pixels of its pictures (§7) on up to
-/// `count_workers` threads. Returns the counts by source index.
-fn examine_response(
-    frames: &[h264::DecodedFrame],
-    expected: usize,
-    pixel: &Dec,
-    count_workers: usize,
-    first_picture: &mut Option<Picture>,
-) -> R<Vec<Counts>> {
-    if frames.len() != expected {
-        return Err(verify_failed("mismatch", "backend did not return one frame per access unit"));
+/// What processing a request gave.
+struct Outcome {
+    /// The number of its first sample.
+    first: usize,
+    /// The format of its first picture. The caller compares it with that of the
+    /// first picture of the track.
+    format: Option<Format>,
+    /// What was counted, or the first error.
+    result: R<Counted>,
+}
+
+/// The black pixels of the pictures that the movie shows, counted twice (§7).
+struct Counted {
+    /// The first count for each sample of the request. 0 if the movie does not
+    /// show it.
+    black_pixels: Vec<u64>,
+    /// How many pictures were counted, and the total of the second counts.
+    pictures: usize,
+    histograms: u64,
+    /// Whether both counts of each picture agree and its histogram has all
+    /// pixels.
+    is_right: bool,
+}
+
+/// Notes the format of the first picture, and refuses another one behind it.
+fn same_format(first: &mut Option<Format>, this: Format) -> R<()> {
+    match *first.get_or_insert(this) == this {
+        true => Ok(()),
+        false => Err(unsupported("unsupported_format", "picture size or range changes within the track")),
     }
-    let mut seen = vec![false; expected];
-    for f in frames {
-        let si = f.source_index as usize;
-        if si >= seen.len() || seen[si] {
-            return Err(verify_failed("mismatch", "backend returned an unexpected source index"));
+}
+
+impl Examiner<'_> {
+    /// Decodes a request, one picture after the other, and counts on up to
+    /// `workers` threads. Each of them decodes the next picture when it is done
+    /// with the one before, so that as many pictures are held as there are
+    /// threads.
+    fn examine(&self, request: Request, workers: usize) -> Outcome {
+        let mut format = None;
+        let result = self.count(&request, workers, &mut format);
+        Outcome { first: request.first, format, result }
+    }
+
+    fn count(&self, request: &Request, workers: usize, format: &mut Option<Format>) -> R<Counted> {
+        let samples = request.samples.clone().take(request.count);
+        let units = samples.map(|sample| picture::access_unit(self.movie, &sample));
+        let frames = h264::Frames::new("h264", self.config, units, self.timescale, None)?;
+        let look = |(number, frame): (usize, R<DecodedFrame>)| {
+            let frame = frame?;
+            if number >= request.count || frame.source_index as usize != number {
+                return Err(mismatch("backend returned an unexpected source index"));
+            }
+            self.count_picture(request.first + number, &frame)
+        };
+        let mut counted = Counted { black_pixels: Vec::new(), pictures: 0, histograms: 0, is_right: true };
+        for picture in run_side_by_side(frames.enumerate(), workers, look, R::is_err) {
+            let (this, counts) = picture?;
+            same_format(format, this)?;
+            let (direct, histogram, is_right) = counts.unwrap_or((0, 0, true));
+            counted.black_pixels.push(direct);
+            counted.pictures += counts.is_some() as usize;
+            counted.histograms += histogram;
+            counted.is_right &= is_right;
         }
-        seen[si] = true;
-        let (w, h) = (f.width as usize, f.height as usize);
-        let y = &f.planes[0];
+        match counted.black_pixels.len() == request.count {
+            true => Ok(counted),
+            false => Err(mismatch("backend did not return one frame per access unit")),
+        }
+    }
+
+    /// The format of a frame, and, if the movie shows it, both counts and whether
+    /// they are right.
+    fn count_picture(&self, sample: usize, frame: &DecodedFrame) -> R<(Format, Option<(u64, u64, bool)>)> {
+        let (w, h, y) = (frame.width as usize, frame.height as usize, &frame.planes[0]);
         let stride = y.stride as usize;
-        let fits = w > 0 && h > 0 && stride >= w
-            && stride.checked_mul(h).map_or(false, |need| y.data.len() >= need);
+        let fits = w > 0 && h > 0 && stride >= w && stride.checked_mul(h).is_some_and(|need| y.data.len() >= need);
         if !fits {
-            return Err(verify_failed("mismatch", "backend returned a luma plane smaller than the picture"));
+            return Err(mismatch("backend returned a luma plane smaller than the picture"));
         }
-        let this: Picture = (f.width, f.height, f.color.full_range);
-        match *first_picture {
-            None => *first_picture = Some(this),
-            Some(p) if p != this => {
-                return Err(unsupported("unsupported_format", "picture size or range changes within the track"));
-            }
-            _ => {}
-        }
-    }
-    let threshold = match *first_picture {
-        Some((_, _, full_range)) => luma_threshold(pixel, full_range),
-        None => return Err(verify_failed("mismatch", "no picture was decoded")),
-    };
-
-    let counted = run_side_by_side(
-        frames.len(),
-        count_workers,
-        |k| -> Counts {
-            let f = &frames[k];
-            let (w, h) = (f.width as usize, f.height as usize);
-            let y = &f.planes[0];
-            let stride = y.stride as usize;
+        let counts = self.shown[sample].then(|| {
+            let threshold = luma_threshold(&self.pixel, frame.color.full_range);
             let direct = count_direct(&y.data, stride, w, h, threshold);
-            let (upto, total) = count_histogram(&y.data, stride, w, h, threshold);
-            (direct, upto, total == (w as u64) * (h as u64))
-        },
-        |_| false,
-    );
-    let mut counts: Vec<Counts> = vec![(0, 0, false); expected];
-    for (f, c) in frames.iter().zip(counted) {
-        match c {
-            Some(c) => counts[f.source_index as usize] = c,
-            None => return Err(verify_failed("mismatch", "a picture was not counted")),
-        }
+            let (histogram, total) = count_histogram(&y.data, stride, w, h, threshold);
+            (direct, histogram, direct == histogram && total == w as u64 * h as u64)
+        });
+        Ok(((frame.width, frame.height, frame.color.full_range), counts))
     }
-    Ok(counts)
 }
 
-/// First scan (§5.3 as written): a state machine over the pictures in
-/// presentation order; a run is kept if (t_e - t_s) * 10^k >= d * timescale.
-fn scan_runs(black: &[bool], ticks: &[i64], d: &Dec, timescale: u32) -> Vec<(usize, usize)> {
-    let n = black.len();
-    let mut out = Vec::new();
-    let mut start: Option<usize> = None;
-    for j in 0..=n {
-        let is_black = j < n && black[j];
-        match (start, is_black) {
-            (None, true) => start = Some(j),
-            (Some(s), false) => {
-                let span = (ticks[j] as i128 - ticks[s] as i128) as u128;
-                let long_enough = match d.num().checked_mul(timescale as u128) {
-                    Some(rhs) => span * d.pow() >= rhs,
-                    None => false, // D exceeds every representable duration
-                };
-                if long_enough { out.push((s, j)); }
-                start = None;
-            }
-            _ => {}
-        }
-    }
-    out
+// ---------- segments (§5.3) ----------
+
+/// A picture in presentation order.
+struct Position {
+    is_black: bool,
+    /// Its black pixels.
+    count: u64,
+    start: i128,
+    end: i128,
 }
 
-/// Second scan: the positions of the black pictures are collected, grouped
-/// into consecutive positions, and compared with the minimum number of ticks
-/// ceil(d * timescale / 10^k).
-fn rescan_runs(black: &[bool], ticks: &[i64], d: &Dec, timescale: u32) -> Vec<(usize, usize)> {
-    let min_ticks: u128 = match d.num().checked_mul(timescale as u128) {
-        Some(v) => v / d.pow() + if v % d.pow() != 0 { 1 } else { 0 },
-        None => return Vec::new(),
+impl Position {
+    /// Whether `next`, the picture behind this one, belongs to the same run.
+    fn goes_on_with(&self, next: &Position) -> bool {
+        self.is_black && next.is_black && self.end == next.start
+    }
+}
+
+/// First scan (§5.3 as written): goes through the pictures and keeps the run of
+/// black ones that has not ended yet. A run is a segment if it lasts for D
+/// seconds or longer.
+fn scan_runs(pictures: impl Iterator<Item = Position>, d: &Dec, timescale: i128) -> Vec<Segment> {
+    // Seconds, and fractions of a second in units of 1 / (timescale * 10^k).
+    let shortest = (d.a as i128, d.b as i128 * timescale);
+    let is_long = |run: &Segment| {
+        let span = run.end_tick - run.start_tick;
+        (span / timescale, span % timescale * d.pow() as i128) >= shortest
     };
-    let positions: Vec<usize> = (0..black.len()).filter(|&j| black[j]).collect();
-    let mut out = Vec::new();
-    let mut i = 0usize;
-    while i < positions.len() {
-        let mut k = i;
-        while k + 1 < positions.len() && positions[k + 1] == positions[k] + 1 { k += 1; }
-        let (s, e) = (positions[i], positions[k] + 1);
-        let span = (ticks[e] as i128 - ticks[s] as i128) as u128;
-        if span >= min_ticks { out.push((s, e)); }
-        i = k + 1;
+    let mut segments = Vec::new();
+    let mut run: Option<Segment> = None;
+    for (j, p) in pictures.enumerate() {
+        match &mut run {
+            Some(run) if p.is_black && p.start == run.end_tick => {
+                *run = Segment { end: j + 1, end_tick: p.end, min_black: run.min_black.min(p.count), ..*run };
+            }
+            _ => {
+                let next = Segment { start: j, end: j + 1, start_tick: p.start, end_tick: p.end, min_black: p.count };
+                segments.extend(std::mem::replace(&mut run, p.is_black.then_some(next)).filter(is_long));
+            }
+        }
     }
-    out
+    segments.extend(run.filter(is_long));
+    segments
 }
 
-/// The structural conditions of the `segments_consistency` check (§7).
-fn segments_consistent(segs: &[(usize, usize)], black: &[bool], black_frames: u64) -> bool {
-    let n = black.len();
-    let mut prev_end: Option<usize> = None;
-    let mut sum = 0u64;
-    for &(s, e) in segs {
-        if !(s < e && e <= n) { return false; }
-        if let Some(pe) = prev_end {
-            if s <= pe { return false; }
+/// Second scan: finds the beginning and the end of each run on its own, by
+/// comparing each black picture with the one in front of it and the one behind
+/// it, and compares the length with the smallest number of ticks that is not
+/// shorter than D seconds. Returns the positions of the segments.
+fn rescan_runs(pictures: impl Iterator<Item = Position>, d: &Dec, timescale: i128) -> Vec<(usize, usize)> {
+    let least = (d.a as i128 * timescale) as u128 + (d.b * timescale as u128).div_ceil(d.pow());
+    let mut segments = Vec::new();
+    let mut pictures = pictures.enumerate().peekable();
+    let (mut before, mut begin): (Option<Position>, _) = (None, (0, 0));
+    while let Some((j, p)) = pictures.next() {
+        if p.is_black && !before.is_some_and(|before| before.goes_on_with(&p)) {
+            begin = (j, p.start);
         }
-        if !black[s..e].iter().all(|&b| b) { return false; }
-        if s > 0 && black[s - 1] { return false; }
-        if e < n && black[e] { return false; }
-        sum += (e - s) as u64;
-        prev_end = Some(e);
+        let goes_on = pictures.peek().is_some_and(|(_, next)| p.goes_on_with(next));
+        if p.is_black && !goes_on && (p.end - begin.1) as u128 >= least {
+            segments.push((begin.0, j + 1));
+        }
+        before = Some(p);
     }
-    sum == black_frames
+    segments
+}
+
+/// The conditions of the `segments_consistency` check (§7).
+fn segments_consistent(segments: &[Segment], pictures: impl Iterator<Item = Position>, black_frames: u64) -> bool {
+    if segments.iter().any(|s| s.start >= s.end) || segments.windows(2).any(|s| s[0].end > s[1].start) {
+        return false;
+    }
+    let mut rest = segments.iter().enumerate().peekable();
+    // The picture in front, and the segment it belongs to.
+    let mut before: Option<(Position, Option<usize>)> = None;
+    let mut inside = 0;
+    for (j, p) in pictures.enumerate() {
+        while rest.next_if(|(_, s)| s.end <= j).is_some() {}
+        let segment = rest.peek().filter(|(_, s)| s.start <= j).map(|s| s.0);
+        // Pictures are in the same segment if they belong to the same run, and
+        // in no other case.
+        let is_right = match &before {
+            Some((before, other)) if before.goes_on_with(&p) => *other == segment,
+            Some((_, other)) => segment.is_none() || *other != segment,
+            None => true,
+        };
+        if !is_right || segment.is_some() && !p.is_black {
+            return false;
+        }
+        inside += segment.is_some() as u64;
+        before = Some((p, segment));
+    }
+    let length: u64 = segments.iter().map(|s| (s.end - s.start) as u64).sum();
+    // They are not equal either if a segment goes on behind the last picture.
+    inside == length && length == black_frames
 }
 
 // ---------- report (§6) ----------
@@ -863,8 +479,8 @@ pub struct Check { pub name: &'static str, pub expected: String, pub actual: Str
 
 /// A black segment (§5.3): the pictures start to end - 1 in presentation order.
 /// `min_black` is the smallest number of black pixels among them (§5.4).
-#[derive(Clone, Debug, PartialEq)]
-pub struct Segment { pub start: usize, pub end: usize, pub start_tick: i64, pub end_tick: i64, pub min_black: u64 }
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Segment { pub start: usize, pub end: usize, pub start_tick: i128, pub end_tick: i128, pub min_black: u64 }
 
 /// What was measured. It exists only if every check of §7 holds. Ticks are in
 /// units of 1/timescale seconds.
@@ -876,38 +492,24 @@ pub struct Report {
     pub width: u32,
     pub height: u32,
     pub full_range: bool,
-    pub timescale: u32,
+    pub timescale: i128,
     pub frames: usize,
-    pub first_tick: i64,
-    pub last_tick: i64,
+    /// For how long the movie shows the track.
+    pub shown_ticks: i128,
     pub luma_threshold: u32,
     pub min_black_pixels: u128,
     pub segments: Vec<Segment>,
     pub checks: Vec<Check>,
 }
 
-/// num / den with exactly 6 fractional digits, rounded half away from zero.
-fn fixed6(num: i128, den: i128) -> String {
-    let neg = (num < 0) != (den < 0) && num != 0;
-    let scaled = num.unsigned_abs() * 1_000_000u128;
-    let den_abs = den.unsigned_abs();
-    let mut q = scaled / den_abs;
-    if (scaled % den_abs) * 2 >= den_abs { q += 1; }
-    format!("{}{}.{:06}", if neg && q != 0 { "-" } else { "" }, q / 1_000_000, q % 1_000_000)
-}
-
 impl Report {
     fn pixels(&self) -> i128 { self.width as i128 * self.height as i128 }
     pub fn range(&self) -> &'static str { if self.full_range { "full" } else { "limited" } }
-    pub fn secs(&self, ticks: i128) -> String { fixed6(ticks, self.timescale as i128) }
-    pub fn span(&self) -> i128 { self.last_tick as i128 - self.first_tick as i128 }
+    pub fn secs(&self, ticks: i128) -> String { fixed6(ticks, self.timescale) }
     pub fn black_frames(&self) -> u64 { self.segments.iter().map(|s| (s.end - s.start) as u64).sum() }
-    pub fn black_ticks(&self) -> i128 {
-        self.segments.iter().map(|s| s.end_tick as i128 - s.start_tick as i128).sum()
-    }
-    pub fn black_ratio(&self) -> String {
-        if self.span() == 0 { fixed6(0, 1) } else { fixed6(self.black_ticks(), self.span()) }
-    }
+    pub fn black_ticks(&self) -> i128 { self.segments.iter().map(|s| s.end_tick - s.start_tick).sum() }
+    /// 0 if the movie shows nothing but a picture without a duration.
+    pub fn black_ratio(&self) -> String { fixed6(self.black_ticks(), self.shown_ticks.max(1)) }
     /// The values of one segment, in the column order of §6.
     pub fn segment_values(&self, s: &Segment) -> [String; 9] {
         [
@@ -916,9 +518,9 @@ impl Report {
             (s.end - s.start).to_string(),
             s.start_tick.to_string(),
             s.end_tick.to_string(),
-            self.secs(s.start_tick as i128),
-            self.secs(s.end_tick as i128),
-            self.secs(s.end_tick as i128 - s.start_tick as i128),
+            self.secs(s.start_tick),
+            self.secs(s.end_tick),
+            self.secs(s.end_tick - s.start_tick),
             fixed6(s.min_black as i128, self.pixels()),
         ]
     }
@@ -927,183 +529,104 @@ impl Report {
 // ---------- detection on a file (§2.4) ----------
 
 /// Finds the black segments of a video track: step 2 and steps 4 to 9 of §2.4,
-/// on the bytes of an MP4/MOV file.
-pub fn detect(data: &[u8], params: &Params) -> R<Report> {
+/// on an MP4/MOV file.
+pub fn detect(input: Input, params: &Params) -> R<Report> {
     let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
-    detect_with_workers(data, params, workers)
+    detect_with_workers(input, params, workers)
 }
 
 /// [`detect`] with an explicit number of worker threads (§4.3). The report
 /// and the error returned do not depend on `workers` (§2.5).
-fn detect_with_workers(data: &[u8], params: &Params, workers: usize) -> R<Report> {
+fn detect_with_workers(input: Input, params: &Params, workers: usize) -> R<Report> {
     params.validate()?;
+    let (movie, track_index) = picture::open(input, params.track)?;
+    let track = &movie.tracks[track_index];
+    let presentation = Presentation::new(&movie, track_index)?;
+    if track.samples.entries().runs().len() > 1 {
+        return Err(unsupported("unsupported_format", "the samples of the track use more than one sample entry"));
+    }
+    let config = picture::configuration(&movie, track, 0)?;
 
-    // Container parsing and track selection (§3.1).
-    let top_boxes = iter_boxes(data, 0, data.len())?;
-    let allowed: &[&[u8; 4]] = &[b"ftyp", b"moov", b"mdat", b"free", b"skip", b"wide", b"pnot", b"uuid", b"meta"];
-    if !top_boxes.iter().take(8).any(|b| allowed.iter().any(|a| **a == b.typ)) {
-        return Err(unsupported("unsupported_format", "not a recognized container"));
-    }
-    let moov = find_box(&top_boxes, b"moov").ok_or_else(|| corrupt("missing_required_box", "missing moov"))?;
-    let moov_boxes = iter_boxes(data, moov.body_start, moov.end)?;
-    let traks: Vec<&BoxFull> = moov_boxes.iter().filter(|b| &b.typ == b"trak").collect();
-
-    let mut video_stream_indices: Vec<usize> = Vec::new();
-    for (i, t) in traks.iter().enumerate() {
-        if parse_track(data, t, false)?.codec_type == "video" {
-            video_stream_indices.push(i);
-        }
-    }
-    if video_stream_indices.is_empty() {
-        return Err(unsupported("no_video_track", "no video track"));
-    }
-    if params.track == 0 || params.track > video_stream_indices.len() as u64 {
-        return Err(invalid_arg("track_out_of_range", "track out of range"));
-    }
-    let track_index = video_stream_indices[(params.track - 1) as usize];
-    let ti = parse_track(data, traks[track_index], true)?;
-    if !ti.usable {
-        return Err(corrupt("missing_required_box", "selected track unusable"));
-    }
-    let n = ti.sizes.len();
-    if n == 0 {
-        return Err(corrupt("no_keyframe", "no samples"));
-    }
-
-    // Sample locations (§3.3), then presentation times (§3.2).
-    let locs = locate_all(&ti, data.len() as u64)?;
-    let times = presentation_times(&ti, n)?;
-
-    // Sample description and configuration record (§3.4).
-    for loc in &locs {
-        if loc.sdi == 0 || (loc.sdi as usize) > ti.stsd_entries.len() {
-            return Err(corrupt("invalid_header", "bad sample description index"));
-        }
-    }
-    if locs.iter().any(|l| l.sdi != locs[0].sdi) {
-        return Err(unsupported("unsupported_format", "more than one sample description in use"));
-    }
-    let (entry_off, entry_size, fourcc) = ti.stsd_entries[(locs[0].sdi - 1) as usize];
-    if &fourcc != b"avc1" {
-        return Err(unsupported("unsupported_codec", "not avc1"));
-    }
-    let config = read_avcc(data, entry_off, entry_size)?;
-
-    // Requests (§4.1): sample 0, and every later sample with an IDR NAL unit.
-    let sample = |i: usize| -> &[u8] {
-        let l = &locs[i];
-        &data[l.offset as usize..l.offset as usize + l.size as usize]
+    // The requests are processed side by side (§4.3). If there are fewer of them
+    // than threads, the others take part in the counting.
+    let shown = &presentation.shown;
+    let end = shown.iter().rposition(|&is_shown| is_shown).map_or(0, |last| last + 1);
+    let mut requests = Requests {
+        movie: &movie,
+        nal_length_size: config.nal_length_size,
+        shown,
+        samples: track.samples.range(0..end),
+        next: 0,
+        begun: None,
     };
-    let mut starts: Vec<usize> = vec![0];
-    for i in 1..n {
-        if contains_idr_nal(sample(i), config.nal_length_size) { starts.push(i); }
-    }
-    starts.push(n);
-
-    // The requests are processed side by side (§4.3): decoding (§4.2) and
-    // the two pixel counts (§7). The outcomes are then taken in sample
-    // order, so that the first error is the one a serial run would meet.
-    let requests = starts.len() - 1;
-    let workers = workers.max(1);
-    let count_workers = (workers / requests.min(workers)).max(1);
-    let process = |r: usize| -> RequestOutcome {
-        let (first, end) = (starts[r], starts[r + 1]);
-        let aus: Vec<h264::AccessUnitIn> = (first..end)
-            .map(|i| h264::AccessUnitIn { data: sample(i).to_vec(), pts: times.raw_pts[i], dts: times.dts[i] })
-            .collect();
-        let mut first_picture = None;
-        let result = h264::decode_with_workers("h264", &config, &aus, ti.timescale, None, 1).and_then(|(id, frames)| {
-            let counts = examine_response(&frames, aus.len(), &params.pixel, count_workers, &mut first_picture)?;
-            Ok((id, counts))
-        });
-        RequestOutcome { first_picture, result }
+    let first: Vec<R<Request>> = requests.by_ref().take(workers.max(1)).collect();
+    let workers_each = workers / first.len().max(1);
+    let examiner = Examiner { movie: &movie, timescale: track.timescale, config: &config, shown, pixel: params.pixel };
+    let process = |request: R<Request>| match request {
+        Ok(request) => examiner.examine(request, workers_each),
+        Err(e) => Outcome { first: 0, format: None, result: Err(e) },
     };
-    let outcomes = run_side_by_side(requests, workers, process, |o| o.result.is_err());
+    let outcomes = run_side_by_side(first.into_iter().chain(requests), workers, process, |o| o.result.is_err());
 
-    let mut backend_id = String::new();
-    let mut picture: Option<Picture> = None;
-    let mut count_a: Vec<u64> = vec![0; n];
-    let mut count_b: Vec<u64> = vec![0; n];
-    let mut histograms_complete = true;
-    let mut examined = 0usize;
-    for (r, outcome) in outcomes.into_iter().enumerate() {
-        let outcome = match outcome {
-            Some(o) => o,
-            // Only requests after a failed one are left unprocessed, and
-            // the failed one has already returned below.
-            None => return Err(verify_failed("mismatch", "a request was not processed")),
-        };
-        if let Some(this) = outcome.first_picture {
-            match picture {
-                None => picture = Some(this),
-                Some(p) if p != this => {
-                    return Err(unsupported("unsupported_format", "picture size or range changes within the track"));
-                }
-                _ => {}
-            }
+    // The outcomes are taken in decoding order, so that the first error is the
+    // one that a serial run would meet.
+    let mut format = None;
+    let mut black_pixels = vec![0; shown.len()]; // by sample
+    let (mut examined, mut histograms, mut counts_agree) = (0, 0, true);
+    for Outcome { first, format: this, result } in outcomes {
+        if let Some(this) = this {
+            same_format(&mut format, this)?;
         }
-        let (id, counts) = outcome.result?;
-        if r == 0 { backend_id = id; }
-        for (si, (direct, upto, complete)) in counts.into_iter().enumerate() {
-            let i = starts[r] + si;
-            count_a[i] = direct;
-            count_b[i] = upto;
-            if !complete { histograms_complete = false; }
-            examined += 1;
-        }
+        let counted = result?;
+        black_pixels[first..first + counted.black_pixels.len()].copy_from_slice(&counted.black_pixels);
+        examined += counted.pictures;
+        histograms += counted.histograms;
+        counts_agree &= counted.is_right;
     }
-    let (width, height, full_range) = match picture {
-        Some(p) => p,
-        None => return Err(verify_failed("mismatch", "no picture was decoded")),
-    };
+    let (width, height, full_range) = format.ok_or_else(|| mismatch("no picture was decoded"))?;
     let pixels = width as u128 * height as u128;
 
     // Detection (§5): black pictures in presentation order, then segments.
-    let black: Vec<bool> = times.order.iter().map(|&i| is_black_picture(count_a[i], &params.ratio, pixels)).collect();
-    let runs = scan_runs(&black, &times.ticks, &params.min_dur, ti.timescale);
-    let rerun = rescan_runs(&black, &times.ticks, &params.min_dur, ti.timescale);
-    let segments: Vec<Segment> = runs.iter().map(|&(s, e)| Segment {
-        start: s,
-        end: e,
-        start_tick: times.ticks[s],
-        end_tick: times.ticks[e],
-        min_black: times.order[s..e].iter().map(|&i| count_a[i]).min().unwrap_or(0),
-    }).collect();
-
+    let pictures = || {
+        presentation.pictures().map(|Shown { sample, start, end }| {
+            let count = black_pixels[sample];
+            Position { is_black: is_black_picture(count, &params.ratio, pixels), count, start, end }
+        })
+    };
+    let timescale = presentation.timescale();
     let mut report = Report {
         params: *params,
         track_index,
-        backend_id,
+        backend_id: h264::capabilities().backend_id.to_string(),
         width,
         height,
         full_range,
-        timescale: ti.timescale,
-        frames: n,
-        first_tick: times.ticks[0],
-        last_tick: times.ticks[n],
+        timescale,
+        frames: presentation.count,
+        shown_ticks: pictures().map(|p| p.end - p.start).sum(),
         luma_threshold: luma_threshold(&params.pixel, full_range),
         min_black_pixels: min_black_pixels(&params.ratio, pixels),
-        segments,
+        segments: scan_runs(pictures(), &params.min_dur, timescale),
         checks: Vec::new(),
     };
 
     // Verification (§7).
-    let total_a: u64 = count_a.iter().sum();
-    let total_b: u64 = count_b.iter().sum();
-    let consistent = segments_consistent(&runs, &black, report.black_frames());
+    let expected = shown.iter().filter(|&&is_shown| is_shown).count();
+    let rerun = rescan_runs(pictures(), &params.min_dur, timescale);
+    let consistent = segments_consistent(&report.segments, pictures(), report.black_frames());
     report.checks = vec![
-        Check { name: "frame_count", expected: n.to_string(), actual: examined.to_string(), ok: examined == n },
+        Check { name: "frame_count", expected: expected.to_string(), actual: examined.to_string(), ok: examined == expected },
         Check {
             name: "black_recount",
-            expected: total_a.to_string(),
-            actual: total_b.to_string(),
-            ok: count_a == count_b && histograms_complete,
+            expected: black_pixels.iter().sum::<u64>().to_string(),
+            actual: histograms.to_string(),
+            ok: counts_agree,
         },
         Check {
             name: "segments_rescan",
-            expected: runs.len().to_string(),
+            expected: report.segments.len().to_string(),
             actual: rerun.len().to_string(),
-            ok: runs == rerun,
+            ok: report.segments.iter().map(|s| (s.start, s.end)).eq(rerun),
         },
         Check {
             name: "segments_consistency",
@@ -1112,15 +635,17 @@ fn detect_with_workers(data: &[u8], params: &Params, workers: usize) -> R<Report
             ok: consistent,
         },
     ];
-    if let Some(failed) = report.checks.iter().find(|c| !c.ok) {
-        return Err(verify_failed("mismatch", &format!("{} check failed", failed.name)));
+    match report.checks.iter().find(|c| !c.ok) {
+        Some(failed) => Err(mismatch(&format!("{} check failed", failed.name))),
+        None => Ok(report),
     }
-    Ok(report)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::decimal::parse_dec;
+    use crate::test_files::*;
 
     // ---------- a small H.264 writer for the fixtures ----------
     //
@@ -1309,146 +834,6 @@ mod tests {
         sample(nal(2, 1, b.rbsp()))
     }
 
-    // ---------- a small MP4 writer ----------
-
-    fn bx(typ: &[u8; 4], content: &[u8]) -> Vec<u8> {
-        let mut v = ((content.len() + 8) as u32).to_be_bytes().to_vec();
-        v.extend_from_slice(typ);
-        v.extend_from_slice(content);
-        v
-    }
-
-    fn be32(v: u32) -> [u8; 4] { v.to_be_bytes() }
-
-    struct Clip {
-        timescale: u32,
-        samples: Vec<Vec<u8>>,
-        deltas: Vec<u32>,
-        ctts: Option<Vec<i32>>,
-        elst_media_time: Option<u32>,
-        sps: Vec<u8>,
-        pps: Vec<u8>,
-        samples_per_chunk: u32,
-        handler: [u8; 4],
-        fourcc: [u8; 4],
-        /// Added to every chunk offset, to point sample data outside the file.
-        offset_shift: u32,
-    }
-
-    impl Clip {
-        /// Pictures at 10 per second, timescale 10.
-        fn new(sps: Vec<u8>, samples: Vec<Vec<u8>>) -> Clip {
-            let n = samples.len();
-            Clip {
-                timescale: 10,
-                samples,
-                deltas: vec![1; n],
-                ctts: None,
-                elst_media_time: None,
-                sps,
-                pps: pps(),
-                samples_per_chunk: 3,
-                handler: *b"vide",
-                fourcc: *b"avc1",
-                offset_shift: 0,
-            }
-        }
-
-        /// The duration fields are not read by black; they wrap like the 32-bit fields they are.
-        fn duration(&self) -> u32 {
-            self.deltas.iter().fold(0u32, |a, d| a.wrapping_add(*d))
-        }
-
-        fn mp4(&self) -> Vec<u8> {
-            let ftyp = bx(b"ftyp", b"isom\x00\x00\x02\x00isomavc1");
-            let mut mdat_content = Vec::new();
-            let mut chunk_offsets: Vec<u32> = Vec::new();
-            for (i, s) in self.samples.iter().enumerate() {
-                if i as u32 % self.samples_per_chunk == 0 {
-                    chunk_offsets.push((ftyp.len() + 8 + mdat_content.len()) as u32 + self.offset_shift);
-                }
-                mdat_content.extend_from_slice(s);
-            }
-            let mdat = bx(b"mdat", &mdat_content);
-
-            let mut avcc = vec![1, self.sps[1], self.sps[2], self.sps[3], 0xFF, 0xE1];
-            avcc.extend_from_slice(&(self.sps.len() as u16).to_be_bytes());
-            avcc.extend_from_slice(&self.sps);
-            avcc.push(1);
-            avcc.extend_from_slice(&(self.pps.len() as u16).to_be_bytes());
-            avcc.extend_from_slice(&self.pps);
-
-            let mut entry = vec![0u8; 78]; // the fields of a visual sample entry
-            entry[7] = 1; // data_reference_index
-            entry.extend_from_slice(&bx(b"avcC", &avcc));
-            let mut stsd = vec![0, 0, 0, 0, 0, 0, 0, 1];
-            stsd.extend_from_slice(&bx(&self.fourcc, &entry));
-
-            let mut stts = vec![0, 0, 0, 0];
-            stts.extend_from_slice(&be32(self.deltas.len() as u32));
-            for d in &self.deltas {
-                stts.extend_from_slice(&be32(1));
-                stts.extend_from_slice(&be32(*d));
-            }
-
-            let mut stsc = vec![0, 0, 0, 0, 0, 0, 0, 1];
-            stsc.extend_from_slice(&be32(1));
-            stsc.extend_from_slice(&be32(self.samples_per_chunk));
-            stsc.extend_from_slice(&be32(1));
-
-            let mut stsz = vec![0, 0, 0, 0, 0, 0, 0, 0];
-            stsz.extend_from_slice(&be32(self.samples.len() as u32));
-            for s in &self.samples { stsz.extend_from_slice(&be32(s.len() as u32)); }
-
-            let mut stco = vec![0, 0, 0, 0];
-            stco.extend_from_slice(&be32(chunk_offsets.len() as u32));
-            for o in &chunk_offsets { stco.extend_from_slice(&be32(*o)); }
-
-            let mut stbl = bx(b"stsd", &stsd);
-            stbl.extend_from_slice(&bx(b"stts", &stts));
-            if let Some(offsets) = &self.ctts {
-                let mut ctts = vec![1, 0, 0, 0];
-                ctts.extend_from_slice(&be32(offsets.len() as u32));
-                for o in offsets {
-                    ctts.extend_from_slice(&be32(1));
-                    ctts.extend_from_slice(&o.to_be_bytes());
-                }
-                stbl.extend_from_slice(&bx(b"ctts", &ctts));
-            }
-            stbl.extend_from_slice(&bx(b"stsc", &stsc));
-            stbl.extend_from_slice(&bx(b"stsz", &stsz));
-            stbl.extend_from_slice(&bx(b"stco", &stco));
-
-            let mut mdhd = vec![0u8; 12];
-            mdhd.extend_from_slice(&be32(self.timescale));
-            mdhd.extend_from_slice(&be32(self.duration()));
-            mdhd.extend_from_slice(&[0x55, 0xC4, 0, 0]);
-
-            let mut hdlr = vec![0u8; 8];
-            hdlr.extend_from_slice(&self.handler);
-            hdlr.extend_from_slice(&[0u8; 13]);
-
-            let mut mdia = bx(b"mdhd", &mdhd);
-            mdia.extend_from_slice(&bx(b"hdlr", &hdlr));
-            mdia.extend_from_slice(&bx(b"minf", &bx(b"stbl", &stbl)));
-
-            let mut trak = Vec::new();
-            if let Some(media_time) = self.elst_media_time {
-                let mut elst = vec![0, 0, 0, 0, 0, 0, 0, 1];
-                elst.extend_from_slice(&be32(self.duration()));
-                elst.extend_from_slice(&be32(media_time));
-                elst.extend_from_slice(&[0, 1, 0, 0]);
-                trak.extend_from_slice(&bx(b"edts", &bx(b"elst", &elst)));
-            }
-            trak.extend_from_slice(&bx(b"mdia", &mdia));
-
-            let mut out = ftyp;
-            out.extend_from_slice(&mdat);
-            out.extend_from_slice(&bx(b"moov", &bx(b"trak", &trak)));
-            out
-        }
-    }
-
     // ---------- helpers ----------
 
     const BLACK: u8 = 16;
@@ -1466,13 +851,34 @@ mod tests {
 
     /// 16x16 pictures: each element of `runs` is a luma value and a number of
     /// pictures, coded as one IDR picture followed by skipped P pictures.
-    fn clip_of_runs(runs: &[(u8, usize)]) -> Clip {
+    fn clip_of_runs(runs: &[(u8, usize)]) -> TestTrack {
         let mut samples = Vec::new();
         for (r, &(v, count)) in runs.iter().enumerate() {
             samples.push(idr(1, 1, (r % 4) as u32, &flat(v)));
             for k in 1..count { samples.push(p_skip(1, 1, k as u32)); }
         }
-        Clip::new(sps(1, 1, false, None), samples)
+        clip(sps(1, 1, false, None), samples)
+    }
+
+    /// A track with these samples at 10 pictures per second and in a timescale
+    /// of 10. Its sync flags are not right, since all of them are set.
+    fn clip(sps: Vec<u8>, units: Vec<Vec<u8>>) -> TestTrack {
+        let stated = |unit: &Vec<u8>| Stated { size: unit.len() as u32, duration: 1, shift: 0, sync: true };
+        let samples = units.iter().map(stated).collect();
+        TestTrack { entries: vec![avc1(&sps, &pps())], timescale: 10, samples, edits: Vec::new(), units, ..video(0) }
+    }
+
+    /// A part of an edit list: how long it lasts and where it begins in the
+    /// media (-1: nowhere), both in tenths of a second.
+    fn edit(length: u32, media: i32) -> (u32, i32, u32) {
+        (length * 4800, media, NORMAL)
+    }
+
+    /// `clip` with other samples: a change for each number.
+    fn with_samples(clip: &TestTrack, change: impl Fn(usize, &mut Stated)) -> TestTrack {
+        let mut clip = clip.clone();
+        clip.samples.iter_mut().enumerate().for_each(|(i, s)| change(i, s));
+        clip
     }
 
     /// The default parameters, with the named ones replaced.
@@ -1490,18 +896,30 @@ mod tests {
         p
     }
 
-    fn report_of(clip: &Clip, changes: &[(&str, &str)]) -> Report {
-        match detect(&clip.mp4(), &params_of(changes)) {
+    fn detect_in(data: &[u8], changes: &[(&str, &str)], workers: usize) -> R<Report> {
+        detect_with_workers(Input::open(TestFile::new(data).path())?, &params_of(changes), workers)
+    }
+
+    fn report_in(data: &[u8], changes: &[(&str, &str)]) -> Report {
+        match detect_in(data, changes, 4) {
             Ok(r) => r,
             Err(e) => panic!("expected a report, got {} / {}: {}", e.category, e.code, e.message),
         }
     }
 
-    fn error_of(data: &[u8], changes: &[(&str, &str)]) -> (String, String) {
-        match detect(data, &params_of(changes)) {
+    fn report_of(clip: &TestTrack, changes: &[(&str, &str)]) -> Report {
+        report_in(&progressive(&[clip.clone()]), changes)
+    }
+
+    fn error_in(data: &[u8], changes: &[(&str, &str)]) -> (String, String) {
+        match detect_in(data, changes, 4) {
             Ok(_) => panic!("expected an error, got a report"),
             Err(e) => (e.category, e.code),
         }
+    }
+
+    fn error_of(clip: &TestTrack, changes: &[(&str, &str)]) -> (String, String) {
+        error_in(&progressive(&[clip.clone()]), changes)
     }
 
     fn pair(category: &str, code: &str) -> (String, String) {
@@ -1510,6 +928,11 @@ mod tests {
 
     fn spans(r: &Report) -> Vec<(usize, usize)> {
         r.segments.iter().map(|s| (s.start, s.end)).collect()
+    }
+
+    /// Positions, and ticks.
+    fn placed(r: &Report) -> Vec<(usize, usize, i128, i128)> {
+        r.segments.iter().map(|s| (s.start, s.end, s.start_tick, s.end_tick)).collect()
     }
 
     fn dec(s: &str) -> Dec {
@@ -1522,20 +945,6 @@ mod tests {
     // ---------- parameters ----------
 
     #[test]
-    fn numbers_follow_the_grammar_and_are_written_without_loss() {
-        assert_eq!(dec("0.10").canonical(), "0.1");
-        assert_eq!(dec("2").canonical(), "2.0");
-        assert_eq!(dec("0.98").canonical(), "0.98");
-        assert_eq!(dec("007.50").canonical(), "7.5");
-        assert_eq!(dec("0.000").canonical(), "0.0");
-        assert_eq!(dec("123456789012.000000000000000001").canonical(), "123456789012.000000000000000001");
-        assert!(dec("-0.5").neg);
-        for bad in ["", "-", ".", "1.", ".5", "1e3", "+1", "1,5", "1.5x", " 1", "1234567890123", "0.1234567890123456789"] {
-            assert!(parse_dec(bad).is_none(), "accepted {:?}", bad);
-        }
-    }
-
-    #[test]
     fn out_of_range_values_are_invalid_range() {
         for bad in [("pixel", "-0.1"), ("pixel", "1.000000000000000001"), ("ratio", "-1"), ("ratio", "1.5"), ("min_dur", "-2")] {
             match params_of(&[bad]).validate() {
@@ -1543,7 +952,7 @@ mod tests {
                 Ok(()) => panic!("accepted {:?}", bad),
             }
             // A caller that skips `validate` gets the same error, not a report.
-            assert_eq!(error_of(&clip_of_runs(&[(BLACK, 2)]).mp4(), &[bad]), pair("invalid_argument", "invalid_range"));
+            assert_eq!(error_of(&clip_of_runs(&[(BLACK, 2)]), &[bad]), pair("invalid_argument", "invalid_range"));
         }
         for good in [("pixel", "1.000"), ("ratio", "1"), ("ratio", "0"), ("min_dur", "0")] {
             assert!(params_of(&[good]).validate().is_ok(), "rejected {:?}", good);
@@ -1618,11 +1027,11 @@ mod tests {
     // ---------- worker threads ----------
 
     #[test]
-    fn jobs_side_by_side_give_their_results_by_index() {
+    fn jobs_side_by_side_give_their_results_in_order() {
         for workers in [0usize, 1, 2, 3, 8, 100] {
             for n in [0usize, 1, 2, 37] {
-                let results = run_side_by_side(n, workers, |i| i * i, |_| false);
-                let expected: Vec<Option<usize>> = (0..n).map(|i| Some(i * i)).collect();
+                let results = run_side_by_side(0..n, workers, |i| i * i, |_| false);
+                let expected: Vec<usize> = (0..n).map(|i| i * i).collect();
                 assert_eq!(results, expected, "workers {} n {}", workers, n);
             }
         }
@@ -1633,22 +1042,44 @@ mod tests {
         for workers in [1usize, 2, 3, 8] {
             for _ in 0..50 {
                 // Jobs 11 and 23 end the work. 11 comes first in order.
-                let results = run_side_by_side(40, workers, |i| i, |&i| i == 11 || i == 23);
-                for i in 0..=11 {
-                    assert_eq!(results[i], Some(i), "workers {} job {}", workers, i);
-                }
-                for (i, r) in results.iter().enumerate() {
-                    assert!(r.is_none() || *r == Some(i));
-                }
+                let results = run_side_by_side(0..40, workers, |i| i, |&i| i == 11 || i == 23);
+                assert!(results.len() > 11 && results.iter().copied().eq(0..results.len()), "workers {}", workers);
+                assert!(workers > 1 || results.len() == 12);
             }
         }
+    }
+
+    // ---------- segments ----------
+
+    /// Pictures that follow one another, each until the next tick. One pixel of
+    /// the picture j is black for each j.
+    fn positions(black: &[bool], ticks: &[i128]) -> Vec<(bool, i128, i128)> {
+        black.iter().zip(ticks.windows(2)).map(|(&is_black, t)| (is_black, t[0], t[1])).collect()
+    }
+
+    fn listed(pictures: &[(bool, i128, i128)]) -> impl Iterator<Item = Position> + '_ {
+        let position = |(j, &(is_black, start, end))| Position { is_black, count: j as u64, start, end };
+        pictures.iter().enumerate().map(position)
+    }
+
+    /// The segments by both scans, which have to agree.
+    fn segments(pictures: &[(bool, i128, i128)], d: &str, timescale: i128) -> Vec<(usize, usize)> {
+        let found = scan_runs(listed(pictures), &dec(d), timescale);
+        let spans: Vec<(usize, usize)> = found.iter().map(|s| (s.start, s.end)).collect();
+        assert_eq!(rescan_runs(listed(pictures), &dec(d), timescale), spans, "d = {}", d);
+        for s in &found {
+            let ticks = (pictures[s.start].1, pictures[s.end - 1].2);
+            assert_eq!((s.start_tick, s.end_tick, s.min_black), (ticks.0, ticks.1, s.start as u64));
+        }
+        let sum = spans.iter().map(|s| (s.1 - s.0) as u64).sum();
+        assert!(segments_consistent(&found, listed(pictures), sum));
+        spans
     }
 
     #[test]
     fn a_run_is_reported_from_exactly_the_minimum_duration() {
         // 10 ticks per second; pictures 1 and 2 are black: 20 ticks, 2 seconds.
-        let ticks = [0i64, 10, 20, 30, 40];
-        let black = [false, true, true, false];
+        let pictures = positions(&[false, true, true, false], &[0, 10, 20, 30, 40]);
         for (d, expected) in [
             ("2.0", vec![(1usize, 3usize)]),
             ("2", vec![(1, 3)]),
@@ -1658,110 +1089,66 @@ mod tests {
             ("0", vec![(1, 3)]),
             ("999999999999", vec![]),
         ] {
-            assert_eq!(scan_runs(&black, &ticks, &dec(d), 10), expected, "first scan, d = {}", d);
-            assert_eq!(rescan_runs(&black, &ticks, &dec(d), 10), expected, "second scan, d = {}", d);
+            assert_eq!(segments(&pictures, d, 10), expected, "d = {}", d);
+        }
+        // The same time in the finest unit that can occur, and one tick less.
+        let (rate, half) = (1i128 << 62, 1i128 << 61);
+        for (end, d, expected) in [
+            (2 * rate + half, "2.5", true),
+            (2 * rate + half - 1, "2.5", false),
+            (2 * rate + half - 1, "2.499999999999999999", true),
+            // The longest time that a file can state.
+            (rate << 40, "999999999999.999999999999999999", true),
+        ] {
+            assert_eq!(!segments(&[(true, 0, end)], d, rate).is_empty(), expected, "d = {}", d);
         }
     }
 
     #[test]
     fn runs_are_split_by_other_pictures_and_may_reach_either_end() {
-        // Ticks may be negative and unevenly spaced; the last run ends at t_N.
-        let ticks = [-5i64, 0, 5, 10, 40, 45, 60];
-        let black = [true, false, true, true, false, true];
-        let all = vec![(0usize, 1usize), (2, 4), (5, 6)];
-        assert_eq!(scan_runs(&black, &ticks, &dec("0"), 10), all);
-        assert_eq!(rescan_runs(&black, &ticks, &dec("0"), 10), all);
+        // Unevenly spaced ticks; the last run ends with the last picture.
+        let pictures = positions(&[true, false, true, true, false, true], &[0, 5, 10, 15, 45, 50, 65]);
+        assert_eq!(segments(&pictures, "0", 10), [(0, 1), (2, 4), (5, 6)]);
         // 0.5 s, 3.5 s and 1.5 s long.
-        let long = vec![(2usize, 4usize), (5, 6)];
-        assert_eq!(scan_runs(&black, &ticks, &dec("1.5"), 10), long);
-        assert_eq!(rescan_runs(&black, &ticks, &dec("1.5"), 10), long);
-        // The largest timescale and the longest duration do not overflow.
-        let d = dec("999999999999.999999999999999999");
-        assert_eq!(scan_runs(&black, &ticks, &d, u32::MAX), vec![]);
-        assert_eq!(rescan_runs(&black, &ticks, &d, u32::MAX), vec![]);
+        assert_eq!(segments(&pictures, "1.5", 10), [(2, 4), (5, 6)]);
+        assert_eq!(segments(&pictures, "1.500001", 10), [(2, 4)]);
         // No picture at all is black.
-        assert_eq!(scan_runs(&[false, false], &[0, 1, 2], &dec("0"), 10), vec![]);
-        assert_eq!(rescan_runs(&[false, false], &[0, 1, 2], &dec("0"), 10), vec![]);
+        assert_eq!(segments(&positions(&[false, false], &[0, 1, 2]), "0", 10), []);
+    }
+
+    #[test]
+    fn a_pause_splits_a_run() {
+        // Black from 0 to 20 and from 25 to 45, and from 45 on again.
+        let pictures = [(true, 0, 10), (true, 10, 20), (true, 25, 35), (true, 35, 45), (true, 45, 50)];
+        assert_eq!(segments(&pictures, "2", 10), [(0, 2), (2, 5)]);
+        assert_eq!(segments(&pictures, "2.1", 10), [(2, 5)]);
+        // Both sides of the pause together would be long enough.
+        assert_eq!(segments(&pictures[..4], "2.1", 10), []);
     }
 
     #[test]
     fn inconsistent_segments_are_recognized() {
-        let black = [true, true, false, true];
-        assert!(segments_consistent(&[(0, 2), (3, 4)], &black, 3));
-        assert!(segments_consistent(&[(0, 2)], &black, 2)); // a short run was not reported
-        assert!(!segments_consistent(&[(0, 2), (3, 4)], &black, 2)); // sum of lengths
-        assert!(!segments_consistent(&[(0, 1)], &black, 1)); // bounded by a black picture
-        assert!(!segments_consistent(&[(1, 3)], &black, 2)); // holds a non-black picture
-        assert!(!segments_consistent(&[(3, 4), (0, 2)], &black, 3)); // order
-        assert!(!segments_consistent(&[(3, 5)], &black, 2)); // beyond the track
-        assert!(!segments_consistent(&[(2, 2)], &black, 0)); // empty
-    }
-
-    // ---------- container ----------
-
-    #[test]
-    fn idr_nal_units_are_found_by_walking_the_lengths() {
-        let aud_then_idr = [0, 0, 0, 2, 0x09, 0xF0, 0, 0, 0, 2, 0x65, 0x88];
-        assert!(contains_idr_nal(&aud_then_idr, 4));
-        assert!(!contains_idr_nal(&[0, 0, 0, 2, 0x41, 0x9A], 4));
-        assert!(contains_idr_nal(&[0, 2, 0x25, 0x88], 2)); // the type is the low 5 bits
-        assert!(contains_idr_nal(&[2, 0x65, 0x88], 1));
-        // The walk stops at a length of 0, at an overrun and at the end.
-        assert!(!contains_idr_nal(&[0, 0, 0, 0, 0, 0, 0, 2, 0x65, 0x88], 4));
-        assert!(!contains_idr_nal(&[0, 0, 0, 9, 0x65, 0x88], 4));
-        assert!(!contains_idr_nal(&[0, 0, 0], 4));
-        assert!(!contains_idr_nal(&[], 4));
-    }
-
-    fn track_of(stsc: &[(u32, u32, u32)], sizes: SampleSizes, chunk_offsets: &[u64]) -> TrackInfo {
-        let mut ti = TrackInfo::bare("video", 10, 0, true);
-        ti.stsc = stsc.iter().map(|&(f, s, d)| StscEntry { first_chunk: f, samples_per_chunk: s, sdi: d }).collect();
-        ti.sizes = sizes;
-        ti.chunk_offsets = chunk_offsets.to_vec();
-        ti
-    }
-
-    fn locations(ti: &TrackInfo, file_len: u64) -> Vec<(u64, u32, u32)> {
-        match locate_all(ti, file_len) {
-            Ok(v) => v.iter().map(|l| (l.offset, l.size, l.sdi)).collect(),
-            Err(e) => panic!("expected locations, got {} / {}", e.category, e.code),
-        }
-    }
-
-    fn location_error(ti: &TrackInfo, file_len: u64) -> (String, String) {
-        match locate_all(ti, file_len) {
-            Ok(_) => panic!("expected an error"),
-            Err(e) => (e.category, e.code),
-        }
-    }
-
-    #[test]
-    fn samples_are_located_by_walking_the_chunks() {
-        // Chunks 1 and 2 hold 2 samples, chunk 3 onward holds 1 with description 2.
-        let ti = track_of(&[(1, 2, 1), (3, 1, 2)], SampleSizes::Table(vec![10, 20, 30, 40, 50, 60]), &[100, 200, 300, 400]);
-        assert_eq!(locations(&ti, 1000), vec![
-            (100, 10, 1), (110, 20, 1), (200, 30, 1), (230, 40, 1), (300, 50, 2), (400, 60, 2),
-        ]);
-        // The entry that applies is the last one in table order whose first_chunk is not beyond the chunk.
-        let ti = track_of(&[(2, 1, 1), (1, 2, 2)], SampleSizes::Uniform { size: 5, count: 4 }, &[0, 50]);
-        assert_eq!(locations(&ti, 1000), vec![(0, 5, 2), (5, 5, 2), (50, 5, 2), (55, 5, 2)]);
-        // Without an entry for the first chunks, they hold 1 sample each with description 1.
-        let ti = track_of(&[(2, 2, 3)], SampleSizes::Uniform { size: 5, count: 3 }, &[0, 50]);
-        assert_eq!(locations(&ti, 1000), vec![(0, 5, 1), (50, 5, 3), (55, 5, 3)]);
-    }
-
-    #[test]
-    fn samples_outside_the_chunks_or_the_file_are_truncated() {
-        let ti = track_of(&[(1, 2, 1)], SampleSizes::Uniform { size: 5, count: 5 }, &[0, 50]);
-        assert_eq!(location_error(&ti, 1000), pair("corrupt_file", "truncated"));
-        let ti = track_of(&[(1, 2, 1)], SampleSizes::Uniform { size: 5, count: 4 }, &[0, 995]);
-        assert_eq!(location_error(&ti, 1000), pair("corrupt_file", "truncated"));
-        let ti = track_of(&[(1, 1, 1)], SampleSizes::Uniform { size: 5, count: 1 }, &[u64::MAX - 2]);
-        assert_eq!(location_error(&ti, 1000), pair("corrupt_file", "truncated"));
-        // A table that declares far more samples than the file holds fails
-        // at the first sample beyond the file, without walking the rest.
-        let ti = track_of(&[(1, u32::MAX, 1)], SampleSizes::Uniform { size: 1, count: u32::MAX }, &[0]);
-        assert_eq!(location_error(&ti, 1000), pair("corrupt_file", "truncated"));
+        let is_consistent = |spans: &[(usize, usize)], pictures: &[(bool, i128, i128)], sum| {
+            let segment = |&(start, end)| Segment { start, end, start_tick: 0, end_tick: 0, min_black: 0 };
+            segments_consistent(&spans.iter().map(segment).collect::<Vec<_>>(), listed(pictures), sum)
+        };
+        let pictures = positions(&[true, true, false, true], &[0, 1, 2, 3, 4]);
+        assert!(is_consistent(&[(0, 2), (3, 4)], &pictures, 3));
+        assert!(is_consistent(&[(0, 2)], &pictures, 2)); // a short run was not reported
+        assert!(is_consistent(&[], &pictures, 0));
+        assert!(!is_consistent(&[(0, 2), (3, 4)], &pictures, 2)); // sum of lengths
+        assert!(!is_consistent(&[(0, 1)], &pictures, 1)); // bounded by a black picture
+        assert!(!is_consistent(&[(1, 2)], &pictures, 1)); // the same in front
+        assert!(!is_consistent(&[(0, 1), (1, 2)], &pictures, 2)); // one run in two parts
+        assert!(!is_consistent(&[(0, 3)], &pictures, 3)); // holds a non-black picture
+        assert!(!is_consistent(&[(3, 4), (0, 2)], &pictures, 3)); // order
+        assert!(!is_consistent(&[(0, 2), (0, 2)], &pictures, 4)); // twice
+        assert!(!is_consistent(&[(3, 5)], &pictures, 2)); // beyond the track
+        assert!(!is_consistent(&[(2, 2)], &pictures, 0)); // empty
+        // A pause between the pictures 0 and 1.
+        let pictures = [(true, 0, 1), (true, 2, 3), (false, 3, 4)];
+        assert!(is_consistent(&[(0, 1), (1, 2)], &pictures, 2));
+        assert!(!is_consistent(&[(0, 2)], &pictures, 2));
     }
 
     // ---------- whole files ----------
@@ -1782,6 +1169,7 @@ mod tests {
         assert_eq!(names, ["frame_count", "black_recount", "segments_rescan", "segments_consistency"]);
         // 25 black pictures of 256 samples each.
         assert_eq!((r.checks[1].expected.as_str(), r.checks[1].actual.as_str()), ("6400", "6400"));
+        assert_eq!((r.checks[0].expected.as_str(), r.checks[0].actual.as_str()), ("35", "35"));
     }
 
     #[test]
@@ -1826,7 +1214,7 @@ mod tests {
         // 251 of 256 samples at the luma threshold: black. One sample fewer, or one level brighter: not.
         let pictures = [split(251, 37, 38), split(250, 37, 38), split(251, 38, 39), split(256, 37, 37)];
         let samples: Vec<Vec<u8>> = pictures.iter().enumerate().map(|(i, p)| idr(1, 1, (i % 4) as u32, p)).collect();
-        let clip = Clip::new(sps(1, 1, false, None), samples);
+        let clip = clip(sps(1, 1, false, None), samples);
         let r = report_of(&clip, &[("min_dur", "0")]);
         assert_eq!(spans(&r), vec![(0, 1), (3, 4)]);
         assert_eq!(r.segment_values(&r.segments[0])[8], "0.980469"); // 251 / 256
@@ -1842,11 +1230,11 @@ mod tests {
     fn full_range_video_uses_the_full_range_threshold() {
         let pictures = [flat(25), flat(26), flat(25)];
         let samples: Vec<Vec<u8>> = pictures.iter().enumerate().map(|(i, p)| idr(1, 1, (i % 4) as u32, p)).collect();
-        let r = report_of(&Clip::new(sps(1, 1, true, None), samples.clone()), &[("min_dur", "0")]);
+        let r = report_of(&clip(sps(1, 1, true, None), samples.clone()), &[("min_dur", "0")]);
         assert_eq!((r.range(), r.luma_threshold), ("full", 25));
         assert_eq!(spans(&r), vec![(0, 1), (2, 3)]);
         // The same samples as limited range: 26 is within 37.
-        let r = report_of(&Clip::new(sps(1, 1, false, None), samples), &[("min_dur", "0")]);
+        let r = report_of(&clip(sps(1, 1, false, None), samples), &[("min_dur", "0")]);
         assert_eq!((r.range(), r.luma_threshold), ("limited", 37));
         assert_eq!(spans(&r), vec![(0, 3)]);
     }
@@ -1857,25 +1245,98 @@ mod tests {
         // offsets present them as: black, black, bright, bright.
         let luma = [BLACK, BRIGHT, BLACK, BRIGHT];
         let samples: Vec<Vec<u8>> = luma.iter().enumerate().map(|(i, &v)| idr(1, 1, (i % 4) as u32, &flat(v))).collect();
-        let mut clip = Clip::new(sps(1, 1, false, None), samples);
-        clip.deltas = vec![1, 1, 1, 3];
-        clip.ctts = Some(vec![1, 2, 0, 1]); // presentation times 1, 3, 2, 4
-        clip.elst_media_time = Some(1);
-        let r = report_of(&clip, &[("min_dur", "0")]);
-        assert_eq!(spans(&r), vec![(0, 2)]);
-        assert_eq!((r.first_tick, r.last_tick), (0, 6)); // the last picture lasts 3 ticks
+        let clip = with_samples(&clip(sps(1, 1, false, None), samples), |i, s| {
+            s.shift = [1, 2, 0, 1][i]; // presentation times 1, 3, 2, 4
+            s.duration = [1, 1, 1, 3][i];
+        });
+        let shifted = TestTrack { edits: vec![edit(6, 1)], ..clip.clone() };
+        let r = report_of(&shifted, &[("min_dur", "0")]);
+        assert_eq!((placed(&r), r.shown_ticks), (vec![(0, 2, 0, 2)], 6)); // the last picture lasts 3 ticks
         assert_eq!(r.segment_values(&r.segments[0])[3..8], ["0", "2", "0.000000", "0.200000", "0.200000"].map(String::from));
         assert_eq!(r.black_ratio(), "0.333333");
 
-        // Without the edit list the ticks keep their offset.
-        clip.elst_media_time = None;
+        // Without an edit list the movie shows nothing for the first tick.
         let r = report_of(&clip, &[("min_dur", "0")]);
-        assert_eq!((r.first_tick, r.last_tick), (1, 7));
-        assert_eq!(r.segment_values(&r.segments[0])[3..7], ["1", "3", "0.100000", "0.300000"].map(String::from));
+        assert_eq!((placed(&r), r.shown_ticks), (vec![(0, 2, 1, 3)], 6));
 
         // Without composition offsets the same samples give two runs.
-        clip.ctts = None;
-        assert_eq!(spans(&report_of(&clip, &[("min_dur", "0")])), vec![(0, 1), (2, 3)]);
+        let decoded = with_samples(&clip, |_, s| s.shift = 0);
+        assert_eq!(spans(&report_of(&decoded, &[("min_dur", "0")])), vec![(0, 1), (2, 3)]);
+    }
+
+    #[test]
+    fn pictures_that_the_movie_does_not_show_do_not_count() {
+        // Black, 4 bright, 3 black, 2 bright, 2 black. The movie begins with
+        // the last bright picture of the first run and ends with the first
+        // picture of the second black run.
+        let clip = clip_of_runs(&[(BLACK, 1), (BRIGHT, 4), (BLACK, 3), (BRIGHT, 2), (BLACK, 2)]);
+        let r = report_of(&TestTrack { edits: vec![edit(7, 4)], ..clip.clone() }, &[("min_dur", "0")]);
+        assert_eq!(placed(&r), [(1, 4, 1, 4), (6, 7, 6, 7)]);
+        assert_eq!((r.frames, r.shown_ticks, r.black_ratio()), (7, 7, "0.571429".to_string()));
+        // 4 of the 7 pictures have 256 black pixels.
+        assert_eq!((r.checks[0].expected.as_str(), r.checks[1].expected.as_str()), ("7", "1024"));
+
+        // What the movie never shows is not decoded, except in front of a
+        // picture that it shows. Samples 5 and 10 begin requests.
+        let damaged = |number: usize| {
+            let mut clip = TestTrack { edits: vec![edit(3, 7)], ..clip.clone() };
+            clip.units[number] = vec![0; clip.units[number].len()];
+            detect_in(&progressive(&[clip]), &[("min_dur", "0")], 4).map(|r| placed(&r)).map_err(|e| e.code)
+        };
+        let expected = Ok(vec![(0, 1, 0, 1)]);
+        for number in [0, 1, 4, 10, 11] {
+            assert_eq!(damaged(number), expected, "{}", number);
+        }
+        for number in [6, 7, 9] {
+            assert_eq!(damaged(number), Err("invalid_bitstream".to_string()), "{}", number);
+        }
+        // Behind the sample 5, which is not needed, no request begins any more.
+        assert_eq!(damaged(5), Err("invalid_bitstream".to_string()));
+    }
+
+    #[test]
+    fn times_are_those_of_the_movie() {
+        let clip = clip_of_runs(&[(BLACK, 4), (BRIGHT, 1), (BLACK, 1)]);
+        let of = |edits: Vec<(u32, i32, u32)>| report_of(&TestTrack { edits, ..clip.clone() }, &[("min_dur", "0")]);
+        // Nothing for 0.5 s in front.
+        let r = of(vec![edit(5, -1), edit(6, 0)]);
+        assert_eq!((placed(&r), r.shown_ticks), (vec![(0, 4, 5, 9), (5, 6, 10, 11)], 6));
+        // Two black pictures, a pause, the other two, and the last picture
+        // directly behind them: three segments, and only one bright picture.
+        let r = of(vec![edit(2, 0), edit(3, -1), edit(2, 2), edit(1, 5), edit(1, 4)]);
+        assert_eq!((placed(&r), r.shown_ticks), (vec![(0, 2, 0, 2), (2, 5, 5, 8)], 6));
+        assert_eq!((r.frames, r.black_frames(), r.black_ratio()), (6, 5, "0.833333".to_string()));
+        // Two parts that show the same pictures, which are decoded once.
+        let r = of(vec![edit(5, 0), edit(5, 0)]);
+        assert_eq!((placed(&r), r.frames), (vec![(0, 4, 0, 4), (5, 9, 5, 9)], 10));
+        assert_eq!((r.checks[0].actual.as_str(), r.checks[1].actual.as_str()), ("5", "1024"));
+
+        // The movie begins within a picture: 0.05 s, and in ticks of 1/48000 s
+        // because 0.05 s is not a whole number of units of the timescale.
+        let r = of(vec![(2400, 0, NORMAL), edit(1, 4), edit(1, 5)]);
+        assert_eq!((r.timescale, r.shown_ticks), (48000, 12000));
+        assert_eq!(placed(&r), [(0, 1, 0, 2400), (2, 3, 7200, 12000)]);
+        assert_eq!(r.segment_values(&r.segments[0])[3..8], ["0", "2400", "0.000000", "0.050000", "0.050000"].map(String::from));
+        // It ends within one.
+        let r = of(vec![(2 * 4800 + 2400, 0, NORMAL)]);
+        assert_eq!((r.timescale, r.shown_ticks, placed(&r)), (48000, 12000, vec![(0, 3, 0, 12000)]));
+    }
+
+    #[test]
+    fn the_report_of_a_fragmented_file_is_the_same() {
+        let clip = clip_of_runs(&[(BRIGHT, 2), (BLACK, 3), (BRIGHT, 1)]);
+        let rows: Vec<u32> = clip.samples.iter().flat_map(|s| [s.duration, s.size]).collect();
+        let traf = |size: u32| {
+            let run = [words(&[6, size + 8]), words(&rows)].concat();
+            let tfhd = full(b"tfhd", 0, 0x02_0000, &words(&[1]));
+            let tfdt = full(b"tfdt", 0, 0, &words(&[0]));
+            vec![boxed(b"traf", &[tfhd, tfdt, full(b"trun", 0, 0x301, &run)].concat())]
+        };
+        let mdat = boxed(b"mdat", &clip.data());
+        let file = [initialization(&[clip.clone()], &[[1, 0, 0, 0]]), moof(traf), mdat].concat();
+        let report = report_in(&file, &[("min_dur", "0")]);
+        assert_eq!(spans(&report), [(2, 5)]);
+        assert_eq!(report, report_of(&clip, &[("min_dur", "0")]));
     }
 
     #[test]
@@ -1886,7 +1347,7 @@ mod tests {
         for y in 0..10 {
             for x in 0..20 { luma[y * 32 + x] = BLACK; }
         }
-        let clip = Clip::new(sps(2, 1, false, Some((6, 3))), vec![idr(2, 1, 0, &luma), p_skip(2, 1, 1)]);
+        let clip = clip(sps(2, 1, false, Some((6, 3))), vec![idr(2, 1, 0, &luma), p_skip(2, 1, 1)]);
         let r = report_of(&clip, &[("min_dur", "0")]);
         assert_eq!((r.width, r.height, r.min_black_pixels), (20, 10, 196));
         assert_eq!(spans(&r), vec![(0, 2)]);
@@ -1895,33 +1356,19 @@ mod tests {
     }
 
     #[test]
-    fn the_report_is_the_same_on_every_run() {
-        let data = clip_of_runs(&[(BRIGHT, 2), (BLACK, 3), (BRIGHT, 1)]).mp4();
-        let params = params_of(&[("min_dur", "0")]);
-        let first = detect(&data, &params).ok();
-        let second = detect(&data, &params).ok();
-        assert!(first.is_some());
-        assert_eq!(first, second);
-    }
-
-    #[test]
     fn the_report_does_not_depend_on_the_number_of_worker_threads() {
         // Seven requests, then one request of seven pictures.
         let several = clip_of_runs(&[(BRIGHT, 2), (BLACK, 3), (BRIGHT, 1), (BLACK, 1), (BLACK, 4), (BRIGHT, 2), (BLACK, 2)]);
         let mut single = vec![idr(1, 1, 0, &flat(BLACK))];
         for k in 1..7 { single.push(p_skip(1, 1, k)); }
-        let single = Clip::new(sps(1, 1, false, None), single);
-        for (clip, expected) in [(&several, vec![(2, 5), (6, 11), (13, 15)]), (&single, vec![(0, 7)])] {
-            let data = clip.mp4();
-            let params = params_of(&[("min_dur", "0")]);
-            let serial = match detect_with_workers(&data, &params, 1) {
-                Ok(r) => r,
-                Err(e) => panic!("expected a report, got {} / {}: {}", e.category, e.code, e.message),
-            };
-            assert_eq!(spans(&serial), expected);
+        let single = clip(sps(1, 1, false, None), single);
+        for (clip, expected) in [(several, vec![(2, 5), (6, 11), (13, 15)]), (single, vec![(0, 7)])] {
+            let data = progressive(&[clip]);
+            let with = |workers| detect_in(&data, &[("min_dur", "0")], workers).ok();
+            let serial = with(1);
+            assert_eq!(serial.as_ref().map(spans), Some(expected));
             for workers in [0usize, 2, 3, 4, 8, 64] {
-                let report = detect_with_workers(&data, &params, workers).ok();
-                assert_eq!(report.as_ref(), Some(&serial), "workers {}", workers);
+                assert_eq!(with(workers), serial, "workers {}", workers);
             }
         }
     }
@@ -1929,7 +1376,7 @@ mod tests {
     #[test]
     fn the_first_error_in_sample_order_is_returned_for_any_number_of_worker_threads() {
         fn error(data: &[u8], workers: usize) -> (String, String, String) {
-            match detect_with_workers(data, &params_of(&[]), workers) {
+            match detect_in(data, &[], workers) {
                 Ok(_) => panic!("expected an error, got a report"),
                 Err(e) => (e.category, e.code, e.message),
             }
@@ -1942,9 +1389,10 @@ mod tests {
         let short = idr(1, 1, 2, &flat(BLACK));
         let empty = vec![0u8, 0, 0, 0];
         let samples = vec![good(0), good(1), short.clone(), good(3), good(0), empty.clone(), good(2), good(3)];
-        let both = Clip::new(sps(2, 1, false, None), samples).mp4();
-        let only_first = Clip::new(sps(2, 1, false, None), vec![good(0), good(1), short, good(3)]).mp4();
-        let only_second = Clip::new(sps(2, 1, false, None), vec![good(0), good(1), empty, good(3)]).mp4();
+        let file = |samples| progressive(&[clip(sps(2, 1, false, None), samples)]);
+        let both = file(samples);
+        let only_first = file(vec![good(0), good(1), short, good(3)]);
+        let only_second = file(vec![good(0), good(1), empty, good(3)]);
 
         let first = error(&only_first, 1);
         let second = error(&only_second, 1);
@@ -1959,51 +1407,69 @@ mod tests {
     // ---------- errors ----------
 
     #[test]
-    fn container_errors_keep_their_codes() {
+    fn what_cannot_be_examined_is_refused() {
         let good = clip_of_runs(&[(BLACK, 2)]);
-        assert_eq!(error_of(&bx(b"abcd", &[0u8; 16]), &[]), pair("unsupported_format", "unsupported_format"));
-        assert_eq!(error_of(&bx(b"ftyp", b"isom\x00\x00\x02\x00"), &[]), pair("corrupt_file", "missing_required_box"));
-        assert_eq!(error_of(&[0, 0, 0, 4, b'f', b't', b'y', b'p'], &[]), pair("corrupt_file", "invalid_header"));
-        let data = good.mp4();
-        assert_eq!(error_of(&data[..data.len() - 1], &[]), pair("corrupt_file", "truncated"));
-        assert_eq!(error_of(&data, &[("track", "2")]), pair("invalid_argument", "track_out_of_range"));
-        assert_eq!(error_of(&data, &[("track", "0")]), pair("invalid_argument", "track_out_of_range"));
+        let data = progressive(&[good.clone()]);
+        assert_eq!(error_in(&boxed(b"abcd", &[0u8; 16]), &[]), pair("unsupported_format", "unsupported_format"));
+        assert_eq!(error_in(&ftyp(), &[]), pair("corrupt_file", "missing_required_box"));
+        assert_eq!(error_in(&data[..data.len() - 1], &[]), pair("corrupt_file", "truncated"));
+        assert_eq!(error_in(&data, &[("track", "2")]), pair("invalid_argument", "track_out_of_range"));
+        assert_eq!(error_in(&data, &[("track", "0")]), pair("invalid_argument", "track_out_of_range"));
+        assert_eq!(error_of(&sound(2), &[]), pair("unsupported_format", "no_video_track"));
+        assert_eq!(error_of(&clip(sps(1, 1, false, None), Vec::new()), &[]), pair("unsupported_format", "no_samples"));
 
-        let mut clip = clip_of_runs(&[(BLACK, 2)]);
-        clip.handler = *b"soun";
-        assert_eq!(error_of(&clip.mp4(), &[]), pair("unsupported_format", "no_video_track"));
+        let with_edits = |edits| error_of(&TestTrack { edits, ..good.clone() }, &[]);
+        assert_eq!(with_edits(vec![edit(5, -1)]), pair("unsupported_format", "no_samples"));
+        assert_eq!(with_edits(vec![(9600, 0, 2 * NORMAL)]), pair("unsupported_format", "unsupported_edit_list"));
+        // 1,000 pictures, 17,000 times.
+        let endless = TestTrack { edits: vec![(1000 * 1600, 1024, NORMAL); 17_000], ..video(1000) };
+        assert_eq!(error_of(&endless, &[]), pair("unsupported_format", "unsupported_edit_list"));
 
-        let mut clip = clip_of_runs(&[(BLACK, 2)]);
-        clip.fourcc = *b"hvc1";
-        assert_eq!(error_of(&clip.mp4(), &[]), pair("unsupported_format", "unsupported_codec"));
+        // A second sample entry, also if the movie does not show its sample.
+        let entries = vec![good.entries[0].clone(); 2];
+        let two = TestTrack { entries, second_from: 1, edits: vec![edit(1, 0)], ..good.clone() };
+        assert_eq!(error_of(&two, &[]), pair("unsupported_format", "unsupported_format"));
+        let mut hevc = good.clone();
+        hevc.entries[0][4..8].copy_from_slice(b"hvc1");
+        assert_eq!(error_of(&hevc, &[]), pair("unsupported_format", "unsupported_codec"));
+    }
 
-        let mut clip = clip_of_runs(&[(BLACK, 2)]);
-        clip.timescale = 0;
-        assert_eq!(error_of(&clip.mp4(), &[]), pair("corrupt_file", "invalid_header"));
-
-        let mut clip = clip_of_runs(&[(BLACK, 2)]);
-        clip.offset_shift = 1_000_000;
-        assert_eq!(error_of(&clip.mp4(), &[]), pair("corrupt_file", "truncated"));
-
-        let mut clip = clip_of_runs(&[(BLACK, 2)]);
-        clip.samples.clear();
-        clip.deltas.clear();
-        assert_eq!(error_of(&clip.mp4(), &[]), pair("corrupt_file", "no_keyframe"));
-
-        let mut clip = clip_of_runs(&[(BLACK, 2)]);
-        clip.deltas = vec![1, u32::MAX];
-        clip.ctts = Some(vec![i32::MAX, i32::MAX]);
-        clip.elst_media_time = Some(0);
-        assert!(detect(&clip.mp4(), &params_of(&[])).is_ok()); // large values that still fit
+    #[test]
+    fn all_pictures_have_the_same_size_and_range() {
+        // The second request brings its own parameter set.
+        let changed = |second: Vec<u8>, picture: Vec<u8>, count: usize| {
+            let first = [idr(1, 1, 0, &flat(BLACK)), p_skip(1, 1, 1)];
+            let second = [sample(second), picture].concat();
+            let units = first.into_iter().chain((0..count).map(|_| second.clone())).collect();
+            detect_in(&progressive(&[clip(sps(1, 1, false, None), units)]), &[("min_dur", "0")], 4)
+        };
+        let codes = |r: R<Report>| r.map(|r| spans(&r)).map_err(|e| (e.category, e.code));
+        assert_eq!(codes(changed(sps(1, 1, false, None), idr(1, 1, 1, &flat(BLACK)), 1)), Ok(vec![(0, 3)]));
+        let refused = Err(pair("unsupported_format", "unsupported_format"));
+        assert_eq!(codes(changed(sps(2, 1, false, None), idr(2, 1, 1, &[BLACK; 512]), 1)), refused);
+        assert_eq!(codes(changed(sps(1, 1, true, None), idr(1, 1, 1, &flat(BLACK)), 3)), refused);
+        // A parameter set may not change in front of a picture that is not IDR.
+        // If one does all the same, the change is found within the request.
+        let within = |second: Vec<u8>| {
+            let units = vec![idr(1, 1, 0, &flat(BLACK)), [sample(second), p_skip(1, 1, 1)].concat(), p_skip(1, 1, 2)];
+            codes(detect_in(&progressive(&[clip(sps(1, 1, false, None), units)]), &[("min_dur", "0")], 4))
+        };
+        assert_eq!(within(sps(1, 1, false, None)), Ok(vec![(0, 3)]));
+        assert_eq!(within(sps(1, 1, true, None)), refused);
+        assert_eq!(within(sps(1, 1, false, Some((2, 0)))), refused);
+        assert_eq!(within(sps(2, 1, false, None)), Err(pair("corrupt_file", "invalid_bitstream")));
     }
 
     #[test]
     fn decoder_errors_are_passed_on_unaltered() {
         // The track starts with a picture that is not IDR.
-        let clip = Clip::new(sps(1, 1, false, None), vec![p_skip(1, 1, 1), idr(1, 1, 0, &flat(BLACK))]);
-        assert_eq!(error_of(&clip.mp4(), &[]), pair("unsupported_format", "non_idr_start_not_supported"));
+        let not_idr = clip(sps(1, 1, false, None), vec![p_skip(1, 1, 1), idr(1, 1, 0, &flat(BLACK))]);
+        assert_eq!(error_of(&not_idr, &[]), pair("unsupported_format", "non_idr_start_not_supported"));
+        // If the movie does not show that picture, it is not needed.
+        let later = TestTrack { edits: vec![edit(1, 1)], ..not_idr };
+        assert_eq!(spans(&report_of(&later, &[("min_dur", "0")])), [(0, 1)]);
         // The second picture carries one macroblock where the parameter set declares two.
-        let clip = Clip::new(sps(2, 1, false, None), vec![idr(2, 1, 0, &vec![BLACK; 512]), idr(1, 1, 1, &flat(BLACK))]);
-        assert_eq!(error_of(&clip.mp4(), &[]), pair("corrupt_file", "invalid_bitstream"));
+        let short = clip(sps(2, 1, false, None), vec![idr(2, 1, 0, &[BLACK; 512]), idr(1, 1, 1, &flat(BLACK))]);
+        assert_eq!(error_of(&short, &[]), pair("corrupt_file", "invalid_bitstream"));
     }
 }

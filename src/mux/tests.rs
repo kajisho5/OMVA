@@ -17,6 +17,7 @@ fn everything(inputs: &[Movie]) -> Plan<'_> {
         to,
         at: 0,
         hold: false,
+        closed: true,
     };
     let tracks = (0..inputs[0].tracks.len()).map(|t| vec![part(t)]).collect();
     Plan { inputs, clock, tracks, whole: true, sound: false, faststart: true, names: Names::Numbered }
@@ -34,6 +35,7 @@ fn joined(inputs: &[Movie]) -> Plan<'_> {
         to: lengths[input],
         at: lengths[..input].iter().sum(),
         hold: inputs[input].tracks[track].kind == "video" && input + 1 < inputs.len(),
+        closed: input + 1 == inputs.len(),
     };
     let tracks = (0..inputs[0].tracks.len()).map(|t| (0..inputs.len()).map(|i| part(i, t)).collect()).collect();
     Plan { inputs, clock, tracks, whole: false, sound: false, faststart: true, names: Names::Indexed }
@@ -93,6 +95,14 @@ fn code(result: R<(Movie, Vec<u8>, Written)>) -> (String, String) {
 /// The positions behind the types of all boxes `typ`.
 fn inside(content: &[u8], typ: &[u8; 4]) -> Vec<usize> {
     (4..content.len() - 4).filter(|&i| content[i..].starts_with(typ)).map(|i| i + 4).collect()
+}
+
+/// `content` with another number at the position `at`.
+fn changed(content: &[u8], at: usize, difference: i32) -> Vec<u8> {
+    let mut content = content.to_vec();
+    let value = i32::from_be_bytes(content[at..at + 4].try_into().unwrap()).wrapping_add(difference);
+    content[at..at + 4].copy_from_slice(&value.to_be_bytes());
+    content
 }
 
 /// The fragments of a file with one track, `per` samples each.
@@ -167,11 +177,8 @@ fn a_file_written_wrongly_is_rejected() {
         (b"ftyp", 0, 0, 1, &["file_type"]),
     ];
     for (typ, number, at, difference, expected) in cases {
-        let mut bad = good.clone();
-        let at = inside(&bad, typ)[number] + at;
-        let value = i32::from_be_bytes(bad[at..at + 4].try_into().unwrap()).wrapping_add(difference as i32);
-        bad[at..at + 4].copy_from_slice(&value.to_be_bytes());
-        let failed = failed_checks(&plan, &bad, good.len());
+        let at = inside(&good, typ)[number] + at;
+        let failed = failed_checks(&plan, &changed(&good, at, difference as i32), good.len());
         for name in expected {
             assert!(failed.iter().any(|f| f == name), "{} {number} {at}: {failed:?}", String::from_utf8_lossy(typ));
         }
@@ -188,6 +195,15 @@ fn a_file_written_wrongly_is_rejected() {
     // `moov` at the wrong end.
     let behind = Plan { faststart: false, ..everything(&inputs) };
     assert_eq!(failed_checks(&behind, &good, good.len()), ["faststart"]);
+
+    // A last sample that lasts longer is right in a cut, but not in a copy.
+    let mut track = video(8);
+    track.samples[7].duration = 600;
+    let inputs = open(&[&progressive(&[track])]);
+    let plan = everything(&inputs);
+    let (_, good, _) = written(&plan).unwrap();
+    let longer = changed(&good, inside(&good, b"stts")[0] + 20, 1);
+    assert!(failed_checks(&plan, &longer, good.len()).contains(&"track0.sample_table".to_string()));
 }
 
 /// Whatever single byte of a written file is wrong, the verification notices
@@ -333,9 +349,12 @@ fn samples_keep_their_sample_entry() {
 #[test]
 fn another_speed_is_carried_over_or_refused() {
     let track = TestTrack { edits: vec![(4800, 0, NORMAL / 2)], ..sound(10) };
-    let inputs = open(&[&progressive(&[track.clone()])]);
-    let (output, ..) = written(&everything(&inputs)).unwrap();
-    assert_eq!(output.tracks[0].edits, inputs[0].tracks[0].edits);
+    // The media of the second one ends before the edit does.
+    for track in [track.clone(), TestTrack { edits: vec![(48000, 0, NORMAL / 2)], ..video(8) }] {
+        let inputs = open(&[&progressive(&[track])]);
+        let (output, ..) = written(&everything(&inputs)).unwrap();
+        assert_eq!(output.tracks[0].edits, inputs[0].tracks[0].edits);
+    }
     let (error, message) = code(written(&joined(&open(&[&progressive(&[track.clone()]), &progressive(&[sound(10)])]))));
     assert_eq!((error.as_str(), message.contains("another speed")), ("unsupported_edit_list", true));
     let fragments = open(&[&fragmented(&track, 3)]);
@@ -357,7 +376,7 @@ fn a_range_is_played_from_its_start() {
     let inputs = open(&[&progressive(&[video(12), sound(20)])]);
     let clock = Clock::new(inputs[0].timescales());
     let (from, to) = (clock.ticks(4 * 512, 15360), clock.ticks(8 * 512, 15360));
-    let part = |track, samples| vec![Part { input: 0, track, samples, from, to, at: 0, hold: false }];
+    let part = |track, samples| vec![Part { input: 0, track, samples, from, to, at: 0, hold: false, closed: true }];
     // 6400 to 12800 units of the sound: frames 6 to 12, and one in front.
     let tracks = vec![part(0, 4..8), part(1, 5..13)];
     let plan = Plan { clock, tracks, whole: false, names: Names::Indexed, ..everything(&inputs) };
@@ -383,7 +402,7 @@ fn a_piece_that_is_shorter_than_a_unit_can_be_missing() {
     let inputs = open(&[&progressive(&[late, fine])]);
     let clock = Clock::new(inputs[0].timescales());
     let to = clock.ticks(4800, 48000) + 1;
-    let part = |track, samples| vec![Part { input: 0, track, samples, from: 0, to, at: 0, hold: false }];
+    let part = |track, samples| vec![Part { input: 0, track, samples, from: 0, to, at: 0, hold: false, closed: true }];
     let tracks = vec![part(0, 0..1), part(1, 0..4)];
     let plan = Plan { clock, tracks, whole: false, names: Names::Indexed, ..everything(&inputs) };
     assert!(shown(&written(&plan).unwrap().0, 0, 48000).is_empty());
@@ -394,9 +413,68 @@ fn a_piece_that_is_shorter_than_a_unit_can_be_missing() {
     let inputs = open(&[&progressive(&[coarse])]);
     let clock = Clock::new(inputs[0].timescales());
     let to = clock.ticks(9000, 48000);
-    let tracks = vec![vec![Part { input: 0, track: 0, samples: 0..1, from: 0, to, at: 0, hold: false }]];
+    let tracks = vec![vec![Part { input: 0, track: 0, samples: 0..1, from: 0, to, at: 0, hold: false, closed: true }]];
     let plan = Plan { clock, tracks, whole: false, names: Names::Indexed, ..everything(&inputs) };
     assert_eq!(shown(&written(&plan).unwrap().0, 0, 48000), [(0, 0, 9000)]);
+}
+
+/// The edges of a piece are rounded. That must not hide that other samples are
+/// played, even if each of them is shorter than what rounding can explain.
+#[test]
+fn short_samples_are_not_taken_for_a_rounded_edge() {
+    let short = Stated { size: 2, duration: 1, shift: 0, sync: true };
+    let single = TestTrack { samples: vec![short; 4000], ..sound(0) };
+    let other = |timescale| TestTrack { timescale, ..sound(4) };
+    // In the first file, only the start within the media is rounded, by less
+    // than a sample. In the second one the length is rounded as well.
+    for (tracks, more) in [(vec![other(u32::MAX)], 0), (vec![other(47999), other(47993)], 1)] {
+        let inputs = open(&[&progressive(&[vec![single.clone()], tracks].concat())]);
+        let clock = Clock::new(inputs[0].timescales());
+        let (from, to) = (clock.ticks(500, 48000) + 1, clock.ticks(3500, 48000) + 1 + more);
+        let part = |track, samples| vec![Part { input: 0, track, samples, from, to, at: 0, hold: false, closed: true }];
+        let tracks = (0..inputs[0].tracks.len()).map(|t| part(t, if t == 0 { 500..3501 } else { 0..4 })).collect();
+        let plan = Plan { clock, tracks, whole: false, names: Names::Indexed, ..everything(&inputs) };
+        let (output, good, _) = written(&plan).unwrap();
+        assert!(output.timescale == 48000 && failed_checks(&plan, &good, good.len()).is_empty());
+        // The length and the start of what the only edit plays.
+        let edit = inside(&good, b"elst")[0] + 8;
+        for (at, difference) in [(edit, -10), (edit, -1500), (edit + 4, 5), (edit + 4, 1500)] {
+            let failed = failed_checks(&plan, &changed(&good, at, difference), good.len());
+            assert!(failed.contains(&"stream[0].presentation".to_string()), "{more} {difference}: {failed:?}");
+        }
+    }
+}
+
+/// Some players show a picture without a duration that appears when the last
+/// edit ends, others do not. So an output must not contain one.
+#[test]
+fn a_last_picture_is_shown_by_all_players_or_by_none() {
+    // The timescale of the pictures, whether the last one is shown, and what is
+    // wrong: the length of the edit, or in the second entry the duration that
+    // the picture has got.
+    let cases = [
+        (15360, true, b"elst", 8, -1),
+        (15360, false, b"elst", 8, 1),
+        (15360, false, b"stts", 20, -1),
+        // It does not appear at a unit of the movie timescale.
+        (15361, true, b"elst", 8, -2),
+    ];
+    // No timescale states the ends of these tracks exactly.
+    let others = [47999, 47993].map(|timescale| TestTrack { timescale, ..sound(4) });
+    for (timescale, closed, typ, at, difference) in cases {
+        let mut track = TestTrack { timescale, ..video(4) };
+        track.samples[3].duration = 0;
+        let inputs = open(&[&progressive(&[&[track][..], &others].concat())]);
+        let mut tracks = joined(&inputs).tracks;
+        tracks[0][0].closed = closed;
+        let plan = Plan { tracks, ..joined(&inputs) };
+        let (output, good, _) = written(&plan).unwrap();
+        let last = shown(&output, 0, timescale).last().map(|shown| (shown.0, shown.1));
+        assert_eq!(last, Some(if closed { (3, 1536) } else { (1, 1024) }));
+        assert!(failed_checks(&plan, &good, good.len()).is_empty());
+        let failed = failed_checks(&plan, &changed(&good, inside(&good, typ)[0] + at, difference), good.len());
+        assert!(failed.contains(&"stream[0].presentation".to_string()), "{timescale} {closed} {difference}: {failed:?}");
+    }
 }
 
 /// No clock counts these timescales without rounding.

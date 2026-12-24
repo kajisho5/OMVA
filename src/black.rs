@@ -1,52 +1,13 @@
 // black: black frame detection for H.264 video tracks in MP4/MOV.
 // Contract: docs/black-spec.md. Section numbers in comments refer to it.
 
-use omva::measure::black::{detect, parse_dec, Params, Report};
-use omva::R;
+use omva::decimal::parse_dec;
+use omva::input::Input;
+use omva::measure::black::{detect, Params, Report};
+use omva::{csv_escape, json_escape, xml_escape, R};
 
 #[path = "component.rs"]
 mod component;
-
-fn json_escape(s: &str) -> String {
-    let mut out = String::new();
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{8}' => out.push_str("\\b"),
-            '\u{c}' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out
-}
-
-fn xml_escape(s: &str) -> String {
-    let mut out = String::new();
-    for c in s.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&apos;"),
-            c => out.push(c),
-        }
-    }
-    out
-}
-
-fn csv_escape(s: &str) -> String {
-    if s.contains(',') || s.contains('"') || s.contains('\n') {
-        format!("\"{}\"", s.replace('"', "\"\""))
-    } else {
-        s.to_string()
-    }
-}
 
 const FLAGS: &[&str] = &["--format", "--track", "--pixel-threshold", "--picture-ratio", "--min-duration"];
 
@@ -117,7 +78,7 @@ fn to_json(path: &str, r: &Report) -> String {
     s.push_str(&format!(
         "  \"input\": {{ \"path\": \"{}\", \"track_index\": {}, \"codec_name\": \"h264\", \"backend_id\": \"{}\", \"width\": {}, \"height\": {}, \"range\": \"{}\", \"timescale\": {}, \"frames\": {}, \"duration\": {} }},\n",
         json_escape(path), r.track_index, json_escape(&r.backend_id), r.width, r.height,
-        r.range(), r.timescale, r.frames, r.secs(r.span())
+        r.range(), r.timescale, r.frames, r.secs(r.shown_ticks)
     ));
     s.push_str(&format!(
         "  \"parameters\": {{ \"pixel_threshold\": {}, \"luma_threshold\": {}, \"picture_ratio\": {}, \"min_black_pixels\": {}, \"min_duration\": {} }},\n",
@@ -162,7 +123,7 @@ fn to_xml(path: &str, r: &Report) -> String {
     s.push_str(&format!(
         "  <input path=\"{}\" track_index=\"{}\" codec_name=\"h264\" backend_id=\"{}\" width=\"{}\" height=\"{}\" range=\"{}\" timescale=\"{}\" frames=\"{}\" duration=\"{}\"/>\n",
         xml_escape(path), r.track_index, xml_escape(&r.backend_id), r.width, r.height,
-        r.range(), r.timescale, r.frames, r.secs(r.span())
+        r.range(), r.timescale, r.frames, r.secs(r.shown_ticks)
     ));
     s.push_str(&format!(
         "  <parameters pixel_threshold=\"{}\" luma_threshold=\"{}\" picture_ratio=\"{}\" min_black_pixels=\"{}\" min_duration=\"{}\"/>\n",
@@ -202,7 +163,7 @@ fn to_csv(path: &str, r: &Report) -> String {
     lines.push(format!(
         "input,{},{},h264,{},{},{},{},{},{},{}",
         csv_escape(path), r.track_index, csv_escape(&r.backend_id), r.width, r.height,
-        r.range(), r.timescale, r.frames, r.secs(r.span())
+        r.range(), r.timescale, r.frames, r.secs(r.shown_ticks)
     ));
     lines.push(format!(
         "parameters,{},{},{},{},{}",
@@ -229,8 +190,7 @@ fn to_csv(path: &str, r: &Report) -> String {
 
 fn run(args: &Args) -> R<String> {
     args.params.validate()?;
-    let data = omva::input::read_file(&args.input)?;
-    let report = detect(&data, &args.params)?;
+    let report = detect(Input::open(&args.input)?, &args.params)?;
     Ok(match args.format.as_str() {
         "xml" => to_xml(&args.input, &report),
         "csv" => to_csv(&args.input, &report),
@@ -280,8 +240,7 @@ mod tests {
             full_range: false,
             timescale: 10,
             frames: 2,
-            first_tick: 0,
-            last_tick: 2,
+            shown_ticks: 2,
             luma_threshold: 37,
             min_black_pixels: 251,
             segments: vec![Segment { start: 0, end: 2, start_tick: 0, end_tick: 2, min_black: 256 }],

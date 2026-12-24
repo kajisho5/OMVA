@@ -7,6 +7,7 @@
 //! probe reads. The definitions are those of the component specifications.
 
 pub mod black;
+pub mod keyframes;
 pub mod loudness;
 pub mod silence;
 pub mod wav;

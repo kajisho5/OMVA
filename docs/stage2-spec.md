@@ -58,6 +58,7 @@ Before anything is written, this component reads the input by the rules of movie
 | Presence of Samples | At least one track has a sample (an initialization segment has none) | `unsupported_format / no_samples` |
 | Storability | The file is not encrypted, and each codec is in a combination that can be stored in MP4 (§4.1) | `unsupported_format / unsupported_combination` (newly added) |
 | Playback Speed | If the input is fragmented, no track plays a part at another speed (movie-model-spec.md §5.1) | `unsupported_format / unsupported_edit_list` |
+| Repeated Parts | No edit list repeats the media too often (movie-model-spec.md §4.4) | `unsupported_format / unsupported_edit_list` |
 | Output Destination | The output path differs from the input | `io_error / output_is_input` (newly added) |
 | | The output does not already exist, or `--overwrite` is specified | `io_error / output_exists` (newly added) |
 
@@ -160,7 +161,7 @@ An error can have an additional field `details`, an object: for `unsupported_tra
 | unsupported_format | no_streams | No video or audio track is present |
 | unsupported_format | no_samples | No track has a sample |
 | unsupported_format | external_media_data | The media of a track lies in another file |
-| unsupported_format | unsupported_edit_list | The input is fragmented and plays a part of a track at another speed |
+| unsupported_format | unsupported_edit_list | The input is fragmented and plays a part of a track at another speed, or an edit list repeats the media too often |
 | corrupt_file | truncated | The input is truncated partway through, or the declared range/length exceeds the end of the actual data |
 | corrupt_file | invalid_header | A precondition on the header/structure does not hold |
 | corrupt_file | missing_required_box | A box required by the format (such as moov) is not present |
@@ -208,7 +209,7 @@ Measured with ffmpeg 9.1 (`-map 0 -c copy -movflags +faststart`) on 2026-12-23. 
 
 ## Change History
 
-- v0.4 (2026-12-24): follows movie-model-spec.md v0.3. If a fragmented input states where AAC begins, so does the output, in the way that Apple's software requires (§5.3 there). The report states the length of the recording for a file with `iTunSMPB`. For inputs that are not fragmented, the output stays the same byte by byte, with one exception: if the item stands beside an edit of length 0, the lengths in `mvhd` and `tkhd` become that of the recording
+- v0.4 (2026-12-24): follows movie-model-spec.md v0.4. An edit list that repeats the media millions of times is refused (§4.4 there). If a fragmented input states where AAC begins, so does the output, in the way that Apple's software requires (§5.3 there). The report states the length of the recording for a file with `iTunSMPB`. For inputs that are not fragmented, the output stays the same byte by byte, with one exception: if the item stands beside an edit of length 0, the lengths in `mvhd` and `tkhd` become that of the recording
 - v0.3 (2026-12-23): Reading, writing and exit verification are now stated in movie-model-spec.md, which cut, extract and join use as well. Fragmented files are read (until v0.2 the output was empty and `verified` was true). The exit verification reads the written file itself: until v0.2 the payload digest was computed from the bytes on their way to the file, so wrong sample positions passed. New checks `sample_table`, `presentation`, `sample_entries`, `header_times`, `box_versions`, `file_type` and `carried_boxes`; `output_size` compares with the number of bytes written. The report states `start_time`, `unreferenced_media_bytes` and `not_carried_over`. New errors `no_samples`, `external_media_data` and `unsupported_edit_list`, and the field `details`. §11 added. Version of the registry: 0.4
 - v0.2 correction (2026-12-09): §8 restructured into the Registry §6 two-part form (part 1: codes referenced from the OMVA Error Taxonomy Registry with their occurrence conditions in remux; part 2: the six codes this specification introduces — output_exists, output_is_input, write_failed, unsupported_combination, no_streams, mismatch); unified the registry name to "OMVA Error Taxonomy Registry" throughout the normative text (previously inconsistent with "Error Classification Registry" in places); no code, category, or occurrence condition changed, and no implementation change is required. This completes the Registry §7 migration for this specification.
 

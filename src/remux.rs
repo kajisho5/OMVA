@@ -29,7 +29,7 @@ fn run(options: &Options) -> R<Report> {
     let to = mux::length(&inputs[0], clock);
     let part = |track: usize| {
         let samples = 0..inputs[0].tracks[track].samples.count();
-        vec![Part { input: 0, track, samples, from: 0, to, at: 0, hold: false }]
+        vec![Part { input: 0, track, samples, from: 0, to, at: 0, hold: false, closed: true }]
     };
     let plan = Plan {
         inputs: &inputs,

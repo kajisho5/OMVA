@@ -6,6 +6,8 @@
 //!   structured-error type + its one-line JSON form, and the JSON/XML/CSV
 //!   escapers.
 //! - [`aac`] and [`mp3`]: the audio decoders, used by [`sound`].
+//! - [`decimal`]: decimal numbers of the command line, and times as reports
+//!   state them, without rounding in between.
 //! - [`digest`]: a digest of the bytes that were written or read back.
 //! - [`edit_list`]: the edit list of a track, as the file has it.
 //! - [`h264`]: the video decoder backend, used by `measure::black` and by the
@@ -21,6 +23,8 @@
 //!   written file against them, used by `remux`, `cut`, `extract` and `join`.
 //! - [`output`]: a new file that gets the name of the output when it is
 //!   complete and checked.
+//! - [`picture`]: the pictures of a video track, and the samples that a decoder
+//!   needs for one of them.
 //! - [`process`]: the arguments of a component, its report, and the defects
 //!   that it finds in itself.
 //! - [`probe`]: what kind of file an input is and which streams it has. The
@@ -38,6 +42,7 @@ use std::fmt::Write as _;
 pub mod aac;
 mod aac_tables;
 mod bits;
+pub mod decimal;
 pub mod digest;
 pub mod edit_list;
 mod gapless;
@@ -51,6 +56,7 @@ pub mod movie;
 pub mod mpeg_audio;
 pub mod mux;
 pub mod output;
+pub mod picture;
 pub mod probe;
 pub mod process;
 pub mod sample_entry;
@@ -161,9 +167,7 @@ pub fn xml_escape(s: &str) -> String {
     out
 }
 
-/// Main-group CSV escaper (quotes on `,`, `"`, `\n`, `\r`). Not the
-/// `frame.rs` variant, which does not quote on `\r` — `frame.rs` is out
-/// of scope for this migration.
+/// Main-group CSV escaper (quotes on `,`, `"`, `\n`, `\r`).
 pub fn csv_escape(s: &str) -> String {
     if s.contains(',') || s.contains('"') || s.contains('\n') || s.contains('\r') {
         format!("\"{}\"", s.replace('"', "\"\""))

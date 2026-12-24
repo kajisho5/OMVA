@@ -3,10 +3,10 @@
 | Item | Content |
 |---|---|
 | Document name | OMVA analyze Contract Specification |
-| Version | 0.4-draft (2026-12-24) |
+| Version | 0.5-draft (2026-12-24) |
 | Status | **Draft, unpublished**. The first implementation specification for "material map," a cross-cutting component that does not belong to any tier of overall design v0.3 §4 |
 | Reference implementation | analyze v1 of kajisho5/OMVA (Rust, zero external crates). The description in this specification is based on the design decisions at the time of drafting and the actual behavior of each referenced component specification (probe 0.4 / decode 0.5 / silence 0.2 / loudness 0.5) |
-| Primary standards and referenced specifications | ISO/IEC 14496-12 (ISO BMFF; structure of stss / stts / chpl), probe contract specification (definition of basic information), silence component specification (definition of silence intervals), loudness component specification (definition of loudness measurement), decode contract specification (which samples of AAC-LC / MP3 a file plays, and their quantization) |
+| Primary standards and referenced specifications | ISO/IEC 14496-12 (ISO BMFF; structure of chpl), movie model specification v0.4 (key frames, and when the movie shows them), probe contract specification (definition of basic information), silence component specification (definition of silence intervals), loudness component specification (definition of loudness measurement), decode contract specification (which samples of AAC-LC / MP3 a file plays, and their quantization) |
 
 ## 1. Positioning of this specification
 
@@ -74,31 +74,23 @@ If any of the following applies, the implementation must treat it as a usage err
 
 ### 5.2 Definition of Derivation
 
-Notation: For a target track, let the entry sequence of `stts` be (count_k, delta_k) (k = 0, 1, 2, ...), and let sample numbers be **1-indexed**. The start time of sample i (on the media timeline) is defined as follows.
-
-- The start position of sample i (in timescale units) P(i) = "the sum of the deltas from sample 1 through i−1." That is, it is the cumulative delta up to immediately before sample i when the entry sequence is expanded. P(1) = 0
-- The start time of sample i T(i) = P(i) / mdhd_timescale (seconds). mdhd_timescale is the timescale of the mdhd of the target track. If the timescale is 0, the time cannot be derived, and that track becomes unavailable per §5.3
-- The sample number set S of keyframes is determined as follows:
-  - If an `stss` box is present: the entry sequence of stss (1-indexed sample numbers) is S. If the entry count is 0, S is the empty set
-  - If no `stss` box is present: per the ISO BMFF definition, all samples are sync samples, so S is all samples (from 1 to the total sample count)
-- The reported time sequence is obtained by computing T(i) for those elements of S satisfying **1 ≤ i ≤ total sample count**, arranged in ascending order of sample number. Out-of-range stss entries are ignored (this is not treated as an error; this follows the "continue even on failure" approach of probe specification §5.2)
-- The total sample count is the sum of the counts in stts. If stts is absent, or if the declared entries do not fit within the box's range, that track becomes unavailable per §5.3
-- **elst (edit list) is not applied**. The reported times are positions on the media timeline; conversion to presentation times is out of scope for v0.1 (Open Question §17-2)
-- Times are expressed to 6 decimal places (the same notation as duration in probe specification §8.4)
+- **Key frames** are the sync samples of the track, as the file states them (movie-model-spec.md §3.3 and §3.4): the samples that `stss` names, all samples if there is no `stss`, and in movie fragments the samples whose flags say so
+- **Times** are the times at which the movie begins to show these pictures (movie-model-spec.md §4), in seconds on the timeline of the movie. The composition offsets, the edit list and the start time of a recording that does not begin at 0 are taken into account. These are the times of probe, cut and frame: `frame --time <time>` returns this very picture, and `cut --start <time>` begins with it
+- A key frame that the movie does not show has no time in the list, for example one in front of the point at which the file was cut without re-encoding. A key frame that it shows more than once has one for each time. A last picture without a duration is shown (movie-model-spec.md §4.1)
+- The times are in ascending order. They are expressed to 6 decimal places, rounded half away from zero from the exact fraction
+- Whether a decoder can start at a key frame without the pictures in front of it is not examined. In files with open GOPs it cannot show all pictures behind it (frame contract specification §4.4)
 
 ### 5.3 Shape of Track Elements
 
 - A track that could be derived: `{ "stream_index": <streams index>, "count": <length of the time sequence>, "times": [<seconds>, ...] }`
-- A track that could not be derived (timescale 0 / abnormal stts per §5.2): `{ "stream_index": <index>, "status": "unavailable", "code": <code from §14>, "message": <human-readable explanation> }`. The `code` is assigned per the table below. In this case as well, the section as a whole retains `status: "ok"`, and the maps of other tracks are still returned (no track is silently dropped)
+- A track that could not be derived: `{ "stream_index": <index>, "status": "unavailable", "code": <code from §14>, "message": <human-readable explanation> }`. In this case as well, the section as a whole retains `status: "ok"`, and the maps of other tracks are still returned (no track is silently dropped)
 - The section itself always has `status: "ok"` and includes `tracks`
 
-The following codes, defined in Registry §4.4, are assigned according to the condition that prevented the track from being derived:
+A file whose boxes or tables are damaged has no key frame map, because it ends with the overall error of the basic information (§4). The only code of a track element is therefore the following one, defined in Registry §4.3:
 
 | Condition | code |
 |---|---|
-| mdhd timescale is 0 | invalid_header |
-| stts box is absent | missing_required_box |
-| mdhd box is truncated, or the declared stts entries do not fit within the box's range | truncated |
+| The edit list plays a part of the track at another speed than 1.0, or repeats the media too often (movie-model-spec.md §4.4) | unsupported_edit_list |
 
 ## 6. Chapter Section (chapters)
 
@@ -178,7 +170,7 @@ The silence section (§8) and loudness section (§9) are computed against a comm
 
 - Each section of the report (excluding info) has a `status` field, whose value is either `ok` or `unavailable`
 - A section that is `unavailable` must always be accompanied by `code` (a code from the classification system in §14) and `message` (a human-readable explanation). The measurement value fields of that section are not included
-- Even if one section is unavailable, the other sections are derived and returned as far as possible. **The failure of a section must not become the failure of the whole**. The only cases that become an overall error are §3 (failure of format determination or derivation of basic information) and §12 (verification mismatch)
+- Even if one section is unavailable, the other sections are derived and returned as far as possible. **The failure of a section must not become the failure of the whole**. The only cases that become an overall error are §3 (failure of format determination or derivation of basic information), a file that can no longer be read while its sound is measured (io_error), and §12 (verification mismatch)
 
 ### 11.2 Conditions for unavailable (Audio Sections)
 
@@ -202,7 +194,7 @@ Since analyze does not produce output media, the object of verification is "the 
 - The following are cross-checked as `checks` (name / expected / actual / ok). The format is identical to the existing component:
   - `audio_sample_count` (only when audio measurement was performed): expected = the sample count per channel that the file states, actual = the sample count per channel actually passed to the measurement. ok is an exact match. The definition of the stated value is as follows per format: for WAV, the frame count of the data chunk (data size / block_align). For AAC and MP3, the number of samples per channel that the decode specification derives from the tables or the frame headers (§5.3 and §6.4 there), which is the expected value of the check pcm_samples of the decode component
   - `silence_segments_rescan` (only when the silence section is ok): expected = the segment sequence from the first scan, actual = the segment sequence from a second scan by block-wise aggregation. ok is an exact match of the segment sequence (the sequence of start and end samples)
-  - `keyframes_rescan` (only when there is one or more video tracks): expected = the keyframe time sequence from the first derivation, actual = the time sequence re-derived by independently re-reading stss / stts. ok is an exact match across all tracks
+  - `keyframes_rescan` (only when there is one or more video tracks): expected = the keyframe time sequence from the first derivation, which goes through all shown pictures in the order of the movie, actual = the time sequence from a second derivation. This one works out the pieces from the edit list anew and goes through the key frames alone: for each it determines the next composition time of the track, and from that in which pieces it is shown. ok is an exact match across all tracks
 - Only when all checks are ok is success returned with `verified: true`. If even one mismatch occurs, the report is not returned, and failure is returned with `verification_failed / mismatch` (the reinterpretation of the silence specification §5.2: a report that failed verification is not returned)
 - For input in which not even one of the above checks is created (such as an ISO BMFF with no audio and no video), checks is an empty array, and verified is true
 ## 13. Output (Report Formats)
@@ -278,11 +270,11 @@ On failure, JSON in the same form as existing components is returned to standard
 ```
 
 - What is included in the contract is **category, code, and exit code**. The wording of message is not included in the contract. For the errors of the basic information, `details` follows as in the probe specification §9.
-- This section follows OMVA Error Taxonomy Registry 0.7 §6: it (1) lists the codes this specification references, together with their occurrence conditions in analyze, and (2) declares the codes this specification newly defines.
+- This section follows OMVA Error Taxonomy Registry 0.8 §6: it (1) lists the codes this specification references, together with their occurrence conditions in analyze, and (2) declares the codes this specification newly defines.
 
 ### 14.1 Referenced codes
 
-The only overall errors that analyze returns are the following. Each code is defined in OMVA Error Taxonomy Registry 0.7 at the section noted; the Condition column states its occurrence condition in analyze specifically.
+The only overall errors that analyze returns are the following. Each code is defined in OMVA Error Taxonomy Registry 0.8 at the section noted; the Condition column states its occurrence condition in analyze specifically.
 
 | category | code | Registry § | Condition |
 |---|---|---|---|
@@ -299,14 +291,14 @@ The only overall errors that analyze returns are the following. Each code is def
 
 ### 14.2 Newly defined codes
 
-This specification defines no codes of its own. `decode_required`, formerly defined in this section, is deprecated under OMVA Error Taxonomy Registry 0.7 §5 (Decision D1) and must not be reused; its meaning is now carried by `decode_required` (§4.3 of the Registry).
+This specification defines no codes of its own. `requires_video_decode`, formerly defined in this section, is deprecated under OMVA Error Taxonomy Registry 0.8 §5 (Decision D1) and must not be reused; its meaning is now carried by `decode_required` (§4.3 of the Registry).
 
 - Codes that appear only within a section (i.e., as the `code` of an unavailable section or track element) never become overall errors, and appear nowhere else in the report. The complete enumeration is:
-  - keyframes track elements (§5.3): invalid_header / missing_required_box / truncated, per the §5.3 assignment table
+  - keyframes track elements (§5.3): unsupported_edit_list
   - chapters (§6.3): truncated
   - scenes (§10): decode_required
   - silence / loudness (§11.2): no_audio_track / unsupported_codec / unsupported_format / mismatch, and — when decode refuses the input or decoding fails — the code of that failure, retained per §11.2. These are the codes of the categories unsupported_format and corrupt_file in the decode specification §10, except unsupported_output
-- No other code may appear as the `code` of a section or track element. All of these codes are defined in OMVA Error Taxonomy Registry 0.7 (§4.3 for the unsupported_format family, §4.4 for the corrupt_file family, §4.6 for mismatch). None of them becomes an overall error by appearing in a section; the codes of §14.1 can additionally appear as overall errors.
+- No other code may appear as the `code` of a section or track element. All of these codes are defined in OMVA Error Taxonomy Registry 0.8 (§4.3 for the unsupported_format family, §4.4 for the corrupt_file family, §4.6 for mismatch). None of them becomes an overall error by appearing in a section; the codes of §14.1 can additionally appear as overall errors.
 
 ## 15. Advantages over ffmpeg
 
@@ -324,7 +316,7 @@ A declaration of Principle 6 (Overall Design §2.1-6). If one attempts to obtain
 | §2.2 Usage errors | For each condition, exit code 2, exactly one line of usage, and no structured error | Reproduction |
 | §2.4 Determinism | Running the same input twice, the reports must match byte-for-byte | Fixture cross-check |
 | §4 Basic information | The info section matches the output of probe (streams / format) | Fixture cross-check |
-| §5 Keyframes | For a fixture built with a known GOP structure, the time sequence matches values hand-calculated from stss / stts. Without stss, it must be all sample times | Definition-based |
+| §5 Keyframes | For a fixture built with a known GOP structure, the time sequence matches the times of its key frames calculated by hand. Without stss, it must be the times of all pictures. For files with B pictures, with an edit list that hides key frames, with an empty edit in front of the first picture, and for a fragmented copy: `frame --time <time>` **must** return a key frame that appears at this time, for every time in the list | Definition-based |
 | §6 Chapters | For a fixture having chpl, start / end / title match. Versions other than 1 must be ignored | Definition-based |
 | §7 Pipeline | For MP4 / MP3 input, the silent intervals of analyze match, sample by sample, the "output of silence against the output WAV of decode," and the loudness value matches "the output of loudness against the same WAV" (identical down to the post-rounding notation). Among the inputs are a fragmented copy of an MP4 file, which **must** give the silent intervals of the original, a file with a gap in its sound, and two MP3 files in a row | Fixture cross-check |
 | §8/§9 Definition reference | For WAV input, analyze's silent intervals and loudness value match the output of the independent components | Fixture cross-check |
@@ -336,18 +328,19 @@ A declaration of Principle 6 (Overall Design §2.1-6). If one attempts to obtain
 ## 17. Open Questions
 
 1. Licensing and governance of the specification document (an open question shared with probe specification §13)
-2. Whether applying elst (presentation time) to keyframe times is necessary (§5.2). Also, whether an upper bound or summarization format is needed for inputs where enumerating the full sample sequence becomes huge when stss is absent
+2. Whether an upper bound or summarization format is needed for inputs in which every picture is a key frame, so that the list of times becomes very long. (Whether the times take the edit list into account was open here until version 0.4. They do since version 0.5)
 3. Whether a means of selecting among multiple audio tracks (--track) is necessary (§7.1)
 4. Whether the silence section's parameters (--threshold / --min-duration) should also be made configurable in analyze (§8)
 5. The future shape of the scene section: the detection algorithm (histogram difference, etc.) and threshold, and the field definitions of the section, to be decided together with the specification of the video decoding infrastructure (§10)
 6. 5.1ch support for the loudness section (inheriting the same constraints as loudness specification §9-2)
 7. Whether another chapter representation format (QuickTime chapters via a text track) should be read together with chpl. v0.1 targets only chpl
 8. Whether the keyframe map should also include frame type (I/P/B) and pixel/packet information such as size
-9. **Fragmented files.** The info section and the audio sections read movie fragments. The sections on keyframes and chapters still have a reader of their own that does not: for such a file, the keyframe map has a count of 0. They move to the movie model next (movie-model-spec.md §12-1)
-10. **Memory.** The measured samples and their filtered copy are held in memory, 8 bytes for each value (loudness specification §8). Ten minutes of stereo at 44.1 kHz took 0.82 GB (measured), and an hour takes six times as much. decode itself needs no more memory for a longer sound
+9. **Fragmented files.** Resolved in 0.5: all sections read them
+10. **Memory.** The measured samples and their filtered copy are held in memory, 8 bytes for each value (loudness specification §8). Ten minutes of stereo at 44.1 kHz took 0.82 GB (measured), and an hour takes six times as much. decode itself needs no more memory for a longer sound, and of an MP4 or MOV file only the boxes that describe it are read into memory
 
 ## Change History
 
+- 0.5-draft (2026-12-24): **the key frame times are times of the movie** (§5.2). Until now they were decode times: they left out the composition offsets and the edit list. In a file with B pictures they differed from the times at which the pictures appear unless its edit list made up for the offset, and in a file that was cut without re-encoding they counted from the hidden key frame on. A time from the list could therefore not be passed to cut or frame. Key frames that the movie does not show are no longer listed. The key frames of fragmented files are read (until now a count of 0). The codes invalid_header, missing_required_box and truncated can no longer occur in a track element; the basic information refuses such files (§5.3, §14.2). `keyframes_rescan` is a second derivation from the edit list and the composition times (§12). An MP4 or MOV file is no longer read into memory as a whole: a file of 2 GB took 2,051 MB, and now takes 14 MB. A read failure during the measurement is an overall error and no longer a code of the sections (§11.1). Correction in §14.2: the deprecated code is called `requires_video_decode`
 - 0.4-draft (2026-12-24): follows the probe specification 0.4 and the decode specification 0.5. If a file states only in `iTunSMPB` which part of its sound is the recording, its length and its measured samples no longer contain the samples of the encoder. Until now, the times of all silences were about 48 ms late in such files
 - 0.3-draft correction (2026-12-24): the temporary file has a name of its own (§2.1). Until now it was always called like the output with `.part` behind it, and a file of the user with this name was deleted
 - 0.3-draft (2026-12-23): The audio sections measure the samples of the decode specification 0.4 (§7.2), and the reference implementation no longer has a decoder of its own. The values change where version 0.3 of decode was wrong: fragmented files were reported as empty; if the second of two MP3 files in a row begins with an ID3 tag, it was left out, or nothing was measured; pauses were left out; a track of which the file plays nothing was measured nevertheless; a recording whose stated times are slightly shorter than its sound was measured without its end if it has an edit list; and some MP3 and AAC streams were decoded wrongly or refused (decode specification, change history). A failure of the check on the times has the code mismatch (§11.2, §14.2). `audio_sample_count` compares with what the file states instead of with a number from the decoder (§12). Open question 9 now names only keyframes and chapters, and 10 is new

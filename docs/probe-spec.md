@@ -165,7 +165,7 @@ All offsets are byte counts from the start of the entry. All multi-byte integers
 
 Notation, for each track: `count` is the number of its samples, `bytes` the sum of their sizes, `ticks` the sum of their durations, and `timescale` the timescale of `mdhd`, in whose units they count. Its *pieces* are the parts of the media that the movie plays (movie model §4.1). Times count from the point at which the playback of the file begins (movie model §4.2). Rounding follows the rules of §8.4.
 
-- **stream.duration**: the sum of the lengths of the pieces, that is, how long the track plays. If it plays nothing, the field is omitted
+- **stream.duration**: the sum of the lengths of the pieces, that is, how long the track plays. If it plays nothing, the field is omitted. It is 0 if the track shows nothing but a last picture without a duration (movie model §4.1)
 - **stream.start_time**: the time at which the first piece begins. It is greater than 0 if the track starts later than the file. If the track plays nothing, the field is omitted
 - **avg_frame_rate** (video only): count × timescale / ticks. It is omitted if ticks is 0
 - **stream.bit_rate**: round((bytes × 8) × timescale / ticks), where bytes × 8 is an exact integer. It is omitted if ticks is 0
@@ -659,6 +659,7 @@ Previously, the byte-identity requirement of section 2.4 was not well-defined ac
 
 ## Change history
 
+- 0.4-draft correction (2026-12-24): a track that shows nothing but a last picture without a duration has a duration and a start time (§5.5). Until now they were omitted, as if it showed nothing
 - 0.4-draft (2026-12-24): the lengths of files that state their recording in `iTunSMPB` no longer contain the samples of the encoder (§11.16). `duration` of the track and of the file, and `bit_rate` of the file, change for them
 - 0.3-draft correction (2026-12-24): §2.4 also requires the same output on every operating system. No value changes
 - 0.3-draft correction (2026-12-23): §6.5 states which samples of MPEG audio are played, not only how many. If another file was appended, the padding of the first one lies between the two. The number differs from the former one only if this first file is shorter than its delay + max(padding, 529)

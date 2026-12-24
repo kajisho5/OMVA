@@ -40,7 +40,7 @@ In this order. The first one that fails ends the run.
 8. The file is not encrypted and has samples (movie-model-spec.md §5.1)
 9. The checks of §4.1, §5 and §6.1
 
-What depends on the content of the samples or on the pieces to be written, such as another speed (movie-model-spec.md §5.1), a change of parameter sets (§5.2-4 there) and the exit verification, can fail only later. The output does not exist in that case either (§5.6 there).
+What depends on the content of the samples or on the pieces to be written, such as another speed (movie-model-spec.md §5.1), an edit list that repeats the media too often (§4.4 there), a change of parameter sets (§5.2-4 there) and the exit verification, can fail only later. The output does not exist in that case either (§5.6 there).
 
 Unlike remux, the three components do not limit the codecs (stage2-spec.md §4.1): they keep the type of the file, and with it the meaning of its sample entries.
 
@@ -50,16 +50,20 @@ Unlike remux, the three components do not limit the codecs (stage2-spec.md §4.1
 
 - The **length of the input** is the latest time at which a track plays something
 - An end that is not later than the start, and a duration of 0, are invalid_argument / invalid_range. A start that is not earlier than the length of the input is invalid_argument / range_out_of_bounds. An end behind the length of the input is moved to it
+- A range that reaches the length of the input contains everything up to there, also a last picture without a duration, which appears exactly at the end (movie-model-spec.md §4.1)
 - A requested time that differs by at most 0.5 microseconds from a time at which a picture appears or disappears is taken for that time. The report states times with six decimal places, so a time copied from a report means the picture it came from. The comparisons above are made with the times that result
+- Requested times are compared to the nanosecond, even if the file counts time in much longer units. A requested time that lies further from a picture is never taken for it only because the file cannot state the difference
 
 ### 4.2 The Range That Is Cut
 
 The first video track decides:
 
 - **actual_start.** If the video plays something at the requested start, it is the time at which the last sync picture at or before it appears. Decoding can begin only there. Only pictures of the same piece count (movie-model-spec.md §4.1); if the piece has none before the requested start, it is the start of the piece. If the video plays nothing at the requested start, because it begins later or pauses, it is the requested start
-- **actual_end** is the requested end. If a picture is shown at that time, it is the time at which this picture disappears: a picture that has appeared before the requested end is part of the result. It is never later than the length of the input
+- **actual_end** is the requested end. If a picture is shown at that time, it is the time at which this picture disappears: a picture that has appeared before the requested end is part of the result. So is a last picture without a duration, if it appears before the requested end or if the range reaches the length of the input. actual_end is never later than this length
 
-Without video, both are exactly the requested times.
+Without video, both are the requested times.
+
+The time of a picture is stated exactly. Any other time is rounded to the units that all timescales of the file have in common: 1/48000 s in a file with sound at 48 kHz and a movie timescale of 1000. If the start is then no longer earlier than the length of the input, or the end no longer later than the start, the errors of §4.1 follow.
 
 The pictures between the sync picture and the requested start are played, and the report states actual_start. Hiding them by the edit list would start exactly at the requested time in players that follow it (§11-4).
 
@@ -70,7 +74,7 @@ The pictures between the sync picture and the requested start are played, and th
    - for audio, the samples that the decoder needs to be in the right state: as many as the descriptions of the sample groups `roll` and `prol` state, otherwise 1; for MP3, as many as hold 511 bytes (the reach of its bit reservoir) and one more; none for uncompressed sound
    - for every track, the samples from the last sync sample on
 3. The samples in front, and pictures that are decoded in the range but shown behind it, are hidden by the edit list
-4. If the last picture of the range would disappear earlier than in the input because the next one is not copied, the duration of the last sample is lengthened accordingly
+4. If a picture would disappear earlier than in the input because the next one is not copied, the duration of the last sample is lengthened accordingly. This can be the last picture of the range or, if the edit list of the input has several parts, that of an earlier part
 5. The start within the media is a whole number of units of the track's timescale and is rounded to the nearest one. At 29.97 pictures per second the sound can shift by up to half an audio sample
 6. If a track has samples but plays none of them in the range, the result is invalid_argument / range_out_of_bounds, with the track in `details`
 
@@ -96,6 +100,7 @@ Statements about the bit rate do not count as a difference: the box `btrt`, and 
 - Input k starts at the time O(k). O(1) is 0, and O(k+1) is O(k) plus the length of input k (§4.1)
 - Every track plays at O(k) + t exactly what it plays in input k at time t. In particular, the samples that an audio encoder puts in front of the sound (priming) and behind it (padding) stay hidden at every joint, so **the sound does not move against the picture, however many files are joined**
 - If the video of an input ends before the input does and another input follows, its last picture stays until that input starts. If the sound ends earlier, there is silence
+- A last picture without a duration (movie-model-spec.md §4.1) stays until the next input starts as well. If that input starts exactly when this picture appears, it is not seen. At the end of the last input it is
 - Every audio track with hidden samples gets one edit per input for this. A player that ignores edit lists plays priming and padding as well, and the sound falls behind by typically 20 to 50 milliseconds per joint. The samples cannot be left out instead: the decoder needs them for the first sound behind the joint
 - The video usually is one single edit, since its last picture stays and nothing in it is hidden. A joint then lies at most half a unit of the media timescale from its exact place, without adding up (movie-model-spec.md §5.3)
 - Where an input does not hide the priming of its sound, the first frame of this input overlaps with the last frame of the input before it, as every two frames of AAC do. About 1,000 samples right behind the joint differ from those of the single files. That is inherent to joining without re-encoding
@@ -158,8 +163,9 @@ Measured with ffmpeg 9.1 on 2026-12-23 and 2026-12-24. The expected values are t
 6. **Joined twice, cut from a join.** The outputs of join are valid inputs of cut and join and give the same pictures and sounds
 7. **Bit rates.** Two files with the same encoder settings and different content can be joined; files whose sample entries differ in any other field cannot
 8. **Parameter sets.** Files whose first picture would be decoded with the sets of another file are refused; files that bring their sets again are not
-9. Refusals: every check of §3, §4.1, §5 and §6.1
-10. The points of movie-model-spec.md §10, for all three components
+9. **Times between the units of the file.** With pictures at multiples of 1/30 s, a start 0.8 microseconds before a sync picture begins with the preceding one, and an end 0.8 microseconds after a picture has appeared includes it. At 0.4 microseconds, both mean the time of the picture. The sum of start and duration is not rounded before it is compared
+10. Refusals: every check of §3, §4.1, §5 and §6.1
+11. The points of movie-model-spec.md §10, for all three components
 
 `tests/writers.rs` runs the programs on files that are built byte by byte and needs no other program. The suites in `tests/cut`, `tests/extract` and `tests/join` use ffmpeg.
 
@@ -174,5 +180,6 @@ Measured with ffmpeg 9.1 on 2026-12-23 and 2026-12-24. The expected values are t
 
 ## Change History
 
-- v0.2 (2026-12-24): follows movie-model-spec.md v0.3. If a file states only in `iTunSMPB` which part of its sound is the recording, cut and join take only that part, and the item is not copied. Until v0.1, the samples of the encoder were played, and the item stayed in the output with numbers that did not fit. An output whose inputs state where AAC begins has an edit list and sample groups that state it as well
+- v0.2 correction (2026-12-24): requested times are compared to the nanosecond (§4.1). Until now they were first rounded to the units of the file. In a file that counts time in milliseconds, a start 0.4 ms before a sync picture was taken for the time of this picture, and an end 0.4 ms after a picture had appeared left it out. The start and the duration were rounded one by one, so that an end could be off by one unit. A last picture without a duration is part of the output (§4.1, §4.2, §6.2; movie-model-spec.md §4.1). Until now cut and join lost it without a word, and joining files that show nothing but one such picture gave a file without any picture. Files whose edit list has several parts are no longer refused with verification_failed / mismatch, which happened if a picture in one of these parts stays longer than its duration states (§4.3-4), or if a joint lies within a unit
+- v0.2 (2026-12-24): follows movie-model-spec.md v0.4. An edit list that repeats the media millions of times is refused (§4.4 there). If a file states only in `iTunSMPB` which part of its sound is the recording, cut and join take only that part, and the item is not copied. Until v0.1, the samples of the encoder were played, and the item stayed in the output with numbers that did not fit. An output whose inputs state where AAC begins has an edit list and sample groups that state it as well
 - v0.1 (2026-12-23): First version. Compared with the behavior of the code until 2026-12-22: tracks keep their late start in cut; the last picture of a cut is no longer lost in videos with B pictures; sound does not drift in join; the last picture of an input is held in join; bit rates no longer prevent joining; without video, cut is exact instead of starting at an audio frame; inputs with several edits are accepted

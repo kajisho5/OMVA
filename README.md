@@ -28,19 +28,20 @@ where applicable.
 | `decode` | Decode AAC-LC audio (in MP4/M4A) and MP3 (MPEG-1/2/2.5 Layer III) to WAV with self-contained decoders; the report includes measured peak/RMS statistics of the decoded audio |
 | `loudness` | Measure loudness (ITU-R BS.1770 / EBU R128) and normalize by gain adjustment; the normalized output is re-measured and verified against the target |
 | `silence` | Detect silent segments in PCM WAV audio; reports sample-exact segment boundaries with measured peaks, and verifies the detection with an independent second scan before reporting |
-| `black` | Detect black segments in the H.264 video track of an MP4/MOV; every picture is decoded by the in-house backend and examined; reports picture-exact boundaries (positions, ticks, seconds) with the luma threshold it used, and verifies the detection with independent second counts and a second scan before reporting. On the measured 1080p inputs about as fast as single-threaded ffmpeg `blackdetect` when IDR pictures are frequent and about 2.5 to 2.9 times slower with a single IDR picture; memory grows with the IDR interval and with the number of worker threads (recorded inferior axes) |
-| `frame` | Extract the keyframe closest to a specified time from an MP4/MOV with an H.264 video track (the selected keyframe must be an IDR picture; decoded by an in-house backend) and write it as PNG (stored blocks only; a larger PNG file size than ffmpeg's is a known, recorded inferior axis); the report states the difference between the requested time and the actual frame time |
+| `black` | Detect black segments in the H.264 video track of an MP4/MOV; every picture that the movie shows is decoded by the in-house backend and examined; reports picture-exact boundaries (positions, ticks, seconds) with the luma threshold it used, and verifies the detection with independent second counts and a second scan before reporting. On the measured 1080p inputs 2.0 to 2.4 times slower than `blackdetect` of ffmpeg 9.1 when IDR pictures are frequent and 4.7 to 5.8 times with a single IDR picture (a recorded inferior axis) |
+| `frame` | Extract the picture that is on the screen at a specified time from an MP4/MOV with an H.264 video track (decoded by an in-house backend) and write it as PNG (stored blocks only; a larger PNG file size than ffmpeg's is a known, recorded inferior axis); the report states when this picture appears and disappears |
 | `analyze` | Cross-cutting "material map": in a single invocation, return a structured report bundling basic information (probe), silence intervals, loudness values, keyframe times, and chapters; produces no output media |
 
 `loudness` is the first component of Stage 3 (measure and adjust);
 `silence` is the second and `black` is the third. `frame` is the first
 consuming component of the in-house H.264 video decode backend. The
 backend decodes I, P and B slices (progressive, 4:2:0, 8 bit; a request
-must start at an IDR picture). `frame` hands it a single keyframe;
-`black` is the first component that consumes multi-frame decoding. The
-inter-frame paths are exercised by `tests/h264/run_tests.py` and
-`tests/black/run_tests.py`, and what is and is not verified is
-recorded in §12 of `docs/video-decode-backend-spec.md`. `analyze` is a cross-cutting
+must start at an IDR picture). `frame` hands it the pictures that one
+picture depends on, and `black` all pictures one after the other. The
+inter-frame paths are exercised by `tests/h264/run_tests.py`,
+`tests/frame/run_tests.py` and `tests/black/run_tests.py`, and what is
+and is not verified is recorded in §12 of
+`docs/video-decode-backend-spec.md`. `analyze` is a cross-cutting
 component that bundles probe, silence, loudness, and keyframe/chapter
 data into a single report.
 Stage 4 (encode and conversion) has not started yet. The staged plan

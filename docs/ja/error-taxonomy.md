@@ -3,10 +3,10 @@
 | 項目 | 内容 |
 |---|---|
 | 文書名 | OMVA エラー分類レジストリ |
-| 版 | 0.7-draft（2026-12-24） |
+| 版 | 0.8-draft（2026-12-24） |
 | 状態 | **ドラフト・未公開**。OMVA 家族のエラー分類体系の単一の正本として、Fable レビュー（2026-12-07）指摘 #1 への対応として起草した |
 | 参照実装 | なし。本書は分類体系の定義であり、特定の実装の実挙動には従わない。各部品の実装は、各部品仕様と本書の両方に従う |
-| 参照する文書 | 全体設計 v0.3（§2.1 原則4「失敗は分類して返す」）、probe 契約仕様 0.3、ムービーモデル仕様 v0.2、第2段仕様（remux）v0.3、cut / extract / join 部品仕様 v0.1、decode 契約仕様 0.4、loudness 部品仕様 v0.5、silence 部品仕様 v0.2、映像デコードバックエンド契約仕様 0.4、frame 契約仕様 0.2、analyze 契約仕様 0.3、black 契約仕様 0.2 |
+| 参照する文書 | 全体設計 v0.3（§2.1 原則4「失敗は分類して返す」）、probe 契約仕様 0.4、ムービーモデル仕様 v0.4、第2段仕様（remux）v0.4、cut / extract / join 部品仕様 v0.2、decode 契約仕様 0.5、loudness 部品仕様 v0.5、silence 部品仕様 v0.2、映像デコードバックエンド契約仕様 0.5、frame 契約仕様 0.3、analyze 契約仕様 0.5、black 契約仕様 0.3 |
 
 ## 1. この仕様の位置づけ
 
@@ -154,9 +154,9 @@
 | non_idr_start_not_supported | 要求の最初の AU が IDR AU でなく、復号の開始点がない | random_access_only でないバックエンドへの要求で、（復号順で）最初の AU が IDR AU でない。要求より前の参照ピクチャはバックエンドから参照できない | 不可 | 映像デコードバックエンド（frame / black へ伝播する） | バックエンド契約仕様 |
 | unsupported_color_matrix | 色変換で対応できない色行列が指定されている | matrix_coefficients が色変換の対応範囲に無い | 不可 | frame | frame 仕様 |
 | requires_video_decode | `decode_required` に統合した（§5 決定 D1）。再利用してはならない | （analyze 0.1 がシーン節で使用していた） | — | analyze 0.1 のみ（旧版） | analyze 仕様（廃止） |
-| no_samples | ファイルにトラックの記述はあるが、処理するサンプルが無い | メディアセグメントのない初期化セグメントのように、どのトラックにもサンプルが無い。extract / decode: 選択したトラックにサンプルが無い。decode: ファイルがどのサンプルも再生しない | 不可 | remux / cut / extract / join / decode / analyze（節内） | ムービーモデル仕様 |
-| external_media_data | トラックのメディアが、入力の参照する別のファイルにある | 使用中のデータ参照が自己完結でなく、別のファイルを指している | 不可 | probe / remux / cut / extract / join / decode / analyze | ムービーモデル仕様 |
-| unsupported_edit_list | トラックの編集リストが、部品の再現できない方法でメディアを再生する | 1.0 以外の速度で再生する部分がある。decode: 休止と繰り返しの部分によって、メディアより 24 時間を超えて長くなる場合も含む | 不可 | remux / cut / extract / join / decode / analyze（節内） | decode 仕様 |
+| no_samples | ファイルにトラックの記述はあるが、処理するサンプルが無い | メディアセグメントのない初期化セグメントのように、どのトラックにもサンプルが無い。extract / decode / frame / black: 選択したトラックにサンプルが無い。decode / frame / black: ファイルがどのサンプルも再生しない | 不可 | remux / cut / extract / join / decode / frame / black / analyze（節内） | ムービーモデル仕様 |
+| external_media_data | トラックのメディアが、入力の参照する別のファイルにある | 使用中のデータ参照が自己完結でなく、別のファイルを指している | 不可 | probe / remux / cut / extract / join / decode / frame / black / analyze | ムービーモデル仕様 |
+| unsupported_edit_list | トラックの編集リストが、部品の再現できない方法でメディアを再生する | 1.0 以外の速度で再生する部分がある。decode: 休止と繰り返しの部分によって、メディアより 24 時間を超えて長くなる場合も含む。remux / cut / extract / join / black / analyze: 繰り返しの部分によって、表示されるサンプルの数がトラックのサンプル数より数百万多くなる場合も含む | 不可 | remux / cut / extract / join / decode / frame / black / analyze（節内） | decode 仕様 |
 | unsupported_output | 要求された種類のファイルを、その部品は書けない | decode: 出力パスが `.wav` で終わらない | 可（引数を直す） | decode | decode 仕様 |
 | unsupported_sample_rate | サンプルレートが、その部品の対応範囲に無い | AudioSpecificConfig の指標が予約値であるか、標準の表に無いサンプルレートである | 不可 | decode / analyze（節内） | decode 仕様 |
 | unsupported_channel_config | チャンネルの構成が、その部品の対応範囲に無い | AAC の channelConfiguration が 1 でも 2 でもない | 不可 | decode / analyze（節内） | decode 仕様 |
@@ -175,7 +175,7 @@
 | missing_required_box | 形式上必須のボックス・チャンクが存在しない | MP4 系で `moov` が無い、WAV で `fmt ` または `data` チャンクが無い、avcC が無い、esds が無い等 | 不可 | probe / remux / cut / extract / join / decode / loudness / silence / frame / black / analyze（節内でも使う） | probe 仕様 |
 | no_audio_frames | 音声形式と判定されたが、有効なフレームが1つも見つからない | ファイルが ID3 タグで始まるが、その後ろに読めるものが無い。または、MPEG オーディオが、ストリームについての情報を持つフレームだけでできている | 不可 | probe / decode / loudness / silence / analyze | probe 仕様 |
 | invalid_bitstream | ビットストリームが、対象コーデックの構文に反している | H.264 の構文違反（長さ 0 の NAL、SPS の構文違反、参照先の不在等）、AAC の構文違反（構成と合わないチャンネル要素、使えない位置にあるコードブック、範囲外のスケールファクタ等）、または MP3 の構文違反（2つのフレームの間にある、どこにも属さないバイト、正しくありえないメインデータ） | 不可 | 映像デコードバックエンド / decode / analyze（節内、デコード失敗の伝播先として参照） | バックエンド契約仕様 |
-| no_keyframe | キーフレーム（同期サンプル）が存在しない | 選択トラックのサンプル数が 0、または（frame のみ）stss のエントリが 0 個 | 不可 | frame / black | frame 仕様 |
+| no_keyframe | 0.8 で廃止。サンプルの無いトラックのコードは `no_samples`（unsupported_format）であり、キーフレームを必要とする部品は無くなった。再利用してはならない | （frame と black の 0.2 が、選択トラックにサンプルまたはキーフレームが無い場合に使っていた） | — | frame 0.2 と black 0.2 のみ（旧版） | frame 仕様（廃止） |
 
 ### 4.5 invalid_argument
 
@@ -283,7 +283,7 @@
 
 ## 8. バージョニング方針
 
-- 本書の版は `メジャー.マイナー` で表す（本書は 0.7-draft）
+- 本書の版は `メジャー.マイナー` で表す（本書は 0.8-draft）
 - **マイナーを上げる変更**: コードの追加、発生条件の要旨の明確化（意味が変わらない範囲）、使用部品の追加など、既存の利用者が壊れない変更
 - **メジャーを上げる変更**: カテゴリの新設、既存コードの定義・意味の変更、カテゴリ帰属の変更、リトライ可否の変更、コードの廃止、終了コードの変更
 - 既存コードの意味を変えるくらいなら、新しいコードを切ることを優先する（利用者のエラーハンドリングを黙って壊さない）
@@ -299,6 +299,7 @@
 
 ## 変更履歴
 
+- 0.8-draft（2026-12-24）: `no_keyframe` を廃止した。frame は、最も近いキーフレームではなく、ムービーが表示するピクチャを返すようになった。black は、もともとキーフレームを使っていない（frame 契約仕様 0.3、black 契約仕様 0.3）。サンプルの無いトラックのコードは、ほかの全部品と同じ `no_samples` になった。コードの廃止は、§8 によれば重大な変更である。メジャーバージョンが 0 のドラフトの中で行い、ここに記録する。`no_samples`、`external_media_data`、`unsupported_edit_list` の「使用部品」に frame と black を加え、最後のコードの概要に、ムービーモデル §4.4 の上限を加えた。カテゴリ・終了コードと、ほかのコードの定義は変えていない（53件、うち廃止2件）
 - 0.7-draft（2026-12-24）: どの部品も返しうるコードを2件登録した: `not_unicode`（invalid_argument）と `internal_error`（verification_failed）。これまで、このような実行は終了コード 101 で終わり、メッセージは JSON ではなかった。§2.1 に、失敗は全て構造化エラーで返し、出力を残さないことと、残る例外を書いた。`write_failed` は、レポートを書き出せない場合も対象にし、「使用部品」を全部品にした。カテゴリ・終了コード・定義は変えていない（53件、うち廃止1件）
 - 0.6-draft（2026-12-23）: decode と、analyze の音声のセクションが、ほかの部品と同じコードでファイルを読むようになった（decode 契約仕様 0.4、analyze 契約仕様 0.3）。「使用部品」に、`file_not_found`、`io_error`、`external_media_data`、`no_audio_frames` では decode を、`no_samples` では decode と analyze（節内）を、`mismatch` では analyze（節内）を加えた。`probe_unavailable` からは decode を除いた。`unsupported_format`、`no_samples`、`unsupported_edit_list`、`truncated`、`missing_required_box`、`invalid_bitstream`、`mismatch` の発生条件の要旨と、§3.6 のリトライの原則を明確にした。未決事項2は解決した。decode は、登録していないコードを返さなくなった。コードの追加は無く、カテゴリ・終了コード・定義・リトライ可否の変更も無い（51件。うち廃止1件）
 - 0.5-draft（2026-12-23）: probe、loudness、silence、analyze の info セクションが、同じコードでファイルを読むようになった（probe 契約仕様 0.3）。「使用部品」に、`external_media_data` では probe と analyze を、`missing_required_box` と `no_audio_frames` では loudness と silence を加えた。loudness と silence は、decode が読む形式に対してだけ `decode_required` を返す。これまでは FLAC や Ogg などに対しても返し、それらを拒否する部品へ利用者を案内していた。`io_error`、`unsupported_format`、`unsupported_combination`、`decode_required`、`no_audio_frames` の発生条件の要旨を明確にした。コードの追加は無く、カテゴリ・終了コード・定義・リトライ可否の変更も無い（51件。うち廃止1件）

@@ -4,6 +4,7 @@
 use crate::{PErr, R};
 use std::fs::File;
 use std::io::{ErrorKind, Read, Seek, SeekFrom};
+use std::sync::Mutex;
 
 /// Bytes that can be read at any position.
 pub trait Source {
@@ -34,7 +35,8 @@ fn file_error(e: std::io::Error, path: &str) -> PErr {
 
 /// An opened input. Its length is the one it had when it was opened.
 pub struct Input {
-    file: File,
+    /// Several threads can read at the same time. A file has only one position.
+    file: Mutex<File>,
     length: u64,
 }
 
@@ -49,7 +51,7 @@ impl Input {
         regular(std::fs::metadata(path).map_err(|e| file_error(e, path))?)?;
         let file = File::open(path).map_err(|e| file_error(e, path))?;
         let length = regular(file.metadata().map_err(|e| file_error(e, path))?)?;
-        Ok(Input { file, length })
+        Ok(Input { file: Mutex::new(file), length })
     }
 
     /// The whole content.
@@ -69,7 +71,7 @@ impl Source for Input {
     }
 
     fn read_at(&self, at: u64, into: &mut [u8]) -> R<()> {
-        let mut file = &self.file;
+        let mut file = self.file.lock().unwrap_or_else(|e| e.into_inner());
         file.seek(SeekFrom::Start(at)).and_then(|_| file.read_exact(into)).map_err(|e| io_error(format!("io error: {e}")))
     }
 }
@@ -104,6 +106,24 @@ mod tests {
         assert_eq!(kind, "io_error");
         assert!(message.starts_with("not a regular file"), "{message}");
         assert_eq!(code(folder.join("omva-there-is-no-such-file").to_str().unwrap()).0, "file_not_found");
+    }
+
+    #[test]
+    fn threads_do_not_disturb_each_other() {
+        let path = std::env::temp_dir().join(format!("omva-input-{}", std::process::id()));
+        let content: Vec<u8> = (0..1u32 << 14).flat_map(|n| n.to_be_bytes()).collect();
+        std::fs::write(&path, &content).unwrap();
+        let input = Input::open(path.to_str().unwrap()).unwrap();
+        let read = |thread: usize| {
+            let mut places = (0..4000).map(|n| (n * 8 + thread) * 7919 % content.len());
+            places.all(|at| input.bytes(at as u64, 100).unwrap() == content[at..content.len().min(at + 100)])
+        };
+        let (input_is_right, others) = std::thread::scope(|scope| {
+            let threads: Vec<_> = (1..4).map(|thread| scope.spawn(move || read(thread))).collect();
+            (read(0), threads.into_iter().map(|t| t.join().unwrap()).collect::<Vec<_>>())
+        });
+        std::fs::remove_file(&path).unwrap();
+        assert!(input_is_right && others == [true; 3]);
     }
 
     #[test]

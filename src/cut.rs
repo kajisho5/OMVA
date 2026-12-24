@@ -72,11 +72,12 @@ fn run(options: &Options, request: &Request) -> R<Report> {
     let range = find_range(movie, clock, length, request)?;
 
     let part = |track: usize| {
-        let samples = select(movie, track, clock, range.start, range.end).ok_or_else(|| {
+        let samples = select(movie, track, clock, &range)?.ok_or_else(|| {
             let message = format!("track {track} has zero selected samples");
             request.refuse("range_out_of_bounds", message, clock.seconds(length), Some(track))
         })?;
-        Ok(vec![Part { input: 0, track, samples, from: range.start, to: range.end, at: 0, hold: false }])
+        let Found { start, end, closed, .. } = range;
+        Ok(vec![Part { input: 0, track, samples, from: start, to: end, at: 0, hold: false, closed }])
     };
     let plan = Plan {
         inputs: &inputs,
@@ -107,10 +108,15 @@ fn run(options: &Options, request: &Request) -> R<Report> {
     Ok(Report::new("cut_report", options, &inputs, Some(section), written))
 }
 
+/// The timescale in which requested times are compared with those of pictures.
+const NANOSECONDS: u32 = 1_000_000_000;
+
 /// The range that is cut, in ticks.
 struct Found {
     start: i128,
     end: i128,
+    /// Whether a picture that appears at its end is part of it.
+    closed: bool,
     /// When the sync pictures around the requested start appear.
     sync_before: Option<i128>,
     sync_after: Option<i128>,
@@ -120,17 +126,23 @@ struct Found {
 /// long. The first video track decides.
 fn find_range(movie: &Movie, clock: Clock, length: i128, request: &Request) -> R<Found> {
     let refuse = |code: &str, message: &str| Err(request.refuse(code, message.to_string(), clock.seconds(length), None));
-    let mut start = clock.from_seconds(request.start);
+    // The clock of the file can be much coarser than the half microsecond that
+    // decides which picture is meant. If a clock that counts nanoseconds as
+    // well would be too fast, that of the file has shorter ticks than those.
+    let fine = Some(Clock::new(movie.timescales().chain([NANOSECONDS]))).filter(|c| c.error() == 0).unwrap_or(clock);
+    let whole = fine.convert(length, clock);
+    let mut start = fine.from_seconds(request.start);
     let mut end = match (request.end, request.duration) {
         (Some(end), _) if end <= request.start => return refuse("invalid_range", "end must be greater than start"),
         (_, Some(duration)) if duration <= 0.0 => return refuse("invalid_range", "duration must be positive"),
-        (Some(end), _) => clock.from_seconds(end),
-        (_, Some(duration)) => start + clock.from_seconds(duration),
-        _ => length,
+        (Some(end), _) => fine.from_seconds(end),
+        (_, Some(duration)) => start + fine.from_seconds(duration),
+        _ => whole,
     };
-    let mut found = Found { start, end, sync_before: None, sync_after: None };
+    let mut found = Found { start, end, closed: false, sync_before: None, sync_after: None };
     if let Some(track) = movie.tracks.iter().position(|t| t.kind == "video") {
-        let line = movie.timeline(track, clock);
+        let line = movie.timeline(track, fine);
+        line.check_repeats()?;
         start = nearby(&line, start);
         end = nearby(&line, end);
         let syncs = movie.tracks[track].samples.sync_points();
@@ -138,7 +150,8 @@ fn find_range(movie: &Movie, clock: Clock, length: i128, request: &Request) -> R
         found.sync_before = line.shown().filter(is_sync).map(|s| s.start).filter(|&t| t <= start).max();
         found.sync_after = line.shown().filter(is_sync).map(|s| s.start).filter(|&t| t > start).min();
         found.start = start;
-        if let Some(piece) = line.pieces.iter().find(|p| p.start <= start && start < p.end) {
+        found.closed = end >= whole;
+        if let Some(piece) = line.piece_at(start) {
             // Decoding can begin only at a sync picture.
             found.start = found.sync_before.map_or(piece.start, |t| t.max(piece.start));
         }
@@ -146,14 +159,22 @@ fn find_range(movie: &Movie, clock: Clock, length: i128, request: &Request) -> R
         let last = line.shown().filter(|s| s.start < end).map(|s| s.end).max();
         found.end = last.map_or(end, |t| t.max(end));
     }
-    if start >= length {
+    // The times of pictures are ticks of the clock of the file. Others are
+    // rounded to one.
+    let ticks = |time: i128| clock.convert(time, fine);
+    let (sync_before, sync_after) = (found.sync_before.map(ticks), found.sync_after.map(ticks));
+    let (start_tick, end_tick) = (ticks(found.start), ticks(found.end).min(length));
+    // What appears at the end is part of the range if only rounding has put the
+    // end there.
+    let closed = found.closed || fine.convert(end_tick, clock) < found.end;
+    let found = Found { start: start_tick, end: end_tick, closed, sync_before, sync_after };
+    if found.start >= length {
         let message = format!("start {} is at or beyond input duration {}", request.start, clock.seconds(length));
         return refuse("range_out_of_bounds", &message);
     }
-    if end <= start {
+    if end <= start || found.end <= found.start {
         return refuse("invalid_range", "end must be greater than start");
     }
-    found.end = found.end.min(length);
     Ok(found)
 }
 
@@ -168,17 +189,18 @@ fn nearby(line: &Timeline, time: i128) -> i128 {
     }
 }
 
-/// The samples of a track that are needed to play it from `start` to `end`.
-/// `None` if it has samples, but plays none of them in this range.
-fn select(movie: &Movie, track: usize, clock: Clock, start: i128, end: i128) -> Option<Range<usize>> {
+/// The samples of a track that are needed to play it in `range`. `None` if it
+/// has samples, but plays none of them there.
+fn select(movie: &Movie, track: usize, clock: Clock, range: &Found) -> R<Option<Range<usize>>> {
     let mut line = movie.timeline(track, clock);
     let track = &movie.tracks[track];
     let samples = &track.samples;
     if samples.count() == 0 {
-        return Some(0..0);
+        return Ok(Some(0..0));
     }
-    line.clip(start, end);
-    let span = line.span()?;
+    line.clip(range.start, range.end, range.closed);
+    line.check_repeated_runs()?;
+    let Some(span) = line.span() else { return Ok(None) };
     let first = match track.preroll(&movie.moov) {
         Preroll::Samples(count) => span.start.saturating_sub(count),
         Preroll::Bytes(bytes) => {
@@ -189,5 +211,5 @@ fn select(movie: &Movie, track: usize, clock: Clock, start: i128, end: i128) -> 
             first.saturating_sub(1)
         }
     };
-    Some(samples.sync_points().before(first).unwrap_or(0)..span.end)
+    Ok(Some(samples.sync_points().before(first).unwrap_or(0)..span.end))
 }

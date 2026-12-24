@@ -1,107 +1,27 @@
+use omva::decimal::{fixed6, parse_dec, Dec};
+use omva::input::Input;
 use omva::output::{differs_from, is_free, Temporary};
-use omva::{h264, read_box, BadBox, BoxFull, PErr, R};
+use omva::{csv_escape, h264, json_escape, picture, xml_escape, PErr, R};
 
 #[path = "component.rs"]
 mod component;
 
-pub fn corrupt(code: &str, msg: &str) -> PErr {
-    PErr::new("corrupt_file", code, msg)
-}
-pub fn unsupported(code: &str, msg: &str) -> PErr {
-    PErr::new("unsupported_format", code, msg)
-}
-pub fn io_err(code: &str, msg: &str) -> PErr {
-    PErr::new("io_error", code, msg)
-}
-pub fn invalid_arg(code: &str, msg: &str) -> PErr {
-    PErr::new("invalid_argument", code, msg)
-}
-pub fn verify_failed(code: &str, msg: &str) -> PErr {
-    PErr::new("verification_failed", code, msg)
-}
-
-fn json_escape(s: &str) -> String {
-    let mut out = String::new();
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{8}' => out.push_str("\\b"),
-            '\u{c}' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out
-}
-
-fn xml_escape(s: &str) -> String {
-    let mut out = String::new();
-    for c in s.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&apos;"),
-            c => out.push(c),
-        }
-    }
-    out
-}
-
-fn csv_escape(s: &str) -> String {
-    if s.contains(',') || s.contains('"') || s.contains('\n') {
-        format!("\"{}\"", s.replace('"', "\"\""))
-    } else {
-        s.to_string()
-    }
+fn mismatch(message: &str) -> PErr {
+    PErr::new("verification_failed", "mismatch", message)
 }
 
 struct Args {
     format: String,
-    time: (bool, u128, u128, u32), // neg, A, B, k
+    time: Dec,
     track: u64,
     overwrite: bool,
     input: String,
     output: String,
 }
 
-fn parse_time(s: &str) -> Option<(bool, u128, u128, u32)> {
-    let mut chars = s.as_bytes();
-    let mut neg = false;
-    if chars.first() == Some(&b'-') {
-        neg = true;
-        chars = &chars[1..];
-    }
-    // integer part
-    let mut i = 0;
-    while i < chars.len() && chars[i].is_ascii_digit() { i += 1; }
-    if i == 0 || i > 12 { return None; }
-    let int_part = &chars[..i];
-    let a: u128 = std::str::from_utf8(int_part).ok()?.parse().ok()?;
-    let mut rest = &chars[i..];
-    let mut b: u128 = 0;
-    let mut k: u32 = 0;
-    if !rest.is_empty() {
-        if rest[0] != b'.' { return None; }
-        rest = &rest[1..];
-        let mut j = 0;
-        while j < rest.len() && rest[j].is_ascii_digit() { j += 1; }
-        if j == 0 || j > 18 { return None; }
-        if j != rest.len() { return None; }
-        k = j as u32;
-        b = std::str::from_utf8(&rest[..j]).ok()?.parse().ok()?;
-    }
-    Some((neg, a, b, k))
-}
-
 fn parse_args(args: &[String]) -> Result<Args, ()> {
     let mut format = "json".to_string();
-    let mut time: (bool, u128, u128, u32) = (false, 0, 0, 0);
+    let mut time = Dec::whole(0);
     let mut track: u64 = 1;
     let mut overwrite = false;
     let mut output: Option<String> = None;
@@ -140,10 +60,7 @@ fn parse_args(args: &[String]) -> Result<Args, ()> {
                     format = value;
                 }
                 "--time" => {
-                    match parse_time(&value) {
-                        Some(t) => time = t,
-                        None => return Err(()),
-                    }
+                    time = parse_dec(&value).ok_or(())?;
                 }
                 "--track" => {
                     if value.is_empty() || !value.bytes().all(|c| c.is_ascii_digit()) { return Err(()); }
@@ -176,577 +93,28 @@ fn parse_args(args: &[String]) -> Result<Args, ()> {
     })
 }
 
-// ---------- box parsing ----------
-
-/// The boxes between `start` and `end`. There must be nothing else.
-fn iter_boxes(data: &[u8], start: usize, end: usize) -> R<Vec<BoxFull>> {
-    let (mut boxes, mut at) = (Vec::new(), start);
-    while at < end {
-        let found = read_box(data, at, end).map_err(|bad| match bad {
-            BadBox::CutShort => corrupt("invalid_header", "box header truncated"),
-            BadBox::TooShort => corrupt("invalid_header", "box size smaller than header"),
-            BadBox::TooLong => corrupt("truncated", "box extends beyond region"),
-        })?;
-        at = found.end;
-        boxes.push(found);
-    }
-    Ok(boxes)
-}
-
-fn find_box<'a>(boxes: &'a [BoxFull], typ: &[u8;4]) -> Option<&'a BoxFull> {
-    boxes.iter().find(|b| &b.typ == typ)
-}
-
-struct SttsEntry { count: u32, delta: u32 }
-struct CttsEntry { count: u32, offset: i32 }
-struct StscEntry { first_chunk: u32, samples_per_chunk: u32, sdi: u32 }
-
-struct TrackInfo {
-    codec_type: String,
-    timescale: u32,
-    e: i64,
-    stsd_entries: Vec<(usize, usize, [u8;4])>, // offset(abs), size, fourcc
-    stts: Vec<SttsEntry>,
-    ctts: Vec<CttsEntry>,
-    stss: Option<Vec<u32>>,
-    stsc: Vec<StscEntry>,
-    sample_sizes: Vec<u32>, // expanded per-sample
-    chunk_offsets: Vec<u64>,
-    usable: bool,
-}
-
-fn read_u32(d: &[u8], o: usize) -> R<u32> {
-    if o + 4 > d.len() { return Err(corrupt("truncated", "truncated field")); }
-    Ok(u32::from_be_bytes([d[o], d[o+1], d[o+2], d[o+3]]))
-}
-fn read_u64(d: &[u8], o: usize) -> R<u64> {
-    if o + 8 > d.len() { return Err(corrupt("truncated", "truncated field")); }
-    Ok(u64::from_be_bytes([d[o],d[o+1],d[o+2],d[o+3],d[o+4],d[o+5],d[o+6],d[o+7]]))
-}
-
-fn parse_track(data: &[u8], trak: &BoxFull, selected: bool) -> R<TrackInfo> {
-    let trak_content = &data[trak.body_start..trak.end];
-    let trak_boxes = iter_boxes(data, trak.body_start, trak.end)?;
-    let mdia = match find_box(&trak_boxes, b"mdia") {
-        Some(m) => m,
-        None => {
-            if selected { return Err(corrupt("missing_required_box", "missing mdia")); }
-            return Ok(TrackInfo{codec_type:"data".into(),timescale:0,e:0,stsd_entries:vec![],stts:vec![],ctts:vec![],stss:None,stsc:vec![],sample_sizes:vec![],chunk_offsets:vec![],usable:false});
-        }
-    };
-    let mdia_boxes = iter_boxes(data, mdia.body_start, mdia.end)?;
-    let mdhd = find_box(&mdia_boxes, b"mdhd");
-    let hdlr = find_box(&mdia_boxes, b"hdlr");
-
-    let hdlr = match hdlr {
-        Some(h) => h,
-        None => {
-            if selected { return Err(corrupt("missing_required_box", "missing hdlr")); }
-            return Ok(TrackInfo{codec_type:"data".into(),timescale:0,e:0,stsd_entries:vec![],stts:vec![],ctts:vec![],stss:None,stsc:vec![],sample_sizes:vec![],chunk_offsets:vec![],usable:false});
-        }
-    };
-    let hc = &data[hdlr.body_start..hdlr.end];
-    if hc.len() < 12 {
-        if selected { return Err(corrupt("truncated", "hdlr truncated")); }
-        return Ok(TrackInfo{codec_type:"data".into(),timescale:0,e:0,stsd_entries:vec![],stts:vec![],ctts:vec![],stss:None,stsc:vec![],sample_sizes:vec![],chunk_offsets:vec![],usable:false});
-    }
-    let htype = &hc[8..12];
-    let codec_type = match htype {
-        b"vide" => "video",
-        b"soun" => "audio",
-        b"text" | b"subt" | b"sbtl" => "subtitle",
-        _ => "data",
-    }.to_string();
-
-    let mdhd = match mdhd {
-        Some(m) => m,
-        None => {
-            if selected { return Err(corrupt("missing_required_box", "missing mdhd")); }
-            return Ok(TrackInfo{codec_type,timescale:0,e:0,stsd_entries:vec![],stts:vec![],ctts:vec![],stss:None,stsc:vec![],sample_sizes:vec![],chunk_offsets:vec![],usable:false});
-        }
-    };
-    let mc = &data[mdhd.body_start..mdhd.end];
-    if mc.is_empty() {
-        return Err(corrupt("truncated", "mdhd truncated"));
-    }
-    let version = mc[0];
-    let timescale = match version {
-        0 => read_u32(mc, 12)?,
-        1 => read_u32(mc, 20)?,
-        _ => return Err(corrupt("invalid_header", "bad mdhd version")),
-    };
-    if timescale == 0 {
-        return Err(corrupt("invalid_header", "zero timescale"));
-    }
-
-    // elst
-    let mut e: i64 = 0;
-    if let Some(edts) = find_box(&trak_boxes, b"edts") {
-        let edts_boxes = iter_boxes(data, edts.body_start, edts.end)?;
-        if let Some(elst) = find_box(&edts_boxes, b"elst") {
-            let ec = &data[elst.body_start..elst.end];
-            if ec.len() < 1 { return Err(corrupt("truncated", "elst truncated")); }
-            let ver = ec[0];
-            let count = read_u32(ec, 4)?;
-            let mut off = 8usize;
-            let mut found = false;
-            for _ in 0..count {
-                let media_time: i64;
-                if ver == 1 {
-                    if off + 16 > ec.len() { return Err(corrupt("truncated", "elst truncated")); }
-                    media_time = read_u64(ec, off+8)? as i64;
-                    off += 16;
-                } else {
-                    if off + 8 > ec.len() { return Err(corrupt("truncated", "elst truncated")); }
-                    media_time = read_u32(ec, off+4)? as i32 as i64;
-                    off += 8;
-                }
-                if !found && media_time >= 0 {
-                    e = media_time;
-                    found = true;
-                }
-            }
-        }
-    }
-
-    if !selected {
-        return Ok(TrackInfo{codec_type,timescale,e,stsd_entries:vec![],stts:vec![],ctts:vec![],stss:None,stsc:vec![],sample_sizes:vec![],chunk_offsets:vec![],usable:true});
-    }
-
-    let minf = find_box(&mdia_boxes, b"minf").ok_or_else(|| corrupt("missing_required_box", "missing minf"))?;
-    let minf_boxes = iter_boxes(data, minf.body_start, minf.end)?;
-    let stbl = find_box(&minf_boxes, b"stbl").ok_or_else(|| corrupt("missing_required_box", "missing stbl"))?;
-    let stbl_boxes = iter_boxes(data, stbl.body_start, stbl.end)?;
-
-    let stsd = find_box(&stbl_boxes, b"stsd").ok_or_else(|| corrupt("missing_required_box", "missing stsd"))?;
-    let sc = &data[stsd.body_start..stsd.end];
-    if sc.len() < 8 { return Err(corrupt("truncated", "stsd truncated")); }
-    let entry_count = read_u32(sc, 4)?;
-    let mut stsd_entries = Vec::new();
-    let mut pos = 8usize;
-    for _ in 0..entry_count {
-        if pos + 8 > sc.len() { return Err(corrupt("truncated", "stsd entry truncated")); }
-        let esize = read_u32(sc, pos)? as usize;
-        let fourcc = [sc[pos+4], sc[pos+5], sc[pos+6], sc[pos+7]];
-        if esize < 8 || pos + esize > sc.len() { return Err(corrupt("truncated", "stsd entry truncated")); }
-        stsd_entries.push((stsd.body_start + pos, esize, fourcc));
-        pos += esize;
-    }
-
-    let stts_box = find_box(&stbl_boxes, b"stts").ok_or_else(|| corrupt("missing_required_box", "missing stts"))?;
-    let tc = &data[stts_box.body_start..stts_box.end];
-    if tc.len() < 8 { return Err(corrupt("truncated", "stts truncated")); }
-    let scount = read_u32(tc, 4)?;
-    if 8usize + (scount as usize).saturating_mul(8) > tc.len() { return Err(corrupt("truncated", "stts truncated")); }
-    let mut stts = Vec::new();
-    let mut p = 8usize;
-    for _ in 0..scount {
-        let count = read_u32(tc, p)?;
-        let delta = read_u32(tc, p+4)?;
-        stts.push(SttsEntry{count, delta});
-        p += 8;
-    }
-
-    let mut ctts = Vec::new();
-    if let Some(cb) = find_box(&stbl_boxes, b"ctts") {
-        let cc = &data[cb.body_start..cb.end];
-        if cc.is_empty() { return Err(corrupt("truncated", "ctts truncated")); }
-        let ver = cc[0];
-        if ver != 0 && ver != 1 { return Err(corrupt("invalid_header", "bad ctts version")); }
-        let count = read_u32(cc, 4)?;
-        if 8usize + (count as usize).saturating_mul(8) > cc.len() { return Err(corrupt("truncated", "ctts truncated")); }
-        let mut p = 8usize;
-        for _ in 0..count {
-            let c = read_u32(cc, p)?;
-            let o = read_u32(cc, p+4)?;
-            let off = if ver == 1 { o as i32 } else { o as i32 };
-            ctts.push(CttsEntry{count:c, offset: off});
-            p += 8;
-        }
-    }
-
-    let mut stss = None;
-    if let Some(sb) = find_box(&stbl_boxes, b"stss") {
-        let sd = &data[sb.body_start..sb.end];
-        if sd.len() < 4 { return Err(corrupt("truncated", "stss truncated")); }
-        let count = read_u32(sd, 4)?;
-        if 8usize + (count as usize).saturating_mul(4) > sd.len() { return Err(corrupt("truncated", "stss truncated")); }
-        let mut v = Vec::new();
-        let mut p = 8usize;
-        for _ in 0..count {
-            v.push(read_u32(sd, p)?);
-            p += 4;
-        }
-        stss = Some(v);
-    }
-
-    let stsc_box = find_box(&stbl_boxes, b"stsc").ok_or_else(|| corrupt("missing_required_box", "missing stsc"))?;
-    let scc = &data[stsc_box.body_start..stsc_box.end];
-    if scc.len() < 8 { return Err(corrupt("truncated", "stsc truncated")); }
-    let cnt = read_u32(scc, 4)?;
-    if 8usize + (cnt as usize).saturating_mul(12) > scc.len() { return Err(corrupt("truncated", "stsc truncated")); }
-    let mut stsc = Vec::new();
-    let mut p = 8usize;
-    for _ in 0..cnt {
-        let fc = read_u32(scc, p)?;
-        let spc = read_u32(scc, p+4)?;
-        let sdi = read_u32(scc, p+8)?;
-        stsc.push(StscEntry{first_chunk: fc, samples_per_chunk: spc, sdi});
-        p += 12;
-    }
-
-    let stsz_box = find_box(&stbl_boxes, b"stsz").ok_or_else(|| corrupt("missing_required_box", "missing stsz"))?;
-    let zc = &data[stsz_box.body_start..stsz_box.end];
-    if zc.len() < 12 { return Err(corrupt("truncated", "stsz truncated")); }
-    let sample_size = read_u32(zc, 4)?;
-    let sample_count = read_u32(zc, 8)?;
-    let mut sample_sizes = Vec::new();
-    if sample_size == 0 {
-        if 12usize + (sample_count as usize).saturating_mul(4) > zc.len() { return Err(corrupt("truncated", "stsz truncated")); }
-        let mut p = 12usize;
-        for _ in 0..sample_count {
-            sample_sizes.push(read_u32(zc, p)?);
-            p += 4;
-        }
-    } else {
-        sample_sizes = vec![sample_size; sample_count as usize];
-    }
-
-    let mut chunk_offsets = Vec::new();
-    if let Some(cb) = find_box(&stbl_boxes, b"stco") {
-        let cc = &data[cb.body_start..cb.end];
-        if cc.len() < 8 { return Err(corrupt("truncated", "stco truncated")); }
-        let cnt = read_u32(cc, 4)?;
-        if 8usize + (cnt as usize).saturating_mul(4) > cc.len() { return Err(corrupt("truncated", "stco truncated")); }
-        let mut p = 8usize;
-        for _ in 0..cnt {
-            chunk_offsets.push(read_u32(cc, p)? as u64);
-            p += 4;
-        }
-    } else if let Some(cb) = find_box(&stbl_boxes, b"co64") {
-        let cc = &data[cb.body_start..cb.end];
-        if cc.len() < 8 { return Err(corrupt("truncated", "co64 truncated")); }
-        let cnt = read_u32(cc, 4)?;
-        if 8usize + (cnt as usize).saturating_mul(8) > cc.len() { return Err(corrupt("truncated", "co64 truncated")); }
-        let mut p = 8usize;
-        for _ in 0..cnt {
-            chunk_offsets.push(read_u64(cc, p)?);
-            p += 8;
-        }
-    } else {
-        return Err(corrupt("missing_required_box", "missing stco/co64"));
-    }
-
-    let _ = trak_content;
-    Ok(TrackInfo{codec_type, timescale, e, stsd_entries, stts, ctts, stss, stsc, sample_sizes, chunk_offsets, usable:true})
-}
-
-struct SampleLoc { offset: u64, size: u32, sdi: u32 }
-
-fn locate_sample(ti: &TrackInfo, idx: usize) -> R<SampleLoc> {
-    // idx is 0-based
-    let mut remaining = idx;
-    let mut chunk_num = 1u32;
-    loop {
-        if (chunk_num as usize) > ti.chunk_offsets.len() {
-            return Err(corrupt("truncated", "sample location beyond chunks"));
-        }
-        // find stsc entry
-        let mut spc = 1u32;
-        let mut sdi = 1u32;
-        for e in &ti.stsc {
-            if e.first_chunk <= chunk_num {
-                spc = e.samples_per_chunk;
-                sdi = e.sdi;
-            }
-        }
-        if (remaining as u32) < spc {
-            // sample is in this chunk, at position `remaining`
-            let base = ti.chunk_offsets[(chunk_num - 1) as usize];
-            let mut off = base;
-            let first_sample_idx = idx - remaining;
-            for s in 0..remaining {
-                off += ti.sample_sizes[first_sample_idx + s] as u64;
-            }
-            let size = ti.sample_sizes[idx];
-            return Ok(SampleLoc{offset: off, size, sdi});
-        } else {
-            remaining -= spc as usize;
-            chunk_num += 1;
-        }
-    }
-}
-
-fn round6(num: i128, den: i128) -> (bool, String) {
-    // compute num/den rounded to 6 decimal digits, half away from zero
-    // return (is_negative, formatted abs string without sign)
-    let neg = (num < 0) != (den < 0) && num != 0;
-    let num_abs = num.unsigned_abs();
-    let den_abs = den.unsigned_abs();
-    // value * 10^6 = num_abs*10^6/den_abs, round half away from zero
-    let scaled = num_abs * 1_000_000u128;
-    let mut q = scaled / den_abs;
-    let r = scaled % den_abs;
-    if r * 2 >= den_abs {
-        q += 1;
-    }
-    let intpart = q / 1_000_000;
-    let frac = q % 1_000_000;
-    let s = format!("{}.{:06}", intpart, frac);
-    let is_zero = q == 0;
-    (neg && !is_zero, s)
-}
-
-
-fn select_keyframe(
-    raw_pts: &[i64],
-    keyframes: &[usize],
-    e_val: i64,
-    timescale: i64,
-    t_num: u128,
-    pow10k_i128: i128,
-) -> R<(i64, usize)> {
-    // compute p_i <= t for each keyframe via (raw_pts - e)*10^k <= t_num*timescale
-    let rhs: Option<i128> = {
-        let tn = t_num as i128;
-        let ts = timescale as i128;
-        tn.checked_mul(ts)
-    };
-
-    let mut best_le: Option<(i64, usize)> = None; // (num = raw-E, idx) max num
-    let mut best_min: Option<(i64, usize)> = None; // min num
-
-    for &ki in keyframes {
-        let numer = raw_pts[ki] - e_val; // i64, fits since both i64
-        // compare numer * 10^k <= t_num*timescale
-        let lhs: i128 = match (numer as i128).checked_mul(pow10k_i128) {
-            Some(v) => v,
-            None => return Err(invalid_arg("invalid_range", "time overflow")),
-        };
-        let le = match rhs {
-            Some(r) => lhs <= r,
-            None => true, // overflow -> t larger than every p_i
-        };
-        if le {
-            match best_le {
-                None => best_le = Some((numer, ki)),
-                Some((bn, bi)) => {
-                    if numer > bn || (numer == bn && ki < bi) {
-                        best_le = Some((numer, ki));
-                    }
-                }
-            }
-        }
-        match best_min {
-            None => best_min = Some((numer, ki)),
-            Some((bn, bi)) => {
-                if numer < bn || (numer == bn && ki < bi) {
-                    best_min = Some((numer, ki));
-                }
-            }
-        }
-    }
-
-    Ok(best_le.or(best_min).unwrap())
-}
-
 fn run(args: &Args) -> R<String> {
-    // negative time check (stage 1.5)
-    if args.time.0 {
-        return Err(invalid_arg("invalid_range", "negative time"));
+    if args.time.is_negative() {
+        return Err(PErr::new("invalid_argument", "invalid_range", "the time is negative"));
     }
-
-    let input_data = omva::input::read_file(&args.input)?;
-
+    let input = Input::open(&args.input)?;
     differs_from(&args.output, &[&args.input])?;
     if !args.overwrite {
         is_free(&args.output)?;
     }
 
-    // container parsing
-    let data = &input_data[..];
-    let top_boxes = iter_boxes(data, 0, data.len())?;
-    let allowed: &[&[u8;4]] = &[b"ftyp", b"moov", b"mdat", b"free", b"skip", b"wide", b"pnot", b"uuid", b"meta"];
-    let mut ok_format = false;
-    for b in top_boxes.iter().take(8) {
-        if allowed.iter().any(|a| **a == b.typ) {
-            ok_format = true;
-            break;
-        }
+    // The picture that the movie shows at the requested time (spec §3, §4).
+    let (movie, index) = picture::open(input, args.track)?;
+    let track = &movie.tracks[index];
+    let line = picture::timeline(&movie, index)?;
+    let shown = line.picture_at(&args.time).ok_or_else(picture::nothing_shown)?;
+    let config = picture::configuration(&movie, track, shown.sample)?;
+    let samples = picture::samples_for(&movie, track, shown.sample, config.nal_length_size)?;
+    let units = samples.iter().map(|sample| picture::access_unit(&movie, sample));
+    let (backend_id, frame) = h264::decode_last("h264", &config, units, track.timescale, None)?;
+    if frame.source_index as usize != samples.len() - 1 {
+        return Err(mismatch("the backend returned another picture than the requested one"));
     }
-    if !ok_format {
-        return Err(unsupported("unsupported_format", "not a recognized container"));
-    }
-    let moov = find_box(&top_boxes, b"moov").ok_or_else(|| corrupt("missing_required_box", "missing moov"))?;
-    let moov_boxes = iter_boxes(data, moov.body_start, moov.end)?;
-    let traks: Vec<&BoxFull> = moov_boxes.iter().filter(|b| &b.typ == b"trak").collect();
-
-    // determine video track stream indices
-    let mut video_stream_indices: Vec<usize> = Vec::new();
-    let mut track_infos_cache: Vec<Option<TrackInfo>> = Vec::with_capacity(traks.len());
-    for (i, t) in traks.iter().enumerate() {
-        let ti = parse_track(data, t, false)?;
-        if ti.codec_type == "video" {
-            video_stream_indices.push(i);
-        }
-        track_infos_cache.push(Some(ti));
-    }
-
-    if video_stream_indices.is_empty() {
-        return Err(unsupported("no_video_track", "no video track"));
-    }
-    if (args.track as usize) > video_stream_indices.len() {
-        return Err(invalid_arg("track_out_of_range", "track out of range"));
-    }
-    let stream_index = video_stream_indices[(args.track - 1) as usize];
-    let selected_trak = traks[stream_index];
-    let ti = parse_track(data, selected_trak, true)?;
-    if !ti.usable {
-        return Err(corrupt("missing_required_box", "selected track unusable"));
-    }
-
-    let sample_count = ti.sample_sizes.len();
-    if sample_count == 0 {
-        return Err(corrupt("no_keyframe", "no samples"));
-    }
-
-    // expand dts
-    let mut dts: Vec<i64> = Vec::with_capacity(sample_count);
-    {
-        let mut cur: i64 = 0;
-        let mut produced = 0usize;
-        for e in &ti.stts {
-            for _ in 0..e.count {
-                if produced >= sample_count { break; }
-                dts.push(cur);
-                cur = cur.checked_add(e.delta as i64).ok_or_else(|| corrupt("invalid_header", "dts overflow"))?;
-                produced += 1;
-            }
-        }
-        while dts.len() < sample_count {
-            dts.push(cur);
-        }
-        dts.truncate(sample_count);
-    }
-
-    // expand cto
-    let mut cto: Vec<i64> = vec![0i64; sample_count];
-    if !ti.ctts.is_empty() {
-        let mut idx = 0usize;
-        'outer: for e in &ti.ctts {
-            for _ in 0..e.count {
-                if idx >= sample_count { break 'outer; }
-                cto[idx] = e.offset as i64;
-                idx += 1;
-            }
-        }
-    }
-
-    let mut raw_pts: Vec<i64> = Vec::with_capacity(sample_count);
-    for i in 0..sample_count {
-        let v = dts[i].checked_add(cto[i]).ok_or_else(|| corrupt("invalid_header", "pts overflow"))?;
-        raw_pts.push(v);
-    }
-
-    // keyframes
-    let keyframes: Vec<usize> = match &ti.stss {
-        Some(list) => {
-            let mut v = Vec::new();
-            for &s in list {
-                if s == 0 || (s as usize) > sample_count {
-                    return Err(corrupt("invalid_header", "stss sample out of range"));
-                }
-                v.push((s - 1) as usize);
-            }
-            if v.is_empty() {
-                return Err(corrupt("no_keyframe", "no keyframes"));
-            }
-            v
-        }
-        None => (0..sample_count).collect(),
-    };
-
-    // requested time rational
-    let (_, ta, tb, tk) = args.time;
-    let pow10k: u128 = 10u128.pow(tk);
-    let t_num: u128 = ta.checked_mul(pow10k).and_then(|x| x.checked_add(tb)).ok_or_else(|| invalid_arg("invalid_range", "time overflow"))?;
-
-    let timescale = ti.timescale as i64;
-    let e_val = ti.e;
-
-    let pow10k_i128 = pow10k as i128;
-    let (sel_numer, sel_idx) =
-        select_keyframe(&raw_pts, &keyframes, e_val, timescale, t_num, pow10k_i128)?;
-
-    // locate sample
-    let loc = locate_sample(&ti, sel_idx)?;
-    if loc.offset.checked_add(loc.size as u64).map(|end| end > data.len() as u64).unwrap_or(true) {
-        return Err(corrupt("truncated", "sample data beyond file"));
-    }
-    let sample_bytes = data[loc.offset as usize..(loc.offset as usize + loc.size as usize)].to_vec();
-
-    // find stsd entry by sdi (1-based)
-    if loc.sdi == 0 || (loc.sdi as usize) > ti.stsd_entries.len() {
-        return Err(corrupt("invalid_header", "bad sample description index"));
-    }
-    let (entry_off, entry_size, fourcc) = ti.stsd_entries[(loc.sdi - 1) as usize];
-    if &fourcc != b"avc1" {
-        return Err(unsupported("unsupported_codec", "not avc1"));
-    }
-    // search for avcC starting at offset 86 from entry start
-    if entry_off + 86 > entry_off + entry_size {
-        return Err(corrupt("missing_required_box", "no avcC"));
-    }
-    let child_start = entry_off + 86;
-    let child_end = entry_off + entry_size;
-    let child_boxes = if child_start < child_end { iter_boxes(data, child_start, child_end)? } else { vec![] };
-    let avcc = find_box(&child_boxes, b"avcC").ok_or_else(|| corrupt("missing_required_box", "no avcC"))?;
-    let ac = &data[avcc.body_start..avcc.end];
-    if ac.len() < 6 {
-        return Err(corrupt("truncated", "avcC truncated"));
-    }
-    if ac[0] != 1 {
-        return Err(corrupt("invalid_header", "bad avcC version"));
-    }
-    let length_size_minus_one = ac[4] & 0x03;
-    if length_size_minus_one == 2 {
-        return Err(corrupt("invalid_header", "bad nal length size"));
-    }
-    let nal_length_size = (length_size_minus_one + 1) as usize;
-    let sps_count = ac[5] & 0x1F;
-    if sps_count == 0 {
-        return Err(corrupt("missing_required_box", "no SPS"));
-    }
-    let mut p = 6usize;
-    let mut sps_list = Vec::new();
-    for _ in 0..sps_count {
-        if p + 2 > ac.len() { return Err(corrupt("truncated", "avcC truncated")); }
-        let len = u16::from_be_bytes([ac[p], ac[p+1]]) as usize;
-        p += 2;
-        if p + len > ac.len() { return Err(corrupt("truncated", "avcC truncated")); }
-        sps_list.push(ac[p..p+len].to_vec());
-        p += len;
-    }
-    if p >= ac.len() { return Err(corrupt("truncated", "avcC truncated")); }
-    let pps_count = ac[p];
-    p += 1;
-    let mut pps_list = Vec::new();
-    for _ in 0..pps_count {
-        if p + 2 > ac.len() { return Err(corrupt("truncated", "avcC truncated")); }
-        let len = u16::from_be_bytes([ac[p], ac[p+1]]) as usize;
-        p += 2;
-        if p + len > ac.len() { return Err(corrupt("truncated", "avcC truncated")); }
-        pps_list.push(ac[p..p+len].to_vec());
-        p += len;
-    }
-
-    let config = h264::Config { sps: sps_list, pps: pps_list, nal_length_size };
-    let au = h264::AccessUnitIn { data: sample_bytes, pts: raw_pts[sel_idx], dts: dts[sel_idx] };
-    let (backend_id, frames) = h264::decode("h264", &config, &[au], ti.timescale, None)?;
-    if frames.len() != 1 {
-        return Err(verify_failed("mismatch", "backend did not return exactly 1 frame"));
-    }
-    let frame = &frames[0];
 
     let w = frame.width as usize;
     let h = frame.height as usize;
@@ -755,7 +123,7 @@ fn run(args: &Args) -> R<String> {
         Some(1) => 709,
         Some(5) | Some(6) => 601,
         None | Some(2) => 601,
-        _ => return Err(unsupported("unsupported_color_matrix", "unsupported matrix")),
+        _ => return Err(PErr::new("unsupported_format", "unsupported_color_matrix", "unsupported matrix")),
     };
     let full = frame.color.full_range;
 
@@ -806,28 +174,21 @@ fn run(args: &Args) -> R<String> {
     // §2.4 / §9).
     let temporary = Temporary::containing(&args.output, &png_bytes)?;
     verify_png(&temporary.path, w as u32, h as u32, &image_data)
-        .map_err(|()| verify_failed("mismatch", "output verification failed"))?;
+        .map_err(|()| mismatch("output verification failed"))?;
     temporary.put_in_place(&args.output, args.overwrite)?;
 
-    // build report
-    let requested = round6(t_num as i128, pow10k_i128);
-    let actual = round6(sel_numer as i128, timescale as i128);
-
-    let requested_str = if requested.0 { format!("-{}", requested.1) } else { requested.1 };
-    let actual_str = if actual.0 { format!("-{}", actual.1) } else { actual.1 };
-
-    let output_size = png_bytes.len();
-
+    let rate = line.clock().rate;
     let report = Report {
-        track_index: stream_index,
+        track_index: index,
         codec_name: "h264".to_string(),
         backend_id,
-        requested_time: requested_str,
-        actual_time: actual_str,
-        sample_index: sel_idx,
+        requested_time: args.time.fixed6(),
+        actual_time: fixed6(shown.start, rate),
+        sample_index: shown.sample,
         width: w,
         height: h,
-        output_size,
+        output_size: png_bytes.len(),
+        end_time: fixed6(shown.end, rate),
     };
 
     Ok(match args.format.as_str() {
@@ -847,53 +208,41 @@ struct Report {
     width: usize,
     height: usize,
     output_size: usize,
+    end_time: String,
 }
 
 impl Report {
+    /// The fields in the order of every format (spec §8). Texts pass through
+    /// `text`; numbers are written as they are.
+    fn fields(&self, text: fn(&str) -> String) -> [(&'static str, String); 10] {
+        [
+            ("track_index", self.track_index.to_string()),
+            ("codec_name", text(&self.codec_name)),
+            ("backend_id", text(&self.backend_id)),
+            ("requested_time", self.requested_time.clone()),
+            ("actual_time", self.actual_time.clone()),
+            ("sample_index", self.sample_index.to_string()),
+            ("width", self.width.to_string()),
+            ("height", self.height.to_string()),
+            ("output_size", self.output_size.to_string()),
+            ("end_time", self.end_time.clone()),
+        ]
+    }
+
     fn to_json(&self) -> String {
-        let mut s = String::new();
-        s.push_str("{\n");
-        s.push_str("  \"frame\": {\n");
-        s.push_str(&format!("    \"track_index\": {},\n", self.track_index));
-        s.push_str(&format!("    \"codec_name\": \"{}\",\n", json_escape(&self.codec_name)));
-        s.push_str(&format!("    \"backend_id\": \"{}\",\n", json_escape(&self.backend_id)));
-        s.push_str(&format!("    \"requested_time\": {},\n", self.requested_time));
-        s.push_str(&format!("    \"actual_time\": {},\n", self.actual_time));
-        s.push_str(&format!("    \"sample_index\": {},\n", self.sample_index));
-        s.push_str(&format!("    \"width\": {},\n", self.width));
-        s.push_str(&format!("    \"height\": {},\n", self.height));
-        s.push_str(&format!("    \"output_size\": {}\n", self.output_size));
-        s.push_str("  }\n");
-        s.push_str("}\n");
-        s
+        let fields = self.fields(|s| format!("\"{}\"", json_escape(s)));
+        let lines = fields.map(|(name, value)| format!("    \"{name}\": {value}"));
+        format!("{{\n  \"frame\": {{\n{}\n  }}\n}}\n", lines.join(",\n"))
     }
+
     fn to_xml(&self) -> String {
-        format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<omva><frame track_index=\"{}\" codec_name=\"{}\" backend_id=\"{}\" requested_time=\"{}\" actual_time=\"{}\" sample_index=\"{}\" width=\"{}\" height=\"{}\" output_size=\"{}\" /></omva>\n",
-            self.track_index,
-            xml_escape(&self.codec_name),
-            xml_escape(&self.backend_id),
-            self.requested_time,
-            self.actual_time,
-            self.sample_index,
-            self.width,
-            self.height,
-            self.output_size,
-        )
+        let attributes = self.fields(xml_escape).map(|(name, value)| format!("{name}=\"{value}\""));
+        let head = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n";
+        format!("{head}<omva><frame {} /></omva>\n", attributes.join(" "))
     }
+
     fn to_csv(&self) -> String {
-        format!(
-            "frame, {}, {}, {}, {}, {}, {}, {}, {}, {}\n",
-            self.track_index,
-            csv_escape(&self.codec_name),
-            csv_escape(&self.backend_id),
-            self.requested_time,
-            self.actual_time,
-            self.sample_index,
-            self.width,
-            self.height,
-            self.output_size,
-        )
+        format!("frame,{}\n", self.fields(csv_escape).map(|(_, value)| value).join(","))
     }
 }
 
@@ -1047,7 +396,6 @@ fn main() {
         options: &["--format", "--time", "--track", "--overwrite", "--output"],
         arguments: "[--format json|xml|csv] [--time <seconds>] [--track <n>] [--overwrite] <input> --output <path>",
     };
-    let run = |args: &Args| Ok(run(args)? + "\n");
     component::main(component, |args| parse_args(args).ok(), |args| vec![&args.input, &args.output], run)
 }
 
@@ -1057,30 +405,29 @@ mod tests {
     use omva::h264::{decode, AccessUnitIn, Config};
 
     #[test]
-    fn select_keyframe_normal_case_selects_expected_index() {
-        let raw_pts: Vec<i64> = vec![0, 90000, 180000];
-        let keyframes: Vec<usize> = vec![0, 1, 2];
-
-        let result = select_keyframe(&raw_pts, &keyframes, 0, 90000, 1u128, 1i128);
-
-        match result {
-            Ok((_, idx)) => assert_eq!(idx, 1),
-            Err(e) => panic!("expected Ok, got category={} code={}", e.category, e.code),
-        }
-    }
-
-    #[test]
-    fn select_keyframe_overflow_is_structured_error_not_panic() {
-        let raw_pts: Vec<i64> = vec![9_000_000_000_000_000_000];
-        let keyframes: Vec<usize> = vec![0];
-        let pow10k_i128: i128 = 10i128.pow(20);
-
-        let result = select_keyframe(&raw_pts, &keyframes, 0, 90000, 1u128, pow10k_i128);
-
-        match result {
-            Err(e) => assert_eq!(e.category, "invalid_argument"),
-            Ok(v) => panic!("expected overflow to be a structured error, got Ok({:?})", v),
-        }
+    fn the_report_has_the_same_fields_in_every_format() {
+        let report = Report {
+            track_index: 1,
+            codec_name: "h264".to_string(),
+            backend_id: "a,b".to_string(),
+            requested_time: "0.140000".to_string(),
+            actual_time: "0.100000".to_string(),
+            sample_index: 3,
+            width: 128,
+            height: 96,
+            output_size: 37_000,
+            end_time: "0.200000".to_string(),
+        };
+        let json = "{\n  \"frame\": {\n    \"track_index\": 1,\n    \"codec_name\": \"h264\",\n    \
+                    \"backend_id\": \"a,b\",\n    \"requested_time\": 0.140000,\n    \"actual_time\": 0.100000,\n    \
+                    \"sample_index\": 3,\n    \"width\": 128,\n    \"height\": 96,\n    \"output_size\": 37000,\n    \
+                    \"end_time\": 0.200000\n  }\n}\n";
+        assert_eq!(report.to_json(), json);
+        let xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<omva><frame track_index=\"1\" codec_name=\"h264\" \
+                   backend_id=\"a,b\" requested_time=\"0.140000\" actual_time=\"0.100000\" sample_index=\"3\" \
+                   width=\"128\" height=\"96\" output_size=\"37000\" end_time=\"0.200000\" /></omva>\n";
+        assert_eq!(report.to_xml(), xml);
+        assert_eq!(report.to_csv(), "frame,1,h264,\"a,b\",0.140000,0.100000,3,128,96,37000,0.200000\n");
     }
 
     #[test]

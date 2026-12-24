@@ -132,6 +132,36 @@ fn cut_keeps_every_picture_that_appears_before_the_end() {
     }
 }
 
+/// The file counts time in units of 2.6 microseconds. A requested time 0.8
+/// microseconds from the appearance of a picture is another time all the same.
+#[test]
+fn cut_distinguishes_times_that_the_file_cannot_state() {
+    let input = TestFile::new(&progressive(&[video(12), sound(20)]));
+    let sound = TestFile::new(&progressive(&[sound(20)]));
+    let cases = [
+        // The second sync picture appears at 4 / 30 s.
+        (&input, "0.1333325", "--end", "0.2", "0.000000", "0.200000"),
+        (&input, "0.1333329", "--end", "0.2", "0.133333", "0.200000"),
+        // A picture appears at 0.1 s.
+        (&input, "0", "--end", "0.1000004", "0.000000", "0.100000"),
+        (&input, "0", "--end", "0.1000008", "0.000000", "0.133333"),
+        (&input, "0.0000013", "--duration", "0.0999995", "0.000000", "0.133333"),
+        // 0.48 and 0.96 units of 1 / 48000 s.
+        (&sound, "0.00001", "--duration", "0.00001", "0.000000", "0.000021"),
+    ];
+    for (input, start, option, value, from, to) in cases {
+        let (report, _) = succeed("cut", &[input.path(), "--start", start, option, value]);
+        let expected = [format!("\"actual_start\":{from}"), format!("\"actual_end\":{to}")];
+        assert!(expected.iter().all(|e| report.contains(e)), "{start} {option} {value}: {report}");
+    }
+    // A range without a unit, and one that begins less than half a unit before
+    // the end of the file.
+    for (start, end, code) in [("0.1", "0.100001", "invalid_range"), ("0.426666", "0.43", "range_out_of_bounds")] {
+        let error = fail("cut", &[sound.path(), "--start", start, "--end", end]);
+        assert!(error.contains(&format!("\"{code}\"")), "{error}");
+    }
+}
+
 #[test]
 fn sound_does_not_drift_from_the_pictures_in_a_joined_file() {
     // The encoder put one frame in front, and the last frame is not full.
@@ -171,9 +201,9 @@ fn a_decoder_must_not_keep_parameter_sets_for_the_next_input() {
     assert!(error.contains("\"incompatible_streams\"") && error.contains("\"field\":\"parameter_sets\""), "{error}");
 }
 
-/// QuickTime states the size 1 for each frame of uncompressed sound.
-#[test]
-fn uncompressed_sound_is_extracted_completely() {
+/// A file with `count` frames of uncompressed sound, 4 bytes each, and those
+/// bytes. QuickTime states the size 1 for each of them.
+fn uncompressed(count: u32, edits: &[(u32, i32, u32)]) -> (Vec<u8>, Vec<u8>) {
     let mut fields = vec![0; 28];
     fields[7] = 1;
     fields[17] = 2;
@@ -181,15 +211,15 @@ fn uncompressed_sound_is_extracted_completely() {
     fields[24..26].copy_from_slice(&48000u16.to_be_bytes());
     let entry = boxed(b"sowt", &fields);
     let table = |typ, rows: &[u32]| full(typ, 0, 0, &words(rows));
-    let data: Vec<u8> = (0..4 * 4800u32).map(|i| (i * 31 >> 3) as u8).collect();
-    let track = TestTrack { entries: vec![entry], samples: Vec::new(), ..sound(0) };
+    let data: Vec<u8> = (0..4 * count).map(|i| (i * 31 >> 3) as u8).collect();
+    let track = TestTrack { entries: vec![entry], samples: Vec::new(), edits: edits.to_vec(), ..sound(0) };
     // The builder states one chunk per sample. Here the tables follow behind
     // its empty ones, so rename those.
     let mut file = progressive(&[TestTrack {
         more: [
-            table(b"stts", &[1, 4800, 1]),
-            table(b"stsc", &[1, 1, 4800, 1]),
-            table(b"stsz", &[1, 4800]),
+            table(b"stts", &[1, count, 1]),
+            table(b"stsc", &[1, 1, count, 1]),
+            table(b"stsz", &[1, count]),
             table(b"stco", &[1, ftyp().len() as u32 + 8]),
         ]
         .concat(),
@@ -201,11 +231,127 @@ fn uncompressed_sound_is_extracted_completely() {
     }
     // Put the data into the empty `mdat` box.
     let start = ftyp().len();
-    let moved = [&file[..start], &boxed(b"mdat", &data), &file[start + 8..]].concat();
-    let input = TestFile::new(&moved);
+    ([&file[..start], &boxed(b"mdat", &data), &file[start + 8..]].concat(), data)
+}
+
+#[test]
+fn uncompressed_sound_is_extracted_completely() {
+    let (file, data) = uncompressed(4800, &[]);
+    let input = TestFile::new(&file);
     let (_, output) = succeed("extract", &[input.path()]);
     assert_eq!(output.media_bytes(), data.len() as u64);
     assert_eq!(played(&output, 0).into_iter().flat_map(|p| p.0).collect::<Vec<_>>(), data);
+}
+
+/// Each frame of uncompressed sound is a sample. So a movie that plays a few
+/// seconds of it twenty times shows more samples than anything can go through
+/// one by one.
+#[test]
+fn uncompressed_sound_can_be_repeated() {
+    let count = 900_000;
+    let (file, data) = uncompressed(count, &[(count, 0, NORMAL); 20]);
+    let input = TestFile::new(&file);
+    let all = |bytes: &[u8]| {
+        let path = TestFile::new(bytes);
+        let (report, output) = succeed("cut", &[path.path(), "--start", "0"]);
+        assert!(report.contains("\"actual_end\":375"), "{report}");
+        output
+    };
+    let output = all(&file);
+    assert_eq!((output.media_bytes(), output.tracks[0].edits.as_ref().unwrap().len()), (data.len() as u64, 20));
+    // From 1 s in front of the end of the first repetition to 1 s behind it.
+    let (_, output) = succeed("cut", &[input.path(), "--start", "17.75", "--end", "19.75"]);
+    let frames: Vec<Vec<u8>> = played(&output, 0).into_iter().map(|p| p.0).collect();
+    let (front, back) = (&data[data.len() - 4 * 48_000..], &data[..4 * 48_000]);
+    assert!(frames.concat() == [front, back].concat());
+}
+
+/// The last picture can state that it lasts for no time. It appears when the
+/// other pictures end, and stays on the screen.
+#[test]
+fn a_last_picture_without_a_duration_is_kept() {
+    let mut pictures = TestTrack { edits: vec![(7 * 1600, 1024, NORMAL)], ..video(8) };
+    pictures.samples[7].duration = 0;
+    let last = pictures.payload(7);
+    let input = TestFile::new(&progressive(&[pictures.clone(), sound(25)]));
+    let end = 25 * 1024;
+
+    let (_, output) = succeed("remux", &[input.path()]);
+    assert_eq!(played(&output, 0)[6..], [(pictures.payload(5), 9600, 11200), (last.clone(), 11200, 11200)]);
+    // It is part of a range that ends later than it appears, and of the whole
+    // file.
+    let alone = TestFile::new(&progressive(&[pictures.clone()]));
+    let cases = [
+        (&input, "0.43", 8),
+        (&input, "0.233334", 8),
+        (&input, "0.233333", 7),
+        (&input, "0.2333", 7),
+        (&alone, "5", 8),
+        (&alone, "0.233333", 8),
+        (&alone, "0.2333", 7),
+    ];
+    for (file, to, count) in cases {
+        let (_, output) = succeed("cut", &[file.path(), "--start", "0", "--end", to]);
+        let shown = played(&output, 0);
+        assert_eq!((shown.len(), shown.last().unwrap().0 == last), (count, count == 8), "{to}");
+    }
+    // Decoding begins at the last sync picture, as for every other picture.
+    for start in ["0.2", "0.233333"] {
+        let (report, output) = succeed("cut", &[input.path(), "--start", start]);
+        assert!(report.contains("\"actual_start\":0.133333"), "{report}");
+        assert_eq!(played(&output, 0).last(), Some(&(last.clone(), 11200 - 6400, 11200 - 6400)));
+    }
+    let error = fail("cut", &[input.path(), "--start", "0.3"]);
+    assert!(error.contains("\"range_out_of_bounds\""), "{error}");
+
+    // In a joined file, it stays until the next input begins.
+    let (_, output) = succeed("join", &[input.path(), input.path()]);
+    let shown = played(&output, 0);
+    assert_eq!((shown.len(), &shown[7], &shown[15]), (16, &(last.clone(), 11200, end), &(last.clone(), end + 11200, end + 11200)));
+    // It is not seen if that one begins at once, even with a pause.
+    let later = TestTrack { edits: vec![(1600, -1, NORMAL), (8 * 1600, 1024, NORMAL)], ..video(8) };
+    for second in [video(8), later] {
+        let start = if second.edits.len() > 1 { 12800 } else { 11200 };
+        let second = TestFile::new(&progressive(&[second]));
+        let (_, output) = succeed("join", &[alone.path(), second.path()]);
+        let shown = played(&output, 0);
+        assert_eq!((shown.len(), shown[6].2, shown[7].1), (15, 11200, start));
+    }
+}
+
+/// A file with nothing but such a picture, beside sound.
+#[test]
+fn a_single_picture_without_a_duration_is_kept() {
+    let mut picture = TestTrack { edits: Vec::new(), ..video(1) };
+    picture.samples[0] = Stated { size: 40, duration: 0, shift: 0, sync: true };
+    let input = TestFile::new(&progressive(&[picture.clone(), sound(20)]));
+    let payload = picture.payload(0);
+    let (_, output) = succeed("remux", &[input.path()]);
+    assert_eq!(played(&output, 0), [(payload.clone(), 0, 0)]);
+    for end in ["0.2", "0.5"] {
+        let (report, output) = succeed("cut", &[input.path(), "--start", "0", "--end", end]);
+        assert!(report.contains("\"actual_start\":0.000000"), "{report}");
+        assert_eq!(played(&output, 0), [(payload.clone(), 0, 0)]);
+    }
+    // The first one is shown until the second input begins. The pictures count
+    // in units of 3.1 / 48000 s, so that joint can lie half of one beside its
+    // place.
+    let (_, output) = succeed("join", &[input.path(), input.path()]);
+    let shown: Vec<_> = played(&output, 0).into_iter().map(|p| (p.0 == payload, p.1, p.2)).collect();
+    let [(true, 0, end), (true, start, stop)] = shown[..] else { panic!("{shown:?}") };
+    assert!(end == start && start == stop && (20479..20482).contains(&start), "{shown:?}");
+}
+
+/// An edit list of a few kilobytes can ask for more samples than any program
+/// gets through.
+#[test]
+fn an_edit_list_that_repeats_the_media_without_end_is_refused() {
+    let all = video(4096).edits[0];
+    let input = TestFile::new(&progressive(&[TestTrack { edits: vec![all; 4100], ..video(4096) }]));
+    for (program, arguments) in [("remux", &[][..]), ("cut", &["--start", "1"])] {
+        let error = fail(program, &[&[input.path()], arguments].concat());
+        assert!(error.contains("\"unsupported_edit_list\""), "{error}");
+    }
 }
 
 #[test]

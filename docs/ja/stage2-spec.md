@@ -60,6 +60,7 @@ v1 では部品ごとのバイナリとする（§9 の分岐1 で確定）。�
 | サンプルの有無 | 1つ以上のトラックにサンプルがある（初期化セグメントにはない） | `unsupported_format / no_samples` |
 | 格納可能性 | ファイルが暗号化されておらず、各コーデックが MP4 に格納できる組み合わせである（§4.1） | `unsupported_format / unsupported_combination`（新設） |
 | 再生速度 | 入力がフラグメント化されている場合、一部を別の速度で再生するトラックがない（movie-model-spec.md §5.1） | `unsupported_format / unsupported_edit_list` |
+| 繰り返し | メディアを繰り返す回数が多すぎる編集リストがない（movie-model-spec.md §4.4） | `unsupported_format / unsupported_edit_list` |
 | 出力先 | 出力パスが入力と異なる | `io_error / output_is_input`（新設） |
 | | 出力が既存でないか、`--overwrite` がある | `io_error / output_exists`（新設） |
 
@@ -161,7 +162,7 @@ probe の出力構造と同格の1文書で、少なくとも次を含む。
 | unsupported_format | no_streams | 映像・音声トラックが1つも無い |
 | unsupported_format | no_samples | どのトラックにもサンプルが無い |
 | unsupported_format | external_media_data | トラックのメディアが別のファイルにある |
-| unsupported_format | unsupported_edit_list | 入力がフラグメント化されていて、トラックの一部を別の速度で再生する |
+| unsupported_format | unsupported_edit_list | 入力がフラグメント化されていて、トラックの一部を別の速度で再生する。または、編集リストがメディアを繰り返す回数が多すぎる |
 | corrupt_file | truncated | 入力が途中で切れている、または宣言された範囲・長さが実データの終端を超えている |
 | corrupt_file | invalid_header | ヘッダ・構造の前提が成り立っていない |
 | corrupt_file | missing_required_box | 形式上必須のボックス（moov 等）が存在しない |
@@ -207,7 +208,7 @@ probe の出力構造と同格の1文書で、少なくとも次を含む。
 
 ## 変更履歴
 
-- v0.4（2026-12-24）: movie-model-spec.md v0.3 に合わせた。フラグメント化された入力が AAC の始まりを示していれば、出力も、Apple のソフトウェアが必要とする方法でそれを示す（同 §5.3）。`iTunSMPB` のあるファイルでは、レポートの長さが収録の長さになる。フラグメント化されていない入力では、出力は1バイトも変わらない。例外は1つで、この項目と長さ 0 の編集が両方ある場合、`mvhd` と `tkhd` の長さが収録の長さになる
+- v0.4（2026-12-24）: movie-model-spec.md v0.4 に合わせた。メディアを何百万回も繰り返す編集リストを拒否する（同 §4.4）。フラグメント化された入力が AAC の始まりを示していれば、出力も、Apple のソフトウェアが必要とする方法でそれを示す（同 §5.3）。`iTunSMPB` のあるファイルでは、レポートの長さが収録の長さになる。フラグメント化されていない入力では、出力は1バイトも変わらない。例外は1つで、この項目と長さ 0 の編集が両方ある場合、`mvhd` と `tkhd` の長さが収録の長さになる
 - v0.3（2026-12-23）: 読み取り、書き出し、出口検証を movie-model-spec.md に移し、cut・extract・join と共有した。フラグメント化されたファイルを読む（v0.2 までは出力が空になり、`verified` は true だった）。出口検証は、書いたファイルそのものを読む。v0.2 までは、ファイルへ書く途中のバイト列からペイロードのダイジェストを計算していたので、サンプルの位置が誤っていても合格した。検査 `sample_table`・`presentation`・`sample_entries`・`header_times`・`box_versions`・`file_type`・`carried_boxes` を加えた。`output_size` は書いたバイト数と比べる。レポートに `start_time`・`unreferenced_media_bytes`・`not_carried_over` を加えた。エラー `no_samples`・`external_media_data`・`unsupported_edit_list` と、フィールド `details` を加えた。§11 を加えた。レジストリのバージョンは 0.4 とした
 - v0.2 correction (2026-12-09): §8をRegistry §6に定める二部構成へ再編成（第1部：remuxにおいて参照されるコードとその発生条件、第2部：本仕様が導入する6つのコード — output_exists, output_is_input, write_failed, unsupported_combination, no_streams, mismatch）。規範本文中のレジストリ名を「OMVA Error Taxonomy Registry」に統一（一部に「Error Classification Registry」という表記が残存していた）。コード・カテゴリ・発生条件の変更はなく、実装上の変更も不要。本仕様についてRegistry §7への移行を完了した。
 

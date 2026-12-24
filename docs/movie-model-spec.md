@@ -1,8 +1,8 @@
-# OMVA Movie Model and Stream-Copy Writer Specification v0.3 Draft
+# OMVA Movie Model and Stream-Copy Writer Specification v0.4 Draft
 
-Created 2026-12-23. This document states what the components share when they read an MP4/MOV file (the movie model, §3 and §4) and what remux, cut, extract and join share when they write one without re-encoding (§5 to §8). What each of these components does with the model is stated in its own specification: stage2-spec.md for remux, cut-extract-join-spec.md for cut, extract and join, probe-spec.md for probe, audio-decode-spec.md for decode. Error codes are those of the OMVA Error Taxonomy Registry 0.5.
+Created 2026-12-23. This document states what the components share when they read an MP4/MOV file (the movie model, §3 and §4) and what remux, cut, extract and join share when they write one without re-encoding (§5 to §8). What each of these components does with the model is stated in its own specification: stage2-spec.md for remux, cut-extract-join-spec.md for cut, extract and join, probe-spec.md for probe, audio-decode-spec.md for decode, frame-extract-spec.md for frame, black-spec.md for black, analyze-spec.md for analyze. Error codes are those of the OMVA Error Taxonomy Registry 0.8.
 
-Status: Draft. Reference implementation: `src/movie.rs` (model), `src/gapless.rs` (`iTunSMPB`), `src/mux/` (writer and exit verification) and `src/writer.rs` (what the four writers share). Users in this version: remux, cut, extract, join, probe and decode, and the info and audio sections of analyze, which are the results of probe and of the decoder of decode. frame, black and the rest of analyze still have readers of their own (§12-1).
+Status: Draft. Reference implementation: `src/movie.rs` (model), `src/gapless.rs` (`iTunSMPB`), `src/mux/` (writer and exit verification) and `src/writer.rs` (what the four writers share). All components that read MP4/MOV files use it: remux, cut, extract, join, probe, decode, frame, black and analyze.
 
 ## 1. Why This Document Exists
 
@@ -34,6 +34,7 @@ The primary standard is ISO/IEC 14496-12 (ISO base media file format, below "the
 | Position of `tfdt`; first-sample flags together with the flags of every sample | [Quotations of 8.8.8 and 8.8.12](https://github.com/Kato-emb/isobmff-rs/pull/16) |
 | A decode time in `tfdt` that differs from the sum of the durations before it | (behavior) ffmpeg and GStreamer place the samples by `tfdt`; GPAC and mp4box.js use it only in part |
 | An edit of length 0 | (behavior) In a fragmented file it reaches to the end of the media with all readers that were tried. In other files it does with GStreamer and MediaInfo; ffmpeg 9.1 plays nothing |
+| A last picture whose duration is 0 | Apple, [Time-to-sample atom](https://developer.apple.com/documentation/quicktime-file-format/time-to-sample_atom): the durations "are all nonnegative", so 0 is permitted. What the movie shows then is not stated. (behavior) ffmpeg 9.1 and GStreamer show the picture if there is no edit list, or if the last edit ends later than it appears. If the edit ends exactly at that time, they leave it out |
 | A sample size of 1 for sound in old QuickTime files | (behavior) ffmpeg, GStreamer and MediaInfo take the size from the sample entry. The fields of its version 1: Apple, [Sound sample description (version 1)](https://developer.apple.com/documentation/quicktime-file-format/sound_sample_description_version_1) |
 | Times in the tables of a track whose tables have no samples | (behavior) ffmpeg 9.1 writes them if it puts PCM into the fragments of a MOV file: an `stts` of 20480 samples beside an empty `stsz`. ffmpeg, GPAC, GStreamer and MediaInfo read these files |
 | Which part of AAC is the recording if a track has no sample groups of the type `roll` | Apple, [Using track structures to represent encode delay explicitly](https://developer.apple.com/documentation/quicktime-file-format/using_track_structures_to_represent_encode_delay_explictly) and [Historical solution: implicit encoder delay](https://developer.apple.com/documentation/quicktime-file-format/historical_solution_implicit_encoder_delay): only the edit list together with these sample groups is a complete statement. Without them, the edit list starts at the beginning of the encoder delay, which is taken to be 2112 samples long. AVFoundation of macOS 26.7.3 does so, in MP4 as in MOV: with the sample groups it plays exactly what the edit list states, without them the sound begins 2112 samples later |
@@ -105,7 +106,7 @@ The edit list states which parts of the media the movie plays, and when. A **pie
 1. An edit with a media_time below 0 is an empty edit: the movie plays nothing for its length
 2. An edit whose media_rate is not 1.0 plays the media at another speed. Its piece lasts as long as the edit. What can be written from such a track is stated in §5.1
 3. An edit of length 0 reaches to the end of the media if it is the last one of the list (behavior). In front of other edits it plays nothing: played to the end, it would lie on top of the edits that follow. No source decides this case
-4. A piece begins at the earliest where the media begins and ends at the latest where it ends. What an edit states beyond that plays nothing
+4. A piece begins at the earliest where the media begins and ends at the latest where it ends. What an edit states beyond that plays nothing. A piece without a length plays nothing either, except for a last picture without a duration (below)
 5. Without an edit list, or with one that has no entries, the track is one piece: the whole media, at the movie time that equals its media time
 6. **Samples of the encoder.** An encoder puts samples in front of the recording (priming) and behind it (padding). An edit list that states them leaves them out by the rules 1 to 5. Files for music often state them in `iTunSMPB` instead: an item `----` in `moov/udta/meta/ilst` whose `mean` is `com.apple.iTunes` and whose `name` is `iTunSMPB` (behavior). Its text consists of hexadecimal numbers with spaces between them. The second is the number of units in front of the recording, the third the number behind it, and the fourth the length of the recording, all in units of the media timescale. The others are ignored
    - **Whether the numbers fit.** They are used only if the file has exactly one such item and exactly one sound track, if the recording is longer than 0, and if the three numbers add up to the length of the media exactly. Otherwise they describe other samples than those of the file, for example because a program has cut the sound and copied the item
@@ -115,6 +116,8 @@ The edit list states which parts of the media the movie plays, and when. A **pie
 
 The media time of a sample is its composition time: decode time plus composition offset. The media begins with the earliest composition time. **A picture is shown until the next one in presentation order appears**; the last one until the latest end of a sample. The duration of a sample is a difference between decode times and says nothing about how long the picture is shown once pictures are reordered. For sound, both readings are the same.
 
+**A last picture without a duration.** The last picture in presentation order can appear exactly when the media ends. Its duration is 0, so the file does not state how long it is shown. The movie shows it if the last piece of the track reaches the end of the media, also if this piece ends exactly there, and also if it consists of nothing but this time. Nothing follows the picture, so it stays on the screen: it is the answer to every question for the picture at this time or later. Its end is its start, so it adds nothing to the time for which the track plays. At the end of any other piece it is not shown, because the next piece or a pause takes its place at once. The same is true for every other picture without a duration: the next one replaces it at once. Readers differ here (§2). With this rule, no picture is lost without a word, and the writers state it in a way that leaves no choice (§5.3). Sound that lasts for no time is not heard.
+
 ### 4.2 Recordings That Do Not Start at 0
 
 The first fragment of a live recording can state a decode time of hours or, counted from 1970, of decades. A recording has a **start time** if the file is fragmented, `moov` describes no samples, and the first decode time of every track with samples is later than 0. It is the earliest time at which a track plays something. It is subtracted from the movie time of all tracks alike, so their offsets from each other stay. The start time is stated in the report (`start_time`). In all other files it is 0.
@@ -122,6 +125,13 @@ The first fragment of a live recording can state a decode time of hours or, coun
 ### 4.3 Arithmetic
 
 Times are compared as exact fractions. The reference implementation counts all times of an operation in units of 1/n second, where n is the least common multiple of all timescales involved. If n would exceed 2⁶², n is 10¹²; each time is then rounded to 1 picosecond.
+
+### 4.4 Components That Go Through All Samples Shown
+
+An edit list can repeat the media as often as it has entries. A small file can therefore show more samples than any program can go through. A component whose work grows with what the movie shows **must** refuse a track as unsupported_format / unsupported_edit_list if this is more than 2²⁴ (16,777,216) more than the track has samples. What is counted depends on the component:
+
+- black, the key frame map of analyze, and cut for the track that decides its range (cut-extract-join-spec.md §4.2) go through single samples. Each sample shown counts. For pictures, this is 77 hours at 60 per second in repeated parts alone
+- The components that write files compare all samples that the output is to show (§6). If all composition offsets of a track are the same, samples of the same duration that follow each other are compared in one step and count as one. Only the part of the input that is copied counts. Uncompressed sound has 48,000 samples per second and more. Counted one by one, less than six minutes of repetition would reach the limit
 
 ## 5. Writing
 
@@ -139,7 +149,7 @@ remux and extract play an input from its start to its end. If it is not fragment
 
 1. The bytes of each sample are copied unchanged
 2. Its size, duration, composition offset, sync flag, sample entry and `sdtp` byte stay the same, with two exceptions
-   - The last sample of a part can last longer, so that the media of the next part does not overlap with it, or so that a last picture stays as long as it is to be shown
+   - The last sample of a part can last longer, so that the media of the next part does not overlap with it, or so that the media reaches the end of every piece. If the picture behind another one is not copied, that one is shown for longer than the durations state. A last picture without a duration that the output does not show gets one as well (§5.3)
    - A constant is added to all composition offsets of a track if its edit list would otherwise have to begin in front of the first decode time
 3. The tables are always written from the model. An input that states the same in another way, such as `stz2` instead of `stsz` or several runs of the same duration, gives the shortest tables. `ctts` is written if an offset is not 0. It has version 0 if none is negative or if the structures are those of QuickTime (§5.4), else version 1. `stss` is written unless all samples are sync samples. `sdtp` is written if one of its bytes is not 0. `co64` replaces `stco` if a position needs more than 32 bits
 4. Where a part of another input follows, a decoder keeps the parameter sets of H.264 and HEVC that arrived with the pictures so far. If an earlier input has replaced a set of the sample entry in this way, the first sample of the next input **must** bring that set again. Otherwise its pictures would be decoded with the parameters of another file, and the result is invalid_argument / incompatible_streams with the field `parameter_sets`
@@ -148,9 +158,10 @@ remux and extract play an input from its start to its end. If it is not fragment
 
 - In the verbatim case, `elst` is copied byte by byte, and the movie timescale stays
 - Otherwise the edit list is written from the pieces: an empty edit where a track has nothing to play, else the start within the media, rounded to the nearest unit of the media timescale. If the result is what the track plays without an edit list, none is written. A track with samples that plays nothing gets a single empty edit, since without one it would play everything
+- **A last picture without a duration** (§4.1). Readers differ if the last edit ends exactly when it appears (§2), so an output that leaves this open is never written. If the output is to show the picture, the last edit ends one unit of the movie timescale later than the picture appears. If it is not to show it, for example because the picture appears behind the range of cut, the picture gets a duration of one unit of the media timescale. It then appears in front of the end of the media, and every reader leaves it out like any other picture that appears behind the last edit
 - **Where the sound begins.** Apple's software takes an edit list of AAC as it is only if the track has sample groups of the type `roll` as well. Otherwise it assumes that 2112 samples of the encoder follow the start of the edit list (§2). So what an input states has to be complete in the output, and what all inputs leave open has to stay open. An input states where the sound of a track begins if the track has such sample groups, if `iTunSMPB` applies to it (§4.1-6), or if its first piece begins behind the start of the media. If this holds for one of the inputs of a track of AAC, and the case is not verbatim, the output **must** have an edit list for this track, even if it plays the same without one, and sample groups of the type `roll` for all samples (§5.4)
 - **Joints.** Two pieces that follow each other in time and in the media become one edit, so that a joined video is played without a seek. The joint then lies at a whole unit of the media timescale, at most half a unit from its exact place. This is counted from the start of the merged edit, so errors do not add up from joint to joint. It is done only if the joint is exact or half a unit is at most 1 ms (a timescale of at least 500)
-- The movie timescale is the first of these that states the boundaries of all edits exactly: that of the first input, the least common multiple of the timescales of the tracks, that of the tracks and all inputs, each if it fits into 32 bits. If none does, it is the greatest of all timescales, and each boundary is rounded to the nearest unit by itself
+- The movie timescale is the first of these that states the boundaries of all edits exactly: that of the first input, the least common multiple of the timescales of the tracks, that of the tracks and all inputs, the smallest multiple of the last one that is at least 500, each if it fits into 32 bits. If the output shows a last picture without a duration, only values of at least 500 are taken, so that the unit by which the last edit is longer is at most 2 ms. If none does, it is the greatest of all timescales, and each boundary is rounded to the nearest unit by itself
 - `tkhd` states the length of the edit list, or of the media if there is none, `mvhd` the greatest length of all tracks, `mdhd` the sum of the durations. A box gets version 1 if one of its times needs more than 32 bits. All other fields of these boxes stay, among them creation and modification time
 
 ### 5.4 Boxes
@@ -200,7 +211,7 @@ Per track:
 | `samples` or `sample_count` | The number of samples that were to be copied |
 | `payload_digest` | The digest of the bytes of all samples (each with its size in front), read from the written file at the positions that its tables state, equals the digest of the bytes read from the input |
 | `sample_table` | Every sample has the size, duration, composition offset, sync flag, sample entry, `sdtp` byte and sample groups of its original, with the exceptions of §5.2-2. New groups of the type `roll` (§5.4) apply to all samples. A `cslg` that is written anew states the range of the offsets and times of these samples |
-| `presentation` | Every sample is played at the time at which the input plays it, shifted as the component's specification states. The input side is computed from the edit lists of the inputs, the output side from the edit list of the written file. In the verbatim case the two edit lists are the same; otherwise all edits have the speed 1.0 and begin within the media, and there is an edit list where §5.3 requires one |
+| `presentation` | Every sample is played at the time at which the input plays it, shifted as the component's specification states. The input side is computed from the edit lists of the inputs, the output side from the edit list of the written file. If the last edit ends exactly when a last picture without a duration appears, the check fails, since readers differ there (§5.3). In the verbatim case the two edit lists are the same; otherwise all edits have the speed 1.0 and begin within the media, and there is an edit list where §5.3 requires one |
 | `duration` | The time for which the track is to play media, within 0.05 seconds |
 | `sample_entries` | `stsd` has the bytes that the inputs require |
 | `starts_with_keyframe` (cut and join, video) | Whether the first copied sample is a sync sample in the input |
@@ -219,7 +230,11 @@ Per file:
 | `faststart` (`output.faststart` in cut and join) | `moov` lies before `mdat` exactly if this was requested |
 | `output_size` | The file has as many bytes as were written |
 
-**Tolerance of `presentation`.** The times **must** be equal, except where the file cannot state them: where a boundary of an edit is no whole unit of the movie timescale, by one such unit; where the start within the media or a merged joint is no whole unit of the media timescale, by half a unit of it. A sample that is shown for no longer than this can be missing at such an edge, or be there in addition.
+**Tolerance of `presentation`.** The times **must** be equal, except where the file cannot state them: where a boundary of an edit is no whole unit of the movie timescale, by one such unit; where the start within the media is no whole unit of the media timescale, or where a piece goes on with the media of the one in front of it and the joint is none, by half a unit of it. The tolerance of a track is the sum of the two.
+
+- **Rounded edges.** A little of a neighboring sample can be missing at such an edge, or be there in addition. A sample that is shown for no longer than the tolerance may therefore be there on one side only. Between two samples that are alike, such samples may last for twice the tolerance in sum, on each side, since two rounded edges can meet
+- **A last picture without a duration must not** be missing. It may end up to two units of the movie timescale later than in the input (§5.3)
+- **One sample in two pieces.** If one side shows a sample in two pieces that follow each other without a gap, and the other side in one, it is compared as one
 
 **What is certain.** For a small file with video and sound, and for its join with itself, every single byte of the output was changed in three ways. The verification **must** reject every one of these files (§10-3).
 
@@ -267,7 +282,9 @@ Measured with ffmpeg 9.1 on 2026-12-23 and 2026-12-24. The figures of the compon
 6. **Damaged files.** Files with random damage outside of the media data **must** lead to a stated error or to an output that passes its verification, never to a crash, a hang, or memory beyond the size of the tables. The run for this version covered more than 5 million files
 7. **Apple's software.** Files that `afconvert` writes on macOS, and the outputs of the components made from them, **must** play the same with AVFoundation and with decode, from the first sample to the last. The cases of §4.1-6 and §5.3 are among them. In the outputs made from files of ffmpeg, the sound **must** have the same length and place with both
 
-2 to 5 are unit tests of the library and `tests/writers.rs`. They need no other program and run with `cargo test`. 7 is `tests/apple/run_tests.py`, which runs on macOS only.
+8. **Random movies.** Small movies with random durations, composition offsets, edit lists and timescales go through remux, extract, cut and join. Nothing is wrong with these files, so none of the outputs **may** fail the exit verification: either the writer or the verification would be wrong
+
+2 to 5 are unit tests of the library and `tests/writers.rs`, 8 is `tests/random_movies.rs`. They need no other program and run with `cargo test`. 7 is `tests/apple/run_tests.py`, which runs on macOS only.
 
 ## 11. Versioning
 
@@ -275,7 +292,7 @@ A change of a rule in §3 or §4 changes what the components return for the same
 
 ## 12. Open Issues
 
-1. **Three readers remain.** frame, black and analyze (its sections on keyframes and chapters) move to this model next. Until then they do not read fragmented files, and their treatment of damaged tables differs from §3
+1. **Three readers remain.** Resolved in v0.4: frame, black and analyze read with the model
 2. **Recordings that broke off.** A fragmented recording is meant to be readable up to its last complete fragment. This version refuses it as truncated, like any other damaged file. Rescuing it belongs to branch 5 of stage2-spec.md §9 (repair)
 3. **The text of the standard.** The rules marked "(behavior)" and the quotations are to be checked against ISO/IEC 14496-12 itself
 4. **Sample groups in fragments.** If a track fragment brings its own `sgpd`, the sample groups of the track are not carried over but named in the report
@@ -284,6 +301,7 @@ A change of a rule in §3 or §4 changes what the components return for the same
 
 ## Change History
 
+- v0.4 (2026-12-24): frame, black and the key frames of analyze read with the model (frame-extract-spec.md 0.3, black-spec.md 0.3, analyze-spec.md 0.5), so that no component has a reader of its own any more. New rule for components that go through all samples shown (§4.4); remux, cut, extract and join refuse such edit lists as well, which could keep them busy without end. New rule for a last picture without a duration (§4.1, §5.3): until now the model did not contain it, so that cut and join lost it without a word. The exit verification no longer refuses correct outputs of files whose edit list has several parts (§6)
 - v0.3 (2026-12-24): `iTunSMPB` states which part of the media is the recording (§4.1-6). Until v0.2 it was not read: the sound of `.m4a` files that `afconvert` and fdkaac write began 2112 or 2048 samples (48 or 46 ms) late, and cut and join left an item in their output that described other samples. ffmpeg 9.1 therefore played 5,952 of 6,400 samples of a cut. An output of cut, join, or remux of a fragmented file states where AAC begins in the way that Apple's software requires (§5.3). Without that, this software leaves out the first 2112 samples of the recording
 - v0.2 correction (2026-12-23): decode and the audio sections of analyze read with the model now (audio-decode-spec.md, version 0.4). §12-1 names the three readers that remain. No rule changed
 - v0.2 (2026-12-23): probe reads with the model. Packets of compressed sound in old QuickTime files are samples of the model instead of an error (§3.3-8), but the writers refuse them (§5.1). If the sample entries of one track state different packets, the error is unsupported_format instead of unsupported_combination, which the registry defines for the container of an output. The times of a track without samples in its tables are not read (§3.3-1). Files with still images are unsupported_format (§3.1-3)

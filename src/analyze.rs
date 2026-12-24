@@ -1,7 +1,8 @@
 
 use std::fs;
-use omva::input::Input;
+use omva::input::{read_file, Input};
 use omva::math::from_decibels;
+use omva::measure::keyframes::{self, KeyFrames};
 use omva::measure::loudness::{measure, Measurement};
 use omva::measure::silence::{amp_to_dbfs, scan_blockwise, scan_primary};
 use omva::measure::wav::parse_wav;
@@ -108,20 +109,6 @@ fn xml_attr_opt_num(name: &str, v: Option<f64>, one_decimal: bool) -> String {
 
 // ===================== Keyframes / chapters derivation =====================
 
-pub struct KfTrackOk {
-    pub stream_index: usize,
-    pub times: Vec<f64>,
-}
-
-pub enum KfTrack {
-    Ok(KfTrackOk),
-    Unavailable {
-        stream_index: usize,
-        code: String,
-        message: String,
-    },
-}
-
 pub struct ChapterEntry {
     pub index: usize,
     pub start: f64,
@@ -133,398 +120,6 @@ pub enum ChaptersResult {
     Ok(Vec<ChapterEntry>),
     Unavailable { code: String, message: String },
 }
-
-fn read_u32(data: &[u8], pos: usize) -> Option<u32> {
-    let end = pos.checked_add(4)?;
-    data.get(pos..end).map(|s| {
-        let arr: [u8; 4] = s.try_into().unwrap();
-        u32::from_be_bytes(arr)
-    })
-}
-
-/// The boxes between `start` and `end`, up to the first that cannot be read.
-fn parse_boxes_lenient(data: &[u8], start: usize, end: usize) -> Vec<(String, usize, usize)> {
-    let (mut boxes, mut at) = (Vec::new(), start);
-    while let Ok(found) = read_box(data, at, end) {
-        boxes.push((String::from_utf8_lossy(&found.typ).to_string(), found.body_start, found.end));
-        at = found.end;
-    }
-    boxes
-}
-
-fn find_box(data: &[u8], start: usize, end: usize, name: &str) -> Option<(usize, usize)> {
-    for (t, cs, ce) in parse_boxes_lenient(data, start, end) {
-        if t == name {
-            return Some((cs, ce));
-        }
-    }
-    None
-}
-
-fn find_all_boxes(data: &[u8], start: usize, end: usize, name: &str) -> Vec<(usize, usize)> {
-    parse_boxes_lenient(data, start, end)
-        .into_iter()
-        .filter(|(t, _, _)| t == name)
-        .map(|(_, cs, ce)| (cs, ce))
-        .collect()
-}
-
-fn compute_sync_times(entries: &[(u32, u32)], sync_set: &[u64], timescale: u32) -> Vec<f64> {
-    let mut times = Vec::with_capacity(sync_set.len());
-    let mut sync_iter = sync_set.iter().peekable();
-    let mut sample_no: u64 = 0;
-    let mut position: u64 = 0;
-    'outer: for &(count, delta) in entries {
-        for _ in 0..count {
-            sample_no += 1;
-            if let Some(&&target) = sync_iter.peek() {
-                if target == sample_no {
-                    times.push(position as f64 / timescale as f64);
-                    sync_iter.next();
-                }
-            } else {
-                break 'outer;
-            }
-            position += delta as u64;
-        }
-    }
-    times
-}
-
-pub fn derive_keyframes(data: &[u8]) -> Vec<KfTrack> {
-    let mut out = Vec::new();
-    let moov = match find_box(data, 0, data.len(), "moov") {
-        Some(r) => r,
-        None => return out,
-    };
-    let traks = find_all_boxes(data, moov.0, moov.1, "trak");
-    let mut reported = 0usize;
-    for (ts, te) in traks {
-        let mdia = match find_box(data, ts, te, "mdia") {
-            Some(r) => r,
-            None => continue,
-        };
-        let mdhd = find_box(data, mdia.0, mdia.1, "mdhd");
-        let hdlr = find_box(data, mdia.0, mdia.1, "hdlr");
-        let minf = find_box(data, mdia.0, mdia.1, "minf");
-        let (mdhd, hdlr, minf) = match (mdhd, hdlr, minf) {
-            (Some(a), Some(b), Some(c)) => (a, b, c),
-            _ => continue,
-        };
-        let stbl = match find_box(data, minf.0, minf.1, "stbl") {
-            Some(r) => r,
-            None => continue,
-        };
-
-        let stream_index = reported;
-        reported += 1;
-
-        let hdlr_content = &data[hdlr.0..hdlr.1];
-        let is_video = hdlr_content.len() >= 12 && &hdlr_content[8..12] == b"vide";
-        if !is_video {
-            continue;
-        }
-
-        let mdhd_content = &data[mdhd.0..mdhd.1];
-        if mdhd_content.is_empty() {
-            out.push(KfTrack::Unavailable {
-                stream_index,
-                code: "truncated".to_string(),
-                message: "mdhd box is truncated".to_string(),
-            });
-            continue;
-        }
-        let version = mdhd_content[0];
-        let timescale_opt = if version == 1 {
-            read_u32(mdhd_content, 20)
-        } else {
-            read_u32(mdhd_content, 12)
-        };
-        let timescale = match timescale_opt {
-            Some(v) => v,
-            None => {
-                out.push(KfTrack::Unavailable {
-                    stream_index,
-                    code: "truncated".to_string(),
-                    message: "mdhd box is truncated".to_string(),
-                });
-                continue;
-            }
-        };
-        if timescale == 0 {
-            out.push(KfTrack::Unavailable {
-                stream_index,
-                code: "invalid_header".to_string(),
-                message: "track timescale is zero".to_string(),
-            });
-            continue;
-        }
-
-        let stts = match find_box(data, stbl.0, stbl.1, "stts") {
-            Some(r) => r,
-            None => {
-                out.push(KfTrack::Unavailable {
-                    stream_index,
-                    code: "missing_required_box".to_string(),
-                    message: "stts box not found in track".to_string(),
-                });
-                continue;
-            }
-        };
-        let stts_content = &data[stts.0..stts.1];
-        if stts_content.len() < 8 {
-            out.push(KfTrack::Unavailable {
-                stream_index,
-                code: "truncated".to_string(),
-                message: "stts entries exceed box bounds".to_string(),
-            });
-            continue;
-        }
-        let entry_count = read_u32(stts_content, 4).unwrap_or(0) as u64;
-        let need = 8u64 + entry_count * 8;
-        if need > stts_content.len() as u64 {
-            out.push(KfTrack::Unavailable {
-                stream_index,
-                code: "truncated".to_string(),
-                message: "stts entries exceed box bounds".to_string(),
-            });
-            continue;
-        }
-        let mut entries: Vec<(u32, u32)> = Vec::with_capacity(entry_count as usize);
-        for i in 0..entry_count {
-            let off = 8 + (i as usize) * 8;
-            let sc = read_u32(stts_content, off).unwrap_or(0);
-            let sd = read_u32(stts_content, off + 4).unwrap_or(0);
-            entries.push((sc, sd));
-        }
-        let total_samples: u64 = entries.iter().map(|(sc, _)| *sc as u64).sum();
-
-        let stss = find_box(data, stbl.0, stbl.1, "stss");
-        let sync_set: Vec<u64> = match stss {
-            Some((ss, se)) => {
-                let content = &data[ss..se];
-                if content.len() < 8 {
-                    out.push(KfTrack::Unavailable {
-                        stream_index,
-                        code: "truncated".to_string(),
-                        message: "stss entries exceed box bounds".to_string(),
-                    });
-                    continue;
-                }
-                let ec = read_u32(content, 4).unwrap_or(0) as u64;
-                let need2 = 8u64 + ec * 4;
-                if need2 > content.len() as u64 {
-                    out.push(KfTrack::Unavailable {
-                        stream_index,
-                        code: "truncated".to_string(),
-                        message: "stss entries exceed box bounds".to_string(),
-                    });
-                    continue;
-                }
-                let mut v = Vec::with_capacity(ec as usize);
-                for i in 0..ec {
-                    let off = 8 + (i as usize) * 4;
-                    let n = read_u32(content, off).unwrap_or(0) as u64;
-                    if n >= 1 && n <= total_samples {
-                        v.push(n);
-                    }
-                }
-                v.sort_unstable();
-                v.dedup();
-                v
-            }
-            None => (1..=total_samples).collect(),
-        };
-
-        let times = compute_sync_times(&entries, &sync_set, timescale);
-        out.push(KfTrack::Ok(KfTrackOk {
-            stream_index,
-            times,
-        }));
-    }
-    out
-}
-
-fn collect_path(data: &[u8], start: usize, end: usize, path: &[&str]) -> Vec<(String, usize, usize)> {
-    if path.is_empty() {
-        return vec![(String::new(), start, end)];
-    }
-    let mut result = Vec::new();
-    for (t, cs, ce) in parse_boxes_lenient(data, start, end) {
-        if t == path[0] {
-            if path.len() == 1 {
-                result.push((t, cs, ce));
-            } else {
-                result.extend(collect_path(data, cs, ce, &path[1..]));
-            }
-        }
-    }
-    result
-}
-
-pub fn derive_keyframes_rescan(data: &[u8]) -> Vec<KfTrack> {
-    let mut out = Vec::new();
-    let moov = match collect_path(data, 0, data.len(), &["moov"]).into_iter().next() {
-        Some((_, s, e)) => (s, e),
-        None => return out,
-    };
-    let traks = collect_path(data, moov.0, moov.1, &["trak"]);
-    let mut reported = 0usize;
-    for (_, ts, te) in traks {
-        let mdia = match collect_path(data, ts, te, &["mdia"]).into_iter().next() {
-            Some((_, s, e)) => (s, e),
-            None => continue,
-        };
-        let mdhd = collect_path(data, mdia.0, mdia.1, &["mdhd"]).into_iter().next().map(|(_, s, e)| (s, e));
-        let hdlr = collect_path(data, mdia.0, mdia.1, &["hdlr"]).into_iter().next().map(|(_, s, e)| (s, e));
-        let minf = collect_path(data, mdia.0, mdia.1, &["minf"]).into_iter().next().map(|(_, s, e)| (s, e));
-        let (mdhd, hdlr, minf) = match (mdhd, hdlr, minf) {
-            (Some(a), Some(b), Some(c)) => (a, b, c),
-            _ => continue,
-        };
-        let stbl = match collect_path(data, minf.0, minf.1, &["stbl"]).into_iter().next() {
-            Some((_, s, e)) => (s, e),
-            None => continue,
-        };
-
-        let stream_index = reported;
-        reported += 1;
-
-        let hdlr_content = &data[hdlr.0..hdlr.1];
-        if hdlr_content.len() < 12 || &hdlr_content[8..12] != b"vide" {
-            continue;
-        }
-
-        let mdhd_content = &data[mdhd.0..mdhd.1];
-        if mdhd_content.is_empty() {
-            out.push(KfTrack::Unavailable {
-                stream_index,
-                code: "truncated".to_string(),
-                message: "mdhd box is truncated".to_string(),
-            });
-            continue;
-        }
-        let version = mdhd_content[0];
-        let timescale = if version == 1 {
-            read_u32(mdhd_content, 20)
-        } else {
-            read_u32(mdhd_content, 12)
-        };
-        let timescale = match timescale {
-            Some(v) => v,
-            None => {
-                out.push(KfTrack::Unavailable {
-                    stream_index,
-                    code: "truncated".to_string(),
-                    message: "mdhd box is truncated".to_string(),
-                });
-                continue;
-            }
-        };
-        if timescale == 0 {
-            out.push(KfTrack::Unavailable {
-                stream_index,
-                code: "invalid_header".to_string(),
-                message: "track timescale is zero".to_string(),
-            });
-            continue;
-        }
-
-        let stts = match collect_path(data, stbl.0, stbl.1, &["stts"]).into_iter().next() {
-            Some((_, s, e)) => (s, e),
-            None => {
-                out.push(KfTrack::Unavailable {
-                    stream_index,
-                    code: "missing_required_box".to_string(),
-                    message: "stts box not found in track".to_string(),
-                });
-                continue;
-            }
-        };
-        let stts_content = &data[stts.0..stts.1];
-        if stts_content.len() < 8 {
-            out.push(KfTrack::Unavailable {
-                stream_index,
-                code: "truncated".to_string(),
-                message: "stts entries exceed box bounds".to_string(),
-            });
-            continue;
-        }
-        let entry_count = read_u32(stts_content, 4).unwrap_or(0) as u64;
-        if 8u64 + entry_count * 8 > stts_content.len() as u64 {
-            out.push(KfTrack::Unavailable {
-                stream_index,
-                code: "truncated".to_string(),
-                message: "stts entries exceed box bounds".to_string(),
-            });
-            continue;
-        }
-
-        let mut positions: Vec<u64> = Vec::new();
-        let mut pos: u64 = 0;
-        for i in 0..entry_count {
-            let off = 8 + (i as usize) * 8;
-            let sc = read_u32(stts_content, off).unwrap_or(0) as u64;
-            let sd = read_u32(stts_content, off + 4).unwrap_or(0) as u64;
-            for _ in 0..sc {
-                positions.push(pos);
-                pos += sd;
-            }
-        }
-        let total_samples = positions.len() as u64;
-
-        let stss = collect_path(data, stbl.0, stbl.1, &["stss"]).into_iter().next().map(|(_, s, e)| (s, e));
-        let sync_numbers: Vec<u64> = match stss {
-            Some((ss, se)) => {
-                let content = &data[ss..se];
-                if content.len() < 8 {
-                    out.push(KfTrack::Unavailable {
-                        stream_index,
-                        code: "truncated".to_string(),
-                        message: "stss entries exceed box bounds".to_string(),
-                    });
-                    continue;
-                }
-                let ec = read_u32(content, 4).unwrap_or(0) as u64;
-                if 8u64 + ec * 4 > content.len() as u64 {
-                    out.push(KfTrack::Unavailable {
-                        stream_index,
-                        code: "truncated".to_string(),
-                        message: "stss entries exceed box bounds".to_string(),
-                    });
-                    continue;
-                }
-                let mut v = Vec::new();
-                for i in 0..ec {
-                    let off = 8 + (i as usize) * 4;
-                    let n = read_u32(content, off).unwrap_or(0) as u64;
-                    if n >= 1 && n <= total_samples {
-                        v.push(n);
-                    }
-                }
-                v.sort_unstable();
-                v.dedup();
-                v
-            }
-            None => (1..=total_samples).collect(),
-        };
-
-        let times: Vec<f64> = sync_numbers
-            .iter()
-            .map(|&n| {
-                let idx = (n - 1) as usize;
-                positions[idx] as f64 / timescale as f64
-            })
-            .collect();
-
-        out.push(KfTrack::Ok(KfTrackOk {
-            stream_index,
-            times,
-        }));
-    }
-    out
-}
-
 
 fn find_box_slice<'a>(buf: &'a [u8], fourcc: &[u8; 4]) -> Option<&'a [u8]> {
     let mut at = 0;
@@ -623,7 +218,7 @@ pub enum Section<T> { Ok(T), Unavailable { code: String, message: String } }
 pub struct ReportData {
     pub path: String,
     pub info: Report,
-    pub keyframes: Vec<KfTrack>,
+    pub keyframes: Vec<KeyFrames>,
     pub chapters: ChaptersResult,
     pub silence: Section<SilenceData>,
     pub loudness: Section<LoudnessData>,
@@ -653,29 +248,28 @@ fn silence_summary(d: &SilenceData) -> (usize, u64, f64, f64) {
 // ---------------- JSON ----------------
 
 
-fn kf_track_inline(t: &KfTrack) -> String {
-    match t {
-        KfTrack::Ok(o) => {
-            let times: Vec<String> = o.times.iter().map(|x| fmt_duration(*x)).collect();
+fn kf_track_inline(t: &KeyFrames) -> String {
+    match &t.times {
+        Ok(times) => {
             format!(
                 "{{ \"stream_index\": {}, \"count\": {}, \"times\": [{}] }}",
-                o.stream_index,
-                o.times.len(),
+                t.track,
+                times.len(),
                 times.join(", ")
             )
         }
-        KfTrack::Unavailable { stream_index, code, message } => {
+        Err(e) => {
             format!(
                 "{{ \"stream_index\": {}, \"status\": \"unavailable\", \"code\": \"{}\", \"message\": \"{}\" }}",
-                stream_index,
-                json_escape(code),
-                json_escape(message)
+                t.track,
+                json_escape(&e.code),
+                json_escape(&e.message)
             )
         }
     }
 }
 
-fn render_keyframes_json(tracks: &[KfTrack]) -> String {
+fn render_keyframes_json(tracks: &[KeyFrames]) -> String {
     if tracks.is_empty() {
         "  \"keyframes\": { \"status\": \"ok\", \"tracks\": [] },\n".to_string()
     } else {
@@ -895,18 +489,18 @@ fn render_xml(d: &ReportData) -> String {
     } else {
         s.push_str("  <keyframes status=\"ok\">\n");
         for t in &d.keyframes {
-            match t {
-                KfTrack::Ok(ok) => {
-                    s.push_str(&format!("    <track stream_index=\"{}\" count=\"{}\">\n", ok.stream_index, ok.times.len()));
-                    for time in &ok.times {
-                        s.push_str(&format!("      <time>{}</time>\n", fmt_duration(*time)));
+            match &t.times {
+                Ok(times) => {
+                    s.push_str(&format!("    <track stream_index=\"{}\" count=\"{}\">\n", t.track, times.len()));
+                    for time in times {
+                        s.push_str(&format!("      <time>{time}</time>\n"));
                     }
                     s.push_str("    </track>\n");
                 }
-                KfTrack::Unavailable { stream_index, code, message } => {
+                Err(e) => {
                     s.push_str(&format!(
                         "    <track stream_index=\"{}\" status=\"unavailable\" code=\"{}\" message=\"{}\"/>\n",
-                        stream_index, xml_escape(code), xml_escape(message)
+                        t.track, xml_escape(&e.code), xml_escape(&e.message)
                     ));
                 }
             }
@@ -1038,24 +632,17 @@ fn render_csv(d: &ReportData) -> String {
     rows.extend(d.info.streams.iter().map(|s| format!("stream{}", probe::csv(&s.fields()))));
     rows.push(format!("format{}", probe::csv(&d.info.format.fields())));
 
-    for track in &d.keyframes {
-        match track {
-            KfTrack::Ok(t) => {
-                for (i, time) in t.times.iter().enumerate() {
-                    rows.push(format!(
-                        "keyframe,{},{},{}",
-                        t.stream_index,
-                        i,
-                        fmt_duration(*time)
-                    ));
-                }
+    for t in &d.keyframes {
+        match &t.times {
+            Ok(times) => {
+                rows.extend(times.iter().enumerate().map(|(i, time)| format!("keyframe,{},{i},{time}", t.track)));
             }
-            KfTrack::Unavailable { stream_index, code, message } => {
+            Err(e) => {
                 rows.push(format!(
                     "unavailable,keyframes[{}],{},{}",
-                    stream_index,
-                    csv_escape(code),
-                    csv_escape(message)
+                    t.track,
+                    csv_escape(&e.code),
+                    csv_escape(&e.message)
                 ));
             }
         }
@@ -1247,13 +834,15 @@ fn decode(path: &str) -> R<Samples> {
     Ok(Samples { interleaved, sample_rate: sound.sample_rate, channels, count, expected: sound.samples })
 }
 
-fn audio_sections(path: &str, data: &[u8], info: &Report) -> (Section<SilenceData>, Section<LoudnessData>, Vec<CheckResult>) {
-    let unavailable = |code: &str, message: String| -> (Section<SilenceData>, Section<LoudnessData>, Vec<CheckResult>) {
-        (
+type AudioSections = (Section<SilenceData>, Section<LoudnessData>, Vec<CheckResult>);
+
+fn audio_sections(path: &str, info: &Report) -> R<AudioSections> {
+    let unavailable = |code: &str, message: String| -> R<AudioSections> {
+        Ok((
             Section::Unavailable { code: code.to_string(), message: message.clone() },
             Section::Unavailable { code: code.to_string(), message },
             vec![],
-        )
+        ))
     };
 
     let audio_stream = info.streams.iter().find(|s| s.codec_type == "audio");
@@ -1269,7 +858,7 @@ fn audio_sections(path: &str, data: &[u8], info: &Report) -> (Section<SilenceDat
             if !matches!(codec_name, "pcm_s16le" | "pcm_s24le" | "pcm_s32le" | "pcm_u8") {
                 return unavailable("unsupported_format", format!("unsupported wav codec for measurement: {}", codec_name));
             }
-            parse_wav(data, "analyze").map(|w| Samples {
+            read_file(path).and_then(|data| parse_wav(&data, "analyze")).map(|w| Samples {
                 interleaved: w.samples,
                 sample_rate: w.sample_rate,
                 channels: w.channels as usize,
@@ -1281,6 +870,8 @@ fn audio_sections(path: &str, data: &[u8], info: &Report) -> (Section<SilenceDat
     };
     let Samples { interleaved: samples, sample_rate, channels, count: frames, expected } = match samples {
         Ok(samples) => samples,
+        // The file can no longer be read. That says nothing about its sound.
+        Err(e) if e.category == "io_error" => return Err(e),
         Err(e) => return unavailable(&e.code, e.message),
     };
 
@@ -1319,43 +910,9 @@ fn audio_sections(path: &str, data: &[u8], info: &Report) -> (Section<SilenceDat
         measurement: measure(&samples, channels, sample_rate),
     };
 
-    (Section::Ok(silence_data), Section::Ok(loudness_data), vec![check1, check2])
+    Ok((Section::Ok(silence_data), Section::Ok(loudness_data), vec![check1, check2]))
 }
 
-
-fn kf_equal(a: &[KfTrack], b: &[KfTrack]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    a.iter().zip(b.iter()).all(|(x, y)| match (x, y) {
-        (KfTrack::Ok(xo), KfTrack::Ok(yo)) => {
-            xo.stream_index == yo.stream_index && xo.times == yo.times
-        }
-        (
-            KfTrack::Unavailable {
-                stream_index: xi,
-                code: xc,
-                ..
-            },
-            KfTrack::Unavailable {
-                stream_index: yi,
-                code: yc,
-                ..
-            },
-        ) => xi == yi && xc == yc,
-        _ => false,
-    })
-}
-
-fn kf_total_times(tracks: &[KfTrack]) -> usize {
-    tracks
-        .iter()
-        .map(|t| match t {
-            KfTrack::Ok(o) => o.times.len(),
-            _ => 0,
-        })
-        .sum()
-}
 
 fn run(args: &Args) -> R<String> {
     if let Some(out) = &args.output {
@@ -1365,27 +922,17 @@ fn run(args: &Args) -> R<String> {
         }
     }
 
-    let input = Input::open(&args.input)?;
-    let data = input.read_all()?;
-    let info = probe::read(input)?;
-    let is_movie = !matches!(info.format.format_name, "wav" | "mp3");
-
-    let (keyframes, chapters) = if is_movie {
-        (derive_keyframes(&data), derive_chapters(&data, info.format.duration))
-    } else {
-        (Vec::new(), ChaptersResult::Ok(Vec::new()))
-    };
-
-    let (silence, loudness, mut checks) = audio_sections(&args.input, &data, &info);
-
-    if is_movie && info.streams.iter().any(|s| s.codec_type == "video") {
-        let rescan = derive_keyframes_rescan(&data);
-        checks.push(CheckResult {
-            name: "keyframes_rescan".to_string(),
-            expected: kf_total_times(&keyframes).to_string(),
-            actual: kf_total_times(&rescan).to_string(),
-            ok: kf_equal(&keyframes, &rescan),
-        });
+    let (info, movie) = probe::open(Input::open(&args.input)?)?;
+    let (silence, loudness, mut checks) = audio_sections(&args.input, &info)?;
+    let (mut keyframes, mut chapters) = (Vec::new(), ChaptersResult::Ok(Vec::new()));
+    if let Some(movie) = &movie {
+        let map = keyframes::map(movie);
+        if !map.tracks.is_empty() {
+            let [expected, actual] = map.counts.map(|count| count.to_string());
+            checks.push(CheckResult { name: "keyframes_rescan".to_string(), expected, actual, ok: map.is_right });
+        }
+        keyframes = map.tracks;
+        chapters = derive_chapters(&movie.moov, info.format.duration);
     }
 
     let failed: Vec<&str> = checks
