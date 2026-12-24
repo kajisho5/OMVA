@@ -3,7 +3,7 @@
 | Item | Content |
 |---|---|
 | Document name | OMVA Conformance Fixture Ledger |
-| Version | 0.1-draft (2026-12-07) |
+| Version | 0.1-draft correction (2026-12-24) |
 | Status | Draft. With this publication the ledger is maintained in this repository (docs/conformance-fixtures.md); the fixture zip is only a distribution convenience. Response to Fable review finding #7 (conformance fixtures are distributed only as a Google Drive zip, so third parties cannot judge conformance) |
 | Target | The complete set of fixed input media used by the test suite of the reference implementation kajisho5/OMVA (16 items included in the zip + 8 items for frame tests = 24 items) |
 | Regeneration script | `tests/fixtures-regen.sh` (in this repository; regenerates and verifies SHA-256 in one run) |
@@ -125,7 +125,7 @@ The pass criterion is frame spec §11 (the RGB of the component's output PNG mus
 
 | File | Size | SHA-256 | lavfi / profile / additional options / frame count | Purpose |
 |---|---|---|---|---|
-| base_cavlc.mp4 | 42,136 | `f09b72fbf254b6932d9ba8a3a6426678aaba7b2f99f4baa717effba419d21166` | testsrc2=size=320x180:rate=10 / baseline / `-x264opts cabac=0 -g 10 -colorspace smpte170m` / 20 | Pixel match for Baseline / CAVLC. Also used to verify keyframe selection (the clamping rules of --time) (with a GOP of 10, samples 0 and 10 are keyframes) |
+| base_cavlc.mp4 | 42,136 | `f09b72fbf254b6932d9ba8a3a6426678aaba7b2f99f4baa717effba419d21166` | testsrc2=size=320x180:rate=10 / baseline / `-x264opts cabac=0 -g 10 -colorspace smpte170m` / 20 | Pixel match for Baseline / CAVLC. Also used to verify the selection by --time, between, on and behind the pictures (20 pictures, one every 0.1 s, with IDR pictures at the samples 0 and 10) |
 | main_cavlc.mp4 | 2,882 | `e527d41fc6fd081c5fea1e8e65c117fa1aabe96fe45d4ae44aea2b3ac35d5941` | smptebars=size=640x360:rate=10 / main / `-x264opts cabac=0 -colorspace smpte170m` / 1 | Pixel match for Main / CAVLC |
 | main_cabac.mp4 | 5,498 | `91fd7a067d82270e845191284bb0c34d51f7dfe573d770ac94bb45ce8f3cd6b0` | testsrc2=size=320x240:rate=10 / main / `-colorspace smpte170m` / 1 | Pixel match for Main / CABAC |
 | high_854.mp4 | 14,354 | `0c0d8860175749c17e9508e63dddc0374d2de1282cfeae28a888f0d19bf6ec7e` | testsrc2=size=854x480:rate=10 / high / `-colorspace bt709` / 1 | Pixel match for High / CABAC (BT.709 conversion) |
@@ -134,7 +134,7 @@ The pass criterion is frame spec §11 (the RGB of the component's output PNG mus
 | full_range.mp4 | 4,016 | `48743b0317be0a1d75d0683108c703310c6a5827e903ccb58935accfa1d8d020` | testsrc2=size=176x144:rate=10 / high / `-color_range pc -colorspace bt709` / 1 | Pixel match of color conversion for full range (PC range) |
 | audio.m4a | 9,972 | `f84bcf9b73ca478671aa5b3b8cd6bdab67a571c52d1f78d897f90d68aa5cb7f9` | (not the common video-fixture pattern) `ffmpeg -f lavfi -i sine=frequency=440:duration=1 -c:a aac audio.m4a` | Reproduction of an input with no video track (verification that frame rejects it with `no_video_track`) |
 
-Note: run_tests.py also generates, at run time, crafted.mp4 (a crafted file pointing to a non-IDR sample), produced by rewriting the stss of base_cavlc.mp4. This is a deterministic transformation from base_cavlc.mp4 (the procedure is described within run_tests.py) and is not included in the ledger of this document.
+Note: run_tests.py also generates, at run time, crafted.mp4, whose stss names a non-IDR sample, by rewriting that of base_cavlc.mp4 (frame must return the same pictures for both). This is a deterministic transformation from base_cavlc.mp4 (the procedure is described within run_tests.py) and is not included in the ledger of this document. Nor are the movies for the rule of selection (frame spec §4.3). Their pictures appear at times that follow from the commands in run_tests.py, so that the expected result does not depend on their bytes.
 
 ## 5. Fixtures that cannot be regenerated (3 items) and an alternative procedure
 
@@ -179,3 +179,4 @@ For the 3 items tests/join/diff-codec.mp4, diff-rate.mp4, and diff-res.mp4, no r
 | Version | Date | Content |
 |---|---|---|
 | 0.1-draft | 2026-12-07 | Initial version. Generation commands for 13 of the 16 items included in the zip and for the 8 items used by frame were determined by measurement and compiled into the ledger. For the remaining 3 items (join/diff-*), regeneration is recorded as not possible, along with the measured properties and an alternative procedure. The regeneration script omva-fixtures-regen.sh was also created, and passing verification of all 24 items was confirmed |
+| 0.1-draft correction | 2026-12-24 | §4: frame selects the picture on the screen (frame spec 0.3-draft). Purpose of base_cavlc.mp4 and of crafted.mp4. No fixture changes |

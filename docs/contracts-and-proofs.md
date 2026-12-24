@@ -3,7 +3,7 @@
 | Item | Content |
 |---|---|
 | Document name | OMVA Contracts and Proofs |
-| Version | 0.2-draft (2026-12-24) |
+| Version | 0.3-draft (2026-12-24) |
 | Status | Draft |
 | Scope | What functions of OMVA guarantee to each other, what of it is proven, and what is not |
 
@@ -47,6 +47,7 @@ A proof of the executable itself is not possible in Rust. Two other checks take 
 | `Header::read` in `src/mpeg_audio.rs` | A header that is accepted has a sample rate of the standard, 8 to 448 kbit/s, and a frame of 4 to 2881 bytes | All 2³² headers |
 | `quantized` in `src/sound.rs` | A sample becomes the nearest step of 16 bits. Louder ones become ±32767, NaN becomes 0 | All 2³² samples |
 | `Stated::within` in `src/gapless.rs` | The recording that is returned is not empty, and the samples in front of it, in it and behind it are as many as `iTunSMPB` states. It is refused only if the numbers do not fit the media | All |
+| `unit` in `src/picture.rs` | A NAL unit that is returned lies directly behind its length field, has the stated length and at least one byte, and ends within its sample. So each scan of a sample ends. It is refused only if it is empty or does not fit | All |
 
 ### 3.2 Only tested
 
@@ -55,6 +56,7 @@ Everything else is only tested. Much depends on these parts:
 | Part | Why there is no proof, and what takes its place |
 |---|---|
 | Conversion between timescales (`rescale` and `Clock` in `src/movie.rs`) | The division of 128-bit numbers is too hard for the prover. A test tries all small numbers, and larger ones take the same steps. The comment says why nothing overflows |
+| The picture on the screen at a time (`last_tick` in `src/decimal.rs`, `shown_by` in `src/movie.rs`) | The same division, and tables of any length. A test compares each result with the definition, a search through all pictures, for 35 combinations of samples and edit lists in two clocks, one tick in front of, at and behind each beginning and end |
 | Configuration of the AAC decoder (`src/sample_entry.rs`) | For 6 bytes the proof ends only with a bit reader that is written for it, after 88 seconds, and for 16 bytes not at all. Tests read configurations of several encoders and damaged ones |
 | Movie model, decoders, chunks of WAV | Too large for one proof, and not yet divided into functions that can be proven one by one. Tests use known signals, files of other programs and damaged files |
 | Writing of files | Each run checks its own output |
@@ -85,5 +87,6 @@ This works on Linux and macOS. The automated tests do the same on Linux for ever
 
 ## 7. Change History
 
+- 0.3-draft (2026-12-24): §3.1 has the proof for the NAL units of a sample. §3.2 names the picture on the screen
 - 0.2-draft (2026-12-24): §3.1 has the proof for `iTunSMPB`
 - 0.1-draft (2026-12-24): First version

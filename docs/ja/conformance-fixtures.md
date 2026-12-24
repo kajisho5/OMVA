@@ -3,7 +3,7 @@
 | 項目 | 内容 |
 |---|---|
 | 文書名 | OMVA 適合フィクスチャ台帳 |
-| 版 | 0.1-draft（2026-12-07） |
+| 版 | 0.1-draft 訂正（2026-12-24） |
 | 状態 | ドラフト。本書の発行により台帳は本リポジトリ（docs/conformance-fixtures.md）で保守される。フィクスチャ zip は配布の便法にすぎない。Fable レビュー指摘 #7（適合フィクスチャが Google Drive の zip で配布されており、第三者が適合を判定できない）への対応文書 |
 | 対象 | 参照実装 kajisho5/OMVA のテストスイートが使う固定入力メディア一式（zip 収録 16 件 + frame テスト用 8 件 = 24 件） |
 | 再生成スクリプト | `tests/fixtures-regen.sh`（本リポジトリ内。生成と SHA-256 照合を一括で行う） |
@@ -125,7 +125,7 @@ ffmpeg -f lavfi -i <lavfi> -frames:v <フレーム数> -c:v libx264 -profile:v <
 
 | ファイル | サイズ | SHA-256 | lavfi / プロファイル / 追加オプション / フレーム数 | 用途 |
 |---|---|---|---|---|
-| base_cavlc.mp4 | 42,136 | `f09b72fbf254b6932d9ba8a3a6426678aaba7b2f99f4baa717effba419d21166` | testsrc2=size=320x180:rate=10 / baseline / `-x264opts cabac=0 -g 10 -colorspace smpte170m` / 20 | Baseline・CAVLC の画素一致。キーフレーム選択（--time のクランプ規則）の検証にも使う（GOP 10 でサンプル 0 と 10 がキーフレーム） |
+| base_cavlc.mp4 | 42,136 | `f09b72fbf254b6932d9ba8a3a6426678aaba7b2f99f4baa717effba419d21166` | testsrc2=size=320x180:rate=10 / baseline / `-x264opts cabac=0 -g 10 -colorspace smpte170m` / 20 | Baseline・CAVLC の画素一致。--time による選択（ピクチャの間、ちょうどの時刻、最後のピクチャより後）の検証にも使う（0.1 秒ごとに 20 枚。サンプル 0 と 10 が IDR ピクチャ） |
 | main_cavlc.mp4 | 2,882 | `e527d41fc6fd081c5fea1e8e65c117fa1aabe96fe45d4ae44aea2b3ac35d5941` | smptebars=size=640x360:rate=10 / main / `-x264opts cabac=0 -colorspace smpte170m` / 1 | Main・CAVLC の画素一致 |
 | main_cabac.mp4 | 5,498 | `91fd7a067d82270e845191284bb0c34d51f7dfe573d770ac94bb45ce8f3cd6b0` | testsrc2=size=320x240:rate=10 / main / `-colorspace smpte170m` / 1 | Main・CABAC の画素一致 |
 | high_854.mp4 | 14,354 | `0c0d8860175749c17e9508e63dddc0374d2de1282cfeae28a888f0d19bf6ec7e` | testsrc2=size=854x480:rate=10 / high / `-colorspace bt709` / 1 | High・CABAC の画素一致（BT.709 変換） |
@@ -134,7 +134,7 @@ ffmpeg -f lavfi -i <lavfi> -frames:v <フレーム数> -c:v libx264 -profile:v <
 | full_range.mp4 | 4,016 | `48743b0317be0a1d75d0683108c703310c6a5827e903ccb58935accfa1d8d020` | testsrc2=size=176x144:rate=10 / high / `-color_range pc -colorspace bt709` / 1 | フルレンジ（PC レンジ）の色変換の画素一致 |
 | audio.m4a | 9,972 | `f84bcf9b73ca478671aa5b3b8cd6bdab67a571c52d1f78d897f90d68aa5cb7f9` | （映像フィクスチャの共通形ではなく）`ffmpeg -f lavfi -i sine=frequency=440:duration=1 -c:a aac audio.m4a` | 映像トラックの無い入力の再現（frame が `no_video_track` で弾くことの確認） |
 
-注記: run_tests.py はこの他に、base_cavlc.mp4 の stss を書き換えた crafted.mp4（非 IDR サンプルを指す工作ファイル）を実行時に生成する。これは base_cavlc.mp4 からの決定的な加工（手順は run_tests.py 内に記載）であり、本書の台帳には含めない。
+注記: run_tests.py はこの他に、base_cavlc.mp4 の stss を書き換えて非 IDR サンプルを指すようにした crafted.mp4 を実行時に生成する（frame は、どちらのファイルからも同じピクチャを返さなければならない）。これは base_cavlc.mp4 からの決定的な加工（手順は run_tests.py 内に記載）であり、本書の台帳には含めない。選択の規則（frame 仕様 §4.3）を確かめるムービーも含めない。これらのピクチャが現れる時刻は run_tests.py のコマンドで決まるので、期待する結果はファイルのバイト列に左右されない。
 
 ## 5. 再生成できないフィクスチャ（3 件）と代替手順
 
@@ -179,3 +179,4 @@ tests/join/diff-codec.mp4、diff-rate.mp4、diff-res.mp4 の 3 件は、生成�
 | 版 | 日付 | 内容 |
 |---|---|---|
 | 0.1-draft | 2026-12-07 | 初版。zip 収録 16 件中 13 件と frame 用 8 件の生成コマンドを実測で確定し台帳化。残り 3 件（join/diff-*）は再生成不可として実測した性質と代替手順を記録。再生成スクリプト omva-fixtures-regen.sh を併せて作成し、全 24 件の照合通過を確認 |
+| 0.1-draft 訂正 | 2026-12-24 | §4: frame は、画面に映っているピクチャを選ぶ（frame 仕様 0.3-draft）。base_cavlc.mp4 と crafted.mp4 の用途を改めた。フィクスチャ自体は変わらない |
