@@ -1,0 +1,441 @@
+"""Questions with a known answer, put to OMVA and to ffmpeg.
+
+The expected answers follow from how the material is made (media.py). "refused"
+means that the exit code says so. It is the right answer where a job cannot be
+done as asked, and a wrong one everywhere else.
+"""
+import json
+import math
+import os
+import re
+import subprocess
+import zipfile
+from fractions import Fraction
+
+import media
+from media import RATE, ffmpeg, number_of, played, read, samples, size_of, tone, wave, with_edits, write
+
+PROGRAMS = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "target", "release")
+MILLISECOND, PICTURE = Fraction(1, 1000), Fraction(1, 30)
+# How much later than 0 the first sound and the first picture lie in the media of
+# the movies: the encoder of AAC begins 1024 samples early, and with two B pictures
+# in a row a picture appears up to two later than it is decoded.
+PRIMING, REORDERING = Fraction(1024, RATE), 2 * PICTURE
+
+
+def run(*command):
+    result = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8", errors="replace")
+    return result.returncode, result.stdout, result.stderr
+
+
+def omva(component, *arguments):
+    """The report of a component, `None` if it refuses."""
+    code, out, err = run(os.path.join(PROGRAMS, component), *arguments)
+    if code not in (0, 1):
+        raise RuntimeError(f"{component} {' '.join(arguments)}: exit code {code}: {err[:300]}")
+    return json.loads(out) if code == 0 else None
+
+
+def tool(name, *arguments):
+    """What ffprobe prints, or the log of ffmpeg. `None` if it fails."""
+    code, out, err = run(name, "-v", "error" if name == "ffprobe" else "info", *arguments)
+    return (out if name == "ffprobe" else err) if code == 0 else None
+
+
+class Score:
+    """The questions about one component, and who answers them rightly."""
+
+    def __init__(self, component, folder):
+        self.component, self.folder, self.answers = component, folder, []
+
+    def ask(self, question, expected, ours, theirs, within=0):
+        """`within` is how far a number may be off."""
+        def is_right(answer):
+            if isinstance(answer, str) or isinstance(expected, str) or answer is None:
+                return answer == expected
+            pairs = list(zip(answer, expected)) if isinstance(expected, list) else [(answer, expected)]
+            return (not isinstance(expected, list) or len(answer) == len(expected)) and all(
+                a == b if isinstance(b, str) else abs(a - b) <= within for a, b in pairs)
+
+        right = [is_right(answer) for answer in (ours, theirs)]
+        self.answers.append((question, *right))
+        said = "".join(f"; {name} says {str(answer)[:150]}" for name, answer, is_so in
+                       zip(("OMVA", "ffmpeg"), (ours, theirs), right) if not is_so)
+        print(f"  {'right' if right[0] else 'WRONG'} {'right' if right[1] else 'WRONG'}  {question}: {str(expected)[:150]}{said}", flush=True)
+
+    def ask_of_files(self, question, expected, look, name, ours, theirs, within=0):
+        """Both programs write a file, and `look` says what is in it."""
+        self.ask(question, expected, *self.files(look, name, ours, theirs), within)
+
+    def files(self, look, name, ours, theirs):
+        answers = []
+        for who in ("ours", "theirs"):
+            path = self.folder(f"{who}-{name}")
+            if os.path.exists(path):
+                os.unlink(path)
+            done = omva(self.component, *ours, "--output", path) if who == "ours" else tool("ffmpeg", *theirs, path)
+            answers.append("refused" if done is None else look(path) if os.path.exists(path) else "success without a file")
+        return answers
+
+
+def picked(answers, name):
+    """One of the things that a look into the files has found."""
+    return [answer if isinstance(answer, str) else answer[name] for answer in answers]
+
+
+# ---------- reading ----------
+
+def probe(score, folder):
+    def ask(question, expected, path, kind, *fields, within=0):
+        answers = []
+        for report in (omva("probe", path), json.loads(tool("ffprobe", "-show_streams", "-of", "json", path) or "null")):
+            stream = next((s for s in (report or {"streams": []})["streams"] if s["codec_type"] == kind), None)
+            if stream and "rotation" in fields:
+                turned = [side["rotation"] for side in stream.get("side_data_list", []) if "rotation" in side]
+                stream["rotation"] = stream.get("rotation", turned[0] if turned else 0)
+            answers.append([stream[f] if f == "codec_name" else float(stream[f]) for f in fields] if stream else f"no {kind}")
+        score.ask(question, expected, *answers, within)
+
+    plain = folder("plain.mp4")
+    ask("size and length of the pictures", [320, 180, 10], plain, "video", "width", "height", "duration", within=0.001)
+    ask("length of the sound", [10], plain, "audio", "duration", within=0.001)
+    late = with_edits(plain, folder("late.mp4"), [(0.5, None), (9.5, PRIMING)], b"soun")
+    ask("start of a sound that begins late", [0.5], late, "audio", "start_time", within=0.001)
+    source = [*media.sound(30), "-ar", "44100", "-c:a"]
+    bare = folder("bare.mp3", lambda path: ffmpeg(*source, "libmp3lame", "-q:a", "2", "-write_xing", "0", "-id3v2_version", "0", path))
+    # The encoder begins 1105 samples early and fills its last frame.
+    length = math.ceil((30 * 44100 + 1105) / 1152) * 1152 / 44100
+    ask("length of an MP3 with a variable bit rate and no index", [length], bare, "audio", "duration", within=0.001)
+    indexed = folder("indexed.mp3", lambda path: ffmpeg(*source, "libmp3lame", "-q:a", "2", path))
+    both = write(folder("both.mp3"), read(indexed), read(indexed))
+    ask("length of two MP3 files in a row", [60], both, "audio", "duration", within=0.1)
+    layer2 = folder("layer2.mp4", lambda path: ffmpeg(*source, "mp2", path))
+    ask("codec of layer II sound in MP4", ["mp2"], layer2, "audio", "codec_name")
+    mirrored = folder("mirrored.mp4", lambda path: ffmpeg("-display_hflip:v:0", "-i", plain, "-an", "-c", "copy", path))
+    ask("angle of a picture that is mirrored, not turned", [0], mirrored, "video", "rotation")
+    archive = folder("archive.zip")
+    with zipfile.ZipFile(archive, "w") as f:
+        f.write(indexed, "sound.mp3")
+    ask("a ZIP archive with an MP3 in it", "no audio", archive, "audio", "codec_name")
+
+
+# ---------- copying ----------
+
+def copies(folder):
+    """Movies to copy, by what is special about them. In the first five it is the sound."""
+    plain = folder("plain.mp4")
+    yield "a plain movie", plain
+    late = with_edits(plain, folder("late.mp4"), [(0.5, None), (9.5, PRIMING)], b"soun")
+    yield "a sound that begins late", late
+    flags = "frag_keyframe+empty_moov+delay_moov+default_base_moof"
+    yield "the same in fragments", folder("fragments.mp4", lambda path: ffmpeg("-i", late, "-c", "copy", "-movflags", flags, path))
+    yield "a pause in the sound", with_edits(plain, folder("pause.mp4"), [(2, PRIMING), (1, None), (3, PRIMING + 2)], b"soun")
+    yield "a part of the sound that is played twice", with_edits(
+        plain, folder("twice.mp4"), [(2, PRIMING + 1), (2, PRIMING + 1)], b"soun")
+    yield "pictures in front of the beginning", with_edits(plain, folder("hidden.mp4"), [(5, REORDERING + Fraction(5, 2))])
+    lines = write(folder("lines.srt"), b"1\n00:00:01,000 --> 00:00:03,000\none\n\n2\n00:00:05,000 --> 00:00:07,000\ntwo\n")
+    yield "subtitles", folder("subtitles.mp4", lambda path: ffmpeg(
+        "-i", plain, "-i", lines, "-map", "0", "-map", "1", "-c", "copy", "-c:s", "mov_text", path))
+    yield "chapters", with_chapters(folder)
+    yield "the timecode of a camera", folder("timecode.mov", lambda path: ffmpeg(
+        "-i", plain, "-timecode", "01:00:00:00", "-c", "copy", path))
+    yield "uncompressed sound in MOV", folder("uncompressed.mov", lambda path: ffmpeg(
+        "-i", plain, "-c:v", "copy", "-c:a", "pcm_s16le", path))
+
+
+def with_chapters(folder):
+    names = write(folder("chapters.txt"), b";FFMETADATA1\n", *(
+        f"[CHAPTER]\nTIMEBASE=1/1000\nSTART={start}\nEND={end}\ntitle={name}\n".encode()
+        for start, end, name in ((0, 4000, "one"), (4000, 10000, "two"))))
+    return folder("chapters.mp4", lambda path: ffmpeg(
+        "-i", folder("plain.mp4"), "-i", names, "-map", "0", "-map_chapters", "1", "-c", "copy", path))
+
+
+def heard(track):
+    """What a track plays, without what only rounding leaves."""
+    return [(float(a), float(b), packet, float(skipped)) for a, b, packet, skipped in track if b - a > MILLISECOND]
+
+
+def difference(expected, found):
+    """How what a track plays differs from what it should play."""
+    a, b = heard(expected), heard(found)
+    if [x[2] for x in a] != [y[2] for y in b]:
+        return f"{len(b)} packets instead of {len(a)}"
+    off = max(abs(x[i] - y[i]) for x, y in zip(a, b) for i in (0, 1, 3))
+    return None if off <= MILLISECOND else f"up to {off * 1000:.0f} ms off"
+
+
+def compared(expected, found):
+    """How what a movie plays differs from what it should play."""
+    wrong = [f"{kind}: {difference(tracks[0], found[kind][0]) if kind in found else 'missing'}"
+             for kind, tracks in expected.items() if kind not in found or difference(tracks[0], found[kind][0])]
+    return ", ".join(wrong) or "the same"
+
+
+def remux(score, folder):
+    for question, source in copies(folder):
+        truth, out = played(source), "copy" + os.path.splitext(source)[1]
+        score.ask_of_files(question, "the same", lambda path: compared(truth, played(path)), out,
+                           [source], ["-i", source, "-map", "0", "-c", "copy", "-movflags", "+faststart"])
+    half = half_a_file(folder)
+    score.ask_of_files("half a file", "refused", lambda path: "success", "half.mp4", [half], ["-i", half, "-map", "0", "-c", "copy"])
+
+
+def half_a_file(folder):
+    """The first half of a movie that states at its beginning what should be in it."""
+    whole = folder("whole.mp4", lambda path: ffmpeg("-i", folder("plain.mp4"), "-c", "copy", "-movflags", "+faststart", path))
+    return write(folder("half.mp4"), read(whole)[:os.path.getsize(whole) // 2])
+
+
+def extract(score, folder):
+    for question, source in list(copies(folder))[:5]:
+        truth = from_zero(played(source)["soun"][0])
+        score.ask_of_files(question, "the same", lambda path: difference(truth, from_zero(played(path)["soun"][0])) or "the same",
+                           "sound.m4a", [source], ["-i", source, "-map", "0:a:0", "-c", "copy"])
+
+
+def from_zero(track):
+    """A file of nothing but sound begins with the sound."""
+    first = heard(track)[0][0]
+    return [(a - Fraction(first), b - Fraction(first), *rest) for a, b, *rest in track]
+
+
+def places(found, source):
+    """Which part of the source a copy plays when: (from, until, start in the source).
+    What the source does not play is left out."""
+    known = {packet: at - skipped for at, _, packet, skipped in source}
+    assert len(known) == len(source), "two packets are the same"
+    return [(a, b, known[packet] + skipped) for a, b, packet, skipped in found if packet in known and b - a > MILLISECOND]
+
+
+def out_of_step(pictures, sounds):
+    """By how much pictures and sound do not fit each other, `None` if they do."""
+    pictures, sounds = ([a - at for a, _, at in track] for track in (pictures, sounds))
+    if max(pictures + sounds) - min(pictures + sounds) <= MILLISECOND:
+        return None
+    apart = pictures[len(pictures) // 2] - sounds[len(sounds) // 2]
+    return f"pictures {abs(float(apart)) * 1000:.0f} ms too {'late' if apart > 0 else 'early'}"
+
+
+def cut(score, folder):
+    plain = folder("plain.mp4")
+    source = {kind: tracks[0] for kind, tracks in played(plain).items()}
+    for where, start, end in (("at a key frame", 2.0, 5.0), ("between key frames", 3.21, 5.7)):
+        def look(path):
+            found = played(path)
+            pictures, sounds = (places(found[kind][0], source[kind]) for kind in ("vide", "soun"))
+            shown = {at for _, _, at in pictures}
+            lost = [at for at, until, _, _ in source["vide"] if at >= start and until <= end and at not in shown]
+            return {"begin": float(pictures[0][2]), "end": float(max(at + b - a for a, b, at in pictures)),
+                    "fit": out_of_step(pictures, sounds) or (f"{len(lost)} pictures missing" if lost else "in step")}
+
+        answers = score.files(look, "part.mp4", [plain, "--start", str(start), "--end", str(end)],
+                              ["-ss", str(start), "-i", plain, "-t", str(round(end - start, 3)), "-map", "0", "-c", "copy"])
+        score.ask(f"beginning of a part, {where}, to one picture", start, *picked(answers, "begin"), PICTURE)
+        score.ask(f"end of the part that begins {where}, to one picture", end, *picked(answers, "end"), PICTURE)
+        score.ask(f"pictures and sound of the part that begins {where}", "in step", *picked(answers, "fit"))
+
+
+def join(score, folder):
+    """Two movies in turn. Every clip has to be there, its pictures with its sound."""
+    clips = [played(media.movie(folder(f"clip-{number}.mp4"), count, first)) for number, (first, count) in enumerate(((0, 100), (1000, 47)))]
+    for question, order in (("two clips", [0, 1]), ("twenty clips", [0, 1] * 10)):
+        inputs = [folder(f"clip-{number}.mp4") for number in order]
+        names = write(folder("list.txt"), "".join(f"file '{path}'\n" for path in inputs).encode())
+        score.ask_of_files(question, "complete and in step", lambda path: joined(played(path), clips, order), "joined.mp4",
+                           inputs, ["-f", "concat", "-safe", "0", "-i", names, "-map", "0", "-c", "copy"])
+
+
+def joined(found, clips, order):
+    """What is wrong with the clips in a joined movie."""
+    known = {packet: (number, at - skipped) for number, clip in enumerate(clips)
+             for tracks in clip.values() for at, _, packet, skipped in tracks[0]}
+    parts = {"vide": [], "soun": []}
+    for kind, clips_found in parts.items():
+        last = (None, 0)
+        for a, b, packet, skipped in found[kind][0]:
+            # Unknown is what the encoder has put in front of the sound.
+            if packet not in known:
+                continue
+            clip, at = known[packet]
+            if clip != last[0] or at < last[1]:
+                clips_found.append([])
+            clips_found[-1].append((a, b, at + skipped))
+            last = clip, at
+        if len(clips_found) != len(order):
+            return f"{len(clips_found)} parts instead of {len(order)}"
+    wrong = {}
+    for number, clip in enumerate(order):
+        apart = out_of_step(parts["vide"][number], parts["soun"][number])
+        if apart:
+            wrong.setdefault(apart, []).append(number)
+        for kind, word in (("vide", "pictures"), ("soun", "sound")):
+            lost = sum(b - a for a, b, _, _ in clips[clip][kind][0]) - sum(b - a for a, b, _ in parts[kind][number])
+            if lost > MILLISECOND:
+                wrong.setdefault(f"{float(lost) * 1000:.0f} ms of the {word} lost", []).append(number)
+    return ", ".join(f"{text} in {len(where)} clips" for text, where in wrong.items()) or "complete and in step"
+
+
+# ---------- sound ----------
+
+def decode(score, folder):
+    def ask(question, source, expected):
+        def look(path):
+            found = samples(path)
+            if len(found[0]) != len(expected[0]):
+                return f"{len(found[0])} samples instead of {len(expected[0])}"
+            # What the encoders lose is weaker than -24 dB. A shift by one sample
+            # leaves -12 dB.
+            loudest = max(10 * math.log10(max(sum((a - b) ** 2 for a, b in zip(*pair)), 1) / sum(b * b for b in pair[1]))
+                          for pair in zip(found, expected))
+            return "the sound" if loudest < -20 else f"another sound ({loudest:.0f} dB)"
+
+        score.ask_of_files(question, "the sound", look, "decoded.wav", [source], ["-i", source, "-map", "0:a:0", "-c:a", "pcm_s16le"])
+
+    plain, sound = folder("plain.mp4"), media.sound(10)
+    truth = samples(folder("sound.wav", lambda path: ffmpeg(*sound, "-c:a", "pcm_s16le", path)))
+    ask("AAC", plain, truth)
+    mp3 = ["-c:a", "libmp3lame", "-b:a", "192k"]
+    ask("MP3", folder("tagged.mp3", lambda path: ffmpeg(*sound, *mp3, path)), truth)
+    rest = with_edits(plain, folder("rest.mp4"), [(2, PRIMING), (1, None), (3, PRIMING + 2)], b"soun")
+    ask("AAC with a pause", rest, [[*channel[:2 * RATE], *[0] * RATE, *channel[2 * RATE:5 * RATE]] for channel in truth])
+    # Two halves without a tag, one with plain and one with joint stereo. What
+    # each of them gives alone has to come out one behind the other.
+    raw = [*mp3, "-write_xing", "0", "-id3v2_version", "0", "-reservoir", "0"]
+    halves = [folder(f"stereo-{mode}.mp3", lambda path: ffmpeg(*media.sound(5, start), *raw, "-joint_stereo", mode, path))
+              for mode, start in (("0", 0), ("1", 5))]
+    alone = [samples(folder(f"alone-{i}.wav", lambda path: ffmpeg("-i", half, "-c:a", "pcm_s16le", path))) for i, half in enumerate(halves)]
+    ask("MP3 that changes to joint stereo", write(folder("changing.mp3"), *map(read, halves)), [a + b for a, b in zip(*alone)])
+    half = half_a_file(folder)
+    score.ask_of_files("half a file", "refused", lambda path: f"success with {len(samples(path)[0])} of 480000 samples", "half.wav",
+                       [half], ["-i", half, "-map", "0:a:0", "-c:a", "pcm_s16le"])
+
+
+def loudness_of(*levels, weights=(1, 1)):
+    """The loudness of a tone of 1 kHz by the definition in BS.1770: `levels` are
+    its peaks in each channel in decibels."""
+    z = complex(math.cos(2 * math.pi * 1000 / RATE), -math.sin(2 * math.pi * 1000 / RATE))
+    shelf = (1.53512485958697 - 2.69169618940638 * z + 1.19839281085285 * z * z) / (1 - 1.69065929318241 * z + 0.73248077421585 * z * z)
+    high = (1 - 2 * z + z * z) / (1 - 1.99004745483398 * z + 0.99007225036621 * z * z)
+    power = sum(weight * 10 ** (level / 10) / 2 for weight, level in zip(weights, levels))
+    return -0.691 + 10 * math.log10(power * abs(shelf * high) ** 2)
+
+
+def loudness(score, folder):
+    def stereo(name, *parts):
+        channel = [value for part in parts for value in part]
+        return wave(folder(name), channel, channel)
+
+    def ask(question, path, field, expected, within):
+        report = omva("loudness", path)
+        ours = report["measurement"][{"I": "integrated_lufs", "LRA": "lra_lu", "Peak": "true_peak_dbtp"}[field]] if report else "refused"
+        theirs = re.findall(rf"^\s+{field}:\s+(-?[\d.]+) L?[UFSdB]+", tool("ffmpeg", "-i", path, "-af", "ebur128=peak=true:framelog=quiet", "-f", "null", "-"), re.M)
+        score.ask(question, round(expected, 2), ours, float(theirs[-1]), within)
+
+    ask("a steady tone", stereo("steady.wav", tone(20, -23)), "I", loudness_of(-23, -23), 0.1)
+    gated = stereo("gated.wav", tone(5, -72), tone(5, -36), tone(30, -23), tone(5, -36), tone(5, -72))
+    ask("quiet parts in front and behind do not count", gated, "I", loudness_of(-23, -23), 0.1)
+    ask("range between two levels", stereo("range.wav", tone(20, -20), tone(20, -35)), "LRA", 15, 1)
+    # The samples of this tone lie beside its peaks.
+    ask("peak between the samples", stereo("peak.wav", tone(5, -6, 12000, math.pi / 4, fade=0.5)), "Peak", -6, 0.3)
+    wide = wave(folder("wide.wav"), *(tone(20, level) for level in (-28, -28, -24, -120, -30, -30)))
+    ask("six channels", wide, "I", loudness_of(-28, -28, -24, -30, -30, weights=(1, 1, 1, 1.41, 1.41)), 0.1)
+
+    def make_louder(source, look):
+        """To -14 LUFS with peaks of at most -1 dBTP, by the same factor everywhere."""
+        limits = "loudnorm=I=-14:TP=-1:LRA=50:print_format=json"
+        log = tool("ffmpeg", "-i", source, "-af", limits, "-f", "null", "-")
+        first = json.loads(log[log.rindex("{"):log.rindex("}") + 1])
+        known = ":".join(f"measured_{name}={first['input_' + key]}" for name, key in (("I", "i"), ("TP", "tp"), ("LRA", "lra"), ("thresh", "thresh")))
+        return score.files(look, "louder.wav", [source, "--target", "-14", "--true-peak", "-1"],
+                           ["-i", source, "-af", f"{limits}:linear=true:{known}", "-ar", str(RATE), "-c:a", "pcm_s16le"])
+
+    def levels(path):
+        """The peaks of the tones in both halves, in decibels."""
+        sound = samples(path)[0]
+        middle, edge = len(sound) // 2, RATE
+        return [round(10 * math.log10(2 * sum(v * v for v in part) / len(part) / 32768 ** 2), 2)
+                for part in (sound[edge:middle - edge], sound[middle + edge:-edge])]
+
+    # Half of the time at each level: the loudness lies between them.
+    source = stereo("levels.wav", tone(20, -26), tone(20, -20))
+    louder = -14 - 10 * math.log10((10 ** (loudness_of(-26, -26) / 10) + 10 ** (loudness_of(-20, -20) / 10)) / 2)
+    score.ask("two levels made louder", [round(-26 + louder, 2), round(-20 + louder, 2)], *make_louder(source, levels), 0.15)
+    burst = stereo("burst.wav", tone(10, -30), tone(0.02, -3), tone(10, -30))
+    score.ask("louder than the peaks allow", "refused", *make_louder(burst, lambda path: "success with a sound that differs by more than a factor"))
+
+
+def silence(score, folder):
+    def ask(question, *channels, expected):
+        path = wave(folder("silence.wav"), *channels)
+        report = omva("silence", path, "--threshold", "-60", "--min-duration", "0.5")
+        log = tool("ffmpeg", "-i", path, "-af", "silencedetect=n=-60dB:d=0.5", "-f", "null", "-")
+        score.ask(question, [round(value / RATE, 5) for value in expected], ends(report["segments"]),
+                  [float(value) for value in re.findall(r"silence_(?:start|end): (-?[\d.]+)", log)], 0.0005)
+
+    def channel(*parts):
+        """Tones, and pauses of a number of samples between them."""
+        return [value for part in parts for value in ([0.0] * part if isinstance(part, int) else part)]
+
+    loud, low = tone(1, -20, 480, math.pi / 4), tone(1, -66, 480, math.pi / 4)
+    one = channel(loud, 40001, loud, 30000, loud)
+    ask("two pauses", one, one, expected=[48000, 88001, 136001, 166001])
+    ask("pauses at both ends", *[channel(30000, loud, 40000)] * 2, expected=[0, 30000, 78000, 118000])
+    ask("a noise below the threshold", *[channel(loud, low, loud)] * 2, expected=[48000, 96000])
+    ask("one channel goes on", channel(loud, 48000, loud), channel(loud, loud, loud), expected=[])
+    ask("one loud sample within a pause", *[channel(loud, 30000, [0.5], 30000, loud)] * 2, expected=[48000, 78000, 78001, 108001])
+
+
+def ends(segments):
+    return [value for segment in segments for value in (segment["start"], segment["end"])]
+
+
+# ---------- pictures ----------
+
+def black(score, folder):
+    def ask(question, path, expected):
+        report = omva("black", path, "--min-duration", "0.1")
+        log = tool("ffmpeg", "-i", path, "-an", "-vf", "blackdetect=d=0.1:pic_th=0.98:pix_th=0.10", "-f", "null", "-")
+        score.ask(question, [round(float(value), 4) for value in expected], ends(report["segments"]),
+                  [float(value) for value in re.findall(r"black_(?:start|end):([\d.]+)", log)], 0.001)
+
+    middle = media.movie(folder("middle.mp4"), 300, painted=[(30, 44, "black"), (100, 129, "0x303030")])
+    ask("a black part in the middle, and a dark one", middle, [1, 1.5])
+    last = media.movie(folder("last.mp4"), 90, painted=[(60, 89, "black")])
+    ask("a black part at the end", last, [2, 3])
+    begin = Fraction(5, 4)
+    ask("a movie that begins within a black picture", with_edits(middle, folder("begun.mp4"), [(5, REORDERING + begin)]), [0, 1.5 - begin])
+    ask("black pictures that are not shown", with_edits(middle, folder("covered.mp4"), [(5, REORDERING + 2)]), [])
+
+
+def frame(score, folder):
+    def ask(question, expected, path, time, look=number_of):
+        score.ask_of_files(question, expected, look, "picture.png", [path, "--time", str(time)],
+                           ["-ss", str(time), "-i", path, "-frames:v", "1"])
+
+    plain = folder("plain.mp4")
+    ask("the picture at 2 s, when it appears", 60, plain, 2)
+    ask("the picture on the screen at 1.51 s, between two changes", 45, plain, 1.51)
+    ask("the last picture, 0.01 s before the end", 299, plain, 9.99)
+    turned = folder("turned.mp4", lambda path: ffmpeg("-display_rotation:v:0", "90", "-i", plain, "-an", "-c", "copy", path))
+    ask("size of a picture from a phone that was held upright", [180, 320], turned, 1, size_of)
+
+
+def analyze(score, folder):
+    hidden = with_edits(folder("plain.mp4"), folder("begun.mp4"), [(5, REORDERING + Fraction(5, 2))])
+    log = tool("ffprobe", "-select_streams", "v:0", "-skip_frame", "nokey", "-show_entries", "frame=pts_time", "-of", "csv=p=0", hidden)
+    score.ask("key frames of a movie that begins between two", [0.5, 1.5, 2.5, 3.5, 4.5],
+              omva("analyze", hidden)["keyframes"]["tracks"][0]["times"], [float(value) for value in re.findall(r"[\d.]+", log)], 0.001)
+    chapters = with_chapters(folder)
+    log = tool("ffprobe", "-show_chapters", "-of", "json", chapters)
+    score.ask("chapters", [0, 4, 4, 10], ends(omva("analyze", chapters)["chapters"]["chapters"]),
+              [float(chapter[name]) for chapter in json.loads(log)["chapters"] for name in ("start_time", "end_time")], 0.001)
+    mute = media.movie(folder("mute.mp4"), 300, mute=(3, 6))
+    log = tool("ffmpeg", "-i", mute, "-vn", "-af", "silencedetect=n=-60dB:d=2", "-f", "null", "-")
+    # A block of AAC has 1024 samples, and the end of the tone spreads in it.
+    score.ask("a silent part of the sound, to 0.03 s", [3, 6], ends(omva("analyze", mute)["silence"]["segments"]),
+              [float(value) for value in re.findall(r"silence_(?:start|end): (-?[\d.]+)", log)], 0.03)
+
+
+COMPONENTS = {function.__name__: function for function in
+              (probe, remux, cut, extract, join, decode, loudness, silence, black, frame, analyze)}

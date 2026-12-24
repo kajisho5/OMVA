@@ -14,9 +14,10 @@ classified, never silent.
 ## Status
 
 Early. Eleven components exist today as standalone Rust binaries with
-zero external crates (std only). Each was checked field-by-field
-against ffprobe / ffmpeg output, and frame-by-frame with framemd5
-where applicable.
+zero external crates (std only). Every change is compared with the
+latest ffmpeg in right answers, time and memory:
+[Comparison with ffmpeg](docs/comparison-with-ffmpeg.md) shows where
+OMVA is ahead and where it is behind.
 
 | Component | What it does |
 |---|---|
@@ -28,7 +29,7 @@ where applicable.
 | `decode` | Decode AAC-LC audio (in MP4/M4A) and MP3 (MPEG-1/2/2.5 Layer III) to WAV with self-contained decoders; the report includes measured peak/RMS statistics of the decoded audio |
 | `loudness` | Measure loudness (ITU-R BS.1770 / EBU R128) and normalize by gain adjustment; the normalized output is re-measured and verified against the target |
 | `silence` | Detect silent segments in PCM WAV audio; reports sample-exact segment boundaries with measured peaks, and verifies the detection with an independent second scan before reporting |
-| `black` | Detect black segments in the H.264 video track of an MP4/MOV; every picture that the movie shows is decoded by the in-house backend and examined; reports picture-exact boundaries (positions, ticks, seconds) with the luma threshold it used, and verifies the detection with independent second counts and a second scan before reporting. On the measured 1080p inputs 2.0 to 2.4 times slower than `blackdetect` of ffmpeg 9.1 when IDR pictures are frequent and 4.7 to 5.8 times with a single IDR picture (a recorded inferior axis) |
+| `black` | Detect black segments in the H.264 video track of an MP4/MOV; every picture that the movie shows is decoded by the in-house backend and examined; reports picture-exact boundaries (positions, ticks, seconds) with the luma threshold it used, and verifies the detection with independent second counts and a second scan before reporting. Slower than ffmpeg's `blackdetect` |
 | `frame` | Extract the picture that is on the screen at a specified time from an MP4/MOV with an H.264 video track (decoded by an in-house backend) and write it as PNG (stored blocks only; a larger PNG file size than ffmpeg's is a known, recorded inferior axis); the report states when this picture appears and disappears |
 | `analyze` | Cross-cutting "material map": in a single invocation, return a structured report bundling basic information (probe), silence intervals, loudness values, keyframe times, and chapters; produces no output media |
 
@@ -96,6 +97,7 @@ of the same documents are kept under [docs/ja/](docs/ja/).
 - [Stage-2 components specification](docs/stage2-spec.md)
 - [Audio decode component specification](docs/audio-decode-spec.md)
 - [Contracts and proofs](docs/contracts-and-proofs.md)
+- [Comparison with ffmpeg](docs/comparison-with-ffmpeg.md)
 
 ## Tests
 
@@ -105,7 +107,8 @@ are not stored in this repository; the scripts regenerate their
 outputs when run with the fixtures present.
 
 On Linux, `python3 .claude/skills/verify/check.py` writes the fixtures,
-gets the ffmpeg version they need and runs all of these scripts.
+gets the ffmpeg version they need and runs all of these scripts but
+`tests/versus/run_tests.py`, which compares the components with ffmpeg.
 
 ## License
 

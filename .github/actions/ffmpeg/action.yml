@@ -1,0 +1,11 @@
+name: ffmpeg
+description: Put the ffmpeg that OMVA is compared with on the PATH (Linux)
+runs:
+  using: composite
+  steps:
+    # The latest stable version. Keep it as in .claude/skills/verify/check.py.
+    - shell: bash
+      run: |
+        curl -sSfL https://conda.anaconda.org/conda-forge/linux-64/micromamba-2.10.0-1.tar.bz2 | tar -xj -C "$RUNNER_TEMP" bin/micromamba
+        "$RUNNER_TEMP/bin/micromamba" create --quiet --yes --root-prefix "$RUNNER_TEMP/mamba" --prefix "$RUNNER_TEMP/media" --override-channels --channel conda-forge ffmpeg=9.1
+        echo "$RUNNER_TEMP/media/bin" >> "$GITHUB_PATH"
