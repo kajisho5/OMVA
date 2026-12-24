@@ -64,7 +64,7 @@ UNANSWERED = {
 # Jobs in which it needs more time or memory: how many times that of ffmpeg is
 # accepted, and why it is more. The newer the processor, the faster is ffmpeg in
 # comparison, so the limits come from the computers of the CI.
-SLOW_PICTURES = "the H.264 decoder has no vector instructions of its own, and checks its arithmetic for overflows"
+SLOW_PICTURES = "the H.264 decoder reads and transforms the coefficients one by one, and checks its arithmetic for overflows"
 WHOLE_SOUND = "the whole sound is held in memory"
 SLOWER = {
     ("cut", "8 min out of 10 min of uncompressed sound"): (8, "every sample is copied and checked on its own, 48000 a second"),
@@ -72,8 +72,8 @@ SLOWER = {
     ("decode", "5 min of MP3"): (3.2, "the decoder has no vector instructions of its own; the output is read back and compared"),
     ("loudness", "measure 10 min of WAV"): (3, "the peaks between the samples are calculated even where they cannot be the highest"),
     ("silence", "10 min of WAV"): (2.5, "two scans that share no code go through the sound sample by sample"),
-    ("black", "1 min of 1080p"): (4, SLOW_PICTURES),
-    ("frame", "a picture in 1 min of 1080p"): (2, SLOW_PICTURES),
+    ("black", "1 min of 1080p"): (3.5, SLOW_PICTURES),
+    ("frame", "a picture in 1 min of 1080p"): (1.8, SLOW_PICTURES),
 }
 LARGER = {
     ("loudness", "measure 10 min of WAV"): (22, WHOLE_SOUND),
