@@ -1,11 +1,11 @@
 
 use std::fs;
-use omva::input::{read_file, Input};
+use omva::input::Input;
 use omva::math::from_decibels;
 use omva::measure::keyframes::{self, KeyFrames};
-use omva::measure::loudness::{measure, Measurement};
-use omva::measure::silence::{amp_to_dbfs, scan_blockwise, scan_primary};
-use omva::measure::wav::parse_wav;
+use omva::measure::loudness::{Measurement, Meter};
+use omva::measure::silence::{amp_to_dbfs, Detector};
+use omva::measure::wav::Pcm;
 use omva::output::{differs_from, is_free, Temporary};
 use omva::probe::{self, Report};
 use omva::sound::{quantized, Sound};
@@ -809,29 +809,49 @@ fn parse_args(args: &[String]) -> Option<Args> {
     Some(Args { format, output, overwrite, input })
 }
 
-/// The samples that decode writes for this file, and how many it should have.
-struct Samples {
-    interleaved: Vec<f64>,
+/// The sound of a file while it is measured.
+struct Listener {
     sample_rate: u32,
     channels: usize,
-    /// Per channel.
-    count: u64,
+    /// The samples that each channel should have.
     expected: u64,
+    detector: Detector,
+    meter: Meter,
+}
+
+impl Listener {
+    fn new(sample_rate: u32, channels: usize, bits: u16, expected: u64) -> Listener {
+        let detector = Detector::new(channels, bits, threshold_amplitude(), min_samples(sample_rate));
+        Listener { sample_rate, channels, expected, detector, meter: Meter::new(channels, sample_rate, bits) }
+    }
+
+    fn push(&mut self, samples: &[i32]) {
+        self.detector.push(samples);
+        self.meter.push(samples);
+    }
+}
+
+fn listen_to_wav(path: &str) -> R<Listener> {
+    let pcm = Pcm::open(Input::open(path)?, "analyze")?;
+    let mut listener = Listener::new(pcm.wav.sample_rate, pcm.wav.channels as usize, pcm.wav.bits_per_sample, pcm.frames());
+    for part in pcm.parts() {
+        listener.push(&part?);
+    }
+    Ok(listener)
 }
 
 /// The sound of the first audio track, as decode writes it with 16 bits.
-fn decode(path: &str) -> R<Samples> {
+fn listen_to_decoded(path: &str) -> R<Listener> {
     let sound = Sound::open(path, 1)?;
     sound.check_times()?;
-    let mut interleaved = Vec::new();
+    let mut listener = Listener::new(sound.sample_rate, sound.channels, 16, sound.samples);
     sound.decode(|block| {
         let frames = 0..block[0].len();
-        interleaved.extend(frames.flat_map(|i| block.iter().map(move |channel| quantized(channel[i]) as f64 / 32768.0)));
+        let samples: Vec<i32> = frames.flat_map(|i| block.iter().map(move |channel| quantized(channel[i]) as i32)).collect();
+        listener.push(&samples);
         Ok(())
     })?;
-    let channels = sound.channels;
-    let count = (interleaved.len() / channels) as u64;
-    Ok(Samples { interleaved, sample_rate: sound.sample_rate, channels, count, expected: sound.samples })
+    Ok(listener)
 }
 
 type AudioSections = (Section<SilenceData>, Section<LoudnessData>, Vec<CheckResult>);
@@ -852,63 +872,45 @@ fn audio_sections(path: &str, info: &Report) -> R<AudioSections> {
     };
     let stream_index = stream.index;
 
-    let samples = match info.format.format_name {
+    let listener = match info.format.format_name {
         "wav" => {
             let codec_name = stream.codec_name.as_str();
             if !matches!(codec_name, "pcm_s16le" | "pcm_s24le" | "pcm_s32le" | "pcm_u8") {
                 return unavailable("unsupported_format", format!("unsupported wav codec for measurement: {}", codec_name));
             }
-            read_file(path).and_then(|data| parse_wav(&data, "analyze")).map(|w| Samples {
-                interleaved: w.samples,
-                sample_rate: w.sample_rate,
-                channels: w.channels as usize,
-                count: w.samples_per_channel_decoded,
-                expected: w.samples_per_channel_header,
-            })
+            listen_to_wav(path)
         }
-        _ => decode(path),
+        _ => listen_to_decoded(path),
     };
-    let Samples { interleaved: samples, sample_rate, channels, count: frames, expected } = match samples {
-        Ok(samples) => samples,
+    let Listener { sample_rate, channels, expected, detector, meter } = match listener {
+        Ok(listener) => listener,
         // The file can no longer be read. That says nothing about its sound.
         Err(e) if e.category == "io_error" => return Err(e),
         Err(e) => return unavailable(&e.code, e.message),
     };
+    let silence = detector.finish();
 
     let check1 = CheckResult {
         name: "audio_sample_count".to_string(),
         expected: expected.to_string(),
-        actual: frames.to_string(),
-        ok: expected == frames,
+        actual: silence.frames.to_string(),
+        ok: expected == silence.frames,
     };
-
-    let amp = from_decibels(-60.0);
-    let v = (2.0 * sample_rate as f64).ceil();
-    let min_samples = if v >= u64::MAX as f64 { u64::MAX } else { v as u64 };
-
-    let segments1 = scan_primary(&samples, channels, frames as usize, amp, min_samples);
-    let segments2 = scan_blockwise(&samples, channels, frames as usize, amp, min_samples);
-
     let check2 = CheckResult {
         name: "silence_segments_rescan".to_string(),
-        expected: segments1.len().to_string(),
-        actual: segments2.len().to_string(),
-        ok: segments1.len() == segments2.len()
-            && segments1.iter().zip(segments2.iter()).all(|(a, b)| a.0 == b.0 && a.1 == b.1),
+        expected: silence.segments.len().to_string(),
+        actual: silence.rescan.len().to_string(),
+        ok: silence.is_confirmed(),
     };
 
     let silence_data = SilenceData {
         stream_index,
         sample_rate,
         channels,
-        samples: frames,
-        segments: segments1.iter().map(|&(s, e, peak)| Seg { start: s, end: e, peak: amp_to_dbfs(peak) }).collect(),
+        samples: silence.frames,
+        segments: silence.segments.iter().map(|s| Seg { start: s.start, end: s.end, peak: amp_to_dbfs(s.peak) }).collect(),
     };
-
-    let loudness_data = LoudnessData {
-        stream_index,
-        measurement: measure(&samples, channels, sample_rate),
-    };
+    let loudness_data = LoudnessData { stream_index, measurement: meter.finish() };
 
     Ok((Section::Ok(silence_data), Section::Ok(loudness_data), vec![check1, check2]))
 }

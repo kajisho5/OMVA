@@ -1,11 +1,13 @@
 #![allow(dead_code)]
 
-use std::fs;
+use std::io::Write;
 
 use omva::math::from_decibels;
-use omva::measure::loudness::{measure, Measurement};
-use omva::measure::wav::{mismatched_samples, parse_wav, WavInfo};
-use omva::output::{differs_from, is_free, Temporary};
+use omva::input::Input;
+use omva::measure::loudness::{Measurement, Meter};
+use omva::measure::wav::{is_rounded, Pcm};
+use omva::output::{differs_from, is_free, write_failed, Temporary};
+use omva::wav::{self, Wav};
 use omva::{PErr, R};
 
 #[path = "component.rs"]
@@ -197,83 +199,47 @@ fn parse_args(args: &[String]) -> Option<Args> {
     })
 }
 
-/// A WAV file with these samples.
-fn wav_file(samples: &[f64], channels: u16, sample_rate: u32, bits_per_sample: u16) -> R<Vec<u8>> {
-    let bytes_per_sample = (bits_per_sample / 8) as u32;
-    let block_align = channels as u32 * bytes_per_sample;
-    let byte_rate = sample_rate * block_align;
-    let data_size = samples.len() as u32 * bytes_per_sample;
-
-    let mut buf: Vec<u8> = Vec::with_capacity(44 + data_size as usize);
-    buf.extend_from_slice(b"RIFF");
-    let riff_size = 36u32.wrapping_add(data_size);
-    buf.extend_from_slice(&riff_size.to_le_bytes());
-    buf.extend_from_slice(b"WAVE");
-    buf.extend_from_slice(b"fmt ");
-    buf.extend_from_slice(&16u32.to_le_bytes());
-    buf.extend_from_slice(&1u16.to_le_bytes());
-    buf.extend_from_slice(&channels.to_le_bytes());
-    buf.extend_from_slice(&sample_rate.to_le_bytes());
-    buf.extend_from_slice(&byte_rate.to_le_bytes());
-    buf.extend_from_slice(&(block_align as u16).to_le_bytes());
-    buf.extend_from_slice(&bits_per_sample.to_le_bytes());
-    buf.extend_from_slice(b"data");
-    buf.extend_from_slice(&data_size.to_le_bytes());
-
-    match bits_per_sample {
-        8 => {
-            for &x in samples {
-                let v = (x * 128.0).round() + 128.0;
-                let v = v.max(0.0).min(255.0) as u8;
-                buf.push(v);
-            }
-        }
-        16 => {
-            for &x in samples {
-                let v = (x * 32768.0).round();
-                let v = v.max(-32768.0).min(32767.0) as i32 as i16;
-                buf.extend_from_slice(&v.to_le_bytes());
-            }
-        }
-        24 => {
-            for &x in samples {
-                let v = (x * 8388608.0).round();
-                let v = v.max(-8388608.0).min(8388607.0) as i32;
-                let b = v.to_le_bytes();
-                buf.push(b[0]);
-                buf.push(b[1]);
-                buf.push(b[2]);
-            }
-        }
-        32 => {
-            for &x in samples {
-                let v = (x * 2147483648.0).round();
-                let v = v.max(-2147483648.0).min(2147483647.0) as i32;
-                buf.extend_from_slice(&v.to_le_bytes());
-            }
-        }
-        _ => return Err(io_err("io_error", "unsupported bits_per_sample for writing")),
+/// Measures a file, and passes each part of its samples to `visit` as well.
+/// Returns how many frames were read.
+fn measure(pcm: &Pcm<Input>, mut visit: impl FnMut(&[i32]) -> R<()>) -> R<(Measurement, u64)> {
+    let Wav { channels, sample_rate, bits_per_sample, .. } = pcm.wav;
+    let mut meter = Meter::new(channels as usize, sample_rate, bits_per_sample);
+    let mut count = 0;
+    for part in pcm.parts() {
+        let part = part?;
+        meter.push(&part);
+        count += part.len() as u64;
+        visit(&part)?;
     }
-
-    Ok(buf)
+    Ok((meter.finish(), count / channels as u64))
 }
 
-/// Counts the samples of the written WAV that are not the input sample of the
-/// same frame and channel times the gain (docs/loudness-spec.md §5.2).
-fn samples_off_the_gain(file: &[u8], input: &WavInfo, linear_gain: f64) -> R<u64> {
-    let channels = input.channels as usize;
-    let full_scale = (1u64 << (input.bits_per_sample - 1)) as f64;
-    mismatched_samples(file, "loudness v0.1", input.samples.len() / channels, channels, |frame, channel| {
-        let gained = input.samples[frame * channels + channel] * linear_gain;
-        (gained * full_scale).clamp(-full_scale, full_scale - 1.0)
-    })
+/// The samples of the input times the gain, as they lie in the output (§5.4).
+fn stored(samples: &[i32], gain: f64, bits: u16) -> Vec<u8> {
+    let full_scale = (1u64 << (bits - 1)) as f64;
+    let gained = samples.iter().map(|&x| (x as f64 * gain).round().clamp(-full_scale, full_scale - 1.0) as i32);
+    match bits {
+        8 => gained.map(|x| (x + 128) as u8).collect(),
+        16 => gained.flat_map(|x| (x as i16).to_le_bytes()).collect(),
+        24 => gained.flat_map(|x| x.to_le_bytes().into_iter().take(3)).collect(),
+        _ => gained.flat_map(i32::to_le_bytes).collect(),
+    }
+}
+
+/// Counts the samples of the output that are not the input sample of the same
+/// frame and channel times the gain (docs/loudness-spec.md §5.2).
+fn samples_off_the_gain(input: &[i32], output: &[i32], gain: f64, bits: u16) -> u64 {
+    let full_scale = (1u64 << (bits - 1)) as f64;
+    let corresponds = |(x, y): (&i32, &i32)| is_rounded((*x as f64 * gain).clamp(-full_scale, full_scale - 1.0), *y);
+    let found = input.iter().zip(output).filter(|&pair| corresponds(pair)).count();
+    (input.len().max(output.len()) - found) as u64
 }
 
 // ---------------- Report rendering ----------------
 
 fn render_measure_json(
     input_path: &str,
-    wav: &WavInfo,
+    wav: &Wav,
     samples_per_channel: u64,
     duration: f64,
     m: &Measurement,
@@ -325,7 +291,7 @@ fn render_measure_json(
 
 fn render_measure_xml(
     input_path: &str,
-    wav: &WavInfo,
+    wav: &Wav,
     samples_per_channel: u64,
     duration: f64,
     m: &Measurement,
@@ -359,7 +325,7 @@ fn render_measure_xml(
 
 fn render_measure_csv(
     input_path: &str,
-    wav: &WavInfo,
+    wav: &Wav,
     samples_per_channel: u64,
     duration: f64,
     m: &Measurement,
@@ -386,7 +352,7 @@ fn render_measure_csv(
 fn render_measure_report(
     format: &str,
     input_path: &str,
-    wav: &WavInfo,
+    wav: &Wav,
     samples_per_channel: u64,
     duration: f64,
     m: &Measurement,
@@ -400,7 +366,7 @@ fn render_measure_report(
 
 fn render_normalize_json(
     input_path: &str,
-    wav: &WavInfo,
+    wav: &Wav,
     samples_per_channel: u64,
     duration: f64,
     m: &Measurement,
@@ -486,7 +452,7 @@ fn render_normalize_json(
 
 fn render_normalize_xml(
     input_path: &str,
-    wav: &WavInfo,
+    wav: &Wav,
     samples_per_channel: u64,
     duration: f64,
     m: &Measurement,
@@ -551,7 +517,7 @@ fn render_normalize_xml(
 
 fn render_normalize_csv(
     input_path: &str,
-    wav: &WavInfo,
+    wav: &Wav,
     samples_per_channel: u64,
     duration: f64,
     m: &Measurement,
@@ -601,7 +567,7 @@ fn render_normalize_csv(
 fn render_normalize_report(
     format: &str,
     input_path: &str,
-    wav: &WavInfo,
+    wav: &Wav,
     samples_per_channel: u64,
     duration: f64,
     m: &Measurement,
@@ -731,15 +697,13 @@ fn run(args: &Args) -> R<String> {
         }
     }
 
-    let data = omva::input::read_file(&args.input)?;
-    let wav = parse_wav(&data, "loudness v0.1")?;
-
-    let samples_per_channel = wav.samples_per_channel_header;
+    let pcm = Pcm::open(Input::open(&args.input)?, "loudness v0.1")?;
+    let wav = &pcm.wav;
+    let (measurement, frames) = measure(&pcm, |_| Ok(()))?;
+    let samples_per_channel = pcm.frames();
     let duration = samples_per_channel as f64 / wav.sample_rate as f64;
 
-    let measurement = measure(&wav.samples, wav.channels as usize, wav.sample_rate);
-
-    if wav.samples_per_channel_decoded != samples_per_channel {
+    if frames != samples_per_channel {
         return Err(PErr::new(
             "verification_failed",
             "mismatch",
@@ -796,21 +760,30 @@ fn run(args: &Args) -> R<String> {
     }
 
     let linear_gain = from_decibels(gain_db);
-    let gained: Vec<f64> = wav.samples.iter().map(|&s| s * linear_gain).collect();
+    let mut temporary = Temporary::create(output_path)?;
+    let header = wav::header(wav.sample_rate, wav.channels, wav.bits_per_sample, samples_per_channel);
+    temporary.file.write_all(&header).map_err(write_failed)?;
+    for part in pcm.parts() {
+        temporary.file.write_all(&stored(&part?, linear_gain, wav.bits_per_sample)).map_err(write_failed)?;
+    }
+    temporary.file.write_all(wav::padding(wav.data.end - wav.data.start)).map_err(write_failed)?;
 
-    let file = wav_file(&gained, wav.channels, wav.sample_rate, wav.bits_per_sample)?;
-    let temporary = Temporary::containing(output_path, &file)?;
-
-    let verify_result: R<(WavInfo, Measurement, u64)> = (|| {
-        let data2 = fs::read(&temporary.path)
-            .map_err(|e| io_err("io_error", &format!("failed to read temp file: {}", e)))?;
-        let wav2 = parse_wav(&data2, "loudness v0.1")?;
-        let m2 = measure(&wav2.samples, wav2.channels as usize, wav2.sample_rate);
-        let mismatched = samples_off_the_gain(&data2, &wav, linear_gain)?;
-        Ok((wav2, m2, mismatched))
+    let verify_result: R<(Pcm<Input>, Measurement, u64)> = (|| {
+        let output = Pcm::written(Input::open(&temporary.path)?, "loudness v0.1")?;
+        let mut mismatched = 0;
+        let mut inputs = pcm.parts();
+        let (m2, _) = measure(&output, |samples| {
+            let input = inputs.next().transpose()?.unwrap_or_default();
+            mismatched += samples_off_the_gain(&input, samples, linear_gain, wav.bits_per_sample);
+            Ok(())
+        })?;
+        for input in inputs {
+            mismatched += input?.len() as u64;
+        }
+        Ok((output, m2, mismatched))
     })();
 
-    let (wav2, m2, mismatched) = match verify_result {
+    let (output, m2, mismatched) = match verify_result {
         Ok(v) => v,
         Err(_) => {
             return Err(PErr::new(
@@ -820,6 +793,7 @@ fn run(args: &Args) -> R<String> {
             ));
         }
     };
+    let wav2 = &output.wav;
 
     let mut checks: Vec<CheckResult> = Vec::new();
     let mut failed_integrated = false;
@@ -853,11 +827,11 @@ fn run(args: &Args) -> R<String> {
         });
     }
 
-    let sc_ok = wav2.samples_per_channel_header == samples_per_channel;
+    let sc_ok = output.frames() == samples_per_channel;
     checks.push(CheckResult {
         name: "sample_count".to_string(),
         expected: samples_per_channel.to_string(),
-        actual: wav2.samples_per_channel_header.to_string(),
+        actual: output.frames().to_string(),
         ok: sc_ok,
     });
 
@@ -905,7 +879,7 @@ fn run(args: &Args) -> R<String> {
 
     // An existing output is replaced only now (§5.4).
     temporary.put_in_place(output_path, args.overwrite)?;
-    let size = file.len() as u64;
+    let size = output.size();
 
     Ok(render_normalize_report(
         &args.format,
@@ -944,50 +918,42 @@ fn main() {
 mod tests {
     use super::*;
 
-    /// An input of the given format with a sample at both ends of the range,
-    /// and pseudo-random ones up to half of full scale.
-    fn input(bits: u16, channels: u16) -> WavInfo {
+    /// Samples at both ends of the range, and pseudo-random ones up to half of
+    /// full scale.
+    fn input(bits: u16) -> Vec<i32> {
         let mut seed = 0x1234_5678u32;
-        let mut samples: Vec<f64> = (0..4000)
-            .map(|_| {
-                seed ^= seed << 13;
-                seed ^= seed >> 17;
-                seed ^= seed << 5;
-                let steps = 2f64.powi(bits as i32 - 1);
-                ((seed as f64 / u32::MAX as f64 - 0.5) * steps).round() / steps
-            })
-            .collect();
-        samples[0] = -1.0;
-        samples[1] = 1.0 - 2f64.powi(1 - bits as i32);
-        WavInfo {
-            audio_format: 1,
-            bits_per_sample: bits,
-            channels,
-            sample_rate: 48000,
-            block_align: channels * (bits / 8),
-            codec_name: String::new(),
-            samples_per_channel_decoded: 4000 / channels as u64,
-            samples_per_channel_header: 4000 / channels as u64,
-            samples,
-        }
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            (seed as i32) >> (33 - bits)
+        };
+        let full_scale = 1i64 << (bits - 1);
+        let ends = [-full_scale as i32, (full_scale - 1) as i32];
+        ends.into_iter().chain((0..3998).map(|_| next())).collect()
     }
 
-    fn written(input: &WavInfo, gain: f64) -> Vec<u8> {
-        let gained: Vec<f64> = input.samples.iter().map(|&x| x * gain).collect();
-        wav_file(&gained, input.channels, input.sample_rate, input.bits_per_sample).unwrap()
+    /// The output as it is read back.
+    fn written(input: &[i32], gain: f64, bits: u16) -> Vec<i32> {
+        let samples = stored(input, gain, bits);
+        let padding = wav::padding(samples.len() as u64);
+        let file = [&wav::header(48000, 1, bits, input.len() as u64)[..], &samples, padding].concat();
+        let pcm = Pcm::written(&file[..], "test").unwrap();
+        pcm.parts().flat_map(|part| part.unwrap()).collect()
     }
 
     #[test]
     fn what_the_writer_writes_is_the_input_times_the_gain() {
         for bits in [8, 16, 24, 32] {
-            for channels in [1, 2] {
-                let input = input(bits, channels);
-                // Up to 12 dB: some samples pass full scale and are limited.
-                for gain in [0.1, 0.7313, 1.0, 1.9371, 4.0] {
-                    let file = written(&input, gain);
-                    let n = samples_off_the_gain(&file, &input, gain).unwrap();
-                    assert_eq!(n, 0, "{bits} bits, {channels} channels, gain {gain}");
-                }
+            let input = input(bits);
+            // Up to 12 dB: some samples pass full scale and are limited.
+            for gain in [0.1, 0.7313, 1.0, 1.9371, 4.0] {
+                let output = written(&input, gain, bits);
+                assert_eq!(output.len(), input.len());
+                assert_eq!(samples_off_the_gain(&input, &output, gain, bits), 0, "{bits} bits, gain {gain}");
+            }
+            for length in [3999, 4000] {
+                assert_eq!(written(&input[..length], 1.0, bits), input[..length]);
             }
         }
     }
@@ -995,14 +961,30 @@ mod tests {
     #[test]
     fn a_file_with_another_gain_or_swapped_channels_is_not() {
         for bits in [8, 16, 24, 32] {
-            let source = input(bits, 2);
-            let file = written(&source, 0.7313);
-            assert!(samples_off_the_gain(&file, &source, 0.75).unwrap() > 1000, "{bits} bits");
-
-            let mut swapped = input(bits, 2);
-            swapped.samples.chunks_mut(2).for_each(|f| f.swap(0, 1));
-            let file = written(&swapped, 0.7313);
-            assert!(samples_off_the_gain(&file, &source, 0.7313).unwrap() > 3500, "{bits} bits");
+            let source = input(bits);
+            let output = written(&source, 0.7313, bits);
+            assert!(samples_off_the_gain(&source, &output, 0.75, bits) > 1000, "{bits} bits");
+            let mut swapped = output.clone();
+            swapped.chunks_mut(2).for_each(|frame| frame.swap(0, 1));
+            assert!(samples_off_the_gain(&source, &swapped, 0.7313, bits) > 3500, "{bits} bits");
         }
+    }
+
+    #[test]
+    fn each_sample_that_is_not_right_counts() {
+        // No two samples are equal, so that every one that moves is wrong.
+        let good: Vec<i32> = (0..100).map(|i| 200 * i - 9900).collect();
+        let off = |output: &[i32]| samples_off_the_gain(&good, output, 1.0, 16);
+        assert_eq!(off(&good), 0);
+        assert_eq!(off(&[&[0, 0], &good[..98]].concat()), 100, "one frame late");
+        assert_eq!(off(&good[..98]), 2, "the last frame is missing");
+        assert_eq!(off(&[&good[..], &[7, 7]].concat()), 2, "one frame more");
+        assert_eq!(off(&[]), 100, "no samples at all");
+        for step in [-1, 1] {
+            let mut one = good.clone();
+            one[61] += step;
+            assert_eq!(off(&one), 1, "one sample {step} step off");
+        }
+        assert_eq!(samples_off_the_gain(&good, &good, f64::NAN, 16), 100, "a gain that is not a number");
     }
 }
