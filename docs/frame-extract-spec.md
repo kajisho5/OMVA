@@ -3,16 +3,16 @@
 | Item | Content |
 |---|---|
 | Document name | OMVA frame Contract Specification |
-| Version | 0.2-draft (2026-12-07) |
+| Version | 0.3-draft (2026-12-24) |
 | Status | **Draft, unpublished**. The first consuming component of the video decoding foundation. It is established on top of the backend contract specification (omva-video-decode-backend-spec) |
-| Reference implementation | None (this specification precedes implementation). The implementation defaults to Rust, with no external crates |
+| Reference implementation | `src/frame.rs`, with `src/movie.rs` (what the movie shows), `src/picture.rs` (track, configuration record and samples to be decoded) and `src/h264.rs` (the backend) of the `omva` library. Rust, no external crates |
 | Primary standard references | ISO/IEC 14496-12 (ISO BMFF), ISO/IEC 14496-15 (avcC), ITU-T H.264 / ISO/IEC 14496-10 (decoding is delegated to the backend contract specification), PNG specification (W3C / ISO/IEC 15948), RFC 1950 (zlib), RFC 1951 (DEFLATE; this version uses only stored blocks) |
 ## 1. Positioning of this Specification
 
-- frame is a component that extracts, from an MP4/MOV file with an H.264 video track, a single **keyframe closest to the specified time** and writes it out as a PNG. A contract refers to the promise of three things: what is accepted (input and arguments), what is returned (PNG and report), and how it fails (errors)
-- It follows the flow common to all components (overall design §4): **probe at entry (measurement) → execute with measured values → probe at exit (cross-check and verification)**. Entry-stage measurement uses the parsing rules of the probe contract specification **0.2** as-is (§3). References to that specification in this document mean this version until frame reads its input with the movie model, as probe has done since version 0.3 (movie-model-spec.md §12-1); its text is in the history of this repository. Decoding is delegated to the backend contract specification, and this specification does not redefine decoding
-- The axes on which this component surpasses the equivalent ffmpeg functionality (frame extraction) are: the semantics of keyframe selection are fixed as a specification, and the difference between the requested time and the actual frame time always appears in the report (ffmpeg's input seek silently snaps to a keyframe); built-in exit verification; and structured, categorized errors
-- Explicitly noted inferior axis: in this version, PNG uses only uncompressed storage, and is therefore inferior to ffmpeg's PNG in file size (Open Question 1 in §13). This is not a silent deficiency but a known inferiority, recorded here
+- frame is a component that writes out **the picture that the movie shows at the specified time** as a PNG, from an MP4/MOV file with an H.264 video track. A contract refers to the promise of three things: what is accepted (input and arguments), what is returned (PNG and report), and how it fails (errors)
+- It follows the flow common to all components (overall design §4): **probe at entry (measurement) → execute with measured values → probe at exit (cross-check and verification)**. The input is read with the movie model (movie-model-spec.md), like that of the other components, so that all of them agree on when a picture is shown. Decoding is delegated to the backend contract specification, and this specification does not redefine decoding
+- The axes on which this component surpasses the equivalent ffmpeg functionality (frame extraction) are: it is fixed which picture belongs to a time, namely the one that a viewer sees at that time, and the report states from when to when it is shown. ffmpeg 9.1 returns the next picture for a time between the beginnings of two pictures, and no picture at all with exit code 0 for a time after the beginning of the last one (§11). Further axes are built-in exit verification and structured, categorized errors
+- Explicitly noted inferior axes: PNG uses only uncompressed storage, and is therefore inferior to ffmpeg's PNG in file size. Decoding can start only at an IDR picture and runs on one thread, so that a picture far behind an IDR picture takes longer than with ffmpeg (both in §13). These are not silent deficiencies but known inferiorities, recorded here
 - Normative expressions: provisions in this specification written with "**must**" or "**must not**" are mandatory conditions of conformance. "**is output**" and "**is omitted**" define the observable behavior of a conforming implementation
 - The ultimate basis of "correctness" is the primary standards and the definitions in this specification, not agreement with ffmpeg's output. Agreement checking is merely a transitional verification means (§11)
 ## 2. Interface
@@ -62,12 +62,12 @@ To make it possible to determine which error is returned when multiple failures 
 
 1. Argument interpretation (usage error, §2.2)
 2. Validation of argument values (if `--time` is negative, `invalid_argument` / `invalid_range`. §4.1)
-3. Reading the entire input file (failure results in `io_error`. §10)
+3. Opening the input file (failure results in `io_error`. §10)
 4. Checking whether the output path is identical to the input file (if identical, `io_error` / `output_is_input`). Identity is determined by matching strings normalized to absolute paths
 5. Checking for the existence of the output file (if it exists and `--overwrite` is absent, `io_error` / `output_exists`)
-6. Entry verification: container parsing and track selection (§3)
-7. Keyframe selection (§4)
-8. Acquisition of sample data (§3.4) and extraction of the configuration record (§3.5)
+6. Entry verification: reading the file and selecting the track (§3.1, §3.2)
+7. Selection of the picture (§4.3)
+8. Extraction of the configuration record (§3.3) and collection of the samples to be decoded (§4.4)
 9. Decoding by the backend (§5)
 10. Color conversion (§6) and writing the PNG to a temporary file (§7; the location and naming of the temporary file are given below)
 11. Exit verification (§9). Verification is performed on the temporary file, and only if all checks are satisfied is the temporary file renamed to the output path
@@ -80,110 +80,82 @@ If processing fails partway through, the output of that run must not appear at t
 
 - For the same input file and the same arguments, the implementation must always return a byte-identical PNG and an identical report. The report must not include file paths, timestamps, or random values
 - The pixels of the PNG do not depend on the backend selected (by the exact-match provision of backend contract specification §8). Only the `backend_id` field of the report may depend on the execution environment (the set of available backends)
-- The input file is read in its entirety before processing
+- Of the input file, only the boxes that describe the movie and the samples between the IDR picture and the selected one (§4.4) are read. The memory needed must not grow with the length of the movie, apart from the tables with which the file describes its samples
 
 ### 2.6 Telemetry
 
 - This component is subject to OMVA telemetry recording. The tool name is `frame`, and the items recorded and the activation condition (the `OMVA_USAGE_LOG` environment variable) follow the common OMVA telemetry rules (not redefined in this specification). Only the tool name, version, success/failure, failure category, the names of options used, and the elapsed time are recorded; file paths and argument values are not recorded
 ---
 
-## 3. Entry Verification: Container Parsing and Track Selection
+## 3. Entry Verification: Reading the File and Selecting the Track
 
-### 3.1 General Parsing Rules
+### 3.1 Reading the File
 
-The box parsing rules (size interpretation, handling of ranges, "the first one" in case of duplicates) apply the probe contract specification §5.1 as-is. Format determination also follows the procedure of probe contract specification §3; input that is not ISO BMFF is unsupported_format / unsupported_format. If `moov` is not present at the top level, it is corrupt_file / missing_required_box.
+- The format follows from the content of the input alone, by the procedure of the probe specification §3. Only MP4/MOV is accepted: WAV and MPEG audio are unsupported_format / unsupported_format. An error of probe is returned here as it is, with the same `details`. For a format that probe knows by name, such as Matroska, that is unsupported_format / unsupported_format, and `details` names it
+- The file is read with the movie model (movie-model-spec.md §3). Samples that are described in movie fragments are therefore read like those in the sample tables. What the model refuses ends with the same category, code and `details` here. That holds for all tracks of the file, not only for the selected one
 
-### 3.2 Tables Read by This Component and Failure Propagation
+### 3.2 Track Selection
 
-Because the processing of this component depends on the sample's time, position, and configuration, reads that are specified in probe as "continue even on failure" become overall errors in this component. The propagation rules are specified in the table below (offsets are from the beginning of the box content; multi-byte integers are big-endian except for part of stsd).
-
-| Read Target | Behavior on Failure |
-|---|---|
-| Parsing the box list (all hierarchy levels) | **Overall error** (truncated / invalid_header) |
-| `mvhd` / `mdhd` / `hdlr` | **Overall error** (truncated). If mdhd's timescale is 0, it is invalid_header |
-| `stsd` | **Overall error**. If the entry referenced by the selected sample (§3.5) cannot be read, it is truncated |
-| `stts` / `ctts` / `stss` / `stsc` / `stsz` / `stco` / `co64` | **Overall error**. If the box itself is absent, it is missing_required_box (however, the absence of `ctts` and `stss` is legal, and the meaning in that case is specified in §4.2 / §4.3). If the declared entries do not fit within the box range, it is truncated |
-| `elst` | **Overall error** (truncated). If the box is absent, it is treated as E = 0 as described in §4.2 |
-
-How to read each table (only those not defined in probe contract specification §5.4 are defined here):
-
-- **stts**: The u32 at offset 4 is the entry count. Each entry is (sample count u32, sample delta u32)
-- **ctts**: The u32 at offset 4 is the entry count. Each entry is (sample count u32, offset u32). If the version (byte 0) is 1, the offset is interpreted as signed (i32). If the version is other than 0 / 1, it is invalid_header
-- **stss**: The u32 at offset 4 is the entry count. Each entry is a sample number (u32, **1-based**)
-- **stsc**: The u32 at offset 4 is the entry count. Each entry is (first_chunk u32, samples_per_chunk u32, sample_description_index u32). Chunk numbers are 1-based
-- **stsz**: The u32 at offset 4 is the fixed sample size, and the u32 at offset 8 is the sample count. If the fixed size is 0, the sample count u32 values starting at offset 12 are the individual sizes
-- **stco / co64**: The u32 at offset 4 is the entry count. Each entry is the chunk's absolute offset from the beginning of the file (u32 for stco, u64 for co64)
-- **stsd**: Follows the reading method of probe contract specification §5.4 (entries begin with "size u32 + fourcc 4 bytes")
-
-### 3.3 Track Selection
-
-- The method for determining tracks subject to reporting is the same as probe contract specification §5.3, and among them, those whose codec_type is `video` are called **video tracks**. If there is not even one video track, it is unsupported_format / no_video_track
+- A **video track** is a track whose handler type is `vide`. If there is not even one, it is unsupported_format / no_video_track
 - `--track <n>` selects the n-th video track, in the order of appearance within the file (1-based). If n exceeds the number of video tracks, it is invalid_argument / track_out_of_range
-- If the number of samples in the selected track is 0, it is corrupt_file / no_keyframe
+- If the edit list of the selected track plays a part at another speed than 1.0, it is unsupported_format / unsupported_edit_list. An edit list is never applied in part
+- If the movie shows no picture of the selected track, because it has no samples or because the edit list leaves all of them out, it is unsupported_format / no_samples
 
-### 3.4 Obtaining Sample Data
+### 3.3 Extracting the Configuration Record (avcC)
 
-The byte range of sample i (0-based) must be determined from stsc / stco (or co64) / stsz using the following procedure:
-
-1. The entries of stsc define chunk ranges: entry j applies to the group of chunks whose first_chunk is greater than or equal to the value of j and less than the first_chunk of the next entry (the last entry applies through the final chunk)
-2. Counting samples from the beginning and assigning samples_per_chunk samples to each chunk, determine the chunk c to which sample i belongs and its order k (0-based) within that chunk
-3. The file offset of sample i = stco[c] + (the sum of the sizes of the samples preceding i within chunk c). The sizes are obtained from stsz (fixed size or individual sizes)
-4. The length of sample i = the size of i obtained from stsz. If this range does not fit within the file, it is corrupt_file / truncated
-
-- The sample description index is determined by the sample_description_index (1-based) of the stsc entry that applies to the chunk to which sample i belongs. The configuration record in §3.5 is taken from the stsd entry that this index points to
-
-### 3.5 Extracting the Configuration Record (avcC)
-
-- If the fourcc of the stsd entry determined in §3.4 is not `avc1`, it is unsupported_format / unsupported_codec (`avc3` and the like are also out of scope in this version; see §13)
-- The avcC box must be searched for among the sequence of child boxes starting at position **86 bytes** from the start of the video sample entry (the parsing rules for child boxes are the same as §3.1; the search range is within the entry's declared size). If avcC is not present, it is corrupt_file / missing_required_box
+- The configuration record is taken from the sample entry that the selected sample (§4.3) uses. If the type of the entry is not `avc1`, it is unsupported_format / unsupported_codec (`avc3` and the like are also out of scope in this version; see §13)
+- The avcC box must be searched for among the sequence of child boxes starting at position **86 bytes** from the start of the video sample entry (the parsing rules for boxes are those of movie-model-spec.md §3.1; the search range is within the entry's declared size). If avcC is not present, it is corrupt_file / missing_required_box
 - How to read the contents of avcC (ISO/IEC 14496-15): byte 0 is configurationVersion, the low-order 2 bits of byte 4 are lengthSizeMinusOne, the low-order 5 bits of byte 5 are the number of SPS entries, followed by each SPS as "u16 length + body", then the following 1 byte is the number of PPS entries, followed by each PPS as "u16 length + body"
   - If configurationVersion is not 1, it is corrupt_file / invalid_header
   - If lengthSizeMinusOne is **2**, it is corrupt_file / invalid_header (a length of 3 is a reserved value and is not used). The NAL length size is lengthSizeMinusOne + 1
   - If the declared length exceeds the range of avcC, it is corrupt_file / truncated
   - If there are 0 SPS entries, it is corrupt_file / missing_required_box
 - The extracted { sps, pps, nal_length_size } is passed to the backend as the config in backend contract specification §7.1
-## 4. Time Model and Keyframe Selection
+
+## 4. Selecting the Picture
 
 ### 4.1 Interpretation of the Requested Time
 
 - Grammar of the `--time` value: a string consisting of an integer part (1 to 12 decimal digits) followed by an optional fractional part (`.` + 1 to 18 decimal digits). Exponential notation is not permitted. A value with a leading `-` (a negative number) is read as matching the grammar, and is then treated as invalid_argument / invalid_range per §10. A value that does not match the grammar is a usage error (§2.2, item 4)
 - The value must be interpreted as an **exact rational number**: letting A be the integer part and B be the digit string of the fractional part (k digits), the requested time is t = (A × 10^k + B) / 10^k seconds. Comparisons must not be performed via conversion to a floating-point number
 
-### 4.2 Sample Presentation Time
+### 4.2 What the Movie Shows
 
-Notation: ts = the mdhd timescale of the selected track (never 0; §3.2). For sample i:
+- Which samples the movie shows, and from when to when, follows from the movie model (movie-model-spec.md §4): from the decode times and composition offsets of the samples, from the edit list, and from the start time of a recording that does not begin at 0. All times are those of the movie, as probe, cut and analyze state them, and exact fractions
+- A picture is shown until the next one in presentation order appears, and at the latest until its piece ends. A sample can be shown several times or not at all: an edit list can repeat parts of the media, leave them out, or pause
 
-- **dts_i**: decode time (an integer in timescale units). dts_0 = 0, dts_{i} = dts_{i−1} + (the delta of sample i in stts)
-- **cto_i**: composition offset. 0 if ctts is absent. If present, the offset of sample i in ctts (signed in version 1)
-- **raw_pts_i** = dts_i + cto_i
-- **E (edit shift)**: if edts/elst is present, the media_time of the first entry whose media_time is 0 or greater. An entry with a negative media_time (an empty edit) must not be used in time calculations. If no such entry exists, and if elst is absent, E = 0. How elst is read (version and entry length) follows the probe contract specification §5.4. Note that in this version, entries other than the first non-empty entry are not used in time calculations (§13)
-- **Presentation time** p_i = (raw_pts_i − E) / ts (seconds, an exact rational number)
-- All of the above calculations must be performed using integer arithmetic; if a value does not fit within i64, it must be treated as corrupt_file / invalid_header. p_i may be negative
+### 4.3 Selection Rule
 
-### 4.3 Definition of Keyframes
+The picture for a requested time t must be uniquely determined by the following rules:
 
-- If stss is present, only the samples indicated by its entries (sample numbers, 1-based) are keyframes. If an stss entry exceeds the sample count, it must be treated as corrupt_file / invalid_header. If stss has 0 entries, this must be treated as corrupt_file / no_keyframe, on the basis that no keyframe exists
-- **If stss is absent, every sample is a keyframe** (per the semantics of ISO/IEC 14496-12)
+1. **Normal selection**: among all pictures that appear at t + 0.5 microseconds or earlier, the one that appears last. This is the picture on the screen at the time t
+2. **Before the first picture**: if no picture has appeared by then, the first one that appears
+3. **Where nothing is shown**, in a pause or after the end of the track, rule 1 yields the picture that was shown last
 
-### 4.4 Selection Rule
+- Neither rule 2 nor rule 3 is an error. Both can be seen in the report: in the case of rule 2, actual_time is later than requested_time; in the case of rule 3, end_time is not later than requested_time (§8)
+- The 0.5 microseconds are what the reports of the components round: they state times with six decimal places. A time that is copied from a report, for example that of a key frame, must mean the picture it came from, even if its exact time has more digits. cut has the same rule (cut-extract-join-spec.md §4.1)
+- Example (confirming the definition): a track shows a picture every 0.1 seconds from 0 to 2.0, pauses, and goes on from 3.0 to 4.0. t = 0.1 → the picture that appears at 0.1; t = 0.19 → the same one; t = 0.2 → the one at 0.2; t = 2.5 → the one at 1.9 (rule 3); t = 3 → the one at 3.0; t = 100 → the one at 3.9 (rule 3). If the first picture appears at 0.5, t = 0 → that one (rule 2). At 30000/1001 pictures per second the third picture appears at 0.066733333…, and a report states 0.066733: t = 0.066733 → the third picture
 
-The selection for a requested time t must be uniquely determined by the following rule:
+### 4.4 Samples to Be Decoded
 
-1. **Normal selection**: among the keyframes satisfying p_i ≤ t, the one with the largest p_i is selected. If multiple keyframes have an equal p_i, the one with the smallest sample number (index) is selected
-2. **Before the beginning (clamping)**: if no keyframe satisfies p_i ≤ t (i.e., t is smaller than the presentation time of the first keyframe), the keyframe with the smallest p_i is selected (if tied, the one with the smallest index). This is not an error. The fact that clamping occurred must be observable through the report's actual_time differing from requested_time
-3. **After the end**: if t is greater than the presentation time of the last keyframe, the last keyframe is selected by item 1 (no special handling is applied)
+A picture can refer to pictures in front of it. The samples to be decoded are therefore a part of the track, in decoding order:
 
-- Comparisons must be exact comparisons between the rational numbers of §4.1 / §4.2, performed as integer comparisons between (raw_pts_i − E) × 10^k and (A × 10^k + B) × ts (care must be taken with sign; i128 may be used for the calculation)
-- Example of a boundary case (confirming the definition): when the presentation times of the keyframes are 0 / 2.0 / 4.0 seconds, t = 2.0 → the keyframe at 2.0 (an exact match selects that keyframe itself), t = 3.9 → 2.0, t = 4.0 → 4.0, t = 100 → 4.0. When the first keyframe is at 0.5 seconds, t = 0 → the keyframe at 0.5 (clamping per item 2)
+1. The **last** one is the sample that holds the selected picture
+2. The **first** one is the nearest sample, at or in front of the last one, that contains an IDR picture (a NAL unit of nal_unit_type 5) and from which on all samples up to the last one use the same sample entry. This must be determined from the content of the samples, not from the sync flags of the file: these also mark pictures at which a decoder cannot start without the pictures in front of them (open GOP), and a wrong flag must not lead to a wrong picture
+3. If there is no such sample, the first one is the one from which on all samples up to the last one use the same sample entry. The backend then refuses the request (§5)
+4. Samples between the first and the last one are left out if all their NAL units have nal_ref_idc = 0 and none of them is a parameter set. Nothing refers to such pictures (backend contract specification §7.7)
+5. If the content of a sample cannot be divided into NAL units to its end, only the NAL units in front of the damage are considered for rule 2, and the sample is not left out by rule 4. The backend then reports the damage
+
 ## 5. Delegation of Decoding
 
-- This component assembles a backend contract specification request, using only the single sample of the selected keyframe as the AU together with the config from §3.5, and passes it to the backend. The request's access_units must contain only that one element, and pts / dts must be passed as raw_pts_i / dts_i from §4.2 (in timescale units)
+- This component assembles a backend contract specification request with the samples of §4.4 as its AUs, in decoding order, together with the config from §3.3, and passes it to the backend. last_only must be true, because only the last one of these pictures is wanted. pts and dts of an AU are the composition time and the decode time of its sample, in units of the timescale of the track
 - Backend selection follows the rules of backend contract specification §5. This component does not intervene in the selection. The backend_id from the response is recorded in the report (§8)
 - Requirement derivation and backend selection are executed by this component itself, by performing the procedures of backend contract specification §5.1 / §5.2 (executing the contract's procedure is not an "intervention" in selection within the meaning of the preceding bullet). If derivation fails, this component returns corrupt_file / invalid_bitstream, issued by this component under the backend contract (this error is not propagated from a backend, since backend selection has not yet occurred)
-- If the selected keyframe is not an IDR AU (the sync sample in stss may be non-IDR), the v1 backend returns unsupported_format / non_idr_start_not_supported (backend contract specification 0.3, §7.7; a backend that is random_access_only returns inter_frame_not_supported instead). This component returns this error as-is (it must not perform a silent substitution such as replacing it with another keyframe)
+- If there is no IDR picture at or in front of the selected one (§4.4-3), the v1 backend returns unsupported_format / non_idr_start_not_supported (backend contract specification §7.7; a backend that is random_access_only returns inter_frame_not_supported instead, for every request with a picture that is not an IDR picture). This component returns this error as-is. It must not return another picture in place of the selected one
 - An error (category / code) returned by the backend is returned as-is as this component's error
-- The response must contain exactly one frame. Whether it is 0 or 2 or more, this constitutes a conformance violation on the backend's part, and this component must fail as verification_failed / mismatch
+- The response must contain exactly one frame, and its source_index must be that of the last AU. Otherwise the backend violates its contract, and this component must fail as verification_failed / mismatch
 - The frame's pixels (YUV 4:2:0, 8bit) and color are received in the form specified by backend contract specification §6.2
+
 ## 6. Color Conversion (YUV → RGB)
 
 Based on the color information (matrix_coefficients, full_range) received from the backend, the decoded pixels must be converted to RGB (8 bits each) according to the following rules.
@@ -229,24 +201,25 @@ On success, a report with the following fields is returned to standard output. T
 
 | Field | Type | Occurrence Condition | How the Value Is Determined |
 |---|---|---|---|
-| track_index | Integer (0 or greater) | Always | The index within streams in the report of probe contract specification §5.3, for the selected video track |
+| track_index | Integer (0 or greater) | Always | The index of the selected video track among all tracks of the file, as in the streams of probe (probe specification §5.3) |
 | codec_name | String | Always | Always `h264` (otherwise it becomes an error) |
 | backend_id | String | Always | The backend_id returned in the response of backend contract specification §6.2 |
 | requested_time | Number (0 or greater) | Always | The requested time actually used (0 if omitted). Notation is given in §8.1 |
-| actual_time | Number | Always | The presentation time p_i of the selected keyframe. Notation is given in §8.1 |
-| sample_index | Integer (0 or greater) | Always | The index (0-based) within the track of the selected sample |
+| actual_time | Number (0 or greater) | Always | The time at which the selected picture appears (§4.2). Notation is given in §8.1 |
+| sample_index | Integer (0 or greater) | Always | The index (0-based, in decoding order) within the track of the sample that holds the selected picture |
 | width | Integer (1 or greater) | Always | The width of the PNG (the display dimension of the frame) |
 | height | Integer (1 or greater) | Always | The height of the PNG |
 | output_size | Integer (0 or greater) | Always | The byte size of the written-out PNG file |
+| end_time | Number (greater than 0) | Always | The time at which the selected picture disappears (§4.2). Notation is given in §8.1 |
 
-- The difference between requested_time and actual_time is precisely the magnitude of the snap to the keyframe (§4.4). Always outputting both is the contract for "not silently shifting"
+- The three times say whether the PNG is what the movie shows at the requested time. It is if actual_time ≤ requested_time < end_time. Otherwise the movie shows nothing of this track at that time, and rule 2 or 3 of §4.3 has chosen the picture. Always outputting all three is the contract for "not silently shifting"
 
 ### 8.1 Representation per Format and Numeric Notation
 
 - **JSON**: The structure is `{"frame": {...}}`. Indentation is 2 spaces, and a trailing newline (LF) is appended. The string escaping rules are the same as JSON in probe contract specification §8.3
 - **XML**: `<?xml version="1.0" encoding="UTF-8"?>` is output on the first line; the root element is `omva`, under which a single `<frame .../>` element is placed. All fields are represented as attributes, and the attribute order follows the order of the table. The escaping rules are the same as XML in probe contract specification §8.3
-- **CSV**: No header row is attached. The row is a single line, with column order `frame, track_index, codec_name, backend_id, requested_time, actual_time, sample_index, width, height, output_size` (10 columns including the leading `frame`). The quoting rules are the same as CSV in probe contract specification §8.3
-- **Notation of Times**: requested_time / actual_time are always output fixed to 6 decimal places (e.g., `2.000000`, `0.500000`). Digits of the internal value (rational number) beyond the 6th decimal place are rounded at display time
+- **CSV**: No header row is attached. The row is a single line, with column order `frame, track_index, codec_name, backend_id, requested_time, actual_time, sample_index, width, height, output_size, end_time` (11 columns including the leading `frame`). The quoting rules are the same as CSV in probe contract specification §8.3
+- **Notation of Times**: requested_time / actual_time / end_time are always output fixed to 6 decimal places (e.g., `2.000000`, `0.500000`). Digits of the internal value (rational number) beyond the 6th decimal place are rounded at display time, half away from zero
 ## 9. Exit Verification
 
 After writing the PNG to the temporary file (§2.4, step 10), before returning success, the following must all be confirmed for the temporary file:
@@ -263,38 +236,40 @@ After writing the PNG to the temporary file (§2.4, step 10), before returning s
 On failure, standard error returns a single line of JSON (with a trailing newline) in the following form (always JSON, regardless of the value of --format):
 
 ```
-{"error":{"code":"<code>","category":"<category>","message":"<human-readable description>"}}
+{"error":{"code":"<code>","category":"<category>","message":"<human-readable description>","details":<JSON value>}}
 ```
 
-- What is included in the contract is **category, code, and exit code**. The wording of message is not included in the contract
-- The categories and codes of the OMVA family are defined by the **OMVA Error Taxonomy Registry 0.1**. Per §6 of that document, this section is in two parts: (1) the codes this specification references from the Registry, together with the conditions under which they occur in frame, and (2) the codes this specification newly defines in the Registry
+- What is included in the contract is **category, code, and exit code**. The wording of message is not included in the contract. `details` is omitted unless probe or the movie model states it for the error (§3.1)
+- The categories and codes of the OMVA family are defined by the **OMVA Error Taxonomy Registry 0.8**. Per §6 of that document, this section is in two parts: (1) the codes this specification references from the Registry, together with the conditions under which they occur in frame, and (2) the codes this specification newly defines in the Registry
 
-**1. Codes referenced from the Registry.** The categories and codes returned by frame are limited to the following (OMVA Error Taxonomy Registry 0.1, §4.1, §4.3, §4.4, §4.5, §4.6). The condition of occurrence for each code is defined below in terms of frame's own processing. The separation of write failures into `write_failed` follows Decision D3 of the Registry
+**1. Codes referenced from the Registry.** The categories and codes returned by frame are limited to the following (OMVA Error Taxonomy Registry 0.8, §4.1, §4.3, §4.4, §4.5, §4.6). The condition of occurrence for each code is defined below in terms of frame's own processing. The separation of write failures into `write_failed` follows Decision D3 of the Registry
 
 | category | code | Condition of Occurrence |
 |---|---|---|
 | io_error | file_not_found | The input path does not exist, and reading fails with "does not exist" |
-| io_error | io_error | Any other input/output failure (input read failure, a directory specified as input, etc. Write failures are not included) |
+| io_error | io_error | Any other input/output failure (input read failure, an input that is not a regular file, etc. Write failures are not included) |
 | io_error | write_failed | Failure to write to the temporary file, or failure of the rename after exit verification succeeds (§2.4 step 10, §9) |
 | io_error | output_is_input | The output path is identical to the input file (§2.4 step 4) |
 | io_error | output_exists | The output file exists and `--overwrite` is not given (§2.4 step 5) |
-| unsupported_format | unsupported_format | The input is not ISO BMFF (per the determination in Probe Contract Specification §3) |
-| unsupported_format | no_video_track | There is no video track at all |
-| unsupported_format | unsupported_codec | The fourcc of the stsd entry referenced by the selected sample is not `avc1` (§3.5) |
+| unsupported_format | unsupported_format | The input is not MP4/MOV (§3.1). What the movie model refuses with this code |
+| unsupported_format | external_media_data | The samples of a track lie in another file (movie-model-spec.md §3.2) |
+| unsupported_format | no_video_track | There is no video track at all (§3.2) |
+| unsupported_format | unsupported_edit_list | The edit list of the selected track plays a part at another speed than 1.0 (§3.2) |
+| unsupported_format | no_samples | The movie shows no picture of the selected track (§3.2) |
+| unsupported_format | unsupported_codec | The type of the sample entry that the selected sample uses is not `avc1` (§3.3) |
 | unsupported_format | unsupported_color_matrix | A matrix_coefficients value not supported by color conversion is specified (§6.1) |
-| corrupt_file | truncated | A box, table, sample range, or avcC exceeds its bounds (§3.1 / §3.2 / §3.4 / §3.5) |
-| corrupt_file | invalid_header | The box size is less than the header size, mdhd's timescale is 0, ctts's version is other than 0 / 1, an stss entry exceeds the sample count, avcC's configurationVersion is not 1, avcC's lengthSizeMinusOne is 2, or time computation exceeds i64 (§3.2 / §3.5 / §4.2 / §4.3) |
-| corrupt_file | missing_required_box | `moov` is absent, a required table from §3.2 is absent, avcC is absent, or avcC has 0 SPS entries (§3.1 / §3.2 / §3.5) |
-| corrupt_file | no_keyframe | The sample count of the selected track is 0, or stss has 0 entries (§3.3 / §4.3) |
+| corrupt_file | truncated | What the movie model refuses with this code, such as a box or a sample that ends behind the end of the file. A length in avcC exceeds the box (§3.3) |
+| corrupt_file | invalid_header | What the movie model refuses with this code, such as tables that contradict each other. The configurationVersion of avcC is not 1, or its lengthSizeMinusOne is 2 (§3.3) |
+| corrupt_file | missing_required_box | What the movie model refuses with this code. avcC is absent, or has 0 SPS entries (§3.3) |
 | invalid_argument | invalid_range | The value of `--time` is negative (§4.1) |
-| invalid_argument | track_out_of_range | `--track` exceeds the number of video tracks (§3.3) |
-| verification_failed | mismatch | A mismatch in exit verification (§9), or the backend's response frame count is not 1 (§5) |
+| invalid_argument | track_out_of_range | `--track` exceeds the number of video tracks (§3.2) |
+| verification_failed | mismatch | A mismatch in exit verification (§9), or the backend's response is not the one frame that was requested (§5) |
 
 - Note (normative): in addition to the codes listed above, the codes propagated unaltered from the backend (all codes in Backend Contract Specification §9) are also returned
 
-**2. Codes newly defined in this specification.** Of the codes listed above, `no_video_track` and `unsupported_color_matrix` (OMVA Error Taxonomy Registry 0.1, §4.3) and `no_keyframe` (§4.4) are introduced by this specification, with frame as the introducing component, and are registered accordingly in the OMVA Error Taxonomy Registry 0.1. All other codes in the table above are references to codes already defined in the Registry. This specification defines no codes beyond these three
+**2. Codes newly defined in this specification.** Of the codes listed above, `no_video_track` and `unsupported_color_matrix` (OMVA Error Taxonomy Registry 0.8, §4.3) are introduced by this specification, with frame as the introducing component. So was `no_keyframe` (§4.4), which frame does not return any more since version 0.3. All other codes in the table above are references to codes already defined in the Registry. This specification defines no codes beyond these three
 
-Conformance note: the current reference implementation writes the PNG to a temporary (`.part`) file, runs exit verification against that temporary file, and only then renames it onto the output path; it returns write failures as `write_failed`. The implementation conforms to the provisions of this specification.
+Conformance note: the current reference implementation writes the PNG to a temporary file, runs exit verification against that temporary file, and only then renames it onto the output path; it returns write failures as `write_failed`. The implementation conforms to the provisions of this specification.
 ## 11. Conformance Testing (Verifiability)
 
 Conformance is judged by whether each provision can be tested according to the following correspondence table. Meaning of the Method column: "fixture match" = exact match against expected output for a fixed input; "definition-based" = confirmation with small inputs for which the expected value can be hand-calculated from the definition; "reproduction" = confirmation of the category, code, and exit code for broken inputs or conditions.
@@ -304,24 +279,25 @@ Conformance is judged by whether each provision can be tested according to the f
 | §2.2 usage errors | For each of the 6 conditions, exit code 2, only a single usage line, and no structured error | Reproduction |
 | §2.4 Processing order | When input absence and output existence overlap, io_error (input side) must be returned. When the output is identical to the input, output_is_input must precede other parsing errors | Reproduction |
 | §2.5 Determinism | Running the same input twice, the PNG and the report must match byte-for-byte | Fixture match |
-| §3.3 Track selection | For an input with 2 video tracks, --track 2 must select the latter. Out of range → track_out_of_range. No video track → no_video_track | Definition-based, Reproduction |
-| §3.4 Sample retrieval | For an input with multiple chunks and variable sample sizes, the byte sequence of the selected sample matches the manifest (expected byte sequence) | Definition-based |
-| §3.5 avcC | No avcC → missing_required_box. lengthSizeMinusOne = 2 → invalid_header. fourcc other than avc1 → unsupported_codec | Reproduction |
-| §4.4 Selection rule | The boundary examples in §4.4 (exact match / within interval / before the start / after the end) must select the sample as defined. For an input without stss, all samples become candidates. For keyframes with equal display times, the one with the smaller index must be selected | Definition-based |
-| §4.2 Time calculation | For an input with ctts (version 0 / 1) and elst (an entry with a positive media_time), actual_time must be the rational number defined | Definition-based |
-| §5 Decoding delegation | For an input whose stss sync sample is non-IDR → non_idr_start_not_supported must propagate. Backend errors must be returned without altering category / code | Reproduction |
+| §3.1 Reading | A fragmented file must give the same PNG and the same times as the file that it was made from. WAV and MP3 → unsupported_format | Definition-based, Reproduction |
+| §3.2 Track selection | For an input with 2 video tracks, --track 2 must select the latter. Out of range → track_out_of_range. No video track → no_video_track. No picture shown → no_samples. Another speed → unsupported_edit_list | Definition-based, Reproduction |
+| §3.3 avcC | No avcC → missing_required_box. lengthSizeMinusOne = 2 → invalid_header. An entry other than avc1 → unsupported_codec | Reproduction |
+| §4.2, §4.3 Times and selection rule | For inputs with B pictures, unequal durations, an empty edit in front, a pause, a repeated part, and an edit list that hides the key frame: for times in front of, at, between and behind the pictures, sample_index, actual_time and end_time must be those that follow from the definition. A time copied from the report of another component must yield the picture it came from | Definition-based |
+| §4.4 Samples to be decoded | For every picture of streams with P and B pictures, the pixels must be those of the same picture when the whole stream is decoded. The same for streams with non-IDR I pictures marked as sync samples (open GOP) | Fixture match |
+| §5 Decoding delegation | For an input without an IDR picture → non_idr_start_not_supported must propagate. Backend errors must be returned without altering category / code | Reproduction |
 | §6 Color conversion | For a single-color YUV frame (with known Y / U / V values), RGB must match hand calculation of the formula in §6.3 for all 4 combinations of 601 / 709 × limited / full range. For an input where matrix is unspecified (VUI absent), 601 must be used | Definition-based |
 | §7 PNG format | The PNG of a small frame (e.g., 2×2) must exactly match the golden byte sequence. CRC and Adler-32 must be verifiable | Fixture match |
 | §9 Exit verification | For an implementation with a seeded defect in the write path (e.g., flipping one byte after conversion), exit verification must return mismatch, no file must remain at the output path, and an existing file must remain unchanged in its original content | Reproduction (seeded-defect) |
 | §10 Errors | For all codes, the occurrence conditions must be as defined (including output_exists, output_is_input, invalid_range) | Reproduction |
 
 - **Differential verification (transition period only)**: For decoded pixels (YUV), frame-by-frame comparison is made against ffmpeg's raw pixel output, and **exact pixel match** is the pass criterion (since H.264 decoding is deterministic). For PNG, as noted in §6.3, pixel match with ffmpeg's PNG is not made a conformance condition
-- **Seeded-defect (defect seeding)**: When an intentional defect is seeded into the implementation (e.g., selecting the keyframe "at or after" the specified time instead of "at or before" it, unconditionally using BT.709, or substituting a backend that omits deblocking), it must be confirmed that the above tests detect it and fail. A test that cannot detect it is considered insufficient as a test (VDC discipline, Overall Design §6)
+- **Comparison with ffmpeg 9.1 (2026-12-24)**: `ffmpeg -ss t -i <input> -frames:v 1` on a movie with 60 pictures, one every 0.1 seconds. For t = 0.05, 0.14 and 0.55 it returned the pictures that appear at 0.1, 0.2 and 0.6, although those at 0, 0.1 and 0.5 are on the screen then. For t = 5.95 and 6.5 it returned nothing, with exit code 0; the last picture appears at 5.9. frame returns the pictures at 0, 0.1, 0.5 and twice the one at 5.9. This is a difference in the definition, not a pass criterion
+- **Seeded-defect (defect seeding)**: When an intentional defect is seeded into the implementation (e.g., selecting the picture "at or after" the specified time instead of "at or before" it, unconditionally using BT.709, or substituting a backend that omits deblocking), it must be confirmed that the above tests detect it and fail. A test that cannot detect it is considered insufficient as a test (VDC discipline, Overall Design §6)
 ## 12. Versioning Policy
 
-- The version of this specification is expressed as `major.minor` (this document is 0.2-draft)
+- The version of this specification is expressed as `major.minor` (this document is 0.3-draft)
 - **Changes that increment the minor version**: changes that do not break existing users, such as adding report fields, adding error codes, or adding supported inputs (e.g., avc3 support)
-- **Changes that increment the major version**: changes to the meaning or definition of existing fields, changes to the keyframe selection rule, changes to the color conversion formula, changes to the PNG format (including the introduction of compression), changes to the CSV column order
+- **Changes that increment the major version**: changes to the meaning or definition of existing fields, changes to the selection rule, changes to the color conversion formula, changes to the PNG format (including the introduction of compression), changes to the CSV column order
 - State transitions: draft (drafting, unpublished) → published (published; subsequent changes follow the change management above) → superseded (replaced by a new version). While in draft, the specification may change without notice, but changes are recorded in the change history at the end of this document
 - Correspondence with reference implementation versions: at the time of publication, a correspondence table of "specification (version) ⇔ corresponding reference implementation version" must be attached to this document
 ## 13. Open Questions
@@ -332,10 +308,17 @@ Conformance is judged by whether each provision can be tested according to the f
 - **Support for avc3**: avc3, which carries its configuration in-band, could be supported by additionally defining a method for extracting config (obtaining SPS / PPS from the first IDR AU). This will be considered once there is a track record
 - **Batch Extraction of Multiple Times**: This version extracts only a single frame per invocation. A format for processing multiple times within a single process (including arraying the report) will be considered together with the design of the planning layer
 - **Addition of Output Formats**: Formats other than PNG (e.g., JPEG) presuppose an encoding backend contract, and are therefore out of scope for this specification and deferred to a future version
-- **Full Application of elst**: This version uses only the media_time of the first non-empty entry (§4.2). A complete time-mapping definition for edits spanning multiple entries (such as interval swapping) will be defined in a future version
+- **Starting at Other Pictures than IDR Pictures**: Some encoders write an IDR picture only at the beginning of a file and other I pictures after it (open GOP). frame then decodes everything from the beginning on, whereas ffmpeg starts at the nearest sync sample of the file. To be resolved together with the open issue of the backend contract specification on non-IDR I pictures (§14 there)
+- **Decoding on One Thread**: The pictures in front of the selected one are decoded one after another, because each of them can refer to the one before it
+- **Pictures at Another Speed**: The movie model states how long a part at another speed lasts, but not when each of its pictures appears. Such tracks are refused (§3.2). No file with one was available
 - **Finalization of the Component Name `frame`**: The component name will be finalized together with the finalization of the official OMVA name (an open question in Overall Design §10)
 ## Change History
 
+- 0.3-draft (2026-12-24): **frame returns the picture that the movie shows at the requested time**, and no longer the key frame at or before it (§1, §4). The old rule dates from the time when the backend could decode only IDR pictures (until 2026-12-18). It also returned pictures that the movie does not show at all: `ffmpeg -ss 1.55 -i <input> -c copy` hides the pictures between the key frame and 1.55 seconds with an edit list, and for such a file frame returned the hidden key frame, with an actual_time of −1.55. Whoever wants a key frame passes its time, which analyze states. §1 claimed that ffmpeg's input seek silently snaps to a key frame; measurement shows that it returns the next picture instead (§11).
+  - Input (§3): the file is read with the movie model instead of the rules of version 0.2 of the probe specification. Fragmented files are read (until now corrupt_file / no_keyframe), all parts of an edit list apply, and an empty edit in front of the first picture delays it (its length was read wrongly, so that the times were wrong). Only the needed parts of the file are read
+  - Decoding (§4.4, §5): frame passes all samples from the IDR picture on to the backend, with last_only of the backend contract specification 0.5. Files whose sync samples are not IDR pictures (open GOP) no longer fail with non_idr_start_not_supported
+  - Report (§8): new field end_time, as the last one in every format. actual_time and sample_index are those of the picture that is shown
+  - Errors (§10): no_samples replaces no_keyframe; unsupported_edit_list and external_media_data are new
 - 0.2-draft (2026-12-24): no provision changed, but the reference implementation now keeps to §2.4: the temporary file does not collide with an existing file. Until now it was always called like the output with `.part` behind it, and a file of the user with this name was overwritten
 - 0.2-draft correction (2026-12-23): §1 states that the references to the probe contract specification mean its version 0.2, whose container parsing this component still follows. An input that is not a regular file is io_error instead of waiting for ever. No other provision changed
 - 0.2-draft (2026-12-18): Follow-up to backend contract specification 0.3 (inter-frame decoding). The error for a selected keyframe that is not an IDR AU, which this component propagates unaltered from the backend, is now `non_idr_start_not_supported` (registered in OMVA Error Taxonomy Registry 0.2) instead of `inter_frame_not_supported`, because the v1 backend is no longer random_access_only. §5 and the §11 conformance row were updated accordingly. The codes defined by this specification, the report, and the selection rule are unchanged; this component still passes a single keyframe AU to the backend

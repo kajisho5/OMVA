@@ -1,8 +1,8 @@
-# OMVA Movie Model and Stream-Copy Writer Specification v0.3 Draft
+# OMVA Movie Model and Stream-Copy Writer Specification v0.4 Draft
 
-Created 2026-12-23. This document states what the components share when they read an MP4/MOV file (the movie model, §3 and §4) and what remux, cut, extract and join share when they write one without re-encoding (§5 to §8). What each of these components does with the model is stated in its own specification: stage2-spec.md for remux, cut-extract-join-spec.md for cut, extract and join, probe-spec.md for probe, audio-decode-spec.md for decode. Error codes are those of the OMVA Error Taxonomy Registry 0.5.
+Created 2026-12-23. This document states what the components share when they read an MP4/MOV file (the movie model, §3 and §4) and what remux, cut, extract and join share when they write one without re-encoding (§5 to §8). What each of these components does with the model is stated in its own specification: stage2-spec.md for remux, cut-extract-join-spec.md for cut, extract and join, probe-spec.md for probe, audio-decode-spec.md for decode, frame-extract-spec.md for frame, black-spec.md for black, analyze-spec.md for analyze. Error codes are those of the OMVA Error Taxonomy Registry 0.8.
 
-Status: Draft. Reference implementation: `src/movie.rs` (model), `src/gapless.rs` (`iTunSMPB`), `src/mux/` (writer and exit verification) and `src/writer.rs` (what the four writers share). Users in this version: remux, cut, extract, join, probe and decode, and the info and audio sections of analyze, which are the results of probe and of the decoder of decode. frame, black and the rest of analyze still have readers of their own (§12-1).
+Status: Draft. Reference implementation: `src/movie.rs` (model), `src/gapless.rs` (`iTunSMPB`), `src/mux/` (writer and exit verification) and `src/writer.rs` (what the four writers share). All components that read MP4/MOV files use it: remux, cut, extract, join, probe, decode, frame, black and analyze.
 
 ## 1. Why This Document Exists
 
@@ -122,6 +122,10 @@ The first fragment of a live recording can state a decode time of hours or, coun
 ### 4.3 Arithmetic
 
 Times are compared as exact fractions. The reference implementation counts all times of an operation in units of 1/n second, where n is the least common multiple of all timescales involved. If n would exceed 2⁶², n is 10¹²; each time is then rounded to 1 picosecond.
+
+### 4.4 Components That Go Through All Pictures
+
+An edit list can repeat the media as often as it has entries. A small file can therefore show more pictures than any program can go through. A component whose work grows with the number of shown pictures (black, and the key frame map of analyze) **must** refuse a track as unsupported_format / unsupported_edit_list if the movie shows more than 2²⁴ (16,777,216) pictures more than the track has samples. This is 77 hours at 60 pictures per second in repeated parts alone.
 
 ## 5. Writing
 
@@ -275,7 +279,7 @@ A change of a rule in §3 or §4 changes what the components return for the same
 
 ## 12. Open Issues
 
-1. **Three readers remain.** frame, black and analyze (its sections on keyframes and chapters) move to this model next. Until then they do not read fragmented files, and their treatment of damaged tables differs from §3
+1. **Three readers remain.** Resolved in v0.4: frame, black and analyze read with the model
 2. **Recordings that broke off.** A fragmented recording is meant to be readable up to its last complete fragment. This version refuses it as truncated, like any other damaged file. Rescuing it belongs to branch 5 of stage2-spec.md §9 (repair)
 3. **The text of the standard.** The rules marked "(behavior)" and the quotations are to be checked against ISO/IEC 14496-12 itself
 4. **Sample groups in fragments.** If a track fragment brings its own `sgpd`, the sample groups of the track are not carried over but named in the report
@@ -284,6 +288,7 @@ A change of a rule in §3 or §4 changes what the components return for the same
 
 ## Change History
 
+- v0.4 (2026-12-24): frame, black and the key frames of analyze read with the model (frame-extract-spec.md 0.3, black-spec.md 0.3, analyze-spec.md 0.5), so that no component has a reader of its own any more. New rule for components that go through all pictures (§4.4). Nothing changed for the other components
 - v0.3 (2026-12-24): `iTunSMPB` states which part of the media is the recording (§4.1-6). Until v0.2 it was not read: the sound of `.m4a` files that `afconvert` and fdkaac write began 2112 or 2048 samples (48 or 46 ms) late, and cut and join left an item in their output that described other samples. ffmpeg 9.1 therefore played 5,952 of 6,400 samples of a cut. An output of cut, join, or remux of a fragmented file states where AAC begins in the way that Apple's software requires (§5.3). Without that, this software leaves out the first 2112 samples of the recording
 - v0.2 correction (2026-12-23): decode and the audio sections of analyze read with the model now (audio-decode-spec.md, version 0.4). §12-1 names the three readers that remain. No rule changed
 - v0.2 (2026-12-23): probe reads with the model. Packets of compressed sound in old QuickTime files are samples of the model instead of an error (§3.3-8), but the writers refuse them (§5.1). If the sample entries of one track state different packets, the error is unsupported_format instead of unsupported_combination, which the registry defines for the container of an output. The times of a track without samples in its tables are not read (§3.3-1). Files with still images are unsupported_format (§3.1-3)

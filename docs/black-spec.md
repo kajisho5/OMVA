@@ -3,17 +3,17 @@
 | Item | Content |
 |---|---|
 | Document name | OMVA black Contract Specification |
-| Version | 0.2-draft (2026-12-18) |
-| Status | **Draft, unpublished**. The third component of Stage 3 (Measure and Adjust) of the Overall Design, and the first component that consumes multi-frame decoding. It stands on the backend contract specification (video-decode-backend-spec) 0.3 |
-| Reference implementation | `src/measure/black.rs` (the measurement, a module of the `omva` library) and `src/black.rs` (the command line and the output formats). Rust, no external crates |
+| Version | 0.3-draft (2026-12-24) |
+| Status | **Draft, unpublished**. The third component of Stage 3 (Measure and Adjust) of the Overall Design, and the first component that consumes multi-frame decoding. It stands on the backend contract specification (video-decode-backend-spec) 0.5 |
+| Reference implementation | `src/measure/black.rs` (the measurement, a module of the `omva` library) and `src/black.rs` (the command line and the output formats), with `src/movie.rs` (what the movie shows) and `src/picture.rs` (what black shares with frame). Rust, no external crates |
 | Primary standard references | ISO/IEC 14496-12 (ISO BMFF), ISO/IEC 14496-15 (avcC and the NAL length format), ITU-T H.264 / ISO/IEC 14496-10 (decoding is delegated to the backend contract specification) |
-| Referenced documents | Overall Design v0.3, frame contract specification 0.2 (container parsing and the time model), backend contract specification 0.3, OMVA Error Taxonomy Registry 0.3, silence specification v0.1 (the model for the verification design and the report) |
+| Referenced documents | Overall Design v0.3, movie model specification v0.4 (reading the file, and when the movie shows a picture), frame contract specification 0.3 (track selection and configuration record), backend contract specification 0.5, OMVA Error Taxonomy Registry 0.8, silence specification v0.1 (the model for the verification design and the report) |
 
 ## 1. Positioning of this Specification
 
 - black **detects the intervals in which the video is (almost) black** in an H.264 video track of an MP4/MOV file, and reports them. Its responsibility is limited to "detecting black intervals and reporting their measured boundaries". Cutting the intervals out is the responsibility of cut; black does not do it
 - black **creates no output file**. The deliverable is the report only, and the input file is never rewritten
-- black examines **every picture of the track**. It is the first component that passes more than one access unit to the decode backend (frame passes a single keyframe)
+- black examines **every picture that the movie shows** of the track, at the time at which it is shown. Pictures that an edit list hides, as in a file that was cut without re-encoding, are not on the screen and are not examined
 - It follows the flow common to all components: **entry probe (actual measurement) → execution with measured values → exit verification**. Because there is no output file, the target of the exit verification is the detection result itself (§7)
 - The definition of detection is §5 of this document. Agreement with the output of ffmpeg `blackdetect` is not the definition. For comparability during the migration period, the default values of the parameters and the judgment formulas are deliberately aligned with `blackdetect` (§5.2)
 - Axes on which this component is better than `blackdetect`: §10. Axes on which it is worse, stated explicitly: on the measured inputs it is about as fast as single-threaded `blackdetect` when IDR access units are frequent, about 2.5 to 2.9 times slower when the only IDR access unit is the first sample, and slower than `blackdetect` with its default threads in both cases (§11 open issue 4); one decode request holds every decoded picture from one IDR access unit to the next in memory, and up to as many requests as there are worker threads are held at once (§4.1, §11 open issue 1); the input is limited to H.264 (profiles and formats the backend declares) in MP4/MOV
@@ -29,7 +29,7 @@ black [--format <format>] [--track <n>] [--pixel-threshold <p>] [--picture-ratio
 
 - Every option accepts both the `--name value` form and the `--name=value` form. An option may be given more than once, in which case the **last one** takes effect
 - `--format` is one of `json` / `xml` / `csv` (case-sensitive). `json` if omitted
-- `--track` is the 1-based number of the video track, counted among video tracks only. `1` if omitted (the same meaning as in the frame specification §3.3)
+- `--track` is the 1-based number of the video track, counted among video tracks only. `1` if omitted (the same meaning as in the frame specification §3.2)
 - `--pixel-threshold` is p, `--picture-ratio` is r, `--min-duration` is D. Their meaning, defaults and ranges are given in §5.2
 
 ### 2.2 Argument Syntax Errors (usage errors)
@@ -48,7 +48,7 @@ A value with a leading `-` matches the grammar and is then rejected as an out-of
 ### 2.3 Exit Codes and Output Destinations
 
 - 0: success. The report is written to stdout
-- 1: structured error. A single line of JSON `{"error":{"code":"...","category":"...","message":"..."}}` is written to stderr. Nothing is written to stdout
+- 1: structured error. A single line of JSON `{"error":{"code":"...","category":"...","message":"..."}}` is written to stderr, with `details` under the conditions of the frame specification §10. Nothing is written to stdout
 - 2: usage error (§2.2)
 
 ### 2.4 Order of Processing
@@ -57,10 +57,10 @@ Processing must be performed in the following order, and the first failure deter
 
 1. Argument syntax (§2.2)
 2. Validation of argument values: a leading `-`, p > 1 or r > 1 is `invalid_argument / invalid_range`
-3. Reading the input file (`file_not_found` / `io_error`)
-4. Container parsing and track selection (§3)
-5. Sample locations (§3.3), then presentation times (§3.2)
-6. Sample description and configuration record (§3.4), in the order the provisions of §3.4 are written
+3. Opening the input file (`file_not_found` / `io_error`)
+4. Reading the file and selecting the track (§3.1)
+5. The pictures and their times (§3.2)
+6. Sample entry and configuration record (§3.3), in the order the provisions of §3.3 are written
 7. Splitting into requests and decoding, request by request in order (§4)
 8. Detection (§5)
 9. Verification (§7)
@@ -75,55 +75,47 @@ Processing must be performed in the following order, and the first failure deter
 - The usage record common to all components is written with the tool name `black`. It does not affect the report or the exit code
 - A run that returns the report is recorded with status `completed`; a run that ends in a structured error or a usage error is recorded with status `failed` and its category and code
 
-## 3. Entry: Container Parsing and Track Selection
+## 3. Entry: Reading the File and Selecting the Track
 
-### 3.1 General Rules
+### 3.1 Reading the File and Selecting the Track
 
-- The format judgment, box parsing, track enumeration, track selection and the reading of `mdhd` (timescale), `elst` (E), `stsd`, `stts`, `ctts`, `stsc`, `stsz` and `stco` / `co64` follow the frame specification §3.1 to §3.3 and §4.2 unchanged, including the error returned for each failure
-- **`stss` is not read.** black does not use sync samples (§4.1)
-- If the selected track has 0 samples, it is `corrupt_file / no_keyframe` (the same as frame)
+- Both follow the frame specification §3.1 and §3.2 unchanged, including the error returned for each failure and their order. The file is thus read with the movie model, also if it is fragmented
+- The sync flags of the file are not used (§4.1)
 
-### 3.2 Presentation Times
+### 3.2 Pictures and Their Times
 
-- dts_i, cto_i, raw_pts_i and E are as defined in the frame specification §4.2. N is the number of samples
-- **Presentation order**: the samples are sorted in ascending order of raw_pts, and samples with equal raw_pts in ascending order of sample index. The sample at position j (0 <= j < N) of this order is written σ(j)
-- **Ticks**: t_j = raw_pts_σ(j) − E for 0 <= j < N, and t_N = t_(N−1) + δ, where δ is the `stts` delta of the sample σ(N−1) (0 if `stts` does not cover that sample). The picture at position j occupies the interval [t_j, t_(j+1)) in units of 1/timescale
-- Ticks may be negative. The edit list is used only for the shift by E; pictures outside the edited range are examined like any other (§11 open issue 2)
-- All of this is integer arithmetic. An overflow of 64-bit signed arithmetic is `corrupt_file / invalid_header`
+- **What is examined**: the pictures of the selected track that the movie shows, at the times at which it shows them (movie-model-spec.md §4). A picture that it does not show is not examined, also if it has to be decoded because other pictures refer to it. A picture that it shows more than once counts each time
+- **Presentation order**: the pictures are numbered in the order in which they appear. N is their number. The picture at position j (0 <= j < N) appears at t_j and is shown until u_j. u_j = t_(j+1), except where the movie shows nothing of the track between the two (a **pause**)
+- **Ticks**: t_j and u_j are counted in units of 1/timescale seconds. timescale is the timescale of the track if all t_j and u_j are whole numbers of its units. Otherwise it is the rate n of movie-model-spec.md §4.3. This happens if an edit list delays or cuts the track at a time that lies between two units of its timescale
+- An edit list that repeats the media too often is refused (movie-model-spec.md §4.4)
+- All of this is integer arithmetic
 
-### 3.3 Sample Locations
+### 3.3 Sample Entry and Configuration Record
 
-- The byte range of every sample is derived from `stsc`, `stsz` and `stco` / `co64`. The `stsc` entry that applies to chunk c (1-based) is the last entry in table order whose first_chunk is c or less; if there is none, samples_per_chunk = 1 and sample_description_index = 1 (the same rule as frame)
-- If the chunks are exhausted before all N samples are located, or a sample's byte range extends beyond the end of the file, it is `corrupt_file / truncated`
-
-### 3.4 Sample Description and Configuration Record
-
-- If the sample_description_index of a sample is 0 or exceeds the number of `stsd` entries, it is `corrupt_file / invalid_header`
-- **All samples must refer to the same sample description.** If they do not, it is `unsupported_format / unsupported_format` (§11 open issue 3)
-- If the fourcc of that entry is not `avc1`, it is `unsupported_format / unsupported_codec`
-- The extraction of the configuration record (`avcC`) follows the frame specification §3.5 unchanged, including the errors
+- **All samples of the track must use the same sample entry.** If they do not, it is `unsupported_format / unsupported_format` (§11 open issue 3)
+- The check of the type of the entry (`avc1`) and the extraction of the configuration record (`avcC`) follow the frame specification §3.3 unchanged, including the errors
 
 ## 4. Decode Delegation
 
 ### 4.1 Splitting into Requests
 
 - The backend is batch-style and a request must start at an IDR access unit (backend contract §3, §7.7). black therefore splits the samples, in decoding order (sample index order), into consecutive requests
-- **Request start**: sample 0 is a request start. A later sample is a request start if and only if it contains a NAL unit whose nal_unit_type is 5. This is judged by walking the sample from its first byte as length-prefixed NAL units (the NAL length size of the configuration record): the walk stops at the end of the sample, at a length of 0, or at a length that extends beyond the sample; only NAL units seen before the walk stops are considered
-- A request is a request start together with all following samples up to (not including) the next request start
-- black does not judge whether a sample is a valid IDR access unit; that is the backend's job. If sample 0 is not an IDR access unit, the backend's `unsupported_format / non_idr_start_not_supported` is returned
-- The memory used at one time is that of the requests being processed at that time: one request with one worker thread, and otherwise up to as many requests as there are worker threads (§4.3). An input with a long interval between IDR access units needs correspondingly more memory (§11 open issue 1)
+- **Request start**: the first sample of the track is a request start. A later sample is a request start if and only if it contains a NAL unit whose nal_unit_type is 5. This is judged by walking the sample from its first byte as length-prefixed NAL units (the NAL length size of the configuration record): the walk stops at the end of the sample, at a length of 0, or at a length that extends beyond the sample; only NAL units seen before the walk stops are considered
+- A request is a request start together with the following samples up to the last one in front of the next request start that the movie shows. If the movie shows none of the samples between two request starts, there is no request for them
+- black does not judge whether a sample is a valid IDR access unit; that is the backend's job. If a request starts with the first sample of the track and this is not an IDR access unit, the backend's `unsupported_format / non_idr_start_not_supported` is returned
+- The memory used at one time is that of the requests being processed at that time: one request with one worker thread, and otherwise up to as many requests as there are worker threads (§4.3). The input file is read in parts, each request its own samples. An input with a long interval between IDR access units needs correspondingly more memory (§11 open issue 1)
 
 ### 4.2 Request and Response
 
-- Each request is passed as { codec: `h264`, config: the configuration record, access_units: { data: the sample bytes, pts: raw_pts_i, dts: dts_i } for each sample of the request, timescale }. No deadline is set
+- Each request is passed as { codec: `h264`, config: the configuration record, access_units: { data: the sample bytes, pts: the composition time, dts: the decode time } for each sample of the request, timescale: that of the track }. No deadline is set
 - An error returned by the backend must be returned unaltered (category, code)
 - **Order of errors**: the outcome must be the one obtained by processing the requests one after another in sample order, checking the frames of each response in the order the backend returned them (the two provisions below), and ending at the first error. This holds also when requests are processed side by side (§4.3): the error of a later request is never returned in place of the error of an earlier one
 - The response must contain exactly one frame for each access unit of the request, each source_index appearing once, and each frame must satisfy width >= 1, height >= 1, and for its Y plane stride >= width and length >= stride × height. A response that does not is `verification_failed / mismatch`
-- **width, height and full_range must be identical for all frames of the track.** If they are not, it is `unsupported_format / unsupported_format`. W and H below are this width and height
+- **width, height and full_range must be identical for all frames of all responses.** If they are not, it is `unsupported_format / unsupported_format`. W and H below are this width and height
 
 ### 4.3 Worker Threads
 
-- The requests are independent of one another (each starts at an IDR access unit and carries the configuration record), so black may process several of them at the same time on worker threads. Processing a request is: building it, passing it to the backend, checking the response (§4.2), and counting the black pixels of its pictures (the two counts of §7)
+- The requests are independent of one another (each starts at an IDR access unit and carries the configuration record), so black may process several of them at the same time on worker threads. Processing a request is: building it, passing it to the backend, checking the response (§4.2), and counting the black pixels of those of its pictures that the movie shows (the two counts of §7)
 - The number of worker threads is the parallelism the operating system reports as available to the process (1 if it cannot be read). There is no option to set it in this version
 - Each request is decoded on the one thread that processes it; the backend is asked not to use worker threads of its own for it
 - When there are fewer requests than worker threads, the remaining threads count the pictures of a request side by side
@@ -153,9 +145,10 @@ Processing must be performed in the following order, and the first failure deter
 
 ### 5.3 Segments
 
-- A **run** is a maximal sequence of consecutive black pictures in presentation order: positions [s, e) with 0 <= s < e <= N, where every picture at positions s to e − 1 is black, the picture at s − 1 (if any) is not black and the picture at e (if any) is not black
-- The run spans the ticks [t_s, t_e) (§3.2). **A run that reaches the last picture ends at t_N, that is, it includes the duration of the last picture**
-- A run is **reported as a segment** if and only if (t_e − t_s) / timescale >= D, evaluated exactly (with D = d / 10^k, (t_e − t_s) × 10^k >= d × timescale)
+- A **run** is a maximal sequence of consecutive black pictures in presentation order without a pause between them: positions [s, e) with 0 <= s < e <= N, where every picture at positions s to e − 1 is black and u_j = t_(j+1) for s <= j < e − 1. The picture at s − 1 (if any) is not black or is followed by a pause, and the same holds for e − 1 and the picture at e
+- The run spans the ticks from t_s to u_(e−1) (§3.2). **A run that reaches the last picture, or a pause, includes the time for which its last picture is shown**
+- A run is **reported as a segment** if and only if (u_(e−1) − t_s) / timescale >= D, evaluated exactly (with D = d / 10^k, (u_(e−1) − t_s) × 10^k >= d × timescale)
+- During a pause the movie shows no picture of the track. Such a time is not black in the sense of this specification, however a player fills it, and it is no part of a segment
 - Positions and ticks are the authoritative values. Seconds in the report are derived from them (§6)
 
 ### 5.4 Measured Value Reported Alongside
@@ -182,26 +175,26 @@ Processing must be performed in the following order, and the first failure deter
 ```
 
 - Definitions of the fields:
-  - `input.track_index` is the 0-based index of the selected track among all tracks (the same as frame). `input.backend_id` is the value the backend returned. `input.range` is `limited` or `full`. `input.frames` is N. `input.duration` is (t_N − t_0) / timescale
+  - `input.track_index` is the 0-based index of the selected track among all tracks (the same as frame). `input.backend_id` is the value the backend returned. `input.range` is `limited` or `full`. `input.timescale` is the unit of the ticks (§3.2). `input.frames` is N. `input.duration` is the time for which the movie shows the track, the sum of all u_j − t_j divided by timescale; probe reports it as the `duration` of the stream
   - `parameters.pixel_threshold`, `picture_ratio` and `min_duration` are the values as interpreted, written as decimal numbers without loss (the integer part without leading zeros, the fractional part without trailing zeros, at least one fractional digit). `parameters.luma_threshold` is T. `parameters.min_black_pixels` is the smallest B for which a picture is black, ceil(r × W × H)
-  - `segments` is in ascending order of start. With no segment it is an empty array (this is not an error). `start_frame` and `end_frame` are the positions s and e in presentation order (e is exclusive), `frames` is e − s. `start_pts` and `end_pts` are the ticks t_s and t_e. `start`, `end` and `duration` are t_s / timescale, t_e / timescale and (t_e − t_s) / timescale
-  - `summary.black_frames` is the sum of `frames` over the reported segments. `summary.total_black_duration` is the sum of (t_e − t_s) over the reported segments divided by timescale. `summary.black_ratio` is that sum divided by (t_N − t_0), and 0 if t_N − t_0 is 0
-- Seconds and ratios are written with exactly 6 fractional digits, rounded half away from zero from the exact rational value. A negative value has a leading `-`
+  - `segments` is in ascending order of start. With no segment it is an empty array (this is not an error). `start_frame` and `end_frame` are the positions s and e in presentation order (e is exclusive), `frames` is e − s. `start_pts` and `end_pts` are the ticks t_s and u_(e−1). `start`, `end` and `duration` are t_s / timescale, u_(e−1) / timescale and (u_(e−1) − t_s) / timescale. Two segments with a pause between them have the same position as end_frame and start_frame, but other times
+  - `summary.black_frames` is the sum of `frames` over the reported segments. `summary.total_black_duration` is the sum of the lengths of the reported segments. `summary.black_ratio` is that sum divided by the time for which the movie shows the track
+- Seconds and ratios are written with exactly 6 fractional digits, rounded half away from zero from the exact rational value
 - XML takes `black` as the root element with the attribute `verified`, and represents input / parameters / segments / summary / checks by elements and attributes carrying the same names and values as JSON (the manner of silence)
 - CSV has no header. The rows are, in this order: one `input` row, one `parameters` row, one `segment` row per segment, one `summary` row, one `check` row per check (name, expected, actual, ok) and one `verified` row. The columns of each row are the fields of the JSON object in the order of the skeleton above
 
 ## 7. Verification
 
 - Detection is performed twice by independent methods and cross-checked, and only then reported. The following are recorded as `checks` (name / expected / actual / ok):
-  - `frame_count`: expected = N (the number of samples declared by `stsz`), actual = the number of decoded pictures examined. ok is exact agreement
-  - `black_recount`: the black pixels of every picture are counted twice. The first count compares each luma value with T. The second count builds a 256-bin histogram of the luma values and sums the bins 0 to T. expected = the total of the first counts over all pictures, actual = the total of the second counts. ok requires agreement for every picture, and that every histogram sums to W × H
-  - `segments_rescan`: the segments are derived twice. The first scan walks the pictures in presentation order with a state machine and applies the duration rule of §5.3 as written. The second scan collects the positions of the black pictures, groups consecutive positions, and applies the duration rule as a comparison against the minimum number of ticks ceil(d × timescale / 10^k). expected = the number of segments of the first scan, actual = that of the second scan. ok is complete agreement of the sequences of (s, e)
-  - `segments_consistency`: the segments are in ascending order, do not overlap or touch, lie within 0 <= s < e <= N, consist only of black pictures, are bounded by non-black pictures or the ends of the track, and the sum of their lengths agrees with `summary.black_frames`. expected = `consistent`, actual = `consistent` or `inconsistent`
+  - `frame_count`: expected = the number of samples that the movie shows, each counted once, actual = the number of decoded pictures examined. ok is exact agreement
+  - `black_recount`: the black pixels of every examined picture are counted twice. The first count compares each luma value with T. The second count builds a 256-bin histogram of the luma values and sums the bins 0 to T. expected = the total of the first counts over all pictures, actual = the total of the second counts. ok requires agreement for every picture, and that every histogram sums to W × H
+  - `segments_rescan`: the segments are derived twice. The first scan walks the pictures in presentation order with a state machine and applies the duration rule of §5.3 as written. The second scan collects the positions of the black pictures, groups consecutive positions without a pause between them, and applies the duration rule as a comparison against the minimum number of ticks ceil(d × timescale / 10^k). expected = the number of segments of the first scan, actual = that of the second scan. ok is complete agreement of the sequences of (s, e)
+  - `segments_consistency`: the segments are in ascending order, do not overlap, lie within 0 <= s < e <= N, consist only of black pictures without a pause between them, are bounded by non-black pictures, pauses or the ends of the track, and the sum of their lengths agrees with `summary.black_frames`. expected = `consistent`, actual = `consistent` or `inconsistent`
 - Success is returned with `verified: true` only when every check is ok. If even one is not, no report is returned, and the failure is `verification_failed / mismatch` (a report that fails verification is not returned)
 
 ## 8. Error Classification
 
-Error codes are those of the OMVA Error Taxonomy Registry (0.3) §4. Exit codes follow §2.3.
+Error codes are those of the OMVA Error Taxonomy Registry (0.8) §4. Exit codes follow §2.3.
 
 ### 8.1 Referenced Codes and Their Occurrence Conditions
 
@@ -209,11 +202,13 @@ Error codes are those of the OMVA Error Taxonomy Registry (0.3) §4. Exit codes 
 |---|---|---|
 | io_error | file_not_found | The input path does not exist |
 | io_error | io_error | The input could not be read for another reason |
-| unsupported_format | unsupported_format | The input is not judged to be MP4/MOV (frame §3.1). The samples do not all refer to the same sample description (§3.4). width, height or full_range is not identical for all frames (§4.2) |
+| unsupported_format | unsupported_format | The input is not MP4/MOV, or the movie model refuses it with this code (frame specification §3.1). The samples do not all use the same sample entry (§3.3). width, height or full_range is not identical for all frames (§4.2) |
+| unsupported_format | external_media_data | The samples of a track lie in another file (movie-model-spec.md §3.2) |
 | unsupported_format | no_video_track | There is no video track |
-| unsupported_format | unsupported_codec | The fourcc of the sample description is not `avc1` |
-| corrupt_file | truncated / invalid_header / missing_required_box | Container parsing failures as defined in the frame specification §3 and in §3.2 to §3.4 of this document |
-| corrupt_file | no_keyframe | The selected track has 0 samples |
+| unsupported_format | unsupported_edit_list | The edit list of the selected track plays a part at another speed than 1.0 (frame specification §3.2), or repeats the media too often (§3.2) |
+| unsupported_format | no_samples | The movie shows no picture of the selected track |
+| unsupported_format | unsupported_codec | The type of the sample entry is not `avc1` |
+| corrupt_file | truncated / invalid_header / missing_required_box | What the movie model refuses with these codes, and an `avcC` that is damaged or absent (frame specification §3.1, §3.3) |
 | invalid_argument | invalid_range | p, r or D has a leading `-`, or p > 1, or r > 1 |
 | invalid_argument | track_out_of_range | `--track` exceeds the number of video tracks |
 | verification_failed | mismatch | A check of §7 is not ok, or a response of the backend does not satisfy §4.2 |
@@ -221,7 +216,7 @@ Error codes are those of the OMVA Error Taxonomy Registry (0.3) §4. Exit codes 
 
 ### 8.2 Codes Newly Defined in this Specification
 
-- None. Registry 0.3 only adds black to the components that use the codes of §8.1
+- None. Registry 0.8 only adds black to the components that use `no_samples`, `unsupported_edit_list` and `external_media_data`
 
 ## 9. Conformance Tests
 
@@ -287,3 +282,7 @@ Measured with ffmpeg 6.1.1 (`blackdetect`), the version available where this spe
 
 - 0.1-draft (2026-12-18): first version
 - 0.2-draft (2026-12-18): requests are processed on worker threads (§4.3 added; §2.5, §4.1 and §4.2 state that the report and the error returned do not depend on the number of threads, and that memory is that of up to as many requests as there are worker threads). The definition of detection, the report and the error conditions are unchanged. Measurements of §11 taken again after the backend's speed-up
+- 0.3-draft (2026-12-24): **black examines what the movie shows** (§1, §3.2). Until now it examined every sample of the track and used the edit list only for a shift. Of a file that was cut without re-encoding, it therefore also reported black pictures in front of the cut, with negative times, and `input.duration` and `black_ratio` contained them; and it read the length of an empty edit in front of the first picture wrongly, so that all times were wrong. ffmpeg `blackdetect` leaves such pictures out as well
+  - Input (§3): the file is read with the movie model. Fragmented files are read (until now `corrupt_file / no_keyframe`). Only the needed parts of the file are read, and the pictures behind the last one that is shown are not decoded (§4.1)
+  - Segments (§5.3): a run ends at a pause. `start_pts`, `end_pts` and `timescale` are in a finer unit if the timescale of the track cannot express the times (§3.2)
+  - Errors (§8): `no_samples` replaces `no_keyframe`; `unsupported_edit_list` and `external_media_data` are new
