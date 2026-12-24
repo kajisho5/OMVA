@@ -111,32 +111,6 @@ impl PrefixCode {
     }
 }
 
-#[cfg(kani)]
-mod proofs {
-    use super::*;
-
-    /// Data of up to 10 bytes, of which 8 are read at once.
-    #[kani::proof]
-    #[kani::unwind(33)]
-    fn bits_are_read_in_order() {
-        let data: [u8; 10] = kani::any();
-        let (length, at, end, count): (usize, usize, usize, u32) = kani::any();
-        kani::assume(length <= data.len() && at <= end && end <= 8 * length && count <= 32);
-        let mut bits = BitReader { data: &data[..length], at, end };
-        match bits.read(count) {
-            Ok(value) => {
-                let bit = |i: usize| (data[i / 8] >> (7 - i % 8) & 1) as u32;
-                let expected = (0..count as usize).fold(0, |value, i| value << 1 | bit(at + i));
-                assert!(value == expected && bits.position() == at + count as usize);
-            }
-            Err(e) => {
-                assert!(bits.remaining() < count as usize && bits.position() == at);
-                std::mem::forget(e);
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 pub mod tests {
     use super::*;

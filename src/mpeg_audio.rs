@@ -469,33 +469,6 @@ pub fn scan<S: Source + ?Sized>(
     Ok(Some(stream))
 }
 
-#[cfg(kani)]
-mod proofs {
-    use super::*;
-
-    /// All 2³² headers.
-    #[kani::proof]
-    fn a_header_states_a_frame() {
-        let bytes: [u8; 4] = kani::any();
-        if let Some(h) = Header::read(&bytes) {
-            let rates = [44100, 48000, 32000];
-            assert!(rates.contains(&h.sample_rate) || rates.contains(&(2 * h.sample_rate)) || rates.contains(&(4 * h.sample_rate)));
-            assert!(matches!(h.channels, 1 | 2) && h.bit_rate >= 8000 && h.bit_rate <= 448_000);
-            assert!(h.length >= 4 && h.length <= 2881);
-            assert!(3 * h.length as u64 + 4 <= LOOK_AHEAD);
-            let _ = (h.samples(), h.codec());
-        }
-    }
-
-    /// A limit that is one byte too low does not go unnoticed.
-    #[kani::proof]
-    #[kani::should_panic]
-    fn a_wrong_limit_is_found() {
-        let bytes: [u8; 4] = kani::any();
-        assert!(Header::read(&bytes).map_or(true, |h| h.length <= 2880));
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

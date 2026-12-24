@@ -5,7 +5,7 @@ import subprocess
 import sys
 import os
 
-ROOT = "/home/hatch/workspace/probe-tool"
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 JOIN = os.path.join(ROOT, "target/release/join")
 PROBE = os.path.join(ROOT, "target/release/probe")
 TD = os.path.join(ROOT, "tests/join")

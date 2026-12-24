@@ -4,3 +4,11 @@
 tests/**/out-*
 tests/**/ffmpeg-*
 tests/remux/dual-report.json
+
+# Media that tests/fixtures-regen.sh writes, and what the tests leave behind
+tests/**/*.mp4
+tests/**/*.m4a
+tests/**/*.mp3
+tests/**/*.wav
+tests/analyze/work/
+tests/join/concat-list.txt
