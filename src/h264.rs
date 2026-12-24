@@ -1665,11 +1665,12 @@ pub fn decode_last(
     deadline_ms: Option<u64>,
 ) -> R<(String, DecodedFrame)> {
     let mut frames = Frames::new(codec, config, access_units.into_iter(), timescale, deadline_ms)?;
-    while let Some(frame) = frames.decode_next(true) {
-        let frame = frame?;
+    while let Some(access_unit) = frames.access_units.next() {
+        let picture = frames.sequence.decode(&access_unit?)?;
         if frames.access_units.peek().is_none() {
-            return Ok((frames.backend_id().to_string(), frame));
+            return Ok((frames.backend_id().to_string(), frames.sequence.copy_of(picture)));
         }
+        frames.sequence.release(picture);
     }
     Err(backend_failure("the request has no last access unit"))
 }
@@ -1679,16 +1680,8 @@ pub fn decode_last(
 /// is asked for, so that the memory does not grow with their number. The first
 /// error is the last item.
 pub struct Frames<'a, I: Iterator<Item = R<AccessUnitIn>>> {
-    config: &'a Config,
     access_units: Peekable<I>,
-    deadline_ms: Option<u64>,
-    start: Instant,
-    caps: Capabilities,
-    sps_map: HashMap<u32, Sps>,
-    pps_map: HashMap<u32, Pps>,
-    refstate: dpb::RefState,
-    /// The number of the next access unit.
-    next: u32,
+    sequence: Sequence<'a>,
     has_failed: bool,
 }
 
@@ -1697,41 +1690,12 @@ impl<'a, I: Iterator<Item = R<AccessUnitIn>>> Frames<'a, I> {
         let start = Instant::now();
         let mut access_units = access_units.peekable();
         check_request(codec, config, access_units.peek().is_none(), timescale, deadline_ms)?;
-        let (sps_map, pps_map) = parameter_sets(config)?;
-        let (caps, refstate) = (capabilities(), dpb::RefState::new());
-        Ok(Frames { config, access_units, deadline_ms, start, caps, sps_map, pps_map, refstate, next: 0, has_failed: false })
+        let sequence = Sequence { start, ..Sequence::new(codec, config, timescale, deadline_ms)? };
+        Ok(Frames { access_units, sequence, has_failed: false })
     }
 
     pub fn backend_id(&self) -> &'static str {
-        self.caps.backend_id
-    }
-
-    /// Decodes the next access unit. With `last_only`, only the frame of the
-    /// last one is sure to have its planes.
-    fn decode_next(&mut self, last_only: bool) -> Option<R<DecodedFrame>> {
-        if self.has_failed {
-            return None;
-        }
-        let access_unit = self.access_units.next()?;
-        // The planes of a reference picture are copied for the frame alone.
-        let defer_copy = last_only && self.access_units.peek().is_some();
-        let frame = access_unit.and_then(|access_unit| self.decode_picture(access_unit, defer_copy));
-        self.has_failed = frame.is_err();
-        Some(frame)
-    }
-
-    fn decode_picture(&mut self, au: AccessUnitIn, defer_copy: bool) -> R<DecodedFrame> {
-        let (config, sps_map, pps_map) = (self.config, &mut self.sps_map, &mut self.pps_map);
-        let number = self.next;
-        if number == 0 {
-            check_first_picture(config, &au, sps_map, pps_map, &self.caps)?;
-        }
-        check_deadline(self.start, self.deadline_ms)?;
-        let (slice_nals, _) = slices_of(&au, number == 0, config, sps_map, pps_map)?;
-        let (frame, _) =
-            decode_picture(sps_map, pps_map, &slice_nals, &self.caps, number, au.pts, &mut self.refstate, defer_copy)?;
-        self.next += 1;
-        Ok(frame)
+        self.sequence.caps.backend_id
     }
 }
 
@@ -1739,7 +1703,91 @@ impl<I: Iterator<Item = R<AccessUnitIn>>> Iterator for Frames<'_, I> {
     type Item = R<DecodedFrame>;
 
     fn next(&mut self) -> Option<R<DecodedFrame>> {
-        self.decode_next(false)
+        if self.has_failed {
+            return None;
+        }
+        let access_unit = self.access_units.next()?;
+        let frame = access_unit.and_then(|access_unit| self.sequence.frame(&access_unit));
+        self.has_failed = frame.is_err();
+        Some(frame)
+    }
+}
+
+/// A request in the sequential form that gets each access unit by a call, so
+/// that the caller can choose it when it has seen the pictures in front
+/// (backend contract §6.3). After an error it must not be used any more.
+pub struct Sequence<'a> {
+    config: &'a Config,
+    deadline_ms: Option<u64>,
+    start: Instant,
+    caps: Capabilities,
+    sps_map: HashMap<u32, Sps>,
+    pps_map: HashMap<u32, Pps>,
+    refstate: dpb::RefState,
+    /// The number of the next access unit.
+    next: u32,
+}
+
+/// The luma samples of a picture, where the decoder has written them. The row
+/// `y` begins at `y * stride` and has `width` samples.
+pub struct Luma<'a> {
+    pub data: &'a [u8],
+    pub stride: usize,
+    pub width: u32,
+    pub height: u32,
+    pub full_range: bool,
+}
+
+impl<'a> Sequence<'a> {
+    pub fn new(codec: &str, config: &'a Config, timescale: u32, deadline_ms: Option<u64>) -> R<Self> {
+        let start = Instant::now();
+        check_request(codec, config, false, timescale, deadline_ms)?;
+        let (sps_map, pps_map) = parameter_sets(config)?;
+        let (caps, refstate) = (capabilities(), dpb::RefState::new());
+        Ok(Sequence { config, deadline_ms, start, caps, sps_map, pps_map, refstate, next: 0 })
+    }
+
+    /// The frame of the next access unit.
+    pub fn frame(&mut self, access_unit: &AccessUnitIn) -> R<DecodedFrame> {
+        let picture = self.decode(access_unit)?;
+        Ok(self.copy_of(picture))
+    }
+
+    /// Decodes the next access unit and passes the luma samples of its frame to
+    /// `look`, without a copy of them.
+    pub fn luma<T>(&mut self, access_unit: &AccessUnitIn, look: impl FnOnce(&Luma) -> T) -> R<T> {
+        let picture = self.decode(access_unit)?;
+        let (frame, crop) = (&picture.frame, &picture.crop);
+        let seen = look(&Luma {
+            data: &picture.planes()[0][crop.top * crop.src_w + crop.left..],
+            stride: crop.src_w,
+            width: frame.width,
+            height: frame.height,
+            full_range: frame.color.full_range,
+        });
+        self.release(picture);
+        Ok(seen)
+    }
+
+    fn decode(&mut self, au: &AccessUnitIn) -> R<Decoded> {
+        let (config, sps_map, pps_map) = (self.config, &mut self.sps_map, &mut self.pps_map);
+        let number = self.next;
+        if number == 0 {
+            check_first_picture(config, au, sps_map, pps_map, &self.caps)?;
+        }
+        check_deadline(self.start, self.deadline_ms)?;
+        let (slice_nals, _) = slices_of(au, number == 0, config, sps_map, pps_map)?;
+        let picture = decode_picture(sps_map, pps_map, &slice_nals, &self.caps, number, au.pts, &mut self.refstate)?;
+        self.next += 1;
+        Ok(picture)
+    }
+
+    fn copy_of(&mut self, picture: Decoded) -> DecodedFrame {
+        picture.into_frame(&mut self.refstate)
+    }
+
+    fn release(&mut self, picture: Decoded) {
+        picture.release(&mut self.refstate);
     }
 }
 
@@ -2043,8 +2091,8 @@ fn run_job(ctx: &RangeCtx, job: Job) -> Done {
             // The boundary was checked when the access unit was reached;
             // this is the check at the actual start of its decoding.
             let result = ctx.check_boundary().and_then(|_| {
-                decode_picture(&params.0, &params.1, &slice_nals, ctx.caps, au_index, pts, &mut state, false)
-                    .map(|(frame, _)| frame)
+                decode_picture(&params.0, &params.1, &slice_nals, ctx.caps, au_index, pts, &mut state)
+                    .map(|picture| picture.into_frame(&mut state))
             });
             Done::Decoded { slot, result, state }
         }
@@ -2200,8 +2248,8 @@ fn decode_access_unit<'a>(
     }
 
     let Some(side) = side.as_mut() else {
-        let (frame, _) = decode_picture(sps_map, pps_map, &slice_nals, ctx.caps, au_index as u32, au.pts, refstate, false)?;
-        frames[slot] = Some(frame);
+        let picture = decode_picture(sps_map, pps_map, &slice_nals, ctx.caps, au_index as u32, au.pts, refstate)?;
+        frames[slot] = Some(picture.into_frame(refstate));
         return Ok(());
     };
 
@@ -2222,12 +2270,17 @@ fn decode_access_unit<'a>(
         refstate.restore(before);
     }
 
-    let (frame, late) = decode_picture(sps_map, pps_map, &slice_nals, ctx.caps, au_index as u32, au.pts, refstate, true)?;
-    frames[slot] = Some(frame);
-    match late {
-        Some(late) => side.send(Job::Copy { slot, late }),
-        // A picture that was not stored has its planes already.
-        None => Ok(()),
+    // The frame gets its planes from a stored picture on a helper.
+    let picture = decode_picture(sps_map, pps_map, &slice_nals, ctx.caps, au_index as u32, au.pts, refstate)?;
+    match picture {
+        Decoded { frame, crop, samples: SamplesOf::Stored(pic) } => {
+            frames[slot] = Some(frame);
+            side.send(Job::Copy { slot, late: LateCopy { pic, crop } })
+        }
+        loose => {
+            frames[slot] = Some(loose.into_frame(refstate));
+            Ok(())
+        }
     }
 }
 
@@ -2399,10 +2452,8 @@ fn decode_chunks(
 
 /// Decode the picture of one access unit and update the reference state.
 ///
-/// With `defer_copy`, the frame of a picture that is stored as a reference
-/// comes back with empty planes and the second value says what to fill
-/// them from; the stored picture does not change any more, so the copy
-/// can be made at any later time.
+/// The samples stay where they are. The caller copies the display area, looks
+/// at it, or does without it.
 fn decode_picture(
     sps_map: &HashMap<u32, Sps>,
     pps_map: &HashMap<u32, Pps>,
@@ -2411,8 +2462,7 @@ fn decode_picture(
     au_index: u32,
     pts: i64,
     refstate: &mut dpb::RefState,
-    defer_copy: bool,
-) -> R<(DecodedFrame, Option<LateCopy>)> {
+) -> R<Decoded> {
     // Resolve the SPS/PPS of the first slice to size the picture.
     let first_rbsp = rbsp_of_nal(slice_nals[0])?;
     let first_pps_id = {
@@ -2619,18 +2669,10 @@ fn decode_picture(
     );
 
     // Store the deblocked picture as a reference when it is one, then
-    // apply reference picture marking (8.2.5). The frame gets a copy of the
-    // display area; with `defer_copy`, the caller makes that of a stored
-    // picture later. A stored picture keeps its planes until nothing refers
-    // to it any more; a picture that is not stored hands them back at once.
-    let mut late = None;
-    let (planes, stored) = if first_sh.nal_ref_idc != 0 {
-        let planes = if defer_copy {
-            [Plane { data: Vec::new(), stride: 0 }, Plane { data: Vec::new(), stride: 0 }, Plane { data: Vec::new(), stride: 0 }]
-        } else {
-            crop.copy_planes(&pic.luma, &pic.cb, &pic.cr)
-        };
-        let stored = Arc::new(dpb::RefPic {
+    // apply reference picture marking (8.2.5). A stored picture does not
+    // change any more, and keeps its planes until nothing refers to it.
+    let samples = if first_sh.nal_ref_idc != 0 {
+        SamplesOf::Stored(Arc::new(dpb::RefPic {
             id: au_index as i32,
             poc: dpb::RefState::stored_poc(&pic_start, &first_sh),
             luma_w: pic.luma_w,
@@ -2639,16 +2681,10 @@ fn decode_picture(
             cb: pic.cb,
             cr: pic.cr,
             mbs: pic.mbs,
-        });
-        if defer_copy {
-            late = Some(LateCopy { pic: stored.clone(), crop });
-        }
-        (planes, Some(stored))
+        }))
     } else {
         refstate.give_mbs(pic.mbs);
-        let planes = crop.copy_planes(&pic.luma, &pic.cb, &pic.cr);
-        refstate.give_planes([pic.luma, pic.cb, pic.cr]);
-        (planes, None)
+        SamplesOf::Loose([pic.luma, pic.cb, pic.cr])
     };
     let frame = DecodedFrame {
         source_index: au_index,
@@ -2656,7 +2692,7 @@ fn decode_picture(
         random_access: first_sh.is_idr,
         width: disp_w,
         height: disp_h,
-        planes,
+        planes: no_planes(),
         color: ColorInfo {
             colour_primaries: dec.sps.colour_primaries,
             transfer_characteristics: dec.sps.transfer_characteristics,
@@ -2664,9 +2700,58 @@ fn decode_picture(
             full_range: dec.sps.full_range,
         },
     };
+    let stored = match &samples {
+        SamplesOf::Stored(pic) => Some(pic.clone()),
+        SamplesOf::Loose(_) => None,
+    };
     refstate.end_picture(&dec.sps, &first_sh, &pic_start, stored)?;
 
-    Ok((frame, late))
+    Ok(Decoded { frame, crop, samples })
+}
+
+/// A decoded picture whose samples lie where the decoder has written them.
+struct Decoded {
+    /// Its frame, with empty planes.
+    frame: DecodedFrame,
+    /// The display area.
+    crop: CropRect,
+    samples: SamplesOf,
+}
+
+enum SamplesOf {
+    /// A stored reference picture.
+    Stored(Arc<dpb::RefPic>),
+    /// The planes of any other picture.
+    Loose([Vec<u8>; 3]),
+}
+
+fn no_planes() -> [Plane; 3] {
+    [(); 3].map(|_| Plane { data: Vec::new(), stride: 0 })
+}
+
+impl Decoded {
+    fn planes(&self) -> [&[u8]; 3] {
+        match &self.samples {
+            SamplesOf::Stored(pic) => [&pic.luma, &pic.cb, &pic.cr],
+            SamplesOf::Loose([luma, cb, cr]) => [luma, cb, cr],
+        }
+    }
+
+    /// The frame with a copy of the display area.
+    fn into_frame(self, refstate: &mut dpb::RefState) -> DecodedFrame {
+        let [luma, cb, cr] = self.planes();
+        let planes = self.crop.copy_planes(luma, cb, cr);
+        DecodedFrame { planes, ..self.release(refstate) }
+    }
+
+    /// Hands the planes back if no other picture can refer to this one. Returns
+    /// the frame without planes.
+    fn release(self, refstate: &mut dpb::RefState) -> DecodedFrame {
+        if let SamplesOf::Loose(planes) = self.samples {
+            refstate.give_planes(planes);
+        }
+        self.frame
+    }
 }
 
 /// The display area of a stored reference picture, still to be copied

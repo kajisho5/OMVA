@@ -99,8 +99,8 @@ fn to_json(path: &str, r: &Report) -> String {
         s.push_str("  ],\n");
     }
     s.push_str(&format!(
-        "  \"summary\": {{ \"segment_count\": {}, \"black_frames\": {}, \"total_black_duration\": {}, \"black_ratio\": {} }},\n",
-        r.segments.len(), r.black_frames(), r.secs(r.black_ticks()), r.black_ratio()
+        "  \"summary\": {{ \"segment_count\": {}, \"black_frames\": {}, \"total_black_duration\": {}, \"black_ratio\": {}, \"examined_frames\": {} }},\n",
+        r.segments.len(), r.black_frames(), r.secs(r.black_ticks()), r.black_ratio(), r.examined
     ));
     s.push_str("  \"verified\": true,\n");
     s.push_str("  \"checks\": [\n");
@@ -143,8 +143,8 @@ fn to_xml(path: &str, r: &Report) -> String {
         s.push_str("  </segments>\n");
     }
     s.push_str(&format!(
-        "  <summary segment_count=\"{}\" black_frames=\"{}\" total_black_duration=\"{}\" black_ratio=\"{}\"/>\n",
-        r.segments.len(), r.black_frames(), r.secs(r.black_ticks()), r.black_ratio()
+        "  <summary segment_count=\"{}\" black_frames=\"{}\" total_black_duration=\"{}\" black_ratio=\"{}\" examined_frames=\"{}\"/>\n",
+        r.segments.len(), r.black_frames(), r.secs(r.black_ticks()), r.black_ratio(), r.examined
     ));
     s.push_str("  <checks>\n");
     for c in &r.checks {
@@ -173,8 +173,8 @@ fn to_csv(path: &str, r: &Report) -> String {
         lines.push(format!("segment,{}", r.segment_values(seg).join(",")));
     }
     lines.push(format!(
-        "summary,{},{},{},{}",
-        r.segments.len(), r.black_frames(), r.secs(r.black_ticks()), r.black_ratio()
+        "summary,{},{},{},{},{}",
+        r.segments.len(), r.black_frames(), r.secs(r.black_ticks()), r.black_ratio(), r.examined
     ));
     for c in &r.checks {
         lines.push(format!(
@@ -240,6 +240,7 @@ mod tests {
             full_range: false,
             timescale: 10,
             frames: 2,
+            examined: 2,
             shown_ticks: 2,
             luma_threshold: 37,
             min_black_pixels: 251,
@@ -292,7 +293,7 @@ mod tests {
             "  \"segments\": [\n",
             "    { \"start_frame\": 0, \"end_frame\": 2, \"frames\": 2, \"start_pts\": 0, \"end_pts\": 2, \"start\": 0.000000, \"end\": 0.200000, \"duration\": 0.200000, \"min_black_ratio\": 1.000000 }\n",
             "  ],\n",
-            "  \"summary\": { \"segment_count\": 1, \"black_frames\": 2, \"total_black_duration\": 0.200000, \"black_ratio\": 1.000000 },\n",
+            "  \"summary\": { \"segment_count\": 1, \"black_frames\": 2, \"total_black_duration\": 0.200000, \"black_ratio\": 1.000000, \"examined_frames\": 2 },\n",
             "  \"verified\": true,\n",
             "  \"checks\": [\n",
             "    { \"name\": \"frame_count\", \"expected\": \"2\", \"actual\": \"2\", \"ok\": true },\n",
@@ -310,7 +311,7 @@ mod tests {
             "  <segments>\n",
             "    <segment start_frame=\"0\" end_frame=\"2\" frames=\"2\" start_pts=\"0\" end_pts=\"2\" start=\"0.000000\" end=\"0.200000\" duration=\"0.200000\" min_black_ratio=\"1.000000\"/>\n",
             "  </segments>\n",
-            "  <summary segment_count=\"1\" black_frames=\"2\" total_black_duration=\"0.200000\" black_ratio=\"1.000000\"/>\n",
+            "  <summary segment_count=\"1\" black_frames=\"2\" total_black_duration=\"0.200000\" black_ratio=\"1.000000\" examined_frames=\"2\"/>\n",
             "  <checks>\n",
             "    <check name=\"frame_count\" expected=\"2\" actual=\"2\" ok=\"true\"/>\n",
             "    <check name=\"black_recount\" expected=\"512\" actual=\"512\" ok=\"true\"/>\n",
@@ -323,7 +324,7 @@ mod tests {
             "input,clip.mp4,0,h264,omva-cpu-h264,16,16,limited,10,2,0.200000\n",
             "parameters,0.1,37,0.98,251,0.1\n",
             "segment,0,2,2,0,2,0.000000,0.200000,0.200000,1.000000\n",
-            "summary,1,2,0.200000,1.000000\n",
+            "summary,1,2,0.200000,1.000000,2\n",
             "check,frame_count,2,2,true\n",
             "check,black_recount,512,512,true\n",
             "check,segments_rescan,1,1,true\n",

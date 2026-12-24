@@ -29,6 +29,7 @@ JAPANESE = {
     "encoders": "エンコーダ",
     "filters": "フィルタ",
     "1 min of 1080p": "1080p の動画1分",
+    "1 min of 1080p, parts of 2 s or more": "1080p の動画1分、2秒以上の区間",
     "5 min of MP3 without an index": "索引のない MP3 5分",
     "30 s out of 1 min of 1080p": "1080p の動画1分から30秒",
     "8 min out of 10 min of uncompressed sound": "非圧縮の音声10分から8分",

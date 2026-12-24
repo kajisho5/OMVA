@@ -3,13 +3,16 @@
 //! Contract: docs/black-spec.md. Section numbers in comments refer to it. The
 //! `black` component is a command line around [`detect`].
 
+use std::collections::BTreeSet;
+use std::iter::Peekable;
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::decimal::{fixed6, Dec};
-use crate::h264::{self, DecodedFrame};
+use crate::h264::{self, Luma};
 use crate::input::Input;
-use crate::movie::{Iter, Movie, Shown, Timeline};
+use crate::movie::{Iter, Movie, Sample, Shown, Timeline};
 use crate::{picture, unsupported, PErr, R};
 
 fn invalid_range(message: &str) -> PErr {
@@ -60,44 +63,116 @@ impl Params {
 
 // ---------- what the movie shows (§3.2) ----------
 
-/// The pictures that the movie shows of a track.
+/// The pictures that the movie shows of a track. Times are in ticks.
 struct Presentation<'a> {
     line: Timeline<'a>,
+    /// How many there are. A picture that is shown twice counts twice.
+    count: usize,
     /// Whether the movie shows a sample, by its number in decoding order.
     shown: Vec<bool>,
-    /// N, the number of pictures.
-    count: usize,
-    /// The timescale of the track, if all times are whole numbers of its units.
-    whole: Option<u32>,
+    /// How many ticks a second has: the timescale of the track if all times are
+    /// whole numbers of its units.
+    timescale: i128,
+    is_whole: bool,
+    /// `None` if there are too many (§4.4).
+    list: Option<List>,
 }
 
-impl Presentation<'_> {
-    fn new(movie: &Movie, index: usize) -> R<Presentation<'_>> {
+impl<'a> Presentation<'a> {
+    fn new(movie: &'a Movie, index: usize) -> R<Presentation<'a>> {
         let line = picture::timeline(movie, index)?;
         line.check_repeats()?;
         let (clock, track) = (line.clock(), &movie.tracks[index]);
-        let (mut shown, mut count, mut is_whole) = (vec![false; track.samples.count()], 0, true);
-        for picture in line.shown() {
-            shown[picture.sample] = true;
+        let (mut count, mut is_whole) = (0, true);
+        let mut shown = vec![false; track.samples.count()];
+        for Shown { sample, start, end } in line.shown() {
             count += 1;
-            is_whole = is_whole && [picture.start, picture.end].iter().all(|&t| clock.is_whole(t, track.timescale));
+            is_whole &= [start, end].iter().all(|&t| clock.is_whole(t, track.timescale));
+            shown[sample] = true;
         }
         if count == 0 {
             return Err(picture::nothing_shown());
         }
-        Ok(Presentation { line, shown, count, whole: is_whole.then_some(track.timescale) })
+        let timescale = if is_whole { track.timescale as i128 } else { clock.rate };
+        let mut presentation = Presentation { line, count, shown, timescale, is_whole, list: None };
+        if count <= 2 * track.samples.count() + REPEATED {
+            presentation.list = List::of(presentation.pictures());
+        }
+        Ok(presentation)
     }
 
-    /// How many ticks a second has.
-    fn timescale(&self) -> i128 {
-        self.whole.map_or(self.line.clock().rate, |timescale| timescale as i128)
-    }
-
-    /// The pictures in presentation order, with their times in ticks.
+    /// The pictures in presentation order.
     fn pictures(&self) -> impl Iterator<Item = Shown> + '_ {
         let clock = self.line.clock();
-        let tick = move |time| self.whole.map_or(time, |timescale| clock.units(time, timescale));
-        self.line.shown().map(move |s| Shown { start: tick(s.start), end: tick(s.end), ..s })
+        let tick = move |time| if self.is_whole { clock.units(time, self.timescale as u32) } else { time };
+        self.line.shown().map(move |Shown { sample, start, end }| Shown { sample, start: tick(start), end: tick(end) })
+    }
+}
+
+/// How many pictures a movie may show beyond twice the number of samples until
+/// black does without a `List`. Its size depends on that of the file then.
+const REPEATED: usize = 1 << 16;
+
+/// The pictures in presentation order, in a form in which the neighbours of a
+/// picture can be found.
+struct List {
+    /// The sample of each picture, by its position, and when it appears.
+    samples: Vec<u32>,
+    starts: Vec<i64>,
+    /// The stretches without a pause: the position behind the last picture of
+    /// each, and when this picture disappears.
+    stretches: Vec<(usize, i64)>,
+    /// The positions in the order of their samples.
+    by_sample: Vec<u32>,
+}
+
+impl List {
+    /// `None` if a number is too large.
+    fn of(pictures: impl Iterator<Item = Shown>) -> Option<List> {
+        let (mut samples, mut starts, mut stretches) = (Vec::new(), Vec::new(), Vec::<(usize, i64)>::new());
+        for Shown { sample, start, end } in pictures {
+            let (start, end) = (i64::try_from(start).ok()?, i64::try_from(end).ok()?);
+            samples.push(u32::try_from(sample).ok()?);
+            starts.push(start);
+            match stretches.last_mut().filter(|(_, until)| *until == start) {
+                Some(stretch) => *stretch = (samples.len(), end),
+                None => stretches.push((samples.len(), end)),
+            }
+        }
+        let mut by_sample: Vec<u32> = (0..u32::try_from(samples.len()).ok()?).collect();
+        by_sample.sort_by_key(|&position| samples[position as usize]);
+        Some(List { samples, starts, stretches, by_sample })
+    }
+
+    /// The stretch in which a position lies: its positions, and when it ends.
+    fn stretch(&self, position: usize) -> (Range<usize>, i64) {
+        let at = self.stretches.partition_point(|&(behind, _)| behind <= position);
+        let begin = if at == 0 { 0 } else { self.stretches[at - 1].0 };
+        (begin..self.stretches[at].0, self.stretches[at].1)
+    }
+
+    /// When the picture at a position disappears.
+    fn end(&self, position: usize) -> i64 {
+        let (stretch, end) = self.stretch(position);
+        if position + 1 < stretch.end { self.starts[position + 1] } else { end }
+    }
+
+    /// The positions at which the movie shows a sample, in ascending order.
+    fn positions(&self, sample: usize) -> impl Iterator<Item = usize> + '_ {
+        let sample_at = |&position: &u32| self.samples[position as usize] as usize;
+        let begin = self.by_sample.partition_point(|position| sample_at(position) < sample);
+        self.by_sample[begin..].iter().take_while(move |position| sample_at(position) == sample).map(|&p| p as usize)
+    }
+
+    /// Whether the picture at a position cannot be part of a segment, whatever
+    /// it shows (§4.4): the pictures at the positions `others` are not black, and
+    /// between the nearest ones of them there is less time than D.
+    fn is_settled(&self, position: usize, others: &BTreeSet<usize>, d: &Dec, timescale: i128) -> bool {
+        let (stretch, end) = self.stretch(position);
+        // The picture behind one that is not black appears when that disappears.
+        let begin = others.range(stretch.start..=position).next_back().map_or(stretch.start, |&other| other + 1);
+        let until = others.range(position..stretch.end).next().map_or(end, |&other| self.starts[other]);
+        begin > position || !lasts(until as i128 - self.starts[begin] as i128, d, timescale)
     }
 }
 
@@ -105,6 +180,7 @@ impl Presentation<'_> {
 
 /// Consecutive samples that are decoded together: `count` of them from the
 /// sample `first` on, which is the next one of `samples`.
+#[derive(Clone)]
 struct Request<'a> {
     first: usize,
     count: usize,
@@ -150,6 +226,82 @@ impl<'a> Iterator for Requests<'a> {
     }
 }
 
+// ---------- groups of requests (§4.3) ----------
+
+/// The most requests in a group. Without a limit, a long black part would be
+/// examined by a single thread if D is long.
+const GROUP: usize = 8;
+
+/// Consecutive requests that one thread processes.
+struct Group<'a> {
+    begin: Arc<Beginning<'a>>,
+    rest: Vec<Request<'a>>,
+    /// The beginning of the next group.
+    next: Option<Arc<Beginning<'a>>>,
+}
+
+/// The first request of a group. Its first picture is decoded once, by the
+/// thread that needs it first: that of the group or that of the group in front.
+struct Beginning<'a> {
+    request: Request<'a>,
+    begun: Mutex<Option<R<Begun<'a>>>>,
+}
+
+/// What the first picture of a request shows, and the decoder that goes on
+/// behind it until somebody takes it.
+struct Begun<'a> {
+    first: Seen,
+    decoder: Option<h264::Sequence<'a>>,
+}
+
+/// Finds the groups one after the other.
+struct Groups<'a> {
+    presentation: &'a Presentation<'a>,
+    min_dur: Dec,
+    requests: Peekable<Requests<'a>>,
+    next: Option<R<Arc<Beginning<'a>>>>,
+}
+
+impl<'a> Groups<'a> {
+    fn beginning(request: R<Request<'a>>) -> R<Arc<Beginning<'a>>> {
+        request.map(|request| Arc::new(Beginning { request, begun: Mutex::new(None) }))
+    }
+
+    /// Whether everything between the first pictures of two requests is settled
+    /// if neither of them is black. `other` stands behind `begin`.
+    fn is_near(presentation: &Presentation, min_dur: &Dec, begin: &Request, other: &Request) -> bool {
+        let Some(list) = &presentation.list else { return false };
+        let position = |request: &Request| list.positions(request.first).next();
+        let (Some(from), Some(to)) = (position(begin), position(other)) else { return false };
+        let between = list.starts[to] as i128 - list.end(from) as i128;
+        let in_front = from < to && to < list.stretch(from).0.end;
+        in_front && !lasts(between, min_dur, presentation.timescale)
+    }
+}
+
+impl<'a> Iterator for Groups<'a> {
+    type Item = R<Group<'a>>;
+
+    fn next(&mut self) -> Option<R<Group<'a>>> {
+        let begin = match self.next.take().or_else(|| self.requests.next().map(Self::beginning))? {
+            Ok(begin) => begin,
+            Err(e) => return Some(Err(e)),
+        };
+        let mut rest = Vec::new();
+        let near = |r: &R<Request>| {
+            r.as_ref().is_ok_and(|r| Self::is_near(self.presentation, &self.min_dur, &begin.request, r))
+        };
+        while rest.len() < GROUP {
+            let Some(Ok(request)) = self.requests.next_if(near) else { break };
+            rest.push(request);
+        }
+        // The last one that is near begins the next group.
+        self.next = rest.pop().map(Ok).or_else(|| self.requests.next()).map(Self::beginning);
+        let next = self.next.as_ref().and_then(|next| next.as_ref().ok()).cloned();
+        Some(Ok(Group { begin, rest, next }))
+    }
+}
+
 // ---------- black pixels and pictures (§5.1) ----------
 
 /// The luma threshold T (§5.1).
@@ -172,57 +324,22 @@ fn is_black_picture(black_pixels: u64, r: &Dec, pixels: u128) -> bool {
     (black_pixels as u128) * r.pow() >= r.num() * pixels
 }
 
-/// First count: each luma value of the display region is compared with T.
-fn count_direct(y: &[u8], stride: usize, w: usize, h: usize, t: u32) -> u64 {
-    if t >= 255 {
-        return (w as u64) * (h as u64); // every 8-bit value is <= T
-    }
-    let t = t as u8;
+/// How often `is_counted` holds in the display region.
+fn count(luma: &Luma, is_counted: impl Fn(u8) -> bool) -> u64 {
+    let (width, rows) = (luma.width as usize, luma.data.chunks(luma.stride).take(luma.height as usize));
     // In parts whose count fits in a byte, which a processor adds up quickly.
-    let part = |part: &[u8]| part.iter().fold(0u8, |n, &v| n.wrapping_add((v <= t) as u8)) as u64;
-    (0..h).flat_map(|row| y[row * stride..row * stride + w].chunks(255)).map(part).sum()
+    let part = |part: &[u8]| part.iter().fold(0u8, |n, &v| n.wrapping_add(is_counted(v) as u8)) as u64;
+    rows.flat_map(|row| row[..width].chunks(255)).map(part).sum()
 }
 
-/// Second count: a 256-bin histogram, then the sum of the bins 0 to T.
-/// Returns (that sum, the sum of all bins).
-///
-/// The histogram is gathered in four partial tables, one for each of four
-/// neighbouring samples, so that equal neighbours do not wait for one
-/// another's bin; the tables are added up before they can overflow.
-fn count_histogram(y: &[u8], stride: usize, w: usize, h: usize, t: u32) -> (u64, u64) {
-    let mut hist = [0u64; 256];
-    let mut part = [[0u32; 256]; 4];
-    let mut pending = 0u64; // samples in the partial tables
-    for row in 0..h {
-        if pending + (w as u64) > u32::MAX as u64 {
-            fold_partial_tables(&mut hist, &mut part);
-            pending = 0;
-        }
-        pending += w as u64;
-        let line = &y[row * stride..row * stride + w];
-        let mut fours = line.chunks_exact(4);
-        for q in &mut fours {
-            part[0][q[0] as usize] += 1;
-            part[1][q[1] as usize] += 1;
-            part[2][q[2] as usize] += 1;
-            part[3][q[3] as usize] += 1;
-        }
-        for &v in fours.remainder() {
-            part[0][v as usize] += 1;
-        }
-    }
-    fold_partial_tables(&mut hist, &mut part);
-    let upto = (t as usize).min(255);
-    (hist[..=upto].iter().sum(), hist.iter().sum())
+/// First count: the pixels whose luma value is T or less.
+fn count_black(luma: &Luma, t: u32) -> u64 {
+    count(luma, |v| v as u32 <= t)
 }
 
-fn fold_partial_tables(hist: &mut [u64; 256], part: &mut [[u32; 256]; 4]) {
-    for table in part.iter_mut() {
-        for (bin, n) in hist.iter_mut().zip(table.iter_mut()) {
-            *bin += *n as u64;
-            *n = 0;
-        }
-    }
+/// Second count: all pixels without the brighter ones.
+fn count_others(luma: &Luma, t: u32) -> u64 {
+    luma.width as u64 * luma.height as u64 - count(luma, |v| v as u32 > t)
 }
 
 // ---------- worker threads (§4.3) ----------
@@ -275,38 +392,12 @@ where
 /// (width, height, full_range) of a decoded picture.
 type Format = (u32, u32, bool);
 
-/// What the pictures of a track are examined with.
-struct Examiner<'a> {
-    movie: &'a Movie,
-    timescale: u32,
-    config: &'a h264::Config,
-    /// Whether the movie shows a sample.
-    shown: &'a [bool],
-    pixel: Dec,
-}
-
-/// What processing a request gave.
-struct Outcome {
-    /// The number of its first sample.
-    first: usize,
-    /// The format of its first picture. The caller compares it with that of the
-    /// first picture of the track.
-    format: Option<Format>,
-    /// What was counted, or the first error.
-    result: R<Counted>,
-}
-
-/// The black pixels of the pictures that the movie shows, counted twice (§7).
-struct Counted {
-    /// The first count for each sample of the request. 0 if the movie does not
-    /// show it.
-    black_pixels: Vec<u64>,
-    /// How many pictures were counted, and the total of the second counts.
-    pictures: usize,
-    histograms: u64,
-    /// Whether both counts of each picture agree and its histogram has all
-    /// pixels.
-    is_right: bool,
+/// What a decoded picture shows: its format, and, if it was examined, its black
+/// pixels, counted twice (§7).
+#[derive(Clone, Copy)]
+struct Seen {
+    format: Format,
+    counts: Option<(u64, u64)>,
 }
 
 /// Notes the format of the first picture, and refuses another one behind it.
@@ -317,60 +408,172 @@ fn same_format(first: &mut Option<Format>, this: Format) -> R<()> {
     }
 }
 
-impl Examiner<'_> {
-    /// Decodes a request, one picture after the other, and counts on up to
-    /// `workers` threads. Each of them decodes the next picture when it is done
-    /// with the one before, so that as many pictures are held as there are
-    /// threads.
-    fn examine(&self, request: Request, workers: usize) -> Outcome {
-        let mut format = None;
-        let result = self.count(&request, workers, &mut format);
-        Outcome { first: request.first, format, result }
+/// What the pictures of a track are examined with.
+struct Examiner<'a> {
+    movie: &'a Movie,
+    timescale: u32,
+    config: &'a h264::Config,
+    presentation: &'a Presentation<'a>,
+    params: Params,
+}
+
+/// What processing a group gave.
+struct Outcome {
+    /// The format of its first picture. The caller compares it with that of the
+    /// first picture of the track.
+    format: Option<Format>,
+    /// The examined samples with their counts, or the first error.
+    result: R<Vec<(usize, (u64, u64))>>,
+}
+
+impl<'a> Examiner<'a> {
+    fn decoder(&self) -> R<h264::Sequence<'a>> {
+        h264::Sequence::new("h264", self.config, self.timescale, None)
     }
 
-    fn count(&self, request: &Request, workers: usize, format: &mut Option<Format>) -> R<Counted> {
-        let samples = request.samples.clone().take(request.count);
-        let units = samples.map(|sample| picture::access_unit(self.movie, &sample));
-        let frames = h264::Frames::new("h264", self.config, units, self.timescale, None)?;
-        let look = |(number, frame): (usize, R<DecodedFrame>)| {
-            let frame = frame?;
-            if number >= request.count || frame.source_index as usize != number {
-                return Err(mismatch("backend returned an unexpected source index"));
+    /// Decodes the next picture of a request, and counts its black pixels if it
+    /// is to be examined.
+    fn decode(&self, decoder: &mut h264::Sequence, sample: &Sample, is_examined: bool) -> R<Seen> {
+        decoder.luma(&picture::access_unit(self.movie, sample)?, |luma| {
+            let (w, h) = (luma.width as usize, luma.height as usize);
+            // The last row may end behind its last pixel.
+            let need = h.checked_sub(1).and_then(|rows| luma.stride.checked_mul(rows)?.checked_add(w));
+            if w == 0 || luma.stride < w || need.is_none_or(|need| luma.data.len() < need) {
+                return Err(mismatch("backend returned a luma plane smaller than the picture"));
             }
-            self.count_picture(request.first + number, &frame)
-        };
-        let mut counted = Counted { black_pixels: Vec::new(), pictures: 0, histograms: 0, is_right: true };
-        for picture in run_side_by_side(frames.enumerate(), workers, look, R::is_err) {
-            let (this, counts) = picture?;
-            same_format(format, this)?;
-            let (direct, histogram, is_right) = counts.unwrap_or((0, 0, true));
-            counted.black_pixels.push(direct);
-            counted.pictures += counts.is_some() as usize;
-            counted.histograms += histogram;
-            counted.is_right &= is_right;
-        }
-        match counted.black_pixels.len() == request.count {
-            true => Ok(counted),
-            false => Err(mismatch("backend did not return one frame per access unit")),
+            let threshold = luma_threshold(&self.params.pixel, luma.full_range);
+            let counts = is_examined.then(|| (count_black(luma, threshold), count_others(luma, threshold)));
+            Ok(Seen { format: (luma.width, luma.height, luma.full_range), counts })
+        })?
+    }
+
+    /// Decodes the first picture of a request, and examines it if the movie
+    /// shows it.
+    fn start(&self, request: &Request) -> R<(Seen, h264::Sequence<'a>)> {
+        let first = request.samples.clone().next().ok_or_else(|| mismatch("a request without a sample"))?;
+        let mut decoder = self.decoder()?;
+        Ok((self.decode(&mut decoder, &first, self.presentation.shown[request.first])?, decoder))
+    }
+
+    /// The first picture of a group, and the decoder behind it for the one who
+    /// asks for it first with `take`.
+    fn begin(&self, beginning: &Beginning<'a>, take: bool) -> R<(Seen, Option<h264::Sequence<'a>>)> {
+        // The value is complete or missing, also if another thread has panicked.
+        let mut begun = beginning.begun.lock().unwrap_or_else(PoisonError::into_inner);
+        let start = || self.start(&beginning.request).map(|(first, d)| Begun { first, decoder: Some(d) });
+        match begun.get_or_insert_with(start) {
+            Ok(begun) => Ok((begun.first, if take { begun.decoder.take() } else { None })),
+            Err(e) => Err(e.clone()),
         }
     }
 
-    /// The format of a frame, and, if the movie shows it, both counts and whether
-    /// they are right.
-    fn count_picture(&self, sample: usize, frame: &DecodedFrame) -> R<(Format, Option<(u64, u64, bool)>)> {
-        let (w, h, y) = (frame.width as usize, frame.height as usize, &frame.planes[0]);
-        let stride = y.stride as usize;
-        let fits = w > 0 && h > 0 && stride >= w && stride.checked_mul(h).is_some_and(|need| y.data.len() >= need);
-        if !fits {
-            return Err(mismatch("backend returned a luma plane smaller than the picture"));
+    /// Examines the pictures of a group on which the report can depend (§4.4).
+    fn examine(&self, group: &Group<'a>) -> Outcome {
+        let mut look = Look { examiner: self, format: None, examined: Vec::new(), others: BTreeSet::new() };
+        let result = look.group(group);
+        Outcome { format: look.format, result: result.map(|()| look.examined) }
+    }
+}
+
+/// What is known while a group is processed. It depends on the file and the
+/// parameters alone, and not on what other threads have found (§2.5).
+struct Look<'a, 'b> {
+    examiner: &'b Examiner<'a>,
+    format: Option<Format>,
+    /// The examined samples of the group with their counts.
+    examined: Vec<(usize, (u64, u64))>,
+    /// The positions of pictures that are not black.
+    others: BTreeSet<usize>,
+}
+
+impl<'a> Look<'a, '_> {
+    /// Takes over what a decoded picture shows.
+    fn note(&mut self, sample: usize, seen: Seen) -> R<()> {
+        same_format(&mut self.format, seen.format)?;
+        let pixels = seen.format.0 as u128 * seen.format.1 as u128;
+        if seen.counts.is_some_and(|counts| !is_black_picture(counts.0, &self.examiner.params.ratio, pixels)) {
+            self.others.extend(self.examiner.presentation.list.iter().flat_map(|list| list.positions(sample)));
         }
-        let counts = self.shown[sample].then(|| {
-            let threshold = luma_threshold(&self.pixel, frame.color.full_range);
-            let direct = count_direct(&y.data, stride, w, h, threshold);
-            let (histogram, total) = count_histogram(&y.data, stride, w, h, threshold);
-            (direct, histogram, direct == histogram && total == w as u64 * h as u64)
-        });
-        Ok(((frame.width, frame.height, frame.color.full_range), counts))
+        Ok(())
+    }
+
+    /// The same for a picture of the group.
+    fn record(&mut self, sample: usize, seen: Seen) -> R<()> {
+        self.note(sample, seen)?;
+        self.examined.extend(seen.counts.map(|counts| (sample, counts)));
+        Ok(())
+    }
+
+    /// Whether a segment could contain the picture of a sample that has not been
+    /// examined.
+    fn is_open(&self, sample: usize) -> bool {
+        let Examiner { presentation, params, .. } = self.examiner;
+        let is_settled = |list: &List| {
+            let mut positions = list.positions(sample);
+            positions.all(|p| list.is_settled(p, &self.others, &params.min_dur, presentation.timescale))
+        };
+        presentation.shown[sample] && !presentation.list.as_ref().is_some_and(is_settled)
+    }
+
+    fn last_open(&self, samples: Range<usize>) -> Option<usize> {
+        samples.rev().find(|&sample| self.is_open(sample))
+    }
+
+    fn group(&mut self, group: &Group<'a>) -> R<()> {
+        let requests: Vec<&Request> = std::iter::once(&group.begin.request).chain(&group.rest).collect();
+        let (first, mut decoder) = self.examiner.begin(&group.begin, true)?;
+        self.record(requests[0].first, first)?;
+        let last = requests[requests.len() - 1];
+        if self.last_open(requests[0].first + 1..last.first + last.count).is_none() {
+            return Ok(());
+        }
+        if let Some(next) = group.next.as_ref().filter(|next| self.is_open(next.request.first)) {
+            // An error is reported by the group to which the picture belongs.
+            let first = self.examiner.begin(next, false).map(|(first, _)| first);
+            if let Some(first) = first.ok().filter(|first| self.format == Some(first.format)) {
+                self.note(next.request.first, first)?;
+            }
+        }
+        for (number, request) in requests.iter().enumerate() {
+            let this = decoder.take();
+            let samples = request.first + this.is_some() as usize..request.first + request.count;
+            if self.last_open(samples.clone()).is_none() {
+                continue;
+            }
+            // The first picture of the next request can settle this one. An
+            // error in it comes behind those of this request.
+            let mut ahead = Ok(());
+            if let Some(next) = requests.get(number + 1).filter(|next| self.is_open(next.first)) {
+                let begun = self.examiner.start(next);
+                ahead = begun.and_then(|(first, behind)| {
+                    decoder = Some(behind);
+                    self.record(next.first, first)
+                });
+            }
+            self.request(request, samples, this)?;
+            ahead?;
+        }
+        Ok(())
+    }
+
+    /// Goes through the samples of a request, up to the last one that is open.
+    /// With a decoder, the first picture of the request has been decoded by it.
+    fn request(&mut self, request: &Request, samples: Range<usize>, decoder: Option<h264::Sequence<'a>>) -> R<()> {
+        let Examiner { movie, config, .. } = self.examiner;
+        let mut last = self.last_open(samples.clone());
+        let mut decoder = decoder.map_or_else(|| self.examiner.decoder(), Ok)?;
+        for (sample, place) in (request.first..).zip(request.samples.clone()).skip(samples.start - request.first) {
+            let Some(until) = last.filter(|&last| sample <= last) else { break };
+            let is_open = self.is_open(sample);
+            // What no other picture refers to can be left out (backend contract §7.7).
+            let is_needed = || Ok(picture::content(movie, &place, config.nal_length_size)?.is_needed);
+            if is_open || sample == request.first || is_needed()? {
+                let seen = self.examiner.decode(&mut decoder, &place, is_open)?;
+                self.record(sample, seen)?;
+            }
+            last = self.last_open(sample + 1..until + 1);
+        }
+        Ok(())
     }
 }
 
@@ -378,6 +581,7 @@ impl Examiner<'_> {
 
 /// A picture in presentation order.
 struct Position {
+    /// Whether it was examined and is black.
     is_black: bool,
     /// Its black pixels.
     count: u64,
@@ -392,16 +596,17 @@ impl Position {
     }
 }
 
+/// Whether a time of `ticks` lasts for D seconds or longer (§5.3).
+fn lasts(ticks: i128, d: &Dec, timescale: i128) -> bool {
+    // Seconds, and fractions of a second in units of 1 / (timescale * 10^k).
+    (ticks / timescale, ticks % timescale * d.pow() as i128) >= (d.a as i128, d.b as i128 * timescale)
+}
+
 /// First scan (§5.3 as written): goes through the pictures and keeps the run of
 /// black ones that has not ended yet. A run is a segment if it lasts for D
 /// seconds or longer.
 fn scan_runs(pictures: impl Iterator<Item = Position>, d: &Dec, timescale: i128) -> Vec<Segment> {
-    // Seconds, and fractions of a second in units of 1 / (timescale * 10^k).
-    let shortest = (d.a as i128, d.b as i128 * timescale);
-    let is_long = |run: &Segment| {
-        let span = run.end_tick - run.start_tick;
-        (span / timescale, span % timescale * d.pow() as i128) >= shortest
-    };
+    let is_long = |run: &Segment| lasts(run.end_tick - run.start_tick, d, timescale);
     let mut segments = Vec::new();
     let mut run: Option<Segment> = None;
     for (j, p) in pictures.enumerate() {
@@ -494,6 +699,8 @@ pub struct Report {
     pub full_range: bool,
     pub timescale: i128,
     pub frames: usize,
+    /// How many pictures were examined, each counted once (§4.4).
+    pub examined: usize,
     /// For how long the movie shows the track.
     pub shown_ticks: i128,
     pub luma_threshold: u32,
@@ -526,6 +733,31 @@ impl Report {
     }
 }
 
+/// How many of the samples that the movie shows were not examined although the
+/// report depends on them (§7). `is_black` states what is known of a sample. A
+/// run of pictures that are black or unknown must not be long enough for a
+/// segment if one of them is unknown.
+fn missing_samples<I: Iterator<Item = Shown>>(
+    pictures: impl Fn() -> I,
+    is_black: impl Fn(usize) -> Option<bool>,
+    d: &Dec,
+    timescale: i128,
+) -> usize {
+    let possible = pictures().map(|Shown { sample, start, end }| {
+        Position { is_black: is_black(sample).unwrap_or(true), count: 0, start, end }
+    });
+    let runs = rescan_runs(possible, d, timescale);
+    let mut ahead = runs.iter().peekable();
+    let mut missing = BTreeSet::new();
+    for (position, Shown { sample, .. }) in pictures().enumerate() {
+        ahead.next_if(|(_, end)| *end <= position);
+        if ahead.peek().is_some_and(|(start, _)| *start <= position) && is_black(sample).is_none() {
+            missing.insert(sample);
+        }
+    }
+    missing.len()
+}
+
 // ---------- detection on a file (§2.4) ----------
 
 /// Finds the black segments of a video track: step 2 and steps 4 to 9 of §2.4,
@@ -547,11 +779,10 @@ fn detect_with_workers(input: Input, params: &Params, workers: usize) -> R<Repor
     }
     let config = picture::configuration(&movie, track, 0)?;
 
-    // The requests are processed side by side (§4.3). If there are fewer of them
-    // than threads, the others take part in the counting.
+    // The groups of requests are processed side by side (§4.3).
     let shown = &presentation.shown;
     let end = shown.iter().rposition(|&is_shown| is_shown).map_or(0, |last| last + 1);
-    let mut requests = Requests {
+    let requests = Requests {
         movie: &movie,
         nal_length_size: config.nal_length_size,
         shown,
@@ -559,41 +790,58 @@ fn detect_with_workers(input: Input, params: &Params, workers: usize) -> R<Repor
         next: 0,
         begun: None,
     };
-    let first: Vec<R<Request>> = requests.by_ref().take(workers.max(1)).collect();
-    let workers_each = workers / first.len().max(1);
-    let examiner = Examiner { movie: &movie, timescale: track.timescale, config: &config, shown, pixel: params.pixel };
-    let process = |request: R<Request>| match request {
-        Ok(request) => examiner.examine(request, workers_each),
-        Err(e) => Outcome { first: 0, format: None, result: Err(e) },
+    let groups =
+        Groups { presentation: &presentation, min_dur: params.min_dur, requests: requests.peekable(), next: None };
+    let examiner = Examiner {
+        movie: &movie,
+        timescale: track.timescale,
+        config: &config,
+        presentation: &presentation,
+        params: *params,
     };
-    let outcomes = run_side_by_side(first.into_iter().chain(requests), workers, process, |o| o.result.is_err());
+    let outcomes = run_side_by_side(
+        groups,
+        workers,
+        |group| match group {
+            Ok(group) => examiner.examine(&group),
+            Err(e) => Outcome { format: None, result: Err(e) },
+        },
+        |outcome| outcome.result.is_err(),
+    );
 
     // The outcomes are taken in decoding order, so that the first error is the
     // one that a serial run would meet.
     let mut format = None;
-    let mut black_pixels = vec![0; shown.len()]; // by sample
-    let (mut examined, mut histograms, mut counts_agree) = (0, 0, true);
-    for Outcome { first, format: this, result } in outcomes {
+    // By sample: the first count, if the picture was examined.
+    let mut black_pixels: Vec<Option<u32>> = vec![None; shown.len()];
+    let (mut examined, mut totals, mut counts_agree) = (0, (0, 0), true);
+    for Outcome { format: this, result } in outcomes {
         if let Some(this) = this {
             same_format(&mut format, this)?;
         }
-        let counted = result?;
-        black_pixels[first..first + counted.black_pixels.len()].copy_from_slice(&counted.black_pixels);
-        examined += counted.pictures;
-        histograms += counted.histograms;
-        counts_agree &= counted.is_right;
+        for (sample, (first, second)) in result? {
+            let count = u32::try_from(first).map_err(|_| mismatch("a picture with more than 2^32 pixels"))?;
+            black_pixels[sample] = Some(count);
+            examined += 1;
+            totals = (totals.0 + first, totals.1 + second);
+            counts_agree &= first == second;
+        }
     }
     let (width, height, full_range) = format.ok_or_else(|| mismatch("no picture was decoded"))?;
     let pixels = width as u128 * height as u128;
 
     // Detection (§5): black pictures in presentation order, then segments.
+    let count = |sample: usize| black_pixels[sample].map(u64::from);
+    let is_black = |sample| count(sample).map(|count| is_black_picture(count, &params.ratio, pixels));
     let pictures = || {
-        presentation.pictures().map(|Shown { sample, start, end }| {
-            let count = black_pixels[sample];
-            Position { is_black: is_black_picture(count, &params.ratio, pixels), count, start, end }
+        presentation.pictures().map(|Shown { sample, start, end }| Position {
+            is_black: is_black(sample).unwrap_or(false),
+            count: count(sample).unwrap_or(0),
+            start,
+            end,
         })
     };
-    let timescale = presentation.timescale();
+    let timescale = presentation.timescale;
     let mut report = Report {
         params: *params,
         track_index,
@@ -603,6 +851,7 @@ fn detect_with_workers(input: Input, params: &Params, workers: usize) -> R<Repor
         full_range,
         timescale,
         frames: presentation.count,
+        examined,
         shown_ticks: pictures().map(|p| p.end - p.start).sum(),
         luma_threshold: luma_threshold(&params.pixel, full_range),
         min_black_pixels: min_black_pixels(&params.ratio, pixels),
@@ -612,16 +861,12 @@ fn detect_with_workers(input: Input, params: &Params, workers: usize) -> R<Repor
 
     // Verification (§7).
     let expected = shown.iter().filter(|&&is_shown| is_shown).count();
+    let accounted = expected - missing_samples(|| presentation.pictures(), is_black, &params.min_dur, timescale);
     let rerun = rescan_runs(pictures(), &params.min_dur, timescale);
     let consistent = segments_consistent(&report.segments, pictures(), report.black_frames());
     report.checks = vec![
-        Check { name: "frame_count", expected: expected.to_string(), actual: examined.to_string(), ok: examined == expected },
-        Check {
-            name: "black_recount",
-            expected: black_pixels.iter().sum::<u64>().to_string(),
-            actual: histograms.to_string(),
-            ok: counts_agree,
-        },
+        Check { name: "frame_count", expected: expected.to_string(), actual: accounted.to_string(), ok: accounted == expected },
+        Check { name: "black_recount", expected: totals.0.to_string(), actual: totals.1.to_string(), ok: counts_agree },
         Check {
             name: "segments_rescan",
             expected: report.segments.len().to_string(),
@@ -820,6 +1065,11 @@ mod tests {
 
     /// A P picture in which every macroblock is skipped.
     fn p_skip(mbw: usize, mbh: usize, frame_num: u32) -> Vec<u8> {
+        p_skip_of(mbw, mbh, frame_num, 2)
+    }
+
+    /// The same with this nal_ref_idc. With 0, no other picture refers to it.
+    fn p_skip_of(mbw: usize, mbh: usize, frame_num: u32, ref_idc: u8) -> Vec<u8> {
         let mut b = Bits::new();
         b.ue(0); // first_mb_in_slice
         b.ue(5); // slice_type: P
@@ -827,11 +1077,13 @@ mod tests {
         b.u(4, frame_num % 16);
         b.u(1, 0); // num_ref_idx_active_override_flag
         b.u(1, 0); // ref_pic_list_modification_flag_l0
-        b.u(1, 0); // adaptive_ref_pic_marking_mode_flag
+        if ref_idc > 0 {
+            b.u(1, 0); // adaptive_ref_pic_marking_mode_flag
+        }
         b.se(0); // slice_qp_delta
         b.ue(1); // disable_deblocking_filter_idc
         b.ue((mbw * mbh) as u32); // mb_skip_run
-        sample(nal(2, 1, b.rbsp()))
+        sample(nal(ref_idc, 1, b.rbsp()))
     }
 
     // ---------- helpers ----------
@@ -989,39 +1241,194 @@ mod tests {
         assert!(!is_black_picture(255, &dec("1"), 256));
     }
 
+    /// The first and the second count.
+    fn counts(data: &[u8], stride: usize, width: usize, height: usize, t: u32) -> (u64, u64) {
+        let luma = Luma { data, stride, width: width as u32, height: height as u32, full_range: false };
+        (count_black(&luma, t), count_others(&luma, t))
+    }
+
     #[test]
     fn the_two_counts_agree_and_ignore_what_lies_beyond_the_width() {
         // 4 wide, 2 high, stride 6: the last 2 columns are not part of the picture.
         let y = [10, 37, 38, 200, 0, 0,
                  37, 37, 255, 16, 0, 0];
-        assert_eq!(count_direct(&y, 6, 4, 2, 37), 5);
-        assert_eq!(count_histogram(&y, 6, 4, 2, 37), (5, 8));
-        assert_eq!(count_direct(&y, 6, 4, 2, 255), 8);
-        assert_eq!(count_histogram(&y, 6, 4, 2, 255), (8, 8));
+        assert_eq!(counts(&y, 6, 4, 2, 37), (5, 5));
+        assert_eq!(counts(&y, 6, 4, 2, 255), (8, 8));
+        // The rest of the last row may be missing.
+        assert_eq!(counts(&y[..10], 6, 4, 2, 37), (5, 5));
     }
 
     #[test]
     fn the_two_counts_agree_with_a_sample_by_sample_count() {
-        // Values from a fixed linear congruential sequence; widths around
-        // the multiples of 4 the histogram walks in, and every kind of T.
-        let mut state = 12345u32;
-        let mut next = || {
-            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
-            (state >> 24) as u8
-        };
-        for &(w, h, stride) in &[(1usize, 1usize, 1usize), (3, 2, 3), (4, 3, 9), (5, 4, 5), (6, 1, 8), (7, 5, 7), (64, 9, 70), (67, 3, 67)] {
-            let y: Vec<u8> = (0..stride * h).map(|_| next()).collect();
-            for &t in &[0u32, 1, 16, 37, 127, 128, 254, 255] {
-                let mut expected = 0u64;
-                for row in 0..h {
-                    for col in 0..w {
-                        if (y[row * stride + col] as u32) <= t { expected += 1; }
-                    }
-                }
-                assert_eq!(count_direct(&y, stride, w, h, t), expected, "direct {}x{} T={}", w, h, t);
-                assert_eq!(count_histogram(&y, stride, w, h, t), (expected, (w * h) as u64), "histogram {}x{} T={}", w, h, t);
+        // Widths around the 255 pixels that are counted together, and every kind of T.
+        let mut next = numbers(12345);
+        let sizes = [(1usize, 1usize, 1usize), (3, 2, 3), (4, 3, 9), (7, 5, 7), (64, 9, 70), (254, 2, 254), (255, 2, 256),
+                     (256, 3, 256), (511, 2, 600)];
+        for (w, h, stride) in sizes {
+            let y: Vec<u8> = (0..stride * h).map(|_| next(256) as u8).collect();
+            for t in [0u32, 1, 16, 37, 127, 128, 254, 255] {
+                let is_black = |&(at, &v): &(usize, &u8)| at % stride < w && v as u32 <= t;
+                let expected = y.iter().enumerate().filter(is_black).count() as u64;
+                assert_eq!(counts(&y, stride, w, h, t), (expected, expected), "{w}x{h} T={t}");
             }
         }
+        // All pixels alike: a part must not count more than fits in a byte.
+        assert_eq!(counts(&[0; 1024], 512, 512, 2, 0), (1024, 1024));
+    }
+
+    /// Numbers below the one that is asked for, from a fixed sequence.
+    fn numbers(seed: u32) -> impl FnMut(u32) -> u32 {
+        let mut state = seed;
+        move |below| {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            (state >> 16) % below
+        }
+    }
+
+    // ---------- which pictures are examined ----------
+
+    #[test]
+    fn a_picture_is_settled_if_no_segment_can_contain_it() {
+        let mut next = numbers(7);
+        let mut seen = [0; 2];
+        for _ in 0..4000 {
+            // Pictures of different lengths, with pauses between some of them.
+            let count = 1 + next(12) as usize;
+            let mut time = 0;
+            let mut pictures = Vec::new();
+            for sample in 0..count {
+                let start = time;
+                time += next(4) as i128;
+                pictures.push(Shown { sample, start, end: time });
+                time += if next(6) == 0 { 1 + next(3) as i128 } else { 0 };
+            }
+            let line = List::of(pictures.iter().copied()).expect("a list");
+            // What is known of each: nothing, black, not black.
+            let known: Vec<u32> = (0..count).map(|_| next(3)).collect();
+            let others: BTreeSet<usize> = (0..count).filter(|&position| known[position] == 2).collect();
+            let d = dec(["0", "0.1", "0.3", "0.55", "1"][next(5) as usize]);
+
+            // The segments if everything is black that is not known to be otherwise.
+            let possible = pictures.iter().map(|&Shown { sample, start, end }| {
+                Position { is_black: known[sample] != 2, count: 0, start, end }
+            });
+            let possible = scan_runs(possible, &d, 10);
+            for position in 0..count {
+                let is_possible = possible.iter().any(|s| (s.start..s.end).contains(&position));
+                assert_eq!(line.is_settled(position, &others, &d, 10), !is_possible, "{position} {known:?} {:?}", line.starts);
+                seen[is_possible as usize] += 1;
+            }
+            // The check of the finished result counts those that are unknown.
+            let is_black = |sample: usize| [None, Some(true), Some(false)][known[sample] as usize];
+            let missing = (0..count).filter(|&p| known[p] == 0 && !line.is_settled(p, &others, &d, 10)).count();
+            assert_eq!(missing_samples(|| pictures.iter().copied(), is_black, &d, 10), missing, "{known:?} {:?}", line.starts);
+        }
+        assert!(seen.iter().all(|&n| n > 5000), "{seen:?}");
+    }
+
+    #[test]
+    fn only_the_pictures_that_matter_are_examined() {
+        // 20 requests of 5 bright pictures each, 0.5 s long.
+        let bright = clip_of_runs(&[(BRIGHT, 5); 20]);
+        let examined = |clip: &TestTrack, min_dur| report_of(clip, &[("min_dur", min_dur)]).examined;
+        assert_eq!(examined(&bright, "0"), 100);
+        // Between two key frames there are 0.4 s. A second picture settles the rest.
+        assert_eq!(examined(&bright, "0.400001"), 20);
+        assert_eq!(examined(&bright, "0.4"), 40);
+        // Every fourth key frame: 1.9 s lie between them, and 2.4 s would lie
+        // between every fifth. The last key frame is examined in any case.
+        assert_eq!(examined(&bright, "2"), 6);
+        assert_eq!(examined(&bright, "1.9"), 8);
+        // Every eighth, however long D is.
+        assert_eq!(examined(&bright, "20"), 4);
+
+        // A black part from 3.0 to 5.0 s is examined as a whole, with the 5
+        // pictures in front of it and the key frames at 0, 2, 5, 6, 8 and 9.5 s.
+        let mut runs = [(BRIGHT, 5); 20];
+        runs[6..10].fill((BLACK, 5));
+        let r = report_of(&clip_of_runs(&runs), &[]);
+        assert_eq!((spans(&r), r.frames), (vec![(30, 50)], 100));
+        assert_eq!((r.examined, r.checks[0].expected.as_str()), (31, "100"));
+        // Three of the four requests: too short, and still nothing is missing.
+        runs[6] = (BRIGHT, 5);
+        let r = report_of(&clip_of_runs(&runs), &[]);
+        assert_eq!((spans(&r), r.checks[0].actual.as_str()), (vec![], "100"));
+    }
+
+    #[test]
+    fn a_movie_that_repeats_its_pictures_too_often_is_examined_as_a_whole() {
+        // 0.5 s of black in the middle of 2 s, again and again.
+        let clip = clip_of_runs(&[(BRIGHT, 5), (BRIGHT, 3), (BLACK, 5), (BRIGHT, 5), (BRIGHT, 2)]);
+        for (times, examined) in [(REPEATED / 20 + 2, 12), (REPEATED / 20 + 3, 20)] {
+            let r = report_of(&TestTrack { edits: vec![edit(20, 0); times], ..clip.clone() }, &[("min_dur", "0.5")]);
+            assert_eq!((r.frames, r.examined, r.segments.len()), (20 * times, examined, times));
+            assert_eq!(spans(&r)[times - 1], (20 * times - 12, 20 * times - 7));
+        }
+    }
+
+    #[test]
+    fn pictures_that_nothing_refers_to_are_left_out() {
+        // One key frame, then in turn a picture that nothing refers to and one
+        // that the others need.
+        let units = |damaged: Option<usize>| {
+            let unit = |k: u32| match k {
+                _ if damaged == Some(k as usize) => vec![0; 9],
+                0 => idr(1, 1, 0, &flat(BRIGHT)),
+                _ => p_skip_of(1, 1, k.div_ceil(2), if k % 2 == 1 { 0 } else { 2 }),
+            };
+            progressive(&[clip(sps(1, 1, false, None), (0..15).map(unit).collect())])
+        };
+        let run = |damaged, min_dur| detect_in(&units(damaged), &[("min_dur", min_dur)], 2).map(|r| (r.examined, r.frames));
+        assert_eq!(run(None, "0").ok(), Some((15, 15)));
+        // Whatever stands less than 1 s in front of the end is settled.
+        assert_eq!(run(None, "1").ok(), Some((6, 15)));
+        // A damaged picture is an error if it is decoded, and in no other case.
+        let code = |damaged, min_dur| run(Some(damaged), min_dur).err().map(|e| e.code);
+        assert_eq!(code(3, "0").as_deref(), Some("invalid_bitstream"));
+        assert_eq!(code(4, "1").as_deref(), Some("invalid_bitstream"));
+        assert_eq!([code(13, "1"), code(14, "1")], [None, None]);
+    }
+
+    #[test]
+    fn the_segments_are_those_of_a_complete_examination() {
+        let mut next = numbers(99);
+        let mut skipped = 0;
+        for round in 0..150 {
+            let runs: Vec<(u8, usize)> =
+                (0..1 + next(9)).map(|_| (if next(2) == 0 { BLACK } else { BRIGHT }, 1 + next(6) as usize)).collect();
+            let colours: Vec<u8> = runs.iter().flat_map(|&(v, count)| vec![v; count]).collect();
+            let total = colours.len();
+            let mut clip = clip_of_runs(&runs);
+            // The whole, a part of it, or parts with a pause and in another order.
+            let from = next(total as u32) as i32;
+            let length = 1 + next(total as u32 - from as u32);
+            clip.edits = match round % 3 {
+                0 => vec![edit(total as u32, 0)],
+                1 => vec![edit(length, from)],
+                _ => vec![edit(length, from), edit(2, -1), edit(from as u32 + 1, 0)],
+            };
+            // When which picture is shown, in tenths of a second.
+            let mut shown = Vec::new();
+            let mut time = 0;
+            for &(length, media, _) in &clip.edits {
+                for k in 0..length as i32 / 4800 {
+                    if media >= 0 {
+                        shown.push((colours[(media + k) as usize] == BLACK, time, time + 1));
+                    }
+                    time += 1;
+                }
+            }
+            let data = progressive(&[clip]);
+            for d in ["0", "0.3", "0.35", "0.8", "2"] {
+                let with = |workers| detect_in(&data, &[("min_dur", d)], workers).expect("a report");
+                let report = with(1);
+                assert_eq!(report.timescale, 10);
+                assert_eq!(spans(&report), segments(&shown, d, 10), "{runs:?} {d}");
+                assert!([2, 3, 8].iter().all(|&workers| with(workers) == report), "{runs:?} {d}");
+                skipped += (report.checks[0].expected != report.examined.to_string()) as usize;
+            }
+        }
+        assert!(skipped > 200, "{skipped}");
     }
 
     // ---------- worker threads ----------
@@ -1275,6 +1682,7 @@ mod tests {
         assert_eq!((r.frames, r.shown_ticks, r.black_ratio()), (7, 7, "0.571429".to_string()));
         // 4 of the 7 pictures have 256 black pixels.
         assert_eq!((r.checks[0].expected.as_str(), r.checks[1].expected.as_str()), ("7", "1024"));
+        assert_eq!(r.examined, 7);
 
         // What the movie never shows is not decoded, except in front of a
         // picture that it shows. Samples 5 and 10 begin requests.
@@ -1376,7 +1784,7 @@ mod tests {
     #[test]
     fn the_first_error_in_sample_order_is_returned_for_any_number_of_worker_threads() {
         fn error(data: &[u8], workers: usize) -> (String, String, String) {
-            match detect_in(data, &[], workers) {
+            match detect_in(data, &[("min_dur", "0")], workers) {
                 Ok(_) => panic!("expected an error, got a report"),
                 Err(e) => (e.category, e.code, e.message),
             }
@@ -1402,6 +1810,31 @@ mod tests {
                 assert_eq!(error(&both, workers), first, "workers {}", workers);
             }
         }
+
+        // The first picture of a request is examined before the rest of the one
+        // in front of it. Its error comes behind the errors of that one.
+        let (bright, skipped) = (|id: u32| idr(2, 1, id, &[BRIGHT; 512]), |k: u32| p_skip(2, 1, k));
+        let requests = |third: Vec<u8>, fifth: Vec<u8>| {
+            file(vec![bright(0), skipped(1), third, skipped(3), fifth, skipped(1), bright(2), skipped(1)])
+        };
+        let short = idr(1, 1, 1, &flat(BRIGHT));
+        for (min_dur, workers) in [("0", 1), ("0", 4), ("0.4", 1), ("0.4", 4)] {
+            let error = |data: Vec<u8>| detect_in(&data, &[("min_dur", min_dur)], workers).err().map(|e| (e.code, e.message));
+            let damaged = error(requests(vec![0; 9], bright(1)));
+            let begins_damaged = error(requests(skipped(2), short.clone()));
+            assert!(begins_damaged.is_some() && damaged != begins_damaged, "{min_dur}");
+            // With 0.4 s, the pictures 1 to 3 are settled by those around them,
+            // and the damage is not met. If the second one of these is damaged,
+            // it settles nothing.
+            assert_eq!(damaged.is_some(), min_dur == "0", "{min_dur}");
+            let both = error(requests(vec![0; 9], short.clone())).map(|e| e.1);
+            assert_eq!(both.as_deref(), Some("zero-length NAL unit"), "{min_dur} {workers}");
+        }
+        // The same within a group. It has two requests, and the black picture
+        // that begins the next one leaves both of them open.
+        let samples = vec![bright(0), skipped(1), vec![0; 9], skipped(3), short, skipped(1), good(2), skipped(1)];
+        let error = detect_in(&file(samples), &[("min_dur", "0.6")], 1).err().map(|e| e.message);
+        assert_eq!(error.as_deref(), Some("zero-length NAL unit"));
     }
 
     // ---------- errors ----------
