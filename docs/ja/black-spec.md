@@ -85,7 +85,7 @@ black [--format <形式>] [--track <n>] [--pixel-threshold <p>] [--picture-ratio
 ### 3.2 ピクチャとその時刻
 
 - **調べるもの**: 選択したトラックのピクチャのうち、ムービーが表示するもの。時刻は、表示される時刻とする（movie-model-spec.md §4）。表示されないピクチャは、ほかのピクチャが参照するためにデコードが必要な場合でも、調べない。何度か表示されるピクチャは、そのたびに数える
-- **表示順**: ピクチャに、現れる順に番号を付ける。N はその数である。位置 j（0 <= j < N）のピクチャは、t_j に現れ、u_j まで表示される。u_j = t_(j+1) である。ただし、2つの間に、ムービーがこのトラックの何も表示しない時間（**休止**）がある場合を除く
+- **表示順**: ピクチャに、現れる順に番号を付ける。N はその数である。位置 j（0 <= j < N）のピクチャは、t_j に現れ、u_j まで表示される。u_j = t_(j+1) である。ただし、2つの間に、ムービーがこのトラックの何も表示しない時間（**休止**）がある場合を除く。長さのない最後のピクチャ（movie-model-spec.md §4.1）も調べる。このピクチャでは u_j = t_j である
 - **ティック**: t_j と u_j は 1/timescale 秒単位で数える。全ての t_j と u_j がトラックのタイムスケール単位の整数になる場合、timescale はトラックのタイムスケールである。そうでない場合は、movie-model-spec.md §4.3 の n である。編集リストが、タイムスケールの2つの単位の間にあたる時刻で、トラックを遅らせたり切ったりしている場合に、そうなる
 - 編集リストがメディアを繰り返す回数が多すぎる場合は拒否する（movie-model-spec.md §4.4）
 - 以上は全て整数演算である
@@ -178,7 +178,7 @@ black [--format <形式>] [--track <n>] [--pixel-threshold <p>] [--picture-ratio
   - `input.track_index` は、選択したトラックの、全トラックの中での 0 始まりの番号（frame と同じ）。`input.backend_id` はバックエンドが返した値。`input.range` は `limited` または `full`。`input.timescale` はティックの単位（§3.2）。`input.frames` は N。`input.duration` は、ムービーがこのトラックを表示する時間、すなわち全ての u_j − t_j の合計を timescale で割ったもの。probe が、ストリームの `duration` として報告する値である
   - `parameters.pixel_threshold`、`picture_ratio`、`min_duration` は解釈後の値であり、欠落のない10進数で書く（整数部は先頭の 0 なし、小数部は末尾の 0 なし、小数部は最低1桁）。`parameters.luma_threshold` は T。`parameters.min_black_pixels` はピクチャが黒くなる最小の B、すなわち ceil(r × W × H)
   - `segments` は開始の昇順。区間が無ければ空の配列とする（エラーにはしない）。`start_frame` と `end_frame` は表示順の位置 s と e（e は含まない）、`frames` は e − s。`start_pts` と `end_pts` はティック t_s と u_(e−1)。`start`、`end`、`duration` は t_s / timescale、u_(e−1) / timescale、(u_(e−1) − t_s) / timescale。間に休止がある2つの区間では、前の end_frame と後の start_frame は同じ位置になるが、時刻は異なる
-  - `summary.black_frames` は、報告した区間の `frames` の合計。`summary.total_black_duration` は、報告した区間の長さの合計。`summary.black_ratio` は、その合計を、ムービーがこのトラックを表示する時間で割ったもの
+  - `summary.black_frames` は、報告した区間の `frames` の合計。`summary.total_black_duration` は、報告した区間の長さの合計。`summary.black_ratio` は、その合計を、ムービーがこのトラックを表示する時間で割ったもの。この時間が 0 なら、値も 0 とする。ムービーが、長さのない最後のピクチャだけを表示する場合である
 - 秒と割合は、厳密な有理数の値から、四捨五入で、小数点以下ちょうど 6 桁で書く
 - XML は `black` をルート要素とし、属性 `verified` を持つ。input / parameters / segments / summary / checks を、JSON と同じ名前と値の要素と属性で表す（silence の流儀）
 - CSV はヘッダーを持たない。行は次の順: `input` 行1つ、`parameters` 行1つ、区間ごとの `segment` 行、`summary` 行1つ、検証項目ごとの `check` 行（name、expected、actual、ok）、`verified` 行1つ。各行の列は、上の骨格の順に並べた JSON オブジェクトのフィールドである

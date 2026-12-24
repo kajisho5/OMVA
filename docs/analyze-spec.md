@@ -76,7 +76,7 @@ If any of the following applies, the implementation must treat it as a usage err
 
 - **Key frames** are the sync samples of the track, as the file states them (movie-model-spec.md §3.3 and §3.4): the samples that `stss` names, all samples if there is no `stss`, and in movie fragments the samples whose flags say so
 - **Times** are the times at which the movie begins to show these pictures (movie-model-spec.md §4), in seconds on the timeline of the movie. The composition offsets, the edit list and the start time of a recording that does not begin at 0 are taken into account. These are the times of probe, cut and frame: `frame --time <time>` returns this very picture, and `cut --start <time>` begins with it
-- A key frame that the movie does not show has no time in the list, for example one in front of the point at which the file was cut without re-encoding. A key frame that it shows more than once has one for each time
+- A key frame that the movie does not show has no time in the list, for example one in front of the point at which the file was cut without re-encoding. A key frame that it shows more than once has one for each time. A last picture without a duration is shown (movie-model-spec.md §4.1)
 - The times are in ascending order. They are expressed to 6 decimal places, rounded half away from zero from the exact fraction
 - Whether a decoder can start at a key frame without the pictures in front of it is not examined. In files with open GOPs it cannot show all pictures behind it (frame contract specification §4.4)
 

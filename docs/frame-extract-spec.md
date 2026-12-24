@@ -124,6 +124,7 @@ If processing fails partway through, the output of that run must not appear at t
 
 - Which samples the movie shows, and from when to when, follows from the movie model (movie-model-spec.md §4): from the decode times and composition offsets of the samples, from the edit list, and from the start time of a recording that does not begin at 0. All times are those of the movie, as probe, cut and analyze state them, and exact fractions
 - A picture is shown until the next one in presentation order appears, and at the latest until its piece ends. A sample can be shown several times or not at all: an edit list can repeat parts of the media, leave them out, or pause
+- A last picture without a duration, which appears when the media ends, belongs to what the movie shows (movie-model-spec.md §4.1). It disappears, by the times of the file, when it appears
 
 ### 4.3 Selection Rule
 
@@ -211,9 +212,9 @@ On success, a report with the following fields is returned to standard output. T
 | width | Integer (1 or greater) | Always | The width of the PNG (the display dimension of the frame) |
 | height | Integer (1 or greater) | Always | The height of the PNG |
 | output_size | Integer (0 or greater) | Always | The byte size of the written-out PNG file |
-| end_time | Number (greater than 0) | Always | The time at which the selected picture disappears (§4.2). Notation is given in §8.1 |
+| end_time | Number (0 or greater) | Always | The time at which the selected picture disappears (§4.2). Notation is given in §8.1 |
 
-- The three times say whether the PNG is what the movie shows at the requested time. It is if actual_time ≤ requested_time < end_time. Otherwise the movie shows nothing of this track at that time, and rule 2 or 3 of §4.3 has chosen the picture. Always outputting all three is the contract for "not silently shifting"
+- The three times say whether the PNG is what the movie shows at the requested time. It is if actual_time ≤ requested_time < end_time. Otherwise the movie shows nothing of this track at that time, and rule 2 or 3 of §4.3 has chosen the picture. For a last picture without a duration, end_time equals actual_time. Always outputting all three is the contract for "not silently shifting"
 
 ### 8.1 Representation per Format and Numeric Notation
 
