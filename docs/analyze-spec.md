@@ -3,9 +3,9 @@
 | Item | Content |
 |---|---|
 | Document name | OMVA analyze Contract Specification |
-| Version | 0.3-draft (2026-12-23) |
+| Version | 0.4-draft (2026-12-24) |
 | Status | **Draft, unpublished**. The first implementation specification for "material map," a cross-cutting component that does not belong to any tier of overall design v0.3 §4 |
-| Reference implementation | analyze v1 of kajisho5/OMVA (Rust, zero external crates). The description in this specification is based on the design decisions at the time of drafting and the actual behavior of each referenced component specification (probe 0.3 / decode 0.4 / silence 0.2 / loudness 0.5) |
+| Reference implementation | analyze v1 of kajisho5/OMVA (Rust, zero external crates). The description in this specification is based on the design decisions at the time of drafting and the actual behavior of each referenced component specification (probe 0.4 / decode 0.5 / silence 0.2 / loudness 0.5) |
 | Primary standards and referenced specifications | ISO/IEC 14496-12 (ISO BMFF; structure of stss / stts / chpl), probe contract specification (definition of basic information), silence component specification (definition of silence intervals), loudness component specification (definition of loudness measurement), decode contract specification (which samples of AAC-LC / MP3 a file plays, and their quantization) |
 
 ## 1. Positioning of this specification
@@ -348,6 +348,7 @@ A declaration of Principle 6 (Overall Design §2.1-6). If one attempts to obtain
 
 ## Change History
 
+- 0.4-draft (2026-12-24): follows the probe specification 0.4 and the decode specification 0.5. If a file states only in `iTunSMPB` which part of its sound is the recording, its length and its measured samples no longer contain the samples of the encoder. Until now, the times of all silences were about 48 ms late in such files
 - 0.3-draft correction (2026-12-24): the temporary file has a name of its own (§2.1). Until now it was always called like the output with `.part` behind it, and a file of the user with this name was deleted
 - 0.3-draft (2026-12-23): The audio sections measure the samples of the decode specification 0.4 (§7.2), and the reference implementation no longer has a decoder of its own. The values change where version 0.3 of decode was wrong: fragmented files were reported as empty; if the second of two MP3 files in a row begins with an ID3 tag, it was left out, or nothing was measured; pauses were left out; a track of which the file plays nothing was measured nevertheless; a recording whose stated times are slightly shorter than its sound was measured without its end if it has an edit list; and some MP3 and AAC streams were decoded wrongly or refused (decode specification, change history). A failure of the check on the times has the code mismatch (§11.2, §14.2). `audio_sample_count` compares with what the file states instead of with a number from the decoder (§12). Open question 9 now names only keyframes and chapters, and 10 is new
 - 0.2-draft (2026-12-23): The info section and the decision on the format follow the probe specification 0.3 (§3, §4). The fields that are new there are therefore new here, and `width`, `height`, `codec_name`, `channels` and the lengths can differ from version 0.1 where that one was wrong. Files that probe refuses are refused with the same code and the same `details` (§14); `external_media_data` is new. Open question 9 states what the other sections do not read yet

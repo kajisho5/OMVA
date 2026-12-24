@@ -40,6 +40,7 @@ mod aac_tables;
 mod bits;
 pub mod digest;
 pub mod edit_list;
+mod gapless;
 pub mod h264;
 pub mod input;
 pub mod math;

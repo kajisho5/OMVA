@@ -2,7 +2,8 @@
 //! ones are written anew, and which ones are left out.
 
 use super::{entries, too_long, Part, Plan, Track};
-use crate::movie::{body, name, text, u32_at, u64_at, Clock, Movie, Runs, Samples};
+use crate::gapless;
+use crate::movie::{body, name, text, u32_at, u64_at, Clock, Movie, Preroll, Runs, Samples};
 use crate::{corrupt, parse_boxes_full, BoxFull, R};
 
 pub(super) struct Boxes {
@@ -34,25 +35,84 @@ pub(super) fn contents(d: &[u8], b: &BoxFull) -> Option<Vec<BoxFull>> {
 }
 
 /// Whether `b` is a `meta` box whose items lie at stated positions of the file.
-pub(super) fn states_positions(d: &[u8], b: &BoxFull) -> bool {
-    // In MP4, version and flags lie in front of the boxes; in QuickTime they
-    // do not.
-    let has_items = |skip: usize| {
-        let children = parse_boxes_full(d, (b.body_start + skip).min(b.end), b.end);
-        children.map_or(false, |c| c.iter().any(|b| &b.typ == b"iloc"))
-    };
-    &b.typ == b"meta" && (has_items(4) || has_items(0))
+fn states_positions(d: &[u8], b: &BoxFull) -> bool {
+    &b.typ == b"meta" && gapless::metadata(d, b).is_some_and(|(_, c)| c.iter().any(|b| &b.typ == b"iloc"))
 }
 
-/// Whether the times of chapter marks are wrong in the output.
-pub(super) fn moves_chapters(plan: &Plan) -> bool {
-    !plan.whole && plan.inputs.len() == 1
+/// Whether `iTunSMPB` says about the output what it says about the input. The
+/// sound of both has to consist of the same samples, and of one track.
+fn keeps_recording(plan: &Plan) -> bool {
+    let is_sound = |track: &&crate::movie::Track| track.kind == "audio";
+    let written = plan.tracks.iter().map(|parts| plan.source(&parts[0])).filter(is_sound).count();
+    plan.is_verbatim() && written == plan.inputs[0].tracks.iter().filter(is_sound).count()
+}
+
+/// The boxes in `b` that are copied one by one, so that a single one can be
+/// left out, and where the first one starts. `path` is that of the box around
+/// `b`.
+pub(super) fn copied_singly(d: &[u8], b: &BoxFull, path: &str) -> Option<(usize, Vec<BoxFull>)> {
+    match &b.typ {
+        b"meta" if path.ends_with("/udta") => gapless::metadata(d, b),
+        b"udta" | b"tref" => Some((b.body_start, contents(d, b)?)),
+        b"ilst" if path.ends_with("/udta/meta") => Some((b.body_start, contents(d, b)?)),
+        _ => None,
+    }
+}
+
+/// Whether the box `b` would be wrong in the output: it states positions in
+/// the input, times of the input, or how many samples the input has.
+pub(super) fn is_outdated(plan: &Plan, d: &[u8], b: &BoxFull) -> bool {
+    let moves_chapters = !plan.whole && plan.inputs.len() == 1;
+    states_positions(d, b)
+        || (&b.typ == b"chpl" && moves_chapters)
+        || (gapless::is_item(d, b) && !keeps_recording(plan))
 }
 
 /// Whether the tracks to which the box `b` in `tref` refers are in the output.
 pub(super) fn refers_to_output(plan: &Plan, d: &[u8], b: &BoxFull) -> bool {
     let ids: Vec<u32> = plan.tracks.iter().map(|parts| plan.source(&parts[0]).id).collect();
     body(d, b).chunks_exact(4).all(|id| ids.iter().any(|known| known.to_be_bytes() == id))
+}
+
+// ===================== Where the sound begins =====================
+
+/// Whether the output has to state where the sound of a track begins, even if
+/// that is the start of the media. Without a complete statement, Apple's
+/// software assumes that an encoder has put 2,112 samples in front of the
+/// sound of AAC. So what the inputs state must not get lost, and what they
+/// leave open stays open.
+pub(super) fn states_start(plan: &Plan, parts: &[Part]) -> bool {
+    let states = |part: &Part| {
+        let track = plan.source(part);
+        let extent = track.samples.extent(0..track.samples.count());
+        let first = extent.map(|e| plan.clock.ticks(e.first, track.timescale));
+        let line = plan.inputs[part.input].timeline(part.track, plan.clock);
+        track.has_roll || track.recording.is_some() || line.pieces.first().map(|p| p.media) > first
+    };
+    let has_samples = parts.iter().any(|part| !part.samples.is_empty());
+    !plan.is_verbatim() && has_samples && plan.source(&parts[0]).codec == "aac" && parts.iter().any(states)
+}
+
+/// The content of the box `sgpd` that states for all samples of a track of AAC
+/// how many samples in front of them a decoder needs. It is the other half of
+/// the statement. `None` if the output does not need it, or takes it over from
+/// the inputs.
+pub(super) fn own_roll(plan: &Plan, parts: &[Part]) -> Option<Vec<u8>> {
+    let d = &plan.inputs[0].moov;
+    let of_type = |content: &[u8]| content.get(4..8) == Some(b"roll");
+    let mut own = plan.source(&parts[0]).stbl.iter().filter(|b| &b.typ == b"sgpd").map(|b| body(d, b));
+    let is_assigned = |part: &Part| plan.source(part).groups.iter().any(|g| (&g.typ, g.parameter) == (b"roll", None));
+    let is_taken_over = parts.iter().all(is_assigned) && own.any(|d| of_type(d) && is_described_alike(plan, parts, d));
+    if is_taken_over || !states_start(plan, parts) {
+        return None;
+    }
+    let needed = |part: &Part| match plan.source(part).preroll(&plan.inputs[part.input].moov) {
+        Preroll::Samples(count) => count as i32,
+        Preroll::Bytes(_) => 1,
+    };
+    let distance = -parts.iter().map(needed).max().unwrap_or(1).max(1) as i16;
+    // Version 1: descriptions of 2 bytes, and one of them.
+    Some([&[1, 0, 0, 0][..], b"roll", &[0, 0, 0, 2, 0, 0, 0, 1], &distance.to_be_bytes()].concat())
 }
 
 // ===================== The front of the file =====================
@@ -115,7 +175,7 @@ pub(super) fn front(plan: &Plan, tracks: &[Track]) -> R<Boxes> {
         }
         let bytes = movie.read_box(b)?;
         let at = BoxFull { typ: b.typ, hdr_start: 0, body_start: (b.body - b.start) as usize, end: bytes.len() };
-        if states_positions(&bytes, &at) {
+        if is_outdated(plan, &bytes, &at) {
             front.dropped.push(name(&bytes, &at));
         } else {
             front.bytes.extend(boxed(&b.typ, body(&bytes, &at))?);
@@ -207,10 +267,16 @@ fn movie_timescale(plan: &Plan, tracks: &[Track]) -> u32 {
 
 /// The entries of the edit list of a track, as length in units of the movie
 /// timescale and start in units of the media timescale. `None` if the track
-/// plays the same without one.
-fn edit_list(track: &Track, clock: Clock, timescale: u32, movie_end: i128) -> Option<Vec<(u64, i64)>> {
+/// plays the same without one, unless it `states_start`.
+fn edit_list(
+    track: &Track,
+    states_start: bool,
+    clock: Clock,
+    timescale: u32,
+    movie_end: i128,
+) -> Option<Vec<(u64, i64)>> {
     let extent = track.samples.extent(0..track.samples.count())?;
-    if let [played] = track.played[..] {
+    if let ([played], false) = (&track.played[..], states_start) {
         let ticks = |units| clock.ticks(units, track.timescale);
         if (played.start, played.end, played.media) == (ticks(extent.first), ticks(extent.end), extent.first) {
             return None;
@@ -261,7 +327,7 @@ pub(super) fn moov(plan: &Plan, tracks: &[Track], wide: bool) -> R<Boxes> {
     let (mut edits, mut lengths) = (Vec::new(), Vec::new());
     for (parts, track) in plan.tracks.iter().zip(tracks) {
         let list = match &plan.source(&parts[0]).edits {
-            _ if !plan.is_verbatim() => edit_list(track, clock, timescale, movie_end),
+            _ if !plan.is_verbatim() => edit_list(track, states_start(plan, parts), clock, timescale, movie_end),
             Some(list) => Some(list.iter().map(|e| (e.segment_duration, e.media_time)).collect()),
             None => None,
         };
@@ -352,11 +418,16 @@ impl Builder<'_> {
             return Ok(());
         }
         let d = self.d;
+        let children = copied_singly(d, child, path);
         let path = format!("{path}/{}", name(d, child));
-        let children = Some(child).filter(|b| matches!(&b.typ, b"udta" | b"tref")).and_then(|b| contents(d, b));
-        if let Some(children) = children {
-            let (start, end) = (self.out.len(), children.last().map_or(child.body_start, |b| b.end));
+        if is_outdated(self.plan, d, child) {
+            self.dropped.push(path);
+            return Ok(());
+        }
+        if let Some((first, children)) = children {
+            let (start, end) = (self.out.len(), children.last().map_or(first, |b| b.end));
             self.boxed(&child.typ, |b| {
+                b.out.extend(&d[child.body_start..first]);
                 for inner in &children {
                     if &child.typ == b"tref" && !refers_to_output(b.plan, d, inner) {
                         b.dropped.push(format!("{path}/{}", name(d, inner)));
@@ -371,10 +442,6 @@ impl Builder<'_> {
             if &child.typ == b"tref" && self.out.len() == start + 8 {
                 self.out.truncate(start);
             }
-            return Ok(());
-        }
-        if states_positions(d, child) || (&child.typ == b"chpl" && moves_chapters(self.plan)) {
-            self.dropped.push(path);
             return Ok(());
         }
         self.boxed(&child.typ, |b| {
@@ -591,9 +658,14 @@ impl Builder<'_> {
     fn groups(&mut self, parts: &[Part], path: &str) -> R<()> {
         let plan = self.plan;
         let source = plan.source(&parts[0]);
+        let own_roll = own_roll(plan, parts);
+        let is_replaced = |typ: &[u8]| own_roll.is_some() && typ == b"roll";
         let mut described = Vec::new();
         for b in source.stbl.iter().filter(|b| &b.typ == b"sgpd") {
             let content = body(self.d, b);
+            if content.get(4..8).is_some_and(is_replaced) {
+                continue;
+            }
             if is_described_alike(plan, parts, content) {
                 self.boxed(b"sgpd", |b| {
                     b.out.extend(content);
@@ -604,7 +676,15 @@ impl Builder<'_> {
                 self.dropped.push(format!("{path}/{}", name(self.d, b)));
             }
         }
-        for (typ, parameter) in group_types(plan, parts) {
+        if let Some(content) = &own_roll {
+            self.boxed(b"sgpd", |b| {
+                b.out.extend(content);
+                Ok(())
+            })?;
+            let count = parts.iter().map(|part| part.samples.len()).sum::<usize>();
+            self.assignment(b"roll", None, &[(count as u32, 1)])?;
+        }
+        for (typ, parameter) in group_types(plan, parts).into_iter().filter(|(typ, _)| !is_replaced(typ)) {
             if !described.iter().any(|d| d[..] == typ) {
                 if source.groups.iter().any(|g| (g.typ, g.parameter) == (typ, parameter)) {
                     self.dropped.push(format!("{path}/sbgp({})", text(&typ)));
@@ -619,19 +699,24 @@ impl Builder<'_> {
                     None => all.push(part.samples.len() as u32, 0),
                 }
             }
-            self.boxed(b"sbgp", |b| {
-                b.u32((parameter.is_some() as u32) << 24);
-                b.out.extend(typ);
-                parameter.into_iter().for_each(|p| b.u32(p));
-                b.u32(all.runs().len() as u32);
-                for &(count, number) in all.runs() {
-                    b.u32(count);
-                    b.u32(number);
-                }
-                Ok(())
-            })?;
+            self.assignment(&typ, parameter, all.runs())?;
         }
         Ok(())
+    }
+
+    /// `sbgp`: which description applies to each sample.
+    fn assignment(&mut self, typ: &[u8; 4], parameter: Option<u32>, runs: &[(u32, u32)]) -> R<()> {
+        self.boxed(b"sbgp", |b| {
+            b.u32((parameter.is_some() as u32) << 24);
+            b.out.extend(typ);
+            parameter.into_iter().for_each(|p| b.u32(p));
+            b.u32(runs.len() as u32);
+            for &(count, number) in runs {
+                b.u32(count);
+                b.u32(number);
+            }
+            Ok(())
+        })
     }
 }
 

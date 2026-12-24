@@ -29,6 +29,19 @@ pub fn put(content: &mut [u8], at: usize, value: u32) {
     content[at..at + 4].copy_from_slice(&value.to_be_bytes());
 }
 
+/// Put more boxes at the end of a box. `path` names the boxes around it and
+/// itself. No sample may lie at a stated position behind it.
+pub fn insert(file: &mut Vec<u8>, path: &[&[u8; 4]], more: &[u8]) {
+    let mut end = 0;
+    for typ in path {
+        let start = inside(file, typ) - 8;
+        let size = u32::from_be_bytes(file[start..start + 4].try_into().unwrap());
+        put(file, start, size + more.len() as u32);
+        end = start + size as usize;
+    }
+    file.splice(end..end, more.iter().copied());
+}
+
 /// A file that is deleted at the end of the test.
 pub struct TestFile(PathBuf);
 
@@ -104,6 +117,34 @@ pub struct TestTrack {
 }
 
 pub const NORMAL: u32 = 0x1_0000;
+
+/// The sample groups which state for `count` samples that a decoder needs
+/// `distance` samples in front of them.
+pub fn roll(count: u32, distance: i16) -> Vec<u8> {
+    let description = [&b"roll"[..], &words(&[2, 1]), &(-distance).to_be_bytes()].concat();
+    let assignment = [&b"roll"[..], &words(&[1, count, 1])].concat();
+    [full(b"sgpd", 1, 0, &description), full(b"sbgp", 0, 0, &assignment)].concat()
+}
+
+/// An item of iTunes with its own name.
+pub fn item(name: &str, text: &str) -> Vec<u8> {
+    let data = [&[0; 4], text.as_bytes()].concat();
+    let name = [full(b"mean", 0, 0, b"com.apple.iTunes"), full(b"name", 0, 0, name.as_bytes())].concat();
+    boxed(b"----", &[name, full(b"data", 0, 1, &data)].concat())
+}
+
+/// `iTunSMPB`: the units in front of the recording, behind it, and those of
+/// the recording itself.
+pub fn smpb(priming: u64, padding: u64, length: u64) -> Vec<u8> {
+    let text = format!(" 00000000 {priming:08X} {padding:08X} {length:016X}{}", " 00000000".repeat(8));
+    item("iTunSMPB", &text)
+}
+
+/// The box `udta` with these items of iTunes.
+pub fn metadata(items: &[Vec<u8>]) -> Vec<u8> {
+    let hdlr = full(b"hdlr", 0, 0, b"\0\0\0\0mdirappl\0\0\0\0\0\0\0\0\0");
+    boxed(b"udta", &full(b"meta", 0, 0, &[hdlr, boxed(b"ilst", &items.concat())].concat()))
+}
 
 /// A sample entry for H.264 with one SPS and one PPS.
 pub fn avc1(sps: &[u8], pps: &[u8]) -> Vec<u8> {

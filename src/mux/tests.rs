@@ -62,8 +62,14 @@ fn digests(plan: &Plan) -> Vec<String> {
 /// The names of the checks that `content` fails as the output of `plan`.
 /// Empty if it passes.
 fn failed_checks(plan: &Plan, content: &[u8], size: usize) -> Vec<String> {
+    failed_checks_without(plan, content, size, &[])
+}
+
+/// The same if the writer has left out the boxes `dropped` of the first input.
+fn failed_checks_without(plan: &Plan, content: &[u8], size: usize, dropped: &[&str]) -> Vec<String> {
     let file = TestFile::new(content);
-    match verify::verify(plan, file.path(), size as u64, &digests(plan), &[]) {
+    let dropped: Vec<String> = dropped.iter().map(|path| path.to_string()).collect();
+    match verify::verify(plan, file.path(), size as u64, &digests(plan), &dropped) {
         Ok(_) => Vec::new(),
         Err(e) => {
             assert_eq!((e.category.as_str(), e.code.as_str()), ("verification_failed", "mismatch"), "{}", e.message);
@@ -188,20 +194,22 @@ fn a_file_written_wrongly_is_rejected() {
 /// it.
 #[test]
 fn every_wrong_byte_is_found() {
-    let late = TestTrack { edits: vec![(4800, -1, NORMAL), (3 * 1024, 0, NORMAL)], ..sound(3) };
+    // Its start is stated without the sample groups that belong to that.
+    let late = TestTrack { edits: vec![(4800, -1, NORMAL), (2 * 1024, 1024, NORMAL)], ..sound(3) };
     let groups = [full(b"sgpd", 1, 0, &[&b"test"[..], &words(&[2, 1]), &[7, 7]].concat()), assigned(4)].concat();
     let pictures = TestTrack { more: [full(b"cslg", 0, 0, &[0; 20]), groups].concat(), ..video(4) };
-    let content = progressive(&[pictures, late]);
+    let mut content = progressive(&[pictures, late]);
+    insert(&mut content, &[b"moov"], &metadata(&[item("iTunNORM", "7"), smpb(1024, 0, 2048)]));
     let inputs = open(&[&content, &content]);
-    for plan in [everything(&inputs[..1]), joined(&inputs)] {
+    for (plan, dropped) in [(everything(&inputs[..1]), &[][..]), (joined(&inputs), &[SMPB])] {
         let (_, good, _) = written(&plan).unwrap();
-        assert!(failed_checks(&plan, &good, good.len()).is_empty());
+        assert!(failed_checks_without(&plan, &good, good.len(), dropped).is_empty());
         let mut missed = Vec::new();
         for at in 0..good.len() {
             for change in [0x01, 0x80, 0xFF] {
                 let mut bad = good.clone();
                 bad[at] ^= change;
-                if failed_checks(&plan, &bad, good.len()).is_empty() {
+                if failed_checks_without(&plan, &bad, good.len(), dropped).is_empty() {
                     missed.push((at, change));
                 }
             }
@@ -417,6 +425,130 @@ fn what_cannot_be_used_is_named() {
     let lost = written(&joined(&inputs)).unwrap().2.not_carried_over;
     let names = |input: usize| ["subs", "sbgp(test)", "sdtp"].map(|name| format!("input[{input}]/{stbl}/{name}"));
     assert_eq!(lost, [names(0), names(1)].concat());
+}
+
+/// Where files have the item `iTunSMPB`.
+const SMPB: &str = "moov/udta/meta/ilst/----(iTunSMPB)";
+
+/// Sound of 10,240 units with an item that states 8,000 as the recording, and
+/// with another item.
+fn with_item(tracks: &[TestTrack]) -> Vec<u8> {
+    let mut content = progressive(tracks);
+    insert(&mut content, &[b"moov"], &metadata(&[smpb(2112, 128, 8000), item("iTunNORM", "7")]));
+    content
+}
+
+/// `iTunSMPB` states numbers of samples. They are wrong for other samples.
+#[test]
+fn the_item_of_itunes_is_only_copied_with_all_its_sound() {
+    let has = |bytes: &[u8], name: &[u8]| !inside(bytes, name.try_into().unwrap()).is_empty();
+    let inputs = open(&[&with_item(&[video(8), sound(10)]), &with_item(&[sound(10), sound(10)])]);
+
+    let (output, bytes, result) = written(&everything(&inputs[..1])).unwrap();
+    assert!(result.not_carried_over.is_empty() && has(&bytes, b"SMPB"));
+    assert_eq!(shown(&output, 1, 48000), shown(&inputs[0], 1, 48000));
+    // One of two tracks: the item could now seem to be about that one.
+    for input in [&inputs[..1], &inputs[1..]] {
+        let mut plan = everything(input);
+        plan.tracks.truncate(1);
+        let (output, bytes, result) = written(&plan).unwrap();
+        assert_eq!(result.not_carried_over, [SMPB]);
+        assert!(!has(&bytes, b"SMPB") && has(&bytes, b"NORM"));
+        assert_eq!(shown(&output, 0, 48000), shown(&input[0], 0, 48000));
+    }
+
+    let content = with_item(&[sound(10)]);
+    let inputs = open(&[&content, &content]);
+    let plan = Plan { faststart: false, ..joined(&inputs) };
+    let (output, bytes, result) = written(&plan).unwrap();
+    assert_eq!(result.not_carried_over, [0, 1].map(|i| format!("input[{i}]/{SMPB}")));
+    assert_eq!(output.tracks[0].edits.as_ref().unwrap().iter().map(|e| e.media_time).collect::<Vec<_>>(), [2112, 12352]);
+    // The verification does not accept a file that still has the item, even if
+    // that is declared.
+    let mut bad = bytes.clone();
+    insert(&mut bad, &[b"moov", b"udta", b"meta", b"ilst"], &smpb(2112, 128, 8000));
+    assert_eq!(failed_checks(&plan, &bytes, bytes.len()), ["carried_boxes"]);
+    assert!(failed_checks_without(&plan, &bytes, bytes.len(), &[SMPB]).is_empty());
+    for dropped in [&[][..], &[SMPB]] {
+        assert_eq!(failed_checks_without(&plan, &bad, bad.len(), dropped), ["carried_boxes"]);
+    }
+}
+
+/// Apple's software takes an edit list of AAC as it is only together with the
+/// sample groups `roll`. Without them it assumes that 2,112 samples of an
+/// encoder follow.
+#[test]
+fn an_output_states_where_aac_begins_if_an_input_does() {
+    let track = |edits: &[(u32, i32)], more: Vec<u8>| {
+        let edits = edits.iter().map(|&(length, start)| (length, start, NORMAL)).collect();
+        progressive(&[TestTrack { edits, more, ..sound(10) }])
+    };
+    // The distance that the output states for all samples, and the starts of
+    // its edits in the media.
+    let states = |movie: &Movie, bytes: &[u8]| {
+        let track = &movie.tracks[0];
+        let distance = inside(bytes, b"sgpd").first().map(|&at| i16::from_be_bytes([bytes[at + 16], bytes[at + 17]]));
+        let is_for_all = track.groups.iter().all(|g| &g.typ == b"roll" && g.descriptions.runs() == [(20, 1)]);
+        assert!(is_for_all && track.groups.len() == distance.iter().len());
+        let starts = track.edits.iter().flatten().map(|e| e.media_time).collect::<Vec<_>>();
+        (distance, starts)
+    };
+    let of = |first: &[u8], second: &[u8]| {
+        let inputs = open(&[first, second]);
+        let (output, bytes, result) = written(&joined(&inputs)).unwrap();
+        assert!(result.not_carried_over.iter().all(|path| path.ends_with("(iTunSMPB)")), "{:?}", result.not_carried_over);
+        states(&output, &bytes)
+    };
+    let nothing = track(&[], Vec::new());
+    let edited = track(&[(9000, 1024)], Vec::new());
+    let complete = track(&[(9000, 1024)], roll(10, 1));
+    let whole = track(&[(10240, 0)], roll(10, 1));
+    // What no input states stays open.
+    assert_eq!(of(&nothing, &nothing), (None, vec![]));
+    assert_eq!(of(&with_item(&[sound(10)]), &nothing), (Some(-1), vec![2112, 10240]));
+    assert_eq!(of(&edited, &edited), (Some(-1), vec![1024, 11264]));
+    assert_eq!(of(&nothing, &edited), (Some(-1), vec![0, 11264]));
+    assert_eq!(of(&complete, &complete), (Some(-1), vec![1024, 11264]));
+    assert_eq!(of(&complete, &nothing), (Some(-1), vec![1024, 10240]));
+    // The greatest distance is enough for all.
+    assert_eq!(of(&complete, &track(&[(9000, 1024)], roll(10, 3))), (Some(-3), vec![1024, 11264]));
+    // The sound of the encoder is played as well if the edit list says so.
+    assert_eq!(of(&whole, &whole), (Some(-1), vec![0]));
+
+    // Files with fragments do not have the sample groups.
+    let source = TestTrack { edits: vec![(19456, 1024, NORMAL)], ..sound(20) };
+    let inputs = open(&[&fragmented(&source, 3)]);
+    let (output, bytes, _) = written(&everything(&inputs)).unwrap();
+    assert_eq!(states(&output, &bytes), (Some(-1), vec![1024]));
+    // A copy of a file with tables is a copy.
+    let source = TestTrack { edits: vec![(19456, 1024, NORMAL)], ..sound(20) };
+    let inputs = open(&[&progressive(&[source])]);
+    let (output, bytes, _) = written(&everything(&inputs)).unwrap();
+    assert_eq!(states(&output, &bytes), (None, vec![1024]));
+
+    // The verification notices each half of the statement that is missing.
+    let inputs = open(&[&whole, &whole]);
+    let plan = joined(&inputs);
+    let (_, good, _) = written(&plan).unwrap();
+    let mut bad = good.clone();
+    let at = inside(&bad, b"edts")[0] - 4;
+    bad[at..at + 4].copy_from_slice(b"free");
+    assert_eq!(failed_checks(&plan, &bad, good.len()), ["stream[0].presentation"]);
+    let inputs = open(&[&edited, &edited]);
+    let plan = joined(&inputs);
+    let (_, good, _) = written(&plan).unwrap();
+    let failed = |change: &dyn Fn(&mut Vec<u8>)| {
+        let mut bad = good.clone();
+        change(&mut bad);
+        failed_checks(&plan, &bad, good.len())
+    };
+    assert!(failed(&|_| ()).is_empty());
+    let at = |typ: &[u8; 4]| inside(&good, typ)[0];
+    for typ in [b"sgpd", b"sbgp"] {
+        assert!(failed(&|bad| bad[at(typ) - 4..at(typ)].copy_from_slice(b"free")).contains(&"carried_boxes".to_string()));
+    }
+    assert_eq!(failed(&|bad| bad[at(b"sgpd") + 17] = 0xFE), ["carried_boxes"]);
+    assert_eq!(failed(&|bad| bad[at(b"sbgp") + 19] = 0), ["stream[0].sample_table"]);
 }
 
 /// Damaged files can contain boxes at places where they have no meaning.

@@ -1,8 +1,8 @@
-# OMVA Movie Model and Stream-Copy Writer Specification v0.2 Draft
+# OMVA Movie Model and Stream-Copy Writer Specification v0.3 Draft
 
 Created 2026-12-23. This document states what the components share when they read an MP4/MOV file (the movie model, §3 and §4) and what remux, cut, extract and join share when they write one without re-encoding (§5 to §8). What each of these components does with the model is stated in its own specification: stage2-spec.md for remux, cut-extract-join-spec.md for cut, extract and join, probe-spec.md for probe, audio-decode-spec.md for decode. Error codes are those of the OMVA Error Taxonomy Registry 0.5.
 
-Status: Draft. Reference implementation: `src/movie.rs` (model), `src/mux/` (writer and exit verification) and `src/writer.rs` (what the four writers share). Users in this version: remux, cut, extract, join, probe and decode, and the info and audio sections of analyze, which are the results of probe and of the decoder of decode. frame, black and the rest of analyze still have readers of their own (§12-1).
+Status: Draft. Reference implementation: `src/movie.rs` (model), `src/gapless.rs` (`iTunSMPB`), `src/mux/` (writer and exit verification) and `src/writer.rs` (what the four writers share). Users in this version: remux, cut, extract, join, probe and decode, and the info and audio sections of analyze, which are the results of probe and of the decoder of decode. frame, black and the rest of analyze still have readers of their own (§12-1).
 
 ## 1. Why This Document Exists
 
@@ -36,6 +36,8 @@ The primary standard is ISO/IEC 14496-12 (ISO base media file format, below "the
 | An edit of length 0 | (behavior) In a fragmented file it reaches to the end of the media with all readers that were tried. In other files it does with GStreamer and MediaInfo; ffmpeg 9.1 plays nothing |
 | A sample size of 1 for sound in old QuickTime files | (behavior) ffmpeg, GStreamer and MediaInfo take the size from the sample entry. The fields of its version 1: Apple, [Sound sample description (version 1)](https://developer.apple.com/documentation/quicktime-file-format/sound_sample_description_version_1) |
 | Times in the tables of a track whose tables have no samples | (behavior) ffmpeg 9.1 writes them if it puts PCM into the fragments of a MOV file: an `stts` of 20480 samples beside an empty `stsz`. ffmpeg, GPAC, GStreamer and MediaInfo read these files |
+| Which part of AAC is the recording if a track has no sample groups of the type `roll` | Apple, [Using track structures to represent encode delay explicitly](https://developer.apple.com/documentation/quicktime-file-format/using_track_structures_to_represent_encode_delay_explictly) and [Historical solution: implicit encoder delay](https://developer.apple.com/documentation/quicktime-file-format/historical_solution_implicit_encoder_delay): only the edit list together with these sample groups is a complete statement. Without them, the edit list starts at the beginning of the encoder delay, which is taken to be 2112 samples long. AVFoundation of macOS 26.7.3 does so, in MP4 as in MOV: with the sample groups it plays exactly what the edit list states, without them the sound begins 2112 samples later |
+| The meaning of `iTunSMPB` | (behavior) No published specification of it is known. `afconvert` of macOS 26.7.3 writes it into `.m4a` files, without an edit list, and the frameworks of that system use it. With AAC-LC, HE-AAC, AAC-LD, AAC-ELD and Apple Lossless, its numbers are units of the media timescale and add up to the length of the media. The same holds for files of fdkaac 1.0.0 |
 
 ## 3. Reading a File
 
@@ -105,6 +107,11 @@ The edit list states which parts of the media the movie plays, and when. A **pie
 3. An edit of length 0 reaches to the end of the media if it is the last one of the list (behavior). In front of other edits it plays nothing: played to the end, it would lie on top of the edits that follow. No source decides this case
 4. A piece begins at the earliest where the media begins and ends at the latest where it ends. What an edit states beyond that plays nothing
 5. Without an edit list, or with one that has no entries, the track is one piece: the whole media, at the movie time that equals its media time
+6. **Samples of the encoder.** An encoder puts samples in front of the recording (priming) and behind it (padding). An edit list that states them leaves them out by the rules 1 to 5. Files for music often state them in `iTunSMPB` instead: an item `----` in `moov/udta/meta/ilst` whose `mean` is `com.apple.iTunes` and whose `name` is `iTunSMPB` (behavior). Its text consists of hexadecimal numbers with spaces between them. The second is the number of units in front of the recording, the third the number behind it, and the fourth the length of the recording, all in units of the media timescale. The others are ignored
+   - **Whether the numbers fit.** They are used only if the file has exactly one such item and exactly one sound track, if the recording is longer than 0, and if the three numbers add up to the length of the media exactly. Otherwise they describe other samples than those of the file, for example because a program has cut the sound and copied the item
+   - **What decides.** The item applies if the track has no edit list. It also applies if only one edit plays something, at normal speed and from the start of the media on, and the track has no sample groups of the type `roll`: such an edit list does not say where the recording begins (§2). Every other edit list decides on its own
+   - **Result.** The piece begins when it would begin without the item, but with the first unit of the recording. It ends with the edit, and at the latest with the recording
+7. **Nothing is assumed** that the file does not state. If it says nothing about samples of the encoder, the movie plays them (§12-6)
 
 The media time of a sample is its composition time: decode time plus composition offset. The media begins with the earliest composition time. **A picture is shown until the next one in presentation order appears**; the last one until the latest end of a sample. The duration of a sample is a difference between decode times and says nothing about how long the picture is shown once pictures are reordered. For sound, both readings are the same.
 
@@ -141,6 +148,7 @@ remux and extract play an input from its start to its end. If it is not fragment
 
 - In the verbatim case, `elst` is copied byte by byte, and the movie timescale stays
 - Otherwise the edit list is written from the pieces: an empty edit where a track has nothing to play, else the start within the media, rounded to the nearest unit of the media timescale. If the result is what the track plays without an edit list, none is written. A track with samples that plays nothing gets a single empty edit, since without one it would play everything
+- **Where the sound begins.** Apple's software takes an edit list of AAC as it is only if the track has sample groups of the type `roll` as well. Otherwise it assumes that 2112 samples of the encoder follow the start of the edit list (§2). So what an input states has to be complete in the output, and what all inputs leave open has to stay open. An input states where the sound of a track begins if the track has such sample groups, if `iTunSMPB` applies to it (§4.1-6), or if its first piece begins behind the start of the media. If this holds for one of the inputs of a track of AAC, and the case is not verbatim, the output **must** have an edit list for this track, even if it plays the same without one, and sample groups of the type `roll` for all samples (§5.4)
 - **Joints.** Two pieces that follow each other in time and in the media become one edit, so that a joined video is played without a seek. The joint then lies at a whole unit of the media timescale, at most half a unit from its exact place. This is counted from the start of the merged edit, so errors do not add up from joint to joint. It is done only if the joint is exact or half a unit is at most 1 ms (a timescale of at least 500)
 - The movie timescale is the first of these that states the boundaries of all edits exactly: that of the first input, the least common multiple of the timescales of the tracks, that of the tracks and all inputs, each if it fits into 32 bits. If none does, it is the greatest of all timescales, and each boundary is rounded to the nearest unit by itself
 - `tkhd` states the length of the edit list, or of the media if there is none, `mvhd` the greatest length of all tracks, `mdhd` the sum of the durations. A box gets version 1 if one of its times needs more than 32 bits. All other fields of these boxes stay, among them creation and modification time
@@ -157,12 +165,13 @@ Nothing is dropped without being named in the report (`not_carried_over`, §7).
 | Other boxes at the top level, such as `emsg` and `prft` | Not carried over. They refer to a place between fragments |
 | `meta` that contains `iloc`, at any place | Not carried over. It states positions in the input |
 | `stsd` | Copied byte by byte. For join, cut-extract-join-spec.md §6.1 permits different bit rates |
-| `sbgp`, `sgpd` (sample groups) | Copied in the verbatim case. Otherwise the assignment is rebuilt for the samples of the output, if the descriptions of all inputs are identical and have version 0 or 1 |
+| `sbgp`, `sgpd` (sample groups) | Copied in the verbatim case. Otherwise the assignment is rebuilt for the samples of the output, if the descriptions of all inputs are identical and have version 0 or 1. Where §5.3 requires groups of the type `roll` and this does not give them for every input, new ones take the place of those of the inputs, which are then not named in the report: an `sgpd` of version 1 with one description, the greatest distance that an input states and at least 1, and an `sbgp` that assigns it to all samples |
 | `cslg` | Copied in the verbatim case, else computed |
 | `tref` | References to tracks that the output does not contain are removed |
 | `saiz`, `saio` | Not carried over. They contain positions in the input |
 | Other boxes in `stbl` | Copied in the verbatim case. Otherwise not carried over, since they refer to sample numbers |
 | `chpl` (chapter marks) | Not carried over by cut: its times would be wrong |
+| `iTunSMPB` (§4.1-6), in `udta` of the movie or of a track | Copied in the verbatim case if the output has as many sound tracks as the input. Otherwise not carried over: its numbers would be those of other samples. The items beside it are copied |
 | All other boxes in `moov`, at any depth | Copied byte by byte. join takes them from the first input |
 
 Tracks that extract does not select are not named one by one; the report states how many tracks the input has.
@@ -190,8 +199,8 @@ Per track:
 | `codec_type`, `codec_name`, and `width`, `height` or `sample_rate`, `channels` | Those of the input |
 | `samples` or `sample_count` | The number of samples that were to be copied |
 | `payload_digest` | The digest of the bytes of all samples (each with its size in front), read from the written file at the positions that its tables state, equals the digest of the bytes read from the input |
-| `sample_table` | Every sample has the size, duration, composition offset, sync flag, sample entry, `sdtp` byte and sample groups of its original, with the exceptions of §5.2-2. A `cslg` that is written anew states the range of the offsets and times of these samples |
-| `presentation` | Every sample is played at the time at which the input plays it, shifted as the component's specification states. The input side is computed from the edit lists of the inputs, the output side from the edit list of the written file. In the verbatim case the two edit lists are the same; otherwise all edits have the speed 1.0 and begin within the media |
+| `sample_table` | Every sample has the size, duration, composition offset, sync flag, sample entry, `sdtp` byte and sample groups of its original, with the exceptions of §5.2-2. New groups of the type `roll` (§5.4) apply to all samples. A `cslg` that is written anew states the range of the offsets and times of these samples |
+| `presentation` | Every sample is played at the time at which the input plays it, shifted as the component's specification states. The input side is computed from the edit lists of the inputs, the output side from the edit list of the written file. In the verbatim case the two edit lists are the same; otherwise all edits have the speed 1.0 and begin within the media, and there is an edit list where §5.3 requires one |
 | `duration` | The time for which the track is to play media, within 0.05 seconds |
 | `sample_entries` | `stsd` has the bytes that the inputs require |
 | `starts_with_keyframe` (cut and join, video) | Whether the first copied sample is a sync sample in the input |
@@ -205,7 +214,7 @@ Per file:
 | `header_times` | `mvhd`, `tkhd` and `mdhd` state the durations that follow from the samples and edit lists of the written file, and the movie timescale is one of those of §5.3 |
 | `box_versions` | The versions of the headers and tables are those that their content requires (§5.2-3, §5.3), and the flags of the tables are 0. The reader of §3 accepts more than other readers do, so a wrong version would not show elsewhere |
 | `file_type` | `ftyp` is as §5.4 states |
-| `carried_boxes` | The boxes that §5.4 copies have the bytes of the input, no box is there that the input does not have, and none is missing except those named in the report |
+| `carried_boxes` | The boxes that §5.4 copies have the bytes of the input, no box is there that the input does not have, except for new groups of the type `roll`, and none is missing except those named in the report. A box that §5.4 does not carry over is not there, even if it is that of the input |
 | `mdat_payload_size` | The payload of `mdat` equals the sum of all sample sizes |
 | `faststart` (`output.faststart` in cut and join) | `moov` lies before `mdat` exactly if this was requested |
 | `output_size` | The file has as many bytes as were written |
@@ -224,7 +233,7 @@ The reports of the four writers contain, in addition to the fields of their own 
 |---|---|
 | `start_time` (per input) | The start time of §4.2 in seconds |
 | `unreferenced_media_bytes` (per input) | Bytes in the `mdat` boxes of the input that belong to no sample of any track. Such bytes are not in the output |
-| `not_carried_over` | Paths of the boxes of the input that are not in the output, such as `moov/trak[1]/mdia/minf/stbl/subs`. The number of a track is its index in the input, from 0. `uuid`, `sgpd` and `sbgp` are followed by the identifier or type in parentheses. Empty if there are none |
+| `not_carried_over` | Paths of the boxes of the input that are not in the output, such as `moov/trak[1]/mdia/minf/stbl/subs`. The number of a track is its index in the input, from 0. `uuid`, `sgpd` and `sbgp` are followed by the identifier or type in parentheses, and the item `iTunSMPB` is `----(iTunSMPB)`. Empty if there are none |
 
 - XML: `start_time` and `unreferenced_media_bytes` are attributes of `input`; each path is an element `<not_carried_over path="…"/>`
 - CSV: the two values follow at the end of the row `input`; each path is a row `not_carried_over,<path>`
@@ -241,9 +250,10 @@ Codes that this specification introduces in the Registry, all unsupported_format
 
 ## 9. Comparison with ffmpeg
 
-Measured with ffmpeg 9.1 on 2026-12-23. The figures of the components are in stage2-spec.md §11 and cut-extract-join-spec.md §9.
+Measured with ffmpeg 9.1 on 2026-12-23 and 2026-12-24. The figures of the components are in stage2-spec.md §11 and cut-extract-join-spec.md §9.
 
 - **Better:** the written file is read back and compared sample by sample; ffmpeg has no such check. Boxes and media data that are left behind are named. A second `moov`, a table that ends early and media in another file are refused instead of being read as far as possible
+- **Better: samples of the encoder.** ffmpeg uses the numbers of `iTunSMPB` without a comparison with the media. In a file that states 5000 samples of padding instead of 264, it left out 4,736 samples of the recording without a message. It takes the priming off the length of an edit: one over the whole recording ends 2,112 samples early
 - **Not better:** ffmpeg reads damaged files as far as they go, which helps when a recording broke off. OMVA refuses them (§12-2). ffmpeg reads many more containers
 - **Slower:** the exit verification reads the output once more. A file of 4.4 GB took 7.8 seconds with remux and 4.0 seconds with ffmpeg (`-c copy -movflags +faststart`)
 
@@ -255,8 +265,9 @@ Measured with ffmpeg 9.1 on 2026-12-23. The figures of the components are in sta
 4. **Refusals.** For each refusal of §3 and §5.1, a file that triggers it
 5. **Long durations.** A movie timescale and length whose product needs more than 32 bits, and an output of more than 4 GiB
 6. **Damaged files.** Files with random damage outside of the media data **must** lead to a stated error or to an output that passes its verification, never to a crash, a hang, or memory beyond the size of the tables. The run for this version covered more than 5 million files
+7. **Apple's software.** Files that `afconvert` writes on macOS, and the outputs of the components made from them, **must** play the same with AVFoundation and with decode, from the first sample to the last. The cases of §4.1-6 and §5.3 are among them. In the outputs made from files of ffmpeg, the sound **must** have the same length and place with both
 
-2 to 5 are unit tests of the library and `tests/writers.rs`. They need no other program and run with `cargo test`.
+2 to 5 are unit tests of the library and `tests/writers.rs`. They need no other program and run with `cargo test`. 7 is `tests/apple/run_tests.py`, which runs on macOS only.
 
 ## 11. Versioning
 
@@ -269,9 +280,11 @@ A change of a rule in §3 or §4 changes what the components return for the same
 3. **The text of the standard.** The rules marked "(behavior)" and the quotations are to be checked against ISO/IEC 14496-12 itself
 4. **Sample groups in fragments.** If a track fragment brings its own `sgpd`, the sample groups of the track are not carried over but named in the report
 5. **QuickTime input stays QuickTime.** remux of a MOV file gives a file with the brand `qt  ` and the sample entries of QuickTime, also under a name that ends in `.mp4`. ffmpeg rewrites the entries to those of MP4. Players that accept only MP4 can refuse the output of OMVA
+6. **Samples of the encoder that no file states.** If a track of AAC has neither an edit list nor `iTunSMPB`, Apple's software leaves out 2112 samples. OMVA plays them. Other encoders put other numbers of samples in front, for example 1024 (ffmpeg) or 2048 (fdkaac), and nothing in the file says which encoder it was. decode says that the file states nothing (`trim_source`). Whether an option should choose a number is undecided. An edit list without sample groups is a similar case: Apple's software leaves out 2112 samples more than it states, while OMVA and ffmpeg follow it. ffmpeg 9.1 writes its fragmented files in this way, so Apple's software plays their sound 48 ms early at 44.1 kHz. In the output of remux it is at its place (§5.3)
 
 ## Change History
 
+- v0.3 (2026-12-24): `iTunSMPB` states which part of the media is the recording (§4.1-6). Until v0.2 it was not read: the sound of `.m4a` files that `afconvert` and fdkaac write began 2112 or 2048 samples (48 or 46 ms) late, and cut and join left an item in their output that described other samples. ffmpeg 9.1 therefore played 5,952 of 6,400 samples of a cut. An output of cut, join, or remux of a fragmented file states where AAC begins in the way that Apple's software requires (§5.3). Without that, this software leaves out the first 2112 samples of the recording
 - v0.2 correction (2026-12-23): decode and the audio sections of analyze read with the model now (audio-decode-spec.md, version 0.4). §12-1 names the three readers that remain. No rule changed
 - v0.2 (2026-12-23): probe reads with the model. Packets of compressed sound in old QuickTime files are samples of the model instead of an error (§3.3-8), but the writers refuse them (§5.1). If the sample entries of one track state different packets, the error is unsupported_format instead of unsupported_combination, which the registry defines for the container of an output. The times of a track without samples in its tables are not read (§3.3-1). Files with still images are unsupported_format (§3.1-3)
 - v0.1 (2026-12-23): First version

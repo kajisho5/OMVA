@@ -1,6 +1,6 @@
-# 第2段・最初の部品「remux」仕様たたき台（v0.3）
+# 第2段・最初の部品「remux」仕様たたき台（v0.4）
 
-2026-12-05 作成、2026-12-07（v0.2）と 2026-12-23（v0.3）に改訂。対象は棚卸し（『動画編集エンジン：操作の棚卸しと優先順位』）で第2段の1位候補とした **remux（ストリームコピー再多重化）**。本書は設計書レベルの仕様であり、実装は含まない。
+2026-12-05 作成、2026-12-07（v0.2）、2026-12-23（v0.3）、2026-12-24（v0.4）に改訂。対象は棚卸し（『動画編集エンジン：操作の棚卸しと優先順位』）で第2段の1位候補とした **remux（ストリームコピー再多重化）**。本書は設計書レベルの仕様であり、実装は含まない。
 
 ## 1. 部品の目的と位置づけ
 
@@ -207,6 +207,7 @@ probe の出力構造と同格の1文書で、少なくとも次を含む。
 
 ## 変更履歴
 
+- v0.4（2026-12-24）: movie-model-spec.md v0.3 に合わせた。フラグメント化された入力が AAC の始まりを示していれば、出力も、Apple のソフトウェアが必要とする方法でそれを示す（同 §5.3）。`iTunSMPB` のあるファイルでは、レポートの長さが収録の長さになる。フラグメント化されていない入力では、出力は1バイトも変わらない。例外は1つで、この項目と長さ 0 の編集が両方ある場合、`mvhd` と `tkhd` の長さが収録の長さになる
 - v0.3（2026-12-23）: 読み取り、書き出し、出口検証を movie-model-spec.md に移し、cut・extract・join と共有した。フラグメント化されたファイルを読む（v0.2 までは出力が空になり、`verified` は true だった）。出口検証は、書いたファイルそのものを読む。v0.2 までは、ファイルへ書く途中のバイト列からペイロードのダイジェストを計算していたので、サンプルの位置が誤っていても合格した。検査 `sample_table`・`presentation`・`sample_entries`・`header_times`・`box_versions`・`file_type`・`carried_boxes` を加えた。`output_size` は書いたバイト数と比べる。レポートに `start_time`・`unreferenced_media_bytes`・`not_carried_over` を加えた。エラー `no_samples`・`external_media_data`・`unsupported_edit_list` と、フィールド `details` を加えた。§11 を加えた。レジストリのバージョンは 0.4 とした
 - v0.2 correction (2026-12-09): §8をRegistry §6に定める二部構成へ再編成（第1部：remuxにおいて参照されるコードとその発生条件、第2部：本仕様が導入する6つのコード — output_exists, output_is_input, write_failed, unsupported_combination, no_streams, mismatch）。規範本文中のレジストリ名を「OMVA Error Taxonomy Registry」に統一（一部に「Error Classification Registry」という表記が残存していた）。コード・カテゴリ・発生条件の変更はなく、実装上の変更も不要。本仕様についてRegistry §7への移行を完了した。
 

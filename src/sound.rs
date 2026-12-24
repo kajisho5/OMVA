@@ -44,6 +44,9 @@ pub struct Sound {
     pub samples: u64,
     pub priming: u64,
     pub trailing: u64,
+    /// What states these samples: `edit_list`, `itunsmpb`, `info_tag`, or
+    /// `none` if the file states nothing, and everything is output.
+    pub trim_source: &'static str,
     /// How many samples of the output are pauses.
     pub silence: u64,
     /// When the file plays the first sample, in seconds.
@@ -382,6 +385,9 @@ fn place(movie: &Movie, index: usize, layout: &Layout) -> R<Placed> {
     let is_short = stated > 0 && (stated as i128 + 1) * rate as i128 <= FRAME as i128 * timescale as i128;
     let stated = clock.ticks(stated as i64, timescale);
     let end = time(last) + if is_short { stated } else { full };
+    // What lies behind the recording is not part of the sound.
+    let recording = movie.tracks[index].recording.as_ref();
+    let end = recording.map_or(end, |recording| clock.ticks(recording.end, timescale).min(end));
     // An end that lies less than a unit of the movie timescale in front of the
     // end of the media cannot be told apart from it.
     let unit = clock.ticks(1, movie.timescale);
@@ -522,6 +528,11 @@ impl Sound {
             samples: sum(&|part| part.pause + part.samples.end - part.samples.start),
             priming: first.start as u64,
             trailing: (layout.position(layout.count - 1) + FRAME - last.end) as u64,
+            trim_source: match (&selected.recording, selected.edits.as_deref()) {
+                (Some(_), _) => "itunsmpb",
+                (None, Some([_, ..])) => "edit_list",
+                _ => "none",
+            },
             silence: sum(&|part| part.pause + layout.silence(&part.samples)),
             start_time,
             drift,
@@ -634,6 +645,10 @@ impl Sound {
             samples,
             priming,
             trailing: stream.frames * header.samples() as u64 - end,
+            trim_source: match stream.info.and_then(|info| info.delay_and_padding) {
+                Some(_) => "info_tag",
+                None => "none",
+            },
             silence: 0,
             start_time: 0.0,
             drift: 0.0,

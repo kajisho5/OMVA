@@ -3,7 +3,7 @@
 | Item | Content |
 |---|---|
 | Document name | OMVA probe Contract Specification |
-| Version | 0.3-draft (2026-12-23) |
+| Version | 0.4-draft (2026-12-24) |
 | Status | **Draft, unpublished.** The first publication candidate for "OMVA as a standard" in §8 of the overall design v0.3 |
 | Reference implementation | `omva::probe` in kajisho5/OMVA (Rust, zero external crates), used by the component probe and by the info section of analyze. What version 0.2 and its implementation got wrong, and the evidence for the changes, is recorded in §11 |
 | Related specifications | The OMVA Movie Model and Stream-Copy Writer Specification (movie-model-spec.md, below "the movie model") defines how an MP4/MOV file is read. The OMVA Error Taxonomy Registry (error-taxonomy.md) defines the error codes |
@@ -632,10 +632,11 @@ Previously, the byte-identity requirement of section 2.4 was not well-defined ac
 - Version 0.2 had a reader of its own. For a fragmented file, it reported a length of 0 and no frame rate. A track that starts later than the others was reported without a remark. Tracks that it could not read were skipped, and broken tables left fields out, both without an error
 - **Decision**: probe reads a file with the code that the writers use (§5.1). What it cannot read is an error, with the reason (§5.2). `duration` is how long a track plays, and `start_time` when it begins. `sample_entries` states whether one entry describes the whole track
 - Sound of old QuickTime files whose tables count frames instead of packets (ADPCM) is read by packets (movie model §3.3-8)
+- Addition (2026-12-24): the movie model reads `iTunSMPB`, by which `.m4a` files often state which part of the sound is the recording (§4.1-6 there). `duration` is the length of the recording
 
 ### 11.17 Comparison with ffprobe 9.1
 
-- **Better**: bytes that belong to nothing, missing frames, a mirrored picture and more than one sample entry are stated. A file that is not read is named and refused. The lengths of MPEG audio are exact (§11.12). Time and memory: 0.017, 0.002 and 0.010 seconds for one hour of MP3, one hour of WAV and 30 minutes of MP4, with less than 14 MB; ffprobe takes 0.051, 0.084 and 0.071 seconds with 44 to 52 MB
+- **Better**: bytes that belong to nothing, missing frames, a mirrored picture and more than one sample entry are stated. A file that is not read is named and refused. The lengths of MPEG audio are exact (§11.12). So are those of `.m4a` files that Apple's `afconvert` writes: 1.200000 seconds for a recording of this length, where ffprobe states 1.253878, with the samples of the encoder that ffmpeg itself does not play. Time and memory: 0.017, 0.002 and 0.010 seconds for one hour of MP3, one hour of WAV and 30 minutes of MP4, with less than 14 MB; ffprobe takes 0.051, 0.084 and 0.071 seconds with 44 to 52 MB
 - **Not better**: three formats, where ffprobe reads several hundred. No statement about profile and level, pixel format, colour, field order, languages, chapters and other metadata. A damaged file is refused, where ffprobe reports what it finds
 
 ## 12. Versioning policy
@@ -658,6 +659,7 @@ Previously, the byte-identity requirement of section 2.4 was not well-defined ac
 
 ## Change history
 
+- 0.4-draft (2026-12-24): the lengths of files that state their recording in `iTunSMPB` no longer contain the samples of the encoder (§11.16). `duration` of the track and of the file, and `bit_rate` of the file, change for them
 - 0.3-draft correction (2026-12-24): §2.4 also requires the same output on every operating system. No value changes
 - 0.3-draft correction (2026-12-23): §6.5 states which samples of MPEG audio are played, not only how many. If another file was appended, the padding of the first one lies between the two. The number differs from the former one only if this first file is shorter than its delay + max(padding, 529)
 - 0.3-draft (2026-12-23): revision after a comparison of version 0.2 and its implementation with real files and with readers that do not derive from ffmpeg. Every change is a correction of a wrong or missing statement; §11.2 and §11.11 to §11.16 record what was wrong and the evidence

@@ -376,6 +376,7 @@ fn run(args: &Args) -> R<String> {
             ("silence_samples", plain(sound.silence)),
             ("drift", seconds(sound.drift)),
             ("silent_frames", plain(decoded.silent_frames)),
+            ("trim_source", text(sound.trim_source)),
         ],
         stream: vec![
             ("index", plain(0)),
