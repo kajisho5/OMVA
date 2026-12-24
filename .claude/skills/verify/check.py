@@ -9,9 +9,11 @@ media files that are not in the repository, and runs tests/<component>/run_tests
 The exit code is 1 if a check fails that the regenerated media does not explain.
 """
 import glob
+import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -21,9 +23,10 @@ CACHE = os.environ.get("OMVA_VERIFY_CACHE", os.path.expanduser("~/.cache/omva-ve
 # CI has these. One compares three systems, one needs macOS, and versus, the
 # comparison with ffmpeg, takes four minutes and is a step of its own.
 ELSEWHERE = {"systems", "apple", "versus"}
-# Keep these two as in .github/actions/ffmpeg/action.yml.
-MICROMAMBA = "https://conda.anaconda.org/conda-forge/linux-64/micromamba-2.10.0-1.tar.bz2"
-FFMPEG = "ffmpeg=9.1"
+# Keep these three as in .github/actions/ffmpeg/action.yml.
+FFMPEG = "n9.1-7-gb19b76de55"
+ARCHIVE = f"https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-11-30-12-45/ffmpeg-{FFMPEG}-linux64-gpl-9.1.tar.xz"
+CHECKSUM = "1baa4ab43583a6c9882e7c7e61ed3bf16f8f09254c9a4265d616c30fe1fdf173"
 
 # These compare a report with that of the original sample.mp4, which is not in
 # the repository. A regenerated file has another size and other bit rates.
@@ -45,13 +48,17 @@ STAND_INS = {
 
 
 def get_ffmpeg():
-    media = os.path.join(CACHE, "media")
-    if not os.path.exists(os.path.join(media, "bin", "ffmpeg")):
-        os.makedirs(CACHE, exist_ok=True)
-        subprocess.run(f"curl -sSfL {MICROMAMBA} | tar -xj -C '{CACHE}' bin/micromamba", shell=True, check=True)
-        subprocess.run([os.path.join(CACHE, "bin", "micromamba"), "create", "--quiet", "--yes",
-                        "--root-prefix", os.path.join(CACHE, "mamba"), "--prefix", media,
-                        "--override-channels", "--channel", "conda-forge", FFMPEG], check=True)
+    media, archive = os.path.join(CACHE, "media"), os.path.join(CACHE, "ffmpeg.tar.xz")
+    program = os.path.join(media, "bin", "ffmpeg")
+    if not os.path.exists(program) or FFMPEG not in subprocess.run([program, "-version"], capture_output=True, text=True).stdout:
+        shutil.rmtree(media, ignore_errors=True)  # another version
+        os.makedirs(media)
+        subprocess.run(["curl", "-sSfL", "-o", archive, ARCHIVE], check=True)
+        with open(archive, "rb") as f:
+            if hashlib.sha256(f.read()).hexdigest() != CHECKSUM:
+                sys.exit(f"{ARCHIVE} is not the file that was expected")
+        subprocess.run(["tar", "-xJf", archive, "-C", media, "--strip-components=1"], check=True)
+        os.remove(archive)
     os.environ["PATH"] = os.path.join(media, "bin") + os.pathsep + os.environ["PATH"]
 
 
