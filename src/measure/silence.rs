@@ -1,5 +1,7 @@
 //! Silent segments of interleaved samples (silence specification §2).
 
+use crate::math::log10;
+
 fn is_silent(samples: &[f64], channels: usize, frame: usize, amp: f64) -> bool {
     for c in 0..channels {
         if samples[frame * channels + c].abs() > amp {
@@ -25,7 +27,7 @@ pub fn amp_to_dbfs(p: f64) -> Option<f64> {
     if p == 0.0 {
         None
     } else {
-        Some(20.0 * p.log10())
+        Some(20.0 * log10(p))
     }
 }
 

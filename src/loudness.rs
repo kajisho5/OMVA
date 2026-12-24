@@ -3,6 +3,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use omva::math::from_decibels;
 use omva::measure::loudness::{measure, Measurement};
 use omva::measure::wav::{mismatched_samples, parse_wav, WavInfo};
 use omva::{PErr, R};
@@ -295,7 +296,7 @@ fn write_wav(path: &str, samples: &[f64], channels: u16, sample_rate: u32, bits_
 /// same frame and channel times the gain (docs/loudness-spec.md §5.2).
 fn samples_off_the_gain(file: &[u8], input: &WavInfo, linear_gain: f64) -> R<u64> {
     let channels = input.channels as usize;
-    let full_scale = 2f64.powi(input.bits_per_sample as i32 - 1);
+    let full_scale = (1u64 << (input.bits_per_sample - 1)) as f64;
     mismatched_samples(file, "loudness v0.1", input.samples.len() / channels, channels, |frame, channel| {
         let gained = input.samples[frame * channels + channel] * linear_gain;
         (gained * full_scale).clamp(-full_scale, full_scale - 1.0)
@@ -836,7 +837,7 @@ fn run(args: &Args) -> R<String> {
         }
     }
 
-    let linear_gain = 10f64.powf(gain_db / 20.0);
+    let linear_gain = from_decibels(gain_db);
     let gained: Vec<f64> = wav.samples.iter().map(|&s| s * linear_gain).collect();
 
     let tmp_path = format!("{}.part", output_path);

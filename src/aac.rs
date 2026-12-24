@@ -5,8 +5,9 @@ use crate::aac_tables::{
     BOOKS, LONG_BANDS, LONG_TNS_BANDS, SAMPLE_RATES, SF_HUFF, SHORT_BANDS, SHORT_TNS_BANDS, TNS_COEFFICIENTS,
 };
 use crate::bits::{BitReader, PrefixCode};
+use crate::math::{exp2, power_4_3, sin_pi, turn};
 use crate::{corrupt, unsupported, PErr, R};
-use std::f32::consts::PI;
+use std::f64::consts::PI;
 use std::ops::Range;
 use std::sync::OnceLock;
 
@@ -85,7 +86,7 @@ struct Tables {
 }
 
 /// The largest absolute value of a line, and what four pulses can add to it.
-const LARGEST: usize = 8191 + 4 * 15;
+const LARGEST: u32 = 8191 + 4 * 15;
 
 fn tables() -> &'static Tables {
     static TABLES: OnceLock<Tables> = OnceLock::new();
@@ -102,7 +103,7 @@ fn tables() -> &'static Tables {
                 (PrefixCode::new(book.codes.iter().copied()), (0..book.codes.len()).map(values).collect())
             })
             .collect(),
-        powers: (0..=LARGEST).map(|x| (x as f32).powf(4.0 / 3.0)).collect(),
+        powers: (0..=LARGEST).map(|x| power_4_3(x) as f32).collect(),
         long: [sine_slope(FRAME), kbd_slope(FRAME, 4.0)],
         short: [sine_slope(WINDOW), kbd_slope(WINDOW, 6.0)],
         long_transform: Transform::new(FRAME),
@@ -111,33 +112,30 @@ fn tables() -> &'static Tables {
 }
 
 fn sine_slope(length: usize) -> Vec<f32> {
-    (0..length).map(|i| ((PI / (2.0 * length as f32)) * (i as f32 + 0.5)).sin()).collect()
+    (0..length).map(|i| sin_pi((2 * i + 1) as f64 / (4 * length) as f64) as f32).collect()
 }
 
-fn bessel_i0(x: f32) -> f32 {
-    let half = x as f64 / 2.0;
-    let (mut sum, mut term) = (1.0f64, 1.0f64);
-    for k in 1..=200i64 {
-        term *= half * half / (k as f64 * k as f64);
+fn bessel_i0(x: f64) -> f64 {
+    let (mut sum, mut term, mut k) = (1.0, 1.0, 1.0);
+    while term > 1e-17 * sum {
+        term *= x * x / (4.0 * k * k);
         sum += term;
-        if term.abs() < 1e-12 * sum.abs() {
-            break;
-        }
+        k += 1.0;
     }
-    sum as f32
+    sum
 }
 
-fn kbd_slope(length: usize, alpha: f32) -> Vec<f32> {
+fn kbd_slope(length: usize, alpha: f64) -> Vec<f32> {
     let kaiser = |i: usize| {
-        let t = (2.0 * i as f32) / length as f32 - 1.0;
-        bessel_i0(PI * alpha * (1.0 - t * t).max(0.0).sqrt())
+        let t = 2.0 * i as f64 / length as f64 - 1.0;
+        bessel_i0(PI * alpha * (1.0 - t * t).sqrt())
     };
-    let kaiser: Vec<f32> = (0..=length).map(kaiser).collect();
-    let total: f32 = kaiser.iter().sum();
-    let mut sum = 0.0f32;
-    let slope = |value: &f32| {
+    let kaiser: Vec<f64> = (0..=length).map(kaiser).collect();
+    let total: f64 = kaiser.iter().sum();
+    let mut sum = 0.0;
+    let slope = |value: &f64| {
         sum += value;
-        (sum / total).max(0.0).sqrt()
+        (sum / total).sqrt() as f32
     };
     kaiser[..length].iter().map(slope).collect()
 }
@@ -402,7 +400,7 @@ fn make_noise(lines: &mut [f32], energy: i32, random: &mut u32) {
         *line = ((*random >> 8) & 0xFFFF) as f32 / 32768.0 - 1.0;
         sum += *line as f64 * *line as f64;
     }
-    let gain = if sum > 1e-20 { (2f64.powf(0.5 * energy as f64) / sum).sqrt() as f32 } else { 0.0 };
+    let gain = if sum > 1e-20 { (exp2(0.5 * energy as f64) / sum).sqrt() as f32 } else { 0.0 };
     lines.iter_mut().for_each(|line| *line *= gain);
 }
 
@@ -442,7 +440,7 @@ impl Channel {
                 NOISE => make_noise(&mut lines[range], factor, random),
                 _ => {
                     if last != (group, band) {
-                        (last, scale) = ((group, band), 2f32.powf(0.25 * (factor as f32 - 100.0)));
+                        (last, scale) = ((group, band), exp2(0.25 * (factor - 100) as f64) as f32);
                     }
                     for (line, &whole) in lines[range.clone()].iter_mut().zip(&whole[range]) {
                         if whole != 0 {
@@ -525,12 +523,12 @@ fn separate(left: &mut Channel, right: &mut Channel, mask: &Mask) -> R<()> {
             // Intensity. The mask turns the sign around only if it was
             // transmitted band by band.
             (_, book @ (OUT_OF_PHASE | IN_PHASE)) => {
-                let gain = 0.5f32.powf(0.25 * right_factor as f32);
+                let gain = exp2(-0.25 * right_factor as f64) as f32;
                 Some(if (book == OUT_OF_PHASE) != is_marked { -gain } else { gain })
             }
             // Noise in both channels: flagged bands share the random values,
             // each channel keeps its energy.
-            (NOISE, NOISE) if is_flagged => Some(2f32.powf(0.25 * (right_factor - left_factor) as f32)),
+            (NOISE, NOISE) if is_flagged => Some(exp2(0.25 * (right_factor - left_factor) as f64) as f32),
             // A codebook of 0 stands for a spectrum of zeros, which takes part
             // in M/S like any other: mid alone is the same signal in both
             // channels.
@@ -560,29 +558,16 @@ struct Transform {
     steps: Vec<(f64, f64)>,
 }
 
-/// `count` powers of the number with absolute value 1 and the given angle,
-/// from `first` on.
-fn turns(first: (f64, f64), angle: f64, count: usize) -> impl Iterator<Item = (f64, f64)> {
-    let (step, mut next) = ((angle.cos(), angle.sin()), first);
-    (0..count).map(move |_| {
-        let (re, im) = next;
-        next = (re * step.0 - im * step.1, re * step.1 + im * step.0);
-        (re, im)
-    })
-}
-
 impl Transform {
     fn new(lines: usize) -> Transform {
-        use std::f64::consts::PI;
-        let (m, start) = (lines as f64, (1.0, 0.0));
-        let angle = PI * ((m + 1.0) / 2.0) / m;
-        let half = PI * ((m + 1.0) / 2.0) / (2.0 * m);
+        // (cos, sin) of `part` / `whole` · π
+        let turn = |part: usize, whole: usize| turn(part as f64 / whole as f64);
         let sizes = std::iter::successors(Some(2), |size| Some(size * 2)).take_while(|&size| size <= 2 * lines);
         Transform {
             lines,
-            before: turns(start, angle, lines).collect(),
-            after: turns((half.cos(), half.sin()), PI / (2.0 * m), 2 * lines).collect(),
-            steps: sizes.flat_map(|size| turns(start, 2.0 * PI / size as f64, size / 2)).collect(),
+            before: (0..lines).map(|k| turn((lines + 1) * k, 2 * lines)).collect(),
+            after: (0..2 * lines).map(|n| turn(lines + 1 + 2 * n, 4 * lines)).collect(),
+            steps: sizes.flat_map(|size| (0..size / 2).map(move |k| turn(2 * k, size))).collect(),
         }
     }
 

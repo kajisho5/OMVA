@@ -11,6 +11,7 @@
 //! - [`h264`]: the video decoder backend, used by `measure::black` and by the
 //!   `frame` component.
 //! - [`input`]: opening an input and reading parts of it.
+//! - [`math`]: mathematical functions with the same result on every system.
 //! - [`measure`]: the measurements of the Stage 3 components, callable from
 //!   the exit verification of any component.
 //! - [`movie`]: what an MP4 or MOV file contains, whether its samples are
@@ -39,6 +40,7 @@ pub mod digest;
 pub mod edit_list;
 pub mod h264;
 pub mod input;
+pub mod math;
 pub mod measure;
 pub mod mp3;
 mod mp3_tables;

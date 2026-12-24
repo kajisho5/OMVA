@@ -2,6 +2,7 @@
 use std::fs;
 use std::path::Path;
 use omva::input::Input;
+use omva::math::from_decibels;
 use omva::measure::loudness::{measure, Measurement};
 use omva::measure::silence::{amp_to_dbfs, scan_blockwise, scan_primary};
 use omva::measure::wav::parse_wav;
@@ -718,7 +719,7 @@ const THRESHOLD_DB: f64 = -60.0;
 const MIN_DURATION: f64 = 2.0;
 
 fn threshold_amplitude() -> f64 {
-    10f64.powf(THRESHOLD_DB / 20.0)
+    from_decibels(THRESHOLD_DB)
 }
 
 fn min_samples(sample_rate: u32) -> u64 {
@@ -1382,7 +1383,7 @@ fn audio_sections(path: &str, data: &[u8], info: &Report) -> (Section<SilenceDat
         ok: expected == frames,
     };
 
-    let amp = 10f64.powf(-60.0 / 20.0);
+    let amp = from_decibels(-60.0);
     let v = (2.0 * sample_rate as f64).ceil();
     let min_samples = if v >= u64::MAX as f64 { u64::MAX } else { v as u64 };
 

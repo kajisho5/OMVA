@@ -51,3 +51,9 @@ path = "src/analyze.rs"
 [[bin]]
 name = "black"
 path = "src/black.rs"
+
+# `cargo clippy` checks only what the documents demand. The methods are in
+# clippy.toml.
+[lints.clippy]
+all = { level = "allow", priority = -1 }
+disallowed_methods = "deny"

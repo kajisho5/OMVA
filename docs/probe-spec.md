@@ -51,7 +51,8 @@ If any of the following applies, the implementation must treat it as a usage err
 
 - For identical file contents, it must always return byte-for-byte identical output. The output must not contain file paths, times, or random numbers.
 - **Arithmetic precision**: all derivation formulas of sections 5, 6 and 7 are evaluated in IEEE 754 binary64 (double precision), performing the operations in the order in which each formula is written in this specification; intermediate values are not rounded except where section 8.4 prescribes display rounding. Times of an MP4/MOV file are exact fractions (§4.3 of the movie model) that are converted once. This, together with the tie-breaking rules of section 8.4, is what makes the byte-identical-output requirement of this section well-defined across independent implementations.
-- Standard output, standard error, and the exit code must not depend on environment variables, the current directory, or the state of the network. It must not launch external processes.
+- The only function in these formulas whose result IEEE 754 does not fix is the angle of §5.7. Its error must be so small that it does not change the three decimals that are written, and an implementation must not take it from the system, because the last digits then differ between systems.
+- Standard output, standard error, and the exit code must not depend on the operating system, environment variables, the current directory, or the state of the network. Only what an error message quotes from the operating system may differ. It must not launch external processes.
 - The input must be a regular file. Before opening it, the implementation obtains the file's metadata and checks its file type; if the path does not name a regular file (a FIFO, device file, socket, directory, etc.), it returns io_error (§9) without opening the file.
 - The length of the file is taken once, when it is opened. Bytes that are appended later are not part of the input. If a byte within this length cannot be read (for example because the file shrank), this is a read failure and becomes an io_error of §9. So does a failed allocation of memory for the input.
 - This contract provides no timeout or cancellation facility for the input read. The anti-hang requirement of the overall design (§6-4) is met for this step because the number of bytes to read is fixed before any byte is read, and because the read never waits on a FIFO or other special file.
@@ -657,6 +658,7 @@ Previously, the byte-identity requirement of section 2.4 was not well-defined ac
 
 ## Change history
 
+- 0.3-draft correction (2026-12-24): §2.4 also requires the same output on every operating system. No value changes
 - 0.3-draft correction (2026-12-23): §6.5 states which samples of MPEG audio are played, not only how many. If another file was appended, the padding of the first one lies between the two. The number differs from the former one only if this first file is shorter than its delay + max(padding, 529)
 - 0.3-draft (2026-12-23): revision after a comparison of version 0.2 and its implementation with real files and with readers that do not derive from ffmpeg. Every change is a correction of a wrong or missing statement; §11.2 and §11.11 to §11.16 record what was wrong and the evidence
   - Format decision (§3): other formats are recognized and named; MPEG audio needs a chain of frames

@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
+use omva::math::from_decibels;
 use omva::measure::silence::{amp_to_dbfs, scan_blockwise, scan_primary};
 use omva::measure::wav::parse_wav;
 use omva::{PErr, R};
@@ -461,7 +462,7 @@ fn run(args: &Args) -> R<String> {
         None => 2.0,
     };
 
-    let amp = 10f64.powf(threshold_db / 20.0);
+    let amp = from_decibels(threshold_db);
     let min_samples_f = (min_duration * wav.sample_rate as f64).ceil();
     let min_samples: u64 = if min_samples_f >= (u64::MAX as f64) {
         u64::MAX

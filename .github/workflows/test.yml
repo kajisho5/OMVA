@@ -2,12 +2,73 @@ name: test
 
 on:
   push:
+    branches: [main]
   pull_request:
+
+env:
+  PYTHONUTF8: 1
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test
+
+  # The rules in clippy.toml.
+  rules:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - run: cargo clippy
+
+  # Linux writes the inputs and keeps what the components make of them. The
+  # other systems repeat it and have to come to the same bytes.
+  reference:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release
+      - name: Install ffmpeg
+        run: |
+          curl -sSfL https://conda.anaconda.org/conda-forge/linux-64/micromamba-2.10.0-1.tar.bz2 | tar -xj -C "$RUNNER_TEMP" bin/micromamba
+          "$RUNNER_TEMP/bin/micromamba" create --quiet --yes --root-prefix "$RUNNER_TEMP/mamba" --prefix "$RUNNER_TEMP/media" --override-channels --channel conda-forge ffmpeg=9.1
+      - run: PATH="$RUNNER_TEMP/media/bin:$PATH" python3 tests/systems/run_tests.py make systems
+      - uses: actions/upload-artifact@v4
+        with:
+          name: systems
+          path: systems
+          retention-days: 3
+
+  same:
+    needs: reference
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: cargo build --release
+      - uses: actions/download-artifact@v4
+        with:
+          name: systems
+          path: systems
+      - run: python tests/systems/run_tests.py compare systems
