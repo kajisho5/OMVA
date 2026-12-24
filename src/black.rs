@@ -2,9 +2,10 @@
 // Contract: docs/black-spec.md. Section numbers in comments refer to it.
 
 use omva::measure::black::{detect, parse_dec, Params, Report};
-use omva::{PErr, R};
+use omva::R;
 
-#[path = "usage.rs"] mod usage;
+#[path = "component.rs"]
+mod component;
 
 fn json_escape(s: &str) -> String {
     let mut out = String::new();
@@ -46,15 +47,6 @@ fn csv_escape(s: &str) -> String {
         s.to_string()
     }
 }
-
-fn err_json(e: &PErr) -> String {
-    format!(
-        "{{\"error\":{{\"code\":\"{}\",\"category\":\"{}\",\"message\":\"{}\"}}}}",
-        json_escape(&e.code), json_escape(&e.category), json_escape(&e.message)
-    )
-}
-
-const USAGE: &str = "Usage: black [--format json|xml|csv] [--track <n>] [--pixel-threshold <p>] [--picture-ratio <r>] [--min-duration <seconds>] <input>";
 
 const FLAGS: &[&str] = &["--format", "--track", "--pixel-threshold", "--picture-ratio", "--min-duration"];
 
@@ -246,38 +238,15 @@ fn run(args: &Args) -> R<String> {
     })
 }
 
-fn real_main() -> i32 {
-    let raw_args: Vec<String> = std::env::args().skip(1).collect();
-    let mut rec = usage::Usage::start("black", FLAGS);
-
-    let args = match parse_args(&raw_args) {
-        Ok(a) => a,
-        Err(()) => {
-            eprintln!("{}", USAGE);
-            rec.set_end("usage", None);
-            return 2;
-        }
-    };
-    rec.set_files(&[args.input.as_str()]);
-
-    match run(&args) {
-        Ok(report) => {
-            println!("{}", report);
-            // No set_end on success: the usage record is "completed" exactly when no end was set.
-            0
-        }
-        Err(e) => {
-            eprintln!("{}", err_json(&e));
-            rec.set_end(&e.category, Some(&e.code));
-            1
-        }
-    }
-}
-
 fn main() {
-    let code = real_main();
-    let _ = std::io::Write::flush(&mut std::io::stdout());
-    std::process::exit(code);
+    let component = component::Component {
+        name: "black",
+        options: FLAGS,
+        arguments: "[--format json|xml|csv] [--track <n>] [--pixel-threshold <p>] [--picture-ratio <r>] \
+                    [--min-duration <seconds>] <input>",
+    };
+    let run = |args: &Args| Ok(run(args)? + "\n");
+    component::main(component, |args| parse_args(args).ok(), |args| vec![&args.input], run)
 }
 
 #[cfg(test)]

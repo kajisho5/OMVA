@@ -7,7 +7,7 @@ use crate::edit_list::{read_edit_list, Edit, NORMAL_RATE};
 use crate::input::{Input, Source};
 use crate::mpeg_audio;
 use crate::sample_entry::{self, Description};
-use crate::{corrupt, parse_boxes_full, unsupported, BoxFull, PErr, R};
+use crate::{box_lengths, corrupt, parse_boxes_full, unsupported, BadBox, BoxFull, PErr, R};
 use std::ops::Range;
 
 /// The boxes with which a file of this format can begin.
@@ -749,39 +749,26 @@ struct Defaults {
     flags: Option<u32>,
 }
 
-/// The type of the box at `at`, the length of its header, and its size as
-/// stated. A size of 0 stands for the rest of the file.
-fn box_header<S: Source + ?Sized>(source: &S, at: u64) -> R<([u8; 4], u64, u64)> {
-    let mut d = [0u8; 16];
+/// The type of the box at `at`, and the lengths of its header and of the box.
+/// There are at least 8 bytes.
+fn box_header<S: Source + ?Sized>(source: &S, at: u64) -> R<([u8; 4], Result<(u64, u64), BadBox>)> {
     let left = source.length() - at;
-    let have = left.min(16) as usize;
-    source.read_at(at, &mut d[..have])?;
-    let typ = [d[4], d[5], d[6], d[7]];
-    Ok(match u32_at(&d, 0) {
-        Some(0) => (typ, 8, left),
-        Some(1) if have < 16 => return Err(corrupt("truncated", "the file ends inside the header of a box")),
-        Some(1) => (typ, 16, u64_at(&d, 8).unwrap_or(0)),
-        size => (typ, 8, size.unwrap_or(0) as u64),
-    })
+    let d = source.bytes(at, 16)?;
+    let large = u64_at(&d, 8);
+    let typ = d.get(4..8).and_then(|typ| typ.try_into().ok()).unwrap_or_default();
+    Ok((typ, u32_at(&d, 0).ok_or(BadBox::CutShort).and_then(|size| box_lengths(size, large, left))))
 }
 
 /// Whether one of the first eight boxes has a type of this format.
 pub fn is_recognized<S: Source + ?Sized>(source: &S) -> R<bool> {
-    let (len, mut at) = (source.length(), 0u64);
+    let mut at = 0;
     for _ in 0..8 {
-        if len - at < 8 {
+        if source.length() - at < 8 {
             break;
         }
-        let (typ, header, size) = match box_header(source, at) {
-            Ok(b) => b,
-            Err(e) if e.category == "io_error" => return Err(e),
-            Err(_) => break,
-        };
-        if TOP_LEVEL.contains(&&typ) {
-            return Ok(true);
-        }
-        match at.checked_add(size) {
-            Some(end) if size >= header && end <= len => at = end,
+        match box_header(source, at)? {
+            (typ, _) if TOP_LEVEL.contains(&&typ) => return Ok(true),
+            (_, Ok((_, whole))) => at += whole,
             _ => break,
         }
     }
@@ -792,16 +779,16 @@ fn top_level(input: &Input) -> R<Vec<FileBox>> {
     if !is_recognized(input)? {
         return Err(unsupported("unsupported_format", "unsupported or unrecognized media format"));
     }
-    let (len, mut boxes, mut at) = (input.length(), Vec::new(), 0u64);
-    while len - at >= 8 {
-        let (typ, header, size) = box_header(input, at)?;
-        if size < header {
-            return Err(corrupt("invalid_header", "invalid box size"));
-        }
-        let end = at.checked_add(size).filter(|&end| end <= len);
-        let end = end.ok_or_else(|| corrupt("truncated", "box runs past end of range"))?;
-        boxes.push(FileBox { typ, start: at, body: at + header, end });
-        at = end;
+    let (mut boxes, mut at) = (Vec::new(), 0);
+    while input.length() - at >= 8 {
+        let (typ, lengths) = box_header(input, at)?;
+        let (header, whole) = lengths.map_err(|bad| match bad {
+            BadBox::CutShort => corrupt("truncated", "the file ends inside the header of a box"),
+            BadBox::TooShort => corrupt("invalid_header", "invalid box size"),
+            BadBox::TooLong => corrupt("truncated", "box runs past end of range"),
+        })?;
+        boxes.push(FileBox { typ, start: at, body: at + header, end: at + whole });
+        at += whole;
     }
     Ok(boxes)
 }
@@ -1661,6 +1648,15 @@ fn divide_rounded(a: i128, b: i128) -> i128 {
     (2 * a + b).div_euclid(2 * b)
 }
 
+/// A time that is counted `from` times a second, counted `to` times a second
+/// and rounded like a quotient. Nothing overflows for times up to 2⁶⁰ seconds
+/// and for up to 2⁶² counts a second.
+fn rescale(time: i128, from: i128, to: i128) -> i128 {
+    // Whole seconds are converted on their own to keep the products small.
+    let (seconds, rest) = (time.div_euclid(from), time.rem_euclid(from));
+    seconds * to + divide_rounded(rest * to, from)
+}
+
 fn lcm(a: u128, b: u128) -> u128 {
     let (mut x, mut y) = (a, b);
     while y != 0 {
@@ -1702,31 +1698,21 @@ impl Clock {
         }
     }
 
-    /// How many ticks are how many units of `timescale`.
-    fn ratio(&self, timescale: u32) -> (i128, i128) {
-        let timescale = timescale as i128;
-        match self.rate % timescale {
-            0 => (self.rate / timescale, 1),
-            _ => (self.rate, timescale),
-        }
-    }
-
     /// The time `value`, stated in units of `timescale`, in ticks.
     pub fn ticks(&self, value: i64, timescale: u32) -> i128 {
-        let (ticks, units) = self.ratio(timescale);
-        divide_rounded(value as i128 * ticks, units)
+        rescale(value as i128, timescale as i128, self.rate)
     }
 
     /// The time `time` in units of `timescale`, rounded to the nearest one.
     pub fn units(&self, time: i128, timescale: u32) -> i128 {
-        let (ticks, units) = self.ratio(timescale);
-        divide_rounded(time * units, ticks)
+        rescale(time, self.rate, timescale as i128)
     }
 
     /// The time `time` in units of `timescale`, rounded up.
     pub fn units_up(&self, time: i128, timescale: u32) -> i128 {
-        let (ticks, units) = self.ratio(timescale);
-        -(-time * units).div_euclid(ticks)
+        let (seconds, rest) = (time.div_euclid(self.rate), time.rem_euclid(self.rate));
+        let timescale = timescale as i128;
+        seconds * timescale - (-rest * timescale).div_euclid(self.rate)
     }
 
     /// Whether `time` is a whole number of units of `timescale`.
@@ -1737,8 +1723,7 @@ impl Clock {
 
     /// The time `ticks` of the clock `from` in ticks of this one.
     pub fn convert(&self, ticks: i128, from: Clock) -> i128 {
-        let (whole, rest) = (ticks.div_euclid(from.rate), ticks.rem_euclid(from.rate));
-        whole * self.rate + divide_rounded(rest * self.rate, from.rate)
+        rescale(ticks, from.rate, self.rate)
     }
 
     pub fn seconds(&self, ticks: i128) -> f64 {
@@ -1757,7 +1742,7 @@ impl Clock {
         let digits = &fraction[..fraction.len().min(18)];
         let parse = |s: &str| s.parse::<i128>().unwrap_or(0);
         let scale = 10i128.pow(digits.len() as u32);
-        parse(whole) * self.rate + divide_rounded(parse(digits) * self.rate, scale)
+        parse(whole) * self.rate + rescale(parse(digits), scale, self.rate)
     }
 }
 

@@ -3,7 +3,7 @@
 | 項目 | 内容 |
 |---|---|
 | 文書名 | OMVA エラー分類レジストリ |
-| 版 | 0.6-draft（2026-12-23） |
+| 版 | 0.7-draft（2026-12-24） |
 | 状態 | **ドラフト・未公開**。OMVA 家族のエラー分類体系の単一の正本として、Fable レビュー（2026-12-07）指摘 #1 への対応として起草した |
 | 参照実装 | なし。本書は分類体系の定義であり、特定の実装の実挙動には従わない。各部品の実装は、各部品仕様と本書の両方に従う |
 | 参照する文書 | 全体設計 v0.3（§2.1 原則4「失敗は分類して返す」）、probe 契約仕様 0.3、ムービーモデル仕様 v0.2、第2段仕様（remux）v0.3、cut / extract / join 部品仕様 v0.1、decode 契約仕様 0.4、loudness 部品仕様 v0.5、silence 部品仕様 v0.2、映像デコードバックエンド契約仕様 0.4、frame 契約仕様 0.2、analyze 契約仕様 0.3、black 契約仕様 0.2 |
@@ -29,6 +29,8 @@
 - 契約に含まれるのは **category、code、終了コード** である。message は人間向けの説明であり、その文面は契約に含まれない（実装が変えてよい）。ただし §5 の決定で message への記載が義務付けられた事項（例: 解消手段が無いことの明示）は、その限りで契約に含まれる
 - エラーは、フィールド `details` をもう1つ持つことがある。トラックの番号や許される範囲など、失敗の詳細をプログラム向けに示すオブジェクトである。省略できる。どのコードで返し、どのフィールドを持つかは、各部品仕様が定める。失敗の種類を区別するために、呼び出し側が `details` を必要とするようにしてはならない
 - 成功時は構造化エラーを返さない。失敗時にレポート（標準出力）は返さない（部品仕様が別に定める場合を除く）
+- **失敗は全て、この形で返す。** 部品自身の欠陥（`internal_error`）や、レポートを書き出せない場合（`write_failed`）も同じである。部品は、§2.2 以外の終了コードで終わってはならず、その失敗について標準エラーにほかのものを書いてはならない。例外は、オペレーティングシステムがプロセスを終わらせる場合である（メモリやスタックを使い切った場合、シグナルを受けた場合）
+- **失敗した実行は、出力を残さない。** それまでに書いたものは一時ファイルであり、削除する。唯一の例外は、出力ファイルが完成した後にレポートを書き出せない場合である。ファイルは検証済みなので、そのまま残る
 
 ### 2.2 終了コード
 
@@ -47,6 +49,7 @@
 - **全体エラー**: 部品全体の失敗として §2.1 の形で返されるもの
 - **節内**: analyze のように部分結果を返す部品で、節や要素の `unavailable` の理由として現れるもの。節内コードは全体エラーにはならない
 - どちらの場所に現れても、コードの意味は本書の定義と同一でなければならない。台帳（§4）の「使用部品」欄に、節内で現れる場合はその旨を明記する
+- どの部品も、同じ理由で全体エラーとして返しうるコードが2つある: `not_unicode` と `internal_error`。部品仕様では繰り返さない
 
 ### 2.4 リトライ可否の表記
 
@@ -96,7 +99,7 @@
 
 ### 3.6 verification_failed（検証の失敗）
 
-- **意味**: 処理自体は実行できたが、その正しさを保証できない失敗。出口検証（再測定・再導出との突合）の不一致、目標への到達不能、検証手段自体の実行不能を含む
+- **意味**: 処理自体は実行できたが、その正しさを保証できない失敗。出口検証（再測定・再導出との突合）の不一致、目標への到達不能、検証手段自体の実行不能、部品が実行中に自分の処理に対して行う検査の失敗（`internal_error`）を含む
 - **帰属の決定**: `target_unreachable`（目標と制約が両立しない）は本カテゴリに置く。理由: 到達可能性の判定は、正規化の出口検証（再測定による突合）の中で行われる性質のものであり、「処理は走ったが、宣言した目標どおりの成果物を保証できない」という本カテゴリの意味論に含まれる（Fable レビュー指摘 #1 の論点への回答）
 - **リトライの原則**: 同一条件では不可。決定的な処理では同じ不一致が再現する。mismatch は実装の欠陥の疑いとして扱う。ただし、部品仕様が、入力自体の矛盾を原因として挙げている場合を除く（decode: 時刻がサンプルレートと合わない）
 
@@ -120,7 +123,7 @@
 | io_error | 読み取りの失敗で、他のコードに分類できないもの（カテゴリ名と同名の受け皿コード） | パスが通常ファイルを指していない（ディレクトリ、名前付きパイプ、デバイス）、権限が無い、その他の読み取り失敗 | 原因による | probe / remux / cut / extract / join / decode / loudness / silence / frame / black / analyze | probe 仕様 |
 | output_exists | 出力先が既に存在し、上書きの許可（`--overwrite`）が無い | 出力先が既存である | 可（引数を直す） | remux / cut / extract / join / decode / loudness / frame / analyze | 第2段仕様 |
 | output_is_input | 出力先が入力ファイルと同一である | 出力パスが入力と同一である | 可（引数を直す） | remux / cut / extract / join / decode / loudness / frame / analyze | 第2段仕様 |
-| write_failed | 出力の書き込み中に発生した入出力の失敗 | 書き込み中の I/O 失敗（ディスク不足、権限、書き込み先の消失等） | 原因による | remux / cut / extract / join / decode / frame / loudness / analyze（§5 決定 D3 で家族共通化） | 第2段仕様 |
+| write_failed | 出力の書き込み中に発生した入出力の失敗 | 書き込み中の I/O 失敗（ディスク不足、権限、書き込み先の消失等）。読み手がいなくなった等の理由で、レポートを標準出力に書けない場合も含む | 原因による | 全部品（§5 決定 D3 で家族共通化） | 第2段仕様 |
 | backend_failure | バックエンド内部の失敗で、他のいずれのコードにも分類できないもの | OS フレームワークのエラー等、バックエンド内部で発生した失敗 | 不可 | 映像デコードバックエンド | バックエンド契約仕様 |
 
 ### 4.2 aborted
@@ -183,6 +186,7 @@
 | track_out_of_range | 指定されたトラック番号が、対象トラックの数を超えている | `--track` が対象トラック数を超える | 可（引数を直す） | frame / black / extract / decode | 家族（probe 仕様 §9 の参考記載） |
 | incompatible_streams | 結合・連結の対象同士で、ストリームの仕様が一致しない | コーデック・寸法・サンプルレート・タイムスケール・パラメータセット等が入力間で一致しない | 不可 | join | 家族（probe 仕様 §9 の参考記載） |
 | too_few_inputs | 入力の数が、処理に必要な最小数を満たさない | 連結対象が1つしか無い等 | 可（引数を直す） | join | 家族（probe 仕様 §9 の参考記載） |
+| not_unicode | 引数が Unicode のテキストではない | 引数（多くはファイル名）に、UTF-8 ではないバイトが含まれる（Windows では、対になっていないサロゲート）。そのような名前は、レポートに書けない | 可（引数を直す） | 全部品 | 本書 |
 | invalid_request | 要求の構造が不正である（値の欠落・0・列挙外の数値等） | access_units が空、timescale が 0、config の sps / pps が空、nal_length_size が列挙外。codec の値の未定義は含まない（§5 決定 D5） | 可（引数を直す） | 映像デコードバックエンド | バックエンド契約仕様 |
 
 ### 4.6 verification_failed
@@ -191,6 +195,7 @@
 |---|---|---|---|---|---|
 | mismatch | 出口検証（再測定・再導出との突合）が一致しなかった | 検証項目が1つでも外れたか、書いたファイルを読み返せなかった。decode: 入力が示す時刻が、そのサンプルレートと矛盾する場合も含む | 不可 | remux / cut / extract / join / decode / loudness / silence / frame / black / analyze（節内でも使う） | 第2段仕様 |
 | target_unreachable | 宣言した目標と制約が両立せず、到達できない | 目標 Integrated と True Peak 天井が両立しない等、実行前または出口の判定で到達不能と分かった | 可（引数を直す） | loudness | loudness 仕様 |
+| internal_error | 部品が前提にしている規則が成り立たないことを、部品自身が見つけて止まった | 部品の中の検査が失敗した。計算が数の範囲を超えたか、データの範囲の外を読もうとした。これは常に部品の欠陥である。message に、ソースコードの場所を書く | 不可 | 全部品 | 本書 |
 | probe_unavailable | 検証のための再測定・再導出（検証手段）が実行できなかった | 出口の再測定、または内部の再導出が実行できなかった。検証手段の内訳（外部 probe の実行か内蔵の再計算か）は問わない（§5 決定 D4） | 原因による | loudness / analyze | loudness 仕様 |
 
 ## 5. 既知の drift の解消決定
@@ -278,7 +283,7 @@
 
 ## 8. バージョニング方針
 
-- 本書の版は `メジャー.マイナー` で表す（本書は 0.6-draft）
+- 本書の版は `メジャー.マイナー` で表す（本書は 0.7-draft）
 - **マイナーを上げる変更**: コードの追加、発生条件の要旨の明確化（意味が変わらない範囲）、使用部品の追加など、既存の利用者が壊れない変更
 - **メジャーを上げる変更**: カテゴリの新設、既存コードの定義・意味の変更、カテゴリ帰属の変更、リトライ可否の変更、コードの廃止、終了コードの変更
 - 既存コードの意味を変えるくらいなら、新しいコードを切ることを優先する（利用者のエラーハンドリングを黙って壊さない）
@@ -294,6 +299,7 @@
 
 ## 変更履歴
 
+- 0.7-draft（2026-12-24）: どの部品も返しうるコードを2件登録した: `not_unicode`（invalid_argument）と `internal_error`（verification_failed）。これまで、このような実行は終了コード 101 で終わり、メッセージは JSON ではなかった。§2.1 に、失敗は全て構造化エラーで返し、出力を残さないことと、残る例外を書いた。`write_failed` は、レポートを書き出せない場合も対象にし、「使用部品」を全部品にした。カテゴリ・終了コード・定義は変えていない（53件、うち廃止1件）
 - 0.6-draft（2026-12-23）: decode と、analyze の音声のセクションが、ほかの部品と同じコードでファイルを読むようになった（decode 契約仕様 0.4、analyze 契約仕様 0.3）。「使用部品」に、`file_not_found`、`io_error`、`external_media_data`、`no_audio_frames` では decode を、`no_samples` では decode と analyze（節内）を、`mismatch` では analyze（節内）を加えた。`probe_unavailable` からは decode を除いた。`unsupported_format`、`no_samples`、`unsupported_edit_list`、`truncated`、`missing_required_box`、`invalid_bitstream`、`mismatch` の発生条件の要旨と、§3.6 のリトライの原則を明確にした。未決事項2は解決した。decode は、登録していないコードを返さなくなった。コードの追加は無く、カテゴリ・終了コード・定義・リトライ可否の変更も無い（51件。うち廃止1件）
 - 0.5-draft（2026-12-23）: probe、loudness、silence、analyze の info セクションが、同じコードでファイルを読むようになった（probe 契約仕様 0.3）。「使用部品」に、`external_media_data` では probe と analyze を、`missing_required_box` と `no_audio_frames` では loudness と silence を加えた。loudness と silence は、decode が読む形式に対してだけ `decode_required` を返す。これまでは FLAC や Ogg などに対しても返し、それらを拒否する部品へ利用者を案内していた。`io_error`、`unsupported_format`、`unsupported_combination`、`decode_required`、`no_audio_frames` の発生条件の要旨を明確にした。コードの追加は無く、カテゴリ・終了コード・定義・リトライ可否の変更も無い（51件。うち廃止1件）
 - 0.4-draft（2026-12-23）: コードを11件登録した。カテゴリは全て unsupported_format である。`no_samples` と `external_media_data`（ムービーモデル仕様 0.1）、`unsupported_edit_list`、`unsupported_output`、`unsupported_sample_rate`、`unsupported_channel_config`、`unsupported_frame_length`、`unsupported_element`、`unsupported_prediction`、`unsupported_gain_control`、`unsupported_extension`（decode 仕様 0.3。登録しないまま使っていた）。省略できるフィールド `details` を加えた（§2.1）。remux・cut・extract・join・decode・analyze の「使用部品」を補った。`unsupported_combination`・`decode_required`・`unsupported_codec`・`unsupported_profile`・`invalid_bitstream`・`range_out_of_bounds`・`incompatible_streams`・`mismatch` の発生条件の要旨を明確にした。`unsupported_profile` の定義は、バックエンドを持たない部品も含む表現にした。登録済みコードに置き換える decode のコード4件を、未決事項2に示した。カテゴリ、終了コード、リトライ可否の変更はない（51件。うち廃止1件）

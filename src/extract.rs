@@ -10,16 +10,14 @@ use omva::{json_escape, PErr, R};
 mod writer;
 
 fn main() {
-    let component = writer::Component {
+    writer::main(writer::Component {
         name: "extract",
         options: &["--format", "--faststart", "--no-faststart", "--output", "--overwrite", "--track"],
         arguments: "[--format json|xml|csv] [--faststart | --no-faststart] [--overwrite] [--track <n>] <input> \
                     --output <path>",
         several_inputs: false,
-    };
-    writer::main(component, |options| {
-        let number = options.value("--track", |value| value.parse().ok())?;
-        Some(run(options, number.unwrap_or(1)))
+        request: |options| Some(options.value("--track", |value| value.parse().ok())?.unwrap_or(1)),
+        run: |options, &number| run(options, number),
     })
 }
 

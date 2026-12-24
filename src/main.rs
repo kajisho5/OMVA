@@ -1,9 +1,9 @@
 //! probe: what kind of file an input is, and which streams it has.
 
-use omva::{err_json, probe::probe};
+use omva::probe::probe;
 
-#[path = "usage.rs"]
-mod usage;
+#[path = "component.rs"]
+mod component;
 
 /// The output format and the file. `None` if the arguments are not valid.
 fn parse_args(args: &[String]) -> Option<(String, String)> {
@@ -22,29 +22,10 @@ fn parse_args(args: &[String]) -> Option<(String, String)> {
 }
 
 fn main() {
-    let code = run();
-    let _ = std::io::Write::flush(&mut std::io::stdout());
-    std::process::exit(code);
-}
-
-fn run() -> i32 {
-    let mut usage = usage::Usage::start("probe", &["--format"]);
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let Some((format, file)) = parse_args(&args) else {
-        eprintln!("Usage: probe [--format json|xml|csv] <file>");
-        usage.set_end("usage", None);
-        return 2;
+    let component = component::Component {
+        name: "probe",
+        options: &["--format"],
+        arguments: "[--format json|xml|csv] <file>",
     };
-    usage.set_files(&[&file]);
-    match probe(&file) {
-        Ok(report) => {
-            print!("{}", report.render(&format));
-            0
-        }
-        Err(e) => {
-            eprintln!("{}", err_json(&e));
-            usage.set_end(&e.category, Some(&e.code));
-            1
-        }
-    }
+    component::main(component, parse_args, |(_, file)| vec![file], |(format, file)| Ok(probe(file)?.render(format)))
 }

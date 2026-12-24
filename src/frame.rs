@@ -1,9 +1,8 @@
-use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use omva::output::{differs_from, is_free, Temporary};
+use omva::{h264, read_box, BadBox, BoxFull, PErr, R};
 
-use omva::{h264, PErr, R};
-
-#[path = "usage.rs"] mod usage;
+#[path = "component.rs"]
+mod component;
 
 pub fn corrupt(code: &str, msg: &str) -> PErr {
     PErr::new("corrupt_file", code, msg)
@@ -61,15 +60,6 @@ fn csv_escape(s: &str) -> String {
         s.to_string()
     }
 }
-
-fn err_json(e: &PErr) -> String {
-    format!(
-        "{{\"error\":{{\"code\":\"{}\",\"category\":\"{}\",\"message\":\"{}\"}}}}",
-        json_escape(&e.code), json_escape(&e.category), json_escape(&e.message)
-    )
-}
-
-const USAGE: &str = "Usage: frame [--format json|xml|csv] [--time <seconds>] [--track <n>] [--overwrite] <input> --output <path>";
 
 struct Args {
     format: String,
@@ -186,97 +176,24 @@ fn parse_args(args: &[String]) -> Result<Args, ()> {
     })
 }
 
-fn normalize_path(p: &str) -> String {
-    let path = Path::new(p);
-    let abs: PathBuf = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        cwd.join(path)
-    };
-    let mut comps: Vec<std::path::Component> = Vec::new();
-    for c in abs.components() {
-        match c {
-            std::path::Component::ParentDir => {
-                if let Some(last) = comps.last() {
-                    if *last != std::path::Component::RootDir {
-                        comps.pop();
-                    }
-                }
-            }
-            std::path::Component::CurDir => {}
-            other => comps.push(other),
-        }
-    }
-    let mut res = PathBuf::new();
-    for c in comps {
-        res.push(c.as_os_str());
-    }
-    res.to_string_lossy().to_string()
-}
-
 // ---------- box parsing ----------
 
-struct BoxInfo {
-    typ: [u8; 4],
-    header_len: usize,
-    content_start: usize,
-    content_len: usize,
-    box_end: usize,
+/// The boxes between `start` and `end`. There must be nothing else.
+fn iter_boxes(data: &[u8], start: usize, end: usize) -> R<Vec<BoxFull>> {
+    let (mut boxes, mut at) = (Vec::new(), start);
+    while at < end {
+        let found = read_box(data, at, end).map_err(|bad| match bad {
+            BadBox::CutShort => corrupt("invalid_header", "box header truncated"),
+            BadBox::TooShort => corrupt("invalid_header", "box size smaller than header"),
+            BadBox::TooLong => corrupt("truncated", "box extends beyond region"),
+        })?;
+        at = found.end;
+        boxes.push(found);
+    }
+    Ok(boxes)
 }
 
-fn parse_box(data: &[u8], start: usize, region_end: usize) -> R<BoxInfo> {
-    if start + 8 > region_end {
-        return Err(corrupt("invalid_header", "box header truncated"));
-    }
-    let size32 = u32::from_be_bytes([data[start], data[start+1], data[start+2], data[start+3]]) as u64;
-    let typ = [data[start+4], data[start+5], data[start+6], data[start+7]];
-    let (header_len, size): (usize, u64);
-    if size32 == 1 {
-        if start + 16 > region_end {
-            return Err(corrupt("invalid_header", "box header truncated"));
-        }
-        let big = u64::from_be_bytes([
-            data[start+8], data[start+9], data[start+10], data[start+11],
-            data[start+12], data[start+13], data[start+14], data[start+15],
-        ]);
-        header_len = 16;
-        size = big;
-    } else if size32 == 0 {
-        header_len = 8;
-        size = (region_end - start) as u64;
-    } else {
-        header_len = 8;
-        size = size32;
-    }
-    if size < header_len as u64 {
-        return Err(corrupt("invalid_header", "box size smaller than header"));
-    }
-    let box_end = start + size as usize;
-    if box_end > region_end {
-        return Err(corrupt("truncated", "box extends beyond region"));
-    }
-    Ok(BoxInfo {
-        typ,
-        header_len,
-        content_start: start + header_len,
-        content_len: box_end - start - header_len,
-        box_end,
-    })
-}
-
-fn iter_boxes(data: &[u8], start: usize, end: usize) -> R<Vec<BoxInfo>> {
-    let mut v = Vec::new();
-    let mut pos = start;
-    while pos < end {
-        let b = parse_box(data, pos, end)?;
-        pos = b.box_end;
-        v.push(b);
-    }
-    Ok(v)
-}
-
-fn find_box<'a>(boxes: &'a [BoxInfo], typ: &[u8;4]) -> Option<&'a BoxInfo> {
+fn find_box<'a>(boxes: &'a [BoxFull], typ: &[u8;4]) -> Option<&'a BoxFull> {
     boxes.iter().find(|b| &b.typ == typ)
 }
 
@@ -307,9 +224,9 @@ fn read_u64(d: &[u8], o: usize) -> R<u64> {
     Ok(u64::from_be_bytes([d[o],d[o+1],d[o+2],d[o+3],d[o+4],d[o+5],d[o+6],d[o+7]]))
 }
 
-fn parse_track(data: &[u8], trak: &BoxInfo, selected: bool) -> R<TrackInfo> {
-    let trak_content = &data[trak.content_start..trak.box_end];
-    let trak_boxes = iter_boxes(data, trak.content_start, trak.box_end)?;
+fn parse_track(data: &[u8], trak: &BoxFull, selected: bool) -> R<TrackInfo> {
+    let trak_content = &data[trak.body_start..trak.end];
+    let trak_boxes = iter_boxes(data, trak.body_start, trak.end)?;
     let mdia = match find_box(&trak_boxes, b"mdia") {
         Some(m) => m,
         None => {
@@ -317,7 +234,7 @@ fn parse_track(data: &[u8], trak: &BoxInfo, selected: bool) -> R<TrackInfo> {
             return Ok(TrackInfo{codec_type:"data".into(),timescale:0,e:0,stsd_entries:vec![],stts:vec![],ctts:vec![],stss:None,stsc:vec![],sample_sizes:vec![],chunk_offsets:vec![],usable:false});
         }
     };
-    let mdia_boxes = iter_boxes(data, mdia.content_start, mdia.box_end)?;
+    let mdia_boxes = iter_boxes(data, mdia.body_start, mdia.end)?;
     let mdhd = find_box(&mdia_boxes, b"mdhd");
     let hdlr = find_box(&mdia_boxes, b"hdlr");
 
@@ -328,7 +245,7 @@ fn parse_track(data: &[u8], trak: &BoxInfo, selected: bool) -> R<TrackInfo> {
             return Ok(TrackInfo{codec_type:"data".into(),timescale:0,e:0,stsd_entries:vec![],stts:vec![],ctts:vec![],stss:None,stsc:vec![],sample_sizes:vec![],chunk_offsets:vec![],usable:false});
         }
     };
-    let hc = &data[hdlr.content_start..hdlr.box_end];
+    let hc = &data[hdlr.body_start..hdlr.end];
     if hc.len() < 12 {
         if selected { return Err(corrupt("truncated", "hdlr truncated")); }
         return Ok(TrackInfo{codec_type:"data".into(),timescale:0,e:0,stsd_entries:vec![],stts:vec![],ctts:vec![],stss:None,stsc:vec![],sample_sizes:vec![],chunk_offsets:vec![],usable:false});
@@ -348,7 +265,7 @@ fn parse_track(data: &[u8], trak: &BoxInfo, selected: bool) -> R<TrackInfo> {
             return Ok(TrackInfo{codec_type,timescale:0,e:0,stsd_entries:vec![],stts:vec![],ctts:vec![],stss:None,stsc:vec![],sample_sizes:vec![],chunk_offsets:vec![],usable:false});
         }
     };
-    let mc = &data[mdhd.content_start..mdhd.box_end];
+    let mc = &data[mdhd.body_start..mdhd.end];
     if mc.is_empty() {
         return Err(corrupt("truncated", "mdhd truncated"));
     }
@@ -365,9 +282,9 @@ fn parse_track(data: &[u8], trak: &BoxInfo, selected: bool) -> R<TrackInfo> {
     // elst
     let mut e: i64 = 0;
     if let Some(edts) = find_box(&trak_boxes, b"edts") {
-        let edts_boxes = iter_boxes(data, edts.content_start, edts.box_end)?;
+        let edts_boxes = iter_boxes(data, edts.body_start, edts.end)?;
         if let Some(elst) = find_box(&edts_boxes, b"elst") {
-            let ec = &data[elst.content_start..elst.box_end];
+            let ec = &data[elst.body_start..elst.end];
             if ec.len() < 1 { return Err(corrupt("truncated", "elst truncated")); }
             let ver = ec[0];
             let count = read_u32(ec, 4)?;
@@ -397,12 +314,12 @@ fn parse_track(data: &[u8], trak: &BoxInfo, selected: bool) -> R<TrackInfo> {
     }
 
     let minf = find_box(&mdia_boxes, b"minf").ok_or_else(|| corrupt("missing_required_box", "missing minf"))?;
-    let minf_boxes = iter_boxes(data, minf.content_start, minf.box_end)?;
+    let minf_boxes = iter_boxes(data, minf.body_start, minf.end)?;
     let stbl = find_box(&minf_boxes, b"stbl").ok_or_else(|| corrupt("missing_required_box", "missing stbl"))?;
-    let stbl_boxes = iter_boxes(data, stbl.content_start, stbl.box_end)?;
+    let stbl_boxes = iter_boxes(data, stbl.body_start, stbl.end)?;
 
     let stsd = find_box(&stbl_boxes, b"stsd").ok_or_else(|| corrupt("missing_required_box", "missing stsd"))?;
-    let sc = &data[stsd.content_start..stsd.box_end];
+    let sc = &data[stsd.body_start..stsd.end];
     if sc.len() < 8 { return Err(corrupt("truncated", "stsd truncated")); }
     let entry_count = read_u32(sc, 4)?;
     let mut stsd_entries = Vec::new();
@@ -412,12 +329,12 @@ fn parse_track(data: &[u8], trak: &BoxInfo, selected: bool) -> R<TrackInfo> {
         let esize = read_u32(sc, pos)? as usize;
         let fourcc = [sc[pos+4], sc[pos+5], sc[pos+6], sc[pos+7]];
         if esize < 8 || pos + esize > sc.len() { return Err(corrupt("truncated", "stsd entry truncated")); }
-        stsd_entries.push((stsd.content_start + pos, esize, fourcc));
+        stsd_entries.push((stsd.body_start + pos, esize, fourcc));
         pos += esize;
     }
 
     let stts_box = find_box(&stbl_boxes, b"stts").ok_or_else(|| corrupt("missing_required_box", "missing stts"))?;
-    let tc = &data[stts_box.content_start..stts_box.box_end];
+    let tc = &data[stts_box.body_start..stts_box.end];
     if tc.len() < 8 { return Err(corrupt("truncated", "stts truncated")); }
     let scount = read_u32(tc, 4)?;
     if 8usize + (scount as usize).saturating_mul(8) > tc.len() { return Err(corrupt("truncated", "stts truncated")); }
@@ -432,7 +349,7 @@ fn parse_track(data: &[u8], trak: &BoxInfo, selected: bool) -> R<TrackInfo> {
 
     let mut ctts = Vec::new();
     if let Some(cb) = find_box(&stbl_boxes, b"ctts") {
-        let cc = &data[cb.content_start..cb.box_end];
+        let cc = &data[cb.body_start..cb.end];
         if cc.is_empty() { return Err(corrupt("truncated", "ctts truncated")); }
         let ver = cc[0];
         if ver != 0 && ver != 1 { return Err(corrupt("invalid_header", "bad ctts version")); }
@@ -450,7 +367,7 @@ fn parse_track(data: &[u8], trak: &BoxInfo, selected: bool) -> R<TrackInfo> {
 
     let mut stss = None;
     if let Some(sb) = find_box(&stbl_boxes, b"stss") {
-        let sd = &data[sb.content_start..sb.box_end];
+        let sd = &data[sb.body_start..sb.end];
         if sd.len() < 4 { return Err(corrupt("truncated", "stss truncated")); }
         let count = read_u32(sd, 4)?;
         if 8usize + (count as usize).saturating_mul(4) > sd.len() { return Err(corrupt("truncated", "stss truncated")); }
@@ -464,7 +381,7 @@ fn parse_track(data: &[u8], trak: &BoxInfo, selected: bool) -> R<TrackInfo> {
     }
 
     let stsc_box = find_box(&stbl_boxes, b"stsc").ok_or_else(|| corrupt("missing_required_box", "missing stsc"))?;
-    let scc = &data[stsc_box.content_start..stsc_box.box_end];
+    let scc = &data[stsc_box.body_start..stsc_box.end];
     if scc.len() < 8 { return Err(corrupt("truncated", "stsc truncated")); }
     let cnt = read_u32(scc, 4)?;
     if 8usize + (cnt as usize).saturating_mul(12) > scc.len() { return Err(corrupt("truncated", "stsc truncated")); }
@@ -479,7 +396,7 @@ fn parse_track(data: &[u8], trak: &BoxInfo, selected: bool) -> R<TrackInfo> {
     }
 
     let stsz_box = find_box(&stbl_boxes, b"stsz").ok_or_else(|| corrupt("missing_required_box", "missing stsz"))?;
-    let zc = &data[stsz_box.content_start..stsz_box.box_end];
+    let zc = &data[stsz_box.body_start..stsz_box.end];
     if zc.len() < 12 { return Err(corrupt("truncated", "stsz truncated")); }
     let sample_size = read_u32(zc, 4)?;
     let sample_count = read_u32(zc, 8)?;
@@ -497,7 +414,7 @@ fn parse_track(data: &[u8], trak: &BoxInfo, selected: bool) -> R<TrackInfo> {
 
     let mut chunk_offsets = Vec::new();
     if let Some(cb) = find_box(&stbl_boxes, b"stco") {
-        let cc = &data[cb.content_start..cb.box_end];
+        let cc = &data[cb.body_start..cb.end];
         if cc.len() < 8 { return Err(corrupt("truncated", "stco truncated")); }
         let cnt = read_u32(cc, 4)?;
         if 8usize + (cnt as usize).saturating_mul(4) > cc.len() { return Err(corrupt("truncated", "stco truncated")); }
@@ -507,7 +424,7 @@ fn parse_track(data: &[u8], trak: &BoxInfo, selected: bool) -> R<TrackInfo> {
             p += 4;
         }
     } else if let Some(cb) = find_box(&stbl_boxes, b"co64") {
-        let cc = &data[cb.content_start..cb.box_end];
+        let cc = &data[cb.body_start..cb.end];
         if cc.len() < 8 { return Err(corrupt("truncated", "co64 truncated")); }
         let cnt = read_u32(cc, 4)?;
         if 8usize + (cnt as usize).saturating_mul(8) > cc.len() { return Err(corrupt("truncated", "co64 truncated")); }
@@ -633,13 +550,7 @@ fn select_keyframe(
     Ok(best_le.or(best_min).unwrap())
 }
 
-fn run() -> R<String> {
-    let raw_args: Vec<String> = std::env::args().skip(1).collect();
-    let args = match parse_args(&raw_args) {
-        Ok(a) => a,
-        Err(()) => return Err(invalid_arg("__usage__", "usage")),
-    };
-
+fn run(args: &Args) -> R<String> {
     // negative time check (stage 1.5)
     if args.time.0 {
         return Err(invalid_arg("invalid_range", "negative time"));
@@ -647,14 +558,9 @@ fn run() -> R<String> {
 
     let input_data = omva::input::read_file(&args.input)?;
 
-    let in_norm = normalize_path(&args.input);
-    let out_norm = normalize_path(&args.output);
-    if in_norm == out_norm {
-        return Err(io_err("output_is_input", "output path same as input"));
-    }
-
-    if Path::new(&args.output).exists() && !args.overwrite {
-        return Err(io_err("output_exists", "output file exists"));
+    differs_from(&args.output, &[&args.input])?;
+    if !args.overwrite {
+        is_free(&args.output)?;
     }
 
     // container parsing
@@ -672,8 +578,8 @@ fn run() -> R<String> {
         return Err(unsupported("unsupported_format", "not a recognized container"));
     }
     let moov = find_box(&top_boxes, b"moov").ok_or_else(|| corrupt("missing_required_box", "missing moov"))?;
-    let moov_boxes = iter_boxes(data, moov.content_start, moov.box_end)?;
-    let traks: Vec<&BoxInfo> = moov_boxes.iter().filter(|b| &b.typ == b"trak").collect();
+    let moov_boxes = iter_boxes(data, moov.body_start, moov.end)?;
+    let traks: Vec<&BoxFull> = moov_boxes.iter().filter(|b| &b.typ == b"trak").collect();
 
     // determine video track stream indices
     let mut video_stream_indices: Vec<usize> = Vec::new();
@@ -795,7 +701,7 @@ fn run() -> R<String> {
     let child_end = entry_off + entry_size;
     let child_boxes = if child_start < child_end { iter_boxes(data, child_start, child_end)? } else { vec![] };
     let avcc = find_box(&child_boxes, b"avcC").ok_or_else(|| corrupt("missing_required_box", "no avcC"))?;
-    let ac = &data[avcc.content_start..avcc.box_end];
+    let ac = &data[avcc.body_start..avcc.end];
     if ac.len() < 6 {
         return Err(corrupt("truncated", "avcC truncated"));
     }
@@ -896,30 +802,12 @@ fn run() -> R<String> {
 
     let png_bytes = write_png(w as u32, h as u32, &image_data);
 
-    // Write to a temp file in the same directory as the output, run the exit
-    // verification against the temp file, and only then rename it onto the
-    // output path (spec 0.2 §2.4 / §9). Until the rename succeeds the output
-    // path is never touched, so a pre-existing file keeps its original
-    // contents on any failure, with or without --overwrite.
-    let temp_path = format!("{}.part", args.output);
-    // clean any stale temp file
-    let _ = std::fs::remove_file(&temp_path);
-    if let Err(e) = std::fs::write(&temp_path, &png_bytes) {
-        let _ = std::fs::remove_file(&temp_path);
-        return Err(io_err("write_failed", &format!("failed to write temp output: {}", e)));
-    }
-
-    // exit verification (against the temp file)
-    let verify = verify_png(&temp_path, w as u32, h as u32, &image_data);
-    if verify.is_err() {
-        let _ = std::fs::remove_file(&temp_path);
-        return Err(verify_failed("mismatch", "output verification failed"));
-    }
-
-    if let Err(e) = std::fs::rename(&temp_path, &args.output) {
-        let _ = std::fs::remove_file(&temp_path);
-        return Err(io_err("write_failed", &format!("failed to rename temp output to final path: {}", e)));
-    }
+    // The output path is not touched until the file has been checked (spec 0.2
+    // §2.4 / §9).
+    let temporary = Temporary::containing(&args.output, &png_bytes)?;
+    verify_png(&temporary.path, w as u32, h as u32, &image_data)
+        .map_err(|()| verify_failed("mismatch", "output verification failed"))?;
+    temporary.put_in_place(&args.output, args.overwrite)?;
 
     // build report
     let requested = round6(t_num as i128, pow10k_i128);
@@ -1153,44 +1041,16 @@ fn verify_png(path: &str, w: u32, h: u32, expected: &[u8]) -> Result<(), ()> {
     Ok(())
 }
 
-fn real_main() -> i32 {
-    let raw_args: Vec<String> = std::env::args().skip(1).collect();
-    let mut rec = usage::Usage::start("frame", &["--format", "--time", "--track", "--overwrite", "--output"]);
-
-    let parsed = parse_args(&raw_args);
-    let args = match parsed {
-        Ok(a) => a,
-        Err(()) => {
-            eprintln!("{}", USAGE);
-            rec.set_end("usage", None);
-            return 2;
-        }
-    };
-
-    rec.set_files(&[&args.input, &args.output]);
-
-    match run() {
-        Ok(report) => {
-            println!("{}", report);
-            rec.set_end("ok", None);
-            0
-        }
-        Err(e) => {
-            if e.code == "__usage__" {
-                eprintln!("{}", USAGE);
-                rec.set_end("usage", None);
-                return 2;
-            }
-            eprintln!("{}", err_json(&e));
-            rec.set_end(&e.category, Some(&e.code));
-            1
-        }
-    }
-}
-
 fn main() {
-    std::process::exit(real_main());
+    let component = component::Component {
+        name: "frame",
+        options: &["--format", "--time", "--track", "--overwrite", "--output"],
+        arguments: "[--format json|xml|csv] [--time <seconds>] [--track <n>] [--overwrite] <input> --output <path>",
+    };
+    let run = |args: &Args| Ok(run(args)? + "\n");
+    component::main(component, |args| parse_args(args).ok(), |args| vec![&args.input, &args.output], run)
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;

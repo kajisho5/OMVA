@@ -11,13 +11,14 @@ use omva::{PErr, R};
 mod writer;
 
 fn main() {
-    let component = writer::Component {
+    writer::main(writer::Component {
         name: "remux",
         options: &["--format", "--faststart", "--no-faststart", "--output", "--overwrite"],
         arguments: "[--format json|xml|csv] [--faststart | --no-faststart] [--overwrite] <input> --output <path>",
         several_inputs: false,
-    };
-    writer::main(component, |options| Some(run(options)))
+        request: |_| Some(()),
+        run: |options, _| run(options),
+    })
 }
 
 fn run(options: &Options) -> R<Report> {

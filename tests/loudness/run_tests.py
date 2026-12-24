@@ -10,6 +10,8 @@ and checks) and the full structured-error surface.
 import json
 import os
 import re
+import resource
+import signal
 import struct
 import subprocess
 import sys
@@ -23,12 +25,19 @@ FAILURES = []
 DIFFS = []
 
 
-def run(cmd, timeout=300, env=None):
+def full_disk():
+    """Let a program fail like on a full disk: no file can grow beyond 200
+    bytes. Runs in the child, in front of the program."""
+    signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (200, 200))
+
+
+def run(cmd, timeout=300, env=None, before=None):
     e = dict(os.environ)
     if env:
         e.update(env)
     return subprocess.run(cmd, capture_output=True, text=True,
-                          timeout=timeout, env=e)
+                          timeout=timeout, env=e, preexec_fn=before)
 
 
 def check(name, cond, detail=""):
@@ -432,16 +441,15 @@ def main():
     check("verify-fail: pre-existing output kept",
           open(keep_out, "rb").read() == b"PRE-EXISTING")
     check("verify-fail: no .part left",
-          not os.path.exists(keep_out + ".part"))
-    # Write failure with a pre-existing output: the temp path is occupied
-    # by a directory, so writing the .part file fails. The code must be
+          not [n for n in os.listdir(tmp) if n.endswith(".part")])
+    # Write failure with a pre-existing output, in the middle of the .part
+    # file. The code must be
     # write_failed (split out of io_error per registry D3 / spec section
     # 7) and the pre-existing output must be untouched.
     wf_out = os.path.join(tmp, "writefail.wav")
     open(wf_out, "wb").write(b"PRE-EXISTING")
-    os.mkdir(wf_out + ".part")
     r = run([LOUD, sine48, "--output", wf_out, "--target", "-16",
-             "--overwrite"])
+             "--overwrite"], before=full_disk)
     ok = r.returncode == 1
     if ok:
         try:
@@ -450,11 +458,12 @@ def main():
                   and err["error"]["code"] == "write_failed")
         except Exception:
             ok = False
-    check("error write-failed (temp path blocked)", ok,
+    check("error write-failed", ok,
           r.stderr.strip()[:160])
     check("write-failed: pre-existing output kept",
           open(wf_out, "rb").read() == b"PRE-EXISTING")
-    os.rmdir(wf_out + ".part")
+    check("write-failed: no .part left",
+          not [n for n in os.listdir(tmp) if n.endswith(".part")])
     # invalid ranges
     expect_error("true-peak-positive",
                  [sine48, "--output", os.path.join(tmp, "x.wav"),

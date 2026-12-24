@@ -1,17 +1,17 @@
 
 use std::fs;
-use std::path::Path;
 use omva::input::Input;
 use omva::math::from_decibels;
 use omva::measure::loudness::{measure, Measurement};
 use omva::measure::silence::{amp_to_dbfs, scan_blockwise, scan_primary};
 use omva::measure::wav::parse_wav;
+use omva::output::{differs_from, is_free, Temporary};
 use omva::probe::{self, Report};
 use omva::sound::{quantized, Sound};
-use omva::{csv_escape, json_escape, xml_escape, PErr, R};
+use omva::{csv_escape, json_escape, read_box, xml_escape, PErr, R};
 
-#[path = "usage.rs"]
-mod usage;
+#[path = "component.rs"]
+mod component;
 
 // ===================== Error handling / escaping (family-common) =====================
 // ---------------- error type ----------------
@@ -34,19 +34,6 @@ pub fn invalid_argument(code: &str, msg: &str) -> PErr {
 pub fn verification_failed(code: &str, msg: &str) -> PErr {
     PErr::new("verification_failed", code, msg)
 }
-
-
-fn err_json_spaced(e: &PErr) -> String {
-    let details = e.details.as_ref().map(|d| format!(", \"details\": {d}")).unwrap_or_default();
-    format!(
-        "{{\"error\": {{\"code\": \"{}\", \"category\": \"{}\", \"message\": \"{}\"{details}}}}}",
-        json_escape(&e.code),
-        json_escape(&e.category),
-        json_escape(&e.message)
-    )
-}
-
-
 
 
 pub struct CheckResult {
@@ -155,64 +142,14 @@ fn read_u32(data: &[u8], pos: usize) -> Option<u32> {
     })
 }
 
-fn read_u64(data: &[u8], pos: usize) -> Option<u64> {
-    let end = pos.checked_add(8)?;
-    data.get(pos..end).map(|s| {
-        let arr: [u8; 8] = s.try_into().unwrap();
-        u64::from_be_bytes(arr)
-    })
-}
-
-/// Lenient box scan used for partial/best-effort inspection: unlike
-/// `omva::parse_boxes`, this never errors — it stops at the first
-/// malformed box and returns whatever boxes were parsed so far. Kept
-/// local and distinctly named; it is not a duplicate of `parse_boxes`.
+/// The boxes between `start` and `end`, up to the first that cannot be read.
 fn parse_boxes_lenient(data: &[u8], start: usize, end: usize) -> Vec<(String, usize, usize)> {
-    let mut result = Vec::new();
-    let mut pos = start;
-    loop {
-        if end.saturating_sub(pos) < 8 {
-            break;
-        }
-        let size32 = match read_u32(data, pos) {
-            Some(v) => v as u64,
-            None => break,
-        };
-        let type_bytes = match data.get(pos + 4..pos + 8) {
-            Some(s) => s,
-            None => break,
-        };
-        let typ = String::from_utf8_lossy(type_bytes).to_string();
-        let (header_size, box_size): (u64, u64) = if size32 == 1 {
-            if end.saturating_sub(pos) < 16 {
-                break;
-            }
-            let largesize = match read_u64(data, pos + 8) {
-                Some(v) => v,
-                None => break,
-            };
-            (16, largesize)
-        } else if size32 == 0 {
-            (8, (end - pos) as u64)
-        } else {
-            (8, size32)
-        };
-        if box_size < header_size {
-            break;
-        }
-        let box_end_u64 = pos as u64 + box_size;
-        if box_end_u64 > end as u64 {
-            break;
-        }
-        let box_end = box_end_u64 as usize;
-        let content_start = pos + header_size as usize;
-        if content_start > box_end {
-            break;
-        }
-        result.push((typ, content_start, box_end));
-        pos = box_end;
+    let (mut boxes, mut at) = (Vec::new(), start);
+    while let Ok(found) = read_box(data, at, end) {
+        boxes.push((String::from_utf8_lossy(&found.typ).to_string(), found.body_start, found.end));
+        at = found.end;
     }
-    result
+    boxes
 }
 
 fn find_box(data: &[u8], start: usize, end: usize, name: &str) -> Option<(usize, usize)> {
@@ -590,34 +527,12 @@ pub fn derive_keyframes_rescan(data: &[u8]) -> Vec<KfTrack> {
 
 
 fn find_box_slice<'a>(buf: &'a [u8], fourcc: &[u8; 4]) -> Option<&'a [u8]> {
-    let mut pos: usize = 0;
-    while pos + 8 <= buf.len() {
-        let size32 = u32::from_be_bytes(buf[pos..pos + 4].try_into().unwrap()) as u64;
-        let typ = &buf[pos + 4..pos + 8];
-        let (header_len, box_size): (usize, u64) = if size32 == 1 {
-            if pos + 16 > buf.len() {
-                break;
-            }
-            let largesize = u64::from_be_bytes(buf[pos + 8..pos + 16].try_into().unwrap());
-            (16, largesize)
-        } else if size32 == 0 {
-            (8, (buf.len() - pos) as u64)
-        } else {
-            (8, size32)
-        };
-        if box_size < header_len as u64 {
-            break;
+    let mut at = 0;
+    while let Ok(found) = read_box(buf, at, buf.len()) {
+        if &found.typ == fourcc {
+            return Some(&buf[found.body_start..found.end]);
         }
-        let box_end_u64 = pos as u64 + box_size;
-        if box_end_u64 > buf.len() as u64 {
-            break;
-        }
-        let content_start = pos + header_len;
-        let content_end = box_end_u64 as usize;
-        if typ == fourcc {
-            return Some(&buf[content_start..content_end]);
-        }
-        pos = content_end;
+        at = found.end;
     }
     None
 }
@@ -1307,13 +1222,6 @@ fn parse_args(args: &[String]) -> Option<Args> {
     Some(Args { format, output, overwrite, input })
 }
 
-fn paths_equal(a: &str, b: &str) -> bool {
-    match (fs::canonicalize(a), fs::canonicalize(b)) {
-        (Ok(pa), Ok(pb)) => pa == pb,
-        _ => a == b,
-    }
-}
-
 /// The samples that decode writes for this file, and how many it should have.
 struct Samples {
     interleaved: Vec<f64>,
@@ -1449,19 +1357,11 @@ fn kf_total_times(tracks: &[KfTrack]) -> usize {
         .sum()
 }
 
-fn run(args: &Args) -> R<Option<String>> {
+fn run(args: &Args) -> R<String> {
     if let Some(out) = &args.output {
-        if paths_equal(out, &args.input) {
-            return Err(io_err(
-                "output_is_input",
-                "output path is the same as the input file",
-            ));
-        }
-        if Path::new(out).exists() && !args.overwrite {
-            return Err(io_err(
-                "output_exists",
-                &format!("output file already exists: {}", out),
-            ));
+        differs_from(out, &[&args.input])?;
+        if !args.overwrite {
+            is_free(out)?;
         }
     }
 
@@ -1509,83 +1409,35 @@ fn run(args: &Args) -> R<Option<String>> {
         loudness,
         checks,
     };
-    let report = render_report(&report_data, &args.format);
-
-    if let Some(out) = &args.output {
-        let content = if report.ends_with('\n') {
-            report
-        } else {
-            format!("{}\n", report)
-        };
-
-        // Write to a temp file in the same directory as the output, run the exit
-        // verification against the temp file, and only then rename it onto the
-        // output path (spec §2.1 / §14). Until the rename succeeds the output
-        // path is never touched, so a pre-existing file keeps its original
-        // contents on any failure, with or without --overwrite.
-        let temp_path = format!("{}.part", out);
-
-        let _ = fs::remove_file(&temp_path);
-
-        if let Err(e) = fs::write(&temp_path, &content) {
-            let _ = fs::remove_file(&temp_path);
-            return Err(io_err("write_failed", &format!("failed to write temp output: {}", e)));
-        }
-
-        let readback = match fs::read(&temp_path) {
-            Ok(bytes) => bytes,
-            Err(e) => {
-                let _ = fs::remove_file(&temp_path);
-                return Err(verification_failed(
-                    "probe_unavailable",
-                    &format!("failed to read back temp output: {}", e),
-                ));
-            }
-        };
-
-        if readback != content.as_bytes() {
-            let _ = fs::remove_file(&temp_path);
-            return Err(verification_failed("mismatch", "temp output readback did not match written content"));
-        }
-
-        if let Err(e) = fs::rename(&temp_path, out) {
-            let _ = fs::remove_file(&temp_path);
-            return Err(io_err("write_failed", &format!("failed to rename temp output to final path: {}", e)));
-        }
-
-        return Ok(None);
+    let mut report = render_report(&report_data, &args.format);
+    if !report.ends_with('\n') {
+        report.push('\n');
     }
-    Ok(Some(report))
-}
+    let Some(out) = &args.output else { return Ok(report) };
 
-fn real_main() -> i32 {
-    let mut rec = usage::Usage::start("analyze", &["--format", "--output", "--overwrite"]);
-    let raw_args: Vec<String> = std::env::args().skip(1).collect();
-    let args = match parse_args(&raw_args) {
-        Some(a) => a,
-        None => {
-            eprintln!("Usage: analyze [--format json|xml|csv] [--output <path>] [--overwrite] <file>");
-            rec.set_end("usage", None);
-            return 2;
-        }
-    };
-    rec.set_files(&[args.input.as_str()]);
-    match run(&args) {
-        Ok(Some(report)) => {
-            println!("{}", report);
-            0
-        }
-        Ok(None) => 0,
+    // The output path is not touched until the file has been read back (spec
+    // §2.1 / §14).
+    let temporary = Temporary::containing(out, report.as_bytes())?;
+    match fs::read(&temporary.path) {
+        Ok(bytes) if bytes == report.as_bytes() => temporary.put_in_place(out, args.overwrite)?,
+        Ok(_) => return Err(verification_failed("mismatch", "the written report differs when it is read back")),
         Err(e) => {
-            eprintln!("{}", err_json_spaced(&e));
-            rec.set_end(&e.category, Some(&e.code));
-            1
+            return Err(verification_failed("probe_unavailable", &format!("failed to read the written report back: {e}")));
         }
     }
+    Ok(String::new())
 }
 
 fn main() {
-    let code = real_main();
-    let _ = std::io::Write::flush(&mut std::io::stdout());
-    std::process::exit(code);
+    let component = component::Component {
+        name: "analyze",
+        options: &["--format", "--output", "--overwrite"],
+        arguments: "[--format json|xml|csv] [--output <path>] [--overwrite] <file>",
+    };
+    component::main(
+        component,
+        parse_args,
+        |args| [&args.input].into_iter().chain(&args.output).map(String::as_str).collect(),
+        run,
+    )
 }

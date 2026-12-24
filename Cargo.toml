@@ -52,6 +52,14 @@ path = "src/analyze.rs"
 name = "black"
 path = "src/black.rs"
 
+# A number that leaves its range ends the run with an error instead of a wrong
+# result.
+[profile.release]
+overflow-checks = true
+
+[lints.rust]
+unsafe_code = "forbid"
+
 # `cargo clippy` checks only what the documents demand. The methods are in
 # clippy.toml.
 [lints.clippy]

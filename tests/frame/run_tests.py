@@ -15,6 +15,8 @@ with the `frame` binary, and verifies:
 """
 import json
 import os
+import resource
+import signal
 import struct
 import subprocess
 import sys
@@ -28,8 +30,16 @@ USAGE = ("Usage: frame [--format json|xml|csv] [--time <seconds>] "
 FAILURES = []
 
 
-def run(cmd, timeout=600):
-    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+def run(cmd, timeout=600, before=None):
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
+                          preexec_fn=before)
+
+
+def full_disk():
+    """Let a program fail like on a full disk: no file can grow beyond 200
+    bytes. Runs in the child, in front of the program."""
+    signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (200, 200))
 
 
 def check(name, cond, detail=""):
@@ -365,16 +375,22 @@ def main():
                  "unsupported_format", "non_idr_start_not_supported", eout)
 
     # ---- temp-file write path (spec 0.2 sections 2.4 / 9) -------------
-    # A successful run renames the temp file onto the output path, so no
-    # .part file may remain afterwards.
+    # A successful run renames the temp file onto the output path, so it may
+    # not remain afterwards. A file of the user with a similar name stays.
     part_out = os.path.join(tmp, "o_part.png")
+    with open(part_out + ".part", "wb") as f:
+        f.write(b"MINE")
     r = extract("part", base, part_out)
+    parts = [n for n in os.listdir(tmp) if n.endswith(".part")]
     check("temp-write: success leaves no .part",
-          r.returncode == 0 and not os.path.exists(part_out + ".part"))
+          r.returncode == 0 and parts == ["o_part.png.part"], parts)
+    check("temp-write: a file of the user stays",
+          open(part_out + ".part", "rb").read() == b"MINE")
+    os.remove(part_out + ".part")
 
-    # Write failure with a pre-existing output: the temp path is occupied
-    # by a directory, so writing the temp file fails. The run must report
-    # io_error/write_failed (registry D3) and the pre-existing output must
+    # Write failure with a pre-existing output, in the middle of the temp
+    # file. The run must report io_error/write_failed (registry D3) and the
+    # pre-existing output must
     # keep its original bytes even with --overwrite. (A genuine
     # exit-verification failure cannot be induced from outside this way:
     # the PNG is verified against the very pixels it was generated from,
@@ -383,8 +399,7 @@ def main():
     wf_out = os.path.join(tmp, "o_writefail.png")
     with open(wf_out, "wb") as f:
         f.write(b"PRE-EXISTING")
-    os.mkdir(wf_out + ".part")
-    r = extract("writefail", base, wf_out, ("--overwrite",))
+    r = run([BIN, "--overwrite", base, "--output", wf_out], before=full_disk)
     ok = r.returncode == 1 and r.stdout == ""
     if ok:
         try:
@@ -393,11 +408,12 @@ def main():
                   and err["error"]["code"] == "write_failed")
         except Exception:
             ok = False
-    check("error write-failed (temp path blocked)", ok,
+    check("error write-failed", ok,
           r.stderr.strip()[:160])
     check("write-failed: pre-existing output kept",
           open(wf_out, "rb").read() == b"PRE-EXISTING")
-    os.rmdir(wf_out + ".part")
+    check("write-failed: no .part left",
+          not [n for n in os.listdir(tmp) if n.endswith(".part")])
 
     print()
     if FAILURES:

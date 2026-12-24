@@ -4,7 +4,7 @@
 
 use crate::{PErr, R};
 use std::fs::{File, OpenOptions};
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write};
 use std::path::{absolute, Path};
 
 pub fn write_failed(e: std::io::Error) -> PErr {
@@ -52,6 +52,13 @@ impl Temporary {
                 Err(e) => return Err(write_failed(e)),
             }
         }
+    }
+
+    /// A new file with this content.
+    pub fn containing(output: &str, content: &[u8]) -> R<Temporary> {
+        let mut temporary = Temporary::create(output)?;
+        temporary.file.write_all(content).map_err(write_failed)?;
+        Ok(temporary)
     }
 
     pub fn put_in_place(mut self, output: &str, overwrite: bool) -> R<()> {

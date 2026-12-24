@@ -1,15 +1,15 @@
 #![allow(dead_code)]
 
 use std::fs;
-use std::path::{Path, PathBuf};
 
 use omva::math::from_decibels;
 use omva::measure::loudness::{measure, Measurement};
 use omva::measure::wav::{mismatched_samples, parse_wav, WavInfo};
+use omva::output::{differs_from, is_free, Temporary};
 use omva::{PErr, R};
 
-#[path = "usage.rs"]
-mod usage;
+#[path = "component.rs"]
+mod component;
 
 pub fn corrupt(code: &str, msg: &str) -> PErr {
     PErr::new("corrupt_file", code, msg)
@@ -19,25 +19,6 @@ pub fn unsupported(code: &str, msg: &str) -> PErr {
 }
 pub fn io_err(code: &str, msg: &str) -> PErr {
     PErr::new("io_error", code, msg)
-}
-
-fn err_json(e: &PErr) -> String {
-    format!(
-        "{{\"error\":{{\"code\":\"{}\",\"category\":\"{}\",\"message\":\"{}\"}}}}",
-        json_escape(&e.code),
-        json_escape(&e.category),
-        json_escape(&e.message)
-    )
-}
-
-fn err_json_spaced(e: &PErr) -> String {
-    let details = e.details.as_ref().map(|d| format!(", \"details\": {d}")).unwrap_or_default();
-    format!(
-        "{{\"error\": {{\"code\": \"{}\", \"category\": \"{}\", \"message\": \"{}\"{details}}}}}",
-        json_escape(&e.code),
-        json_escape(&e.category),
-        json_escape(&e.message)
-    )
 }
 
 fn json_escape(s: &str) -> String {
@@ -144,22 +125,6 @@ fn xml_attr_opt_num(name: &str, v: Option<f64>, one_decimal: bool) -> String {
     }
 }
 
-fn abs_path(p: &str) -> PathBuf {
-    let path = Path::new(p);
-    if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        match std::env::current_dir() {
-            Ok(cwd) => cwd.join(path),
-            Err(_) => path.to_path_buf(),
-        }
-    }
-}
-
-fn paths_equal(a: &str, b: &str) -> bool {
-    abs_path(a) == abs_path(b)
-}
-
 // ---------------- CLI / Args ----------------
 
 struct Args {
@@ -232,7 +197,8 @@ fn parse_args(args: &[String]) -> Option<Args> {
     })
 }
 
-fn write_wav(path: &str, samples: &[f64], channels: u16, sample_rate: u32, bits_per_sample: u16) -> R<()> {
+/// A WAV file with these samples.
+fn wav_file(samples: &[f64], channels: u16, sample_rate: u32, bits_per_sample: u16) -> R<Vec<u8>> {
     let bytes_per_sample = (bits_per_sample / 8) as u32;
     let block_align = channels as u32 * bytes_per_sample;
     let byte_rate = sample_rate * block_align;
@@ -289,7 +255,7 @@ fn write_wav(path: &str, samples: &[f64], channels: u16, sample_rate: u32, bits_
         _ => return Err(io_err("io_error", "unsupported bits_per_sample for writing")),
     }
 
-    fs::write(path, &buf).map_err(|e| io_err("write_failed", &format!("failed to write output file: {}", e)))
+    Ok(buf)
 }
 
 /// Counts the samples of the written WAV that are not the input sample of the
@@ -759,17 +725,9 @@ fn run(args: &Args) -> R<String> {
     };
 
     if let Some(output) = &args.output {
-        if paths_equal(&args.input, output) {
-            return Err(io_err(
-                "output_is_input",
-                "output path must differ from input path",
-            ));
-        }
-        if Path::new(output).exists() && !args.overwrite {
-            return Err(io_err(
-                "output_exists",
-                "output file already exists; use --overwrite",
-            ));
+        differs_from(output, &[&args.input])?;
+        if !args.overwrite {
+            is_free(output)?;
         }
     }
 
@@ -840,14 +798,11 @@ fn run(args: &Args) -> R<String> {
     let linear_gain = from_decibels(gain_db);
     let gained: Vec<f64> = wav.samples.iter().map(|&s| s * linear_gain).collect();
 
-    let tmp_path = format!("{}.part", output_path);
-    if let Err(e) = write_wav(&tmp_path, &gained, wav.channels, wav.sample_rate, wav.bits_per_sample) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(e);
-    }
+    let file = wav_file(&gained, wav.channels, wav.sample_rate, wav.bits_per_sample)?;
+    let temporary = Temporary::containing(output_path, &file)?;
 
     let verify_result: R<(WavInfo, Measurement, u64)> = (|| {
-        let data2 = fs::read(&tmp_path)
+        let data2 = fs::read(&temporary.path)
             .map_err(|e| io_err("io_error", &format!("failed to read temp file: {}", e)))?;
         let wav2 = parse_wav(&data2, "loudness v0.1")?;
         let m2 = measure(&wav2.samples, wav2.channels as usize, wav2.sample_rate);
@@ -858,7 +813,6 @@ fn run(args: &Args) -> R<String> {
     let (wav2, m2, mismatched) = match verify_result {
         Ok(v) => v,
         Err(_) => {
-            let _ = fs::remove_file(&tmp_path);
             return Err(PErr::new(
                 "verification_failed",
                 "probe_unavailable",
@@ -932,7 +886,6 @@ fn run(args: &Args) -> R<String> {
 
     let any_failed = checks.iter().any(|c| !c.ok);
     if any_failed {
-        let _ = fs::remove_file(&tmp_path);
         let failed_names: Vec<String> = checks
             .iter()
             .filter(|c| !c.ok)
@@ -950,13 +903,9 @@ fn run(args: &Args) -> R<String> {
         ));
     }
 
-    // The rename itself replaces any existing output file (§5.4); the
-    // existing file is not removed beforehand, so it stays untouched until
-    // the verified temp file is in place.
-    fs::rename(&tmp_path, output_path)
-        .map_err(|e| io_err("write_failed", &format!("failed to rename temp file: {}", e)))?;
-
-    let size = fs::metadata(output_path).map(|m| m.len()).unwrap_or(0);
+    // An existing output is replaced only now (§5.4).
+    temporary.put_in_place(output_path, args.overwrite)?;
+    let size = file.len() as u64;
 
     Ok(render_normalize_report(
         &args.format,
@@ -977,45 +926,18 @@ fn run(args: &Args) -> R<String> {
 // ---------------- main ----------------
 
 fn main() {
-    let code = real_main();
-    let _ = std::io::Write::flush(&mut std::io::stdout());
-    std::process::exit(code);
-}
-
-fn real_main() -> i32 {
-    let mut rec = usage::Usage::start(
-        "loudness",
-        &["--format", "--output", "--target", "--true-peak", "--overwrite"],
-    );
-    let raw_args: Vec<String> = std::env::args().skip(1).collect();
-    let args = match parse_args(&raw_args) {
-        Some(a) => a,
-        None => {
-            eprintln!(
-                "Usage: loudness [--format json|xml|csv] <input.wav> [--output <out.wav> --target <LUFS> [--true-peak <dBTP>] [--overwrite]]"
-            );
-            rec.set_end("usage", None);
-            return 2;
-        }
+    let component = component::Component {
+        name: "loudness",
+        options: &["--format", "--output", "--target", "--true-peak", "--overwrite"],
+        arguments: "[--format json|xml|csv] <input.wav> [--output <out.wav> --target <LUFS> [--true-peak <dBTP>] \
+                    [--overwrite]]",
     };
-
-    let mut files: Vec<&str> = vec![args.input.as_str()];
-    if let Some(o) = &args.output {
-        files.push(o.as_str());
-    }
-    rec.set_files(&files);
-
-    match run(&args) {
-        Ok(report) => {
-            println!("{}", report);
-            0
-        }
-        Err(e) => {
-            eprintln!("{}", err_json_spaced(&e));
-            rec.set_end(&e.category, Some(&e.code));
-            1
-        }
-    }
+    component::main(
+        component,
+        parse_args,
+        |args| [&args.input].into_iter().chain(&args.output).map(String::as_str).collect(),
+        |args| Ok(run(args)? + "\n"),
+    )
 }
 
 #[cfg(test)]
@@ -1050,14 +972,9 @@ mod tests {
         }
     }
 
-    fn written(name: &str, input: &WavInfo, gain: f64) -> Vec<u8> {
-        let path = std::env::temp_dir().join(format!("omva-loudness-{}-{}.wav", name, std::process::id()));
-        let path = path.to_str().unwrap();
+    fn written(input: &WavInfo, gain: f64) -> Vec<u8> {
         let gained: Vec<f64> = input.samples.iter().map(|&x| x * gain).collect();
-        write_wav(path, &gained, input.channels, input.sample_rate, input.bits_per_sample).unwrap();
-        let file = fs::read(path).unwrap();
-        fs::remove_file(path).unwrap();
-        file
+        wav_file(&gained, input.channels, input.sample_rate, input.bits_per_sample).unwrap()
     }
 
     #[test]
@@ -1067,7 +984,7 @@ mod tests {
                 let input = input(bits, channels);
                 // Up to 12 dB: some samples pass full scale and are limited.
                 for gain in [0.1, 0.7313, 1.0, 1.9371, 4.0] {
-                    let file = written("same", &input, gain);
+                    let file = written(&input, gain);
                     let n = samples_off_the_gain(&file, &input, gain).unwrap();
                     assert_eq!(n, 0, "{bits} bits, {channels} channels, gain {gain}");
                 }
@@ -1079,12 +996,12 @@ mod tests {
     fn a_file_with_another_gain_or_swapped_channels_is_not() {
         for bits in [8, 16, 24, 32] {
             let source = input(bits, 2);
-            let file = written("other", &source, 0.7313);
+            let file = written(&source, 0.7313);
             assert!(samples_off_the_gain(&file, &source, 0.75).unwrap() > 1000, "{bits} bits");
 
             let mut swapped = input(bits, 2);
             swapped.samples.chunks_mut(2).for_each(|f| f.swap(0, 1));
-            let file = written("other", &swapped, 0.7313);
+            let file = written(&swapped, 0.7313);
             assert!(samples_off_the_gain(&file, &source, 0.7313).unwrap() > 3500, "{bits} bits");
         }
     }

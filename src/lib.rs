@@ -21,6 +21,8 @@
 //!   written file against them, used by `remux`, `cut`, `extract` and `join`.
 //! - [`output`]: a new file that gets the name of the output when it is
 //!   complete and checked.
+//! - [`process`]: the arguments of a component, its report, and the defects
+//!   that it finds in itself.
 //! - [`probe`]: what kind of file an input is and which streams it has. The
 //!   component `probe` prints this, and `analyze` has it in its report.
 //! - [`sample_entry`]: what the sample entry of a track states, used by every
@@ -49,6 +51,7 @@ pub mod mpeg_audio;
 pub mod mux;
 pub mod output;
 pub mod probe;
+pub mod process;
 pub mod sample_entry;
 pub mod sound;
 #[cfg(test)]
@@ -222,82 +225,73 @@ fn ru64(d: &[u8], pos: usize) -> R<u64> {
     ]))
 }
 
-/// BMFF box scan: size 0 (=> runs to `end`), 64-bit size (`size==1`),
-/// and out-of-range errors match `src/main.rs`'s pre-migration
-/// `parse_boxes` exactly (same error codes/messages/order of checks).
-pub fn parse_boxes(d: &[u8], start: usize, end: usize) -> R<Vec<BoxRec>> {
-    if end > d.len() || start > end {
-        return Err(corrupt("truncated", "box range beyond eof"));
-    }
-    let mut out = Vec::new();
-    let mut pos = start;
-    while pos + 8 <= end {
-        let size32 = ru32(d, pos)?;
-        let typ = [d[pos + 4], d[pos + 5], d[pos + 6], d[pos + 7]];
-        let (hdr, bs): (usize, u64) = if size32 == 1 {
-            if pos + 16 > end {
-                return Err(corrupt("truncated", "box64 header truncated"));
-            }
-            (16, ru64(d, pos + 8)?)
-        } else if size32 == 0 {
-            (8, (end - pos) as u64)
-        } else {
-            (8, size32 as u64)
-        };
-        if bs < hdr as u64 {
-            return Err(corrupt("invalid_header", "invalid box size"));
-        }
-        let box_end = pos as u64 + bs;
-        if box_end > end as u64 {
-            return Err(corrupt("truncated", "box runs past end of range"));
-        }
-        let cs = pos + hdr;
-        let ce = box_end as usize;
-        out.push((typ, cs, ce));
-        pos = ce;
-    }
-    Ok(out)
+/// Why a box cannot be read.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum BadBox {
+    /// Its header is not complete.
+    CutShort,
+    /// It is stated to be shorter than its header.
+    TooShort,
+    /// It is stated to end behind the end of what it lies in.
+    TooLong,
 }
 
-/// Same scan as [`parse_boxes`] but keeping full per-box bookkeeping
-/// (`hdr_start`/`body_start`/`end`) via [`BoxFull`].
+/// The length of the header of a box, and of the whole box. `size` and `large`
+/// are its two size fields, `large` if there is room for one. `left` is what
+/// lies between the start of the box and the end of what it lies in.
+///
+/// A box that is returned has a header, and does not reach behind `left`.
+/// Every scan relies on this: it advances with each box, and it ends.
+pub fn box_lengths(size: u32, large: Option<u64>, left: u64) -> Result<(u64, u64), BadBox> {
+    let (header, whole) = match size {
+        0 => (8, left),
+        1 => (16, large.ok_or(BadBox::CutShort)?),
+        size => (8, size as u64),
+    };
+    if left < header {
+        Err(BadBox::CutShort)
+    } else if whole < header {
+        Err(BadBox::TooShort)
+    } else if whole > left {
+        Err(BadBox::TooLong)
+    } else {
+        Ok((header, whole))
+    }
+}
+
+/// The box that starts at `at`, inside of what ends at `end`.
+pub fn read_box(d: &[u8], at: usize, end: usize) -> Result<BoxFull, BadBox> {
+    let d = d.get(at..end).ok_or(BadBox::CutShort)?;
+    let (size, rest) = d.split_first_chunk().ok_or(BadBox::CutShort)?;
+    let (typ, rest) = rest.split_first_chunk().ok_or(BadBox::CutShort)?;
+    let large = rest.first_chunk().map(|large| u64::from_be_bytes(*large));
+    let (header, whole) = box_lengths(u32::from_be_bytes(*size), large, d.len() as u64)?;
+    Ok(BoxFull { typ: *typ, hdr_start: at, body_start: at + header as usize, end: at + whole as usize })
+}
+
+/// The boxes between `start` and `end`. Less than 8 bytes behind the last one
+/// are no box.
 pub fn parse_boxes_full(d: &[u8], start: usize, end: usize) -> R<Vec<BoxFull>> {
     if end > d.len() || start > end {
         return Err(corrupt("truncated", "box range beyond eof"));
     }
-    let mut out = Vec::new();
-    let mut pos = start;
-    while pos + 8 <= end {
-        let size32 = ru32(d, pos)?;
-        let typ = [d[pos + 4], d[pos + 5], d[pos + 6], d[pos + 7]];
-        let (hdr, bs): (usize, u64) = if size32 == 1 {
-            if pos + 16 > end {
-                return Err(corrupt("truncated", "box64 header truncated"));
-            }
-            (16, ru64(d, pos + 8)?)
-        } else if size32 == 0 {
-            (8, (end - pos) as u64)
-        } else {
-            (8, size32 as u64)
-        };
-        if bs < hdr as u64 {
-            return Err(corrupt("invalid_header", "invalid box size"));
-        }
-        let box_end = pos as u64 + bs;
-        if box_end > end as u64 {
-            return Err(corrupt("truncated", "box runs past end of range"));
-        }
-        let cs = pos + hdr;
-        let ce = box_end as usize;
-        out.push(BoxFull {
-            typ,
-            hdr_start: pos,
-            body_start: cs,
-            end: ce,
-        });
-        pos = ce;
+    let (mut boxes, mut at) = (Vec::new(), start);
+    while end - at >= 8 {
+        let found = read_box(d, at, end).map_err(|bad| match bad {
+            BadBox::CutShort => corrupt("truncated", "box64 header truncated"),
+            BadBox::TooShort => corrupt("invalid_header", "invalid box size"),
+            BadBox::TooLong => corrupt("truncated", "box runs past end of range"),
+        })?;
+        at = found.end;
+        boxes.push(found);
     }
-    Ok(out)
+    Ok(boxes)
+}
+
+/// The type of each box, and where its content starts and ends.
+pub fn parse_boxes(d: &[u8], start: usize, end: usize) -> R<Vec<BoxRec>> {
+    let boxes = parse_boxes_full(d, start, end)?;
+    Ok(boxes.iter().map(|b| (b.typ, b.body_start, b.end)).collect())
 }
 
 #[cfg(test)]
@@ -315,6 +309,18 @@ mod tests {
         match result {
             Err(e) => assert_eq!(e.category, "corrupt_file"),
             Ok(_) => panic!("expected corrupt_file error for oversize box, got Ok"),
+        }
+    }
+
+    /// Sizes near 2⁶⁴ must not lead back to an earlier position.
+    #[test]
+    fn a_box_never_ends_before_it_starts() {
+        for back in [0u64, 1, 8, 16, 24, 32] {
+            let size = 0u64.wrapping_sub(back).to_be_bytes();
+            let data = [b"\0\0\0\x18free", &[0; 16][..], b"\0\0\0\x01free", &size, &[0; 16]].concat();
+            let error = parse_boxes(&data, 0, data.len()).unwrap_err();
+            let expected = if back == 0 { "invalid_header" } else { "truncated" };
+            assert_eq!((error.category.as_str(), error.code.as_str()), ("corrupt_file", expected), "{back}");
         }
     }
 

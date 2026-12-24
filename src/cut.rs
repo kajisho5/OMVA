@@ -11,7 +11,7 @@ use std::ops::Range;
 mod writer;
 
 fn main() {
-    let component = writer::Component {
+    writer::main(writer::Component {
         name: "cut",
         options: &[
             "--format",
@@ -26,15 +26,16 @@ fn main() {
         arguments: "[--format json|xml|csv] [--faststart | --no-faststart] [--overwrite] <input> --output <path> \
                     --start <seconds> [--end <seconds> | --duration <seconds>]",
         several_inputs: false,
-    };
-    writer::main(component, |options| {
-        let seconds = |value: &str| value.parse().ok().filter(|&s: &f64| s.is_finite() && s >= 0.0);
-        let request = Request {
-            start: options.value("--start", seconds)??,
-            end: options.value("--end", seconds)?,
-            duration: options.value("--duration", seconds)?,
-        };
-        (request.end.is_none() || request.duration.is_none()).then(|| run(options, &request))
+        request: |options| {
+            let seconds = |value: &str| value.parse().ok().filter(|&s: &f64| s.is_finite() && s >= 0.0);
+            let request = Request {
+                start: options.value("--start", seconds)??,
+                end: options.value("--end", seconds)?,
+                duration: options.value("--duration", seconds)?,
+            };
+            (request.end.is_none() || request.duration.is_none()).then_some(request)
+        },
+        run,
     })
 }
 
