@@ -18,6 +18,7 @@ runs the `analyze` binary, and checks:
 (f) unavailable conditions (no audio track, non-AAC audio in MP4),
 (g) the structured-error / usage / --output surface.
 """
+import ctypes
 import json
 import math
 import os
@@ -434,6 +435,20 @@ def main():
           and e.get("error", {}).get("code") == "output_exists", r.stderr)
     r = run([ANA, "--output", outp, "--overwrite", wav_path])
     check("output: overwrite ok", r.returncode == 0, r.stderr)
+    if sys.platform == "linux":
+        # A program that watches a folder usually waits for these two events.
+        close_write, moved_to, nonblock = 0x8, 0x80, 0o4000
+        libc = ctypes.CDLL(None)
+        watch = libc.inotify_init1(nonblock)
+        libc.inotify_add_watch(watch, TD.encode(), close_write | moved_to)
+        for options in [], ["--overwrite"]:
+            if not options:
+                os.remove(outp)
+            r = run([ANA, "--output", outp, *options, wav_path])
+            events = os.read(watch, 65536)
+            check(f"output: a program that watches the folder learns of it {options}",
+                  r.returncode == 0 and b"report.json\0" in events, events)
+        os.close(watch)
     r = run([ANA, "--output", wav_path, wav_path])
     e = json.loads(r.stderr) if r.stderr.strip() else {}
     check("output: output_is_input", r.returncode == 1

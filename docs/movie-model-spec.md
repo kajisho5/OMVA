@@ -1,4 +1,4 @@
-# OMVA Movie Model and Stream-Copy Writer Specification v0.4 Draft
+# OMVA Movie Model and Stream-Copy Writer Specification v0.5 Draft
 
 Created 2026-12-23. This document states what the components share when they read an MP4/MOV file (the movie model, §3 and §4) and what remux, cut, extract and join share when they write one without re-encoding (§5 to §8). What each of these components does with the model is stated in its own specification: stage2-spec.md for remux, cut-extract-join-spec.md for cut, extract and join, probe-spec.md for probe, audio-decode-spec.md for decode, frame-extract-spec.md for frame, black-spec.md for black, analyze-spec.md for analyze. Error codes are those of the OMVA Error Taxonomy Registry 0.8.
 
@@ -196,8 +196,12 @@ Tracks that extract does not select are not named one by one; the report states 
 ### 5.6 Putting the File in Place
 
 1. The output is written to a new file in the folder of the output path. Its name is the output path, the process number and `.part`, with a counter if this name exists. An existing file is never overwritten or deleted for this
-2. After the exit verification (§6) the file is flushed to the storage medium and renamed to the output path. An existing output is replaced by the renaming itself, so there is no moment without either file
-3. If anything fails before that, the new file is deleted, and an existing output stays as it was
+2. After the exit verification (§6) the file is flushed to the storage medium and gets the name of the output. With `--overwrite` it is renamed: an existing output is replaced by the renaming itself, so there is no moment without either file. Without `--overwrite` it gets the name only if nothing has this name by then, and the check and the naming **must** be one operation. An output that another program has created since the check before the work is io_error / output_exists, and is not touched. Of several programs that finish the same output at the same time, one reports success, and the output is its file
+3. (behavior) Giving a file a second name (a hard link) is such an operation on Linux, macOS and Windows. Some file systems know no second names, for example exFAT, which is usual on USB sticks and memory cards. There an empty file takes the name, which fails if anything has it, and is then replaced by the renaming. For this moment the output is an empty file
+4. (behavior) A program that watches a folder on Linux usually waits until a file is renamed or closed after writing (`IN_MOVED_TO`, `IN_CLOSE_WRITE`). A second name is neither. The output is therefore opened for writing once more and closed
+5. If anything fails before that, the new file is deleted, and an existing output stays as it was
+
+Where another specification speaks of renaming the temporary file, it means this step.
 
 ## 6. Exit Verification
 
@@ -301,6 +305,7 @@ A change of a rule in §3 or §4 changes what the components return for the same
 
 ## Change History
 
+- v0.5 (2026-12-25): The check that the output does not exist and the naming are one operation (§5.6). Until now they were two, so that several programs that finished the same output at the same time could all report success although only the file of the last one was there. With four programs at a time this happened in 3 of 300 rounds in memory and in 91 of 300 on a volume with exFAT, and now in none
 - v0.4 (2026-12-24): frame, black and the key frames of analyze read with the model (frame-extract-spec.md 0.3, black-spec.md 0.3, analyze-spec.md 0.5), so that no component has a reader of its own any more. New rule for components that go through all samples shown (§4.4); remux, cut, extract and join refuse such edit lists as well, which could keep them busy without end. New rule for a last picture without a duration (§4.1, §5.3): until now the model did not contain it, so that cut and join lost it without a word. The exit verification no longer refuses correct outputs of files whose edit list has several parts (§6)
 - v0.3 (2026-12-24): `iTunSMPB` states which part of the media is the recording (§4.1-6). Until v0.2 it was not read: the sound of `.m4a` files that `afconvert` and fdkaac write began 2112 or 2048 samples (48 or 46 ms) late, and cut and join left an item in their output that described other samples. ffmpeg 9.1 therefore played 5,952 of 6,400 samples of a cut. An output of cut, join, or remux of a fragmented file states where AAC begins in the way that Apple's software requires (§5.3). Without that, this software leaves out the first 2112 samples of the recording
 - v0.2 correction (2026-12-23): decode and the audio sections of analyze read with the model now (audio-decode-spec.md, version 0.4). §12-1 names the three readers that remain. No rule changed
