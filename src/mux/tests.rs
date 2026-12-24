@@ -1,4 +1,5 @@
 use super::*;
+use crate::movie::Sample;
 use crate::test_files::*;
 
 fn open(files: &[&[u8]]) -> Vec<Movie> {
@@ -53,8 +54,9 @@ fn digests(plan: &Plan) -> Vec<String> {
     let digest = |parts: &Vec<Part>| {
         let mut digest = Digest::new();
         for part in parts {
-            let samples = plan.source(part).samples.range(part.samples.clone());
-            read_samples(&plan.inputs[part.input], samples, &mut digest, |_, _| (), |_| Ok(())).unwrap();
+            let mut places = plan.source(part).samples.places(part.samples.clone());
+            let count = part.samples.len();
+            read_samples(&plan.inputs[part.input], &mut places, count, &mut digest, None, |_| Ok(())).unwrap();
         }
         digest.finish()
     };
@@ -332,6 +334,29 @@ fn parameter_sets_of_one_input_must_not_reach_the_next_one() {
     let (error, message) = join(&[&plain, &changed, &plain]);
     assert_eq!(error, "incompatible_streams");
     assert!(message.starts_with("input 2 track 0: parameter_sets mismatch"), "{message}");
+    // The picture with the other set is shorter than the one in front of it.
+    let long = pictures_with(&[picture(&[&PPS, &PPS, &PPS]), picture(&[&other])]);
+    assert_eq!(join(&[&long, &plain]).0, "incompatible_streams");
+}
+
+#[test]
+fn samples_are_copied_byte_by_byte_whatever_their_size() {
+    let block = BLOCK as usize;
+    for sizes in [vec![7, 2 * block + 5, 9, 5, 5], vec![block / 3; 11], vec![5; 1000]] {
+        let sample = |(n, &size): (usize, &usize)| (0..size).map(|i| (i / 7919 + i + n) as u8).collect::<Vec<u8>>();
+        let samples: Vec<Vec<u8>> = sizes.iter().enumerate().map(sample).collect();
+        let inputs = open(&[&pictures_with(&samples)]);
+        let (output, bytes, _) = written(&everything(&inputs)).unwrap();
+        let copied = output.tracks[0].samples.iter().map(|s| &bytes[s.offset as usize..][..s.size as usize]);
+        assert!(copied.eq(samples.iter().map(|sample| &sample[..])));
+        // No more than the samples asked for.
+        let (mut places, mut read) = (inputs[0].tracks[0].samples.places(1..sizes.len()), Vec::new());
+        for count in [1, sizes.len() - 3] {
+            let then = |bytes: &[u8]| Ok(read.extend_from_slice(bytes));
+            read_samples(&inputs[0], &mut places, count, &mut Digest::new(), None, then).unwrap();
+        }
+        assert!(read == samples[1..samples.len() - 1].concat());
+    }
 }
 
 #[test]

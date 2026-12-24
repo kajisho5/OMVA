@@ -16,11 +16,6 @@ impl Digest {
         Digest { lanes: [0xCBF2_9CE4_8422_2325, 0x8422_2325_CBF2_9CE4], rest: [0; 8], len: 0 }
     }
 
-    /// Announce a sample of `size` bytes, which follow with [`Digest::update`].
-    pub fn begin(&mut self, size: u32) {
-        self.update(&size.to_be_bytes());
-    }
-
     pub fn update(&mut self, mut bytes: &[u8]) {
         let used = (self.len % 8) as usize;
         self.len += bytes.len() as u64;

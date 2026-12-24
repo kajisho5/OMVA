@@ -157,7 +157,8 @@ fn check_track(
     let count: usize = parts.iter().map(|p| p.samples.len()).sum();
     checks.same(checks.name(index, "samples"), count, track.samples.count());
     let mut read = Digest::new();
-    read_samples(output, track.samples.iter(), &mut read, |_, _| (), |_| Ok(()))?;
+    let written = track.samples.count();
+    read_samples(output, &mut track.samples.places(0..written), written, &mut read, None, |_| Ok(()))?;
     checks.same(checks.name(index, "payload_digest"), digest, read.finish());
     let (expected, mut actual) = compare_samples(plan, parts, track);
     if !plan.is_verbatim() && !is_range_right(output, track) {

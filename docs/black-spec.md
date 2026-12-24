@@ -7,7 +7,7 @@
 | Status | **Draft, unpublished**. The third component of Stage 3 (Measure and Adjust) of the Overall Design, and the first component that consumes multi-frame decoding. It stands on the backend contract specification (video-decode-backend-spec) 0.5 |
 | Reference implementation | `src/measure/black.rs` (the measurement, a module of the `omva` library) and `src/black.rs` (the command line and the output formats), with `src/movie.rs` (what the movie shows) and `src/picture.rs` (what black shares with frame). Rust, no external crates |
 | Primary standard references | ISO/IEC 14496-12 (ISO BMFF), ISO/IEC 14496-15 (avcC and the NAL length format), ITU-T H.264 / ISO/IEC 14496-10 (decoding is delegated to the backend contract specification) |
-| Referenced documents | Overall Design v0.3, movie model specification v0.5 (reading the file, and when the movie shows a picture), frame contract specification 0.3 (track selection and configuration record), backend contract specification 0.5, OMVA Error Taxonomy Registry 0.8, silence specification v0.1 (the model for the verification design and the report) |
+| Referenced documents | Overall Design v0.3, movie model specification v0.6 (reading the file, and when the movie shows a picture), frame contract specification 0.3 (track selection and configuration record), backend contract specification 0.5, OMVA Error Taxonomy Registry 0.8, silence specification v0.1 (the model for the verification design and the report) |
 
 ## 1. Positioning of this Specification
 

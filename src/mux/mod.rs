@@ -11,7 +11,7 @@ mod report;
 mod verify;
 
 use crate::digest::Digest;
-use crate::movie::{Chunk, Clock, Movie, Sample, Samples, Shown, Timeline};
+use crate::movie::{Chunk, Clock, Movie, Places, Samples, Shown, Timeline};
 use crate::output::{write_failed, Temporary};
 use crate::{unsupported, PErr, R};
 use parameters::ParameterSets;
@@ -327,61 +327,43 @@ fn place(blocks: &[Block], tracks: &mut [Track], mut at: u64) {
     }
 }
 
-/// Read samples from the file of `movie`, as many at once as lie next to each
-/// other. Add them to the digest, show each of them to `look`, one with more
-/// than `BLOCK` bytes in pieces, and hand their bytes to `then`.
+/// Read the next `count` samples of `places` from the file of `movie`, as many
+/// at once as lie next to each other. Add their bytes to the digest, show each
+/// sample to `sets`, and hand the bytes to `then`.
 fn read_samples(
     movie: &Movie,
-    samples: impl Iterator<Item = Sample>,
+    places: &mut Places,
+    mut count: usize,
     digest: &mut Digest,
-    mut look: impl FnMut(&[u8], bool),
+    mut sets: Option<&mut ParameterSets>,
     mut then: impl FnMut(&[u8]) -> R<()>,
 ) -> R<()> {
     let mut buffer = Vec::new();
-    let mut read = |start: u64, sizes: &[u32], bytes: u64| -> R<()> {
-        buffer.resize(bytes.min(BLOCK) as usize, 0);
-        if bytes > BLOCK {
-            // A single sample.
-            digest.begin(sizes[0]);
-            let mut at = 0;
-            while at < bytes {
-                let piece = &mut buffer[..(bytes - at).min(BLOCK) as usize];
-                movie.read(start + at, piece)?;
-                digest.update(piece);
-                look(piece, at == 0);
-                then(piece)?;
-                at += piece.len() as u64;
+    loop {
+        let sizes = places.sizes();
+        let Some(row) = places.next_row(BLOCK, count) else { return Ok(()) };
+        count -= row.count;
+        // A single sample can be larger than a block.
+        let mut at = 0;
+        loop {
+            buffer.resize((row.bytes - at).min(BLOCK) as usize, 0);
+            movie.read(row.offset + at, &mut buffer)?;
+            digest.update(&buffer);
+            then(&buffer)?;
+            if let Some(sets) = sets.as_deref_mut().filter(|_| at == 0) {
+                let mut rest = &buffer[..];
+                for size in sizes.clone().take(row.count) {
+                    let (sample, behind) = rest.split_at(rest.len().min(size as usize));
+                    sets.read(sample);
+                    rest = behind;
+                }
             }
-            return Ok(());
+            at += buffer.len() as u64;
+            if at == row.bytes {
+                break;
+            }
         }
-        movie.read(start, &mut buffer)?;
-        let mut rest = &buffer[..];
-        for &size in sizes {
-            let (sample, behind) = rest.split_at(size as usize);
-            digest.begin(size);
-            digest.update(sample);
-            look(sample, true);
-            rest = behind;
-        }
-        then(&buffer)
-    };
-
-    let (mut start, mut bytes, mut sizes) = (0, 0, Vec::new());
-    for sample in samples {
-        if !sizes.is_empty() && (sample.offset != start + bytes || bytes + sample.size as u64 > BLOCK) {
-            read(start, &sizes, bytes)?;
-            sizes.clear();
-        }
-        if sizes.is_empty() {
-            (start, bytes) = (sample.offset, 0);
-        }
-        sizes.push(sample.size);
-        bytes += sample.size as u64;
     }
-    if !sizes.is_empty() {
-        read(start, &sizes, bytes)?;
-    }
-    Ok(())
 }
 
 /// Copy the samples of all blocks to `out`. Returns the digest of each track.
@@ -394,18 +376,17 @@ fn copy(plan: &Plan, blocks: &[Block], out: &mut impl Write) -> R<Vec<String>> {
     for block in blocks {
         let part = &plan.tracks[block.track][block.part];
         let sets = &mut sets[block.track];
-        let (number, samples) =
-            sources[block.track].take().filter(|(number, _)| *number == block.part).unwrap_or_else(|| {
-                sets.iter_mut().for_each(ParameterSets::begin_input);
-                (block.part, plan.source(part).samples.range(part.samples.clone()))
-            });
-        let samples = sources[block.track].insert((number, samples));
-        let samples = samples.1.by_ref().take(block.samples.len());
+        let source = sources[block.track].take().filter(|(number, _)| *number == block.part);
+        let source = source.unwrap_or_else(|| {
+            sets.iter_mut().for_each(ParameterSets::begin_input);
+            (block.part, plan.source(part).samples.places(part.samples.clone()))
+        });
         read_samples(
             &plan.inputs[part.input],
-            samples,
+            &mut sources[block.track].insert(source).1,
+            block.samples.len(),
             &mut digests[block.track],
-            |sample, is_start| sets.iter_mut().filter(|_| is_start).for_each(|s| s.read(sample)),
+            sets.as_mut(),
             |bytes| out.write_all(bytes).map_err(write_failed),
         )?;
         if sets.as_ref().is_some_and(ParameterSets::is_mixed) {

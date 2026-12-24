@@ -6,7 +6,7 @@
 | Version | 0.8-draft (2026-12-24) |
 | Status | **Draft, unpublished**. Drafted as the single source of truth for the error taxonomy of the OMVA family, in response to Fable review (2026-12-07) finding #1 |
 | Reference implementation | None. This document defines the taxonomy and does not follow the actual behavior of any specific implementation; each component's implementation must conform to both its own component specification and this document. As of this writing, the component implementations already return the categories and codes registered here as structured errors |
-| Referenced documents | Overall Design v0.3 (§2.1 Principle 4 "Failures are classified and returned"), probe contract specification 0.4, movie model specification v0.5, Stage 2 specification (remux) v0.4, cut / extract / join component specification v0.2, decode contract specification 0.5, loudness component specification v0.5, silence component specification v0.2, video decode backend contract specification 0.5, frame contract specification 0.3, analyze contract specification 0.5, black contract specification 0.3 |
+| Referenced documents | Overall Design v0.3 (§2.1 Principle 4 "Failures are classified and returned"), probe contract specification 0.4, movie model specification v0.6, Stage 2 specification (remux) v0.4, cut / extract / join component specification v0.2, decode contract specification 0.5, loudness component specification v0.5, silence component specification v0.2, video decode backend contract specification 0.5, frame contract specification 0.3, analyze contract specification 0.5, black contract specification 0.3 |
 
 ## 1. Positioning of This Specification
 
