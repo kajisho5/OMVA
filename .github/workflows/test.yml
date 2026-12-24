@@ -32,6 +32,17 @@ jobs:
           components: clippy
       - run: cargo clippy
 
+  # docs/contracts-and-proofs.md
+  proofs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo install --locked kani-verifier@0.69.0
+      - run: cargo kani setup
+      - run: cargo kani --output-format=terse -j 4
+
   # Linux writes the inputs and keeps what the components make of them. The
   # other systems repeat it and have to come to the same bytes.
   reference:
