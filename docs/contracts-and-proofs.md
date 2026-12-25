@@ -3,7 +3,7 @@
 | Item | Content |
 |---|---|
 | Document name | OMVA Contracts and Proofs |
-| Version | 0.10-draft (2026-12-25) |
+| Version | 0.11-draft (2026-12-25) |
 | Status | Draft |
 | Scope | What functions of OMVA guarantee to each other, what of it is proven, and what is not |
 
@@ -45,6 +45,7 @@ A proof of the executable itself is not possible in Rust. Two other checks take 
 | `read_box` in `src/lib.rs` | The box lies inside its region, and what follows it is at least 8 bytes further. So each scan of boxes ends | Data of less than 2⁴⁰ bytes, any bytes at any position, any region |
 | `BitReader::read` in `src/bits.rs` | The value consists of the next bits in their order. If there are too few, there is an error and the position stays | Data of up to 10 bytes (8 are read at once), any position, any end, 0 to 32 bits |
 | `BitWriter::put` in `src/bits.rs` | The bits of the value follow those written before, in their order. At most 7 bits are held back | All values and widths up to 32 bits, all bits that are held back |
+| `moved` in `src/limiter.rs` | The 16 sums of a window that moves on are those of exact arithmetic, although the differences in between wrap around. They stay below 2⁶³ | All sums and values for which the results are less than 2⁶⁴; the bound for sample rates up to 768 kHz |
 | `Header::read` in `src/mpeg_audio.rs` | A header that is accepted has a sample rate of the standard, 8 to 448 kbit/s, and a frame of 4 to 2881 bytes | All 2³² headers |
 | `quantized` in `src/sound.rs` | A sample becomes the nearest step of 16 bits. Louder ones become ±32767, NaN becomes 0 | All 2³² samples |
 | `largest_silent` in `src/measure/silence.rs` | A sample is not larger than this integer exactly if its amplitude is not larger than the threshold, as §2.2 of the silence specification compares them | All samples of 8, 16, 24 and 32 bits, all thresholds |
@@ -71,6 +72,7 @@ Everything else is only tested. Much depends on these parts:
 | Which samples the decoder of H.264 filters and predicts, and from where (the rest of `src/h264_deblock.rs`, `src/h264_mc.rs` and `src/h264_transform.rs`, and `src/h264_pred.rs`) | Whole blocks and edges at once are too large for the prover. Tests compare them with the definition for one sample or one block, for every size and position |
 | The check of blocks for numbers beyond 16 bits (`Block::finish` in `src/h264_transform.rs`) | It leaves out blocks whose coefficients have a small sum. That no result exceeds a bound given by this sum is too hard for the prover. Tests derive the bound from the matrix of the transform, and compare the check with the definition, also for blocks that are made to lie at the limit |
 | Values of the true peak that are not calculated (`TruePeak` in `src/measure/loudness.rs`) | Sums of 32 products of real numbers are too hard for the prover. The bound is derived in the loudness specification (§2.2.1). Tests show that samples can reach it, but not exceed it, and compare the result with the formula, to the last bit |
+| That a limited sound has no peak above the ceiling (`src/limiter.rs`) | The envelope is a mean of minima over windows of any length, and the interpolation a sum of real numbers. Tests compare the envelope with its definition, and measure the true peak of noise, tones and single samples. convert measures every result, and what the limiter did |
 | Silent segments (`Runs` and `Gaps` in `src/measure/silence.rs`), blocks and windows of loudness (`Energy` in `src/measure/loudness.rs`) | Sounds of any length. Each run finds the segments in two ways that have nothing in common, and compares them. Tests compare all of them with the definitions |
 | Movie model, the rest of the decoders, chunks of WAV | Too large for one proof, and not yet divided into functions that can be proven one by one. Tests use known signals, files of other programs and damaged files |
 | Sound that several threads decode (`in_order` in `src/parallel.rs`, `decode_with` in `src/sound.rs`) | Kani does not support threads. The results are handed on by one thread, in the order of the work. Tests compare one thread with several, for different divisions of files with pauses, missing data and damage |
@@ -105,6 +107,7 @@ This works on Linux and macOS. The automated tests do the same on Linux for ever
 
 ## 7. Change History
 
+- 0.11-draft (2026-12-25): The sums of the limiter are in §3.1, its result in §3.2
 - 0.10-draft (2026-12-25): The writing of bits is in §3.1, the AAC encoder in §3.2
 - 0.9-draft (2026-12-25): The arithmetic encoder of H.264 is in §3.1
 - 0.8-draft (2026-12-25): The threads that decode pictures side by side are in §3.2

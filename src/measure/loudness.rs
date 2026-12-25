@@ -221,7 +221,60 @@ fn blackman(w: f64) -> f64 {
 const TAPS: usize = 32;
 
 /// So many positions are looked at together.
-const GROUP: usize = 16;
+pub(crate) const GROUP: usize = 16;
+
+/// The values between samples in single precision, and how large they can be.
+pub(crate) struct Between {
+    /// The factors for each phase: 1/4, 2/4 and 3/4 between two samples.
+    products: [[f32; TAPS]; 3],
+    /// A value between two samples is at most `line` times the larger one plus
+    /// `bend` times the largest second difference that the filter covers.
+    line: f32,
+    bend: f32,
+}
+
+/// sinc and window of each phase for every k.
+fn interpolation() -> [[(f64, f64); 3]; TAPS] {
+    std::array::from_fn(|i| {
+        std::array::from_fn(|p| {
+            let t = i as f64 - 15.0 - (p + 1) as f64 / 4.0;
+            (sinc(t), blackman(t / 32.0 + 0.5))
+        })
+    })
+}
+
+impl Between {
+    pub(crate) fn new() -> Between {
+        let products: [[f64; TAPS]; 3] = std::array::from_fn(|p| interpolation().map(|taps| taps[p].0 * taps[p].1));
+        let bounds = products.map(|taps| bounds(&taps));
+        let largest = |bound: fn(&(f64, f64)) -> f64| bounds.iter().map(bound).fold(0.0, f64::max) as f32;
+        let (line, bend) = (largest(|b| b.0).max(1.0), largest(|b| b.1));
+        Between { products: products.map(|taps| taps.map(|tap| tap as f32)), line, bend }
+    }
+
+    /// Nothing at or between the samples of the middle one of three groups is
+    /// larger, given the extremes of each. Apart from rounding.
+    pub(crate) fn bound(&self, around: &[[f32; 2]; 3]) -> f32 {
+        let bend = around[0][1].max(around[1][1]).max(around[2][1]);
+        // `line` is not less than 1.
+        around[1][0] * self.line + bend * self.bend
+    }
+
+    /// The values behind each sample of a group, for each phase. `x` begins 15
+    /// samples in front of the group.
+    pub(crate) fn group(&self, x: &[f32]) -> [[f32; GROUP]; 3] {
+        let x: &[f32; TAPS + GROUP] = x.first_chunk().expect("the blocks behind a group have more samples than it needs");
+        self.products.map(|taps| {
+            let mut y = [0.0; GROUP];
+            for i in 0..TAPS {
+                for n in 0..GROUP {
+                    y[n] += x[i + n] * taps[i];
+                }
+            }
+            y
+        })
+    }
+}
 
 /// The true peak: the largest absolute value of the samples and of what lies
 /// between them, by 4x oversampling with a windowed-sinc interpolator (Blackman
@@ -236,12 +289,7 @@ struct TruePeak {
     /// sinc and window of the phases 1/4, 2/4 and 3/4 for every k. They stay two
     /// factors: x * sinc * window in this order rounds as the formula does.
     filter: [[(f64, f64); 3]; TAPS],
-    /// Their products, for each phase.
-    products: [[f32; TAPS]; 3],
-    /// A value between two samples is at most `line` times the larger one plus
-    /// `bend` times the largest second difference that the filter covers.
-    line: f32,
-    bend: f32,
+    between: Between,
     /// The samples of each channel that are still needed: from the 16th in front
     /// of the next position on. In front of the sound they are 0.
     samples: [Vec<i32>; 2],
@@ -250,24 +298,7 @@ struct TruePeak {
 
 impl TruePeak {
     fn new(step: f64) -> TruePeak {
-        let filter: [[(f64, f64); 3]; TAPS] = std::array::from_fn(|i| {
-            std::array::from_fn(|p| {
-                let t = i as f64 - 15.0 - (p + 1) as f64 / 4.0;
-                (sinc(t), blackman(t / 32.0 + 0.5))
-            })
-        });
-        let products: [[f64; TAPS]; 3] = std::array::from_fn(|p| filter.map(|taps| taps[p].0 * taps[p].1));
-        let bounds = products.map(|taps| bounds(&taps));
-        let largest = |bound: fn(&(f64, f64)) -> f64| bounds.iter().map(bound).fold(0.0, f64::max) as f32;
-        TruePeak {
-            step,
-            filter,
-            products: products.map(|taps| taps.map(|tap| tap as f32)),
-            line: largest(|b| b.0),
-            bend: largest(|b| b.1),
-            samples: [vec![0; GROUP], vec![0; GROUP]],
-            peak: 0.0,
-        }
+        TruePeak { step, filter: interpolation(), between: Between::new(), samples: [vec![0; GROUP], vec![0; GROUP]], peak: 0.0 }
     }
 
     /// What has to be exceeded in single precision for a value to be calculated.
@@ -286,9 +317,8 @@ impl TruePeak {
         let x: Vec<f32> = samples.iter().map(|&x| x as f32 * step).collect();
         let blocks: Vec<[f32; 2]> = x.windows(GROUP + 2).step_by(GROUP).map(extremes).collect();
         let mut seen = 0;
-        for around in blocks.windows(3) {
-            let bend = around[0][1].max(around[1][1]).max(around[2][1]);
-            if around[1][0] * self.line + bend * self.bend > self.limit() {
+        for around in blocks.array_windows() {
+            if self.between.bound(around) > self.limit() {
                 self.calculate(&samples[seen + 1..], &x[seen + 1..]);
             }
             seen += GROUP;
@@ -299,16 +329,8 @@ impl TruePeak {
     /// Calculate the values of a group. Its first position needs the first
     /// samples of `samples`, which are also in `x`.
     fn calculate(&mut self, samples: &[i32], x: &[f32]) {
-        let x: &[f32; TAPS + GROUP] = x.first_chunk().expect("the blocks behind a group have more samples than it needs");
-        for phase in 0..3 {
-            let taps = &self.products[phase];
-            let mut y = [0.0; GROUP];
-            for i in 0..TAPS {
-                for n in 0..GROUP {
-                    y[n] += x[i + n] * taps[i];
-                }
-            }
-            for (n, y) in y.iter().enumerate() {
+        for (phase, values) in self.between.group(x).iter().enumerate() {
+            for (n, y) in values.iter().enumerate() {
                 if y.abs() > self.limit() {
                     // The sum takes its terms in the order of k.
                     let y = self.filter.iter().zip(&samples[n..]).fold(0.0, |y, (taps, &x)| {
@@ -357,7 +379,7 @@ fn bounds(taps: &[f64; TAPS]) -> (f64, f64) {
 
 /// The largest absolute value of the first 17 of 18 samples, and of the second
 /// differences.
-fn extremes(x: &[f32]) -> [f32; 2] {
+pub(crate) fn extremes(x: &[f32]) -> [f32; 2] {
     const LANES: usize = 4;
     let larger = |a: f32, b: f32| if a > b { a } else { b };
     let mut largest = [[0.0; LANES]; 2];
@@ -668,7 +690,7 @@ mod tests {
     #[test]
     fn the_bound_of_a_value_between_two_samples_can_be_reached() {
         let mut random = Random(2);
-        let TruePeak { filter, line, bend, .. } = TruePeak::new(1.0);
+        let TruePeak { filter, between: Between { line, bend, .. }, .. } = TruePeak::new(1.0);
         let mut largest = (0.0f64, 0.0f64);
         for phase in 0..3 {
             let taps = filter.map(|taps| taps[phase].0 * taps[phase].1);

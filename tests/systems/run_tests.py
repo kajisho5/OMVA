@@ -95,6 +95,7 @@ def commands():
     for name in [*MOVIES, "moving.mov", "hevc.mp4", "early.mp4", "subtitles.mp4", "mono.m4a", "large.mp4", "short.mp4", "text.mp4"]:
         yield ["convert", name, "--loudness", "-20", "--output", "out.mp4"]
         yield ["convert", name, "--gain", "-3", "--true-peak", "-6", "--sound-bit-rate", "80000", "--output", "out.mp4"]
+        yield ["convert", name, "--loudness", "-9", "--true-peak", "-2", "--limiter", "30", "--output", "out.mp4"]
         yield ["convert", name, "--subtitles", "lines.srt", "--language", "jpn", "--output", "out.mp4"]
         yield ["convert", name, "--subtitles", "字幕 [1].vtt", "--gain", "-2.5", "--output", "出力.mp4"]
 

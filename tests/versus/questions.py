@@ -502,6 +502,24 @@ def convert(score, folder):
     score.ask("the pictures beside a sound that is made louder", "the same", *make_louder(source, lambda path: compared(truth, played(path))))
     burst = with_sound("one-burst", tone(5, -30), tone(0.02, -3), tone(4.98, -30))
     score.ask("louder than the peaks allow", "refused", *make_louder(burst, lambda path: "success with a sound that differs by more than a factor"))
+    # Every half second 10 ms are 14 dB louder. ffmpeg measures both results.
+    bursts = with_sound("bursts", *[part for _ in range(20) for part in (tone(0.2, -20), tone(0.01, -6), tone(0.29, -20))])
+
+    def limited(path):
+        log = tool("ffmpeg", "-i", path, "-map", "0:a", "-af", "ebur128=peak=true:framelog=quiet", "-f", "null", "-")
+        loud, peak = (float(re.findall(pattern, log)[-1]) for pattern in (r"I:\s+(-?[\d.]+) LUFS", r"Peak:\s+(-?[\d.]+) dBFS"))
+        ffmpeg("-i", path, "-vn", "-c:a", "pcm_s16le", folder("heard.wav"))
+        sound = samples(folder("heard.wav"))[0]
+        # The level of the tone between the peaks, early and late.
+        early, late = (10 * math.log10(sum(v * v for v in sound[at:at + RATE // 5]) / (RATE // 5)) for at in (int(1.25 * RATE), int(8.25 * RATE)))
+        is_right = abs(loud + 13) <= 0.2 and peak <= -0.9 and abs(early - late) <= 0.2
+        return "right" if is_right else f"{loud} LUFS, peak {peak} dBTP, the tone changes by {late - early:.1f} dB"
+
+    limits = "loudnorm=I=-13:TP=-1:LRA=50:print_format=json"
+    score.ask("louder than the peaks allow, with a limiter", "right",
+              *score.files(limited, "limited.mp4", [bursts, "--loudness", "-13", "--true-peak", "-1", "--limiter", "8"],
+                           ["-i", bursts, "-map", "0", "-c:v", "copy", "-af", f"{limits}:{measured(bursts, limits)}",
+                            "-ar", str(RATE), "-c:a", "aac", "-b:a", "192k"]))
     # A tone with a peak of 4 dB cannot be played.
     volume = lambda decibels: ["-map", "0", "-c:v", "copy", "-af", f"volume={decibels}dB", "-c:a", "aac", "-b:a", "192k"]
     score.ask_of_files("so loud that the samples exceed full scale", "refused", lambda path: "success", "distorted.mp4",
