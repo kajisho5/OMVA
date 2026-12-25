@@ -152,7 +152,7 @@ If the input does not state its matrix, players guess it from the size: BT.709 f
 - The encoder is the one of encode-spec.md. `--qp` is its quantisation parameter, from 0 (finest) to 51, default 22. Six more make about half as many bits
 - The first picture that begins 2 seconds or more after a key frame is one again, so that a player can jump. What counts is the time and not the number of pictures
 - One size, one set of colours and one shape of samples for all pictures. A movie that changes them on the way is refused
-- The pictures are decoded and scaled on all processor cores, and encoded in their order on one. The output does not depend on the number of cores
+- The pictures are decoded, scaled and encoded on all processor cores. The output does not depend on the number of cores
 
 ### 5.6 What Is Around
 
@@ -306,7 +306,7 @@ A value that cannot be measured is `null`, and so are `limiter_db` and `limited_
 Compared with ffmpeg 9.1, which does the same with `-af loudnorm` or `-af volume`, `-vf scale` with `-c:v libx264`, `-c:s mov_text`, and `-vf subtitles`, which calls libass:
 
 - Better: the loudness of the result is measured and guaranteed, a limiter works only if it is allowed, only around the peaks, and the report states how much it did (`loudnorm` decides by itself whether it processes the sound dynamically; for short peaks its result is right as well), one encoding is most often enough, peaks beyond full scale and an unreachable target are refused before the work, a request that is fulfilled already changes nothing, subtitles behind the end of the movie and lines that cannot be understood are errors, and statements about the old volume do not stay in the file. Every written picture is read back, a damaged one ends the work with an error, and a movie that begins within a picture keeps that picture and its times. Subtitles are drawn at their time even if one picture lasts for minutes, with the font that was named and no other, and in proportion on samples that are not square
-- Worse: a new size and drawn subtitles take two to three times as long, because one processor core encodes, and the file is larger for the same quality (comparison-with-ffmpeg.md §4.1). No other target codecs than H.264 and AAC-LC, no text encodings other than UTF-8 and UTF-16, and two subtitle formats of many. Drawn subtitles have one look: no choice of size, colour and place, no styles of ASS, no scripts that need rules for their letters, no kerning, and only fonts with TrueType outlines of a fixed weight
+- Worse: a new size and drawn subtitles take 1.3 to 1.5 times as long, and the file is larger for the same quality (comparison-with-ffmpeg.md §4.1). No other target codecs than H.264 and AAC-LC, no text encodings other than UTF-8 and UTF-16, and two subtitle formats of many. Drawn subtitles have one look: no choice of size, colour and place, no styles of ASS, no scripts that need rules for their letters, no kerning, and only fonts with TrueType outlines of a fixed weight
 
 ## 11. Open Items
 

@@ -9,7 +9,7 @@
 
 use std::io::{Read, Write};
 
-use omva::h264::encode::{digest, Encoder, Planes, Request, Settings};
+use omva::h264::encode::{digest, Encoder, NewPicture, Planes, Request, Settings};
 use omva::h264::{AccessUnitIn, ColorInfo, Frames};
 
 fn main() {
@@ -33,17 +33,26 @@ fn main() {
         stream.extend_from_slice(parameters);
     }
     let start = std::time::Instant::now();
-    let (mut spent, mut error) = (std::time::Duration::ZERO, 0u64);
-    while input.read_exact(&mut picture).is_ok() {
-        let begin = start.elapsed();
-        let planes = Planes([&picture[..luma], &picture[luma..luma * 5 / 4], &picture[luma * 5 / 4..]]);
-        let coded = encoder.encode(planes).unwrap_or_else(|e| panic!("{}: {}", e.code, e.message));
-        spent += start.elapsed() - begin;
-        stream.extend_from_slice(&[0, 0, 0, 1]);
-        stream.extend_from_slice(&coded.data[4..]);
-        let pts = units.len() as i64;
-        units.push((AccessUnitIn { data: coded.data, pts, dts: pts }, coded.digest));
-    }
+    let mut error = 0u64;
+    let end = encoder.side_by_side(
+        |push| {
+            while input.read_exact(&mut picture).is_ok() {
+                let planes = [&picture[..luma], &picture[luma..luma * 5 / 4], &picture[luma * 5 / 4..]].map(<[u8]>::to_vec);
+                push(NewPicture { planes, is_key: false }, ())?;
+            }
+            Ok(())
+        },
+        |coded, ()| Ok(coded),
+        |coded| {
+            stream.extend_from_slice(&[0, 0, 0, 1]);
+            stream.extend_from_slice(&coded.data[4..]);
+            let pts = units.len() as i64;
+            units.push((AccessUnitIn { data: coded.data, pts, dts: pts }, coded.digest));
+            Ok(())
+        },
+    );
+    end.unwrap_or_else(|e| panic!("{}: {}", e.code, e.message));
+    let spent = start.elapsed();
     std::fs::File::create(&args[6]).and_then(|mut file| file.write_all(&stream)).expect("the output");
     let mut shown = args.get(7).map(|path| std::fs::File::create(path).expect("the pictures"));
 

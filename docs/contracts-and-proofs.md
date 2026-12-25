@@ -3,7 +3,7 @@
 | Item | Content |
 |---|---|
 | Document name | OMVA Contracts and Proofs |
-| Version | 0.13-draft (2026-12-25) |
+| Version | 0.14-draft (2026-12-25) |
 | Status | Draft |
 | Scope | What functions of OMVA guarantee to each other, what of it is proven, and what is not |
 
@@ -82,6 +82,7 @@ Everything else is only tested. Much depends on these parts:
 | Movie model, the rest of the decoders, chunks of WAV | Too large for one proof, and not yet divided into functions that can be proven one by one. Tests use known signals, files of other programs and damaged files |
 | Sound that several threads decode (`in_order` in `src/parallel.rs`, `decode_with` in `src/sound.rs`) | Kani does not support threads. The results are handed on by one thread, in the order of the work. Tests compare one thread with several, for different divisions of files with pauses, missing data and damage |
 | Pictures of H.264 that several threads decode (`side_by_side` in `src/h264.rs`, `RefPic` and `Publisher` in `src/h264_dpb.rs`, `request` in `src/measure/black.rs`) | The same. A picture waits only for pictures in front of it, threads take the pictures in decoding order, and a picture that fails says so to those that wait. Tests compare one thread with several, also for damaged streams and for pictures that refer to rows far below their own |
+| Pictures of H.264 that several threads encode (`side_by_side` in `src/h264_encode.rs`) | The same, with the reference pictures of the decoder. A test compares one thread with several, byte by byte, also if a picture fails |
 | Transforms of the AAC decoder (`src/imdct.rs`) | Sums of many products of real numbers are too hard for the prover. A test compares every sample with the definition in ISO/IEC 14496-3 |
 | AAC encoder (`src/aac_encode.rs`) | Its decisions are calculations with real numbers and searches through bands. Each run reads every frame that it writes with the decoder, and compares every line with what was meant. So a wrong decision costs quality only |
 | Writing of files | Each run checks its own output |
@@ -98,7 +99,7 @@ Everything else is only tested. Much depends on these parts:
 - The same happens if the stack is too small.
 - A process that is stopped from outside leaves its temporary file behind. On a file system without hard links it can leave an empty file with the name of the output (movie-model-spec.md §5.6).
 - The proofs hold for systems with 64 bits.
-- Kani does not check code that runs in several threads, as in the H.264 decoder and in the detection of black pictures. Rust excludes data races there, but not that threads wait for each other forever.
+- Kani does not check code that runs in several threads, as in the H.264 decoder and encoder and in the detection of black pictures. Rust excludes data races there, but not that threads wait for each other forever.
 
 ## 6. How to Run the Proofs
 
@@ -112,6 +113,7 @@ This works on Linux and macOS. The automated tests do the same on Linux for ever
 
 ## 7. Change History
 
+- 0.14-draft (2026-12-25): The threads that encode pictures side by side are in §3.2
 - 0.13-draft (2026-12-25): The mixture of letters and pictures is in §3.1, the cover of the letters and the fonts in §3.2
 - 0.12-draft (2026-12-25): The sums of the scaler are in §3.1, its weights in §3.2
 - 0.11-draft (2026-12-25): The sums of the limiter are in §3.1, its result in §3.2
