@@ -1,1208 +1,645 @@
-// h264_pred.rs — intra prediction + residual reconstruction for the H.264 decoder.
+//! Intra prediction (§8.3) and the reconstruction of a macroblock.
 
-use crate::h264::{tables, Decoder, MbKind};
-use crate::{corrupt, R};
+use crate::h264::transform::{block_at, Coefficients};
+use crate::h264::{invalid_bitstream, Decoder, MbKind};
+use crate::R;
 
-#[derive(Clone)]
-pub struct MbCoeffs {
-    pub luma_dc: [i32; 16],
-    pub has_luma_dc: bool,
-    pub luma: [[i32; 16]; 16],
-    pub luma8: [[i32; 64]; 4],
-    pub chroma_dc: [[i32; 4]; 2],
-    pub chroma: [[i32; 16]; 8],
+/// Whether samples next to a block may be used for its prediction.
+#[derive(Clone, Copy)]
+struct Near {
+    left: bool,
+    top: bool,
+    corner: bool,
+    top_right: bool,
 }
 
-impl MbCoeffs {
-    /// A macroblock without residual, for callers that only need a
-    /// reference (skipped macroblocks).
-    pub const ZERO: MbCoeffs = MbCoeffs {
-        luma_dc: [0; 16],
-        has_luma_dc: false,
-        luma: [[0; 16]; 16],
-        luma8: [[0; 64]; 4],
-        chroma_dc: [[0; 4]; 2],
-        chroma: [[0; 16]; 8],
-    };
-}
-
-impl Default for MbCoeffs {
-    fn default() -> Self {
-        MbCoeffs::ZERO
-    }
-}
-
-
-#[inline]
-fn clip3(lo: i32, hi: i32, v: i32) -> i32 {
-    if v < lo { lo } else if v > hi { hi } else { v }
-}
-
-#[inline]
-fn clip255(v: i32) -> u8 {
-    clip3(0, 255, v) as u8
-}
-
-// ---------------------------------------------------------------------
-// Pixel plane access
-// ---------------------------------------------------------------------
-
-fn read_plane(dec: &Decoder, plane: u8, ax: i32, ay: i32) -> Option<u8> {
-    let (buf, w, h): (&Vec<u8>, usize, usize) = match plane {
-        0 => (&dec.pic.luma, dec.pic.luma_w, dec.pic.luma_h),
-        1 => (&dec.pic.cb, dec.pic.luma_w / 2, dec.pic.luma_h / 2),
-        _ => (&dec.pic.cr, dec.pic.luma_w / 2, dec.pic.luma_h / 2),
-    };
-    if ax < 0 || ay < 0 || ax as usize >= w || ay as usize >= h {
-        return None;
-    }
-    Some(buf[ay as usize * w + ax as usize])
-}
-
-/// Add an N x N residual block to the samples already in a plane, with
-/// the top-left sample at (x, y). The block lies inside the plane.
-#[inline]
-fn add_residual<const N: usize>(plane: &mut [u8], w: usize, x: usize, y: usize, res: &[i32]) {
-    for (r, line) in res.chunks_exact(N).take(N).enumerate() {
-        let start = (y + r) * w + x;
-        let row = &mut plane[start..start + N];
-        for (d, &v) in row.iter_mut().zip(line) {
-            *d = clip255(*d as i32 + v);
-        }
-    }
-}
-
-/// True when every coefficient of a block is zero. Such a block scales
-/// and transforms to an all-zero residual, so it can be left out.
-#[inline]
-fn all_zero(c: &[i32]) -> bool {
-    c.iter().all(|&v| v == 0)
-}
-
-/// Whether each of the eight macroblocks around the current one may be
-/// used for intra prediction, indexed `[dy + 1][dx + 1]`. The answer
-/// does not change while one macroblock is reconstructed, so it is
-/// derived once per macroblock instead of once per sample.
-struct Around {
-    ok: [[bool; 3]; 3],
-}
-
-fn around(dec: &Decoder, mb_addr: usize) -> Around {
-    let mut ok = [[false; 3]; 3];
-    for dy in -1..=1i32 {
-        for dx in -1..=1i32 {
-            if dx == 0 && dy == 0 {
-                continue;
-            }
-            ok[(dy + 1) as usize][(dx + 1) as usize] = match dec.neighbour(mb_addr, dx, dy) {
-                None => false,
-                // Neighbouring macroblocks in a different slice are
-                // unavailable for intra prediction (§6.4.2.1), even though
-                // their samples are already reconstructed. With
-                // constrained_intra_pred_flag, inter macroblocks are not
-                // available either (§8.3.1.2 and following).
-                Some(addr) => {
-                    dec.pic.mbs[addr].slice_id == dec.slice_id
-                        && !(dec.pps.constrained_intra_pred_flag && dec.pic.mbs[addr].kind == MbKind::Inter)
-                }
-            };
-        }
-    }
-    Around { ok }
-}
-
-// Generic neighbour sampler. ox,oy: pixel origin of current macroblock in `plane`.
-// mbsize: 16 for luma, 8 for chroma. lx,ly: MB-local coordinates (can be <0 or >=mbsize).
-// done: per-block "already reconstructed" flags for blocks of size `gran` (4 or 8)
-// inside the current MB (raster order). plane: 0=luma,1=cb,2=cr.
-#[inline(always)]
-fn samp(
-    dec: &Decoder,
-    nb: &Around,
-    ox: i32,
-    oy: i32,
-    mbsize: i32,
-    lx: i32,
-    ly: i32,
-    done: &[bool],
-    gran: i32,
-    plane: u8,
-) -> Option<u8> {
-    let dx = if lx < 0 { -1 } else if lx >= mbsize { 1 } else { 0 };
-    let dy = if ly < 0 { -1 } else if ly >= mbsize { 1 } else { 0 };
-    if dx == 0 && dy == 0 {
-        let perrow = mbsize / gran;
-        let bx = lx / gran;
-        let by = ly / gran;
-        let b = (by * perrow + bx) as usize;
-        if !done.get(b).copied().unwrap_or(false) {
-            return None;
-        }
-    } else if !nb.ok[(dy + 1) as usize][(dx + 1) as usize] {
-        return None;
-    }
-    read_plane(dec, plane, ox + lx, oy + ly)
-}
-
-/// Write an N x N block of prediction plus residual, with the top-left
-/// sample at (x, y). `pred` holds the prediction with `pstride` values
-/// per row, starting at `poff`. The block lies inside the plane.
-#[inline]
-fn put_block<const N: usize>(
-    plane: &mut [u8],
-    w: usize,
-    x: usize,
-    y: usize,
-    pred: &[i32],
-    pstride: usize,
-    poff: usize,
-    res: Option<&[i32]>,
-) {
-    for r in 0..N {
-        let start = (y + r) * w + x;
-        let row = &mut plane[start..start + N];
-        let p = &pred[poff + r * pstride..poff + r * pstride + N];
-        match res {
-            Some(res) => {
-                let line = &res[r * N..r * N + N];
-                for ((d, &pv), &rv) in row.iter_mut().zip(p).zip(line) {
-                    *d = clip255(pv + rv);
-                }
-            }
-            None => {
-                for (d, &pv) in row.iter_mut().zip(p) {
-                    *d = clip255(pv);
-                }
-            }
-        }
-    }
-}
-
-// ---------------------------------------------------------------------
-// Dequantization
-// ---------------------------------------------------------------------
-
-fn class4(r: usize) -> usize {
-    let row = r / 4;
-    let col = r % 4;
-    if row % 2 == 0 && col % 2 == 0 {
-        0
-    } else if row % 2 == 1 && col % 2 == 1 {
-        1
-    } else {
-        2
-    }
-}
-
-/// ITU-T H.264 section 8.5.8 luma-DC scaling (after the inverse
-/// Hadamard): d = (f * LevelScale + 2^(5-s)) >> (6-s) with s = qP/6
-/// (or an exact left shift when s >= 6).
-/// LevelScale = scalingListValue * normAdjust (normAdjust = LEVEL_SCALE_*).
-fn dequant_shift(v: i64, qp: i32) -> i32 {
-    let s = qp / 6;
-    if s < 6 {
-        ((v + (1i64 << (5 - s))) >> (6 - s)) as i32
-    } else {
-        (v << (s - 6)) as i32
-    }
-}
-
-/// ITU-T H.264 section 8.5.10 scaling for regular (non-DC-block)
-/// transform coefficients: d = (level * LevelScale + 2^(3-s)) >> (4-s)
-/// with s = qP/6 (or an exact left shift when s >= 4). This carries
-/// 4x the gain of the section 8.5.8 DC form above.
-fn dequant_shift_res(v: i64, qp: i32) -> i32 {
-    let s = qp / 6;
-    if s < 4 {
-        ((v + (1i64 << (3 - s))) >> (4 - s)) as i32
-    } else {
-        (v << (s - 4)) as i32
-    }
-}
-
-/// Chroma DC scaling (section 8.5.9): dcC = (f * LevelScale << (qP/6)) >> 5
-/// with NO rounding term (truncating shift). With flat scaling lists this
-/// coincides with a rounding form because f * LevelScale is then an exact
-/// multiple of the divisor; with custom lists the rounding form is off by
-/// one DC step on roughly half the blocks.
-fn dequant_shift_chroma_dc(v: i64, qp: i32) -> i32 {
-    let s = qp / 6;
-    ((v << s) >> 5) as i32
-}
-
-fn dequant4x4(levels: &[i32; 16], list: &[u8; 16], qp: i32) -> [i32; 16] {
-    let mut d = [0i32; 16];
-    let qm = (qp % 6) as usize;
-    for i in 0..16 {
-        // A zero level scales to zero for every qp (the rounding term is
-        // shifted out), so it is left at the initial zero.
-        if levels[i] == 0 {
-            continue;
-        }
-        let r = tables::ZIGZAG_4X4[i];
-        let cls = class4(r);
-        let scale = list[i] as i64 * tables::LEVEL_SCALE_4X4[qm][cls] as i64;
-        d[r] = dequant_shift_res(levels[i] as i64 * scale, qp);
-    }
-    d
-}
-
-fn dequant8x8(levels_raster: &[i32; 64], list: &[u8; 64], qp: i32) -> [i32; 64] {
-    // §8.5.9/8.5.10 for 8x8 blocks: the dequantisation shift is based on
-    // (6 - qp/6), not the (4 - qp/6) of the 4x4 residual path, because the
-    // 8x8 LevelScale normalisation differs by a factor of 4.
-    let mut d = [0i32; 64];
-    let qm = (qp % 6) as usize;
-    let s = qp / 6;
-    for i in 0..64 {
-        let r = tables::ZIGZAG_8X8[i];
-        // As in dequant4x4: a zero level scales to zero.
-        if levels_raster[r] == 0 {
-            continue;
-        }
-        let scale = list[i] as i64 * tables::LEVEL_SCALE_8X8[qm][r / 8][r % 8] as i64;
-        let v = levels_raster[r] as i64 * scale;
-        d[r] = if s < 6 {
-            ((v + (1i64 << (5 - s))) >> (6 - s)) as i32
-        } else {
-            (v << (s - 6)) as i32
+impl Near {
+    /// Of a macroblock: those of the same slice, and with
+    /// constrained_intra_pred_flag only those that are intra (§6.4.9, §8.3.1.2).
+    fn of(dec: &Decoder, mb_addr: usize) -> Near {
+        let may = |dx, dy| {
+            dec.neighbour(mb_addr, dx, dy).is_some_and(|other| {
+                let other = &dec.pic.mbs[other];
+                other.slice_id == dec.slice_id
+                    && !(dec.pps.constrained_intra_pred_flag && other.kind == MbKind::Inter)
+            })
         };
+        Near { left: may(-1, 0), top: may(0, -1), corner: may(-1, -1), top_right: may(1, -1) }
     }
-    d
+
+    /// Of the block in column x and row y of the macroblock, which has `width`
+    /// blocks in a row. `inside` says whether the block on the top right is
+    /// decoded earlier, for a block that is not in the first row.
+    fn block(&self, (x, y): (usize, usize), width: usize, inside: bool) -> Near {
+        let corner = match (x, y) {
+            (0, 0) => self.corner,
+            (0, _) => self.left,
+            (_, 0) => self.top,
+            _ => true,
+        };
+        let top_right = if y > 0 { inside } else if x + 1 < width { self.top } else { self.top_right };
+        Near { left: x > 0 || self.left, top: y > 0 || self.top, corner, top_right }
+    }
 }
 
-// ---------------------------------------------------------------------
-// Transforms
-// ---------------------------------------------------------------------
-
-fn hadamard4x4(m: &[i32; 16]) -> [i32; 16] {
-    let mut tmp = [0i32; 16];
-    for r in 0..4 {
-        let a = m[r * 4];
-        let b = m[r * 4 + 1];
-        let c = m[r * 4 + 2];
-        let d = m[r * 4 + 3];
-        tmp[r * 4] = a + b + c + d;
-        tmp[r * 4 + 1] = a + b - c - d;
-        tmp[r * 4 + 2] = a - b - c + d;
-        tmp[r * 4 + 3] = a - b + c - d;
-    }
-    let mut out = [0i32; 16];
-    for c in 0..4 {
-        let a = tmp[c];
-        let b = tmp[4 + c];
-        let cc = tmp[8 + c];
-        let d = tmp[12 + c];
-        out[c] = a + b + cc + d;
-        out[4 + c] = a + b - cc - d;
-        out[8 + c] = a - b - cc + d;
-        out[12 + c] = a - b + cc - d;
-    }
-    out
+/// Whether the 4x4 block on the top right of the one in column x and row y,
+/// which has the number `block`, belongs to the same macroblock and is decoded
+/// earlier.
+fn is_decoded_before(x: usize, y: usize, block: usize) -> bool {
+    x < 3 && y > 0 && block_at(x + 1, y - 1) < block
 }
 
-fn hadamard2x2(m: [i32; 4]) -> [i32; 4] {
-    let a = m[0];
-    let b = m[1];
-    let c = m[2];
-    let d = m[3];
-    let r0 = [a + b, a - b];
-    let r1 = [c + d, c - d];
-    [r0[0] + r1[0], r0[1] + r1[1], r0[0] - r1[0], r0[1] - r1[1]]
-}
-
-fn idct4x4(d: &[i32; 16]) -> [i32; 16] {
-    let mut tmp = [0i32; 16];
-    for r in 0..4 {
-        let d0 = d[r * 4];
-        let d1 = d[r * 4 + 1];
-        let d2 = d[r * 4 + 2];
-        let d3 = d[r * 4 + 3];
-        let e0 = d0 + d2;
-        let e1 = d0 - d2;
-        let e2 = (d1 >> 1) - d3;
-        let e3 = d1 + (d3 >> 1);
-        tmp[r * 4] = e0 + e3;
-        tmp[r * 4 + 1] = e1 + e2;
-        tmp[r * 4 + 2] = e1 - e2;
-        tmp[r * 4 + 3] = e0 - e3;
-    }
-    let mut out = [0i32; 16];
-    for c in 0..4 {
-        let d0 = tmp[c];
-        let d1 = tmp[4 + c];
-        let d2 = tmp[8 + c];
-        let d3 = tmp[12 + c];
-        let e0 = d0 + d2;
-        let e1 = d0 - d2;
-        let e2 = (d1 >> 1) - d3;
-        let e3 = d1 + (d3 >> 1);
-        out[c] = (e0 + e3 + 32) >> 6;
-        out[4 + c] = (e1 + e2 + 32) >> 6;
-        out[8 + c] = (e1 - e2 + 32) >> 6;
-        out[12 + c] = (e0 - e3 + 32) >> 6;
-    }
-    out
-}
-
-fn idct8_1d(s: &[i32; 8]) -> [i32; 8] {
-    let a0 = s[0] + s[4];
-    let a2 = s[0] - s[4];
-    let a4 = (s[2] >> 1) - s[6];
-    let a6 = (s[6] >> 1) + s[2];
-
-    let b0 = a0 + a6;
-    let b2 = a2 + a4;
-    let b4 = a2 - a4;
-    let b6 = a0 - a6;
-
-    let a1 = -s[3] + s[5] - s[7] - (s[7] >> 1);
-    let a3 = s[1] + s[7] - s[3] - (s[3] >> 1);
-    let a5 = -s[1] + s[7] + s[5] + (s[5] >> 1);
-    let a7 = s[3] + s[5] + s[1] + (s[1] >> 1);
-
-    let b1 = a1 + (a7 >> 2);
-    let b7 = a7 - (a1 >> 2);
-    let b3 = a3 + (a5 >> 2);
-    let b5 = (a3 >> 2) - a5;
-
-    [
-        b0 + b7,
-        b2 + b5,
-        b4 + b3,
-        b6 + b1,
-        b6 - b1,
-        b4 - b3,
-        b2 - b5,
-        b0 - b7,
-    ]
-}
-
-fn idct8x8(d: &[i32; 64]) -> [i32; 64] {
-    let mut tmp = [0i32; 64];
-    for r in 0..8 {
-        let mut row = [0i32; 8];
-        row.copy_from_slice(&d[r * 8..r * 8 + 8]);
-        let o = idct8_1d(&row);
-        tmp[r * 8..r * 8 + 8].copy_from_slice(&o);
-    }
-    let mut out = [0i32; 64];
-    for c in 0..8 {
-        let mut col = [0i32; 8];
-        for r in 0..8 {
-            col[r] = tmp[r * 8 + c];
-        }
-        let o = idct8_1d(&col);
-        for r in 0..8 {
-            out[r * 8 + c] = (o[r] + 32) >> 6;
-        }
-    }
-    out
-}
-
-// ---------------------------------------------------------------------
-// Generic directional 4x4 / 8x8 prediction (modes 3..=8)
-// ---------------------------------------------------------------------
-
-fn pred_diag(n: i32, top: &[i32], left: &[i32], corner: i32, mode: u8, out: &mut [i32]) {
-    let te = |i: i32| -> i32 {
-        if i < 0 {
-            corner
-        } else {
-            top[i as usize]
+/// The prediction modes of the 4x4 or 8x8 blocks of an intra macroblock
+/// (§8.3.1.1, §8.3.2.1). `rem` returns rem_intra_pred_mode of the next block in
+/// decoding order, or nothing if prev_intra_pred_mode_flag is set.
+pub fn intra_modes(dec: &Decoder, mb_addr: usize, by8: bool, mut rem: impl FnMut() -> R<Option<u8>>) -> R<[u8; 16]> {
+    // What the block at `at` of a macroblock beside this one contributes: 2 if
+    // that one has no such modes, and nothing if it is not available.
+    let beside = |dx: i32, dy: i32, at: usize| {
+        let other = &dec.pic.mbs[dec.neighbour(mb_addr, dx, dy)?];
+        match other.kind {
+            _ if other.slice_id != dec.slice_id => None,
+            MbKind::INxN => Some(other.intra4_modes[at]),
+            MbKind::Inter if dec.pps.constrained_intra_pred_flag => None,
+            _ => Some(2),
         }
     };
-    let le = |i: i32| -> i32 {
-        if i < 0 {
-            corner
-        } else {
-            left[i as usize]
-        }
-    };
-    for y in 0..n {
-        for x in 0..n {
-            let v: i32 = match mode {
-                3 => {
-                    if x == n - 1 && y == n - 1 {
-                        (te(2 * n - 2) + 3 * te(2 * n - 1) + 2) >> 2
-                    } else {
-                        (te(x + y) + 2 * te(x + y + 1) + te(x + y + 2) + 2) >> 2
-                    }
-                }
-                4 => {
-                    if x > y {
-                        (te(x - y - 2) + 2 * te(x - y - 1) + te(x - y) + 2) >> 2
-                    } else if x < y {
-                        (le(y - x - 2) + 2 * le(y - x - 1) + le(y - x) + 2) >> 2
-                    } else {
-                        (te(0) + 2 * corner + le(0) + 2) >> 2
-                    }
-                }
-                5 => {
-                    let z = 2 * x - y;
-                    if z >= 0 && z % 2 == 0 {
-                        (te(x - (y >> 1) - 1) + te(x - (y >> 1)) + 1) >> 1
-                    } else if z > 0 {
-                        (te(x - (y >> 1) - 2) + 2 * te(x - (y >> 1) - 1) + te(x - (y >> 1)) + 2) >> 2
-                    } else if z == -1 {
-                        (le(0) + 2 * corner + te(0) + 2) >> 2
-                    } else {
-                        (le(y - 2 * x - 1) + 2 * le(y - 2 * x - 2) + le(y - 2 * x - 3) + 2) >> 2
-                    }
-                }
-                6 => {
-                    let z = 2 * y - x;
-                    if z >= 0 && z % 2 == 0 {
-                        (le(y - (x >> 1) - 1) + le(y - (x >> 1)) + 1) >> 1
-                    } else if z > 0 {
-                        (le(y - (x >> 1) - 2) + 2 * le(y - (x >> 1) - 1) + le(y - (x >> 1)) + 2) >> 2
-                    } else if z == -1 {
-                        (le(0) + 2 * corner + te(0) + 2) >> 2
-                    } else {
-                        (te(x - 2 * y - 1) + 2 * te(x - 2 * y - 2) + te(x - 2 * y - 3) + 2) >> 2
-                    }
-                }
-                7 => {
-                    if y % 2 == 0 {
-                        (te(x + (y >> 1)) + te(x + (y >> 1) + 1) + 1) >> 1
-                    } else {
-                        (te(x + (y >> 1)) + 2 * te(x + (y >> 1) + 1) + te(x + (y >> 1) + 2) + 2) >> 2
-                    }
-                }
-                8 => {
-                    let z = x + 2 * y;
-                    let thr = 2 * n - 3;
-                    if z < thr {
-                        let idx = y + (x >> 1);
-                        if z % 2 == 0 {
-                            (le(idx) + le(idx + 1) + 1) >> 1
-                        } else {
-                            (le(idx) + 2 * le(idx + 1) + le(idx + 2) + 2) >> 2
-                        }
-                    } else if z == thr {
-                        (le(n - 2) + 3 * le(n - 1) + 2) >> 2
-                    } else {
-                        le(n - 1)
-                    }
-                }
-                _ => 0,
-            };
-            out[(y * n + x) as usize] = v;
-        }
-    }
-}
-
-// ---------------------------------------------------------------------
-// Top-level entry point
-// ---------------------------------------------------------------------
-
-pub fn reconstruct_mb(dec: &mut Decoder, mb_addr: usize, coeffs: &MbCoeffs) -> R<()> {
-    let (mbx_u, mby_u) = dec.mb_xy(mb_addr);
-    let mbx = mbx_u as i32;
-    let mby = mby_u as i32;
-
-    let qp = dec.pic.mbs[mb_addr].qp;
-    let off_cb = dec.pps.chroma_qp_index_offset;
-    let off_cr = dec.pps.second_chroma_qp_index_offset;
-    let qpc_cb = tables::QP_C_MAP[clip3(0, 51, qp + off_cb) as usize];
-    let qpc_cr = tables::QP_C_MAP[clip3(0, 51, qp + off_cr) as usize];
-    dec.pic.mbs[mb_addr].qp_cb = qpc_cb;
-    dec.pic.mbs[mb_addr].qp_cr = qpc_cr;
-
-    match dec.pic.mbs[mb_addr].kind {
-        MbKind::IPcm => return Ok(()),
-        MbKind::I16 => recon_i16(dec, mb_addr, mbx, mby, qp, coeffs)?,
-        MbKind::INxN => {
-            if dec.pic.mbs[mb_addr].use_8x8 {
-                recon_i8x8(dec, mb_addr, mbx, mby, qp, coeffs)?;
-            } else {
-                recon_i4x4(dec, mb_addr, mbx, mby, qp, coeffs)?;
+    let mut modes = [2; 16];
+    for b in (0..16).step_by(if by8 { 4 } else { 1 }) {
+        let (x, y) = crate::h264::luma4_pos(b);
+        let left = if x > 0 { Some(modes[4 * y + x - 1]) } else { beside(-1, 0, 4 * y + 3) };
+        let top = if y > 0 { Some(modes[4 * y + x - 4]) } else { beside(0, -1, 12 + x) };
+        let predicted = left.zip(top).map_or(2, |(left, top)| left.min(top));
+        let mode = match rem()? {
+            None => predicted,
+            Some(rem) => rem + (rem >= predicted) as u8,
+        };
+        modes[4 * y + x] = mode;
+        if by8 {
+            for at in [4 * y + x + 1, 4 * y + x + 4, 4 * y + x + 5] {
+                modes[at] = mode;
             }
         }
+    }
+    Ok(modes)
+}
+
+#[cold]
+fn unavailable(kind: &str) -> crate::PErr {
+    invalid_bitstream(&format!("{kind} prediction from samples that are not available"))
+}
+
+/// Reconstruct a macroblock whose syntax has been read.
+pub fn reconstruct_mb(dec: &mut Decoder, mb_addr: usize, coeffs: &mut Coefficients) -> R<()> {
+    let kind = dec.pic.mbs[mb_addr].kind;
+    let (x, y) = dec.mb_xy(mb_addr);
+    let (stride, c_stride) = (dec.pic.luma_w, dec.pic.luma_w / 2);
+    let at = (y as usize * stride + x as usize) * 16;
+    let c_at = (y as usize * c_stride + x as usize) * 8;
+    let by8 = dec.pic.mbs[mb_addr].use_8x8;
+    match kind {
+        MbKind::IPcm => return Ok(()),
         MbKind::Inter => {
             crate::h264::inter::predict_mb(dec, mb_addr)?;
-            if dec.pic.mbs[mb_addr].cbp == 0 {
-                return Ok(());
+            coeffs.add_luma(by8, &mut dec.pic.luma, at, stride);
+        }
+        _ => {
+            let near = Near::of(dec, mb_addr);
+            let (mb, luma) = (&dec.pic.mbs[mb_addr], &mut dec.pic.luma);
+            if kind == MbKind::I16 {
+                predict_16x16(mb.intra16_mode, near, luma, at, stride)?;
+                coeffs.add_luma(false, luma, at, stride);
+            } else if by8 {
+                for q in 0..4 {
+                    let (x, y) = (q % 2, q / 2);
+                    let at = at + y * 8 * stride + x * 8;
+                    let mode = mb.intra4_modes[y * 8 + x * 2];
+                    predict_8x8(mode, near.block((x, y), 2, x == 0), luma, at, stride)?;
+                    coeffs.add_luma8(q, luma, at, stride);
+                }
+            } else {
+                for q in 0..4 {
+                    for s in 0..4 {
+                        let (x, y) = (q % 2 * 2 + s % 2, q / 2 * 2 + s / 2);
+                        let inside = is_decoded_before(x, y, 4 * q + s);
+                        let at = at + y * 4 * stride + x * 4;
+                        predict_4x4(mb.intra4_modes[y * 4 + x], near.block((x, y), 4, inside), luma, at, stride)?;
+                        coeffs.add_luma4(4 * q + s, luma, at, stride);
+                    }
+                }
             }
-            recon_inter_luma(dec, mb_addr, mbx, mby, qp, coeffs);
-            recon_inter_chroma(dec, mbx, mby, qpc_cb, qpc_cr, coeffs);
-            return Ok(());
+            for plane in [&mut dec.pic.cb, &mut dec.pic.cr] {
+                predict_chroma(mb.chroma_mode, near, plane, c_at, c_stride)?;
+            }
         }
     }
-
-    recon_chroma(dec, mb_addr, mbx, mby, qpc_cb, qpc_cr, coeffs)?;
+    coeffs.add_chroma(0, &mut dec.pic.cb, c_at, c_stride);
+    coeffs.add_chroma(1, &mut dec.pic.cr, c_at, c_stride);
+    coeffs.clear();
     Ok(())
 }
 
-// ---------------------------------------------------------------------
-// I_16x16 luma
-// ---------------------------------------------------------------------
+// ---------- samples ----------
 
-fn recon_i16(
-    dec: &mut Decoder,
-    mb_addr: usize,
-    mbx: i32,
-    mby: i32,
-    qp: i32,
-    coeffs: &MbCoeffs,
+/// The N samples above the block that begins at `at`.
+#[inline(always)]
+fn above<const N: usize>(plane: &[u8], at: usize, stride: usize) -> [u8; N] {
+    let mut row = [0; N];
+    row.copy_from_slice(&plane[at - stride..at - stride + N]);
+    row
+}
+
+/// The N samples on the left of the block that begins at `at`.
+#[inline(always)]
+fn left<const N: usize>(plane: &[u8], at: usize, stride: usize) -> [u8; N] {
+    let column = &plane[at - 1..at + (N - 1) * stride];
+    std::array::from_fn(|r| column[r * stride])
+}
+
+/// Write the rows of a block.
+#[inline(always)]
+fn write<const N: usize>(plane: &mut [u8], at: usize, stride: usize, row: impl Fn(usize) -> [u8; N]) {
+    let samples = &mut plane[at..at + (N - 1) * stride + N];
+    for r in 0..N {
+        samples[r * stride..r * stride + N].copy_from_slice(&row(r));
+    }
+}
+
+fn sum(samples: &[u8]) -> u32 {
+    samples.iter().map(|&s| s as u32).sum()
+}
+
+/// The mean of the samples above and on the left, of those that there are, or
+/// 128 (§8.3.1.2.3, §8.3.2.2.4, §8.3.3.3).
+fn mean<const N: usize>(top: Option<[u8; N]>, left: Option<[u8; N]>) -> u8 {
+    let n = N as u32;
+    match (top, left) {
+        (Some(t), Some(l)) => ((sum(&t) + sum(&l) + n) / (2 * n)) as u8,
+        (Some(one), None) | (None, Some(one)) => ((sum(&one) + n / 2) / n) as u8,
+        (None, None) => 128,
+    }
+}
+
+// ---------- Intra_4x4 and Intra_8x8 (§8.3.1.2, §8.3.2.2) ----------
+
+/// The samples around an N x N block in one line of L: up the left side,
+/// across the corner at position N + 1, and along the top to the right. The
+/// first and the last one are there twice, because the filters at the ends of
+/// the line take them so.
+type Line<const L: usize> = [u8; L];
+
+/// (a + 2b + c + 2) >> 2 for each sample and its neighbours.
+#[inline(always)]
+fn three<const L: usize>(line: &Line<L>) -> Line<L> {
+    let mut out = [0; L];
+    for i in 1..L - 1 {
+        out[i] = ((line[i - 1] as u16 + 2 * line[i] as u16 + line[i + 1] as u16 + 2) >> 2) as u8;
+    }
+    out
+}
+
+/// (a + b + 1) >> 1 for each sample and the next one.
+#[inline(always)]
+fn two<const L: usize>(line: &Line<L>) -> Line<L> {
+    let mut out = [0; L];
+    for i in 0..L - 1 {
+        out[i] = ((line[i] as u16 + line[i + 1] as u16 + 1) >> 1) as u8;
+    }
+    out
+}
+
+/// N samples of a line.
+#[inline(always)]
+fn part<const N: usize, const L: usize>(line: &Line<L>, from: usize) -> [u8; N] {
+    let mut out = [0; N];
+    out.copy_from_slice(&line[from..from + N]);
+    out
+}
+
+/// Collect the line around a block. Samples that are not available are 0, but
+/// those on the top right repeat the last one above the block.
+#[inline(always)]
+fn line_around<const N: usize, const L: usize>(near: Near, plane: &[u8], at: usize, stride: usize) -> Line<L> {
+    const { assert!(L >= 3 * N + 3) };
+    let corner = N + 1;
+    let mut line = [0; L];
+    if near.left {
+        let left = left::<N>(plane, at, stride);
+        for (i, sample) in left.into_iter().enumerate() {
+            line[N - i] = sample;
+        }
+        line[0] = left[N - 1];
+    }
+    if near.corner {
+        line[corner] = plane[at - stride - 1];
+    }
+    if near.top {
+        let top = above::<N>(plane, at, stride);
+        let more = if near.top_right { above::<N>(plane, at + N, stride) } else { [top[N - 1]; N] };
+        line[corner + 1..corner + 1 + N].copy_from_slice(&top);
+        line[corner + 1 + N..corner + 1 + 2 * N].copy_from_slice(&more);
+        line[corner + 1 + 2 * N] = more[N - 1];
+    }
+    line
+}
+
+fn predict_4x4(mode: u8, near: Near, plane: &mut [u8], at: usize, stride: usize) -> R<()> {
+    let line: Line<16> = line_around::<4, 16>(near, plane, at, stride);
+    predict_square::<4, 16>("Intra_4x4", mode, near, &line, plane, at, stride)
+}
+
+fn predict_8x8(mode: u8, near: Near, plane: &mut [u8], at: usize, stride: usize) -> R<()> {
+    const CORNER: usize = 9;
+    let line: Line<32> = line_around::<8, 32>(near, plane, at, stride);
+    // §8.3.2.2.1. Where the corner is missing, the samples next to it are
+    // filtered as if it were equal to them.
+    let mut filtered = three(&line);
+    if !near.corner {
+        for (end, next) in [(CORNER - 1, CORNER - 2), (CORNER + 1, CORNER + 2)] {
+            filtered[end] = ((3 * line[end] as u16 + line[next] as u16 + 2) >> 2) as u8;
+        }
+    }
+    filtered[0] = filtered[1];
+    filtered[CORNER + 17] = filtered[CORNER + 16];
+    predict_square::<8, 32>("Intra_8x8", mode, near, &filtered, plane, at, stride)
+}
+
+/// The nine modes. Each directional one takes its rows from a line of filtered
+/// samples, from a place that moves along with the rows.
+#[inline(always)]
+fn predict_square<const N: usize, const L: usize>(
+    kind: &str,
+    mode: u8,
+    near: Near,
+    line: &Line<L>,
+    plane: &mut [u8],
+    at: usize,
+    stride: usize,
 ) -> R<()> {
-    let nb = around(dec, mb_addr);
-    let ox = mbx * 16;
-    let oy = mby * 16;
-    let mode = dec.pic.mbs[mb_addr].intra16_mode;
-    let done_all = [true; 16]; // whole MB predicted before any part of it is written
-
-    let top_avail = samp(dec, &nb, ox, oy, 16, 0, -1, &done_all, 4, 0).is_some();
-    let left_avail = samp(dec, &nb, ox, oy, 16, -1, 0, &done_all, 4, 0).is_some();
-
-    let mut top = [0i32; 16];
-    for i in 0..16 {
-        top[i] = samp(dec, &nb, ox, oy, 16, i as i32, -1, &done_all, 4, 0)
-            .map(|v| v as i32)
-            .unwrap_or(0);
+    let corner = N + 1;
+    let is_available = match mode {
+        0 | 3 | 7 => near.top,
+        1 | 8 => near.left,
+        2 => true,
+        4..=6 => near.top && near.left && near.corner,
+        _ => return Err(invalid_bitstream(&format!("invalid {kind} prediction mode"))),
+    };
+    if !is_available {
+        return Err(unavailable(kind));
     }
-    let mut left = [0i32; 16];
-    for i in 0..16 {
-        left[i] = samp(dec, &nb, ox, oy, 16, -1, i as i32, &done_all, 4, 0)
-            .map(|v| v as i32)
-            .unwrap_or(0);
-    }
-    let corner = samp(dec, &nb, ox, oy, 16, -1, -1, &done_all, 4, 0)
-        .map(|v| v as i32)
-        .unwrap_or(0);
-
-    let mut pred = [0i32; 256];
     match mode {
+        // Vertical, horizontal, DC
         0 => {
-            if !top_avail {
-                return Err(corrupt("invalid_bitstream", "I16 vertical: top unavailable"));
-            }
-            for y in 0..16 {
-                for x in 0..16 {
-                    pred[y * 16 + x] = top[x];
-                }
-            }
+            let top = part(line, corner + 1);
+            write::<N>(plane, at, stride, |_| top);
         }
-        1 => {
-            if !left_avail {
-                return Err(corrupt("invalid_bitstream", "I16 horizontal: left unavailable"));
-            }
-            for y in 0..16 {
-                for x in 0..16 {
-                    pred[y * 16 + x] = left[y];
-                }
-            }
-        }
+        1 => write::<N>(plane, at, stride, |y| [line[N - y]; N]),
         2 => {
-            let dc = if top_avail && left_avail {
-                let s: i32 = top.iter().sum::<i32>() + left.iter().sum::<i32>();
-                (s + 16) >> 5
-            } else if top_avail {
-                (top.iter().sum::<i32>() + 8) >> 4
-            } else if left_avail {
-                (left.iter().sum::<i32>() + 8) >> 4
-            } else {
-                128
-            };
-            for v in pred.iter_mut() {
-                *v = dc;
-            }
+            let dc = mean::<N>(near.top.then(|| part(line, corner + 1)), near.left.then(|| part(line, 1)));
+            write::<N>(plane, at, stride, |_| [dc; N]);
         }
+        // Diagonal down left, diagonal down right
         3 => {
-            if !(top_avail && left_avail) {
-                return Err(corrupt("invalid_bitstream", "I16 plane: neighbours unavailable"));
-            }
-            let te = |i: i32| -> i32 { if i < 0 { corner } else { top[i as usize] } };
-            let le = |i: i32| -> i32 { if i < 0 { corner } else { left[i as usize] } };
-            let mut h = 0i32;
-            let mut v = 0i32;
-            for xp in 0..8 {
-                h += (xp + 1) * (te(8 + xp) - te(6 - xp));
-            }
-            for yp in 0..8 {
-                v += (yp + 1) * (le(8 + yp) - le(6 - yp));
-            }
-            let a = 16 * (le(15) + te(15));
-            let b = (5 * h + 32) >> 6;
-            let c = (5 * v + 32) >> 6;
-            for y in 0..16i32 {
-                for x in 0..16i32 {
-                    pred[(y * 16 + x) as usize] =
-                        clip3(0, 255, (a + b * (x - 7) + c * (y - 7) + 16) >> 5);
-                }
-            }
+            let three = three(line);
+            write::<N>(plane, at, stride, |y| part(&three, corner + 2 + y));
         }
-        _ => return Err(corrupt("invalid_bitstream", "invalid intra16 mode")),
-    }
-
-    // DC transform (section 8.5.8): inverse Hadamard of the raw levels,
-    // then the section 8.5.10 scaling with the (0,0) LevelScale.
-    let mut dcraster = [0i32; 16];
-    for i in 0..16 {
-        let r = tables::ZIGZAG_4X4[i];
-        dcraster[r] = coeffs.luma_dc[i];
-    }
-    let h = hadamard4x4(&dcraster);
-    let ls00 = tables::LEVEL_SCALE_4X4[(qp % 6) as usize][0] as i64;
-    let list0 = dec_list0(dec) as i64;
-    let mut dcres = [0i32; 16];
-    for i in 0..16 {
-        dcres[i] = dequant_shift(h[i] as i64 * list0 * ls00, qp);
-    }
-
-    let list = dec.scaling.l4[0];
-    let w = dec.pic.luma_w;
-    for b in 0..16 {
-        let col = b % 4;
-        let row = b / 4;
-        let bx = ox + col as i32 * 4;
-        let by = oy + row as i32 * 4;
-        let poff = row * 4 * 16 + col * 4;
-        let mut d = if all_zero(&coeffs.luma[b]) { [0i32; 16] } else { dequant4x4(&coeffs.luma[b], &list, qp) };
-        d[0] = dcres[b];
-        // An all-zero block transforms to an all-zero residual.
-        if all_zero(&d) {
-            put_block::<4>(&mut dec.pic.luma, w, bx as usize, by as usize, &pred, 16, poff, None);
-        } else {
-            let res = idct4x4(&d);
-            put_block::<4>(&mut dec.pic.luma, w, bx as usize, by as usize, &pred, 16, poff, Some(&res));
+        4 => {
+            let three = three(line);
+            write::<N>(plane, at, stride, |y| part(&three, corner - y));
+        }
+        // Vertical right: every second row is the one above it moved to the
+        // right, with every second sample of the left side in front.
+        5 => {
+            let (two, three) = (two(line), three(line));
+            write::<N>(plane, at, stride, |y| {
+                let mut row = part::<N, L>(if y % 2 == 0 { &two } else { &three }, corner - y / 2);
+                for x in 0..y / 2 {
+                    row[x] = three[corner + 1 + 2 * x - y];
+                }
+                row
+            });
+        }
+        // Horizontal down: one line of alternating values, two further in each row
+        6 => {
+            let (two, three) = (two(line), three(line));
+            let mut mixed = [0; L];
+            for i in 0..N {
+                mixed[2 * i] = two[1 + i];
+                mixed[2 * i + 1] = three[2 + i];
+            }
+            for i in 2..N {
+                mixed[2 * N - 2 + i] = three[corner - 1 + i];
+            }
+            write::<N>(plane, at, stride, |y| part(&mixed, 2 * (N - 1 - y)));
+        }
+        // Vertical left
+        7 => {
+            let (two, three) = (two(line), three(line));
+            write::<N>(plane, at, stride, |y| {
+                if y % 2 == 0 { part(&two, corner + 1 + y / 2) } else { part(&three, corner + 2 + y / 2) }
+            });
+        }
+        // Horizontal up: down the left side, and then its last sample
+        _ => {
+            let (two, three) = (two(line), three(line));
+            let mut mixed = [line[1]; L];
+            for i in 0..N - 1 {
+                mixed[2 * i] = two[N - 1 - i];
+                mixed[2 * i + 1] = three[N - 1 - i];
+            }
+            write::<N>(plane, at, stride, |y| part(&mixed, 2 * y));
         }
     }
     Ok(())
 }
 
-fn dec_list0(dec: &Decoder) -> u8 {
-    dec.scaling.l4[0][0]
+// ---------- Intra_16x16 and chroma (§8.3.3, §8.3.4) ----------
+
+fn predict_16x16(mode: u8, near: Near, plane: &mut [u8], at: usize, stride: usize) -> R<()> {
+    let is_available = match mode {
+        0 => near.top,
+        1 => near.left,
+        2 => true,
+        3 => near.top && near.left && near.corner,
+        _ => return Err(invalid_bitstream("invalid Intra_16x16 prediction mode")),
+    };
+    if !is_available {
+        return Err(unavailable("Intra_16x16"));
+    }
+    let top = near.top.then(|| above::<16>(plane, at, stride));
+    let left = near.left.then(|| left::<16>(plane, at, stride));
+    match (mode, top, left) {
+        (0, Some(top), _) => write::<16>(plane, at, stride, |_| top),
+        (1, _, Some(left)) => write::<16>(plane, at, stride, |y| [left[y]; 16]),
+        (3, Some(top), Some(left)) => gradient(top, left, 5, plane, at, stride),
+        _ => {
+            let dc = mean(top, left);
+            write::<16>(plane, at, stride, |_| [dc; 16]);
+        }
+    }
+    Ok(())
 }
 
-// ---------------------------------------------------------------------
-// Intra_4x4 luma
-// ---------------------------------------------------------------------
-
-fn recon_i4x4(
-    dec: &mut Decoder,
-    mb_addr: usize,
-    mbx: i32,
-    mby: i32,
-    qp: i32,
-    coeffs: &MbCoeffs,
-) -> R<()> {
-    let nb = around(dec, mb_addr);
-    let ox = mbx * 16;
-    let oy = mby * 16;
-    let mut done = [false; 16];
-
-    // Blocks are reconstructed in H.264 block-index order (quadrant-grouped),
-    // not raster order: availability of neighbouring samples (notably the
-    // top-right block of blocks (1,1) and (1,3)) depends on it.
-    const SPEC_ORDER: [usize; 16] = [0, 1, 4, 5, 2, 3, 6, 7, 8, 9, 12, 13, 10, 11, 14, 15];
-    for b in SPEC_ORDER {
-        let col = (b % 4) as i32;
-        let row = (b / 4) as i32;
-        let bx = col * 4;
-        let by = row * 4;
-        let mode = dec.pic.mbs[mb_addr].intra4_modes[b];
-
-        let top_avail = samp(dec, &nb, ox, oy, 16, bx, by - 1, &done, 4, 0).is_some();
-        let left_avail = samp(dec, &nb, ox, oy, 16, bx - 1, by, &done, 4, 0).is_some();
-        let tr_avail = samp(dec, &nb, ox, oy, 16, bx + 4, by - 1, &done, 4, 0).is_some();
-
-        let mut top = [0i32; 4];
-        for i in 0..4 {
-            top[i] = samp(dec, &nb, ox, oy, 16, bx + i as i32, by - 1, &done, 4, 0)
-                .map(|v| v as i32)
-                .unwrap_or(0);
-        }
-        let mut left = [0i32; 4];
-        for i in 0..4 {
-            left[i] = samp(dec, &nb, ox, oy, 16, bx - 1, by + i as i32, &done, 4, 0)
-                .map(|v| v as i32)
-                .unwrap_or(0);
-        }
-        let corner = samp(dec, &nb, ox, oy, 16, bx - 1, by - 1, &done, 4, 0)
-            .map(|v| v as i32)
-            .unwrap_or(0);
-        let mut topright = [0i32; 4];
-        if tr_avail {
-            for i in 0..4 {
-                topright[i] = samp(dec, &nb, ox, oy, 16, bx + 4 + i as i32, by - 1, &done, 4, 0)
-                    .map(|v| v as i32)
-                    .unwrap_or(top[3]);
-            }
-        } else {
-            for i in 0..4 {
-                topright[i] = top[3];
-            }
-        }
-        let topfull = [top[0], top[1], top[2], top[3], topright[0], topright[1], topright[2], topright[3]];
-
-        let mut pred = [0i32; 16];
-        match mode {
-            0 => {
-                if !top_avail {
-                    return Err(corrupt("invalid_bitstream", "4x4 vertical: top unavailable"));
-                }
-                for y in 0..4 {
-                    for x in 0..4 {
-                        pred[y * 4 + x] = top[x];
-                    }
-                }
-            }
-            1 => {
-                if !left_avail {
-                    return Err(corrupt("invalid_bitstream", "4x4 horizontal: left unavailable"));
-                }
-                for y in 0..4 {
-                    for x in 0..4 {
-                        pred[y * 4 + x] = left[y];
-                    }
-                }
-            }
-            2 => {
-                let dc = if top_avail && left_avail {
-                    (top.iter().sum::<i32>() + left.iter().sum::<i32>() + 4) >> 3
-                } else if top_avail {
-                    (top.iter().sum::<i32>() + 2) >> 2
-                } else if left_avail {
-                    (left.iter().sum::<i32>() + 2) >> 2
-                } else {
-                    128
+fn predict_chroma(mode: u8, near: Near, plane: &mut [u8], at: usize, stride: usize) -> R<()> {
+    let is_available = match mode {
+        0 => true,
+        1 => near.left,
+        2 => near.top,
+        3 => near.top && near.left && near.corner,
+        _ => return Err(invalid_bitstream("invalid chroma prediction mode")),
+    };
+    if !is_available {
+        return Err(unavailable("chroma"));
+    }
+    let top = near.top.then(|| above::<8>(plane, at, stride));
+    let left = near.left.then(|| left::<8>(plane, at, stride));
+    match (mode, top, left) {
+        (1, _, Some(left)) => write::<8>(plane, at, stride, |y| [left[y]; 8]),
+        (2, Some(top), _) => write::<8>(plane, at, stride, |_| top),
+        (3, Some(top), Some(left)) => gradient(top, left, 34, plane, at, stride),
+        _ => {
+            // A mean for each 4x4 block. The two beside the diagonal take only
+            // the side that is nearer to them, if there is one.
+            for (x, y) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                let top = top.map(|t| part::<4, 8>(&t, 4 * x));
+                let left = left.map(|l| part::<4, 8>(&l, 4 * y));
+                let dc = match (x, y) {
+                    (1, 0) if top.is_some() => mean(top, None),
+                    (0, 1) if left.is_some() => mean(None, left),
+                    _ => mean(top, left),
                 };
-                for v in pred.iter_mut() {
-                    *v = dc;
-                }
+                write::<4>(plane, at + 4 * (y * stride + x), stride, |_| [dc; 4]);
             }
-            3..=8 => {
-                pred_diag(4, &topfull, &left, corner, mode, &mut pred);
-            }
-            _ => return Err(corrupt("invalid_bitstream", "invalid intra4x4 mode")),
         }
-
-        let w = dec.pic.luma_w;
-        let (px, py) = ((ox + bx) as usize, (oy + by) as usize);
-        if all_zero(&coeffs.luma[b]) {
-            put_block::<4>(&mut dec.pic.luma, w, px, py, &pred, 4, 0, None);
-        } else {
-            let list = dec.scaling.l4[0];
-            let d = dequant4x4(&coeffs.luma[b], &list, qp);
-            let res = idct4x4(&d);
-            put_block::<4>(&mut dec.pic.luma, w, px, py, &pred, 4, 0, Some(&res));
-        }
-        done[b] = true;
     }
     Ok(())
 }
 
-// ---------------------------------------------------------------------
-// Intra_8x8 luma
-// ---------------------------------------------------------------------
+/// Plane prediction (§8.3.3.4, §8.3.4.4). `slope` is 5 for a 16x16 block and 34
+/// for an 8x8 block.
+fn gradient<const N: usize>(top: [u8; N], left: [u8; N], slope: i32, plane: &mut [u8], at: usize, stride: usize) {
+    let corner = plane[at - stride - 1] as i32;
+    let half = N as i32 / 2;
+    let rise = |side: &[u8; N]| {
+        let sample = |i: i32| if i < 0 { corner } else { side[i as usize] as i32 };
+        let sum: i32 = (0..half).map(|i| (i + 1) * (sample(half + i) - sample(half - 2 - i))).sum();
+        (slope * sum + 32) >> 6
+    };
+    let (b, c) = (rise(&top), rise(&left));
+    let a = 16 * (left[N - 1] as i32 + top[N - 1] as i32);
+    write::<N>(plane, at, stride, |y| {
+        let start = a + c * (y as i32 - (half - 1)) - b * (half - 1) + 16;
+        std::array::from_fn(|x| (start.wrapping_add(b.wrapping_mul(x as i32)) >> 5).clamp(0, 255) as u8)
+    });
+}
 
-fn recon_i8x8(
-    dec: &mut Decoder,
-    mb_addr: usize,
-    mbx: i32,
-    mby: i32,
-    qp: i32,
-    coeffs: &MbCoeffs,
-) -> R<()> {
-    let nb = around(dec, mb_addr);
-    let ox = mbx * 16;
-    let oy = mby * 16;
-    let mut done = [false; 4];
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    for q in 0..4usize {
-        let qx = (q % 2) as i32;
-        let qy = (q / 2) as i32;
-        let bx = qx * 8;
-        let by = qy * 8;
-        let mode = dec.pic.mbs[mb_addr].intra8_modes[q];
+    const STRIDE: usize = 40;
 
-        let tl_avail = samp(dec, &nb, ox, oy, 16, bx - 1, by - 1, &done, 8, 0).is_some();
-        let t_avail = samp(dec, &nb, ox, oy, 16, bx, by - 1, &done, 8, 0).is_some();
-        let tr_avail = samp(dec, &nb, ox, oy, 16, bx + 8, by - 1, &done, 8, 0).is_some();
-        let l_avail = samp(dec, &nb, ox, oy, 16, bx - 1, by, &done, 8, 0).is_some();
+    /// The samples p[x, y] around a block (§8.3.1.2), where x or y is -1.
+    struct Around<'a> {
+        plane: &'a [u8],
+        at: usize,
+        n: i32,
+        near: Near,
+        /// §8.3.2.2.1
+        filtered: bool,
+    }
 
-        let mut raw_t = [0i32; 16];
-        for i in 0..8 {
-            raw_t[i] = if t_avail {
-                samp(dec, &nb, ox, oy, 16, bx + i as i32, by - 1, &done, 8, 0)
-                    .map(|v| v as i32)
-                    .unwrap_or(0)
-            } else {
-                0
-            };
+    impl Around<'_> {
+        fn sample(&self, x: i32, y: i32) -> i32 {
+            // Those on the top right repeat the last one above the block.
+            let x = if x >= self.n && !self.near.top_right { self.n - 1 } else { x };
+            self.plane[(self.at as i32 + y * STRIDE as i32 + x) as usize] as i32
         }
-        for i in 8..16 {
-            raw_t[i] = if tr_avail {
-                samp(dec, &nb, ox, oy, 16, bx + i as i32, by - 1, &done, 8, 0)
-                    .map(|v| v as i32)
-                    .unwrap_or(raw_t[7])
-            } else if t_avail {
-                raw_t[7]
-            } else {
-                0
-            };
+
+        fn p(&self, x: i32, y: i32) -> i32 {
+            assert!(x == -1 && y < self.n || y == -1 && x < 2 * self.n, "p[{x}, {y}]");
+            if !self.filtered {
+                return self.sample(x, y);
+            }
+            let corner = self.sample(-1, -1);
+            if (x, y) == (-1, -1) {
+                return (self.sample(0, -1) + 2 * corner + self.sample(-1, 0) + 2) >> 2;
+            }
+            // Along the top, or down the left side.
+            let (i, last) = if y == -1 { (x, 15) } else { (y, 7) };
+            let side = |i: i32| if y == -1 { self.sample(i, -1) } else { self.sample(-1, i) };
+            match i {
+                0 if self.near.corner => (corner + 2 * side(0) + side(1) + 2) >> 2,
+                0 => (3 * side(0) + side(1) + 2) >> 2,
+                i if i == last => (side(i - 1) + 3 * side(i) + 2) >> 2,
+                i => (side(i - 1) + 2 * side(i) + side(i + 1) + 2) >> 2,
+            }
         }
-        let mut raw_l = [0i32; 8];
-        for i in 0..8 {
-            raw_l[i] = if l_avail {
-                samp(dec, &nb, ox, oy, 16, bx - 1, by + i as i32, &done, 8, 0)
-                    .map(|v| v as i32)
-                    .unwrap_or(0)
-            } else {
-                0
-            };
+
+        fn mean(&self, top: Option<std::ops::Range<i32>>, left: Option<std::ops::Range<i32>>) -> i32 {
+            let samples: Vec<i32> = (top.into_iter().flatten().map(|x| self.p(x, -1)))
+                .chain(left.into_iter().flatten().map(|y| self.p(-1, y)))
+                .collect();
+            let n = samples.len() as i32;
+            if n == 0 { 128 } else { (samples.iter().sum::<i32>() + n / 2) / n }
         }
-        let raw_tl = if tl_avail {
-            samp(dec, &nb, ox, oy, 16, bx - 1, by - 1, &done, 8, 0)
-                .map(|v| v as i32)
-                .unwrap_or(0)
-        } else {
-            0
+
+        /// §8.3.1.2.1 to §8.3.1.2.9, and §8.3.2.2.2 to §8.3.2.2.10.
+        fn square(&self, mode: u8, x: i32, y: i32) -> i32 {
+            let (n, p) = (self.n, |x, y| self.p(x, y));
+            let two = |a: i32, b: i32| (a + b + 1) >> 1;
+            let three = |a: i32, b: i32, c: i32| (a + 2 * b + c + 2) >> 2;
+            match mode {
+                0 => p(x, -1),
+                1 => p(-1, y),
+                2 => self.mean(self.near.top.then_some(0..n), self.near.left.then_some(0..n)),
+                3 if x + y == 2 * n - 2 => (p(2 * n - 2, -1) + 3 * p(2 * n - 1, -1) + 2) >> 2,
+                3 => three(p(x + y, -1), p(x + y + 1, -1), p(x + y + 2, -1)),
+                4 if x > y => {
+                    let first = if x - y == 1 { p(-1, -1) } else { p(x - y - 2, -1) };
+                    three(first, p(x - y - 1, -1), p(x - y, -1))
+                }
+                4 if x < y => {
+                    let first = if y - x == 1 { p(-1, -1) } else { p(-1, y - x - 2) };
+                    three(first, p(-1, y - x - 1), p(-1, y - x))
+                }
+                4 => three(p(0, -1), p(-1, -1), p(-1, 0)),
+                5 => match 2 * x - y {
+                    -1 => three(p(-1, 0), p(-1, -1), p(0, -1)),
+                    z if z >= 0 && z % 2 == 0 => two(p(x - y / 2 - 1, -1), p(x - y / 2, -1)),
+                    z if z >= 0 => three(p(x - y / 2 - 2, -1), p(x - y / 2 - 1, -1), p(x - y / 2, -1)),
+                    _ => three(p(-1, y - 2 * x - 1), p(-1, y - 2 * x - 2), p(-1, y - 2 * x - 3)),
+                },
+                6 => match 2 * y - x {
+                    -1 => three(p(-1, 0), p(-1, -1), p(0, -1)),
+                    z if z >= 0 && z % 2 == 0 => two(p(-1, y - x / 2 - 1), p(-1, y - x / 2)),
+                    z if z >= 0 => three(p(-1, y - x / 2 - 2), p(-1, y - x / 2 - 1), p(-1, y - x / 2)),
+                    _ => three(p(x - 2 * y - 1, -1), p(x - 2 * y - 2, -1), p(x - 2 * y - 3, -1)),
+                },
+                7 if y % 2 == 0 => two(p(x + y / 2, -1), p(x + y / 2 + 1, -1)),
+                7 => three(p(x + y / 2, -1), p(x + y / 2 + 1, -1), p(x + y / 2 + 2, -1)),
+                _ => match x + 2 * y {
+                    z if z > 2 * n - 3 => p(-1, n - 1),
+                    z if z == 2 * n - 3 => (p(-1, n - 2) + 3 * p(-1, n - 1) + 2) >> 2,
+                    z if z % 2 == 0 => two(p(-1, y + x / 2), p(-1, y + x / 2 + 1)),
+                    _ => three(p(-1, y + x / 2), p(-1, y + x / 2 + 1), p(-1, y + x / 2 + 2)),
+                },
+            }
+        }
+
+        /// §8.3.3.4 and §8.3.4.4
+        fn plane(&self, slope: i32, x: i32, y: i32) -> i32 {
+            let (n, half) = (self.n, self.n / 2);
+            let h: i32 = (0..half).map(|i| (i + 1) * (self.p(half + i, -1) - self.p(half - 2 - i, -1))).sum();
+            let v: i32 = (0..half).map(|i| (i + 1) * (self.p(-1, half + i) - self.p(-1, half - 2 - i))).sum();
+            let (b, c) = ((slope * h + 32) >> 6, (slope * v + 32) >> 6);
+            let a = 16 * (self.p(-1, n - 1) + self.p(n - 1, -1));
+            ((a + b * (x - (half - 1)) + c * (y - (half - 1)) + 16) >> 5).clamp(0, 255)
+        }
+
+        /// §8.3.4.1 to §8.3.4.3: which sides a 4x4 chroma block takes.
+        fn chroma_dc(&self, x: i32, y: i32) -> i32 {
+            let (bx, by) = (x / 4 * 4, y / 4 * 4);
+            let (top, left) = (self.near.top.then_some(bx..bx + 4), self.near.left.then_some(by..by + 4));
+            match (bx > 0, by > 0) {
+                (true, false) if top.is_some() => self.mean(top, None),
+                (true, false) => self.mean(None, left),
+                (false, true) if left.is_some() => self.mean(None, left),
+                (false, true) => self.mean(top, None),
+                _ => self.mean(top, left),
+            }
+        }
+    }
+
+    /// Every mode of every size, for all combinations of neighbours: the samples
+    /// are those of the formulas of the standard, nothing outside the block is
+    /// touched, and a mode is refused exactly if it needs samples that are not
+    /// available.
+    #[test]
+    fn predictions_match_the_formulas() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut below = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 20) % n
         };
-
-        // §8.3.2.2 reference-sample filtering. T[0] is the corner, T[1..17]
-        // the top and top-right samples; L[0] is the corner, L[1..9] the
-        // left samples. Boundary samples are extrapolated by duplication
-        // (3 * last), never by fetching the sample below the block.
-        let mut ft = [0i32; 17];
-        let mut fl = [0i32; 9];
-        ft[0] = raw_tl;
-        fl[0] = raw_tl;
-        for i in 0..16 {
-            ft[1 + i] = raw_t[i];
-        }
-        for i in 0..8 {
-            fl[1 + i] = raw_l[i];
-        }
-        // All three stages read the RAW snapshots (rt/rl), as in the spec
-        // process: the filtered corner does not feed the other filters.
-        let rt = ft;
-        let rl = fl;
-        if t_avail {
-            ft[1] = if tl_avail {
-                (rt[0] + 2 * rt[1] + rt[2] + 2) >> 2
-            } else {
-                (3 * rt[1] + rt[2] + 2) >> 2
+        let (mut predicted, mut refused) = ([[0; 9]; 4], 0);
+        for round in 0..60_000 {
+            let kind = round % 4;
+            let n = [4, 8, 16, 8][kind];
+            let near = Near { left: below(4) > 0, top: below(4) > 0, corner: below(4) > 0, top_right: below(2) > 0 };
+            let mode = below(if kind < 2 { 10 } else { 5 }) as u8;
+            // Noise, a slope, or only the two extremes.
+            let content = below(3);
+            let plane: Vec<u8> = (0..STRIDE * 18)
+                .map(|i| match content {
+                    0 => below(256) as u8,
+                    1 => ((i % STRIDE) * 5 + i / STRIDE * 3 + below(4) as usize).min(255) as u8,
+                    _ => (below(2) * 255) as u8,
+                })
+                .collect();
+            let at = STRIDE + 1 + below(4) as usize;
+            let mut got = plane.clone();
+            let result = match kind {
+                0 => predict_4x4(mode, near, &mut got, at, STRIDE),
+                1 => predict_8x8(mode, near, &mut got, at, STRIDE),
+                2 => predict_16x16(mode, near, &mut got, at, STRIDE),
+                _ => predict_chroma(mode, near, &mut got, at, STRIDE),
             };
-            for x in 1..15 {
-                ft[1 + x] = (rt[x] + 2 * rt[1 + x] + rt[2 + x] + 2) >> 2;
-            }
-            ft[16] = (rt[15] + 3 * rt[16] + 2) >> 2;
-        }
-        if tl_avail {
-            let c = if t_avail && l_avail {
-                (rt[1] + 2 * rt[0] + rl[1] + 2) >> 2
-            } else if t_avail {
-                (3 * rt[0] + rt[1] + 2) >> 2
-            } else if l_avail {
-                (3 * rt[0] + rl[1] + 2) >> 2
-            } else {
-                rt[0]
+            let all = near.left && near.top && near.corner;
+            let is_possible = match (kind, mode) {
+                (0 | 1, 0 | 3 | 7) | (2, 0) | (3, 2) => near.top,
+                (0 | 1, 1 | 8) | (2, 1) | (3, 1) => near.left,
+                (0 | 1, 2) | (2, 2) | (3, 0) => true,
+                (0 | 1, 4..=6) | (2 | 3, 3) => all,
+                _ => false,
             };
-            ft[0] = c;
-            fl[0] = c;
-        }
-        if l_avail {
-            fl[1] = if tl_avail {
-                (rl[0] + 2 * rl[1] + rl[2] + 2) >> 2
+            assert_eq!(result.is_ok(), is_possible, "size {n}, mode {mode}");
+            let around = Around { plane: &plane, at, n, near, filtered: kind == 1 };
+            let mut want = plane.clone();
+            if is_possible {
+                for (x, y) in (0..n * n).map(|i| (i % n, i / n)) {
+                    let sample = match (kind, mode) {
+                        (0 | 1, _) => around.square(mode, x, y),
+                        (2, 3) => around.plane(5, x, y),
+                        (3, 3) => around.plane(34, x, y),
+                        (2, _) => around.square(mode, x, y),
+                        (_, 0) => around.chroma_dc(x, y),
+                        _ => around.square(2 - mode, x, y),
+                    };
+                    want[at + y as usize * STRIDE + x as usize] = sample as u8;
+                }
+                predicted[kind][mode as usize] += 1;
             } else {
-                (3 * rl[1] + rl[2] + 2) >> 2
-            };
-            for y in 1..7 {
-                fl[1 + y] = (rl[y] + 2 * rl[1 + y] + rl[2 + y] + 2) >> 2;
+                refused += 1;
             }
-            fl[8] = (rl[7] + 3 * rl[8] + 2) >> 2;
+            assert!(got == want, "size {n}, mode {mode}, {:?}", (near.left, near.top, near.corner, near.top_right));
         }
-        let f_tl = ft[0];
-        let mut f_t = [0i32; 16];
-        f_t.copy_from_slice(&ft[1..17]);
-        let mut f_l = [0i32; 8];
-        f_l.copy_from_slice(&fl[1..9]);
-
-        let mut pred = [0i32; 64];
-        match mode {
-            0 => {
-                for y in 0..8 {
-                    for x in 0..8 {
-                        pred[y * 8 + x] = f_t[x];
-                    }
-                }
-            }
-            1 => {
-                for y in 0..8 {
-                    for x in 0..8 {
-                        pred[y * 8 + x] = f_l[y];
-                    }
-                }
-            }
-            2 => {
-                let val = if t_avail && l_avail {
-                    let st: i32 = f_t[0..8].iter().sum();
-                    let sl: i32 = f_l.iter().sum();
-                    (st + sl + 8) >> 4
-                } else if t_avail {
-                    let st: i32 = f_t[0..8].iter().sum();
-                    (st + 4) >> 3
-                } else if l_avail {
-                    let sl: i32 = f_l.iter().sum();
-                    (sl + 4) >> 3
-                } else {
-                    128
-                };
-                for i in 0..64 {
-                    pred[i] = val;
-                }
-            }
-            _ => {
-                pred_diag(8, &f_t, &f_l, f_tl, mode, &mut pred);
-            }
-        }
-
-        let w = dec.pic.luma_w;
-        let (px, py) = ((ox + bx) as usize, (oy + by) as usize);
-        if all_zero(&coeffs.luma8[q]) {
-            put_block::<8>(&mut dec.pic.luma, w, px, py, &pred, 8, 0, None);
-        } else {
-            let list = dec.scaling.l8[0];
-            let d = dequant8x8(&coeffs.luma8[q], &list, qp);
-            let res = idct8x8(&d);
-            put_block::<8>(&mut dec.pic.luma, w, px, py, &pred, 8, 0, Some(&res));
-        }
-        done[q] = true;
+        assert!(predicted[..2].iter().flatten().all(|&n| n > 300) && refused > 5000, "{predicted:?} {refused}");
+        assert!(predicted[2..].iter().all(|modes| modes[..4].iter().all(|&n| n > 300)), "{predicted:?}");
     }
-    Ok(())
-}
 
-/// Inter luma residual (§8.5): the prediction samples are already in the
-/// picture; the residual is added on top. Inter blocks use the inter
-/// scaling lists and have no separate luma DC transform.
-fn recon_inter_luma(dec: &mut Decoder, mb_addr: usize, mbx: i32, mby: i32, qp: i32, coeffs: &MbCoeffs) {
-    let ox = mbx as usize * 16;
-    let oy = mby as usize * 16;
-    let w = dec.pic.luma_w;
-    let cbp = dec.pic.mbs[mb_addr].cbp;
-    if dec.pic.mbs[mb_addr].use_8x8 {
-        let list = dec.scaling.l8[1];
-        for q in 0..4usize {
-            if cbp & (1 << q) == 0 || all_zero(&coeffs.luma8[q]) {
-                continue;
-            }
-            let bx = (q % 2) * 8;
-            let by = (q / 2) * 8;
-            let d = dequant8x8(&coeffs.luma8[q], &list, qp);
-            let res = idct8x8(&d);
-            add_residual::<8>(&mut dec.pic.luma, w, ox + bx, oy + by, &res);
+    /// Which 4x4 and 8x8 blocks have samples on their top right, inside a
+    /// macroblock with all neighbours (§6.4.11.4, §8.3.1.2).
+    #[test]
+    fn the_top_right_of_a_block_is_decoded_before_it() {
+        let all = Near { left: true, top: true, corner: true, top_right: true };
+        for b in 0..16 {
+            let (x, y) = crate::h264::luma4_pos(b);
+            assert_eq!(block_at(x, y), b);
+            let near = all.block((x, y), 4, is_decoded_before(x, y, b));
+            assert_eq!(near.top_right, ![3, 7, 11, 13, 15].contains(&b), "block {b}");
         }
-    } else {
-        let list = dec.scaling.l4[3];
-        for b in 0..16usize {
-            let q = (b / 8) * 2 + (b % 4) / 2;
-            if cbp & (1 << q) == 0 || all_zero(&coeffs.luma[b]) {
-                continue;
-            }
-            let bx = (b % 4) * 4;
-            let by = (b / 4) * 4;
-            let d = dequant4x4(&coeffs.luma[b], &list, qp);
-            let res = idct4x4(&d);
-            add_residual::<4>(&mut dec.pic.luma, w, ox + bx, oy + by, &res);
-        }
-    }
-}
-
-/// Chroma residual of an inter macroblock: the prediction samples are
-/// already in the picture and no neighbouring sample is needed.
-fn recon_inter_chroma(dec: &mut Decoder, mbx: i32, mby: i32, qp_cb: i32, qp_cr: i32, coeffs: &MbCoeffs) {
-    let cox = mbx as usize * 8;
-    let coy = mby as usize * 8;
-    let cw = dec.pic.luma_w / 2;
-    for c in 0..2usize {
-        if all_zero(&coeffs.chroma_dc[c]) && coeffs.chroma[c * 4..c * 4 + 4].iter().all(|b| all_zero(b)) {
-            continue;
-        }
-        let qp_c = if c == 0 { qp_cb } else { qp_cr };
-        // Scaling lists 4/5 are Inter Cb/Cr.
-        let list = dec.scaling.l4[4 + c];
-        let hraw = hadamard2x2(coeffs.chroma_dc[c]);
-        let ls00c = tables::LEVEL_SCALE_4X4[(qp_c % 6) as usize][0] as i64;
-        let plane = if c == 0 { &mut dec.pic.cb } else { &mut dec.pic.cr };
-        for b in 0..4usize {
-            let mut d = dequant4x4(&coeffs.chroma[c * 4 + b], &list, qp_c);
-            d[0] = dequant_shift_chroma_dc(hraw[b] as i64 * list[0] as i64 * ls00c, qp_c);
-            if all_zero(&d) {
-                continue;
-            }
-            let res = idct4x4(&d);
-            add_residual::<4>(plane, cw, cox + (b % 2) * 4, coy + (b / 2) * 4, &res);
-        }
-    }
-}
-
-fn recon_chroma(
-    dec: &mut Decoder,
-    mb_addr: usize,
-    mbx: i32,
-    mby: i32,
-    qp_cb: i32,
-    qp_cr: i32,
-    coeffs: &MbCoeffs,
-) -> R<()> {
-    let nb = around(dec, mb_addr);
-    let cox = mbx * 8;
-    let coy = mby * 8;
-    let mode = dec.pic.mbs[mb_addr].chroma_mode;
-    let inter = dec.pic.mbs[mb_addr].kind == MbKind::Inter;
-
-    for c in 0..2usize {
-        let plane: u8 = if c == 0 { 1 } else { 2 };
-        let qp_c = if c == 0 { qp_cb } else { qp_cr };
-        // Scaling lists 1/2 are Intra Cb/Cr, 4/5 are Inter Cb/Cr.
-        let list = dec.scaling.l4[if inter { 4 + c } else { 1 + c }];
-
-        let done_any = [true; 4];
-        let top_avail = samp(dec, &nb, cox, coy, 8, 0, -1, &done_any, 4, plane).is_some();
-        let left_avail = samp(dec, &nb, cox, coy, 8, -1, 0, &done_any, 4, plane).is_some();
-        let corner_avail = samp(dec, &nb, cox, coy, 8, -1, -1, &done_any, 4, plane).is_some();
-
-        let mut top = [0i32; 8];
-        for i in 0..8 {
-            top[i] = samp(dec, &nb, cox, coy, 8, i as i32, -1, &done_any, 4, plane)
-                .map(|v| v as i32)
-                .unwrap_or(0);
-        }
-        let mut left = [0i32; 8];
-        for i in 0..8 {
-            left[i] = samp(dec, &nb, cox, coy, 8, -1, i as i32, &done_any, 4, plane)
-                .map(|v| v as i32)
-                .unwrap_or(0);
-        }
-        let corner = if corner_avail {
-            samp(dec, &nb, cox, coy, 8, -1, -1, &done_any, 4, plane)
-                .map(|v| v as i32)
-                .unwrap_or(0)
-        } else {
-            0
+        // Only the block at a corner of the macroblock uses the one behind it.
+        let none = Near { left: false, top: false, corner: true, top_right: true };
+        let of = |x, y| {
+            let near = none.block((x, y), 2, x == 0);
+            (near.left, near.top, near.corner, near.top_right)
         };
-
-        let mut pred = [0i32; 64];
-        if inter {
-            // The inter prediction samples are already in the picture.
-            for y in 0..8i32 {
-                for x in 0..8i32 {
-                    pred[(y * 8 + x) as usize] = read_plane(dec, plane, cox + x, coy + y).unwrap_or(0) as i32;
-                }
-            }
-        }
-        match if inter { 255 } else { mode } {
-            0 => {
-                for qy in 0..2 {
-                    for qx in 0..2 {
-                        let mut st = 0i32;
-                        let mut sl = 0i32;
-                        for i in 0..4 {
-                            st += top[qx * 4 + i];
-                            sl += left[qy * 4 + i];
-                        }
-                        // §8.3.4.1: the diagonal sub-blocks average the top and
-                        // left segments; the top-right sub-block prefers the
-                        // top segment alone, the bottom-left the left alone.
-                        let val = if (qx == 0 && qy == 0) || (qx == 1 && qy == 1) {
-                            if top_avail && left_avail {
-                                (st + sl + 4) >> 3
-                            } else if top_avail {
-                                (st + 2) >> 2
-                            } else if left_avail {
-                                (sl + 2) >> 2
-                            } else {
-                                128
-                            }
-                        } else if qx == 1 {
-                            if top_avail {
-                                (st + 2) >> 2
-                            } else if left_avail {
-                                (sl + 2) >> 2
-                            } else {
-                                128
-                            }
-                        } else if left_avail {
-                            (sl + 2) >> 2
-                        } else if top_avail {
-                            (st + 2) >> 2
-                        } else {
-                            128
-                        };
-                        for y in 0..4 {
-                            for x in 0..4 {
-                                pred[(qy * 4 + y) * 8 + (qx * 4 + x)] = val;
-                            }
-                        }
-                    }
-                }
-            }
-            1 => {
-                for y in 0..8 {
-                    for x in 0..8 {
-                        pred[y * 8 + x] = left[y];
-                    }
-                }
-            }
-            2 => {
-                for y in 0..8 {
-                    for x in 0..8 {
-                        pred[y * 8 + x] = top[x];
-                    }
-                }
-            }
-            3 => {
-                let t = |k: i32| -> i32 {
-                    if k == -1 { corner } else { top[k as usize] }
-                };
-                let l = |k: i32| -> i32 {
-                    if k == -1 { corner } else { left[k as usize] }
-                };
-                let mut h = 0i32;
-                let mut v = 0i32;
-                for i in 0..4i32 {
-                    h += (i + 1) * (t(4 + i) - t(2 - i));
-                    v += (i + 1) * (l(4 + i) - l(2 - i));
-                }
-                let a = 16 * (l(7) + t(7));
-                let b = (34 * h + 32) >> 6;
-                let cc = (34 * v + 32) >> 6;
-                for y in 0..8i32 {
-                    for x in 0..8i32 {
-                        let p = (a + b * (x - 3) + cc * (y - 3) + 16) >> 5;
-                        pred[(y * 8 + x) as usize] = clip3(0, 255, p);
-                    }
-                }
-            }
-            _ => {}
-        }
-
-        let hraw = hadamard2x2(coeffs.chroma_dc[c]);
-        let ls00c = tables::LEVEL_SCALE_4X4[(qp_c % 6) as usize][0] as i64;
-        let mut h = [0i32; 4];
-        for i in 0..4 {
-            h[i] = dequant_shift_chroma_dc(hraw[i] as i64 * list[0] as i64 * ls00c, qp_c);
-        }
-
-        for b in 0..4usize {
-            let bx = b % 2;
-            let by = b / 2;
-            let lv = &coeffs.chroma[c * 4 + b];
-            let mut d = if all_zero(lv) { [0i32; 16] } else { dequant4x4(lv, &list, qp_c) };
-            d[0] = h[b];
-            let cw = dec.pic.luma_w / 2;
-            let (px, py) = (cox as usize + bx * 4, coy as usize + by * 4);
-            let buf = if plane == 1 { &mut dec.pic.cb } else { &mut dec.pic.cr };
-            let poff = by * 4 * 8 + bx * 4;
-            if all_zero(&d) {
-                put_block::<4>(buf, cw, px, py, &pred, 8, poff, None);
-            } else {
-                let res = idct4x4(&d);
-                put_block::<4>(buf, cw, px, py, &pred, 8, poff, Some(&res));
-            }
-        }
+        assert_eq!(of(0, 0), (false, false, true, false));
+        assert_eq!(of(1, 0), (true, false, false, true));
+        assert_eq!(of(0, 1), (false, true, false, true));
+        assert_eq!(of(1, 1), (true, true, true, false));
     }
-    Ok(())
 }

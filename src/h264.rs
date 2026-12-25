@@ -21,6 +21,8 @@ use crate::{PErr, R};
 
 #[path = "h264_tables.rs"]
 pub mod tables;
+#[path = "h264_transform.rs"]
+pub mod transform;
 #[path = "h264_pred.rs"]
 pub mod pred;
 #[path = "h264_cavlc.rs"]
@@ -1336,22 +1338,20 @@ pub struct MbInfo {
     pub slice_id: u32,
     pub kind: MbKind,
     pub qp: i32,
-    pub qp_cb: i32,
-    pub qp_cr: i32,
     pub cbp: u32,
     pub use_8x8: bool,
+    /// Of each 4x4 block. An 8x8 block has its mode in all four of its blocks.
     pub intra4_modes: [u8; 16],
-    pub intra8_modes: [u8; 4],
     pub intra16_mode: u8,
     pub chroma_mode: u8,
+    /// How many levels each block has: the 4x4 luma blocks in raster order (with
+    /// CABAC an 8x8 block has its number in all four of its blocks), the DC
+    /// block of an Intra_16x16 macroblock, the chroma AC and DC blocks. An
+    /// I_PCM macroblock counts as if every block had all levels.
     pub tc_luma: [u8; 16],
     pub tc_luma_dc: u8,
     pub tc_chroma: [u8; 8],
     pub tc_chroma_dc: [u8; 2],
-    pub coded_luma: [bool; 16],
-    pub coded_luma8: [bool; 4],
-    pub coded_chroma: [bool; 8],
-    pub coded_chroma_dc: [bool; 2],
     /// P_Skip / B_Skip macroblock.
     pub skip: bool,
     /// B_Skip or B_Direct_16x16 macroblock (CABAC mb_type context).
@@ -1378,22 +1378,15 @@ impl Default for MbInfo {
             slice_id: 0,
             kind: MbKind::INxN,
             qp: 0,
-            qp_cb: 0,
-            qp_cr: 0,
             cbp: 0,
             use_8x8: false,
             intra4_modes: [0; 16],
-            intra8_modes: [0; 4],
             intra16_mode: 0,
             chroma_mode: 0,
             tc_luma: [0; 16],
             tc_luma_dc: 0,
             tc_chroma: [0; 8],
             tc_chroma_dc: [0; 2],
-            coded_luma: [false; 16],
-            coded_luma8: [false; 4],
-            coded_chroma: [false; 8],
-            coded_chroma_dc: [false; 2],
             skip: false,
             direct16: false,
             direct: [false; 4],
@@ -1460,7 +1453,7 @@ pub struct Decoder {
     pub pic: Picture,
     pub sps: Sps,
     pub pps: Pps,
-    pub scaling: ScalingLists,
+    pub scale: transform::LevelScale,
     pub slice_qp: i32,
     pub deblock_idc: u32,
     pub alpha_c0_offset: i32,
@@ -1501,6 +1494,13 @@ pub fn luma4_pos(idx: usize) -> (usize, usize) {
 }
 
 impl Decoder {
+    /// How the levels of a macroblock are scaled, by its QP_Y (§8.5.8).
+    pub fn quantiser(&self, inter: bool, qp: i32) -> transform::Quantiser {
+        let chroma = |offset: i32| tables::QP_C_MAP[(qp + offset).clamp(0, 51) as usize];
+        let offsets = (self.pps.chroma_qp_index_offset, self.pps.second_chroma_qp_index_offset);
+        transform::Quantiser { inter, qp: [qp, chroma(offsets.0), chroma(offsets.1)] }
+    }
+
     pub fn mb_xy(&self, addr: usize) -> (u32, u32) {
         // Asked several times per macroblock (neighbour lookups), so the
         // last answer is kept and the division runs once per macroblock.
@@ -2450,6 +2450,24 @@ fn decode_chunks(
 // Picture decoding orchestration
 // ---------------------------------------------------------------------------
 
+/// Whether a slice belongs to a redundant coded picture. This is a second,
+/// often coarser version of a picture, for receivers that lost slices of the
+/// first one. All slices of the first one are here, so it has no use (§7.4.3).
+/// A header that cannot be read is left to the caller, which reports it.
+fn is_redundant(nal: &[u8], slice: &[u8], sps_map: &HashMap<u32, Sps>, pps_map: &HashMap<u32, Pps>) -> bool {
+    let read = || {
+        let mut br = BitReader::new(slice);
+        let (_first_mb, _slice_type) = (br.ue()?, br.ue()?);
+        let pps = pps_map.get(&br.ue()?).filter(|pps| pps.redundant_pic_cnt_present_flag);
+        let Some((pps, sps)) = pps.and_then(|pps| Some((pps, sps_map.get(&pps.sps_id)?))) else {
+            return Ok(false);
+        };
+        let header = parse_slice_header(&mut BitReader::new(slice), sps, pps, nal_type_of(nal)?, nal_ref_idc_of(nal))?;
+        R::Ok(header.redundant_pic_cnt > 0)
+    };
+    read().unwrap_or(false)
+}
+
 /// Decode the picture of one access unit and update the reference state.
 ///
 /// The samples stay where they are. The caller copies the display area, looks
@@ -2464,9 +2482,9 @@ fn decode_picture(
     refstate: &mut dpb::RefState,
 ) -> R<Decoded> {
     // Resolve the SPS/PPS of the first slice to size the picture.
-    let first_rbsp = rbsp_of_nal(slice_nals[0])?;
+    let mut slices = vec![rbsp_of_nal(slice_nals[0])?];
     let first_pps_id = {
-        let mut br = BitReader::new(&first_rbsp);
+        let mut br = BitReader::new(&slices[0]);
         let _fmb = br.ue()?;
         let _st = br.ue()?;
         br.ue()?
@@ -2491,7 +2509,7 @@ fn decode_picture(
     // released are free now: no reference list is alive between pictures.
     refstate.reclaim();
     let pic = Picture::new(&picture_sps, refstate);
-    let scaling = resolve_scaling_lists(&picture_sps, &first_pps);
+    let scale = transform::LevelScale::new(&resolve_scaling_lists(&picture_sps, &first_pps));
 
     let mut dec = Decoder {
         sps_map: sps_map.clone(),
@@ -2499,7 +2517,7 @@ fn decode_picture(
         pic,
         sps: picture_sps.clone(),
         pps: first_pps.clone(),
-        scaling,
+        scale,
         slice_qp: 0,
         deblock_idc: 0,
         alpha_c0_offset: 0,
@@ -2521,36 +2539,32 @@ fn decode_picture(
     let pic_size_in_mbs = (dec.pic.width_mbs * dec.pic.height_mbs) as usize;
 
     // Precompute each slice's first_mb for end-of-slice bounding.
-    let mut first_mbs: Vec<u32> = Vec::with_capacity(slice_nals.len());
-    for nal in slice_nals {
-        let data = rbsp_of_nal(nal)?;
-        let mut br = BitReader::new(&data);
-        first_mbs.push(br.ue()?);
+    let mut nals = vec![slice_nals[0]];
+    let mut first_mbs: Vec<u32> = vec![BitReader::new(&slices[0]).ue()?];
+    for nal in &slice_nals[1..] {
+        let slice = rbsp_of_nal(nal)?;
+        if is_redundant(nal, &slice, sps_map, pps_map) {
+            continue;
+        }
+        first_mbs.push(BitReader::new(&slice).ue()?);
+        slices.push(slice);
+        nals.push(nal);
     }
 
     let mut first_slice = true;
     let mut first_sh: Option<SliceHeader> = None;
     let mut pic_start: Option<dpb::PicStart> = None;
 
-    for (idx, nal) in slice_nals.iter().enumerate() {
+    for (idx, nal) in nals.iter().enumerate() {
         let nal_type = nal_type_of(nal)?;
         let nal_ref_idc = nal_ref_idc_of(nal);
-        let data = rbsp_of_nal(nal)?;
-        let mut br = BitReader::new(&data);
-
-        let pps = pps_map
-            .get(&0)
-            .cloned()
-            .map(|_| ())
-            .map(|_| ())
-            .map(|_| ()); // no-op (keeps clippy quiet about unused binding patterns)
-        let _ = pps;
+        let mut br = BitReader::new(&slices[idx]);
 
         // Resolve this slice's PPS/SPS.
         // We need pps_id first; parse_slice_header needs sps+pps already,
         // so peek pps_id the same way as above.
         let pps_id = {
-            let mut probe = BitReader::new(&data);
+            let mut probe = BitReader::new(&slices[idx]);
             let _fmb = probe.ue()?;
             let _st = probe.ue()?;
             probe.ue()?
@@ -2581,7 +2595,7 @@ fn decode_picture(
         if sh.is_idr && sh.kind != SliceKind::I {
             return Err(invalid_bitstream("non-I slice_type found in IDR access unit"));
         }
-        if first_slice && sh.first_mb_in_slice != 0 {
+        if first_slice && (sh.first_mb_in_slice != 0 || sh.redundant_pic_cnt != 0) {
             return Err(invalid_bitstream("first slice of a picture must start at MB 0"));
         }
 
@@ -2608,7 +2622,7 @@ fn decode_picture(
 
         dec.sps = sps;
         dec.pps = pps.clone();
-        dec.scaling = resolve_scaling_lists(&dec.sps, &dec.pps);
+        dec.scale = transform::LevelScale::new(&resolve_scaling_lists(&dec.sps, &dec.pps));
         dec.slice_qp = clamp_i32(26 + dec.pps.pic_init_qp_minus26 + sh.slice_qp_delta, 0, 51);
         dec.deblock_idc = sh.disable_deblocking_filter_idc;
         dec.alpha_c0_offset = sh.slice_alpha_c0_offset_div2 * 2;
@@ -2639,7 +2653,7 @@ fn decode_picture(
             pic_size_in_mbs
         };
         let start_mb = sh.first_mb_in_slice as usize;
-        if start_mb >= pic_size_in_mbs || end_mb > pic_size_in_mbs || start_mb > end_mb {
+        if start_mb >= end_mb || end_mb > pic_size_in_mbs {
             return Err(invalid_bitstream("slice macroblock range out of bounds"));
         }
 
@@ -2782,6 +2796,36 @@ fn advance_past_non_ref(
     refstate.end_picture(sps, &sh, &start, None)
 }
 
+/// Store the samples of an I_PCM macroblock: luma, Cb and Cr, row by row.
+fn store_pcm(dec: &mut Decoder, mb_addr: usize, samples: &[u8], qp: i32) {
+    let (x, y) = dec.mb_xy(mb_addr);
+    let (x, y, stride) = (x as usize, y as usize, dec.pic.luma_w);
+    let (luma, chroma) = samples.split_at(256);
+    for (r, row) in luma.chunks_exact(16).enumerate() {
+        let at = (y * 16 + r) * stride + x * 16;
+        dec.pic.luma[at..at + 16].copy_from_slice(row);
+    }
+    for (plane, samples) in [&mut dec.pic.cb, &mut dec.pic.cr].into_iter().zip(chroma.chunks_exact(64)) {
+        for (r, row) in samples.chunks_exact(8).enumerate() {
+            let at = (y * 8 + r) * (stride / 2) + x * 8;
+            plane[at..at + 8].copy_from_slice(row);
+        }
+    }
+    dec.pic.mbs[mb_addr] = MbInfo {
+        present: true,
+        slice_id: dec.slice_id,
+        kind: MbKind::IPcm,
+        qp,
+        cbp: 0x2f,
+        tc_luma: [16; 16],
+        tc_luma_dc: 16,
+        tc_chroma: [16; 8],
+        tc_chroma_dc: [4; 2],
+        ..Default::default()
+    };
+    dec.prev_mb_qp_delta_nonzero = false;
+}
+
 /// QP_Y of the previous macroblock in decoding order within the slice,
 /// or the slice QP at the start of a slice (7.4.5: QP_Y,PRED).
 pub fn qp_pred(dec: &Decoder, mb_addr: usize) -> i32 {
@@ -2817,7 +2861,7 @@ fn decode_skip_mb(dec: &mut Decoder, mb_addr: usize) -> R<()> {
     inter::derive_motion(dec, mb_addr, &im)?;
     dec.pic.mbs[mb_addr].present = true;
     dec.prev_mb_qp_delta_nonzero = false;
-    pred::reconstruct_mb(dec, mb_addr, &pred::MbCoeffs::ZERO)
+    inter::predict_mb(dec, mb_addr)
 }
 
 fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
@@ -2830,90 +2874,67 @@ fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
     }
 }
 
+const SLICE_END: &str = "a slice does not end where the next one begins";
+
 /// Decode entropy + reconstruct for macroblocks [start_mb, end_mb) of the
 /// current slice. Slice boundaries are delimited by the next slice's
 /// first_mb_in_slice (or the picture size for the last slice); this is
 /// exact for conformant bitstreams produced by standard encoders.
 fn decode_slice(dec: &mut Decoder, br: &mut BitReader, start_mb: usize, end_mb: usize) -> R<()> {
+    let mut coeffs = transform::Coefficients::new();
+    let begin = |dec: &mut Decoder, mb_addr: usize| {
+        if std::mem::take(&mut dec.pic.mbs[mb_addr]).present {
+            return Err(invalid_bitstream("macroblock decoded twice"));
+        }
+        Ok(())
+    };
     if dec.pps.entropy_coding_mode_flag {
         br.align_to_byte();
         let byte_pos = br.pos_bits() / 8;
         let mut engine = cabac::CabacEngine::new(br.data, byte_pos, dec.slice_qp, dec.slice_kind, dec.cabac_init_idc)?;
-        let mut mb_addr = start_mb;
+        for mb_addr in start_mb..end_mb {
+            begin(dec, mb_addr)?;
+            // In P and B slices mb_skip_flag precedes every macroblock.
+            if dec.slice_kind != SliceKind::I && cabac::decode_skip_flag(dec, &mut engine, mb_addr) {
+                decode_skip_mb(dec, mb_addr)?;
+            } else {
+                cabac::decode_mb_cabac(dec, &mut engine, mb_addr, &mut coeffs)?;
+                pred::reconstruct_mb(dec, mb_addr, &mut coeffs)?;
+            }
+            // end_of_slice_flag follows every macroblock, skipped or not.
+            if engine.decode_terminate() != (mb_addr + 1 == end_mb) {
+                return Err(invalid_bitstream(SLICE_END));
+            }
+        }
+        return Ok(());
+    }
+    let mut mb_addr = start_mb;
+    while mb_addr < end_mb {
         if dec.slice_kind != SliceKind::I {
-            // P and B slices: mb_skip_flag precedes every macroblock and
-            // end_of_slice_flag follows every one, skipped or not (7.3.4).
-            while mb_addr < end_mb {
-                if dec.pic.mbs[mb_addr].present {
-                    return Err(invalid_bitstream("macroblock decoded twice"));
-                }
-                if cabac::decode_skip_flag(dec, &mut engine, mb_addr) {
-                    decode_skip_mb(dec, mb_addr)?;
-                    cabac::end_of_slice(&mut engine);
-                } else {
-                    dec.pic.mbs[mb_addr] = MbInfo::default();
-                    let (coeffs, pcm_reinit) = cabac::decode_mb_cabac(dec, &mut engine, mb_addr)?;
-                    pred::reconstruct_mb(dec, mb_addr, &coeffs)?;
-                    if let Some((bytes, pos)) = pcm_reinit {
-                        engine.reinit_after_pcm(bytes, pos)?;
-                    }
-                }
+            // In P and B slices mb_skip_run precedes every coded macroblock.
+            let run = br.ue()? as usize;
+            if run > end_mb - mb_addr {
+                return Err(invalid_bitstream("mb_skip_run exceeds the slice"));
+            }
+            for _ in 0..run {
+                begin(dec, mb_addr)?;
+                decode_skip_mb(dec, mb_addr)?;
                 mb_addr += 1;
             }
-            return Ok(());
-        }
-        while mb_addr < end_mb {
-            if !dec.pic.mbs[mb_addr].present {
-                dec.pic.mbs[mb_addr] = MbInfo::default();
-                let (coeffs, pcm_reinit) = cabac::decode_mb_cabac(dec, &mut engine, mb_addr)?;
-                pred::reconstruct_mb(dec, mb_addr, &coeffs)?;
-                if let Some((bytes, pos)) = pcm_reinit {
-                    engine.reinit_after_pcm(bytes, pos)?;
-                }
+            if mb_addr == end_mb {
+                break;
             }
-            mb_addr += 1;
-        }
-    } else {
-        let mut mb_addr = start_mb;
-        if dec.slice_kind != SliceKind::I {
-            // P and B slices: every coded macroblock is preceded by
-            // mb_skip_run (7.3.4).
-            while mb_addr < end_mb {
-                let run = br.ue()? as usize;
-                if run > end_mb - mb_addr {
-                    return Err(invalid_bitstream("mb_skip_run exceeds the slice"));
-                }
-                for _ in 0..run {
-                    if dec.pic.mbs[mb_addr].present {
-                        return Err(invalid_bitstream("macroblock decoded twice"));
-                    }
-                    decode_skip_mb(dec, mb_addr)?;
-                    mb_addr += 1;
-                }
-                if mb_addr >= end_mb {
-                    break;
-                }
-                if !more_rbsp_data(br) {
-                    return Err(invalid_bitstream("slice data ends before its last macroblock"));
-                }
-                if dec.pic.mbs[mb_addr].present {
-                    return Err(invalid_bitstream("macroblock decoded twice"));
-                }
-                dec.pic.mbs[mb_addr] = MbInfo::default();
-                let coeffs = cavlc::decode_mb_cavlc(dec, br, mb_addr)?;
-                pred::reconstruct_mb(dec, mb_addr, &coeffs)?;
-                mb_addr += 1;
+            if !more_rbsp_data(br) {
+                return Err(invalid_bitstream("slice data ends before its last macroblock"));
             }
-            return Ok(());
         }
-        while mb_addr < end_mb {
-            if !dec.pic.mbs[mb_addr].present {
-                dec.pic.mbs[mb_addr] = MbInfo::default();
-                let coeffs = cavlc::decode_mb_cavlc(dec, br, mb_addr)?;
-                pred::reconstruct_mb(dec, mb_addr, &coeffs)?;
-            }
-            mb_addr += 1;
-        }
+        begin(dec, mb_addr)?;
+        cavlc::decode_mb_cavlc(dec, br, mb_addr, &mut coeffs)?;
+        pred::reconstruct_mb(dec, mb_addr, &mut coeffs)?;
+        mb_addr += 1;
+    }
+    if more_rbsp_data(br) {
+        return Err(invalid_bitstream(SLICE_END));
     }
     Ok(())
 }
@@ -3173,6 +3194,126 @@ mod tests {
         let mut data = (sei.len() as u32).to_be_bytes().to_vec();
         data.extend_from_slice(&sei);
         AccessUnitIn { data, pts: picture as i64 * 100, dts: picture as i64 * 100 }
+    }
+
+    fn access_unit(slices: &[Vec<u8>], pts: i64) -> AccessUnitIn {
+        let mut data = Vec::new();
+        for slice in slices {
+            data.extend_from_slice(&(slice.len() as u32).to_be_bytes());
+            data.extend_from_slice(slice);
+        }
+        AccessUnitIn { data, pts, dts: pts }
+    }
+
+    /// CAVLC codes an 8x8 block as four blocks of 16 levels. A P macroblock with
+    /// one level in each of them, which have small coefficients each, but
+    /// together exceed 16 bits.
+    #[test]
+    fn an_8x8_block_is_checked_as_a_whole_in_cavlc() {
+        let mut sps = Bits::new();
+        sps.put(100, 8); // profile_idc
+        sps.put(0, 8);
+        sps.put(10, 8); // level_idc
+        sps.ue(0); // seq_parameter_set_id
+        sps.ue(1); // chroma_format_idc
+        sps.ue(0); // bit_depth_luma_minus8
+        sps.ue(0); // bit_depth_chroma_minus8
+        sps.put(0, 2); // qpprime_y_zero_transform_bypass_flag, seq_scaling_matrix_present_flag
+        sps.ue(0); // log2_max_frame_num_minus4
+        sps.ue(2); // pic_order_cnt_type
+        sps.ue(1); // max_num_ref_frames
+        sps.put(0, 1); // gaps_in_frame_num_value_allowed_flag
+        sps.ue(0); // pic_width_in_mbs_minus1
+        sps.ue(0); // pic_height_in_map_units_minus1
+        sps.put(0b1100, 4); // frame_mbs_only, direct_8x8_inference, no cropping, no VUI
+        sps.trailing();
+        let mut pps = Bits::new();
+        pps.ue(0); // pic_parameter_set_id
+        pps.ue(0); // seq_parameter_set_id
+        pps.put(0, 2); // CAVLC, bottom_field_pic_order_in_frame_present_flag
+        pps.ue(0); // num_slice_groups_minus1
+        pps.ue(0); // num_ref_idx_l0_default_active_minus1
+        pps.ue(0); // num_ref_idx_l1_default_active_minus1
+        pps.put(0, 3); // no weighted prediction
+        pps.ue(0); // pic_init_qp_minus26 (se: 0)
+        pps.ue(0); // pic_init_qs_minus26 (se: 0)
+        pps.ue(0); // chroma_qp_index_offset (se: 0)
+        pps.put(0, 3); // deblocking control, constrained_intra_pred, redundant_pic_cnt
+        pps.put(0b10, 2); // transform_8x8_mode_flag, no scaling matrix
+        pps.ue(0); // second_chroma_qp_index_offset (se: 0)
+        pps.trailing();
+        let config = Config {
+            sps: vec![nal(0x67, &sps.bytes)],
+            pps: vec![nal(0x68, &pps.bytes)],
+            nal_length_size: 4,
+        };
+        let with_levels = |levels: [u32; 4]| {
+            let mut b = Bits::new();
+            b.ue(0); // first_mb_in_slice
+            b.ue(5); // slice_type: P
+            b.ue(0); // pic_parameter_set_id
+            b.put(1, 4); // frame_num
+            b.put(0, 3); // no override, no list modification, no adaptive marking
+            b.ue(49); // slice_qp_delta (se: 25), so QP is 51
+            b.ue(0); // mb_skip_run
+            b.ue(0); // mb_type: P_L0_16x16
+            b.ue(0); // mvd_l0 (se: 0)
+            b.ue(0);
+            b.ue(2); // coded_block_pattern: 1, the first 8x8 block of luma
+            b.put(1, 1); // transform_size_8x8_flag
+            b.ue(0); // mb_qp_delta (se: 0)
+            for (part, level) in levels.into_iter().enumerate() {
+                b.put(0b000101, 6); // coeff_token: one level, which is not 1 or -1
+                b.put(1, 2 * level - 3); // level_prefix
+                match part {
+                    0 => b.put(0b011, 3), // total_zeros: 1, so the first coefficient is 0
+                    _ => b.put(1, 1),     // total_zeros: 0
+                }
+            }
+            b.trailing();
+            let aus = [idr_access_unit(0), access_unit(&[nal(0x61, &b.bytes)], 100)];
+            answer(&config, &aus, 1)
+        };
+        assert_eq!(with_levels([2, 2, 2, 2]).unwrap().len(), 2);
+        // Coefficients of 12,800, 11,648, 11,648 and 13,440, of which the
+        // transform takes 9/4, 3/2, 3/2 and 1 times.
+        let (category, code, message) = with_levels([8, 7, 7, 6]).unwrap_err();
+        assert_eq!((&category[..], &code[..]), ("corrupt_file", "invalid_bitstream"));
+        assert!(message.contains("16 bits"), "{message}");
+    }
+
+    /// A redundant coded picture behind the one it belongs to is not shown and
+    /// is no error, and it does not take the place of a picture.
+    #[test]
+    fn redundant_slices_are_left_out() {
+        let mut pps = tiny_pps();
+        // redundant_pic_cnt_present_flag is the last bit in front of the trailing
+        // bits, which are a byte of their own.
+        let [.., last, 0x80] = &mut pps[..] else { panic!("{pps:x?}") };
+        *last |= 1;
+        let config = Config { sps: vec![tiny_sps()], pps: vec![pps], nal_length_size: 4 };
+        let slice = |picture: usize, redundant_pic_cnt: u32| {
+            let mut b = Bits::new();
+            b.ue(0); // first_mb_in_slice
+            b.ue(7); // slice_type: I
+            b.ue(0); // pic_parameter_set_id
+            b.put(0, 4); // frame_num
+            b.ue(0); // idr_pic_id
+            b.ue(redundant_pic_cnt);
+            b.put(0, 2); // no_output_of_prior_pics_flag, long_term_reference_flag
+            b.ue(0); // slice_qp_delta (se: 0)
+            b.ue(25); // mb_type: I_PCM
+            b.align();
+            for i in 0..384 {
+                b.put(pcm_sample(picture, i) as u32, 8);
+            }
+            b.trailing();
+            nal(0x65, &b.bytes)
+        };
+        let alone = answer(&config, &[access_unit(&[slice(3, 0)], 0)], 1);
+        assert_eq!(alone.as_ref().unwrap()[0].5[0].0[0], pcm_sample(3, 0));
+        assert_eq!(answer(&config, &[access_unit(&[slice(3, 0), slice(4, 1), slice(5, 2)], 0)], 1), alone);
+        assert!(answer(&config, &[access_unit(&[slice(4, 1)], 0)], 1).is_err());
     }
 
     #[test]

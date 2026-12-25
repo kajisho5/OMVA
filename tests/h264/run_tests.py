@@ -737,7 +737,6 @@ def run_damaged_case(work, name):
         "cut_idr": damage_truncate(aus, starts[2]),
         "cut": damage_truncate(aus, starts[1] + 2),
     }
-    errors = 0
     for vname, vaus in sorted(variants.items()):
         times = [(i * 512, i * 512) for i in range(len(vaus))]
         bundle = os.path.join(work, "%s.%s.bundle" % (name, vname))
@@ -763,16 +762,153 @@ def run_damaged_case(work, name):
                     t = a[1].decode("utf-8", "replace").strip().splitlines()
                     return t[-1][:160] if t else ""
                 return "%s: %s answers '%s', the serial loop '%s'" % (vname, workers_name(workers), last(answer), last(serial)), []
-        if serial[0] == 1:
-            errors += 1
-    if errors < 5:
-        return "only %d of the damaged requests were refused; the case does not test what it is there for" % errors, []
+        if serial[0] != 1:
+            return "%s: the damaged request was not refused" % vname, []
+    return None, []
+
+
+def with_second_chroma_offset(pps, offset):
+    """The PPS NAL unit with another second_chroma_qp_index_offset, which is its last syntax element."""
+    old = bits.parse_pps(pps)
+    before = bits.BitWriter()
+    before.se(old["chroma_qp_index_offset"])
+    r = bits.BitReader(pps[1:])
+    all_bits = [r.u(1) for _ in range(r.last_one)]
+    k = len(all_bits) - len(before.bits)
+    if not old["transform_8x8"] or all_bits[k:] != before.bits:
+        raise SetupError("the PPS does not end with a second_chroma_qp_index_offset equal to the first one")
+    w = bits.BitWriter()
+    w.bits = all_bits[:k]
+    w.se(offset)
+    return pps[:1] + bits.escape(w.rbsp())
+
+
+def run_second_chroma_offset_case(work, name):
+    """Cb and Cr with different quantiser offsets, which libx264 never writes: the PPS is changed behind it.
+
+    A smaller offset only makes the residual of Cr smaller. The largest one makes it so large that the inverse
+    transform needs more than 16 bits, which the standard does not allow: this has to be refused. (ffmpeg 9.1 lets
+    the numbers wrap around, shows samples of 4 instead of 255, and reports success.)
+    """
+    for cabac in (0, 1):
+        part = "%s_%d" % (name, cabac)
+        _, _, _, nals = make_fixture(work, part, src_pan, (176, 144), 12, "high",
+                                     "cabac=%d:8x8dct=1:bframes=1:keyint=6:scenecut=0:crf=12" % cabac)
+        sps, pps, aus = group_access_units(nals)
+        too_large = [with_second_chroma_offset(n, 12) for n in pps]
+        pps = [with_second_chroma_offset(n, -9) for n in pps]
+        aus = strip_params(aus)
+        h264 = os.path.join(work, part + ".changed.h264")
+        with open(h264, "wb") as f:
+            for n in sps + pps + [n for au in aus for n in au]:
+                f.write(b"\0\0\0\1" + n)
+        ref = os.path.join(work, part + ".changed.ref.yuv")
+        must(["ffmpeg", "-v", "error", "-y"] + REFERENCE_THREADS + ["-f", "h264", "-i", h264, "-fps_mode", "passthrough",
+              "-f", "rawvideo", "-pix_fmt", "yuv420p", ref], "reference decode")
+        if compare(ref, os.path.join(work, part + ".ref.yuv"), (176, 144), 12) is None:
+            raise SetupError("%s: the changed offset does not change the pictures" % part)
+        bundle = os.path.join(work, part + ".changed.bundle")
+        times = packet_times(os.path.join(work, part + ".mp4"))
+        write_bundle(bundle, sps, pps, aus, times, 15360)
+        problem = decode_and_compare(work, part, bundle, ref, (176, 144), 12)
+        if problem:
+            return "cabac=%d: %s" % (cabac, problem), []
+        write_bundle(bundle, sps, too_large, aus, times, 15360)
+        r = harness(bundle, os.path.join(work, part + ".out.yuv"), None)
+        if r.returncode != 1 or b"error corrupt_file invalid_bitstream " not in r.stdout:
+            return "cabac=%d: a transform beyond 16 bits is not refused" % cabac, []
+    return None, []
+
+
+def with_redundant_pic_cnt(nal, sps, count):
+    """A slice NAL unit of a Baseline stream by libx264 with redundant_pic_cnt in its header."""
+    r = bits.BitReader(nal[1:])
+    all_bits = [r.u(1) for _ in range(r.last_one)]
+    r = bits.BitReader(nal[1:])
+    r.ue(), r.ue(), r.ue()
+    r.u(sps["log2_max_frame_num"])
+    if nal[0] & 0x1F == 5:
+        r.ue()
+    if sps["poc_type"] != 2:
+        raise SetupError("the stream does not use picture order count type 2")
+    w = bits.BitWriter()
+    w.bits = all_bits[:r.pos]
+    w.ue(count)
+    w.bits += all_bits[r.pos:]
+    return nal[:1] + bits.escape(w.rbsp())
+
+
+def run_redundant_case(work, name):
+    """Behind the slices of each picture come those of a coarser version of it (redundant coded pictures).
+
+    The first version is the one to show, so the reference is the stream without the second one. ffmpeg 9.1 shows
+    neither of them for 10 of the 12 pictures.
+    """
+    size, frames = (176, 144), 12
+    streams = []
+    for crf in (20, 45):
+        _, _, _, nals = make_fixture(work, "%s_%d" % (name, crf), src_pan, size, frames, "baseline",
+                                     "slices=3:ref=1:keyint=6:min-keyint=6:scenecut=0:crf=%d" % crf)
+        sps, pps, aus = group_access_units(nals)
+        streams.append((sps, pps, [[n for n in au if n[0] & 0x1F in (1, 5)] for au in aus]))
+    (sps, pps, aus), (sps_b, _, coarse) = streams
+    if sps != sps_b or len(pps) != 1:
+        raise SetupError("the two encodes have other sequence parameter sets")
+    parsed = bits.parse_sps(sps[0])
+    # redundant_pic_cnt_present_flag is the last bit of a PPS of the Baseline profile.
+    r = bits.BitReader(pps[0][1:])
+    w = bits.BitWriter()
+    w.bits = [r.u(1) for _ in range(r.last_one)][:-1] + [1]
+    pps = [pps[0][:1] + bits.escape(w.rbsp())]
+    if not bits.parse_pps(pps[0])["redundant_pic_cnt"]:
+        raise SetupError("the PPS does not announce redundant pictures")
+    both = [[with_redundant_pic_cnt(n, parsed, 0) for n in a] + [with_redundant_pic_cnt(n, parsed, 1) for n in b]
+            for a, b in zip(aus, coarse)]
+    bundle = os.path.join(work, name + ".bundle")
+    write_bundle(bundle, sps, pps, both, packet_times(os.path.join(work, name + "_20.mp4")), 15360)
+    return decode_and_compare(work, name, bundle, os.path.join(work, name + "_20.ref.yuv"), size, frames), []
+
+
+def run_slice_end_case(work, name):
+    """Slices that end before the next one begins, or go on behind its beginning, are damage."""
+    for cabac in (0, 1):
+        streams = []
+        for slices in (1, 3):
+            _, _, _, nals = make_fixture(work, "%s_%d_%d" % (name, cabac, slices), src_pan, (176, 144), 2, "main",
+                                         "cabac=%d:slices=%d:keyint=1" % (cabac, slices))
+            sps, pps, aus = group_access_units(nals)
+            streams.append((sps, pps, [[n for n in au if n[0] & 0x1F == 5] for au in aus]))
+        (sps, pps, whole), (sps_b, pps_b, parts) = streams
+        if sps != sps_b or pps != pps_b or [len(au) for au in whole + parts] != [1, 1, 3, 3]:
+            raise SetupError("%s: the encodes differ in more than their slices" % name)
+        variants = {
+            "complete": parts,
+            "one is missing": [parts[0][:1] + parts[0][2:], parts[1]],
+            "one goes on": [whole[0] + parts[0][1:], parts[1]],
+        }
+        for vname, aus in variants.items():
+            bundle = os.path.join(work, "%s_%d.bundle" % (name, cabac))
+            write_bundle(bundle, sps, pps, aus, [(0, 0), (512, 512)], 15360)
+            for workers in WORKER_COUNTS:
+                r = harness(bundle, os.path.join(work, name + ".out.yuv"), workers)
+                text = r.stdout.decode("utf-8", "replace").strip()
+                last = text.splitlines()[-1] if text else ""
+                if vname == "complete":
+                    is_right = r.returncode == 0
+                else:
+                    is_right = r.returncode == 1 and last.startswith("error corrupt_file ")
+                if not is_right:
+                    return "cabac=%d, %s, %s: exit status %d and '%s'" % (
+                        cabac, vname, workers_name(workers), r.returncode, last[:200]), []
     return None, []
 
 
 EXTRA_CASES = {
     "idr_chunks_param_change": run_param_change_case,
     "idr_chunks_damaged": run_damaged_case,
+    "second_chroma_qp_offset": run_second_chroma_offset_case,
+    "slice_end": run_slice_end_case,
+    "redundant_pictures": run_redundant_case,
 }
 
 
