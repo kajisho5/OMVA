@@ -119,55 +119,8 @@ fn run(args: &Args) -> R<String> {
     let w = frame.width as usize;
     let h = frame.height as usize;
 
-    let matrix = match frame.color.matrix_coefficients {
-        Some(1) => 709,
-        Some(5) | Some(6) => 601,
-        None | Some(2) => 601,
-        _ => return Err(PErr::new("unsupported_format", "unsupported_color_matrix", "unsupported matrix")),
-    };
-    let full = frame.color.full_range;
-
-    let yp = &frame.planes[0];
-    let up = &frame.planes[1];
-    let vp = &frame.planes[2];
-
-    let clip = |v: i32| -> u8 { if v < 0 { 0 } else if v > 255 { 255 } else { v as u8 } };
-
-    let mut image_data: Vec<u8> = Vec::with_capacity(h * (1 + w * 3));
-    for y in 0..h {
-        image_data.push(0u8);
-        for x in 0..w {
-            let yv = yp.data[y * yp.stride as usize + x] as i32;
-            let cu = up.data[(y >> 1) * up.stride as usize + (x >> 1)] as i32;
-            let cv = vp.data[(y >> 1) * vp.stride as usize + (x >> 1)] as i32;
-            let uc = cu - 128;
-            let vc = cv - 128;
-            let (r, g, b);
-            if !full && matrix == 601 {
-                let y16 = yv - 16;
-                r = clip((298*y16 + 409*vc + 128) >> 8);
-                g = clip((298*y16 - 100*uc - 208*vc + 128) >> 8);
-                b = clip((298*y16 + 516*uc + 128) >> 8);
-            } else if !full && matrix == 709 {
-                let y16 = yv - 16;
-                r = clip((298*y16 + 459*vc + 128) >> 8);
-                g = clip((298*y16 - 55*uc - 136*vc + 128) >> 8);
-                b = clip((298*y16 + 541*uc + 128) >> 8);
-            } else if full && matrix == 601 {
-                r = clip((256*yv + 359*vc + 128) >> 8);
-                g = clip((256*yv - 88*uc - 183*vc + 128) >> 8);
-                b = clip((256*yv + 454*uc + 128) >> 8);
-            } else {
-                r = clip((256*yv + 403*vc + 128) >> 8);
-                g = clip((256*yv - 48*uc - 120*vc + 128) >> 8);
-                b = clip((256*yv + 475*uc + 128) >> 8);
-            }
-            image_data.push(r);
-            image_data.push(g);
-            image_data.push(b);
-        }
-    }
-
+    let colors = Colors::of(&frame.color)?;
+    let image_data = rows_of(&frame, &colors);
     let png_bytes = write_png(w as u32, h as u32, &image_data);
 
     // The output path is not touched until the file has been checked (spec 0.2
@@ -246,148 +199,254 @@ impl Report {
     }
 }
 
-const CRC_TABLE_SIZE: usize = 256;
+/// How the samples of a picture become R, G and B (spec §6), in 256ths.
+struct Colors {
+    black: i32,
+    luma: i32,
+    /// Cr in R, Cb and Cr in G, and Cb in B.
+    chroma: [i32; 4],
+}
 
-fn crc32_table() -> [u32; CRC_TABLE_SIZE] {
-    let mut table = [0u32; CRC_TABLE_SIZE];
-    for n in 0..256u32 {
-        let mut c = n;
-        for _ in 0..8 {
-            if c & 1 != 0 {
-                c = 0xEDB88320 ^ (c >> 1);
-            } else {
-                c >>= 1;
+impl Colors {
+    fn of(color: &h264::ColorInfo) -> R<Colors> {
+        let is_709 = match color.matrix_coefficients {
+            Some(1) => true,
+            None | Some(2) | Some(5) | Some(6) => false,
+            _ => return Err(PErr::new("unsupported_format", "unsupported_color_matrix", "unsupported matrix")),
+        };
+        let (black, luma) = if color.full_range { (0, 256) } else { (16, 298) };
+        let chroma = match (color.full_range, is_709) {
+            (false, false) => [409, -100, -208, 516],
+            (false, true) => [459, -55, -136, 541],
+            (true, false) => [359, -88, -183, 454],
+            (true, true) => [403, -48, -120, 475],
+        };
+        Ok(Colors { black, luma, chroma })
+    }
+
+    /// 16 pixels next to each other. No product exceeds 541 * 255, so that
+    /// nothing wraps around; written this way, the compiler works on several
+    /// pixels at once.
+    #[inline(always)]
+    fn pixels(&self, y: &[u8; 16], cb: &[u8; 8], cr: &[u8; 8]) -> [u8; 48] {
+        let [cr_in_r, cb_in_g, cr_in_g, cb_in_b] = self.chroma;
+        let mut rgb = [[0u8; 16]; 3];
+        let mut added = [[0i32; 16]; 3];
+        for i in 0..8 {
+            let (cb, cr) = ((cb[i] as i32).wrapping_sub(128), (cr[i] as i32).wrapping_sub(128));
+            let r = cr_in_r.wrapping_mul(cr).wrapping_add(128);
+            let g = cb_in_g.wrapping_mul(cb).wrapping_add(cr_in_g.wrapping_mul(cr)).wrapping_add(128);
+            let b = cb_in_b.wrapping_mul(cb).wrapping_add(128);
+            for (row, value) in added.iter_mut().zip([r, g, b]) {
+                row[2 * i] = value;
+                row[2 * i + 1] = value;
             }
         }
-        table[n as usize] = c;
+        for (row, added) in rgb.iter_mut().zip(&added) {
+            for i in 0..16 {
+                let luma = self.luma.wrapping_mul((y[i] as i32).wrapping_sub(self.black));
+                row[i] = (luma.wrapping_add(added[i]) >> 8).clamp(0, 255) as u8;
+            }
+        }
+        let mut out = [0u8; 48];
+        for (i, pixel) in out.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+            *pixel = [rgb[0][i & 15], rgb[1][i & 15], rgb[2][i & 15]];
+        }
+        out
     }
-    table
 }
 
-fn crc32(data: &[u8]) -> u32 {
-    let table = crc32_table();
-    let mut c: u32 = 0xFFFFFFFF;
-    for &b in data {
-        c = table[((c ^ b as u32) & 0xFF) as usize] ^ (c >> 8);
+/// The rows of the picture as a PNG holds them: a filter type (0: none), then
+/// R, G and B of each pixel.
+fn rows_of(frame: &h264::DecodedFrame, colors: &Colors) -> Vec<u8> {
+    /// The samples from `at` on. Behind the end, zeros follow.
+    fn some<const N: usize>(row: &[u8], at: usize) -> [u8; N] {
+        let rest = &row[at.min(row.len())..];
+        rest.first_chunk().copied().unwrap_or_else(|| {
+            let mut samples = [0; N];
+            samples[..rest.len()].copy_from_slice(rest);
+            samples
+        })
     }
-    c ^ 0xFFFFFFFF
-}
-
-fn adler32(data: &[u8]) -> u32 {
-    let mut a: u32 = 1;
-    let mut b: u32 = 0;
-    const MOD: u32 = 65521;
-    for &byte in data {
-        a = (a + byte as u32) % MOD;
-        b = (b + a) % MOD;
-    }
-    (b << 16) | a
-}
-
-fn deflate_stored(data: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
-    out.push(0x78);
-    out.push(0x01);
-    if data.is_empty() {
-        out.push(0x01);
-        out.extend_from_slice(&[0,0]);
-        out.extend_from_slice(&[0xFF,0xFF]);
-    } else {
-        let mut pos = 0;
-        while pos < data.len() {
-            let remaining = data.len() - pos;
-            let blen = remaining.min(65535);
-            let is_final = pos + blen == data.len();
-            out.push(if is_final {1} else {0});
-            let len = blen as u16;
-            let nlen = !len;
-            out.extend_from_slice(&len.to_le_bytes());
-            out.extend_from_slice(&nlen.to_le_bytes());
-            out.extend_from_slice(&data[pos..pos+blen]);
-            pos += blen;
+    let (width, height) = (frame.width as usize, frame.height as usize);
+    let row_of = |plane: usize, y: usize, width: usize| {
+        let plane = &frame.planes[plane];
+        let begin = y * plane.stride as usize;
+        &plane.data[begin..begin + width]
+    };
+    let mut rows = vec![0u8; height * (1 + width * 3)];
+    for (y, row) in rows.chunks_exact_mut(1 + width * 3).enumerate() {
+        let luma = row_of(0, y, width);
+        let (cb, cr) = (row_of(1, y / 2, width.div_ceil(2)), row_of(2, y / 2, width.div_ceil(2)));
+        for (i, pixels) in row[1..].chunks_mut(48).enumerate() {
+            let rgb = colors.pixels(&some(luma, 16 * i), &some(cb, 8 * i), &some(cr, 8 * i));
+            pixels.copy_from_slice(&rgb[..pixels.len()]);
         }
     }
-    let adler = adler32(data);
-    out.extend_from_slice(&adler.to_be_bytes());
-    out
+    rows
 }
 
-fn write_chunk(out: &mut Vec<u8>, typ: &[u8;4], data: &[u8]) {
-    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
-    let mut td = Vec::with_capacity(4 + data.len());
-    td.extend_from_slice(typ);
-    td.extend_from_slice(data);
-    out.extend_from_slice(&td);
-    let crc = crc32(&td);
+/// `CRC[0]` is the table of the PNG specification (annex D). `CRC[n]` states
+/// what a byte contributes when `n` more bytes follow it.
+static CRC: [[u32; 256]; 16] = crc_tables();
+
+const fn crc_tables() -> [[u32; 256]; 16] {
+    let mut tables = [[0u32; 256]; 16];
+    let mut n = 0;
+    while n < 256 {
+        let mut c = n as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
+            bit += 1;
+        }
+        tables[0][n] = c;
+        n += 1;
+    }
+    let mut table = 1;
+    while table < 16 {
+        let mut n = 0;
+        while n < 256 {
+            let c = tables[table - 1][n];
+            tables[table][n] = tables[0][(c & 0xFF) as usize] ^ (c >> 8);
+            n += 1;
+        }
+        table += 1;
+    }
+    tables
+}
+
+/// The CRC of a PNG chunk, 16 bytes at a time.
+fn crc32(data: &[u8]) -> u32 {
+    let mut c = u32::MAX;
+    let (blocks, rest) = data.as_chunks::<16>();
+    for block in blocks {
+        let mut block = *block;
+        for (byte, before) in block.iter_mut().zip(c.to_le_bytes()) {
+            *byte ^= before;
+        }
+        c = 0;
+        for (i, &byte) in block.iter().enumerate() {
+            c ^= CRC[15 - i][byte as usize];
+        }
+    }
+    for &byte in rest {
+        c = CRC[0][((c ^ byte as u32) & 0xFF) as usize] ^ (c >> 8);
+    }
+    !c
+}
+
+/// The Adler-32 checksum (RFC 1950 §8.2), continued from `(a, b)`.
+///
+/// Within 5552 bytes the sums stay below 2^32, so that one division for all of
+/// them is enough.
+fn adler32((mut a, mut b): (u32, u32), data: &[u8]) -> (u32, u32) {
+    const MODULUS: u32 = 65521;
+    for part in data.chunks(5552) {
+        let (blocks, rest) = part.as_chunks::<16>();
+        for block in blocks {
+            let (mut sum, mut weighted) = (0u32, 0u32);
+            for i in 0..16 {
+                sum = sum.wrapping_add(block[i] as u32);
+                weighted = weighted.wrapping_add((16 - i as u32).wrapping_mul(block[i] as u32));
+            }
+            b += 16 * a + weighted;
+            a += sum;
+        }
+        for &byte in rest {
+            a += byte as u32;
+            b += a;
+        }
+        (a, b) = (a % MODULUS, b % MODULUS);
+    }
+    (a, b)
+}
+
+const SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
+/// The largest block of data that is not compressed (RFC 1951 §3.2.4).
+const STORED: usize = 65535;
+
+/// Appends a chunk whose data `write` appends.
+fn write_chunk(out: &mut Vec<u8>, kind: &[u8; 4], length: usize, write: impl FnOnce(&mut Vec<u8>)) {
+    out.extend_from_slice(&(length as u32).to_be_bytes());
+    let begin = out.len();
+    out.extend_from_slice(kind);
+    write(out);
+    debug_assert_eq!(out.len(), begin + 4 + length);
+    let crc = crc32(&out[begin..]);
     out.extend_from_slice(&crc.to_be_bytes());
 }
 
+fn header_of(w: u32, h: u32) -> [u8; 13] {
+    let mut header = [0; 13];
+    header[..4].copy_from_slice(&w.to_be_bytes());
+    header[4..8].copy_from_slice(&h.to_be_bytes());
+    // 8 bits a sample, RGB, no interlacing.
+    header[8..].copy_from_slice(&[8, 2, 0, 0, 0]);
+    header
+}
+
 fn write_png(w: u32, h: u32, image_data: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
-    out.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
-    let mut ihdr = Vec::new();
-    ihdr.extend_from_slice(&w.to_be_bytes());
-    ihdr.extend_from_slice(&h.to_be_bytes());
-    ihdr.push(8);
-    ihdr.push(2);
-    ihdr.push(0);
-    ihdr.push(0);
-    ihdr.push(0);
-    write_chunk(&mut out, b"IHDR", &ihdr);
-    let idat = deflate_stored(image_data);
-    write_chunk(&mut out, b"IDAT", &idat);
-    write_chunk(&mut out, b"IEND", &[]);
+    let length = 2 + image_data.len() + 5 * image_data.len().div_ceil(STORED) + 4;
+    let mut out = Vec::with_capacity(length + 100);
+    out.extend_from_slice(&SIGNATURE);
+    write_chunk(&mut out, b"IHDR", 13, |out| out.extend_from_slice(&header_of(w, h)));
+    write_chunk(&mut out, b"IDAT", length, |out| {
+        out.extend_from_slice(&[0x78, 0x01]);
+        let count = image_data.len().div_ceil(STORED);
+        for (i, block) in image_data.chunks(STORED).enumerate() {
+            out.push((i + 1 == count) as u8);
+            out.extend_from_slice(&(block.len() as u16).to_le_bytes());
+            out.extend_from_slice(&(!(block.len() as u16)).to_le_bytes());
+            out.extend_from_slice(block);
+        }
+        let (a, b) = adler32((1, 0), image_data);
+        out.extend_from_slice(&(b << 16 | a).to_be_bytes());
+    });
+    write_chunk(&mut out, b"IEND", 0, |_| ());
     out
 }
 
+/// Reads the file at `path` again and checks that it is a PNG whose rows are
+/// `expected`.
 fn verify_png(path: &str, w: u32, h: u32, expected: &[u8]) -> Result<(), ()> {
-    let data = std::fs::read(path).map_err(|_| ())?;
-    if data.len() < 8 || &data[0..8] != &[137,80,78,71,13,10,26,10] { return Err(()); }
-    let mut pos = 8usize;
-    let mut chunks = Vec::new();
-    while pos + 8 <= data.len() {
-        let len = u32::from_be_bytes([data[pos],data[pos+1],data[pos+2],data[pos+3]]) as usize;
-        let typ = [data[pos+4],data[pos+5],data[pos+6],data[pos+7]];
-        if pos + 12 + len > data.len() { return Err(()); }
-        let cdata = &data[pos+8..pos+8+len];
-        let crc_stored = u32::from_be_bytes([data[pos+8+len],data[pos+9+len],data[pos+10+len],data[pos+11+len]]);
-        let mut td = Vec::with_capacity(4+len);
-        td.extend_from_slice(&typ);
-        td.extend_from_slice(cdata);
-        if crc32(&td) != crc_stored { return Err(()); }
-        chunks.push((typ, cdata.to_vec()));
-        pos += 12 + len;
+    fn take<'a>(data: &mut &'a [u8], count: usize) -> Result<&'a [u8], ()> {
+        let (front, rest) = data.split_at_checked(count).ok_or(())?;
+        *data = rest;
+        Ok(front)
     }
-    if chunks.len() != 3 { return Err(()); }
-    if &chunks[0].0 != b"IHDR" || &chunks[1].0 != b"IDAT" || &chunks[2].0 != b"IEND" { return Err(()); }
-    let ihdr = &chunks[0].1;
-    if ihdr.len() < 13 { return Err(()); }
-    let fw = u32::from_be_bytes([ihdr[0],ihdr[1],ihdr[2],ihdr[3]]);
-    let fh = u32::from_be_bytes([ihdr[4],ihdr[5],ihdr[6],ihdr[7]]);
-    if fw != w || fh != h { return Err(()); }
-    let idat = &chunks[1].1;
-    if idat.len() < 6 || idat[0] != 0x78 || idat[1] != 0x01 { return Err(()); }
-    let body = &idat[2..idat.len()-4];
-    let trailer = &idat[idat.len()-4..];
-    let mut reassembled = Vec::new();
-    let mut bp = 0usize;
+    fn number(data: &mut &[u8]) -> Result<u32, ()> {
+        Ok(u32::from_be_bytes(take(data, 4)?.try_into().map_err(|_| ())?))
+    }
+    let holds = |is_right: bool| if is_right { Ok(()) } else { Err(()) };
+
+    let file = std::fs::read(path).map_err(|_| ())?;
+    let mut data = &file[..];
+    holds(take(&mut data, 8)? == SIGNATURE)?;
+    let mut chunk = |kind: &[u8; 4]| {
+        let length = number(&mut data)? as usize;
+        let content = take(&mut data, 4usize.checked_add(length).ok_or(())?)?;
+        holds(content[..4] == *kind && crc32(content) == number(&mut data)?)?;
+        Ok(&content[4..])
+    };
+    holds(chunk(b"IHDR")? == header_of(w, h))?;
+    let mut stream = chunk(b"IDAT")?;
+    holds(chunk(b"IEND")?.is_empty() && data.is_empty())?;
+
+    holds(take(&mut stream, 2)? == [0x78, 0x01])?;
+    let (mut expected, mut sums) = (expected, (1, 0));
     loop {
-        if bp + 5 > body.len() { return Err(()); }
-        let final_flag = body[bp];
-        let len = u16::from_le_bytes([body[bp+1], body[bp+2]]) as usize;
-        let nlen = u16::from_le_bytes([body[bp+3], body[bp+4]]);
-        if nlen != !(len as u16) { return Err(()); }
-        bp += 5;
-        if bp + len > body.len() { return Err(()); }
-        reassembled.extend_from_slice(&body[bp..bp+len]);
-        bp += len;
-        if final_flag == 1 { break; }
+        let &[is_last, a, b, c, d] = take(&mut stream, 5)? else { return Err(()) };
+        let length = u16::from_le_bytes([a, b]);
+        holds(is_last <= 1 && u16::from_le_bytes([c, d]) == !length)?;
+        let block = take(&mut stream, length as usize)?;
+        holds(block == take(&mut expected, block.len())?)?;
+        sums = adler32(sums, block);
+        if is_last == 1 {
+            break;
+        }
     }
-    if bp != body.len() { return Err(()); }
-    let adler_expected = u32::from_be_bytes([trailer[0],trailer[1],trailer[2],trailer[3]]);
-    if adler32(&reassembled) != adler_expected { return Err(()); }
-    if reassembled != expected { return Err(()); }
-    Ok(())
+    holds(expected.is_empty() && number(&mut stream)? == sums.1 << 16 | sums.0 && stream.is_empty())
 }
 
 fn main() {
@@ -428,6 +487,156 @@ mod tests {
                    width=\"128\" height=\"96\" output_size=\"37000\" end_time=\"0.200000\" /></omva>\n";
         assert_eq!(report.to_xml(), xml);
         assert_eq!(report.to_csv(), "frame,1,h264,\"a,b\",0.140000,0.100000,3,128,96,37000,0.200000\n");
+    }
+
+    fn picture(width: u32, height: u32, sample: impl Fn(usize, usize) -> u8) -> h264::DecodedFrame {
+        // The rows are longer than the picture is wide.
+        let plane = |number: usize, width: u32, height: u32| {
+            let stride = width + 5;
+            let data = (0..(stride * height) as usize).map(|i| sample(number, i)).collect();
+            h264::Plane { data, stride }
+        };
+        h264::DecodedFrame {
+            source_index: 0,
+            pts: 0,
+            random_access: true,
+            width,
+            height,
+            planes: [plane(0, width, height), plane(1, width / 2, height / 2), plane(2, width / 2, height / 2)],
+            color: h264::ColorInfo {
+                colour_primaries: None,
+                transfer_characteristics: None,
+                matrix_coefficients: Some(1),
+                full_range: false,
+            },
+        }
+    }
+
+    /// The formulas of the specification (§6), for one pixel.
+    fn pixel(y: u8, cb: u8, cr: u8, is_709: bool, full: bool) -> [u8; 3] {
+        let (y, u, v) = (y as i32, cb as i32 - 128, cr as i32 - 128);
+        let (r, g, b) = match (full, is_709) {
+            (false, false) => (298 * (y - 16) + 409 * v, 298 * (y - 16) - 100 * u - 208 * v, 298 * (y - 16) + 516 * u),
+            (false, true) => (298 * (y - 16) + 459 * v, 298 * (y - 16) - 55 * u - 136 * v, 298 * (y - 16) + 541 * u),
+            (true, false) => (256 * y + 359 * v, 256 * y - 88 * u - 183 * v, 256 * y + 454 * u),
+            (true, true) => (256 * y + 403 * v, 256 * y - 48 * u - 120 * v, 256 * y + 475 * u),
+        };
+        [r, g, b].map(|value| ((value + 128) >> 8).clamp(0, 255) as u8)
+    }
+
+    #[test]
+    fn every_pixel_follows_the_formulas() {
+        for (matrix, is_709) in [(None, false), (Some(1), true), (Some(2), false), (Some(5), false), (Some(6), false)] {
+            for full in [false, true] {
+                let color = |matrix| h264::ColorInfo {
+                    colour_primaries: None,
+                    transfer_characteristics: None,
+                    matrix_coefficients: matrix,
+                    full_range: full,
+                };
+                let colors = Colors::of(&color(matrix)).ok().expect("a known matrix");
+                // All pairs of chroma samples, each with 32 of the luma samples.
+                for pair in 0..=u16::MAX {
+                    let [cb, cr] = pair.to_le_bytes();
+                    let y = std::array::from_fn(|i| (i as u8 * 16).wrapping_add(cb ^ cr.rotate_left(3)));
+                    let rgb = colors.pixels(&y, &[cb; 8], &[cr; 8]);
+                    for (i, found) in rgb.as_chunks::<3>().0.iter().enumerate() {
+                        assert_eq!(*found, pixel(y[i], cb, cr, is_709, full), "{matrix:?} {full} {} {cb} {cr}", y[i]);
+                    }
+                }
+                assert!(Colors::of(&color(Some(9))).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn each_pixel_takes_the_samples_of_its_place() {
+        for width in (2..=100).step_by(2) {
+            let picture = picture(width, 6, |plane, i| (i * [7, 11, 13][plane] % 251) as u8);
+            let rows = rows_of(&picture, &Colors::of(&picture.color).ok().expect("a known matrix"));
+            let sample = |plane: usize, x: usize, y: usize| {
+                let plane = &picture.planes[plane];
+                plane.data[y * plane.stride as usize + x]
+            };
+            let mut expected = Vec::new();
+            for y in 0..6 {
+                expected.push(0);
+                for x in 0..width as usize {
+                    let (cb, cr) = (sample(1, x / 2, y / 2), sample(2, x / 2, y / 2));
+                    expected.extend(pixel(sample(0, x, y), cb, cr, true, false));
+                }
+            }
+            assert_eq!(rows, expected, "{width}");
+        }
+    }
+
+    #[test]
+    fn the_checksums_follow_their_definitions() {
+        fn crc(data: &[u8]) -> u32 {
+            !data.iter().fold(u32::MAX, |c, &byte| {
+                (0..8).fold(c ^ byte as u32, |c, _| if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 })
+            })
+        }
+        fn adler(data: &[u8]) -> (u32, u32) {
+            data.iter().fold((1, 0), |(a, b), &byte| {
+                let a = (a + byte as u32) % 65521;
+                (a, (b + a) % 65521)
+            })
+        }
+        // The check values of both, for the digits 1 to 9.
+        assert_eq!((crc32(b"123456789"), adler32((1, 0), b"123456789")), (0xCBF4_3926, (0x01DE, 0x091E)));
+        let data: Vec<u8> = (0..20_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
+        for length in (0..100).chain([5551, 5552, 5553, 11_104, 20_000]) {
+            // The largest sums come from bytes of 255.
+            for data in [&data[..length], &vec![255; length][..]] {
+                assert_eq!((crc32(data), adler32((1, 0), data)), (crc(data), adler(data)), "{length}");
+                let (front, back) = data.split_at(length / 3);
+                assert_eq!(adler32(adler32((1, 0), front), back), adler(data), "{length}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_png_with_a_wrong_byte_is_refused() {
+        let path = std::env::temp_dir().join(format!("omva-frame-{}.png", std::process::id()));
+        let path = path.to_str().expect("a name in UTF-8");
+        let check = |file: &[u8], width: u32, height: u32, rows: &[u8]| {
+            std::fs::write(path, file).expect("written");
+            verify_png(path, width, height, rows).is_ok()
+        };
+        let rows: Vec<u8> = (0..3 * (1 + 3 * 4)).map(|i| i as u8).collect();
+        let file = write_png(4, 3, &rows);
+        assert!(check(&file, 4, 3, &rows));
+        for at in 0..file.len() {
+            for bit in 0..8 {
+                let mut damaged = file.clone();
+                damaged[at] ^= 1 << bit;
+                assert!(!check(&damaged, 4, 3, &rows), "byte {at}, bit {bit}");
+            }
+            assert!(!check(&file[..at], 4, 3, &rows), "{at} bytes");
+        }
+        assert!(!check(&[&file[..], &[0]].concat(), 4, 3, &rows));
+        assert!(!check(&file, 3, 4, &rows));
+        assert!(!check(&file, 4, 3, &rows[1..]));
+        // A right file with a row too few, and with other content.
+        assert!(!check(&write_png(4, 3, &rows[..26]), 4, 3, &rows));
+        assert!(!check(&write_png(4, 3, &[1; 39]), 4, 3, &rows));
+
+        // A wrong Adler-32 whose chunk has the right CRC.
+        let mut wrong = file.clone();
+        let end = wrong.len() - 12 - 4;
+        wrong[end - 1] ^= 1;
+        let begin = 8 + 25 + 4;
+        let crc = crc32(&wrong[begin..end]);
+        wrong[end..end + 4].copy_from_slice(&crc.to_be_bytes());
+        assert!(!check(&wrong, 4, 3, &rows));
+
+        // Exactly one, and a little more than one of the largest blocks.
+        for length in [STORED - 1, STORED, STORED + 1, 3 * STORED] {
+            let rows = vec![7; length];
+            assert!(check(&write_png(9, 9, &rows), 9, 9, &rows), "{length}");
+        }
+        std::fs::remove_file(path).expect("removed");
     }
 
     #[test]
