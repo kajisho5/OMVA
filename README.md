@@ -45,8 +45,9 @@ and is not verified is recorded in §12 of
 `docs/video-decode-backend-spec.md`. `analyze` is a cross-cutting
 component that bundles probe, silence, loudness, and keyframe/chapter
 data into a single report.
-Stage 4 (encode and conversion) has not started yet. The staged plan
-is in the design document.
+Stage 4 (encode and conversion) has begun: the library has an H.264
+encoder of its own, which no component uses yet. The staged plan is in
+the design document.
 
 ## Usage recording (opt-in)
 
@@ -91,6 +92,7 @@ of the same documents are kept under [docs/ja/](docs/ja/).
 - [Stage 3 seeded-defect probe: method and recorded detection rates](docs/stage3-detection-probe.md)
 - [Probe component specification](docs/probe-spec.md)
 - [Video decode backend contract specification](docs/video-decode-backend-spec.md)
+- [Encode backend contract specification](docs/encode-spec.md)
 - [Frame extraction component specification](docs/frame-extract-spec.md)
 - [Analyze component specification](docs/analyze-spec.md)
 - [Error taxonomy registry](docs/error-taxonomy.md)

@@ -38,6 +38,8 @@ pub mod dpb;
 pub mod inter;
 #[path = "h264_mc.rs"]
 pub mod mc;
+#[path = "h264_encode.rs"]
+pub mod encode;
 
 // ---------------------------------------------------------------------------
 // Local error helper (root crate does not provide `invalid_arg`).
@@ -84,6 +86,7 @@ pub struct Plane {
     pub stride: u32,
 }
 
+#[derive(Clone, Copy)]
 pub struct ColorInfo {
     pub colour_primaries: Option<u8>,
     pub transfer_characteristics: Option<u8>,
@@ -1506,6 +1509,67 @@ pub fn luma4_pos(idx: usize) -> (usize, usize) {
 }
 
 impl Decoder {
+    /// Before the first slice of a picture.
+    fn new(sps: Sps, pps: Pps, pic: Picture, publisher: Option<dpb::Publisher>, poc: i32) -> Decoder {
+        let width_mbs = pic.width_mbs as usize;
+        Decoder {
+            deblock_above: deblock::Above::new(width_mbs),
+            row_end: width_mbs,
+            pic,
+            publisher,
+            scale: transform::LevelScale::new(&resolve_scaling_lists(&sps, &pps)),
+            sps,
+            pps,
+            slice_qp: 0,
+            slice_id: 0,
+            prev_mb_qp_delta_nonzero: false,
+            slice_kind: SliceKind::I,
+            ref_lists: [Vec::new(), Vec::new()],
+            num_ref_idx_active: [0, 0],
+            direct_spatial: false,
+            weight_mode: 0,
+            pwt: None,
+            cabac_init_idc: 0,
+            cur_poc: poc,
+            slice_deblock: Vec::new(),
+            xy_cache: std::cell::Cell::new((usize::MAX, 0, 0)),
+        }
+    }
+
+    /// Takes over what the header of the next slice states.
+    fn begin_slice(&mut self, number: usize, sh: SliceHeader, ref_lists: [Vec<Option<dpb::RefSlot>>; 2]) {
+        self.slice_qp = clamp_i32(26 + self.pps.pic_init_qp_minus26 + sh.slice_qp_delta, 0, 51);
+        self.slice_id = number as u32;
+        self.prev_mb_qp_delta_nonzero = false;
+        self.slice_kind = sh.kind;
+        self.num_ref_idx_active = sh.num_ref_idx_active;
+        self.direct_spatial = sh.direct_spatial_mv_pred;
+        self.weight_mode = match sh.kind {
+            SliceKind::P if self.pps.weighted_pred_flag => 1,
+            SliceKind::B if self.pps.weighted_bipred_idc == 1 => 1,
+            SliceKind::B if self.pps.weighted_bipred_idc == 2 => 2,
+            _ => 0,
+        };
+        self.pwt = sh.pwt;
+        self.cabac_init_idc = sh.cabac_init_idc;
+        self.ref_lists = ref_lists;
+        self.slice_deblock.push(SliceDeblock {
+            chroma_offsets: [self.pps.chroma_qp_index_offset, self.pps.second_chroma_qp_index_offset],
+            idc: sh.disable_deblocking_filter_idc,
+            alpha_c0_offset: sh.slice_alpha_c0_offset_div2 * 2,
+            beta_offset: sh.slice_beta_offset_div2 * 2,
+        });
+    }
+
+    /// Has to follow the last macroblock: the filter for the last row.
+    fn end_picture(&mut self) -> R<()> {
+        let (width, height) = (self.pic.width_mbs as usize, self.pic.height_mbs as usize);
+        if self.row_end != (height + 1) * width {
+            return Err(invalid_bitstream("picture has undecoded macroblocks"));
+        }
+        deblock::deblock_row(self, height - 1)
+    }
+
     /// How the levels of a macroblock are scaled, by its QP_Y (§8.5.8).
     pub fn quantiser(&self, inter: bool, qp: i32) -> transform::Quantiser {
         let chroma = |offset: i32| tables::QP_C_MAP[(qp + offset).clamp(0, 51) as usize];
@@ -2154,30 +2218,7 @@ impl Task {
             return Err(backend_failure("picture without a slice header"));
         };
         let (random_access, pps) = (*is_idr, pps.clone());
-        let pic = Picture::new(&pool);
-        let width_mbs = pic.width_mbs as usize;
-        let mut dec = Decoder {
-            deblock_above: deblock::Above::new(width_mbs),
-            row_end: width_mbs,
-            pic,
-            publisher,
-            scale: transform::LevelScale::new(&resolve_scaling_lists(&sps, &pps)),
-            sps,
-            pps,
-            slice_qp: 0,
-            slice_id: 0,
-            prev_mb_qp_delta_nonzero: false,
-            slice_kind: SliceKind::I,
-            ref_lists: [Vec::new(), Vec::new()],
-            num_ref_idx_active: [0, 0],
-            direct_spatial: false,
-            weight_mode: 0,
-            pwt: None,
-            cabac_init_idc: 0,
-            cur_poc: poc,
-            slice_deblock: Vec::with_capacity(slices.len()),
-            xy_cache: std::cell::Cell::new((usize::MAX, 0, 0)),
-        };
+        let mut dec = Decoder::new(sps, pps, Picture::new(&pool), publisher, poc);
 
         for (idx, slice) in slices.into_iter().enumerate() {
             let Slice { data, position, header: sh, end_mb, pps, ref_lists } = slice;
@@ -2185,36 +2226,12 @@ impl Task {
                 dec.scale = transform::LevelScale::new(&resolve_scaling_lists(&dec.sps, &pps));
             }
             dec.pps = pps;
-            dec.slice_qp = clamp_i32(26 + dec.pps.pic_init_qp_minus26 + sh.slice_qp_delta, 0, 51);
-            dec.slice_id = idx as u32;
-            dec.prev_mb_qp_delta_nonzero = false;
-            dec.slice_kind = sh.kind;
-            dec.num_ref_idx_active = sh.num_ref_idx_active;
-            dec.direct_spatial = sh.direct_spatial_mv_pred;
-            dec.weight_mode = match sh.kind {
-                SliceKind::P if dec.pps.weighted_pred_flag => 1,
-                SliceKind::B if dec.pps.weighted_bipred_idc == 1 => 1,
-                SliceKind::B if dec.pps.weighted_bipred_idc == 2 => 2,
-                _ => 0,
-            };
-            dec.pwt = sh.pwt;
-            dec.cabac_init_idc = sh.cabac_init_idc;
-            dec.ref_lists = ref_lists;
-            dec.slice_deblock.push(SliceDeblock {
-                chroma_offsets: [dec.pps.chroma_qp_index_offset, dec.pps.second_chroma_qp_index_offset],
-                idc: sh.disable_deblocking_filter_idc,
-                alpha_c0_offset: sh.slice_alpha_c0_offset_div2 * 2,
-                beta_offset: sh.slice_beta_offset_div2 * 2,
-            });
+            let first_mb = sh.first_mb_in_slice as usize;
+            dec.begin_slice(idx, sh, ref_lists);
             let mut br = BitReader { data: &data, pos: position };
-            decode_slice(&mut dec, &mut br, sh.first_mb_in_slice as usize, end_mb)?;
+            decode_slice(&mut dec, &mut br, first_mb, end_mb)?;
         }
-
-        let height_mbs = dec.pic.height_mbs as usize;
-        if dec.row_end != (height_mbs + 1) * width_mbs {
-            return Err(invalid_bitstream("picture has undecoded macroblocks"));
-        }
-        deblock::deblock_row(&mut dec, height_mbs - 1)?;
+        dec.end_picture()?;
 
         let Decoder { sps, pic, publisher, .. } = dec;
         let (width, height) = sps.display_size();

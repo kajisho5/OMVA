@@ -3,7 +3,7 @@
 | Item | Content |
 |---|---|
 | Document name | OMVA Video Decode Backend Contract Specification |
-| Version | 0.9-draft (2026-12-25) |
+| Version | 0.10-draft (2026-12-25) |
 | Status | **Draft, unpublished**. The first contract specification for the decode infrastructure, based on Overall Design v0.3 §5 (Codec and Backend Policy) and §8 (OMVA as a Standard) |
 | Reference implementation | `src/h264.rs` with the modules it names (backend_id `omva-cpu-h264`): a pure Rust, CPU backend conforming to the v1 conformance profile in §12 |
 | Primary standard references | ITU-T H.264 / ISO/IEC 14496-10 (H.264 encoding/decoding process), ISO/IEC 14496-15 (avcC / AVCDecoderConfigurationRecord and NAL length format), ISO/IEC 14496-12 (ISO BMFF; container-side reading is specified by the probe contract specification §5) |
@@ -11,7 +11,7 @@
 
 - This specification defines the **invocation contract** between OMVA components (the requesting side) and video decoder implementations (backends). The contract covers: what is accepted (the request), what is returned (the response), how failure occurs (errors), and how a backend is selected. The decoding algorithm itself is defined by the H.264 primary standard and is not redefined by this specification
 - This contract is not an inter-process protocol. A backend is an implementation module linked into the component binary, and data is passed as in-memory byte strings (Overall Design §3-1, "library calls are authoritative"). Forms that launch a process, or that pass data via files or the network, are out of scope for this contract
-- **Backend candidates** are OS platforms (VideoToolbox / Media Foundation, etc.), hardware, and in-house implementations (Overall Design §5). **ffmpeg / libav-family implementations must not be incorporated as a backend.** This is a mandatory condition for conformance
+- **All backends are written for OMVA** (owner's decision, 2026-12-25; Overall Design §5). Existing codec libraries, **those of the ffmpeg / libav family above all, must not be incorporated as a backend.** This is a mandatory condition for conformance. The kinds `os` and `hw` of §4 stay in the vocabulary for a backend that may be added later and is then chosen explicitly
 - Backends must be replaceable. A requesting component must depend only on the requests, responses, and errors defined in this specification, and must not depend on the internal specifics of a particular backend (such as the API shape of an OS framework)
 - The contract includes a two-tier structure: if a fast path such as hardware is available, it is used; otherwise, it falls back to a CPU path. In an environment where no fallback destination exists, the result is not "it does not work," but rather a structured error determined by the selection rules (§5)
 - The axis on which this contract surpasses an ffmpeg equivalent is the very existence of the contract and its verifiability: prior declaration and cross-check of capabilities (eliminating silent degradation), the requirement of exact pixel match (§8), classified structured errors (§9), and backend replaceability
@@ -342,6 +342,7 @@ The first implementation (reference backend) is defined as having the following 
 - **Response Model Extension**: Extending the §6.2 response model (a pixel_format enumeration and per-format plane rules, e.g. 2 planes for monochrome, other bit depths) is future work. Capability declarations (§4) are to broaden beyond chroma_formats = {1} / bit_depths = {8} only together with that extension
 ## Change History
 
+- 0.10-draft (2026-12-25): All backends are written for OMVA; OS platforms and hardware are no candidates any more (§1). Nothing else changes
 - 0.9-draft (2026-12-25): A backend may decode all pictures of a request side by side, and not only the parts between IDR AUs and pictures that no other one refers to (§8, §10). Within an AU, errors in the headers come before errors in the macroblocks (§8). §12 records how the reference backend does this, and that the deblocking filter takes the chroma offsets from the parameter set of each slice
 - 0.8-draft (2026-12-25): A backend may leave out the chroma samples in a request for the luma plane alone, with unchanged errors (§6.3). §12 records how the reference backend does this
 - 0.7-draft (2026-12-25): What the standard rules out is refused (§7.6, §9): coefficients and transforms beyond 16 bits, intra prediction from samples that are not available, a wrong start of the arithmetic decoder, and slices that do not end where the next one begins. Slices of redundant coded pictures are left out. §12 records this and the work on the speed of the residual
