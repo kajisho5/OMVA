@@ -63,8 +63,8 @@ SLOWER = {
     ("black", "1 min of 1080p"): (1.7, SLOW_PICTURES),
     ("black", "20 s of 1080p with one key frame"): (2.6, SLOW_PICTURES),
     ("frame", "a picture 10 s behind the only key frame"): (2.4, SLOW_PICTURES),
-    ("convert", "5 s of 1080p as 720p"): (2.6, SLOW_ENCODING),
-    ("convert", "subtitles drawn into 5 s of 1080p"): (2.6, SLOW_ENCODING),
+    ("convert", "5 s of 1080p as 720p"): (2.2, SLOW_ENCODING),
+    ("convert", "subtitles drawn into 5 s of 1080p"): (1.8, SLOW_ENCODING),
 }
 LARGER = {
     ("black", "1 min of 1080p"): (1.4, "each thread has a decoder of its own, with the pictures that it refers to"),

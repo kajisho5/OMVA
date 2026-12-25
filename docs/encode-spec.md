@@ -106,7 +106,7 @@ With ffmpeg 9.1 (libx264, single reference, 832x480, 24 pictures per second, 72 
 | `-preset medium -bf 0 -refs 1` | 17 % more bits | 7 % more bits |
 | `-preset medium` | 29 % more bits | 1 % fewer bits |
 
-- **Speed.** On four processor cores (Intel Xeon) 155 to 480 pictures per second at this size and with QP 22 to 37, where libx264 reaches 195 to 385 with `medium`. The larger the pictures and the finer the QP, the further libx264 is ahead: its instructions are written by hand for each kind of processor
+- **Speed.** On four processor cores (Intel Xeon) 250 to 950 pictures per second at this size and with QP 22 to 37, where libx264 reaches 220 to 390 with `medium`. It does more for each picture than this encoder, which is why its files are smaller
 - **Behind: size** against `medium`. What is missing is listed in §4
 
 ## 9. What is not shown

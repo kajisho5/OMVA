@@ -403,20 +403,44 @@ const FACTORS: [[i64; 3]; 6] = {
     factors
 };
 
+/// The class of a position in a block, by its row and column.
+const CLASS: [[usize; 4]; 4] = [[0, 2, 0, 2], [2, 1, 2, 1], [0, 2, 0, 2], [2, 1, 2, 1]];
+
+/// The greatest magnitude of a coefficient whose level is 0: for intra and for inter
+/// macroblocks, by QP and by the class.
+const LIMITS: [[[u16; 3]; 52]; 2] = {
+    let mut limits = [[[0; 3]; 52]; 2];
+    let mut i = 0;
+    while i < 2 * 52 * 3 {
+        let (kind, qp, class) = (i / (52 * 3), i / 3 % 52, i % 3);
+        let one = 1 << shift(qp as i32);
+        limits[kind][qp][class] = ((one - one / PARTS[kind] - 1) / FACTORS[qp % 6][class]) as u16;
+        i += 1;
+    }
+    limits
+};
+
+/// What is added before the fraction is cut off: a third for intra, a sixth for inter
+/// macroblocks. Fewer bits for small levels are worth the error.
+const PARTS: [i64; 2] = [3, 6];
+
+const fn shift(qp: i32) -> u32 {
+    15 + qp as u32 / 6
+}
+
 /// Quantises the coefficients of one component.
 #[derive(Clone, Copy)]
 struct Quantise {
     factors: [i64; 3],
+    limits: [u16; 3],
     shift: u32,
-    /// What is added before the fraction is cut off: a third for intra, a sixth
-    /// for inter macroblocks. Fewer bits for small levels are worth the error.
     round: i64,
 }
 
 impl Quantise {
     fn new(qp: i32, is_inter: bool) -> Quantise {
-        let shift = 15 + qp as u32 / 6;
-        Quantise { factors: FACTORS[qp as usize % 6], shift, round: (1 << shift) / if is_inter { 6 } else { 3 } }
+        let (shift, kind) = (shift(qp), usize::from(is_inter));
+        Quantise { factors: FACTORS[qp as usize % 6], limits: LIMITS[kind][qp as usize], shift, round: (1 << shift) / PARTS[kind] }
     }
 
     #[inline(always)]
@@ -432,9 +456,37 @@ impl Quantise {
         let mut levels = [0; 16];
         for (scan, level) in levels.iter_mut().enumerate().skip(first) {
             let (y, x) = (tables::ZIGZAG_4X4[scan] / 4, tables::ZIGZAG_4X4[scan] % 4);
-            *level = self.level(block[y][x], [[0, 2], [2, 1]][y % 2][x % 2], 0);
+            *level = self.level(block[y][x], CLASS[y][x], 0);
         }
         levels
+    }
+
+    /// The same for one of 16 blocks.
+    #[inline(always)]
+    fn one_of(&self, coefficients: &Transformed, number: usize, first: usize) -> [i32; 16] {
+        let mut levels = [0; 16];
+        for (scan, level) in levels.iter_mut().enumerate().skip(first) {
+            let (y, x) = (tables::ZIGZAG_4X4[scan] / 4, tables::ZIGZAG_4X4[scan] % 4);
+            *level = self.level(coefficients.0[x][16 * y + number] as i32, CLASS[y][x], 0);
+        }
+        levels
+    }
+
+    /// Which of 16 blocks have a level, from the position `first` on, which is 0 or 1.
+    #[inline(never)]
+    fn with_levels(&self, coefficients: &Transformed, first: usize) -> [bool; 16] {
+        let mut found = [0u16; 16];
+        for (x, column) in coefficients.0.iter().enumerate() {
+            // The positions in the rows 0 and 2 have the same limit, and so do the others.
+            let [even, odd] = [self.limits[CLASS[0][x]], self.limits[CLASS[1][x]]];
+            let kept = if x < first { 0 } else { -1 };
+            for i in 0..16 {
+                let [a, b, c, d] = [column[i] & kept, column[16 + i], column[32 + i], column[48 + i]];
+                let excess = a.unsigned_abs().max(c.unsigned_abs()).saturating_sub(even);
+                found[i] |= excess | b.unsigned_abs().max(d.unsigned_abs()).saturating_sub(odd);
+            }
+        }
+        found.map(|found| found != 0)
     }
 
     /// The levels of the DC coefficients of the 16 luma blocks, which lie as in
@@ -495,19 +547,147 @@ fn hadamard(block: [[i32; 4]; 4]) -> [[i32; 4]; 4] {
     pass(pass(block, butterfly), butterfly)
 }
 
-/// How much is left to encode, as the sum of the magnitudes after a Hadamard
-/// transform of each 4x4 block. It follows the number of bits better than the
-/// sum of the differences themselves.
+/// 16 blocks of 4x4 samples: for each column of a block, and in it for each row, the
+/// sample of every block. So one instruction works on many blocks.
+struct Blocks([u8; 256]);
+
+impl Blocks {
+    /// The blocks of a macroblock, row by row.
+    // Not inlined, like `left_over`, because the compiler finds the instructions for
+    // many samples only in a small function.
+    #[inline(never)]
+    fn of(samples: &mc::Block<16>) -> Blocks {
+        let mut rows = [0; 256];
+        for (number, row) in rows.chunks_exact_mut(16).enumerate() {
+            row.copy_from_slice(&samples[number % 4 * 4 + number / 4]);
+        }
+        let (even, odd): ([u8; 128], _) = in_turn(&rows);
+        let ((first, third), (second, fourth)) = (in_turn(&even), in_turn::<128, 64>(&odd));
+        let mut blocks = [0; 256];
+        for (to, from) in blocks.chunks_exact_mut(64).zip([first, second, third, fourth]) {
+            to.copy_from_slice(&from);
+        }
+        Blocks(blocks)
+    }
+
+    #[inline(always)]
+    fn minus(&self, other: &Blocks) -> [[i16; 64]; 4] {
+        let mut differences = [[0i16; 64]; 4];
+        for (column, differences) in differences.iter_mut().enumerate() {
+            let samples = 64 * column..64 * (column + 1);
+            for (to, (a, b)) in differences.iter_mut().zip(self.0[samples.clone()].iter().zip(&other.0[samples])) {
+                *to = *a as i16 - *b as i16;
+            }
+        }
+        differences
+    }
+
+    /// The same block 16 times.
+    fn repeated(block: &mc::Block<4>) -> Blocks {
+        let mut blocks = [0; 256];
+        for (number, samples) in blocks.chunks_exact_mut(16).enumerate() {
+            samples.fill(block[number % 4][number / 4]);
+        }
+        Blocks(blocks)
+    }
+}
+
+/// The samples with even numbers, and those with odd ones.
 #[inline(always)]
-fn left_over<const W: usize>(source: &mc::Block<W>, other: &mc::Block<W>) -> u32 {
-    let mut sum = 0;
-    for y in (0..W).step_by(4) {
-        for x in (0..W).step_by(4) {
-            let block = hadamard(difference(source, other, x, y));
-            sum += block.as_flattened().iter().map(|v| v.unsigned_abs()).sum::<u32>();
+fn in_turn<const N: usize, const HALF: usize>(samples: &[u8; N]) -> ([u8; HALF], [u8; HALF]) {
+    // The compiler bundles numbers of 16 bits, but not steps of two samples.
+    let mut pairs = [0; HALF];
+    for (pair, samples) in pairs.iter_mut().zip(samples.as_chunks().0) {
+        *pair = u16::from_le_bytes(*samples);
+    }
+    (pairs.map(|pair| pair as u8), pairs.map(|pair| (pair >> 8) as u8))
+}
+
+/// The forward transform of 16 blocks: for each column of a block, and in it for each
+/// row, the coefficient of every block. Their magnitudes are 36 * 255 = 9180 at most.
+struct Transformed([[i16; 64]; 4]);
+
+impl Transformed {
+    #[inline(never)]
+    fn of(source: &Blocks, other: &Blocks) -> Transformed {
+        let [a, b, c, d] = &source.minus(other);
+        let mut columns = [[0; 64]; 4];
+        for i in 0..64 {
+            [columns[0][i], columns[1][i], columns[2][i], columns[3][i]] = forward_pass([a[i], b[i], c[i], d[i]]);
+        }
+        let mut out = [[0; 64]; 4];
+        for (column, out) in columns.iter().zip(&mut out) {
+            for i in 0..16 {
+                let samples = [column[i], column[16 + i], column[32 + i], column[48 + i]];
+                [out[i], out[16 + i], out[32 + i], out[48 + i]] = forward_pass(samples);
+            }
+        }
+        Transformed(out)
+    }
+}
+
+/// Puts a small block into a macroblock, whose blocks of this size are counted row by
+/// row.
+#[inline(always)]
+fn put_block<const W: usize>(to: &mut mc::Block<16>, number: usize, block: &mc::Block<W>) {
+    let (x, y) = (number % (16 / W) * W, number / (16 / W) * W);
+    for (to, row) in to[y..].iter_mut().zip(block) {
+        to[x..x + W].copy_from_slice(row);
+    }
+}
+
+/// How much is left to encode of each block, as the sum of the magnitudes after a
+/// Hadamard transform. It follows the number of bits better than the sum of the
+/// differences themselves. It is halved, and 16320 at most.
+#[inline(never)]
+fn left_over(source: &Blocks, other: &Blocks) -> [u16; 16] {
+    let [a, b, c, d] = &source.minus(other);
+    let mut columns = [[0; 64]; 4];
+    for i in 0..64 {
+        [columns[0][i], columns[1][i], columns[2][i], columns[3][i]] = hadamard_pass([a[i], b[i], c[i], d[i]]);
+    }
+    let mut sums = [0u16; 16];
+    for column in &columns {
+        for i in 0..16 {
+            sums[i] = sums[i].wrapping_add(magnitudes([column[i], column[16 + i], column[32 + i], column[48 + i]]));
         }
     }
-    sum / 2
+    sums
+}
+
+/// One pass of the forward transform over four numbers. 16 bits are enough for twelve
+/// times a difference of two samples, and a pass needs six times.
+#[inline(always)]
+fn forward_pass([a, b, c, d]: [i16; 4]) -> [i16; 4] {
+    let (sum0, difference0) = (a.wrapping_add(d), a.wrapping_sub(d));
+    let (sum1, difference1) = (b.wrapping_add(c), b.wrapping_sub(c));
+    [
+        sum0.wrapping_add(sum1),
+        difference0.wrapping_add(difference0).wrapping_add(difference1),
+        sum0.wrapping_sub(sum1),
+        difference0.wrapping_sub(difference1).wrapping_sub(difference1),
+    ]
+}
+
+/// One pass of the Hadamard transform over four differences of two samples.
+#[inline(always)]
+fn hadamard_pass([a, b, c, d]: [i16; 4]) -> [i16; 4] {
+    let (sum0, difference0) = (a.wrapping_add(b), a.wrapping_sub(b));
+    let (sum1, difference1) = (c.wrapping_add(d), c.wrapping_sub(d));
+    [sum0.wrapping_add(sum1), sum0.wrapping_sub(sum1), difference0.wrapping_sub(difference1), difference0.wrapping_add(difference1)]
+}
+
+/// Half the sum of the magnitudes that a second pass gives. |x + y| + |x - y| is twice
+/// the larger one of |x| and |y|, so the last step of this pass is not needed.
+#[inline(always)]
+fn magnitudes([a, b, c, d]: [i16; 4]) -> u16 {
+    let sum = a.wrapping_add(b).unsigned_abs().max(c.wrapping_add(d).unsigned_abs());
+    sum.wrapping_add(a.wrapping_sub(b).unsigned_abs().max(c.wrapping_sub(d).unsigned_abs()))
+}
+
+/// What [`left_over`] says of the blocks of 4x4, for each quadrant of the macroblock.
+fn by_quadrant(sums: [u16; 16]) -> [u32; 4] {
+    std::array::from_fn(|q| [0, 1, 4, 5].iter().map(|b| sums[q / 2 * 8 + q % 2 * 2 + b] as u32).sum())
 }
 
 /// The sum of the absolute differences, for each quadrant of a macroblock.
@@ -830,6 +1010,26 @@ fn vector_bits(mv: [i16; 2], predicted: [i16; 2]) -> u32 {
     bits(mv[0], predicted[0]) + bits(mv[1], predicted[1])
 }
 
+/// The samples of a macroblock that is encoded.
+struct Source {
+    luma: mc::Block<16>,
+    /// The same.
+    blocks: Blocks,
+    /// Cb above Cr, both twice beside each other.
+    chroma: Blocks,
+}
+
+impl Source {
+    fn of(picture: &Padded, at: Place) -> Source {
+        let luma = picture.block(0, at.luma);
+        let mut chroma = [[0; 16]; 16];
+        for number in 0..4 {
+            put_block::<8>(&mut chroma, number, &picture.block(1 + number / 2, at.chroma));
+        }
+        Source { blocks: Blocks::of(&luma), luma, chroma: Blocks::of(&chroma) }
+    }
+}
+
 /// The quadrants of each partition, by the shape of the macroblock.
 const QUADRANTS: [&[&[usize]]; 4] = [&[&[0, 1, 2, 3]], &[&[0, 1], &[2, 3]], &[&[0, 2], &[1, 3]], &[&[0], &[1], &[2], &[3]]];
 
@@ -845,7 +1045,7 @@ impl Slice<'_> {
         let (x, y) = dec.mb_xy(addr);
         let (x, y, stride) = (x as usize * 16, y as usize * 16, dec.pic.luma_w);
         let at = Place { addr, x, y, luma: y * stride + x, chroma: y / 2 * (stride / 2) + x / 2, stride };
-        let source: mc::Block<16> = self.source.block(0, at.luma);
+        let source = Source::of(self.source, at);
         let is_p = self.reference.is_some();
 
         if is_p {
@@ -864,7 +1064,8 @@ impl Slice<'_> {
         let mut best16 = (u32::MAX, 0);
         for mode in (0..4).filter(|&mode| near.allows_16x16(mode) == Some(true)) {
             pred::predict_16x16(mode, near, &mut dec.pic.luma, at.luma, stride)?;
-            let cost = left_over(&source, &read(&dec.pic.luma, at.luma, stride)) + self.bits(if is_p { 9 } else { 4 });
+            let left = left_over(&source.blocks, &Blocks::of(&read(&dec.pic.luma, at.luma, stride)));
+            let cost = by_quadrant(left).iter().sum::<u32>() + self.bits(if is_p { 9 } else { 4 });
             if cost < best16.0 {
                 best16 = (cost, mode);
             }
@@ -874,7 +1075,7 @@ impl Slice<'_> {
         let mut rem_modes = [None; 16];
         let limit = to_beat.min(best16.0);
         let modes = if best16.0 / 2 < to_beat {
-            self.intra4(dec, at, near, &source, limit, &mut levels, &mut rem_modes)?
+            self.intra4(dec, at, near, &source.luma, limit, &mut levels, &mut rem_modes)?
         } else {
             None
         };
@@ -903,17 +1104,17 @@ impl Slice<'_> {
                 (mb.kind, mb.intra16_mode) = (MbKind::I16, best16.1);
                 pred::predict_16x16(best16.1, near, &mut dec.pic.luma, at.luma, stride)?;
             }
-            mb.chroma_mode = self.choose_chroma(dec, at, near);
+            mb.chroma_mode = self.choose_chroma(dec, at, near, &source);
         }
         let quantiser = dec.quantiser(inter.is_some(), self.qp);
         if modes.is_none() {
             self.luma_levels(dec, at, &source, is_i16, &mut levels);
         }
-        self.chroma_levels(dec, at, quantiser, &mut levels);
+        self.chroma_levels(dec, at, &source, quantiser, &mut levels);
         mb.cbp = levels.pattern(is_i16);
         // The luma samples of Intra_4x4 are there already.
         if !self.place(&dec.scale, quantiser, &levels, is_i16, modes.is_none()) {
-            return self.pcm(dec, at, is_p, &source);
+            return self.pcm(dec, at, is_p, &source.luma);
         }
 
         let mark = self.writer.mark();
@@ -926,7 +1127,7 @@ impl Slice<'_> {
         if self.writer.bits() - before > MOST_BITS {
             self.writer.go_back(mark);
             self.coefficients = Coefficients::new();
-            return self.pcm(dec, at, is_p, &source);
+            return self.pcm(dec, at, is_p, &source.luma);
         }
         if modes.is_none() {
             self.coefficients.add_luma(false, &mut dec.pic.luma, at.luma, stride);
@@ -953,49 +1154,48 @@ impl Slice<'_> {
     // ---- Levels ----
 
     /// The levels of the luma residual, from the prediction in the picture.
-    fn luma_levels(&self, dec: &Decoder, at: Place, source: &mc::Block<16>, is_i16: bool, levels: &mut Levels) {
+    fn luma_levels(&self, dec: &Decoder, at: Place, source: &Source, is_i16: bool, levels: &mut Levels) {
         let quantise = Quantise::new(self.qp, !is_i16);
-        let predicted = read(&dec.pic.luma, at.luma, at.stride);
-        let mut dc = [[0; 4]; 4];
+        let transformed = Transformed::of(&source.blocks, &Blocks::of(&read(&dec.pic.luma, at.luma, at.stride)));
+        let first = usize::from(is_i16);
+        let has_levels = quantise.with_levels(&transformed, first);
         for (block, levels) in levels.luma.iter_mut().enumerate() {
             let (x, y) = luma4_pos(block);
-            let transformed = forward(difference(source, &predicted, 4 * x, 4 * y));
-            dc[y][x] = transformed[0][0];
-            *levels = quantise.block(&transformed, is_i16 as usize);
+            *levels = if has_levels[4 * y + x] { quantise.one_of(&transformed, 4 * y + x, first) } else { [0; 16] };
         }
         if is_i16 {
+            let dc = std::array::from_fn(|y| std::array::from_fn(|x| transformed.0[0][4 * y + x] as i32));
             levels.luma_dc = quantise.luma_dc(dc);
         }
     }
 
-    fn chroma_levels(&self, dec: &Decoder, at: Place, quantiser: Quantiser, levels: &mut Levels) {
+    fn chroma_levels(&self, dec: &Decoder, at: Place, source: &Source, quantiser: Quantiser, levels: &mut Levels) {
+        let mut predicted = [[0; 16]; 16];
         for (c, plane) in [&dec.pic.cb, &dec.pic.cr].into_iter().enumerate() {
+            put_block::<8>(&mut predicted, 2 * c, &read(plane, at.chroma, at.stride / 2));
+        }
+        let transformed = Transformed::of(&source.chroma, &Blocks::of(&predicted));
+        for c in 0..2 {
             let quantise = Quantise::new(quantiser.qp[1 + c], quantiser.inter);
-            let source: mc::Block<8> = self.source.block(1 + c, at.chroma);
-            let predicted = read(plane, at.chroma, at.stride / 2);
-            let mut dc = [0; 4];
-            for b in 0..4 {
-                let transformed = forward(difference(&source, &predicted, b % 2 * 4, b / 2 * 4));
-                dc[b] = transformed[0][0];
-                levels.chroma[c][b] = quantise.block(&transformed, 1);
+            let has_levels = quantise.with_levels(&transformed, 1);
+            let numbers = [0, 1, 4, 5].map(|number| 8 * c + number);
+            for (levels, number) in levels.chroma[c].iter_mut().zip(numbers) {
+                *levels = if has_levels[number] { quantise.one_of(&transformed, number, 1) } else { [0; 16] };
             }
-            levels.chroma_dc[c] = quantise.chroma_dc(dc);
+            levels.chroma_dc[c] = quantise.chroma_dc(numbers.map(|number| transformed.0[0][number] as i32));
         }
     }
 
     /// Whether the prediction in the picture is so good that no level is left.
-    fn is_nothing_left(&self, dec: &Decoder, at: Place, source: &mc::Block<16>) -> bool {
-        let mut levels = Levels::NONE;
-        self.chroma_levels(dec, at, dec.quantiser(true, self.qp), &mut levels);
-        if levels.pattern(false) != 0 {
+    fn is_nothing_left(&self, dec: &Decoder, at: Place, source: &Source) -> bool {
+        let predicted = Blocks::of(&read(&dec.pic.luma, at.luma, at.stride));
+        let transformed = Transformed::of(&source.blocks, &predicted);
+        if Quantise::new(self.qp, true).with_levels(&transformed, 0) != [false; 16] {
             return false;
         }
-        let quantise = Quantise::new(self.qp, true);
-        let predicted = read(&dec.pic.luma, at.luma, at.stride);
-        (0..16).all(|block| {
-            let (x, y) = luma4_pos(block);
-            quantise.block(&forward(difference(source, &predicted, 4 * x, 4 * y)), 0) == [0; 16]
-        })
+        let mut levels = Levels::NONE;
+        self.chroma_levels(dec, at, source, dec.quantiser(true, self.qp), &mut levels);
+        levels.pattern(false) == 0
     }
 
     /// Scales the levels as the decoder does. False if a coefficient does not fit
@@ -1061,10 +1261,15 @@ impl Slice<'_> {
             let to = at.luma + 4 * (y * stride + x);
             let wanted: mc::Block<4> = std::array::from_fn(|j| std::array::from_fn(|i| source[4 * y + j][4 * x + i]));
             let mut best = (u32::MAX, 0);
-            for mode in (0..9).filter(|&mode| near.allows_square(mode) == Some(true)) {
+            let allowed = || (0..9).filter(|&mode| near.allows_square(mode) == Some(true));
+            let mut tried = [[0; 16]; 16];
+            for mode in allowed() {
                 pred::predict_4x4(mode, near, luma, to, stride)?;
-                let cost = left_over(&wanted, &read(luma, to, stride))
-                    + if mode == predicted { one_bit } else { four_bits };
+                put_block::<4>(&mut tried, mode as usize, &read(luma, to, stride));
+            }
+            let left = left_over(&Blocks::repeated(&wanted), &Blocks::of(&tried));
+            for mode in allowed() {
+                let cost = left[mode as usize] as u32 + if mode == predicted { one_bit } else { four_bits };
                 if cost < best.0 {
                     best = (cost, mode);
                 }
@@ -1090,21 +1295,29 @@ impl Slice<'_> {
     }
 
     /// Chooses the chroma mode, and leaves its prediction in the picture.
-    fn choose_chroma(&self, dec: &mut Decoder, at: Place, near: Near) -> u8 {
+    fn choose_chroma(&self, dec: &mut Decoder, at: Place, near: Near, source: &Source) -> u8 {
         let stride = at.stride / 2;
         let mut best = (u32::MAX, 0);
-        let source: [mc::Block<8>; 2] = [1, 2].map(|c| self.source.block(c, at.chroma));
         let mut last = 0;
-        for mode in (0..4).filter(|&mode| near.allows_chroma(mode) == Some(true)) {
-            let mut cost = self.bits([1, 3, 3, 3][mode as usize]);
-            for (plane, source) in [&mut dec.pic.cb, &mut dec.pic.cr].into_iter().zip(&source) {
-                pred::predict_chroma(mode, near, plane, at.chroma, stride);
-                cost += left_over(source, &read(plane, at.chroma, stride));
+        // Two modes beside each other.
+        for pair in [0, 2] {
+            let mut tried = [[0; 16]; 16];
+            let allowed = || (pair..pair + 2).filter(|&mode| near.allows_chroma(mode) == Some(true));
+            for mode in allowed() {
+                for (c, plane) in [&mut dec.pic.cb, &mut dec.pic.cr].into_iter().enumerate() {
+                    pred::predict_chroma(mode, near, plane, at.chroma, stride);
+                    put_block::<8>(&mut tried, 2 * c + (mode - pair) as usize, &read(plane, at.chroma, stride));
+                }
+                last = mode;
             }
-            if cost < best.0 {
-                best = (cost, mode);
+            let left = by_quadrant(left_over(&source.chroma, &Blocks::of(&tried)));
+            for mode in allowed() {
+                let beside = (mode - pair) as usize;
+                let cost = self.bits([1, 3, 3, 3][mode as usize]) + left[beside] + left[2 + beside];
+                if cost < best.0 {
+                    best = (cost, mode);
+                }
             }
-            last = mode;
         }
         if last != best.1 {
             for plane in [&mut dec.pic.cb, &mut dec.pic.cr] {
@@ -1117,7 +1330,7 @@ impl Slice<'_> {
     // ---- Motion ----
 
     /// Looks for the motion of a macroblock.
-    fn search(&self, dec: &Decoder, reference: &RefPic, at: Place, source: &mc::Block<16>) -> R<Moved> {
+    fn search(&self, dec: &Decoder, reference: &RefPic, at: Place, source: &Source) -> R<Moved> {
         let (x, y, height) = (at.x as i32, at.y as i32, reference.luma_h);
         let plane = |mv: [i16; 2]| reference.plane(0, mc::first_luma_row(y, mv, height));
         let predicted = Predictor::new().predict(dec, at.addr, 0, 0);
@@ -1134,7 +1347,7 @@ impl Slice<'_> {
         let mut best = [[(u32::MAX, [0i32; 2]); 4]; 4];
         let mut look = |place: [i32; 2]| -> R<bool> {
             let mv = place.map(|v| (4 * v) as i16);
-            let found = distances(source, &mc::luma::<16, 21>(plane(mv)?, x, y, mv));
+            let found = distances(&source.luma, &mc::luma::<16, 21>(plane(mv)?, x, y, mv));
             let vector = self.bits(vector_bits(mv, predicted));
             let mut is_better = false;
             for (shape, best) in best.iter_mut().enumerate() {
@@ -1198,7 +1411,7 @@ impl Slice<'_> {
         dec: &Decoder,
         reference: &RefPic,
         at: Place,
-        source: &mc::Block<16>,
+        source: &Source,
         shape: usize,
         best: &[(u32, [i32; 2]); 4],
         limits: [(i32, i32); 2],
@@ -1208,45 +1421,112 @@ impl Slice<'_> {
         let mut predictor = Predictor::new();
         let mut total = self.bits(SHAPE_BITS[shape]);
         let height = reference.luma_h;
-        let quarters: [mc::Block<8>; 4] =
-            std::array::from_fn(|q| std::array::from_fn(|j| std::array::from_fn(|i| source[q / 2 * 8 + j][q % 2 * 8 + i])));
+        let is_allowed = |mv: [i16; 2]| (0..2).all(|k| (4 * limits[k].0 - 3..=4 * limits[k].1 + 3).contains(&(mv[k] as i32)));
+        // Each quadrant four times, for as many vectors at once.
+        let quarters: Option<[Blocks; 4]> = (shape > 0).then(|| {
+            std::array::from_fn(|q| {
+                let (x, y) = (q % 2 * 8, q / 2 * 8);
+                Blocks::of(&std::array::from_fn(|j| std::array::from_fn(|i| source.luma[y + j % 8][x + i % 8])))
+            })
+        });
+        let mut vectors_to_try = Vec::with_capacity(9);
         for (partition, quadrants) in QUADRANTS[shape].iter().enumerate() {
             let predicted = predictor.predict(dec, at.addr, shape as u8, partition);
-            let cost_of = |mv: [i16; 2]| -> R<u32> {
-                let mut cost = self.bits(vector_bits(mv, predicted));
-                if shape == 0 {
-                    let plane = reference.plane(0, mc::first_luma_row(at.y as i32, mv, height))?;
-                    return Ok(cost + left_over(source, &mc::luma::<16, 21>(plane, at.x as i32, at.y as i32, mv)));
+            // The first of the best ones among these vectors, if it is better than `best`.
+            let try_all = |vectors: &[[i16; 2]], best: &mut (u32, [i16; 2])| -> R<()> {
+                for vectors in vectors.chunks(4) {
+                    let mut costs = [0; 4];
+                    for (cost, &mv) in costs.iter_mut().zip(vectors) {
+                        *cost = self.bits(vector_bits(mv, predicted));
+                        if shape == 0 {
+                            let plane = reference.plane(0, mc::first_luma_row(at.y as i32, mv, height))?;
+                            let moved = mc::luma::<16, 21>(plane, at.x as i32, at.y as i32, mv);
+                            *cost += by_quadrant(left_over(&source.blocks, &Blocks::of(&moved))).iter().sum::<u32>();
+                        }
+                    }
+                    for (&q, quarters) in quadrants.iter().zip(quarters.iter().cycle()) {
+                        let (x, y) = ((at.x + q % 2 * 8) as i32, (at.y + q / 2 * 8) as i32);
+                        let mut moved = [[0; 16]; 16];
+                        for (number, &mv) in vectors.iter().enumerate() {
+                            let plane = reference.plane(0, mc::first_luma_row(y, mv, height))?;
+                            put_block(&mut moved, number, &mc::luma::<8, 13>(plane, x, y, mv));
+                        }
+                        let left = by_quadrant(left_over(&quarters[q], &Blocks::of(&moved)));
+                        costs.iter_mut().zip(left).for_each(|(cost, left)| *cost += left);
+                    }
+                    for (&cost, &mv) in costs.iter().zip(vectors) {
+                        if cost < best.0 {
+                            *best = (cost, mv);
+                        }
+                    }
                 }
-                for &q in quadrants.iter() {
-                    let (x, y) = ((at.x + q % 2 * 8) as i32, (at.y + q / 2 * 8) as i32);
-                    let plane = reference.plane(0, mc::first_luma_row(y, mv, height))?;
-                    cost += left_over(&quarters[q], &mc::luma::<8, 13>(plane, x, y, mv));
-                }
-                Ok(cost)
+                Ok(())
             };
-            let mut centre = best[partition].1.map(|v| (4 * v) as i16);
-            let mut cost = cost_of(centre)?;
+            let mut found = (u32::MAX, best[partition].1.map(|v| (4 * v) as i16));
             for step in [2, 1] {
-                let from = centre;
-                for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (1, -1), (-1, 1), (1, 1)] {
-                    let mv = [from[0] + dx * step, from[1] + dy * step];
-                    let is_allowed = |k: usize| (4 * limits[k].0 - 3..=4 * limits[k].1 + 3).contains(&(mv[k] as i32));
-                    if !is_allowed(0) || !is_allowed(1) {
-                        continue;
-                    }
-                    let other = cost_of(mv)?;
-                    if other < cost {
-                        (cost, centre) = (other, mv);
-                    }
+                let from = found.1;
+                vectors_to_try.clear();
+                if step == 2 {
+                    vectors_to_try.push(from);
                 }
+                let around = [(-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (1, -1), (-1, 1), (1, 1)];
+                vectors_to_try.extend(around.map(|(dx, dy)| [from[0] + dx * step, from[1] + dy * step]).into_iter().filter(|&mv| is_allowed(mv)));
+                try_all(&vectors_to_try, &mut found)?;
             }
+            let (cost, centre) = found;
             total += cost;
             predictor.choose(shape as u8, partition, centre);
             vectors[partition] = centre;
             inter.mvd[0][partition][0] = std::array::from_fn(|k| centre[k] - predicted[k]);
         }
         Ok(Moved { inter, vectors, cost: total })
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// Four numbers whose magnitude is `limit` at most.
+    fn numbers(limit: i16) -> [i16; 4] {
+        let numbers: [i16; 4] = kani::any();
+        kani::assume(numbers.iter().all(|number| (-limit..=limit).contains(number)));
+        numbers
+    }
+
+    /// The second pass gets six times a difference of two samples.
+    #[kani::proof]
+    fn a_forward_pass_is_exact() {
+        let numbers = numbers(6 * 255);
+        let [a, b, c, d] = numbers.map(i32::from);
+        let expected = [a + b + c + d, 2 * a + b - c - 2 * d, a - b - c + d, a - 2 * b + 2 * c - d];
+        assert_eq!(forward_pass(numbers).map(i32::from), expected);
+        // Six times the greatest magnitude at most.
+        let greatest = numbers.map(|number| number.unsigned_abs() as u32).into_iter().max().unwrap_or(0);
+        assert!(expected.iter().all(|value| value.unsigned_abs() <= 6 * greatest));
+    }
+
+    #[kani::proof]
+    fn a_hadamard_pass_is_exact() {
+        let numbers = numbers(255);
+        let [a, b, c, d] = numbers.map(i32::from);
+        let expected = [a + b + c + d, a + b - c - d, a - b - c + d, a - b + c - d];
+        assert_eq!(hadamard_pass(numbers).map(i32::from), expected);
+        assert!(expected.iter().all(|value| value.abs() <= 4 * 255));
+    }
+
+    /// The second pass gets four times a difference of two samples. So its first step
+    /// gives eight times one.
+    #[kani::proof]
+    fn a_larger_one_replaces_two_results() {
+        let [a, b, c, d] = numbers(4 * 255);
+        let steps = [[a, b], [c, d]].map(|[a, b]| [a.wrapping_add(b) as i32, a.wrapping_sub(b) as i32]);
+        assert_eq!(steps, [[a, b], [c, d]].map(|[a, b]| [a as i32 + b as i32, a as i32 - b as i32]));
+        let [x, y, ..] = numbers(8 * 255);
+        let larger = x.unsigned_abs().max(y.unsigned_abs()) as i32;
+        assert_eq!((x as i32 + y as i32).abs() + (x as i32 - y as i32).abs(), 2 * larger);
+        // `magnitudes` adds two of them, and `left_over` four such sums.
+        assert!(4 * 2 * larger <= 16320);
     }
 }
 
@@ -1596,6 +1876,70 @@ mod tests {
                 assert_eq!(quantise.level(begin - 2, 0, 0), 0, "QP {qp}");
                 assert_eq!((quantise.level(begin + 1, 0, 0) > 0, quantise.level(-begin - 1, 0, 0) < 0), (true, true));
             }
+        }
+    }
+
+    /// A macroblock is left out only if nothing would be encoded of it, not even a change
+    /// of its mean.
+    #[test]
+    fn a_change_of_brightness_is_encoded() {
+        let settings = Settings::new(request(64, 64, 20, 30)).unwrap_or_else(|e| panic!("{}", e.message));
+        let mut encoder = Encoder::new(&settings, 0).unwrap_or_else(|e| panic!("{}", e.message));
+        let mut sizes = Vec::new();
+        for (grey, tint) in [(100, 128), (106, 128), (106, 134), (106, 134)] {
+            let planes = [vec![grey; 64 * 64], vec![tint; 32 * 32], vec![128; 32 * 32]];
+            let picture = encoder.encode(Planes(planes.each_ref().map(Vec::as_slice))).unwrap_or_else(|e| panic!("{}", e.message));
+            assert!(picture.luma.iter().all(|sample| sample.abs_diff(grey) <= 1), "{grey}: {}", picture.luma[0]);
+            sizes.push(picture.data.len());
+        }
+        // Nothing is left of the last picture.
+        assert!(sizes[1].min(sizes[2]) > sizes[3], "{sizes:?}");
+    }
+
+    /// Every magnitude that a coefficient can have.
+    #[test]
+    fn the_limits_are_where_the_levels_begin() {
+        for (qp, is_inter) in (0..52).flat_map(|qp| [(qp, false), (qp, true)]) {
+            let quantise = Quantise::new(qp, is_inter);
+            for class in 0..3 {
+                for value in 0..=9180 {
+                    let is_none = value <= quantise.limits[class] as i32;
+                    assert_eq!([value, -value].map(|value| quantise.level(value, class, 0) == 0), [is_none; 2], "QP {qp}, {class}, {value}");
+                }
+            }
+        }
+    }
+
+    /// 16 blocks at once give what each of them gives alone, also at the greatest
+    /// differences that there are.
+    #[test]
+    fn many_blocks_are_calculated_as_single_ones() {
+        let mut random = Random(9);
+        for number in 0..2000 {
+            let mut samples = || match number % 3 {
+                0 => [0, 255][random.below(2) as usize],
+                1 => 100 + random.below(12) as u8,
+                _ => random.below(256) as u8,
+            };
+            let [a, b]: [mc::Block<16>; 2] = std::array::from_fn(|_| std::array::from_fn(|_| std::array::from_fn(|_| samples())));
+            let (source, other) = (Blocks::of(&a), Blocks::of(&b));
+            let (left, transformed) = (left_over(&source, &other), Transformed::of(&source, &other));
+            let (qp, first) = (random.below(52) as i32, random.below(2) as usize);
+            let quantise = Quantise::new(qp, number % 2 == 0);
+            let has_levels = quantise.with_levels(&transformed, first);
+            for block in 0..16 {
+                let alone = difference(&a, &b, block % 4 * 4, block / 4 * 4);
+                let sum: u32 = hadamard(alone).as_flattened().iter().map(|value| value.unsigned_abs()).sum();
+                assert_eq!(left[block] as u32, sum / 2, "{number}, {block}");
+                let levels = quantise.block(&forward(alone), first);
+                assert_eq!(quantise.one_of(&transformed, block, first), levels, "{number}, {block}");
+                assert_eq!(has_levels[block], levels != [0; 16], "{number}, {block}");
+                let single: mc::Block<4> = std::array::from_fn(|j| std::array::from_fn(|i| a[block / 4 * 4 + j][block % 4 * 4 + i]));
+                assert_eq!(left_over(&Blocks::repeated(&single), &other)[block], left[block]);
+            }
+            let sums = by_quadrant(left);
+            assert_eq!(sums.iter().sum::<u32>(), left.iter().map(|&left| left as u32).sum());
+            assert_eq!(sums[1], [2, 3, 6, 7].map(|block| left[block] as u32).iter().sum());
         }
     }
 
