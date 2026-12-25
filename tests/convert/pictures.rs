@@ -1,0 +1,430 @@
+//! Pictures that are encoded again. Each picture of the inputs is a single grey, so
+//! that it can be found again in the output.
+
+use super::*;
+use omva::h264::encode::{Encoder as Pictures, Planes, Request as Wish, Settings as Choices};
+use omva::h264::{ColorInfo, DecodedFrame, Frames};
+use omva::movie::Shown;
+use omva::picture;
+
+const SIZE: (u32, u32) = (64, 36);
+
+/// The brightness of the picture `index`.
+fn grey(index: usize) -> u8 {
+    20 + 5 * (index as u8 % 40)
+}
+
+/// What the stream states.
+#[derive(Clone, Copy, Default)]
+struct Stream {
+    color: ColorInfo,
+    sample_aspect: Option<(u16, u16)>,
+}
+
+/// A track with `count` pictures of this size, in groups of four that are not shown in
+/// the order in which they are decoded.
+fn grey_track((width, height): (u32, u32), count: usize, stream: Stream) -> TestTrack {
+    let Stream { color, sample_aspect } = stream;
+    let rate = (30, 1);
+    let wish = Wish { width, height, rate, is_rate_constant: true, qp: 20, key_interval: 4, color, sample_aspect };
+    let settings = Choices::new(wish).unwrap();
+    let mut encoder = Pictures::new(&settings, 0).unwrap();
+    let luma = (width * height) as usize;
+    let encode = |index| {
+        let (luma, chroma) = (vec![grey(index); luma], vec![100; luma / 4]);
+        encoder.encode(Planes([&luma, &chroma, &chroma])).unwrap().data
+    };
+    let units: Vec<Vec<u8>> = (0..count).map(encode).collect();
+    let samples = pictures(count).into_iter().zip(&units).map(|(sample, unit)| Stated { size: unit.len() as u32, ..sample });
+    let config = settings.config();
+    TestTrack { entries: vec![entry(&config.sps[0], &config.pps[0], (width, height))], samples: samples.collect(), units, ..video(count) }
+}
+
+fn entry(sps: &[u8], pps: &[u8], (width, height): (u32, u32)) -> Vec<u8> {
+    let mut entry = avc1(sps, pps);
+    put(&mut entry, 32, width << 16 | height);
+    entry
+}
+
+/// The sample entry with one more box in it.
+fn with_box(mut track: TestTrack, typ: &[u8; 4], content: &[u8]) -> TestTrack {
+    let entry = &mut track.entries[0];
+    entry.extend(boxed(typ, content));
+    let size = entry.len() as u32;
+    put(entry, 0, size);
+    track
+}
+
+/// Decode a track whose samples are shown in their order, each of them for itself.
+fn decoded(movie: &Movie, track: usize) -> Vec<DecodedFrame> {
+    let own = &movie.tracks[track];
+    let units: Vec<_> = own.samples.iter().map(|sample| picture::access_unit(movie, &sample)).collect();
+    let config = picture::configuration(movie, own, 0).unwrap();
+    Frames::new("h264", &config, units.into_iter(), own.timescale, None).unwrap().map(|frame| frame.unwrap()).collect()
+}
+
+/// The mean of the samples of a plane.
+fn mean(frame: &DecodedFrame, plane: usize) -> f64 {
+    let data = &frame.planes[plane].data;
+    data.iter().map(|&sample| sample as f64).sum::<f64>() / data.len() as f64
+}
+
+/// When a movie shows which pictures: the numbers of the samples, and the times in
+/// seconds.
+fn shown(movie: &Movie, track: usize) -> Vec<(usize, f64, f64)> {
+    let line = movie.timeline(track, movie.clock);
+    let read = |Shown { sample, start, end }| (sample, movie.clock.seconds(start), movie.clock.seconds(end));
+    line.shown().map(read).collect()
+}
+
+/// The output shows the same pictures as the input at the same times, in this size.
+fn check_pictures(input: &TestFile, output: &TestFile, size: (u32, u32)) {
+    let [input, output] = [input, output].map(|file| Movie::open(file.path()).unwrap());
+    let (expected, actual) = (shown(&input, 0), shown(&output, 0));
+    let frames = decoded(&output, 0);
+    assert_eq!((expected.len(), frames.len()), (actual.len(), actual.len()));
+    // Times can be rounded to the timescale of the movie, and the last one is up to a
+    // unit later.
+    let unit = 1.01 / 48000.0;
+    for ((was, is), frame) in expected.iter().zip(&actual).zip(&frames) {
+        assert!((was.1 - is.1).abs() <= unit && (was.2 - is.2).abs() <= 2.0 * unit, "{was:?} became {is:?}");
+        assert_eq!((frame.width, frame.height), size);
+        let (level, expected) = (mean(frame, 0), grey(was.0) as f64);
+        assert!((level - expected).abs() < 2.4, "{was:?}: {level} instead of {expected}");
+        assert!((mean(frame, 1) - 100.0).abs() < 1.5);
+    }
+    let syncs: Vec<f64> = output.tracks[0].samples.iter().zip(&actual).filter(|(s, _)| s.sync).map(|(_, a)| a.1).collect();
+    let lengths = expected.iter().map(|shown| shown.2 - shown.1).fold(0.0, f64::max);
+    assert!(syncs[0] == actual[0].1 && syncs.windows(2).all(|pair| pair[1] - pair[0] < 2.1 + lengths), "{syncs:?}");
+}
+
+#[test]
+fn a_new_size_keeps_the_pictures_their_times_and_everything_else() {
+    let input = TestFile::new(&progressive(&[grey_track(SIZE, 80, Stream::default()), sound(50)]));
+    for (request, size, stated) in [
+        (&["--size", "128x72"][..], (128, 72), "\"size\":\"128x72\", \"qp\":22"),
+        (&["--size", "32x"], (32, 18), "\"input_size\":\"64x36\", \"size\":\"32x18\""),
+        (&["--size", "x20", "--qp", "10"], (36, 20), "\"size\":\"36x20\", \"qp\":10"),
+        (&["--qp", "30"], SIZE, "\"size\":\"64x36\", \"qp\":30, \"pictures\":80, \"key_frames\":2"),
+    ] {
+        let (report, output) = succeed(&input, request);
+        assert!(report.contains(stated), "{report}");
+        assert!(report.contains("\"action\":\"encoded\", \"reason\":null"), "{report}");
+        check_pictures(&input, &output, size);
+        let [was, is] = [&input, &output].map(|file| Movie::open(file.path()).unwrap());
+        assert_eq!(samples(&was, 1), samples(&is, 1));
+        // The header states the new size, or else what it stated before.
+        let header = if size == SIZE { (320.0, 180.0) } else { (size.0 as f64, size.1 as f64) };
+        let ([a, _, _, _, d, _, x, y, _], width, height) = is.display(0).unwrap();
+        assert_eq!((a, d, x, y, (width, height)), (1.0, 1.0, 0.0, 0.0, header));
+    }
+}
+
+/// Pauses, hidden and repeated pictures, and edits that end within a picture.
+#[test]
+fn the_times_of_every_edit_list_stay() {
+    let mut random = Random(5);
+    let track = grey_track((32, 18), 24, Stream::default());
+    // In units of the movie, a picture lasts 1600.
+    let length = 24 * 1600;
+    for number in 0..120 {
+        let mut track = track.clone();
+        for sample in track.samples.iter_mut().filter(|_| number % 3 == 0) {
+            // The pictures do not all last equally long. Their order can change.
+            sample.duration = 300 + random.below(400) as u32;
+        }
+        track.edits.clear();
+        for _ in 0..random.below(4) {
+            if random.below(3) == 0 {
+                track.edits.push((random.below(9000) as u32 + 1, -1, NORMAL));
+            }
+            let start = random.below(length - 2000);
+            let end = start + 1 + random.below(length - start);
+            let media = 512 + (start * 15360 / 48000) as i32;
+            track.edits.push(((end - start) as u32, media, NORMAL));
+        }
+        let input = TestFile::new(&progressive(&[track]));
+        let (_, output) = succeed(&input, &["--size", "16x", "--qp", "20"]);
+        check_pictures(&input, &output, (16, 10));
+    }
+}
+
+/// Two parts that follow each other without a pause, but lie in the other order in the
+/// media, and far apart.
+#[test]
+fn parts_that_change_places_are_decoded_one_after_the_other() {
+    let mut track = grey_track((32, 18), 120, Stream::default());
+    let part = |first: i32| (40 * 1600, 512 + 512 * first, NORMAL);
+    track.edits = vec![part(75), part(5), part(60)];
+    let input = TestFile::new(&progressive(&[track]));
+    let (report, output) = succeed(&input, &["--size", "16x"]);
+    assert!(report.contains("\"pictures\":120,"), "{report}");
+    check_pictures(&input, &output, (16, 10));
+}
+
+/// Some programs do not know how long the last picture lasts, and state 0.
+#[test]
+fn a_last_picture_without_a_duration_is_kept() {
+    for (count, edits) in [(1, &[][..]), (3, &[]), (3, &[(3200, 0, NORMAL)]), (3, &[(1000, -1, NORMAL), (3200, 0, NORMAL)])] {
+        let mut track = grey_track(SIZE, count, Stream::default());
+        track.samples.iter_mut().for_each(|sample| sample.shift = 0);
+        track.samples[count - 1].duration = 0;
+        track.edits = edits.to_vec();
+        let input = TestFile::new(&progressive(&[track]));
+        let (report, output) = succeed(&input, &["--size", "128x"]);
+        assert!(report.contains(&format!("\"pictures\":{count},")), "{report}");
+        check_pictures(&input, &output, (128, 72));
+        // Not every player shows a picture for which no time is left.
+        let last = shown(&Movie::open(output.path()).unwrap(), 0).pop().unwrap();
+        assert!(last.2 > last.1, "{last:?}");
+    }
+}
+
+#[test]
+fn pictures_that_have_the_size_already_are_copied() {
+    let input = TestFile::new(&progressive(&[grey_track(SIZE, 8, Stream::default()), sound(5)]));
+    let (report, output) = succeed(&input, &["--size", "64x36"]);
+    assert!(report.contains("\"pictures\":{ \"track\":1, \"action\":\"copied\", \"reason\":\"the pictures have"), "{report}");
+    let [was, is] = [&input, &output].map(|file| Movie::open(file.path()).unwrap());
+    assert_eq!(samples(&was, 0), samples(&is, 0));
+}
+
+/// Two samples of 4:3 next to each other are as wide as three square ones are high.
+#[test]
+fn the_shape_of_the_pictures_stays() {
+    let wide = |stream| grey_track((48, 36), 8, stream);
+    let by_box = with_box(wide(Stream::default()), b"pasp", &words(&[4, 3]));
+    let by_stream = wide(Stream { sample_aspect: Some((4, 3)), ..Default::default() });
+    for track in [by_box, by_stream] {
+        let input = TestFile::new(&progressive(&[track]));
+        // With square samples, the same height takes more width.
+        let (report, output) = succeed(&input, &["--size", "x36"]);
+        assert!(report.contains("\"input_size\":\"48x36\", \"size\":\"64x36\""), "{report}");
+        check_pictures(&input, &output, (64, 36));
+        assert!(!has(&output, b"pasp"));
+        assert_eq!(decoded(&Movie::open(output.path()).unwrap(), 0)[0].sample_aspect, Some((1, 1)));
+        // Without a new size, the samples keep their shape.
+        let (_, output) = succeed(&input, &["--qp", "20"]);
+        check_pictures(&input, &output, (48, 36));
+        let stated = decoded(&Movie::open(output.path()).unwrap(), 0)[0].sample_aspect;
+        assert!(has(&output, b"pasp") == has(&input, b"pasp") && stated.is_some() == !has(&input, b"pasp"));
+
+        let error = fail(&input, &["--size", "48x36"], "invalid_request", "--size: 48x36 would distort the pictures");
+        assert!(error.contains("48x28 and 64x36 keep the shape"), "{error}");
+    }
+
+    // The header of the track says 16:9 like the box, 4:3, or only repeats the size.
+    let mut file = progressive(&[with_box(wide(Stream::default()), b"pasp", &words(&[4, 3]))]);
+    let header = inside(&file, b"tkhd") + 76;
+    put(&mut file, header, 240 << 16);
+    let about = "the width is 1.3333 times the height by the track header, but 1.7778 times by the pictures";
+    fail(&TestFile::new(&file), &["--size", "x36"], "unsupported_format", about);
+    succeed(&TestFile::new(&file), &["--qp", "20"]);
+    put(&mut file, header, 48 << 16);
+    put(&mut file, header + 4, 36 << 16);
+    let (_, output) = succeed(&TestFile::new(&file), &["--size", "x72"]);
+    assert_eq!(Movie::open(output.path()).unwrap().display(0).unwrap().1, 128.0);
+    // Where the pictures say nothing, the header decides.
+    let mut file = progressive(&[wide(Stream::default())]);
+    let (_, output) = succeed(&TestFile::new(&file), &["--size", "x72"]);
+    assert_eq!(Movie::open(output.path()).unwrap().display(0).unwrap().1, 128.0);
+
+    // If its matrix makes the pictures wider, they have this width themselves now.
+    let shown = |file: &[u8], matrix: [u32; 9], size: [u32; 2], request: &str| {
+        let mut file = file.to_vec();
+        for (i, value) in matrix.into_iter().chain(size).enumerate() {
+            put(&mut file, header - 36 + 4 * i, value);
+        }
+        let input = TestFile::new(&file);
+        let (_, output) = succeed(&input, &["--size", request]);
+        let movie = Movie::open(output.path()).unwrap();
+        (decoded(&movie, 0)[0].width, movie.display(0).unwrap())
+    };
+    let (wider, one, small) = (NORMAL * 4 / 3, 1 << 30, [48 << 16, 36 << 16]);
+    let upright = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+    assert_eq!(shown(&file, [wider, 0, 0, 0, NORMAL, 0, 0, 0, one], small, "x72"), (128, (upright, 128.0, 72.0)));
+    let turned = [0, wider, 0, NORMAL.wrapping_neg(), 0, 0, 36 << 16, 0, one];
+    let on_its_side = [0.0, 1.0, 0.0, -1.0, 0.0, 0.0, 72.0, 0.0, 1.0];
+    assert_eq!(shown(&file, turned, small, "72x"), (128, (on_its_side, 128.0, 72.0)));
+    // A header without a size can turn them as well.
+    let turned = [0, NORMAL, 0, NORMAL.wrapping_neg(), 0, 0, 36 << 16, 0, one];
+    assert_eq!(shown(&file, turned, [0, 0], "72x96"), (96, (on_its_side, 96.0, 72.0)));
+    // A matrix that shows nothing is taken for none.
+    assert_eq!(shown(&file, [0, 0, 0, 0, 0, 0, 0, 0, one], small, "96x72").0, 96);
+    // The box and the matrix can make them wider, but a contradiction is refused.
+    file = progressive(&[with_box(wide(Stream::default()), b"pasp", &words(&[4, 3]))]);
+    let header = inside(&file, b"tkhd") + 76;
+    put(&mut file, header, 48 << 16);
+    put(&mut file, header + 4, 36 << 16);
+    put(&mut file, header - 36, NORMAL * 2);
+    fail(&TestFile::new(&file), &["--size", "x72"], "unsupported_format", "the width is 2.6667 times the height by the track header");
+}
+
+/// The picture of a phone lies on its side in the file. What lies on it moves with it.
+#[test]
+fn everything_on_the_picture_keeps_its_place() {
+    let tracks = [grey_track(SIZE, 20, Stream::default()), subtitles(&[200, 100])];
+    let mut file = progressive(&tracks);
+    let headers = file.windows(4).enumerate().filter(|bytes| bytes.1 == b"tkhd").map(|bytes| bytes.0 + 4 + 40);
+    let [matrix, second] = headers.collect::<Vec<_>>().try_into().unwrap();
+    for (i, value) in [0, NORMAL, 0, NORMAL.wrapping_neg(), 0, 0, 180 << 16, 0, 1 << 30].into_iter().enumerate() {
+        put(&mut file, matrix + 4 * i, value);
+    }
+    // The subtitles lie at the bottom.
+    for (at, value) in [(24, 10 << 16), (28, 240 << 16), (36, 160 << 16), (40, 60 << 16)] {
+        put(&mut file, second + at, value);
+    }
+    let input = TestFile::new(&file);
+    let (report, output) = succeed(&input, &["--size", "72x128"]);
+    assert!(report.contains("\"input_size\":\"36x64\", \"size\":\"72x128\""), "{report}");
+    check_pictures(&input, &output, (128, 72));
+    let movie = Movie::open(output.path()).unwrap();
+    assert_eq!(movie.display(0).unwrap(), ([0.0, 1.0, 0.0, -1.0, 0.0, 0.0, 72.0, 0.0, 1.0], 128.0, 72.0));
+    let ([a, b, _, c, d, _, x, y, _], width, height) = movie.display(1).unwrap();
+    assert!((a - 0.4).abs() < 1e-4 && (d - 0.4).abs() < 1e-4 && (b, c, x, y) == (0.0, 0.0, 4.0, 96.0));
+    assert_eq!((width, height), (160.0, 60.0));
+
+    // Nothing is too small to have a place.
+    let mut thin = file.clone();
+    put(&mut thin, second + 40, 1 << 16);
+    let (_, output) = succeed(&TestFile::new(&thin), &["--size", "72x"]);
+    let ([_, _, _, _, d, ..], _, height) = Movie::open(output.path()).unwrap().display(1).unwrap();
+    assert!((d * height - 0.4).abs() < 0.001);
+
+    // New subtitles get their place in the new size.
+    let (_, output) = succeed(&input, &["--size", "180x320", "--subtitles", text_file(TWO_LINES).path()]);
+    let movie = Movie::open(output.path()).unwrap();
+    let ([a, .., x, y, _], width, height) = movie.display(2).unwrap();
+    assert_eq!((a, x, y, width, height), (1.0, 0.0, 272.0, 180.0, 48.0));
+
+    // The matrix of the movie applies to everything. What it does stays the same.
+    let movie = inside(&file, b"mvhd") + 36;
+    let mut moved = file.clone();
+    for (i, value) in [NORMAL / 2, 0, 0, 0, NORMAL / 2, 0, 10 << 16, 20 << 16, 1 << 30].into_iter().enumerate() {
+        put(&mut moved, movie + 4 * i, value);
+    }
+    let input = TestFile::new(&moved);
+    let (_, output) = succeed(&input, &["--size", "90x160"]);
+    let areas = [&input, &output].map(|file| {
+        let movie = Movie::open(file.path()).unwrap();
+        [0, 1].map(|track| {
+            let ([a, b, _, c, d, _, x, y, _], width, height) = movie.display(track).unwrap();
+            [x.min(x + a * width + c * height), y.min(y + b * width + d * height), (a * width + c * height).abs(), (b * width + d * height).abs()]
+        })
+    });
+    for (was, is) in areas[0].iter().flatten().zip(areas[1].iter().flatten()) {
+        assert!((was / 2.0 - is).abs() < 0.01, "{areas:?}");
+    }
+
+    // Another angle than a right one has no size of its own.
+    for (i, value) in [NORMAL, NORMAL / 2, 0, (NORMAL / 2).wrapping_neg(), NORMAL].into_iter().enumerate() {
+        put(&mut file, matrix + 4 * i, value);
+    }
+    fail(&TestFile::new(&file), &["--size", "72x"], "unsupported_format", "by another angle");
+}
+
+/// A player that is not told what the colours are guesses it from the size.
+#[test]
+fn the_colours_keep_their_meaning() {
+    let known = ColorInfo {
+        colour_primaries: Some(9),
+        transfer_characteristics: Some(16),
+        matrix_coefficients: Some(9),
+        full_range: true,
+        chroma_location: Some(2),
+    };
+    let nclx = [&b"nclx"[..], &[0, 9, 0, 16, 0, 9, 0x80]].concat();
+    let color_of = |file: &TestFile| decoded(&Movie::open(file.path()).unwrap(), 0)[0].color;
+    let stream = Stream { color: known, ..Default::default() };
+    let input = TestFile::new(&progressive(&[with_box(grey_track(SIZE, 4, stream), b"colr", &nclx)]));
+    let (_, output) = succeed(&input, &["--size", "128x"]);
+    assert!(color_of(&output) == known && has(&output, &[&b"colr"[..], &nclx].concat()));
+
+    // Some guess by the height alone, so small pictures are enough here.
+    let (tall, short) = ((160, 580), (16, 58));
+    for (from, to, stated) in [(tall, "16x58", Some(1)), (short, "160x580", Some(6)), (short, "32x116", None)] {
+        let changed = |matrix_coefficients, boxes: &[u8]| {
+            let color = ColorInfo { matrix_coefficients, ..Default::default() };
+            let mut track = grey_track(from, 1, Stream { color, ..Default::default() });
+            if !boxes.is_empty() {
+                track = with_box(track, b"colr", boxes);
+            }
+            let mut file = progressive(&[track]);
+            let header = inside(&file, b"tkhd") + 76;
+            put(&mut file, header, from.0 << 16);
+            put(&mut file, header + 4, from.1 << 16);
+            color_of(&succeed(&TestFile::new(&file), &["--size", to]).1).matrix_coefficients
+        };
+        // There is no guess if the stream or the file states it.
+        assert_eq!((changed(None, b""), changed(Some(5), b""), changed(None, &nclx)), (stated, Some(5), None), "{to}");
+    }
+}
+
+/// What describes the old pictures does not describe the new ones.
+#[test]
+fn what_no_longer_holds_is_left_out_and_named() {
+    let clap = |width: u32, height: u32| words(&[width, 1, height, 1, 0, 1, 0, 1]);
+    let track = with_box(grey_track(SIZE, 4, Stream::default()), b"btrt", &words(&[1, 2, 3]));
+    let track = with_box(with_box(track, b"clap", &clap(64, 36)), b"clli", &[0, 9, 0, 8]);
+    let mut file = progressive(&[track]);
+    insert(&mut file, &[b"moov", b"trak"], &boxed(b"tapt", &full(b"clef", 0, 0, &words(&[320 << 16, 180 << 16]))));
+    let input = TestFile::new(&file);
+    let left_out = |report: &str| {
+        let list = report.split_once("\"not_carried_over\":").unwrap().1.split_once("\n  ]").unwrap().0;
+        let names = list.split('"').filter(|name| name.starts_with("moov")).map(|path| path.rsplit('/').next().unwrap().to_string());
+        names.collect::<Vec<_>>()
+    };
+    let (report, output) = succeed(&input, &["--size", "128x"]);
+    assert_eq!(left_out(&report), ["btrt", "clap", "tapt"], "{report}");
+    assert!(has(&output, b"clli") && !has(&output, b"clap") && !has(&output, b"tapt"));
+    let (report, output) = succeed(&input, &["--qp", "20"]);
+    assert_eq!(left_out(&report), ["btrt"], "{report}");
+    assert!(has(&output, b"clli") && has(&output, b"clap") && has(&output, b"tapt"));
+
+    let cut_off = with_box(grey_track(SIZE, 4, Stream::default()), b"clap", &clap(60, 36));
+    let input = TestFile::new(&progressive(&[cut_off]));
+    fail(&input, &["--size", "128x"], "unsupported_format", "only a part of the pictures");
+    succeed(&input, &["--qp", "20"]);
+}
+
+#[test]
+fn volume_subtitles_and_size_change_together() {
+    let sound = aac_track(&tone(48_000, |_| -30.0), 0);
+    let input = TestFile::new(&progressive(&[grey_track(SIZE, 30, Stream::default()), sound]));
+    let text = text_file(TWO_LINES);
+    let (report, output) = succeed(&input, &["--gain", "6", "--size", "128x", "--subtitles", text.path()]);
+    assert!(report.contains("\"gain_db\":6.00") && report.contains("\"size\":\"128x72\""), "{report}");
+    let actions = report.split("\"action\":").skip(3).map(|rest| rest.split('"').nth(1).unwrap()).collect::<Vec<_>>();
+    assert_eq!(actions, ["encoded", "encoded", "added"]);
+    check_pictures(&input, &output, (128, 72));
+    assert_eq!(lines(&Movie::open(output.path()).unwrap(), 2).len(), 2);
+}
+
+#[test]
+fn pictures_that_cannot_be_changed_are_refused_before_the_work() {
+    let input = TestFile::new(&progressive(&[grey_track(SIZE, 4, Stream::default())]));
+    fail(&input, &["--size", "65x36"], "invalid_request", "must be even and greater than 0, not 65x36");
+    fail(&input, &["--size", "0x"], "invalid_request", "greater than 0");
+    fail(&input, &["--size", "100000x"], "dimensions_exceeded", "");
+    fail(&input, &["--qp", "52"], "invalid_range", "--qp");
+    fail(&TestFile::new(&progressive(&[sound(4)])), &["--qp", "20"], "no_video_track", "");
+    fail(&TestFile::new(&progressive(&[TestTrack { entries: vec![mp4a(1)], ..video(4) }])), &["--qp", "20"], "unsupported_codec", "");
+
+    // Another size, or other colours, from the fifth picture on.
+    let track = grey_track(SIZE, 8, Stream::default());
+    let changed = |other: TestTrack| {
+        let units = [&track.units[..4], &other.units[4..]].concat();
+        let samples = track.samples.iter().zip(&units).map(|(sample, unit)| Stated { size: unit.len() as u32, ..*sample }).collect();
+        let entries = [&track.entries[..], &other.entries].concat();
+        TestFile::new(&progressive(&[TestTrack { entries, second_from: 4, units, samples, ..track.clone() }]))
+    };
+    fail(&changed(grey_track((32, 18), 8, Stream::default())), &["--qp", "20"], "unsupported_format", "change within the track");
+    let color = ColorInfo { full_range: true, ..Default::default() };
+    fail(&changed(grey_track(SIZE, 8, Stream { color, ..Default::default() })), &["--qp", "20"], "unsupported_format", "change within the track");
+    let shaped = with_box(track.clone(), b"pasp", &words(&[4, 3]));
+    fail(&changed(shaped.clone()), &["--size", "128x"], "unsupported_format", "the shape of the samples changes");
+    fail(&changed(shaped), &["--qp", "20"], "unsupported_format", "changes within the track");
+    // The same twice is no change.
+    let input = changed(track.clone());
+    check_pictures(&input, &succeed(&input, &["--size", "32x"]).1, (32, 18));
+}

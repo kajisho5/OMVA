@@ -52,7 +52,9 @@ JOBS = {
                  [f"ffmpeg -i {{in}} -vn -af {LOUDNORM} -f null -",
                   f"ffmpeg -i {{in}} -map 0 -c:v copy -af {LOUDNORM}:{KNOWN} -ar 48000 -c:a aac -b:a 192k -movflags +faststart {{out}}"]),
                 ("subtitles added to 1 min of 1080p", "movie.mp4", "{in} --output {out} --subtitles {lines}",
-                 ["ffmpeg -i {in} -i {lines} -map 0 -map 1 -c copy -c:s mov_text -movflags +faststart {out}"])],
+                 ["ffmpeg -i {in} -i {lines} -map 0 -map 1 -c copy -c:s mov_text -movflags +faststart {out}"]),
+                ("5 s of 1080p as 720p", "short.mp4", "{in} --output {out} --size 1280x720",
+                 ["ffmpeg -i {in} -map 0 -c copy -c:v libx264 -vf scale=1280:720:flags=lanczos -movflags +faststart {out}"])],
 }
 NOISE = "anoisesrc=color=pink:amplitude=0.3:sample_rate=48000:duration={},aformat=channel_layouts=stereo"
 SECONDS = {"plain.mp3": 300, "pcm.mov": 600, "sound.m4a": 300, "sound.mp3": 300, "sound.wav": 600, "short.wav": 60}
@@ -62,6 +64,9 @@ def make(name, path):
     """Write the material."""
     if name == "movie.mp4":
         media.movie(path, 1800, size=(1920, 1080), painted=[(900, 959, "black")])
+        return
+    if name == "short.mp4":
+        media.movie(path, 150, size=(1920, 1080))
         return
     if name == "one-key.mp4":
         media.movie(path, 600, size=(1920, 1080), keys=600)

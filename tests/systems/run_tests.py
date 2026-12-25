@@ -49,6 +49,9 @@ INPUTS = {
     "marked.mp4": ["-i", "moving.mp4", "-i", "chapters.txt", "-map", "0", "-map_chapters", "1", "-c", "copy"],
     "timecode.mov": ["-i", "moving.mp4", "-timecode", "01:00:00:00", "-c", "copy"],
     "camera.mov": ["-i", "moving.mp4", "-c:v", "prores_ks", "-c:a", "pcm_s16le", "-t", "2"],
+    # Samples that are not square, and pictures that are shown turned.
+    "wide.mov": ["-f", "lavfi", "-i", "testsrc2=size=360x288:rate=25:duration=3,setsar=64/45", *X264],
+    "upright.mp4": ["-display_rotation", "90", "-i", "moving.mp4", "-c", "copy"],
     "large.mp4": ["-f", "lavfi", "-i", "testsrc2=size=1920x1080:rate=30000/1001:duration=1", *X264, "-preset", "medium"],
     "mono.m4a": ["-f", "lavfi", "-i", "anoisesrc=r=48000:c=pink:d=2:seed=5:a=0.4", "-c:a", "aac", "-b:a", "64k"],
     "constant.mp3": ["-f", "lavfi", "-i", SOUND, "-c:a", "libmp3lame", "-b:a", "128k"],
@@ -98,6 +101,11 @@ def commands():
         yield ["convert", name, "--loudness", "-9", "--true-peak", "-2", "--limiter", "30", "--output", "out.mp4"]
         yield ["convert", name, "--subtitles", "lines.srt", "--language", "jpn", "--output", "out.mp4"]
         yield ["convert", name, "--subtitles", "字幕 [1].vtt", "--gain", "-2.5", "--output", "出力.mp4"]
+    for name in [*MOVIES, "moving.mov", "hevc.mp4", "early.mp4", "subtitles.mp4", "wide.mov", "upright.mp4", "mono.m4a", "large.mp4",
+                 "text.mp4"]:
+        yield ["convert", name, "--size", "480x", "--output", "out.mp4"]
+        yield ["convert", name, "--size", "x144", "--qp", "31", "--subtitles", "lines.srt", "--output", "out.mov"]
+        yield ["convert", name, "--qp", "26", "--gain", "-3", "--output", "out.mp4"]
 
 
 def make_inputs():

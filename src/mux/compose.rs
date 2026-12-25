@@ -1,12 +1,13 @@
 //! A movie that consists of the bytes of another one and of new tracks. No
 //! file contains it: it exists only to be read by the writer, which copies
 //! tracks and does nothing else. The rules are those of the convert
-//! specification, §6.
+//! specification, §7.
 
 use super::boxes::{boxed, contents, is_quicktime, Header};
 use crate::input::{Input, Source};
-use crate::movie::{find, name, Movie, Samples, Track};
-use crate::{gapless, unsupported, BoxFull, R};
+use crate::h264::Config;
+use crate::movie::{find, name, u32_at, Movie, Samples, Track};
+use crate::{gapless, parse_boxes_full, unsupported, BoxFull, R};
 
 /// A track whose samples are new. The writer states how long it is.
 pub struct NewTrack {
@@ -14,8 +15,8 @@ pub struct NewTrack {
     /// The only sample entry.
     pub entry: Vec<u8>,
     pub timescale: u32,
-    /// All of them can be decoded alone, and are shown in this order. Their
-    /// positions count from the start of the new data.
+    /// They are shown in this order. Their positions count from the start of the new
+    /// data.
     pub samples: Samples,
     /// Lengths in units of the movie timescale, and media times or -1. Empty if
     /// the movie plays the media from its start to its end.
@@ -41,6 +42,68 @@ pub struct Area {
     pub height: f64,
 }
 
+/// Another size for the pictures of a track, and with them for everything that the
+/// movie shows. What lies on them keeps its place.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Resize {
+    pub track: usize,
+    /// The width and the height of the track in the units of its header, before the
+    /// movie turns it. If its matrix makes it wider than high, that is in here.
+    pub from: (f64, f64),
+    pub to: (u32, u32),
+    /// Whether the movie shows the rows as columns.
+    pub is_turned: bool,
+}
+
+impl Resize {
+    /// How much wider and higher everything becomes, as it is shown.
+    fn factors(&self) -> (f64, f64) {
+        let (width, height) = (self.to.0 as f64 / self.from.0, self.to.1 as f64 / self.from.1);
+        if self.is_turned { (height, width) } else { (width, height) }
+    }
+
+    /// The new place of an area.
+    pub fn area(&self, area: Area) -> Area {
+        let (across, down) = self.factors();
+        Area { x: area.x * across, y: area.y * down, width: area.width * across, height: area.height * down }
+    }
+
+    /// The box `tkhd` of the track `index`, for the new size. `None` if the old one
+    /// remains, because nothing of the track is seen.
+    fn header(&self, movie: &Movie, index: usize) -> R<Option<Vec<u8>>> {
+        let track = &movie.tracks[index];
+        let (Some(b), Some((matrix, width, height))) = (find(&track.trak, b"tkhd"), movie.display(index)) else {
+            return Ok(None);
+        };
+        let is_own = index == self.track;
+        if !is_own && (width <= 0.0 || height <= 0.0) {
+            return Ok(None);
+        }
+        let [a, b_, u, c, d, v, x, y, w] = matrix;
+        let (across, down) = self.factors();
+        let mut placed = [a * across, b_ * down, c * across, d * down, x * across, y * down];
+        let mut size = (width, height);
+        if is_own {
+            // It is larger or smaller itself, so its matrix does not have to be. And it
+            // has its shape itself, so the matrix must not change that.
+            let (wide, high) = scales(&matrix);
+            let same = if wide > 0.0 && high > 0.0 { high / wide } else { 1.0 };
+            placed = [a * same, b_ * same, c, d, placed[4], placed[5]];
+            size = (self.to.0 as f64, self.to.1 as f64);
+        }
+        if (u, v, w) != (0.0, 0.0, 1.0) {
+            return Err(unsupported("unsupported_format", "the matrix of a track does more than to move, turn and scale it"));
+        }
+        let mut header = movie.moov[b.hdr_start..b.end].to_vec();
+        // These fields are the last ones.
+        let fields = [&matrix_fields(own_matrix(movie, placed)?)[..], &fixed(size.0), &fixed(size.1)].concat();
+        if let Some(at) = header.len().checked_sub(fields.len()) {
+            header[at..].copy_from_slice(&fields);
+        }
+        Ok(Some(header))
+    }
+}
+
 pub struct Composed {
     pub movie: Movie,
     /// Paths of the boxes of the other movie that say something about a track
@@ -59,7 +122,7 @@ pub fn is_plain(movie: &Movie) -> R<bool> {
 
 /// The movie `movie`, which `is_plain`, with the new tracks. `data` contains
 /// their samples.
-pub fn compose(movie: &Movie, data: Input, tracks: &[NewTrack]) -> R<Composed> {
+pub fn compose(movie: &Movie, data: Input, tracks: &[NewTrack], resize: Option<&Resize>) -> R<Composed> {
     let end = movie.boxes.last().map_or(0, |b| b.end);
     // The size of `mdat` has 64 bits.
     let origin = end + 16;
@@ -100,9 +163,15 @@ pub fn compose(movie: &Movie, data: Input, tracks: &[NewTrack]) -> R<Composed> {
                 content.extend(header);
             }
             b"trak" => {
-                match place(number) {
-                    Some(new) => content.extend(replaced(&d, &movie.tracks[number], new, origin)?),
-                    None => content.extend(&d[child.hdr_start..child.end]),
+                let header = resize.map(|resize| resize.header(movie, number)).transpose()?.flatten();
+                let is_resized = resize.is_some_and(|resize| resize.track == number);
+                let (track, new) = (&movie.tracks[number], place(number));
+                match (&new, &header) {
+                    (None, None) => content.extend(&d[child.hdr_start..child.end]),
+                    _ => {
+                        let changes = Changes { new, header, is_resized, origin };
+                        content.extend(changes.apply(&d, track, &mut left_out, number)?);
+                    }
                 }
                 number += 1;
             }
@@ -127,6 +196,10 @@ pub fn compose(movie: &Movie, data: Input, tracks: &[NewTrack]) -> R<Composed> {
 /// What states something about the sound of a track that is replaced: the
 /// positions and paths of the boxes.
 fn outdated(movie: &Movie, is_replaced: impl Fn(usize) -> bool) -> Vec<(usize, String)> {
+    let is_replaced = |index: usize| movie.tracks[index].kind == "audio" && is_replaced(index);
+    if !(0..movie.tracks.len()).any(is_replaced) {
+        return Vec::new();
+    }
     let d = &movie.moov;
     let mut found = Vec::new();
     let inside = |b: &BoxFull| contents(d, b).unwrap_or_default();
@@ -194,6 +267,7 @@ fn stbl(new: &NewTrack, origin: u64) -> R<Vec<u8>> {
     let words = |values: &[u32]| values.iter().flat_map(|value| value.to_be_bytes()).collect::<Vec<u8>>();
     let durations = samples.durations().runs();
     let rows: Vec<u32> = durations.iter().flat_map(|&(count, duration)| [count, duration]).collect();
+    let syncs: Vec<u32> = (1..).zip(samples.iter()).filter(|(_, sample)| sample.sync).map(|(number, _)| number).collect();
     let chunks = samples.chunks();
     let ends = chunks.iter().skip(1).map(|chunk| chunk.first).chain([samples.count()]);
     let counts = chunks.iter().zip(ends).enumerate();
@@ -203,6 +277,11 @@ fn stbl(new: &NewTrack, origin: u64) -> R<Vec<u8>> {
     let content = [
         full(b"stsd", &[&words(&[1]), &new.entry[..]].concat())?,
         full(b"stts", &[words(&[durations.len() as u32]), words(&rows)].concat())?,
+        match syncs.len() == samples.count() {
+            // Without this box, decoding can begin with every sample.
+            true => Vec::new(),
+            false => full(b"stss", &[words(&[syncs.len() as u32]), words(&syncs)].concat())?,
+        },
         full(b"stsc", &[words(&[chunks.len() as u32]), words(&runs)].concat())?,
         full(b"stsz", &[words(&[0, sizes.len() as u32]), words(&sizes)].concat())?,
         full(b"co64", &[words(&[chunks.len() as u32]), positions].concat())?,
@@ -211,32 +290,68 @@ fn stbl(new: &NewTrack, origin: u64) -> R<Vec<u8>> {
     boxed(b"stbl", &content.concat())
 }
 
-/// The box `trak` of the track `track`, whose movie has the `moov` box `d`,
-/// with the samples of `new`.
-fn replaced(d: &[u8], track: &Track, new: &NewTrack, origin: u64) -> R<Vec<u8>> {
-    let copy = |b: &BoxFull| d[b.hdr_start..b.end].to_vec();
-    let mut minf = Vec::new();
-    for b in &track.minf {
-        minf.extend(if &b.typ == b"stbl" { stbl(new, origin)? } else { copy(b) });
-    }
-    let mut mdia = Vec::new();
-    for b in &track.mdia {
-        mdia.extend(match &b.typ {
-            b"mdhd" => boxed(b"mdhd", &Header { middle: &new.timescale.to_be_bytes(), ..Header::read(d, b)? }.write())?,
-            b"minf" => boxed(b"minf", &minf)?,
-            _ => copy(b),
-        });
-    }
-    let mut trak = Vec::new();
-    for b in &track.trak {
-        match &b.typ {
-            b"tkhd" => trak.extend([copy(b), edts(new)?].concat()),
-            b"edts" => {}
-            b"mdia" => trak.extend(boxed(b"mdia", &mdia)?),
-            _ => trak.extend(copy(b)),
+/// What is new in a track that the movie has already.
+struct Changes<'a> {
+    /// Other samples.
+    new: Option<&'a NewTrack>,
+    /// Another box `tkhd`.
+    header: Option<Vec<u8>>,
+    /// Whether its pictures have another size.
+    is_resized: bool,
+    /// Where the data of new samples begins.
+    origin: u64,
+}
+
+impl Changes<'_> {
+    /// The box `trak` of the track `track`, the one with the number `index`, whose
+    /// movie has the `moov` box `d`.
+    fn apply(&self, d: &[u8], track: &Track, left_out: &mut Vec<String>, index: usize) -> R<Vec<u8>> {
+        let copy = |b: &BoxFull| d[b.hdr_start..b.end].to_vec();
+        let mut trak = Vec::new();
+        for b in &track.trak {
+            match (&b.typ, self.new) {
+                (b"tkhd", new) => {
+                    trak.extend(self.header.clone().unwrap_or_else(|| copy(b)));
+                    trak.extend(new.map(edts).transpose()?.unwrap_or_default());
+                }
+                (b"edts", Some(_)) => {}
+                (b"mdia", Some(new)) => trak.extend(self.media(d, track, new)?),
+                // The sizes with which QuickTime can show the track.
+                (b"tapt", _) if self.is_resized => left_out.push(format!("moov/trak[{index}]/tapt")),
+                _ => trak.extend(copy(b)),
+            }
         }
+        boxed(b"trak", &trak)
     }
-    boxed(b"trak", &trak)
+
+    /// The box `mdia` with other samples.
+    fn media(&self, d: &[u8], track: &Track, new: &NewTrack) -> R<Vec<u8>> {
+        let copy = |b: &BoxFull| d[b.hdr_start..b.end].to_vec();
+        let mut minf = Vec::new();
+        for b in &track.minf {
+            minf.extend(if &b.typ == b"stbl" { stbl(new, self.origin)? } else { copy(b) });
+        }
+        let mut mdia = Vec::new();
+        for b in &track.mdia {
+            mdia.extend(match &b.typ {
+                b"mdhd" => boxed(b"mdhd", &Header { middle: &new.timescale.to_be_bytes(), ..Header::read(d, b)? }.write())?,
+                b"minf" => boxed(b"minf", &minf)?,
+                _ => copy(b),
+            });
+        }
+        boxed(b"mdia", &mdia)
+    }
+}
+
+fn fixed(value: f64) -> [u8; 4] {
+    ((value * 65536.0).round() as i32).to_be_bytes()
+}
+
+/// The fields of a matrix whose third column is that of all matrices which only
+/// move, turn and scale.
+fn matrix_fields([a, b, c, d, x, y]: [f64; 6]) -> Vec<u8> {
+    let [a, b, c, d, x, y] = [a, b, c, d, x, y].map(fixed);
+    [a, b, [0; 4], c, d, [0; 4], x, y, (1i32 << 30).to_be_bytes()].concat()
 }
 
 /// The fields of `tkhd` behind the duration, up to the matrix: 8 reserved
@@ -251,17 +366,20 @@ fn is_subtitle(track: &&Track) -> bool {
     matches!(&track.handler, b"sbtl" | b"subt" | b"clcp")
 }
 
-/// The matrix of a track that lies in the area, without its third column. That of
-/// the movie applies to it as well, so this one has to undo it.
-fn placement(movie: &Movie, area: Area) -> R<[f64; 6]> {
+/// The matrix that a track needs to be placed with the matrix `placed`, both without
+/// their third columns. That of the movie applies to it as well, so this one has to
+/// undo it.
+fn own_matrix(movie: &Movie, placed: [f64; 6]) -> R<[f64; 6]> {
     let [a, b, _, c, d, _, x, y, _] = movie.matrix().unwrap_or([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
     let determinant = a * d - b * c;
     let [p, q, r, s] = [d, -b, -c, a].map(|value| value / determinant);
-    let (left, top) = (area.x - x, area.y - y);
-    let matrix = [p, q, r, s, left * p + top * r, left * q + top * s];
+    let [e, f, g, h, left, top] = placed;
+    let undone = |across: f64, down: f64| [across * p + down * r, across * q + down * s];
+    let ([a, b], [c, d], [x, y]) = (undone(e, f), undone(g, h), undone(left - x, top - y));
+    let matrix = [a, b, c, d, x, y];
     match matrix.iter().all(|value| value.abs() < 32768.0) {
         true => Ok(matrix),
-        false => Err(unsupported("unsupported_format", "the matrix of the movie leaves no place for subtitles")),
+        false => Err(unsupported("unsupported_format", "the matrix of the movie leaves no place for a track")),
     }
 }
 
@@ -283,10 +401,8 @@ fn subtitle_track(
     // A lower layer lies in front.
     let layer = movie.tracks.iter().filter(|track| track.kind == "video").map(|track| states(track).1).min();
     let placed = [layer.unwrap_or(0).saturating_sub(1), group.or_else(unused).unwrap_or(0), 0, 0].map(i16::to_be_bytes).concat();
-    let fixed = |value: f64| ((value * 65536.0).round() as i32).to_be_bytes();
-    let [a, b, c, d, x, y] = placement(movie, area)?.map(fixed);
-    let matrix = [a, b, [0; 4], c, d, [0; 4], x, y, (1i32 << 30).to_be_bytes()];
-    let rest = [&[0; 8][..], &placed, &matrix.concat(), &fixed(area.width), &fixed(area.height)].concat();
+    let matrix = matrix_fields(own_matrix(movie, [1.0, 0.0, 0.0, 1.0, area.x, area.y])?);
+    let rest = [&[0; 8][..], &placed, &matrix, &fixed(area.width), &fixed(area.height)].concat();
     let middle = [id.to_be_bytes(), [0; 4]].concat();
     // Enabled, and part of the movie.
     let flags = if is_enabled { 3 } else { 2 };
@@ -319,9 +435,20 @@ pub fn is_enabled(movie: &Movie, track: usize) -> bool {
     layer_and_group(movie, &movie.tracks[track]).is_some_and(|fields| fields.0 & 1 == 1)
 }
 
-/// Where the movie shows the picture of the track `track`. `None` if its header
-/// does not state a size.
+/// How much larger a matrix without another angle than a right one shows the width and
+/// the height of a track.
+pub fn scales([a, b, _, c, d, ..]: &[f64; 9]) -> (f64, f64) {
+    (a.abs() + b.abs(), c.abs() + d.abs())
+}
+
+/// Where the movie shows the picture of the track `track`. `None` if it is smaller than
+/// one unit, or if its header does not state a size.
 pub fn picture_area(movie: &Movie, track: usize) -> Option<Area> {
+    area_of(movie, track).filter(|area| area.width >= 1.0 && area.height >= 1.0)
+}
+
+/// The same for a picture of any size.
+pub fn area_of(movie: &Movie, track: usize) -> Option<Area> {
     let ([a, b, _, c, d, _, x, y, _], width, height) = movie.display(track)?;
     let corners = [(0.0, 0.0), (width, 0.0), (0.0, height), (width, height)].map(|(p, q)| (a * p + c * q + x, b * p + d * q + y));
     let range = |of: fn(&(f64, f64)) -> f64| {
@@ -330,7 +457,95 @@ pub fn picture_area(movie: &Movie, track: usize) -> Option<Area> {
     };
     let ((left, right), (top, bottom)) = (range(|corner| corner.0), range(|corner| corner.1));
     let area = Area { x: left, y: top, width: right - left, height: bottom - top };
-    (area.width >= 1.0 && area.height >= 1.0).then_some(area)
+    (area.width > 0.0 && area.height > 0.0).then_some(area)
+}
+
+/// Whether two areas are the same as far as the numbers of a header can state it.
+pub fn is_same_area(a: Area, b: Area) -> bool {
+    let near = |a: f64, b: f64| (a - b).abs() < 0.5;
+    near(a.x, b.x) && near(a.y, b.y) && near(a.width, b.width) && near(a.height, b.height)
+}
+
+// ===================== H.264 =====================
+
+/// The boxes of a sample entry of video.
+fn boxes_of(movie: &Movie, track: usize, entry: usize) -> R<Vec<([u8; 4], &[u8])>> {
+    let content = &movie.moov[movie.tracks[track].entries[entry].1.clone()];
+    // The fields of the entry end there.
+    let boxes = if content.len() > 86 { parse_boxes_full(content, 86, content.len())? } else { Vec::new() };
+    Ok(boxes.iter().map(|b| (b.typ, &content[b.hdr_start..b.end])).collect())
+}
+
+/// Whether a sample entry of video states what its colours are.
+pub fn states_colors(movie: &Movie, track: usize, entry: usize) -> R<bool> {
+    Ok(boxes_of(movie, track, entry)?.iter().any(|b| &b.0 == b"colr"))
+}
+
+/// Whether a sample entry says that only a part of pictures of this size is to be
+/// shown.
+pub fn is_cut_off(movie: &Movie, track: usize, entry: usize, size: (u32, u32)) -> R<bool> {
+    let boxes = boxes_of(movie, track, entry)?;
+    let Some(b) = boxes.iter().find(|b| &b.0 == b"clap") else { return Ok(false) };
+    // The width, the height and two distances, all as fractions.
+    let field = |at: usize| u32_at(b.1, 8 + 4 * at).unwrap_or(0) as u64;
+    Ok(field(0) != size.0 as u64 * field(1) || field(2) != size.1 as u64 * field(3) || field(4) != 0 || field(6) != 0)
+}
+
+/// The sample entry `avc1` for pictures that replace those of the track `track`, and
+/// the paths of the boxes of the old one that it does not have. `entries` are the
+/// numbers of the old sample entries in use, which have to agree.
+pub fn avc_entry(
+    movie: &Movie,
+    track: usize,
+    entries: &[usize],
+    config: &Config,
+    size: (u32, u32),
+    is_resized: bool,
+) -> R<(Vec<u8>, Vec<String>)> {
+    // What the samples mean, and how pictures of this size are shown.
+    let is_kept = |typ: &[u8; 4]| match typ {
+        b"colr" | b"mdcv" | b"clli" | b"amve" | b"gama" | b"st3d" | b"sv3d" => true,
+        b"pasp" | b"clap" => !is_resized,
+        _ => false,
+    };
+    let mut described: Option<Vec<u8>> = None;
+    let mut left_out = Vec::new();
+    for &entry in entries {
+        let boxes = boxes_of(movie, track, entry)?;
+        let kept = boxes.iter().filter(|b| is_kept(&b.0)).flat_map(|b| b.1).copied().collect();
+        if described.get_or_insert_with(|| Vec::clone(&kept)) != &kept {
+            let message = "the meaning or the shape of the samples changes within the track";
+            return Err(unsupported("unsupported_format", message));
+        }
+        for (typ, _) in boxes.iter().filter(|b| !is_kept(&b.0) && &b.0 != b"avcC") {
+            let path = format!("moov/trak[{track}]/mdia/minf/stbl/stsd/avc1/{}", String::from_utf8_lossy(typ));
+            if !left_out.contains(&path) {
+                left_out.push(path);
+            }
+        }
+    }
+
+    let sets = |sets: &[Vec<u8>]| -> R<Vec<u8>> {
+        let with_length = |set: &Vec<u8>| Some([&u16::try_from(set.len()).ok()?.to_be_bytes(), &set[..]].concat());
+        let all = sets.iter().map(with_length).collect::<Option<Vec<_>>>();
+        all.map(|all| all.concat()).ok_or_else(|| unsupported("unsupported_format", "a parameter set is too long"))
+    };
+    // The profile, its constraints and the level stand in front of the first set.
+    let front = config.sps.first().and_then(|set| set.get(1..4)).unwrap_or(&[0; 3]);
+    let counts = (0xFC | (config.nal_length_size as u8 - 1), 0xE0 | config.sps.len() as u8, config.pps.len() as u8);
+    let avcc = [&[1][..], front, &[counts.0, counts.1], &sets(&config.sps)?, &[counts.2], &sets(&config.pps)?].concat();
+
+    let [width, height] = [size.0, size.1].map(|size| (size as u16).to_be_bytes());
+    let mut entry = vec![0, 0, 0, 0, 0, 0, 0, 1];
+    entry.extend([0; 16]);
+    entry.extend([width, height].concat());
+    // 72 samples per inch, which means nothing, and one picture in each sample.
+    entry.extend([0, 72, 0, 0, 0, 72, 0, 0, 0, 0, 0, 0, 0, 1]);
+    // No name of an encoder, 24 bits per sample, and no table of colours.
+    entry.extend([&[0; 32][..], &[0, 24, 0xFF, 0xFF]].concat());
+    entry.extend(boxed(b"avcC", &avcc)?);
+    entry.extend(described.unwrap_or_default());
+    Ok((boxed(b"avc1", &entry)?, left_out))
 }
 
 // ===================== AAC =====================

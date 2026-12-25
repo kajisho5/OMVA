@@ -86,12 +86,15 @@ pub struct Plane {
     pub stride: u32,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ColorInfo {
     pub colour_primaries: Option<u8>,
     pub transfer_characteristics: Option<u8>,
     pub matrix_coefficients: Option<u8>,
     pub full_range: bool,
+    /// Where the samples of colour lie: `chroma_sample_loc_type` of frames. `None` if
+    /// the stream does not state it, which means 0.
+    pub chroma_location: Option<u8>,
 }
 
 pub struct DecodedFrame {
@@ -102,6 +105,8 @@ pub struct DecodedFrame {
     pub height: u32,
     pub planes: [Plane; 3],
     pub color: ColorInfo,
+    /// The width and the height of a sample, if the stream states them.
+    pub sample_aspect: Option<(u16, u16)>,
 }
 
 pub struct Capabilities {
@@ -406,14 +411,34 @@ pub struct Sps {
     pub full_range: bool,
     pub chroma_loc_top: Option<u32>,
     pub chroma_loc_bottom: Option<u32>,
+    pub sample_aspect: Option<(u16, u16)>,
 }
 
+/// Table E-1, by `aspect_ratio_idc`.
+const SAMPLE_ASPECTS: [(u16, u16); 17] = [
+    (0, 0), (1, 1), (12, 11), (10, 11), (16, 11), (40, 33), (24, 11), (20, 11), (32, 11), (80, 33), (18, 11), (15, 11),
+    (64, 33), (160, 99), (4, 3), (3, 2), (2, 1),
+];
+
 impl Sps {
+    /// What the samples mean.
+    pub fn color(&self) -> ColorInfo {
+        ColorInfo {
+            colour_primaries: self.colour_primaries,
+            transfer_characteristics: self.transfer_characteristics,
+            matrix_coefficients: self.matrix_coefficients,
+            full_range: self.full_range,
+            chroma_location: self.chroma_loc_top.and_then(|place| u8::try_from(place).ok()),
+        }
+    }
+
+    /// The greatest number for a size that is greater. No backend supports it.
     pub fn frame_width(&self) -> u32 {
-        (self.pic_width_in_mbs_minus1 + 1) * 16
+        self.pic_width_in_mbs_minus1.saturating_add(1).saturating_mul(16)
     }
     pub fn frame_height(&self) -> u32 {
-        (2 - self.frame_mbs_only_flag as u32) * (self.pic_height_in_map_units_minus1 + 1) * 16
+        let units = self.pic_height_in_map_units_minus1.saturating_add(1);
+        units.saturating_mul(16 * (2 - self.frame_mbs_only_flag as u32))
     }
     pub fn display_size(&self) -> (u32, u32) {
         let w = self.frame_width();
@@ -427,9 +452,8 @@ impl Sps {
         } else {
             (1, 1)
         };
-        let cw = w.saturating_sub((self.crop_left + self.crop_right) * sub_w);
-        let ch = h.saturating_sub((self.crop_top + self.crop_bottom) * sub_h);
-        (cw, ch)
+        let left = |size: u32, a: u32, b: u32, sub: u32| size.saturating_sub(a.saturating_add(b).saturating_mul(sub));
+        (left(w, self.crop_left, self.crop_right, sub_w), left(h, self.crop_top, self.crop_bottom, sub_h))
     }
 }
 
@@ -582,6 +606,7 @@ fn parse_sps(data: &[u8]) -> R<Sps> {
     let mut full_range = false;
     let mut chroma_loc_top = None;
     let mut chroma_loc_bottom = None;
+    let mut sample_aspect = (0, 0);
 
     let vui_present = br.bit()? == 1;
     if vui_present {
@@ -589,8 +614,9 @@ fn parse_sps(data: &[u8]) -> R<Sps> {
         if aspect_ratio_info_present {
             let aspect_ratio_idc = br.bits(8)?;
             if aspect_ratio_idc == 255 {
-                let _sar_width = br.bits(16)?;
-                let _sar_height = br.bits(16)?;
+                sample_aspect = (br.bits(16)? as u16, br.bits(16)? as u16);
+            } else {
+                sample_aspect = SAMPLE_ASPECTS.get(aspect_ratio_idc as usize).copied().unwrap_or((0, 0));
             }
         }
         let overscan_info_present = br.bit()? == 1;
@@ -643,7 +669,7 @@ fn parse_sps(data: &[u8]) -> R<Sps> {
         }
     }
 
-    Ok(Sps {
+    let sps = Sps {
         id,
         profile_idc,
         level_idc,
@@ -683,7 +709,14 @@ fn parse_sps(data: &[u8]) -> R<Sps> {
         full_range,
         chroma_loc_top,
         chroma_loc_bottom,
-    })
+        // A 0 in either field means that the shape is not known.
+        sample_aspect: Some(sample_aspect).filter(|shape| shape.0 > 0 && shape.1 > 0),
+    };
+    let (width, height) = sps.display_size();
+    if width == 0 || height == 0 {
+        return Err(invalid_bitstream("the cropping leaves nothing of the pictures"));
+    }
+    Ok(sps)
 }
 
 fn parse_hrd_parameters(br: &mut BitReader) -> R<()> {
@@ -1742,7 +1775,9 @@ pub fn decode_with_workers(
     check_request(codec, config, access_units.is_empty(), timescale, deadline_ms)?;
     let mut sequence = Sequence::new(codec, config, false, timescale, deadline_ms)?;
     let mut frames = Vec::with_capacity(access_units.len());
-    sequence.side_by_side(workers, access_units.iter().map(Ok).peekable(), |picture, _| picture.into_frame(), |frame| frames.push(frame))?;
+    let helpers = Helpers::new(workers.saturating_sub(1));
+    let units = access_units.iter().map(Ok).peekable();
+    sequence.side_by_side(&helpers, units, |picture, _| picture.into_frame(), |frame| Ok(frames.push(frame)))?;
     frames.sort_by_key(|frame| (frame.pts, frame.source_index));
     Ok((sequence.caps.backend_id.to_string(), frames))
 }
@@ -1773,9 +1808,51 @@ pub fn decode_last_with_workers(
     check_request(codec, config, access_units.peek().is_none(), timescale, deadline_ms)?;
     let mut sequence = Sequence::new(codec, config, false, timescale, deadline_ms)?;
     let mut last = None;
-    sequence.side_by_side(workers, access_units, |picture, is_last| Ok(is_last.then_some(picture)), |picture| last = picture)?;
+    let helpers = Helpers::new(workers.saturating_sub(1));
+    sequence.side_by_side(&helpers, access_units, |picture, is_last| Ok(is_last.then_some(picture)), |picture| Ok(last = picture))?;
     let last = last.ok_or_else(|| backend_failure("the request has no last access unit"))?;
     Ok((sequence.caps.backend_id.to_string(), last.into_frame()?))
+}
+
+/// The sequential form of a request on several threads: this one and those that are
+/// free among `helpers`. Any of them hands a frame to `finish`, and this one hands
+/// the results to `sink`, in decoding order. Only a few frames exist at any time.
+/// The first error ends the request.
+pub(crate) fn decode_each<T: Send>(
+    config: &Config,
+    access_units: impl Iterator<Item = R<AccessUnitIn>>,
+    timescale: u32,
+    helpers: &Helpers,
+    finish: impl Fn(DecodedFrame) -> R<T> + Sync,
+    sink: impl FnMut(T) -> R<()>,
+) -> R<()> {
+    let mut access_units = access_units.peekable();
+    check_request("h264", config, access_units.peek().is_none(), timescale, None)?;
+    let mut sequence = Sequence::new("h264", config, false, timescale, None)?;
+    sequence.side_by_side(helpers, access_units, |picture, _| finish(picture.into_frame()?), sink)
+}
+
+/// What the parameter sets of a stream state about its pictures.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Stated {
+    pub width: u32,
+    pub height: u32,
+    pub color: ColorInfo,
+    /// The width and the height of a sample.
+    pub sample_aspect: Option<(u16, u16)>,
+}
+
+/// `None` if the sequence parameter sets do not agree. The capabilities of the
+/// backend have to include every one of them.
+pub fn stated(config: &Config) -> R<Option<Stated>> {
+    let mut stated = Vec::new();
+    for set in &config.sps {
+        let sps = parse_sps(&rbsp_of_nal(set)?)?;
+        check_capabilities(&requirements_of(&sps), &capabilities())?;
+        let (width, height) = sps.display_size();
+        stated.push(Stated { width, height, color: sps.color(), sample_aspect: sps.sample_aspect });
+    }
+    Ok(stated.first().copied().filter(|first| stated.iter().all(|other| other == first)))
 }
 
 /// The sequential form of a request (backend contract §6.3): the frames one
@@ -1904,24 +1981,24 @@ impl<'a> Sequence<'a> {
         Ok(Sequence { config, deadline_ms, start, caps, sps_map, pps_map, refstate, only_luma, pool: None, next: 0 })
     }
 
-    /// Decodes access units on up to `workers` threads. `sink` gets what `finish`
-    /// makes of their pictures, in decoding order. `finish` also learns whether a
-    /// picture is the last one. The pictures and the error do not depend on the
-    /// number of threads (backend contract §8).
+    /// Decodes access units on this thread and on those that are free among
+    /// `helpers`. `sink` gets what `finish` makes of their pictures, in decoding
+    /// order and on this thread. `finish` also learns whether a picture is the last
+    /// one. The pictures and the error do not depend on the number of threads
+    /// (backend contract §8).
     ///
     /// This thread reads the headers in decoding order. They alone decide which
     /// pictures the later ones refer to. The macroblocks are decoded side by
     /// side: what a picture needs of another one, it waits for.
     fn side_by_side<A: Borrow<AccessUnitIn>, T: Send>(
         &mut self,
-        workers: usize,
+        helpers: &Helpers,
         mut access_units: Peekable<impl Iterator<Item = R<A>>>,
         finish: impl Fn(Decoded, bool) -> R<T> + Sync,
-        mut sink: impl FnMut(T),
+        mut sink: impl FnMut(T) -> R<()>,
     ) -> R<()> {
         let job = |(task, is_last): (Task, bool)| finish(task.run()?, is_last);
-        let helpers = Helpers::new(workers.saturating_sub(1));
-        parallel::in_order(&helpers, job, |result| result.map(&mut sink), |push, is_shared| {
+        parallel::in_order(helpers, job, |result| result.and_then(&mut sink), |push, is_shared| {
             while let Some(access_unit) = access_units.next() {
                 // No picture refers to the last one.
                 let is_last = access_units.peek().is_none();
@@ -2240,14 +2317,10 @@ impl Task {
             Some(publisher) => publisher.finish(pic),
             None => dpb::Samples::Own(pic),
         };
-        let color = ColorInfo {
-            colour_primaries: sps.colour_primaries,
-            transfer_characteristics: sps.transfer_characteristics,
-            matrix_coefficients: sps.matrix_coefficients,
-            full_range: sps.full_range,
-        };
+        let color = sps.color();
         let planes = [(); 3].map(|_| Plane { data: Vec::new(), stride: 0 });
-        let frame = DecodedFrame { source_index, pts, random_access, width, height, planes, color };
+        let sample_aspect = sps.sample_aspect;
+        let frame = DecodedFrame { source_index, pts, random_access, width, height, planes, color, sample_aspect };
         Ok(Decoded { frame, crop, samples })
     }
 }
@@ -2558,6 +2631,12 @@ mod tests {
 
     /// The same with several macroblocks one above the other.
     fn narrow_sps(height_mbs: u32) -> Vec<u8> {
+        sized_sps(1, height_mbs, None)
+    }
+
+    /// The same with several macroblocks in both directions, and with cropping at the
+    /// left, the right, the top and the bottom.
+    fn sized_sps(width_mbs: u32, height_mbs: u32, cropping: Option<[u32; 4]>) -> Vec<u8> {
         let mut b = Bits::new();
         b.put(66, 8); // profile_idc
         b.put(0b1100_0000, 8); // constraint_set0_flag, constraint_set1_flag
@@ -2567,11 +2646,12 @@ mod tests {
         b.ue(2); // pic_order_cnt_type
         b.ue(1); // max_num_ref_frames
         b.put(0, 1); // gaps_in_frame_num_value_allowed_flag
-        b.ue(0); // pic_width_in_mbs_minus1
+        b.ue(width_mbs - 1); // pic_width_in_mbs_minus1
         b.ue(height_mbs - 1); // pic_height_in_map_units_minus1
         b.put(1, 1); // frame_mbs_only_flag
         b.put(1, 1); // direct_8x8_inference_flag
-        b.put(0, 1); // frame_cropping_flag
+        b.put(cropping.is_some() as u32, 1); // frame_cropping_flag
+        cropping.iter().flatten().for_each(|&distance| b.ue(distance));
         b.put(0, 1); // vui_parameters_present_flag
         b.trailing();
         nal(0x67, &b.bytes)
@@ -2704,6 +2784,25 @@ mod tests {
             data.extend_from_slice(slice);
         }
         AccessUnitIn { data, pts, dts: pts }
+    }
+
+    /// Whatever the numbers in a parameter set, the answer is a size or an error.
+    #[test]
+    fn no_size_is_too_large_and_no_cropping_too_wide_to_be_refused() {
+        let request = |width, height, cropping| {
+            let config = Config { sps: vec![sized_sps(width, height, cropping)], pps: vec![tiny_pps()], nal_length_size: 4 };
+            let decoded = decode("h264", &config, &[idr_access_unit(0)], 25, None).map(|_| ());
+            let stated = stated(&config).map(|_| ());
+            [decoded, stated].map(|result| result.err().map(|error| error.code.to_string()))
+        };
+        assert_eq!(request(1, 1, Some([1, 2, 3, 4])), [None, None]);
+        for (width, height) in [(513, 1), (1, 513), (1 << 28, 1), (1, 1 << 28), (u32::MAX - 1, u32::MAX - 1)] {
+            assert_eq!(request(width, height, None), [(); 2].map(|_| Some("dimensions_exceeded".into())), "{width}x{height}");
+        }
+        let far = u32::MAX - 1;
+        for cropping in [[4, 4, 0, 0], [0, 0, 0, 8], [far, 0, 0, 0], [far, far, 0, 0], [0, 0, far, 1], [1 << 31, 1 << 31, 0, 0]] {
+            assert_eq!(request(1, 1, Some(cropping)), [(); 2].map(|_| Some("invalid_bitstream".into())), "{cropping:?}");
+        }
     }
 
     /// CAVLC codes an 8x8 block as four blocks of 16 levels. A P macroblock with

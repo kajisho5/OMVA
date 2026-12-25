@@ -102,6 +102,28 @@ def number_of(path):
     return sum((before[(digit * block + block // 2) * channels] > 127) << digit for digit in range(DIGITS))
 
 
+def numbers(path, size):
+    """The numbers of all pictures of a movie of this size, as ffmpeg decodes them."""
+    width, height = size
+    block = 2 * (width // DIGITS // 2)
+    pictures = ffmpeg("-i", path, "-map", "0:v:0", "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "gray", "pipe:1")
+    row = block // 2 * width + block // 2
+    return [sum((pictures[at + row + digit * block] > 127) << digit for digit in range(DIGITS))
+            for at in range(0, len(pictures), width * height)]
+
+
+def damaged(source, path, number):
+    """Change bytes in the middle of a picture."""
+    data = bytearray(read(source))
+    boxes = Boxes(data)
+    trak = next(t for t in boxes.all(boxes.one(boxes.top, b"moov"), b"trak") if boxes.kind(t) == b"vide")
+    stbl = boxes.one(boxes.one(boxes.one(trak, b"mdia"), b"minf"), b"stbl")
+    _, _, _, at, size = in_tables(boxes, stbl)[number]
+    for i in range(at + size // 2, at + size // 2 + 8):
+        data[i] ^= 0x55
+    return write(path, data)
+
+
 def wave(path, *channels, rate=RATE):
     """A WAV file with 16 bits. Each channel is a list of numbers from -1 to 1."""
     values, steps = array.array("h", bytes(2 * len(channels) * len(channels[0]))), {}

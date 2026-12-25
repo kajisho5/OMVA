@@ -1,5 +1,5 @@
 //! Subtitle files: SubRip and WebVTT, and the samples of a track that shows
-//! what they state. The rules are those of the convert specification, §5.
+//! what they state. The rules are those of the convert specification, §6.
 
 use crate::{corrupt, unsupported, PErr, R};
 use std::ops::Range;

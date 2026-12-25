@@ -377,6 +377,33 @@ def other_tracks(folder):
         check(f"subtitles added to {source}", read == lines and offered in (["ja"], ["jpn"]), f"{read}, offered: {offered}")
 
 
+def sizes(folder):
+    """Pictures that convert makes in another size: Apple's decoder has to give the same samples as OMVA's, and
+    Apple's players have to show them in the shape of the input, at the same times."""
+    for source, size, stored, shown in (
+        ("moving.mp4", "640x360", (640, 360), (640, 360)), ("moving.mov", "214x120", (214, 120), (214, 120)),
+        ("early.mp4", "x96", (170, 96), (170, 96)), ("subtitles.mp4", "480x", (480, 270), (480, 270)),
+        ("wide.mov", "x288", (512, 288), (512, 288)), ("upright.mp4", "270x", (480, 270), (270, 480)),
+        ("large.mp4", "1280x720", (1280, 720), (1280, 720)),
+    ):
+        path, made = os.path.join(folder, source), f"sized{source[-4:]}"
+        report = json.loads(run(f"{PROGRAMS}/convert", path, "--size", size, "--output", made, "--overwrite"))
+        before, after = (Pictures(file, []) for file in (path, made))
+        times = [[time for time, _ in pictures.read] for pictures in (before, after)]
+        is_same = len(times[0]) == len(times[1]) and all(abs(a - b) < 0.001 for a, b in zip(*times))
+        check(f"{source} in the size {size}: times", after.is_playable and is_same,
+              f"playable: {after.is_playable}, {len(times[0])} pictures became {len(times[1])}: {times}")
+
+        facts = {file: dict(line.split(" ", 1) for line in run(PLANES, file).splitlines()) for file in (path, made)}
+        # What Apple's players do with a header that only repeats the stored size.
+        print("     ", source, facts[path], "->", facts[made])
+        size_of = {name: tuple(map(float, value.split())) for name, value in facts[made].items() if name != "digest"}
+        check(f"{source} in the size {size}: shape", size_of["stored"] == size_of["shaped"] == size_of["natural"] == stored
+              and size_of["shown"] == shown, f"{size_of}")
+        decoded = next(done for done in report["checks"] if done["name"] == "pictures.decoded")["actual"]
+        check(f"{source} in the size {size}: samples", facts[made]["digest"] == decoded, f"{facts[made]['digest']} instead of {decoded}")
+
+
 def main():
     write_wav("known.wav", signal(), 44100, 2)
     run("afconvert", "-f", "m4af", "-d", "aac", "-b", "128000", "known.wav", "known.m4a")
@@ -388,6 +415,7 @@ def main():
         other_encoders(FOLDER)
         pictures(FOLDER)
         other_tracks(FOLDER)
+        sizes(FOLDER)
     print(f"{len(failures)} failures")
     return 1 if failures else 0
 
@@ -402,6 +430,8 @@ if __name__ == "__main__":
         run("xcrun", "swiftc", "-O", os.path.join(HERE, "pictures.swift"), "-o", PICTURES)
         TRACKS = os.path.join(work, "tracks")
         run("xcrun", "swiftc", "-O", os.path.join(HERE, "tracks.swift"), "-o", TRACKS)
+        PLANES = os.path.join(work, "planes")
+        run("xcrun", "swiftc", "-O", os.path.join(HERE, "planes.swift"), "-o", PLANES)
         os.chdir(work)
         code = main()
         os.chdir(HERE)
