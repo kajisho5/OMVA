@@ -50,9 +50,13 @@ for track in try await asset.loadTracks(withMediaType: .subtitle) {
         if length > 0 { print("subtitle", start, end, String(decoding: content[2..<2 + length], as: UTF8.self)) }
     }
 }
-// What a player offers in its menu for subtitles.
+// What a player offers in its menu for subtitles. For each track AVFoundation has a
+// second option, which shows forced subtitles only. Players leave it out of the menu.
 if let group = try await asset.loadMediaSelectionGroup(for: .legible) {
-    for option in group.options { print("option", 0, 0, option.extendedLanguageTag ?? "none") }
+    for option in group.options {
+        let isForced = option.hasMediaCharacteristic(.containsOnlyForcedSubtitles)
+        print(isForced ? "forced" : "option", 0, 0, option.extendedLanguageTag ?? "none")
+    }
 }
 for track in try await asset.loadTracks(withMediaType: .timecode) {
     let segments = try await track.load(.segments)
