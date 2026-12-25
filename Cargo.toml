@@ -60,6 +60,11 @@ path = "src/black.rs"
 # result.
 [profile.release]
 overflow-checks = true
+# The library and the program are optimized as one. The programs become a fifth
+# smaller, `silence` needs a third less time, and another volume a tenth less. A
+# build takes more than twice as long.
+lto = "fat"
+codegen-units = 1
 
 [lints.rust]
 unsafe_code = "forbid"
