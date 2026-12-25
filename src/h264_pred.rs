@@ -6,7 +6,7 @@ use crate::R;
 
 /// Whether samples next to a block may be used for its prediction.
 #[derive(Clone, Copy)]
-struct Near {
+pub struct Near {
     left: bool,
     top: bool,
     corner: bool,
@@ -16,7 +16,7 @@ struct Near {
 impl Near {
     /// Of a macroblock: those of the same slice, and with
     /// constrained_intra_pred_flag only those that are intra (§6.4.9, §8.3.1.2).
-    fn of(dec: &Decoder, mb_addr: usize) -> Near {
+    pub fn of(dec: &Decoder, mb_addr: usize) -> Near {
         let may = |dx, dy| {
             dec.neighbour(mb_addr, dx, dy).is_some_and(|other| {
                 let other = &dec.pic.mbs[other];
@@ -30,7 +30,7 @@ impl Near {
     /// Of the block in column x and row y of the macroblock, which has `width`
     /// blocks in a row. `inside` says whether the block on the top right is
     /// decoded earlier, for a block that is not in the first row.
-    fn block(&self, (x, y): (usize, usize), width: usize, inside: bool) -> Near {
+    pub fn block(&self, (x, y): (usize, usize), width: usize, inside: bool) -> Near {
         let corner = match (x, y) {
             (0, 0) => self.corner,
             (0, _) => self.left,
@@ -40,12 +40,47 @@ impl Near {
         let top_right = if y > 0 { inside } else if x + 1 < width { self.top } else { self.top_right };
         Near { left: x > 0 || self.left, top: y > 0 || self.top, corner, top_right }
     }
+
+    /// Whether the samples that an Intra_4x4 or Intra_8x8 mode needs are there.
+    /// Nothing for a number that is no mode.
+    #[inline(always)]
+    pub fn allows_square(&self, mode: u8) -> Option<bool> {
+        Some(match mode {
+            0 | 3 | 7 => self.top,
+            1 | 8 => self.left,
+            2 => true,
+            4..=6 => self.top && self.left && self.corner,
+            _ => return None,
+        })
+    }
+
+    /// The same for an Intra_16x16 mode.
+    pub fn allows_16x16(&self, mode: u8) -> Option<bool> {
+        Some(match mode {
+            0 => self.top,
+            1 => self.left,
+            2 => true,
+            3 => self.top && self.left && self.corner,
+            _ => return None,
+        })
+    }
+
+    /// The same for a chroma mode.
+    pub fn allows_chroma(&self, mode: u8) -> Option<bool> {
+        Some(match mode {
+            0 => true,
+            1 => self.left,
+            2 => self.top,
+            3 => self.top && self.left && self.corner,
+            _ => return None,
+        })
+    }
 }
 
 /// Whether the 4x4 block on the top right of the one in column x and row y,
 /// which has the number `block`, belongs to the same macroblock and is decoded
 /// earlier.
-fn is_decoded_before(x: usize, y: usize, block: usize) -> bool {
+pub fn is_decoded_before(x: usize, y: usize, block: usize) -> bool {
     x < 3 && y > 0 && block_at(x + 1, y - 1) < block
 }
 
@@ -53,35 +88,55 @@ fn is_decoded_before(x: usize, y: usize, block: usize) -> bool {
 /// (§8.3.1.1, §8.3.2.1). `rem` returns rem_intra_pred_mode of the next block in
 /// decoding order, or nothing if prev_intra_pred_mode_flag is set.
 pub fn intra_modes(dec: &Decoder, mb_addr: usize, by8: bool, mut rem: impl FnMut() -> R<Option<u8>>) -> R<[u8; 16]> {
-    // What the block at `at` of a macroblock beside this one contributes: 2 if
-    // that one has no such modes, and nothing if it is not available.
-    let beside = |dx: i32, dy: i32, at: usize| {
-        let other = &dec.pic.mbs[dec.neighbour(mb_addr, dx, dy)?];
-        match other.kind {
-            _ if other.slice_id != dec.slice_id => None,
-            MbKind::INxN => Some(other.intra4_modes[at]),
-            MbKind::Inter if dec.pps.constrained_intra_pred_flag => None,
-            _ => Some(2),
-        }
-    };
-    let mut modes = [2; 16];
-    for b in (0..16).step_by(if by8 { 4 } else { 1 }) {
-        let (x, y) = crate::h264::luma4_pos(b);
-        let left = if x > 0 { Some(modes[4 * y + x - 1]) } else { beside(-1, 0, 4 * y + 3) };
-        let top = if y > 0 { Some(modes[4 * y + x - 4]) } else { beside(0, -1, 12 + x) };
-        let predicted = left.zip(top).map_or(2, |(left, top)| left.min(top));
-        let mode = match rem()? {
+    ModesBeside::of(dec, mb_addr).each_block(by8, |_, predicted| {
+        Ok(match rem()? {
             None => predicted,
             Some(rem) => rem + (rem >= predicted) as u8,
+        })
+    })
+}
+
+/// The prediction modes on the left of a macroblock and above it: 2 for one that
+/// has no such modes, and nothing where no macroblock is available.
+pub struct ModesBeside {
+    left: Option<[u8; 4]>,
+    top: Option<[u8; 4]>,
+}
+
+impl ModesBeside {
+    pub fn of(dec: &Decoder, mb_addr: usize) -> ModesBeside {
+        let beside = |dx: i32, dy: i32, at: [usize; 4]| {
+            let other = &dec.pic.mbs[dec.neighbour(mb_addr, dx, dy)?];
+            match other.kind {
+                _ if other.slice_id != dec.slice_id => None,
+                MbKind::INxN => Some(at.map(|at| other.intra4_modes[at])),
+                MbKind::Inter if dec.pps.constrained_intra_pred_flag => None,
+                _ => Some([2; 4]),
+            }
         };
-        modes[4 * y + x] = mode;
-        if by8 {
-            for at in [4 * y + x + 1, 4 * y + x + 4, 4 * y + x + 5] {
-                modes[at] = mode;
+        ModesBeside { left: beside(-1, 0, [3, 7, 11, 15]), top: beside(0, -1, [12, 13, 14, 15]) }
+    }
+
+    /// The modes of all blocks, in raster order. `mode` states that of a block,
+    /// by its number in decoding order and by the mode that is predicted for it.
+    #[inline(always)]
+    pub fn each_block(&self, by8: bool, mut mode: impl FnMut(usize, u8) -> R<u8>) -> R<[u8; 16]> {
+        let mut modes = [2; 16];
+        for b in (0..16).step_by(if by8 { 4 } else { 1 }) {
+            let (x, y) = crate::h264::luma4_pos(b);
+            let left = if x > 0 { Some(modes[4 * y + x - 1]) } else { self.left.map(|left| left[y]) };
+            let top = if y > 0 { Some(modes[4 * y + x - 4]) } else { self.top.map(|top| top[x]) };
+            let predicted = left.zip(top).map_or(2, |(left, top)| left.min(top));
+            let mode = mode(b, predicted)?;
+            modes[4 * y + x] = mode;
+            if by8 {
+                for at in [4 * y + x + 1, 4 * y + x + 4, 4 * y + x + 5] {
+                    modes[at] = mode;
+                }
             }
         }
+        Ok(modes)
     }
-    Ok(modes)
 }
 
 #[cold]
@@ -251,7 +306,7 @@ fn line_around<const N: usize, const L: usize>(near: Near, plane: &[u8], at: usi
     line
 }
 
-fn predict_4x4(mode: u8, near: Near, plane: &mut [u8], at: usize, stride: usize) -> R<()> {
+pub fn predict_4x4(mode: u8, near: Near, plane: &mut [u8], at: usize, stride: usize) -> R<()> {
     let line: Line<16> = line_around::<4, 16>(near, plane, at, stride);
     predict_square::<4, 16>("Intra_4x4", mode, near, &line, plane, at, stride)
 }
@@ -285,12 +340,8 @@ fn predict_square<const N: usize, const L: usize>(
     stride: usize,
 ) -> R<()> {
     let corner = N + 1;
-    let is_available = match mode {
-        0 | 3 | 7 => near.top,
-        1 | 8 => near.left,
-        2 => true,
-        4..=6 => near.top && near.left && near.corner,
-        _ => return Err(invalid_bitstream(&format!("invalid {kind} prediction mode"))),
+    let Some(is_available) = near.allows_square(mode) else {
+        return Err(invalid_bitstream(&format!("invalid {kind} prediction mode")));
     };
     if !is_available {
         return Err(unavailable(kind));
@@ -363,13 +414,9 @@ fn predict_square<const N: usize, const L: usize>(
 
 // ---------- Intra_16x16 and chroma (§8.3.3, §8.3.4) ----------
 
-fn predict_16x16(mode: u8, near: Near, plane: &mut [u8], at: usize, stride: usize) -> R<()> {
-    let is_available = match mode {
-        0 => near.top,
-        1 => near.left,
-        2 => true,
-        3 => near.top && near.left && near.corner,
-        _ => return Err(invalid_bitstream("invalid Intra_16x16 prediction mode")),
+pub fn predict_16x16(mode: u8, near: Near, plane: &mut [u8], at: usize, stride: usize) -> R<()> {
+    let Some(is_available) = near.allows_16x16(mode) else {
+        return Err(invalid_bitstream("invalid Intra_16x16 prediction mode"));
     };
     if !is_available {
         return Err(unavailable("Intra_16x16"));
@@ -389,12 +436,8 @@ fn predict_16x16(mode: u8, near: Near, plane: &mut [u8], at: usize, stride: usiz
 }
 
 fn check_chroma_mode(mode: u8, near: Near) -> R<()> {
-    let is_available = match mode {
-        0 => true,
-        1 => near.left,
-        2 => near.top,
-        3 => near.top && near.left && near.corner,
-        _ => return Err(invalid_bitstream("invalid chroma prediction mode")),
+    let Some(is_available) = near.allows_chroma(mode) else {
+        return Err(invalid_bitstream("invalid chroma prediction mode"));
     };
     if !is_available {
         return Err(unavailable("chroma"));
@@ -403,7 +446,7 @@ fn check_chroma_mode(mode: u8, near: Near) -> R<()> {
 }
 
 /// The samples of one component, for a mode that `check_chroma_mode` accepts.
-fn predict_chroma(mode: u8, near: Near, plane: &mut [u8], at: usize, stride: usize) {
+pub fn predict_chroma(mode: u8, near: Near, plane: &mut [u8], at: usize, stride: usize) {
     let top = near.top.then(|| above::<8>(plane, at, stride));
     let left = near.left.then(|| left::<8>(plane, at, stride));
     match (mode, top, left) {

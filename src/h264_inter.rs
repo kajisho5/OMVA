@@ -421,6 +421,46 @@ fn predict_mv(
     }
 }
 
+/// The motion of a P_Skip macroblock (8.4.1.1).
+pub fn skip_motion(dec: &Decoder, mb_addr: usize) -> [i16; 2] {
+    let (a, b, c) = neighbours(dec, mb_addr, 0, &Grid::new(), 0, 0, 4);
+    let zero = |n: Nb| n.ref_idx == 0 && n.mv == [0, 0];
+    if !a.avail || !b.avail || zero(a) || zero(b) { [0, 0] } else { median_pred(a, b, c, 0) }
+}
+
+/// What the motion vectors of a macroblock are predicted from while an encoder
+/// chooses them, partition by partition, in decoding order. All refer to the
+/// first picture of list 0.
+pub struct Predictor(Grid);
+
+impl Predictor {
+    pub fn new() -> Predictor {
+        Predictor(Grid::new())
+    }
+
+    /// The prediction for a partition of a macroblock of the given shape.
+    pub fn predict(&self, dec: &Decoder, mb_addr: usize, shape: u8, partition: usize) -> [i16; 2] {
+        let direction = direction(shape, partition);
+        predict_mv(dec, mb_addr, 0, &self.0, part_rect(shape, partition), direction, 0)
+    }
+
+    /// Says which vector the partition got.
+    pub fn choose(&mut self, shape: u8, partition: usize, mv: [i16; 2]) {
+        self.0.fill(part_rect(shape, partition), 0, mv);
+    }
+}
+
+/// Which neighbour the prediction of a partition prefers, for `predict_mv`.
+fn direction(shape: u8, partition: usize) -> u8 {
+    match (shape, partition) {
+        (1, 0) => 2,
+        (1, _) => 1,
+        (2, 0) => 1,
+        (2, _) => 3,
+        _ => 0,
+    }
+}
+
 fn add_mv(mvp: [i16; 2], mvd: [i16; 2]) -> R<[i16; 2]> {
     let mut out = [0i16; 2];
     for k in 0..2 {
@@ -617,11 +657,7 @@ pub fn derive_motion(dec: &mut Decoder, mb_addr: usize, im: &InterMb) -> R<()> {
     let mut direct = [false; 4];
 
     if im.pskip {
-        let grid = Grid::new();
-        let (a, b, c) = neighbours(dec, mb_addr, 0, &grid, 0, 0, 4);
-        let zero = |n: Nb| n.ref_idx == 0 && n.mv == [0, 0];
-        let v = if !a.avail || !b.avail || zero(a) || zero(b) { [0, 0] } else { median_pred(a, b, c, 0) };
-        mv[0] = [v; 16];
+        mv[0] = [skip_motion(dec, mb_addr); 16];
         ref_idx[0] = [0; 4];
     } else {
         let mut need = [false; 4];
@@ -650,14 +686,7 @@ pub fn derive_motion(dec: &mut Decoder, mb_addr: usize, im: &InterMb) -> R<()> {
                         continue;
                     }
                     let r = im.ref_idx[l][p];
-                    let dir = match (im.shape, p) {
-                        (1, 0) => 2,
-                        (1, _) => 1,
-                        (2, 0) => 1,
-                        (2, _) => 3,
-                        _ => 0,
-                    };
-                    let mvp = predict_mv(dec, mb_addr, l, &grid, rect, dir, r);
+                    let mvp = predict_mv(dec, mb_addr, l, &grid, rect, direction(im.shape, p), r);
                     grid.fill(rect, r, add_mv(mvp, im.mvd[l][p][0])?);
                 }
             } else {

@@ -3,7 +3,7 @@
 | Item | Content |
 |---|---|
 | Document name | OMVA Contracts and Proofs |
-| Version | 0.8-draft (2026-12-25) |
+| Version | 0.9-draft (2026-12-25) |
 | Status | Draft |
 | Scope | What functions of OMVA guarantee to each other, what of it is proven, and what is not |
 
@@ -54,6 +54,7 @@ A proof of the executable itself is not possible in Rust. Two other checks take 
 | `between` in `src/h264_mc.rs` | A chroma sample between four others is the one that the standard defines (8.4.2.2.2) | All samples and all 64 positions |
 | `weight_one`, `weight_two`, `weight_two16` in `src/h264_mc.rs` | A sample with weights is the one that the standard defines (8.4.2.3). `narrow` lets no weights through to `weight_two16` that need more than 16 bits | All samples, weights and offsets of the standard, except for `weight_one` with a weight of 128, which the decoder never asks for |
 | `decision`, `bypass`, `terminate` in `src/h264_cabac.rs` | The symbol, the context variable and the registers become those of the standard (9.3.3.2). codIOffset stays less than codIRange, and a decision takes at most 6 bits | All registers that keep to this, with 16 to 47 bits read ahead, and all context variables |
+| `bin`, `bypass`, `terminate` of the `Writer` in `src/h264_cabac_write.rs` | The register of the arithmetic encoder never overflows, a carry into the bytes is at most 1, and codIRange stays between 256 and 510 | All registers that keep to this, and all context variables. That the reader gets every symbol back is tested, not proven |
 | `Block::put` in `src/h264_transform.rs` | A coefficient is the one of the standard (8.5.12.1, 8.5.13.1), and its magnitude is added to the sum that says whether the block has to be checked | All levels, factors of 16 bits and quantisation parameters. Coefficients of more than 32 bits are cut off, but the sum is not |
 | `pass4`, `pass8` in `src/h264_transform.rs` | Nothing overflows in a pass of the transforms, because three more bits are enough for its results. `pass4` gives what the standard defines (8.5.12.2) | All numbers of up to 18 bits and a sign. The decoder lets only 16 bits in |
 
@@ -102,6 +103,7 @@ This works on Linux and macOS. The automated tests do the same on Linux for ever
 
 ## 7. Change History
 
+- 0.9-draft (2026-12-25): The arithmetic encoder of H.264 is in §3.1
 - 0.8-draft (2026-12-25): The threads that decode pictures side by side are in §3.2
 - 0.7-draft (2026-12-25): The arithmetic decoder, the scaling of levels and the passes of the transforms of H.264 are in §3.1
 - 0.6-draft (2026-12-25): The threads that decode sound and the transforms of AAC are in §3.2

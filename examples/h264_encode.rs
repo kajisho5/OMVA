@@ -1,0 +1,81 @@
+//! Encodes raw 4:2:0 pictures, for the tests that let other decoders read the
+//! result.
+//!
+//! `h264_encode <in.yuv> <width> <height> <pictures/seconds> <qp> <key interval> <out.264> [<out.yuv>]`
+//!
+//! The output is an Annex B stream. OMVA's own decoder reads it back and has to
+//! show what the encoder states. `<out.yuv>` gets those pictures, which every
+//! other decoder has to show as well.
+
+use std::io::{Read, Write};
+
+use omva::h264::encode::{digest, Encoder, Planes, Request, Settings};
+use omva::h264::{AccessUnitIn, ColorInfo, Frames};
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let number = |i: usize| args[i].parse::<u32>().expect("a number");
+    let (width, height) = (number(1), number(2));
+    let (pictures, seconds) = args[3].split_once('/').expect("a fraction");
+    let rate = (pictures.parse().expect("a number"), seconds.parse().expect("a number"));
+    let color = ColorInfo {
+        colour_primaries: None,
+        transfer_characteristics: None,
+        matrix_coefficients: None,
+        full_range: false,
+    };
+    let (qp, key_interval) = (number(4) as u8, number(5));
+    let request = Request { width, height, rate, is_rate_constant: true, qp, key_interval, color, sample_aspect: None };
+    let settings = Settings::new(request).unwrap_or_else(|e| panic!("{}: {}", e.code, e.message));
+    let mut encoder = Encoder::new(&settings, 0).unwrap_or_else(|e| panic!("{}: {}", e.code, e.message));
+
+    let mut input = std::fs::File::open(&args[0]).expect("the input");
+    let luma = width as usize * height as usize;
+    let mut picture = vec![0; luma * 3 / 2];
+    let (mut stream, mut units) = (Vec::new(), Vec::new());
+    for parameters in encoder.config().sps.iter().chain(&encoder.config().pps) {
+        stream.extend_from_slice(&[0, 0, 0, 1]);
+        stream.extend_from_slice(parameters);
+    }
+    let start = std::time::Instant::now();
+    let (mut spent, mut error) = (std::time::Duration::ZERO, 0u64);
+    while input.read_exact(&mut picture).is_ok() {
+        let begin = start.elapsed();
+        let planes = Planes([&picture[..luma], &picture[luma..luma * 5 / 4], &picture[luma * 5 / 4..]]);
+        let coded = encoder.encode(planes).unwrap_or_else(|e| panic!("{}: {}", e.code, e.message));
+        spent += start.elapsed() - begin;
+        stream.extend_from_slice(&[0, 0, 0, 1]);
+        stream.extend_from_slice(&coded.data[4..]);
+        let pts = units.len() as i64;
+        units.push((AccessUnitIn { data: coded.data, pts, dts: pts }, coded.digest));
+    }
+    std::fs::File::create(&args[6]).and_then(|mut file| file.write_all(&stream)).expect("the output");
+    let mut shown = args.get(7).map(|path| std::fs::File::create(path).expect("the pictures"));
+
+    input = std::fs::File::open(&args[0]).expect("the input");
+    let count = units.len();
+    let (sources, wanted): (Vec<_>, Vec<_>) = units.into_iter().unzip();
+    let config = encoder.config();
+    let frames = Frames::new("h264", config, sources.into_iter().map(Ok), 90000, None).unwrap_or_else(|e| panic!("{}", e.message));
+    let mut read = 0;
+    for (frame, wanted) in frames.zip(&wanted) {
+        let frame = frame.unwrap_or_else(|e| panic!("picture {read}: {}: {}", e.code, e.message));
+        let [y, cb, cr] = &frame.planes;
+        assert_eq!(&digest(Planes([&y.data, &cb.data, &cr.data])), wanted, "picture {read}");
+        if let Some(file) = &mut shown {
+            [y, cb, cr].into_iter().try_for_each(|plane| file.write_all(&plane.data)).expect("the pictures");
+        }
+        input.read_exact(&mut picture).expect("the input again");
+        error += y.data.iter().zip(&picture).map(|(&a, &b)| (a.abs_diff(b) as u64).pow(2)).sum::<u64>();
+        read += 1;
+    }
+    assert_eq!(read, count, "pictures read back");
+    let mean = error as f64 / (count * luma) as f64;
+    let kilobits = stream.len() as f64 * 8.0 / 1000.0 * rate.0 as f64 / rate.1 as f64 / count as f64;
+    println!(
+        "{count} pictures, {} bytes, {kilobits:.0} kbit/s, PSNR {:.2} dB, {:.1} pictures/s",
+        stream.len(),
+        10.0 * omva::math::log10(255.0 * 255.0 / mean.max(1e-9)),
+        count as f64 / spent.as_secs_f64()
+    );
+}

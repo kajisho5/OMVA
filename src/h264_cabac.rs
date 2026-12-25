@@ -10,6 +10,9 @@ use crate::h264::tables::{
 };
 use crate::{R, corrupt};
 
+#[path = "h264_cabac_write.rs"]
+pub mod write;
+
 // ---------------------------------------------------------------------
 // significant/last ctxIdxInc tables for the 8x8 (luma 8x8) block category
 // ---------------------------------------------------------------------
@@ -192,23 +195,28 @@ impl<'a> Registers<'a> {
     }
 }
 
+/// The context variables at the start of a slice (9.3.1.1): I slices use their
+/// own table, P and B slices the table selected by cabac_init_idc.
+fn initial_contexts(slice_qp: i32, kind: SliceKind, cabac_init_idc: u32) -> R<Contexts> {
+    let table: &[(i16, i16); 460] = match (kind, cabac_init_idc) {
+        (SliceKind::I, _) => &CABAC_INIT_I,
+        (_, 0) => &CABAC_INIT_PB0,
+        (_, 1) => &CABAC_INIT_PB1,
+        (_, 2) => &CABAC_INIT_PB2,
+        _ => return Err(corrupt("invalid_bitstream", "cabac_init_idc out of range")),
+    };
+    let mut contexts = [0; 512];
+    for (context, &(m, n)) in contexts.iter_mut().zip(table) {
+        let pre = (((m as i32 * slice_qp.clamp(0, 51)) >> 4) + n as i32).clamp(1, 126);
+        *context = if pre <= 63 { (63 - pre) * 2 } else { (pre - 64) * 2 + 1 } as u8;
+    }
+    Ok(contexts)
+}
+
 impl<'a> CabacEngine<'a> {
-    /// Initialise the context variables for a slice (9.3.1.1): I slices
-    /// use their own table, P and B slices the table selected by
-    /// cabac_init_idc.
+    /// Begins the macroblocks of a slice.
     pub fn new(data: &'a [u8], byte_pos: usize, slice_qp: i32, kind: SliceKind, cabac_init_idc: u32) -> R<Self> {
-        let table: &[(i16, i16); 460] = match (kind, cabac_init_idc) {
-            (SliceKind::I, _) => &CABAC_INIT_I,
-            (_, 0) => &CABAC_INIT_PB0,
-            (_, 1) => &CABAC_INIT_PB1,
-            (_, 2) => &CABAC_INIT_PB2,
-            _ => return Err(corrupt("invalid_bitstream", "cabac_init_idc out of range")),
-        };
-        let mut contexts = [0; 512];
-        for (context, &(m, n)) in contexts.iter_mut().zip(table) {
-            let pre = (((m as i32 * slice_qp.clamp(0, 51)) >> 4) + n as i32).clamp(1, 126);
-            *context = if pre <= 63 { (63 - pre) * 2 } else { (pre - 64) * 2 + 1 } as u8;
-        }
+        let contexts = initial_contexts(slice_qp, kind, cabac_init_idc)?;
         Ok(CabacEngine { registers: Registers::start(data, byte_pos)?, contexts })
     }
 
@@ -481,20 +489,28 @@ impl<'d, 'e, 'a> CabacPred<'d, 'e, 'a> {
         (m.ref_idx[list][q] > 0 && !m.direct[q] && !m.skip) as usize
     }
 
-    /// Absolute mvd component of the neighbouring partition covering the
-    /// 4x4 block (x, y) (9.3.3.1.1.7); 0 when it is not available or does
-    /// not use the list.
-    fn mvd_term(&self, list: usize, comp: usize, x: i32, y: i32, cur: &[[[u8; 2]; 16]; 2]) -> u32 {
-        if x >= 0 && y >= 0 {
-            return cur[list][(y * 4 + x) as usize][comp] as u32;
+}
+
+/// Absolute mvd component of the neighbouring partition covering the 4x4 block
+/// (x, y) (9.3.3.1.1.7); 0 when it is not available or does not use the list.
+fn mvd_term(
+    dec: &Decoder,
+    mb_addr: usize,
+    list: usize,
+    comp: usize,
+    x: i32,
+    y: i32,
+    cur: &[[[u8; 2]; 16]; 2],
+) -> u32 {
+    if x >= 0 && y >= 0 {
+        return cur[list][(y * 4 + x) as usize][comp] as u32;
+    }
+    match nb(dec, mb_addr, if x < 0 { -1 } else { 0 }, if y < 0 { -1 } else { 0 }) {
+        Some(m) => {
+            let i = if x < 0 { y as usize * 4 + 3 } else { 12 + x as usize };
+            m.mvd[list][i][comp] as u32
         }
-        match nb(self.dec, self.mb_addr, if x < 0 { -1 } else { 0 }, if y < 0 { -1 } else { 0 }) {
-            Some(m) => {
-                let i = if x < 0 { y as usize * 4 + 3 } else { 12 + x as usize };
-                m.mvd[list][i][comp] as u32
-            }
-            None => 0,
-        }
+        None => 0,
     }
 }
 
@@ -546,7 +562,8 @@ impl<'d, 'e, 'a> PredSyntax for CabacPred<'d, 'e, 'a> {
 
     fn mvd(&mut self, list: usize, comp: usize, x: usize, y: usize, cur: &[[[u8; 2]; 16]; 2]) -> R<i32> {
         let (x, y) = (x as i32, y as i32);
-        let sum = self.mvd_term(list, comp, x - 1, y, cur) + self.mvd_term(list, comp, x, y - 1, cur);
+        let term = |x: i32, y: i32| mvd_term(self.dec, self.mb_addr, list, comp, x, y, cur);
+        let sum = term(x - 1, y) + term(x, y - 1);
         let inc = if sum < 3 { 0 } else if sum <= 32 { 1 } else { 2 };
         let base = if comp == 0 { CTX_MVD_X } else { CTX_MVD_Y };
         let eng = &mut *self.eng;

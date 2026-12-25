@@ -194,7 +194,8 @@ flowchart TD
 ### Stage 4: Converting
 
 - **Purpose**: Resizing, crop, fps conversion, format conversion, subtitle processing. **Subtitles are the area of greatest external pain, and are placed at the head of this stage**
-- **Components to build**: Subtitle processing (embedding, external files), resizing, crop, fps conversion, format conversion. Pixel conversion is GPU-first (with a CPU fallback contract). Encoding follows the backend policy (§5)
+- **Components to build**: Subtitle processing (embedding, external files), resizing, crop, fps conversion, format conversion. Encoders are written for OMVA like the decoders (owner's decision, 2026-12-25; design §5, [encode backend specification](encode-spec.md))
+- **Order**: (1) the smallest whole: H.264 and AAC encoders, scaling and subtitles, until one job (cut, join, level the sound, add subtitles) runs from beginning to end without ffmpeg; (2) size at the same quality; (3) speed and memory; (4) further formats
 - **Dependencies**: Foundation decoding and encoding backends, cross-cutting mux, Stage 3's verification systems. The priority order of operations is fixed by Stage 0's track-record data
 - **Completion conditions**:
   - Each component, in cross-checking against ffmpeg's equivalent function, satisfies matching as a minimum condition, and records that it exceeds ffmpeg on at least one axis, component by component
