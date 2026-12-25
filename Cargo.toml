@@ -56,6 +56,10 @@ path = "src/analyze.rs"
 name = "black"
 path = "src/black.rs"
 
+[[bin]]
+name = "share"
+path = "src/share.rs"
+
 # A number that leaves its range ends the run with an error instead of a wrong
 # result.
 [profile.release]

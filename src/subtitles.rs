@@ -41,7 +41,7 @@ fn invalid(line: usize, message: &str) -> PErr {
 }
 
 /// The text of a file.
-fn decoded(bytes: &[u8]) -> R<String> {
+pub fn decoded(bytes: &[u8]) -> R<String> {
     let units = |number: fn([u8; 2]) -> u16| {
         let units = bytes[2..].chunks_exact(2).map(|b| number([b[0], b[1]]));
         let text: Result<String, _> = char::decode_utf16(units).collect();
@@ -54,7 +54,7 @@ fn decoded(bytes: &[u8]) -> R<String> {
         _ => String::from_utf8(bytes.to_vec()).ok(),
     };
     text.ok_or_else(|| {
-        let message = "the subtitle file is neither UTF-8 nor UTF-16 with a byte order mark; save it as UTF-8";
+        let message = "the text file is neither UTF-8 nor UTF-16 with a byte order mark; save it as UTF-8";
         unsupported("unsupported_text_encoding", message)
     })
 }
@@ -264,6 +264,61 @@ fn web_text(content: &str, line: usize) -> R<(String, Vec<Style>, usize)> {
         rest = &rest[c.len_utf8()..];
     }
     Ok(styled.finish())
+}
+
+// ===================== Writing =====================
+
+/// A file with these subtitles in the syntax `webvtt` or `subrip`. WebVTT can
+/// state every text that `parse` returns. SubRip cannot, so whoever writes it has to read the file again and
+/// compare the cues.
+pub fn write(cues: &[Cue], syntax: &str) -> String {
+    let is_web = syntax == "webvtt";
+    let mut out = String::from(if is_web { "WEBVTT\n\n" } else { "" });
+    let time = |at: u64| {
+        let point = if is_web { '.' } else { ',' };
+        format!("{:02}:{:02}:{:02}{point}{:03}", at / 3_600_000, at / 60_000 % 60, at / 1000 % 60, at % 1000)
+    };
+    for (number, cue) in cues.iter().enumerate() {
+        if !is_web {
+            out += &format!("{}\n", number + 1);
+        }
+        out += &format!("{} --> {}\n", time(cue.start), time(cue.end));
+        let mut style = 0;
+        let mut styles = cue.styles.iter().peekable();
+        let mut looks_empty = true;
+        for (at, c) in cue.text.chars().enumerate() {
+            while styles.peek().is_some_and(|next| next.0.end <= at) {
+                styles.next();
+            }
+            let now = styles.peek().filter(|next| next.0.start <= at).map_or(0, |next| next.1);
+            if now != style {
+                tags(&mut out, style, now);
+                style = now;
+            }
+            match c {
+                '&' if is_web => out += "&amp;",
+                '<' if is_web => out += "&lt;",
+                '>' if is_web => out += "&gt;",
+                '\u{A0}' if is_web => out += "&nbsp;",
+                // A line that looks empty would end the cue. No cue has such a line that
+                // consists of control characters only, and they cannot be stated by number.
+                c if is_web && looks_empty && c.is_whitespace() && !c.is_control() => out += &format!("&#{};", c as u32),
+                c => out.push(c),
+            }
+            looks_empty = c == '\n' || looks_empty && c.is_whitespace();
+        }
+        tags(&mut out, style, 0);
+        out += "\n\n";
+    }
+    out
+}
+
+/// End the styles in `from`, and begin those in `to`.
+fn tags(out: &mut String, from: u8, to: u8) {
+    const NAMES: [(u8, char); 3] = [(BOLD, 'b'), (ITALIC, 'i'), (UNDERLINED, 'u')];
+    let with = |style: u8| NAMES.into_iter().filter(move |(bit, _)| style & bit != 0).map(|(_, name)| name);
+    with(from).collect::<Vec<_>>().iter().rev().for_each(|name| *out += &format!("</{name}>"));
+    with(to).for_each(|name| *out += &format!("<{name}>"));
 }
 
 // ===================== The samples of a track =====================
