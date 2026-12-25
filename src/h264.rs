@@ -1425,7 +1425,7 @@ impl Picture {
         let chroma_w = luma_w / 2;
         let chroma_h = luma_h / 2;
         let luma_len = luma_w * luma_h;
-        let chroma_len = chroma_w * chroma_h;
+        let chroma_len = if refstate.only_luma { 0 } else { chroma_w * chroma_h };
         let spare = refstate.take_planes(luma_len, chroma_len);
         let [luma, cb, cr] =
             spare.unwrap_or_else(|| [vec![0u8; luma_len], vec![0u8; chroma_len], vec![0u8; chroma_len]]);
@@ -1440,6 +1440,11 @@ impl Picture {
             None => vec![MbInfo::default(); mb_count],
         };
         Picture { width_mbs, height_mbs, luma_w, luma_h, luma, cb, cr, mbs }
+    }
+
+    /// False in a request for the luma samples alone.
+    pub fn has_chroma(&self) -> bool {
+        !self.cb.is_empty()
     }
 }
 
@@ -1668,9 +1673,9 @@ pub fn decode_last(
     while let Some(access_unit) = frames.access_units.next() {
         let picture = frames.sequence.decode(&access_unit?)?;
         if frames.access_units.peek().is_none() {
-            return Ok((frames.backend_id().to_string(), frames.sequence.copy_of(picture)));
+            return Ok((frames.backend_id().to_string(), picture.into_frame(&mut frames.sequence.refstate)));
         }
-        frames.sequence.release(picture);
+        picture.release(&mut frames.sequence.refstate);
     }
     Err(backend_failure("the request has no last access unit"))
 }
@@ -1690,7 +1695,7 @@ impl<'a, I: Iterator<Item = R<AccessUnitIn>>> Frames<'a, I> {
         let start = Instant::now();
         let mut access_units = access_units.peekable();
         check_request(codec, config, access_units.peek().is_none(), timescale, deadline_ms)?;
-        let sequence = Sequence { start, ..Sequence::new(codec, config, timescale, deadline_ms)? };
+        let sequence = Sequence { start, ..Sequence::new(codec, config, false, timescale, deadline_ms)? };
         Ok(Frames { access_units, sequence, has_failed: false })
     }
 
@@ -1713,10 +1718,9 @@ impl<I: Iterator<Item = R<AccessUnitIn>>> Iterator for Frames<'_, I> {
     }
 }
 
-/// A request in the sequential form that gets each access unit by a call, so
-/// that the caller can choose it when it has seen the pictures in front
-/// (backend contract §6.3). After an error it must not be used any more.
-pub struct Sequence<'a> {
+/// A request in the sequential form that gets each access unit by a call. After
+/// an error it must not be used any more.
+struct Sequence<'a> {
     config: &'a Config,
     deadline_ms: Option<u64>,
     start: Instant,
@@ -1728,6 +1732,12 @@ pub struct Sequence<'a> {
     next: u32,
 }
 
+/// A request in the sequential form for the luma samples alone. It gets each
+/// access unit by a call, so that the caller can choose it when it has seen the
+/// pictures in front (backend contract §6.3). After an error it must not be used
+/// any more. The errors are those of a request for whole frames.
+pub struct LumaSequence<'a>(Sequence<'a>);
+
 /// The luma samples of a picture, where the decoder has written them. The row
 /// `y` begins at `y * stride` and has `width` samples.
 pub struct Luma<'a> {
@@ -1738,25 +1748,15 @@ pub struct Luma<'a> {
     pub full_range: bool,
 }
 
-impl<'a> Sequence<'a> {
+impl<'a> LumaSequence<'a> {
     pub fn new(codec: &str, config: &'a Config, timescale: u32, deadline_ms: Option<u64>) -> R<Self> {
-        let start = Instant::now();
-        check_request(codec, config, false, timescale, deadline_ms)?;
-        let (sps_map, pps_map) = parameter_sets(config)?;
-        let (caps, refstate) = (capabilities(), dpb::RefState::new());
-        Ok(Sequence { config, deadline_ms, start, caps, sps_map, pps_map, refstate, next: 0 })
-    }
-
-    /// The frame of the next access unit.
-    pub fn frame(&mut self, access_unit: &AccessUnitIn) -> R<DecodedFrame> {
-        let picture = self.decode(access_unit)?;
-        Ok(self.copy_of(picture))
+        Ok(LumaSequence(Sequence::new(codec, config, true, timescale, deadline_ms)?))
     }
 
     /// Decodes the next access unit and passes the luma samples of its frame to
     /// `look`, without a copy of them.
-    pub fn luma<T>(&mut self, access_unit: &AccessUnitIn, look: impl FnOnce(&Luma) -> T) -> R<T> {
-        let picture = self.decode(access_unit)?;
+    pub fn next<T>(&mut self, access_unit: &AccessUnitIn, look: impl FnOnce(&Luma) -> T) -> R<T> {
+        let picture = self.0.decode(access_unit)?;
         let (frame, crop) = (&picture.frame, &picture.crop);
         let seen = look(&Luma {
             data: &picture.planes()[0][crop.top * crop.src_w + crop.left..],
@@ -1765,8 +1765,24 @@ impl<'a> Sequence<'a> {
             height: frame.height,
             full_range: frame.color.full_range,
         });
-        self.release(picture);
+        picture.release(&mut self.0.refstate);
         Ok(seen)
+    }
+}
+
+impl<'a> Sequence<'a> {
+    fn new(codec: &str, config: &'a Config, only_luma: bool, timescale: u32, deadline_ms: Option<u64>) -> R<Self> {
+        let start = Instant::now();
+        check_request(codec, config, false, timescale, deadline_ms)?;
+        let (sps_map, pps_map) = parameter_sets(config)?;
+        let (caps, refstate) = (capabilities(), dpb::RefState::new(only_luma));
+        Ok(Sequence { config, deadline_ms, start, caps, sps_map, pps_map, refstate, next: 0 })
+    }
+
+    /// The frame of the next access unit.
+    fn frame(&mut self, access_unit: &AccessUnitIn) -> R<DecodedFrame> {
+        let picture = self.decode(access_unit)?;
+        Ok(picture.into_frame(&mut self.refstate))
     }
 
     fn decode(&mut self, au: &AccessUnitIn) -> R<Decoded> {
@@ -1780,14 +1796,6 @@ impl<'a> Sequence<'a> {
         let picture = decode_picture(sps_map, pps_map, &slice_nals, &self.caps, number, au.pts, &mut self.refstate)?;
         self.next += 1;
         Ok(picture)
-    }
-
-    fn copy_of(&mut self, picture: Decoded) -> DecodedFrame {
-        picture.into_frame(&mut self.refstate)
-    }
-
-    fn release(&mut self, picture: Decoded) {
-        picture.release(&mut self.refstate);
     }
 }
 
@@ -2175,7 +2183,7 @@ fn decode_range_on<'a>(
     let mut frames: Vec<Option<DecodedFrame>> = Vec::new();
     frames.resize_with(range.len(), || None);
     // Reference state of this request: empty at the start, reset by IDR.
-    let mut refstate = dpb::RefState::new();
+    let mut refstate = dpb::RefState::new(false);
     // The parameter sets as a job gets them; None after they changed.
     let mut shared_params: Option<Arc<(HashMap<u32, Sps>, HashMap<u32, Pps>)>> = None;
 
@@ -2805,7 +2813,8 @@ fn store_pcm(dec: &mut Decoder, mb_addr: usize, samples: &[u8], qp: i32) {
         let at = (y * 16 + r) * stride + x * 16;
         dec.pic.luma[at..at + 16].copy_from_slice(row);
     }
-    for (plane, samples) in [&mut dec.pic.cb, &mut dec.pic.cr].into_iter().zip(chroma.chunks_exact(64)) {
+    let planes = [&mut dec.pic.cb, &mut dec.pic.cr].into_iter().filter(|plane| !plane.is_empty());
+    for (plane, samples) in planes.zip(chroma.chunks_exact(64)) {
         for (r, row) in samples.chunks_exact(8).enumerate() {
             let at = (y * 8 + r) * (stride / 2) + x * 8;
             plane[at..at + 8].copy_from_slice(row);

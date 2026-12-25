@@ -3,7 +3,7 @@
 | Item | Content |
 |---|---|
 | Document name | OMVA Comparison with ffmpeg |
-| Version | 0.9-draft (2026-12-25) |
+| Version | 0.10-draft (2026-12-25) |
 | Status | Draft |
 | Scope | How every change of OMVA is compared with ffmpeg, and where OMVA is ahead and behind |
 
@@ -45,27 +45,27 @@ Measured on 2026-12-25 with ffmpeg 9.1 on Linux with 4 processors (Intel Xeon, 2
 
 | 16 jobs | OMVA ahead | level | OMVA behind |
 |---|---|---|---|
-| time | 12 | 2 | 2 |
-| memory | 15 | 0 | 1 |
+| time | 12 | 3 | 1 |
+| memory | 15 | 1 | 0 |
 
 | job | time | memory | time, OMVA / ffmpeg | memory, OMVA / ffmpeg |
 |---|---|---|---|---|
 | probe: 1 min of 1080p | level | **at least 3.5 times less** | ≤ 0.01 / 0.03 s | ≤ 11 / 37 MB |
 | probe: 5 min of MP3 without an index | level | **at least 2.8 times less** | ≤ 0.01 / 0.02 s | ≤ 11 / 30 MB |
-| remux: 1 min of 1080p | **2.2 times faster** | **at least 3.5 times less** | 0.06 / 0.13 s | ≤ 11 / 38 MB |
-| cut: 30 s out of 1 min of 1080p | **2.3 times faster** | **at least 3.5 times less** | 0.03 / 0.08 s | ≤ 11 / 38 MB |
-| cut: 8 min out of 10 min of uncompressed sound | **3.3 times faster** | **at least 3.0 times less** | 0.12 / 0.40 s | ≤ 11 / 32 MB |
-| extract: the sound of 1 min of 1080p | **at least 7.6 times faster** | **at least 3.5 times less** | ≤ 0.01 / 0.08 s | ≤ 11 / 38 MB |
-| join: three times 1 min of 1080p | **2.4 times faster** | **at least 4.2 times less** | 0.17 / 0.40 s | ≤ 11 / 46 MB |
-| decode: 5 min of AAC | **2.3 times faster** | **at least 3.0 times less** | 0.32 / 0.73 s | ≤ 11 / 33 MB |
-| decode: 5 min of MP3 | **2.0 times faster** | **at least 2.9 times less** | 0.46 / 0.91 s | ≤ 11 / 32 MB |
-| loudness: measure 10 min of WAV | **8.1 times faster** | **at least 3.3 times less** | 0.47 / 3.79 s | ≤ 11 / 36 MB |
-| loudness: make 1 min of WAV louder | **23 times faster** | **at least 7.0 times less** | 0.18 / 4.19 s | ≤ 11 / 76 MB |
-| silence: 10 min of WAV | **5.3 times faster** | **at least 2.9 times less** | 0.14 / 0.76 s | ≤ 11 / 32 MB |
-| black: 1 min of 1080p | 1.5 times slower | 1.4 times more | 5.47 / 3.56 s | 130 / 93 MB |
-| black: 1 min of 1080p, parts of 2 s or more | **5.8 times faster** | **1.2 times less** | 0.63 / 3.66 s | 78 / 95 MB |
-| frame: a picture in 1 min of 1080p | 1.5 times slower | **2.5 times less** | 0.20 / 0.13 s | 42 / 106 MB |
-| analyze: 1 min of 1080p | **6.1 times faster** | **at least 4.2 times less** | 0.15 / 0.94 s | ≤ 11 / 45 MB |
+| remux: 1 min of 1080p | **2.0 times faster** | **at least 3.6 times less** | 0.06 / 0.12 s | ≤ 11 / 38 MB |
+| cut: 30 s out of 1 min of 1080p | **2.4 times faster** | **at least 3.6 times less** | 0.03 / 0.07 s | ≤ 11 / 38 MB |
+| cut: 8 min out of 10 min of uncompressed sound | **3.7 times faster** | **at least 3.0 times less** | 0.11 / 0.41 s | ≤ 11 / 32 MB |
+| extract: the sound of 1 min of 1080p | **at least 6.8 times faster** | **at least 3.5 times less** | ≤ 0.01 / 0.07 s | ≤ 11 / 38 MB |
+| join: three times 1 min of 1080p | **2.3 times faster** | **at least 4.2 times less** | 0.17 / 0.39 s | ≤ 11 / 45 MB |
+| decode: 5 min of AAC | **2.4 times faster** | **at least 3.0 times less** | 0.26 / 0.63 s | ≤ 11 / 32 MB |
+| decode: 5 min of MP3 | **2.1 times faster** | **at least 2.9 times less** | 0.36 / 0.76 s | ≤ 11 / 32 MB |
+| loudness: measure 10 min of WAV | **8.9 times faster** | **at least 3.4 times less** | 0.40 / 3.53 s | ≤ 11 / 37 MB |
+| loudness: make 1 min of WAV louder | **19 times faster** | **at least 7.1 times less** | 0.16 / 2.99 s | ≤ 11 / 76 MB |
+| silence: 10 min of WAV | **4.2 times faster** | **at least 3.0 times less** | 0.13 / 0.57 s | ≤ 11 / 32 MB |
+| black: 1 min of 1080p | level | level | 3.02 / 2.84 s | 104 / 99 MB |
+| black: 1 min of 1080p, parts of 2 s or more | **7.8 times faster** | **1.4 times less** | 0.38 / 2.96 s | 67 / 96 MB |
+| frame: a picture in 1 min of 1080p | 1.5 times slower | **2.6 times less** | 0.19 / 0.13 s | 42 / 107 MB |
+| analyze: 1 min of 1080p | **6.2 times faster** | **at least 4.2 times less** | 0.13 / 0.83 s | ≤ 11 / 45 MB |
 
 | right answers | OMVA | ffmpeg | questions |
 |---|---|---|---|
@@ -99,9 +99,8 @@ Measured on 2026-12-25 with ffmpeg 9.1 on Linux with 4 processors (Intel Xeon, 2
 | loudness | More than two channels are refused | loudness-spec.md §3.1 |
 | frame | A picture from a phone that was held upright lies on its side, without a word | The picture is written as it is stored |
 | decode | If a computer has only one processor core, 1.4 times the time for AAC and 1.6 times for MP3 (audio-decode-spec.md §11) | The output is read back and compared, and the decoders have few vector instructions. With several cores the work is divided among them |
-| black, frame | 1.5 times the time for black if it has to find parts of 0.1 s, and for frame | ffmpeg's H.264 decoder uses instructions that were written by hand for each kind of processor. Without them (`-cpuflags 0`) it needs about as long as OMVA's: 1.98, 1.47 and 2.48 s against 1.73, 1.37 and 2.44 s for three movies of 90 pictures in 1080p on one processor core, and with them 0.90, 0.62 and 1.32 s |
-| black, frame | More for movies with few key frames. Two movies of 10 s and 15 s in 832x480, with one and two key frames, take 2.0 and 1.3 times the time in black (1.6 and 1.1 times for parts of 2 s or more), 1.3 and 1.2 times in frame | The work is divided among threads at key frames. Between them one thread decodes one picture after the other |
-| black | 1.4 times the memory in the same case | Each thread has a decoder of its own, with the pictures that it refers to |
+| frame | 1.5 times the time | ffmpeg's H.264 decoder uses instructions that were written by hand for each kind of processor. Without them (`-cpuflags 0`) it needs about as long as OMVA's: 1.98, 1.47 and 2.48 s against 1.73, 1.37 and 2.44 s for three movies of 90 pictures in 1080p on one processor core, and with them 0.90, 0.62 and 1.32 s |
+| black, frame | More for movies with few key frames. Two movies of 10 s and 15 s in 832x480, with one and two key frames, take 1.8 and 1.1 times the time in black if it has to find parts of 0.1 s (1.5 and 0.9 times for parts of 2 s or more), 1.3 and 1.1 times in frame | The work is divided among threads at key frames. Between them one thread decodes one picture after the other |
 
 ### 4.2 Where ffmpeg answers wrongly
 
@@ -152,3 +151,4 @@ Found outside the questions:
 | 0.7-draft | 2026-12-25 | decode works on all processor cores, and with a faster transform. It is ahead for AAC and MP3 now, and OMVA in every job with sound. Measured again (§4) |
 | 0.8-draft | 2026-12-25 | black examines only the pictures on which its report depends. A second job for it, with its default minimum duration, where it is ahead. Measured again (§4) |
 | 0.9-draft | 2026-12-25 | The H.264 decoder reads and transforms the residual faster, and refuses streams that break the limits of the standard (§4.2). black and frame are less far behind. Measured again (§4) |
+| 0.10-draft | 2026-12-25 | black decodes only the luma samples. It is level with ffmpeg now if it has to find parts of 0.1 s, in time and in memory. Measured again (§4) |

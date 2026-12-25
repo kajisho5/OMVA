@@ -251,7 +251,7 @@ struct Beginning<'a> {
 /// behind it until somebody takes it.
 struct Begun<'a> {
     first: Seen,
-    decoder: Option<h264::Sequence<'a>>,
+    decoder: Option<h264::LumaSequence<'a>>,
 }
 
 /// Finds the groups one after the other.
@@ -427,14 +427,14 @@ struct Outcome {
 }
 
 impl<'a> Examiner<'a> {
-    fn decoder(&self) -> R<h264::Sequence<'a>> {
-        h264::Sequence::new("h264", self.config, self.timescale, None)
+    fn decoder(&self) -> R<h264::LumaSequence<'a>> {
+        h264::LumaSequence::new("h264", self.config, self.timescale, None)
     }
 
     /// Decodes the next picture of a request, and counts its black pixels if it
     /// is to be examined.
-    fn decode(&self, decoder: &mut h264::Sequence, sample: &Sample, is_examined: bool) -> R<Seen> {
-        decoder.luma(&picture::access_unit(self.movie, sample)?, |luma| {
+    fn decode(&self, decoder: &mut h264::LumaSequence, sample: &Sample, is_examined: bool) -> R<Seen> {
+        decoder.next(&picture::access_unit(self.movie, sample)?, |luma| {
             let (w, h) = (luma.width as usize, luma.height as usize);
             // The last row may end behind its last pixel.
             let need = h.checked_sub(1).and_then(|rows| luma.stride.checked_mul(rows)?.checked_add(w));
@@ -449,7 +449,7 @@ impl<'a> Examiner<'a> {
 
     /// Decodes the first picture of a request, and examines it if the movie
     /// shows it.
-    fn start(&self, request: &Request) -> R<(Seen, h264::Sequence<'a>)> {
+    fn start(&self, request: &Request) -> R<(Seen, h264::LumaSequence<'a>)> {
         let first = request.samples.clone().next().ok_or_else(|| mismatch("a request without a sample"))?;
         let mut decoder = self.decoder()?;
         Ok((self.decode(&mut decoder, &first, self.presentation.shown[request.first])?, decoder))
@@ -457,7 +457,7 @@ impl<'a> Examiner<'a> {
 
     /// The first picture of a group, and the decoder behind it for the one who
     /// asks for it first with `take`.
-    fn begin(&self, beginning: &Beginning<'a>, take: bool) -> R<(Seen, Option<h264::Sequence<'a>>)> {
+    fn begin(&self, beginning: &Beginning<'a>, take: bool) -> R<(Seen, Option<h264::LumaSequence<'a>>)> {
         // The value is complete or missing, also if another thread has panicked.
         let mut begun = beginning.begun.lock().unwrap_or_else(PoisonError::into_inner);
         let start = || self.start(&beginning.request).map(|(first, d)| Begun { first, decoder: Some(d) });
@@ -558,7 +558,7 @@ impl<'a> Look<'a, '_> {
 
     /// Goes through the samples of a request, up to the last one that is open.
     /// With a decoder, the first picture of the request has been decoded by it.
-    fn request(&mut self, request: &Request, samples: Range<usize>, decoder: Option<h264::Sequence<'a>>) -> R<()> {
+    fn request(&mut self, request: &Request, samples: Range<usize>, decoder: Option<h264::LumaSequence<'a>>) -> R<()> {
         let Examiner { movie, config, .. } = self.examiner;
         let mut last = self.last_open(samples.clone());
         let mut decoder = decoder.map_or_else(|| self.examiner.decoder(), Ok)?;

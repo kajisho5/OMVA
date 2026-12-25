@@ -303,6 +303,13 @@ impl Coefficients {
         }
     }
 
+    /// Do without the residual of both chroma components.
+    pub fn drop_chroma(&mut self) {
+        if self.chroma_used != [0; 2] {
+            self.chroma = [[[0; 16]; 4]; 2];
+        }
+    }
+
     /// Forget which blocks were in use. Their coefficients are zero again.
     pub fn clear(&mut self) {
         (self.luma_used, self.luma_ac) = (0, 0);
@@ -549,6 +556,27 @@ mod tests {
     /// Whether the standard allows these coefficients.
     fn is_allowed(d: &[i64]) -> bool {
         d.iter().all(|&d| i16::try_from(d).is_ok())
+    }
+
+    /// Without chroma samples nothing adds the chroma residual, so that nothing
+    /// else would make its coefficients zero again.
+    #[test]
+    fn a_dropped_chroma_residual_leaves_no_coefficient() {
+        let scale = LevelScale::new(&ScalingLists { l4: [[16; 16]; 6], l8: [[16; 64]; 6] });
+        let q = Quantiser { inter: false, qp: [28; 3] };
+        for c in 0..2 {
+            let mut coeffs = Coefficients::new();
+            let dc = |block: &mut Block<4>| {
+                (0..4).for_each(|at| block.put(at, at as i32 + 1));
+                Ok(())
+            };
+            coeffs.chroma_dc(c, &scale, q, dc).unwrap();
+            coeffs.chroma(c, 2, &scale, q).put(5, -3);
+            coeffs.use_chroma(c, 2);
+            coeffs.drop_chroma();
+            coeffs.clear();
+            assert!(coeffs.has_same_levels(&Coefficients::new()));
+        }
     }
 
     /// 4x4 and 8x8 blocks of luma and chroma, for all QP and lists: the samples

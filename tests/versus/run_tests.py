@@ -66,11 +66,11 @@ UNANSWERED = {
 # comparison, so the limits come from the computers of the CI.
 SLOW_PICTURES = "ffmpeg's H.264 decoder uses instructions that were written by hand for each kind of processor"
 SLOWER = {
-    ("black", "1 min of 1080p"): (2.3, SLOW_PICTURES),
+    ("black", "1 min of 1080p"): (1.7, SLOW_PICTURES),
     ("frame", "a picture in 1 min of 1080p"): (2.0, SLOW_PICTURES),
 }
 LARGER = {
-    ("black", "1 min of 1080p"): (1.6, "each thread has a decoder of its own, with the pictures that it refers to"),
+    ("black", "1 min of 1080p"): (1.4, "each thread has a decoder of its own, with the pictures that it refers to"),
 }
 
 

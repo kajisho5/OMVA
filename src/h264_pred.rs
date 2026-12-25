@@ -128,13 +128,21 @@ pub fn reconstruct_mb(dec: &mut Decoder, mb_addr: usize, coeffs: &mut Coefficien
                     }
                 }
             }
-            for plane in [&mut dec.pic.cb, &mut dec.pic.cr] {
-                predict_chroma(mb.chroma_mode, near, plane, c_at, c_stride)?;
+            // Also without chroma samples, because it finds damage.
+            check_chroma_mode(mb.chroma_mode, near)?;
+            if dec.pic.has_chroma() {
+                for plane in [&mut dec.pic.cb, &mut dec.pic.cr] {
+                    predict_chroma(mb.chroma_mode, near, plane, c_at, c_stride);
+                }
             }
         }
     }
-    coeffs.add_chroma(0, &mut dec.pic.cb, c_at, c_stride);
-    coeffs.add_chroma(1, &mut dec.pic.cr, c_at, c_stride);
+    if dec.pic.has_chroma() {
+        coeffs.add_chroma(0, &mut dec.pic.cb, c_at, c_stride);
+        coeffs.add_chroma(1, &mut dec.pic.cr, c_at, c_stride);
+    } else {
+        coeffs.drop_chroma();
+    }
     coeffs.clear();
     Ok(())
 }
@@ -380,7 +388,7 @@ fn predict_16x16(mode: u8, near: Near, plane: &mut [u8], at: usize, stride: usiz
     Ok(())
 }
 
-fn predict_chroma(mode: u8, near: Near, plane: &mut [u8], at: usize, stride: usize) -> R<()> {
+fn check_chroma_mode(mode: u8, near: Near) -> R<()> {
     let is_available = match mode {
         0 => true,
         1 => near.left,
@@ -391,6 +399,11 @@ fn predict_chroma(mode: u8, near: Near, plane: &mut [u8], at: usize, stride: usi
     if !is_available {
         return Err(unavailable("chroma"));
     }
+    Ok(())
+}
+
+/// The samples of one component, for a mode that `check_chroma_mode` accepts.
+fn predict_chroma(mode: u8, near: Near, plane: &mut [u8], at: usize, stride: usize) {
     let top = near.top.then(|| above::<8>(plane, at, stride));
     let left = near.left.then(|| left::<8>(plane, at, stride));
     match (mode, top, left) {
@@ -412,7 +425,6 @@ fn predict_chroma(mode: u8, near: Near, plane: &mut [u8], at: usize, stride: usi
             }
         }
     }
-    Ok(())
 }
 
 /// Plane prediction (§8.3.3.4, §8.3.4.4). `slope` is 5 for a 16x16 block and 34
@@ -585,7 +597,7 @@ mod tests {
                 0 => predict_4x4(mode, near, &mut got, at, STRIDE),
                 1 => predict_8x8(mode, near, &mut got, at, STRIDE),
                 2 => predict_16x16(mode, near, &mut got, at, STRIDE),
-                _ => predict_chroma(mode, near, &mut got, at, STRIDE),
+                _ => check_chroma_mode(mode, near).map(|()| predict_chroma(mode, near, &mut got, at, STRIDE)),
             };
             let all = near.left && near.top && near.corner;
             let is_possible = match (kind, mode) {

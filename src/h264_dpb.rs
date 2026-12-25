@@ -82,6 +82,8 @@ pub struct RefState {
     /// stale; every user overwrites them completely.
     spare_planes: Vec<[Vec<u8>; 3]>,
     spare_mbs: Vec<Vec<MbInfo>>,
+    /// The pictures of the request have no chroma samples (backend contract §6.3).
+    pub only_luma: bool,
 }
 
 fn max_frame_num(sps: &Sps) -> i64 {
@@ -100,7 +102,7 @@ fn has_mmco5(sh: &SliceHeader) -> bool {
 }
 
 impl RefState {
-    pub fn new() -> Self {
+    pub fn new(only_luma: bool) -> Self {
         RefState {
             entries: Vec::new(),
             max_long_term_frame_idx: None,
@@ -112,6 +114,7 @@ impl RefState {
             held: Vec::new(),
             spare_planes: Vec::new(),
             spare_mbs: Vec::new(),
+            only_luma,
         }
     }
 
@@ -147,6 +150,7 @@ impl RefState {
             held: Vec::new(),
             spare_planes: Vec::new(),
             spare_mbs: Vec::new(),
+            only_luma: self.only_luma,
         }
     }
 
