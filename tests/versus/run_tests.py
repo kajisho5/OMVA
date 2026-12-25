@@ -4,6 +4,7 @@
 - Right answers: questions whose answer is known from how the material is made
   (questions.py). Neither of the two programs is the judge.
 - Time and memory: one or two long jobs for each component (speed.py).
+- Size: how large movies are at the same quality (sizes.py).
 - What matters to a caller that cannot look at the result, such as an AI: wrong
   answers that are reported as success, results in JSON, the number of commands.
 - Extent: how much of what ffmpeg lists OMVA can do at all.
@@ -25,8 +26,9 @@ import tempfile
 from dataclasses import dataclass
 
 import media
+import sizes
 from japanese import JAPANESE
-from questions import COMPONENTS, Score
+from questions import COMPONENTS, PROGRAMS, Score
 from speed import JOBS, Stopwatch
 
 # Less than this is no difference. Times vary, above all on the shared computers of
@@ -70,6 +72,20 @@ LARGER = {
     ("black", "1 min of 1080p"): (1.4, "each thread has a decoder of its own, with the pictures that it refers to"),
 }
 
+# How many times as large as those of ffmpeg OMVA's movies may be at the same quality, by
+# PSNR, SSIM and VMAF. Each run gives the same values. If the encoder gets better, they
+# have to be lowered here, so that nothing of it can be lost again unnoticed.
+LARGER_FILES = "OMVA's encoder has no B pictures, a single reference, no transform of 8x8 and no plan for how to divide the bits"
+SIZES = {
+    "a camera that turns": (2.35, 2.87, 1.89),
+    "things that pass each other": (1.78, 2.17, 1.72),
+    "a grainy film": (1.24, 1.45, 1.45),
+    "somebody in front of a camera that stands still": (1.42, 1.60, 1.19),
+    "slides with text": (2.08, 2.51, 2.17),
+    "a zoom into fine detail": (1.19, 1.43, 1.61),
+}
+SIZE_MARGIN = 0.02
+
 
 def main():
     chosen = sys.argv[1:] or list(COMPONENTS)
@@ -94,15 +110,21 @@ def main():
                 jobs.append((name, what, stopwatch.job(name, folder, *job)))
                 sides = ["{time:.2f} s, {memory:.0f} MB".format(**side) for side in jobs[-1][2]]
                 print(f"  {what}: {sides[0]}; ffmpeg {sides[1]}", flush=True)
+        ratios = {}
+        if "convert" in chosen:
+            print("sizes", flush=True)
+            ratios = sizes.curves(folder, os.path.join(PROGRAMS, "convert"))
+            for name, values in ratios.items():
+                print(f"  {name}: {', '.join(f'{value:.3f} times by {measure}' for value, measure in zip(values, sizes.MEASURES))}", flush=True)
     axes = [Axis("time", "s", "{:.2f}", 0.01, LEAST_SECONDS, TIME_MARGIN, SLOWER, "faster", "slower"),
             Axis("memory", "MB", "{:.0f}", stopwatch.least, 0, MEMORY_MARGIN, LARGER, "less", "more")]
-    reasons, failures = judge(scores, jobs, axes)
-    print("\n" + "\n".join(tables(scores, jobs, axes, lambda text: text)))
+    reasons, failures = judge(scores, jobs, axes, ratios)
+    print("\n" + "\n".join(tables(scores, jobs, axes, ratios, lambda text: text)))
     print("\nWhere OMVA is behind:\n\n" + "\n".join(reasons or ["- nowhere"]))
     print("".join(f"\nFAIL {failure}" for failure in failures) or "\nOK: behind only where the list says so")
     if "GITHUB_STEP_SUMMARY" in os.environ:
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
-            f.write("\n".join([*tables(scores, jobs, axes, JAPANESE.__getitem__), "", JAPANESE["reasons"], "",
+            f.write("\n".join([*tables(scores, jobs, axes, ratios, JAPANESE.__getitem__), "", JAPANESE["reasons"], "",
                                *(f"- FAIL {failure}" for failure in failures)]) + "\n")
     return 1 if failures else 0
 
@@ -144,7 +166,7 @@ class Axis:
         return " / ".join("≤ " * self.is_lowest(side) + self.form.format(max(side[self.name], self.floor)) for side in sides) + " " + self.unit
 
 
-def judge(scores, jobs, axes):
+def judge(scores, jobs, axes, ratios):
     """Where OMVA is behind and why, and what of it the lists do not allow."""
     reasons, failures = [], []
     for score in scores:
@@ -164,6 +186,15 @@ def judge(scores, jobs, axes):
                 reasons.append(f"- {component}: {what}, {factor:.1f} times the {axis.name}: {reason}")
                 if factor > limit:
                     failures.append(f"{component}: {what}: {factor:.1f} times the {axis.name} of ffmpeg, accepted are {limit}")
+    worst = max((value for values in ratios.values() for value in values), default=1)
+    if worst > 1 + SIZE_MARGIN:
+        reasons.append(f"- convert: files are up to {worst:.2f} times as large at the same quality: {LARGER_FILES}")
+    for name, values in ratios.items():
+        for measure, value, limit in zip(sizes.MEASURES, values, SIZES[name]):
+            if value > limit + SIZE_MARGIN:
+                failures.append(f"convert: {name}: {value:.3f} times the size of ffmpeg's file at the same {measure}, accepted are {limit}")
+            elif value < limit - SIZE_MARGIN:
+                failures.append(f"convert: {name}: {value:.3f} times the size of ffmpeg's file at the same {measure} is better than {limit}, so lower it in SIZES")
     return reasons, failures
 
 
@@ -181,7 +212,7 @@ def extent(kind):
     return what, len(listed), len(names)
 
 
-def tables(scores, jobs, axes, t):
+def tables(scores, jobs, axes, ratios, t):
     """The result in Markdown. `t` translates a phrase."""
     version = subprocess.run(["ffmpeg", "-version"], capture_output=True, text=True).stdout.split()[2]
     with open("/proc/cpuinfo", encoding="utf-8") as f:
@@ -205,6 +236,9 @@ def tables(scores, jobs, axes, t):
               "|---|---|---|---|---|"]
     lines += [f"| {component}: {t(what)} | {' | '.join(axis.verdict(sides, t) for axis in axes)} | {' | '.join(axis.values(sides) for axis in axes)} |"
               for component, what, sides in jobs]
+    if ratios:
+        lines += ["", f"| {t('size of a movie at the same quality, ffmpeg = 1')} | {' | '.join(sizes.MEASURES)} |", "|---|---|---|---|"]
+        lines += [f"| {t(name)} | {' | '.join(f'{value:.2f}' for value in values)} |" for name, values in ratios.items()]
     lines += ["", f"| {t('right answers')} | OMVA | ffmpeg | {t('questions')} |", "|---|---|---|---|"]
     lines += [f"| {score.component} | {count([answers[1:] for answers in score.answers], 'right')} | {len(score.answers)} |" for score in scores]
     lines += ["", f"| {t('what ffmpeg lists')} | ffmpeg | {t('OMVA can do it too')} |", "|---|---|---|"]

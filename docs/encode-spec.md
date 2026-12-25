@@ -3,7 +3,7 @@
 | Item | Content |
 |---|---|
 | Document name | OMVA Encode Backend Contract Specification |
-| Version | 0.5-draft (2026-12-25) |
+| Version | 0.6-draft (2026-12-26) |
 | Status | **Draft, unpublished**. The contract for encoders: H.264 (§2 to §10) and AAC-LC (§11) |
 | Reference implementation | `src/h264_encode.rs` with `src/h264_cabac_write.rs`: H.264 Main profile, and `src/aac_encode.rs`: AAC-LC. Pure Rust, without external crates |
 | Primary standard references | ITU-T H.264 / ISO/IEC 14496-10 (the syntax and the decoding process that a stream has to follow), ISO/IEC 14496-15 (the length in front of a NAL unit), ISO/IEC 14496-3 (AAC) |
@@ -106,6 +106,7 @@ With ffmpeg 9.1 (libx264, single reference, 832x480, 24 pictures per second, 72 
 | `-preset medium -bf 0 -refs 1` | 17 % more bits | 7 % more bits |
 | `-preset medium` | 29 % more bits | 1 % fewer bits |
 
+- These two movies move little and have few details. With six movies that are harder, and libx264 as ffmpeg uses it by default, the files are 1.2 to 2.9 times as large at the same quality (comparison-with-ffmpeg.md §4). CI measures this for every change
 - **Speed.** On four processor cores (Intel Xeon) 250 to 950 pictures per second at this size and with QP 22 to 37, where libx264 reaches 220 to 390 with `medium`. It does more for each picture than this encoder, which is why its files are smaller
 - **Behind: size** against `medium`. What is missing is listed in §4
 
@@ -235,3 +236,4 @@ An encoder of sound conforms if
 | 0.3-draft | 2026-12-25 | §3: the squared error of a picture, and key frames on demand. The stream states where the colour samples lie |
 | 0.4-draft | 2026-12-25 | §3: the response has the luma samples of the picture that a decoder shows |
 | 0.5-draft | 2026-12-25 | §3: pictures are encoded side by side on all processor cores. Measured again (§8) |
+| 0.6-draft | 2026-12-26 | §8: size at the same quality beside ffmpeg's defaults |
