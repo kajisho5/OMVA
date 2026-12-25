@@ -16,7 +16,7 @@
 - black reports on **every picture that the movie shows** of the track, at the time at which it is shown. Pictures that an edit list hides, as in a file that was cut without re-encoding, are not on the screen and do not count. A picture is examined unless those already examined show that no segment can contain it (§4.4)
 - It follows the flow common to all components: **entry probe (actual measurement) → execution with measured values → exit verification**. Because there is no output file, the target of the exit verification is the detection result itself (§7)
 - The definition of detection is §5 of this document. Agreement with the output of ffmpeg `blackdetect` is not the definition. For comparability during the migration period, the default values of the parameters and the judgment formulas are deliberately aligned with `blackdetect` (§5.2)
-- Axes on which this component is better than `blackdetect`: §10. Axes on which it is worse, stated explicitly: it is slower when every picture has to be examined (`--min-duration 0`: 2.2 times with frequent IDR access units, 6.3 times when the only IDR access unit is the first sample), and with a single IDR access unit also with the default minimum duration (2.8 times; §11 open issue 4); if it examines most of the pictures of a movie with frequent IDR access units, it uses more memory, 122 MB against 95 MB (§11 open issue 1); the input is limited to H.264 (profiles and formats the backend declares) in MP4/MOV
+- Axes on which this component is better than `blackdetect`: §10. Axes on which it is worse, stated explicitly: it is slower when every picture has to be examined (`--min-duration 0`: 1.4 times with frequent IDR access units, 4.2 times when the only IDR access unit is the first sample), and with a single IDR access unit also with the default minimum duration (1.5 times; §11 open issue 4); the input is limited to H.264 (profiles and formats the backend declares) in MP4/MOV
 - Normative wording: provisions written with "**must**" / "**must not**" are mandatory conditions of conformance
 
 ## 2. Interface
@@ -286,25 +286,25 @@ Measured with `blackdetect` of ffmpeg 9.1, the latest stable release on 2026-12-
 3. **Verification**: the result is derived twice by independent methods and cross-checked, and a report that fails is not returned (§7). `blackdetect` has no self-check
 4. **Exact boundaries**: positions (pictures) and ticks are reported as integers, and seconds are derived from them. `blackdetect` prints seconds only
 5. **Self-description**: the parameters as interpreted, the integer luma threshold T, the range (limited / full) it was derived from and the minimum number of black pixels are in the report. The log lines of `blackdetect` carry none of them
-6. **Work that cannot change the result is left out**: with frequent IDR access units and the default minimum duration, black needs about a tenth of the time of `blackdetect` (§11 open issue 4), and the report is that of a complete examination (§4.4). `blackdetect` examines every picture
+6. **Work that cannot change the result is left out**: with frequent IDR access units and the default minimum duration, black needs less than a tenth of the time of `blackdetect` (§11 open issue 4), and the report is that of a complete examination (§4.4). `blackdetect` examines every picture
 7. **Exact judgment**: the thresholds are evaluated in decimal integer arithmetic (§5.1), so a judgment never depends on binary floating-point rounding
 8. **Structured failure**: failures are returned as registry codes. `blackdetect` writes log lines
 
 ## 11. Open Issues
 
-1. **Memory (resolved in 0.3-draft)**: Until version 0.2, a request held every picture between two IDR access units. Now the pictures are examined one after the other (§4.1). Measured on 300 pictures of 1920×1080 (libx264, 30 pictures per second, on a machine with 4 processors), with `--min-duration 0`: 32 MB when the only IDR access unit is the first sample, and 122 MB with an IDR access unit every 30 pictures, where four groups are in progress at once; there 26 MB with the default minimum duration. Version 0.3 took 44 MB and 130 MB, version 0.2 took 937.9 MB and 469.7 MB. `blackdetect` of ffmpeg 9.1 took 92 to 95 MB
+1. **Memory (resolved in 0.3-draft)**: Until version 0.2, a request held every picture between two IDR access units. Now the pictures are examined one after the other (§4.1). Measured on 300 pictures of 1920×1080 (libx264, 30 pictures per second, on a machine with 4 processors), with `--min-duration 0`: 25 MB when the only IDR access unit is the first sample, and 95 MB with an IDR access unit every 30 pictures, where four groups are in progress at once; there 25 MB with the default minimum duration. Version 0.3 took 44 MB and 130 MB, version 0.2 took 937.9 MB and 469.7 MB. `blackdetect` of ffmpeg 9.1 took 92 to 95 MB
 2. **Edit list (resolved in 0.3-draft)**: black examines what the movie shows, with all parts of the edit list (§3.2)
 3. **More than one sample description**: rejected in this version (§3.3). It was checked with a hand-built file only; no file of this kind from other software was available
-4. **Speed**: on the two 1920×1080 inputs of issue 1, without black parts, on the same machine; medians of three runs each, in turn with version 0.3 and with `blackdetect` of ffmpeg 9.1 with its default threads
+4. **Speed**: on the two 1920×1080 inputs of issue 1, without black parts, on the same machine; medians of seven runs each, in turn with `blackdetect` of ffmpeg 9.1 with its default threads
 
-   | IDR access units | Minimum duration | Version 0.4 | Version 0.3 | ffmpeg 9.1 |
-   |---|---|---|---|---|
-   | every 30 pictures | 2 s | 0.07 s | 1.70 s | 0.74 s |
-   | every 30 pictures | 0.1 s | 1.03 s | 1.76 s | 0.76 s |
-   | every 30 pictures | 0 | 1.75 s | 1.81 s | 0.79 s |
-   | the first sample only | 2 s | 2.07 s | 4.81 s | 0.74 s |
-   | the first sample only | 0.1 s | 2.59 s | 4.85 s | 0.76 s |
-   | the first sample only | 0 | 4.54 s | 4.85 s | 0.72 s |
+   | IDR access units | Minimum duration | black | ffmpeg 9.1 |
+   |---|---|---|---|
+   | every 30 pictures | 2 s | 0.06 s | 1.05 s |
+   | every 30 pictures | 0.1 s | 0.75 s | 0.90 s |
+   | every 30 pictures | 0 | 1.29 s | 0.94 s |
+   | the first sample only | 2 s | 1.43 s | 0.93 s |
+   | the first sample only | 0.1 s | 1.68 s | 0.95 s |
+   | the first sample only | 0 | 4.19 s | 1.00 s |
 
    The more of the movie is black, the more pictures are examined. With a single IDR access unit, everything that other pictures refer to has to be decoded, one picture after the other. The rest is the speed of the decoder. Measured on one machine and two inputs only
 5. **Other codecs and formats**: the acceptance range is that of the backend (H.264, 4:2:0, 8-bit, progressive)

@@ -8,7 +8,8 @@
 //
 // With `workers` the request is decoded on that many threads (1 = the
 // serial loop); without it the backend picks the count itself. With `each`
-// the frames are taken one after the other. With `last` every picture is
+// the frames are taken one after the other, and a request for the luma samples
+// alone has to give the same ones, or the same error. With `last` every picture is
 // decoded in requests of its own that ask for the last frame alone, once with
 // all access units from the nearest IDR picture on and once without those that
 // nothing refers to. The output has to be the same. (An IDR picture that relies
@@ -125,11 +126,29 @@ impl Bundle {
     }
 }
 
-/// Every frame as soon as it is decoded.
+/// Every frame as soon as it is decoded, compared with a request for the luma
+/// samples alone.
 fn decode_in_turn(bundle: &Bundle) -> omva::R<Vec<h264::DecodedFrame>> {
     let units = bundle.units((0..bundle.access_units.len()).collect());
-    let frames = h264::Frames::new("h264", &bundle.config, units, bundle.timescale, None)?;
-    let mut frames = frames.collect::<omva::R<Vec<_>>>()?;
+    let mut frames = Vec::new();
+    let mut luma = h264::LumaSequence::new("h264", &bundle.config, bundle.timescale, None)?;
+    for (i, frame) in h264::Frames::new("h264", &bundle.config, units, bundle.timescale, None)?.enumerate() {
+        let alone = luma.next(&bundle.access_units[i], |luma| {
+            let rows = luma.data.chunks(luma.stride).take(luma.height as usize);
+            let samples: Vec<u8> = rows.flat_map(|row| &row[..luma.width as usize]).copied().collect();
+            (samples, luma.width, luma.height, luma.full_range)
+        });
+        let message = |e: &omva::PErr| format!("{e:?}");
+        let same = match (&frame, &alone) {
+            (Ok(f), Ok(a)) => (&f.planes[0].data, f.width, f.height, f.color.full_range) == (&a.0, a.1, a.2, a.3),
+            (Err(f), Err(a)) => message(f) == message(a),
+            _ => false,
+        };
+        if !same {
+            return Err(omva::PErr::new("test", "luma", "the luma samples alone differ from those of the frame"));
+        }
+        frames.push(frame?);
+    }
     if !frames.iter().map(|f| f.source_index).eq(0..bundle.access_units.len() as u32) {
         return Err(omva::PErr::new("test", "source_index", "the frames are not in decoding order"));
     }

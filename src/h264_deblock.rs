@@ -558,6 +558,9 @@ pub fn deblock_picture(dec: &mut Decoder) -> R<()> {
                 luma_edge_h(luma, at + 4 * k * w, w, above_of(k), thresholds(top, k, 0));
             }
         }
+        if cb.is_empty() {
+            continue;
+        }
         // Chroma has one edge inside, with the strengths of luma edge 2.
         let (at, w) = (y * 8 * (w / 2) + x * 8, w / 2);
         for k in [0, 2] {

@@ -801,8 +801,8 @@ impl<'a> Prediction<'a> {
 }
 
 /// Predicts a square block of W x W luma samples and of C x C samples in both
-/// chroma planes. `at` is its luma position in the picture. N is W + 5, C is
-/// W / 2 and D is C + 1.
+/// chroma planes, if the pictures have them. `at` is its luma position in the
+/// picture. N is W + 5, C is W / 2 and D is C + 1.
 fn predict_block<const W: usize, const N: usize, const C: usize, const D: usize>(
     planes: &mut [&mut [u8]; 3],
     (width, height): (usize, usize),
@@ -816,6 +816,9 @@ fn predict_block<const W: usize, const N: usize, const C: usize, const D: usize>
         mc::luma::<W, N>(Plane { samples: &pic.luma, width, height }, x as i32, y as i32, mvs[l])
     });
     mc::store(luma, width, x, y, &block);
+    if chroma[0].is_empty() {
+        return;
+    }
     let (width, height, x, y) = (width / 2, height / 2, x / 2, y / 2);
     for (c, plane) in chroma.iter_mut().enumerate() {
         let block = from.block::<C>(1 + c, |pic, l| {
