@@ -13,7 +13,7 @@ classified, never silent.
 
 ## Status
 
-Early. Twelve components exist today as standalone Rust binaries with
+Early. Thirteen components exist today as standalone Rust binaries with
 zero external crates (std only). Every change is compared with the
 latest ffmpeg in right answers, time and memory:
 [Comparison with ffmpeg](docs/comparison-with-ffmpeg.md) shows where
@@ -32,6 +32,7 @@ OMVA is ahead and where it is behind.
 | `silence` | Detect silent segments in PCM WAV audio; reports sample-exact segment boundaries with measured peaks, and verifies the detection with an independent second scan before reporting |
 | `black` | Detect black segments in the H.264 video track of an MP4/MOV; every picture that the movie shows is decoded by the in-house backend and examined; reports picture-exact boundaries (positions, ticks, seconds) with the luma threshold it used, and verifies the detection with independent second counts and a second scan before reporting. Slower than ffmpeg's `blackdetect` |
 | `frame` | Extract the picture that is on the screen at a specified time from an MP4/MOV with an H.264 video track (decoded by an in-house backend) and write it as PNG (stored blocks only; a larger PNG file size than ffmpeg's is a known, recorded inferior axis); the report states when this picture appears and disappears |
+| `share` | Divide the subtitling of one file among several agents (AIs, programs or people) that work at the same time: cuts the sound at pauses, gives each section to one agent at a time, takes sections back from agents that stopped, and puts the results together, stating where there is sound but no subtitle. It does not recognize speech itself |
 | `analyze` | Cross-cutting "material map": in a single invocation, return a structured report bundling basic information (probe), silence intervals, loudness values, keyframe times, and chapters; produces no output media |
 
 `loudness` is the first component of Stage 3 (measure and adjust);
@@ -45,7 +46,8 @@ inter-frame paths are exercised by `tests/h264/run_tests.py`,
 and is not verified is recorded in §12 of
 `docs/video-decode-backend-spec.md`. `analyze` is a cross-cutting
 component that bundles probe, silence, loudness, and keyframe/chapter
-data into a single report.
+data into a single report. `share` is the first part of the planning
+layer.
 Stage 4 (encode and conversion) has begun: the library has encoders of
 its own for H.264 and AAC, and `convert` uses both. With it, cutting,
 joining, setting the volume, changing the size, and adding or drawing
@@ -96,6 +98,7 @@ of the same documents are kept under [docs/ja/](docs/ja/).
 - [Video decode backend contract specification](docs/video-decode-backend-spec.md)
 - [Encode backend contract specification](docs/encode-spec.md)
 - [Convert component specification](docs/convert-spec.md)
+- [Share component specification](docs/share-spec.md)
 - [Frame extraction component specification](docs/frame-extract-spec.md)
 - [Analyze component specification](docs/analyze-spec.md)
 - [Error taxonomy registry](docs/error-taxonomy.md)

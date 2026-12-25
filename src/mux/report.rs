@@ -20,6 +20,12 @@ impl From<&str> for Value {
     }
 }
 
+impl From<String> for Value {
+    fn from(text: String) -> Value {
+        Value::Text(text)
+    }
+}
+
 impl From<usize> for Value {
     fn from(number: usize) -> Value {
         Value::Plain(number.to_string())
@@ -71,6 +77,99 @@ impl Value {
 }
 
 pub type Fields = Vec<(&'static str, Value)>;
+
+/// A part of a [`Listing`].
+pub enum Item {
+    Value(Value),
+    Object(Fields),
+    /// Rows of the same kind, with the name of their elements in XML.
+    Rows(&'static str, Vec<Fields>),
+}
+
+impl<V: Into<Value>> From<V> for Item {
+    fn from(value: V) -> Item {
+        Item::Value(value.into())
+    }
+}
+
+/// The report of a component that does not write a movie.
+pub struct Listing {
+    /// The name of the root element in XML.
+    pub root: &'static str,
+    pub items: Vec<(&'static str, Item)>,
+}
+
+impl Listing {
+    pub fn text(&self, format: &str) -> String {
+        match format {
+            "xml" => self.xml(),
+            "csv" => self.csv(),
+            _ => self.json(),
+        }
+    }
+
+    fn json(&self) -> String {
+        let member = |(name, item): &(&str, Item)| {
+            let value = match item {
+                Item::Value(value) => value.json(),
+                Item::Object(fields) => json_object(fields),
+                Item::Rows(_, rows) if rows.is_empty() => "[]".to_string(),
+                Item::Rows(_, rows) => format!("[\n    {}\n  ]", rows.iter().map(json_object).collect::<Vec<_>>().join(",\n    ")),
+            };
+            format!("  \"{name}\": {value}")
+        };
+        format!("{{\n{}\n}}\n", self.items.iter().map(member).collect::<Vec<_>>().join(",\n"))
+    }
+
+    fn xml(&self) -> String {
+        let (mut attributes, mut children) = (Vec::new(), String::new());
+        for (name, item) in &self.items {
+            match item {
+                Item::Value(value) => attributes.push((*name, value.clone())),
+                Item::Object(fields) => children += &format!("    {}\n", xml_element(name, fields)),
+                Item::Rows(element, rows) => {
+                    let rows: String = rows.iter().map(|row| format!("        {}\n", xml_element(element, row))).collect();
+                    children += &format!("    <{name}>\n{rows}    </{name}>\n");
+                }
+            }
+        }
+        let start = xml_element(self.root, &attributes);
+        let start = start.strip_suffix("/>").unwrap_or_default();
+        format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n{start}>\n{children}</{}>\n", self.root)
+    }
+
+    fn csv(&self) -> String {
+        let row = |name: &str, fields: &Fields| {
+            let values: Vec<String> = fields.iter().map(|(_, value)| value.csv()).collect();
+            format!("{name},{}\n", values.join(","))
+        };
+        let lines = self.items.iter().map(|(name, item)| match item {
+            Item::Value(value) => format!("{name},{}\n", value.csv()),
+            Item::Object(fields) => fields.iter().map(|(field, value)| format!("{name}.{field},{}\n", value.csv())).collect(),
+            Item::Rows(element, rows) => rows.iter().map(|fields| row(element, fields)).collect(),
+        });
+        lines.collect()
+    }
+}
+
+fn json_object(fields: &Fields) -> String {
+    if fields.is_empty() {
+        return "{}".to_string();
+    }
+    let members: Vec<String> = fields.iter().map(|(name, value)| format!("\"{name}\": {}", value.json())).collect();
+    format!("{{ {} }}", members.join(", "))
+}
+
+fn xml_element(name: &str, fields: &Fields) -> String {
+    let mut out = format!("<{name}");
+    for (name, value) in fields {
+        match value {
+            Value::Text(value) | Value::Plain(value) => out += &format!(" {name}=\"{}\"", xml_escape(value)),
+            Value::Nothing => {}
+        }
+    }
+    out + "/>"
+}
 
 /// What only one component reports.
 pub struct Section {
@@ -161,21 +260,17 @@ impl Report {
     }
 
     pub fn json(&self) -> String {
-        let object = |fields: &Fields| {
-            let members: Vec<String> = fields.iter().map(|(name, value)| format!("\"{name}\": {}", value.json())).collect();
-            format!("{{ {} }}", members.join(", "))
-        };
         let array = |elements: Vec<String>| match elements.is_empty() {
             true => "[]".to_string(),
             false => format!("[\n    {}\n  ]", elements.join(",\n    ")),
         };
-        let objects = |rows: &[Fields]| array(rows.iter().map(object).collect());
+        let objects = |rows: &[Fields]| array(rows.iter().map(json_object).collect());
         let mut members = vec![match self.several {
             true => ("inputs", objects(&self.inputs)),
-            false => ("input", self.inputs.first().map(object).unwrap_or_default()),
+            false => ("input", self.inputs.first().map(json_object).unwrap_or_default()),
         }];
-        members.push(("output", object(&self.output)));
-        members.extend(self.sections.iter().map(|s| (s.name, object(&s.fields))));
+        members.push(("output", json_object(&self.output)));
+        members.extend(self.sections.iter().map(|s| (s.name, json_object(&s.fields))));
         members.push(("streams", objects(&self.streams)));
         let paths = self.not_carried_over.iter().map(|path| Value::from(path.as_str()).json());
         members.push(("not_carried_over", array(paths.collect())));
@@ -186,18 +281,7 @@ impl Report {
     }
 
     pub fn xml(&self) -> String {
-        let element = |name: &str, fields: &Fields| {
-            let mut out = format!("<{name}");
-            for (name, value) in fields {
-                match value {
-                    Value::Text(value) | Value::Plain(value) => {
-                        out.push_str(&format!(" {name}=\"{}\"", xml_escape(value)));
-                    }
-                    Value::Nothing => {}
-                }
-            }
-            out + "/>"
-        };
+        let element = xml_element;
         let mut lines: Vec<String> = self.inputs.iter().map(|input| element("input", input)).collect();
         lines.push(element("output", &self.output));
         lines.extend(self.sections.iter().map(|s| element(s.element, &s.fields)));

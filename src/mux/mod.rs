@@ -8,7 +8,7 @@ mod command;
 pub mod compose;
 mod entries;
 mod parameters;
-mod report;
+pub mod report;
 mod text;
 mod verify;
 

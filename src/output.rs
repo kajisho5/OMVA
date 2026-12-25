@@ -91,22 +91,48 @@ impl Temporary {
         self.put(output, overwrite, |from, to| std::fs::hard_link(from, to))
     }
 
+    /// Like `put_in_place` without `overwrite`, but nobody ever sees the name with less
+    /// than the whole content. Fails on a drive that cannot do this.
+    pub fn put_at_once(self, output: &str) -> R<()> {
+        self.link(output, |from, to| std::fs::hard_link(from, to))
+    }
+
+    fn link(self, output: &str, link: impl Fn(&str, &str) -> io::Result<()>) -> R<()> {
+        self.file.sync_all().map_err(write_failed)?;
+        match self.name(output, link) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(exists(output)),
+            Err(e) => {
+                let message = format!("{output}: this drive cannot give a complete file its name in one operation ({e}); choose a folder on another drive");
+                Err(PErr::new("io_error", "write_failed", message))
+            }
+        }
+    }
+
+    /// Give the file a second name. False if anything has that name.
+    fn name(&self, output: &str, link: impl Fn(&str, &str) -> io::Result<()>) -> io::Result<bool> {
+        match link(&self.path, output) {
+            // A network drive can repeat a request whose answer was lost, and
+            // then finds the name that the first one has given.
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(has_second_name(&self.file)),
+            result => result.map(|()| true),
+        }
+    }
+
     /// `link` gives a file a second name, unless anything has that name.
     fn put(self, output: &str, overwrite: bool, link: impl Fn(&str, &str) -> io::Result<()>) -> R<()> {
         self.file.sync_all().map_err(write_failed)?;
         if overwrite {
             return self.rename(output);
         }
-        match link(&self.path, output) {
-            // A network drive can repeat a request whose answer was lost, and
-            // then finds the name that the first one has given.
-            Err(e) if e.kind() == ErrorKind::AlreadyExists && !has_second_name(&self.file) => Err(exists(output)),
-            Err(e) if e.kind() != ErrorKind::AlreadyExists => {
+        match self.name(output, link) {
+            Ok(false) => Err(exists(output)),
+            Err(_) => {
                 // Some file systems know no second names, for example exFAT.
                 let reserved = reserve(output)?;
                 self.replace(output, reserved)
             }
-            _ => {
+            Ok(true) => {
                 // The first name goes with `self`. A program that watches the
                 // folder waits for a file that is renamed, or closed after
                 // writing. A second name is neither.
@@ -195,6 +221,22 @@ mod tests {
         let content = std::fs::read(&output).unwrap();
         std::fs::remove_file(&output).unwrap();
         (succeeded, content)
+    }
+
+    #[test]
+    fn a_name_is_given_at_once_or_not_at_all() {
+        let folder = new_folder("strictly");
+        let output = folder.join("out").to_string_lossy().into_owned();
+        let new = || Temporary::containing(&output, b"all").unwrap();
+        let error = new().link(&output, has_no_second_names).err().unwrap();
+        assert_eq!(error.code, "write_failed");
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);
+        new().put_at_once(&output).unwrap();
+        assert_eq!(new().put_at_once(&output).err().unwrap().code, "output_exists");
+        assert_eq!(new().link(&output, has_no_second_names).err().unwrap().code, "write_failed");
+        assert_eq!(std::fs::read(&output).unwrap(), b"all");
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]

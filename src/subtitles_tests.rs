@@ -168,6 +168,48 @@ fn a_written_file_is_read_back() {
 }
 
 #[test]
+fn what_is_written_is_read_back() {
+    let mut random = Random(2);
+    let characters = ['a', '<', '>', '&', ';', '-', ' ', '\t', '\u{A0}', '\n', '字', '\u{1F600}', 'b', '/', 'i'];
+    let mut refused = 0;
+    for round in 0..4000 {
+        let mut start = random.below(2) * 359_999_000;
+        let cues: Vec<Cue> = (0..1 + random.below(3))
+            .map(|_| {
+                let inner: String = (0..random.below(9)).map(|_| random.one_of(&characters)).collect();
+                let lines: Vec<String> = format!("{inner}.").split('\n').filter(|line| line.contains(|c: char| !c.is_whitespace() || c == ' ' || c == '\u{A0}')).map(str::to_string).collect();
+                let text = lines.join("\n");
+                let count = text.chars().count();
+                let (a, b) = (random.below(count as u64) as usize, random.below(count as u64) as usize);
+                let faces = [BOLD, ITALIC | UNDERLINED, BOLD | ITALIC, UNDERLINED];
+                // Styles that touch each other, and others with something in between.
+                let (one, two) = (random.one_of(&faces[..2]), random.one_of(&faces[2..]));
+                let styles = vec![(a.min(b)..a.max(b), one), (a.max(b)..count, two)];
+                start += random.below(5000);
+                cue(start, start + 1 + random.below(5000), &text, &styles[random.below(3) as usize..], 0)
+            })
+            .map(|cue| Cue { styles: cue.styles.into_iter().filter(|style| !style.0.is_empty()).collect(), ..cue })
+            .collect();
+        let read = |syntax| {
+            let file = write(&cues, syntax);
+            let found = parse(file.as_bytes()).map(|found| (found.syntax, found.cues.into_iter().map(|cue| Cue { line: 0, ..cue }).collect::<Vec<_>>()));
+            (file, found)
+        };
+        let (file, found) = read("webvtt");
+        assert_eq!(found.unwrap_or_else(|e| panic!("{file}: {}", e.message)), ("webvtt", cues.clone()), "{round}: {file}");
+        // SubRip has no way to state a text that looks like a tag, or an empty line.
+        let (file, found) = read("subrip");
+        if found.is_ok_and(|found| found == ("subrip", cues.clone())) {
+            continue;
+        }
+        refused += 1;
+        let looks_empty = |text: &str| text.split('\n').any(|line| line.trim().is_empty());
+        assert!(cues.iter().any(|cue| cue.text.contains('<') && cue.text.contains('>') || looks_empty(&cue.text)), "{file}");
+    }
+    assert!((20..400).contains(&refused), "{refused}");
+}
+
+#[test]
 fn every_moment_shows_the_cues_of_that_moment() {
     let mut random = Random(2);
     for _ in 0..500 {

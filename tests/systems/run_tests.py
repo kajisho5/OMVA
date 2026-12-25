@@ -116,6 +116,10 @@ def commands():
         yield ["convert", name, "--draw-subtitles", "squares.vtt", "--font", "blocks.ttf", "--size", "x144", "--gain", "-3", "--output", "out.mov"]
 
 
+    for name in [*MOVIES[:2], "mono.m4a", "variable.mp3", *SOUNDS[:2], "text.mp4", "short.mp4"]:
+        yield ["share", "plan", name, "--job", "ジョブ_1", "--seconds", "1", "--notes", "lines.srt"]
+
+
 def make_inputs():
     with open("chapters.txt", "w", encoding="utf-8", newline="\n") as f:
         f.write(CHAPTERS)
@@ -147,9 +151,12 @@ def run(programs, command):
         for name in names:
             shutil.copyfile(name, os.path.join(work, name))
         result = subprocess.run([program, *command[1:]], cwd=work, env=environment, capture_output=True, timeout=120)
-        for name in set(os.listdir(work)) - set(names):
-            with open(os.path.join(work, name), "rb") as f:
-                outputs[name] = f.read()
+        for path, _, files in os.walk(work):
+            for name in files:
+                place = os.path.relpath(os.path.join(path, name), work).replace(os.sep, "/")
+                if place not in names:
+                    with open(os.path.join(path, name), "rb") as f:
+                        outputs[place] = f.read()
     return {"code": result.returncode, "report": result.stdout.decode("utf-8"),
             "error": result.stderr.decode("utf-8")}, outputs
 
@@ -184,7 +191,7 @@ def draw_with_system_fonts(programs):
 
 
 def kept(folder, number, name):
-    return os.path.join(folder, f"{number:03}-{name.encode('ascii', 'replace').decode().replace('?', '_')}")
+    return os.path.join(folder, f"{number:03}-{name.encode('ascii', 'replace').decode().replace('?', '_').replace('/', '_')}")
 
 
 def describe(ours, expected):

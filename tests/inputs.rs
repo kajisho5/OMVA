@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-const COMPONENTS: [(&str, &str, &[&str]); 12] = [
+const COMPONENTS: [(&str, &str, &[&str]); 13] = [
     ("probe", env!("CARGO_BIN_EXE_probe"), &[]),
     ("analyze", env!("CARGO_BIN_EXE_analyze"), &[]),
     ("loudness", env!("CARGO_BIN_EXE_loudness"), &[]),
@@ -22,6 +22,7 @@ const COMPONENTS: [(&str, &str, &[&str]); 12] = [
     ("extract", env!("CARGO_BIN_EXE_extract"), &["--output", "out.m4a"]),
     ("join", env!("CARGO_BIN_EXE_join"), &["other.mp4", "--output", "out.mp4"]),
     ("convert", env!("CARGO_BIN_EXE_convert"), &["--gain", "-3", "--output", "out.mp4"]),
+    ("share", env!("CARGO_BIN_EXE_share"), &["--job", "job"]),
 ];
 
 /// Inputs that are no regular files. Windows has names that stand for devices
@@ -66,6 +67,7 @@ fn without_code(folder: &Path, input: &OsStr, code: &str) -> Vec<String> {
     let mut failures = Vec::new();
     for (component, program, arguments) in COMPONENTS {
         let mut child = Command::new(program)
+            .args((component == "share").then_some("plan"))
             .arg(input)
             .args(arguments)
             .current_dir(folder)

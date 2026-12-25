@@ -705,3 +705,29 @@ fn a_file_is_replaced_only_on_demand_and_nothing_else_stays_behind() {
     let temporary = format!("{}.{}.part", file.path(), std::process::id());
     assert!(!std::path::Path::new(&temporary).exists());
 }
+
+#[test]
+fn a_report_has_three_notations() {
+    use report::{Item, Listing, Value};
+    let items = vec![
+        ("path", "a \"<b>\", c".into()),
+        ("nothing", Value::Nothing.into()),
+        ("next", Item::Object(vec![("one", 1usize.into()), ("two", Value::Nothing)])),
+        ("rows", Item::Rows("row", vec![vec![("start", 0.5.into()), ("text", "x\ny".into())], vec![("start", 1.0.into()), ("text", Value::Nothing)]])),
+        ("none", Item::Rows("row", Vec::new())),
+        ("empty", Item::Object(Vec::new())),
+        ("verified", true.into()),
+    ];
+    let listing = Listing { root: "test", items };
+    assert_eq!(
+        listing.text("json"),
+        "{\n  \"path\": \"a \\\"<b>\\\", c\",\n  \"nothing\": null,\n  \"next\": { \"one\": 1, \"two\": null },\n  \"rows\": [\n    \
+         { \"start\": 0.500000, \"text\": \"x\\ny\" },\n    { \"start\": 1.000000, \"text\": null }\n  ],\n  \"none\": [],\n  \"empty\": {},\n  \"verified\": true\n}\n"
+    );
+    let xml = listing.text("xml");
+    assert!(xml.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<test path=\"a &quot;&lt;b&gt;&quot;, c\" verified=\"true\">\n    <next one=\"1\"/>\n"), "{xml}");
+    assert!(xml.contains("    <rows>\n        <row start=\"0.500000\" text=\"x"), "{xml}");
+    assert!(xml.ends_with("        <row start=\"1.000000\"/>\n    </rows>\n    <none>\n    </none>\n    <empty/>\n</test>\n"), "{xml}");
+    let csv = "path,\"a \"\"<b>\"\", c\"\nnothing,\nnext.one,1\nnext.two,\nrow,0.500000,\"x\ny\"\nrow,1.000000,\nverified,true\n";
+    assert_eq!(listing.text("csv"), csv);
+}

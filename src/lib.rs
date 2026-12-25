@@ -53,6 +53,7 @@ mod gapless;
 pub mod h264;
 mod imdct;
 pub mod input;
+pub mod job;
 pub mod lettering;
 pub mod limiter;
 pub mod math;
@@ -71,6 +72,7 @@ pub mod process;
 mod raster;
 pub mod sample_entry;
 pub mod scale;
+pub mod sections;
 pub mod sound;
 pub mod subtitles;
 #[cfg(test)]
