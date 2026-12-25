@@ -3,9 +3,9 @@
 | Item | Content |
 |---|---|
 | Document name | OMVA Encode Backend Contract Specification |
-| Version | 0.6-draft (2026-12-26) |
+| Version | 0.7-draft (2026-12-26) |
 | Status | **Draft, unpublished**. The contract for encoders: H.264 (§2 to §10) and AAC-LC (§11) |
-| Reference implementation | `src/h264_encode.rs` with `src/h264_cabac_write.rs`: H.264 Main profile, and `src/aac_encode.rs`: AAC-LC. Pure Rust, without external crates |
+| Reference implementation | `src/h264_encode.rs` with `src/h264_encode_order.rs`, `src/h264_encode_motion.rs` and `src/h264_cabac_write.rs`: H.264 Main profile, and `src/aac_encode.rs`: AAC-LC. Pure Rust, without external crates |
 | Primary standard references | ITU-T H.264 / ISO/IEC 14496-10 (the syntax and the decoding process that a stream has to follow), ISO/IEC 14496-15 (the length in front of a NAL unit), ISO/IEC 14496-3 (AAC) |
 | Referenced specifications | Video decode backend specification 0.10 (configuration record, access unit, the decoding process), audio decode specification (§5, what the decoder of AAC-LC reads), contracts and proofs 0.10 |
 
@@ -24,7 +24,7 @@
 | width, height | Integer | Size of the pictures in luma samples. Both must be even, because two samples in a row and two rows share their colour |
 | rate | Fraction | Pictures per second. If the pictures do not all last equally long, how many there are at most |
 | is_rate_constant | Boolean | Whether all pictures last equally long |
-| qp | 0 to 51 | The quantisation parameter of the pictures between key frames. 0 is the finest. 6 more double the step |
+| qp | 0 to 51 | The quantisation parameter of the P pictures. 0 is the finest. 6 more double the step. The other pictures get one that is a fixed step away from it (§4.1) |
 | key_interval | Integer, at least 1 | There is a key frame at least every so many pictures |
 | color | as in the decode backend specification §6.2 | What the samples mean. The encoder states it in the stream and changes no sample because of it |
 | sample_aspect | Two integers, optional | The shape of a sample |
@@ -35,17 +35,18 @@
 
 ## 3. Response
 
-For each picture, in the order in which they were handed over:
+For each picture, in the order in which they have to be decoded (§4.1):
 
 | Item | Meaning |
 |---|---|
 | data | The access unit. Its NAL units each follow their length in 4 bytes |
+| number | Its place among the pictures as they are shown, from 0 |
 | is_key | Whether it is a key frame. A key frame is an IDR picture, and no later picture refers to anything before it |
 | digest | The digest of the display area of the picture that every decoder shows (§5) |
 | squared_error | The sum of the squared differences between that picture and the one that was handed over, over the luma samples of the display area |
 | luma | The luma samples of that picture, for checks that need more than a digest |
 
-The caller can demand that the next picture is a key frame. A component that has key frames by the time, and not by the number of pictures, does this.
+The caller can demand that the next picture is a key frame. A component that has key frames by the time, and not by the number of pictures, does this. It can also demand that a picture comes after all earlier ones in decoding order as well. convert needs this at the end of a movie (convert-spec.md §5.4).
 
 The configuration record with the parameter sets can be had before the first picture. The parameter sets are there and nowhere else.
 
@@ -53,21 +54,32 @@ The configuration record with the parameter sets can be had before the first pic
 
 - Two key frames in a row must differ in `idr_pic_id` (§7.4.3 of H.264), also where two sections meet. So an encoder is told which section it encodes, counted from 0. The first key frame of a section has the number 0 or 1, in turn from section to section, and the ones after it have 2 and 3 in turn
 
-**Pictures can be encoded side by side.** What a picture needs of the one before are samples and motion, row by row, and nothing that is known only at its end. So the encoder begins a picture as soon as a processor core is free, and lets it wait for the rows that it looks at.
+**Pictures can be encoded side by side.** What a picture needs of others are samples and motion, row by row, and nothing that is known only at its end. So the encoder begins a picture as soon as a processor core is free, and lets it wait for the rows that it looks at.
 
-- The bytes, the digests and the first error must not depend on the number of cores
-- At most two pictures more than there are threads are held at a time. With one core each picture is encoded when it is handed over
-- There are so many threads at most that these pictures take about 1 GiB, at 10 bytes for each luma sample. For 3840x2160 that is 10 threads, for 1920x1080 it is 49. More memory for more cores would have no end
+- The bytes, the digests and the first error must not depend on the number of cores. After an error, up to 16 pictures that were handed over before it can be missing
+- The encoder holds the pictures of a group (§4.1) until the last one of them is there, and at most two pictures more than there are threads while they are encoded
+- There are so many threads at most that all of this takes about 1 GiB: 1.5 bytes for each luma sample of a picture in a group, and 10 bytes while it is encoded. For 3840x2160 that is 8 threads, for 1920x1080 it is 47. More memory for more cores would have no end. Only if this is not enough for one thread, as for 7680x4320, it takes more
 - This rests on a QP that is known before the picture. A later version that chooses the QP by the size of the pictures before may only use those that every number of cores has finished
 
 ## 4. The stream
 
 - Main profile (77) with constraint_set1_flag, progressive, one slice per picture, CABAC
 - The level is the first one of Table A-1 whose limits for macroblocks per second, macroblocks per picture, width, height and reference pictures are kept. The limit for the bit rate is **not** looked at, because the rate is not known in advance. Vertical motion keeps to what the level allows
-- Pictures are shown in the order in which they are decoded (`pic_order_cnt_type` 2), and the stream states that nothing has to be reordered. A file needs no composition offsets, and a player shows each picture as soon as it has it
-- Each picture is predicted from the one before at most. A picture refers to nothing before its key frame
+- Pictures are not decoded in the order in which they are shown (§4.1). The stream states how many pictures a decoder has to put in order (`max_num_reorder_frames`) and how many it keeps (`max_dec_frame_buffering`). A file needs composition offsets
+- A picture refers to nothing before its key frame, and all pictures in front of a key frame are decoded before it
 - The stream must be the same on every system. All decisions are made with integers, and of equal costs the first one wins
-- Currently used: Intra_4x4, Intra_16x16, I_PCM, P_Skip, P macroblocks of 16x16, 16x8, 8x16 and 8x8, motion by quarters of a sample, the deblocking filter. Not used: B pictures, more than one reference picture, weighted prediction, the 8x8 transform, a QP that varies within a picture
+- Currently used: Intra_4x4, Intra_16x16, I_PCM, P_Skip and B_Skip, P and B macroblocks of 16x16, 16x8, 8x16 and 8x8, spatial direct prediction, motion by quarters of a sample, up to three reference pictures, the deblocking filter. Not used: weighted prediction, the 8x8 transform, a QP that varies within a picture
+
+### 4.1 The order of the pictures
+
+Pictures come in groups. The last picture of a group is encoded first, as a P picture. Then comes the one in the middle as a B picture, which is predicted from both sides, then the middle of each half, and so on. The nearer two pictures are to each other, the less is left to encode. Most pictures of a group have neighbours close by, and only few pictures have to be predicted from far away.
+
+- How long a group is depends on how many reference pictures the level lets a decoder keep, at most 5. With 5 it has 16 pictures, with 4 it has 8, with 3 it has 4, with 2 it has 2, and with 1 there are no B pictures. For 1920x1080 at 30 pictures per second a decoder keeps 4
+- A group ends early in front of a key frame and at the end. It then has fewer pictures and is halved in the same way
+- A picture that others are predicted from is encoded finer than those, because its faults are passed on. In a group of 16 the picture in the middle has QP + 2, those of the next halves + 3 and + 5, and the pictures that nothing is predicted from + 6. Key frames have QP - 4
+- A P picture can refer to the three nearest pictures in front of it, a B picture to two in front of it and one behind it, as far as the decoder has them
+- If the decoder has as many pictures as it can keep, the one that is shown first leaves. The stream says so where a decoder would let go of another one by itself
+- The encoder must compare the reference pictures that a decoder finds by the header of a picture with those that it meant, before it encodes the picture. If they differ, the work fails with `internal_error`
 
 ## 5. Verification
 
@@ -91,30 +103,32 @@ A level that does not fit 16 bits after scaling, or a macroblock of more than 32
 
 - A choice costs its remaining difference, as the sum of magnitudes after a Hadamard transform of each 4x4 block, plus the bits it needs times a price. The price follows the step: √(0.85 · 2^((QP − 12) / 3)). The relation is widely published; the papers themselves could not be opened from here (§9)
 - A macroblock is skipped if nothing of the residual would be left with the motion that a skipped macroblock has
-- Motion: from the predicted vector, no motion, the neighbours, and the same place in the picture before, a hexagon moves to its best corner until none is better. Then a square, half samples, and quarter samples. The best shape in whole samples is refined next to the undivided macroblock
+- In a B picture each part of a macroblock takes the motion from the front, from behind, the mean of both, or the one that the decoder derives (direct prediction), whichever costs least
+- Motion: from the predicted vector, no motion, the neighbours, and the same place in the reference picture, a hexagon moves to its best corner until none is better. Then a square, half samples, and quarter samples. The best shape in whole samples is refined next to the undivided macroblock
 - Quantisation cuts off at a third of a step for intra and at a sixth for inter macroblocks
-- Key frames get a QP that is 3 lower, since every later picture depends on them
+- The steps of the QP and the length of the groups (§4.1) were chosen by the size at the same quality of ten movies, six of them made by formulas. Six more movies that were not used for it confirm the choice: files 18 to 28 % smaller than those of version 0.6, by three measures of quality. That pictures lower in the hierarchy should be coarser is widely published ([Schwarz, Marpe and Wiegand, 2006](https://publica.fraunhofer.de/handle/publica/353156)). Only the abstract could be read from here, so the steps do not come from there
 - None of this can make a stream wrong. Whatever is chosen, the pictures are rebuilt from what is written, with the decoder's own functions, and the digest is taken from them. A bad choice costs bits, not correctness
 
 ## 8. Measurements
 
-With ffmpeg 9.1 (libx264, single reference, 832x480, 24 pictures per second, 72 pictures, QP 22 to 37, PSNR of luma, Bjøntegaard's method), on two movies that are not in the repository. No constant of the encoder was adjusted to them:
+With ffmpeg 9.1 (libx264, 832x480, 24 pictures per second, 72 pictures, QP 22 to 37, PSNR of luma, Bjøntegaard's method), on two movies that are not in the repository. No constant of the encoder was adjusted to them:
 
 | Beside | Movie 1 | Movie 2 |
 |---|---|---|
-| `-preset ultrafast` | 57 % fewer bits | 34 % fewer bits |
-| `-preset medium -bf 0 -refs 1` | 17 % more bits | 7 % more bits |
-| `-preset medium` | 29 % more bits | 1 % fewer bits |
+| `-preset ultrafast` | 72 % fewer bits | 44 % fewer bits |
+| `-preset medium -bf 0 -refs 1` | 25 % fewer bits | 9 % fewer bits |
+| `-preset medium` | 18 % fewer bits | 16 % fewer bits |
 
-- These two movies move little and have few details. With six movies that are harder, and libx264 as ffmpeg uses it by default, the files are 1.2 to 2.9 times as large at the same quality (comparison-with-ffmpeg.md §4). CI measures this for every change
-- **Speed.** On four processor cores (Intel Xeon) 250 to 950 pictures per second at this size and with QP 22 to 37, where libx264 reaches 220 to 390 with `medium`. It does more for each picture than this encoder, which is why its files are smaller
-- **Behind: size** against `medium`. What is missing is listed in §4
+- The four settings of `-qp` leave out what libx264 gains by dividing the bits within a picture. With libx264 as ffmpeg uses it by default, on six movies that are harder, the files are 0.8 to 1.3 times as large at the same quality (comparison-with-ffmpeg.md §4). CI measures this for every change. Version 0.6, without B pictures and with one reference picture, needed 1.2 to 2.9 times
+- **Behind: size** for slides with text and for things that pass each other (1.1 to 1.3 times by each of the three measures). One real movie with fast motion that is not in the repository takes 1.6 to 2.1 times. The cause is not known yet
+- **Speed.** On four processor cores (Intel Xeon) 160 to 710 pictures per second at this size and with QP 22 to 37, where libx264 reaches 190 to 380 with `medium`. With fine quality and many details this encoder is behind: 1920x1080 made into 1280x720 takes 1.3 times the time of version 0.6, and 1.8 times that of ffmpeg
 
 ## 9. What is not shown
 
 - The text of H.264 could not be opened while this was written. The syntax and the limits of the levels rest on OMVA's decoder, on decoders not derived from it that read the streams, and on libx264, which states the same level for 133 combinations of size and rate
 - The limits of a level for bit rate and buffer are not checked
 - Players on devices have not been tried
+- OpenH264 2.7.0, which confirmed the streams of version 0.6, is no witness for B pictures: in ffmpeg 9.1 it shows other samples than libx264 states for libx264's own streams with B pictures, and it stops with an error at some streams of this version. So only ffmpeg's decoder and Apple's (`tests/apple`) confirm this version
 - H.264 is covered by patents in some countries. Before OMVA is sold, this has to be settled with a lawyer
 
 ## 10. Conformance
@@ -126,7 +140,7 @@ An encoder conforms if
 3. it writes the same bytes on Linux, macOS and Windows, and
 4. sections encoded separately decode to the stated pictures when they follow each other.
 
-`tests/encode/run_tests.py` lets another decoder show 28 streams and compares every sample. It passes with ffmpeg 9.1's own decoder and with OpenH264 2.7.0, which does not derive from ffmpeg. The unit tests in `src/h264_encode.rs` cover the rest, among them a stream whose digest has to be the same on every system, and one that 1, 2, 3 and 8 threads encode.
+`tests/encode/run_tests.py` lets ffmpeg 9.1's decoder show 37 streams and compares every sample. `tests/apple/run_tests.py` does the same with movies of convert and Apple's decoder, which does not derive from ffmpeg. The unit tests in `src/h264_encode.rs` cover the rest, among them a stream whose digest has to be the same on every system, and one that 1, 2, 3 and 8 threads encode.
 
 ## 11. Sound: AAC-LC
 
@@ -237,3 +251,4 @@ An encoder of sound conforms if
 | 0.4-draft | 2026-12-25 | §3: the response has the luma samples of the picture that a decoder shows |
 | 0.5-draft | 2026-12-25 | §3: pictures are encoded side by side on all processor cores. Measured again (§8) |
 | 0.6-draft | 2026-12-26 | §8: size at the same quality beside ffmpeg's defaults |
+| 0.7-draft | 2026-12-26 | B pictures in groups of up to 16 and up to three reference pictures (§4.1). The response comes in decoding order (§3). Measured again (§8) |

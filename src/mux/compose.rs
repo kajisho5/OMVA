@@ -15,8 +15,7 @@ pub struct NewTrack {
     /// The only sample entry.
     pub entry: Vec<u8>,
     pub timescale: u32,
-    /// They are shown in this order. Their positions count from the start of the new
-    /// data.
+    /// Their positions count from the start of the new data.
     pub samples: Samples,
     /// Lengths in units of the movie timescale, and media times or -1. Empty if
     /// the movie plays the media from its start to its end.
@@ -267,6 +266,8 @@ fn stbl(new: &NewTrack, origin: u64) -> R<Vec<u8>> {
     let words = |values: &[u32]| values.iter().flat_map(|value| value.to_be_bytes()).collect::<Vec<u8>>();
     let durations = samples.durations().runs();
     let rows: Vec<u32> = durations.iter().flat_map(|&(count, duration)| [count, duration]).collect();
+    let shifts = samples.shifts().runs();
+    let offsets: Vec<u32> = shifts.iter().flat_map(|&(count, shift)| [count, shift as u32]).collect();
     let syncs: Vec<u32> = (1..).zip(samples.iter()).filter(|(_, sample)| sample.sync).map(|(number, _)| number).collect();
     let chunks = samples.chunks();
     let ends = chunks.iter().skip(1).map(|chunk| chunk.first).chain([samples.count()]);
@@ -277,6 +278,11 @@ fn stbl(new: &NewTrack, origin: u64) -> R<Vec<u8>> {
     let content = [
         full(b"stsd", &[&words(&[1]), &new.entry[..]].concat())?,
         full(b"stts", &[words(&[durations.len() as u32]), words(&rows)].concat())?,
+        match shifts.iter().all(|run| run.1 == 0) {
+            true => Vec::new(),
+            // In version 1 the offsets have a sign.
+            false => boxed(b"ctts", &[&[1, 0, 0, 0], &words(&[shifts.len() as u32])[..], &words(&offsets)].concat())?,
+        },
         match syncs.len() == samples.count() {
             // Without this box, decoding can begin with every sample.
             true => Vec::new(),

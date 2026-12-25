@@ -5,7 +5,8 @@
 //! it. So what later pictures are predicted from is what every decoder gets.
 //! What belongs to the encoder alone is here: the parameter sets, the choice of
 //! modes and motion, the forward transform and the quantisation. The syntax of
-//! the macroblocks is in h264_cabac_write.rs.
+//! the macroblocks is in h264_cabac_write.rs, the order of the pictures in
+//! h264_encode_order.rs, and the search for motion in h264_encode_motion.rs.
 //!
 //! All decisions are made with integers, and of equal costs the first one wins,
 //! so that every system writes the same bytes.
@@ -13,14 +14,22 @@
 use std::sync::Arc;
 
 use super::cabac::write::{self, Levels, Writer};
-use super::dpb::{self, Pool, Publisher, RefPic, RefSlot};
+use super::dpb::{self, Pool, Publisher, RefPic, RefSlot, RefState};
 use super::inter::{self, InterMb, Predictor};
 use super::pred::{self, ModesBeside, Near};
 use super::transform::{Block, Coefficients, LevelScale, Quantiser};
-use super::{luma4_pos, mc, tables, BitReader, ColorInfo, Config, Decoder, MbInfo, MbKind, Picture, Pps, SliceHeader, Sps};
+use super::{luma4_pos, mc, tables, BitReader, ColorInfo, Config, Decoder, MbInfo, MbKind, Picture, Pps, SliceHeader, SliceKind, Sps};
 use crate::digest::Digest;
 use crate::parallel::{self, Helpers};
 use crate::{unsupported, PErr, R};
+
+#[path = "h264_encode_motion.rs"]
+mod motion;
+#[path = "h264_encode_order.rs"]
+mod order;
+
+use motion::{Direct, Moved};
+use order::{Buffer, Held, Role};
 
 // ---- Bits of headers ----
 
@@ -109,8 +118,8 @@ pub struct Request {
     /// equally long, how many there are at most.
     pub rate: (u32, u32),
     pub is_rate_constant: bool,
-    /// The quantisation parameter of the pictures between key frames, from 0
-    /// (finest) to 51. Key frames get a finer one.
+    /// The quantisation parameter of the pictures that begin a group, from 0 (finest) to
+    /// 51. Key frames get a finer one, and those within a group a coarser one.
     pub qp: u8,
     /// A key frame at least every so many pictures.
     pub key_interval: u32,
@@ -209,6 +218,13 @@ impl Settings {
         Ok(Settings { request, level })
     }
 
+    /// How many pictures a decoder keeps for later ones: as many as the level allows, but no
+    /// more than the longest groups need (Table A-1, MaxDpbMbs).
+    fn held(&self) -> usize {
+        let [across, down] = [self.request.width, self.request.height].map(|size| size.div_ceil(16) as u64);
+        (self.level.buffer / (across * down)).min(5) as usize
+    }
+
     /// The sequence and the picture parameter set (§7.3.2.1, §7.3.2.2).
     pub fn config(&self) -> Config {
         let Request { width, height, rate, color, sample_aspect, .. } = &self.request;
@@ -218,8 +234,9 @@ impl Settings {
         sps.put(self.level.level_idc as u32, 8);
         sps.ue(0); // seq_parameter_set_id
         sps.ue(0); // log2_max_frame_num_minus4
-        sps.ue(2); // pic_order_cnt_type: pictures are shown in the order of decoding
-        sps.ue(1); // max_num_ref_frames
+        sps.ue(0); // pic_order_cnt_type
+        sps.ue(4); // log2_max_pic_order_cnt_lsb_minus4
+        sps.ue(self.held() as u32); // max_num_ref_frames
         sps.flag(false); // gaps_in_frame_num_value_allowed_flag
         sps.ue(width.div_ceil(16) - 1);
         sps.ue(height.div_ceil(16) - 1);
@@ -272,8 +289,8 @@ impl Settings {
         sps.ue(0); // max_bits_per_mb_denom: no limit
         sps.ue(15); // log2_max_mv_length_horizontal
         sps.ue(15); // log2_max_mv_length_vertical
-        sps.ue(0); // max_num_reorder_frames
-        sps.ue(1); // max_dec_frame_buffering
+        sps.ue(order::halves(self.held()) as u32); // max_num_reorder_frames
+        sps.ue(self.held() as u32); // max_dec_frame_buffering
 
         let mut pps = Bits::default();
         pps.ue(0); // pic_parameter_set_id
@@ -308,6 +325,8 @@ pub struct Planes<'a>(pub [&'a [u8]; 3]);
 
 /// An encoded picture.
 pub struct Encoded {
+    /// Its place among the pictures as they were handed over and are shown, from 0.
+    pub number: u32,
     /// The access unit, whose NAL units follow their length in 4 bytes.
     pub data: Vec<u8>,
     pub is_key: bool,
@@ -712,22 +731,22 @@ fn distances(source: &mc::Block<16>, other: &mc::Block<16>) -> [u32; 4] {
 /// as I_PCM.
 const MOST_BITS: u64 = 3200;
 
-/// How many steps the search for motion goes at most.
-const STEPS: usize = 24;
-
 pub struct Encoder {
     settings: Settings,
     config: Config,
     sps: Sps,
     pps: Pps,
     pool: Arc<Pool>,
-    /// The picture before, which the next one is predicted from.
-    reference: Option<Arc<RefPic>>,
+    /// The pictures that later ones can refer to, and the same as the decoder has it.
+    buffer: Buffer,
+    state: RefState,
     /// The number that the next key frame gets.
     idr_pic_id: u32,
-    /// How many pictures there were, and how many since the last key frame.
+    /// How many pictures have been prepared, and which of them the last key frame was.
     pictures: u32,
-    since_key: u32,
+    key: u32,
+    /// How many reference pictures there were since the last key frame.
+    references: u32,
 }
 
 impl Encoder {
@@ -750,10 +769,12 @@ impl Encoder {
             sps,
             pps,
             pool: Arc::new(Pool::new(size, false)),
-            reference: None,
+            buffer: Buffer::new(settings.held()),
+            state: RefState::new(),
             idr_pic_id: section % 2,
             pictures: 0,
-            since_key: 0,
+            key: 0,
+            references: 0,
         })
     }
 
@@ -761,22 +782,13 @@ impl Encoder {
         &self.config
     }
 
-    /// Makes a key frame of the next picture, even if the interval has not ended.
-    pub fn restart(&mut self) {
-        self.reference = None;
-    }
-
-    /// Encodes the next picture.
-    pub fn encode(&mut self, picture: Planes) -> R<Encoded> {
-        self.prepare(picture.0.map(<[u8]>::to_vec), dpb::WHOLE)?.run()
-    }
-
     /// Encodes pictures on all processors. `feed` hands them one after the other to
-    /// the function that it gets, each with something that belongs to it. `finish`
-    /// gets both where the picture was encoded, and `sink` what comes out of it, in
-    /// the order of the pictures and on this thread.
+    /// the function that it gets, in the order in which they are shown, and each with
+    /// something that belongs to it. `finish` gets both where the picture was encoded, and
+    /// `sink` what comes out of it, in decoding order and on this thread.
     ///
-    /// The bytes and the first error do not depend on the number of processors.
+    /// The bytes and the first error do not depend on the number of processors. After an
+    /// error, up to 16 pictures that were handed over before it can be missing.
     pub fn side_by_side<W: Send, T: Send>(
         &mut self,
         feed: impl FnOnce(&mut dyn FnMut(NewPicture, W) -> R<()>) -> R<()>,
@@ -784,7 +796,8 @@ impl Encoder {
         sink: impl FnMut(T) -> R<()>,
     ) -> R<()> {
         let request = &self.settings.request;
-        let threads = threads(request.width as usize * request.height as usize, parallel::processors());
+        let group = 1 << order::halves(self.settings.held());
+        let threads = threads(request.width as usize * request.height as usize, group, parallel::processors());
         self.with_helpers(&Helpers::new(threads - 1), feed, finish, sink)
     }
 
@@ -795,54 +808,124 @@ impl Encoder {
         finish: impl Fn(Encoded, W) -> R<T> + Sync,
         mut sink: impl FnMut(T) -> R<()>,
     ) -> R<()> {
-        // What a picture needs of the one before, it waits for. That one has always
-        // been begun, because the queue is in order.
+        // What a picture needs of others, it waits for. They have always been begun,
+        // because the queue is in decoding order.
         let job = |(task, with): (Task, W)| finish(task.run()?, with);
         parallel::in_order(helpers, job, |result| result.and_then(&mut sink), |push, is_shared| {
+            let division = || if is_shared() { dpb::PARTS } else { dpb::WHOLE };
+            let most = 1 << order::halves(self.settings.held());
+            let mut group = Vec::with_capacity(most);
             feed(&mut |picture, with| {
-                if picture.is_key {
-                    self.restart();
+                self.check(&picture)?;
+                let number = self.pictures + group.len() as u32;
+                let is_due = number == 0 || number - self.key == self.settings.request.key_interval;
+                let is_key = picture.is_key || is_due;
+                if is_key || picture.is_apart {
+                    self.group(&mut group, &division, push)?;
                 }
-                let division = if is_shared() { dpb::PARTS } else { dpb::WHOLE };
-                push((self.prepare(picture.planes, division)?, with), 0)
-            })
+                if !is_key {
+                    group.push(Some((picture, with)));
+                    return if group.len() == most { self.group(&mut group, &division, push) } else { Ok(()) };
+                }
+                let task = self.prepare(picture.planes, number, Role::KEY, division())?;
+                self.pictures += 1;
+                push((task, with), 0)
+            })?;
+            self.group(&mut group, &division, push)
         })
+    }
+
+    /// Prepares pictures that follow each other and are no key frames, in decoding order.
+    fn group<W>(
+        &mut self,
+        pictures: &mut Vec<Option<(NewPicture, W)>>,
+        division: &impl Fn() -> dpb::Division,
+        push: &mut dyn FnMut((Task, W), usize) -> R<()>,
+    ) -> R<()> {
+        for (place, role) in order::group(pictures.len()) {
+            if let Some((picture, with)) = pictures[place - 1].take() {
+                let number = self.pictures + place as u32 - 1;
+                push((self.prepare(picture.planes, number, role, division())?, with), 0)?;
+            }
+        }
+        self.pictures += pictures.len() as u32;
+        pictures.clear();
+        Ok(())
+    }
+
+    fn check(&self, picture: &NewPicture) -> R<()> {
+        let Request { width, height, .. } = self.settings.request;
+        let luma = width as usize * height as usize;
+        let sizes = [luma, luma / 4, luma / 4];
+        if picture.planes.each_ref().map(Vec::len) != sizes {
+            return Err(invalid(format!("the planes of a picture of {width}x{height} have {sizes:?} samples")));
+        }
+        Ok(())
     }
 
     /// Decides all that later pictures depend on, but the samples. The task can be run
     /// at any time and on any thread. Later pictures wait for what they need of it.
-    fn prepare(&mut self, planes: [Vec<u8>; 3], division: dpb::Division) -> R<Task> {
+    fn prepare(&mut self, planes: [Vec<u8>; 3], number: u32, role: Role, division: dpb::Division) -> R<Task> {
         let request = &self.settings.request;
-        let (width, height) = (request.width as usize, request.height as usize);
-        let sizes = [width * height, width * height / 4, width * height / 4];
-        if planes.each_ref().map(Vec::len) != sizes {
-            return Err(invalid(format!("the planes of a picture of {width}x{height} have {sizes:?} samples")));
-        }
-
-        let is_key = self.reference.is_none() || self.since_key == request.key_interval;
-        // Every later picture depends on a key frame, so it is worth more bits.
-        let qp = if is_key { (request.qp as i32 - 3).max(0) } else { request.qp as i32 };
+        let is_key = role.kind == SliceKind::I;
         if is_key {
-            (self.since_key, self.reference) = (0, None);
+            self.buffer.clear();
+            (self.key, self.references) = (number, 0);
         }
-        let (nal_type, nal_ref_idc) = if is_key { (5, 3) } else { (1, 2) };
+        let qp = role.qp(request.qp);
+        let poc = 2 * (number - self.key) as i32;
+        let new = Held { count: self.references, number };
+        let lists = self.buffer.lists(number, role);
+        let (nal_type, nal_ref_idc) = if is_key { (5, 3) } else { (1, if role.is_reference { 2 } else { 0 }) };
         let mut header = Bits::default();
         header.ue(0); // first_mb_in_slice
-        header.ue(if is_key { 7 } else { 5 }); // slice_type: all slices are I, or P
+        // slice_type: all slices of the picture are of this kind
+        header.ue(match role.kind {
+            SliceKind::P => 5,
+            SliceKind::B => 6,
+            SliceKind::I => 7,
+        });
         header.ue(0); // pic_parameter_set_id
-        header.put(self.since_key % 16, 4); // frame_num
+        header.put(new.count % 16, 4); // frame_num
         if is_key {
             header.ue(self.idr_pic_id);
             self.idr_pic_id = if self.idr_pic_id == 2 { 3 } else { 2 };
-        } else {
-            header.flag(false); // num_ref_idx_active_override_flag
-            header.flag(false); // ref_pic_list_modification_flag_l0
+        }
+        header.put(poc as u32 % 256, 8); // pic_order_cnt_lsb
+        if role.kind == SliceKind::B {
+            header.flag(true); // direct_spatial_mv_pred_flag
+        }
+        if !is_key {
+            let used = if role.kind == SliceKind::B { &lists[..] } else { &lists[..1] };
+            let is_changed = used.iter().any(|list| list.len() != 1);
+            header.flag(is_changed); // num_ref_idx_active_override_flag
+            if is_changed {
+                used.iter().for_each(|list| header.ue(list.len() as u32 - 1)); // num_ref_idx_lX_active_minus1
+            }
+            if role.kind == SliceKind::B {
+                // The usual order is the one of `lists`.
+                header.flag(false); // ref_pic_list_modification_flag_l0
+                header.flag(false); // ref_pic_list_modification_flag_l1
+            } else {
+                self.list_in_order(&mut header, new.count, &lists[0]);
+            }
         }
         if is_key {
             header.flag(false); // no_output_of_prior_pics_flag
             header.flag(false); // long_term_reference_flag
-        } else {
-            header.flag(false); // adaptive_ref_pic_marking_mode_flag
+        }
+        if role.is_reference {
+            let leaves = self.buffer.keep(new);
+            if !is_key {
+                header.flag(leaves.is_some()); // adaptive_ref_pic_marking_mode_flag
+            }
+            if let Some(held) = leaves {
+                header.ue(1); // memory_management_control_operation: a picture is not needed any more
+                header.ue(new.count - held.count - 1); // difference_of_pic_nums_minus1
+                header.ue(0);
+            }
+        }
+        if !is_key {
             header.ue(0); // cabac_init_idc
         }
         header.se(qp - 26); // slice_qp_delta
@@ -852,14 +935,22 @@ impl Encoder {
             super::parse_slice_header(&mut reader, &self.sps, &self.pps, nal_type, nal_ref_idc)?
         };
 
-        let poc = 2 * self.since_key as i32;
-        let (stored, publisher) = RefPic::new(self.pictures as i32, poc, division, &self.pool);
-        let reference = self.reference.replace(stored);
-        self.pictures += 1;
-        self.since_key += 1;
+        // The decoder finds the reference pictures by the header.
+        let start = self.state.begin_picture(&self.sps, &parsed)?;
+        let slots = self.state.build_ref_lists(&self.sps, &parsed, start.poc())?;
+        let found = slots.each_ref().map(|list| list.iter().map(|slot| slot.as_ref().map(|slot| slot.pic.id as u32)).collect::<Vec<_>>());
+        let wanted = lists.map(|list| list.iter().map(|held| Some(held.number)).collect::<Vec<_>>());
+        if start.poc() != poc || found != wanted {
+            let message = format!("picture {number} would refer to other pictures than it was meant to");
+            return Err(PErr::new("verification_failed", "internal_error", message));
+        }
+        let (stored, publisher) = role.is_reference.then(|| RefPic::new(number as i32, poc, division, &self.pool)).unzip();
+        self.state.end_picture(&self.sps, &parsed, &start, stored)?;
+        self.references += role.is_reference as u32;
         Ok(Task {
             planes,
             size: (request.width, request.height),
+            number,
             is_key,
             qp,
             header,
@@ -867,20 +958,40 @@ impl Encoder {
             first_byte: (nal_ref_idc << 5 | nal_type) as u8,
             reach: self.settings.level.reach,
             poc,
-            reference,
+            lists: slots,
             publisher,
             sps: self.sps.clone(),
             pps: self.pps.clone(),
             pool: self.pool.clone(),
         })
     }
+
+    /// Says how the list of a P picture differs from the usual one (§7.3.3.1). `count` is the
+    /// number of reference pictures before this one.
+    fn list_in_order(&self, header: &mut Bits, count: u32, list: &[Held]) {
+        let is_usual = self.buffer.is_usual(list);
+        header.flag(!is_usual); // ref_pic_list_modification_flag_l0
+        if is_usual {
+            return;
+        }
+        let mut last = count;
+        for held in list {
+            // modification_of_pic_nums_idc: a lower number than the last one, or a higher one
+            header.ue(u32::from(held.count > last));
+            header.ue(held.count.abs_diff(last) - 1); // abs_diff_pic_num_minus1
+            last = held.count;
+        }
+        header.ue(3);
+    }
 }
 
 /// How many threads encode pictures with so many luma samples side by side. Each of
-/// them holds a picture, and two more pictures wait. Together they take about
-/// [`HELD`] bytes at most, however many processors there are.
-fn threads(samples: usize, processors: usize) -> usize {
-    (HELD / (samples * BYTES_PER_SAMPLE)).saturating_sub(2).clamp(1, processors)
+/// them holds a picture, and two more pictures wait. The pictures of a group are handed
+/// over before the first of them is encoded. Together they take about [`HELD`] bytes at
+/// most, however many processors there are, unless this is not enough for one thread.
+fn threads(samples: usize, group: usize, processors: usize) -> usize {
+    let handed_over = group * samples * 3 / 2;
+    (HELD.saturating_sub(handed_over) / (samples * BYTES_PER_SAMPLE)).saturating_sub(2).clamp(1, processors)
 }
 
 /// The memory for the pictures that are encoded side by side.
@@ -896,12 +1007,19 @@ pub struct NewPicture {
     pub planes: [Vec<u8>; 3],
     /// Whether it has to be a key frame, even if the interval has not ended.
     pub is_key: bool,
+    /// Whether it has to come after all pictures in front of it in decoding order as well.
+    pub is_apart: bool,
 }
+
+/// A group is no longer than this.
+pub const LONGEST_GROUP: usize = 1 << order::MOST_HALVES;
 
 /// A picture whose header is written.
 struct Task {
     planes: [Vec<u8>; 3],
     size: (u32, u32),
+    /// Its place among the pictures as they are shown.
+    number: u32,
     is_key: bool,
     qp: i32,
     header: Vec<u8>,
@@ -911,8 +1029,10 @@ struct Task {
     first_byte: u8,
     reach: i32,
     poc: i32,
-    reference: Option<Arc<RefPic>>,
-    publisher: Publisher,
+    /// The pictures that it refers to: those in front of it, and those behind it.
+    lists: [Vec<Option<RefSlot>>; 2],
+    /// `None` if no other picture refers to it.
+    publisher: Option<Publisher>,
     sps: Sps,
     pps: Pps,
     pool: Arc<Pool>,
@@ -920,17 +1040,17 @@ struct Task {
 
 impl Task {
     fn run(self) -> R<Encoded> {
-        let Task { size: (width, height), qp, reference, .. } = self;
+        let Task { size: (width, height), qp, .. } = self;
         let source = Padded::new(self.planes, width as usize, self.pool.size);
-        let slot = |pic: &Arc<RefPic>| Some(RefSlot { pic: pic.clone(), long_term: false, num: 0 });
-        let lists = [reference.iter().map(slot).collect(), Vec::new()];
-        let mut dec = Decoder::new(self.sps, self.pps, Picture::new(&self.pool), Some(self.publisher), self.poc);
+        let references = self.lists.each_ref().map(|list| list.iter().flatten().map(|slot| slot.pic.clone()).collect::<Vec<_>>());
+        let mut dec = Decoder::new(self.sps, self.pps, Picture::new(&self.pool), self.publisher, self.poc);
         let kind = self.parsed.kind;
-        dec.begin_slice(0, self.parsed, lists);
+        dec.begin_slice(0, self.parsed, self.lists);
         let mut slice = Slice {
             writer: Writer::new(self.header, qp, kind, 0)?,
             source: &source,
-            reference: reference.as_deref(),
+            references: references.each_ref().map(Vec::as_slice),
+            number: self.number as i32,
             reach: self.reach,
             qp,
             // √(0.85 · 2^((QP - 12) / 3)), the price of a bit beside a sum of
@@ -959,7 +1079,7 @@ impl Task {
             publisher.finish(pic);
         }
         let [luma, ..] = shown;
-        Ok(Encoded { data, is_key: self.is_key, digest, squared_error, luma: luma.data })
+        Ok(Encoded { number: self.number, data, is_key: self.is_key, digest, squared_error, luma: luma.data })
     }
 }
 
@@ -967,7 +1087,11 @@ impl Task {
 struct Slice<'a> {
     writer: Writer,
     source: &'a Padded,
-    reference: Option<&'a RefPic>,
+    /// The pictures in front of this one, and those behind it, by their number in the list.
+    references: [&'a [Arc<RefPic>]; 2],
+    /// The place of the picture among those that are shown. The `id` of a reference picture
+    /// is the same of that one.
+    number: i32,
     reach: i32,
     qp: i32,
     /// What a bit costs, in sixteenths of the units of `left_over`.
@@ -989,25 +1113,10 @@ struct Place {
     stride: usize,
 }
 
-/// The motion of a macroblock, and what it costs.
-struct Moved {
-    inter: InterMb,
-    /// The vector of each partition.
-    vectors: [[i16; 2]; 4],
-    cost: u32,
-}
-
 fn put<const N: usize>(block: &mut Block<N>, levels: &[i32]) {
     for (scan, &level) in levels.iter().enumerate().filter(|(_, &level)| level != 0) {
         block.put(scan, level);
     }
-}
-
-/// How many bits a motion vector difference takes, about: those of se(v).
-#[inline(always)]
-fn vector_bits(mv: [i16; 2], predicted: [i16; 2]) -> u32 {
-    let bits = |a: i16, b: i16| 2 * (32 - (2 * (a as i32 - b as i32).unsigned_abs()).max(1).leading_zeros()) - 1;
-    bits(mv[0], predicted[0]) + bits(mv[1], predicted[1])
 }
 
 /// The samples of a macroblock that is encoded.
@@ -1030,15 +1139,23 @@ impl Source {
     }
 }
 
-/// The quadrants of each partition, by the shape of the macroblock.
-const QUADRANTS: [&[&[usize]]; 4] = [&[&[0, 1, 2, 3]], &[&[0, 1], &[2, 3]], &[&[0, 2], &[1, 3]], &[&[0], &[1], &[2], &[3]]];
-
-/// How many bits the shape of an inter macroblock takes, about.
-const SHAPE_BITS: [u32; 4] = [1, 3, 3, 6];
-
 impl Slice<'_> {
     fn bits(&self, count: u32) -> u32 {
         (self.price * count + 8) >> 4
+    }
+
+    fn is_b(&self) -> bool {
+        !self.references[1].is_empty()
+    }
+
+    /// How many bits it takes to say that a macroblock is Intra_16x16, and that it is
+    /// Intra_4x4, about.
+    fn intra_bits(&self) -> [u32; 2] {
+        match self.references {
+            [[], _] => [4, 1],
+            [_, []] => [9, 6],
+            _ => [14, 11],
+        }
     }
 
     fn macroblock(&mut self, dec: &mut Decoder, addr: usize) -> R<()> {
@@ -1046,17 +1163,22 @@ impl Slice<'_> {
         let (x, y, stride) = (x as usize * 16, y as usize * 16, dec.pic.luma_w);
         let at = Place { addr, x, y, luma: y * stride + x, chroma: y / 2 * (stride / 2) + x / 2, stride };
         let source = Source::of(self.source, at);
-        let is_p = self.reference.is_some();
+        let is_inter = !self.references[0].is_empty();
+        let mut direct = None;
 
-        if is_p {
+        if is_inter {
             super::decode_skip_mb(dec, addr)?;
             if self.is_nothing_left(dec, at, &source) {
                 write::skip_flag(dec, &mut self.writer, addr, true);
                 return Ok(());
             }
-            dec.pic.mbs[addr] = MbInfo::default();
+            let motion = std::mem::take(&mut dec.pic.mbs[addr]);
+            if self.is_b() {
+                let left = left_over(&source.blocks, &Blocks::of(&read(&dec.pic.luma, at.luma, stride)));
+                direct = Some(Direct { motion, left: by_quadrant(left) });
+            }
         }
-        let moved = self.reference.map(|reference| self.search(dec, reference, at, &source)).transpose()?;
+        let moved = if is_inter { Some(self.search(dec, at, &source, direct.as_ref())?) } else { None };
         let to_beat = moved.as_ref().map_or(u32::MAX, |moved| moved.cost);
 
         // Intra_16x16
@@ -1065,7 +1187,7 @@ impl Slice<'_> {
         for mode in (0..4).filter(|&mode| near.allows_16x16(mode) == Some(true)) {
             pred::predict_16x16(mode, near, &mut dec.pic.luma, at.luma, stride)?;
             let left = left_over(&source.blocks, &Blocks::of(&read(&dec.pic.luma, at.luma, stride)));
-            let cost = by_quadrant(left).iter().sum::<u32>() + self.bits(if is_p { 9 } else { 4 });
+            let cost = by_quadrant(left).iter().sum::<u32>() + self.bits(self.intra_bits()[0]);
             if cost < best16.0 {
                 best16 = (cost, mode);
             }
@@ -1090,14 +1212,14 @@ impl Slice<'_> {
         };
         let is_i16 = inter.is_none() && modes.is_none();
         if let Some(Moved { inter, vectors, .. }) = &inter {
-            mb.kind = MbKind::Inter;
+            (mb.kind, mb.direct16) = (MbKind::Inter, inter.direct16);
             dec.pic.mbs[addr] = mb.clone();
             inter::derive_motion(dec, addr, inter)?;
             inter::predict_mb(dec, addr)?;
             let MbInfo { mv, ref_idx, ref_id, direct, .. } = dec.pic.mbs[addr].clone();
-            // The first and the last 4x4 block belong to the first and the last partition.
-            let last = QUADRANTS[inter.shape as usize].len() - 1;
-            debug_assert_eq!([mv[0][0], mv[0][15]], [vectors[0], vectors[last]]);
+            // The first block of each quadrant. `None` stands for the direct prediction.
+            let found = |list: usize, q: usize| (ref_idx[list][q], mv[list][q / 2 * 8 + q % 2 * 2]);
+            debug_assert!((0..8).all(|n| vectors[n / 4][n % 4].is_none_or(|wanted| wanted == found(n / 4, n % 4))));
             mb = MbInfo { mv, ref_idx, ref_id, direct, ..mb };
         } else {
             if is_i16 {
@@ -1114,12 +1236,12 @@ impl Slice<'_> {
         mb.cbp = levels.pattern(is_i16);
         // The luma samples of Intra_4x4 are there already.
         if !self.place(&dec.scale, quantiser, &levels, is_i16, modes.is_none()) {
-            return self.pcm(dec, at, is_p, &source.luma);
+            return self.pcm(dec, at, is_inter, &source.luma);
         }
 
         let mark = self.writer.mark();
         let before = self.writer.bits();
-        if is_p {
+        if is_inter {
             write::skip_flag(dec, &mut self.writer, addr, false);
         }
         let motion = inter.as_ref().map(|moved| &moved.inter);
@@ -1127,7 +1249,7 @@ impl Slice<'_> {
         if self.writer.bits() - before > MOST_BITS {
             self.writer.go_back(mark);
             self.coefficients = Coefficients::new();
-            return self.pcm(dec, at, is_p, &source.luma);
+            return self.pcm(dec, at, is_inter, &source.luma);
         }
         if modes.is_none() {
             self.coefficients.add_luma(false, &mut dec.pic.luma, at.luma, stride);
@@ -1140,10 +1262,10 @@ impl Slice<'_> {
     }
 
     /// Writes the macroblock as it is.
-    fn pcm(&mut self, dec: &mut Decoder, at: Place, is_p: bool, luma: &mc::Block<16>) -> R<()> {
+    fn pcm(&mut self, dec: &mut Decoder, at: Place, is_inter: bool, luma: &mc::Block<16>) -> R<()> {
         let chroma: [mc::Block<8>; 2] = [1, 2].map(|c| self.source.block(c, at.chroma));
         let samples = [luma.as_flattened(), chroma[0].as_flattened(), chroma[1].as_flattened()].concat();
-        if is_p {
+        if is_inter {
             write::skip_flag(dec, &mut self.writer, at.addr, false);
         }
         write::pcm(dec, &mut self.writer, at.addr, &samples);
@@ -1249,7 +1371,7 @@ impl Slice<'_> {
         let quantiser = dec.quantiser(false, self.qp);
         let beside = ModesBeside::of(dec, at.addr);
         let (one_bit, four_bits) = (self.bits(1), self.bits(4));
-        let mut cost = self.bits(if self.reference.is_some() { 6 } else { 1 });
+        let mut cost = self.bits(self.intra_bits()[1]);
         let (luma, scale, stride) = (&mut dec.pic.luma, &dec.scale, at.stride);
         let mut fits = true;
         let modes = beside.each_block(false, |block, predicted| {
@@ -1326,208 +1448,6 @@ impl Slice<'_> {
         }
         best.1
     }
-
-    // ---- Motion ----
-
-    /// Looks for the motion of a macroblock.
-    fn search(&self, dec: &Decoder, reference: &RefPic, at: Place, source: &Source) -> R<Moved> {
-        let (x, y, height) = (at.x as i32, at.y as i32, reference.luma_h);
-        let plane = |mv: [i16; 2]| reference.plane(0, mc::first_luma_row(y, mv, height));
-        let predicted = Predictor::new().predict(dec, at.addr, 0, 0);
-
-        // A block may lie outside the picture, but further out nothing changes. A
-        // vector may reach 2048 samples to the side (§A.3), and as far up and down
-        // as the level allows. Quarters of a sample come on top.
-        let limits = [
-            ((-x - 24).max(3 - 2048), (reference.luma_w as i32 - x + 8).min(2048 - 4)),
-            ((-y - 24).max(3 - self.reach), (height as i32 - y + 8).min(self.reach - 4)),
-        ];
-        let within = |mv: [i32; 2]| std::array::from_fn(|k| mv[k].clamp(limits[k].0, limits[k].1));
-        // The best place for each partition of each shape, in whole samples.
-        let mut best = [[(u32::MAX, [0i32; 2]); 4]; 4];
-        let mut look = |place: [i32; 2]| -> R<bool> {
-            let mv = place.map(|v| (4 * v) as i16);
-            let found = distances(&source.luma, &mc::luma::<16, 21>(plane(mv)?, x, y, mv));
-            let vector = self.bits(vector_bits(mv, predicted));
-            let mut is_better = false;
-            for (shape, best) in best.iter_mut().enumerate() {
-                for (quadrants, best) in QUADRANTS[shape].iter().zip(best) {
-                    let cost = quadrants.iter().map(|&q| found[q]).sum::<u32>() + vector;
-                    if cost < best.0 {
-                        *best = (cost, place);
-                        is_better |= shape == 0;
-                    }
-                }
-            }
-            Ok(is_better)
-        };
-        let whole = |mv: [i16; 2]| within(mv.map(|v| (v as i32 + 2) >> 2));
-        let mut centre = whole(predicted);
-        look(centre)?;
-        let beside = |dx, dy| dec.neighbour(at.addr, dx, dy).map(|other| dec.pic.mbs[other].mv[0][15]);
-        let before = reference.mb(at.x / 16, at.y / 16)?.mv[0][0];
-        let candidates = [Some([0; 2]), beside(-1, 0), beside(0, -1), beside(1, -1), Some(before)];
-        for place in candidates.into_iter().flatten().map(whole) {
-            if place != centre && look(place)? {
-                centre = place;
-            }
-        }
-        // A hexagon goes on to its best corner, and a square ends the search.
-        const HEXAGON: [[i32; 2]; 6] = [[-2, 0], [2, 0], [-1, -2], [1, -2], [-1, 2], [1, 2]];
-        const SQUARE: [[i32; 2]; 8] = [[-1, 0], [1, 0], [0, -1], [0, 1], [-1, -1], [1, -1], [-1, 1], [1, 1]];
-        for _ in 0..STEPS {
-            let from = centre;
-            for step in HEXAGON {
-                let place = within([from[0] + step[0], from[1] + step[1]]);
-                if look(place)? {
-                    centre = place;
-                }
-            }
-            if centre == from {
-                break;
-            }
-        }
-        for step in SQUARE {
-            look(within([centre[0] + step[0], centre[1] + step[1]]))?;
-        }
-
-        // The best shape besides the undivided macroblock is refined as well, if
-        // it looks better than that one.
-        let costs: [u32; 4] = std::array::from_fn(|shape| {
-            let partitions = QUADRANTS[shape].len();
-            best[shape][..partitions].iter().map(|best| best.0).sum::<u32>() + self.bits(SHAPE_BITS[shape])
-        });
-        let undivided = self.refine(dec, reference, at, source, 0, &best[0], limits)?;
-        let Some(shape) = (1..4).min_by_key(|&shape| costs[shape]).filter(|&shape| costs[shape] < costs[0]) else {
-            return Ok(undivided);
-        };
-        let divided = self.refine(dec, reference, at, source, shape, &best[shape], limits)?;
-        Ok(if divided.cost < undivided.cost { divided } else { undivided })
-    }
-
-    /// Refines the motion of each partition to quarters of a sample.
-    fn refine(
-        &self,
-        dec: &Decoder,
-        reference: &RefPic,
-        at: Place,
-        source: &Source,
-        shape: usize,
-        best: &[(u32, [i32; 2]); 4],
-        limits: [(i32, i32); 2],
-    ) -> R<Moved> {
-        let mut inter = InterMb::from_p_type(shape as u32);
-        let mut vectors = [[0; 2]; 4];
-        let mut predictor = Predictor::new();
-        let mut total = self.bits(SHAPE_BITS[shape]);
-        let height = reference.luma_h;
-        let is_allowed = |mv: [i16; 2]| (0..2).all(|k| (4 * limits[k].0 - 3..=4 * limits[k].1 + 3).contains(&(mv[k] as i32)));
-        // Each quadrant four times, for as many vectors at once.
-        let quarters: Option<[Blocks; 4]> = (shape > 0).then(|| {
-            std::array::from_fn(|q| {
-                let (x, y) = (q % 2 * 8, q / 2 * 8);
-                Blocks::of(&std::array::from_fn(|j| std::array::from_fn(|i| source.luma[y + j % 8][x + i % 8])))
-            })
-        });
-        let mut vectors_to_try = Vec::with_capacity(9);
-        for (partition, quadrants) in QUADRANTS[shape].iter().enumerate() {
-            let predicted = predictor.predict(dec, at.addr, shape as u8, partition);
-            // The first of the best ones among these vectors, if it is better than `best`.
-            let try_all = |vectors: &[[i16; 2]], best: &mut (u32, [i16; 2])| -> R<()> {
-                for vectors in vectors.chunks(4) {
-                    let mut costs = [0; 4];
-                    for (cost, &mv) in costs.iter_mut().zip(vectors) {
-                        *cost = self.bits(vector_bits(mv, predicted));
-                        if shape == 0 {
-                            let plane = reference.plane(0, mc::first_luma_row(at.y as i32, mv, height))?;
-                            let moved = mc::luma::<16, 21>(plane, at.x as i32, at.y as i32, mv);
-                            *cost += by_quadrant(left_over(&source.blocks, &Blocks::of(&moved))).iter().sum::<u32>();
-                        }
-                    }
-                    for (&q, quarters) in quadrants.iter().zip(quarters.iter().cycle()) {
-                        let (x, y) = ((at.x + q % 2 * 8) as i32, (at.y + q / 2 * 8) as i32);
-                        let mut moved = [[0; 16]; 16];
-                        for (number, &mv) in vectors.iter().enumerate() {
-                            let plane = reference.plane(0, mc::first_luma_row(y, mv, height))?;
-                            put_block(&mut moved, number, &mc::luma::<8, 13>(plane, x, y, mv));
-                        }
-                        let left = by_quadrant(left_over(&quarters[q], &Blocks::of(&moved)));
-                        costs.iter_mut().zip(left).for_each(|(cost, left)| *cost += left);
-                    }
-                    for (&cost, &mv) in costs.iter().zip(vectors) {
-                        if cost < best.0 {
-                            *best = (cost, mv);
-                        }
-                    }
-                }
-                Ok(())
-            };
-            let mut found = (u32::MAX, best[partition].1.map(|v| (4 * v) as i16));
-            for step in [2, 1] {
-                let from = found.1;
-                vectors_to_try.clear();
-                if step == 2 {
-                    vectors_to_try.push(from);
-                }
-                let around = [(-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (1, -1), (-1, 1), (1, 1)];
-                vectors_to_try.extend(around.map(|(dx, dy)| [from[0] + dx * step, from[1] + dy * step]).into_iter().filter(|&mv| is_allowed(mv)));
-                try_all(&vectors_to_try, &mut found)?;
-            }
-            let (cost, centre) = found;
-            total += cost;
-            predictor.choose(shape as u8, partition, centre);
-            vectors[partition] = centre;
-            inter.mvd[0][partition][0] = std::array::from_fn(|k| centre[k] - predicted[k]);
-        }
-        Ok(Moved { inter, vectors, cost: total })
-    }
-}
-
-#[cfg(kani)]
-mod proofs {
-    use super::*;
-
-    /// Four numbers whose magnitude is `limit` at most.
-    fn numbers(limit: i16) -> [i16; 4] {
-        let numbers: [i16; 4] = kani::any();
-        kani::assume(numbers.iter().all(|number| (-limit..=limit).contains(number)));
-        numbers
-    }
-
-    /// The second pass gets six times a difference of two samples.
-    #[kani::proof]
-    fn a_forward_pass_is_exact() {
-        let numbers = numbers(6 * 255);
-        let [a, b, c, d] = numbers.map(i32::from);
-        let expected = [a + b + c + d, 2 * a + b - c - 2 * d, a - b - c + d, a - 2 * b + 2 * c - d];
-        assert_eq!(forward_pass(numbers).map(i32::from), expected);
-        // Six times the greatest magnitude at most.
-        let greatest = numbers.map(|number| number.unsigned_abs() as u32).into_iter().max().unwrap_or(0);
-        assert!(expected.iter().all(|value| value.unsigned_abs() <= 6 * greatest));
-    }
-
-    #[kani::proof]
-    fn a_hadamard_pass_is_exact() {
-        let numbers = numbers(255);
-        let [a, b, c, d] = numbers.map(i32::from);
-        let expected = [a + b + c + d, a + b - c - d, a - b - c + d, a - b + c - d];
-        assert_eq!(hadamard_pass(numbers).map(i32::from), expected);
-        assert!(expected.iter().all(|value| value.abs() <= 4 * 255));
-    }
-
-    /// The second pass gets four times a difference of two samples. So its first step
-    /// gives eight times one.
-    #[kani::proof]
-    fn a_larger_one_replaces_two_results() {
-        let [a, b, c, d] = numbers(4 * 255);
-        let steps = [[a, b], [c, d]].map(|[a, b]| [a.wrapping_add(b) as i32, a.wrapping_sub(b) as i32]);
-        assert_eq!(steps, [[a, b], [c, d]].map(|[a, b]| [a as i32 + b as i32, a as i32 - b as i32]));
-        let [x, y, ..] = numbers(8 * 255);
-        let larger = x.unsigned_abs().max(y.unsigned_abs()) as i32;
-        assert_eq!((x as i32 + y as i32).abs() + (x as i32 - y as i32).abs(), 2 * larger);
-        // `magnitudes` adds two of them, and `left_over` four such sums.
-        assert!(4 * 2 * larger <= 16320);
-    }
 }
 
 #[cfg(test)]
@@ -1548,9 +1468,9 @@ mod tests {
     #[test]
     fn large_pictures_are_encoded_on_fewer_threads() {
         let [small, hd, uhd, largest] = [320 * 180, 1920 * 1080, 3840 * 2160, 8192 * 4320];
-        assert_eq!([small, hd, uhd, largest].map(|samples| threads(samples, 4)), [4, 4, 4, 1]);
-        assert_eq!([small, hd, uhd, largest].map(|samples| threads(samples, 256)), [256, 49, 10, 1]);
-        assert_eq!([small, largest].map(|samples| threads(samples, 1)), [1, 1]);
+        assert_eq!([small, hd, uhd, largest].map(|samples| threads(samples, 16, 4)), [4, 4, 4, 1]);
+        assert_eq!([small, hd, uhd, largest].map(|samples| threads(samples, 16, 256)), [256, 47, 8, 1]);
+        assert_eq!([small, largest].map(|samples| threads(samples, 16, 1)), [1, 1]);
     }
 
     fn request(width: u32, height: u32, qp: u8, key_interval: u32) -> Request {
@@ -1567,20 +1487,36 @@ mod tests {
         })
     }
 
-    fn planes(picture: &[Vec<u8>; 3]) -> Planes<'_> {
-        Planes([&picture[0], &picture[1], &picture[2]])
+    /// The access units in decoding order. `is_key` and `is_apart` get the number of a picture.
+    fn encode(settings: &Settings, section: u32, pictures: &[[Vec<u8>; 3]], is_key: impl Fn(usize) -> bool, is_apart: impl Fn(usize) -> bool) -> Vec<Encoded> {
+        let mut units = Vec::new();
+        let mut encoder = Encoder::new(settings, section).ok().unwrap();
+        let new = |(n, planes): (usize, &[Vec<u8>; 3])| NewPicture { planes: planes.clone(), is_key: is_key(n), is_apart: is_apart(n) };
+        let end = encoder.with_helpers(
+            &Helpers::new(0),
+            |push| pictures.iter().enumerate().try_for_each(|picture| push(new(picture), ())),
+            |unit, ()| Ok(unit),
+            |unit| {
+                units.push(unit);
+                Ok(())
+            },
+        );
+        end.unwrap_or_else(|e| panic!("{}: {}", e.code, e.message));
+        units
     }
 
     /// Encodes the pictures and reads them back with the decoder, which has to
     /// show what the encoder states. The largest error of a sample comes back
     /// with the access units.
     fn round_trip(request: Request, pictures: &[[Vec<u8>; 3]]) -> (Vec<Encoded>, u8) {
-        let mut encoder = Encoder::new(&Settings::new(request).ok().unwrap(), 0).ok().unwrap();
-        let units: Vec<Encoded> = pictures.iter().map(|picture| encoder.encode(planes(picture)).ok().unwrap()).collect();
-        let sources: Vec<_> = (0..).zip(&units).map(|(at, unit)| Ok(AccessUnitIn { data: unit.data.clone(), pts: at, dts: at })).collect();
-        let frames = Frames::new("h264", encoder.config(), sources.into_iter(), 30, None).ok().unwrap();
+        let settings = Settings::new(request).ok().unwrap();
+        let units = encode(&settings, 0, pictures, |_| false, |_| false);
+        let sources: Vec<_> = (0..).zip(&units).map(|(at, unit)| Ok(AccessUnitIn { data: unit.data.clone(), pts: unit.number as i64, dts: at })).collect();
+        let config = settings.config();
+        let frames = Frames::new("h264", &config, sources.into_iter(), 30, None).ok().unwrap();
         let (mut count, mut error) = (0, 0);
-        for (frame, (unit, picture)) in frames.zip(units.iter().zip(pictures)) {
+        for (frame, unit) in frames.zip(&units) {
+            let picture = &pictures[unit.number as usize];
             let frame = frame.unwrap_or_else(|e| panic!("picture {count}: {}: {}", e.code, e.message));
             assert_eq!(frame.random_access, unit.is_key, "picture {count}");
             let shown = [&frame.planes[0].data[..], &frame.planes[1].data, &frame.planes[2].data];
@@ -1627,6 +1563,7 @@ mod tests {
             pictures.push(pictures[3].clone());
             let (units, error) = round_trip(request(32, 32, qp, 2), &pictures);
             assert_eq!(units.iter().map(|unit| unit.is_key).collect::<Vec<_>>(), [true, false, true, false, true]);
+            assert!(units.iter().map(|unit| unit.number).eq(0..5));
             // The finest QP has a step of 5/8.
             assert!(qp > 0 || error <= 2, "{error}");
             // No macroblock needs more than one that is not compressed.
@@ -1641,7 +1578,7 @@ mod tests {
         let (units, _) = round_trip(request(208, 112, 24, 5), &moving(208, 112, 8));
         let mut digest = Digest::new();
         units.iter().for_each(|unit| digest.update(&unit.data));
-        assert_eq!((units.iter().map(|unit| unit.data.len()).sum::<usize>(), digest.finish().as_str()), (4889, "6c3572f0b8f4bc1b909ca12261c248f1"));
+        assert_eq!((units.iter().map(|unit| unit.data.len()).sum::<usize>(), digest.finish().as_str()), (4379, "4bc9abae8271c3e058465061cc3e2c4b"));
     }
 
     #[test]
@@ -1662,11 +1599,48 @@ mod tests {
     /// The numbers that the headers of a long sequence state.
     #[test]
     fn headers_count_on() {
-        let pictures = moving(16, 16, 40);
-        let (units, _) = round_trip(request(16, 16, 40, 100), &pictures);
-        for (n, header) in headers(&units, request(16, 16, 40, 100)).iter().enumerate() {
-            assert_eq!((header.frame_num, header.is_idr), (n as u32 % 16, n == 0));
+        let pictures = moving(16, 16, 150);
+        let (units, _) = round_trip(request(16, 16, 40, 200), &pictures);
+        let mut references = 0;
+        for (header, unit) in headers(&units, request(16, 16, 40, 200)).iter().zip(&units) {
+            assert_eq!((header.frame_num, header.is_idr), (references % 16, unit.number == 0));
+            assert_eq!(header.pic_order_cnt_lsb, 2 * unit.number % 256);
+            references += u32::from(header.nal_ref_idc > 0);
         }
+        // Whole groups of 16, in which every other picture is a reference, and one of 5.
+        assert_eq!(references, 1 + 9 * 8 + 3);
+    }
+
+    /// One that has to come apart does so, and nothing in front of it refers to it.
+    #[test]
+    fn groups_end_where_they_have_to() {
+        let pictures = moving(48, 48, 13);
+        let settings = Settings::new(request(48, 48, 30, 100)).ok().unwrap();
+        let order = |is_key: fn(usize) -> bool, is_apart: fn(usize) -> bool| -> Vec<u32> {
+            encode(&settings, 0, &pictures, is_key, is_apart).iter().map(|unit| unit.number).collect()
+        };
+        assert_eq!(order(|_| false, |_| false), [0, 12, 6, 3, 1, 2, 4, 5, 9, 7, 8, 10, 11]);
+        assert_eq!(order(|_| false, |n| n == 12), [0, 11, 5, 2, 1, 3, 4, 8, 6, 7, 9, 10, 12]);
+        assert_eq!(order(|n| n == 5, |n| n == 9), [0, 4, 2, 1, 3, 5, 8, 6, 7, 12, 10, 9, 11]);
+        assert_eq!(order(|_| true, |_| true), (0..13).collect::<Vec<_>>());
+    }
+
+    /// The smallest buffer has room for one picture. Then every picture is predicted from
+    /// the one in front of it, and nothing has to be reordered.
+    #[test]
+    fn a_small_buffer_makes_short_groups() {
+        for (size, rate, held) in [((176, 144), (1, 1), 4), ((352, 288), (7, 1), 2), ((720, 576), (25, 1), 5), ((1920, 1080), (30, 1), 4), ((2048, 1088), (60, 1), 4), ((3840, 2160), (30, 1), 5), ((4096, 2304), (25, 1), 5)] {
+            let settings = Settings::new(Request { rate, ..request(size.0, size.1, 26, 60) }).ok().unwrap();
+            assert_eq!(settings.held(), held, "{size:?}");
+            let config = settings.config();
+            let sps = crate::h264::parse_sps(&crate::h264::rbsp_of_nal(&config.sps[0]).ok().unwrap()).ok().unwrap();
+            assert_eq!(sps.max_num_ref_frames as usize, held);
+        }
+        let mut settings = Settings::new(request(48, 48, 30, 100)).ok().unwrap();
+        settings.level = Box::leak(Box::new(Level { buffer: 9, ..LEVELS[0] }));
+        assert_eq!(settings.held(), 1);
+        let units = encode(&settings, 0, &moving(48, 48, 5), |_| false, |_| false);
+        assert!(units.iter().map(|unit| unit.number).eq(0..5));
     }
 
     /// The headers of the slices, as the decoder reads them.
@@ -1697,12 +1671,14 @@ mod tests {
         let at = |t: i32| picture(96, 80, |c, x, y| if c > 0 { 128 } else { field(x + 40 + 11 * t, y + 60 - 7 * t) });
         let pictures: Vec<_> = (0..6).map(at).collect();
         let (units, _) = round_trip(request(96, 80, 26, 60), &pictures);
-        let sizes: Vec<_> = units.iter().map(|unit| unit.data.len()).collect();
-        // A quarter of the picture comes in at its borders each time.
-        assert!(sizes[1..].iter().all(|&size| 5 * size < 2 * sizes[0]), "{sizes:?}");
+        let sizes: Vec<_> = units.iter().map(|unit| (unit.number, unit.data.len())).collect();
+        // Between the first and the last picture, which come first, nothing is new. Of the
+        // last one, 55 samples in a row and 35 rows are.
+        assert!(sizes[2..].iter().all(|&(_, size)| 4 * size < sizes[0].1), "{sizes:?}");
+        assert!(sizes[1].1 < sizes[0].1, "{sizes:?}");
 
         let (units, _) = round_trip(request(96, 80, 26, 60), &vec![pictures[0].clone(); 4]);
-        assert!(units[3].data.len() < 20, "{}", units[3].data.len());
+        assert!(units[1..].iter().all(|unit| unit.data.len() < 24), "{:?}", units.iter().map(|unit| unit.data.len()).collect::<Vec<_>>());
     }
 
     /// Sections that are encoded separately can follow each other: the parameter
@@ -1715,8 +1691,7 @@ mod tests {
             let settings = Settings::new(request(48, 48, 30, key_interval)).ok().unwrap();
             let mut units = Vec::new();
             for (n, section) in (0..).zip(pictures.chunks(length)) {
-                let mut encoder = Encoder::new(&settings, n).ok().unwrap();
-                units.extend(section.iter().map(|picture| encoder.encode(planes(picture)).ok().unwrap()));
+                units.extend(encode(&settings, n, section, |_| false, |_| false));
             }
             let sources = units.iter().map(|unit| Ok(AccessUnitIn { data: unit.data.clone(), pts: 0, dts: 0 }));
             let config = settings.config();
@@ -1741,18 +1716,13 @@ mod tests {
         let pictures = moving(width, height, 14);
         let settings = Settings::new(request(width, height, 28, 9)).ok().unwrap();
         let key_frames = [4, 5];
-        let mut encoder = Encoder::new(&settings, 0).ok().unwrap();
-        let alone: Vec<_> = (0..).zip(&pictures).map(|(number, picture)| {
-            if key_frames.contains(&number) {
-                encoder.restart();
-            }
-            encoder.encode(planes(picture)).ok().unwrap()
-        }).collect();
-        let keys: Vec<_> = (0..).zip(&alone).filter(|(_, picture)| picture.is_key).map(|(number, _)| number).collect();
+        let alone = encode(&settings, 0, &pictures, |number| key_frames.contains(&number), |_| false);
+        let keys: Vec<_> = alone.iter().filter(|picture| picture.is_key).map(|picture| picture.number).collect();
         assert_eq!(keys, [0, 4, 5]);
         for workers in [1, 2, 3, 8] {
-            // The one behind `wrong` has another size. Before it, everything comes out.
-            for wrong in [None, Some(0), Some(7)] {
+            // This one has another size. The key frames before it come out, and all that is in
+            // front of them.
+            for (wrong, complete) in [(None, 14), (Some(0), 0), (Some(3), 1), (Some(8), 6)] {
                 let mut encoder = Encoder::new(&settings, 0).ok().unwrap();
                 let mut seen = 0;
                 let end = encoder.with_helpers(
@@ -1761,20 +1731,20 @@ mod tests {
                         (0..).zip(&pictures).try_for_each(|(number, picture)| {
                             let mut planes = picture.clone();
                             planes[2].truncate(if wrong == Some(number) { 5 } else { usize::MAX });
-                            push(NewPicture { planes, is_key: key_frames.contains(&number) }, number)
+                            push(NewPicture { planes, is_key: key_frames.contains(&number), is_apart: false }, number)
                         })
                     },
                     |encoded, number| Ok((encoded, number)),
                     |(encoded, number)| {
-                        assert_eq!(number, seen);
-                        let Encoded { data, is_key, digest, squared_error, luma } = &alone[seen];
+                        let Encoded { number: own, data, is_key, digest, squared_error, luma } = &alone[seen];
                         assert!(encoded.data == *data && encoded.luma == *luma && encoded.digest == *digest, "{workers}, {number}");
                         assert_eq!((encoded.is_key, encoded.squared_error), (*is_key, *squared_error));
+                        assert_eq!((encoded.number, *own as usize), (*own, number));
                         seen += 1;
                         Ok(())
                     },
                 );
-                assert_eq!((seen, end.is_err()), (wrong.unwrap_or(pictures.len()), wrong.is_some()));
+                assert_eq!((seen, end.is_err()), (complete, wrong.is_some()));
             }
         }
     }
@@ -1836,7 +1806,9 @@ mod tests {
             assert_eq!(code(request).as_deref(), Some("dimensions_exceeded"));
         }
         let mut encoder = Encoder::new(&Settings::new(fine()).ok().unwrap(), 0).ok().unwrap();
-        assert!(encoder.encode(Planes([&[0; 64 * 64], &[0; 1024], &[0; 1023]])).is_err());
+        let planes = [vec![0; 64 * 64], vec![0; 1024], vec![0; 1023]];
+        let wrong = NewPicture { planes, is_key: false, is_apart: false };
+        assert!(encoder.side_by_side(|push| push(wrong, ()), |_, ()| Ok(()), |()| Ok(())).is_err());
     }
 
     /// Whatever the payload is, no start code appears in the unit, and the reader
@@ -1884,13 +1856,13 @@ mod tests {
     #[test]
     fn a_change_of_brightness_is_encoded() {
         let settings = Settings::new(request(64, 64, 20, 30)).unwrap_or_else(|e| panic!("{}", e.message));
-        let mut encoder = Encoder::new(&settings, 0).unwrap_or_else(|e| panic!("{}", e.message));
-        let mut sizes = Vec::new();
-        for (grey, tint) in [(100, 128), (106, 128), (106, 134), (106, 134)] {
-            let planes = [vec![grey; 64 * 64], vec![tint; 32 * 32], vec![128; 32 * 32]];
-            let picture = encoder.encode(Planes(planes.each_ref().map(Vec::as_slice))).unwrap_or_else(|e| panic!("{}", e.message));
-            assert!(picture.luma.iter().all(|sample| sample.abs_diff(grey) <= 1), "{grey}: {}", picture.luma[0]);
-            sizes.push(picture.data.len());
+        let looks = [(100, 128), (106, 128), (106, 134), (106, 134)];
+        let pictures = looks.map(|(grey, tint)| [vec![grey; 64 * 64], vec![tint; 32 * 32], vec![128; 32 * 32]]);
+        // Each one is predicted from the one before.
+        let units = encode(&settings, 0, &pictures, |_| false, |_| true);
+        let sizes: Vec<_> = units.iter().map(|unit| unit.data.len()).collect();
+        for (unit, (grey, _)) in units.iter().zip(looks) {
+            assert!(unit.luma.iter().all(|sample| sample.abs_diff(grey) <= 1), "{grey}: {}", unit.luma[0]);
         }
         // Nothing is left of the last picture.
         assert!(sizes[1].min(sizes[2]) > sizes[3], "{sizes:?}");

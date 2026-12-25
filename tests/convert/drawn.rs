@@ -1,7 +1,7 @@
 //! Subtitles that become a part of the pictures. The font has shapes that are known, so
 //! the test knows for every place of the picture what has to be there.
 
-use super::pictures::{decoded, grey, grey_track, shown, with_box, Stream};
+use super::pictures::{decoded, grey, grey_track, seen, shown, with_box, Stream, OFF};
 use super::*;
 use omva::h264::{ColorInfo, DecodedFrame};
 
@@ -109,8 +109,7 @@ fn letters_lie_at_the_bottom_of_the_picture_as_it_is_shown() {
         let input = TestFile::new(&file);
         let (report, output) = succeed(&input, &draw(&text, &font_file, &["--qp", "6"]));
         assert!(report.contains("\"name\":\"drawn_subtitles.visible\", \"expected\":\"1\", \"actual\":\"1\""), "{report}");
-        let frames = decoded(&Movie::open(output.path()).unwrap(), 0);
-        for (index, frame) in frames.iter().enumerate() {
+        for (index, (_, frame)) in seen(&Movie::open(output.path()).unwrap(), 0).iter().enumerate() {
             check_letters(frame, &Shown { size, place }, &lines, (grey(index) as f64, 235.0, 16.0));
         }
     }
@@ -139,7 +138,8 @@ fn squares(frame: &DecodedFrame) -> Vec<usize> {
     let count = |line: usize| {
         let y = 0.95 * height as f64 - (0.22 + 0.4 + 1.3 * line as f64) * size;
         let row = &frame.planes[0].data[y as usize * width..][..width];
-        (1..width).filter(|&x| row[x] > 225 && row[x - 1] <= 225).count()
+        // The letters have 235, their border 16, and the pictures behind them 172 at most.
+        (1..width).filter(|&x| row[x] > 200 && row[x - 1] <= 200).count()
     };
     (0..3).map(count).take_while(|&count| count > 0).collect()
 }
@@ -156,7 +156,7 @@ fn a_text_stays_on_its_side_of_a_pause() {
     let file = text_file("1\n00:00:00,165 --> 00:00:00,400\n字\n\n2\n00:00:00,500 --> 00:00:00,668\n字字\n");
     let (_, output) = succeed(&input, &draw(&file, &TestFile::new(&font().file()), &[]));
     let movie = Movie::open(output.path()).unwrap();
-    let parts: Vec<_> = shown(&movie, 0).iter().zip(decoded(&movie, 0)).map(|(part, frame)| ((part.1 * 1000.0).round(), squares(&frame))).collect();
+    let parts: Vec<_> = seen(&movie, 0).iter().map(|(part, frame)| ((part.1 * 1000.0).round(), squares(frame))).collect();
     let with_text: Vec<_> = parts.into_iter().filter(|part| !part.1.is_empty()).collect();
     assert_eq!(with_text, [(133.0, vec![1]), (667.0, vec![2])]);
 }
@@ -212,19 +212,19 @@ fn texts_appear_when_the_file_says() {
         }
         let (report, output) = succeed(&input, &draw(&file, &font_file, &[]));
         let movie = Movie::open(output.path()).unwrap();
-        let (after, frames) = (shown(&movie, 0), decoded(&movie, 0));
-        assert_eq!(after.len(), frames.len());
+        let after = seen(&movie, 0);
+        assert_eq!(after.len(), movie.tracks[0].samples.count());
         divided += after.len() - before.len();
 
         // The same pictures at the same times, some of them in several parts.
-        let mut parts = after.iter().zip(&frames).peekable();
+        let mut parts = after.iter().peekable();
         for &(sample, from, to) in &before {
             let mut at = from;
             while let Some((part, frame)) = parts.next_if(|part| (part.0.1 + part.0.2) / 2.0 < to) {
                 assert!((part.1 - at).abs() < 1e-4, "{sample}: {part:?} instead of {at}");
                 let top = &frame.planes[0].data[..160 * 20];
                 let level = top.iter().map(|&s| s as f64).sum::<f64>() / top.len() as f64;
-                assert!((level - grey(sample) as f64).abs() < 3.0, "{number}, {sample}: {level} in {part:?}, {before:?} became {after:?}");
+                assert!((level - grey(sample) as f64).abs() < OFF, "{number}, {sample}: {level} in {part:?}");
                 at = part.2;
             }
             assert!((at - to).abs() < 2e-4, "{sample}: up to {at} instead of {to}");
@@ -232,12 +232,12 @@ fn texts_appear_when_the_file_says() {
         assert!(parts.next().is_none());
 
         for &(from, to, count) in &texts {
-            let with: Vec<_> = after.iter().zip(&frames).filter(|(_, frame)| squares(frame).contains(&count)).map(|part| part.0).collect();
+            let with: Vec<_> = after.iter().filter(|(_, frame)| squares(frame).contains(&count)).map(|part| part.0).collect();
             // Another text of the same length can be far away.
-            let is_mine = |part: &&&(usize, f64, f64)| part.1 < to && part.2 > from;
-            assert!(with.iter().filter(is_mine).count() > 0, "{from} to {to} is not seen: {after:?}");
+            let is_mine = |part: &&(usize, f64, f64)| part.1 < to && part.2 > from;
+            assert!(with.iter().filter(is_mine).count() > 0, "{from} to {to} is not seen: {:?}", after.iter().map(|part| part.0).collect::<Vec<_>>());
         }
-        for (part, frame) in after.iter().zip(&frames) {
+        for (part, frame) in &after {
             let mut seen = squares(frame);
             seen.reverse();
             // What is shown for all of this time belongs to it, and nothing that is far away.
@@ -248,7 +248,7 @@ fn texts_appear_when_the_file_says() {
             // Nothing is shown for much longer than the file says.
             for text in texts.iter().filter(|text| seen.contains(&text.2) && text.0 < part.2 && text.1 > part.1) {
                 let is_short = part.2 - part.1 <= 0.1001;
-                assert!(is_short || part.1 > text.0 - 0.0502 && part.2 < text.1 + 0.0502, "{part:?} shows {text:?} of {texts:?}, {after:?}");
+                assert!(is_short || part.1 > text.0 - 0.0502 && part.2 < text.1 + 0.0502, "{part:?} shows {text:?} of {texts:?}");
             }
         }
         assert!(report.contains(&format!("\"cues\":{},", texts.len())), "{report}");
@@ -267,7 +267,7 @@ fn a_picture_that_lasts_long_is_divided() {
     let file = text_file("1\n00:00:01,500 --> 00:00:03,000\n字\n\n2\n00:00:02,000 --> 00:00:03,000\n字字\n\n3\n00:00:09,980 --> 00:00:09,990\n字字字\n");
     let (report, output) = succeed(&input, &draw(&file, &TestFile::new(&font().file()), &[]));
     let movie = Movie::open(output.path()).unwrap();
-    let parts: Vec<_> = shown(&movie, 0).iter().zip(decoded(&movie, 0)).map(|(part, frame)| ((part.2 * 1000.0).round(), squares(&frame))).collect();
+    let parts: Vec<_> = seen(&movie, 0).iter().map(|(part, frame)| ((part.2 * 1000.0).round(), squares(frame))).collect();
     // No text is shown for less than 12 ms.
     let expected = [(1500.0, vec![]), (2000.0, vec![1]), (3000.0, vec![2, 1]), (9980.0, vec![]), (9992.0, vec![3]), (10000.0, vec![])];
     assert_eq!(parts, expected);
@@ -293,7 +293,7 @@ fn a_coarse_clock_does_not_move_a_text() {
         let file = text_file("1\n00:00:03,100 --> 00:00:03,400\n字\n\n2\n00:00:03,401 --> 00:00:03,431\n字字\n\n3\n00:00:12,000 --> 00:00:13,015\n字字字\n");
         let (report, output) = succeed(&input, &draw(&file, &TestFile::new(&font().file()), &[]));
         let movie = Movie::open(output.path()).unwrap();
-        let parts: Vec<_> = shown(&movie, 0).iter().zip(decoded(&movie, 0)).map(|(part, frame)| ((part.1 * 1000.0).round(), squares(&frame))).collect();
+        let parts: Vec<_> = seen(&movie, 0).iter().map(|(part, frame)| ((part.1 * 1000.0).round(), squares(frame))).collect();
         let expected = [(0.0, vec![]), (3100.0, vec![1]), (3400.0, vec![2]), (3431.0, vec![]), (11_000.0, vec![]), (12_000.0, vec![3]), (13_015.0, vec![])];
         assert_eq!(parts, expected, "{timescale}");
         assert!(report.contains("\"divided\":2, \"largest_shift_ms\":1.0"), "{report}");
@@ -329,7 +329,7 @@ fn drawing_works_together_with_all_other_changes() {
     assert!(report.contains("\"cues\":2, \"left_out\":0, \"shortened\":1, \"markup_removed\":0, \"font\":\"Test\", \"fonts\":2"), "{report}");
     let movie = Movie::open(output.path()).unwrap();
     assert_eq!((movie.tracks.len(), lines(&movie, 2).len()), (3, 2));
-    let counts: Vec<usize> = decoded(&movie, 0).iter().map(|frame| squares(frame).first().copied().unwrap_or(0)).collect();
+    let counts: Vec<usize> = seen(&movie, 0).iter().map(|(_, frame)| squares(frame).first().copied().unwrap_or(0)).collect();
     // The last of the 30 pictures is hidden. The L has a part that is as high as the squares.
     assert_eq!(counts, [vec![0; 3], vec![1; 9], vec![0; 3], vec![3; 14]].concat());
     // The first font of the file has none of these characters.

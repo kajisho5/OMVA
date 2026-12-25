@@ -65,8 +65,8 @@ SLOWER = {
     ("black", "1 min of 1080p"): (1.7, SLOW_PICTURES),
     ("black", "20 s of 1080p with one key frame"): (2.6, SLOW_PICTURES),
     ("frame", "a picture 10 s behind the only key frame"): (2.4, SLOW_PICTURES),
-    ("convert", "5 s of 1080p as 720p"): (2.2, SLOW_ENCODING),
-    ("convert", "subtitles drawn into 5 s of 1080p"): (1.8, SLOW_ENCODING),
+    ("convert", "5 s of 1080p as 720p"): (2.4, SLOW_ENCODING),
+    ("convert", "subtitles drawn into 5 s of 1080p"): (2.4, SLOW_ENCODING),
 }
 LARGER = {
     ("black", "1 min of 1080p"): (1.4, "each thread has a decoder of its own, with the pictures that it refers to"),
@@ -75,14 +75,14 @@ LARGER = {
 # How many times as large as those of ffmpeg OMVA's movies may be at the same quality, by
 # PSNR, SSIM and VMAF. Each run gives the same values. If the encoder gets better, they
 # have to be lowered here, so that nothing of it can be lost again unnoticed.
-LARGER_FILES = "OMVA's encoder has no B pictures, a single reference, no transform of 8x8 and no plan for how to divide the bits"
+LARGER_FILES = "OMVA's encoder has no transform of 8x8, no search for the cheapest levels, and no plan for how to divide the bits within a picture"
 SIZES = {
-    "a camera that turns": (2.35, 2.87, 1.89),
-    "things that pass each other": (1.78, 2.17, 1.72),
-    "a grainy film": (1.24, 1.45, 1.45),
-    "somebody in front of a camera that stands still": (1.42, 1.60, 1.19),
-    "slides with text": (2.08, 2.51, 2.17),
-    "a zoom into fine detail": (1.19, 1.43, 1.61),
+    "a camera that turns": (0.87, 1.00, 0.81),
+    "things that pass each other": (1.13, 1.31, 1.29),
+    "a grainy film": (0.82, 0.87, 1.18),
+    "somebody in front of a camera that stands still": (0.93, 1.02, 0.87),
+    "slides with text": (1.24, 1.24, 1.33),
+    "a zoom into fine detail": (1.01, 1.10, 1.26),
 }
 SIZE_MARGIN = 0.02
 

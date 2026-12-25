@@ -5,10 +5,10 @@
 //! where the reader next door reads it.
 
 use super::{
-    initial_contexts, mvd_term, nb, neighbour_chroma_cbp, Contexts, Grid, ABS_BASE, CBF_BASE, CTX_CBP_CHROMA0,
-    CTX_CBP_CHROMA1, CTX_CBP_LUMA, CTX_CHROMA_MODE0, CTX_CHROMA_MODE_CONT, CTX_MB_TYPE, CTX_MB_TYPE_P, CTX_MVD_X,
-    CTX_MVD_Y, CTX_PREV_INTRA, CTX_QP_DELTA0, CTX_QP_DELTA1, CTX_QP_DELTA2, CTX_SKIP_P, CTX_SUB_TYPE_P, LAST_BASE,
-    NEXT, SIG_BASE,
+    initial_contexts, mvd_term, nb, neighbour_chroma_cbp, ref_term, Contexts, Grid, ABS_BASE, CBF_BASE, CTX_CBP_CHROMA0,
+    CTX_CBP_CHROMA1, CTX_CBP_LUMA, CTX_CHROMA_MODE0, CTX_CHROMA_MODE_CONT, CTX_MB_TYPE, CTX_MB_TYPE_B, CTX_MB_TYPE_P,
+    CTX_MVD_X, CTX_MVD_Y, CTX_PREV_INTRA, CTX_QP_DELTA0, CTX_QP_DELTA1, CTX_QP_DELTA2, CTX_REF_IDX, CTX_SKIP_B,
+    CTX_SKIP_P, CTX_SUB_TYPE_B, CTX_SUB_TYPE_P, LAST_BASE, NEXT, SIG_BASE,
 };
 use crate::h264::inter::{InterMb, PredSyntax};
 use crate::h264::tables::RANGE_TAB_LPS;
@@ -267,23 +267,71 @@ impl Writer {
     }
 }
 
-/// mb_skip_flag of a macroblock of a P slice.
+/// mb_skip_flag of a macroblock of a P or a B slice.
 pub fn skip_flag(dec: &Decoder, w: &mut Writer, mb_addr: usize, skip: bool) {
     let counts = |mb: Option<&MbInfo>| mb.is_some_and(|mb| !mb.skip) as usize;
     let increment = counts(nb(dec, mb_addr, -1, 0)) + counts(nb(dec, mb_addr, 0, -1));
-    w.bin(CTX_SKIP_P + increment, skip);
+    let first = if dec.slice_kind == SliceKind::B { CTX_SKIP_B } else { CTX_SKIP_P };
+    w.bin(first + increment, skip);
 }
 
 /// An I_PCM macroblock, whose samples are `samples`.
 pub fn pcm(dec: &Decoder, w: &mut Writer, mb_addr: usize, samples: &[u8]) {
-    if dec.slice_kind == SliceKind::P {
-        w.bin(CTX_MB_TYPE_P, true);
-        w.bin(CTX_MB_TYPE_P + 3, true);
-    } else {
-        w.bin(CTX_MB_TYPE + not_i4x4(dec, mb_addr), true);
-    }
+    let first = intra_prefix(dec, w, mb_addr).unwrap_or_else(|| CTX_MB_TYPE + not_i4x4(dec, mb_addr));
+    w.bin(first, true);
     w.terminate(true);
     w.pcm(samples);
+}
+
+/// The bins that tell the types of intra macroblocks from the others in a P or a B slice,
+/// and the context of the bin behind them. `None` in an I slice.
+fn intra_prefix(dec: &Decoder, w: &mut Writer, mb_addr: usize) -> Option<usize> {
+    match dec.slice_kind {
+        SliceKind::I => None,
+        SliceKind::P => {
+            w.bin(CTX_MB_TYPE_P, true);
+            Some(CTX_MB_TYPE_P + 3)
+        }
+        SliceKind::B => {
+            w.bin(CTX_MB_TYPE_B + not_direct(dec, mb_addr), true);
+            for (context, bin) in [(3, true), (4, true), (5, true), (5, false), (5, true)] {
+                w.bin(CTX_MB_TYPE_B + context, bin);
+            }
+            Some(CTX_MB_TYPE_B + 5)
+        }
+    }
+}
+
+/// The context increment of mb_type in a B slice.
+fn not_direct(dec: &Decoder, mb_addr: usize) -> usize {
+    let counts = |mb: Option<&MbInfo>| mb.is_some_and(|mb| !mb.direct16) as usize;
+    counts(nb(dec, mb_addr, -1, 0)) + counts(nb(dec, mb_addr, 0, -1))
+}
+
+/// mb_type 0..=22 of an inter macroblock in a B slice (Table 9-37(b)).
+fn b_type(dec: &Decoder, w: &mut Writer, mb_addr: usize, t: u32) {
+    w.bin(CTX_MB_TYPE_B + not_direct(dec, mb_addr), t > 0);
+    if t == 0 {
+        return;
+    }
+    w.bin(CTX_MB_TYPE_B + 3, t > 2);
+    if t < 3 {
+        return w.bin(CTX_MB_TYPE_B + 5, t == 2);
+    }
+    // Four bins, and a fifth one for the types that do not fit them.
+    let (four, fifth) = match t {
+        11 => (14, None),
+        22 => (15, None),
+        3..=10 => (t - 3, None),
+        _ => ((t + 4) / 2, Some(t % 2 == 1)),
+    };
+    w.bin(CTX_MB_TYPE_B + 4, four & 8 != 0);
+    for bit in [4, 2, 1] {
+        w.bin(CTX_MB_TYPE_B + 5, four & bit != 0);
+    }
+    if let Some(bin) = fifth {
+        w.bin(CTX_MB_TYPE_B + 5, bin);
+    }
 }
 
 /// The context increment of mb_type in an I slice.
@@ -312,28 +360,62 @@ struct Motion<'a> {
     w: &'a mut Writer,
     mb_addr: usize,
     of: &'a InterMb,
+    /// How many sub-macroblocks have their type.
+    subs: usize,
+}
+
+impl Motion<'_> {
+    /// The partition with the 4x4 block (x, y).
+    fn partition(&self, x: usize, y: usize) -> usize {
+        match self.of.shape {
+            0 => 0,
+            1 => y / 2,
+            2 => x / 2,
+            _ => y / 2 * 2 + x / 2,
+        }
+    }
 }
 
 impl PredSyntax for Motion<'_> {
     /// Every sub-macroblock is one block of 8x8 samples.
     fn sub_mb_type(&mut self) -> R<u32> {
-        self.w.bin(CTX_SUB_TYPE_P, true);
-        Ok(0)
+        let (of, w, q) = (self.of, &mut *self.w, self.subs);
+        self.subs += 1;
+        if self.dec.slice_kind == SliceKind::P {
+            w.bin(CTX_SUB_TYPE_P, true);
+            return Ok(0);
+        }
+        // Table 9-38(b), the first four types
+        w.bin(CTX_SUB_TYPE_B, !of.sub_direct[q]);
+        if of.sub_direct[q] {
+            return Ok(0);
+        }
+        let is_both = of.part_pred[q] == [true; 2];
+        w.bin(CTX_SUB_TYPE_B + 1, is_both);
+        if is_both {
+            w.bin(CTX_SUB_TYPE_B + 2, false);
+            w.bin(CTX_SUB_TYPE_B + 3, false);
+            w.bin(CTX_SUB_TYPE_B + 3, false);
+            return Ok(3);
+        }
+        w.bin(CTX_SUB_TYPE_B + 3, of.part_pred[q][1]);
+        Ok(1 + of.part_pred[q][1] as u32)
     }
 
-    /// There is one reference picture, so nothing asks for its number.
-    fn ref_idx(&mut self, _: usize, _: usize, _: usize, _: &[[i8; 16]; 2]) -> R<u32> {
-        Ok(0)
+    fn ref_idx(&mut self, list: usize, x: usize, y: usize, cur: &[[i8; 16]; 2]) -> R<u32> {
+        let number = self.of.ref_idx[list][self.partition(x, y)] as u32;
+        let (x, y) = (x as i32, y as i32);
+        let term = |x, y| ref_term(self.dec, self.mb_addr, list, x, y, cur);
+        let mut context = term(x - 1, y) + 2 * term(x, y - 1);
+        for n in 0..=number {
+            self.w.bin(CTX_REF_IDX + context, n < number);
+            context = context / 4 + 4;
+        }
+        Ok(number)
     }
 
     fn mvd(&mut self, list: usize, comp: usize, x: usize, y: usize, cur: &[[[u8; 2]; 16]; 2]) -> R<i32> {
-        let partition = match self.of.shape {
-            0 => 0,
-            1 => y / 2,
-            2 => x / 2,
-            _ => y / 2 * 2 + x / 2,
-        };
-        let value = self.of.mvd[list][partition][0][comp] as i32;
+        let value = self.of.mvd[list][self.partition(x, y)][0][comp] as i32;
         let term = |x: i32, y: i32| mvd_term(self.dec, self.mb_addr, list, comp, x, y, cur);
         let (x, y) = (x as i32, y as i32);
         let sum = term(x - 1, y) + term(x, y - 1);
@@ -373,23 +455,26 @@ pub fn macroblock(
 ) -> R<MbInfo> {
     let (left, top) = (nb(dec, mb_addr, -1, 0), nb(dec, mb_addr, 0, -1));
     let is_i16 = mb.kind == MbKind::I16;
-    if dec.slice_kind == SliceKind::P {
-        w.bin(CTX_MB_TYPE_P, inter.is_none());
-    }
     if let Some(inter) = inter {
-        // Table 9-37(a)
-        let shape = inter.shape;
-        w.bin(CTX_MB_TYPE_P + 1, shape == 1 || shape == 2);
-        match shape {
-            1 | 2 => w.bin(CTX_MB_TYPE_P + 3, shape == 1),
-            _ => w.bin(CTX_MB_TYPE_P + 2, shape == 3),
-        }
-        let mut again = InterMb::from_p_type(shape as u32);
-        let mut motion = Motion { dec, w: &mut *w, mb_addr, of: inter };
+        let mut again = if dec.slice_kind == SliceKind::B {
+            let t = inter.b_type();
+            b_type(dec, w, mb_addr, t);
+            InterMb::from_b_type(t)
+        } else {
+            // Table 9-37(a)
+            let shape = inter.shape;
+            w.bin(CTX_MB_TYPE_P, false);
+            w.bin(CTX_MB_TYPE_P + 1, shape == 1 || shape == 2);
+            match shape {
+                1 | 2 => w.bin(CTX_MB_TYPE_P + 3, shape == 1),
+                _ => w.bin(CTX_MB_TYPE_P + 2, shape == 3),
+            }
+            InterMb::from_p_type(shape as u32)
+        };
+        let mut motion = Motion { dec, w: &mut *w, mb_addr, of: inter, subs: 0 };
         mb.mvd = crate::h264::inter::parse_pred(dec, &mut again, false, &mut motion)?;
     } else {
-        if dec.slice_kind == SliceKind::P {
-            let base = CTX_MB_TYPE_P + 3;
+        if let Some(base) = intra_prefix(dec, w, mb_addr) {
             w.bin(base, is_i16);
             if is_i16 {
                 i16_type(w, &mb, base + 1, [base + 2; 2], [base + 3; 2]);

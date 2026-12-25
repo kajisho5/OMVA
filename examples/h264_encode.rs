@@ -7,6 +7,7 @@
 //! show what the encoder states. `<out.yuv>` gets those pictures, which every
 //! other decoder has to show as well.
 
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
 
 use omva::h264::encode::{digest, Encoder, NewPicture, Planes, Request, Settings};
@@ -38,7 +39,7 @@ fn main() {
         |push| {
             while input.read_exact(&mut picture).is_ok() {
                 let planes = [&picture[..luma], &picture[luma..luma * 5 / 4], &picture[luma * 5 / 4..]].map(<[u8]>::to_vec);
-                push(NewPicture { planes, is_key: false }, ())?;
+                push(NewPicture { planes, is_key: false, is_apart: false }, ())?;
             }
             Ok(())
         },
@@ -46,8 +47,8 @@ fn main() {
         |coded| {
             stream.extend_from_slice(&[0, 0, 0, 1]);
             stream.extend_from_slice(&coded.data[4..]);
-            let pts = units.len() as i64;
-            units.push((AccessUnitIn { data: coded.data, pts, dts: pts }, coded.digest));
+            let (pts, dts) = (coded.number as i64, units.len() as i64);
+            units.push((AccessUnitIn { data: coded.data, pts, dts }, coded.digest));
             Ok(())
         },
     );
@@ -61,19 +62,24 @@ fn main() {
     let (sources, wanted): (Vec<_>, Vec<_>) = units.into_iter().unzip();
     let config = encoder.config();
     let frames = Frames::new("h264", config, sources.into_iter().map(Ok), 90000, None).unwrap_or_else(|e| panic!("{}", e.message));
-    let mut read = 0;
+    // The frames come in decoding order, and go out in the order in which they are shown.
+    let (mut read, mut waiting, mut next) = (0, BTreeMap::new(), 0);
     for (frame, wanted) in frames.zip(&wanted) {
         let frame = frame.unwrap_or_else(|e| panic!("picture {read}: {}: {}", e.code, e.message));
         let [y, cb, cr] = &frame.planes;
         assert_eq!(&digest(Planes([&y.data, &cb.data, &cr.data])), wanted, "picture {read}");
-        if let Some(file) = &mut shown {
-            [y, cb, cr].into_iter().try_for_each(|plane| file.write_all(&plane.data)).expect("the pictures");
-        }
-        input.read_exact(&mut picture).expect("the input again");
-        error += y.data.iter().zip(&picture).map(|(&a, &b)| (a.abs_diff(b) as u64).pow(2)).sum::<u64>();
         read += 1;
+        waiting.insert(frame.pts, frame.planes);
+        while let Some(planes) = waiting.remove(&next) {
+            if let Some(file) = &mut shown {
+                planes.iter().try_for_each(|plane| file.write_all(&plane.data)).expect("the pictures");
+            }
+            input.read_exact(&mut picture).expect("the input again");
+            error += planes[0].data.iter().zip(&picture).map(|(&a, &b)| (a.abs_diff(b) as u64).pow(2)).sum::<u64>();
+            next += 1;
+        }
     }
-    assert_eq!(read, count, "pictures read back");
+    assert_eq!((read, next), (count, count as i64), "pictures read back");
     let mean = error as f64 / (count * luma) as f64;
     let kilobits = stream.len() as f64 * 8.0 / 1000.0 * rate.0 as f64 / rate.1 as f64 / count as f64;
     println!(

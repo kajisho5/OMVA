@@ -4,7 +4,7 @@
 use super::drawn::{Contrasts, Drawing, Shot, Texts};
 use super::{read_back, Data, Made, Making};
 use omva::digest::Digest;
-use omva::h264::encode::{digest, Encoder, NewPicture, Planes, Request, Settings};
+use omva::h264::encode::{digest, Encoder, NewPicture, Planes, Request, Settings, LONGEST_GROUP};
 use omva::h264::{Config, DecodedFrame, Stated};
 use omva::lettering::View;
 use omva::math::log10;
@@ -21,6 +21,10 @@ const QP: u8 = 22;
 
 /// So many seconds after a key frame, the next one begins.
 const KEY_SECONDS: u64 = 2;
+
+/// So many units of the timescale after it at the latest. A composition offset is no greater
+/// than twice this time, and has to fit into 32 bits.
+const MOST_UNITS: u64 = 1 << 30;
 
 /// The size of the pictures as they are shown. What is left open follows from their
 /// shape.
@@ -73,6 +77,10 @@ pub struct Change<'a> {
 
 fn invalid(message: String) -> PErr {
     PErr::new("invalid_argument", "invalid_request", message)
+}
+
+fn too_far() -> PErr {
+    PErr::new("verification_failed", "internal_error", "the times at which pictures are decoded and shown are too far apart".to_string())
 }
 
 /// The even number that is nearest to `value`, but not 0.
@@ -279,11 +287,22 @@ impl<'a> Change<'a> {
         };
         let mut encoder = Encoder::new(settings, 0)?;
         let (made, config) = (Made::default(), settings.config());
-        let mut encoded = Encoded { made, config, key_frames: 0, digest: String::new(), errors: 0, greatest: 0, contrasts: BTreeMap::new() };
-        let (mut made, mut digests) = (Making::new(), Digest::new());
+        let mut encoded = Encoded { made, config, key_frames: 0, digest: String::new(), errors: 0, greatest: 0, delay: 0, contrasts: BTreeMap::new() };
+        let mut made = Making::new();
         let mut pen = self.drawing.as_ref().map(|drawing| drawing.pen(self.to.0, *color));
         let mut shots = self.shots.iter().enumerate();
-        let (mut since_key, second) = (0, self.timescale as u64);
+        let mut since_key = 0;
+        let key_after = (KEY_SECONDS * self.timescale as u64).min(MOST_UNITS);
+        // A decoder shows the last picture for as long as the file states for it. All others
+        // it shows until the next one, whatever durations their samples have.
+        let last = self.shots.len() - 1;
+        let ends_evenly = self.shots.iter().rev().take(LONGEST_GROUP).all(|shot| shot.duration == self.shots[last].duration);
+        // The start of the next picture that is handed over, and the decode time of the next one
+        // that is encoded.
+        let (mut shown, mut decoded) = (0i64, 0i64);
+        let mut durations = self.shots.iter().map(|shot| shot.duration);
+        // The digests of pictures that are not shown next, by their number.
+        let (mut digests, mut waiting, mut next) = (Digest::new(), BTreeMap::new(), 0);
         encoder.side_by_side(
             |push| {
                 self.pictures.each(scaled, |mut planes| {
@@ -291,9 +310,11 @@ impl<'a> Change<'a> {
                     for (number, shot) in shots.by_ref() {
                         let clean = (!shot.is_last).then(|| planes.clone());
                         let witness = pen.as_mut().map(|pen| pen.draw(number, &mut planes)).transpose()?.flatten();
-                        let is_key = number == 0 || since_key >= KEY_SECONDS * second;
+                        let is_key = number == 0 || since_key >= key_after;
                         since_key = shot.duration as u64 + if is_key { 0 } else { since_key };
-                        push(NewPicture { planes, is_key }, (shot.duration, witness))?;
+                        let is_apart = number == last && !ends_evenly;
+                        push(NewPicture { planes, is_key, is_apart }, (shown, witness))?;
+                        shown += shot.duration as i64;
                         match clean {
                             Some(clean) => planes = clean,
                             None => break,
@@ -302,20 +323,32 @@ impl<'a> Change<'a> {
                     Ok(())
                 })
             },
-            |mut picture, (duration, witness)| {
+            |mut picture, (start, witness)| {
                 witness.map_or(Ok(()), |witness| witness.judge(&picture.luma, *qp))?;
                 // Nobody needs the samples while the picture waits for its turn.
                 picture.luma = Vec::new();
-                Ok((picture, duration))
+                Ok((picture, start))
             },
-            |(picture, duration)| {
+            |(picture, start)| {
                 encoded.key_frames += picture.is_key as u64;
-                digests.update(picture.digest.as_bytes());
                 encoded.errors += picture.squared_error;
                 encoded.greatest = encoded.greatest.max(picture.squared_error);
-                data.add(&mut made, &picture.data, duration, picture.is_key)
+                waiting.insert(picture.number, picture.digest);
+                while let Some(digest) = waiting.remove(&next) {
+                    digests.update(digest.as_bytes());
+                    next += 1;
+                }
+                // The decode times are the starts of the pictures as they are shown. So a
+                // picture may have to be shown before it is decoded.
+                let duration = durations.next().unwrap_or(0);
+                let shift = i32::try_from(start - decoded).map_err(|_| too_far())?;
+                decoded += duration as i64;
+                encoded.delay = encoded.delay.max(-shift);
+                data.add(&mut made, &picture.data, duration, shift, picture.is_key)
             },
         )?;
+        // Everything is shown later, so that this does not happen.
+        made.samples.delay(encoded.delay).ok_or_else(too_far)?;
         encoded.contrasts = pen.map(|pen| pen.contrasts).unwrap_or_default();
         encoded.made = made.finish();
         encoded.digest = digests.finish();
@@ -327,8 +360,12 @@ impl<'a> Change<'a> {
         let entries = &self.pictures.entries;
         let (entry, left_out) = compose::avc_entry(self.movie, self.track, entries, &encoded.config, self.to, self.resize.is_some())?;
         // -1 stands for a pause.
-        let finer = |time: i64| if time < 0 { time } else { time.saturating_mul(self.finer as i64) };
-        let edits = self.pictures.edits.iter().map(|&(length, time)| (length, finer(time))).collect();
+        let delay = encoded.delay as i64;
+        let new = |time: i64| if time < 0 { time } else { time.saturating_mul(self.finer as i64).saturating_add(delay) };
+        let edits = match self.pictures.is_whole && delay == 0 {
+            true => Vec::new(),
+            false => self.pictures.edits.iter().map(|&(length, time)| (length, new(time))).collect(),
+        };
         let track = NewTrack {
             place: Place::Of(self.track),
             entry,
@@ -447,6 +484,8 @@ pub struct Encoded {
     /// their sum, and the greatest one of a picture.
     errors: u64,
     greatest: u64,
+    /// The media time at which the first picture appears.
+    delay: i32,
     contrasts: Contrasts,
 }
 

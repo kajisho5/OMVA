@@ -3,7 +3,7 @@
 | Item | Content |
 |---|---|
 | Document name | OMVA Comparison with ffmpeg |
-| Version | 0.21-draft (2026-12-26) |
+| Version | 0.22-draft (2026-12-26) |
 | Status | Draft |
 | Scope | How every change of OMVA is compared with ffmpeg, and where OMVA is ahead and behind |
 
@@ -114,7 +114,8 @@ Measured on 2026-12-26 with ffmpeg 9.1 on Linux with 4 processors (Intel Xeon, 2
 | loudness | More than two channels are refused | loudness-spec.md §3.1 |
 | convert | No target codec for sound but AAC-LC, and more than two channels are refused | convert-spec.md §1 |
 | convert | Drawn subtitles have one look, and variable fonts cannot be used. libass draws the styles of ASS and nearly every script, with any font | convert-spec.md §6.5, §11 |
-| convert | Pictures in another size take 1.3 times the time. **The files are 1.2 to 2.9 times as large at the same quality.** The difference is largest where little changes from picture to picture. Until version 0.20 this document said 12 %. That was the PSNR of a single job at a very fine quality (50.5 dB), where the encoders differ least | The encoder has no vector instructions written by hand. It has no B pictures, a single reference, no transform of 8x8, and it does not give more bits to what later pictures refer to (encode-spec.md §4, §8) |
+| convert | Pictures in another size take 1.8 times the time, and drawing subtitles into them 1.7 times. Until version 0.21 it was 1.3 times and the same time. B pictures cost this time, and make the files of the six movies of §4 15 to 65 % smaller | The encoder has no vector instructions written by hand (encode-spec.md §8) |
+| convert | Slides with text and things that pass each other make files that are 1.1 to 1.3 times as large at the same quality, and other movies by one or two of the three measures. Until version 0.21 all were 1.2 to 2.9 times as large | The encoder has no transform of 8x8, does not look for the cheapest levels, and does not divide the bits within a picture (encode-spec.md §4) |
 | frame | A picture from a phone that was held upright lies on its side, without a word | The picture is written as it is stored |
 | decode | If a computer has only one processor core, 1.4 times the time for AAC and 1.6 times for MP3 (audio-decode-spec.md §11) | The output is read back and compared, and the decoders have few vector instructions. With several cores the work is divided among them |
 | black, frame | In movies with few key frames, 1.8 times the time for black if it has to find parts of 0.1 s, and 1.6 times for a picture 10 s behind the key frame (20 s of 1080p with one key frame). Two movies of 10 s and 15 s in 832x480, with one and two key frames, take 1.6 and 1.1 times the time in black (1.4 and 0.8 times for parts of 2 s or more), but only 0.6 and 0.5 times in frame | ffmpeg's H.264 decoder uses instructions that were written by hand for each kind of processor. Without them (`-cpuflags 0`) it needs about as long as OMVA's: 1.98, 1.47 and 2.48 s against 1.73, 1.37 and 2.44 s for three movies of 90 pictures in 1080p on one processor core, and with them 0.90, 0.62 and 1.32 s. The pictures between two key frames are decoded side by side, but each waits for parts of the ones it refers to |
@@ -161,7 +162,7 @@ Found outside the questions:
 ### 4.3 What the figures do not say
 
 - The questions were chosen from what went wrong in OMVA or in ffmpeg while the components were examined. They do not tell how often either of them is wrong in everyday use.
-- ffmpeg does many more jobs, as the last table shows. OMVA reads MP4 and MOV, MP3 and WAV, and writes MP4, MOV, M4A and WAV. It decodes AAC-LC, MP3, H.264 (progressive, 4:2:0, 8 bit) and PCM of 8, 16, 24 and 32 bits, and encodes H.264 (without B pictures), AAC-LC, PCM and PNG. It reads subtitles from SubRip and WebVTT files. Of the filters it has the loudness, measured and changed by one factor, a limiter, silence, black pictures, and another size of the pictures. The counts do not tell how important an entry is. A job that OMVA does not have is not in the other tables.
+- ffmpeg does many more jobs, as the last table shows. OMVA reads MP4 and MOV, MP3 and WAV, and writes MP4, MOV, M4A and WAV. It decodes AAC-LC, MP3, H.264 (progressive, 4:2:0, 8 bit) and PCM of 8, 16, 24 and 32 bits, and encodes H.264 (Main profile), AAC-LC, PCM and PNG. It reads subtitles from SubRip and WebVTT files. Of the filters it has the loudness, measured and changed by one factor, a limiter, silence, black pictures, and another size of the pictures. The counts do not tell how important an entry is. A job that OMVA does not have is not in the other tables.
 - Time and memory were measured on Linux only. The answers are the same on macOS and Windows, because the components write the same bytes there (`tests/systems`).
 - The material is encoded with x264, LAME and ffmpeg's AAC encoder, so that OMVA does not read its own files only.
 - How good encoded sound is does not count here. encode-spec.md §11 compares the AAC encoders of both: which one is ahead depends on the bit rate, the sound and the measure.
@@ -191,3 +192,4 @@ Found outside the questions:
 | 0.19-draft | 2026-12-25 | convert encodes pictures on all processor cores. Measured again (§4) |
 | 0.20-draft | 2026-12-25 | The H.264 encoder compares and transforms 16 blocks at once. Drawn subtitles take about as long as with ffmpeg now. Measured again (§4) |
 | 0.21-draft | 2026-12-26 | The size of movies at the same quality is compared, with limits (§2, §3). It shows that the encoder is much further behind than stated before (§4.1). Measured again (§4) |
+| 0.22-draft | 2026-12-26 | The encoder uses B pictures and several reference pictures: smaller files, more time (§4.1). Measured again (§4) |

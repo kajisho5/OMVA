@@ -98,6 +98,21 @@ impl InterMb {
         im
     }
 
+    /// The B mb_type 0..=22 of which `from_b_type` makes this macroblock.
+    pub fn b_type(&self) -> u32 {
+        let index = |[first, second]: [bool; 2]| if first && second { 2 } else { second as u8 };
+        match self.shape {
+            _ if self.direct16 => 0,
+            0 => 1 + index(self.part_pred[0]) as u32,
+            1 | 2 => {
+                let pair = (index(self.part_pred[0]), index(self.part_pred[1]));
+                let place = B_PAIR.iter().position(|&other| other == pair).unwrap_or(0);
+                4 + 2 * place as u32 + (self.shape == 2) as u32
+            }
+            _ => 22,
+        }
+    }
+
     /// P sub_mb_type 0..=3 (Table 7-17).
     pub fn set_p_sub(&mut self, q: usize, t: u32) -> R<()> {
         if t > 3 {
@@ -429,24 +444,36 @@ pub fn skip_motion(dec: &Decoder, mb_addr: usize) -> [i16; 2] {
 }
 
 /// What the motion vectors of a macroblock are predicted from while an encoder
-/// chooses them, partition by partition, in decoding order. All refer to the
-/// first picture of list 0.
-pub struct Predictor(Grid);
+/// chooses them, partition by partition, in decoding order: the vectors that it has
+/// chosen already, for each list.
+pub struct Predictor([Grid; 2]);
 
 impl Predictor {
     pub fn new() -> Predictor {
-        Predictor(Grid::new())
+        Predictor([Grid::new(), Grid::new()])
     }
 
-    /// The prediction for a partition of a macroblock of the given shape.
-    pub fn predict(&self, dec: &Decoder, mb_addr: usize, shape: u8, partition: usize) -> [i16; 2] {
+    /// The prediction for a partition of a macroblock of the given shape that refers to
+    /// picture `number` of a list.
+    pub fn predict(&self, dec: &Decoder, mb_addr: usize, list: usize, shape: u8, partition: usize, number: i8) -> [i16; 2] {
         let direction = direction(shape, partition);
-        predict_mv(dec, mb_addr, 0, &self.0, part_rect(shape, partition), direction, 0)
+        predict_mv(dec, mb_addr, list, &self.0[list], part_rect(shape, partition), direction, number)
     }
 
-    /// Says which vector the partition got.
-    pub fn choose(&mut self, shape: u8, partition: usize, mv: [i16; 2]) {
-        self.0.fill(part_rect(shape, partition), 0, mv);
+    /// Says which vector the partition got, and to which picture of the list it refers:
+    /// -1 if it does not use the list.
+    pub fn choose(&mut self, list: usize, shape: u8, partition: usize, number: i8, mv: [i16; 2]) {
+        self.0[list].fill(part_rect(shape, partition), number, mv);
+    }
+
+    /// Says that a quadrant has the motion that the macroblock `direct` has there.
+    pub fn choose_direct(&mut self, q: usize, direct: &MbInfo) {
+        for (list, grid) in self.0.iter_mut().enumerate() {
+            for block in 0..4 {
+                let (x, y) = (q % 2 * 2 + block % 2, q / 2 * 2 + block / 2);
+                grid.fill((x, y, 1, 1), direct.ref_idx[list][q], direct.mv[list][4 * y + x]);
+            }
+        }
     }
 }
 
@@ -929,6 +956,11 @@ pub fn predict_mb(dec: &mut Decoder, mb_addr: usize) -> R<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn types_of_b_macroblocks_are_found_again() {
+        assert!((0..=22).all(|t| InterMb::from_b_type(t).b_type() == t));
+    }
 
     /// This is why `Prediction` leaves out weights of 2^logWD without an
     /// offset.

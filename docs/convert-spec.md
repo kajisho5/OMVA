@@ -1,4 +1,4 @@
-# OMVA convert Component Specification v0.4 Draft
+# OMVA convert Component Specification v0.6 Draft
 
 Created 2026-12-25. The first component of Stage 4. It changes what the other components only copy: this version sets the volume of the sound, gives the pictures another size or quality, and adds subtitles, as a track or drawn into the pictures. Reading and writing are stated in movie-model-spec.md, decoding in audio-decode-spec.md and video-decode-backend-spec.md, encoding in encode-spec.md, measuring in loudness-spec.md. Error codes are those of the OMVA Error Taxonomy Registry 0.10.
 
@@ -144,12 +144,14 @@ If the input does not state its matrix, players guess it from the size: BT.709 f
 ### 5.4 Times
 
 - The new track has exactly the pictures that the movie shows, in this order. What an edit list hides is not encoded
-- Each picture appears and disappears when it did, also if they do not all last equally long. A pause stays a pause. There are no composition offsets any more
+- Each picture appears and disappears when it did, also if they do not all last equally long. A pause stays a pause
+- The encoder returns the pictures in another order than they are shown (encode-spec.md §4.1). The first sample in decoding order gets the decode time 0, and each later one follows when the next picture is shown. The composition offset leads from there to the time at which the picture is shown. All offsets are raised by the same amount so that none is negative, because not every player knows negative ones. The edit list makes up for it: it begins with the first picture. **A player that ignores edit lists shows the pictures late**, by at most the time of 15 pictures, and mostly by 3 or 4
+- A player shows the last picture for the time that the file states for its sample, but any other one until the next picture comes. If one of the last 16 pictures lasts another time than the last one, the last picture is therefore encoded behind all others
 - A picture that the movie shows twice is encoded twice
 
 ### 5.5 Encoding
 
-- The encoder is the one of encode-spec.md. `--qp` is its quantisation parameter, from 0 (finest) to 51, default 22. Six more make about half as many bits
+- The encoder is the one of encode-spec.md. `--qp` is its quantisation parameter, from 0 (finest) to 51, default 22. Six more make about half as many bits. It applies to the pictures at the ends of the groups. The ones between them are coarser, and key frames are finer (encode-spec.md §4.1)
 - The first picture that begins 2 seconds or more after a key frame is one again, so that a player can jump. What counts is the time and not the number of pictures
 - One size, one set of colours and one shape of samples for all pictures. A movie that changes them on the way is refused
 - The pictures are decoded, scaled and encoded on all processor cores. The output does not depend on the number of cores
@@ -327,6 +329,7 @@ Compared with ffmpeg 9.1, which does the same with `-af loudnorm` or `-af volume
 
 ## Change History
 
+- v0.6 (2026-12-26): The encoder uses B pictures. So there are composition offsets, and an edit list wherever pictures are encoded (§5.4)
 - v0.5 (2026-12-26): Fonts with outlines in `CFF ` (§6.5)
 - v0.4 (2026-12-25): Subtitles drawn into the pictures (§6.5 to §6.8)
 - v0.3 (2026-12-25): Another size and quality of the pictures (§5). The former sections 5 to 10 are 6 to 11 now

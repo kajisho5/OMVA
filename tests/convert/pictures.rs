@@ -2,7 +2,7 @@
 //! that it can be found again in the output.
 
 use super::*;
-use omva::h264::encode::{Encoder as Pictures, Planes, Request as Wish, Settings as Choices};
+use omva::h264::encode::{Encoder as Pictures, NewPicture, Request as Wish, Settings as Choices};
 use omva::h264::{ColorInfo, DecodedFrame, Frames};
 use omva::movie::Shown;
 use omva::picture;
@@ -11,8 +11,13 @@ const SIZE: (u32, u32) = (64, 36);
 
 /// The brightness of the picture `index`.
 pub fn grey(index: usize) -> u8 {
-    20 + 5 * (index as u8 % 40)
+    20 + 8 * (index % 20) as u8
 }
+
+/// How far the brightness of a picture can be off with the usual QP. Pictures that others
+/// are not predicted from have a QP of 28, whose step is 16. A coefficient counts from five
+/// sixths of it on, and the one for the mean is four times the mean.
+pub const OFF: f64 = 3.4;
 
 /// What the stream states.
 #[derive(Clone, Copy, Default)]
@@ -30,11 +35,19 @@ pub fn grey_track((width, height): (u32, u32), count: usize, stream: Stream) -> 
     let settings = Choices::new(wish).unwrap();
     let mut encoder = Pictures::new(&settings, 0).unwrap();
     let luma = (width * height) as usize;
-    let encode = |index| {
-        let (luma, chroma) = (vec![grey(index); luma], vec![100; luma / 4]);
-        encoder.encode(Planes([&luma, &chroma, &chroma])).unwrap().data
-    };
-    let units: Vec<Vec<u8>> = (0..count).map(encode).collect();
+    // Each picture is predicted from the ones before, so that the samples can say that
+    // they are shown in any order.
+    let picture = |index| NewPicture { planes: [vec![grey(index); luma], vec![100; luma / 4], vec![100; luma / 4]], is_key: false, is_apart: true };
+    let mut units: Vec<Vec<u8>> = Vec::new();
+    let end = encoder.side_by_side(
+        |push| (0..count).try_for_each(|index| push(picture(index), ())),
+        |encoded, ()| Ok(encoded.data),
+        |data| {
+            units.push(data);
+            Ok(())
+        },
+    );
+    end.unwrap();
     let samples = pictures(count).into_iter().zip(&units).map(|(sample, unit)| Stated { size: unit.len() as u32, ..sample });
     let config = settings.config();
     TestTrack { entries: vec![entry(&config.sps[0], &config.pps[0], (width, height))], samples: samples.collect(), units, ..video(count) }
@@ -55,7 +68,7 @@ pub fn with_box(mut track: TestTrack, typ: &[u8; 4], content: &[u8]) -> TestTrac
     track
 }
 
-/// Decode a track whose samples are shown in their order, each of them for itself.
+/// Decode all samples of a track. The pictures come in the order of the samples.
 pub fn decoded(movie: &Movie, track: usize) -> Vec<DecodedFrame> {
     let own = &movie.tracks[track];
     let units: Vec<_> = own.samples.iter().map(|sample| picture::access_unit(movie, &sample)).collect();
@@ -69,6 +82,12 @@ fn mean(frame: &DecodedFrame, plane: usize) -> f64 {
     data.iter().map(|&sample| sample as f64).sum::<f64>() / data.len() as f64
 }
 
+/// The pictures as a movie shows them. No sample is shown twice.
+pub fn seen(movie: &Movie, track: usize) -> Vec<((usize, f64, f64), DecodedFrame)> {
+    let mut frames: Vec<_> = decoded(movie, track).into_iter().map(Some).collect();
+    shown(movie, track).into_iter().map(|part| (part, frames[part.0].take().unwrap())).collect()
+}
+
 /// When a movie shows which pictures: the numbers of the samples, and the times in
 /// seconds.
 pub fn shown(movie: &Movie, track: usize) -> Vec<(usize, f64, f64)> {
@@ -80,22 +99,27 @@ pub fn shown(movie: &Movie, track: usize) -> Vec<(usize, f64, f64)> {
 /// The output shows the same pictures as the input at the same times, in this size.
 fn check_pictures(input: &TestFile, output: &TestFile, size: (u32, u32)) {
     let [input, output] = [input, output].map(|file| Movie::open(file.path()).unwrap());
-    let (expected, actual) = (shown(&input, 0), shown(&output, 0));
-    let frames = decoded(&output, 0);
-    assert_eq!((expected.len(), frames.len()), (actual.len(), actual.len()));
+    let (expected, actual) = (shown(&input, 0), seen(&output, 0));
+    assert_eq!((expected.len(), output.tracks[0].samples.count()), (actual.len(), actual.len()));
     // Times can be rounded to the timescale of the movie, and the last one is up to a
     // unit later.
     let unit = 1.01 / 48000.0;
-    for ((was, is), frame) in expected.iter().zip(&actual).zip(&frames) {
+    for (was, (is, frame)) in expected.iter().zip(&actual) {
         assert!((was.1 - is.1).abs() <= unit && (was.2 - is.2).abs() <= 2.0 * unit, "{was:?} became {is:?}");
         assert_eq!((frame.width, frame.height), size);
         let (level, expected) = (mean(frame, 0), grey(was.0) as f64);
-        assert!((level - expected).abs() < 2.4, "{was:?}: {level} instead of {expected}");
+        assert!((level - expected).abs() < OFF, "{was:?}: {level} instead of {expected}");
         assert!((mean(frame, 1) - 100.0).abs() < 1.5);
     }
-    let syncs: Vec<f64> = output.tracks[0].samples.iter().zip(&actual).filter(|(s, _)| s.sync).map(|(_, a)| a.1).collect();
+    // Not every player knows negative offsets, or edits without a length.
+    let track = &output.tracks[0];
+    assert!(track.samples.iter().all(|sample| sample.shift >= 0));
+    let end = track.edits.iter().flatten().map(|edit| edit.segment_duration).sum::<u64>() as f64 / output.timescale as f64;
+    assert!(track.edits.is_none() || (end - actual[actual.len() - 1].0.2).abs() <= unit, "the edits end at {end}");
+    let is_sync: Vec<bool> = output.tracks[0].samples.iter().map(|sample| sample.sync).collect();
+    let syncs: Vec<f64> = actual.iter().filter(|shown| is_sync[shown.0.0]).map(|shown| shown.0.1).collect();
     let lengths = expected.iter().map(|shown| shown.2 - shown.1).fold(0.0, f64::max);
-    assert!(syncs[0] == actual[0].1 && syncs.windows(2).all(|pair| pair[1] - pair[0] < 2.1 + lengths), "{syncs:?}");
+    assert!(syncs[0] == actual[0].0.1 && syncs.windows(2).all(|pair| pair[1] - pair[0] < 2.1 + lengths), "{syncs:?}");
 }
 
 #[test]
@@ -105,7 +129,7 @@ fn a_new_size_keeps_the_pictures_their_times_and_everything_else() {
         (&["--size", "128x72"][..], (128, 72), "\"size\":\"128x72\", \"qp\":22"),
         (&["--size", "32x"], (32, 18), "\"input_size\":\"64x36\", \"size\":\"32x18\""),
         (&["--size", "x20", "--qp", "10"], (36, 20), "\"size\":\"36x20\", \"qp\":10"),
-        (&["--qp", "30"], SIZE, "\"size\":\"64x36\", \"qp\":30, \"pictures\":80, \"key_frames\":2"),
+        (&["--qp", "18"], SIZE, "\"size\":\"64x36\", \"qp\":18, \"pictures\":80, \"key_frames\":2"),
     ] {
         let (report, output) = succeed(&input, request);
         assert!(report.contains(stated), "{report}");
@@ -148,6 +172,21 @@ fn the_times_of_every_edit_list_stay() {
         }
         let input = TestFile::new(&progressive(&[track]));
         let (_, output) = succeed(&input, &["--size", "16x", "--qp", "20"]);
+        check_pictures(&input, &output, (16, 10));
+    }
+}
+
+/// Offsets are counted in units of the timescale, and have 32 bits.
+#[test]
+fn a_fine_timescale_leaves_room_for_the_offsets() {
+    for duration in [40_000_000, 130_000_000, 900_000_000, 4_000_000_000] {
+        let mut track = TestTrack { timescale: 1_000_000_000, edits: Vec::new(), ..grey_track((32, 18), 40, Stream::default()) };
+        for sample in &mut track.samples {
+            (sample.duration, sample.shift) = (duration, 0);
+        }
+        let input = TestFile::new(&progressive(&[track]));
+        let (report, output) = succeed(&input, &["--size", "16x"]);
+        assert!(report.contains("\"pictures\":40,"), "{report}");
         check_pictures(&input, &output, (16, 10));
     }
 }

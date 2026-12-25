@@ -47,8 +47,12 @@ CASES = {
     "many key frames": (CUTS, "320x240", 24, 26, 5),
     "fade": (FADE, "320x240", 14, 26, 250),
     "nothing but black": (BLACK, "320x240", 20, 26, 250),
-    # frame_num has 4 bits and starts again after 16 pictures.
-    "long section": (MOVING, "160x96", 70, 30, 250),
+    # frame_num starts again after 16 reference pictures, and pic_order_cnt_lsb after 128
+    # pictures.
+    "long section": (MOVING, "160x96", 290, 30, 300),
+    # The last group before a key frame can have any length.
+    **{f"{interval} pictures from key frame to key frame": (MOVING, "96x64", 3 * interval, 28, interval)
+       for interval in (2, 3, 4, 6, 9, 12, 17, 18, 30)},
     "cropped to the right and below": (MOVING, "322x182", 8, 24, 4),
     "cropped to two samples": (MOVING, "34x18", 8, 24, 4),
     "one macroblock": (MOVING, "16x16", 20, 20, 7),
@@ -57,6 +61,10 @@ CASES = {
     "high": (ZOOM, "32x2048", 5, 24, 250),
     "1080p": (ZOOM, "1920x1080", 3, 26, 250),
 }
+
+# How many pictures a decoder has to have before it can show the first one. The level that
+# these sizes need has room for four reference pictures.
+HELD_BACK = {"1920x1080": 3}
 
 # With two channels, the second one is the first one a little later and quieter.
 TONES = "0.3*sin(880*PI*t)+0.2*sin(2*PI*3001*t)+0.05*sin(2*PI*50*t*(1+t))"
@@ -160,7 +168,8 @@ def check(work, name):
                             path + ".264").stdout)
     stream = report["streams"][0]
     stated = [stream[key] for key in ("profile", "width", "height", "has_b_frames")]
-    if stated != ["Main", width, height, 0]:
+    # How many pictures a decoder has to hold back depends on how many it can.
+    if stated != ["Main", width, height, HELD_BACK.get(size, 4)]:
         return f"the stream states {stated}", 0
     keys = [i for i, packet in enumerate(report["packets"]) if "K" in packet["flags"]]
     if keys != list(range(0, count, interval)):

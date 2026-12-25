@@ -445,9 +445,10 @@ fn digest_sample(digest: &mut Digest, bytes: &[u8]) {
 }
 
 impl Data<'_> {
-    fn add(&mut self, made: &mut Making, bytes: &[u8], duration: u32, sync: bool) -> R<()> {
+    /// `shift` is the composition offset.
+    fn add(&mut self, made: &mut Making, bytes: &[u8], duration: u32, shift: i32, sync: bool) -> R<()> {
         let size = u32::try_from(bytes.len()).map_err(|_| unsupported("unsupported_format", "a sample is too large"))?;
-        let sample = Sample { offset: self.length, size, time: 0, duration, shift: 0, sync, depends: 0, entry: 0 };
+        let sample = Sample { offset: self.length, size, time: 0, duration, shift, sync, depends: 0, entry: 0 };
         made.samples.push(1, &sample);
         digest_sample(&mut made.digest, bytes);
         self.length += bytes.len() as u64;
@@ -490,7 +491,7 @@ struct Frames<'a, 'b> {
 impl Frames<'_, '_> {
     fn take(&mut self, frames: Vec<Encoded>) -> R<()> {
         for frame in frames {
-            self.data.add(&mut self.made, &frame.data, FRAME as u32, true)?;
+            self.data.add(&mut self.made, &frame.data, FRAME as u32, 0, true)?;
             let first = self.priming.min(FRAME);
             let count = self.left.min((FRAME - first) as u64);
             let played: Vec<&[f32]> = frame.played.iter().map(|samples| &samples[first..first + count as usize]).collect();
@@ -667,7 +668,7 @@ impl Text {
         for (time, shown) in Changes::new(&self.file.cues, self.end) {
             let duration = u32::try_from(time.end - time.start);
             let duration = duration.map_err(|_| unsupported("unsupported_format", "a subtitle is too long for a track"))?;
-            data.add(&mut made, &self.look.sample(&shown)?, duration, true)?;
+            data.add(&mut made, &self.look.sample(&shown)?, duration, 0, true)?;
         }
         Ok(made.finish())
     }
