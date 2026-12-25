@@ -99,7 +99,7 @@ Measured on 2026-12-25 with ffmpeg 9.1 on Linux with 4 processors (Intel Xeon, 2
 | Component | What is behind | Why |
 |---|---|---|
 | loudness | More than two channels are refused | loudness-spec.md §3.1 |
-| convert | No limiter: a loudness that the peaks do not allow is refused, with the highest one that is possible. No target codec for sound but AAC-LC, and more than two channels are refused | convert-spec.md §1, §4.2 |
+| convert | No target codec for sound but AAC-LC, and more than two channels are refused | convert-spec.md §1 |
 | frame | A picture from a phone that was held upright lies on its side, without a word | The picture is written as it is stored |
 | decode | If a computer has only one processor core, 1.4 times the time for AAC and 1.6 times for MP3 (audio-decode-spec.md §11) | The output is read back and compared, and the decoders have few vector instructions. With several cores the work is divided among them |
 | black, frame | In movies with few key frames, 1.8 times the time for black if it has to find parts of 0.1 s, and 1.6 times for a picture 10 s behind the key frame (20 s of 1080p with one key frame). Two movies of 10 s and 15 s in 832x480, with one and two key frames, take 1.6 and 1.1 times the time in black (1.4 and 0.8 times for parts of 2 s or more), but only 0.6 and 0.5 times in frame | ffmpeg's H.264 decoder uses instructions that were written by hand for each kind of processor. Without them (`-cpuflags 0`) it needs about as long as OMVA's: 1.98, 1.47 and 2.48 s against 1.73, 1.37 and 2.44 s for three movies of 90 pictures in 1080p on one processor core, and with them 0.90, 0.62 and 1.32 s. The pictures between two key frames are decoded side by side, but each waits for parts of the ones it refers to |
