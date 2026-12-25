@@ -8,6 +8,7 @@ import array
 import hashlib
 import math
 import os
+import re
 import struct
 import subprocess
 import zlib
@@ -63,6 +64,62 @@ def movie(path, count, first=0, size=(320, 180), rate=30, painted=(), mute=(0, 0
            *sound(count / rate, first / rate), "-filter_complex", graph + "[v]" + silent, "-map", "[v]", "-map", "[a]",
            "-c:a", "aac", "-b:a", "192k", *X264, "-g", str(keys or rate), "-bf", "2", path, content=strip)
     return path
+
+
+def font(path):
+    """A TrueType font called Blocks, in which 字 is a square of 0.8 times the size, and a space has
+    no outline. It has no other characters."""
+    half = lambda *values: struct.pack(f">{len(values)}H", *(value & 0xFFFF for value in values))
+    corners = [(100, 0), (100, 800), (900, 800), (900, 0)]
+    steps = [[b - a for a, b in zip([0] + line, line)] for line in (list(axis) for axis in zip(*corners))]
+    square = half(1, 100, 0, 900, 800, 3, 0) + bytes([1] * 4) + half(*steps[0], *steps[1])
+    square += bytes(-len(square) % 4)
+    codes, name = [0x20, 0x5B57], lambda number, text: (number, text.encode("utf-16-be"))
+    names, texts = [name(1, "Blocks"), name(2, "Regular"), name(4, "Blocks"), name(6, "Blocks")], b""
+    records = b""
+    for number, text in names:
+        records += half(3, 1, 0x409, number, len(text), len(texts))
+        texts += text
+    segments = [*codes, 0xFFFF]
+    characters = half(4, 40, 0, 6, 4, 1, 2, *segments, 0, *segments, *(glyph - code for glyph, code in enumerate(codes, 1)), 1, 0, 0, 0)
+    tables = {
+        b"OS/2": half(4, 1000, 400, 5, 0, *[0] * 11, *[0] * 5, *[0] * 8, 0, 0, 0x40, 0x20, 0x5B57, 880, -120, 0, 880, 120, *[0] * 4, 0, 0, 0, 0, 0)[:96],
+        b"cmap": half(0, 1, 3, 1, 0, 12) + characters,
+        b"glyf": square,
+        b"head": struct.pack(">IIIIHHQQ4hHHhhh", 0x10000, 0x10000, 0, 0x5F0F3CF5, 0, 1000, 0, 0, 0, 0, 1000, 800, 0, 8, 2, 0, 0),
+        b"hhea": struct.pack(">IhhhHhhhhhh4hhH", 0x10000, 880, -120, 0, 1000, 0, 0, 900, 1, 0, 0, 0, 0, 0, 0, 0, 3),
+        b"hmtx": half(1000, 100, 500, 0, 1000, 100),
+        # The first glyph, for characters without one, looks like the last one.
+        b"loca": half(0, 0, 0, len(square) // 2),
+        b"maxp": struct.pack(">I14H", 0x10000, 3, 4, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0),
+        b"name": half(0, len(names), 6 + 12 * len(names)) + records + texts,
+        b"post": struct.pack(">IIhhIIIII", 0x30000, 0, -100, 50, 0, 0, 0, 0, 0),
+    }
+    at, directory, content = 12 + 16 * len(tables), half(1, 0, len(tables), 128, 3, 16 * len(tables) - 128), b""
+    for tag, table in tables.items():
+        table += bytes(-len(table) % 4)
+        directory += tag + struct.pack(">III", sum(struct.unpack(f">{len(table) // 4}I", table)) & 0xFFFFFFFF, at + len(content), len(table))
+        content += table
+    return write(path, directory + content)
+
+
+def squares(path, size):
+    """For every picture of a movie of this size, as ffmpeg decodes and shows it: how many white squares lie next to
+    each other in its lower half, and the width and height of the first one. The height is that of its middle."""
+    width, height = size
+    pictures = ffmpeg("-i", path, "-map", "0:v:0", "-fps_mode", "passthrough", "-vf", f"scale={width}:{height}",
+                      "-f", "rawvideo", "-pix_fmt", "gray", "pipe:1")
+    found = []
+    for start in range(width * height // 2, len(pictures), width * height):
+        lines = [pictures[start + y * width:start + (y + 1) * width] for y in range(height // 2)]
+        best = (0, 0, 0)
+        for line in lines:
+            runs = [(run.start(), run.end()) for run in re.finditer(rb"[\xc8-\xff]{4,}", line)]
+            if len(runs) > best[0]:
+                middle = sum(runs[0]) // 2
+                best = (len(runs), runs[0][1] - runs[0][0], sum(other[middle] >= 200 for other in lines))
+        found.append(best)
+    return found
 
 
 def size_of(path):

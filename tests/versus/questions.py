@@ -595,6 +595,50 @@ def convert(score, folder):
     score.ask_of_files("the shape of the pictures of a phone held upright", [180, 320], seen, "turned-small.mp4", [turned, "--size", "180x"],
                        ["-i", turned, "-c:v", "libx264", "-vf", "scale=180:-2:flags=lanczos"], 1)
     halve("a movie with a damaged picture", "refused", lambda path: "success", media.damaged(large, folder("damaged.mp4"), 40))
+    draw(score, folder)
+
+
+def draw(score, folder):
+    """Subtitles that become a part of the pictures. In the font, 字 is a white square."""
+    def grey(name, seconds, *more, size="640x360", rate="30"):
+        source = f"color=gray:size={size}:rate={rate}:duration={seconds}"
+        return folder(name, lambda path: ffmpeg("-f", "lavfi", "-i", ",".join([source, *more]), *media.X264, path))
+
+    def with_font(path):
+        os.makedirs(path)
+        media.font(os.path.join(path, "blocks.ttf"))
+
+    fonts, plain = folder("fonts", with_font), grey("grey.mp4", 10)
+
+    def ask(question, expected, look, source, text, within=0):
+        path = write(folder("drawn.srt"), text.encode())
+        filters = f"subtitles={path}:fontsdir={fonts}:force_style=FontName=Blocks"
+        score.ask_of_files(question, expected, look, "drawn.mp4",
+                           [source, "--draw-subtitles", path, "--font", os.path.join(fonts, "blocks.ttf")],
+                           ["-xerror", "-i", source, "-map", "0", "-c", "copy", "-c:v", "libx264", "-vf", filters], within)
+
+    def cue(start, end, text):
+        return f"1\n00:00:{start:06.3f} --> 00:00:{end:06.3f}\n{text}\n\n".replace(".", ",")
+
+    def changes(path):
+        """When how many squares are in the lowest line that has most of them."""
+        found, last = [], None
+        for (start, *_), (count, *_) in zip(played(path)["vide"][0], media.squares(path, (640, 360)), strict=True):
+            if count != last:
+                found += [float(start), count]
+            last = count
+        return found
+
+    ask("when drawn subtitles appear and disappear", [0, 0, 1, 1, 3, 0, 5, 2, 7.5, 0], changes, plain, cue(1, 3, "字") + cue(5, 7.5, "字字"), 0.017)
+    ask("drawn subtitles that overlap", [0, 0, 1, 1, 2, 2, 4, 0], changes, plain, cue(1, 3, "字") + cue(2, 4, "字字"), 0.017)
+    ask("the same for a movie with slides of 10 s", [0, 0, 2, 1, 4, 0], changes, grey("slides.mp4", 20, rate="1/10"), cue(2, 4, "字"), 0.05)
+    ask("a drawn character that the font does not have", "refused", lambda path: "success", plain, cue(1, 3, "字幕"))
+    wide = grey("wide.mp4", 1, "setsar=32/27", size="720x480")
+    ask("whether drawn letters keep their shape where samples are wide", 1, lambda path: round(media.squares(path, (854, 480))[0][1] / media.squares(path, (854, 480))[0][2], 2),
+        wide, cue(0, 1, "字"), 0.06)
+    held = folder("held.mp4", lambda path: ffmpeg("-display_rotation", "90", "-i", grey("one.mp4", 1), "-c", "copy", path))
+    ask("whether drawn letters are upright in the movie of a phone", "one square below", lambda path: "one square below" if media.squares(path, (360, 640))[0][0] == 1 else "nothing there",
+        held, cue(0, 1, "字"))
 
 
 def measured(source, limits):

@@ -1,6 +1,6 @@
 //! convert: writes an MP4 or MOV file with changes, of which this version knows
-//! three: another volume, subtitles, and another size or quality of the pictures.
-//! Everything else is copied.
+//! four: another volume, subtitles as a track, subtitles drawn into the pictures, and
+//! another size or quality of the pictures. Everything else is copied.
 //! Specification: docs/convert-spec.md.
 
 use omva::aac::encode::{Encoded, Encoder, Request as Wish, Settings, PRIMING};
@@ -19,6 +19,8 @@ use omva::{unsupported, PErr, R};
 use std::fs::File;
 use std::io::{BufWriter, Write};
 
+#[path = "convert_drawn.rs"]
+mod drawn;
 #[path = "convert_pictures.rs"]
 mod pictures;
 #[path = "writer.rs"]
@@ -64,12 +66,16 @@ fn main() {
             "--sound-bit-rate",
             "--subtitles",
             "--language",
+            "--draw-subtitles",
+            "--font",
+            "--font-number",
             "--size",
             "--qp",
         ],
         arguments: "[--format json|xml|csv] [--faststart | --no-faststart] [--overwrite] <input> --output <path> \
                     [--loudness <LUFS> | --gain <dB>] [--true-peak <dBTP> [--limiter <dB>]] [--track <n>] \
-                    [--sound-bit-rate <bits/s>] [--subtitles <path> [--language <code>]] [--size <W>x<H>] [--qp <0-51>]",
+                    [--sound-bit-rate <bits/s>] [--subtitles <path> [--language <code>]] \
+                    [--draw-subtitles <path> --font <path> [--font-number <n>]] [--size <W>x<H>] [--qp <0-51>]",
         several_inputs: false,
         request: Request::read,
         run,
@@ -98,7 +104,16 @@ struct Request {
     sound: Option<Wanted>,
     /// The path of a file and its language.
     subtitles: Option<(String, [u8; 3])>,
+    drawn: Option<Drawn>,
     pictures: Option<pictures::Wanted>,
+}
+
+/// Subtitles that are to be drawn into the pictures: the paths of their file and of a
+/// font file, and the number of the font in it, from 1.
+struct Drawn {
+    path: String,
+    font: String,
+    number: usize,
 }
 
 impl Request {
@@ -124,7 +139,14 @@ impl Request {
         let language = options.value("--language", language)?;
         let size = options.value("--size", pictures::Size::read)?;
         let qp = options.value("--qp", |value| value.parse().ok())?;
-        let pictures = (size.is_some() || qp.is_some()).then_some(pictures::Wanted { size, qp });
+        let path = |name| options.value(name, |path| Some(path.to_string()));
+        let number = options.value("--font-number", |value| value.parse().ok())?;
+        let drawn = match (path("--draw-subtitles")?, path("--font")?) {
+            (Some(path), Some(font)) => Some(Drawn { path, font, number: number.unwrap_or(1) }),
+            (None, None) if number.is_none() => None,
+            _ => return None,
+        };
+        let pictures = (size.is_some() || qp.is_some() || drawn.is_some()).then_some(pictures::Wanted { size, qp });
         if volume.is_none() && is_about_sound || subtitles.is_none() && language.is_some() {
             return None;
         }
@@ -137,6 +159,7 @@ impl Request {
         Some(Request {
             sound: volume.map(|volume| Wanted { volume, true_peak, limiter, track: track.unwrap_or(1), bit_rate }),
             subtitles: subtitles.map(|path| (path, language.unwrap_or(*b"und"))),
+            drawn,
             pictures,
         })
     }
@@ -698,7 +721,8 @@ fn default_rate(movie: &Movie, sound: &Sound) -> u32 {
 
 fn run(options: &Options, request: &Request) -> R<Report> {
     let path = request.subtitles.as_ref().map(|(path, _)| path);
-    differs_from(&options.output, path.as_slice())?;
+    let read = path.into_iter().chain(request.drawn.iter().flat_map(|drawn| [&drawn.path, &drawn.font]));
+    differs_from(&options.output, &read.collect::<Vec<_>>())?;
     options.check_output()?;
     request.check_numbers()?;
     let inputs = options.open(false, |_| true)?;
@@ -713,7 +737,8 @@ fn run(options: &Options, request: &Request) -> R<Report> {
         }
         None => None,
     };
-    let pictures = request.pictures.map(|wanted| pictures::Change::new(movie, wanted)).transpose()?;
+    let texts = request.drawn.as_ref().map(|Drawn { path, font, number }| drawn::Texts::read(path, font, *number)).transpose()?;
+    let pictures = request.pictures.map(|wanted| pictures::Change::new(movie, wanted, texts.as_ref())).transpose()?;
     let resize = pictures.as_ref().and_then(|pictures| pictures.resize);
     let text = path.map(|path| read_subtitles(path, movie, resize.as_ref())).transpose()?;
     let mut change = match sound {
@@ -767,7 +792,7 @@ fn run(options: &Options, request: &Request) -> R<Report> {
         }
     };
     let movie = plain.first().unwrap_or(movie);
-    let pictures = request.pictures.map(|wanted| pictures::Change::new(movie, wanted)).transpose()?;
+    let pictures = request.pictures.map(|wanted| pictures::Change::new(movie, wanted, texts.as_ref())).transpose()?;
 
     let mut checks = Vec::new();
     let file = Temporary::create(&options.output)?;
@@ -881,8 +906,10 @@ fn run(options: &Options, request: &Request) -> R<Report> {
         ],
         row_per_field: false,
     });
+    let texts = pictures.as_ref().and_then(|pictures| pictures.drawing.as_ref()).map(|drawing| drawing.section());
     let pictures = pictures.as_ref().map(|pictures| pictures.section(drawn.map(|drawn| drawn.1)));
-    let sections = change.as_ref().map(|change| sound_section(change, new_level)).into_iter().chain(pictures).chain(subtitles);
+    let sections = change.as_ref().map(|change| sound_section(change, new_level));
+    let sections = sections.into_iter().chain(pictures).chain(texts).chain(subtitles);
     let mut report = Report::new("convert", options, &inputs, sections, written);
     let added = text.is_some() as usize;
     report.add_to_streams("action", (0..=last).map(|index| match index {

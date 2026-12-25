@@ -1,15 +1,15 @@
-# OMVA convert Component Specification v0.3 Draft
+# OMVA convert Component Specification v0.4 Draft
 
-Created 2026-12-25. The first component of Stage 4. It changes what the other components only copy: this version sets the volume of the sound, gives the pictures another size or quality, and adds subtitles. Reading and writing are stated in movie-model-spec.md, decoding in audio-decode-spec.md and video-decode-backend-spec.md, encoding in encode-spec.md, measuring in loudness-spec.md. Error codes are those of the OMVA Error Taxonomy Registry 0.9.
+Created 2026-12-25. The first component of Stage 4. It changes what the other components only copy: this version sets the volume of the sound, gives the pictures another size or quality, and adds subtitles, as a track or drawn into the pictures. Reading and writing are stated in movie-model-spec.md, decoding in audio-decode-spec.md and video-decode-backend-spec.md, encoding in encode-spec.md, measuring in loudness-spec.md. Error codes are those of the OMVA Error Taxonomy Registry 0.10.
 
-Status: Draft. Reference implementation: `src/convert.rs`, `src/convert_pictures.rs`, `src/presented.rs`, `src/scale.rs`, `src/mux/compose.rs`, `src/subtitles.rs`.
+Status: Draft. Reference implementation: `src/convert.rs`, `src/convert_pictures.rs`, `src/presented.rs`, `src/scale.rs`, `src/mux/compose.rs`, `src/subtitles.rs`, `src/convert_drawn.rs`, `src/lettering.rs`, `src/font.rs`, `src/raster.rs`.
 
 ## 1. Role and Responsibility
 
 - Input: an MP4 or MOV file, and a list of changes. Output: one file with all changes
 - **Everything that the request does not mention is copied**, bit by bit, as remux does. The report states for each track whether it was `copied`, `encoded` or `added`
 - All changes are stated in one request because each encoding costs quality. Someone who changes the volume and later something else about the same sound would encode it twice
-- Not in this version: subtitles drawn into the picture, pictures that are not H.264 as the decoder accepts it, sound that is not AAC-LC. An input that needs them is refused with a reason
+- Not in this version: pictures that are not H.264 as the decoder accepts it, sound that is not AAC-LC. An input that needs them is refused with a reason
 
 ## 2. Interface
 
@@ -17,6 +17,7 @@ Status: Draft. Reference implementation: `src/convert.rs`, `src/convert_pictures
 convert [--format json|xml|csv] [--faststart | --no-faststart] [--overwrite] <input> --output <path>
         [--loudness <LUFS> | --gain <dB>] [--true-peak <dBTP> [--limiter <dB>]] [--track <n>]
         [--sound-bit-rate <bits/s>] [--subtitles <path> [--language <code>]]
+        [--draw-subtitles <path> --font <path> [--font-number <n>]]
         [--size <W>x<H> | <W>x | x<H>] [--qp <0-51>]
 ```
 
@@ -26,22 +27,24 @@ convert [--format json|xml|csv] [--faststart | --no-faststart] [--overwrite] <in
 - `--track` counts the audio tracks from 1 (default 1). The other audio tracks are copied
 - `--sound-bit-rate` is the average rate of all channels together (default §4.4)
 - `--subtitles` is a SubRip (`.srt`) or WebVTT (`.vtt`) file. The content decides about the format, not the name. `--language` is its language, three lower-case letters of ISO 639-2 (default `und`, undetermined)
+- `--draw-subtitles` is a file of the same kinds. Its text becomes a part of the pictures (§6.5 to §6.8), so every player shows it and nobody can switch it off. `--font` is the font file for it, `--font-number` the font in a file with several, counted from 1 (default 1)
 - `--size` is the size of the pictures as they are shown, `--qp` how finely they are encoded (§5)
-- A request without `--loudness`, `--gain`, `--subtitles`, `--size` and `--qp` changes nothing and is a usage error, like an unknown or missing argument, `--loudness` together with `--gain`, an option without the one to which it belongs, and a value that is not a number: one line on stderr, exit code 2. A processing failure is one line of JSON on stderr with exit code 1. The report goes to stdout with exit code 0
+- A request without `--loudness`, `--gain`, `--subtitles`, `--draw-subtitles`, `--size` and `--qp` changes nothing and is a usage error, like an unknown or missing argument, `--loudness` together with `--gain`, an option without the one to which it belongs, and a value that is not a number: one line on stderr, exit code 2. A processing failure is one line of JSON on stderr with exit code 1. The report goes to stdout with exit code 0
 
 ## 3. Checks Before the Work
 
 In this order. The first one that fails ends the run. Encoding begins only when all of them hold, so a request that cannot be fulfilled fails before the long work.
 
-1. The output is neither the input nor the subtitle file: io_error / output_is_input
+1. The output is neither the input nor a subtitle file nor the font: io_error / output_is_input
 2. The output does not exist, or `--overwrite` is given: io_error / output_exists
 3. A number is outside of its range (`--true-peak` above 0, `--limiter` below 0, `--qp` above 51, a value that is not finite): invalid_argument / invalid_range
 4. The input is read by movie-model-spec.md §3, and its tracks can be copied (cut-extract-join-spec.md §3, 6 to 8)
 5. (sound) The track exists: unsupported_format / no_audio_track, invalid_argument / track_out_of_range. It can be decoded, and its times agree with its sound (audio-decode-spec.md §3 to §5)
 6. (sound) The encoder can write the sound with the requested rate: invalid_argument / invalid_request, with the rates that are possible
 7. (pictures) The input has a video track that shows pictures (unsupported_format / no_video_track, no_samples), and they can be decoded (video-decode-backend-spec.md §4). The size is possible (§5.1), and the encoder can write it: invalid_argument / invalid_request, unsupported_format / dimensions_exceeded. That a picture is damaged is found when its turn comes
-8. (subtitles) The file can be read (§6.1), the input has a video track (unsupported_format / no_video_track), and no subtitle begins behind the end of the movie (§6.3)
-9. (sound) The sound is measured, and the target can be reached (§4.2)
+8. (drawn subtitles) The font can be used and has every character of the text (§6.5), the text fits into the picture (§6.6), and each subtitle appears while the movie shows a picture (§6.7)
+9. (subtitles) The file can be read (§6.1), the input has a video track (unsupported_format / no_video_track), and no subtitle begins behind the end of the movie (§6.3)
+10. (sound) The sound is measured, and the target can be reached (§4.2)
 
 ## 4. The Volume
 
@@ -191,6 +194,52 @@ As Apple describes it for [subtitle media](https://developer.apple.com/documenta
 - All subtitle tracks have to be in one alternate group, and one of them is enabled ([alternate groups](https://developer.apple.com/documentation/quicktime-file-format/preparing_sound_and_subtitle_alternate_groups_for_use_with_apple_devices)). The new track gets the group of those that the input has. It is enabled if none of them is, and the report states it (`enabled`). It lies one layer in front of the picture
 - It is the last track, with the next free track number
 
+### 6.5 Drawn Subtitles: The Font
+
+With `--draw-subtitles` the subtitles are read by §6.1 and §6.2 and become a part of the pictures, which are encoded again (§5.5). A track of its own is better wherever players show it: it can be switched off, searched and translated, and the pictures stay as they are.
+
+**The request names a font file.** OMVA neither searches for fonts nor takes another one in place of a missing one. The fonts of a computer differ, so the same request would give different pictures on each.
+
+- TrueType outlines (`glyf`) as [OpenType](https://learn.microsoft.com/en-us/typography/opentype/spec/otff) describes them, in a file of their own or in a collection (`ttcf`). Outlines in `CFF ` or `CFF2`, fonts that consist of bitmaps, and other kinds of files are unsupported_format / unsupported_font. A number beyond the fonts of the file is invalid_argument / invalid_range
+- A variable font (`fvar`) is refused as well. Without its variations it would be drawn in the default weight, which is the thinnest one in some widely used fonts, and nobody would be told. The message says that a file with a fixed weight is needed
+- What contradicts itself or ends too early is corrupt_file / invalid_font
+- Characters are found through a Unicode table of `cmap`, in format 12 or 4. A character without a glyph, or with one that has no outline, is invalid_argument / missing_characters. The message lists all of them with the line in which each of them appears first. Nothing is drawn as an empty box, and nothing is left out. Only characters that are blank by their meaning may have no outline. They leave their place free, also if the font does not have them: the ideographic space as much as the size, others as much as the space of the font. Characters that nobody sees, such as the soft hyphen, the zero width space and the left-to-right mark, are not drawn
+- **One character is one glyph, from left to right.** That is right for Japanese, Chinese, Korean syllables, and for Latin, Greek, Cyrillic, Armenian and Georgian letters. Scripts whose letters change their form or order, run from right to left or carry marks (such as Arabic, Hebrew, Devanagari and Thai) need rules that this version does not know. A character outside of the known ranges is unsupported_format / unsupported_script with its line. (behavior) Text from macOS can hold Japanese letters and their voicing marks apart (`か` and U+3099). They are put together before
+- Not applied: hinting, which is made for coarse screens, and kerning (`kern`, `GPOS`). The distance of some pairs of Latin letters is therefore a little larger than in a word processor
+
+### 6.6 Drawn Subtitles: Size and Place
+
+All of this is measured in the picture as it is shown. A picture that is stored turned, mirrored, or with samples that are not square gets letters that are upright and in proportion when it is played. The conditions of §5.1 for the shape and the matrix of the picture apply to drawing as well.
+
+- The size of the font (its em) is 0.055 times the height of the picture, or of three quarters of the width if that is less. In 1920x1080 that is 59.4 samples, and 29 Japanese characters fit into a line; in 1080x1920 it is 44.6 and 21
+- The text lies in the middle within 90 % of the width, and its last line ends 5 % of the height above the bottom. The baseline is 0.22 of the size above that, the distance of lines is 1.3 times the size
+- The lines of the file are kept. A line that is too long is divided into as few lines as possible, and then so that the longest of them is as short as possible. It can be divided at a space and next to a Japanese or Chinese character. As in Japanese typesetting, a line does not begin with a closing bracket, a full stop, a comma, a small kana or the like, does not end with an opening bracket, and `……` and `――` stay together (general knowledge; JIS X 4051 was not opened). A word that is longer than a line is divided anywhere
+- Subtitles that overlap in time lie on top of each other (§6.3)
+- Text that is higher than 90 % of the picture is invalid_argument / text_too_long with its line
+- Letters are white with a black border of 0.07 times the size, with round corners. `<b>` makes the strokes wider by 0.03 times the size, `<i>` slants them by 1 : 5, `<u>` draws a line below the baseline
+
+### 6.7 Drawn Subtitles: Times
+
+A subtitle can appear only when a picture does.
+
+- It appears and disappears with the picture whose start is nearest to the time that the file states. In a movie with 24 pictures or more in a second that is at most 21 ms off
+- **If the nearest start is more than 50 ms away, the picture is divided**: it is encoded twice, once without and once with the subtitle, and both together last as long as it did. A recording of slides can show one picture for minutes. Without this, a subtitle would appear with the next slide
+- Each subtitle is shown for at least one picture. If it lasts no longer than 100 ms, its start and its end can be nearest to the same picture. Then that picture shows it, and one that lasts longer than 100 ms is divided for it
+- One that lasts less than 12 ms in the file is taken as one of 12 ms, and no picture is divided into parts that last less than 6 ms. What changes so shortly after another change does so together with it: if a subtitle begins 1 ms after another one has ended, there is no picture without text in between
+- The new track counts time in units of 1 ms or less. If the timescale of the old one is below 1000, it is multiplied by a whole number, so that no time changes
+- During a pause (an empty edit) the movie shows no picture, and the time in it does not count: the nearest picture is the one that is shown next to it. A subtitle that ends in a pause is not shown behind it, and one that begins in a pause is not shown in front of it
+- One that would appear only while the movie shows no picture is invalid_argument / range_out_of_bounds with its line, as is one that begins behind the end
+- The report states how many pictures were divided and by how much the times differ from the file at most. That is 50 ms, or up to 112 ms for a subtitle that itself lasts no longer than 100 ms
+
+### 6.8 Drawn Subtitles: The Samples
+
+- Curves are divided into straight pieces that are at most 1/32 of a sample away from them. Each line of samples is cut 16 times. Along each cut the parts inside of the outline are added up to 1/256 of a sample, where inside means that the outline winds around a point (nonzero). So overlapping strokes do not leave gaps. The sum is how much of the sample is covered, from 0 to 256
+- The border is everything that is nearer to the letters than its width. It lies behind the letters
+- `out = (in × (256 − border) + black × (border − letters) + white × letters + 128) >> 8`, where white is 235 and black 16, or 255 and 0 if the stream states the full range
+- Colour samples go to 128 by the mean of the covers around their place (`chroma_sample_loc_type`, §5.3), so colour does not shine through white letters
+- `letters` is never more than `border`, so no step of the mixture needs more than 16 bits (contracts-and-proofs.md §3.1)
+- The calculation uses only the basic arithmetic of IEEE 754, so the letters are the same on every system
+
 ## 7. How the Output Is Put Together
 
 ### 7.1 One Input With All Tracks
@@ -220,24 +269,26 @@ These statements about the old sound are left out and listed in `not_carried_ove
 - Before the output is written, the movie of §7.1 is read like any other file:
   - `copied_tracks`: every other track has the same samples at the same positions, tables, edit list and sample entries as in the input
   - `sound.samples`, `sound.start_time`: the new track plays exactly as many samples as were encoded, and begins when the old one did, to the unit of the movie timescale
-  - `pictures.times`: the new track shows as many pictures as the old one, and each of them appears and disappears when it did, to the unit of the movie timescale
+  - `pictures.times`: the new track shows as many pictures as the old one, and each of them appears and disappears when it did, to the unit of the movie timescale. A picture that was divided (§6.7) counts as two
   - `pictures.decoded`: the pictures are decoded once more, from the first to the last one. Every sample has to be the one that the encoder states. So neither the encoder nor the writing can have damaged a picture without being noticed
   - `pictures.place`: everything that is on the screen lies where it did, scaled with the pictures (§5.6). The pictures themselves are shown in the shape of their new size
   - `sound.payload_digest`, `pictures.payload_digest`, `subtitles.payload_digest`: the samples of the new tracks are those that were written, in the same order and with the same sizes
   - `sound.integrated_loudness`, `sound.true_peak`: §4.5
   - `sound.limiter`: the largest reduction in the envelope that was applied is not above `--limiter`. Volume and peak alone could also be right for a sound that was flattened as a whole
+  - `drawn_subtitles.visible`: every subtitle of the file can be seen. For each of them, one picture is looked at while the pictures are decoded once more: the one in the middle of the time that the file states, or its neighbour if that is at most 50 ms away and no pause lies between them. It has to be one into which this text was drawn. The mean brightness where the letters are, less that of the border, has to be as it was right after drawing. It may differ by half of what drawing has changed, and by 10 steps of 255 in any case. So neither a missing text nor one in the wrong pictures can pass. Coarse encoding can destroy small letters. The same comparison is made right after such a picture has been encoded, and the run ends there with verification_failed / target_unreachable, the line and the `--qp`
   - `subtitles.place`: the track lies where §6.4 puts it, with all matrices applied
   - `subtitles.cues`: the samples of the new track, read back, show the same texts and styles at the same times as the subtitle file
 - The written file is compared with that movie by movie-model-spec.md §6
 
 ## 9. Report
 
-As in movie-model-spec.md §7, with `action` for each stream and up to three more sections, which exist if the change was requested:
+As in movie-model-spec.md §7, with `action` for each stream and up to four more sections, which exist if the change was requested:
 
 | Section | Fields |
 |---|---|
 | `sound` | `track`, `action`, `reason` (if it was copied), `input_lufs`, `input_true_peak_dbtp`, `gain_db`, `limiter_db` (the largest reduction), `limited_seconds` (for how long the sound was lowered by more than 0.1 dB), `output_lufs`, `output_true_peak_dbtp`, `samples`, `bit_rate` (requested or chosen), `average_bit_rate` |
 | `pictures` | `track`, `action`, `reason` (if they were copied), `input_size`, `size` (both as shown), `qp`, `pictures`, `key_frames`, `psnr_db` and `lowest_psnr_db` (how far the brightness is from what was encoded, over all pictures and in the worst one), `input_bytes`, `bytes`, `average_bit_rate` |
+| `drawn_subtitles` | `path`, `syntax`, `cues`, `left_out`, `shortened`, `markup_removed`, `font` (its full name, from `name`), `fonts` (how many the file has), `font_size` (in samples of the picture as it is shown), `most_lines`, `pictures` (with text), `divided` (pictures, §6.7), `largest_shift_ms` |
 | `subtitles` | `path`, `syntax` (`subrip` or `webvtt`), `language`, `enabled`, `cues`, `left_out`, `shortened`, `markup_removed` |
 
 `psnr_db` compares the encoded pictures with the scaled ones. It does not say what scaling has taken away.
@@ -246,14 +297,16 @@ A value that cannot be measured is `null`, and so are `limiter_db` and `limited_
 
 ## 10. Conformance
 
-`tests/convert.rs` runs the component on files that are built box by box, `src/subtitles_tests.rs` reads thousands of damaged subtitle files, and `tests/convert/run_tests.py` lets ffmpeg 9.1 play what convert wrote: the loudness, the sound compared with the original times the gain, the packets of the copied tracks, and the subtitles. Pictures of another size are compared with ones that ffmpeg calculates in that size from the formula of the movie, and not with scaled ones. One of its cases is a whole job without ffmpeg: two ranges are cut out and joined, and get another volume and subtitles. `tests/systems` demands the same bytes on Linux, macOS and Windows, and `tests/apple` lets AVFoundation read the results: Apple's H.264 decoder has to give the same samples as OMVA's, and the pictures have to have the same shape and times as before.
+`tests/convert.rs` runs the component on files that are built box by box, `src/subtitles_tests.rs` reads thousands of damaged subtitle files, `src/font.rs` thousands of damaged fonts, and `tests/convert/run_tests.py` lets ffmpeg 9.1 play what convert wrote: the loudness, the sound compared with the original times the gain, the packets of the copied tracks, and the subtitles. Pictures of another size are compared with ones that ffmpeg calculates in that size from the formula of the movie, and not with scaled ones. Subtitles are drawn with a font that has only squares. Their number, size and shape are known for every picture. One of its cases is a whole job without ffmpeg: two ranges are cut out and joined, and get another volume and subtitles. `tests/systems` demands the same bytes on Linux, macOS and Windows, and `tests/apple` lets AVFoundation read the results: Apple's H.264 decoder has to give the same samples as OMVA's, and the pictures have to have the same shape and times as before. Both also draw a text with the fonts of the system on which they run.
 
 `src/scale.rs` holds the scaler and its plain form, which adds up what §5.2 defines. A test demands the same samples from both for hundreds of sizes, and Kani proves that no sum overflows (contracts-and-proofs.md §3.1).
 
-Compared with ffmpeg 9.1, which does the same with `-af loudnorm` or `-af volume`, `-vf scale` with `-c:v libx264`, and `-c:s mov_text`:
+`src/raster.rs` calculates the covers of §6.8 with sums of differences. The assignment of texts to pictures is tested with thousands of random combinations of pictures, pauses and texts. A test compares the covers with the plain form, which goes through every unit of each cut, and another one with the winding number of single points.
 
-- Better: the loudness of the result is measured and guaranteed, a limiter works only if it is allowed, only around the peaks, and the report states how much it did (`loudnorm` decides by itself whether it processes the sound dynamically; for short peaks its result is right as well), one encoding is most often enough, peaks beyond full scale and an unreachable target are refused before the work, a request that is fulfilled already changes nothing, subtitles behind the end of the movie and lines that cannot be understood are errors, and statements about the old volume do not stay in the file. Every written picture is read back, a damaged one ends the work with an error, and a movie that begins within a picture keeps that picture and its times
-- Worse: a new size takes two to three times as long, because one processor core encodes, and the file is larger for the same quality (comparison-with-ffmpeg.md §4.1). No other target codecs than H.264 and AAC-LC, no text encodings other than UTF-8 and UTF-16, and two subtitle formats of many
+Compared with ffmpeg 9.1, which does the same with `-af loudnorm` or `-af volume`, `-vf scale` with `-c:v libx264`, `-c:s mov_text`, and `-vf subtitles`, which calls libass:
+
+- Better: the loudness of the result is measured and guaranteed, a limiter works only if it is allowed, only around the peaks, and the report states how much it did (`loudnorm` decides by itself whether it processes the sound dynamically; for short peaks its result is right as well), one encoding is most often enough, peaks beyond full scale and an unreachable target are refused before the work, a request that is fulfilled already changes nothing, subtitles behind the end of the movie and lines that cannot be understood are errors, and statements about the old volume do not stay in the file. Every written picture is read back, a damaged one ends the work with an error, and a movie that begins within a picture keeps that picture and its times. Subtitles are drawn at their time even if one picture lasts for minutes, with the font that was named and no other, and in proportion on samples that are not square
+- Worse: a new size and drawn subtitles take two to three times as long, because one processor core encodes, and the file is larger for the same quality (comparison-with-ffmpeg.md §4.1). No other target codecs than H.264 and AAC-LC, no text encodings other than UTF-8 and UTF-16, and two subtitle formats of many. Drawn subtitles have one look: no choice of size, colour and place, no styles of ASS, no scripts that need rules for their letters, no kerning, and only fonts with TrueType outlines of a fixed weight
 
 ## 11. Open Items
 
@@ -262,11 +315,14 @@ Compared with ffmpeg 9.1, which does the same with `-af loudnorm` or `-af volume
 3. Text encodings such as Shift_JIS, if the request states them
 4. 3GPP TS 26.245 (`tx3g`) and the W3C recommendation of WebVTT were not opened. The first is stated by Apple's description, the second from general knowledge
 5. Where the place of the colour samples and the guess of the players (§5.3) are stated. The text of H.264 was not opened, and the guess is what players do as far as is generally known (behavior)
-6. A movie cut from one with open groups begins at a key frame that is no IDR picture. The decoder refuses it, and so does convert with `--size`
+6. A movie cut from one with open groups begins at a key frame that is no IDR picture. The decoder refuses it, and so does convert whenever it has to encode the pictures
 7. Sections of the work for several workers at the same time. The parts exist (sound, subtitles and pictures do not depend on each other), the division belongs to the planning layer
+8. Fonts with `CFF ` outlines. Widely used Japanese fonts in `.otf` files have them, so this is the next extension of §6.5. Adobe's Technical Notes 5176 and 5177 describe them. Variable fonts after that
+9. A choice of size, colour and place of drawn subtitles
 
 ## Change History
 
+- v0.4 (2026-12-25): Subtitles drawn into the pictures (§6.5 to §6.8)
 - v0.3 (2026-12-25): Another size and quality of the pictures (§5). The former sections 5 to 10 are 6 to 11 now
 - v0.2 (2026-12-25): A limiter (§4.6), and the checks for it
 - v0.1 (2026-12-25): First version, with volume and subtitle tracks

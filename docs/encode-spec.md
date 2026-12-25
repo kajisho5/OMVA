@@ -3,7 +3,7 @@
 | Item | Content |
 |---|---|
 | Document name | OMVA Encode Backend Contract Specification |
-| Version | 0.3-draft (2026-12-25) |
+| Version | 0.4-draft (2026-12-25) |
 | Status | **Draft, unpublished**. The contract for encoders: H.264 (§2 to §10) and AAC-LC (§11) |
 | Reference implementation | `src/h264_encode.rs` with `src/h264_cabac_write.rs`: H.264 Main profile, and `src/aac_encode.rs`: AAC-LC. Pure Rust, without external crates |
 | Primary standard references | ITU-T H.264 / ISO/IEC 14496-10 (the syntax and the decoding process that a stream has to follow), ISO/IEC 14496-15 (the length in front of a NAL unit), ISO/IEC 14496-3 (AAC) |
@@ -43,6 +43,7 @@ For each picture, before the next one is handed over:
 | is_key | Whether it is a key frame. A key frame is an IDR picture, and no later picture refers to anything before it |
 | digest | The digest of the display area of the picture that every decoder shows (§5) |
 | squared_error | The sum of the squared differences between that picture and the one that was handed over, over the luma samples of the display area |
+| luma | The luma samples of that picture, for checks that need more than a digest |
 
 The caller can demand that the next picture is a key frame. A component that has key frames by the time, and not by the number of pictures, does this.
 
@@ -225,3 +226,4 @@ An encoder of sound conforms if
 | 0.1-draft | 2026-12-25 | First version: H.264 |
 | 0.2-draft | 2026-12-25 | §11 added: AAC-LC |
 | 0.3-draft | 2026-12-25 | §3: the squared error of a picture, and key frames on demand. The stream states where the colour samples lie |
+| 0.4-draft | 2026-12-25 | §3: the response has the luma samples of the picture that a decoder shows |

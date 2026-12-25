@@ -404,6 +404,22 @@ def sizes(folder):
         check(f"{source} in the size {size}: samples", facts[made]["digest"] == decoded, f"{facts[made]['digest']} instead of {decoded}")
 
 
+def drawn(folder):
+    """Subtitles that convert draws with a font of macOS. Apple's decoder has to give the same samples as OMVA's, at the same times."""
+    for source in ("moving.mp4", "wide.mov", "upright.mp4"):
+        path, made = os.path.join(folder, source), f"drawn{source[-4:]}"
+        with open("drawn.vtt", "w", encoding="utf-8") as f:
+            f.write("WEBVTT\n\n00:00.500 --> 00:01.500\n字幕の表示\nTwo lines\n")
+        report = json.loads(run(f"{PROGRAMS}/convert", path, "--draw-subtitles", "drawn.vtt", "--font",
+                                "/System/Library/Fonts/Supplemental/Arial Unicode.ttf", "--output", made, "--overwrite"))
+        print("     ", source, report["drawn_subtitles"])
+        times = [[time for time, _ in Pictures(file, []).read] for file in (path, made)]
+        check(f"subtitles drawn into {source}: times", len(times[0]) == len(times[1]) and all(abs(a - b) < 0.001 for a, b in zip(*times)), f"{times}")
+        digest = dict(line.split(" ", 1) for line in run(PLANES, made).splitlines())["digest"]
+        decoded = next(done for done in report["checks"] if done["name"] == "pictures.decoded")["actual"]
+        check(f"subtitles drawn into {source}: samples", digest == decoded, f"{digest} instead of {decoded}")
+
+
 def main():
     write_wav("known.wav", signal(), 44100, 2)
     run("afconvert", "-f", "m4af", "-d", "aac", "-b", "128000", "known.wav", "known.m4a")
@@ -416,6 +432,7 @@ def main():
         pictures(FOLDER)
         other_tracks(FOLDER)
         sizes(FOLDER)
+        drawn(FOLDER)
     print(f"{len(failures)} failures")
     return 1 if failures else 0
 

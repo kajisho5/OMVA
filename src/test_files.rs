@@ -1,6 +1,6 @@
 //! Small MP4 files for the unit tests. They are built box by box, so that
-//! every field in them is known. And numbers that look random, but are the same
-//! in every run.
+//! every field in them is known. A font of the same kind. And numbers that look random,
+//! but are the same in every run.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -355,4 +355,118 @@ pub fn initialization(tracks: &[TestTrack], trex: &[[u32; 4]]) -> Vec<u8> {
 pub fn moof(trafs: impl Fn(u32) -> Vec<Vec<u8>>) -> Vec<u8> {
     let build = |size| boxed(b"moof", &[full(b"mfhd", 0, 0, &words(&[1])), trafs(size).concat()].concat());
     build(build(0).len() as u32)
+}
+
+/// The numbers as the 16 bits of each of them.
+pub fn halves(values: &[i32]) -> Vec<u8> {
+    values.iter().flat_map(|&value| (value as u16).to_be_bytes()).collect()
+}
+
+/// A glyph that consists of outlines: points with whether they lie on the outline.
+pub fn outlines(contours: &[&[(i32, i32, bool)]]) -> Vec<u8> {
+    let points: Vec<_> = contours.iter().copied().flatten().collect();
+    let least = |of: fn(&(i32, i32, bool)) -> i32| points.iter().map(|point| of(point)).min().unwrap();
+    let mut glyph = halves(&[contours.len() as i32, least(|p| p.0), least(|p| p.1), 0, 0]);
+    let mut end = -1;
+    for contour in contours {
+        end += contour.len() as i32;
+        glyph.extend(halves(&[end]));
+    }
+    // One instruction, which does not count.
+    glyph.extend([0, 1, 0xff]);
+    glyph.extend(points.iter().map(|point| point.2 as u8));
+    for of in [|p: &(i32, i32, bool)| p.0, |p: &(i32, i32, bool)| p.1] {
+        let mut last = 0;
+        for point in &points {
+            glyph.extend(halves(&[of(point) - last]));
+            last = of(point);
+        }
+    }
+    glyph
+}
+
+/// A TrueType font with 1000 units in its size.
+#[derive(Clone)]
+pub struct TestFont {
+    /// Descriptions, how far the next one is away, and where the outline begins.
+    pub glyphs: Vec<(Vec<u8>, i32, i32)>,
+    /// Characters in their order, with the numbers of their glyphs.
+    pub characters: Vec<(char, u16)>,
+    pub has_long_places: bool,
+    /// Whether all characters can be found, and not only the first 65,536.
+    pub has_long_characters: bool,
+}
+
+impl TestFont {
+    pub fn tables(&self) -> Vec<([u8; 4], Vec<u8>)> {
+        let (mut glyf, mut places) = (Vec::new(), vec![0]);
+        for (description, ..) in &self.glyphs {
+            glyf.extend(description);
+            glyf.resize(glyf.len().next_multiple_of(4), 0);
+            places.push(glyf.len() as u32);
+        }
+        let loca = if self.has_long_places { words(&places) } else { places.iter().flat_map(|&at| halves(&[at as i32 / 2])).collect() };
+        let mut head = vec![0; 54];
+        head[18..20].copy_from_slice(&halves(&[1000]));
+        head[51] = self.has_long_places as u8;
+        let count = self.glyphs.len() as i32;
+        let hhea = [vec![0; 34], halves(&[count])].concat();
+        let hmtx = self.glyphs.iter().flat_map(|glyph| halves(&[glyph.1, glyph.2])).collect();
+        // Each character has a segment of its own.
+        let map = if self.has_long_characters {
+            let groups: Vec<u8> = self.characters.iter().flat_map(|&(c, glyph)| words(&[c as u32, c as u32, glyph as u32])).collect();
+            [halves(&[12, 0]), words(&[16 + groups.len() as u32, 0, self.characters.len() as u32]), groups].concat()
+        } else {
+            let codes: Vec<i32> = self.characters.iter().map(|c| c.0 as i32).chain([0xffff]).collect();
+            let deltas: Vec<i32> = self.characters.iter().map(|c| c.1 as i32 - c.0 as i32).chain([1]).collect();
+            let (size, none) = (codes.len() as i32, vec![0; codes.len()]);
+            let start = halves(&[4, 16 + 8 * size, 0, 2 * size, 0, 0, 0]);
+            [start, halves(&codes), halves(&[0]), halves(&codes), halves(&deltas), halves(&none)].concat()
+        };
+        let cmap = [halves(&[0, 1, 3, if self.has_long_characters { 10 } else { 1 }]), words(&[12]), map].concat();
+        let text: Vec<i32> = "Test".encode_utf16().map(i32::from).collect();
+        let name = [halves(&[0, 1, 18, 3, 1, 0x409, 4, 8, 0]), halves(&text)].concat();
+        let maxp = [words(&[NORMAL]), halves(&[count])].concat();
+        [(b"cmap", cmap), (b"glyf", glyf), (b"head", head), (b"hhea", hhea), (b"hmtx", hmtx), (b"loca", loca), (b"maxp", maxp), (b"name", name)]
+            .map(|(tag, table)| (*tag, table))
+            .to_vec()
+    }
+
+    pub fn file(&self) -> Vec<u8> {
+        font_file(&self.tables(), 0)
+    }
+}
+
+/// A font with these tables. It lies at `start` in the file.
+pub fn font_file(tables: &[([u8; 4], Vec<u8>)], start: usize) -> Vec<u8> {
+    let mut at = start + 12 + 16 * tables.len();
+    let mut file = [words(&[NORMAL]), halves(&[tables.len() as i32, 0, 0, 0])].concat();
+    for (tag, table) in tables {
+        file.extend(tag);
+        file.extend(words(&[0, at as u32, table.len() as u32]));
+        at += table.len();
+    }
+    tables.iter().for_each(|table| file.extend(&table.1));
+    file
+}
+
+/// A font with an L, an o, which has a hole and is round, a small l, which is an L of
+/// half the size, and squares for some Japanese characters.
+pub fn font() -> TestFont {
+    let l: Vec<_> = [(100, 0), (100, 700), (250, 700), (250, 150), (600, 150), (600, 0)].map(|(x, y)| (x, y, true)).to_vec();
+    let square = |from: i32, to: i32| [(from, 0, true), (from, to - from, true), (to, to - from, true), (to, 0, true)];
+    let outer = [(100, 250, true), (100, 500, false), (350, 500, true), (600, 500, false), (600, 250, true), (600, 0, false), (350, 0, true), (100, 0, false)];
+    let inner = [(200, 250, true), (200, 100, false), (350, 100, true), (500, 100, false), (500, 250, true), (500, 400, false), (350, 400, true), (200, 400, false)];
+    let small = [halves(&[-1, 50, 0, 0, 0]), halves(&[0x000b, 2, 0, 0, 0x2000])].concat();
+    let glyphs = vec![
+        (outlines(&[&square(0, 900)]), 1000, 0),
+        (Vec::new(), 400, 0),
+        (outlines(&[&l]), 700, 100),
+        (outlines(&[&outer, &inner]), 700, 100),
+        (small, 350, 50),
+        (outlines(&[&square(100, 900)]), 1000, 100),
+    ];
+    let japanese = "、。々「」うかがっんゞバパ字幕（）".chars().map(|c| (c, 5));
+    let characters = [(' ', 1), ('A', 1), ('L', 2), ('l', 4), ('o', 3)].into_iter().chain(japanese).collect();
+    TestFont { glyphs, characters, has_long_places: false, has_long_characters: false }
 }

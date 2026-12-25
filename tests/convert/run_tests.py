@@ -4,8 +4,9 @@
 ffmpeg makes movies, convert changes them, and ffmpeg reads the results: the
 loudness, how the sound differs from the original times the gain, the packets
 that must be the same as before, and the subtitles. Pictures of another size are
-compared with ones that ffmpeg calculates in this size. The last case is a whole
-job: two ranges are cut out and joined, and get another volume and subtitles.
+compared with ones that ffmpeg calculates in this size. Subtitles are drawn with a
+font that has only squares, which are counted. The last case is a whole job: two
+ranges are cut out and joined, and get another volume and subtitles.
 
     python3 tests/convert/run_tests.py          # all cases
     python3 tests/convert/run_tests.py -k mov   # cases whose name contains "mov"
@@ -24,6 +25,8 @@ import sys
 import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.join(ROOT, "tests", "versus"))
+import media  # noqa: E402
 RELEASE = os.path.join(ROOT, "target", "release")
 
 VIDEO = "testsrc2=size={size}:rate=30000/1001:duration={length}"
@@ -104,6 +107,18 @@ PICTURES = {
     "59.94 pictures in a second": pictures("--size 480x270", "480x270", rate="60000/1001"),
     "size, volume and subtitles": pictures("--size 320x --loudness -23 --subtitles {lines}", "320x180"),
 }
+DARK = WAVES.replace("128+70", "90+50")  # nothing in it is nearly white
+# name: the request, the stored size and the size in which the pictures are shown
+DRAWN = {
+    "drawn subtitles": ("--draw-subtitles {squares} --font {font}", (640, 360), (640, 360)),
+    "drawn and smaller, with volume and a track": (
+        "--draw-subtitles {squares} --font {font} --size 480x --loudness -23 --subtitles {lines}", (480, 270), (480, 270)),
+    "drawn on samples that are not square": ("--draw-subtitles {squares} --font {font}", (720, 480), (640, 480)),
+}
+# When how many squares are in the line that has most of them. Two of these times lie
+# between two pictures, and the last one behind the end of the movie.
+SQUARES = [(0, 0), (0.51, 2), (1.0, 5), (1.77, 5), (2.2, 0), (3.0, 1), (9, 1)]
+CUES = [(0.51, 1.77, "字字"), (1.0, 2.2, "字字字 字字"), (3.0, 9, "<i>字</i>")]
 WHOLE_JOB = "the whole job"
 
 
@@ -185,6 +200,8 @@ def check(work, name):
         return check_whole_job(path, lines)
     if name in PICTURES:
         return check_pictures(work, name, lines)
+    if name in DRAWN:
+        return check_drawn(path, name, lines)
 
     (size, rate, layout, length, ending, video, sound, options), request = CASES[name]
     source, output = f"{path}.{ending}", f"{path}-converted.{ending}"
@@ -288,6 +305,41 @@ def check_pictures(work, name, lines):
     demand(min(worst) >= 42, f"the planes differ from the calculated pictures: PSNR {worst} dB")
 
 
+def check_drawn(path, name, lines):
+    request, stored, shown = DRAWN[name]
+    before, after, font, cues = path + ".mp4", path + "-new.mp4", path + ".ttf", path + ".vtt"
+    size = {(480, 270): (640, 360)}.get(stored, stored)
+    waves = DARK.format(size=f"{size[0]}x{size[1]}", rate="30000/1001", length=4)
+    shape = f",setsar={shown[0] * stored[1]}/{shown[1] * stored[0]}"
+    ffmpeg("-f", "lavfi", "-i", waves + shape, "-f", "lavfi", "-i", SOUND.format(rate=48000, length=4, layout="stereo"),
+           *f"-c:v libx264 -preset fast -crf 6 -bf 2 -g 50 {AAC}".split(), before)
+    media.font(font)
+    media.write(cues, b"WEBVTT\n\n", *(f"00:{start:06.3f} --> 00:{end:06.3f}\n{text}\n\n".encode() for start, end, text in CUES))
+    arguments = [word.format(lines=lines, squares=cues, font=font) for word in request.split()]
+    report = omva("convert", before, "--output", after, "--qp", "12", *arguments)
+    drawn = report["drawn_subtitles"]
+    demand(report["verified"] is True and (drawn["cues"], drawn["shortened"], drawn["font"]) == (3, 1, "Blocks"), f"the report says {drawn}")
+
+    new = streams(after)[0]
+    demand((new["width"], new["height"]) == stored, f"the size is {new['width']}x{new['height']}")
+    old, new, squares = times(before), times(after), media.squares(after, shown)
+    demand(len(old) == len(new) == len(squares), f"{len(old)} pictures became {len(new)}")
+    for (at, _), (count, width, height) in zip(new, squares):
+        expected = {count for (start, count), (end, _) in zip(SQUARES, SQUARES[1:]) if start - 0.018 < at + 1e-6 < end + 0.018}
+        demand(count in expected, f"{count} squares at {at} s instead of {expected}")
+        # A slanted one is wider at no height.
+        demand(not count or abs(width - 0.044 * shown[1]) <= 2.5 and abs(height - 0.044 * shown[1]) <= 2.5, f"a square has {width}x{height} at {at} s")
+    changes = sum(a[0] != b[0] for a, b in zip(squares, squares[1:]))
+    demand(changes == 4, f"the text changes {changes} times")
+
+    # The upper half is as before.
+    waves = DARK.format(size=f"{stored[0]}x{stored[1]}", rate="30000/1001", length=4)
+    number = "settb=1/25,setpts=N,crop=iw:ih/2:0:0"
+    found = ffmpeg("-i", after, "-f", "lavfi", "-i", waves, "-lavfi", f"[0:v]{number}[a];[1:v]{number}[b];[a][b]psnr=stats_file=-", "-f", "null", "-")
+    worst = min(float(value) for value in re.findall(rb"psnr_[yuv]:([0-9.]+)", found.replace(b"inf", b"99")))
+    demand(worst >= 42, f"the upper half differs from the calculated pictures: PSNR {worst} dB")
+
+
 def check_whole_job(path, lines):
     """Cut, join, set the volume, add subtitles, all without ffmpeg."""
     source = path + ".mp4"
@@ -315,7 +367,7 @@ def check_whole_job(path, lines):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("-k", default="", help="only cases whose name contains this")
-    chosen = [name for name in [*CASES, *PICTURES, WHOLE_JOB] if parser.parse_args().k in name]
+    chosen = [name for name in [*CASES, *PICTURES, *DRAWN, WHOLE_JOB] if parser.parse_args().k in name]
     for tool in ("cargo", "ffmpeg", "ffprobe"):
         if not shutil.which(tool):
             print(f"{tool} is missing")

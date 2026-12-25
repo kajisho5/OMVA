@@ -291,6 +291,7 @@ impl<'a> Changes<'a> {
     /// `cues` are in the order in which they begin, and all begin before `end`,
     /// when the movie ends.
     pub fn new(cues: &'a [Cue], end: u64) -> Changes<'a> {
+        debug_assert!(cues.is_sorted_by_key(|cue| cue.start));
         let mut times: Vec<u64> = cues.iter().flat_map(|cue| [cue.start, cue.end.min(end)]).chain([0, end]).collect();
         times.sort_unstable();
         times.dedup();

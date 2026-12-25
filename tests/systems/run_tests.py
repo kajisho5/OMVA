@@ -4,7 +4,8 @@
 On one system, `make` writes the inputs with ffmpeg, runs every component on
 them, and keeps the reports and the outputs. On another system, `compare` runs
 the same commands on the same inputs. Every report, every output, every exit
-code and every error has to be the same, byte by byte.
+code and every error has to be the same, byte by byte. Both also draw a text with
+every font of the system that they run on, which has to succeed or to be refused.
 
 Run: python3 tests/systems/run_tests.py make <folder> [<programs>]
      python3 tests/systems/run_tests.py compare <folder> [<programs>]
@@ -16,6 +17,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -32,6 +34,8 @@ CHAPTERS = ";FFMETADATA1\n" + "".join(
 
 LINES = "1\n00:00:01,000 --> 00:00:03,500\nOne\n\n2\n00:00:04,000 --> 00:00:05,000\n字幕\n"
 STYLED = "WEBVTT\n\n00:00.500 --> 00:00.900 line:0\n<b>A</b> &amp; <i.x>B</i>\n\n00:00.700 --> 01:00:00.000\n<v 話者>終わり</v>\n"
+
+SQUARES = "WEBVTT\n\n00:00.300 --> 00:00.950\n字\n\n00:00.700 --> 01:00:00.000\n<b>字</b> <i>字</i><u>字 字</u>\n"
 
 INPUTS = {
     "av.mp4": ["-f", "lavfi", "-i", PICTURES, "-f", "lavfi", "-i", SOUND, *X264, "-bf", "2", "-c:a", "aac", "-b:a", "96k"],
@@ -53,6 +57,7 @@ INPUTS = {
     "wide.mov": ["-f", "lavfi", "-i", "testsrc2=size=360x288:rate=25:duration=3,setsar=64/45", *X264],
     "upright.mp4": ["-display_rotation", "90", "-i", "moving.mp4", "-c", "copy"],
     "large.mp4": ["-f", "lavfi", "-i", "testsrc2=size=1920x1080:rate=30000/1001:duration=1", *X264, "-preset", "medium"],
+    "tiny.mp4": ["-f", "lavfi", "-i", "color=gray:size=160x90:rate=25:duration=0.2", *X264],
     "mono.m4a": ["-f", "lavfi", "-i", "anoisesrc=r=48000:c=pink:d=2:seed=5:a=0.4", "-c:a", "aac", "-b:a", "64k"],
     "constant.mp3": ["-f", "lavfi", "-i", SOUND, "-c:a", "libmp3lame", "-b:a", "128k"],
     "variable.mp3": ["-f", "lavfi", "-i", SOUND, "-c:a", "libmp3lame", "-q:a", "4"],
@@ -106,6 +111,9 @@ def commands():
         yield ["convert", name, "--size", "480x", "--output", "out.mp4"]
         yield ["convert", name, "--size", "x144", "--qp", "31", "--subtitles", "lines.srt", "--output", "out.mov"]
         yield ["convert", name, "--qp", "26", "--gain", "-3", "--output", "out.mp4"]
+        yield ["convert", name, "--draw-subtitles", "squares.vtt", "--font", "blocks.ttf", "--output", "out.mp4"]
+    for name in ["av.mp4", "wide.mov", "upright.mp4"]:
+        yield ["convert", name, "--draw-subtitles", "squares.vtt", "--font", "blocks.ttf", "--size", "x144", "--gain", "-3", "--output", "out.mov"]
 
 
 def make_inputs():
@@ -115,6 +123,11 @@ def make_inputs():
         f.write(LINES)
     with open("字幕 [1].vtt", "w", encoding="utf-8", newline="\n") as f:
         f.write(STYLED)
+    with open("squares.vtt", "w", encoding="utf-8", newline="\n") as f:
+        f.write(SQUARES)
+    sys.path.insert(0, os.path.join(ROOT, "tests", "versus"))
+    import media
+    media.font("blocks.ttf")
     for name, arguments in INPUTS.items():
         subprocess.run(["ffmpeg", "-y", "-v", "error", *arguments, "-fflags", "+bitexact", name], check=True)
     os.remove("chapters.txt")
@@ -139,6 +152,35 @@ def run(programs, command):
                 outputs[name] = f.read()
     return {"code": result.returncode, "report": result.stdout.decode("utf-8"),
             "error": result.stderr.decode("utf-8")}, outputs
+
+
+def draw_with_system_fonts(programs):
+    """Draw a text with every font file. Returns what went wrong."""
+    folders = {"darwin": ["/System/Library/Fonts", "/Library/Fonts"], "win32": [os.path.join(os.environ.get("WINDIR", ""), "Fonts")]}
+    files = [os.path.join(path, name) for folder in folders.get(sys.platform, ["/usr/share/fonts"])
+             for path, _, names in os.walk(folder) for name in sorted(names) if name.lower().endswith((".ttf", ".ttc", ".otf"))]
+    failures, codes, slowest = [], {}, (0, "")
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as work:
+        text, output = os.path.join(work, "text.vtt"), os.path.join(work, "out.mp4")
+        with open(text, "w", encoding="utf-8", newline="\n") as f:
+            f.write("WEBVTT\n\n00:00.000 --> 00:01.000\nThe quick, brown fox. 0123\n")
+        for font in files:
+            program = os.path.join(programs, "convert" + (".exe" if os.name == "nt" else ""))
+            start = time.monotonic()
+            result = subprocess.run([program, "tiny.mp4", "--draw-subtitles", text, "--font", font, "--output", output, "--overwrite"],
+                                    capture_output=True, encoding="utf-8", timeout=120)
+            slowest = max(slowest, (time.monotonic() - start, font))
+            try:
+                code = json.loads(result.stderr)["error"]["code"] if result.returncode else "drawn"
+            except ValueError:
+                code = "no reason"
+            codes.setdefault(code, []).append(os.path.basename(font))
+            if code not in ("drawn", "unsupported_font", "missing_characters"):
+                failures.append(f"{font}: exit code {result.returncode}: {result.stderr[:500]}")
+    for code, names in codes.items():
+        print(f"fonts of this system, {code}: {len(names)}, among them {', '.join(names[:8])}")
+    print(f"the slowest took {slowest[0]:.2f} s: {slowest[1]}")
+    return failures
 
 
 def kept(folder, number, name):
@@ -199,6 +241,7 @@ def main():
                 content = f.read()
             if outputs[name] != content:
                 failures.append(f"{line}: {name}: {describe(outputs[name], content)}")
+    failures += [f"FAIL {failure}" if is_reference else failure for failure in draw_with_system_fonts(programs)]
     for name in NAMED:
         os.remove(name)
     if is_reference:
@@ -206,8 +249,8 @@ def main():
             json.dump(expected, f, ensure_ascii=False, indent=1)
         crashed = [" ".join(e["command"]) for e in expected if e["code"] not in (0, 1)]
         print(f"{len(expected)} commands, {succeeded} of them succeed")
-        print("\n".join(crashed))
-        return 1 if crashed else 0
+        print("\n".join(crashed + failures))
+        return 1 if crashed or failures else 0
     for failure in failures:
         print("FAIL", failure[:1500])
     print(f"{len(expected)} commands, {len(failures)} differences")
