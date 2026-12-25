@@ -3,7 +3,7 @@
 | Item | Content |
 |---|---|
 | Document name | OMVA Contracts and Proofs |
-| Version | 0.9-draft (2026-12-25) |
+| Version | 0.10-draft (2026-12-25) |
 | Status | Draft |
 | Scope | What functions of OMVA guarantee to each other, what of it is proven, and what is not |
 
@@ -44,6 +44,7 @@ A proof of the executable itself is not possible in Rust. Two other checks take 
 | `box_lengths` in `src/lib.rs` | A box that is returned has a complete header and does not reach behind its region. Any other box is refused | All |
 | `read_box` in `src/lib.rs` | The box lies inside its region, and what follows it is at least 8 bytes further. So each scan of boxes ends | Data of less than 2⁴⁰ bytes, any bytes at any position, any region |
 | `BitReader::read` in `src/bits.rs` | The value consists of the next bits in their order. If there are too few, there is an error and the position stays | Data of up to 10 bytes (8 are read at once), any position, any end, 0 to 32 bits |
+| `BitWriter::put` in `src/bits.rs` | The bits of the value follow those written before, in their order. At most 7 bits are held back | All values and widths up to 32 bits, all bits that are held back |
 | `Header::read` in `src/mpeg_audio.rs` | A header that is accepted has a sample rate of the standard, 8 to 448 kbit/s, and a frame of 4 to 2881 bytes | All 2³² headers |
 | `quantized` in `src/sound.rs` | A sample becomes the nearest step of 16 bits. Louder ones become ±32767, NaN becomes 0 | All 2³² samples |
 | `largest_silent` in `src/measure/silence.rs` | A sample is not larger than this integer exactly if its amplitude is not larger than the threshold, as §2.2 of the silence specification compares them | All samples of 8, 16, 24 and 32 bits, all thresholds |
@@ -75,6 +76,7 @@ Everything else is only tested. Much depends on these parts:
 | Sound that several threads decode (`in_order` in `src/parallel.rs`, `decode_with` in `src/sound.rs`) | Kani does not support threads. The results are handed on by one thread, in the order of the work. Tests compare one thread with several, for different divisions of files with pauses, missing data and damage |
 | Pictures of H.264 that several threads decode (`side_by_side` in `src/h264.rs`, `RefPic` and `Publisher` in `src/h264_dpb.rs`, `request` in `src/measure/black.rs`) | The same. A picture waits only for pictures in front of it, threads take the pictures in decoding order, and a picture that fails says so to those that wait. Tests compare one thread with several, also for damaged streams and for pictures that refer to rows far below their own |
 | Transforms of the AAC decoder (`src/imdct.rs`) | Sums of many products of real numbers are too hard for the prover. A test compares every sample with the definition in ISO/IEC 14496-3 |
+| AAC encoder (`src/aac_encode.rs`) | Its decisions are calculations with real numbers and searches through bands. Each run reads every frame that it writes with the decoder, and compares every line with what was meant. So a wrong decision costs quality only |
 | Writing of files | Each run checks its own output |
 
 ## 4. What Is Trusted
@@ -103,6 +105,7 @@ This works on Linux and macOS. The automated tests do the same on Linux for ever
 
 ## 7. Change History
 
+- 0.10-draft (2026-12-25): The writing of bits is in §3.1, the AAC encoder in §3.2
 - 0.9-draft (2026-12-25): The arithmetic encoder of H.264 is in §3.1
 - 0.8-draft (2026-12-25): The threads that decode pictures side by side are in §3.2
 - 0.7-draft (2026-12-25): The arithmetic decoder, the scaling of levels and the passes of the transforms of H.264 are in §3.1

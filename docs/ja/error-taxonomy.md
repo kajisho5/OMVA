@@ -158,8 +158,8 @@
 | external_media_data | トラックのメディアが、入力の参照する別のファイルにある | 使用中のデータ参照が自己完結でなく、別のファイルを指している | 不可 | probe / remux / cut / extract / join / decode / frame / black / analyze | ムービーモデル仕様 |
 | unsupported_edit_list | トラックの編集リストが、部品の再現できない方法でメディアを再生する | 1.0 以外の速度で再生する部分がある。decode: 休止と繰り返しの部分によって、メディアより 24 時間を超えて長くなる場合も含む。remux / cut / extract / join / black / analyze: 繰り返しの部分によって、表示されるサンプルの数がトラックのサンプル数より数百万多くなる場合も含む | 不可 | remux / cut / extract / join / decode / frame / black / analyze（節内） | decode 仕様 |
 | unsupported_output | 要求された種類のファイルを、その部品は書けない | decode: 出力パスが `.wav` で終わらない | 可（引数を直す） | decode | decode 仕様 |
-| unsupported_sample_rate | サンプルレートが、その部品の対応範囲に無い | AudioSpecificConfig の指標が予約値であるか、標準の表に無いサンプルレートである | 不可 | decode / analyze（節内） | decode 仕様 |
-| unsupported_channel_config | チャンネルの構成が、その部品の対応範囲に無い | AAC の channelConfiguration が 1 でも 2 でもない | 不可 | decode / analyze（節内） | decode 仕様 |
+| unsupported_sample_rate | サンプルレートが、その部品の対応範囲に無い | AudioSpecificConfig の指標が予約値であるか、標準の表に無いサンプルレートである | 不可 | decode / analyze（節内）/ エンコードバックエンド | decode 仕様、エンコードバックエンド仕様 |
+| unsupported_channel_config | チャンネルの構成が、その部品の対応範囲に無い | AAC の channelConfiguration が 1 でも 2 でもない | 不可 | decode / analyze（節内）/ エンコードバックエンド | decode 仕様、エンコードバックエンド仕様 |
 | unsupported_frame_length | 1フレームのサンプル数が、その部品の対応範囲に無い | 1フレームが 960 サンプルの AAC | 不可 | decode / analyze（節内） | decode 仕様 |
 | unsupported_element | ビットストリームが、その部品の復号しない要素を使っている | AAC の CCE・LFE・PCE 要素 | 不可 | decode / analyze（節内） | decode 仕様 |
 | unsupported_prediction | ビットストリームが、その部品の復号しない予測を使っている | AAC の predictor_present | 不可 | decode / analyze（節内） | decode 仕様 |

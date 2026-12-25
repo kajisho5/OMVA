@@ -11,6 +11,9 @@ use std::f64::consts::PI;
 use std::ops::Range;
 use std::sync::OnceLock;
 
+#[path = "aac_encode.rs"]
+pub mod encode;
+
 /// The number of samples per channel that a frame gives.
 pub const FRAME: usize = 1024;
 /// The number of lines of a short window. A frame has eight of them.
@@ -659,16 +662,34 @@ impl Decoder {
 
     /// Decode an access unit. Adds [`FRAME`] samples to each channel of `out`.
     pub fn decode(&mut self, unit: &[u8], out: &mut [Vec<f32>]) -> R<()> {
-        let config = self.config;
+        let channels = Decoder::read(self.config, unit)?;
+        self.play(channels, out)
+    }
+
+    /// The samples of an access unit from the data of its channels.
+    fn play(&mut self, mut channels: Vec<Channel>, out: &mut [Vec<f32>]) -> R<()> {
+        for (channel, (state, out)) in channels.iter_mut().zip(self.channels.iter_mut().zip(out)) {
+            channel.filter();
+            state.next(channel, out);
+            if !out[out.len() - FRAME..].iter().all(|sample| sample.is_finite()) {
+                return Err(invalid("the values are too large to be calculated"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Read the channels of an access unit, as many as the configuration has.
+    fn read(config: Config, unit: &[u8]) -> R<Vec<Channel>> {
         let mut bits = BitReader::new(unit);
         let mut random = seeds(unit);
-        let mut done = 0;
+        let mut all = Vec::with_capacity(config.channels);
         while bits.remaining() >= 3 {
             let element = bits.read(3)?;
             match element {
                 0 | 1 => {
                     bits.skip(4)?;
                     let count = element as usize + 1;
+                    let done = all.len();
                     if done + count > config.channels {
                         return Err(invalid("too many channel elements"));
                     }
@@ -690,15 +711,7 @@ impl Decoder {
                         (Some((_, mask)), [left, right]) => separate(left, right, mask)?,
                         (_, channels) => channels.iter().try_for_each(Channel::refuse_intensity)?,
                     }
-                    let places = self.channels[done..].iter_mut().zip(&mut out[done..]);
-                    for (channel, (state, out)) in channels.iter_mut().zip(places) {
-                        channel.filter();
-                        state.next(channel, out);
-                        if !out[out.len() - FRAME..].iter().all(|sample| sample.is_finite()) {
-                            return Err(invalid("the values are too large to be calculated"));
-                        }
-                    }
-                    done += count;
+                    all.append(&mut channels);
                 }
                 2 => return Err(unsupported("unsupported_element", "CCE (coupling channel element) is not supported")),
                 3 => return Err(unsupported("unsupported_element", "LFE channel element is not supported")),
@@ -708,8 +721,8 @@ impl Decoder {
                 _ => break,
             }
         }
-        match done == config.channels {
-            true => Ok(()),
+        match all.len() == config.channels {
+            true => Ok(all),
             false => Err(invalid("channel count mismatch")),
         }
     }

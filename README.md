@@ -45,9 +45,9 @@ and is not verified is recorded in §12 of
 `docs/video-decode-backend-spec.md`. `analyze` is a cross-cutting
 component that bundles probe, silence, loudness, and keyframe/chapter
 data into a single report.
-Stage 4 (encode and conversion) has begun: the library has an H.264
-encoder of its own, which no component uses yet. The staged plan is in
-the design document.
+Stage 4 (encode and conversion) has begun: the library has encoders of
+its own for H.264 and AAC, which no component uses yet. The staged plan
+is in the design document.
 
 ## Usage recording (opt-in)
 

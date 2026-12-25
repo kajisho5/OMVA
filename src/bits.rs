@@ -1,4 +1,4 @@
-//! Reading a bitstream, from the most significant bit of each byte on.
+//! Reading and writing a bitstream, from the most significant bit of each byte on.
 
 use crate::{corrupt, R};
 
@@ -66,6 +66,41 @@ impl<'a> BitReader<'a> {
     }
 }
 
+#[derive(Default)]
+pub struct BitWriter {
+    bytes: Vec<u8>,
+    /// The bits that do not fill a byte yet, at the lower end.
+    held: u64,
+    count: u32,
+}
+
+impl BitWriter {
+    /// Write the lowest `count` bits of a value, at most 32. The others have to be 0.
+    pub fn put(&mut self, value: u32, count: u32) {
+        self.held = self.held << count | value as u64;
+        self.count += count;
+        while self.count >= 8 {
+            self.count -= 8;
+            self.bytes.push((self.held >> self.count) as u8);
+        }
+    }
+
+    pub fn flag(&mut self, value: bool) {
+        self.put(value as u32, 1);
+    }
+
+    /// How many bits were written.
+    pub fn position(&self) -> usize {
+        8 * self.bytes.len() + self.count as usize
+    }
+
+    /// The bits, filled up to a whole number of bytes with zeros.
+    pub fn finish(mut self) -> Vec<u8> {
+        self.put(0, (8 - self.count) % 8);
+        self.bytes
+    }
+}
+
 /// How many bits are looked up in a table. Longer codes are searched.
 const SHORT: u32 = 9;
 
@@ -115,6 +150,22 @@ impl PrefixCode {
 mod proofs {
     use super::*;
 
+    /// Whatever is held back, at most 7 bits: the bytes and the bits that are
+    /// held back afterwards are those from before, followed by the value.
+    #[kani::proof]
+    #[kani::unwind(7)]
+    fn bits_are_written_in_order() {
+        let (held, count, value, width): (u64, u32, u32, u32) = kani::any();
+        kani::assume(count < 8 && width <= 32 && (width == 32 || value >> width == 0));
+        let mut writer = BitWriter { bytes: Vec::with_capacity(8), held, count };
+        writer.put(value, width);
+        assert!(writer.count < 8 && writer.position() == (count + width) as usize);
+        let before = held & ((1 << count) - 1);
+        let bytes = writer.bytes.iter().fold(0u64, |all, &byte| all << 8 | byte as u64);
+        let rest = writer.held & ((1 << writer.count) - 1);
+        assert!(bytes << writer.count | rest == before << width | value as u64);
+    }
+
     /// Data of up to 10 bytes, of which 8 are read at once.
     #[kani::proof]
     #[kani::unwind(33)]
@@ -146,6 +197,15 @@ pub mod tests {
     pub fn pack(values: &[(u32, u32)]) -> Vec<u8> {
         let bits: Vec<u8> = values.iter().flat_map(|&(v, n)| (0..n).rev().map(move |i| (v >> i & 1) as u8)).collect();
         bits.chunks(8).map(|bits| bits.iter().enumerate().fold(0, |byte, (i, bit)| byte | bit << (7 - i))).collect()
+    }
+
+    #[test]
+    fn what_is_written_is_read_again() {
+        let values: Vec<(u32, u32)> = (0..200u32).map(|i| (i.wrapping_mul(0x9E37_79B9) >> (31 - i % 32), i % 32 + 1)).collect();
+        let mut writer = BitWriter::default();
+        values.iter().for_each(|&(value, count)| writer.put(value, count));
+        assert_eq!(writer.position(), values.iter().map(|value| value.1 as usize).sum());
+        assert_eq!(writer.finish(), pack(&values));
     }
 
     /// Whether each sequence of bits begins with exactly one of the codes, and
