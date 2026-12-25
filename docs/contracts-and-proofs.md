@@ -3,7 +3,7 @@
 | Item | Content |
 |---|---|
 | Document name | OMVA Contracts and Proofs |
-| Version | 0.7-draft (2026-12-25) |
+| Version | 0.8-draft (2026-12-25) |
 | Status | Draft |
 | Scope | What functions of OMVA guarantee to each other, what of it is proven, and what is not |
 
@@ -72,6 +72,7 @@ Everything else is only tested. Much depends on these parts:
 | Silent segments (`Runs` and `Gaps` in `src/measure/silence.rs`), blocks and windows of loudness (`Energy` in `src/measure/loudness.rs`) | Sounds of any length. Each run finds the segments in two ways that have nothing in common, and compares them. Tests compare all of them with the definitions |
 | Movie model, the rest of the decoders, chunks of WAV | Too large for one proof, and not yet divided into functions that can be proven one by one. Tests use known signals, files of other programs and damaged files |
 | Sound that several threads decode (`in_order` in `src/parallel.rs`, `decode_with` in `src/sound.rs`) | Kani does not support threads. The results are handed on by one thread, in the order of the work. Tests compare one thread with several, for different divisions of files with pauses, missing data and damage |
+| Pictures of H.264 that several threads decode (`side_by_side` in `src/h264.rs`, `RefPic` and `Publisher` in `src/h264_dpb.rs`, `request` in `src/measure/black.rs`) | The same. A picture waits only for pictures in front of it, threads take the pictures in decoding order, and a picture that fails says so to those that wait. Tests compare one thread with several, also for damaged streams and for pictures that refer to rows far below their own |
 | Transforms of the AAC decoder (`src/imdct.rs`) | Sums of many products of real numbers are too hard for the prover. A test compares every sample with the definition in ISO/IEC 14496-3 |
 | Writing of files | Each run checks its own output |
 
@@ -101,6 +102,7 @@ This works on Linux and macOS. The automated tests do the same on Linux for ever
 
 ## 7. Change History
 
+- 0.8-draft (2026-12-25): The threads that decode pictures side by side are in §3.2
 - 0.7-draft (2026-12-25): The arithmetic decoder, the scaling of levels and the passes of the transforms of H.264 are in §3.1
 - 0.6-draft (2026-12-25): The threads that decode sound and the transforms of AAC are in §3.2
 - 0.5-draft (2026-12-25): The comparison with the threshold of silence is in §3.1, and the measurement of sound in §3.2. No component needs memory in proportion to the length of the sound any more (§5)

@@ -48,9 +48,9 @@ def sound(seconds, start=0):
     return ["-f", "lavfi", "-i", f"{SOUND.replace('T', f'(t+{start})')}:d={float(seconds)}"]
 
 
-def movie(path, count, first=0, size=(320, 180), rate=30, painted=(), mute=(0, 0)):
-    """`count` pictures with their numbers from `first` on, one key frame a
-    second, and sound. `painted` covers pictures with a colour: (first, last,
+def movie(path, count, first=0, size=(320, 180), rate=30, painted=(), mute=(0, 0), keys=0):
+    """`count` pictures with their numbers from `first` on, a key frame every
+    `keys` pictures (0: every second), and sound. `painted` covers pictures with a colour: (first, last,
     colour), counted from 0. The sound is silent between the two times of `mute`."""
     width, height = size
     block = 2 * (width // DIGITS // 2)
@@ -61,7 +61,7 @@ def movie(path, count, first=0, size=(320, 180), rate=30, painted=(), mute=(0, 0
     ffmpeg("-f", "lavfi", "-i", f"testsrc2=size={width}x{height}:rate={rate}",
            "-f", "rawvideo", "-pix_fmt", "gray", "-s", f"{DIGITS}x1", "-r", str(rate), "-i", "pipe:0",
            *sound(count / rate, first / rate), "-filter_complex", graph + "[v]" + silent, "-map", "[v]", "-map", "[a]",
-           "-c:a", "aac", "-b:a", "192k", *X264, "-g", str(rate), "-bf", "2", path, content=strip)
+           "-c:a", "aac", "-b:a", "192k", *X264, "-g", str(keys or rate), "-bf", "2", path, content=strip)
     return path
 
 

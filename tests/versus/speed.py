@@ -39,9 +39,13 @@ JOBS = {
     "black": [("1 min of 1080p", "movie.mp4", "{in} --min-duration 0.1",
                ["ffmpeg -i {in} -an -vf blackdetect=d=0.1:pic_th=0.98:pix_th=0.10 -f null -"]),
               ("1 min of 1080p, parts of 2 s or more", "movie.mp4", "{in}",
-               ["ffmpeg -i {in} -an -vf blackdetect=d=2:pic_th=0.98:pix_th=0.10 -f null -"])],
+               ["ffmpeg -i {in} -an -vf blackdetect=d=2:pic_th=0.98:pix_th=0.10 -f null -"]),
+              ("20 s of 1080p with one key frame", "one-key.mp4", "{in} --min-duration 0.1",
+               ["ffmpeg -i {in} -an -vf blackdetect=d=0.1:pic_th=0.98:pix_th=0.10 -f null -"])],
     "frame": [("a picture in 1 min of 1080p", "movie.mp4", "{in} --output {out}.png --time 30.5",
-               ["ffmpeg -ss 30.5 -i {in} -frames:v 1 {out}.png"])],
+               ["ffmpeg -ss 30.5 -i {in} -frames:v 1 {out}.png"]),
+              ("a picture 10 s behind the only key frame", "one-key.mp4", "{in} --output {out}.png --time 10",
+               ["ffmpeg -ss 10 -i {in} -frames:v 1 {out}.png"])],
     "analyze": [("1 min of 1080p", "movie.mp4", "{in}",
                  [REPORT, KEYS, "ffmpeg -i {in} -vn -af silencedetect=n=-60dB:d=2,ebur128=peak=true:framelog=quiet -f null -"])],
 }
@@ -53,6 +57,9 @@ def make(name, path):
     """Write the material."""
     if name == "movie.mp4":
         media.movie(path, 1800, size=(1920, 1080), painted=[(900, 959, "black")])
+        return
+    if name == "one-key.mp4":
+        media.movie(path, 600, size=(1920, 1080), keys=600)
         return
     noise = ["-f", "lavfi", "-i", NOISE.format(SECONDS[name])]
     kind = {"plain.mp3": ["-c:a", "libmp3lame", "-q:a", "2", "-write_xing", "0", "-id3v2_version", "0"],

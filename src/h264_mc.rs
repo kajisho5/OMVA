@@ -10,10 +10,11 @@
 /// A square block of samples, row by row.
 pub type Block<const W: usize> = [[u8; W]; W];
 
-/// A plane of samples.
+/// The rows of a plane of samples from `first_row` on, as far as they are needed.
 #[derive(Clone, Copy)]
 pub struct Plane<'a> {
     pub samples: &'a [u8],
+    pub first_row: usize,
     pub width: usize,
     pub height: usize,
 }
@@ -25,7 +26,7 @@ fn window<T: Copy + Default + From<u8>, const N: usize>(plane: Plane, x: i32, y:
     let mut out = [[T::default(); N]; N];
     let (w, h) = (plane.width, plane.height);
     if x >= 0 && y >= 0 && x as usize + N <= w && y as usize + N <= h {
-        let mut start = y as usize * w + x as usize;
+        let mut start = (y as usize - plane.first_row) * w + x as usize;
         for out in &mut out {
             let row = &plane.samples[start..start + N];
             for i in 0..N {
@@ -36,7 +37,7 @@ fn window<T: Copy + Default + From<u8>, const N: usize>(plane: Plane, x: i32, y:
     } else {
         let nearest = |v: i32, size: usize| v.clamp(0, size as i32 - 1) as usize;
         for (j, out) in out.iter_mut().enumerate() {
-            let start = nearest(y + j as i32, h) * w;
+            let start = (nearest(y + j as i32, h) - plane.first_row) * w;
             let row = &plane.samples[start..start + w];
             for (i, out) in out.iter_mut().enumerate() {
                 *out = row[nearest(x + i as i32, w)].into();
@@ -138,6 +139,18 @@ fn centres<const W: usize, const N: usize>(s: &[[i16; W]; N]) -> Block<W> {
         *out = centre(pairs(column::<W>(s, i)));
     }
     out
+}
+
+/// The first row of samples that `luma` reads for a block at row y. It reads
+/// up to W + 5 rows.
+pub fn first_luma_row(y: i32, mv: [i16; 2], height: usize) -> usize {
+    (y + (mv[1] >> 2) as i32 - 2).clamp(0, height as i32 - 1) as usize
+}
+
+/// The first row of samples that `chroma` reads for a block at row y. It reads
+/// up to W + 1 rows.
+pub fn first_chroma_row(y: i32, mv: [i16; 2], height: usize) -> usize {
+    (y + (mv[1] >> 3) as i32).clamp(0, height as i32 - 1) as usize
 }
 
 /// The luma samples of a block at (x, y) displaced by `mv`, in quarters of a
@@ -400,7 +413,7 @@ mod tests {
     fn at(plane: Plane, x: i32, y: i32) -> u8 {
         let x = x.clamp(0, plane.width as i32 - 1) as usize;
         let y = y.clamp(0, plane.height as i32 - 1) as usize;
-        plane.samples[y * plane.width + x]
+        plane.samples[(y - plane.first_row) * plane.width + x]
     }
 
     /// 8.4.2.2.1 for one sample: each value it names is computed on its own.
@@ -446,8 +459,12 @@ mod tests {
         mv: [i16; 2],
         block: fn(Plane, i32, i32, [i16; 2]) -> Block<W>,
         sample: fn(Plane, i32, i32, [i16; 2]) -> u8,
+        // The first row that `block` reads, and how many it reads.
+        (first_row, rows): (usize, usize),
     ) {
-        for (j, row) in block(plane, x, y, mv).iter().enumerate() {
+        let end = (first_row + rows).min(plane.height);
+        let part = Plane { samples: &plane.samples[first_row * plane.width..end * plane.width], first_row, ..plane };
+        for (j, row) in block(part, x, y, mv).iter().enumerate() {
             for (i, &got) in row.iter().enumerate() {
                 let want = sample(plane, x + i as i32, y + j as i32, mv);
                 assert_eq!(got, want, "{W} x {W} at ({x}, {y}) displaced by {mv:?}: column {i}, row {j}");
@@ -474,11 +491,12 @@ mod tests {
     fn luma_blocks_match_the_definition() {
         let mut rng = Rng(7);
         let samples = samples(&mut rng);
-        let plane = Plane { samples: &samples, width: WIDTH, height: HEIGHT };
+        let plane = Plane { samples: &samples, first_row: 0, width: WIDTH, height: HEIGHT };
         for (at, mv) in positions(&mut rng, 4) {
-            compare(plane, at, mv, luma::<4, 9>, exact_luma);
-            compare(plane, at, mv, luma::<8, 13>, exact_luma);
-            compare(plane, at, mv, luma::<16, 21>, exact_luma);
+            let first_row = first_luma_row(at.1, mv, HEIGHT);
+            compare(plane, at, mv, luma::<4, 9>, exact_luma, (first_row, 9));
+            compare(plane, at, mv, luma::<8, 13>, exact_luma, (first_row, 13));
+            compare(plane, at, mv, luma::<16, 21>, exact_luma, (first_row, 21));
         }
     }
 
@@ -486,11 +504,12 @@ mod tests {
     fn chroma_blocks_match_the_definition() {
         let mut rng = Rng(11);
         let samples = samples(&mut rng);
-        let plane = Plane { samples: &samples, width: WIDTH, height: HEIGHT };
+        let plane = Plane { samples: &samples, first_row: 0, width: WIDTH, height: HEIGHT };
         for (at, mv) in positions(&mut rng, 8) {
-            compare(plane, at, mv, chroma::<2, 3>, exact_chroma);
-            compare(plane, at, mv, chroma::<4, 5>, exact_chroma);
-            compare(plane, at, mv, chroma::<8, 9>, exact_chroma);
+            let first_row = first_chroma_row(at.1, mv, HEIGHT);
+            compare(plane, at, mv, chroma::<2, 3>, exact_chroma, (first_row, 3));
+            compare(plane, at, mv, chroma::<4, 5>, exact_chroma, (first_row, 5));
+            compare(plane, at, mv, chroma::<8, 9>, exact_chroma, (first_row, 9));
         }
     }
 

@@ -3,11 +3,11 @@
 | Item | Content |
 |---|---|
 | Document name | OMVA black Contract Specification |
-| Version | 0.4-draft (2026-12-25) |
-| Status | **Draft, unpublished**. The third component of Stage 3 (Measure and Adjust) of the Overall Design, and the first component that consumes multi-frame decoding. It stands on the backend contract specification (video-decode-backend-spec) 0.5 |
+| Version | 0.5-draft (2026-12-25) |
+| Status | **Draft, unpublished**. The third component of Stage 3 (Measure and Adjust) of the Overall Design, and the first component that consumes multi-frame decoding. It stands on the backend contract specification (video-decode-backend-spec) 0.9 |
 | Reference implementation | `src/measure/black.rs` (the measurement, a module of the `omva` library) and `src/black.rs` (the command line and the output formats), with `src/movie.rs` (what the movie shows) and `src/picture.rs` (what black shares with frame). Rust, no external crates |
 | Primary standard references | ISO/IEC 14496-12 (ISO BMFF), ISO/IEC 14496-15 (avcC and the NAL length format), ITU-T H.264 / ISO/IEC 14496-10 (decoding is delegated to the backend contract specification) |
-| Referenced documents | Overall Design v0.3, movie model specification v0.6 (reading the file, and when the movie shows a picture), frame contract specification 0.3 (track selection and configuration record), backend contract specification 0.5, OMVA Error Taxonomy Registry 0.8, silence specification v0.1 (the model for the verification design and the report) |
+| Referenced documents | Overall Design v0.3, movie model specification v0.6 (reading the file, and when the movie shows a picture), frame contract specification 0.3 (track selection and configuration record), backend contract specification 0.9, OMVA Error Taxonomy Registry 0.8, silence specification v0.1 (the model for the verification design and the report) |
 
 ## 1. Positioning of this Specification
 
@@ -103,7 +103,7 @@ Processing must be performed in the following order, and the first failure deter
 - **Request start**: the first sample of the track is a request start. A later sample is a request start if and only if it contains a NAL unit whose nal_unit_type is 5. This is judged by walking the sample from its first byte as length-prefixed NAL units (the NAL length size of the configuration record): the walk stops at the end of the sample, at a length of 0, or at a length that extends beyond the sample; only NAL units seen before the walk stops are considered
 - A request is a request start together with the following samples up to the last one in front of the next request start that the movie shows. If the movie shows none of the samples between two request starts, there is no request for them
 - black does not judge whether a sample is a valid IDR access unit; that is the backend's job. If a request starts with the first sample of the track and this is not an IDR access unit, the backend's `unsupported_format / non_idr_start_not_supported` is returned
-- The pictures of a request are decoded and examined one after the other, and the decoder lends each one for the time of the examination (backend contract §6.3). In memory are, for each worker thread, the reference pictures of at most three requests: the one in progress, the next one, and the first one of the next group (§4.4). This depends neither on the number of pictures nor on the distance between two IDR access units. In addition, there is a list of some 16 to 32 bytes for each picture that the movie shows, unless there are too many of them (§4.4). The input file is read sample by sample, when the decoder needs the next one
+- The decoder lends each picture of a request for the time of the examination (backend contract §6.3). In memory are, for each worker thread, the reference pictures of at most three requests: the one in progress, the next one, and the first one of the next group (§4.4), and up to two pictures more than there are threads that work on the same request (§4.3). This depends neither on the number of pictures nor on the distance between two IDR access units. In addition, there is a list of some 16 to 32 bytes for each picture that the movie shows, unless there are too many of them (§4.4). The input file is read sample by sample, when the decoder needs the next one
 
 ### 4.2 Request and Response
 
@@ -117,7 +117,7 @@ Processing must be performed in the following order, and the first failure deter
 
 - The requests are independent of one another (each starts at an IDR access unit and carries the configuration record), so black may process several groups of them (§4.4) at the same time on worker threads. One thread processes one group: it builds its requests, passes them to the backend, checks the responses (§4.2), and counts the black pixels of the pictures that are examined (the two counts of §7)
 - The number of worker threads is the parallelism the operating system reports as available to the process (1 if it cannot be read). There is no option to set it in this version
-- The pictures of a request are decoded one after the other, by one thread. If there are fewer groups than threads, some threads have nothing to do
+- A thread that finds no group any more helps with the pictures of a request (backend contract §8). It then decodes and examines pictures before it is certain that they are to be examined. What it finds counts in sample order, and only if a single thread would have decoded the picture: all other results and errors are dropped. Together, no more threads than stated above are at work
 - The first picture of a group is also needed by the thread that processes the group in front of it. It is decoded once, by the thread that needs it first, and the other one waits for it
 - A group behind one that has failed need not be processed. A worker thread that cannot be started is not an error: the other threads do its work
 - None of this may change the report or the error returned (§2.5, §4.2)
@@ -250,7 +250,7 @@ What the comparison of a whole report covers is what the report exposes: which p
 | §3.2 Presentation order | An input with B pictures, whose runs differ between decoding order and presentation order, is reported in presentation order | Acceptance case `presentation_order`; unit tests |
 | §3.2 Ticks | A rate of 24000/1001, and an input whose pictures have unequal durations, with D one tick on either side of a run | Acceptance cases `ntsc_rate`, `variable_durations` |
 | §4.1 Requests | Inputs with several IDR access units, an input whose only IDR access unit is the first sample, and an open-GOP input with non-IDR I pictures give the same result as the definition | Acceptance cases `several_idr`, `single_idr`, `open_gop` |
-| §2.5, §4.2, §4.3 Worker threads | The JSON report is identical for 0, 1, 2, 3, 4, 8 and 64 worker threads, on an input with seven requests and on an input with one request; on an input with two failing requests, the error of the first one in sample order is returned for 1, 2, 3, 4, 8 and 64 worker threads, 20 times each; an error in the first picture of a request comes behind those of the request in front; work handed to several threads returns its results by index, and every piece before the one that ends the work is done | Unit tests (hand-built pictures) |
+| §2.5, §4.2, §4.3 Worker threads | The JSON report is identical for 0, 1, 2, 3, 4, 8 and 64 worker threads, on an input with seven requests and on an input with one request; on an input with two failing requests, the error of the first one in sample order is returned for 1, 2, 3, 4, 8 and 64 worker threads, 20 times each; an error in the first picture of a request comes behind those of the request in front; for 150 random movies with few key frames, two thirds of them with damaged pictures, the report or the error is the same for 1, 2, 4 and 8 worker threads; work handed to several threads returns its results by index, and every piece before the one that ends the work is done; no more threads than there are free are started | Unit tests (hand-built pictures) |
 | §4.4 Settled positions | For 4,000 random lists of pictures with pauses and random knowledge of each picture, a position is settled exactly if no segment contains it when everything unknown is taken as black | Unit tests |
 | §4.4 Report | For 150 random movies (whole, cut, with a pause and a part in another place) and five values of D, the segments are those of a complete examination, for 1, 2, 3 and 8 worker threads | Unit tests (hand-built pictures) |
 | §4.4 What is left out | How many pictures are examined for several values of D; pictures that no other picture refers to are not decoded, so that damage in them is not met; with an edit list that repeats the movie, everything is examined from the stated number of pictures on, with the same segments | Unit tests (hand-built pictures) |
@@ -292,21 +292,21 @@ Measured with `blackdetect` of ffmpeg 9.1, the latest stable release on 2026-12-
 
 ## 11. Open Issues
 
-1. **Memory (resolved in 0.3-draft)**: Until version 0.2, a request held every picture between two IDR access units. Now the pictures are examined one after the other (§4.1). Measured on 300 pictures of 1920×1080 (libx264, 30 pictures per second, on a machine with 4 processors), with `--min-duration 0`: 25 MB when the only IDR access unit is the first sample, and 95 MB with an IDR access unit every 30 pictures, where four groups are in progress at once; there 25 MB with the default minimum duration. Version 0.3 took 44 MB and 130 MB, version 0.2 took 937.9 MB and 469.7 MB. `blackdetect` of ffmpeg 9.1 took 92 to 95 MB
+1. **Memory (resolved in 0.3-draft)**: Until version 0.2, a request held every picture between two IDR access units. Now the pictures are examined one after the other (§4.1). Measured on 300 pictures of 1920×1080 (libx264, 30 pictures per second, on a machine with 4 processors), with `--min-duration 0`: 58 MB when the only IDR access unit is the first sample, and 111 MB with an IDR access unit every 30 pictures, where four groups are in progress at once; there 24 MB with the default minimum duration. Version 0.4, which decoded the pictures of a request one after the other, took 25 MB and 95 MB, version 0.3 took 44 MB and 130 MB, version 0.2 took 937.9 MB and 469.7 MB. `blackdetect` of ffmpeg 9.1 took 92 to 95 MB
 2. **Edit list (resolved in 0.3-draft)**: black examines what the movie shows, with all parts of the edit list (§3.2)
 3. **More than one sample description**: rejected in this version (§3.3). It was checked with a hand-built file only; no file of this kind from other software was available
 4. **Speed**: on the two 1920×1080 inputs of issue 1, without black parts, on the same machine; medians of seven runs each, in turn with `blackdetect` of ffmpeg 9.1 with its default threads
 
    | IDR access units | Minimum duration | black | ffmpeg 9.1 |
    |---|---|---|---|
-   | every 30 pictures | 2 s | 0.06 s | 1.05 s |
-   | every 30 pictures | 0.1 s | 0.75 s | 0.90 s |
-   | every 30 pictures | 0 | 1.29 s | 0.94 s |
-   | the first sample only | 2 s | 1.43 s | 0.93 s |
-   | the first sample only | 0.1 s | 1.68 s | 0.95 s |
-   | the first sample only | 0 | 4.19 s | 1.00 s |
+   | every 30 pictures | 2 s | 0.04 s | 0.81 s |
+   | every 30 pictures | 0.1 s | 0.63 s | 0.79 s |
+   | every 30 pictures | 0 | 1.06 s | 0.84 s |
+   | the first sample only | 2 s | 1.19 s | 0.94 s |
+   | the first sample only | 0.1 s | 1.48 s | 0.92 s |
+   | the first sample only | 0 | 1.49 s | 0.89 s |
 
-   The more of the movie is black, the more pictures are examined. With a single IDR access unit, everything that other pictures refer to has to be decoded, one picture after the other. The rest is the speed of the decoder. Measured on one machine and two inputs only
+   The more of the movie is black, the more pictures are examined. With a single IDR access unit, everything that other pictures refer to has to be decoded. Version 0.4 needed 2.93 s for the last row. The rest is the speed of the decoder. Measured on one machine and two inputs only
 5. **Other codecs and formats**: the acceptance range is that of the backend (H.264, 4:2:0, 8-bit, progressive)
 6. **Declared sample counts (resolved in 0.3-draft)**: the movie model refuses a track with more samples than the file has bytes (movie-model-spec.md §3.5), and an edit list that repeats the media too often (§3.2)
 7. **Parameter sets in front of a request**: a request has the parameter sets of the configuration record and those in its own samples. If an IDR access unit relies on parameter sets that stand only in the samples of an earlier request, black decodes with the wrong ones (frame specification §13 states the same limit and why such a file is damaged)
@@ -329,3 +329,4 @@ Measured with `blackdetect` of ffmpeg 9.1, the latest stable release on 2026-12-
   - Report (§6): new field `summary.examined_frames`. The numbers of `black_recount` are those of the examined pictures
   - Verification (§7): `frame_count` checks that every picture was examined that the report depends on. The second count of `black_recount` counts the pixels that are not black
   - Errors (§4.2): damage in a picture that is not decoded, and another size or range of it, is not reported any more. `--min-duration 0` examines everything
+- 0.5-draft (2026-12-25): **threads without a group help with the pictures of a request** (§4.1, §4.3), so that movies with few IDR access units no longer depend on one thread. The definition of detection, the report and the pictures that count as examined are unchanged. If both the headers of an access unit and its picture data are damaged, the error is that of the headers (backend contract 0.9 §8)
