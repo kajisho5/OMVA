@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
-"""OMVA and Apple's software have to find the same sound in the same file.
+"""OMVA and Apple's software have to find the same sound and pictures in the same file.
 
 Apple's encoder gets a signal that is known beforehand: a quiet tone with
 clicks. decode has to give it back from the first sample to the last. So has
 AVFoundation, the framework behind Apple's players, for every file that the
 other components make of it.
+
+What the components cut and join has to show the same pictures at the same
+times as the file they come from.
 
 Runs on macOS only. It needs afconvert, which is part of the system, and the
 compiler for Swift.
@@ -255,6 +258,68 @@ def other_encoders(folder):
               f"{sound.lengths()} samples, {lag} samples apart")
 
 
+class Pictures:
+    """The pictures of a file as AVFoundation reads them one after the other, and
+    shows them at the times `at`."""
+
+    def __init__(self, path, at):
+        lines = [line.split(" ", 2) for line in run(PICTURES, path, *(f"{time:.6f}" for time in at)).splitlines()]
+        self.is_playable = lines[0] == ["playable", "true"]
+        self.duration = float(lines[1][1])
+        self.read = [(float(time), digest) for kind, time, digest in lines[2:] if kind == "read"]
+        self.shown = [digest for kind, _, digest in lines[2:] if kind == "shown"]
+
+
+def pictures(folder):
+    """Cuts and joins of movies whose pictures are all different, 30 a second."""
+    def program(component, output, *arguments):
+        return json.loads(run(f"{PROGRAMS}/{component}", *arguments, "--output", output, "--overwrite"))
+
+    def numbers(times):
+        """The pictures and their times, short enough for a message."""
+        return " ".join(f"{number}@{time:.4f}" for time, number in times)
+
+    for source in ("moving.mp4", "moving.mov", "hevc.mp4", "early.mp4"):
+        path, extension = os.path.join(folder, source), source[-4:]
+        whole = Pictures(path, [(number + 0.5) / 30 for number in range(180)])
+        by_reading = {digest: number for number, (_, digest) in enumerate(whole.read)}
+        by_showing = {digest: number for number, digest in enumerate(whole.shown)}
+        check(f"{source} has 180 pictures", len(by_reading) == len(by_showing) == 180,
+              f"{len(by_reading)} read, {len(by_showing)} shown")
+
+        def compare(name, path, parts):
+            """`parts`: the time in the file, the first picture and the number of pictures of each part."""
+            expected = [(at + k / 30, first + k) for at, first, count in parts for k in range(count)]
+            found = Pictures(path, [time + 1 / 60 for time, _ in expected])
+            read = [(time, by_reading.get(digest, "?")) for time, digest in found.read]
+            shown = [(time, by_showing.get(digest, "?")) for (time, _), digest in zip(expected, found.shown)]
+            is_same = len(read) == len(expected) and all(
+                abs(a[0] - b[0]) < 0.001 and a[1] == b[1] for a, b in zip(read, expected))
+            length = expected[-1][0] + 1 / 30
+            check(f"{name} of {source}",
+                  found.is_playable and is_same and shown == expected and abs(found.duration - length) < 0.001,
+                  f"playable: {found.is_playable}, {found.duration} s\n    expected {numbers(expected)}"
+                  f"\n    read     {numbers(read)}\n    shown    {numbers(shown)}")
+
+        # The key frames are at every second. 3.21 lies within picture 96.
+        for name, start, first, count in (("at a key frame", "2", 60, 45), ("between key frames", "3.21", 96, 45),
+                                          ("within the first group", "0.54", 16, 45)):
+            program("cut", f"part{extension}", path, "--start", start, "--duration", "1.49")
+            compare(f"cut {name}", f"part{extension}", [(0, first, count)])
+        program("cut", f"part{extension}", path, "--start", "3.21", "--duration", "1.49", "--lead-in", "show")
+        compare("cut with its lead-in", f"part{extension}", [(0, 90, 51)])
+
+        parts, at = [], 0
+        for number, (start, first, count) in enumerate((("0.54", 16, 20), ("3.21", 96, 25), ("2", 60, 30))):
+            program("cut", f"{number}{extension}", path, "--start", start, "--duration", f"{count / 30 - 0.01:.3f}")
+            parts.append((at, first, count))
+            at += count / 30
+        program("join", f"joined{extension}", *(f"{number}{extension}" for number in range(3)))
+        compare("join of three cuts", f"joined{extension}", parts)
+        program("join", f"joined{extension}", path, f"1{extension}")
+        compare("join of the movie and a cut", f"joined{extension}", [(0, 0, 180), (6, 96, 25)])
+
+
 def main():
     write_wav("known.wav", signal(), 44100, 2)
     run("afconvert", "-f", "m4af", "-d", "aac", "-b", "128000", "known.wav", "known.m4a")
@@ -264,6 +329,7 @@ def main():
     writers()
     if len(sys.argv) > 2:
         other_encoders(FOLDER)
+        pictures(FOLDER)
     print(f"{len(failures)} failures")
     return 1 if failures else 0
 
@@ -274,6 +340,8 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as work:
         READ = os.path.join(work, "read")
         run("xcrun", "swiftc", "-O", os.path.join(HERE, "read.swift"), "-o", READ)
+        PICTURES = os.path.join(work, "pictures")
+        run("xcrun", "swiftc", "-O", os.path.join(HERE, "pictures.swift"), "-o", PICTURES)
         os.chdir(work)
         code = main()
         os.chdir(HERE)

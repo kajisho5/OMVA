@@ -20,6 +20,8 @@ import tempfile
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 PICTURES = "testsrc2=size=320x180:rate=30:duration=6,drawbox=enable='between(t,2,3.5)':color=black:t=fill"
+# 180 pictures of which no two are the same.
+MOVING = "testsrc2=size=320x180:rate=30:duration=6"
 # Two tones that beat against each other, and a pause.
 SOUND = ("aevalsrc='0.3*sin(2*PI*440*t)+0.2*sin(2*PI*3001*t)|0.25*sin(2*PI*554.4*t)+0.1*sin(2*PI*7000*t*t/6)'"
          ":s=44100:d=6,volume=enable='between(t,2,3.5)':volume=0")
@@ -33,6 +35,13 @@ INPUTS = {
     "av.mov": ["-i", "av.mp4", "-c", "copy"],
     "fragments.mp4": ["-i", "av.mp4", "-c", "copy", "-movflags", "frag_keyframe+empty_moov+delay_moov+default_base_moof"],
     "chapters.mp4": ["-i", "av.mp4", "-i", "chapters.txt", "-map", "0", "-map_chapters", "1", "-c", "copy"],
+    "moving.mp4": ["-f", "lavfi", "-i", MOVING, "-f", "lavfi", "-i", SOUND, *X264, "-sc_threshold", "0", "-bf", "2",
+                   "-c:a", "aac", "-b:a", "96k"],
+    "moving.mov": ["-i", "moving.mp4", "-c", "copy"],
+    "hevc.mp4": ["-f", "lavfi", "-i", MOVING, "-f", "lavfi", "-i", SOUND, "-c:v", "libx265", "-pix_fmt", "yuv420p",
+                 "-tag:v", "hvc1", "-x265-params", "keyint=30:scenecut=0:bframes=2:log-level=error", "-c:a", "aac", "-b:a", "96k"],
+    # The sound ends long before the pictures do.
+    "early.mp4": ["-i", "moving.mp4", "-c:v", "copy", "-c:a", "aac", "-af", "atrim=end=2"],
     "large.mp4": ["-f", "lavfi", "-i", "testsrc2=size=1920x1080:rate=30000/1001:duration=1", *X264, "-preset", "medium"],
     "mono.m4a": ["-f", "lavfi", "-i", "anoisesrc=r=48000:c=pink:d=2:seed=5:a=0.4", "-c:a", "aac", "-b:a", "64k"],
     "constant.mp3": ["-f", "lavfi", "-i", SOUND, "-c:a", "libmp3lame", "-b:a", "128k"],
@@ -67,7 +76,10 @@ def commands():
         yield ["frame", name, "--time", "0.7", "--output", "out.png"]
     for name in [*MOVIES, "mono.m4a", "constant.mp3", "variable.mp3", "low.mp3", "short.mp4", "text.mp4"]:
         yield ["decode", name, "--output", "out.wav"]
-    for name in [*MOVIES, "large.mp4", "mono.m4a", "short.mp4"]:
+    for name in ["moving.mp4", "moving.mov", "hevc.mp4", "early.mp4"]:
+        yield ["cut", name, "--start", "3.21", "--duration", "1.5", "--output", "out.mp4"]
+        yield ["cut", name, "--start", "3.21", "--duration", "1.5", "--lead-in", "show", "--output", "out.mp4"]
+    for name in [*MOVIES, "hevc.mp4", "early.mp4", "large.mp4", "mono.m4a", "short.mp4"]:
         yield ["remux", name, "--output", "out.mp4"]
         yield ["cut", name, "--start", "0.4", "--duration", "1.3", "--output", "out.mp4"]
         yield ["extract", name, "--output", "out.m4a"]

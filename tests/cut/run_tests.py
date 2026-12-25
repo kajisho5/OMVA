@@ -63,13 +63,16 @@ def main():
     out1 = os.path.join(TD, "out-3.2-7.0.mp4")
     if os.path.exists(out1):
         os.remove(out1)
-    r = run([CUT, src, "--output", out1, "--start", "3.2", "--end", "7.0"])
+    # 3.21 lies within the picture that appears at 3.2.
+    r = run([CUT, src, "--output", out1, "--start", "3.21", "--end", "7.0"])
     check("t1 exit 0", r.returncode == 0, r.stderr[:200])
     rep = json.loads(r.stdout)
     cut = rep["cut"]
     print("   cut report:", json.dumps(cut))
-    check("t1 actual_start == 3.0 (keyframe snap)", abs(cut["actual_start"] - 3.0) < 1e-6,
+    check("t1 actual_start == 3.2 (the picture on the screen)", abs(cut["actual_start"] - 3.2) < 1e-6,
           f"actual={cut['actual_start']}")
+    check("t1 hidden_before states what stays in the file", 0.2 <= cut["hidden_before"] < 0.25,
+          f"{cut['hidden_before']}")
     check("t1 actual_end ~= 7.0", abs(cut["actual_end"] - 7.0) < 0.04,
           f"actual={cut['actual_end']}")
     check("t1 verified true", rep["verified"] is True)
@@ -80,23 +83,36 @@ def main():
     f_out = ffprobe_json(out1)
     v = p_out["streams"][0]
     a = p_out["streams"][1]
-    check("t1 probe video duration ~= 4.0", abs(v["duration"] - 4.0) <= 0.05, str(v["duration"]))
-    check("t1 probe audio duration ~= 4.0", abs(a["duration"] - 4.0) <= 0.05, str(a["duration"]))
-    check("t1 ffprobe format duration ~= 4.0",
-          abs(float(f_out["format"]["duration"]) - 4.0) <= 0.05, f_out["format"]["duration"])
+    check("t1 probe video duration ~= 3.8", abs(v["duration"] - 3.8) <= 0.05, str(v["duration"]))
+    check("t1 probe audio duration ~= 3.8", abs(a["duration"] - 3.8) <= 0.05, str(a["duration"]))
+    check("t1 ffprobe format duration ~= 3.8",
+          abs(float(f_out["format"]["duration"]) - 3.8) <= 0.05, f_out["format"]["duration"])
     vpk = packet_count(out1, "v:0")
     apk = packet_count(out1, "a:0")
+    # The pictures from the key frame at 3.0 on, and the sound that belongs to them.
     check("t1 video packets == 120", len(vpk) == 120, str(len(vpk)))
-    # audio: frames overlapping [3.0,7.0): first frame ends after 3.0, last starts before 7.0
     check("t1 audio packets in 171..174", 171 <= len(apk) <= 174, str(len(apk)))
 
-    # framemd5: output video hashes == input hashes for pts in [3.0, 7.0)
+    # framemd5: output video hashes == input hashes for pts in [3.2, 7.0)
     in_hash = framemd5_hashes(src, "0:v")
     out_hash = framemd5_hashes(out1, "0:v")
-    in_range = [h for pts, h in in_hash if 90 <= pts < 210]  # decoded tb is 1/30
+    in_range = [h for pts, h in in_hash if 96 <= pts < 210]  # decoded tb is 1/30
     check("t1 framemd5 video content matches input range",
           [h for _, h in out_hash] == in_range,
           f"out={len(out_hash)} in_range={len(in_range)}")
+
+    # The same with the lead-in on the screen: everything from the key frame on.
+    out1s = os.path.join(TD, "out-3.2-7.0-show.mp4")
+    r = run([CUT, src, "--output", out1s, "--overwrite", "--start", "3.21", "--end", "7.0", "--lead-in", "show"])
+    check("t1 --lead-in show exit 0", r.returncode == 0, r.stderr[:200])
+    if r.returncode == 0:
+        shown = json.loads(r.stdout)["cut"]
+        check("t1 --lead-in show: actual_start == 3.0", abs(shown["actual_start"] - 3.0) < 1e-6, str(shown))
+        check("t1 --lead-in show: every picture from there on",
+              [h for _, h in framemd5_hashes(out1s, "0:v")] == [h for pts, h in in_hash if 90 <= pts < 210])
+        with open(out1, "rb") as hidden, open(out1s, "rb") as visible:
+            sizes = [len(f.read()) for f in (hidden, visible)]
+        check("t1 both hold the same media", abs(sizes[0] - sizes[1]) < 100, str(sizes))
 
     # ---------- Test 2: ffmpeg -c copy comparison ----------
     ff_out = os.path.join(TD, "ffmpeg-3.2-7.0.mp4")
@@ -106,8 +122,9 @@ def main():
          "-t", "3.8", "-c", "copy", ff_out])
     pf = probe_json(ff_out)
     if pf:
-        check("t2 ffmpeg-out video duration ~= ours (+/-0.1)",
-              abs(pf["streams"][0]["duration"] - v["duration"]) <= 0.1,
+        # ffmpeg copies up to five pictures behind the end.
+        check("t2 ffmpeg-out video duration ~= ours (up to 0.17 more)",
+              -0.01 <= pf["streams"][0]["duration"] - v["duration"] <= 0.17,
               f"ffmpeg={pf['streams'][0]['duration']} ours={v['duration']}")
         ff_vpk = packet_count(ff_out, "v:0")
         check("t2 ffmpeg video packets 120..123 (ffmpeg copy keeps boundary packets)",
@@ -133,7 +150,7 @@ def main():
     check("t4 dual exit 0", r.returncode == 0, r.stderr[:200])
     p4 = probe_json(out4)
     check("t4 dual streams == 3", len(p4["streams"]) == 3, str(len(p4["streams"])))
-    check("t4 dual actual_start == 2.0", abs(rep4["cut"]["actual_start"] - 2.0) < 1e-6,
+    check("t4 dual actual_start == 2.5", abs(rep4["cut"]["actual_start"] - 2.5) < 1e-6,
           str(rep4["cut"]["actual_start"]))
     a2 = packet_count(out4, "a:1")
     check("t4 second audio track has packets", len(a2) > 100, str(len(a2)))
@@ -147,8 +164,9 @@ def main():
     check("t5 exit 0", r.returncode == 0, r.stderr[:200])
     if r.returncode == 0:
         rep5 = json.loads(r.stdout)
-        check("t5 actual_start == 0.0 (only keyframe <= 1.0)",
-              abs(rep5["cut"]["actual_start"] - 0.0) < 1e-6, str(rep5["cut"]["actual_start"]))
+        check("t5 actual_start == 1.0, keyframe_before == 0.0",
+              abs(rep5["cut"]["actual_start"] - 1.0) < 1e-6 and rep5["cut"]["keyframe_before"] == 0.0,
+              str(rep5["cut"]))
 
     # ---------- Test 6: existing dual-audio fixture in tests/remux ----------
     out6 = os.path.join(TD, "out-remux-dual.mp4")
@@ -212,6 +230,8 @@ def main():
     check("e7 both --end and --duration -> exit 2", r.returncode == 2, str(r.returncode))
     r = run([CUT, src, "--output", os.path.join(TD, "x.mp4")])
     check("e8 missing --start -> exit 2", r.returncode == 2, str(r.returncode))
+    r = run([CUT, src, "--output", os.path.join(TD, "x.mp4"), "--start", "1", "--lead-in", "drop"])
+    check("e9 unknown --lead-in -> exit 2", r.returncode == 2, str(r.returncode))
 
     # ---------- formats ----------
     for fmt in ("xml", "csv"):
@@ -221,7 +241,7 @@ def main():
         r = run([CUT, "--format", fmt, src, "--output", outf,
                  "--start", "3.2", "--end", "7.0"])
         check(f"fmt {fmt} exit 0 and mentions actual_start",
-              r.returncode == 0 and "actual_start" in r.stdout and "3.000000" in r.stdout,
+              r.returncode == 0 and "actual_start" in r.stdout and "hidden_before" in r.stdout and "3.000000" in r.stdout,
               r.stdout[:120].replace("\n", " "))
 
     # ---------- faststart off ----------
