@@ -29,6 +29,15 @@ const UNDERLINE: (f64, f64) = (0.1, 0.15);
 /// How far a straight piece may be away from the curve that it replaces, in samples.
 const FLATNESS: f64 = 1.0 / 32.0;
 
+/// A small damaged font can demand any amount of work. So there are limits: for the
+/// straight pieces of an outline, and for how far the sides of all shapes of a text go, as
+/// a multiple of the size. A picture full of the most complicated characters that real
+/// fonts have needs about 200,000 times the size. The last limit is one in samples. With
+/// it, the crossings of the sides with the cuts of the raster can be counted in 31 bits.
+const MOST_PIECES: usize = 1 << 16;
+const TEXT_WORK: f64 = 400_000.0;
+const MOST_WORK: f64 = 1.3e8;
+
 /// How the picture is stored, and how it is shown.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct View {
@@ -302,10 +311,32 @@ fn stroke(outline: &[Place], radius: f64, flatness: f64, mut add: impl FnMut(&[P
     }
 }
 
+/// The shapes of a text.
+#[derive(Default)]
+struct Shapes {
+    all: Vec<(Vec<Place>, Group)>,
+    /// How far their sides go across and down, and how many there are.
+    work: f64,
+}
+
+impl Shapes {
+    fn add(&mut self, shape: Vec<Place>, group: Group) {
+        let next = shape.iter().cycle().skip(1);
+        self.work += shape.iter().zip(next).map(|(a, b)| 1.0 + (b.0 - a.0).abs() + (b.1 - a.1).abs()).sum::<f64>();
+        self.all.push((shape, group));
+    }
+}
+
+fn too_much() -> PErr {
+    PErr::new("corrupt_file", "invalid_font", "the font file is damaged: its outlines have more and longer pieces than letters need")
+}
+
 /// A closed outline as straight pieces. `place` states where a point of the font lies.
-fn flatten(contour: &Contour, place: impl Fn(Place) -> Place, flatness: f64) -> Vec<Place> {
+/// `None` if they are more than [`MOST_PIECES`].
+fn flatten(contour: &Contour, place: impl Fn(Place) -> Place, flatness: f64) -> Option<Vec<Place>> {
     let mut from = place(contour.start);
     let mut places = vec![from];
+    let has_room = |places: &Vec<Place>, count: u32| (places.len() + count as usize <= MOST_PIECES).then_some(());
     for piece in &contour.pieces {
         match *piece {
             Piece::Line(to) => {
@@ -318,6 +349,7 @@ fn flatten(contour: &Contour, place: impl Fn(Place) -> Place, flatness: f64) -> 
                 // |from - 2 control + to| / (4 n^2).
                 let bend = plus(plus(from, control, -2.0), to, 1.0);
                 let count = ((bend.0 * bend.0 + bend.1 * bend.1).sqrt() / (4.0 * flatness)).sqrt().ceil().max(1.0) as u32;
+                has_room(&places, count)?;
                 for i in 1..=count {
                     let t = i as f64 / count as f64;
                     let (a, b) = (plus((0.0, 0.0), from, (1.0 - t) * (1.0 - t)), plus((0.0, 0.0), to, t * t));
@@ -325,11 +357,27 @@ fn flatten(contour: &Contour, place: impl Fn(Place) -> Place, flatness: f64) -> 
                 }
                 from = to;
             }
+            Piece::Cubic(first, second, to) => {
+                let (first, second, to) = (place(first), place(second), place(to));
+                // The curve bends at most as much as at one of its ends, and n straight
+                // pieces are at most 3/4 of that away from it, divided by n^2.
+                let bends = [(from, first, second), (first, second, to)].map(|(a, b, c)| plus(plus(a, b, -2.0), c, 1.0));
+                let bend = bends.iter().fold(0.0, |most: f64, bend| most.max(bend.0 * bend.0 + bend.1 * bend.1)).sqrt();
+                let count = (0.75 * bend / flatness).sqrt().ceil().max(1.0) as u32;
+                has_room(&places, count)?;
+                for i in 1..=count {
+                    let t = i as f64 / count as f64;
+                    let s = 1.0 - t;
+                    let near = plus(plus((0.0, 0.0), from, s * s * s), first, 3.0 * s * s * t);
+                    places.push(plus(plus(near, second, 3.0 * s * t * t), to, t * t * t));
+                }
+                from = to;
+            }
         }
     }
     // The end is the start.
     places.pop();
-    places
+    Some(places)
 }
 
 impl<'a> Lettering<'a> {
@@ -415,7 +463,7 @@ impl<'a> Lettering<'a> {
         let lines = self.lines(shown)?.unwrap_or_default();
         let flatness = FLATNESS / self.view.scale();
         let bottom = self.view.shown.1 * (1.0 - MARGIN) - BASELINE * self.size;
-        let mut shapes: Vec<(Vec<Place>, Group)> = Vec::new();
+        let mut shapes = Shapes::default();
         for (number, line) in lines.iter().enumerate() {
             let baseline = bottom - (lines.len() - 1 - number) as f64 * LINE * self.size;
             let mut x = (self.view.shown.0 - width(line) * self.size) / 2.0;
@@ -424,12 +472,13 @@ impl<'a> Lettering<'a> {
                 x += letter.advance * self.size;
             }
         }
+        let mut shapes = shapes.all;
         shapes.iter_mut().flat_map(|shape| &mut shape.0).for_each(|place| *place = self.view.stored(*place));
         Ok(Overlay::new(&shapes, self.view.stored, location))
     }
 
     /// The shapes of a letter in the shown picture.
-    fn shapes(&self, letter: &Letter, (x, baseline): Place, flatness: f64, shapes: &mut Vec<(Vec<Place>, Group)>) -> R<()> {
+    fn shapes(&self, letter: &Letter, (x, baseline): Place, flatness: f64, shapes: &mut Shapes) -> R<()> {
         let is = |style: u8| letter.style & style != 0;
         let border = BORDER * self.size;
         if is(UNDERLINED) {
@@ -439,8 +488,8 @@ impl<'a> Lettering<'a> {
                 let (top, bottom) = (baseline + above - more, baseline + below + more);
                 vec![(left, top), (right, top), (right, bottom), (left, bottom)]
             };
-            shapes.push((around(0.0), Group::Strokes));
-            shapes.push((around(border), Group::Border));
+            shapes.add(around(0.0), Group::Strokes);
+            shapes.add(around(border), Group::Border);
         }
         if is_blank(letter.character) || is_unseen(letter.character) {
             return Ok(());
@@ -450,12 +499,15 @@ impl<'a> Lettering<'a> {
         let place = |(right, up): Place| (x + (right + slant * up) * scale, baseline - up * scale);
         let wider = if is(BOLD) { WIDER * self.size } else { 0.0 };
         for contour in &self.font.outline(letter.glyph)?.0 {
-            let outline = flatten(contour, place, flatness);
+            let outline = flatten(contour, place, flatness).ok_or_else(too_much)?;
             if wider > 0.0 {
-                stroke(&outline, wider, flatness, |shape| shapes.push((shape.to_vec(), Group::Strokes)));
+                stroke(&outline, wider, flatness, |shape| shapes.add(shape.to_vec(), Group::Strokes));
             }
-            stroke(&outline, border + wider, flatness, |shape| shapes.push((shape.to_vec(), Group::Border)));
-            shapes.push((outline, Group::Glyphs));
+            stroke(&outline, border + wider, flatness, |shape| shapes.add(shape.to_vec(), Group::Border));
+            shapes.add(outline, Group::Glyphs);
+            if shapes.work * self.view.scale() > (TEXT_WORK * self.size).min(MOST_WORK) {
+                return Err(too_much());
+            }
         }
         Ok(())
     }
@@ -590,7 +642,7 @@ fn blend(line: &mut [u8], letters: &[u16], all: &[u16], colors: (u16, u16)) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_files::{font, Random};
+    use crate::test_files::{cff_font, cff_program, font, font_file, Random, TestCff};
 
     const VIEW: View = View { stored: (640, 360), shown: (640.0, 360.0), is_turned: false, is_mirrored: (false, false) };
 
@@ -710,7 +762,7 @@ mod tests {
                 let mut place = || (size * random.value(), size * random.value());
                 let (from, control, to) = (place(), place(), place());
                 let contour = Contour { start: from, pieces: vec![Piece::Curve(control, to), Piece::Line(from)] };
-                let places = flatten(&contour, |place| place, FLATNESS);
+                let places = flatten(&contour, |place| place, FLATNESS).unwrap();
                 assert_eq!((places[0], places[places.len() - 1]), (from, to));
                 let count = places.len() - 1;
                 let on_curve = |t: f64| {
@@ -735,6 +787,71 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_curve_with_two_control_points_does_too() {
+        let mut random = Random(7);
+        for size in [1.0, 20.0, 400.0] {
+            for _ in 0..50 {
+                let mut place = || (size * random.value(), size * random.value());
+                let (from, control, other, to) = (place(), place(), place(), place());
+                let flat = |piece: Piece| flatten(&Contour { start: from, pieces: vec![piece, Piece::Line(from)] }, |place| place, FLATNESS).unwrap();
+                let places = flat(Piece::Cubic(control, other, to));
+                assert_eq!((places[0], places[places.len() - 1]), (from, to));
+                let count = places.len() - 1;
+                for i in 0..count {
+                    for part in [0.25, 0.5, 0.75] {
+                        // De Casteljau's way to a place on the curve.
+                        let t = (i as f64 + part) / count as f64;
+                        let between = |a: Place, b: Place| plus(a, plus(b, a, -1.0), t);
+                        let middle = between(control, other);
+                        let on_curve = between(between(between(from, control), middle), between(middle, between(other, to)));
+                        let on_piece = plus(places[i], plus(places[i + 1], places[i], -1.0), part);
+                        assert!((on_curve.0 - on_piece.0).hypot(on_curve.1 - on_piece.1) <= FLATNESS * 1.000001, "{count} pieces");
+                    }
+                }
+                // The next piece begins where the one before ends.
+                for next in [Piece::Cubic(other, control, from), Piece::Curve(control, from)] {
+                    let both = flatten(&Contour { start: from, pieces: vec![Piece::Cubic(control, other, to), next] }, |place| place, FLATNESS).unwrap();
+                    let alone = flatten(&Contour { start: to, pieces: vec![next, Piece::Line(to)] }, |place| place, FLATNESS).unwrap();
+                    assert_eq!(both, [&places[..count], &alone[..alone.len() - 1]].concat());
+                }
+                // A parabola, written with two control points, gets the same pieces.
+                let toward = |end: Place| plus(end, plus(control, end, -1.0), 2.0 / 3.0);
+                let (one, two) = (flat(Piece::Curve(control, to)), flat(Piece::Cubic(toward(from), toward(to), to)));
+                assert_eq!(one.len(), two.len());
+                for (a, b) in one.iter().zip(&two) {
+                    assert!((a.0 - b.0).abs() + (a.1 - b.1).abs() < 1e-9 * size);
+                }
+            }
+        }
+    }
+
+    /// A few bytes can stand for any number of long curves.
+    #[test]
+    fn a_letter_can_only_take_so_much_work() {
+        let curves = "20000 0 -20000 20000 20000 0 rrcurveto -20000 0 20000 -20000 -20000 0 rrcurveto ".repeat(80);
+        let draw = |calls: usize| {
+            let mut glyphs = vec![cff_program("endchar"); 6];
+            glyphs[2] = cff_program(&format!("0 hmoveto {} endchar", "-107 callsubr ".repeat(calls)));
+            let parts = vec![vec![cff_program(&format!("{curves} return"))]];
+            let mut tables = cff_font();
+            tables.iter_mut().find(|table| &table.0 == b"CFF ").unwrap().1 = TestCff { glyphs, parts, ..TestCff::default() }.table();
+            let font = Font::read(font_file(&tables, 0), 1).unwrap();
+            Lettering::new(&font, VIEW).draw(&Shown { text: "L".into(), styles: vec![] }, 0).err().map_or(String::new(), |e| e.code)
+        };
+        assert_eq!([0, 200, 390].map(draw), ["", "invalid_font", "invalid_font"]);
+
+        // All letters count together, and the picture limits them as well.
+        let font = test_font();
+        let huge = View { stored: (65536, 65536), shown: (65536.0, 65536.0), ..VIEW };
+        for (view, most) in [(VIEW, TEXT_WORK * 19.8), (huge, MOST_WORK)] {
+            let letter = Letter { character: 'L', style: 0, glyph: 2, advance: 1.0 };
+            let add = |before: f64| Lettering::new(&font, view).shapes(&letter, (0.0, 0.0), 1.0, &mut Shapes { all: Vec::new(), work: before });
+            assert_eq!(add(most).unwrap_err().code, "invalid_font");
+            assert!(add(0.9 * most).is_ok());
+        }
+    }
+
     /// Each style changes the shapes of a letter in its own way.
     #[test]
     fn styles_change_the_shapes() {
@@ -744,10 +861,10 @@ mod tests {
         let glyph = font.glyph('字').unwrap().unwrap();
         // Left, top, right and bottom of the shapes of a group.
         let bounds = |style: u8, group: Group| {
-            let mut shapes = Vec::new();
+            let mut shapes = Shapes::default();
             let letter = Letter { character: '字', style, glyph, advance: 1.0 };
             lettering.shapes(&letter, (100.0, 200.0), FLATNESS, &mut shapes).unwrap();
-            let places = shapes.iter().filter(|shape| shape.1 == group).flat_map(|shape| &shape.0);
+            let places = shapes.all.iter().filter(|shape| shape.1 == group).flat_map(|shape| &shape.0);
             let start = [f64::INFINITY, f64::INFINITY, -f64::INFINITY, -f64::INFINITY];
             places.fold(start, |[l, t, r, b], &(x, y)| [l.min(x), t.min(y), r.max(x), b.max(y)])
         };

@@ -470,3 +470,113 @@ pub fn font() -> TestFont {
     let characters = [(' ', 1), ('A', 1), ('L', 2), ('l', 4), ('o', 3)].into_iter().chain(japanese).collect();
     TestFont { glyphs, characters, has_long_places: false, has_long_characters: false }
 }
+
+/// Outlines in the table `CFF `.
+#[derive(Clone, Default)]
+pub struct TestCff {
+    pub glyphs: Vec<Vec<u8>>,
+    /// The subroutines that all parts can call, and those of each part.
+    pub shared: Vec<Vec<u8>>,
+    pub parts: Vec<Vec<Vec<u8>>>,
+    /// To which part each glyph belongs, as the file states it. If this is empty, the font
+    /// is one that does not consist of parts.
+    pub selection: Vec<u8>,
+    /// More entries of the dictionaries of the font and of its parts.
+    pub entries: Vec<u8>,
+    pub part_entries: Vec<u8>,
+}
+
+/// A description of a glyph: numbers and the names of operators. `0x` begins a byte.
+pub fn cff_program(text: &str) -> Vec<u8> {
+    const NAMES: [(&str, u8); 23] = [
+        ("hstem", 1), ("vstem", 3), ("vmoveto", 4), ("rlineto", 5), ("hlineto", 6), ("vlineto", 7), ("rrcurveto", 8), ("callsubr", 10), ("return", 11),
+        ("endchar", 14), ("hstemhm", 18), ("hintmask", 19), ("cntrmask", 20), ("rmoveto", 21), ("hmoveto", 22), ("vstemhm", 23), ("rcurveline", 24),
+        ("rlinecurve", 25), ("vvcurveto", 26), ("hhcurveto", 27), ("callgsubr", 29), ("vhcurveto", 30), ("hvcurveto", 31),
+    ];
+    const SECOND: [(&str, u8); 5] = [("dotsection", 0), ("hflex", 34), ("flex", 35), ("hflex1", 36), ("flex1", 37)];
+    let mut program = Vec::new();
+    for word in text.split_whitespace() {
+        let find = |names: &[(&str, u8)]| names.iter().find(|name| name.0 == word).map(|name| name.1);
+        if let Some(byte) = word.strip_prefix("0x") {
+            program.push(u8::from_str_radix(byte, 16).unwrap());
+        } else if let Some(code) = find(&NAMES) {
+            program.push(code);
+        } else if let Some(code) = find(&SECOND) {
+            program.extend([12, code]);
+        } else {
+            let number: f64 = word.parse().unwrap();
+            match number as i32 {
+                _ if number.fract() != 0.0 => program.extend([&[255][..], &((number * 65536.0) as i32).to_be_bytes()].concat()),
+                small @ -107..=107 => program.push((small + 139) as u8),
+                n @ 108..=1131 => program.extend([(247 + (n - 108) / 256) as u8, ((n - 108) % 256) as u8]),
+                n @ -1131..=-108 => program.extend([(251 + (-n - 108) / 256) as u8, ((-n - 108) % 256) as u8]),
+                n => program.extend([&[28][..], &halves(&[n])].concat()),
+            }
+        }
+    }
+    program
+}
+
+impl TestCff {
+    pub fn table(&self) -> Vec<u8> {
+        let list = |objects: &[Vec<u8>]| -> Vec<u8> {
+            if objects.is_empty() {
+                return halves(&[0]);
+            }
+            let mut place = 1;
+            let mut places = words(&[place]);
+            for object in objects {
+                place += object.len() as u32;
+                places.extend(words(&[place]));
+            }
+            [halves(&[objects.len() as i32]), vec![4], places, objects.concat()].concat()
+        };
+        // Places in dictionaries always take five bytes, so that the first ones do not move.
+        let entry = |numbers: &[usize], operator: &[u8]| -> Vec<u8> {
+            let numbers = numbers.iter().flat_map(|&number| [vec![29], words(&[number as u32])].concat());
+            numbers.chain(operator.iter().copied()).collect()
+        };
+        let has_parts = !self.selection.is_empty();
+        let start = |places: [usize; 5]| {
+            let [glyphs, size, private, selection, parts] = places;
+            let mut font = if has_parts { entry(&[0, 0, 0], &[12, 30]) } else { Vec::new() };
+            font.extend(&self.entries);
+            font.extend(entry(&[glyphs], &[17]));
+            if has_parts {
+                font.extend([entry(&[parts], &[12, 36]), entry(&[selection], &[12, 37])].concat());
+            } else {
+                font.extend(entry(&[size, private], &[18]));
+            }
+            [vec![1, 0, 4, 4], list(&[b"Test".to_vec()]), list(&[font]), list(&[]), list(&self.shared)].concat()
+        };
+        let mut rest = list(&self.glyphs);
+        let first = start([0; 5]).len();
+        let mut private = Vec::new();
+        for own in &self.parts {
+            // The subroutines follow the dictionary that leads to them.
+            let dictionary = entry(&[6], &[19]);
+            private.push([dictionary.len(), first + rest.len()]);
+            rest.extend([dictionary, list(own)].concat());
+        }
+        let selection = first + rest.len();
+        rest.extend(&self.selection);
+        let parts = first + rest.len();
+        let dictionaries: Vec<_> = private.iter().map(|place| [self.part_entries.clone(), entry(place, &[18])].concat()).collect();
+        rest.extend(list(&dictionaries));
+        [start([first, private[0][0], private[0][1], selection, parts]), rest].concat()
+    }
+}
+
+/// The tables of the font of [`font`] with its outlines in `CFF `.
+pub fn cff_font() -> Vec<([u8; 4], Vec<u8>)> {
+    let square = |from: i32| format!("{from} 0 rmoveto {0} vlineto {0} hlineto -{0} vlineto endchar", 900 - from);
+    let l = "100 0 rmoveto 700 vlineto 150 hlineto -550 vlineto 350 hlineto -150 vlineto endchar";
+    // Nearly circles.
+    let o = "100 250 rmoveto 138 112 112 138 138 112 -112 -138 -138 -112 -112 -138 -138 -112 112 138 vhcurveto \
+             100 hmoveto -83 67 -67 83 83 67 67 83 83 -67 67 -83 -83 -67 -67 -83 vhcurveto endchar";
+    let small = "50 0 rmoveto 350 vlineto 75 hlineto -275 vlineto 175 hlineto -75 vlineto endchar";
+    let glyphs = [&square(0), "endchar", l, o, small, &square(100)].map(cff_program).to_vec();
+    let outlines = TestCff { glyphs, parts: vec![Vec::new()], ..TestCff::default() }.table();
+    let others = font().tables().into_iter().filter(|table| !matches!(&table.0, b"glyf" | b"loca"));
+    others.chain([(*b"CFF ", outlines)]).collect()
+}

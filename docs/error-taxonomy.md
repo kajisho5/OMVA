@@ -166,7 +166,7 @@ Categories are limited to the following 7. The establishment of new categories i
 | unsupported_gain_control | The bitstream uses gain control, which the component does not decode | gain_control_present in AAC | Not possible | decode / share / convert / analyze (within sections) | decode specification |
 | unsupported_extension | The bitstream contains an extension without which the decoded sound would be incomplete | SBR data (HE-AAC) in a fill element of AAC | Not possible | decode / share / convert / analyze (within sections) | decode specification |
 | unsupported_text_encoding | A text file is in an encoding that the component does not read | A subtitle file that is neither UTF-8 nor UTF-16 with a byte order mark. The file does not state its encoding, and a wrong guess would change its text | Not possible | convert / share | convert specification |
-| unsupported_font | A font file is of a kind that the component does not draw with | Outlines in `CFF ` or `CFF2`, bitmaps only, a variable font, or a file that is no font | Possible (another font) | convert | convert specification |
+| unsupported_font | A font file is of a kind that the component does not draw with | Outlines in `CFF2` or of a rare kind in `CFF `, bitmaps only, a variable font, or a file that is no font | Possible (another font) | convert | convert specification |
 | unsupported_script | A text has characters that cannot be drawn one after the other | Scripts whose letters change their form or order, run from right to left or carry marks. The message states the line | Not possible | convert | convert specification |
 
 ### 4.4 corrupt_file
@@ -309,6 +309,7 @@ Main migration work for each specification:
 
 ## Change History
 
+- 0.11-draft correction (2026-12-26): `unsupported_font` no longer applies to fonts with outlines in `CFF `, except for rare kinds of them (convert specification 0.5). No code, category or exit code changed
 - 0.11-draft (2026-12-26): Registered three codes for the component share, which divides a job among several agents (share specification 0.1): `invalid_job` (corrupt_file), `unknown_claim` and `job_not_finished` (invalid_argument). Added share to "Used by components" of the codes it uses. `unsupported_output` and `range_out_of_bounds` state the additional conditions of share
 - 0.10-draft (2026-12-25): Registered five codes for the subtitles that convert draws into pictures (convert specification 0.4): `unsupported_font` and `unsupported_script` (unsupported_format), `invalid_font` (corrupt_file), `missing_characters` and `text_too_long` (invalid_argument)
 - 0.9-draft (2026-12-25): Registered two codes for the subtitle files that convert reads: `unsupported_text_encoding` (unsupported_format) and `invalid_subtitles` (corrupt_file). Added convert (convert specification 0.1) to "Used by components" of the codes it uses. `invalid_request` is also returned by convert, for a bit rate that the encoder cannot write
