@@ -3,7 +3,7 @@
 | Item | Content |
 |---|---|
 | Document name | OMVA Contracts and Proofs |
-| Version | 0.12-draft (2026-12-25) |
+| Version | 0.13-draft (2026-12-25) |
 | Status | Draft |
 | Scope | What functions of OMVA guarantee to each other, what of it is proven, and what is not |
 
@@ -47,6 +47,7 @@ A proof of the executable itself is not possible in Rust. Two other checks take 
 | `BitWriter::put` in `src/bits.rs` | The bits of the value follow those written before, in their order. At most 7 bits are held back | All values and widths up to 32 bits, all bits that are held back |
 | `moved` in `src/limiter.rs` | The 16 sums of a window that moves on are those of exact arithmetic, although the differences in between wrap around. They stay below 2⁶³ | All sums and values for which the results are less than 2⁶⁴; the bound for sample rates up to 768 kHz |
 | `add`, `value_of` and `sample_of` in `src/scale.rs` | The sums of the scaler are those of exact arithmetic, although the additions do not look for an overflow, and the values between and behind the two passes fit their types | Weights whose magnitudes have a sum of at most twice the sum of the weights, in any number and order. The proof is by induction: one more product keeps the bound |
+| `mix` in `src/lettering.rs` | A sample into which a letter is drawn is the one that §6.8 of the convert specification defines, although no step looks for an overflow of its 16 bits | All samples and colours, all covers of which the one of the letters is not above that of the border, and that not above 256 |
 | `Header::read` in `src/mpeg_audio.rs` | A header that is accepted has a sample rate of the standard, 8 to 448 kbit/s, and a frame of 4 to 2881 bytes | All 2³² headers |
 | `quantized` in `src/sound.rs` | A sample becomes the nearest step of 16 bits. Louder ones become ±32767, NaN becomes 0 | All 2³² samples |
 | `largest_silent` in `src/measure/silence.rs` | A sample is not larger than this integer exactly if its amplitude is not larger than the threshold, as §2.2 of the silence specification compares them | All samples of 8, 16, 24 and 32 bits, all thresholds |
@@ -75,6 +76,8 @@ Everything else is only tested. Much depends on these parts:
 | Values of the true peak that are not calculated (`TruePeak` in `src/measure/loudness.rs`) | Sums of 32 products of real numbers are too hard for the prover. The bound is derived in the loudness specification (§2.2.1). Tests show that samples can reach it, but not exceed it, and compare the result with the formula, to the last bit |
 | That a limited sound has no peak above the ceiling (`src/limiter.rs`) | The envelope is a mean of minima over windows of any length, and the interpolation a sum of real numbers. Tests compare the envelope with its definition, and measure the true peak of noise, tones and single samples. convert measures every result, and what the limiter did |
 | That the weights of the scaler keep to the bound of the proof, and that the fast sums are those that the specification defines (`src/scale.rs`) | The weights come from sines and cosines. `Axis::new` adds up the magnitudes of each set of weights and refuses the work if one is above the bound. A test compares the fast form with the plain one for 400 random pairs of sizes, with random samples and with the darkest and brightest ones alone |
+| How much of a sample a letter covers (`src/raster.rs`), and that a cover keeps to the bound of the proof | Outlines of any length, and places that are real numbers. Tests compare the cover with the plain form and with the winding number of single points. The cover of letters is a part of that of the border because the same crossings are counted for both |
+| Fonts (`src/font.rs`) | Tables of any size that refer to each other. Every access looks for the end of its table. Tests read fonts that are built table by table, and thousands of damaged ones |
 | Silent segments (`Runs` and `Gaps` in `src/measure/silence.rs`), blocks and windows of loudness (`Energy` in `src/measure/loudness.rs`) | Sounds of any length. Each run finds the segments in two ways that have nothing in common, and compares them. Tests compare all of them with the definitions |
 | Movie model, the rest of the decoders, chunks of WAV | Too large for one proof, and not yet divided into functions that can be proven one by one. Tests use known signals, files of other programs and damaged files |
 | Sound that several threads decode (`in_order` in `src/parallel.rs`, `decode_with` in `src/sound.rs`) | Kani does not support threads. The results are handed on by one thread, in the order of the work. Tests compare one thread with several, for different divisions of files with pauses, missing data and damage |
@@ -109,6 +112,7 @@ This works on Linux and macOS. The automated tests do the same on Linux for ever
 
 ## 7. Change History
 
+- 0.13-draft (2026-12-25): The mixture of letters and pictures is in §3.1, the cover of the letters and the fonts in §3.2
 - 0.12-draft (2026-12-25): The sums of the scaler are in §3.1, its weights in §3.2
 - 0.11-draft (2026-12-25): The sums of the limiter are in §3.1, its result in §3.2
 - 0.10-draft (2026-12-25): The writing of bits is in §3.1, the AAC encoder in §3.2

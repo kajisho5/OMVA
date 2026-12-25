@@ -1,10 +1,12 @@
 //! The part of convert that encodes pictures again, in another size or with
 //! another quality. Specification: docs/convert-spec.md, §5.
 
+use super::drawn::{Contrasts, Drawing, Shot, Texts};
 use super::{read_back, Data, Made, Making};
 use omva::digest::Digest;
 use omva::h264::encode::{digest, Encoder, Planes, Request, Settings};
 use omva::h264::{Config, DecodedFrame, Stated};
+use omva::lettering::View;
 use omva::math::log10;
 use omva::movie::Movie;
 use omva::mux::compose::{self, Area, NewTrack, Place, Resize};
@@ -12,6 +14,7 @@ use omva::mux::{Section, Value};
 use omva::presented::Pictures;
 use omva::scale::Scaler;
 use omva::{unsupported, PErr, R};
+use std::collections::BTreeMap;
 
 /// The quantisation parameter if none is requested.
 const QP: u8 = 22;
@@ -58,6 +61,12 @@ pub struct Change<'a> {
     from: (u32, u32),
     to: (u32, u32),
     pub resize: Option<Resize>,
+    /// The timescale of the new track, which has so many units for each old one.
+    timescale: u32,
+    finer: u32,
+    /// The pictures as they are encoded, and the texts that they get.
+    shots: Vec<Shot>,
+    pub drawing: Option<Drawing<'a>>,
     /// `None` if the pictures are copied.
     encoder: Option<(u8, Settings)>,
 }
@@ -135,6 +144,8 @@ struct Placed {
     /// How much wider than high the matrices make it, before it is turned.
     wider: f64,
     is_turned: bool,
+    /// Whether the columns and the lines of the pictures run in the other direction.
+    is_mirrored: (bool, bool),
     /// Whether it is turned by right angles or mirrored, and no more than that.
     is_straight: bool,
 }
@@ -142,7 +153,7 @@ struct Placed {
 impl Placed {
     /// A matrix that leaves nothing of the track counts as none.
     fn of(movie: &Movie, track: usize) -> Placed {
-        let nothing = Placed { size: None, wider: 1.0, is_turned: false, is_straight: true };
+        let nothing = Placed { size: None, wider: 1.0, is_turned: false, is_mirrored: (false, false), is_straight: true };
         let Some((matrix, width, height)) = movie.display(track) else { return nothing };
         let size = (width > 0.0 && height > 0.0).then_some((width, height));
         let ([a, b, _, c, d, ..], (wide, high)) = (matrix, compose::scales(&matrix));
@@ -150,12 +161,14 @@ impl Placed {
             return Placed { size, ..nothing };
         }
         let is_turned = a == 0.0 && d == 0.0;
-        Placed { size, wider: wide / high, is_turned, is_straight: is_turned || b == 0.0 && c == 0.0 }
+        let is_mirrored = if is_turned { (b < 0.0, c < 0.0) } else { (a < 0.0, d < 0.0) };
+        Placed { size, wider: wide / high, is_turned, is_mirrored, is_straight: is_turned || b == 0.0 && c == 0.0 }
     }
 }
 
 impl<'a> Change<'a> {
-    pub fn new(movie: &'a Movie, wanted: Wanted) -> R<Change<'a>> {
+    /// `texts` are to be drawn into the pictures.
+    pub fn new(movie: &'a Movie, wanted: Wanted, texts: Option<&'a Texts>) -> R<Change<'a>> {
         let track = movie.tracks.iter().position(|track| track.kind == "video");
         let track = track.ok_or_else(|| unsupported("no_video_track", "the file has no pictures that could be changed"))?;
         let pictures = Pictures::new(movie, track)?;
@@ -164,7 +177,8 @@ impl<'a> Change<'a> {
         let placed = Placed::of(movie, track);
         let is_turned = placed.is_turned;
         let (mut to, mut resize) = (from, None);
-        if let Some(size) = wanted.size {
+        let mut shape = 1.0;
+        if wanted.size.is_some() || texts.is_some() {
             let mut samples = None;
             for &entry in &pictures.entries {
                 let stated = movie.describe(track, entry)?.pixel;
@@ -179,7 +193,7 @@ impl<'a> Change<'a> {
             let by_stream = sample_aspect.map(|(width, height)| (width as u32, height as u32));
             let samples = samples.flatten().or(by_stream);
             let (across, down) = samples.unwrap_or((1, 1));
-            let mut shape = (width as f64 * across as f64) / (height as f64 * down as f64);
+            shape = (width as f64 * across as f64) / (height as f64 * down as f64);
             let own = (width as f64 * across as f64 / down as f64, height as f64);
             let (wide, high) = placed.size.unwrap_or(own);
             let by_header = (wide * placed.wider, high);
@@ -199,14 +213,34 @@ impl<'a> Change<'a> {
                 );
                 return Err(unsupported("unsupported_format", &message));
             }
-            let shown = choose_size(size, if is_turned { 1.0 / shape } else { shape })?;
-            to = if is_turned { (shown.1, shown.0) } else { shown };
-            if to != from || across != down {
-                resize = Some(Resize { track, from: by_header, to, is_turned });
-                sample_aspect = Some((1, 1));
+            if let Some(size) = wanted.size {
+                let shown = choose_size(size, if is_turned { 1.0 / shape } else { shape })?;
+                to = if is_turned { (shown.1, shown.0) } else { shown };
+                if to != from || across != down {
+                    resize = Some(Resize { track, from: by_header, to, is_turned });
+                    sample_aspect = Some((1, 1));
+                }
             }
         }
-        let is_changed = resize.is_some() || wanted.qp.is_some();
+        // A text can begin and end within a picture, to the millisecond.
+        let finer = if texts.is_some() { 1000u32.div_ceil(pictures.timescale()) } else { 1 };
+        let timescale = pictures.timescale() * finer;
+        let mut shots = Vec::with_capacity(pictures.durations().count());
+        for (duration, (start, end)) in pictures.durations().zip(pictures.times()) {
+            let duration = duration.checked_mul(finer);
+            let duration = duration.ok_or_else(|| unsupported("unsupported_format", "a picture lasts too long to be divided for a text"))?;
+            shots.push(Shot { start, end, duration, is_last: true });
+        }
+        let mut drawing = None;
+        if let Some(texts) = texts {
+            // Where only the samples are not square, the lines count.
+            let (wide, high) = if wanted.size.is_some() { (to.0 as f64, to.1 as f64) } else { (to.1 as f64 * shape, to.1 as f64) };
+            let shown = if is_turned { (high, wide) } else { (wide, high) };
+            let view = View { stored: to, shown, is_turned, is_mirrored: placed.is_mirrored };
+            let (made, divided) = Drawing::new(texts, view, shots, timescale)?;
+            (drawing, shots) = (Some(made), divided);
+        }
+        let is_changed = resize.is_some() || wanted.qp.is_some() || texts.is_some();
         let encoder = match is_changed {
             false => None,
             true => {
@@ -214,8 +248,8 @@ impl<'a> Change<'a> {
                 if is_open && is_guessed_709(from) != is_guessed_709(to) {
                     color.matrix_coefficients = Some(if is_guessed_709(from) { 1 } else { 6 });
                 }
-                let durations: Vec<u32> = pictures.durations().collect();
-                let (rate, is_rate_constant) = rate(&durations, pictures.timescale());
+                let durations: Vec<u32> = shots.iter().map(|shot| shot.duration).collect();
+                let (rate, is_rate_constant) = rate(&durations, timescale);
                 let qp = wanted.qp.unwrap_or(QP);
                 // Key frames are due by the time, not by the number of pictures.
                 let key_interval = u32::MAX;
@@ -224,7 +258,7 @@ impl<'a> Change<'a> {
                 Some((qp, Settings::new(request)?))
             }
         };
-        Ok(Change { movie, track, pictures, is_turned, from, to, resize, encoder })
+        Ok(Change { movie, track, pictures, is_turned, from, to, resize, finer, timescale, shots, drawing, encoder })
     }
 
     pub fn is_copied(&self) -> bool {
@@ -233,7 +267,7 @@ impl<'a> Change<'a> {
 
     /// Encode the pictures. Nothing if they are copied.
     pub fn encode(&self, data: &mut Data) -> R<Option<Encoded>> {
-        let Some((_, settings)) = &self.encoder else { return Ok(None) };
+        let Some((qp, settings)) = &self.encoder else { return Ok(None) };
         let color = &self.pictures.stated.color;
         let scaler = (self.to != self.from).then(|| Scaler::new(self.from, self.to, color)).transpose()?;
         let scaled = |frame: DecodedFrame| {
@@ -245,26 +279,42 @@ impl<'a> Change<'a> {
         };
         let mut encoder = Encoder::new(settings, 0)?;
         let (made, config) = (Made::default(), settings.config());
-        let mut encoded = Encoded { made, config, key_frames: 0, digest: String::new(), errors: 0, greatest: 0 };
+        let mut encoded = Encoded { made, config, key_frames: 0, digest: String::new(), errors: 0, greatest: 0, contrasts: BTreeMap::new() };
         let (mut made, mut digests) = (Making::new(), Digest::new());
-        let mut durations = self.pictures.durations();
-        let (mut since_key, second) = (0, self.pictures.timescale() as u64);
-        self.pictures.each(scaled, |planes| {
-            if since_key >= KEY_SECONDS * second {
-                encoder.restart();
+        let mut pen = self.drawing.as_ref().map(|drawing| drawing.pen(self.to.0, *color));
+        let mut shots = self.shots.iter().enumerate();
+        let (mut since_key, second) = (0, self.timescale as u64);
+        self.pictures.each(scaled, |mut planes| {
+            // More than one shot only if a text appears or disappears in between.
+            for (number, shot) in shots.by_ref() {
+                let clean = (!shot.is_last).then(|| planes.clone());
+                if let Some(pen) = &mut pen {
+                    pen.draw(number, &mut planes)?;
+                }
+                if since_key >= KEY_SECONDS * second {
+                    encoder.restart();
+                }
+                let picture = encoder.encode(Planes(planes.each_ref().map(Vec::as_slice)))?;
+                if let Some(pen) = &mut pen {
+                    pen.judge(number, &picture.luma, *qp)?;
+                }
+                if picture.is_key {
+                    since_key = 0;
+                    encoded.key_frames += 1;
+                }
+                since_key += shot.duration as u64;
+                digests.update(picture.digest.as_bytes());
+                encoded.errors += picture.squared_error;
+                encoded.greatest = encoded.greatest.max(picture.squared_error);
+                data.add(&mut made, &picture.data, shot.duration, picture.is_key)?;
+                match clean {
+                    Some(clean) => planes = clean,
+                    None => break,
+                }
             }
-            let picture = encoder.encode(Planes(planes.each_ref().map(Vec::as_slice)))?;
-            if picture.is_key {
-                since_key = 0;
-                encoded.key_frames += 1;
-            }
-            let duration = durations.next().unwrap_or(0);
-            since_key += duration as u64;
-            digests.update(picture.digest.as_bytes());
-            encoded.errors += picture.squared_error;
-            encoded.greatest = encoded.greatest.max(picture.squared_error);
-            data.add(&mut made, &picture.data, duration, picture.is_key)
+            Ok(())
         })?;
+        encoded.contrasts = pen.map(|pen| pen.contrasts).unwrap_or_default();
         encoded.made = made.finish();
         encoded.digest = digests.finish();
         Ok(Some(encoded))
@@ -274,12 +324,15 @@ impl<'a> Change<'a> {
     pub fn new_track(&self, encoded: &Encoded) -> R<(NewTrack, Vec<String>)> {
         let entries = &self.pictures.entries;
         let (entry, left_out) = compose::avc_entry(self.movie, self.track, entries, &encoded.config, self.to, self.resize.is_some())?;
+        // -1 stands for a pause.
+        let finer = |time: i64| if time < 0 { time } else { time.saturating_mul(self.finer as i64) };
+        let edits = self.pictures.edits.iter().map(|&(length, time)| (length, finer(time))).collect();
         let track = NewTrack {
             place: Place::Of(self.track),
             entry,
-            timescale: self.pictures.timescale(),
+            timescale: self.timescale,
             samples: encoded.made.samples.clone(),
-            edits: self.pictures.edits.clone(),
+            edits,
             groups: Vec::new(),
         };
         Ok((track, left_out))
@@ -294,17 +347,31 @@ impl<'a> Change<'a> {
         // end a unit later.
         let unit = 1.001 / self.movie.timescale as f64;
         let is_same = |(a, b): &((f64, f64), (f64, f64))| (a.0 - b.0).abs() <= unit && (a.1 - b.1).abs() <= 2.0 * unit;
-        let same = self.pictures.times().zip(again.times()).take_while(is_same).count();
-        let all = [self.pictures.times().count(), again.times().count(), count];
+        let same = self.shots.iter().map(|shot| (shot.start, shot.end)).zip(again.times()).take_while(is_same).count();
+        let all = [self.shots.len(), again.times().count(), count];
         check("pictures.times", format!("{0} of {0}", count), format!("{same} of {}", all.into_iter().max().unwrap_or(0)));
 
         let mut digests = Digest::new();
-        let digest_of = |frame: DecodedFrame| Ok(digest(Planes(frame.planes.each_ref().map(|plane| plane.data.as_slice()))));
-        again.each(digest_of, |digest| {
+        let read = |frame: DecodedFrame| {
+            let digest = digest(Planes(frame.planes.each_ref().map(|plane| plane.data.as_slice())));
+            let [luma, ..] = frame.planes;
+            Ok((digest, self.drawing.is_some().then_some(luma.data)))
+        };
+        let mut drawing = self.drawing.as_ref().map(|drawing| (drawing, drawing.pen(self.to.0, self.pictures.stated.color)));
+        let (mut number, mut seen) = (0, BTreeMap::new());
+        again.each(read, |(digest, luma)| {
             digests.update(digest.as_bytes());
+            if let Some(((drawing, pen), luma)) = drawing.as_mut().zip(luma) {
+                seen.extend(drawing.look(pen, number, &luma)?.map(|contrast| (number, contrast)));
+            }
+            number += 1;
             Ok(())
         })?;
         check("pictures.decoded", encoded.digest.clone(), digests.finish());
+        if let Some(drawing) = &self.drawing {
+            let (all, visible) = drawing.count_visible(&encoded.contrasts, &seen);
+            check("drawn_subtitles.visible", all.to_string(), visible.to_string());
+        }
 
         check("pictures.payload_digest", encoded.made.digest.clone(), read_back(composed, self.track)?);
 
@@ -339,7 +406,7 @@ impl<'a> Change<'a> {
         let size = |samples: &omva::movie::Samples| samples.bytes(0..samples.count());
         let number = |value: fn(&Encoded) -> u64| encoded.map_or(Value::Nothing, |encoded| Value::from(value(encoded)));
         let bits = |encoded: &Encoded| {
-            let seconds = encoded.made.samples.length() as f64 / self.pictures.timescale() as f64;
+            let seconds = encoded.made.samples.length() as f64 / self.timescale as f64;
             let bits = size(&encoded.made.samples) as f64 * 8.0;
             if seconds > 0.0 { Value::from((bits / seconds).round() as u64) } else { Value::Nothing }
         };
@@ -378,6 +445,7 @@ pub struct Encoded {
     /// their sum, and the greatest one of a picture.
     errors: u64,
     greatest: u64,
+    contrasts: Contrasts,
 }
 
 #[cfg(test)]

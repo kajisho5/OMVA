@@ -10,20 +10,20 @@ use omva::picture;
 const SIZE: (u32, u32) = (64, 36);
 
 /// The brightness of the picture `index`.
-fn grey(index: usize) -> u8 {
+pub fn grey(index: usize) -> u8 {
     20 + 5 * (index as u8 % 40)
 }
 
 /// What the stream states.
 #[derive(Clone, Copy, Default)]
-struct Stream {
-    color: ColorInfo,
-    sample_aspect: Option<(u16, u16)>,
+pub struct Stream {
+    pub color: ColorInfo,
+    pub sample_aspect: Option<(u16, u16)>,
 }
 
 /// A track with `count` pictures of this size, in groups of four that are not shown in
 /// the order in which they are decoded.
-fn grey_track((width, height): (u32, u32), count: usize, stream: Stream) -> TestTrack {
+pub fn grey_track((width, height): (u32, u32), count: usize, stream: Stream) -> TestTrack {
     let Stream { color, sample_aspect } = stream;
     let rate = (30, 1);
     let wish = Wish { width, height, rate, is_rate_constant: true, qp: 20, key_interval: 4, color, sample_aspect };
@@ -47,7 +47,7 @@ fn entry(sps: &[u8], pps: &[u8], (width, height): (u32, u32)) -> Vec<u8> {
 }
 
 /// The sample entry with one more box in it.
-fn with_box(mut track: TestTrack, typ: &[u8; 4], content: &[u8]) -> TestTrack {
+pub fn with_box(mut track: TestTrack, typ: &[u8; 4], content: &[u8]) -> TestTrack {
     let entry = &mut track.entries[0];
     entry.extend(boxed(typ, content));
     let size = entry.len() as u32;
@@ -56,7 +56,7 @@ fn with_box(mut track: TestTrack, typ: &[u8; 4], content: &[u8]) -> TestTrack {
 }
 
 /// Decode a track whose samples are shown in their order, each of them for itself.
-fn decoded(movie: &Movie, track: usize) -> Vec<DecodedFrame> {
+pub fn decoded(movie: &Movie, track: usize) -> Vec<DecodedFrame> {
     let own = &movie.tracks[track];
     let units: Vec<_> = own.samples.iter().map(|sample| picture::access_unit(movie, &sample)).collect();
     let config = picture::configuration(movie, own, 0).unwrap();
@@ -71,7 +71,7 @@ fn mean(frame: &DecodedFrame, plane: usize) -> f64 {
 
 /// When a movie shows which pictures: the numbers of the samples, and the times in
 /// seconds.
-fn shown(movie: &Movie, track: usize) -> Vec<(usize, f64, f64)> {
+pub fn shown(movie: &Movie, track: usize) -> Vec<(usize, f64, f64)> {
     let line = movie.timeline(track, movie.clock);
     let read = |Shown { sample, start, end }| (sample, movie.clock.seconds(start), movie.clock.seconds(end));
     line.shown().map(read).collect()

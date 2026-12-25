@@ -54,7 +54,9 @@ JOBS = {
                 ("subtitles added to 1 min of 1080p", "movie.mp4", "{in} --output {out} --subtitles {lines}",
                  ["ffmpeg -i {in} -i {lines} -map 0 -map 1 -c copy -c:s mov_text -movflags +faststart {out}"]),
                 ("5 s of 1080p as 720p", "short.mp4", "{in} --output {out} --size 1280x720",
-                 ["ffmpeg -i {in} -map 0 -c copy -c:v libx264 -vf scale=1280:720:flags=lanczos -movflags +faststart {out}"])],
+                 ["ffmpeg -i {in} -map 0 -c copy -c:v libx264 -vf scale=1280:720:flags=lanczos -movflags +faststart {out}"]),
+                ("subtitles drawn into 5 s of 1080p", "short.mp4", "{in} --output {out} --draw-subtitles {few} --font {fonts}/blocks.ttf",
+                 ["ffmpeg -i {in} -map 0 -c copy -c:v libx264 -vf subtitles={few}:fontsdir={fonts}:force_style=FontName=Blocks -movflags +faststart {out}"])],
 }
 NOISE = "anoisesrc=color=pink:amplitude=0.3:sample_rate=48000:duration={},aformat=channel_layouts=stereo"
 SECONDS = {"plain.mp3": 300, "pcm.mov": 600, "sound.m4a": 300, "sound.mp3": 300, "sound.wav": 600, "short.wav": 60}
@@ -124,9 +126,14 @@ class Stopwatch:
         three rounds, or of up to ten if they are short, the memory of the program
         that needs most, the number of commands, and whether all of them print JSON."""
         source = folder("long-" + name, lambda path: make(name, path))
-        files = {"{in}": source, "{list}": folder("again.txt"), "{out}": folder("out" + os.path.splitext(name)[1]), "{lines}": folder("lines-20.srt")}
+        files = {"{in}": source, "{list}": folder("again.txt"), "{out}": folder("out" + os.path.splitext(name)[1]), "{lines}": folder("lines-20.srt"),
+                 "{few}": folder("few.srt"), "{fonts}": folder("fonts")}
         write(files["{list}"], f"file '{source}'\n".encode() * 3)
         write(files["{lines}"], *(f"{i + 1}\n00:00:{3 * i:02},000 --> 00:00:{3 * i + 2:02},500\nLine {i + 1}\n\n".encode() for i in range(20)))
+
+        os.makedirs(files["{fonts}"], exist_ok=True)
+        media.font(os.path.join(files["{fonts}"], "blocks.ttf"))
+        write(files["{few}"], *("1\n00:00:0{},200 --> 00:00:0{},900\n{}\n\n".format(i, i, "字字字 字字 字字字字" * (1 + i % 2)).encode() for i in range(5)))
 
         def filled(line):
             words = line.split()

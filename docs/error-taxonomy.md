@@ -3,7 +3,7 @@
 | Item | Content |
 |---|---|
 | Document name | OMVA Error Taxonomy Registry |
-| Version | 0.9-draft (2026-12-25) |
+| Version | 0.10-draft (2026-12-25) |
 | Status | **Draft, unpublished**. Drafted as the single source of truth for the error taxonomy of the OMVA family, in response to Fable review (2026-12-07) finding #1 |
 | Reference implementation | None. This document defines the taxonomy and does not follow the actual behavior of any specific implementation; each component's implementation must conform to both its own component specification and this document. As of this writing, the component implementations already return the categories and codes registered here as structured errors |
 | Referenced documents | Overall Design v0.3 (§2.1 Principle 4 "Failures are classified and returned"), probe contract specification 0.4, movie model specification v0.6, Stage 2 specification (remux) v0.4, cut / extract / join component specification v0.2, decode contract specification 0.5, loudness component specification v0.5, silence component specification v0.2, video decode backend contract specification 0.5, frame contract specification 0.3, analyze contract specification 0.5, black contract specification 0.3 |
@@ -166,6 +166,8 @@ Categories are limited to the following 7. The establishment of new categories i
 | unsupported_gain_control | The bitstream uses gain control, which the component does not decode | gain_control_present in AAC | Not possible | decode / convert / analyze (within sections) | decode specification |
 | unsupported_extension | The bitstream contains an extension without which the decoded sound would be incomplete | SBR data (HE-AAC) in a fill element of AAC | Not possible | decode / convert / analyze (within sections) | decode specification |
 | unsupported_text_encoding | A text file is in an encoding that the component does not read | A subtitle file that is neither UTF-8 nor UTF-16 with a byte order mark. The file does not state its encoding, and a wrong guess would change its text | Not possible | convert | convert specification |
+| unsupported_font | A font file is of a kind that the component does not draw with | Outlines in `CFF ` or `CFF2`, bitmaps only, a variable font, or a file that is no font | Possible (another font) | convert | convert specification |
+| unsupported_script | A text has characters that cannot be drawn one after the other | Scripts whose letters change their form or order, run from right to left or carry marks. The message states the line | Not possible | convert | convert specification |
 
 ### 4.4 corrupt_file
 
@@ -177,6 +179,7 @@ Categories are limited to the following 7. The establishment of new categories i
 | no_audio_frames | Determined to be an audio format, but not a single valid frame can be found | The file starts with an ID3 tag, but nothing that can be read follows it. Or its MPEG audio consists of nothing but a frame with data about the stream | Not possible | probe / decode / loudness / silence / analyze | probe specification |
 | invalid_bitstream | The bitstream violates the syntax of the target codec | Syntax violations in H.264 (zero-length NAL, SPS syntax violation, absent reference target, etc.), AAC (channel elements that do not fit the configuration, a codebook where none of its kind may be, a scale factor out of range, etc.) or MP3 (bytes between two frames that belong to nothing, main data that cannot be right) | Not possible | video decoding backend / decode / convert / analyze (referenced within the section as the propagation destination for decode failures) | backend contract specification |
 | invalid_subtitles | A subtitle file violates its syntax | A block without times, times that are no numbers, an end in front of the start, or a file without any subtitle. The message states the line | Not possible | convert | convert specification |
+| invalid_font | A font file violates its syntax | A table that lies outside of the file, an outline that ends too early, a glyph that consists of itself | Not possible | convert | convert specification |
 | no_keyframe | Deprecated in 0.8: a track without samples has the code `no_samples` (unsupported_format), and no component needs key frames any more. Must not be reused | (Used by frame and black 0.2 if the selected track had no samples or no key frames) | — | frame 0.2 and black 0.2 only (old versions) | frame specification (deprecated) |
 
 ### 4.5 invalid_argument
@@ -190,13 +193,15 @@ Categories are limited to the following 7. The establishment of new categories i
 | too_few_inputs | The number of inputs does not satisfy the minimum required for processing | Only one target for concatenation, etc. | Possible (fix the argument) | join | Family (reference note in probe specification §9) |
 | not_unicode | An argument is not Unicode text | An argument, usually a file name, contains bytes that are not UTF-8 (on Windows: surrogates without their counterpart). Such a name cannot be stated in a report | Possible (fix the argument) | All | This document |
 | invalid_request | The structure of the request is invalid (missing value, 0, value outside the enumeration, etc.) | `access_units` is empty, `timescale` is 0, `sps` / `pps` in `config` is empty, `nal_length_size` is outside the enumeration. Does not include undefined values of `codec` (§5 Decision D5). Encoder: settings that it cannot carry out | Possible (fix the argument) | video decoding backend / encode backend / convert | backend contract specification |
+| missing_characters | The font of the request does not have all characters of the text | A character has no glyph, or one without an outline although it is not blank. The message lists the characters and their lines | Possible (another font) | convert | convert specification |
+| text_too_long | A text does not fit into the picture | A subtitle, with others that are shown then, is higher than 90 % of the picture. The message states the line | Possible (fix the text) | convert | convert specification |
 
 ### 4.6 verification_failed
 
 | code | Definition | Occurrence conditions (summary) | Retry | Used by components | Introduced in |
 |---|---|---|---|---|---|
 | mismatch | Exit verification (cross-check against re-measurement/re-derivation) did not match | Even one verification item was off, or the written file cannot be read back. decode: also if the times that the input states contradict its sample rate | Not possible | remux / cut / extract / join / convert / decode / loudness / silence / frame / black / analyze (also within sections) | Stage 2 specification |
-| target_unreachable | The declared target and constraints are mutually incompatible and cannot be reached | The target Integrated and the True Peak ceiling are mutually incompatible, etc., determined to be unreachable either before execution or at the exit-check | Possible (fix the argument) | loudness / convert | loudness specification |
+| target_unreachable | The declared target and constraints are mutually incompatible and cannot be reached | The target Integrated and the True Peak ceiling are mutually incompatible, etc., determined to be unreachable either before execution or at the exit-check. convert: also if encoding with the `--qp` of the request destroys drawn letters | Possible (fix the argument) | loudness / convert | loudness specification |
 | internal_error | The component found that a rule on which it relies does not hold, and stopped | A check in the component failed: a calculation left the range of its numbers, or an access lay outside of its data. This is always a defect of the component. The message names the place in the source code | Not possible | All | This document |
 | probe_unavailable | The re-measurement/re-derivation for verification (verification means) could not be executed | The exit re-measurement, or an internal re-derivation, could not be executed. The specifics of the verification means (whether an external probe execution or an internal recomputation) are not at issue (§5 Decision D4) | Depends on the cause | loudness / analyze | loudness specification |
 
@@ -285,7 +290,7 @@ Main migration work for each specification:
 
 ## 8. Versioning Policy
 
-- The version of this document is expressed as `major.minor` (this document is 0.9-draft)
+- The version of this document is expressed as `major.minor` (this document is 0.10-draft)
 - **Changes that raise the minor version**: changes that do not break existing users, such as adding codes, clarifying the gist of occurrence conditions (within a range that does not change the meaning), or adding components used by components
 - **Changes that raise the major version**: establishment of a new category, changes to the definition/meaning of an existing code, changes to category membership, changes to retryability, deprecation of a code, changes to exit codes
 - Rather than changing the meaning of an existing code, priority is given to cutting a new code (so as not to silently break the error handling of users)
@@ -301,6 +306,7 @@ Main migration work for each specification:
 
 ## Change History
 
+- 0.10-draft (2026-12-25): Registered five codes for the subtitles that convert draws into pictures (convert specification 0.4): `unsupported_font` and `unsupported_script` (unsupported_format), `invalid_font` (corrupt_file), `missing_characters` and `text_too_long` (invalid_argument)
 - 0.9-draft (2026-12-25): Registered two codes for the subtitle files that convert reads: `unsupported_text_encoding` (unsupported_format) and `invalid_subtitles` (corrupt_file). Added convert (convert specification 0.1) to "Used by components" of the codes it uses. `invalid_request` is also returned by convert, for a bit rate that the encoder cannot write
 - 0.8-draft correction (2026-12-25): `unsupported_track_type` no longer applies to subtitles, chapters, timecodes and timed metadata, except for TTML (`stpp`) in cut and join, and extract no longer returns it. `unsupported_combination` no longer depends on the codec (movie model specification 0.7, stage 2 specification 0.5). No code, category or retry value changed
 - 0.8-draft correction (2026-12-25): `range_out_of_bounds` means that no track plays anything in the range. Until now cut also returned it if a single track played nothing there (cut / extract / join specification 0.3). No code, category or exit code changed

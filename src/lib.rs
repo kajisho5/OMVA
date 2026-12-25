@@ -10,6 +10,8 @@
 //!   state them, without rounding in between.
 //! - [`digest`]: a digest of the bytes that were written or read back.
 //! - [`edit_list`]: the edit list of a track, as the file has it.
+//! - [`font`] and [`lettering`]: the outlines of a font file, and texts that become
+//!   a part of pictures, used by `convert`.
 //! - [`h264`]: the video decoder backend, used by `measure::black` and by the
 //!   `frame` component.
 //! - [`input`]: opening an input and reading parts of it.
@@ -46,10 +48,12 @@ pub mod chapters;
 pub mod decimal;
 pub mod digest;
 pub mod edit_list;
+pub mod font;
 mod gapless;
 pub mod h264;
 mod imdct;
 pub mod input;
+pub mod lettering;
 pub mod limiter;
 pub mod math;
 pub mod measure;
@@ -64,6 +68,7 @@ pub mod picture;
 pub mod presented;
 pub mod probe;
 pub mod process;
+mod raster;
 pub mod sample_entry;
 pub mod scale;
 pub mod sound;

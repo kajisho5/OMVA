@@ -315,6 +315,8 @@ pub struct Encoded {
     /// The sum of the squared differences between its luma samples and those of the
     /// picture that was handed over.
     pub squared_error: u64,
+    /// These luma samples, as a decoder shows them.
+    pub luma: Vec<u8>,
 }
 
 /// The digest of the display area of a picture.
@@ -671,7 +673,8 @@ impl Encoder {
         self.reference = Some(stored);
         self.pictures += 1;
         self.since_key += 1;
-        Ok(Encoded { data, is_key, digest, squared_error })
+        let [luma, ..] = shown;
+        Ok(Encoded { data, is_key, digest, squared_error, luma: luma.data })
     }
 }
 

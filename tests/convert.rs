@@ -15,6 +15,8 @@ use std::process::{Command, Output};
 mod test_files;
 use test_files::*;
 
+#[path = "convert/drawn.rs"]
+mod drawn;
 #[path = "convert/pictures.rs"]
 mod pictures;
 
@@ -606,6 +608,11 @@ fn a_request_that_makes_no_sense_is_a_usage_error() {
         &["--size", "640x", "--track", "1"],
         &["--qp", "fine"],
         &["--qp", "-1"],
+        &["--draw-subtitles", "a.srt"],
+        &["--font", "a.ttf"],
+        &["--gain", "1", "--font-number", "2"],
+        &["--draw-subtitles", "a.srt", "--font", "a.ttf", "--font-number", "one"],
+        &["--draw-subtitles", "a.srt", "--font", "a.ttf", "--language", "jpn"],
     ];
     for request in requests {
         let result = run(&[&["in.mp4", "--output", "out.mp4"], request].concat());
