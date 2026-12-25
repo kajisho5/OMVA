@@ -551,6 +551,51 @@ def convert(score, folder):
     add("a subtitle whose time cannot be read", "refused", lambda path: "success with " + shown(path), first, b"2\n00:00:O5,000 --> 00:00:07,000\nthree\n")
     add("a subtitle file in an unknown encoding", "refused", lambda path: "success", first, "2\n00:00:05,000 --> 00:00:07,000\n字幕\n".encode("shift_jis"))
 
+    # Pictures in half the size.
+    large = folder("large.mp4", lambda path: media.movie(path, 90, size=(640, 360), keys=30))
+
+    def halve(question, expected, look, source, within=0, name="halved.mp4"):
+        score.ask_of_files(question, expected, look, name, [source, "--size", "320x180"],
+                           ["-xerror", "-i", source, "-map", "0", "-c", "copy", "-c:v:0", "libx264", "-vf", "scale=320:180:flags=lanczos"], within)
+
+    def numbered(path):
+        """When each picture appears, and its number, one after the other, and when the last one ends. In a
+        pause a player may go on showing the picture in front of it."""
+        packets, numbers = played(path)["vide"][0], media.numbers(path, (320, 180))
+        return [value for (a, *_), number in zip(packets, numbers, strict=True) for value in (float(a), number)] + [float(packets[-1][1])]
+
+    def expected(*parts):
+        """The same for a movie that shows these parts of the recording: from, until, and where in it they start."""
+        found = []
+        for begin, end, start in parts:
+            at = start // PICTURE
+            while at * PICTURE - start < end - begin:
+                found += [float(begin + max(at * PICTURE - start, 0)), int(at)]
+                at += 1
+        return found + [float(parts[-1][1])]
+
+    third, half = Fraction(1, 3), Fraction(1, 2)
+    halve("times and numbers of pictures in half the size", expected((0, 3, Fraction(0))), numbered, large, 0.0005)
+    begun = with_edits(large, folder("begun.mp4"), [(1, REORDERING + third + PICTURE / 2)])
+    halve("the same for a movie that begins within a picture", expected((0, 1, third + PICTURE / 2)), numbered, begun, 0.0005)
+    parts = with_edits(large, folder("parts.mp4"), [(1, REORDERING), (half, None), (half, REORDERING + 2)])
+    halve("the same for a movie with a pause and a part left out", expected((0, 1, Fraction(0)), (3 * half, 2, Fraction(2))), numbered, parts, 0.0005)
+    truth_beside = {"soun": played(large)["soun"]}
+    halve("the sound beside pictures in half the size", "the same", lambda path: compared(truth_beside, played(path)), large)
+
+    def seen(path):
+        """The shape as a player shows it, and whether the first picture is upright."""
+        ffmpeg("-i", path, "-frames:v", "1", "-vf", "scale=iw*sar:ih,setsar=1", folder("seen.png"))
+        return size_of(folder("seen.png"))
+
+    narrow = folder("narrow.mp4", lambda path: ffmpeg("-f", "lavfi", "-i", "testsrc2=size=720x480:rate=30:duration=1,setsar=8/9", *media.X264, path))
+    score.ask_of_files("the shape of pictures whose samples are not square", [320, 240], seen, "narrow-small.mp4", [narrow, "--size", "x240"],
+                       ["-i", narrow, "-c:v", "libx264", "-vf", "scale=-2:240:flags=lanczos"], 1)
+    turned = folder("turned.mp4", lambda path: ffmpeg("-display_rotation", "90", "-i", large, "-c", "copy", path))
+    score.ask_of_files("the shape of the pictures of a phone held upright", [180, 320], seen, "turned-small.mp4", [turned, "--size", "180x"],
+                       ["-i", turned, "-c:v", "libx264", "-vf", "scale=180:-2:flags=lanczos"], 1)
+    halve("a movie with a damaged picture", "refused", lambda path: "success", media.damaged(large, folder("damaged.mp4"), 40))
+
 
 def measured(source, limits):
     """What the first run of loudnorm hands to the second one."""

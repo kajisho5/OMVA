@@ -503,12 +503,8 @@ mod tests {
             width,
             height,
             planes: [plane(0, width, height), plane(1, width / 2, height / 2), plane(2, width / 2, height / 2)],
-            color: h264::ColorInfo {
-                colour_primaries: None,
-                transfer_characteristics: None,
-                matrix_coefficients: Some(1),
-                full_range: false,
-            },
+            color: h264::ColorInfo { matrix_coefficients: Some(1), ..Default::default() },
+            sample_aspect: None,
         }
     }
 
@@ -528,12 +524,7 @@ mod tests {
     fn every_pixel_follows_the_formulas() {
         for (matrix, is_709) in [(None, false), (Some(1), true), (Some(2), false), (Some(5), false), (Some(6), false)] {
             for full in [false, true] {
-                let color = |matrix| h264::ColorInfo {
-                    colour_primaries: None,
-                    transfer_characteristics: None,
-                    matrix_coefficients: matrix,
-                    full_range: full,
-                };
+                let color = |matrix| h264::ColorInfo { matrix_coefficients: matrix, full_range: full, ..Default::default() };
                 let colors = Colors::of(&color(matrix)).ok().expect("a known matrix");
                 // All pairs of chroma samples, each with 32 of the luma samples.
                 for pair in 0..=u16::MAX {

@@ -3,7 +3,7 @@
 | Item | Content |
 |---|---|
 | Document name | OMVA Video Decode Backend Contract Specification |
-| Version | 0.10-draft (2026-12-25) |
+| Version | 0.11-draft (2026-12-25) |
 | Status | **Draft, unpublished**. The first contract specification for the decode infrastructure, based on Overall Design v0.3 §5 (Codec and Backend Policy) and §8 (OMVA as a Standard) |
 | Reference implementation | `src/h264.rs` with the modules it names (backend_id `omva-cpu-h264`): a pure Rust, CPU backend conforming to the v1 conformance profile in §12 |
 | Primary standard references | ITU-T H.264 / ISO/IEC 14496-10 (H.264 encoding/decoding process), ISO/IEC 14496-15 (avcC / AVCDecoderConfigurationRecord and NAL length format), ISO/IEC 14496-12 (ISO BMFF; container-side reading is specified by the probe contract specification §5) |
@@ -135,7 +135,8 @@ The response is { backend_id: string, frames: array of frames }. Each frame has 
 | width / height | u32 | The display dimensions (after frame cropping is applied, by the formula in §7.3) (px) |
 | pixel_format | string | In this version, only `yuv420p8` (YUV 4:2:0, 8-bit, planar format) |
 | planes | Array of 3 elements | In the order Y / U / V. Each element is { data: byte string, stride: u32 }. The dimensions of Y are width × height, and the dimensions of U / V are ceil(width/2) × ceil(height/2). The length of data must be stride × plane height, and stride must be greater than or equal to the plane width |
-| color | Object | Color information obtained from the SPS VUI. { colour_primaries: u8 (optional), transfer_characteristics: u8 (optional), matrix_coefficients: u8 (optional), full_range: boolean }. If there is no VUI, or the corresponding parameter is absent, that field is omitted, and full_range is false |
+| color | Object | Color information obtained from the SPS VUI. { colour_primaries: u8 (optional), transfer_characteristics: u8 (optional), matrix_coefficients: u8 (optional), full_range: boolean, chroma_location: u8 (optional; chroma_sample_loc_type of the first field) }. If there is no VUI, or the corresponding parameter is absent, that field is omitted, and full_range is false |
+| sample_aspect | Two u16, optional | The width and the height of a sample, from the VUI (aspect_ratio_idc, or sar_width and sar_height). Omitted if the VUI does not state it, or states 0 for one of them |
 
 - frames must be arranged in **display order** (ascending order of pts). Frames with equal pts must be ordered by ascending source_index
 - All pictures produced by the AUs included in the request must be included in the response. There must be no frame that is retained internally and not emitted by the end of the request (because this is a batch form, flushing occurs simultaneously with request completion)
@@ -184,7 +185,7 @@ The data of an AU is a concatenation of length-prefixed NAL units:
 Requirement derivation (§5.1) and frame dimensions are determined, from the SPS referenced by the picture (resolved per §5.1), as follows. The fields below are read from the RBSP of the referenced SPS by parsing the SPS syntax in order, up to the last field needed; derivation does not require parsing beyond the VUI-independent fields listed below.
 
 - **Encoded frame dimensions**: frame_width = (pic_width_in_mbs_minus1 + 1) × 16, frame_height = (2 − frame_mbs_only_flag) × (pic_height_in_map_units_minus1 + 1) × 16
-- **Display dimensions**: width = frame_width − (crop_left + crop_right) × sub_width_c, height = frame_height − (crop_top + crop_bottom) × sub_height_c. Here, crop_* is frame_crop_offset (all zero when frame_cropping_flag = 0), and sub_width_c / sub_height_c are values determined from chroma_format_idc; for 4:2:0 (chroma_format_idc = 1), sub_width_c = 2 and sub_height_c = 2 × (2 − frame_mbs_only_flag). The pixels of the output frame must be the rectangle of this display dimension (cropping is applied by the backend)
+- **Display dimensions**: width = frame_width − (crop_left + crop_right) × sub_width_c, height = frame_height − (crop_top + crop_bottom) × sub_height_c. Here, crop_* is frame_crop_offset (all zero when frame_cropping_flag = 0), and sub_width_c / sub_height_c are values determined from chroma_format_idc; for 4:2:0 (chroma_format_idc = 1), sub_width_c = 2 and sub_height_c = 2 × (2 − frame_mbs_only_flag). The pixels of the output frame must be the rectangle of this display dimension (cropping is applied by the backend). Cropping that leaves nothing of the picture is corrupt_file / invalid_bitstream
 - **Bit depth**: for luma, bit_depth_luma_minus8 + 8; for chroma, bit_depth_chroma_minus8 + 8. The determination in stage 4 of §5.2 must be made for both, and if either one is not covered, unsupported_bit_depth is returned
 - **Chroma sample correspondence (4:2:0)**: output chroma sample (cx, cy) of the U and V planes (§6.2) is the decoded picture's chroma sample at chroma coordinates (crop_left + cx, crop_top × (2 − frame_mbs_only_flag) + cy), where crop_* are the frame_crop_offset values above (0 when frame_cropping_flag = 0). The U and V planes hold ceil(width/2) × ceil(height/2) consecutive samples (§6.2) starting from that origin. At an odd display width or height, the final chroma column or row is the next consecutive chroma sample; samples are never dropped, duplicated, or interpolated. This makes the chroma correspondence relied upon by consuming components (e.g. frame-extract specification §6.2) well-defined
 - A request must not be rejected on the grounds of level_idc
@@ -342,6 +343,7 @@ The first implementation (reference backend) is defined as having the following 
 - **Response Model Extension**: Extending the §6.2 response model (a pixel_format enumeration and per-format plane rules, e.g. 2 planes for monochrome, other bit depths) is future work. Capability declarations (§4) are to broaden beyond chroma_formats = {1} / bit_depths = {8} only together with that extension
 ## Change History
 
+- 0.11-draft (2026-12-25): A frame states the shape of its samples and where the chroma samples lie, if the VUI does (§6.2). Cropping that leaves nothing of the picture is an error (§7.3)
 - 0.10-draft (2026-12-25): All backends are written for OMVA; OS platforms and hardware are no candidates any more (§1). Nothing else changes
 - 0.9-draft (2026-12-25): A backend may decode all pictures of a request side by side, and not only the parts between IDR AUs and pictures that no other one refers to (§8, §10). Within an AU, errors in the headers come before errors in the macroblocks (§8). §12 records how the reference backend does this, and that the deblocking filter takes the chroma offsets from the parameter set of each slice
 - 0.8-draft (2026-12-25): A backend may leave out the chroma samples in a request for the luma plane alone, with unchanged errors (§6.3). §12 records how the reference backend does this

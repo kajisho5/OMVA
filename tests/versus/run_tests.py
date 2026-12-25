@@ -45,8 +45,8 @@ COUNTERPARTS = {
     "demuxers": ("formats to read", ["mov,mp4,m4a,3gp,3g2,mj2", "mp3", "srt", "wav", "webvtt"]),
     "muxers": ("formats to write", ["ipod", "mov", "mp4", "wav"]),
     "decoders": ("decoders", ["aac", "h264", "mp3", "pcm_s16le", "pcm_s24le", "pcm_s32le", "pcm_u8", "subrip", "webvtt"]),
-    "encoders": ("encoders", ["aac", "mov_text", "pcm_s16le", "pcm_s24le", "pcm_s32le", "pcm_u8", "png"]),
-    "filters": ("filters", ["blackdetect", "ebur128", "loudnorm", "silencedetect", "volume"]),
+    "encoders": ("encoders", ["aac", "libx264", "mov_text", "pcm_s16le", "pcm_s24le", "pcm_s32le", "pcm_u8", "png"]),
+    "filters": ("filters", ["alimiter", "blackdetect", "ebur128", "loudnorm", "scale", "silencedetect", "volume"]),
 }
 
 # Questions that OMVA does not answer rightly, and why.
@@ -62,6 +62,7 @@ SLOWER = {
     ("black", "1 min of 1080p"): (1.7, SLOW_PICTURES),
     ("black", "20 s of 1080p with one key frame"): (2.6, SLOW_PICTURES),
     ("frame", "a picture 10 s behind the only key frame"): (2.4, SLOW_PICTURES),
+    ("convert", "5 s of 1080p as 720p"): (5.0, "OMVA encodes on one processor core, and x264 on all of them with instructions written by hand"),
 }
 LARGER = {
     ("black", "1 min of 1080p"): (1.4, "each thread has a decoder of its own, with the pictures that it refers to"),

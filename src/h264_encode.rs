@@ -237,7 +237,7 @@ impl Settings {
             sps.put(*height as u32, 16);
         }
         sps.flag(false); // overscan_info_present_flag
-        let ColorInfo { colour_primaries, transfer_characteristics, matrix_coefficients, full_range } = *color;
+        let ColorInfo { colour_primaries, transfer_characteristics, matrix_coefficients, full_range, chroma_location } = *color;
         let meaning = [colour_primaries, transfer_characteristics, matrix_coefficients];
         let is_described = meaning.iter().any(Option::is_some);
         sps.flag(is_described || full_range);
@@ -249,7 +249,11 @@ impl Settings {
                 meaning.into_iter().for_each(|code| sps.put(code.unwrap_or(2) as u32, 8)); // 2: unspecified
             }
         }
-        sps.flag(false); // chroma_loc_info_present_flag
+        sps.flag(chroma_location.is_some());
+        if let Some(place) = chroma_location {
+            sps.ue(place as u32); // chroma_sample_loc_type_top_field
+            sps.ue(place as u32); // chroma_sample_loc_type_bottom_field
+        }
         // The times are those of the file. A rate that does not fit is left out.
         let ticks = rate.0.checked_mul(2);
         sps.flag(ticks.is_some());
@@ -308,6 +312,9 @@ pub struct Encoded {
     pub is_key: bool,
     /// Of the picture that a decoder shows.
     pub digest: String,
+    /// The sum of the squared differences between its luma samples and those of the
+    /// picture that was handed over.
+    pub squared_error: u64,
 }
 
 /// The digest of the display area of a picture.
@@ -315,6 +322,12 @@ pub fn digest(planes: Planes) -> String {
     let mut digest = Digest::new();
     planes.0.iter().for_each(|plane| digest.update(plane));
     digest.finish()
+}
+
+fn squared_error(a: &[u8], b: &[u8]) -> u64 {
+    // The sum of a part fits 32 bits.
+    let parts = a.chunks(1 << 15).zip(b.chunks(1 << 15));
+    parts.map(|(a, b)| a.iter().zip(b).map(|(&a, &b)| a.abs_diff(b) as u32).fold(0u32, |sum, d| sum.wrapping_add(d * d)) as u64).sum()
 }
 
 /// A picture whose size is a multiple of 16. Outside the display area, the last
@@ -564,6 +577,11 @@ impl Encoder {
         &self.config
     }
 
+    /// Makes a key frame of the next picture, even if the interval has not ended.
+    pub fn restart(&mut self) {
+        self.reference = None;
+    }
+
     /// Encodes the next picture.
     pub fn encode(&mut self, picture: Planes) -> R<Encoded> {
         let request = &self.settings.request;
@@ -646,13 +664,14 @@ impl Encoder {
         let crop = super::CropRect::of(&sps, pic.luma_w, request.width, request.height);
         let shown = crop.copy_planes(&pic.luma, &pic.cb, &pic.cr);
         let digest = digest(Planes([&shown[0].data, &shown[1].data, &shown[2].data]));
+        let squared_error = squared_error(&shown[0].data, picture.0[0]);
         if let Some(publisher) = publisher {
             publisher.finish(pic);
         }
         self.reference = Some(stored);
         self.pictures += 1;
         self.since_key += 1;
-        Ok(Encoded { data, is_key, digest })
+        Ok(Encoded { data, is_key, digest, squared_error })
     }
 }
 
@@ -1138,16 +1157,9 @@ mod tests {
         }
     }
 
-    const UNKNOWN: ColorInfo = ColorInfo {
-        colour_primaries: None,
-        transfer_characteristics: None,
-        matrix_coefficients: None,
-        full_range: false,
-    };
-
     fn request(width: u32, height: u32, qp: u8, key_interval: u32) -> Request {
         let (rate, sample_aspect) = ((30, 1), None);
-        Request { width, height, rate, is_rate_constant: true, qp, key_interval, color: UNKNOWN, sample_aspect }
+        Request { width, height, rate, is_rate_constant: true, qp, key_interval, color: ColorInfo::default(), sample_aspect }
     }
 
     /// The planes of a picture whose samples `sample` states by component and place.
@@ -1330,6 +1342,7 @@ mod tests {
             transfer_characteristics: None,
             matrix_coefficients: Some(1),
             full_range: true,
+            chroma_location: Some(2),
         };
         let asked = Request { rate: (60_000, 1001), color, sample_aspect: Some((4, 3)), ..request(1920, 1080, 20, 60) };
         let config = Settings::new(asked).ok().unwrap().config();
@@ -1338,6 +1351,7 @@ mod tests {
         assert_eq!(config.sps[0][..4], [0x67, 77, 0x40, 42]);
         assert_eq!((sps.colour_primaries, sps.transfer_characteristics), (Some(1), Some(2)));
         assert_eq!((sps.matrix_coefficients, sps.full_range), (Some(1), true));
+        assert_eq!((sps.chroma_loc_top, sps.chroma_loc_bottom, sps.sample_aspect), (Some(2), Some(2), Some((4, 3))));
     }
 
     /// The smallest level that holds the size and the rate. The first four are

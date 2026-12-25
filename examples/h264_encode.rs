@@ -18,12 +18,7 @@ fn main() {
     let (width, height) = (number(1), number(2));
     let (pictures, seconds) = args[3].split_once('/').expect("a fraction");
     let rate = (pictures.parse().expect("a number"), seconds.parse().expect("a number"));
-    let color = ColorInfo {
-        colour_primaries: None,
-        transfer_characteristics: None,
-        matrix_coefficients: None,
-        full_range: false,
-    };
+    let color = ColorInfo::default();
     let (qp, key_interval) = (number(4) as u8, number(5));
     let request = Request { width, height, rate, is_rate_constant: true, qp, key_interval, color, sample_aspect: None };
     let settings = Settings::new(request).unwrap_or_else(|e| panic!("{}: {}", e.code, e.message));

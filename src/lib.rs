@@ -61,9 +61,11 @@ pub mod mux;
 pub mod output;
 mod parallel;
 pub mod picture;
+pub mod presented;
 pub mod probe;
 pub mod process;
 pub mod sample_entry;
+pub mod scale;
 pub mod sound;
 pub mod subtitles;
 #[cfg(test)]

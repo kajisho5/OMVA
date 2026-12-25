@@ -3,7 +3,7 @@
 | 項目 | 内容 |
 |---|---|
 | 文書名 | OMVA 映像デコード バックエンド契約仕様 |
-| 版 | 0.10-draft（2026-12-25） |
+| 版 | 0.11-draft（2026-12-25） |
 | 状態 | **ドラフト・未公開**。全体設計 v0.3 §5（コーデックとバックエンド方針）と §8（規格としての OMVA）に基づく、デコード基盤の最初の契約仕様 |
 | 参照実装 | `src/h264.rs` と、そこから使うモジュール（backend_id は `omva-cpu-h264`）。§12 の v1 適合プロファイルに従う純 Rust・CPU バックエンドである |
 | 一次規格への参照 | ITU-T H.264 / ISO/IEC 14496-10（H.264 の符号化・復号プロセス）、ISO/IEC 14496-15（avcC / AVCDecoderConfigurationRecord と NAL 長さ形式）、ISO/IEC 14496-12（ISO BMFF。コンテナ側の読み取りは probe 契約仕様 §5 が規定する） |
@@ -141,7 +141,8 @@
 | width / height | u32 | 表示寸法（フレームクロッピング適用後、§7.3 の式による）（px） |
 | pixel_format | 文字列 | 本版では `yuv420p8` のみ（YUV 4:2:0、8bit、プレーナ形式） |
 | planes | 3要素の配列 | Y / U / V の順。各要素は { data: バイト列、stride: u32 }。Y の寸法は width × height、U / V の寸法は ceil(width/2) × ceil(height/2)。data の長さは stride × プレーン高さ でなければならず、stride はプレーン幅以上でなければならない |
-| color | オブジェクト | SPS の VUI から得た色情報。{ colour_primaries: u8（任意）、transfer_characteristics: u8（任意）、matrix_coefficients: u8（任意）、full_range: 真偽 }。VUI が無い、または該当パラメータが無い場合はそのフィールドを省略し、full_range は false とする |
+| color | オブジェクト | SPS の VUI から得た色情報。{ colour_primaries: u8（任意）、transfer_characteristics: u8（任意）、matrix_coefficients: u8（任意）、full_range: 真偽、chroma_location: u8（任意。最初のフィールドの chroma_sample_loc_type） }。VUI が無い、または該当パラメータが無い場合はそのフィールドを省略し、full_range は false とする |
+| sample_aspect | u16 が2つ、任意 | サンプルの幅と高さ。VUI（aspect_ratio_idc、または sar_width と sar_height）から得る。VUI に記載が無いか、どちらかが 0 の場合は省略する |
 
 - frames は**表示順**（pts の昇順）に並べなければならない。pts が同値のフレーム同士は source_index の昇順とする
 - 要求に含まれる AU が生成するピクチャは、全て応答に含まれなければならない。要求の終端で内部に保持されたまま出てこないフレームがあってはならない（バッチ型であるため、フラッシュは要求完了と同時に行われる）
@@ -191,7 +192,7 @@ AU の data は、長さプレフィックス付き NAL ユニットの連結で
 要件導出（§5.1）とフレーム寸法は、ピクチャが参照する SPS（§5.1 により解決される）から次で求める。以下のフィールドは、参照された SPS の RBSP から、SPS 構文を順に解析し、必要な最後のフィールドまで読むことで得る。導出は、以下に列挙する VUI に依存しないフィールドより先を読むことを要しない。
 
 - **符号化フレーム寸法**: frame_width = (pic_width_in_mbs_minus1 + 1) × 16、frame_height = (2 − frame_mbs_only_flag) × (pic_height_in_map_units_minus1 + 1) × 16
-- **表示寸法**: width = frame_width − (crop_left + crop_right) × sub_width_c、height = frame_height − (crop_top + crop_bottom) × sub_height_c。ここで crop_* は frame_crop_offset（frame_cropping_flag = 0 の場合は全て 0）、sub_width_c / sub_height_c は chroma_format_idc から決まる値であり、4:2:0（chroma_format_idc = 1）では sub_width_c = 2、sub_height_c = 2 × (2 − frame_mbs_only_flag) である。出力するフレームの画素はこの表示寸法の矩形でなければならない（クロッピングはバックエンドが適用する）
+- **表示寸法**: width = frame_width − (crop_left + crop_right) × sub_width_c、height = frame_height − (crop_top + crop_bottom) × sub_height_c。ここで crop_* は frame_crop_offset（frame_cropping_flag = 0 の場合は全て 0）、sub_width_c / sub_height_c は chroma_format_idc から決まる値であり、4:2:0（chroma_format_idc = 1）では sub_width_c = 2、sub_height_c = 2 × (2 − frame_mbs_only_flag) である。出力するフレームの画素はこの表示寸法の矩形でなければならない（クロッピングはバックエンドが適用する）。クロッピングで画像が何も残らない場合は、corrupt_file / invalid_bitstream とする
 - **ビット深度**: luma は bit_depth_luma_minus8 + 8、chroma は bit_depth_chroma_minus8 + 8。§5.2 第4段の判定は両方に対して行い、どちらか一方でも覆われなければ unsupported_bit_depth とする
 - **クロマサンプルの対応（4:2:0）**: U / V 平面（§6.2）の出力クロマサンプル (cx, cy) は、復号されたピクチャのクロマ座標 (crop_left + cx, crop_top × (2 − frame_mbs_only_flag) + cy) におけるクロマサンプルである。ここで crop_* は上記の frame_crop_offset の値（frame_cropping_flag = 0 の場合は 0）である。U 平面と V 平面は、この原点から始まる ceil(width/2) × ceil(height/2) 個の連続したサンプルを保持する（§6.2）。表示幅または表示高さが奇数の場合、最後のクロマ列または行は次の連続するクロマサンプルであり、サンプルが間引かれる・重複する・補間されることはない。これにより、利用側の部品（例えばフレーム抽出仕様 §6.2）が依拠するクロマ対応が明確に定義される
 - level_idc を理由に要求を拒否してはならない
@@ -356,6 +357,7 @@ AU の data は、長さプレフィックス付き NAL ユニットの連結で
 
 ## 変更履歴
 
+- 0.11-draft（2026-12-25）: フレームに、サンプルの縦横比と、色差サンプルの位置を加えた。VUI に記載がある場合だけ持つ（§6.2）。クロッピングで画像が何も残らないストリームは、エラーとする（§7.3）
 - 0.10-draft（2026-12-25）: バックエンドはすべて OMVA のために自作する。OS 基盤とハードウェアは候補ではなくなった（§1）。ほかは変えていない
 - 0.9-draft（2026-12-25）: バックエンドは、要求の全てのピクチャを同時に復号してよい。これまでは、IDR AU の間の部分と、ほかのピクチャが参照しないピクチャに限っていた（§8、§10）。1つの AU の中では、ヘッダーのエラーをマクロブロックのエラーより先に返す（§8）。§12 に、参照バックエンドでの実現方法と、デブロッキングフィルターが色差オフセットをスライスごとのパラメータセットから取ることを記録した
 - 0.8-draft（2026-12-25）: 輝度プレーンだけの要求では、バックエンドは色差サンプルを作らなくてよい。エラーは変わらない（§6.3）。§12 に、参照バックエンドでの実現方法を記録した

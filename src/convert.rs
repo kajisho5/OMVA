@@ -1,5 +1,6 @@
 //! convert: writes an MP4 or MOV file with changes, of which this version knows
-//! two: another volume, and subtitles. Everything else is copied.
+//! three: another volume, subtitles, and another size or quality of the pictures.
+//! Everything else is copied.
 //! Specification: docs/convert-spec.md.
 
 use omva::aac::encode::{Encoded, Encoder, Request as Wish, Settings, PRIMING};
@@ -9,7 +10,7 @@ use omva::limiter::{Limited, Limiter};
 use omva::math::from_decibels;
 use omva::measure::loudness::{Measurement, Meter};
 use omva::movie::{Movie, Sample, Samples};
-use omva::mux::compose::{self, Area, NewTrack, Place, Rates};
+use omva::mux::compose::{self, Area, NewTrack, Place, Rates, Resize};
 use omva::mux::{self, passed, Check, Names, Options, Plan, Report, Section, Value};
 use omva::output::{differs_from, write_failed, Temporary};
 use omva::sound::Sound;
@@ -18,6 +19,8 @@ use omva::{unsupported, PErr, R};
 use std::fs::File;
 use std::io::{BufWriter, Write};
 
+#[path = "convert_pictures.rs"]
+mod pictures;
 #[path = "writer.rs"]
 mod writer;
 
@@ -61,10 +64,12 @@ fn main() {
             "--sound-bit-rate",
             "--subtitles",
             "--language",
+            "--size",
+            "--qp",
         ],
         arguments: "[--format json|xml|csv] [--faststart | --no-faststart] [--overwrite] <input> --output <path> \
                     [--loudness <LUFS> | --gain <dB>] [--true-peak <dBTP> [--limiter <dB>]] [--track <n>] \
-                    [--sound-bit-rate <bits/s>] [--subtitles <path> [--language <code>]]",
+                    [--sound-bit-rate <bits/s>] [--subtitles <path> [--language <code>]] [--size <W>x<H>] [--qp <0-51>]",
         several_inputs: false,
         request: Request::read,
         run,
@@ -93,6 +98,7 @@ struct Request {
     sound: Option<Wanted>,
     /// The path of a file and its language.
     subtitles: Option<(String, [u8; 3])>,
+    pictures: Option<pictures::Wanted>,
 }
 
 impl Request {
@@ -116,7 +122,13 @@ impl Request {
         let is_about_sound = true_peak.is_some() || track.is_some() || bit_rate.is_some();
         let subtitles = options.value("--subtitles", |path| Some(path.to_string()))?;
         let language = options.value("--language", language)?;
-        if volume.is_none() && (is_about_sound || subtitles.is_none()) || subtitles.is_none() && language.is_some() {
+        let size = options.value("--size", pictures::Size::read)?;
+        let qp = options.value("--qp", |value| value.parse().ok())?;
+        let pictures = (size.is_some() || qp.is_some()).then_some(pictures::Wanted { size, qp });
+        if volume.is_none() && is_about_sound || subtitles.is_none() && language.is_some() {
+            return None;
+        }
+        if volume.is_none() && subtitles.is_none() && pictures.is_none() {
             return None;
         }
         if limiter.is_some() && true_peak.is_none() {
@@ -125,11 +137,15 @@ impl Request {
         Some(Request {
             sound: volume.map(|volume| Wanted { volume, true_peak, limiter, track: track.unwrap_or(1), bit_rate }),
             subtitles: subtitles.map(|path| (path, language.unwrap_or(*b"und"))),
+            pictures,
         })
     }
 
     fn check_numbers(&self) -> R<()> {
         let refuse = |message: &str| Err(PErr::new("invalid_argument", "invalid_range", message));
+        if self.pictures.is_some_and(|wanted| wanted.qp.is_some_and(|qp| qp > 51)) {
+            return refuse("--qp must be a number from 0 to 51");
+        }
         let Some(Wanted { volume: Volume::Loudness(value) | Volume::Gain(value), true_peak, limiter, .. }) = &self.sound else {
             return Ok(());
         };
@@ -394,6 +410,7 @@ impl Making {
 }
 
 /// All new samples of a track.
+#[derive(Default)]
 struct Made {
     samples: Samples,
     digest: String,
@@ -405,9 +422,9 @@ fn digest_sample(digest: &mut Digest, bytes: &[u8]) {
 }
 
 impl Data<'_> {
-    fn add(&mut self, made: &mut Making, bytes: &[u8], duration: u32) -> R<()> {
+    fn add(&mut self, made: &mut Making, bytes: &[u8], duration: u32, sync: bool) -> R<()> {
         let size = u32::try_from(bytes.len()).map_err(|_| unsupported("unsupported_format", "a sample is too large"))?;
-        let sample = Sample { offset: self.length, size, time: 0, duration, shift: 0, sync: true, depends: 0, entry: 0 };
+        let sample = Sample { offset: self.length, size, time: 0, duration, shift: 0, sync, depends: 0, entry: 0 };
         made.samples.push(1, &sample);
         digest_sample(&mut made.digest, bytes);
         self.length += bytes.len() as u64;
@@ -450,7 +467,7 @@ struct Frames<'a, 'b> {
 impl Frames<'_, '_> {
     fn take(&mut self, frames: Vec<Encoded>) -> R<()> {
         for frame in frames {
-            self.data.add(&mut self.made, &frame.data, FRAME as u32)?;
+            self.data.add(&mut self.made, &frame.data, FRAME as u32, true)?;
             let first = self.priming.min(FRAME);
             let count = self.left.min((FRAME - first) as u64);
             let played: Vec<&[f32]> = frame.played.iter().map(|samples| &samples[first..first + count as usize]).collect();
@@ -595,11 +612,13 @@ struct Text {
     end: u64,
 }
 
-fn read_subtitles(path: &str, movie: &Movie) -> R<Text> {
+/// `resize` states another size of the picture.
+fn read_subtitles(path: &str, movie: &Movie, resize: Option<&Resize>) -> R<Text> {
     let file = subtitles::parse(&read_file(path)?)?;
     let video = movie.tracks.iter().position(|track| track.kind == "video");
     let picture = video.and_then(|track| compose::picture_area(movie, track));
     let picture = picture.ok_or_else(|| unsupported("no_video_track", "the file has no picture in which subtitles could be shown"))?;
+    let picture = resize.map_or(picture, |resize| resize.area(picture));
     // At the bottom, as high as two lines.
     let height = f64::round(0.15 * picture.height);
     let area = Area { x: picture.x, y: picture.y + 0.85 * picture.height, width: picture.width.round(), height };
@@ -625,7 +644,7 @@ impl Text {
         for (time, shown) in Changes::new(&self.file.cues, self.end) {
             let duration = u32::try_from(time.end - time.start);
             let duration = duration.map_err(|_| unsupported("unsupported_format", "a subtitle is too long for a track"))?;
-            data.add(&mut made, &self.look.sample(&shown)?, duration)?;
+            data.add(&mut made, &self.look.sample(&shown)?, duration, true)?;
         }
         Ok(made.finish())
     }
@@ -694,7 +713,9 @@ fn run(options: &Options, request: &Request) -> R<Report> {
         }
         None => None,
     };
-    let text = path.map(|path| read_subtitles(path, movie)).transpose()?;
+    let pictures = request.pictures.map(|wanted| pictures::Change::new(movie, wanted)).transpose()?;
+    let resize = pictures.as_ref().and_then(|pictures| pictures.resize);
+    let text = path.map(|path| read_subtitles(path, movie, resize.as_ref())).transpose()?;
     let mut change = match sound {
         Some((wanted, sound, bit_rate, settings)) => {
             let level = measure(&sound, Shape { gain: 0.0, ceiling: None })?;
@@ -722,10 +743,12 @@ fn run(options: &Options, request: &Request) -> R<Report> {
     };
 
     let plan = |inputs| Plan { names: Names::Indexed, ..Plan::copy(inputs, options.faststart) };
-    let is_changed = text.is_some() || change.as_ref().is_some_and(|change| change.encoder.is_some());
+    let is_sound_changed = change.as_ref().is_some_and(|change| change.encoder.is_some());
+    let is_changed = text.is_some() || is_sound_changed || pictures.as_ref().is_some_and(|pictures| !pictures.is_copied());
     if !is_changed {
         let written = mux::write(&plan(&inputs), &options.output, options.overwrite)?;
-        let sections = change.map(|change| sound_section(&change, None));
+        let sections = change.iter().map(|change| sound_section(change, None));
+        let sections = sections.chain(pictures.iter().map(|pictures| pictures.section(None)));
         let mut report = Report::new("convert", options, &inputs, sections, written);
         report.add_to_streams("action", movie.tracks.iter().map(|_| "copied".into()));
         return Ok(report);
@@ -744,6 +767,7 @@ fn run(options: &Options, request: &Request) -> R<Report> {
         }
     };
     let movie = plain.first().unwrap_or(movie);
+    let pictures = request.pictures.map(|wanted| pictures::Change::new(movie, wanted)).transpose()?;
 
     let mut checks = Vec::new();
     let file = Temporary::create(&options.output)?;
@@ -757,6 +781,7 @@ fn run(options: &Options, request: &Request) -> R<Report> {
         }
     }
     let shown = text.as_ref().map(|text| text.write(&mut data)).transpose()?;
+    let drawn = pictures.as_ref().map(|pictures| pictures.encode(&mut data)).transpose()?.flatten();
     data.file.flush().map_err(write_failed)?;
     drop(data);
 
@@ -781,6 +806,12 @@ fn run(options: &Options, request: &Request) -> R<Report> {
             edits,
         });
     }
+    let drawn = pictures.as_ref().zip(drawn.as_ref());
+    if let Some((pictures, encoded)) = drawn {
+        let (track, left_out) = pictures.new_track(encoded)?;
+        not_carried_over.extend(left_out);
+        tracks.push(track);
+    }
     if let (Some(text), Some(made), Some((_, language))) = (&text, &shown, &request.subtitles) {
         tracks.push(NewTrack {
             place: Place::Subtitles { language: *language, area: text.area },
@@ -791,16 +822,16 @@ fn run(options: &Options, request: &Request) -> R<Report> {
             edits: Vec::new(),
         });
     }
-    let composed = compose::compose(movie, Input::open(&file.path)?, &tracks)?;
+    let composed = compose::compose(movie, Input::open(&file.path)?, &tracks, resize.as_ref())?;
     let left_out = composed.left_out;
     let composed = [composed.movie];
 
-    let replaced = encoded.map(|(_, sound, _)| sound.stream_index);
+    let replaced: Vec<usize> = encoded.map(|sound| sound.1.stream_index).into_iter().chain(drawn.map(|drawn| drawn.0.track)).collect();
     let last = composed[0].tracks.len() - 1;
     let mut check = |name: &str, expected: String, actual: String| {
         checks.push(Check { name: name.to_string(), ok: expected == actual, expected, actual });
     };
-    let (others, same) = compose::unchanged(movie, &composed[0], |index| Some(index) == replaced);
+    let (others, same) = compose::unchanged(movie, &composed[0], |index| replaced.contains(&index));
     check("copied_tracks", others.to_string(), same.to_string());
     if let Some((_, sound, track)) = encoded {
         let again = sound_of(&composed[0], sound.track)?;
@@ -809,13 +840,21 @@ fn run(options: &Options, request: &Request) -> R<Report> {
         check("sound.start_time", units(sound), units(&again));
         check("sound.payload_digest", track.made.digest.clone(), read_back(&composed[0], sound.stream_index)?);
     }
+    if let Some((pictures, encoded)) = drawn {
+        pictures.check(&composed[0], encoded, &mut check)?;
+    }
     if let Some(made) = &shown {
         check("subtitles.payload_digest", made.digest.clone(), read_back(&composed[0], last)?);
     }
     if let Some(text) = &text {
         let place = |area: Area| format!("{:.1} x {:.1} at {:.1}, {:.1}", area.width, area.height, area.x, area.y);
-        let actual = compose::picture_area(&composed[0], last).map_or("nowhere".to_string(), place);
-        check("subtitles.place", place(text.area), actual);
+        let area = compose::picture_area(&composed[0], last);
+        checks.push(Check {
+            name: "subtitles.place".to_string(),
+            ok: area.is_some_and(|area| compose::is_same_area(area, text.area)),
+            expected: place(text.area),
+            actual: area.map_or("nowhere".to_string(), place),
+        });
         checks.push(text.check(&composed[0], last)?);
     }
     let mut checks = passed(checks)?;
@@ -842,11 +881,12 @@ fn run(options: &Options, request: &Request) -> R<Report> {
         ],
         row_per_field: false,
     });
-    let sections = change.as_ref().map(|change| sound_section(change, new_level)).into_iter().chain(subtitles);
+    let pictures = pictures.as_ref().map(|pictures| pictures.section(drawn.map(|drawn| drawn.1)));
+    let sections = change.as_ref().map(|change| sound_section(change, new_level)).into_iter().chain(pictures).chain(subtitles);
     let mut report = Report::new("convert", options, &inputs, sections, written);
     let added = text.is_some() as usize;
     report.add_to_streams("action", (0..=last).map(|index| match index {
-        _ if Some(index) == replaced => "encoded".into(),
+        _ if replaced.contains(&index) => "encoded".into(),
         _ if index + added > last => "added".into(),
         _ => "copied".into(),
     }));

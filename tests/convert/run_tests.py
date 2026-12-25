@@ -3,7 +3,8 @@
 
 ffmpeg makes movies, convert changes them, and ffmpeg reads the results: the
 loudness, how the sound differs from the original times the gain, the packets
-that must be the same as before, and the subtitles. The last case is a whole
+that must be the same as before, and the subtitles. Pictures of another size are
+compared with ones that ffmpeg calculates in this size. The last case is a whole
 job: two ranges are cut out and joined, and get another volume and subtitles.
 
     python3 tests/convert/run_tests.py          # all cases
@@ -75,6 +76,33 @@ CASES = {
     "sound alone": (movie(f"-vn {AAC}", ending="m4a"), "--loudness -23"),
     # The sound begins later than the picture, and ends before it.
     "late sound": (movie(f"{H264} {AAC} -af atrim=0.5:2.7"), "--loudness -23 --subtitles {lines}"),
+}
+# Pictures that a formula defines in every size. The colour samples lie where H.264
+# has them if nothing else is stated: at the left, and halfway between two rows.
+WAVES = ("nullsrc=size={size}:rate={rate}:duration={length},format=yuv420p,"
+         "geq=lum='128+70*sin(2*PI*(3*(X+0.5)/W+T/3))*cos(4*PI*(Y+0.5)/H)'"
+         ":cb='128+50*sin(2*PI*(2*(X+0.25)/W+T/2))':cr='128+50*cos(2*PI*(2*(Y+0.5)/H+T/4))'")
+
+
+def pictures(request, stored, size="640x360", ending="mp4", change="", options="", header=None, rate="30000/1001"):
+    return request, stored, size, ending, change, options, header, rate
+
+
+# name: the request, the stored size that must result, and how the input differs from
+# the others: its size, further filters and options, and what its header states
+PICTURES = {
+    "smaller pictures": pictures("--size 426x240", "426x240"),
+    "larger pictures": pictures("--size x720", "1280x720"),
+    "only another quality": pictures("--qp 12", "640x360"),
+    "samples that are not square": pictures("--size 640x480", "640x480", size="720x480", change=",setsar=8/9"),
+    "a header that repeats the stored size": pictures("--size 1024x", "1024x576", size="720x576", ending="mov", change=",setsar=64/45"),
+    "a turned picture": pictures("--size 180x320", "320x180", header="90"),
+    # Every seventh picture is missing, and there is a gap.
+    "pictures that do not all last equally long": pictures(
+        "--size 320x", "320x180", change=",select='not(eq(mod(n,7),3))',setpts='PTS+gt(N,40)*0.35/TB'", options="-fps_mode vfr"),
+    "pictures in fragments": pictures("--size 320x", "320x180", options="-movflags frag_keyframe+empty_moov+delay_moov"),
+    "59.94 pictures in a second": pictures("--size 480x270", "480x270", rate="60000/1001"),
+    "size, volume and subtitles": pictures("--size 320x --loudness -23 --subtitles {lines}", "320x180"),
 }
 WHOLE_JOB = "the whole job"
 
@@ -155,6 +183,8 @@ def check(work, name):
         f.write(LINES)
     if name == WHOLE_JOB:
         return check_whole_job(path, lines)
+    if name in PICTURES:
+        return check_pictures(work, name, lines)
 
     (size, rate, layout, length, ending, video, sound, options), request = CASES[name]
     source, output = f"{path}.{ending}", f"{path}-converted.{ending}"
@@ -203,6 +233,61 @@ def check(work, name):
     demand(difference < energy / 300, f"the sound differs by {difference / energy:.4f} of its energy")
 
 
+def times(path):
+    """When ffmpeg shows the pictures, and which of them are key frames."""
+    fields = "frame=pts_time,key_frame"
+    found = run("ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", fields, "-of", "json", path)
+    demand(found.returncode == 0 and not found.stderr, f"ffprobe: {found.stderr.decode()[-500:]}")
+    return [(float(frame["pts_time"]), frame["key_frame"] == 1) for frame in json.loads(found.stdout)["frames"]]
+
+
+def check_pictures(work, name, lines):
+    request, stored, size, ending, change, options, header, rate = PICTURES[name]
+    path = os.path.join(work, name.replace(" ", "-"))
+    before, after = f"{path}.{ending}", f"{path}-new.{ending}"
+    waves = WAVES.format(size=size, rate=rate, length=5) + change
+    sound = SOUND.format(rate=48000, length=5, layout="stereo")
+    encode = f"-c:v libx264 -preset fast -crf 6 -bf 2 -g 50 {AAC} {options}".split()
+    ffmpeg("-f", "lavfi", "-i", waves, "-f", "lavfi", "-i", sound, *encode, before)
+    if header:
+        os.rename(before, f"{path}-flat.{ending}")
+        ffmpeg("-display_rotation", header, "-i", f"{path}-flat.{ending}", "-c", "copy", before)
+    arguments = [word.format(lines=lines) for word in request.split()]
+    report = omva("convert", before, "--output", after, *arguments, *([] if "--qp" in request else ["--qp", "12"]))
+    demand(report["verified"] is True and report["pictures"]["action"] == "encoded", "it is not verified or not encoded")
+
+    old, new = [streams(file)[0] for file in (before, after)]
+    demand(f"{new['width']}x{new['height']}" == stored, f"the size is {new['width']}x{new['height']}")
+    if "--size" in request:
+        demand(new.get("sample_aspect_ratio") == "1:1", f"the samples are {new.get('sample_aspect_ratio')}")
+    turned = [[side.get("rotation") for side in stream.get("side_data_list", []) if "rotation" in side] for stream in (old, new)]
+    demand(turned[0] == turned[1] and bool(turned[0]) == bool(header), f"the pictures were turned by {turned[0]}, now by {turned[1]}")
+
+    old, new = times(before), times(after)
+    demand(len(old) == len(new) == report["pictures"]["pictures"], f"{len(old)} pictures became {len(new)}")
+    off = max(abs(a[0] - b[0]) for a, b in zip(old, new))
+    demand(off <= 0.0011, f"a picture is shown {off} s too early or too late")
+    keys = [at for at, is_key in new if is_key] + [new[-1][0]]
+    demand(new[0][1] and max(b - a for a, b in zip(keys, keys[1:])) < 2.4, f"key frames at {keys[:-1]}")
+    if "--loudness" in request:
+        demand(abs(loudness(after)[0] + 23) <= 0.2, "the volume is another one")
+        check_subtitles(after, "und", stored)
+    else:
+        # In a fragmented file, ffprobe does not mark the sound in front of the recording.
+        old, now = [packets(file, "a").replace(b"KD_", b"K__") for file in (before, after)]
+        demand(old == now, "the sound is not the same")
+
+    # Both sides are numbered, so that only the pictures themselves are compared.
+    waves = WAVES.format(size=stored, rate=rate, length=5) + change.split(",setsar")[0]
+    number = "settb=1/25,setpts=N"
+    graph = f"[0:v]{number}[a];[1:v]{number}[b];[a][b]psnr=stats_file=-"
+    found = ffmpeg("-noautorotate", "-i", after, "-f", "lavfi", "-i", waves, "-lavfi", graph, "-f", "null", "-").decode()
+    values = [[float(value) for value in re.findall(r"psnr_[yuv]:([0-9.]+)", line.replace("inf", "99"))] for line in found.splitlines()]
+    demand(len(values) == len(new), f"{len(values)} pictures were compared")
+    worst = [min(plane) for plane in zip(*values)]
+    demand(min(worst) >= 42, f"the planes differ from the calculated pictures: PSNR {worst} dB")
+
+
 def check_whole_job(path, lines):
     """Cut, join, set the volume, add subtitles, all without ffmpeg."""
     source = path + ".mp4"
@@ -230,7 +315,7 @@ def check_whole_job(path, lines):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("-k", default="", help="only cases whose name contains this")
-    chosen = [name for name in [*CASES, WHOLE_JOB] if parser.parse_args().k in name]
+    chosen = [name for name in [*CASES, *PICTURES, WHOLE_JOB] if parser.parse_args().k in name]
     for tool in ("cargo", "ffmpeg", "ffprobe"):
         if not shutil.which(tool):
             print(f"{tool} is missing")
