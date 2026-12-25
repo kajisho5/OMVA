@@ -529,10 +529,23 @@ impl Samples {
     }
 
     /// Add the samples `range` of `other` without their positions in the file.
-    pub fn append(&mut self, other: &Samples, range: Range<usize>) {
-        self.length += other.duration.sum(range.clone()) as i64;
+    /// The first one lasts `trimmed[0]` units less, and the last one
+    /// `trimmed[1]`.
+    pub fn append(&mut self, other: &Samples, range: Range<usize>, trimmed: [u32; 2]) {
+        let mut duration = Runs::default();
+        duration.append(&other.duration, &range);
+        if let (Some(first), true) = (duration.from(0).next(), trimmed != [0, 0]) {
+            let mut rest = Runs::default();
+            rest.push(1, first - trimmed[0]);
+            rest.append(&duration, &(1..range.len()));
+            if let Some(&(_, last)) = rest.0.last() {
+                rest.replace_last(last - trimmed[1]);
+            }
+            duration = rest;
+        }
+        self.length += duration.sum(0..range.len()) as i64;
         self.size.append(&other.size, &range);
-        self.duration.append(&other.duration, &range);
+        self.duration.append(&duration, &(0..range.len()));
         self.shift.append(&other.shift, &range);
         self.sync.append(&other.sync, &range);
         self.depends.append(&other.depends, &range);
@@ -1709,6 +1722,20 @@ impl Track {
     /// no time is not heard.
     pub fn ends_with_moment(&self, samples: Range<usize>) -> bool {
         self.kind == "video" && self.samples.extent(samples).is_some_and(|e| e.last == e.end)
+    }
+
+    /// Whether a sample that is shown for a part of its time only can state just
+    /// this part. That holds for a text, such as a subtitle or a chapter. For a
+    /// timecode it counts how much time has passed since the sample began, and
+    /// a sample of measured values can contain several of them, spread over its
+    /// time.
+    pub fn is_divisible(&self) -> bool {
+        let is_text = |entry: &([u8; 4], Range<usize>)| matches!(&entry.0, b"tx3g" | b"text" | b"wvtt");
+        let stands_alone = !matches!(self.kind, "video" | "audio") && self.entries.iter().all(is_text);
+        let is_simple = |samples: &Samples| {
+            samples.syncs().runs().iter().all(|r| r.1) && samples.shifts().runs().iter().all(|r| r.1 == 0)
+        };
+        stands_alone && is_simple(&self.samples)
     }
 
     /// The number of samples in front of a sample that a decoder needs to be

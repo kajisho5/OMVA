@@ -1,6 +1,6 @@
-# Phase 2, First Component "remux" Specification Draft (v0.4)
+# Phase 2, First Component "remux" Specification Draft (v0.5)
 
-Created 2026-12-05, revised 2026-12-07 (v0.2), 2026-12-23 (v0.3) and 2026-12-24 (v0.4). The subject is **remux (stream-copy remultiplexing)**, selected as the top candidate for Phase 2 in the inventory ("Video Editing Engine: Inventory and Prioritization of Operations"). This document is a design-level specification and does not include implementation.
+Created 2026-12-05, revised 2026-12-07 (v0.2), 2026-12-23 (v0.3), 2026-12-24 (v0.4) and 2026-12-25 (v0.5). The subject is **remux (stream-copy remultiplexing)**, selected as the top candidate for Phase 2 in the inventory ("Video Editing Engine: Inventory and Prioritization of Operations"). This document is a design-level specification and does not include implementation.
 ## 1. Purpose and Positioning of the Component
 
 - Role: Copies all streams of the input media sample by sample, without decoding or encoding, and re-wraps them correctly into an MP4 container for output
@@ -13,7 +13,7 @@ Created 2026-12-05, revised 2026-12-07 (v0.2), 2026-12-23 (v0.3) and 2026-12-24 
 
 - Input containers: MP4 / MOV, with the samples described in the sample tables or in movie fragments
 - Output container: MP4 only. The output of a QuickTime file (MOV) keeps the brand and the sample entries of QuickTime (movie-model-spec.md §12-5)
-- Streams: all video and audio tracks are copied ("no silent dropping" is the contract. If a track is to be dropped, an error must always be raised)
+- Streams: all tracks are copied: video, audio, subtitles, chapters, timecodes and timed metadata ("no silent dropping" is the contract. If a track is to be dropped, an error must always be raised)
 - Support for faststart (placing moov before mdat)
 - Whether to include resilient skipping for corrupted input is subject to a decision (branch 5 in §9)
 
@@ -54,28 +54,24 @@ Before anything is written, this component reads the input by the rules of movie
 | Corruption Determination | The conditions of movie-model-spec.md §3 hold: every box ends inside the file, all tables of a track describe the same samples, and every sample lies inside the file | One of `corrupt_file / truncated`, `invalid_header`, or `missing_required_box` (the `corrupt_file` returned by this component is limited to these 3 codes. §8) |
 | Presence of Streams | There is at least one video or audio track | `unsupported_format / no_streams` (newly added) |
 | Place of the Media | The media lies in the file itself | `unsupported_format / external_media_data` |
-| Track Type | All tracks are within the scope supported by this component (video, audio) | `unsupported_format / unsupported_track_type` |
+| Track Type | All tracks are of a type that can be copied (movie-model-spec.md §5.1) | `unsupported_format / unsupported_track_type` |
 | Presence of Samples | At least one track has a sample (an initialization segment has none) | `unsupported_format / no_samples` |
-| Storability | The file is not encrypted, and each codec is in a combination that can be stored in MP4 (§4.1) | `unsupported_format / unsupported_combination` (newly added) |
+| Storability | The file is not encrypted, and the packets of its sound hold one frame each (§4.1) | `unsupported_format / unsupported_combination` (newly added) |
 | Playback Speed | If the input is fragmented, no track plays a part at another speed (movie-model-spec.md §5.1) | `unsupported_format / unsupported_edit_list` |
 | Repeated Parts | No edit list repeats the media too often (movie-model-spec.md §4.4) | `unsupported_format / unsupported_edit_list` |
 | Output Destination | The output path differs from the input | `io_error / output_is_input` (newly added) |
 | | The output does not already exist, or `--overwrite` is specified | `io_error / output_exists` (newly added) |
 
-If the input contains a track type that is not supported (such as subtitles), it must not be silently dropped; processing must fail with `unsupported_track_type` (§4; finalized in branch 2 of §9).
+If the input contains a track type that is not supported (such as a hint track), it must not be silently dropped; processing must fail with `unsupported_track_type` (§4; finalized in branch 2 of §9).
 
-### 4.1 Storable combinations (normative list)
+### 4.1 Storability
 
-The §4 storability check is judged solely against the following closed list of stsd sample-entry types. Comparisons are performed case-sensitively on the raw fourcc bytes read from the sample entry; no normalization (e.g. lowercasing) is applied for this check. Every stsd entry of every track in the input — not only the first — must appear in this list.
+The codec of a track is not examined. The samples are copied byte by byte together with their sample entry, and the output belongs to the same container family as the input (movie-model-spec.md §5.4). An entry that is right in the input is therefore right in the output, also if this component does not know the codec. What cannot be stored is what the writer does not rebuild (movie-model-spec.md §5.1):
 
-- Video tracks (`hdlr` type `vide`): `avc1` (H.264), `hev1` and `hvc1` (HEVC), `av01` (AV1), `mp4v` (MPEG-4 Part 2), `vp09` (VP9).
-- Audio tracks (`hdlr` type `soun`): `mp4a` is storable only when its `esds` `objectTypeIndication` is `0x40` (AAC), `0x6B`, or `0x69` (MP3); any other `objectTypeIndication` under `mp4a` is not storable. `ac-3` (AC-3) and `ec-3` (E-AC-3) are storable unconditionally.
+- encrypted tracks (sample entries `encv`, `enca`, `encs`, `enct`)
+- sound whose packets hold more than one frame
 
-Any sample-entry type, or `mp4a`/`objectTypeIndication` pairing, not listed above fails uniformly with `unsupported_format` / `unsupported_combination`, regardless of the specific reason it is excluded. Examples that are therefore not storable in v1 include ProRes sample entries (`apch`, `apcn`, and other ProRes fourccs), PCM audio entries (`in24`, `in32`, `sowt`, `twos`, and similar), `alac`, Opus audio entries, and `avc3`.
-
-This list may only be extended or altered by revising this specification; implementations must not infer storability from codec families, container profiles, or other out-of-band knowledge.
-
-A track whose `hdlr` handler type is neither `vide` nor `soun` (for example, a timecode track) is rejected earlier, under `unsupported_track_type`, and is not subject to this list.
+Both fail with `unsupported_format` / `unsupported_combination`.
 ## 5. Processing Specification
 
 1. **Sample Copy**: For each track, samples (video frames / audio frames) are copied as-is (byte sequences) to the new chunk layout. The sample content must not be touched in any way
@@ -156,8 +152,8 @@ An error can have an additional field `details`, an object: for `unsupported_tra
 | io_error | output_is_input | The output path is the same as the input path |
 | io_error | write_failed | An I/O failure occurs during writing |
 | unsupported_format | unsupported_format | The input is not MP4/MOV, has a compressed moov, or needs a time that no field can state |
-| unsupported_format | unsupported_track_type | A track of an unsupported type (such as subtitles) is included |
-| unsupported_format | unsupported_combination | A sample entry (or mp4a object type) outside the normative list of §4.1 is present, or the file is encrypted |
+| unsupported_format | unsupported_track_type | A track of an unsupported type (such as a hint track) is included |
+| unsupported_format | unsupported_combination | The file is encrypted, or packets of its sound hold more than one frame (§4.1) |
 | unsupported_format | no_streams | No video or audio track is present |
 | unsupported_format | no_samples | No track has a sample |
 | unsupported_format | external_media_data | The media of a track lies in another file |
@@ -180,7 +176,7 @@ An error can have an additional field `details`, an object: for `unsupported_tra
 Branches 1–4 and 6 are finalized as normative for v1 and have been reflected in the main text (the basis for finalization is the finalized behavior of the implementation and the decisions of the OMVA Error Taxonomy Registry (0.1)). Only branch 5 remains undecided.
 
 1. **Form of the Entry Point (Finalized)**: A separate binary per component (`probe`, `remux`, …) is used. Consolidation into a single binary with subcommands will be addressed in a future consolidation phase together with the finalization of the product name, and is out of scope for this document
-2. **Handling of Unsupported Track Types (e.g., Subtitle mov_text) (Finalized)**: In v1, any input containing even one track of an unsupported type fails with `unsupported_track_type`. Silently dropping such tracks is prohibited (a lesson learned from #397 of the existing skill), and "copying it but excluding it from verification" is also not done in v1
+2. **Handling of Unsupported Track Types (Finalized; since v0.5 subtitles are supported)**: In v1, any input containing even one track of an unsupported type fails with `unsupported_track_type`. Silently dropping such tracks is prohibited (a lesson learned from #397 of the existing skill), and "copying it but excluding it from verification" is also not done in v1
 3. **Default for faststart (Finalized)**: The default is faststart (placing moov before mdat). It is placed at the end only when `--no-faststart` is specified
 4. **Scope of Metadata and Chapter Carryover (Finalized)**: Tags and chapters are carried over. The rules, box by box, are in movie-model-spec.md §5.4
 5. **Scope of Repair (Undecided)**: Whether to include in v1 the equivalent of `export.py --preset copy --repair`'s "skip-and-rescue of corrupted input." If included, a design that does not conflict with the corruption determination (§4) (specifying how corrupted an input must be to be rescued, and reporting what was discarded) is separately required. The main text (§2, §4) is written on the premise that repair is not included, and until this branch is decided, repair is not performed
@@ -192,7 +188,7 @@ Branches 1–4 and 6 are finalized as normative for v1 and have been reflected i
 - Error cases: a nonexistent file, a non-MP4 file, an MP4 that is truncated partway through, and an existing output destination (without `--overwrite`) must be returned according to the classification in §8
 - Cross-checking against ffprobe (the output must be readable not only by our own probe but also by ffprobe, and the main fields must match) must be included as a passing condition. The packets (bytes, decode and presentation times) of input and output are compared with a reader that does not derive from ffmpeg as well
 - Fragmented inputs, planted writer defects, damaged files and long durations: movie-model-spec.md §10
-- §4.1 list reproduction: verify that a listed combination (e.g. `avc1` video + `mp4a`/AAC audio) passes the §4 storability check, and that an unlisted sample entry (e.g. a ProRes video sample entry, a PCM audio sample entry, or `mp4a` with an `objectTypeIndication` other than `0x40`/`0x6B`/`0x69`) is rejected with `unsupported_combination` before any writing occurs.
+- §4.1: ProRes with uncompressed sound in a QuickTime file, and a file with subtitles, chapters and a timecode, are copied unchanged. An encrypted track is rejected with `unsupported_combination`, and a hint track with `unsupported_track_type`, before any writing occurs.
 
 ## 11. Comparison with ffmpeg
 
@@ -202,13 +198,15 @@ Measured with ffmpeg 9.1 (`-map 0 -c copy -movflags +faststart`) on 2026-12-23. 
 - **Better: fragmented files with negative composition offsets** (written by ffmpeg with `-movflags cmaf`). In the output of ffmpeg the video starts one picture (33 ms) later against the sound than in the input. In that of remux it does not
 - **Better: what is left behind.** Four boxes were added to a file: `uuid`, `emsg`, `udta/XMP_`, and an unknown box in `udta`. ffmpeg dropped all four without a message. remux copied three and named `emsg` in the report
 - **Better: verification.** ffmpeg does not read back what it wrote
-- **Not better: what can be written.** ffmpeg also copies Opus, FLAC, ALAC and `mov_text` subtitles into MP4, and reads many more containers. remux refuses them (§4.1)
+- **Better: all tracks are copied by default** (measured on 2026-12-25). Without `-map 0`, ffmpeg takes one video and one audio track. A second audio track and a subtitle track are missing in its output, with exit code 0 and no message. It replaces the timecode track of a camera with a new one
+- **Not better: what can be read.** ffmpeg reads many more containers
 - **Not better: MOV to MP4.** ffmpeg rewrites the sample entries of QuickTime to those of MP4. remux keeps them (movie-model-spec.md §12-5)
 - **Slower:** a file of 4.4 GB took 7.8 seconds, with ffmpeg 4.0 seconds. The exit verification reads everything once more
 ---
 
 ## Change History
 
+- v0.5 (2026-12-25): follows movie-model-spec.md v0.7. Subtitles, chapters, timecodes and timed metadata are copied. The list of combinations of §4.1 is gone. It was made for a remux that turns one container into another. This one keeps the container family, so that what is right in the input is right in the output, and the list only refused valid files: uncompressed sound and ProRes in QuickTime files, Opus, FLAC and ALAC in MP4
 - v0.4 (2026-12-24): follows movie-model-spec.md v0.4. An edit list that repeats the media millions of times is refused (§4.4 there). If a fragmented input states where AAC begins, so does the output, in the way that Apple's software requires (§5.3 there). The report states the length of the recording for a file with `iTunSMPB`. For inputs that are not fragmented, the output stays the same byte by byte, with one exception: if the item stands beside an edit of length 0, the lengths in `mvhd` and `tkhd` become that of the recording
 - v0.3 (2026-12-23): Reading, writing and exit verification are now stated in movie-model-spec.md, which cut, extract and join use as well. Fragmented files are read (until v0.2 the output was empty and `verified` was true). The exit verification reads the written file itself: until v0.2 the payload digest was computed from the bytes on their way to the file, so wrong sample positions passed. New checks `sample_table`, `presentation`, `sample_entries`, `header_times`, `box_versions`, `file_type` and `carried_boxes`; `output_size` compares with the number of bytes written. The report states `start_time`, `unreferenced_media_bytes` and `not_carried_over`. New errors `no_samples`, `external_media_data` and `unsupported_edit_list`, and the field `details`. §11 added. Version of the registry: 0.4
 - v0.2 correction (2026-12-09): §8 restructured into the Registry §6 two-part form (part 1: codes referenced from the OMVA Error Taxonomy Registry with their occurrence conditions in remux; part 2: the six codes this specification introduces — output_exists, output_is_input, write_failed, unsupported_combination, no_streams, mismatch); unified the registry name to "OMVA Error Taxonomy Registry" throughout the normative text (previously inconsistent with "Error Classification Registry" in places); no code, category, or occurrence condition changed, and no implementation change is required. This completes the Registry §7 migration for this specification.

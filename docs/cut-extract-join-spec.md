@@ -1,6 +1,6 @@
-# OMVA cut / extract / join Component Specification v0.3 Draft
+# OMVA cut / extract / join Component Specification v0.4 Draft
 
-Created 2026-12-23, revised 2026-12-25 (v0.3). The three components of Stage 2 that copy samples without re-encoding, next to remux (stage2-spec.md). Until this version their behavior was described by their code alone. Reading, writing and the exit verification are stated in movie-model-spec.md; this document states what each component does with them. Error codes are those of the OMVA Error Taxonomy Registry 0.4.
+Created 2026-12-23, revised 2026-12-25 (v0.4). The three components of Stage 2 that copy samples without re-encoding, next to remux (stage2-spec.md). Until this version their behavior was described by their code alone. Reading, writing and the exit verification are stated in movie-model-spec.md; this document states what each component does with them. Error codes are those of the OMVA Error Taxonomy Registry 0.4.
 
 Status: Draft. Reference implementation: `src/cut.rs`, `src/extract.rs`, `src/join.rs`.
 
@@ -36,7 +36,7 @@ In this order. The first one that fails ends the run.
 3. The output does not exist, or `--overwrite` is given: io_error / output_exists
 4. (extract) The output path does not end in `.wav`: unsupported_format / decode_required. The sound would have to be decoded first
 5. The input is read by movie-model-spec.md §3, with the errors stated there
-6. Every track is video or audio: unsupported_format / unsupported_track_type. `details` lists all tracks
+6. Every track is of a type that can be copied (movie-model-spec.md §5.1): unsupported_format / unsupported_track_type. `details` lists all tracks. extract examines audio tracks only
 7. There is at least one track: unsupported_format / no_streams
 8. The file is not encrypted and has samples (movie-model-spec.md §5.1)
 9. The checks of §4.1, §5 and §6.1
@@ -83,21 +83,22 @@ With `--lead-in show`, no picture is hidden in front, and the result starts up t
    - if a picture that is played appears in front of the sync picture it is decoded behind, the group of pictures before this one as well: such a picture can need it. That happens if the input begins with such a picture, as the output of a cut does that starts there
 3. The samples in front, the lead-in, and pictures that are decoded in the range but shown behind it, are hidden by the edit list
 4. If a picture would disappear earlier than in the input because the next one is not copied, the duration of the last sample is lengthened accordingly. This can be the last picture of the range or, if the edit list of the input has several parts, that of an earlier part
-5. The start within the media is a whole number of units of the track's timescale and is rounded to the nearest one. At 29.97 pictures per second the sound can shift by up to half an audio sample
-6. A track that plays nothing in the range has no samples in the output. It stays in the file, so that the tracks keep their numbers and the output can be joined with others. If no track plays anything in the range, the result is invalid_argument / range_out_of_bounds
+5. In subtitles and chapters, a sample whose time begins before the range or ends behind it is shown for the part of its time that lies within, and its duration says so (movie-model-spec.md §5.2-2). A subtitle that is on the screen at actual_start is there from the first picture on. No lead-in is copied for these tracks. Timecodes, timed metadata and texts that state times of their own, such as karaoke, go on as if they had not been cut: the sample is copied as it is, and the edit list begins inside it
+6. The start within the media is a whole number of units of the track's timescale and is rounded to the nearest one. At 29.97 pictures per second the sound can shift by up to half an audio sample
+7. A track that plays nothing in the range has no samples in the output. It stays in the file, so that the tracks keep their numbers and the output can be joined with others. If no track plays anything in the range, the result is invalid_argument / range_out_of_bounds
 
 ## 5. extract
 
 - Without an audio track the result is unsupported_format / no_audio_track. A `--track` beyond the number of audio tracks, or 0, is invalid_argument / track_out_of_range. `details` lists the audio tracks
 - A track without samples is unsupported_format / no_samples, even if other tracks have some
-- All samples of the track are copied, with the edit list of the track. A track that starts late in the input starts late in the output
+- All samples of the track are copied, with the edit list of the track. The other tracks are not examined, whatever their type is. A track that starts late in the input starts late in the output
 - The output has the brand `M4A `; that of a QuickTime file stays a QuickTime file (movie-model-spec.md §5.4). The length in `mvhd` is the length of the track. The track is marked as enabled and as part of the movie in `tkhd`: some files switch off all audio tracks but one, and players skip a track that is switched off
 
 ## 6. join
 
 ### 6.1 Compatibility
 
-The inputs **must** have the same number of tracks, and each track the same type, codec, timescale and sample entries as the track with the same number in the first input, and video tracks the same size and matrix in `tkhd` (a rotated recording cannot follow one that is not). Otherwise the result is invalid_argument / incompatible_streams. `details` states the input, the track, the field (`track_count`, `codec_type`, `codec_name`, `timescale`, `stsd` or `display`) and both values; for sample entries it names the boxes that differ (`differs_in`).
+The inputs **must** have the same number of tracks, and each track the same type, codec, timescale and sample entries as the track with the same number in the first input, and video tracks the same size and matrix in `tkhd` (a rotated recording cannot follow one that is not). Otherwise the result is invalid_argument / incompatible_streams. `details` states the input, the track, the field (`track_count`, `codec_type`, `codec_name`, `timescale`, `stsd` or `display`) and both values; for sample entries it names the boxes that differ (`differs_in`). This also applies to subtitles and timecodes: two recordings whose timecode entries name different reels cannot be joined (§11-1).
 
 The same error with the field `parameter_sets` occurs if the pictures of one input would be decoded with the parameter sets of another (movie-model-spec.md §5.2-4).
 
@@ -116,7 +117,7 @@ Statements about the bit rate do not count as a difference: the box `btrt`, and 
 
 ### 6.3 Boxes
 
-`ftyp` and all boxes that movie-model-spec.md §5.4 copies come from the first input, chapter marks included (§11-6). `iTunSMPB` is not among them, as its numbers describe one input only. Boxes of the other inputs that differ from those of the first are named in the report. In join, each path in `not_carried_over` starts with `input[k]/`, with k from 0. Creation times, track numbers and the like always differ between recordings and are not named.
+`ftyp` and all boxes that movie-model-spec.md §5.4 copies come from the first input. Chapter marks (`chpl`) are those of all inputs, each at its time in the output (movie-model-spec.md §5.4). `iTunSMPB` is not among them, as its numbers describe one input only. Boxes of the other inputs that differ from those of the first are named in the report. In join, each path in `not_carried_over` starts with `input[k]/`, with k from 0. Creation times, track numbers and the like always differ between recordings and are not named.
 
 ## 7. Report
 
@@ -153,6 +154,11 @@ With `--lead-in hide`, the default since v0.3, 20 files were cut at 12 random ti
 - **Better:** the first picture is the one on the screen at the requested time, no picture is lost at the end, the sound stays exactly where it was, and the report states what was cut and how much is hidden. ffmpeg leaves out the picture within which the range begins, and does not say that the file contains more than it plays
 - **Level:** in both, what was cut away in front stays in the file up to the key frame
 
+**Subtitles, chapters and timecodes.** A part of 3.0 to 9.0 s and one that begins inside a subtitle or chapter, cut by ffmpeg with `-ss` before `-i` and `-map 0 -c copy`. By the definition of the tables, both files state the beginnings that the input has.
+
+- **Better:** in the output of OMVA, a subtitle that runs when the part begins is read with the time that is left by ffmpeg, MP4Box and AVFoundation alike. ffmpeg does not shorten the sample but begins an edit inside it. When ffmpeg reads this file, it shows the subtitle for 0.5 s instead of 1.8 s. The last subtitle stays in the file of ffmpeg for up to 2.3 s longer than in the input
+- **Better:** without `-map 0`, ffmpeg does not copy the timecode of a camera, but writes a new one that begins where the first one began, so that every picture of the part has the timecode of another one. It says nothing about it. OMVA copies all tracks
+
 **extract.** With `-vn -c copy`, both keep the late start of a sound track (0.348667 s in the test file). The sound ends at 2.670 s in the input and in the output of OMVA, and at 2.674 s in that of ffmpeg.
 
 **join.** Compared with the concat demuxer (`-f concat -c copy`):
@@ -177,22 +183,24 @@ If the parts of a joined file begin behind hidden pictures, as cuts with a lead-
 7. **Bit rates.** Two files with the same encoder settings and different content can be joined; files whose sample entries differ in any other field cannot
 8. **Parameter sets.** Files whose first picture would be decoded with the sets of another file are refused; files that bring their sets again are not
 9. **Times between the units of the file.** With pictures at multiples of 1/30 s, a start 0.8 microseconds before a sync picture begins with the preceding one, and an end 0.8 microseconds after a picture has appeared includes it. At 0.4 microseconds, both mean the time of the picture. The sum of start and duration is not rounded before it is compared
-10. Refusals: every check of §3, §4.1, §5 and §6.1
-11. The points of movie-model-spec.md §10, for all three components
+10. **Other tracks.** Subtitles and chapters that begin before a part, end behind it, or lie outside, the timecode of a picture behind a cut, and chapter marks behind a cut and in a join. A hint track is refused
+11. Refusals: every check of §3, §4.1, §5 and §6.1
+12. The points of movie-model-spec.md §10, for all three components
 
-`tests/writers.rs` runs the programs on files that are built byte by byte and needs no other program. `tests/apple` compares the pictures of cut and joined files with those of their inputs as AVFoundation, the framework behind Apple's players, reads and shows them. The suites in `tests/cut`, `tests/extract` and `tests/join` use ffmpeg.
+`tests/writers.rs` runs the programs on files that are built byte by byte and needs no other program. `tests/apple` compares the pictures of cut and joined files with those of their inputs as AVFoundation, the framework behind Apple's players, reads and shows them, and what it reads as subtitles, chapters and timecodes. The suites in `tests/cut`, `tests/extract` and `tests/join` use ffmpeg.
 
 ## 11. Open Issues
 
-1. **Other tracks.** A file with a timecode, metadata, subtitle or chapter track is refused (unsupported_track_type), even by extract. Many cameras and phones write such tracks, and ffmpeg writes chapters in this way. The model could copy them; what a cut and a join mean for each kind has to be stated first
-2. Settled in v0.3: a track that plays nothing in the range of a cut stays as a track without samples (§4.3-6)
+1. **Other tracks.** Settled in v0.4 (§4.3-5). Two things stay open. A reader that ignores edit lists shows the timecode of the beginning of the sample behind a cut; to state the number of the first frame shown instead, the content of the sample would have to be changed. And files whose timecode or subtitle entries differ are not joined; a track can have several entries, but many readers use only the first one
+2. Settled in v0.3: a track that plays nothing in the range of a cut stays as a track without samples (§4.3-7)
 3. **Joining files with different settings.** The file format permits several sample entries per track. Many players do not support a change of the entry, so this is not done. For parameter sets alone (§6.1), a second sample entry or repeated sets in front of the first picture would be possible. Different timescales could be converted, with rounding
 4. **An exact start without a lead-in.** Settled in v0.3 for players that follow edit lists (§4.2). An exact start for every player, and a file that no longer contains what was cut away, need the re-encoding of the pictures up to the next sync picture (Stage 4)
 5. **Parameter sets in front of a cut.** If a stream changes its parameter sets between two sync pictures without repeating them at the next one, a cut from there lacks the new sets. cut does not examine this. None of the test files is of this kind
-6. **Chapters.** cut does not carry over chapter marks (`chpl`) and says so. join keeps those of the first input; marks of the others, moved by their offset, would be right
+6. Settled in v0.4: cut and join move chapter marks to their place in the output (§6.3)
 
 ## Change History
 
+- v0.4 (2026-12-25): subtitles, chapters, timecodes and timed metadata are copied, and subtitles and chapters are shortened to what the range shows (§4.3-5; movie-model-spec.md v0.7). Until now cut and join refused files with such tracks, and extract as well. cut and join move chapter marks (`chpl`). §4.3-5 and §4.3-6 are §4.3-6 and §4.3-7 now
 - v0.3 (2026-12-25): cut starts with the picture that is on the screen at the requested time instead of the sync picture in front of it (§4.2). What only the decoder needs is hidden, and the report states how much that is (`hidden_before`, `hidden_between`, `hidden_after`). `--lead-in show` keeps the behavior until now. A track that plays nothing in the range no longer prevents the cut (§4.3-6): until now, a file whose sound ends before the picture could not be cut behind the end of the sound. If the input begins with a picture that appears in front of the sync picture it is decoded behind, the group before is copied as well (§4.3-2). Until now such a picture was lost
 - v0.2 correction (2026-12-24): requested times are compared to the nanosecond (§4.1). Until now they were first rounded to the units of the file. In a file that counts time in milliseconds, a start 0.4 ms before a sync picture was taken for the time of this picture, and an end 0.4 ms after a picture had appeared left it out. The start and the duration were rounded one by one, so that an end could be off by one unit. A last picture without a duration is part of the output (§4.1, §4.2, §6.2; movie-model-spec.md §4.1). Until now cut and join lost it without a word, and joining files that show nothing but one such picture gave a file without any picture. Files whose edit list has several parts are no longer refused with verification_failed / mismatch, which happened if a picture in one of these parts stays longer than its duration states (§4.3-4), or if a joint lies within a unit
 - v0.2 (2026-12-24): follows movie-model-spec.md v0.4. An edit list that repeats the media millions of times is refused (§4.4 there). If a file states only in `iTunSMPB` which part of its sound is the recording, cut and join take only that part, and the item is not copied. Until v0.1, the samples of the encoder were played, and the item stayed in the output with numbers that did not fit. An output whose inputs state where AAC begins has an edit list and sample groups that state it as well

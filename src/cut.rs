@@ -2,7 +2,7 @@
 //! re-encoding it. Specification: docs/cut-extract-join-spec.md and
 //! docs/movie-model-spec.md.
 
-use omva::movie::{Clock, Movie, Preroll, Shown, Timeline};
+use omva::movie::{Clock, Movie, Preroll, Run, Shown, Timeline};
 use omva::mux::{self, Names, Options, Part, Plan, Report, Section};
 use omva::{PErr, R};
 use std::ops::Range;
@@ -73,7 +73,7 @@ impl Request {
 
 fn run(options: &Options, request: &Request) -> R<Report> {
     options.check_output()?;
-    let inputs = options.open()?;
+    let inputs = options.open(true, |_| true)?;
     let movie = &inputs[0];
     let clock = Clock::new(movie.timescales());
     let length = mux::length(movie, clock);
@@ -218,8 +218,12 @@ fn select(movie: &Movie, track: usize, clock: Clock, range: &Found) -> R<Range<u
     line.check_repeated_runs()?;
     let copied = line.span();
     line.clip(range.start, range.end, range.closed);
-    let Some(span) = line.span().and(copied) else { return Ok(0..0) };
     let track = &movie.tracks[track];
+    let (Some(shown), Some(span)) = (line.span(), copied) else { return Ok(0..0) };
+    if track.is_divisible() {
+        // No sample of it needs another one, so it has no lead-in.
+        return Ok(shown);
+    }
     let samples = &track.samples;
     let first = match track.preroll(&movie.moov) {
         Preroll::Samples(count) => span.start.saturating_sub(count),
@@ -246,12 +250,22 @@ fn select(movie: &Movie, track: usize, clock: Clock, range: &Found) -> R<Range<u
 /// For how long the media of a part would play that is copied but not played:
 /// in front of the media that is played, between two pieces of it, and behind
 /// it. `None` if the part has no samples.
+///
+/// A picture or a sound that is played in part hides the rest. A subtitle or a
+/// timecode that is shown for a part of its time hides nothing.
 fn unplayed(movie: &Movie, clock: Clock, part: &Part) -> Option<[i128; 3]> {
     let track = &movie.tracks[part.track];
     let copied = track.samples.extent(part.samples.clone())?;
     let mut line = movie.timeline(part.track, clock);
     line.clip(part.from, part.to, part.closed);
-    let mut pieces: Vec<_> = line.pieces.iter().map(|p| (p.media, p.media + p.end - p.start)).collect();
+    let ticks = |time: i64| clock.ticks(time, track.timescale);
+    let mut pieces: Vec<_> = match track.kind {
+        "video" | "audio" => line.pieces.iter().map(|p| (p.media, p.media + p.end - p.start)).collect(),
+        _ => {
+            let whole = |run: Run| track.samples.extent(run.first.sample..run.first.sample + run.count);
+            line.runs().filter_map(whole).map(|extent| (ticks(extent.first), ticks(extent.end))).collect()
+        }
+    };
     pieces.sort_unstable();
     let &(first, mut last) = pieces.first()?;
     let mut between = 0;
@@ -259,6 +273,6 @@ fn unplayed(movie: &Movie, clock: Clock, part: &Part) -> Option<[i128; 3]> {
         between += (start - last).max(0);
         last = last.max(end);
     }
-    let [begin, end] = [copied.first, copied.end].map(|time| clock.ticks(time, track.timescale));
+    let [begin, end] = [copied.first, copied.end].map(ticks);
     Some([first - begin, between, end - last].map(|time| time.max(0)))
 }

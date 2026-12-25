@@ -1,4 +1,4 @@
-# OMVA Movie Model and Stream-Copy Writer Specification v0.6 Draft
+# OMVA Movie Model and Stream-Copy Writer Specification v0.7 Draft
 
 Created 2026-12-23. This document states what the components share when they read an MP4/MOV file (the movie model, §3 and §4) and what remux, cut, extract and join share when they write one without re-encoding (§5 to §8). What each of these components does with the model is stated in its own specification: stage2-spec.md for remux, cut-extract-join-spec.md for cut, extract and join, probe-spec.md for probe, audio-decode-spec.md for decode, frame-extract-spec.md for frame, black-spec.md for black, analyze-spec.md for analyze. Error codes are those of the OMVA Error Taxonomy Registry 0.8.
 
@@ -137,20 +137,24 @@ An edit list can repeat the media as often as it has entries. A small file can t
 
 ### 5.1 Input Contract
 
+- A track is copied if its samples are complete by themselves. By the type in `hdlr` these are `vide`, `soun`, `text`, `sbtl`, `subt` and `clcp` (subtitles and chapters), `tmcd` (timecode) and `meta` (timed metadata). A track of any other type is unsupported_format / unsupported_track_type. A hint track, for example, contains instructions that point at samples of other tracks by their number
+- cut and join play samples at other times than the input does. So they copy subtitles and chapters only if the sample entry is `tx3g`, `text`, `wvtt`, `c608` or `c708`. The documents of `stpp` (TTML) state times that count from the start of the track. EBU Tech 3381 says so for EBU-TT-D (only an excerpt was read, and ISO/IEC 14496-30 was not). They would be wrong after the move, without a word. Samples of other types can do the same. remux copies them, because nothing moves
+- The codec is not examined. Samples are copied as they are, and the output keeps the container family of the input (§5.4), so an entry that is right in the input is right in the output
 - Encrypted tracks (sample entries `encv`, `enca`, `encs`, `enct`) are unsupported_format / unsupported_combination. Their samples cannot be used without boxes that contain positions in the file and that are not rebuilt
 - A track whose packets hold more than one frame (§3.3-8) is unsupported_format / unsupported_combination. The writer would state packets and their sizes, beside a sample entry that calls for frames, and it is not known how other readers take that
 - A file in which no track has a sample is unsupported_format / no_samples. An initialization segment alone is such a file. A single track without samples is kept as it is
 - A track that plays a part at another speed (§4.1-2) is unsupported_format / unsupported_edit_list wherever its edit list would have to be written anew. That is always the case for cut and join, and for remux and extract if the input is fragmented
-- The other conditions, among them the types of tracks, are stated in the specification of each component
+- The other conditions are stated in the specification of each component
 
 remux and extract play an input from its start to its end. If it is not fragmented, everything in it that refers to sample numbers or times stays valid. This case is called **verbatim** below.
 
 ### 5.2 Samples
 
 1. The bytes of each sample are copied unchanged
-2. Its size, duration, composition offset, sync flag, sample entry and `sdtp` byte stay the same, with two exceptions
+2. Its size, duration, composition offset, sync flag, sample entry and `sdtp` byte stay the same, with three exceptions
    - The last sample of a part can last longer, so that the media of the next part does not overlap with it, or so that the media reaches the end of every piece. If the picture behind another one is not copied, that one is shown for longer than the durations state. A last picture without a duration that the output does not show gets one as well (§5.3)
    - A constant is added to all composition offsets of a track if its edit list would otherwise have to begin in front of the first decode time
+   - The first and the last sample of a part of a **divisible** track last only as long as the output shows them. A track is divisible if each of its samples can be shown by itself and for any part of its time: its sample entries are `tx3g`, `text` or `wvtt`, all samples are sync samples, and none has a composition offset. That holds for most subtitles and chapters. It does not hold for a timecode, which counts from the start of its sample, nor for timed metadata, where one sample can contain several values, spread over its time. The first sample keeps its duration if its text states times of its own (`krok` in `tx3g` and `text`; `ctim` or a time in the text of a cue in `wvtt`), or if its content is not understood. Readers do not agree on an edit that begins inside such a sample (§2), and without this exception the edit list would need one. A sample lasts for at least one unit of the media timescale. In the verbatim case nothing is shortened
 3. The tables are always written from the model. An input that states the same in another way, such as `stz2` instead of `stsz` or several runs of the same duration, gives the shortest tables. `ctts` is written if an offset is not 0. It has version 0 if none is negative or if the structures are those of QuickTime (§5.4), else version 1. `stss` is written unless all samples are sync samples. `sdtp` is written if one of its bytes is not 0. `co64` replaces `stco` if a position needs more than 32 bits
 4. Where a part of another input follows, a decoder keeps the parameter sets of H.264 and HEVC that arrived with the pictures so far. If an earlier input has replaced a set of the sample entry in this way, the first sample of the next input **must** bring that set again. Otherwise its pictures would be decoded with the parameters of another file, and the result is invalid_argument / incompatible_streams with the field `parameter_sets`
 
@@ -158,6 +162,7 @@ remux and extract play an input from its start to its end. If it is not fragment
 
 - In the verbatim case, `elst` is copied byte by byte, and the movie timescale stays
 - Otherwise the edit list is written from the pieces: an empty edit where a track has nothing to play, else the start within the media, rounded to the nearest unit of the media timescale. If the result is what the track plays without an edit list, none is written. A track with samples that plays nothing gets a single empty edit, since without one it would play everything
+- **Timecodes.** A sample of a timecode track states the number of the frame with which it begins, and the frames in it are counted from there (Apple, QuickTime File Format, "Timecode sample data"). So a sample must not be shortened in front. The edit list begins inside it, and the counting goes on as in the input
 - **A last picture without a duration** (§4.1). Readers differ if the last edit ends exactly when it appears (§2), so an output that leaves this open is never written. If the output is to show the picture, the last edit ends one unit of the movie timescale later than the picture appears. If it is not to show it, for example because the picture appears behind the range of cut, the picture gets a duration of one unit of the media timescale. It then appears in front of the end of the media, and every reader leaves it out like any other picture that appears behind the last edit
 - **Where the sound begins.** Apple's software takes an edit list of AAC as it is only if the track has sample groups of the type `roll` as well. Otherwise it assumes that 2112 samples of the encoder follow the start of the edit list (§2). So what an input states has to be complete in the output, and what all inputs leave open has to stay open. An input states where the sound of a track begins if the track has such sample groups, if `iTunSMPB` applies to it (§4.1-6), or if its first piece begins behind the start of the media. If this holds for one of the inputs of a track of AAC, and the case is not verbatim, the output **must** have an edit list for this track, even if it plays the same without one, and sample groups of the type `roll` for all samples (§5.4)
 - **Joints.** Two pieces that follow each other in time and in the media become one edit, so that a joined video is played without a seek. The joint then lies at a whole unit of the media timescale, at most half a unit from its exact place. This is counted from the start of the merged edit, so errors do not add up from joint to joint. It is done only if the joint is exact or half a unit is at most 1 ms (a timescale of at least 500)
@@ -181,7 +186,7 @@ Nothing is dropped without being named in the report (`not_carried_over`, §7).
 | `tref` | References to tracks that the output does not contain are removed |
 | `saiz`, `saio` | Not carried over. They contain positions in the input |
 | Other boxes in `stbl` | Copied in the verbatim case. Otherwise not carried over, since they refer to sample numbers |
-| `chpl` (chapter marks) | Not carried over by cut: its times would be wrong |
+| `chpl` (chapter marks), in `moov` or in `udta` of `moov` | Copied by remux and extract. In the outputs of cut and join the box of the first input has the marks of all parts, each at the time at which the output plays what it marks. A chapter that runs when a part begins, begins with this part. A chapter that would last for no time, in units of 100 ns, is left out. A part ends where the next one begins, in these units as well. If a part begins without a chapter, that of the part in front of it goes on. The box is not carried over if one of the inputs has marks of another version than 1, or marks out of order or beyond the end of the box, or if there would be more than 255 of them. If the first input has none, the marks of the others are not carried over. A second box `chpl` and one at another place are not carried over by cut and join |
 | `iTunSMPB` (§4.1-6), in `udta` of the movie or of a track | Copied in the verbatim case if the output has as many sound tracks as the input. Otherwise not carried over: its numbers would be those of other samples. The items beside it are copied |
 | All other boxes in `moov`, at any depth | Copied byte by byte. join takes them from the first input |
 
@@ -215,7 +220,7 @@ Per track:
 | `codec_type`, `codec_name`, and `width`, `height` or `sample_rate`, `channels` | Those of the input |
 | `samples` or `sample_count` | The number of samples that were to be copied |
 | `payload_digest` | The digest of the bytes of all samples, one after the other, read from the written file at the positions that its tables state, equals the digest of the bytes read from the input. `sample_table` compares the sizes, so that together the two checks compare every sample |
-| `sample_table` | Every sample has the size, duration, composition offset, sync flag, sample entry, `sdtp` byte and sample groups of its original, with the exceptions of §5.2-2. New groups of the type `roll` (§5.4) apply to all samples. A `cslg` that is written anew states the range of the offsets and times of these samples |
+| `sample_table` | Every sample has the size, duration, composition offset, sync flag, sample entry, `sdtp` byte and sample groups of its original, with the exceptions of §5.2-2. In a divisible track, the first sample of a part may be shorter, and the last one may have any duration; `presentation` compares how long both are shown. New groups of the type `roll` (§5.4) apply to all samples. A `cslg` that is written anew states the range of the offsets and times of these samples |
 | `presentation` | Every sample is played at the time at which the input plays it, shifted as the component's specification states. The input side is computed from the edit lists of the inputs, the output side from the edit list of the written file. If the last edit ends exactly when a last picture without a duration appears, the check fails, since readers differ there (§5.3). In the verbatim case the two edit lists are the same; otherwise all edits have the speed 1.0 and begin within the media, and there is an edit list where §5.3 requires one |
 | `duration` | The time for which the track is to play media, within 0.05 seconds |
 | `sample_entries` | `stsd` has the bytes that the inputs require |
@@ -230,6 +235,7 @@ Per file:
 | `header_times` | `mvhd`, `tkhd` and `mdhd` state the durations that follow from the samples and edit lists of the written file, and the movie timescale is one of those of §5.3 |
 | `box_versions` | The versions of the headers and tables are those that their content requires (§5.2-3, §5.3), and the flags of the tables are 0. The reader of §3 accepts more than other readers do, so a wrong version would not show elsewhere |
 | `file_type` | `ftyp` is as §5.4 states |
+| `chapter_marks` (cut and join, if the output has `chpl`) | The marks are those of §5.4, and the box contains nothing else |
 | `carried_boxes` | The boxes that §5.4 copies have the bytes of the input, no box is there that the input does not have, except for new groups of the type `roll`, and none is missing except those named in the report. A box that §5.4 does not carry over is not there, even if it is that of the input |
 | `mdat_payload_size` | The payload of `mdat` equals the sum of all sample sizes |
 | `faststart` (`output.faststart` in cut and join) | `moov` lies before `mdat` exactly if this was requested |
@@ -260,7 +266,7 @@ The reports of the four writers contain, in addition to the fields of their own 
 
 ## 8. Errors
 
-Codes referenced from the OMVA Error Taxonomy Registry 0.5: `file_not_found`, `io_error`, `output_exists`, `write_failed` (§4.1); `unsupported_format`, `unsupported_combination` (§4.3); `truncated`, `invalid_header`, `missing_required_box` (§4.4); `incompatible_streams` (§4.5); `mismatch` (§4.6). The conditions are those of §3 to §6.
+Codes referenced from the OMVA Error Taxonomy Registry 0.8: `file_not_found`, `io_error`, `output_exists`, `write_failed` (§4.1); `unsupported_format`, `unsupported_track_type`, `unsupported_combination` (§4.3); `truncated`, `invalid_header`, `missing_required_box` (§4.4); `incompatible_streams` (§4.5); `mismatch` (§4.6). The conditions are those of §3 to §6.
 
 - `io_error`: a failure to read an input or the written file
 - `write_failed`: the output cannot be created, written, flushed or renamed
@@ -306,6 +312,7 @@ A change of a rule in §3 or §4 changes what the components return for the same
 
 ## Change History
 
+- v0.7 (2026-12-25): Subtitles, chapters, timecodes and timed metadata are copied, with the rules of §5.1, §5.2-2 and §5.3. cut and join still refuse subtitles whose samples state times from the start of the track (TTML). Until now a file with such a track was refused. The codec is not examined any more: remux had a list of combinations that it writes, and refused uncompressed sound and ProRes in QuickTime files, although cut and join copied them. cut and join move chapter marks (`chpl`) to their place in the output (§5.4). Until now cut left them out, and join kept those of the first input only. New check `chapter_marks`
 - v0.6 (2026-12-25): The digest of the samples no longer contains their sizes, which `sample_table` compares anyway (§6). Samples that lie next to each other can therefore be read, copied and compared at once. For uncompressed sound, which has a sample per audio frame, cut needs about a thirteenth of the time. The files written are the same, the digests in the report are others
 - v0.5 (2026-12-25): The check that the output does not exist and the naming are one operation (§5.6). Until now they were two, so that several programs that finished the same output at the same time could all report success although only the file of the last one was there. With four programs at a time this happened in 3 of 300 rounds in memory and in 91 of 300 on a volume with exFAT, and now in none
 - v0.4 (2026-12-24): frame, black and the key frames of analyze read with the model (frame-extract-spec.md 0.3, black-spec.md 0.3, analyze-spec.md 0.5), so that no component has a reader of its own any more. New rule for components that go through all samples shown (§4.4); remux, cut, extract and join refuse such edit lists as well, which could keep them busy without end. New rule for a last picture without a duration (§4.1, §5.3): until now the model did not contain it, so that cut and join lost it without a word. The exit verification no longer refuses correct outputs of files whose edit list has several parts (§6)

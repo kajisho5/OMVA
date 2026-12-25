@@ -1,4 +1,5 @@
 use super::*;
+use crate::chapters::{self, Mark};
 use crate::movie::Sample;
 use crate::test_files::*;
 
@@ -217,7 +218,9 @@ fn every_wrong_byte_is_found() {
     let groups = [full(b"sgpd", 1, 0, &[&b"test"[..], &words(&[2, 1]), &[7, 7]].concat()), assigned(4)].concat();
     let pictures = TestTrack { more: [full(b"cslg", 0, 0, &[0; 20]), groups].concat(), ..video(4) };
     let mut content = progressive(&[pictures, late]);
-    insert(&mut content, &[b"moov"], &metadata(&[item("iTunNORM", "7"), smpb(1024, 0, 2048)]));
+    let marks = [0, 1_000_000].map(|start| Mark { start, title: b"part" });
+    let marks = boxed(b"chpl", &chapters::written(&marks).unwrap());
+    insert(&mut content, &[b"moov"], &[metadata(&[item("iTunNORM", "7"), smpb(1024, 0, 2048)]), marks].concat());
     let inputs = open(&[&content, &content]);
     for (plan, dropped) in [(everything(&inputs[..1]), &[][..]), (joined(&inputs), &[SMPB])] {
         let (_, good, _) = written(&plan).unwrap();

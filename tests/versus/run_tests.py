@@ -50,12 +50,7 @@ COUNTERPARTS = {
 }
 
 # Questions that OMVA does not answer rightly, and why.
-OTHER_TRACKS = "cut, extract, join and remux refuse a movie that has other tracks than pictures and sound"
 UNANSWERED = {
-    ("remux", "subtitles"): OTHER_TRACKS,
-    ("remux", "chapters"): OTHER_TRACKS,
-    ("remux", "the timecode of a camera"): OTHER_TRACKS,
-    ("remux", "uncompressed sound in MOV"): "remux takes only what MP4 can hold, even if the output is a MOV file (stage2-spec.md §4.1)",
     ("loudness", "six channels"): "more than two channels are refused (loudness-spec.md §3.1)",
     ("frame", "size of a picture from a phone that was held upright"): "frame writes a picture as it is stored and does not say that it has to be turned",
 }

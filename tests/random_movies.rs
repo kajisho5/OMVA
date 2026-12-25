@@ -64,7 +64,7 @@ fn edits(r: &mut Random, movie: u32, media: u32, length: u64) -> Vec<(u32, i32, 
 }
 
 /// A file with pictures, and with sound if `sound_scale` is there.
-fn movie(r: &mut Random, video_scale: u32, sound_scale: Option<u32>) -> Vec<u8> {
+fn movie(r: &mut Random, video_scale: u32, sound_scale: Option<u32>, with_subtitles: bool) -> Vec<u8> {
     let scale = r.one(&[1000, 600, 48000, 90000, 1, 24, 44100, u32::MAX, 12345, 4_294_967_291]);
     let count = r.one(&[1usize, 1, 2, 3, 4, 8, 9, 12]);
     let step = (video_scale / r.one(&[10, 25, 30, 24])).max(1);
@@ -99,6 +99,17 @@ fn movie(r: &mut Random, video_scale: u32, sound_scale: Option<u32>) -> Vec<u8> 
         frames.edits = edits(r, scale, timescale, length(&frames));
         tracks.push(frames);
     }
+    if with_subtitles {
+        // Numbers of its own, so that the other tracks stay as they are.
+        let mut r = Random(r.0 ^ 0x5EED);
+        let count = 1 + r.below(5) as usize;
+        let durations: Vec<u32> = (0..count).map(|_| r.one(&[0u32, 1, 40, 333, 500])).collect();
+        let mut lines = subtitles(&durations);
+        // The same in all inputs of a join.
+        lines.timescale = [1000, 600, 90000, 25][video_scale as usize % 7 % 4];
+        lines.edits = edits(&mut r, scale, lines.timescale, length(&lines));
+        tracks.push(lines);
+    }
     let mut file = progressive(&tracks);
     let at = inside(&file, b"mvhd") + 12;
     put(&mut file, at, scale);
@@ -123,14 +134,14 @@ fn run(program: &str, path: &str, arguments: &[&str]) -> String {
 }
 
 /// The runs that `seed` stands for, with their answers.
-fn answers(seed: u64) -> Vec<(String, String)> {
+fn answers(seed: u64, with_subtitles: bool) -> Vec<(String, String)> {
     let mut r = Random(seed.wrapping_mul(7919) + 17);
     (0..5).for_each(|_| _ = r.next());
     let video_scale = r.one(&[15360, 1000, 600, 30000, 24000, 10, 90000, 44100, 1_000_000, u32::MAX, 25]);
     let sound_scale = r.one(&[48000, 44100, 8000, 1000, 22050]);
     let sound_scale = r.chance(60).then_some(sound_scale);
     let files: Vec<TestFile> =
-        (0..1 + r.below(3)).map(|_| TestFile::new(&movie(&mut r, video_scale, sound_scale))).collect();
+        (0..1 + r.below(3)).map(|_| TestFile::new(&movie(&mut r, video_scale, sound_scale, with_subtitles))).collect();
     let paths: Vec<&str> = files.iter().map(|f| f.path()).collect();
 
     let mut answers = Vec::new();
@@ -172,19 +183,23 @@ fn every_movie_can_be_copied() {
     ];
     let mut done = 0;
     for seed in known.into_iter().chain(100_000..100_040) {
-        for (name, code) in answers(seed) {
+        let runs = [false, true].into_iter().flat_map(|with_subtitles| {
+            let named = move |(name, code)| (if with_subtitles { format!("{name} with subtitles") } else { name }, code);
+            answers(seed, with_subtitles).into_iter().map(named)
+        });
+        for (name, code) in runs {
             let is_right = match code.as_str() {
                 "" => true,
                 // The range contains nothing, or less than a unit.
                 "range_out_of_bounds" | "invalid_range" => name.starts_with("cut"),
-                "no_audio_track" => name == "extract",
+                "no_audio_track" => name.starts_with("extract"),
                 // The sum of the lengths does not fit into its field.
-                "unsupported_format" => name == "join",
+                "unsupported_format" => name.starts_with("join"),
                 _ => false,
             };
             assert!(is_right, "seed {seed}: {name}: {code}");
             done += code.is_empty() as usize;
         }
     }
-    assert!(done > 150, "only {done} runs wrote a file");
+    assert!(done > 300, "only {done} runs wrote a file");
 }

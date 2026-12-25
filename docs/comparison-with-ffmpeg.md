@@ -3,7 +3,7 @@
 | Item | Content |
 |---|---|
 | Document name | OMVA Comparison with ffmpeg |
-| Version | 0.13-draft (2026-12-25) |
+| Version | 0.14-draft (2026-12-25) |
 | Status | Draft |
 | Scope | How every change of OMVA is compared with ffmpeg, and where OMVA is ahead and behind |
 
@@ -38,7 +38,7 @@ Measured on 2026-12-25 with ffmpeg 9.1 on Linux with 4 processors (Intel Xeon, 2
 
 | | OMVA | ffmpeg |
 |---|---|---|
-| Right answers to 60 questions | 54 | 37 |
+| Right answers to 63 questions | 61 | 40 |
 | Wrong answers reported as success | 1 | 23 |
 | Results in JSON, of 18 jobs | 18 | 2 |
 | Commands for 18 jobs | 18 | 21 |
@@ -50,30 +50,30 @@ Measured on 2026-12-25 with ffmpeg 9.1 on Linux with 4 processors (Intel Xeon, 2
 
 | job | time | memory | time, OMVA / ffmpeg | memory, OMVA / ffmpeg |
 |---|---|---|---|---|
-| probe: 1 min of 1080p | level | **at least 3.4 times less** | ≤ 0.01 / 0.02 s | ≤ 11 / 37 MB |
+| probe: 1 min of 1080p | level | **at least 3.5 times less** | ≤ 0.01 / 0.02 s | ≤ 11 / 37 MB |
 | probe: 5 min of MP3 without an index | level | **at least 2.8 times less** | ≤ 0.01 / 0.01 s | ≤ 11 / 30 MB |
-| remux: 1 min of 1080p | **1.9 times faster** | **at least 3.5 times less** | 0.05 / 0.10 s | ≤ 11 / 38 MB |
-| cut: 30 s out of 1 min of 1080p | **2.3 times faster** | **at least 3.5 times less** | 0.03 / 0.07 s | ≤ 11 / 38 MB |
-| cut: 8 min out of 10 min of uncompressed sound | **3.7 times faster** | **at least 2.9 times less** | 0.10 / 0.38 s | ≤ 11 / 32 MB |
-| extract: the sound of 1 min of 1080p | **at least 6.0 times faster** | **at least 3.5 times less** | ≤ 0.01 / 0.06 s | ≤ 11 / 38 MB |
-| join: three times 1 min of 1080p | **2.2 times faster** | **at least 4.2 times less** | 0.15 / 0.32 s | ≤ 11 / 46 MB |
-| decode: 5 min of AAC | **2.3 times faster** | **at least 3.0 times less** | 0.23 / 0.51 s | ≤ 11 / 33 MB |
-| decode: 5 min of MP3 | **2.2 times faster** | **at least 2.9 times less** | 0.27 / 0.60 s | ≤ 11 / 32 MB |
-| loudness: measure 10 min of WAV | **9.3 times faster** | **at least 3.3 times less** | 0.29 / 2.68 s | ≤ 11 / 36 MB |
-| loudness: make 1 min of WAV louder | **25 times faster** | **at least 6.9 times less** | 0.11 / 2.85 s | ≤ 11 / 77 MB |
-| silence: 10 min of WAV | **4.8 times faster** | **at least 2.9 times less** | 0.08 / 0.39 s | ≤ 11 / 32 MB |
-| black: 1 min of 1080p | level | **1.2 times less** | 2.77 / 2.58 s | 84 / 99 MB |
-| black: 1 min of 1080p, parts of 2 s or more | **10 times faster** | **1.3 times less** | 0.26 / 2.71 s | 76 / 99 MB |
-| black: 20 s of 1080p with one key frame | 1.6 times slower | **1.9 times less** | 1.63 / 1.04 s | 51 / 96 MB |
-| frame: a picture in 1 min of 1080p | **1.7 times faster** | **1.6 times less** | 0.06 / 0.10 s | 65 / 107 MB |
-| frame: a picture 10 s behind the only key frame | 1.5 times slower | **1.7 times less** | 0.90 / 0.59 s | 65 / 108 MB |
-| analyze: 1 min of 1080p | **7.2 times faster** | **at least 4.2 times less** | 0.10 / 0.75 s | ≤ 11 / 46 MB |
+| remux: 1 min of 1080p | **1.9 times faster** | **at least 3.6 times less** | 0.05 / 0.10 s | ≤ 11 / 38 MB |
+| cut: 30 s out of 1 min of 1080p | **2.2 times faster** | **at least 3.5 times less** | 0.03 / 0.06 s | ≤ 11 / 38 MB |
+| cut: 8 min out of 10 min of uncompressed sound | **3.7 times faster** | **at least 3.0 times less** | 0.10 / 0.36 s | ≤ 11 / 32 MB |
+| extract: the sound of 1 min of 1080p | **at least 5.8 times faster** | **at least 3.5 times less** | ≤ 0.01 / 0.06 s | ≤ 11 / 38 MB |
+| join: three times 1 min of 1080p | **2.2 times faster** | **at least 4.3 times less** | 0.14 / 0.30 s | ≤ 11 / 46 MB |
+| decode: 5 min of AAC | **2.3 times faster** | **at least 3.0 times less** | 0.20 / 0.46 s | ≤ 11 / 33 MB |
+| decode: 5 min of MP3 | **2.2 times faster** | **at least 3.0 times less** | 0.26 / 0.57 s | ≤ 11 / 32 MB |
+| loudness: measure 10 min of WAV | **9.1 times faster** | **at least 3.3 times less** | 0.28 / 2.58 s | ≤ 11 / 36 MB |
+| loudness: make 1 min of WAV louder | **24 times faster** | **at least 7.0 times less** | 0.11 / 2.64 s | ≤ 11 / 76 MB |
+| silence: 10 min of WAV | **4.9 times faster** | **at least 2.9 times less** | 0.08 / 0.39 s | ≤ 11 / 32 MB |
+| black: 1 min of 1080p | level | **1.2 times less** | 2.70 / 2.48 s | 80 / 97 MB |
+| black: 1 min of 1080p, parts of 2 s or more | **9.8 times faster** | **1.3 times less** | 0.25 / 2.43 s | 72 / 96 MB |
+| black: 20 s of 1080p with one key frame | 1.6 times slower | **2.0 times less** | 1.33 / 0.84 s | 49 / 99 MB |
+| frame: a picture in 1 min of 1080p | **1.7 times faster** | **1.6 times less** | 0.05 / 0.09 s | 66 / 107 MB |
+| frame: a picture 10 s behind the only key frame | 1.5 times slower | **1.6 times less** | 0.79 / 0.53 s | 66 / 108 MB |
+| analyze: 1 min of 1080p | **7.0 times faster** | **at least 4.2 times less** | 0.10 / 0.69 s | ≤ 11 / 45 MB |
 
 | right answers | OMVA | ffmpeg | questions |
 |---|---|---|---|
 | probe | 8 | 3 | 8 |
-| remux | 7 | 7 | 11 |
-| cut | 6 | 4 | 6 |
+| remux | 11 | 7 | 11 |
+| cut | 9 | 7 | 9 |
 | extract | 5 | 2 | 5 |
 | join | 2 | 0 | 2 |
 | decode | 5 | 3 | 5 |
@@ -95,8 +95,6 @@ Measured on 2026-12-25 with ffmpeg 9.1 on Linux with 4 processors (Intel Xeon, 2
 
 | Component | What is behind | Why |
 |---|---|---|
-| cut, extract, join, remux | Movies with subtitles, chapters or the timecode of a camera are refused | They take only pictures and sound |
-| remux | A MOV file with uncompressed sound is refused | remux takes only what MP4 can hold (stage2-spec.md §4.1) |
 | loudness | More than two channels are refused | loudness-spec.md §3.1 |
 | frame | A picture from a phone that was held upright lies on its side, without a word | The picture is written as it is stored |
 | decode | If a computer has only one processor core, 1.4 times the time for AAC and 1.6 times for MP3 (audio-decode-spec.md §11) | The output is read back and compared, and the decoders have few vector instructions. With several cores the work is divided among them |
@@ -155,3 +153,4 @@ Found outside the questions:
 | 0.11-draft | 2026-12-25 | The pictures between two key frames are decoded on all processor cores. Two jobs with a movie that has only one key frame, in which OMVA is behind (§4.1). Measured again (§4) |
 | 0.12-draft | 2026-12-25 | frame converts the colours and writes the PNG faster. It is ahead now for a picture near a key frame. Measured again (§4) |
 | 0.13-draft | 2026-12-25 | cut begins with the picture on the screen at the requested time. One question more is answered rightly (§4). Measured again |
+| 0.14-draft | 2026-12-25 | cut, join and remux copy subtitles, chapters and timecodes, and remux no longer refuses uncompressed sound. Both rows are gone from §4.1. Three new questions about a part with such tracks (§4). Measured again |

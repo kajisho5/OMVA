@@ -42,6 +42,7 @@ use std::fmt::Write as _;
 pub mod aac;
 mod aac_tables;
 mod bits;
+pub mod chapters;
 pub mod decimal;
 pub mod digest;
 pub mod edit_list;

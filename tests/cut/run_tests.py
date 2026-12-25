@@ -179,6 +179,18 @@ def main():
         p6 = probe_json(out6)
         check("t6 streams == 3", len(p6["streams"]) == 3)
 
+    # ---------- Test 7: subtitles from 1 to 4 and from 5 to 8 s ----------
+    out7 = os.path.join(TD, "out-subs.mp4")
+    if os.path.exists(out7):
+        os.remove(out7)
+    r = run([CUT, os.path.join(ROOT, "tests/remux/with-subs.mp4"), "--output", out7, "--start", "2.5", "--end", "6"])
+    check("t7 subtitles exit 0", r.returncode == 0, r.stderr[:200])
+    if r.returncode == 0:
+        lines = run(["ffmpeg", "-v", "error", "-i", out7, "-map", "0:s", "-f", "srt", "-"]).stdout.split("\n")
+        check("t7 subtitles end and begin where the input has them",
+              [line for line in lines if line] == ["1", "00:00:00,000 --> 00:00:01,500", "Hello world",
+                                                   "2", "00:00:02,500 --> 00:00:03,500", "Second line"], str(lines))
+
     # ---------- Error cases ----------
     def expect_err(name, args, category, code):
         outp = os.path.join(TD, "err-out.mp4")
@@ -207,10 +219,6 @@ def main():
                [src, "--output", os.path.join(TD, "err-out.mp4"),
                 "--start", "5", "--end", "5"],
                "invalid_argument", "invalid_range")
-    expect_err("e3 subtitle input rejected",
-               [os.path.join(ROOT, "tests/remux/with-subs.mp4"),
-                "--output", os.path.join(TD, "err-out.mp4"), "--start", "1", "--end", "3"],
-               "unsupported_format", "unsupported_track_type")
     expect_err("e4 missing input",
                [os.path.join(TD, "nope.mp4"),
                 "--output", os.path.join(TD, "err-out.mp4"), "--start", "1"],
