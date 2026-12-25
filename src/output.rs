@@ -71,7 +71,10 @@ impl Temporary {
             let path = format!("{output}.{}{suffix}.part", std::process::id());
             match OpenOptions::new().write(true).create_new(true).open(&path) {
                 Ok(file) => return Ok(Temporary { path, file }),
-                Err(e) if e.kind() == ErrorKind::AlreadyExists && number < 1000 => number += 1,
+                // Windows says that permission is missing while a file with this name is
+                // being deleted. Another thread can do that, or a computer that shares
+                // the folder and has a process with the same number.
+                Err(e) if matches!(e.kind(), ErrorKind::AlreadyExists | ErrorKind::PermissionDenied) && number < 100 => number += 1,
                 Err(e) => return Err(write_failed(e)),
             }
         }
@@ -221,6 +224,19 @@ mod tests {
         let content = std::fs::read(&output).unwrap();
         std::fs::remove_file(&output).unwrap();
         (succeeded, content)
+    }
+
+    /// All threads want the same name, which is there one moment and gone the next.
+    #[test]
+    fn temporary_files_do_not_get_in_each_others_way() {
+        let folder = new_folder("temporary");
+        let output = folder.join("out").to_string_lossy().into_owned();
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| (0..500).for_each(|_| drop(Temporary::containing(&output, b"x").unwrap())));
+            }
+        });
+        std::fs::remove_dir(&folder).unwrap();
     }
 
     #[test]
