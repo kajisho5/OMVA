@@ -64,6 +64,7 @@ pub mod probe;
 pub mod process;
 pub mod sample_entry;
 pub mod sound;
+pub mod subtitles;
 #[cfg(test)]
 mod test_files;
 pub mod wav;
@@ -198,7 +199,7 @@ fn corrupt(code: &str, message: &str) -> PErr {
 }
 
 /// Like [`corrupt`], for the category `"unsupported_format"`.
-fn unsupported(code: &str, message: &str) -> PErr {
+pub fn unsupported(code: &str, message: &str) -> PErr {
     PErr::new("unsupported_format", code, message)
 }
 

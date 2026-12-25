@@ -357,6 +357,25 @@ def other_tracks(folder):
                     abs(a[0] - b[0]) < 0.002 and abs(a[1] - b[1]) < 0.002 and a[2] == b[2] for a, b in zip(found, expected))
             check(f"{kind} of {name} of {source}", is_right, f"{found} instead of {expected}")
 
+    # Subtitles that convert adds.
+    texts = os.path.join(folder, "lines.srt")
+    for source in ("moving.mp4", "moving.mov", "mono.m4a"):
+        made = f"convert{source[-4:]}"
+        if source == "mono.m4a":
+            # A file without pictures only gets another volume.
+            run(f"{PROGRAMS}/convert", os.path.join(folder, source), "--gain", "-3", "--output", made, "--overwrite")
+            before, after = (Sound(path) for path in (os.path.join(folder, source), made))
+            level = [math.sqrt(sum(value * value for value in sound.apple) / len(sound.apple)) for sound in (before, after)]
+            check(f"volume of {source}", after.lengths() == before.lengths() and abs(20 * math.log10(level[1] / level[0]) + 3) < 0.05,
+                  f"{after.lengths()} samples instead of {before.lengths()}, {level[1]:.1f} instead of {level[0]:.1f}")
+            continue
+        run(f"{PROGRAMS}/convert", os.path.join(folder, source), "--subtitles", texts, "--language", "jpn", "--gain", "-3",
+            "--output", made, "--overwrite")
+        found = [line.split(" ", 3) for line in run(TRACKS, made).splitlines()]
+        read = [(float(a), float(b), text) for name, a, b, text in found if name == "subtitle"]
+        offered = [text for name, _, _, text in found if name == "option"]
+        check(f"subtitles added to {source}", read == lines and offered in (["ja"], ["jpn"]), f"{read}, offered: {offered}")
+
 
 def main():
     write_wav("known.wav", signal(), 44100, 2)

@@ -725,7 +725,7 @@ fn run(args: &Args) -> R<String> {
     let output_path = args.output.as_ref().unwrap();
     let target = target_val.unwrap();
 
-    let integrated = match measurement.integrated_lufs {
+    let gain_db = match measurement.gain_to(target) {
         Some(v) => v,
         None => {
             let reason = measurement
@@ -743,7 +743,6 @@ fn run(args: &Args) -> R<String> {
         }
     };
 
-    let gain_db = target - integrated;
     let predicted_tp = measurement.true_peak_dbtp.unwrap() + gain_db;
 
     if let Some(ceiling) = true_peak_ceiling {

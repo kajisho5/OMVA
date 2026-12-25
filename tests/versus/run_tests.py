@@ -42,11 +42,11 @@ FOLDER = MEMORY if os.path.isdir(MEMORY) and shutil.disk_usage(MEMORY).free > 4e
 # What of the things that ffmpeg lists OMVA can do too, within the limits that its
 # specifications state. The names are those of ffmpeg.
 COUNTERPARTS = {
-    "demuxers": ("formats to read", ["mov,mp4,m4a,3gp,3g2,mj2", "mp3", "wav"]),
+    "demuxers": ("formats to read", ["mov,mp4,m4a,3gp,3g2,mj2", "mp3", "srt", "wav", "webvtt"]),
     "muxers": ("formats to write", ["ipod", "mov", "mp4", "wav"]),
-    "decoders": ("decoders", ["aac", "h264", "mp3", "pcm_s16le", "pcm_s24le", "pcm_s32le", "pcm_u8"]),
-    "encoders": ("encoders", ["pcm_s16le", "pcm_s24le", "pcm_s32le", "pcm_u8", "png"]),
-    "filters": ("filters", ["blackdetect", "ebur128", "loudnorm", "silencedetect"]),
+    "decoders": ("decoders", ["aac", "h264", "mp3", "pcm_s16le", "pcm_s24le", "pcm_s32le", "pcm_u8", "subrip", "webvtt"]),
+    "encoders": ("encoders", ["aac", "mov_text", "pcm_s16le", "pcm_s24le", "pcm_s32le", "pcm_u8", "png"]),
+    "filters": ("filters", ["blackdetect", "ebur128", "loudnorm", "silencedetect", "volume"]),
 }
 
 # Questions that OMVA does not answer rightly, and why.

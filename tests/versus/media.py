@@ -266,6 +266,15 @@ def checksum(packet, is_picture):
     return hashlib.md5(packet).hexdigest()[:12]
 
 
+def packets_of_sound(path):
+    """The checksums of all packets of the first sound track, in the order of its tables."""
+    data = read(path)
+    boxes = Boxes(data)
+    trak = next(t for t in boxes.all(boxes.one(boxes.top, b"moov"), b"trak") if boxes.kind(t) == b"soun")
+    stbl = boxes.one(boxes.one(boxes.one(trak, b"mdia"), b"minf"), b"stbl")
+    return [checksum(data[at:at + size], False) for _, _, _, at, size in in_tables(boxes, stbl)]
+
+
 def played(path):
     """What a movie plays, by the definition of its tables: for each kind of
     track the packets as (from, until, checksum, start within the packet), in

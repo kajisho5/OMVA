@@ -13,7 +13,7 @@ classified, never silent.
 
 ## Status
 
-Early. Eleven components exist today as standalone Rust binaries with
+Early. Twelve components exist today as standalone Rust binaries with
 zero external crates (std only). Every change is compared with the
 latest ffmpeg in right answers, time and memory:
 [Comparison with ffmpeg](docs/comparison-with-ffmpeg.md) shows where
@@ -26,6 +26,7 @@ OMVA is ahead and where it is behind.
 | `cut` | Stream-copy cutting that starts with the picture on the screen at the requested time; reports the actual start, and how much is still in the file but not played |
 | `extract` | Extract one audio track to M4A; the chosen track is stated in the report |
 | `join` | Stream-copy concatenation; refuses inputs whose stream parameters do not match |
+| `convert` | Change the volume of the sound to a loudness or by a gain (encoded as AAC-LC, measured again on what a decoder plays), add subtitles from SubRip or WebVTT, and copy everything else, in one run |
 | `decode` | Decode AAC-LC audio (in MP4/M4A) and MP3 (MPEG-1/2/2.5 Layer III) to WAV with self-contained decoders; the report includes measured peak/RMS statistics of the decoded audio |
 | `loudness` | Measure loudness (ITU-R BS.1770 / EBU R128) and normalize by gain adjustment; the normalized output is re-measured and verified against the target |
 | `silence` | Detect silent segments in PCM WAV audio; reports sample-exact segment boundaries with measured peaks, and verifies the detection with an independent second scan before reporting |
@@ -46,8 +47,10 @@ and is not verified is recorded in §12 of
 component that bundles probe, silence, loudness, and keyframe/chapter
 data into a single report.
 Stage 4 (encode and conversion) has begun: the library has encoders of
-its own for H.264 and AAC, which no component uses yet. The staged plan
-is in the design document.
+its own for H.264 and AAC. `convert` uses the second one; no component
+changes pictures yet. With it, cutting, joining, setting the volume and
+adding subtitles work without ffmpeg. The staged plan is in the design
+document.
 
 ## Usage recording (opt-in)
 
@@ -93,6 +96,7 @@ of the same documents are kept under [docs/ja/](docs/ja/).
 - [Probe component specification](docs/probe-spec.md)
 - [Video decode backend contract specification](docs/video-decode-backend-spec.md)
 - [Encode backend contract specification](docs/encode-spec.md)
+- [Convert component specification](docs/convert-spec.md)
 - [Frame extraction component specification](docs/frame-extract-spec.md)
 - [Analyze component specification](docs/analyze-spec.md)
 - [Error taxonomy registry](docs/error-taxonomy.md)

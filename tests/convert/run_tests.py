@@ -1,0 +1,248 @@
+#!/usr/bin/env python3
+"""ffmpeg has to play what convert wrote as the request demands.
+
+ffmpeg makes movies, convert changes them, and ffmpeg reads the results: the
+loudness, how the sound differs from the original times the gain, the packets
+that must be the same as before, and the subtitles. The last case is a whole
+job: two ranges are cut out and joined, and get another volume and subtitles.
+
+    python3 tests/convert/run_tests.py          # all cases
+    python3 tests/convert/run_tests.py -k mov   # cases whose name contains "mov"
+
+Exit status: 0 all cases passed, 1 at least one failed, 2 a tool is missing.
+"""
+import argparse
+import array
+import concurrent.futures
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+RELEASE = os.path.join(ROOT, "target", "release")
+
+VIDEO = "testsrc2=size={size}:rate=30000/1001:duration={length}"
+# The second channel is another tone, so that swapped channels are found.
+SOUND = "aevalsrc='0.1*sin(880*PI*t)*(1+0.5*sin(3*t))|0.07*sin(2*PI*1501*t)':s={rate}:d={length},aformat=channel_layouts={layout}"
+H264 = "-c:v libx264 -preset ultrafast -bf 2 -g 24 -pix_fmt yuv420p"
+AAC = "-c:a aac -b:a 160k"
+
+LINES = """1
+00:00:00,250 --> 00:00:01,500
+<b>The first</b> line
+
+2
+00:00:01,000 --> 00:00:02,000
+Overlapping &amp; <i>slanted</i>
+
+3
+00:00:02,000 --> 00:01:00,000
+字幕の最後
+二行目
+"""
+# What is to be seen of it: the text while it does not change, without the end.
+SHOWN = [(250, "The first line"), (1000, "The first line\nOverlapping &amp; slanted"), (1500, "Overlapping &amp; slanted"),
+         (2000, "字幕の最後\n二行目")]
+
+
+def movie(options, size="640x360", rate=48000, layout="stereo", length=4, ending="mp4", video=VIDEO):
+    return size, rate, layout, length, ending, video, options
+
+
+# name: how ffmpeg makes the movie, and the request
+CASES = {
+    "louder": (movie(f"{H264} {AAC}"), "--loudness -18"),
+    "quieter": (movie(f"{H264} {AAC}"), "--loudness -36"),
+    "by a gain": (movie(f"{H264} {AAC}"), "--gain -4.5"),
+    "with a limit for peaks": (movie(f"{H264} {AAC}"), "--loudness -20 --true-peak -3"),
+    "with a bit rate": (movie(f"{H264} {AAC}"), "--gain 0 --sound-bit-rate 96000"),
+    "one channel at 44.1 kHz": (movie(f"{H264} -c:a aac -b:a 64k", rate=44100, layout="mono"), "--loudness -23"),
+    "32 kHz": (movie(f"{H264} {AAC}", rate=32000), "--loudness -23"),
+    "mov": (movie(f"{H264} {AAC}", ending="mov"), "--loudness -23 --subtitles {lines} --language jpn"),
+    "mov at 44.1 kHz": (movie(f"{H264} {AAC}", ending="mov", rate=44100, layout="mono"), "--loudness -23"),
+    "subtitles": (movie(f"{H264} {AAC}"), "--subtitles {lines} --language jpn"),
+    "subtitles without sound": (movie(f"{H264} -an"), "--subtitles {lines}"),
+    "fragments": (movie(f"{H264} {AAC} -movflags frag_keyframe+empty_moov+delay_moov"), "--loudness -23 --subtitles {lines}"),
+    "hevc": (movie(f"-c:v libx265 -preset ultrafast -x265-params log-level=error -tag:v hvc1 {AAC}"), "--loudness -23 --subtitles {lines}"),
+    "sound alone": (movie(f"-vn {AAC}", ending="m4a"), "--loudness -23"),
+    # The sound begins later than the picture, and ends before it.
+    "late sound": (movie(f"{H264} {AAC} -af atrim=0.5:2.7"), "--loudness -23 --subtitles {lines}"),
+}
+WHOLE_JOB = "the whole job"
+
+
+def run(*command):
+    return subprocess.run(command, capture_output=True, timeout=300)
+
+
+def omva(component, *arguments):
+    result = run(os.path.join(RELEASE, component), *arguments)
+    if result.returncode:
+        raise AssertionError(f"{component}: {result.stderr.decode()[-500:]}")
+    return json.loads(result.stdout)
+
+
+def ffmpeg(*arguments):
+    result = run("ffmpeg", "-v", "error", "-nostdin", *arguments)
+    if result.returncode or result.stderr:
+        raise AssertionError(f"ffmpeg {' '.join(arguments)}: {result.stderr.decode()[-500:]}")
+    return result.stdout
+
+
+def streams(path):
+    result = run("ffprobe", "-v", "error", "-show_streams", "-of", "json", path)
+    if result.returncode or result.stderr:
+        raise AssertionError(f"ffprobe: {result.stderr.decode()[-500:]}")
+    return json.loads(result.stdout)["streams"]
+
+
+def packets(path, kind):
+    """The times, sizes and digests of the packets of the first stream of a kind."""
+    fields = "packet=pts_time,dts_time,size,flags,data_hash"
+    return run("ffprobe", "-v", "error", "-select_streams", f"{kind}:0", "-show_entries", fields, "-show_data_hash", "md5",
+               "-of", "csv=p=0", path).stdout
+
+
+def loudness(path):
+    log = run("ffmpeg", "-nostdin", "-nostats", "-i", path, "-map", "0:a:0", "-af", "ebur128=peak=true", "-f", "null", "-").stderr.decode()
+    summary = log[log.rindex("Summary:"):]
+    return float(re.search(r"I:\s+(\S+) LUFS", summary)[1]), float(re.search(r"Peak:\s+(\S+) dBFS", summary)[1])
+
+
+def samples(path):
+    return array.array("f", ffmpeg("-i", path, "-map", "0:a:0", "-f", "f32le", "-"))
+
+
+def shown(path):
+    """The subtitles as ffmpeg reads them: when each begins, and its text."""
+    text = ffmpeg("-i", path, "-map", "0:s:0", "-f", "srt", "-").decode()
+    lines = []
+    for block in text.strip().split("\n\n"):
+        _, times, *rest = block.split("\n")
+        hours, minutes, seconds = times.split(" --> ")[0].replace(",", ".").split(":")
+        start = round((int(hours) * 3600 + int(minutes) * 60 + float(seconds)) * 1000)
+        lines.append((start, re.sub(r"</?(font|b|i|u)\b[^>]*>", "", "\n".join(rest))))
+    return lines
+
+
+def demand(is_right, message):
+    if not is_right:
+        raise AssertionError(message)
+
+
+def check_subtitles(path, language, size):
+    stream = next(stream for stream in streams(path) if stream["codec_type"] == "subtitle")
+    demand(stream["codec_name"] == "mov_text", f"the subtitles are {stream['codec_name']}")
+    demand(stream.get("tags", {}).get("language", "und") == language, f"the language is {stream.get('tags')}")
+    demand(stream["disposition"]["default"] == 1, "the subtitles are not shown by default")
+    width, height = map(int, size.split("x"))
+    demand((stream["width"], stream["height"]) == (width, round(height * 0.15)), "the subtitles have another area")
+    demand(shown(path) == SHOWN, f"the subtitles are {shown(path)}")
+
+
+def check(work, name):
+    path = os.path.join(work, name.replace(" ", "-"))
+    lines = path + ".srt"
+    with open(lines, "w", encoding="utf-8", newline="\n") as f:
+        f.write(LINES)
+    if name == WHOLE_JOB:
+        return check_whole_job(path, lines)
+
+    (size, rate, layout, length, ending, video, options), request = CASES[name]
+    source, output = f"{path}.{ending}", f"{path}-converted.{ending}"
+    ffmpeg("-f", "lavfi", "-i", video.format(size=size, length=length), "-f", "lavfi", "-i",
+           SOUND.format(rate=rate, layout=layout, length=length), *options.split(), source)
+    request = request.format(lines=lines).split()
+    report = omva("convert", source, "--output", output, *request)
+    demand(report["verified"] is True, "it is not verified")
+    before, after = streams(source), streams(output)
+    kinds = [stream["codec_type"] for stream in before]
+    demand([stream["codec_type"] for stream in after] == kinds + ["subtitle"] * ("--subtitles" in request), "other tracks")
+
+    if "video" in kinds:
+        demand(packets(source, "v") == packets(output, "v"), "the pictures are not the same")
+    if "--subtitles" in request:
+        check_subtitles(output, request[request.index("--language") + 1] if "--language" in request else "und", size)
+    if "audio" not in kinds:
+        return
+    if "sound" not in report:
+        demand(packets(source, "a") == packets(output, "a"), "the sound is not the same")
+        return
+
+    old, new = (next(stream for stream in all if stream["codec_type"] == "audio") for all in (before, after))
+    for key in ("codec_name", "profile", "sample_rate", "channels", "start_time"):
+        demand(old[key] == new[key], f"{key} is {new[key]} instead of {old[key]}")
+    level, peak = loudness(output)
+    gain = report["sound"]["gain_db"]
+    target = float(request[1]) if request[0] == "--loudness" else loudness(source)[0] + gain
+    # ffmpeg states one digit, and the volume may be off by 0.1 dB.
+    demand(abs(level - target) <= 0.2, f"ffmpeg measures {level} LUFS instead of {target}")
+    if "--true-peak" in request:
+        demand(peak <= float(request[request.index("--true-peak") + 1]) + 0.1, f"ffmpeg measures a peak of {peak} dBTP")
+
+    old, new = samples(source), samples(output)
+    factor = 10 ** (gain / 20)
+    # The last frame of the original can play some samples behind its end.
+    channels = 1 if layout == "mono" else 2
+    demand(0 <= len(old) - len(new) <= 1024 * channels or len(new) - len(old) <= channels, f"{len(new)} samples instead of {len(old)}")
+    difference = sum((a * factor - b) ** 2 for a, b in zip(old, new))
+    energy = sum(b * b for b in new)
+    demand(difference < energy / 300, f"the sound differs by {difference / energy:.4f} of its energy")
+
+
+def check_whole_job(path, lines):
+    """Cut, join, set the volume, add subtitles, all without ffmpeg."""
+    source = path + ".mp4"
+    ffmpeg("-f", "lavfi", "-i", VIDEO.format(size="640x360", length=6), "-f", "lavfi", "-i",
+           SOUND.format(rate=48000, layout="stereo", length=6), *f"{H264} {AAC}".split(), source)
+    parts = [(1.2, 1.5), (3.7, 1.7)]
+    names = [f"{path}-part-{i}.mp4" for i in range(len(parts))]
+    for (start, length), name in zip(parts, names):
+        omva("cut", source, "--output", name, "--start", str(start), "--duration", str(length))
+    joined, output = path + "-joined.mp4", path + "-done.mp4"
+    omva("join", *names, "--output", joined)
+    report = omva("convert", joined, "--output", output, "--loudness", "-16", "--true-peak", "-1", "--subtitles", lines)
+    demand(report["verified"] is True, "it is not verified")
+    demand([stream["codec_type"] for stream in streams(output)] == ["video", "audio", "subtitle"], "other tracks")
+    demand(packets(joined, "v") == packets(output, "v"), "the pictures are not the same")
+    level, peak = loudness(output)
+    demand(abs(level + 16) <= 0.2 and peak <= -0.9, f"ffmpeg measures {level} LUFS and a peak of {peak} dBTP")
+    check_subtitles(output, "und", "640x360")
+    # A cut shows its last picture to the end.
+    length, picture = sum(length for _, length in parts), 1001 / 30000
+    for actual in (report["input"]["duration"], len(samples(output)) / 2 / 48000):
+        demand(-0.03 < actual - length < len(parts) * picture + 0.03, f"{actual} s instead of {length}")
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("-k", default="", help="only cases whose name contains this")
+    chosen = [name for name in [*CASES, WHOLE_JOB] if parser.parse_args().k in name]
+    for tool in ("cargo", "ffmpeg", "ffprobe"):
+        if not shutil.which(tool):
+            print(f"{tool} is missing")
+            return 2
+    built = run("cargo", "build", "--release", "--quiet", "--manifest-path", os.path.join(ROOT, "Cargo.toml"))
+    if built.returncode:
+        print(built.stderr.decode())
+        return 2
+
+    failed = 0
+    with tempfile.TemporaryDirectory() as work, concurrent.futures.ThreadPoolExecutor(os.cpu_count()) as pool:
+        for name, case in [(name, pool.submit(check, work, name)) for name in chosen]:
+            try:
+                case.result()
+                print(f"ok   {name}", flush=True)
+            except AssertionError as problem:
+                print(f"FAIL {name}: {problem}", flush=True)
+                failed += 1
+    print(f"{len(chosen) - failed} of {len(chosen)} cases passed")
+    return 1 if failed or not chosen else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

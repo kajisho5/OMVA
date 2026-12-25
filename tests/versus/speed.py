@@ -48,6 +48,11 @@ JOBS = {
                ["ffmpeg -ss 10 -i {in} -frames:v 1 {out}.png"])],
     "analyze": [("1 min of 1080p", "movie.mp4", "{in}",
                  [REPORT, KEYS, "ffmpeg -i {in} -vn -af silencedetect=n=-60dB:d=2,ebur128=peak=true:framelog=quiet -f null -"])],
+    "convert": [("the sound of 1 min of 1080p at another loudness", "movie.mp4", "{in} --output {out} --loudness -20 --true-peak -1",
+                 [f"ffmpeg -i {{in}} -vn -af {LOUDNORM} -f null -",
+                  f"ffmpeg -i {{in}} -map 0 -c:v copy -af {LOUDNORM}:{KNOWN} -ar 48000 -c:a aac -b:a 192k -movflags +faststart {{out}}"]),
+                ("subtitles added to 1 min of 1080p", "movie.mp4", "{in} --output {out} --subtitles {lines}",
+                 ["ffmpeg -i {in} -i {lines} -map 0 -map 1 -c copy -c:s mov_text -movflags +faststart {out}"])],
 }
 NOISE = "anoisesrc=color=pink:amplitude=0.3:sample_rate=48000:duration={},aformat=channel_layouts=stereo"
 SECONDS = {"plain.mp3": 300, "pcm.mov": 600, "sound.m4a": 300, "sound.mp3": 300, "sound.wav": 600, "short.wav": 60}
@@ -114,8 +119,9 @@ class Stopwatch:
         three rounds, or of up to ten if they are short, the memory of the program
         that needs most, the number of commands, and whether all of them print JSON."""
         source = folder("long-" + name, lambda path: make(name, path))
-        files = {"{in}": source, "{list}": folder("again.txt"), "{out}": folder("out" + os.path.splitext(name)[1])}
+        files = {"{in}": source, "{list}": folder("again.txt"), "{out}": folder("out" + os.path.splitext(name)[1]), "{lines}": folder("lines-20.srt")}
         write(files["{list}"], f"file '{source}'\n".encode() * 3)
+        write(files["{lines}"], *(f"{i + 1}\n00:00:{3 * i:02},000 --> 00:00:{3 * i + 2:02},500\nLine {i + 1}\n\n".encode() for i in range(20)))
 
         def filled(line):
             words = line.split()

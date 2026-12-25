@@ -2,7 +2,7 @@
 
 Created 2026-12-23. This document states what the components share when they read an MP4/MOV file (the movie model, §3 and §4) and what remux, cut, extract and join share when they write one without re-encoding (§5 to §8). What each of these components does with the model is stated in its own specification: stage2-spec.md for remux, cut-extract-join-spec.md for cut, extract and join, probe-spec.md for probe, audio-decode-spec.md for decode, frame-extract-spec.md for frame, black-spec.md for black, analyze-spec.md for analyze. Error codes are those of the OMVA Error Taxonomy Registry 0.8.
 
-Status: Draft. Reference implementation: `src/movie.rs` (model), `src/gapless.rs` (`iTunSMPB`), `src/mux/` (writer and exit verification) and `src/writer.rs` (what the four writers share). All components that read MP4/MOV files use it: remux, cut, extract, join, probe, decode, frame, black and analyze.
+Status: Draft. Reference implementation: `src/movie.rs` (model), `src/gapless.rs` (`iTunSMPB`), `src/mux/` (writer and exit verification) and `src/writer.rs` (what the writers share). All components that read MP4/MOV files use it: remux, cut, extract, join, convert, probe, decode, frame, black and analyze.
 
 ## 1. Why This Document Exists
 
@@ -259,7 +259,7 @@ The reports of the four writers contain, in addition to the fields of their own 
 |---|---|
 | `start_time` (per input) | The start time of §4.2 in seconds |
 | `unreferenced_media_bytes` (per input) | Bytes in the `mdat` boxes of the input that belong to no sample of any track. Such bytes are not in the output |
-| `not_carried_over` | Paths of the boxes of the input that are not in the output, such as `moov/trak[1]/mdia/minf/stbl/subs`. The number of a track is its index in the input, from 0. `uuid`, `sgpd` and `sbgp` are followed by the identifier or type in parentheses, and the item `iTunSMPB` is `----(iTunSMPB)`. Empty if there are none |
+| `not_carried_over` | Paths of the boxes of the input that are not in the output, such as `moov/trak[1]/mdia/minf/stbl/subs`. The number of a track is its index in the input, from 0. `uuid`, `sgpd` and `sbgp` are followed by the identifier or type in parentheses, and an item of iTunes with a name of its own is followed by that name: `----(iTunSMPB)`. Empty if there are none |
 
 - XML: `start_time` and `unreferenced_media_bytes` are attributes of `input`; each path is an element `<not_carried_over path="…"/>`
 - CSV: the two values follow at the end of the row `input`; each path is a row `not_carried_over,<path>`

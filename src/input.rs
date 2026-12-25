@@ -4,7 +4,8 @@
 use crate::{PErr, R};
 use std::fs::File;
 use std::io::{ErrorKind, Read, Seek, SeekFrom};
-use std::sync::Mutex;
+use std::ops::Range;
+use std::sync::{Arc, Mutex};
 
 /// Bytes that can be read at any position.
 pub trait Source {
@@ -33,11 +34,30 @@ fn file_error(e: std::io::Error, path: &str) -> PErr {
     }
 }
 
-/// An opened input. Its length is the one it had when it was opened.
+/// An opened input. The length of a file is the one it had when it was opened.
+#[derive(Clone)]
 pub struct Input {
-    /// Several threads can read at the same time. A file has only one position.
-    file: Mutex<File>,
+    /// What the input consists of, one behind the other. None is empty.
+    pieces: Vec<Piece>,
     length: u64,
+}
+
+/// A part of an input.
+#[derive(Clone)]
+struct Piece {
+    /// Where it begins in the input.
+    start: u64,
+    length: u64,
+    /// Where it begins in its origin.
+    from: u64,
+    origin: Origin,
+}
+
+#[derive(Clone)]
+enum Origin {
+    /// Several threads can read at the same time. A file has only one position.
+    File(Arc<Mutex<File>>),
+    Memory(Arc<[u8]>),
 }
 
 impl Input {
@@ -51,7 +71,33 @@ impl Input {
         regular(std::fs::metadata(path).map_err(|e| file_error(e, path))?)?;
         let file = File::open(path).map_err(|e| file_error(e, path))?;
         let length = regular(file.metadata().map_err(|e| file_error(e, path))?)?;
-        Ok(Input { file: Mutex::new(file), length })
+        Ok(Input::of(Origin::File(Arc::new(Mutex::new(file))), length))
+    }
+
+    fn of(origin: Origin, length: u64) -> Input {
+        let piece = Piece { start: 0, length, from: 0, origin };
+        Input { pieces: Some(piece).filter(|_| length > 0).into_iter().collect(), length }
+    }
+
+    /// The bytes of `range`, which lies inside of this input, as another one.
+    pub fn part(&self, range: Range<u64>) -> Input {
+        let inside = |piece: &Piece| {
+            let (start, end) = (piece.start.max(range.start), (piece.start + piece.length).min(range.end));
+            let from = piece.from + start.saturating_sub(piece.start);
+            (start < end).then(|| Piece { start: start - range.start, length: end - start, from, origin: piece.origin.clone() })
+        };
+        Input { pieces: self.pieces.iter().filter_map(inside).collect(), length: range.end - range.start }
+    }
+
+    /// The bytes of several inputs, one behind the other.
+    pub fn joined(inputs: impl IntoIterator<Item = Input>) -> Input {
+        let mut all = Input { pieces: Vec::new(), length: 0 };
+        for input in inputs {
+            let moved = |piece: Piece| Piece { start: all.length + piece.start, ..piece };
+            all.pieces.extend(input.pieces.into_iter().map(moved));
+            all.length += input.length;
+        }
+        all
     }
 
     /// The whole content.
@@ -65,14 +111,44 @@ impl Input {
     }
 }
 
+impl From<Vec<u8>> for Input {
+    fn from(bytes: Vec<u8>) -> Input {
+        let length = bytes.len() as u64;
+        Input::of(Origin::Memory(bytes.into()), length)
+    }
+}
+
+impl Origin {
+    fn read_at(&self, at: u64, into: &mut [u8]) -> R<()> {
+        match self {
+            Origin::File(file) => {
+                let mut file = file.lock().unwrap_or_else(|e| e.into_inner());
+                let read = file.seek(SeekFrom::Start(at)).and_then(|_| file.read_exact(into));
+                read.map_err(|e| io_error(format!("io error: {e}")))
+            }
+            Origin::Memory(bytes) => bytes[..].read_at(at, into),
+        }
+    }
+}
+
 impl Source for Input {
     fn length(&self) -> u64 {
         self.length
     }
 
-    fn read_at(&self, at: u64, into: &mut [u8]) -> R<()> {
-        let mut file = self.file.lock().unwrap_or_else(|e| e.into_inner());
-        file.seek(SeekFrom::Start(at)).and_then(|_| file.read_exact(into)).map_err(|e| io_error(format!("io error: {e}")))
+    fn read_at(&self, mut at: u64, mut into: &mut [u8]) -> R<()> {
+        let first = self.pieces.partition_point(|piece| piece.start + piece.length <= at);
+        for piece in &self.pieces[first..] {
+            let inside = at - piece.start;
+            let count = (piece.length - inside).min(into.len() as u64);
+            let (now, rest) = into.split_at_mut(count as usize);
+            piece.origin.read_at(piece.from + inside, now)?;
+            if rest.is_empty() {
+                return Ok(());
+            }
+            (at, into) = (at + count, rest);
+        }
+        if into.is_empty() { Ok(()) } else { Err(io_error("read behind the end of the data".to_string())) }
     }
 }
 
@@ -134,6 +210,25 @@ mod tests {
         });
         std::fs::remove_file(&path).unwrap();
         assert!(input_is_right && others == [true; 3]);
+    }
+
+    #[test]
+    fn parts_of_inputs_are_read_like_a_file() {
+        let path = std::env::temp_dir().join(format!("omva-parts-{}", std::process::id()));
+        std::fs::write(&path, b"0123456789").unwrap();
+        let file = Input::open(path.to_str().unwrap()).unwrap();
+        let joined = Input::joined([file.part(0..4), b"free".to_vec().into(), Vec::new().into(), file.part(8..10), file]);
+        let expected: &[u8] = b"0123free890123456789";
+        for (joined, expected) in [(joined.part(3..15), &expected[3..15]), (joined, expected)] {
+            assert_eq!((joined.length(), &joined.read_all().unwrap()[..]), (expected.len() as u64, expected));
+            for at in 0..=expected.len() {
+                for end in at..=expected.len() {
+                    assert_eq!(joined.bytes(at as u64, end - at).unwrap(), expected[at..end]);
+                }
+                assert!(joined.read_at(at as u64, &mut vec![0; expected.len() - at + 1]).is_err());
+            }
+        }
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]

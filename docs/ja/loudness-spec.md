@@ -1,6 +1,6 @@
-# OMVA loudness 部品仕様（第3段・初号部品）v0.6 ドラフト
+# OMVA loudness 部品仕様（第3段・初号部品）v0.7 ドラフト
 
-2026-12-05 作成、2026-12-07（v0.2）、2026-12-23（v0.3、v0.4、v0.5）、2026-12-25（v0.6）に改訂。前提資料: 全体設計 v0.3（video-editing-engine-overall-design.md）§4 の第3段「測る・整える」の初号部品 loudness の実装仕様。前提資料: 棚卸し（video-engine-tool-inventory.md）§2 第3段 loudness の項、既存部品（probe / remux / cut / extract / join）の CLI・レポート・エラー分類の実物、probe 契約仕様 0.3（WAV ファイルの読み方）、OMVA Error Taxonomy Registry 0.5（エラー分類の正本）。
+2026-12-05 作成、2026-12-07（v0.2）、2026-12-23（v0.3、v0.4、v0.5）、2026-12-25（v0.6、v0.7）に改訂。前提資料: 全体設計 v0.3（video-editing-engine-overall-design.md）§4 の第3段「測る・整える」の初号部品 loudness の実装仕様。前提資料: 棚卸し（video-engine-tool-inventory.md）§2 第3段 loudness の項、既存部品（probe / remux / cut / extract / join）の CLI・レポート・エラー分類の実物、probe 契約仕様 0.3（WAV ファイルの読み方）、OMVA Error Taxonomy Registry 0.5（エラー分類の正本）。
 
 状態: ドラフト。参照実装 loudness v0.1 は実装済み（2026-12-06 完成）。v0.2 は Fable レビュー（2026-12-07）の loudness 関係の指摘への対応、v0.3 は K 特性フィルタの第2段（§3.2）の訂正、v0.4 は書き出した全サンプルを比較する出口の check（§5.2）の追加、v0.5 は probe 仕様の規則によるファイルの読み取り（§3.1、§7）、v0.6 は音を少しずつ読みながら測ること（§5.5）と、True Peak のうち計算しなくてよい値の決め方（§2.2.1）であり、参照実装はいずれにも追随している。仕様と参照実装の間に残る差異は §7 に明記する。
 
@@ -115,6 +115,7 @@ loudness [--format json|xml|csv] <input.wav> --output <out.wav> --target <LUFS> 
 - 自前 probe で入力を実測し、WAV/PCM であること、sample_rate・channels・duration・サンプル数を取得する
   - 呼び出し側の「宣言」（想定値）を入力として渡す手段は v1 では提供しない（v0.1 の「宣言がある場合はここで突合する」という規定は、宣言の供給手段が定義されておらず実装不能だったため削除した。将来の提供可否は未決事項 §9-7）
 - 正規化モードでは、測定を先に済ませ、必要ゲインと適用後 True Peak の予測を計算する。**実行前にコストと到達可能性を返す**（全体設計 §2.2-10）:
+  - ゲインは、その音の Integrated が目標になる値とする。これは「目標 − 入力の Integrated」と同じとは限らない。−70 LUFS のゲート（§2.1）は動かないので、ゲインを掛けると静かなブロックがゲートを超えて数えられることがあり、それに応じて相対ゲートで落ちるブロックも変わる。測定で得た各ブロックの二乗平均に 10^(g/10) を掛ければ、任意のゲイン g での Integrated を計算できる。差から始めて、計算値と目標の差が 10⁻⁶ LU 以内になるまで、不足分だけゲインを補正する（最大32回）
   - 入力の Integrated が測定不能な場合は、正規化は到達不能として `verification_failed / target_unreachable` を実行前に返し、出力を作らない
   - 目標 Integrated に必要なゲインを掛けると True Peak 天井（--true-peak で宣言された上限）を超える場合は、両立しないことを実行前に `verification_failed / target_unreachable` として返し、出力を作らない（暫定採用。最終挙動は未決事項 §9-1）
   - --true-peak が指定されていない場合は True Peak の事前判定は行わない。サンプルのクリッピングの扱いは §5.4 のとおりとし、到達可否は出口検証で判定する
@@ -169,7 +170,7 @@ loudness [--format json|xml|csv] <input.wav> --output <out.wav> --target <LUFS> 
 }
 ```
 
-- `applied_gain_db` は、未丸めの f64 で算出したゲイン（target − 入力の Integrated）を表示桁に丸めて返す
+- `applied_gain_db` は、未丸めの f64 で算出したゲイン（§5.1）を表示桁に丸めて返す
 - 測定モードでは `target` / `applied_gain_db` / `output` / `checks` を出さず、`measurement` までを返す。Integrated が測定不能な入力では `integrated_lufs: null` とし、理由を `measurement.note` に併記する（§2）。全サンプルが 0 の入力では measurement の全項目が null になる
 - XML はルート要素を部品名（`loudness`）とし、同内容を属性と要素で表す（remux の流儀）。CSV は probe と同じくヘッダなしの固定列順で、`measurement, integrated_lufs, true_peak_dbtp, sample_peak_dbfs, lra_lu` の行を基本とする
 
@@ -254,6 +255,7 @@ loudnorm の値がわずかに低いのは、既定のモードでは 192 kHz �
 
 ## 変更履歴
 
+- v0.7 ドラフト（2026-12-25）: 絶対ゲートが音と一緒には動かないことを、ゲインの計算に反映した（§5.1）。これまでは「目標 − 入力の Integrated」だったので、−70 LUFS より静かな部分が長い音では、到達できる目標でも外れて `target_unreachable` になることがあった（例: −42 LUFS が3秒、−56 が3秒、−74 が6秒の音で、目標 −23）。これまで到達していた結果は、1バイトも変わらない
 - v0.6 ドラフト（2026-12-25）: 音を少しずつ読みながら測るようにし（§5.5）、True Peak を変えない値は計算しないことにした（§2.2.1）。計算の順序が変わるため、Integrated、LRA、Momentary、Short-term は、v0.5 の値から 10⁻⁹ LU 未満だけ変わることがある。True Peak と Sample Peak は、最後の1ビットまで同じである。サンプルのバイト数が奇数になる出力（8 ビットまたは 24 ビット、1 チャンネル）に、RIFF が求めるパディングを書くようにした。これまでは、この1バイトが抜けていた（§5.4）。448 ファイルに対する 2,240 回の実行では、この1バイトを除いて、レポートも出力ファイルもすべてこれまでと同じだった。4 GB を超える出力は RF64 ファイルにする。§8 の速度とメモリを、ffmpeg 9.1 と比べた値にした
 - v0.5 ドラフト、訂正（2026-12-24）: 一時ファイルに固有の名前を付ける（§5.4）。これまでは常に出力パスに `.part` を付けた名前で、ユーザーが同じ名前のファイルを持っていると、それを上書きしていた
 - v0.5 ドラフト（2026-12-23）: 入力の形式の判定と WAV ファイルの読み取りを、probe 仕様 0.3 の規則に合わせた（§3.1）。変わる点は次のとおりである。RF64 と BW64 のファイル、サイズが書かれていないファイル、最後のチャンクの後ろにバイトがあるファイルを、拒否せずに測る。2つ目の data チャンクはエラーにする。これまでは、最後のものを黙って測っていた。fmt チャンクまたは data チャンクが無い場合は missing_required_box とする（これまでは invalid_header）。decode が読まない形式は unsupported_format とする（一部は decode_required だった）。ADPCM や MP3 などの圧縮音声を持つ WAV ファイルも同じである（これまでは invalid_header）。エラーに `details` が付くことがある（§7）。これまで受け付けていたファイルの測定値は変わらない
