@@ -200,9 +200,9 @@ def main():
     expect_err("e7 broken mp4 as second input",
                [SRC, os.path.join(ROOT, "tests/samples/broken.mp4"), "--output", EO],
                "corrupt_file", "truncated")
-    expect_err("e8 subtitle input rejected",
+    expect_err("e8 only one input has subtitles",
                [SRC, os.path.join(ROOT, "tests/remux/with-subs.mp4"), "--output", EO],
-               "unsupported_format", "unsupported_track_type")
+               "invalid_argument", "incompatible_streams")
     expect_err("e9 not media",
                [SRC, os.path.join(ROOT, "tests/samples/notmedia.txt"), "--output", EO],
                "unsupported_format", "unsupported_format")

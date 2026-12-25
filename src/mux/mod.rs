@@ -8,10 +8,11 @@ mod command;
 mod entries;
 mod parameters;
 mod report;
+mod text;
 mod verify;
 
 use crate::digest::Digest;
-use crate::movie::{Chunk, Clock, Movie, Places, Samples, Shown, Timeline};
+use crate::movie::{Chunk, Clock, Movie, Piece, Places, Samples, Shown, Timeline};
 use crate::output::{write_failed, Temporary};
 use crate::{unsupported, PErr, R};
 use parameters::ParameterSets;
@@ -112,7 +113,8 @@ impl Plan<'_> {
 /// Refuse a movie whose samples cannot be copied into another file.
 pub fn check_input(movie: &Movie) -> R<()> {
     for track in &movie.tracks {
-        if track.entries.iter().any(|(typ, _)| matches!(typ, b"encv" | b"enca" | b"encs" | b"enct")) {
+        // `encv`, `enca`, `enct` and so on.
+        if track.entries.iter().any(|(typ, _)| typ.starts_with(b"enc")) {
             return Err(unsupported("unsupported_combination", "the file is encrypted"));
         }
         if track.counts_frames {
@@ -198,6 +200,35 @@ impl Track {
     }
 }
 
+/// How much shorter than in the input the first and the last sample of a part
+/// are, because the output shows only a part of their time. An edit list could
+/// state the same, but not all readers follow it within a subtitle. It has to
+/// if the text states times of its own, which count from its start.
+fn trimmed(plan: &Plan, part: &Part, line: &Timeline) -> R<[u32; 2]> {
+    let track = plan.source(part);
+    let samples = &track.samples;
+    let ends = |p: &Piece| (p.media, p.media + p.end - p.start);
+    let first = line.pieces.iter().map(|p| ends(p).0).min();
+    let last = line.pieces.iter().map(|p| ends(p).1).max();
+    let (Some(first), Some(last), Some(extent)) = (first, last, samples.extent(part.samples.clone())) else {
+        return Ok([0, 0]);
+    };
+    if plan.whole || !track.is_divisible() {
+        return Ok([0, 0]);
+    }
+    let duration = |sample: usize| samples.durations().from(sample).next().unwrap_or(0) as i128;
+    // A sample from which more would have to be taken is not shown at all.
+    let within = |units: i128, limit: i128| if (0..limit).contains(&units) { units } else { 0 };
+    let front = plan.clock.units(first, track.timescale) - extent.first as i128;
+    let mut front = within(front, duration(part.samples.start));
+    if front > 0 && text::has_inner_times(&plan.inputs[part.input], part.track, part.samples.start)? {
+        front = 0;
+    }
+    let taken = if part.samples.len() == 1 { front } else { 0 };
+    let back = extent.end as i128 - plan.clock.units_up(last, track.timescale);
+    Ok([front as u32, within(back, duration(part.samples.end - 1) - taken) as u32])
+}
+
 fn assemble(plan: &Plan, parts: &[Part]) -> R<Track> {
     let clock = plan.clock;
     let timescale = plan.source(&parts[0]).timescale;
@@ -230,10 +261,11 @@ fn assemble(plan: &Plan, parts: &[Part]) -> R<Track> {
         if track.samples.count() > 0 && gap > 0 {
             track.samples.lengthen(gap).ok_or_else(too_long)?;
         }
-        let base = track.samples.length() - origin;
-        track.samples.append(source, part.samples.clone());
-        end = base + extent.end;
-        tail = base + source.extent(part.samples.end - 1..part.samples.end).map_or(0, |e| e.end);
+        let trimmed = trimmed(plan, part, &line)?;
+        let base = track.samples.length() - origin - trimmed[0] as i64;
+        track.samples.append(source, part.samples.clone(), trimmed);
+        end = base + extent.end - trimmed[1] as i64;
+        tail = base + source.extent(part.samples.end - 1..part.samples.end).map_or(0, |e| e.end) - trimmed[1] as i64;
         is_open = plan.source(part).ends_with_moment(part.samples.clone());
 
         let first = line.pieces.first().map_or(part.from - ticks(origin), |p| p.start - p.media);

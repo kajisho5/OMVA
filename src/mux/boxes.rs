@@ -2,9 +2,11 @@
 //! ones are written anew, and which ones are left out.
 
 use super::{entries, is_fine, too_long, Part, Plan, Track, FINE};
+use crate::chapters::{self, Mark};
 use crate::gapless;
 use crate::movie::{body, name, text, u32_at, u64_at, Clock, Movie, Preroll, Runs, Samples};
 use crate::{corrupt, parse_boxes_full, BoxFull, R};
+use std::ops::Range;
 
 pub(super) struct Boxes {
     pub bytes: Vec<u8>,
@@ -59,12 +61,63 @@ pub(super) fn copied_singly(d: &[u8], b: &BoxFull, path: &str) -> Option<(usize,
     }
 }
 
+/// The box `chpl` with the chapter marks of a movie.
+pub(super) fn marks_box(movie: &Movie) -> Option<BoxFull> {
+    let of_type = |boxes: &[BoxFull], typ: &[u8; 4]| boxes.iter().find(|b| &b.typ == typ).cloned();
+    let inside = || contents(&movie.moov, &of_type(&movie.children, b"udta")?);
+    of_type(&movie.children, b"chpl").or_else(|| of_type(&inside()?, b"chpl"))
+}
+
+/// The chapter marks of a movie. `None` if they cannot be used.
+pub(super) fn marks(movie: &Movie) -> Option<Vec<Mark<'_>>> {
+    let Some(b) = marks_box(movie) else { return Some(Vec::new()) };
+    chapters::read(body(&movie.moov, &b)).ok().filter(|marks| marks.is_sorted_by_key(|mark| mark.start))
+}
+
+/// From when on the output plays each of the inputs, and when in the output
+/// this begins and ends, in the units of chapter marks. Each one begins where
+/// the one in front of it ends.
+pub(super) fn stretches<'a>(plan: &'a Plan) -> impl Iterator<Item = (&'a Movie, u64, Range<u64>)> {
+    let units = |time: i128| plan.clock.units(time, chapters::TIMESCALE).max(0) as u64;
+    plan.tracks[0].iter().map(move |part| {
+        let end = part.at + part.to - part.from;
+        (&plan.inputs[part.input], units(part.from), units(part.at)..units(end))
+    })
+}
+
+/// The content of the box `chpl` of an output that does not play its only
+/// input as a whole. A chapter that runs when a part begins, begins with it.
+/// `None` if the first input does not have the box, if one of the inputs has
+/// marks that cannot be read, or if there are too many of them.
+pub(super) fn moved_marks(plan: &Plan) -> Option<Vec<u8>> {
+    marks_box(&plan.inputs[0])?;
+    let mut all: Vec<Mark> = Vec::new();
+    for (movie, from, played) in stretches(plan) {
+        for mark in marks(movie)? {
+            let start = played.start.saturating_add(mark.start.saturating_sub(from));
+            if start >= played.end {
+                break;
+            }
+            // The chapter in front of it would last for no time.
+            all.pop_if(|last| last.start >= start);
+            all.push(Mark { start, ..mark });
+        }
+    }
+    chapters::written(&all)
+}
+
+/// Whether the output has the box `b` of `movie`, but with the chapter marks of
+/// all inputs.
+pub(super) fn is_rewritten(plan: &Plan, movie: &Movie, b: &BoxFull) -> bool {
+    let place = marks_box(movie).map(|b| b.hdr_start);
+    &b.typ == b"chpl" && !plan.whole && place == Some(b.hdr_start) && moved_marks(plan).is_some()
+}
+
 /// Whether the box `b` would be wrong in the output: it states positions in
 /// the input, times of the input, or how many samples the input has.
 pub(super) fn is_outdated(plan: &Plan, d: &[u8], b: &BoxFull) -> bool {
-    let moves_chapters = !plan.whole && plan.inputs.len() == 1;
     states_positions(d, b)
-        || (&b.typ == b"chpl" && moves_chapters)
+        || (&b.typ == b"chpl" && !plan.whole)
         || (gapless::is_item(d, b) && !keeps_recording(plan))
 }
 
@@ -431,6 +484,13 @@ impl Builder<'_> {
         let d = self.d;
         let children = copied_singly(d, child, path);
         let path = format!("{path}/{}", name(d, child));
+        if is_rewritten(self.plan, &self.plan.inputs[0], child) {
+            let content = moved_marks(self.plan).unwrap_or_default();
+            return self.boxed(b"chpl", |b| {
+                b.out.extend(content);
+                Ok(())
+            });
+        }
         if is_outdated(self.plan, d, child) {
             self.dropped.push(path);
             return Ok(());

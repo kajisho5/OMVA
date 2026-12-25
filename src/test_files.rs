@@ -227,14 +227,33 @@ pub fn sound(count: usize) -> TestTrack {
     }
 }
 
+/// Subtitles that follow each other. `durations` are in thousandths of a
+/// second.
+#[allow(dead_code)] // Only the tests of the programs use it.
+pub fn subtitles(durations: &[u32]) -> TestTrack {
+    let line = |&duration: &u32| Stated { size: 12, duration, shift: 0, sync: true };
+    TestTrack {
+        handler: b"sbtl",
+        entries: vec![boxed(b"tx3g", &[0, 0, 0, 0, 0, 0, 0, 1].into_iter().chain([0; 30]).collect::<Vec<u8>>())],
+        timescale: 1000,
+        samples: durations.iter().map(line).collect(),
+        mark: 3,
+        ..sound(0)
+    }
+}
+
 impl TestTrack {
-    /// The bytes of the sample `index`. Those of pictures are one NAL unit.
+    /// The bytes of the sample `index`. Those of pictures are one NAL unit, those
+    /// of subtitles nothing but text.
     pub fn payload(&self, index: usize) -> Vec<u8> {
         if let Some(unit) = self.units.get(index) {
             return unit.clone();
         }
         let Stated { size, sync, .. } = self.samples[index];
         let mut bytes: Vec<u8> = (0..size).map(|i| (i as usize * 7 + index * 31) as u8 ^ self.mark << 6).collect();
+        if self.handler == b"sbtl" {
+            bytes[..2].copy_from_slice(&(size as u16 - 2).to_be_bytes());
+        }
         if self.handler == b"vide" {
             bytes[..4].copy_from_slice(&(size - 4).to_be_bytes());
             bytes[4] = if sync { 0x65 } else { 0x41 };

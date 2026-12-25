@@ -2,9 +2,11 @@
 //! compared with the inputs. From the writer it takes only the digests of the
 //! samples that were copied and the names of the boxes that were left out.
 
-use super::boxes::{composition_range, contents, copied_singly, file_type, is_layout, is_outdated, is_quicktime};
-use super::boxes::{is_sample_table, movie_timescales, own_roll, refers_to_output, states_start, Header};
+use super::boxes::{composition_range, contents, copied_singly, file_type, is_layout, is_outdated, is_quicktime, is_rewritten};
+use super::boxes::{is_sample_table, marks, marks_box, moved_marks, movie_timescales, own_roll, refers_to_output, states_start};
+use super::boxes::{stretches, Header};
 use super::{entries, is_fine, length, read_samples, Digest, Names, Part, Plan, Stream, Written};
+use crate::chapters::{self, Mark};
 use crate::edit_list::{Edit, NORMAL_RATE};
 use crate::movie::{body, find, name, text, u32_at, u64_at, Clock, Group, Movie, Run, Runs, Shown, Timeline, Track};
 use crate::{json_escape, BoxFull, PErr, R};
@@ -104,6 +106,10 @@ fn compare(plan: &Plan, path: &str, size: u64, digests: &[String], dropped: &[St
     let written = output.boxes.iter().find(|b| &b.typ == b"ftyp").map(|b| output.read_box(b)).transpose()?;
     let written = written.unwrap_or_default();
     checks.same("file_type".to_string(), brands(&file_type(plan, negative)?), brands(&written));
+    if !plan.whole && moved_marks(plan).is_some() {
+        let (expected, actual) = compare_marks(plan, &output);
+        checks.same("chapter_marks".to_string(), expected, actual);
+    }
     let boxes = compare_boxes(plan, &output, dropped)?;
     checks.same("carried_boxes".to_string(), boxes.expected, boxes.actual);
 
@@ -220,14 +226,20 @@ fn compare_samples(plan: &Plan, parts: &[Part], track: &Track) -> (String, Strin
             }
         };
         note(written.sizes().difference(base, source.sizes(), from, count, |a, b| a == b), "size");
+        // The first and the last subtitle of a part can be shown for a shorter
+        // time than in the input. The comparison of the presentation checks for
+        // how long.
+        let is_trimmed = !plan.whole && plan.source(part).is_divisible();
         if let Some(last) = count.checked_sub(1) {
             let (a, b) = (written.durations(), source.durations());
-            note(a.difference(base, b, from, last, |a, b| a == b), "duration");
+            let first = (is_trimmed && last > 0) as usize;
+            note(a.difference(base, b, from, first, |a, b| a <= b), "duration");
+            note(a.difference(base + first, b, from + first, last - first, |a, b| a == b).map(|at| at + first), "duration");
             // The last sample of a part can last longer than in the input. If
             // everything is copied, only a last picture without a duration is a
             // reason for that.
             let is_open = !plan.is_verbatim() && plan.source(part).ends_with_moment(part.samples.clone());
-            let longer = |a, b| if plan.whole && !is_open { a == b } else { a >= b };
+            let longer = |a, b| if plan.whole && !is_open { a == b } else { is_trimmed || a >= b };
             note(a.difference(base + last, b, from + last, 1, longer).map(|_| last), "duration");
         }
         let shifted = |a: i32, b: i32| a as i64 - b as i64 == delay;
@@ -575,6 +587,32 @@ fn brands(ftyp: &[u8]) -> String {
     ftyp.get(8..).unwrap_or_default().chunks(4).enumerate().map(field).collect::<Vec<_>>().join(" ")
 }
 
+/// Compare the chapters of the output with those of the inputs. Returns their
+/// numbers, and the first one that is wrong. The box must not say anything
+/// else.
+fn compare_marks(plan: &Plan, output: &Movie) -> (String, String) {
+    let mut expected = Vec::new();
+    for (movie, from, played) in stretches(plan) {
+        let marks = marks(movie).unwrap_or_default();
+        let moved = |time: u64| (time.max(from) - from).saturating_add(played.start).min(played.end);
+        let ends = marks.iter().skip(1).map(|next| next.start).chain([u64::MAX]);
+        for (mark, end) in marks.iter().zip(ends) {
+            if moved(mark.start) < moved(end) {
+                expected.push(Mark { start: moved(mark.start), ..*mark });
+            }
+        }
+    }
+    let actual = marks(output).unwrap_or_default();
+    let right = expected.iter().zip(&actual).take_while(|(a, b)| a == b).count();
+    let is_plain = marks_box(output).map(|b| body(&output.moov, &b).to_vec()) == chapters::written(&actual);
+    let stated = match right == expected.len().max(actual.len()) {
+        true if is_plain => right.to_string(),
+        true => format!("{right}, and more bytes than these"),
+        false => format!("{}, and the one behind the first {right} is wrong", actual.len()),
+    };
+    (expected.len().to_string(), stated)
+}
+
 struct Boxes {
     expected: String,
     actual: String,
@@ -646,7 +684,7 @@ type Listed = (String, Option<Vec<u8>>);
 /// the first input in the paths. `all` is false for a file from which the
 /// output takes samples only: then what tells recordings apart is left out.
 fn list(plan: &Plan, movie: &Movie, written: bool, all: bool) -> R<Vec<Listed>> {
-    let mut list = List { plan, d: &movie.moov, written, all, found: Vec::new() };
+    let mut list = List { plan, movie, d: &movie.moov, written, all, found: Vec::new() };
     for b in movie.boxes.iter().filter(|b| !is_layout(&b.typ)) {
         // Other types are never carried over.
         if !matches!(&b.typ, b"uuid" | b"meta") {
@@ -688,6 +726,7 @@ fn list(plan: &Plan, movie: &Movie, written: bool, all: bool) -> R<Vec<Listed>> 
 
 struct List<'a> {
     plan: &'a Plan<'a>,
+    movie: &'a Movie,
     /// The `moov` box of the file.
     d: &'a [u8],
     written: bool,
@@ -717,6 +756,10 @@ impl List<'_> {
         let around = front.to_string() + rest.split_once(']').map_or("", |r| r.1);
         let is_table = is_sample_table(&b.typ) && around == "moov/trak/mdia/minf/stbl";
         if is_layout(&b.typ) || is_table || (&b.typ == b"elst" && around == "moov/trak/edts") {
+            return Ok(());
+        }
+        // The marks are compared by themselves.
+        if is_rewritten(plan, self.movie, b) {
             return Ok(());
         }
         let singly = copied_singly(d, b, path);

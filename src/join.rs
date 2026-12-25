@@ -32,7 +32,7 @@ fn run(options: &Options) -> R<Report> {
         ));
     }
     options.check_output()?;
-    let inputs = options.open()?;
+    let inputs = options.open(true, |_| true)?;
     check_compatibility(&inputs)?;
 
     let clock = Clock::new(inputs.iter().flat_map(|input| input.timescales()));

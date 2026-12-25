@@ -1,6 +1,7 @@
 //! Runs remux, cut, extract and join on small files that are built box by box,
 //! and reads their outputs back. No other program is needed.
 
+use omva::chapters::{self, Mark};
 use omva::movie::Movie;
 use std::process::{Command, Output};
 
@@ -209,6 +210,239 @@ fn cut_copies_the_group_that_the_first_picture_needs() {
         assert_eq!(output.tracks[0].samples.count(), 12 - copied, "{first}");
         assert!(report.replace(' ', "").contains(&format!("\"hidden_before\":{hidden}")), "{first}: {report}");
     }
+}
+
+/// What `movie` plays from `start` to `end`, in units of 1 / 48000 s.
+fn clipped(movie: &Movie, track: usize, start: i128, end: i128) -> Vec<(Vec<u8>, i128, i128)> {
+    let all = played(movie, track).into_iter().filter(|s| s.1 < end && s.2 > start);
+    all.map(|(bytes, from, to)| (bytes, from.max(start) - start, to.min(end) - start)).collect()
+}
+
+/// Not every player follows an edit list that begins within a subtitle. So the
+/// samples themselves state for how long each is shown, and nothing that was
+/// cut away stays in the file.
+#[test]
+fn a_subtitle_is_shown_for_the_part_of_its_time_that_is_left() {
+    let input = TestFile::new(&progressive(&[video(30), subtitles(&[250, 300, 100, 350])]));
+    let movie = Movie::open(input.path()).unwrap();
+    for (start, end, first, durations) in [
+        // The picture 8 appears at 0.2667 s. It is not a multiple of 1 ms.
+        ("0.27", "0.6", 1, vec![283, 50]),
+        ("0.4", "0.5", 1, vec![100]),
+        // The end is that of the picture 7, at 0.2667 s.
+        ("0", "0.25", 0, vec![250, 17]),
+        ("0.7", "1", 3, vec![300]),
+        // The pictures are copied from 0.5333 s on. The subtitle 1 ends at 0.55 s.
+        ("0.6", "1", 2, vec![50, 350]),
+        ("0", "1", 0, vec![250, 300, 100, 350]),
+    ] {
+        let (report, output) = succeed("cut", &[input.path(), "--start", start, "--end", end]);
+        let track = &output.tracks[1];
+        let stated: Vec<u32> = track.samples.durations().from(0).collect();
+        let off = stated.iter().zip(&durations).map(|(a, b)| a.abs_diff(*b)).max();
+        assert_eq!((stated.len(), off <= Some(1)), (durations.len(), true), "{start}: {stated:?}");
+        // It can end within a unit of its clock, but it begins at a subtitle.
+        assert!(track.edits.iter().flatten().all(|e| e.media_time == 0), "{start}: {:?}", track.edits);
+        assert_eq!(track.handler, *b"sbtl");
+        let bytes: Vec<_> = played(&output, 1).into_iter().map(|s| s.0).collect();
+        assert_eq!(bytes, played(&movie, 1)[first..first + durations.len()].iter().map(|s| s.0.clone()).collect::<Vec<_>>());
+        // A subtitle that is shown in part hides nothing. The pictures do.
+        assert!(start != "0" || report.contains("\"hidden_before\":0.000000"), "{report}");
+    }
+    // In a join each input is shown for as long as its pictures are.
+    let long = TestFile::new(&progressive(&[video(30), subtitles(&[250, 300, 100, 750])]));
+    let (_, output) = succeed("join", &[input.path(), long.path(), input.path()]);
+    let mut expected = clipped(&movie, 1, 0, 48000);
+    let second = Movie::open(long.path()).unwrap();
+    expected.extend(played(&second, 1).into_iter().map(|(bytes, a, b)| (bytes, a + 48000, b + 48000)));
+    expected.extend(clipped(&movie, 1, 0, 48000).into_iter().map(|(bytes, a, b)| (bytes, a + 115200, b + 115200)));
+    assert_eq!(played(&output, 1), expected);
+    assert!(output.tracks[1].edits.is_none());
+    // A subtitle that the input hides completely stays as it is.
+    let hidden = TestTrack { edits: vec![(24000, 400, NORMAL)], ..subtitles(&[250, 300, 100, 350]) };
+    let hidden = TestFile::new(&progressive(&[video(15), hidden]));
+    let (_, output) = succeed("join", &[hidden.path(), hidden.path()]);
+    let stated: Vec<u32> = output.tracks[1].samples.durations().from(0).collect();
+    assert_eq!(stated, [250, 300, 100, 250, 250, 300, 100, 250]);
+}
+
+/// The clock of the subtitles is so coarse that a picture is shown for less
+/// than half a unit of it. The subtitle does not lose its duration.
+#[test]
+fn a_subtitle_is_longer_than_nothing() {
+    let long = TestTrack { timescale: 10, ..subtitles(&[10]) };
+    let input = TestFile::new(&progressive(&[video(30), long]));
+    // The third picture is shown from 0.0667 to 0.1 s.
+    let (_, output) = succeed("cut", &[input.path(), "--start", "0.07", "--end", "0.1"]);
+    assert_eq!(played(&output, 1).iter().map(|s| (s.1, s.2)).collect::<Vec<_>>(), [(0, 1600)]);
+    let stated: Vec<u32> = output.tracks[1].samples.durations().from(0).collect();
+    assert_eq!(stated, [9]);
+}
+
+/// A movie of 60 pictures, 2 seconds, with chapters that begin at these times
+/// in milliseconds.
+fn with_chapters(marks: &[(u64, &str)]) -> Vec<u8> {
+    let marks: Vec<Mark> = marks.iter().map(|m| Mark { start: m.0 * 10_000, title: m.1.as_bytes() }).collect();
+    let mut file = progressive(&[video(60)]);
+    insert(&mut file, &[b"moov"], &boxed(b"udta", &boxed(b"chpl", &chapters::written(&marks).unwrap())));
+    file
+}
+
+/// The chapters of a movie, with their times in milliseconds.
+fn chapters_of(movie: &Movie) -> Vec<(u64, String)> {
+    let marks = chapters::read(&movie.moov[inside(&movie.moov, b"chpl")..]).unwrap();
+    marks.iter().map(|m| (m.start / 10_000, String::from_utf8(m.title.to_vec()).unwrap())).collect()
+}
+
+#[test]
+fn chapters_begin_where_their_pictures_are() {
+    let text = |list: &[(u64, &str)]| list.iter().map(|m| (m.0, m.1.to_string())).collect::<Vec<_>>();
+    let first = TestFile::new(&with_chapters(&[(0, "a"), (500, "b"), (500, "c"), (1500, "終わり")]));
+    // The picture on the screen at 0.61 s appears at 0.6 s.
+    for (start, end, expected) in [
+        ("0", "2", &[(0, "a"), (500, "c"), (1500, "終わり")][..]),
+        ("0.61", "1.6", &[(0, "c"), (900, "終わり")]),
+        ("0.61", "1.5", &[(0, "c")]),
+        ("1.5", "2", &[(0, "終わり")]),
+    ] {
+        let (report, output) = succeed("cut", &[first.path(), "--start", start, "--end", end]);
+        assert_eq!(chapters_of(&output), text(expected), "{start} to {end}");
+        assert!(report.contains("chapter_marks") && !report.contains("chpl"), "{report}");
+    }
+
+    // What is in front of the first chapter of an input belongs to the last
+    // one of the input in front of it.
+    let second = TestFile::new(&with_chapters(&[(100, "d"), (2000, "behind the end")]));
+    let (report, output) = succeed("join", &[first.path(), second.path(), first.path()]);
+    let all = [(0, "a"), (500, "c"), (1500, "終わり"), (2100, "d"), (4000, "a"), (4500, "c"), (5500, "終わり")];
+    assert_eq!(chapters_of(&output), text(&all));
+    assert!(!report.contains("chpl"), "{report}");
+}
+
+#[test]
+fn chapters_that_cannot_be_moved_are_named() {
+    let named = |report: &str, path: &str| report.contains(&format!("\"{path}\""));
+    let good = TestFile::new(&with_chapters(&[(0, "a")]));
+    let without = TestFile::new(&progressive(&[video(60)]));
+    let many: Vec<(u64, &str)> = (0..200).map(|i| (i, "a")).collect();
+    let many = TestFile::new(&with_chapters(&many));
+    let mut other = with_chapters(&[(0, "a")]);
+    let at = inside(&other, b"chpl");
+    other[at] = 0;
+    let other = TestFile::new(&other);
+    let unsorted = TestFile::new(&with_chapters(&[(900, "a"), (100, "b")]));
+    for file in [&other, &unsorted] {
+        let (report, output) = succeed("cut", &[file.path(), "--start", "0.5"]);
+        assert!(named(&report, "moov/udta/chpl"), "{report}");
+        assert!(!output.moov.windows(4).any(|w| w == b"chpl"));
+        let (report, output) = succeed("remux", &[file.path()]);
+        assert!(!report.contains("chpl") && output.moov.windows(4).any(|w| w == b"chpl"), "{report}");
+    }
+    // Only the first box counts. What another one is there for is unknown.
+    let mut twice = with_chapters(&[(0, "a"), (1000, "b")]);
+    insert(&mut twice, &[b"moov", b"trak"], &boxed(b"udta", &boxed(b"chpl", &[1, 0, 0, 0, 0, 0, 0, 0, 0])));
+    let twice = TestFile::new(&twice);
+    let (report, output) = succeed("cut", &[twice.path(), "--start", "1"]);
+    assert!(named(&report, "moov/trak[0]/udta/chpl") && !named(&report, "moov/udta/chpl"), "{report}");
+    assert_eq!(chapters_of(&output), [(0, "b".to_string())]);
+    // There is no place for the chapters if the first input has none.
+    let (report, _) = succeed("join", &[without.path(), good.path()]);
+    assert!(named(&report, "input[1]/moov/udta/chpl"), "{report}");
+    let (_, output) = succeed("join", &[good.path(), without.path()]);
+    assert_eq!(chapters_of(&output), [(0, "a".to_string())]);
+    // The box can state 255 of them.
+    let (report, _) = succeed("join", &[many.path(), many.path()]);
+    assert!(named(&report, "input[0]/moov/udta/chpl") && named(&report, "input[1]/moov/udta/chpl"), "{report}");
+}
+
+/// The times of a movie need not be multiples of 100 ns. A chapter that begins
+/// where one of the inputs of a join ends must not be in the way.
+#[test]
+fn a_chapter_at_the_end_of_an_input_is_left_out() {
+    for count in [10, 20] {
+        // That is 3,336,666.7 and 6,673,333.3 units of 100 ns.
+        let end = count as u64 * 10_010_000 / 30;
+        let pictures = video(count);
+        let samples = pictures.samples.iter().map(|s| Stated { duration: 1001, shift: 0, ..*s }).collect();
+        let pictures = TestTrack { timescale: 30000, samples, edits: vec![], ..pictures };
+        for last in [end - 1, end, end + 1] {
+            let marks = [Mark { start: 0, title: b"a" }, Mark { start: last, title: b"b" }];
+            let mut file = progressive(&[pictures.clone()]);
+            insert(&mut file, &[b"moov"], &boxed(b"udta", &boxed(b"chpl", &chapters::written(&marks).unwrap())));
+            let input = TestFile::new(&file);
+            for inputs in 2..7 {
+                let (report, output) = succeed("join", &vec![input.path(); inputs]);
+                assert!(report.contains("chapter_marks"), "{last}, {inputs}: {report}");
+                let begins = chapters_of(&output).into_iter().filter(|m| m.1 == "a").count();
+                assert_eq!(begins, inputs, "{last}");
+            }
+        }
+    }
+}
+
+/// These samples say something about the time that passes while they last: a
+/// timecode counts from the start of its sample, measured values are spread
+/// over it, and a karaoke text states when the next word comes. If they stated
+/// a shorter time, that would begin anew or be squeezed.
+#[test]
+fn a_sample_with_times_of_its_own_keeps_its_duration() {
+    let one = |handler, entry, units| TestTrack {
+        handler,
+        entries: vec![boxed(entry, &[0; 26])],
+        units,
+        ..subtitles(&[1000])
+    };
+    let karaoke = [b"\0\x02ab", &boxed(b"krok", &[0; 14])[..]].concat();
+    for (track, is_whole) in [
+        (one(b"tmcd", b"tmcd", vec![vec![0; 12]]), true),
+        (one(b"meta", b"gpmd", vec![vec![0; 12]]), true),
+        (one(b"clcp", b"c608", vec![vec![0; 12]]), true),
+        (one(b"sbtl", b"tx3g", vec![karaoke]), true),
+        (one(b"sbtl", b"tx3g", vec![b"\0\x0aabcdefghij".to_vec()]), false),
+    ] {
+        let size = track.units[0].len() as u32;
+        let track = TestTrack { samples: vec![Stated { size, ..track.samples[0] }], ..track };
+        let name = String::from_utf8_lossy(&track.entries[0][4..8]).into_owned();
+        let input = TestFile::new(&progressive(&[video(30), track]));
+        let (report, output) = succeed("cut", &[input.path(), "--start", "0.5"]);
+        let track = &output.tracks[1];
+        assert_eq!(track.samples.durations().from(0).collect::<Vec<_>>(), [if is_whole { 1000 } else { 500 }], "{name}");
+        let begin = track.edits.as_ref().map_or(0, |edits| edits[0].media_time);
+        assert_eq!(begin, if is_whole { 500 } else { 0 }, "{name}: {report}");
+        let (_, output) = succeed("cut", &[input.path(), "--start", "0", "--end", "0.5"]);
+        let stated: Vec<_> = output.tracks[1].samples.durations().from(0).collect();
+        // The end of a karaoke text can be cut off. Nothing counts from there.
+        let is_text = name == "tx3g";
+        assert_eq!(stated, [if is_text { 500 } else { 1000 }], "{name}");
+    }
+}
+
+/// The documents of TTML state times that count from the start of the track.
+/// They are only right as long as nothing moves.
+#[test]
+fn documents_that_count_from_the_start_of_the_track_are_not_moved() {
+    let documents = TestTrack { handler: b"subt", entries: vec![boxed(b"stpp", &[0; 16])], ..subtitles(&[500, 500]) };
+    let input = TestFile::new(&progressive(&[video(30), documents]));
+    let (_, output) = succeed("remux", &[input.path()]);
+    assert_eq!(output.tracks.len(), 2);
+    for (program, arguments) in [("cut", vec!["--start", "0.5"]), ("join", vec![input.path()])] {
+        let error = fail(program, &[&[input.path()], &arguments[..]].concat());
+        assert!(error.contains("unsupported_track_type") && error.contains("'stpp'"), "{error}");
+    }
+}
+
+/// Hint tracks state where the samples of other tracks lie. extract does not
+/// copy them, so it can read such a file.
+#[test]
+fn tracks_that_refer_to_other_samples_are_refused() {
+    let hints = TestTrack { handler: b"hint", entries: vec![boxed(b"rtp ", &[0; 16])], ..subtitles(&[1000]) };
+    let input = TestFile::new(&progressive(&[video(8), sound(12), hints]));
+    for (program, arguments) in [("remux", vec![]), ("cut", vec!["--start", "0"]), ("join", vec![input.path()])] {
+        let error = fail(program, &[&[input.path()], &arguments[..]].concat());
+        assert!(error.contains("unsupported_track_type") && error.contains("\"handler\":\"hint\""), "{error}");
+    }
+    let (_, output) = succeed("extract", &[input.path()]);
+    assert_eq!(output.tracks.len(), 1);
 }
 
 /// A track can end earlier than the others, or begin later. It plays nothing

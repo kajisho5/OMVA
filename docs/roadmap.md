@@ -69,7 +69,7 @@ If ffmpeg is "a tool that executes commands," OMVA is "a foundation where, again
 | Stage / Component | Status | Measured results |
 |---|---|---|
 | Stage 1 probe | **v1.1 complete** | Our own parsing of MP4/MOV, MP3, and WAV. Matches ffprobe on 51/51 items. Rust, zero external crates, single binary of 557KB. JSON/XML/CSV output. Structured errors (with classification, JSON on stderr) |
-| Stage 2 remux | **v1 complete** | Built-in verification 16/16. Matches ffmpeg -c copy on all fields, down to file size. All 731 frames match by framemd5. Preserves 2 audio tracks. Files containing subtitles are rejected with a structured error. faststart ON by default |
+| Stage 2 remux | **v1 complete** | Built-in verification 16/16. Matches ffmpeg -c copy on all fields, down to file size. All 731 frames match by framemd5. Preserves all tracks, since 2026-12-25 subtitles, chapters and timecodes as well. faststart ON by default |
 | Stage 2 cut | **v1 complete** | All 35 tests pass. It starts with the picture on the screen at the requested time. The report explicitly states actual_start and how much stays hidden in the file, eliminating "silently shifting." The 120 frames of the relevant segment match completely by framemd5. Newly established the invalid_argument classification |
 | Stage 2 extract | **v1 complete** | All 37 tests pass. The output of 432 packets matches the input and ffmpeg's extracted output completely. With multiple audio tracks, the extracted track is explicitly stated (selectable with --track). Specifications that require decoding produce a structured error |
 | Stage 2 join | **v1 complete** | Upon rejoining, 300 frames match the original completely and in order, and continuity of boundary timestamps is confirmed. Parameter mismatches produce a structured error with a reason |
@@ -172,7 +172,7 @@ flowchart TD
 - **Axes better than ffmpeg (measured)**:
   - Built-in verification (remux 16/16; if verification does not match, the output is not left behind)
   - Elimination of "silently shifting" (cut's explicit statement of actual_start)
-  - Elimination of "silently dropping" (remux's preservation of 2 audio tracks, explicit rejection of files containing subtitles, extract's explicit statement of tracks)
+  - Elimination of "silently dropping" (remux's preservation of 2 audio tracks, subtitles, chapters and timecodes copied by cut, join and remux, extract's explicit statement of tracks)
   - Structured errors with classification (invalid_argument, etc.)
 - **Remaining issues**: Copy cuts keep what lies between the key frame and the requested start in the file, hidden by the edit list. Cuts without this rest (partial re-encoding) are an extension after foundation decoding + Stage 4 encoding
 

@@ -30,6 +30,8 @@ CHAPTERS = ";FFMETADATA1\n" + "".join(
     f"[CHAPTER]\nTIMEBASE=1/1000\nSTART={start}\nEND={start + 2000}\ntitle={title}\n"
     for start, title in ((0, "Opening"), (2000, "第2章"), (4000, "End")))
 
+LINES = "1\n00:00:01,000 --> 00:00:03,500\nOne\n\n2\n00:00:04,000 --> 00:00:05,000\n字幕\n"
+
 INPUTS = {
     "av.mp4": ["-f", "lavfi", "-i", PICTURES, "-f", "lavfi", "-i", SOUND, *X264, "-bf", "2", "-c:a", "aac", "-b:a", "96k"],
     "av.mov": ["-i", "av.mp4", "-c", "copy"],
@@ -42,6 +44,10 @@ INPUTS = {
                  "-tag:v", "hvc1", "-x265-params", "keyint=30:scenecut=0:bframes=2:log-level=error", "-c:a", "aac", "-b:a", "96k"],
     # The sound ends long before the pictures do.
     "early.mp4": ["-i", "moving.mp4", "-c:v", "copy", "-c:a", "aac", "-af", "atrim=end=2"],
+    "subtitles.mp4": ["-i", "moving.mp4", "-i", "lines.srt", "-map", "0", "-map", "1", "-c", "copy", "-c:s", "mov_text"],
+    "marked.mp4": ["-i", "moving.mp4", "-i", "chapters.txt", "-map", "0", "-map_chapters", "1", "-c", "copy"],
+    "timecode.mov": ["-i", "moving.mp4", "-timecode", "01:00:00:00", "-c", "copy"],
+    "camera.mov": ["-i", "moving.mp4", "-c:v", "prores_ks", "-c:a", "pcm_s16le", "-t", "2"],
     "large.mp4": ["-f", "lavfi", "-i", "testsrc2=size=1920x1080:rate=30000/1001:duration=1", *X264, "-preset", "medium"],
     "mono.m4a": ["-f", "lavfi", "-i", "anoisesrc=r=48000:c=pink:d=2:seed=5:a=0.4", "-c:a", "aac", "-b:a", "64k"],
     "constant.mp3": ["-f", "lavfi", "-i", SOUND, "-c:a", "libmp3lame", "-b:a", "128k"],
@@ -76,10 +82,11 @@ def commands():
         yield ["frame", name, "--time", "0.7", "--output", "out.png"]
     for name in [*MOVIES, "mono.m4a", "constant.mp3", "variable.mp3", "low.mp3", "short.mp4", "text.mp4"]:
         yield ["decode", name, "--output", "out.wav"]
-    for name in ["moving.mp4", "moving.mov", "hevc.mp4", "early.mp4"]:
+    for name in ["moving.mp4", "moving.mov", "hevc.mp4", "early.mp4", "subtitles.mp4", "marked.mp4", "timecode.mov"]:
         yield ["cut", name, "--start", "3.21", "--duration", "1.5", "--output", "out.mp4"]
         yield ["cut", name, "--start", "3.21", "--duration", "1.5", "--lead-in", "show", "--output", "out.mp4"]
-    for name in [*MOVIES, "hevc.mp4", "early.mp4", "large.mp4", "mono.m4a", "short.mp4"]:
+    for name in [*MOVIES, "hevc.mp4", "early.mp4", "subtitles.mp4", "marked.mp4", "timecode.mov", "camera.mov", "large.mp4",
+                 "mono.m4a", "short.mp4"]:
         yield ["remux", name, "--output", "out.mp4"]
         yield ["cut", name, "--start", "0.4", "--duration", "1.3", "--output", "out.mp4"]
         yield ["extract", name, "--output", "out.m4a"]
@@ -89,9 +96,12 @@ def commands():
 def make_inputs():
     with open("chapters.txt", "w", encoding="utf-8", newline="\n") as f:
         f.write(CHAPTERS)
+    with open("lines.srt", "w", encoding="utf-8", newline="\n") as f:
+        f.write(LINES)
     for name, arguments in INPUTS.items():
         subprocess.run(["ffmpeg", "-y", "-v", "error", *arguments, "-fflags", "+bitexact", name], check=True)
     os.remove("chapters.txt")
+    os.remove("lines.srt")
     with open("av.mp4", "rb") as f, open("short.mp4", "wb") as short:
         short.write(f.read()[:5000])
     with open("text.mp4", "wb") as f:

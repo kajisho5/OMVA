@@ -76,7 +76,13 @@ def main():
         check("remux four aac tracks verified", json.loads(r.stdout)["verified"] is True)
 
     # ---------- remux: unsupported_track_type details ----------
-    r = run([REMUX, SUBS, "--output", os.path.join(td, "x.mp4")])
+    # A track that describes the packets of a stream refers to other samples.
+    hinted = os.path.join(td, "hinted.mp4")
+    with open(SUBS, "rb") as f, open(hinted, "wb") as g:
+        data = f.read()
+        at = data.index(b"sbtl", data.index(b"tx3g") - 1000)
+        g.write(data[:at] + b"hint" + data[at + 4:])
+    r = run([REMUX, hinted, "--output", os.path.join(td, "x.mp4")])
     check("remux subs exit 1", r.returncode == 1, str(r.returncode))
     if r.returncode == 1:
         e = err_details(r)
@@ -88,10 +94,7 @@ def main():
             check("remux details track0 video/h264",
                   tracks[0]["codec_type"] == "video"
                   and tracks[0]["codec_name"] == "h264", str(tracks[0]))
-            check("remux details track2 subtitle",
-                  tracks[2]["codec_type"] == "subtitle"
-                  and tracks[2]["handler"] in ("sbtl", "text", "subt"),
-                  str(tracks[2]))
+            check("remux details track2 hint", tracks[2]["handler"] == "hint", str(tracks[2]))
 
     # ---------- extract: digest checks ----------
     out = os.path.join(td, "e.m4a")

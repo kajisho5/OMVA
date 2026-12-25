@@ -167,6 +167,12 @@ def main():
         data = fh.read()
     check("t6 moov after mdat", data.find(b"moov") > data.find(b"mdat"))
 
+    # ---------- subtitles beside the sound ----------
+    out7 = fresh(os.path.join(TD, "out-subs.m4a"))
+    r = run([EXTRACT, os.path.join(ROOT, "tests/remux/with-subs.mp4"), "--output", out7])
+    check("t7 input with subtitles", r.returncode == 0 and json.loads(r.stdout)["verified"] is True
+          and len(probe_json(out7)["streams"]) == 1, r.stderr[:160])
+
     # ---------- formats ----------
     for fmt in ("xml", "csv"):
         outf = fresh(os.path.join(TD, f"out-fmt.{fmt}.m4a"))
@@ -213,9 +219,6 @@ def main():
     expect_err("e7 .wav output -> decode_required",
                [SAMPLE, "--output", os.path.join(TD, "err-out.wav")],
                "unsupported_format", "decode_required", outp=os.path.join(TD, "err-out.wav"))
-    expect_err("e8 subtitle input rejected (parser parity with remux/cut)",
-               [os.path.join(ROOT, "tests/remux/with-subs.mp4"), "--output", eo],
-               "unsupported_format", "unsupported_track_type")
     expect_err("e9 not media",
                [os.path.join(ROOT, "tests/samples/notmedia.txt"), "--output", eo],
                "unsupported_format", "unsupported_format")

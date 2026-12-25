@@ -8,6 +8,7 @@ import json
 import math
 import os
 import re
+import struct
 import subprocess
 import zipfile
 from fractions import Fraction
@@ -239,6 +240,36 @@ def cut(score, folder):
         score.ask(f"beginning of a part, {where}, to one picture", start, *picked(answers, "begin"), PICTURE)
         score.ask(f"end of the part that begins {where}, to one picture", end, *picked(answers, "end"), PICTURE)
         score.ask(f"pictures and sound of the part that begins {where}", "in step", *picked(answers, "fit"))
+
+    others = {question: path for question, path in copies(folder) if question in ("subtitles", "chapters", "the timecode of a camera")}
+    for question, path in others.items():
+        kind = "tmcd" if "timecode" in question else next(kind for kind in played(path) if kind not in ("vide", "soun"))
+        truth = played(path)
+        score.ask_of_files(f"{question}, in a part", "in step", lambda part: beside_pictures(truth, played(part), kind),
+                           "part" + os.path.splitext(path)[1], [path, "--start", "2.21", "--end", "5.7"],
+                           ["-ss", "2.21", "-i", path, "-t", "3.49", "-map", "0", "-c", "copy"])
+
+
+def beside_pictures(source, part, kind):
+    """Whether subtitles, chapters or a timecode fit the pictures of a part as they do in the source."""
+    if kind not in part:
+        return "missing"
+    pictures = places(part["vide"][0], source["vide"][0])
+    moved = pictures[0][2] - pictures[0][0]
+    begin, end = pictures[0][2], pictures[-1][1] + moved
+    if kind == "tmcd":
+        # A timecode counts pictures from the beginning of its sample. This is what it was at 0 s in the source.
+        counts = [round(number - (at - skipped + moved) * 30) for at, _, packet, skipped in part[kind][0]
+                  for number in range(107000, 109000) if packet == media.checksum(struct.pack(">I", number), False)]
+        return "in step" if counts == [108000] else f"{(counts[0] - 108000) / 30:.2f} s off" if counts else "unknown"
+    nothing = media.checksum(bytes(2), False)
+    expected = [(max(a, begin), min(b, end), packet) for a, b, packet, _ in source[kind][0] if a < end and b > begin and packet != nothing]
+    found = [(a + moved, b + moved, packet) for a, b, packet, _ in part[kind][0] if packet != nothing and b - a > MILLISECOND]
+    if [x[2] for x in found] != [y[2] for y in expected]:
+        return f"{len(found)} instead of {len(expected)}"
+    # The last one may end with the pictures or at the requested time.
+    off = max(abs(x[i] - y[i]) for x, y in zip(found, expected) for i in ((0, 1) if y[1] < end else (0,)))
+    return "in step" if off <= PICTURE else f"up to {float(off):.2f} s off"
 
 
 def join(score, folder):

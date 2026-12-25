@@ -1,7 +1,8 @@
 //! What the command lines of the four components have in common.
 
+use super::text::obstacle;
 use super::{check_input, Report};
-use crate::movie::Movie;
+use crate::movie::{Movie, Track};
 use crate::output::{differs_from, is_free};
 use crate::{json_escape, unsupported, PErr, R};
 
@@ -82,20 +83,17 @@ impl Options {
         Ok(())
     }
 
-    /// Open the inputs. All of them have to contain video and sound only, and
-    /// samples that can be copied.
-    pub fn open(&self) -> R<Vec<Movie>> {
+    /// Open the inputs. Their samples have to be of a kind that can be copied,
+    /// at least in the tracks for which `is_copied` holds. `moves` tells
+    /// whether the output plays them at other times.
+    pub fn open(&self, moves: bool, is_copied: impl Fn(&Track) -> bool) -> R<Vec<Movie>> {
         let open = |path: &String| {
             let movie = Movie::open(path)?;
             for (index, track) in movie.tracks.iter().enumerate() {
-                if !matches!(track.kind, "video" | "audio") {
-                    let handler = String::from_utf8_lossy(&track.handler);
+                if let Some(obstacle) = obstacle(track, moves).filter(|_| is_copied(track)) {
                     return Err(PErr {
                         details: Some(describe_tracks(&movie)),
-                        ..unsupported(
-                            "unsupported_track_type",
-                            &format!("track {index} has unsupported handler type '{handler}'"),
-                        )
+                        ..unsupported("unsupported_track_type", &format!("track {index} {obstacle}"))
                     });
                 }
             }
@@ -111,7 +109,7 @@ impl Options {
 
 /// The tracks of a movie, for the details of an error.
 pub fn describe_tracks(movie: &Movie) -> String {
-    let describe = |(index, track): (usize, &crate::movie::Track)| {
+    let describe = |(index, track): (usize, &Track)| {
         format!(
             "{{\"index\":{index},\"handler\":\"{}\",\"codec_type\":\"{}\",\"codec_name\":\"{}\"}}",
             json_escape(&String::from_utf8_lossy(&track.handler)),

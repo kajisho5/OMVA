@@ -1,5 +1,6 @@
 
 use std::fs;
+use omva::chapters::{self, Mark, Unreadable};
 use omva::input::Input;
 use omva::math::from_decibels;
 use omva::measure::keyframes::{self, KeyFrames};
@@ -144,44 +145,19 @@ pub fn derive_chapters(data: &[u8], format_duration: Option<f64>) -> ChaptersRes
         None => return ChaptersResult::Ok(vec![]),
     };
 
-    if chpl.is_empty() {
-        return ChaptersResult::Ok(vec![]);
-    }
-    let version = chpl[0];
-    if version != 1 {
-        return ChaptersResult::Ok(vec![]);
-    }
-    if chpl.len() < 9 {
-        return ChaptersResult::Unavailable {
-            code: "truncated".to_string(),
-            message: "chpl box is truncated".to_string(),
-        };
-    }
-
-    let count = chpl[8] as usize;
-    let mut offset: usize = 9;
-    let mut raw: Vec<(f64, String)> = Vec::with_capacity(count);
-
-    for _ in 0..count {
-        if offset + 9 > chpl.len() {
+    let raw: Vec<(f64, String)> = match chapters::read(chpl) {
+        Ok(marks) => {
+            let seconds = |mark: &Mark| mark.start as f64 / chapters::TIMESCALE as f64;
+            marks.iter().map(|mark| (seconds(mark), String::from_utf8_lossy(mark.title).into_owned())).collect()
+        }
+        Err(Unreadable::Version) => return ChaptersResult::Ok(vec![]),
+        Err(Unreadable::Truncated) => {
             return ChaptersResult::Unavailable {
                 code: "truncated".to_string(),
-                message: "chapter entries exceed chpl box bounds".to_string(),
-            };
+                message: "the box chpl is shorter than its chapters".to_string(),
+            }
         }
-        let ts = u64::from_be_bytes(chpl[offset..offset + 8].try_into().unwrap());
-        let title_len = chpl[offset + 8] as usize;
-        offset += 9;
-        if offset + title_len > chpl.len() {
-            return ChaptersResult::Unavailable {
-                code: "truncated".to_string(),
-                message: "chapter entries exceed chpl box bounds".to_string(),
-            };
-        }
-        let title = String::from_utf8_lossy(&chpl[offset..offset + title_len]).into_owned();
-        offset += title_len;
-        raw.push((ts as f64 / 10_000_000.0, title));
-    }
+    };
 
     let n = raw.len();
     let mut entries = Vec::with_capacity(n);

@@ -325,6 +325,39 @@ def pictures(folder):
         compare("join of the movie and a cut", f"joined{extension}", [(0, 0, 180), (6, 96, 25)])
 
 
+def other_tracks(folder):
+    """Subtitles, chapters and the timecode of a movie, in what the components
+    make of it. The movie is 6 s long."""
+    lines = [(1, 3.5, "One"), (4, 5, "字幕")]
+    marks = [(0, 2, "Opening"), (2, 4, "第2章"), (4, 6, "End")]
+
+    def part(entries, start, end, at=0):
+        """What of `entries` lies between `start` and `end`, if that is played from `at` on."""
+        return [(max(a, start) - start + at, min(b, end) - start + at, text) for a, b, text in entries if a < end and b > start]
+
+    for source, kind, entries in (("subtitles.mp4", "subtitle", lines), ("marked.mp4", "chapter", marks), ("timecode.mov", "timecode", [])):
+        path, extension = os.path.join(folder, source), source[-4:]
+        whole, cut, joined = ((name, f"{name}{extension}") for name in ("remux", "cut", "join"))
+        run(f"{PROGRAMS}/remux", path, "--output", whole[1], "--overwrite")
+        # The picture 96 is on the screen at 3.21 s. The last one is the picture 140.
+        run(f"{PROGRAMS}/cut", path, "--start", "3.21", "--duration", "1.49", "--output", cut[1], "--overwrite")
+        run(f"{PROGRAMS}/join", cut[1], path, "--output", joined[1], "--overwrite")
+        first = part(entries, 3.2, 4.7)
+        for (name, made), expected in (((source, path), entries), (whole, entries), (cut, first),
+                                       (joined, first + part(entries, 0, 6, 1.5))):
+            found = [line.split(" ", 3) for line in run(TRACKS, made).splitlines()]
+            found = [(float(a), float(b), text) for name, a, b, text in found if name == kind]
+            if kind == "timecode":
+                # It counts pictures from the beginning of its sample. 01:00:00:00 is 108000.
+                expected = 108000 if made in (path, whole[1]) else 108096
+                counts = [int(text) + round(30 * (begin - at)) for begin, at, text in found]
+                is_right = counts[:1] == [expected]
+            else:
+                is_right = len(found) == len(expected) and all(
+                    abs(a[0] - b[0]) < 0.002 and abs(a[1] - b[1]) < 0.002 and a[2] == b[2] for a, b in zip(found, expected))
+            check(f"{kind} of {name} of {source}", is_right, f"{found} instead of {expected}")
+
+
 def main():
     write_wav("known.wav", signal(), 44100, 2)
     run("afconvert", "-f", "m4af", "-d", "aac", "-b", "128000", "known.wav", "known.m4a")
@@ -335,6 +368,7 @@ def main():
     if len(sys.argv) > 2:
         other_encoders(FOLDER)
         pictures(FOLDER)
+        other_tracks(FOLDER)
     print(f"{len(failures)} failures")
     return 1 if failures else 0
 
@@ -347,6 +381,8 @@ if __name__ == "__main__":
         run("xcrun", "swiftc", "-O", os.path.join(HERE, "read.swift"), "-o", READ)
         PICTURES = os.path.join(work, "pictures")
         run("xcrun", "swiftc", "-O", os.path.join(HERE, "pictures.swift"), "-o", PICTURES)
+        TRACKS = os.path.join(work, "tracks")
+        run("xcrun", "swiftc", "-O", os.path.join(HERE, "tracks.swift"), "-o", TRACKS)
         os.chdir(work)
         code = main()
         os.chdir(HERE)
