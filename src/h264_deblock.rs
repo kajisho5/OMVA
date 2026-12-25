@@ -394,7 +394,11 @@ impl MbParam {
         let qp = if m.kind == MbKind::IPcm { 0 } else { m.qp };
         let qp_c = |offset: i32| QP_C_MAP[(qp + offset).clamp(0, 51) as usize];
         let inter = m.kind == MbKind::Inter;
-        let coded = if m.use_8x8 { four_blocks_each(m.coded_luma8) } else { m.coded_luma };
+        let mut coded = m.tc_luma.map(|total| total > 0);
+        if m.use_8x8 {
+            let any = |b: usize| coded[b] | coded[b + 1] | coded[b + 4] | coded[b + 5];
+            coded = four_blocks_each([any(0), any(2), any(8), any(10)]);
+        }
         MbParam {
             present: m.present,
             inter,
@@ -785,8 +789,7 @@ mod tests {
         m.kind = [MbKind::Inter, MbKind::Inter, MbKind::Inter, MbKind::I16][rng.below(4) as usize];
         m.use_8x8 = rng.below(2) == 0;
         let few = rng.below(3) != 0;
-        m.coded_luma8 = std::array::from_fn(|_| !few && rng.below(3) == 0);
-        m.coded_luma = std::array::from_fn(|_| !few && rng.below(4) == 0);
+        m.tc_luma = std::array::from_fn(|_| (!few && rng.below(6) == 0) as u8 * (1 + rng.below(16)) as u8);
         if m.kind != MbKind::Inter {
             return m;
         }
@@ -841,7 +844,11 @@ mod tests {
                         (_, true) => (&q, (x, y - 1)),
                     };
                     let coded = |m: &MbInfo, (x, y): (usize, usize)| {
-                        if m.use_8x8 { m.coded_luma8[y / 2 * 2 + x / 2] } else { m.coded_luma[y * 4 + x] }
+                        (0..16).any(|b| {
+                            let (bx, by) = (b % 4, b / 4);
+                            let is_same = if m.use_8x8 { (bx / 2, by / 2) == (x / 2, y / 2) } else { (bx, by) == (x, y) };
+                            is_same && m.tc_luma[b] > 0
+                        })
                     };
                     let want = if edge == 0 && !there {
                         0

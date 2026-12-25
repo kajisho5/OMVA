@@ -64,10 +64,10 @@ UNANSWERED = {
 # Jobs in which it needs more time or memory: how many times that of ffmpeg is
 # accepted, and why it is more. The newer the processor, the faster is ffmpeg in
 # comparison, so the limits come from the computers of the CI.
-SLOW_PICTURES = "the H.264 decoder reads and transforms the coefficients one by one, and checks its arithmetic for overflows"
+SLOW_PICTURES = "ffmpeg's H.264 decoder uses instructions that were written by hand for each kind of processor"
 SLOWER = {
-    ("black", "1 min of 1080p"): (2.8, SLOW_PICTURES),
-    ("frame", "a picture in 1 min of 1080p"): (2.2, SLOW_PICTURES),
+    ("black", "1 min of 1080p"): (2.3, SLOW_PICTURES),
+    ("frame", "a picture in 1 min of 1080p"): (2.0, SLOW_PICTURES),
 }
 LARGER = {
     ("black", "1 min of 1080p"): (1.6, "each thread has a decoder of its own, with the pictures that it refers to"),
