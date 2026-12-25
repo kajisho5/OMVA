@@ -488,11 +488,8 @@ fn corner_block(q: usize) -> usize {
 fn direct_motion(dec: &Decoder, mb_addr: usize, need: [bool; 4]) -> R<Motion> {
     let mut out = Motion { ref_idx: [[-1; 4]; 2], mv: [[[0; 2]; 16]; 2] };
     let col_slot = ref_slot(dec, 1, 0)?;
-    let col = col_slot
-        .pic
-        .mbs
-        .get(mb_addr)
-        .ok_or_else(|| bad("co-located picture has no such macroblock"))?;
+    let (x, y) = dec.mb_xy(mb_addr);
+    let col = col_slot.pic.mb(x as usize, y as usize)?;
     let col_intra = col.kind != MbKind::Inter;
     let infer8 = dec.sps.direct_8x8_inference_flag;
 
@@ -809,36 +806,47 @@ fn predict_block<const W: usize, const N: usize, const C: usize, const D: usize>
     from: &Sources,
     (x, y): (usize, usize),
     mvs: [[i16; 2]; 2],
-) {
+) -> R<()> {
     const { assert!(N == W + 5 && C == W / 2 && D == C + 1) };
     let [luma, chroma @ ..] = planes;
-    let block = from.block::<W>(0, |pic, l| {
-        mc::luma::<W, N>(Plane { samples: &pic.luma, width, height }, x as i32, y as i32, mvs[l])
-    });
+    let sources = from.planes(0, |l| mc::first_luma_row(y as i32, mvs[l], height))?;
+    let block = from.block::<W>(0, sources, |plane, l| mc::luma::<W, N>(plane, x as i32, y as i32, mvs[l]));
     mc::store(luma, width, x, y, &block);
     if chroma[0].is_empty() {
-        return;
+        return Ok(());
     }
     let (width, height, x, y) = (width / 2, height / 2, x / 2, y / 2);
     for (c, plane) in chroma.iter_mut().enumerate() {
-        let block = from.block::<C>(1 + c, |pic, l| {
-            let samples = if c == 0 { &pic.cb } else { &pic.cr };
-            mc::chroma::<C, D>(Plane { samples, width, height }, x as i32, y as i32, mvs[l])
-        });
+        let sources = from.planes(1 + c, |l| mc::first_chroma_row(y as i32, mvs[l], height))?;
+        let block = from.block::<C>(1 + c, sources, |plane, l| mc::chroma::<C, D>(plane, x as i32, y as i32, mvs[l]));
         mc::store(plane, width, x, y, &block);
     }
+    Ok(())
 }
 
-impl Sources<'_> {
-    /// The samples of component `comp`, where `predict` gives those from the
-    /// picture of one list.
+impl<'a> Sources<'a> {
+    /// The samples of component `comp` of both pictures, from the row on that
+    /// `first_row` gives for a list.
     #[inline(always)]
-    fn block<const W: usize>(&self, comp: usize, predict: impl Fn(&RefPic, usize) -> Block<W>) -> Block<W> {
+    fn planes(&self, comp: usize, first_row: impl Fn(usize) -> usize) -> R<[Option<Plane<'a>>; 2]> {
+        let plane = |l: usize| self.pics[l].map(|pic| pic.plane(comp, first_row(l))).transpose();
+        Ok([plane(0)?, plane(1)?])
+    }
+
+    /// The prediction of component `comp`, where `predict` gives the samples from
+    /// the picture of one list.
+    #[inline(always)]
+    fn block<const W: usize>(
+        &self,
+        comp: usize,
+        planes: [Option<Plane>; 2],
+        predict: impl Fn(Plane, usize) -> Block<W>,
+    ) -> Block<W> {
         let weights = self.weights[comp];
-        match self.pics {
+        match planes {
             [Some(a), Some(b)] => mc::combine(&predict(a, 0), &predict(b, 1), weights),
-            [Some(pic), None] | [None, Some(pic)] => {
-                let mut block = predict(pic, usize::from(self.pics[0].is_none()));
+            [Some(plane), None] | [None, Some(plane)] => {
+                let mut block = predict(plane, usize::from(planes[0].is_none()));
                 if let Some((log_wd, w, o, _, _)) = weights {
                     mc::weigh(&mut block, log_wd, w, o);
                 }
@@ -870,7 +878,7 @@ pub fn predict_mb(dec: &mut Decoder, mb_addr: usize) -> R<()> {
     };
     if uniform(0) && uniform(1) {
         let from = prediction.sources([ref_idx[0][0], ref_idx[1][0]])?;
-        predict_block::<16, 21, 8, 9>(planes, size, &from, (x, y), [mv[0][0], mv[1][0]]);
+        predict_block::<16, 21, 8, 9>(planes, size, &from, (x, y), [mv[0][0], mv[1][0]])?;
         return Ok(());
     }
     for q in 0..4 {
@@ -879,10 +887,10 @@ pub fn predict_mb(dec: &mut Decoder, mb_addr: usize) -> R<()> {
         let blocks = [first, first + 1, first + 4, first + 5];
         let at = |b: usize| (x + b % 4 * 4, y + b / 4 * 4);
         if blocks.iter().all(|&b| mv[0][b] == mv[0][first] && mv[1][b] == mv[1][first]) {
-            predict_block::<8, 13, 4, 5>(planes, size, &from, at(first), [mv[0][first], mv[1][first]]);
+            predict_block::<8, 13, 4, 5>(planes, size, &from, at(first), [mv[0][first], mv[1][first]])?;
         } else {
             for b in blocks {
-                predict_block::<4, 9, 2, 3>(planes, size, &from, at(b), [mv[0][b], mv[1][b]]);
+                predict_block::<4, 9, 2, 3>(planes, size, &from, at(b), [mv[0][b], mv[1][b]])?;
             }
         }
     }

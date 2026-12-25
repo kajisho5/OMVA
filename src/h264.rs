@@ -11,12 +11,13 @@
 //! Sibling modules (entropy decoding / prediction+reconstruction / deblocking)
 //! reach back into this module via `crate::h264::...`.
 
+use std::borrow::Borrow;
 use std::collections::HashMap;
 use std::iter::Peekable;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Instant;
 
+use crate::parallel::{self, Helpers};
 use crate::{PErr, R};
 
 #[path = "h264_tables.rs"]
@@ -1407,44 +1408,48 @@ pub struct Picture {
     pub cb: Vec<u8>,
     pub cr: Vec<u8>,
     pub mbs: Vec<MbInfo>,
+    pool: Arc<dpb::Pool>,
 }
 
 impl Picture {
-    /// Working picture for one access unit. It takes the sample planes of an
-    /// earlier picture that is no longer needed, when there are any. Reused
-    /// planes hold stale samples: every macroblock of the picture is
-    /// reconstructed before anything reads them (decode_picture refuses a
-    /// picture with a macroblock missing). The macroblock array is reused
-    /// the same way, with `present` cleared; each macroblock is reset when
-    /// it is decoded.
-    fn new(sps: &Sps, refstate: &mut dpb::RefState) -> Self {
-        let width_mbs = sps.pic_width_in_mbs_minus1 + 1;
-        let height_mbs = (2 - sps.frame_mbs_only_flag as u32) * (sps.pic_height_in_map_units_minus1 + 1);
-        let luma_w = (width_mbs * 16) as usize;
-        let luma_h = (height_mbs * 16) as usize;
-        let chroma_w = luma_w / 2;
-        let chroma_h = luma_h / 2;
-        let luma_len = luma_w * luma_h;
-        let chroma_len = if refstate.only_luma { 0 } else { chroma_w * chroma_h };
-        let spare = refstate.take_planes(luma_len, chroma_len);
-        let [luma, cb, cr] =
-            spare.unwrap_or_else(|| [vec![0u8; luma_len], vec![0u8; chroma_len], vec![0u8; chroma_len]]);
-        let mb_count = (width_mbs * height_mbs) as usize;
-        let mbs = match refstate.take_mbs(mb_count) {
-            Some(mut mbs) => {
-                for m in mbs.iter_mut() {
-                    m.present = false;
-                }
-                mbs
-            }
-            None => vec![MbInfo::default(); mb_count],
+    /// Working picture for one access unit. It takes the memory of an earlier
+    /// picture that is no longer needed, if there is one. That holds stale
+    /// samples: every macroblock of the picture is reconstructed before
+    /// anything reads them (`Task::run` refuses a picture with a macroblock
+    /// missing). The macroblock array is reused the same way, with `present`
+    /// cleared; each macroblock is reset when it is decoded.
+    fn new(pool: &Arc<dpb::Pool>) -> Self {
+        let (luma_w, luma_h) = pool.size;
+        let (width_mbs, height_mbs) = (luma_w / 16, luma_h / 16);
+        let new = || {
+            let chroma_len = if pool.only_luma { 0 } else { luma_w / 2 * (luma_h / 2) };
+            let mbs = vec![MbInfo::default(); width_mbs * height_mbs];
+            dpb::Part { luma: vec![0; luma_w * luma_h], cb: vec![0; chroma_len], cr: vec![0; chroma_len], mbs }
         };
-        Picture { width_mbs, height_mbs, luma_w, luma_h, luma, cb, cr, mbs }
+        let dpb::Part { luma, cb, cr, mut mbs } = pool.take(true).unwrap_or_else(new);
+        mbs.iter_mut().for_each(|mb| mb.present = false);
+        let (width_mbs, height_mbs, pool) = (width_mbs as u32, height_mbs as u32, pool.clone());
+        Picture { width_mbs, height_mbs, luma_w, luma_h, luma, cb, cr, mbs, pool }
     }
 
     /// False in a request for the luma samples alone.
     pub fn has_chroma(&self) -> bool {
         !self.cb.is_empty()
+    }
+
+    /// Moves the content out.
+    pub fn take(&mut self) -> dpb::Part {
+        let [luma, cb, cr] = [&mut self.luma, &mut self.cb, &mut self.cr].map(std::mem::take);
+        dpb::Part { luma, cb, cr, mbs: std::mem::take(&mut self.mbs) }
+    }
+}
+
+impl Drop for Picture {
+    fn drop(&mut self) {
+        if !self.luma.is_empty() {
+            let part = self.take();
+            self.pool.give(true, part);
+        }
     }
 }
 
@@ -1453,16 +1458,13 @@ impl Picture {
 // ---------------------------------------------------------------------------
 
 pub struct Decoder {
-    pub sps_map: HashMap<u32, Sps>,
-    pub pps_map: HashMap<u32, Pps>,
     pub pic: Picture,
+    /// Hands the finished rows to later pictures. None if none refers to this one.
+    publisher: Option<dpb::Publisher>,
     pub sps: Sps,
     pub pps: Pps,
     pub scale: transform::LevelScale,
     pub slice_qp: i32,
-    pub deblock_idc: u32,
-    pub alpha_c0_offset: i32,
-    pub beta_offset: i32,
     pub slice_id: u32,
     pub prev_mb_qp_delta_nonzero: bool,
     pub slice_kind: SliceKind,
@@ -1478,6 +1480,9 @@ pub struct Decoder {
     pub cur_poc: i32,
     /// Deblocking parameters per slice, indexed by slice_id.
     pub slice_deblock: Vec<SliceDeblock>,
+    pub deblock_above: deblock::Above,
+    /// The address behind the last macroblock of the row that is being decoded.
+    row_end: usize,
     /// Last macroblock address passed to `mb_xy` and its position.
     pub xy_cache: std::cell::Cell<(usize, u32, u32)>,
 }
@@ -1485,6 +1490,8 @@ pub struct Decoder {
 /// Deblocking controls of one slice (7.4.3).
 #[derive(Clone, Copy)]
 pub struct SliceDeblock {
+    /// What has to be added to QP_Y for QP_C of Cb and Cr.
+    pub chroma_offsets: [i32; 2],
     pub idc: u32,
     pub alpha_c0_offset: i32,
     pub beta_offset: i32,
@@ -1654,14 +1661,31 @@ pub fn decode(
     access_units: &[AccessUnitIn],
     timescale: u32,
     deadline_ms: Option<u64>,
-) -> Result<(String, Vec<DecodedFrame>), PErr> {
-    let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
-    decode_with_workers(codec, config, access_units, timescale, deadline_ms, workers)
+) -> R<(String, Vec<DecodedFrame>)> {
+    decode_with_workers(codec, config, access_units, timescale, deadline_ms, parallel::processors())
+}
+
+/// `decode` with an explicit number of threads. The response does not depend on
+/// it (backend contract §8).
+pub fn decode_with_workers(
+    codec: &str,
+    config: &Config,
+    access_units: &[AccessUnitIn],
+    timescale: u32,
+    deadline_ms: Option<u64>,
+    workers: usize,
+) -> R<(String, Vec<DecodedFrame>)> {
+    check_request(codec, config, access_units.is_empty(), timescale, deadline_ms)?;
+    let mut sequence = Sequence::new(codec, config, false, timescale, deadline_ms)?;
+    let mut frames = Vec::with_capacity(access_units.len());
+    sequence.side_by_side(workers, access_units.iter().map(Ok).peekable(), |picture, _| picture.into_frame(), |frame| frames.push(frame))?;
+    frames.sort_by_key(|frame| (frame.pts, frame.source_index));
+    Ok((sequence.caps.backend_id.to_string(), frames))
 }
 
 /// Decode the access units like [`decode`], but return only the frame of the
 /// last one (`last_only`, backend contract §6.1). They are taken one after the
-/// other, as by [`Frames`].
+/// other, so that the memory does not grow with their number.
 pub fn decode_last(
     codec: &str,
     config: &Config,
@@ -1669,15 +1693,25 @@ pub fn decode_last(
     timescale: u32,
     deadline_ms: Option<u64>,
 ) -> R<(String, DecodedFrame)> {
-    let mut frames = Frames::new(codec, config, access_units.into_iter(), timescale, deadline_ms)?;
-    while let Some(access_unit) = frames.access_units.next() {
-        let picture = frames.sequence.decode(&access_unit?)?;
-        if frames.access_units.peek().is_none() {
-            return Ok((frames.backend_id().to_string(), picture.into_frame(&mut frames.sequence.refstate)));
-        }
-        picture.release(&mut frames.sequence.refstate);
-    }
-    Err(backend_failure("the request has no last access unit"))
+    decode_last_with_workers(codec, config, access_units, timescale, deadline_ms, parallel::processors())
+}
+
+/// `decode_last` with an explicit number of threads.
+pub fn decode_last_with_workers(
+    codec: &str,
+    config: &Config,
+    access_units: impl IntoIterator<Item = R<AccessUnitIn>>,
+    timescale: u32,
+    deadline_ms: Option<u64>,
+    workers: usize,
+) -> R<(String, DecodedFrame)> {
+    let mut access_units = access_units.into_iter().peekable();
+    check_request(codec, config, access_units.peek().is_none(), timescale, deadline_ms)?;
+    let mut sequence = Sequence::new(codec, config, false, timescale, deadline_ms)?;
+    let mut last = None;
+    sequence.side_by_side(workers, access_units, |picture, is_last| Ok(is_last.then_some(picture)), |picture| last = picture)?;
+    let last = last.ok_or_else(|| backend_failure("the request has no last access unit"))?;
+    Ok((sequence.caps.backend_id.to_string(), last.into_frame()?))
 }
 
 /// The sequential form of a request (backend contract §6.3): the frames one
@@ -1712,7 +1746,7 @@ impl<I: Iterator<Item = R<AccessUnitIn>>> Iterator for Frames<'_, I> {
             return None;
         }
         let access_unit = self.access_units.next()?;
-        let frame = access_unit.and_then(|access_unit| self.sequence.frame(&access_unit));
+        let frame = access_unit.and_then(|au| self.sequence.prepare(&au, dpb::WHOLE)?.run()?.into_frame());
         self.has_failed = frame.is_err();
         Some(frame)
     }
@@ -1728,6 +1762,9 @@ struct Sequence<'a> {
     sps_map: HashMap<u32, Sps>,
     pps_map: HashMap<u32, Pps>,
     refstate: dpb::RefState,
+    only_luma: bool,
+    /// Memory for pictures of the size that the last one had.
+    pool: Option<Arc<dpb::Pool>>,
     /// The number of the next access unit.
     next: u32,
 }
@@ -1756,17 +1793,41 @@ impl<'a> LumaSequence<'a> {
     /// Decodes the next access unit and passes the luma samples of its frame to
     /// `look`, without a copy of them.
     pub fn next<T>(&mut self, access_unit: &AccessUnitIn, look: impl FnOnce(&Luma) -> T) -> R<T> {
-        let picture = self.0.decode(access_unit)?;
+        self.prepare(access_unit, true, false)?.look(look)
+    }
+
+    /// Reads the headers of the next access unit. The picture can then be decoded
+    /// on any thread, while this one goes on to the next. If later pictures do not
+    /// need it, it leaves no trace, so that it can as well be left out (backend
+    /// contract §7.7). `is_shared` says whether other threads decode pictures at
+    /// the same time.
+    pub fn prepare(&mut self, access_unit: &AccessUnitIn, is_needed: bool, is_shared: bool) -> R<LumaTask> {
+        let numbers = self.0.refstate.numbers();
+        let task = self.0.prepare(access_unit, if is_shared { dpb::PARTS } else { dpb::WHOLE });
+        if !is_needed {
+            self.0.refstate.set_numbers(numbers);
+        }
+        task.map(LumaTask)
+    }
+}
+
+/// A picture of a [`LumaSequence`] whose headers have been read. If it is dropped
+/// instead of decoded, the pictures that refer to it fail.
+pub struct LumaTask(Task);
+
+impl LumaTask {
+    /// Decodes the picture and passes the luma samples of its frame to `look`,
+    /// without a copy of them.
+    pub fn look<T>(self, look: impl FnOnce(&Luma) -> T) -> R<T> {
+        let picture = self.0.run()?;
         let (frame, crop) = (&picture.frame, &picture.crop);
-        let seen = look(&Luma {
-            data: &picture.planes()[0][crop.top * crop.src_w + crop.left..],
+        Ok(look(&Luma {
+            data: &picture.samples.planes()?[0][crop.top * crop.src_w + crop.left..],
             stride: crop.src_w,
             width: frame.width,
             height: frame.height,
             full_range: frame.color.full_range,
-        });
-        picture.release(&mut self.0.refstate);
-        Ok(seen)
+        }))
     }
 }
 
@@ -1775,70 +1836,143 @@ impl<'a> Sequence<'a> {
         let start = Instant::now();
         check_request(codec, config, false, timescale, deadline_ms)?;
         let (sps_map, pps_map) = parameter_sets(config)?;
-        let (caps, refstate) = (capabilities(), dpb::RefState::new(only_luma));
-        Ok(Sequence { config, deadline_ms, start, caps, sps_map, pps_map, refstate, next: 0 })
+        let (caps, refstate) = (capabilities(), dpb::RefState::new());
+        Ok(Sequence { config, deadline_ms, start, caps, sps_map, pps_map, refstate, only_luma, pool: None, next: 0 })
     }
 
-    /// The frame of the next access unit.
-    fn frame(&mut self, access_unit: &AccessUnitIn) -> R<DecodedFrame> {
-        let picture = self.decode(access_unit)?;
-        Ok(picture.into_frame(&mut self.refstate))
+    /// Decodes access units on up to `workers` threads. `sink` gets what `finish`
+    /// makes of their pictures, in decoding order. `finish` also learns whether a
+    /// picture is the last one. The pictures and the error do not depend on the
+    /// number of threads (backend contract §8).
+    ///
+    /// This thread reads the headers in decoding order. They alone decide which
+    /// pictures the later ones refer to. The macroblocks are decoded side by
+    /// side: what a picture needs of another one, it waits for.
+    fn side_by_side<A: Borrow<AccessUnitIn>, T: Send>(
+        &mut self,
+        workers: usize,
+        mut access_units: Peekable<impl Iterator<Item = R<A>>>,
+        finish: impl Fn(Decoded, bool) -> R<T> + Sync,
+        mut sink: impl FnMut(T),
+    ) -> R<()> {
+        let job = |(task, is_last): (Task, bool)| finish(task.run()?, is_last);
+        let helpers = Helpers::new(workers.saturating_sub(1));
+        parallel::in_order(&helpers, job, |result| result.map(&mut sink), |push, is_shared| {
+            while let Some(access_unit) = access_units.next() {
+                // No picture refers to the last one.
+                let is_last = access_units.peek().is_none();
+                let division = if is_shared() && !is_last { dpb::PARTS } else { dpb::WHOLE };
+                push((self.prepare(access_unit?.borrow(), division)?, is_last), 0)?;
+            }
+            Ok(())
+        })
     }
 
-    fn decode(&mut self, au: &AccessUnitIn) -> R<Decoded> {
-        let (config, sps_map, pps_map) = (self.config, &mut self.sps_map, &mut self.pps_map);
+    /// Reads the headers of the next access unit, and updates the reference
+    /// state. The task can be run at any time and on any thread, but later
+    /// pictures may wait for it.
+    fn prepare(&mut self, au: &AccessUnitIn, division: dpb::Division) -> R<Task> {
         let number = self.next;
         if number == 0 {
-            check_first_picture(config, au, sps_map, pps_map, &self.caps)?;
+            check_first_picture(self.config, au, &mut self.sps_map, &mut self.pps_map, &self.caps)?;
         }
         check_deadline(self.start, self.deadline_ms)?;
-        let (slice_nals, _) = slices_of(au, number == 0, config, sps_map, pps_map)?;
-        let picture = decode_picture(sps_map, pps_map, &slice_nals, &self.caps, number, au.pts, &mut self.refstate)?;
-        self.next += 1;
-        Ok(picture)
-    }
-}
+        let nals = slices_of(au, number == 0, self.config, &mut self.sps_map, &mut self.pps_map)?;
+        let (sps_map, pps_map, refstate) = (&self.sps_map, &self.pps_map, &mut self.refstate);
+        let parameters = |slice: &[u8]| {
+            let mut br = BitReader::new(slice);
+            let (_first_mb, _slice_type) = (br.ue()?, br.ue()?);
+            let pps = pps_map.get(&br.ue()?).ok_or_else(|| invalid_bitstream("slice references a missing PPS"))?;
+            let sps = sps_map.get(&pps.sps_id).ok_or_else(|| invalid_bitstream("PPS references a missing SPS"))?;
+            R::Ok((sps, pps))
+        };
 
-/// `decode` with an explicit number of worker threads. The response does
-/// not depend on `workers` (backend contract §8): 1 decodes the request
-/// serially, more than 1 decodes the IDR-bounded parts of the request
-/// side by side (see `plan_chunks`).
-pub fn decode_with_workers(
-    codec: &str,
-    config: &Config,
-    access_units: &[AccessUnitIn],
-    timescale: u32,
-    deadline_ms: Option<u64>,
-    workers: usize,
-) -> Result<(String, Vec<DecodedFrame>), PErr> {
-    let start = Instant::now();
-    check_request(codec, config, access_units.is_empty(), timescale, deadline_ms)?;
-    let (mut sps_map, mut pps_map) = parameter_sets(config)?;
-    let caps = capabilities();
-    check_first_picture(config, &access_units[0], &mut sps_map, &mut pps_map, &caps)?;
-
-    let mut frames = match plan_chunks(config, access_units, &sps_map, &pps_map, workers) {
-        Some(chunks) => decode_chunks(config, access_units, &caps, &chunks, start, deadline_ms, workers)?,
-        None => {
-            let never = AtomicUsize::new(usize::MAX);
-            decode_range(
-                config,
-                access_units,
-                0..access_units.len(),
-                &caps,
-                &mut sps_map,
-                &mut pps_map,
-                start,
-                deadline_ms,
-                (&never, 0),
-                workers.saturating_sub(1),
-            )?
+        let mut picture_sps = None;
+        let mut start: Option<dpb::PicStart> = None;
+        let mut slices: Vec<Slice> = Vec::with_capacity(nals.len());
+        for nal in nals {
+            let data = rbsp_of_nal(nal)?;
+            let (sps, pps) = parameters(&data)?;
+            match &picture_sps {
+                None => {
+                    check_capabilities(&requirements_of(sps), &self.caps)?;
+                    picture_sps = Some(sps);
+                }
+                Some(first) if sps.id != first.id => {
+                    return Err(invalid_bitstream("SPS change within a picture is not supported"));
+                }
+                Some(_) => {}
+            }
+            if pps.num_slice_groups_minus1 > 0 {
+                return Err(backend_failure("FMO (num_slice_groups_minus1 > 0) is not supported"));
+            }
+            let mut br = BitReader::new(&data);
+            let header = parse_slice_header(&mut br, sps, pps, nal_type_of(nal)?, nal_ref_idc_of(nal))?;
+            let position = br.pos_bits();
+            // The slices of a redundant coded picture are a second, often coarser
+            // version of a picture, for receivers that lost slices of the first
+            // one. All of those are here, so it has no use (§7.4.3).
+            let first = slices.first().map(|slice| &slice.header);
+            if header.redundant_pic_cnt > 0 && first.is_some() {
+                continue;
+            }
+            if header.is_idr && header.kind != SliceKind::I {
+                return Err(invalid_bitstream("non-I slice_type found in IDR access unit"));
+            }
+            // Picture-level derivations happen once, from the first slice; the
+            // other slices of the picture must agree with it (7.4.1.2.4).
+            if let Some(f) = first {
+                if header.frame_num != f.frame_num
+                    || (header.nal_ref_idc == 0) != (f.nal_ref_idc == 0)
+                    || header.idr_pic_id != f.idr_pic_id
+                    || header.pic_order_cnt_lsb != f.pic_order_cnt_lsb
+                    || header.delta_pic_order_cnt_bottom != f.delta_pic_order_cnt_bottom
+                    || header.delta_pic_order_cnt != f.delta_pic_order_cnt
+                {
+                    return Err(invalid_bitstream("slices of one access unit belong to different pictures"));
+                }
+            } else if header.first_mb_in_slice != 0 || header.redundant_pic_cnt != 0 {
+                return Err(invalid_bitstream("first slice of a picture must start at MB 0"));
+            }
+            let poc = match &start {
+                Some(start) => start.poc(),
+                None => start.insert(refstate.begin_picture(sps, &header)?).poc(),
+            };
+            let ref_lists = refstate.build_ref_lists(sps, &header, poc)?;
+            slices.push(Slice { data, position, header, end_mb: 0, pps: pps.clone(), ref_lists });
         }
-    };
 
-    frames.sort_by(|a, b| (a.pts, a.source_index).cmp(&(b.pts, b.source_index)));
-
-    Ok((caps.backend_id.to_string(), frames))
+        let missing = || backend_failure("picture without a slice header");
+        let (start, sps) = (start.ok_or_else(missing)?, picture_sps.ok_or_else(missing)?.clone());
+        let size = (sps.frame_width() as usize, sps.frame_height() as usize);
+        // Each slice ends where the next one begins.
+        let mut end_mb = size.0 / 16 * (size.1 / 16);
+        for slice in slices.iter_mut().rev() {
+            let start_mb = slice.header.first_mb_in_slice as usize;
+            if start_mb >= end_mb {
+                return Err(invalid_bitstream("slice macroblock range out of bounds"));
+            }
+            slice.end_mb = std::mem::replace(&mut end_mb, start_mb);
+        }
+        let pool = match self.pool.take().filter(|pool| pool.size == size) {
+            Some(pool) => pool,
+            None => Arc::new(dpb::Pool::new(size, self.only_luma)),
+        };
+        self.pool = Some(pool.clone());
+        // Later pictures can refer to it from here on. Its samples do not
+        // change any more when it hands them over.
+        let header = &slices.first().ok_or_else(missing)?.header;
+        let (stored, publisher) = if header.nal_ref_idc != 0 {
+            let poc = dpb::RefState::stored_poc(&start, header);
+            Some(dpb::RefPic::new(number as i32, poc, division, &pool)).unzip()
+        } else {
+            (None, None)
+        };
+        refstate.end_picture(&sps, header, &start, stored)?;
+        self.next += 1;
+        let deadline = (self.start, self.deadline_ms);
+        Ok(Task { source_index: number, pts: au.pts, sps, poc: start.poc(), slices, publisher, pool, deadline })
+    }
 }
 
 /// The fields of a request that do not depend on the content of its access
@@ -1926,23 +2060,21 @@ fn check_deadline(start: Instant, deadline_ms: Option<u64>) -> R<()> {
 }
 
 /// The slices of an access unit, after its parameter sets have been added to
-/// the maps. The second value says whether there were any.
+/// the maps.
 fn slices_of<'a>(
     au: &'a AccessUnitIn,
     is_first: bool,
     config: &Config,
     sps_map: &mut HashMap<u32, Sps>,
     pps_map: &mut HashMap<u32, Pps>,
-) -> R<(Vec<&'a [u8]>, bool)> {
+) -> R<Vec<&'a [u8]>> {
     let nals = split_nals(&au.data, config.nal_length_size)?;
 
     // register in-band parameter sets first
-    let mut changed = false;
     for nal in &nals {
         let nt = nal_type_of(nal)?;
         if nt == 7 || nt == 8 {
             add_inband_params(nal, sps_map, pps_map)?;
-            changed = true;
         }
     }
 
@@ -1975,760 +2107,132 @@ fn slices_of<'a>(
             "the first access unit is not an IDR picture; decoding must start at an IDR access unit",
         ));
     }
-    Ok((slice_nals, changed))
-}
-
-// ---------------------------------------------------------------------------
-// Access unit loop, serial and in IDR-bounded chunks
-// ---------------------------------------------------------------------------
-
-/// Decode the access units `range` in order, starting from an empty
-/// reference state. `sps_map` / `pps_map` hold the parameter sets known
-/// before the first access unit of the range. `stop` is (index of the
-/// first chunk known to have failed, index of this chunk): once an
-/// earlier chunk has failed, the frames of this one are not needed and
-/// the range is abandoned.
-///
-/// With `helpers` > 0, that many more threads take work off this one
-/// (backend contract §8): pictures that are not used for reference are
-/// decoded there while this thread goes on to the next access unit, and
-/// the display area of each reference picture is copied into its frame
-/// there. The frames and the error are those of `helpers` = 0.
-fn decode_range<'a>(
-    config: &Config,
-    access_units: &'a [AccessUnitIn],
-    range: std::ops::Range<usize>,
-    caps: &Capabilities,
-    sps_map: &mut HashMap<u32, Sps>,
-    pps_map: &mut HashMap<u32, Pps>,
-    start: Instant,
-    deadline_ms: Option<u64>,
-    stop: (&AtomicUsize, usize),
-    helpers: usize,
-) -> R<Vec<DecodedFrame>> {
-    let ctx = RangeCtx { config, access_units, caps, start, deadline_ms, stop };
-    if helpers == 0 || range.len() < 2 {
-        return decode_range_on(&ctx, range, sps_map, pps_map, None);
-    }
-    let (job_tx, job_rx) = std::sync::mpsc::sync_channel::<Job<'a>>(helpers * 2);
-    let job_rx = Mutex::new(job_rx);
-    let (done_tx, done_rx) = std::sync::mpsc::channel::<Done>();
-    std::thread::scope(|scope| {
-        let mut spawned = 0usize;
-        for _ in 0..helpers {
-            let done_tx = done_tx.clone();
-            let (job_rx, ctx) = (&job_rx, &ctx);
-            let work = move || loop {
-                // The lock is held while waiting: one helper waits for the
-                // next job, the others wait for the lock.
-                let job = match job_rx.lock() {
-                    Ok(rx) => rx.recv(),
-                    Err(_) => return,
-                };
-                let Ok(job) = job else { return };
-                let done = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_job(ctx, job))) {
-                    Ok(done) => done,
-                    Err(payload) => Done::Panicked(payload),
-                };
-                if done_tx.send(done).is_err() {
-                    return;
-                }
-            };
-            // The stack size of a main thread, as for the chunk workers.
-            if std::thread::Builder::new().stack_size(8 << 20).spawn_scoped(scope, work).is_ok() {
-                spawned += 1;
-            }
-        }
-        drop(done_tx);
-        if spawned == 0 {
-            drop(job_tx);
-            return decode_range_on(&ctx, range, sps_map, pps_map, None);
-        }
-        let side = Side { jobs: job_tx, done: done_rx, outstanding: 0, first_err: None };
-        decode_range_on(&ctx, range, sps_map, pps_map, Some(side))
-    })
-}
-
-/// What every access unit of a range is decoded with.
-struct RangeCtx<'a, 'b> {
-    config: &'b Config,
-    access_units: &'a [AccessUnitIn],
-    caps: &'b Capabilities,
-    start: Instant,
-    deadline_ms: Option<u64>,
-    stop: (&'b AtomicUsize, usize),
-}
-
-impl RangeCtx<'_, '_> {
-    /// The checks of an access unit boundary (backend contract §10).
-    fn check_boundary(&self) -> R<()> {
-        if self.stop.0.load(Ordering::Relaxed) < self.stop.1 {
-            return Err(backend_failure("abandoned after an earlier part of the request failed"));
-        }
-        check_deadline(self.start, self.deadline_ms)
-    }
-}
-
-/// Work handed to a helper thread. `slot` is the position of the frame
-/// in the range.
-enum Job<'a> {
-    /// Decode a picture that is not used for reference, from the
-    /// reference state and the parameter sets of its access unit.
-    Decode {
-        slot: usize,
-        au_index: u32,
-        pts: i64,
-        slice_nals: Vec<&'a [u8]>,
-        params: Arc<(HashMap<u32, Sps>, HashMap<u32, Pps>)>,
-        state: dpb::RefState,
-    },
-    /// Fill the planes of the frame of a stored reference picture.
-    Copy { slot: usize, late: LateCopy },
-}
-
-enum Done {
-    /// `state` comes back for its spare buffers.
-    Decoded { slot: usize, result: R<DecodedFrame>, state: dpb::RefState },
-    Copied { slot: usize, planes: [Plane; 3] },
-    Panicked(Box<dyn std::any::Any + Send>),
-}
-
-fn run_job(ctx: &RangeCtx, job: Job) -> Done {
-    match job {
-        Job::Decode { slot, au_index, pts, slice_nals, params, mut state } => {
-            // The boundary was checked when the access unit was reached;
-            // this is the check at the actual start of its decoding.
-            let result = ctx.check_boundary().and_then(|_| {
-                decode_picture(&params.0, &params.1, &slice_nals, ctx.caps, au_index, pts, &mut state)
-                    .map(|picture| picture.into_frame(&mut state))
-            });
-            Done::Decoded { slot, result, state }
-        }
-        Job::Copy { slot, late } => {
-            let pic = &late.pic;
-            Done::Copied { slot, planes: late.crop.copy_planes(&pic.luma, &pic.cb, &pic.cr) }
-        }
-    }
-}
-
-/// The helper threads of one range, seen from the thread that walks the
-/// access units.
-struct Side<'a> {
-    jobs: std::sync::mpsc::SyncSender<Job<'a>>,
-    done: std::sync::mpsc::Receiver<Done>,
-    /// Jobs sent whose result has not been taken yet.
-    outstanding: usize,
-    /// The failed job with the lowest slot.
-    first_err: Option<(usize, PErr)>,
-}
-
-impl<'a> Side<'a> {
-    fn send(&mut self, job: Job<'a>) -> R<()> {
-        self.jobs.send(job).map_err(|_| backend_failure("decoding threads stopped early"))?;
-        self.outstanding += 1;
-        Ok(())
-    }
-
-    fn take(&mut self, done: Done, frames: &mut [Option<DecodedFrame>], refstate: &mut dpb::RefState) {
-        self.outstanding -= 1;
-        match done {
-            Done::Decoded { slot, result, state } => {
-                refstate.take_spares(state);
-                match result {
-                    Ok(frame) => frames[slot] = Some(frame),
-                    Err(e) => {
-                        if self.first_err.as_ref().map_or(true, |(s, _)| slot < *s) {
-                            self.first_err = Some((slot, e));
-                        }
-                    }
-                }
-            }
-            Done::Copied { slot, planes } => {
-                if let Some(frame) = frames[slot].as_mut() {
-                    frame.planes = planes;
-                }
-            }
-            Done::Panicked(payload) => std::panic::resume_unwind(payload),
-        }
-    }
-
-    /// Take the results that are ready, without waiting.
-    fn poll(&mut self, frames: &mut [Option<DecodedFrame>], refstate: &mut dpb::RefState) {
-        while let Ok(done) = self.done.try_recv() {
-            self.take(done, frames, refstate);
-        }
-    }
-
-    /// Wait for every job that was sent and return the failed one with
-    /// the lowest slot, if any.
-    fn finish(mut self, frames: &mut [Option<DecodedFrame>], refstate: &mut dpb::RefState) -> R<Option<(usize, PErr)>> {
-        while self.outstanding > 0 {
-            match self.done.recv() {
-                Ok(done) => self.take(done, frames, refstate),
-                Err(_) => return Err(backend_failure("decoding threads stopped early")),
-            }
-        }
-        Ok(self.first_err.take())
-    }
-}
-
-fn decode_range_on<'a>(
-    ctx: &RangeCtx<'a, '_>,
-    range: std::ops::Range<usize>,
-    sps_map: &mut HashMap<u32, Sps>,
-    pps_map: &mut HashMap<u32, Pps>,
-    mut side: Option<Side<'a>>,
-) -> R<Vec<DecodedFrame>> {
-    let base = range.start;
-    let mut frames: Vec<Option<DecodedFrame>> = Vec::new();
-    frames.resize_with(range.len(), || None);
-    // Reference state of this request: empty at the start, reset by IDR.
-    let mut refstate = dpb::RefState::new(false);
-    // The parameter sets as a job gets them; None after they changed.
-    let mut shared_params: Option<Arc<(HashMap<u32, Sps>, HashMap<u32, Pps>)>> = None;
-
-    // The first access unit, in decoding order, that failed on this thread.
-    let mut failed: Option<(usize, PErr)> = None;
-    for au_index in range {
-        if let Some(side) = side.as_mut() {
-            side.poll(&mut frames, &mut refstate);
-            if side.first_err.is_some() {
-                // An earlier access unit failed on a helper; nothing after
-                // it is needed.
-                break;
-            }
-        }
-        let res = decode_access_unit(
-            ctx,
-            au_index,
-            base,
-            sps_map,
-            pps_map,
-            &mut refstate,
-            &mut frames,
-            &mut side,
-            &mut shared_params,
-        );
-        if let Err(e) = res {
-            failed = Some((au_index - base, e));
-            break;
-        }
-    }
-
-    // The error of the request is that of the access unit that fails
-    // first in decoding order, wherever it was decoded.
-    if let Some(side) = side {
-        if let Some((slot, e)) = side.finish(&mut frames, &mut refstate)? {
-            if failed.as_ref().map_or(true, |(s, _)| slot < *s) {
-                return Err(e);
-            }
-        }
-    }
-    if let Some((_, e)) = failed {
-        return Err(e);
-    }
-    let mut out = Vec::with_capacity(frames.len());
-    for frame in frames {
-        out.push(frame.ok_or_else(|| backend_failure("an access unit was not decoded"))?);
-    }
-    Ok(out)
-}
-
-/// One step of the access unit loop: decode the access unit here, or
-/// advance the reference state past it and hand its picture to a helper.
-fn decode_access_unit<'a>(
-    ctx: &RangeCtx<'a, '_>,
-    au_index: usize,
-    base: usize,
-    sps_map: &mut HashMap<u32, Sps>,
-    pps_map: &mut HashMap<u32, Pps>,
-    refstate: &mut dpb::RefState,
-    frames: &mut [Option<DecodedFrame>],
-    side: &mut Option<Side<'a>>,
-    shared_params: &mut Option<Arc<(HashMap<u32, Sps>, HashMap<u32, Pps>)>>,
-) -> R<()> {
-    let au = &ctx.access_units[au_index];
-    let slot = au_index - base;
-    ctx.check_boundary()?;
-    let (slice_nals, changed) = slices_of(au, au_index == 0, ctx.config, sps_map, pps_map)?;
-    if changed {
-        *shared_params = None;
-    }
-
-    let Some(side) = side.as_mut() else {
-        let picture = decode_picture(sps_map, pps_map, &slice_nals, ctx.caps, au_index as u32, au.pts, refstate)?;
-        frames[slot] = Some(picture.into_frame(refstate));
-        return Ok(());
-    };
-
-    if nal_ref_idc_of(slice_nals[0]) == 0 {
-        // Not used for reference: later access units need only what its
-        // first slice header leaves in the reference state.
-        let mut state = refstate.snapshot();
-        let before = refstate.snapshot();
-        if advance_past_non_ref(sps_map, pps_map, slice_nals[0], refstate).is_ok() {
-            refstate.reclaim();
-            refstate.lend_spares(&mut state);
-            let params = shared_params.get_or_insert_with(|| Arc::new((sps_map.clone(), pps_map.clone()))).clone();
-            return side.send(Job::Decode { slot, au_index: au_index as u32, pts: au.pts, slice_nals, params, state });
-        }
-        // The headers alone do not get past this access unit. Decode it
-        // here from the state it started with, as the serial loop does;
-        // that gives its error.
-        refstate.restore(before);
-    }
-
-    // The frame gets its planes from a stored picture on a helper.
-    let picture = decode_picture(sps_map, pps_map, &slice_nals, ctx.caps, au_index as u32, au.pts, refstate)?;
-    match picture {
-        Decoded { frame, crop, samples: SamplesOf::Stored(pic) } => {
-            frames[slot] = Some(frame);
-            side.send(Job::Copy { slot, late: LateCopy { pic, crop } })
-        }
-        loose => {
-            frames[slot] = Some(loose.into_frame(refstate));
-            Ok(())
-        }
-    }
-}
-
-/// A run of access units that starts at an IDR access unit, with the
-/// parameter sets known before its first access unit.
-struct Chunk {
-    range: std::ops::Range<usize>,
-    params: Arc<(HashMap<u32, Sps>, HashMap<u32, Pps>)>,
-}
-
-/// Split the request at its IDR access units (every slice NAL unit of
-/// the access unit is of type 5). An IDR picture empties the reference
-/// state and its picture order and frame_num derivations use nothing
-/// from earlier pictures (8.2.1, 8.2.5.1), so the only thing a chunk
-/// needs from the access units before it is the parameter sets they
-/// carried; those are collected here, in order.
-///
-/// Returns None when the request is to be decoded serially: one worker,
-/// fewer than two chunks, or an access unit that cannot be split or
-/// whose parameter sets do not parse. In that last case the serial loop
-/// meets the same problem at the same place and reports it, after
-/// whatever error comes before it.
-fn plan_chunks(
-    config: &Config,
-    access_units: &[AccessUnitIn],
-    sps_map: &HashMap<u32, Sps>,
-    pps_map: &HashMap<u32, Pps>,
-    workers: usize,
-) -> Option<Vec<Chunk>> {
-    if workers < 2 || access_units.len() < 2 {
-        return None;
-    }
-    let mut sps_map = sps_map.clone();
-    let mut pps_map = pps_map.clone();
-    let mut params = Arc::new((sps_map.clone(), pps_map.clone()));
-    let mut changed = false;
-    let mut chunks: Vec<Chunk> = Vec::new();
-    let mut chunk_start = 0usize;
-
-    for (au_index, au) in access_units.iter().enumerate() {
-        let nals = split_nals(&au.data, config.nal_length_size).ok()?;
-        let mut any_idr = false;
-        let mut any_non_idr = false;
-        for nal in &nals {
-            match nal_type_of(nal).ok()? {
-                5 => any_idr = true,
-                1 => any_non_idr = true,
-                _ => {}
-            }
-        }
-        if au_index > 0 && any_idr && !any_non_idr {
-            chunks.push(Chunk { range: chunk_start..au_index, params: params.clone() });
-            chunk_start = au_index;
-            if changed {
-                params = Arc::new((sps_map.clone(), pps_map.clone()));
-                changed = false;
-            }
-        }
-        for nal in &nals {
-            let nt = nal_type_of(nal).ok()?;
-            if nt == 7 || nt == 8 {
-                add_inband_params(nal, &mut sps_map, &mut pps_map).ok()?;
-                changed = true;
-            }
-        }
-    }
-    chunks.push(Chunk { range: chunk_start..access_units.len(), params });
-    if chunks.len() < 2 {
-        return None;
-    }
-    Some(chunks)
-}
-
-/// Decode the chunks on up to `workers` threads and join their frames in
-/// request order. The first error in request order is the error of the
-/// request, as in the serial loop: a chunk after a failed one is not
-/// needed, a chunk before it still runs to its end.
-fn decode_chunks(
-    config: &Config,
-    access_units: &[AccessUnitIn],
-    caps: &Capabilities,
-    chunks: &[Chunk],
-    start: Instant,
-    deadline_ms: Option<u64>,
-    workers: usize,
-) -> R<Vec<DecodedFrame>> {
-    let next = AtomicUsize::new(0);
-    let first_failed = AtomicUsize::new(usize::MAX);
-    let n_workers = workers.min(chunks.len());
-    // Threads that the chunks leave unused help inside each chunk.
-    let helpers = (workers / n_workers).saturating_sub(1);
-
-    let run = || -> Vec<(usize, R<Vec<DecodedFrame>>)> {
-        let mut done = Vec::new();
-        loop {
-            let i = next.fetch_add(1, Ordering::Relaxed);
-            if i >= chunks.len() || first_failed.load(Ordering::Relaxed) < i {
-                break;
-            }
-            let chunk = &chunks[i];
-            let mut sps_map = chunk.params.0.clone();
-            let mut pps_map = chunk.params.1.clone();
-            let res = decode_range(
-                config,
-                access_units,
-                chunk.range.clone(),
-                caps,
-                &mut sps_map,
-                &mut pps_map,
-                start,
-                deadline_ms,
-                (&first_failed, i),
-                helpers,
-            );
-            if res.is_err() {
-                first_failed.fetch_min(i, Ordering::Relaxed);
-            }
-            done.push((i, res));
-        }
-        done
-    };
-
-    let mut results: Vec<Option<R<Vec<DecodedFrame>>>> = Vec::new();
-    results.resize_with(chunks.len(), || None);
-    let mut spawn_failed = false;
-    std::thread::scope(|scope| {
-        let mut handles = Vec::new();
-        for _ in 1..n_workers {
-            // The same stack size as a main thread usually has, so that a
-            // worker can decode whatever the serial loop can.
-            match std::thread::Builder::new().stack_size(8 << 20).spawn_scoped(scope, &run) {
-                Ok(h) => handles.push(h),
-                Err(_) => spawn_failed = true,
-            }
-        }
-        // The calling thread works too; with no helper it decodes every chunk.
-        for (i, res) in run() {
-            results[i] = Some(res);
-        }
-        for h in handles {
-            match h.join() {
-                Ok(list) => {
-                    for (i, res) in list {
-                        results[i] = Some(res);
-                    }
-                }
-                Err(payload) => std::panic::resume_unwind(payload),
-            }
-        }
-    });
-    let _ = spawn_failed; // chunks a missing helper would have taken were decoded by the others
-
-    let mut frames = Vec::with_capacity(access_units.len());
-    for res in results {
-        match res {
-            Some(Ok(list)) => frames.extend(list),
-            Some(Err(e)) => return Err(e),
-            // Only chunks after a failed one are left undecoded, and the
-            // failed one has already returned above.
-            None => return Err(backend_failure("a part of the request was not decoded")),
-        }
-    }
-    Ok(frames)
+    Ok(slice_nals)
 }
 
 // ---------------------------------------------------------------------------
 // Picture decoding orchestration
 // ---------------------------------------------------------------------------
 
-/// Whether a slice belongs to a redundant coded picture. This is a second,
-/// often coarser version of a picture, for receivers that lost slices of the
-/// first one. All slices of the first one are here, so it has no use (§7.4.3).
-/// A header that cannot be read is left to the caller, which reports it.
-fn is_redundant(nal: &[u8], slice: &[u8], sps_map: &HashMap<u32, Sps>, pps_map: &HashMap<u32, Pps>) -> bool {
-    let read = || {
-        let mut br = BitReader::new(slice);
-        let (_first_mb, _slice_type) = (br.ue()?, br.ue()?);
-        let pps = pps_map.get(&br.ue()?).filter(|pps| pps.redundant_pic_cnt_present_flag);
-        let Some((pps, sps)) = pps.and_then(|pps| Some((pps, sps_map.get(&pps.sps_id)?))) else {
-            return Ok(false);
-        };
-        let header = parse_slice_header(&mut BitReader::new(slice), sps, pps, nal_type_of(nal)?, nal_ref_idc_of(nal))?;
-        R::Ok(header.redundant_pic_cnt > 0)
-    };
-    read().unwrap_or(false)
+/// A slice whose header has been read.
+struct Slice {
+    data: Vec<u8>,
+    /// Where its macroblocks begin, in bits.
+    position: usize,
+    header: SliceHeader,
+    /// The address behind its last macroblock.
+    end_mb: usize,
+    pps: Pps,
+    ref_lists: [Vec<Option<dpb::RefSlot>>; 2],
 }
 
-/// Decode the picture of one access unit and update the reference state.
-///
-/// The samples stay where they are. The caller copies the display area, looks
-/// at it, or does without it.
-fn decode_picture(
-    sps_map: &HashMap<u32, Sps>,
-    pps_map: &HashMap<u32, Pps>,
-    slice_nals: &[&[u8]],
-    caps: &Capabilities,
-    au_index: u32,
+/// A picture whose headers have been read. What is left are the macroblocks.
+struct Task {
+    source_index: u32,
     pts: i64,
-    refstate: &mut dpb::RefState,
-) -> R<Decoded> {
-    // Resolve the SPS/PPS of the first slice to size the picture.
-    let mut slices = vec![rbsp_of_nal(slice_nals[0])?];
-    let first_pps_id = {
-        let mut br = BitReader::new(&slices[0]);
-        let _fmb = br.ue()?;
-        let _st = br.ue()?;
-        br.ue()?
-    };
-    let first_pps = pps_map
-        .get(&first_pps_id)
-        .ok_or_else(|| invalid_bitstream("slice references a missing PPS"))?
-        .clone();
-    let picture_sps = sps_map
-        .get(&first_pps.sps_id)
-        .ok_or_else(|| invalid_bitstream("PPS references a missing SPS"))?
-        .clone();
+    sps: Sps,
+    poc: i32,
+    slices: Vec<Slice>,
+    /// None if no picture can refer to this one.
+    publisher: Option<dpb::Publisher>,
+    pool: Arc<dpb::Pool>,
+    /// When the request began, and how long it may take.
+    deadline: (Instant, Option<u64>),
+}
 
-    let reqs = requirements_of(&picture_sps);
-    check_capabilities(&reqs, caps)?;
-
-    if first_pps.num_slice_groups_minus1 > 0 {
-        return Err(backend_failure("FMO (num_slice_groups_minus1 > 0) is not supported"));
-    }
-
-    // Buffers of reference pictures that the previous picture's marking
-    // released are free now: no reference list is alive between pictures.
-    refstate.reclaim();
-    let pic = Picture::new(&picture_sps, refstate);
-    let scale = transform::LevelScale::new(&resolve_scaling_lists(&picture_sps, &first_pps));
-
-    let mut dec = Decoder {
-        sps_map: sps_map.clone(),
-        pps_map: pps_map.clone(),
-        pic,
-        sps: picture_sps.clone(),
-        pps: first_pps.clone(),
-        scale,
-        slice_qp: 0,
-        deblock_idc: 0,
-        alpha_c0_offset: 0,
-        beta_offset: 0,
-        slice_id: 0,
-        prev_mb_qp_delta_nonzero: false,
-        slice_kind: SliceKind::I,
-        ref_lists: [Vec::new(), Vec::new()],
-        num_ref_idx_active: [0, 0],
-        direct_spatial: false,
-        weight_mode: 0,
-        pwt: None,
-        cabac_init_idc: 0,
-        cur_poc: 0,
-        slice_deblock: Vec::with_capacity(slice_nals.len()),
-        xy_cache: std::cell::Cell::new((usize::MAX, 0, 0)),
-    };
-
-    let pic_size_in_mbs = (dec.pic.width_mbs * dec.pic.height_mbs) as usize;
-
-    // Precompute each slice's first_mb for end-of-slice bounding.
-    let mut nals = vec![slice_nals[0]];
-    let mut first_mbs: Vec<u32> = vec![BitReader::new(&slices[0]).ue()?];
-    for nal in &slice_nals[1..] {
-        let slice = rbsp_of_nal(nal)?;
-        if is_redundant(nal, &slice, sps_map, pps_map) {
-            continue;
-        }
-        first_mbs.push(BitReader::new(&slice).ue()?);
-        slices.push(slice);
-        nals.push(nal);
-    }
-
-    let mut first_slice = true;
-    let mut first_sh: Option<SliceHeader> = None;
-    let mut pic_start: Option<dpb::PicStart> = None;
-
-    for (idx, nal) in nals.iter().enumerate() {
-        let nal_type = nal_type_of(nal)?;
-        let nal_ref_idc = nal_ref_idc_of(nal);
-        let mut br = BitReader::new(&slices[idx]);
-
-        // Resolve this slice's PPS/SPS.
-        // We need pps_id first; parse_slice_header needs sps+pps already,
-        // so peek pps_id the same way as above.
-        let pps_id = {
-            let mut probe = BitReader::new(&slices[idx]);
-            let _fmb = probe.ue()?;
-            let _st = probe.ue()?;
-            probe.ue()?
+impl Task {
+    /// Decodes the macroblocks. Waits for the parts of other pictures to which
+    /// they refer, if those are still being decoded.
+    ///
+    /// The samples stay where they are. The caller copies the display area,
+    /// looks at it, or does without it.
+    fn run(self) -> R<Decoded> {
+        let Task { source_index, pts, sps, poc, slices, publisher, pool, deadline } = self;
+        // Its headers may have been read long before.
+        check_deadline(deadline.0, deadline.1)?;
+        let Some(Slice { pps, header: SliceHeader { is_idr, .. }, .. }) = slices.first() else {
+            return Err(backend_failure("picture without a slice header"));
         };
-        let pps = pps_map
-            .get(&pps_id)
-            .ok_or_else(|| invalid_bitstream("slice references a missing PPS"))?
-            .clone();
-        if pps.num_slice_groups_minus1 > 0 {
-            return Err(backend_failure("FMO (num_slice_groups_minus1 > 0) is not supported"));
-        }
-        let sps = sps_map
-            .get(&pps.sps_id)
-            .ok_or_else(|| invalid_bitstream("PPS references a missing SPS"))?
-            .clone();
-
-        if first_slice {
-            if sps.id != picture_sps.id {
-                let reqs2 = requirements_of(&sps);
-                check_capabilities(&reqs2, caps)?;
-            }
-        } else if sps.id != dec.sps.id {
-            return Err(invalid_bitstream("SPS change within a picture is not supported"));
-        }
-
-        let sh = parse_slice_header(&mut br, &sps, &pps, nal_type, nal_ref_idc)?;
-
-        if sh.is_idr && sh.kind != SliceKind::I {
-            return Err(invalid_bitstream("non-I slice_type found in IDR access unit"));
-        }
-        if first_slice && (sh.first_mb_in_slice != 0 || sh.redundant_pic_cnt != 0) {
-            return Err(invalid_bitstream("first slice of a picture must start at MB 0"));
-        }
-
-        // Picture-level derivations happen once, from the first slice; the
-        // other slices of the picture must agree with it (7.4.1.2.4).
-        match (&first_sh, &pic_start) {
-            (Some(f), Some(_)) => {
-                if sh.frame_num != f.frame_num
-                    || (sh.nal_ref_idc == 0) != (f.nal_ref_idc == 0)
-                    || sh.idr_pic_id != f.idr_pic_id
-                    || sh.pic_order_cnt_lsb != f.pic_order_cnt_lsb
-                    || sh.delta_pic_order_cnt_bottom != f.delta_pic_order_cnt_bottom
-                    || sh.delta_pic_order_cnt != f.delta_pic_order_cnt
-                {
-                    return Err(invalid_bitstream("slices of one access unit belong to different pictures"));
-                }
-            }
-            _ => {
-                let start = refstate.begin_picture(&sps, &sh)?;
-                dec.cur_poc = start.poc();
-                pic_start = Some(start);
-            }
-        }
-
-        dec.sps = sps;
-        dec.pps = pps.clone();
-        dec.scale = transform::LevelScale::new(&resolve_scaling_lists(&dec.sps, &dec.pps));
-        dec.slice_qp = clamp_i32(26 + dec.pps.pic_init_qp_minus26 + sh.slice_qp_delta, 0, 51);
-        dec.deblock_idc = sh.disable_deblocking_filter_idc;
-        dec.alpha_c0_offset = sh.slice_alpha_c0_offset_div2 * 2;
-        dec.beta_offset = sh.slice_beta_offset_div2 * 2;
-        dec.slice_id = idx as u32;
-        dec.prev_mb_qp_delta_nonzero = false;
-        dec.slice_kind = sh.kind;
-        dec.num_ref_idx_active = sh.num_ref_idx_active;
-        dec.direct_spatial = sh.direct_spatial_mv_pred;
-        dec.weight_mode = match sh.kind {
-            SliceKind::P if dec.pps.weighted_pred_flag => 1,
-            SliceKind::B if dec.pps.weighted_bipred_idc == 1 => 1,
-            SliceKind::B if dec.pps.weighted_bipred_idc == 2 => 2,
-            _ => 0,
+        let (random_access, pps) = (*is_idr, pps.clone());
+        let pic = Picture::new(&pool);
+        let width_mbs = pic.width_mbs as usize;
+        let mut dec = Decoder {
+            deblock_above: deblock::Above::new(width_mbs),
+            row_end: width_mbs,
+            pic,
+            publisher,
+            scale: transform::LevelScale::new(&resolve_scaling_lists(&sps, &pps)),
+            sps,
+            pps,
+            slice_qp: 0,
+            slice_id: 0,
+            prev_mb_qp_delta_nonzero: false,
+            slice_kind: SliceKind::I,
+            ref_lists: [Vec::new(), Vec::new()],
+            num_ref_idx_active: [0, 0],
+            direct_spatial: false,
+            weight_mode: 0,
+            pwt: None,
+            cabac_init_idc: 0,
+            cur_poc: poc,
+            slice_deblock: Vec::with_capacity(slices.len()),
+            xy_cache: std::cell::Cell::new((usize::MAX, 0, 0)),
         };
-        dec.pwt = sh.pwt.clone();
-        dec.cabac_init_idc = sh.cabac_init_idc;
-        dec.ref_lists = refstate.build_ref_lists(&dec.sps, &sh, dec.cur_poc)?;
-        dec.slice_deblock.push(SliceDeblock {
-            idc: sh.disable_deblocking_filter_idc,
-            alpha_c0_offset: sh.slice_alpha_c0_offset_div2 * 2,
-            beta_offset: sh.slice_beta_offset_div2 * 2,
-        });
 
-        let end_mb = if idx + 1 < first_mbs.len() {
-            first_mbs[idx + 1] as usize
-        } else {
-            pic_size_in_mbs
-        };
-        let start_mb = sh.first_mb_in_slice as usize;
-        if start_mb >= end_mb || end_mb > pic_size_in_mbs {
-            return Err(invalid_bitstream("slice macroblock range out of bounds"));
+        for (idx, slice) in slices.into_iter().enumerate() {
+            let Slice { data, position, header: sh, end_mb, pps, ref_lists } = slice;
+            if idx > 0 {
+                dec.scale = transform::LevelScale::new(&resolve_scaling_lists(&dec.sps, &pps));
+            }
+            dec.pps = pps;
+            dec.slice_qp = clamp_i32(26 + dec.pps.pic_init_qp_minus26 + sh.slice_qp_delta, 0, 51);
+            dec.slice_id = idx as u32;
+            dec.prev_mb_qp_delta_nonzero = false;
+            dec.slice_kind = sh.kind;
+            dec.num_ref_idx_active = sh.num_ref_idx_active;
+            dec.direct_spatial = sh.direct_spatial_mv_pred;
+            dec.weight_mode = match sh.kind {
+                SliceKind::P if dec.pps.weighted_pred_flag => 1,
+                SliceKind::B if dec.pps.weighted_bipred_idc == 1 => 1,
+                SliceKind::B if dec.pps.weighted_bipred_idc == 2 => 2,
+                _ => 0,
+            };
+            dec.pwt = sh.pwt;
+            dec.cabac_init_idc = sh.cabac_init_idc;
+            dec.ref_lists = ref_lists;
+            dec.slice_deblock.push(SliceDeblock {
+                chroma_offsets: [dec.pps.chroma_qp_index_offset, dec.pps.second_chroma_qp_index_offset],
+                idc: sh.disable_deblocking_filter_idc,
+                alpha_c0_offset: sh.slice_alpha_c0_offset_div2 * 2,
+                beta_offset: sh.slice_beta_offset_div2 * 2,
+            });
+            let mut br = BitReader { data: &data, pos: position };
+            decode_slice(&mut dec, &mut br, sh.first_mb_in_slice as usize, end_mb)?;
         }
 
-        decode_slice(&mut dec, &mut br, start_mb, end_mb)?;
-
-        if first_slice {
-            first_sh = Some(sh);
-        }
-        first_slice = false;
-    }
-
-    for mb in &dec.pic.mbs {
-        if !mb.present {
+        let height_mbs = dec.pic.height_mbs as usize;
+        if dec.row_end != (height_mbs + 1) * width_mbs {
             return Err(invalid_bitstream("picture has undecoded macroblocks"));
         }
+        deblock::deblock_row(&mut dec, height_mbs - 1)?;
+
+        let Decoder { sps, pic, publisher, .. } = dec;
+        let (width, height) = sps.display_size();
+        let crop = CropRect::of(&sps, pic.luma_w, width, height);
+        let samples = match publisher {
+            Some(publisher) => publisher.finish(pic),
+            None => dpb::Samples::Own(pic),
+        };
+        let color = ColorInfo {
+            colour_primaries: sps.colour_primaries,
+            transfer_characteristics: sps.transfer_characteristics,
+            matrix_coefficients: sps.matrix_coefficients,
+            full_range: sps.full_range,
+        };
+        let planes = [(); 3].map(|_| Plane { data: Vec::new(), stride: 0 });
+        let frame = DecodedFrame { source_index, pts, random_access, width, height, planes, color };
+        Ok(Decoded { frame, crop, samples })
     }
-
-    deblock::deblock_picture(&mut dec)?;
-
-    let (disp_w, disp_h) = dec.sps.display_size();
-    let first_sh = first_sh.ok_or_else(|| backend_failure("picture without a slice header"))?;
-    let pic_start = pic_start.ok_or_else(|| backend_failure("picture without picture order state"))?;
-    let crop = CropRect::of(&dec.sps, dec.pic.luma_w, disp_w, disp_h);
-    let pic = std::mem::replace(
-        &mut dec.pic,
-        Picture { width_mbs: 0, height_mbs: 0, luma_w: 0, luma_h: 0, luma: Vec::new(), cb: Vec::new(), cr: Vec::new(), mbs: Vec::new() },
-    );
-
-    // Store the deblocked picture as a reference when it is one, then
-    // apply reference picture marking (8.2.5). A stored picture does not
-    // change any more, and keeps its planes until nothing refers to it.
-    let samples = if first_sh.nal_ref_idc != 0 {
-        SamplesOf::Stored(Arc::new(dpb::RefPic {
-            id: au_index as i32,
-            poc: dpb::RefState::stored_poc(&pic_start, &first_sh),
-            luma_w: pic.luma_w,
-            luma_h: pic.luma_h,
-            luma: pic.luma,
-            cb: pic.cb,
-            cr: pic.cr,
-            mbs: pic.mbs,
-        }))
-    } else {
-        refstate.give_mbs(pic.mbs);
-        SamplesOf::Loose([pic.luma, pic.cb, pic.cr])
-    };
-    let frame = DecodedFrame {
-        source_index: au_index,
-        pts,
-        random_access: first_sh.is_idr,
-        width: disp_w,
-        height: disp_h,
-        planes: no_planes(),
-        color: ColorInfo {
-            colour_primaries: dec.sps.colour_primaries,
-            transfer_characteristics: dec.sps.transfer_characteristics,
-            matrix_coefficients: dec.sps.matrix_coefficients,
-            full_range: dec.sps.full_range,
-        },
-    };
-    let stored = match &samples {
-        SamplesOf::Stored(pic) => Some(pic.clone()),
-        SamplesOf::Loose(_) => None,
-    };
-    refstate.end_picture(&dec.sps, &first_sh, &pic_start, stored)?;
-
-    Ok(Decoded { frame, crop, samples })
 }
 
 /// A decoded picture whose samples lie where the decoder has written them.
@@ -2737,71 +2241,16 @@ struct Decoded {
     frame: DecodedFrame,
     /// The display area.
     crop: CropRect,
-    samples: SamplesOf,
-}
-
-enum SamplesOf {
-    /// A stored reference picture.
-    Stored(Arc<dpb::RefPic>),
-    /// The planes of any other picture.
-    Loose([Vec<u8>; 3]),
-}
-
-fn no_planes() -> [Plane; 3] {
-    [(); 3].map(|_| Plane { data: Vec::new(), stride: 0 })
+    samples: dpb::Samples,
 }
 
 impl Decoded {
-    fn planes(&self) -> [&[u8]; 3] {
-        match &self.samples {
-            SamplesOf::Stored(pic) => [&pic.luma, &pic.cb, &pic.cr],
-            SamplesOf::Loose([luma, cb, cr]) => [luma, cb, cr],
-        }
-    }
-
     /// The frame with a copy of the display area.
-    fn into_frame(self, refstate: &mut dpb::RefState) -> DecodedFrame {
-        let [luma, cb, cr] = self.planes();
+    fn into_frame(self) -> R<DecodedFrame> {
+        let [luma, cb, cr] = self.samples.planes()?;
         let planes = self.crop.copy_planes(luma, cb, cr);
-        DecodedFrame { planes, ..self.release(refstate) }
+        Ok(DecodedFrame { planes, ..self.frame })
     }
-
-    /// Hands the planes back if no other picture can refer to this one. Returns
-    /// the frame without planes.
-    fn release(self, refstate: &mut dpb::RefState) -> DecodedFrame {
-        if let SamplesOf::Loose(planes) = self.samples {
-            refstate.give_planes(planes);
-        }
-        self.frame
-    }
-}
-
-/// The display area of a stored reference picture, still to be copied
-/// into the planes of its frame.
-struct LateCopy {
-    pic: Arc<dpb::RefPic>,
-    crop: CropRect,
-}
-
-/// What a picture that is not used for reference leaves in the reference
-/// state: frame_num and picture order count bookkeeping, all of it from
-/// the first slice header (8.2.1, 8.2.5.1). The calls and their order are
-/// those of `decode_picture`, without the slice data.
-fn advance_past_non_ref(
-    sps_map: &HashMap<u32, Sps>,
-    pps_map: &HashMap<u32, Pps>,
-    first_slice_nal: &[u8],
-    refstate: &mut dpb::RefState,
-) -> R<()> {
-    let nal_type = nal_type_of(first_slice_nal)?;
-    let data = rbsp_of_nal(first_slice_nal)?;
-    let pps_id = peek_pps_id(first_slice_nal)?;
-    let pps = pps_map.get(&pps_id).ok_or_else(|| invalid_bitstream("slice references a missing PPS"))?;
-    let sps = sps_map.get(&pps.sps_id).ok_or_else(|| invalid_bitstream("PPS references a missing SPS"))?;
-    let mut br = BitReader::new(&data);
-    let sh = parse_slice_header(&mut br, sps, pps, nal_type, nal_ref_idc_of(first_slice_nal))?;
-    let start = refstate.begin_picture(sps, &sh)?;
-    refstate.end_picture(sps, &sh, &start, None)
 }
 
 /// Store the samples of an I_PCM macroblock: luma, Cb and Cr, row by row.
@@ -2883,6 +2332,24 @@ fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
     }
 }
 
+/// Has to follow each macroblock. Behind the last one of a row, the filter goes
+/// on to the row above, which nothing uses any more as it was before.
+fn end_mb(dec: &mut Decoder, mb_addr: usize) -> R<()> {
+    if mb_addr + 1 < dec.row_end {
+        return Ok(());
+    }
+    let width = dec.pic.width_mbs as usize;
+    let row = dec.row_end / width - 1;
+    dec.row_end += width;
+    if row > 0 {
+        deblock::deblock_row(dec, row - 1)?;
+        if let Some(publisher) = &mut dec.publisher {
+            publisher.publish(&dec.pic, 16 * row - 3);
+        }
+    }
+    Ok(())
+}
+
 const SLICE_END: &str = "a slice does not end where the next one begins";
 
 /// Decode entropy + reconstruct for macroblocks [start_mb, end_mb) of the
@@ -2910,6 +2377,7 @@ fn decode_slice(dec: &mut Decoder, br: &mut BitReader, start_mb: usize, end_mb: 
                 cabac::decode_mb_cabac(dec, &mut engine, mb_addr, &mut coeffs)?;
                 pred::reconstruct_mb(dec, mb_addr, &mut coeffs)?;
             }
+            self::end_mb(dec, mb_addr)?;
             // end_of_slice_flag follows every macroblock, skipped or not.
             if engine.decode_terminate() != (mb_addr + 1 == end_mb) {
                 return Err(invalid_bitstream(SLICE_END));
@@ -2928,6 +2396,7 @@ fn decode_slice(dec: &mut Decoder, br: &mut BitReader, start_mb: usize, end_mb: 
             for _ in 0..run {
                 begin(dec, mb_addr)?;
                 decode_skip_mb(dec, mb_addr)?;
+                self::end_mb(dec, mb_addr)?;
                 mb_addr += 1;
             }
             if mb_addr == end_mb {
@@ -2940,6 +2409,7 @@ fn decode_slice(dec: &mut Decoder, br: &mut BitReader, start_mb: usize, end_mb: 
         begin(dec, mb_addr)?;
         cavlc::decode_mb_cavlc(dec, br, mb_addr, &mut coeffs)?;
         pred::reconstruct_mb(dec, mb_addr, &mut coeffs)?;
+        self::end_mb(dec, mb_addr)?;
         mb_addr += 1;
     }
     if more_rbsp_data(br) {
@@ -3066,6 +2536,11 @@ mod tests {
 
     /// Baseline profile, one macroblock (16x16), picture order count type 2.
     fn tiny_sps() -> Vec<u8> {
+        narrow_sps(1)
+    }
+
+    /// The same with several macroblocks one above the other.
+    fn narrow_sps(height_mbs: u32) -> Vec<u8> {
         let mut b = Bits::new();
         b.put(66, 8); // profile_idc
         b.put(0b1100_0000, 8); // constraint_set0_flag, constraint_set1_flag
@@ -3076,7 +2551,7 @@ mod tests {
         b.ue(1); // max_num_ref_frames
         b.put(0, 1); // gaps_in_frame_num_value_allowed_flag
         b.ue(0); // pic_width_in_mbs_minus1
-        b.ue(0); // pic_height_in_map_units_minus1
+        b.ue(height_mbs - 1); // pic_height_in_map_units_minus1
         b.put(1, 1); // frame_mbs_only_flag
         b.put(1, 1); // direct_8x8_inference_flag
         b.put(0, 1); // frame_cropping_flag
@@ -3186,9 +2661,9 @@ mod tests {
     }
 
     /// The last frame alone, in the same form.
-    fn last_answer(config: &Config, aus: &[&AccessUnitIn]) -> Answer {
+    fn last_answer(config: &Config, aus: &[&AccessUnitIn], workers: usize) -> Answer {
         let copies = aus.iter().map(|au| Ok(AccessUnitIn { data: au.data.clone(), ..**au }));
-        match decode_last("h264", config, copies, 90000, None) {
+        match decode_last_with_workers("h264", config, copies, 90000, None, workers) {
             Ok((_, f)) => {
                 let planes = f.planes.iter().map(|p| (p.data.clone(), p.stride)).collect();
                 Ok(vec![(f.source_index, f.pts, f.random_access, f.width, f.height, planes)])
@@ -3323,24 +2798,6 @@ mod tests {
         assert_eq!(alone.as_ref().unwrap()[0].5[0].0[0], pcm_sample(3, 0));
         assert_eq!(answer(&config, &[access_unit(&[slice(3, 0), slice(4, 1), slice(5, 2)], 0)], 1), alone);
         assert!(answer(&config, &[access_unit(&[slice(4, 1)], 0)], 1).is_err());
-    }
-
-    #[test]
-    fn request_with_several_idr_pictures_is_split_at_each_of_them() {
-        let (config, aus) = tiny_request(9);
-        let mut sps_map = HashMap::new();
-        let mut pps_map = HashMap::new();
-        for s in &config.sps {
-            add_inband_params(s, &mut sps_map, &mut pps_map).ok().unwrap();
-        }
-        for p in &config.pps {
-            add_inband_params(p, &mut sps_map, &mut pps_map).ok().unwrap();
-        }
-        assert!(plan_chunks(&config, &aus, &sps_map, &pps_map, 1).is_none());
-        assert!(plan_chunks(&config, &aus[..1], &sps_map, &pps_map, 4).is_none());
-        let chunks = plan_chunks(&config, &aus, &sps_map, &pps_map, 4).unwrap();
-        let ranges: Vec<_> = chunks.iter().map(|c| c.range.clone()).collect();
-        assert_eq!(ranges, (0..9).map(|i| i..i + 1).collect::<Vec<_>>());
     }
 
     #[test]
@@ -3513,6 +2970,150 @@ mod tests {
     }
 
     #[test]
+    fn a_picture_that_is_not_needed_leaves_no_trace() {
+        let (config, aus) = tiny_request(1);
+        let mut b = Bits::new();
+        [0, 5, 0].into_iter().for_each(|v| b.ue(v)); // first_mb_in_slice, slice_type: P, pic_parameter_set_id
+        b.put(1, 4); // frame_num
+        b.put(0, 2); // no override, no modification
+        b.ue(0); // slice_qp_delta
+        b.ue(1); // mb_skip_run
+        b.trailing();
+        let skipped = access_unit(&[nal(0x01, &b.bytes)], 100);
+        let mut sequence = LumaSequence::new("h264", &config, 90000, None).ok().expect("a sequence");
+        for is_needed in [false, true] {
+            assert!(sequence.next(&aus[0], |_| ()).is_ok());
+            assert_eq!(sequence.0.refstate.numbers(), (0, 0));
+            let picture = sequence.prepare(&skipped, is_needed, false);
+            assert!(picture.and_then(|picture| picture.look(|luma| luma.data[0])).is_ok_and(|v| v == pcm_sample(0, 0)));
+            assert_eq!(sequence.0.refstate.numbers(), if is_needed { (1, 0) } else { (0, 0) });
+        }
+    }
+
+    #[test]
+    fn no_picture_begins_behind_the_deadline() {
+        let (config, aus) = tiny_request(2);
+        let mut sequence = LumaSequence::new("h264", &config, 90000, Some(400)).ok().expect("a sequence");
+        assert!(sequence.next(&aus[0], |_| ()).is_ok());
+        let picture = sequence.prepare(&aus[1], true, false).ok().expect("in time");
+        std::thread::sleep(std::time::Duration::from_millis(450));
+        let error = picture.look(|_| ()).expect_err("the headers were read in time, but not the picture");
+        assert_eq!((error.category.as_str(), error.code.as_str()), ("aborted", "timeout"));
+    }
+
+    /// Two macroblocks one above the other, each a slice with its own picture
+    /// parameter set. The filter treats each like a picture that uses the
+    /// parameter set of that slice alone (§8.7.2.2).
+    #[test]
+    fn each_slice_is_filtered_with_the_chroma_offset_of_its_own_parameter_set() {
+        let pps = |id: u32, offset: u32| {
+            let mut b = Bits::new();
+            [id, 0].into_iter().for_each(|v| b.ue(v)); // pic_parameter_set_id, seq_parameter_set_id
+            b.put(0, 2); // CAVLC, bottom_field_pic_order_in_frame_present_flag
+            (0..3).for_each(|_| b.ue(0)); // num_slice_groups_minus1, default numbers of references
+            b.put(0, 3); // weighted prediction
+            [0, 0, offset].into_iter().for_each(|v| b.ue(v)); // initial QPs, chroma_qp_index_offset
+            b.put(0b100, 3); // deblocking control, constrained_intra_pred, redundant_pic_cnt
+            b.trailing();
+            nal(0x68, &b.bytes)
+        };
+        // Offsets of 0 and of 12: with the largest offsets of the filter, only
+        // the second one changes the chroma samples of an I_PCM macroblock.
+        let config = Config { sps: vec![narrow_sps(2)], pps: vec![pps(0, 0), pps(1, 23)], nal_length_size: 4 };
+        let slice = |mb: u32, pps: u32| {
+            let mut b = Bits::new();
+            [mb, 7, pps].into_iter().for_each(|v| b.ue(v)); // first_mb_in_slice, slice_type: I, pic_parameter_set_id
+            b.put(0, 4); // frame_num
+            b.ue(0); // idr_pic_id
+            b.put(0, 2); // no_output_of_prior_pics_flag, long_term_reference_flag
+            // slice_qp_delta, no filtering across the edges of the slice, both offsets 6
+            [0, 2, 11, 11].into_iter().for_each(|v| b.ue(v));
+            b.ue(25); // mb_type: I_PCM
+            b.align();
+            (0..384u32).for_each(|i| b.put(100 + (i / 4 + i / 32) % 2 * 2, 8));
+            b.trailing();
+            nal(0x65, &b.bytes)
+        };
+        let chroma = |upper: u32, lower: u32| {
+            let frames = answer(&config, &[access_unit(&[slice(0, upper), slice(1, lower)], 0)], 1);
+            frames.ok().map(|frames| [1, 2].map(|c| frames[0].5[c].0.clone())).expect("the hand-built stream decodes")
+        };
+        let same = [chroma(0, 0), chroma(1, 1)];
+        for (upper, lower) in [(0, 1), (1, 0)] {
+            let mixed = chroma(upper as u32, lower as u32);
+            for (c, plane) in mixed.iter().enumerate() {
+                assert_ne!(same[0][c][..64], same[1][c][..64]);
+                assert_ne!(same[0][c][64..], same[1][c][64..]);
+                assert!(plane[..64] == same[upper][c][..64], "the upper slice of {upper} {lower}");
+                assert!(plane[64..] == same[lower][c][64..], "the lower slice of {upper} {lower}");
+            }
+        }
+    }
+
+    /// Pictures of 16 x 288 samples, each displaced against the one in front of
+    /// it by another number of rows. A picture therefore needs rows of the other
+    /// one that are far below its own, or far above them.
+    #[test]
+    fn a_picture_waits_for_the_rows_that_it_needs_of_another_one() {
+        const MBS: usize = 18;
+        let displacements = [0i32, 3, -5, 60, -70, 130, -200, 287, -287, 1000, 16, -16, 90, 1];
+        let config = Config { sps: vec![narrow_sps(MBS as u32)], pps: vec![tiny_pps()], nal_length_size: 4 };
+        let mut b = Bits::new();
+        [0, 7, 0].into_iter().for_each(|v| b.ue(v)); // first_mb_in_slice, slice_type: I, pic_parameter_set_id
+        b.put(0, 4); // frame_num
+        b.ue(0); // idr_pic_id
+        b.put(0, 2); // no_output_of_prior_pics_flag, long_term_reference_flag
+        b.ue(0); // slice_qp_delta
+        for mb in 0..MBS {
+            b.ue(25); // mb_type: I_PCM
+            b.align();
+            (0..384).for_each(|i| b.put(pcm_sample(mb, i) as u32, 8));
+        }
+        b.trailing();
+        let mut aus = vec![access_unit(&[nal(0x65, &b.bytes)], 0)];
+        for (i, &rows) in displacements.iter().enumerate() {
+            let mut b = Bits::new();
+            [0, 5, 0].into_iter().for_each(|v| b.ue(v)); // first_mb_in_slice, slice_type: P, pic_parameter_set_id
+            b.put((i as u32 + 1) % 16, 4); // frame_num
+            b.put(0, 3); // no override, no modification, sliding window
+            b.ue(0); // slice_qp_delta
+            for mb in 0..MBS {
+                b.ue(0); // mb_skip_run
+                b.ue(0); // mb_type: P_L0_16x16
+                b.ue(0); // mvd_l0, horizontal
+                // The vector of the first macroblock goes on through the others.
+                let mvd = if mb == 0 { 4 * rows } else { 0 };
+                b.ue(if mvd > 0 { 2 * mvd as u32 - 1 } else { 2 * mvd.unsigned_abs() }); // mvd_l0, vertical
+                b.ue(0); // coded_block_pattern: 0
+            }
+            b.trailing();
+            aus.push(access_unit(&[nal(0x61, &b.bytes)], 100 * (i as i64 + 1)));
+        }
+
+        // The whole-sample displacement of luma is one of half samples in chroma.
+        // The luma samples alone show whether the right rows were there.
+        let mut expected: Vec<u8> =
+            (0..MBS).flat_map(|mb| (0..256).map(move |i| pcm_sample(mb, i))).collect();
+        let serial = answer(&config, &aus, 1);
+        let frames = serial.as_ref().ok().expect("the hand-built stream decodes");
+        for (i, frame) in frames.iter().enumerate() {
+            if i > 0 {
+                let row = |y: i32| (y + displacements[i - 1]).clamp(0, 16 * MBS as i32 - 1) as usize * 16;
+                expected = (0..16 * MBS as i32).flat_map(|y| expected[row(y)..][..16].to_vec()).collect();
+            }
+            assert!(frame.5[0].0 == expected, "picture {i}");
+        }
+        let units: Vec<&AccessUnitIn> = aus.iter().collect();
+        for _ in 0..20 {
+            for workers in [2, 3, 4, 16] {
+                assert!(answer(&config, &aus, workers) == serial, "{workers} threads");
+                let last = last_answer(&config, &units, workers).map(|frames| frames[0].5.clone());
+                assert!(last.ok().as_ref() == frames.last().map(|frame| &frame.5), "{workers} threads");
+            }
+        }
+    }
+
+    #[test]
     fn the_last_frame_alone_is_that_of_the_whole_response() {
         for idr_every in [1000usize, 11] {
             let (config, aus) = mixed_request(41, idr_every);
@@ -3529,7 +3130,10 @@ mod tests {
                     let units: Vec<&AccessUnitIn> = request.iter().map(|&i| &aus[i]).collect();
                     let mut expected = whole[last].clone();
                     expected.0 = request.len() as u32 - 1;
-                    assert!(last_answer(&config, &units) == Ok(vec![expected]), "{request:?}");
+                    for workers in [1, 3] {
+                        let answer = last_answer(&config, &units, workers);
+                        assert!(answer == Ok(vec![expected.clone()]), "{request:?} with {workers} threads");
+                    }
                 }
             }
         }
@@ -3579,7 +3183,9 @@ mod tests {
             let all = answer(&config, &aus[start..end], 1);
             let expected = all.map(|frames| frames.into_iter().last().into_iter().collect());
             let units: Vec<&AccessUnitIn> = aus[start..end].iter().collect();
-            assert!(last_answer(&config, &units) == expected, "{start}..{end}");
+            for workers in [1, 3] {
+                assert!(last_answer(&config, &units, workers) == expected, "{start}..{end} with {workers} threads");
+            }
         }
 
         // The fields of the request, and an access unit that cannot be read.

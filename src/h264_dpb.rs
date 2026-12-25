@@ -7,17 +7,47 @@
 // picture resets it, and nothing is ever synthesised: a picture that a
 // slice names but the state does not hold is an invalid bitstream.
 
-use std::sync::Arc;
+use std::ops::Range;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-use crate::h264::{MbInfo, Mmco, RefListMod, SliceHeader, SliceKind, Sps};
+use crate::h264::mc::Plane;
+use crate::h264::{MbInfo, Mmco, Picture, RefListMod, SliceHeader, SliceKind, Sps};
 use crate::{corrupt, io_err, PErr, R};
 
 fn bad(msg: &str) -> PErr {
     corrupt("invalid_bitstream", msg)
 }
 
-/// A decoded (deblocked) picture held as a reference. Planes cover the
-/// whole coded (macroblock-aligned) picture.
+/// The samples of some rows of a picture, and the macroblocks that begin there.
+/// Later B slices read their motion for direct prediction (8.4.1.2).
+#[derive(Default)]
+pub struct Part {
+    pub luma: Vec<u8>,
+    pub cb: Vec<u8>,
+    pub cr: Vec<u8>,
+    pub mbs: Vec<MbInfo>,
+}
+
+/// So many rows of luma samples a part has behind those that begin in it. Inter
+/// prediction reads blocks of up to 21 rows of luma samples, or 9 of chroma
+/// samples. Therefore a block is complete in the part in which it begins.
+const BEHIND: usize = 20;
+
+/// How a reference picture is divided into parts: one begins every 2^n rows of
+/// luma samples.
+#[derive(Clone, Copy)]
+pub struct Division(u32);
+
+/// One part, for pictures that are decoded one after the other. It takes over
+/// the memory of the picture.
+pub const WHOLE: Division = Division(31);
+/// Parts that later pictures can use while the rest is being decoded. They are
+/// copies.
+pub const PARTS: Division = Division(6);
+
+/// A picture that later ones refer to. It covers the whole coded (macroblock
+/// aligned) picture, after the deblocking filter. Its parts are there as soon as
+/// they are decoded, and do not change any more.
 pub struct RefPic {
     /// Unique within one decode request.
     pub id: i32,
@@ -25,15 +55,171 @@ pub struct RefPic {
     pub poc: i32,
     pub luma_w: usize,
     pub luma_h: usize,
-    pub luma: Vec<u8>,
-    pub cb: Vec<u8>,
-    pub cr: Vec<u8>,
-    /// Per-macroblock data of the picture as decoded; later B slices read
-    /// its motion for direct prediction (8.4.1.2).
-    pub mbs: Vec<MbInfo>,
+    division: Division,
+    /// None if the decoding ended with an error in front of this part.
+    parts: Vec<OnceLock<Option<Part>>>,
+    pool: Arc<Pool>,
 }
 
-/// One entry of a reference picture list.
+impl RefPic {
+    /// The picture, and the only one who can give it its parts.
+    pub fn new(id: i32, poc: i32, division: Division, pool: &Arc<Pool>) -> (Arc<RefPic>, Publisher) {
+        let (luma_w, luma_h) = pool.size;
+        let count = ((luma_h - 1) >> division.0) + 1;
+        let parts = (0..count).map(|_| OnceLock::new()).collect();
+        let pic = Arc::new(RefPic { id, poc, luma_w, luma_h, division, parts, pool: pool.clone() });
+        (pic.clone(), Publisher { pic, next: 0 })
+    }
+
+    /// The part in which a row of luma samples begins, and the number of its
+    /// first row. Waits until it has been decoded.
+    #[inline(always)]
+    pub fn part(&self, row: usize) -> R<(&Part, usize)> {
+        let number = row >> self.division.0;
+        match self.parts[number].wait() {
+            Some(part) => Ok((part, number << self.division.0)),
+            None => Err(io_err("backend_failure", "a picture that this one refers to could not be decoded")),
+        }
+    }
+
+    /// The rows of Y (0), Cb (1) or Cr (2) in the part in which a row of these
+    /// samples begins.
+    #[inline(always)]
+    pub fn plane(&self, component: usize, row: usize) -> R<Plane<'_>> {
+        // Chroma samples have half the size.
+        let half = usize::from(component > 0);
+        let (part, first) = self.part(row << half)?;
+        let samples = [&part.luma, &part.cb, &part.cr][component];
+        Ok(Plane { samples, first_row: first >> half, width: self.luma_w >> half, height: self.luma_h >> half })
+    }
+
+    /// The macroblock in a column and a row.
+    pub fn mb(&self, x: usize, y: usize) -> R<&MbInfo> {
+        let (part, first) = self.part(16 * y)?;
+        Ok(&part.mbs[(y - first / 16) * (self.luma_w / 16) + x])
+    }
+
+    /// The rows of luma samples of a part.
+    fn rows(&self, number: usize) -> Range<usize> {
+        let begin = number << self.division.0;
+        begin..((number + 1 << self.division.0) + BEHIND).min(self.luma_h)
+    }
+}
+
+impl Drop for RefPic {
+    fn drop(&mut self) {
+        let is_whole = self.parts.len() == 1;
+        for part in self.parts.iter_mut().filter_map(OnceLock::take).flatten() {
+            self.pool.give(is_whole, part);
+        }
+    }
+}
+
+/// Gives a reference picture its parts while it is decoded. The parts that are
+/// missing at the end count as damaged, so that nobody waits for them.
+pub struct Publisher {
+    pic: Arc<RefPic>,
+    next: usize,
+}
+
+impl Publisher {
+    fn give(&mut self, part: Option<Part>) {
+        // Nobody else sets it.
+        let _ = self.pic.parts[self.next].set(part);
+        self.next += 1;
+    }
+
+    /// Says that the first `rows` rows of luma samples of the picture, and the
+    /// first `rows / 2` of chroma samples, do not change any more.
+    pub fn publish(&mut self, from: &Picture, rows: usize) {
+        while self.pic.parts.len() > 1 && self.next < self.pic.parts.len() {
+            let luma = self.pic.rows(self.next);
+            if luma.end > rows {
+                break;
+            }
+            let copy = |to: &mut Vec<u8>, samples: &[u8], rows: Range<usize>, width: usize| {
+                to.clear();
+                to.extend_from_slice(&samples[rows.start * width..rows.end * width]);
+            };
+            let mut part = self.pic.pool.take(false).unwrap_or_default();
+            if from.has_chroma() {
+                let rows = luma.start / 2..luma.end / 2;
+                copy(&mut part.cb, &from.cb, rows.clone(), from.luma_w / 2);
+                copy(&mut part.cr, &from.cr, rows, from.luma_w / 2);
+            }
+            let width = from.width_mbs as usize;
+            let end = (self.next + 1 << self.pic.division.0) / 16;
+            part.mbs.clear();
+            part.mbs.extend_from_slice(&from.mbs[luma.start / 16 * width..end.min(from.height_mbs as usize) * width]);
+            copy(&mut part.luma, &from.luma, luma, from.luma_w);
+            self.give(Some(part));
+        }
+    }
+
+    /// Says that the picture is complete, and returns it.
+    pub fn finish(mut self, mut picture: Picture) -> Samples {
+        if self.pic.parts.len() > 1 {
+            self.publish(&picture, picture.luma_h);
+            return Samples::Own(picture);
+        }
+        self.give(Some(picture.take()));
+        Samples::Shared(self.pic.clone())
+    }
+}
+
+impl Drop for Publisher {
+    fn drop(&mut self) {
+        while self.next < self.pic.parts.len() {
+            self.give(None);
+        }
+    }
+}
+
+/// The samples of a complete picture.
+pub enum Samples {
+    Own(Picture),
+    /// Those of a reference picture that has a single part.
+    Shared(Arc<RefPic>),
+}
+
+impl Samples {
+    /// Luma, Cb and Cr of the whole coded picture.
+    pub fn planes(&self) -> R<[&[u8]; 3]> {
+        Ok(match self {
+            Samples::Own(Picture { luma, cb, cr, .. }) => [luma, cb, cr],
+            Samples::Shared(pic) => {
+                let Part { luma, cb, cr, .. } = pic.part(0)?.0;
+                [luma, cb, cr]
+            }
+        })
+    }
+}
+
+/// Memory of pictures of one size that are not needed any more. Its content is
+/// stale. Whoever takes it overwrites it completely.
+pub struct Pool {
+    /// Width and height of the luma samples.
+    pub size: (usize, usize),
+    /// The pictures have no chroma samples (backend contract §6.3).
+    pub only_luma: bool,
+    /// Parts of divided pictures, and whole pictures.
+    spare: Mutex<[Vec<Part>; 2]>,
+}
+
+impl Pool {
+    pub fn new(size: (usize, usize), only_luma: bool) -> Pool {
+        Pool { size, only_luma, spare: Mutex::default() }
+    }
+
+    pub fn take(&self, is_whole: bool) -> Option<Part> {
+        self.spare.lock().unwrap_or_else(PoisonError::into_inner)[is_whole as usize].pop()
+    }
+
+    pub fn give(&self, is_whole: bool, part: Part) {
+        self.spare.lock().unwrap_or_else(PoisonError::into_inner)[is_whole as usize].push(part);
+    }
+}
+
 #[derive(Clone)]
 pub struct RefSlot {
     pub pic: Arc<RefPic>,
@@ -74,16 +260,6 @@ pub struct RefState {
     prev_ref_frame_num: u32,
     prev_poc_msb: i64,
     prev_poc_lsb: i64,
-    /// Every stored reference picture, so that its buffers can be taken
-    /// back once no entry and no reference list holds it any more.
-    held: Vec<Arc<RefPic>>,
-    /// Sample planes (luma, Cb, Cr) and macroblock arrays of pictures
-    /// that are no longer referenced, kept for reuse. Their contents are
-    /// stale; every user overwrites them completely.
-    spare_planes: Vec<[Vec<u8>; 3]>,
-    spare_mbs: Vec<Vec<MbInfo>>,
-    /// The pictures of the request have no chroma samples (backend contract §6.3).
-    pub only_luma: bool,
 }
 
 fn max_frame_num(sps: &Sps) -> i64 {
@@ -102,7 +278,7 @@ fn has_mmco5(sh: &SliceHeader) -> bool {
 }
 
 impl RefState {
-    pub fn new(only_luma: bool) -> Self {
+    pub fn new() -> Self {
         RefState {
             entries: Vec::new(),
             max_long_term_frame_idx: None,
@@ -111,107 +287,17 @@ impl RefState {
             prev_ref_frame_num: 0,
             prev_poc_msb: 0,
             prev_poc_lsb: 0,
-            held: Vec::new(),
-            spare_planes: Vec::new(),
-            spare_mbs: Vec::new(),
-            only_luma,
         }
     }
 
-    /// Take back the buffers of stored pictures that nothing refers to
-    /// any more. Called between pictures, when no reference list is alive.
-    pub fn reclaim(&mut self) {
-        let mut i = 0;
-        while i < self.held.len() {
-            if Arc::strong_count(&self.held[i]) == 1 {
-                let rc = self.held.swap_remove(i);
-                if let Ok(pic) = Arc::try_unwrap(rc) {
-                    self.spare_planes.push([pic.luma, pic.cb, pic.cr]);
-                    self.spare_mbs.push(pic.mbs);
-                }
-            } else {
-                i += 1;
-            }
-        }
+    /// What a picture that is not used for reference leaves behind: its frame_num
+    /// and the offset of it.
+    pub fn numbers(&self) -> (u32, i64) {
+        (self.prev_frame_num, self.prev_frame_num_offset)
     }
 
-    /// The reference state without the spare buffers: what a picture
-    /// that is decoded on another thread starts from, and what `restore`
-    /// puts back.
-    pub fn snapshot(&self) -> RefState {
-        RefState {
-            entries: self.entries.clone(),
-            max_long_term_frame_idx: self.max_long_term_frame_idx,
-            prev_frame_num: self.prev_frame_num,
-            prev_frame_num_offset: self.prev_frame_num_offset,
-            prev_ref_frame_num: self.prev_ref_frame_num,
-            prev_poc_msb: self.prev_poc_msb,
-            prev_poc_lsb: self.prev_poc_lsb,
-            held: Vec::new(),
-            spare_planes: Vec::new(),
-            spare_mbs: Vec::new(),
-            only_luma: self.only_luma,
-        }
-    }
-
-    /// Go back to `snap`, a snapshot of this state; spare buffers stay.
-    pub fn restore(&mut self, snap: RefState) {
-        self.entries = snap.entries;
-        self.max_long_term_frame_idx = snap.max_long_term_frame_idx;
-        self.prev_frame_num = snap.prev_frame_num;
-        self.prev_frame_num_offset = snap.prev_frame_num_offset;
-        self.prev_ref_frame_num = snap.prev_ref_frame_num;
-        self.prev_poc_msb = snap.prev_poc_msb;
-        self.prev_poc_lsb = snap.prev_poc_lsb;
-    }
-
-    /// Move one set of spare buffers, if there is one, to `to`.
-    pub fn lend_spares(&mut self, to: &mut RefState) {
-        if let Some(p) = self.spare_planes.pop() {
-            to.spare_planes.push(p);
-        }
-        if let Some(m) = self.spare_mbs.pop() {
-            to.spare_mbs.push(m);
-        }
-    }
-
-    /// Take the spare buffers of `from`, a state that is no longer used.
-    pub fn take_spares(&mut self, from: RefState) {
-        self.spare_planes.extend(from.spare_planes);
-        self.spare_mbs.extend(from.spare_mbs);
-    }
-
-    /// Sample planes of exactly the given lengths from an earlier
-    /// picture, if any are spare. Spare planes of another size (the
-    /// picture size changed) are dropped.
-    pub fn take_planes(&mut self, luma_len: usize, chroma_len: usize) -> Option<[Vec<u8>; 3]> {
-        while let Some(p) = self.spare_planes.pop() {
-            if p[0].len() == luma_len && p[1].len() == chroma_len && p[2].len() == chroma_len {
-                return Some(p);
-            }
-        }
-        None
-    }
-
-    /// A macroblock array of exactly `len` entries from an earlier
-    /// picture, if one is spare.
-    pub fn take_mbs(&mut self, len: usize) -> Option<Vec<MbInfo>> {
-        while let Some(m) = self.spare_mbs.pop() {
-            if m.len() == len {
-                return Some(m);
-            }
-        }
-        None
-    }
-
-    /// Hand back the sample planes of a picture that is not stored.
-    pub fn give_planes(&mut self, planes: [Vec<u8>; 3]) {
-        self.spare_planes.push(planes);
-    }
-
-    /// Hand back the macroblock array of a picture that is not stored.
-    pub fn give_mbs(&mut self, mbs: Vec<MbInfo>) {
-        self.spare_mbs.push(mbs);
+    pub fn set_numbers(&mut self, numbers: (u32, i64)) {
+        (self.prev_frame_num, self.prev_frame_num_offset) = numbers;
     }
 
     /// Start a picture: reset on IDR, check frame_num continuity and
@@ -506,7 +592,6 @@ impl RefState {
             let pic = pic.ok_or_else(|| {
                 io_err("backend_failure", "reference picture was not stored")
             })?;
-            self.held.push(pic.clone());
             let max_refs = sps.max_num_ref_frames.max(1) as usize;
             let mut cur_long: Option<u32> = None;
 
@@ -616,5 +701,84 @@ impl RefState {
             self.prev_frame_num_offset = start.frame_num_offset;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const WIDTH: usize = 16;
+
+    /// A picture whose samples and macroblocks can be told from each other.
+    fn picture(pool: &Arc<Pool>) -> Picture {
+        let mut picture = Picture::new(pool);
+        let planes = [&mut picture.luma, &mut picture.cb, &mut picture.cr];
+        for (component, plane) in planes.into_iter().enumerate() {
+            plane.iter_mut().enumerate().for_each(|(i, v)| *v = (i * 7 + i / 251 + 100 * component) as u8);
+        }
+        picture.mbs.iter_mut().enumerate().for_each(|(i, mb)| mb.qp = i as i32);
+        picture
+    }
+
+    #[test]
+    fn a_part_is_there_as_soon_as_its_rows_do_not_change_any_more() {
+        for (height, only_luma) in [(16, false), (64, false), (80, true), (288, false), (320, true)] {
+            for division in [WHOLE, PARTS] {
+                let pool = Arc::new(Pool::new((WIDTH, height), only_luma));
+                let picture = picture(&pool);
+                let original = [picture.luma.clone(), picture.cb.clone(), picture.cr.clone()];
+                let (pic, mut publisher) = RefPic::new(1, 0, division, &pool);
+                for rows in 0..height {
+                    publisher.publish(&picture, rows);
+                    for (number, part) in pic.parts.iter().enumerate() {
+                        let end = if pic.parts.len() > 1 { pic.rows(number).end } else { height };
+                        assert_eq!(part.get().is_some(), end <= rows, "part {number} after {rows} of {height} rows");
+                    }
+                }
+                let samples = publisher.finish(picture);
+                assert!(samples.planes().is_ok_and(|planes| planes == [0, 1, 2].map(|c| &original[c][..])));
+
+                // Every block that inter prediction reads is complete in the
+                // part in which it begins.
+                for (component, original) in original.iter().enumerate().filter(|(_, plane)| !plane.is_empty()) {
+                    let (width, height, rows) = if component == 0 { (WIDTH, height, 21) } else { (WIDTH / 2, height / 2, 9) };
+                    for row in 0..height {
+                        let plane = pic.plane(component, row).ok().unwrap();
+                        assert_eq!((plane.width, plane.height), (width, height));
+                        let end = (row + rows).min(height);
+                        let got = &plane.samples[(row - plane.first_row) * width..(end - plane.first_row) * width];
+                        assert!(got == &original[row * width..end * width], "row {row} of component {component}");
+                    }
+                }
+                let mbs: Vec<i32> = (0..height / 16).map(|y| pic.mb(0, y).ok().unwrap().qp).collect();
+                assert!(mbs.into_iter().eq(0..height as i32 / 16));
+            }
+        }
+    }
+
+    #[test]
+    fn nobody_waits_for_a_picture_that_is_given_up() {
+        let pool = Arc::new(Pool::new((WIDTH, 288), false));
+        let (pic, mut publisher) = RefPic::new(1, 0, PARTS, &pool);
+        std::thread::scope(|scope| {
+            let waiting = scope.spawn(|| (pic.part(10).is_ok(), pic.part(200).is_ok()));
+            publisher.publish(&picture(&pool), 100);
+            drop(publisher);
+            assert_eq!(waiting.join().ok(), Some((true, false)));
+        });
+    }
+
+    #[test]
+    fn the_memory_of_a_picture_is_used_again() {
+        for (division, spare) in [(WHOLE, [0, 1]), (PARTS, [5, 1])] {
+            let pool = Arc::new(Pool::new((WIDTH, 288), false));
+            for _ in 0..3 {
+                let (pic, publisher) = RefPic::new(1, 0, division, &pool);
+                drop(publisher.finish(picture(&pool)));
+                drop(pic);
+                assert_eq!(pool.spare.lock().unwrap().each_ref().map(Vec::len), spare);
+            }
+        }
     }
 }

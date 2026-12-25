@@ -5,9 +5,10 @@
 use crate::input::Input;
 use crate::movie::{Clock, Movie, Samples};
 use crate::mpeg_audio::{self, Damage};
+use crate::parallel::{self, Helpers};
 use crate::probe::{self, Kind};
 use crate::sample_entry::read_esds;
-use crate::{aac, corrupt, mp3, parallel, unsupported, PErr, R};
+use crate::{aac, corrupt, mp3, unsupported, PErr, R};
 use std::collections::{BTreeSet, VecDeque};
 use std::ops::Range;
 use std::sync::Arc;
@@ -216,7 +217,7 @@ fn decode_frames<U: Clone + Send, D>(
         (0..count).try_for_each(|i| take(&samples, i * size..(i + 1) * size))?;
         end
     };
-    parallel::in_order(workers, job, sink, |push| {
+    parallel::in_order(&Helpers::new(workers - 1), job, sink, |push, _| {
         let mut next = Piece { run_up: 0, frames: Vec::new() };
         let mut has_failed = false;
         let bytes = |piece: &Piece<U>| piece.frames.iter().map(|frame| frame.size).sum::<usize>();

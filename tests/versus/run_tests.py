@@ -67,7 +67,9 @@ UNANSWERED = {
 SLOW_PICTURES = "ffmpeg's H.264 decoder uses instructions that were written by hand for each kind of processor"
 SLOWER = {
     ("black", "1 min of 1080p"): (1.7, SLOW_PICTURES),
+    ("black", "20 s of 1080p with one key frame"): (2.6, SLOW_PICTURES),
     ("frame", "a picture in 1 min of 1080p"): (2.0, SLOW_PICTURES),
+    ("frame", "a picture 10 s behind the only key frame"): (2.8, SLOW_PICTURES),
 }
 LARGER = {
     ("black", "1 min of 1080p"): (1.4, "each thread has a decoder of its own, with the pictures that it refers to"),

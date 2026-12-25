@@ -7,12 +7,13 @@ use std::collections::BTreeSet;
 use std::iter::Peekable;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use crate::decimal::{fixed6, Dec};
 use crate::h264::{self, Luma};
 use crate::input::Input;
-use crate::movie::{Iter, Movie, Sample, Shown, Timeline};
+use crate::movie::{Iter, Movie, Shown, Timeline};
+use crate::parallel::{self, Helpers};
 use crate::{picture, unsupported, PErr, R};
 
 fn invalid_range(message: &str) -> PErr {
@@ -344,13 +345,14 @@ fn count_others(luma: &Luma, t: u32) -> u64 {
 
 // ---------- worker threads (§4.3) ----------
 
-/// Runs `job` for each of `inputs` on up to `workers` threads, the calling
-/// thread included, and returns the results in the order of the inputs.
+/// Runs `job` for each of `inputs` on the calling thread and on those that are
+/// free among `helpers`, and returns the results in the order of the inputs. When
+/// there are no more inputs, the jobs that still run can use the other threads.
 ///
 /// When `ends(&result)` holds for a result, no further job begins. Those of the
 /// inputs in front of it have begun before, and run to their end. A helper
 /// thread that cannot be started is not an error: the others do its work.
-fn run_side_by_side<I, T, J, E>(inputs: impl Iterator<Item = I> + Send, workers: usize, job: J, ends: E) -> Vec<T>
+fn run_side_by_side<I, T, J, E>(inputs: impl Iterator<Item = I> + Send, helpers: &Helpers, job: J, ends: E) -> Vec<T>
 where
     I: Send,
     T: Send,
@@ -375,14 +377,14 @@ where
     };
 
     let mut results = std::thread::scope(|scope| {
-        // The stack size a main thread usually has, so that a helper can
-        // decode whatever the calling thread can.
-        let helper = || std::thread::Builder::new().stack_size(8 << 20).spawn_scoped(scope, &run).ok();
-        let helpers: Vec<_> = (1..workers).filter_map(|_| helper()).collect();
+        // No more than are free now: one that finds no input ends at once.
+        let threads: Vec<_> = (0..helpers.free()).map_while(|_| helpers.start(scope, &run)).collect();
         let mut results = run();
-        for helper in helpers {
-            results.extend(helper.join().unwrap_or_else(|payload| std::panic::resume_unwind(payload)));
-        }
+        helpers.while_waiting(|| {
+            for thread in threads {
+                results.extend(thread.join().unwrap_or_else(|payload| std::panic::resume_unwind(payload)));
+            }
+        });
         results
     });
     results.sort_unstable_by_key(|r| r.0);
@@ -415,6 +417,7 @@ struct Examiner<'a> {
     config: &'a h264::Config,
     presentation: &'a Presentation<'a>,
     params: Params,
+    helpers: &'a Helpers,
 }
 
 /// What processing a group gave.
@@ -431,10 +434,9 @@ impl<'a> Examiner<'a> {
         h264::LumaSequence::new("h264", self.config, self.timescale, None)
     }
 
-    /// Decodes the next picture of a request, and counts its black pixels if it
-    /// is to be examined.
-    fn decode(&self, decoder: &mut h264::LumaSequence, sample: &Sample, is_examined: bool) -> R<Seen> {
-        decoder.next(&picture::access_unit(self.movie, sample)?, |luma| {
+    /// Decodes a picture, and counts its black pixels if it is to be examined.
+    fn see(&self, picture: h264::LumaTask, is_examined: bool) -> R<Seen> {
+        picture.look(|luma| {
             let (w, h) = (luma.width as usize, luma.height as usize);
             // The last row may end behind its last pixel.
             let need = h.checked_sub(1).and_then(|rows| luma.stride.checked_mul(rows)?.checked_add(w));
@@ -452,7 +454,8 @@ impl<'a> Examiner<'a> {
     fn start(&self, request: &Request) -> R<(Seen, h264::LumaSequence<'a>)> {
         let first = request.samples.clone().next().ok_or_else(|| mismatch("a request without a sample"))?;
         let mut decoder = self.decoder()?;
-        Ok((self.decode(&mut decoder, &first, self.presentation.shown[request.first])?, decoder))
+        let picture = decoder.prepare(&picture::access_unit(self.movie, &first)?, true, false)?;
+        Ok((self.see(picture, self.presentation.shown[request.first])?, decoder))
     }
 
     /// The first picture of a group, and the decoder behind it for the one who
@@ -558,22 +561,81 @@ impl<'a> Look<'a, '_> {
 
     /// Goes through the samples of a request, up to the last one that is open.
     /// With a decoder, the first picture of the request has been decoded by it.
+    ///
+    /// Other threads decode pictures ahead of this one if they are free. Their
+    /// results count in the order of the samples, and only if the samples are
+    /// still to be decoded after the results in front of them.
     fn request(&mut self, request: &Request, samples: Range<usize>, decoder: Option<h264::LumaSequence<'a>>) -> R<()> {
-        let Examiner { movie, config, .. } = self.examiner;
-        let mut last = self.last_open(samples.clone());
-        let mut decoder = decoder.map_or_else(|| self.examiner.decoder(), Ok)?;
-        for (sample, place) in (request.first..).zip(request.samples.clone()).skip(samples.start - request.first) {
-            let Some(until) = last.filter(|&last| sample <= last) else { break };
-            let is_open = self.is_open(sample);
-            // What no other picture refers to can be left out (backend contract §7.7).
-            let is_needed = || Ok(picture::content(movie, &place, config.nal_length_size)?.is_needed);
-            if is_open || sample == request.first || is_needed()? {
-                let seen = self.examiner.decode(&mut decoder, &place, is_open)?;
-                self.record(sample, seen)?;
+        let examiner = self.examiner;
+        let mut decoder = decoder.map_or_else(|| examiner.decoder(), Ok)?;
+        let last = self.last_open(samples.clone());
+        let progress = RwLock::new(Progress { look: self, last });
+        let read = || progress.read().unwrap_or_else(PoisonError::into_inner);
+
+        let job = |Ahead { sample, is_needed, picture }: Ahead| {
+            let is_open = read().is_open(sample)?;
+            let seen = (is_open || is_needed).then(|| picture.and_then(|picture| examiner.see(picture, is_open)));
+            Some((sample, is_needed, seen?))
+        };
+        let sink = |ahead: Option<(usize, bool, R<Seen>)>| {
+            let Some((sample, is_needed, seen)) = ahead else { return Ok(()) };
+            let mut progress = progress.write().unwrap_or_else(PoisonError::into_inner);
+            let Some(is_open) = progress.is_open(sample) else { return Ok(()) };
+            if is_open || is_needed {
+                let Seen { format, counts } = seen?;
+                progress.look.record(sample, Seen { format, counts: counts.filter(|_| is_open) })?;
             }
-            last = self.last_open(sample + 1..until + 1);
-        }
-        Ok(())
+            progress.go_on_behind(sample);
+            Ok(())
+        };
+        parallel::in_order(examiner.helpers, job, sink, |push, is_shared| {
+            for (sample, place) in (request.first..).zip(request.samples.clone()).skip(samples.start - request.first) {
+                let Some(is_open) = read().is_open(sample) else { break };
+                // What no other picture refers to can be left out (backend
+                // contract §7.7), but not what cannot be read.
+                let content = picture::content(examiner.movie, &place, examiner.config.nal_length_size);
+                let is_needed = sample == request.first || content.map_or(true, |content| content.is_needed);
+                if !is_open && !is_needed {
+                    continue;
+                }
+                let unit = picture::access_unit(examiner.movie, &place);
+                let picture = unit.and_then(|unit| decoder.prepare(&unit, is_needed, is_shared()));
+                // Nothing can be decoded behind a picture that others need.
+                let is_last = is_needed && picture.is_err();
+                push(Ahead { sample, is_needed, picture }, 0)?;
+                if is_last {
+                    break;
+                }
+            }
+            Ok(())
+        })
+    }
+}
+
+/// A picture that is decoded before it is certain that it has to be.
+struct Ahead {
+    sample: usize,
+    /// Whether other pictures refer to it.
+    is_needed: bool,
+    picture: R<h264::LumaTask>,
+}
+
+/// How far the pictures of a request have been taken into account.
+struct Progress<'a, 'b, 'c> {
+    look: &'c mut Look<'a, 'b>,
+    /// The last sample that is open.
+    last: Option<usize>,
+}
+
+impl Progress<'_, '_, '_> {
+    /// Whether a sample is open. None if neither this one nor any behind it is.
+    fn is_open(&self, sample: usize) -> Option<bool> {
+        self.last.is_some_and(|last| sample <= last).then(|| self.look.is_open(sample))
+    }
+
+    /// Notes that everything up to a sample has been taken into account.
+    fn go_on_behind(&mut self, sample: usize) {
+        self.last = self.last.and_then(|last| self.look.last_open(sample + 1..last + 1));
     }
 }
 
@@ -763,8 +825,7 @@ fn missing_samples<I: Iterator<Item = Shown>>(
 /// Finds the black segments of a video track: step 2 and steps 4 to 9 of §2.4,
 /// on an MP4/MOV file.
 pub fn detect(input: Input, params: &Params) -> R<Report> {
-    let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
-    detect_with_workers(input, params, workers)
+    detect_with_workers(input, params, parallel::processors())
 }
 
 /// [`detect`] with an explicit number of worker threads (§4.3). The report
@@ -780,6 +841,7 @@ fn detect_with_workers(input: Input, params: &Params, workers: usize) -> R<Repor
     let config = picture::configuration(&movie, track, 0)?;
 
     // The groups of requests are processed side by side (§4.3).
+    let helpers = Helpers::new(workers.saturating_sub(1));
     let shown = &presentation.shown;
     let end = shown.iter().rposition(|&is_shown| is_shown).map_or(0, |last| last + 1);
     let requests = Requests {
@@ -798,10 +860,11 @@ fn detect_with_workers(input: Input, params: &Params, workers: usize) -> R<Repor
         config: &config,
         presentation: &presentation,
         params: *params,
+        helpers: &helpers,
     };
     let outcomes = run_side_by_side(
         groups,
-        workers,
+        &helpers,
         |group| match group {
             Ok(group) => examiner.examine(&group),
             Err(e) => Outcome { format: None, result: Err(e) },
@@ -1083,6 +1146,28 @@ mod tests {
         b.se(0); // slice_qp_delta
         b.ue(1); // disable_deblocking_filter_idc
         b.ue((mbw * mbh) as u32); // mb_skip_run
+        sample(nal(ref_idc, 1, b.rbsp()))
+    }
+
+    /// A P picture of 16x16 samples in one colour, none of them predicted.
+    fn p_flat(v: u8, frame_num: u32, ref_idc: u8) -> Vec<u8> {
+        let mut b = Bits::new();
+        b.ue(0); // first_mb_in_slice
+        b.ue(5); // slice_type: P
+        b.ue(0); // pic_parameter_set_id
+        b.u(4, frame_num % 16);
+        b.u(1, 0); // num_ref_idx_active_override_flag
+        b.u(1, 0); // ref_pic_list_modification_flag_l0
+        if ref_idc > 0 {
+            b.u(1, 0); // adaptive_ref_pic_marking_mode_flag
+        }
+        b.se(0); // slice_qp_delta
+        b.ue(1); // disable_deblocking_filter_idc
+        b.ue(0); // mb_skip_run
+        b.ue(5 + 25); // mb_type: I_PCM
+        b.align_zero();
+        b.raw(&[v; 256]);
+        b.raw(&[128; 128]);
         sample(nal(ref_idc, 1, b.rbsp()))
     }
 
@@ -1437,9 +1522,25 @@ mod tests {
     fn jobs_side_by_side_give_their_results_in_order() {
         for workers in [0usize, 1, 2, 3, 8, 100] {
             for n in [0usize, 1, 2, 37] {
-                let results = run_side_by_side(0..n, workers, |i| i * i, |_| false);
+                let results = run_side_by_side(0..n, &Helpers::new(workers.saturating_sub(1)), |i| i * i, |_| false);
                 let expected: Vec<usize> = (0..n).map(|i| i * i).collect();
                 assert_eq!(results, expected, "workers {} n {}", workers, n);
+            }
+        }
+    }
+
+    #[test]
+    fn no_thread_is_started_twice() {
+        for free in [1usize, 3, 8] {
+            for _ in 0..200 {
+                // Without inputs, every thread ends at once and is free again.
+                let started = Mutex::new(BTreeSet::new());
+                let inputs = std::iter::from_fn(|| {
+                    started.lock().unwrap().insert(format!("{:?}", std::thread::current().id()));
+                    None::<usize>
+                });
+                assert!(run_side_by_side(inputs, &Helpers::new(free), |i| i, |_| false).is_empty());
+                assert!(started.into_inner().unwrap().len() <= free + 1);
             }
         }
     }
@@ -1449,7 +1550,7 @@ mod tests {
         for workers in [1usize, 2, 3, 8] {
             for _ in 0..50 {
                 // Jobs 11 and 23 end the work. 11 comes first in order.
-                let results = run_side_by_side(0..40, workers, |i| i, |&i| i == 11 || i == 23);
+                let results = run_side_by_side(0..40, &Helpers::new(workers - 1), |i| i, |&i| i == 11 || i == 23);
                 assert!(results.len() > 11 && results.iter().copied().eq(0..results.len()), "workers {}", workers);
                 assert!(workers > 1 || results.len() == 12);
             }
@@ -1779,6 +1880,66 @@ mod tests {
                 assert_eq!(with(workers), serial, "workers {}", workers);
             }
         }
+    }
+
+    /// Between two key frames the pictures are decoded before it is certain which
+    /// of them are to be examined.
+    #[test]
+    fn pictures_decoded_ahead_change_neither_the_report_nor_the_error() {
+        let mut next = numbers(99);
+        let (mut reports, mut errors, mut left_out) = (0, 0, 0);
+        for round in 0..150 {
+            let mut units = Vec::new();
+            // The places at which the movie shows the pictures.
+            let mut places: Vec<i32> = (0..40).collect();
+            let (mut frame_num, mut colour) = (0, BRIGHT);
+            for k in 0..40 {
+                if k == 0 || next(30) == 0 {
+                    units.push(idr(1, 1, k % 4, &flat(colour)));
+                    frame_num = 1;
+                    continue;
+                }
+                colour = if next(6) == 0 { [BLACK, BRIGHT][next(2) as usize] } else { colour };
+                let ref_idc = next(2) as u8;
+                // Some are shown before the ones that have been decoded earlier.
+                if ref_idc == 0 && frame_num > 1 {
+                    places.swap(k as usize - 1, k as usize);
+                }
+                units.push(match next(3) {
+                    0 => p_skip_of(1, 1, frame_num, ref_idc),
+                    _ => p_flat(colour, frame_num, ref_idc),
+                });
+                frame_num += ref_idc as u32;
+            }
+            // In two of three files, one or two pictures are damaged: no NAL
+            // unit, no slice header, or no picture data behind it.
+            for _ in 0..round % 3 {
+                let unit = &mut units[1 + next(39) as usize];
+                match next(3) {
+                    0 => unit.fill(0),
+                    1 => unit[5..].fill(0xFF),
+                    _ => unit.truncate(9),
+                }
+                let size = unit.len() as u32 - 4;
+                if unit[..4] != [0; 4] {
+                    unit[..4].copy_from_slice(&size.to_be_bytes());
+                }
+            }
+            let clip = with_samples(&clip(sps(1, 1, false, None), units), |k, s| s.shift = places[k] - k as i32);
+            let data = progressive(&[clip]);
+            for d in ["0", "0.3", "0.8", "2"] {
+                let with = |workers| detect_in(&data, &[("min_dur", d)], workers).map_err(|e| (e.code, e.message));
+                let serial = with(1);
+                for workers in [2, 4, 8] {
+                    assert_eq!(with(workers), serial, "round {round}, D = {d}, {workers} threads");
+                }
+                match serial {
+                    Ok(report) => (reports, left_out) = (reports + 1, left_out + (report.examined < 40) as usize),
+                    Err(_) => errors += 1,
+                }
+            }
+        }
+        assert!(reports > 200 && errors > 200 && left_out > 100, "{reports} {errors} {left_out}");
     }
 
     #[test]

@@ -507,23 +507,33 @@ fn strengths<const UP: bool>(q: &MbInfo, cur: &MbParam, other: Option<(&MbInfo, 
 
 // ---- The picture ----
 
-pub fn deblock_picture(dec: &mut Decoder) -> R<()> {
-    let chroma_offsets = [dec.pps.chroma_qp_index_offset, dec.pps.second_chroma_qp_index_offset];
+/// What the filter needs from the row of macroblocks above.
+pub struct Above(Vec<MbParam>);
+
+impl Above {
+    pub fn new(width_mbs: usize) -> Above {
+        Above(vec![MbParam::ABSENT; width_mbs])
+    }
+}
+
+/// Filter row `y` of the macroblocks. The rows above must have been filtered,
+/// and the row below must have been reconstructed, because its intra prediction
+/// uses samples from before the filter (§8.3). The row below can still change
+/// the last three rows of luma samples, and the last one of chroma samples.
+pub fn deblock_row(dec: &mut Decoder, y: usize) -> R<()> {
     let Picture { width_mbs, luma_w, luma, cb, cr, mbs, .. } = &mut dec.pic;
     let (width_mbs, w) = (*width_mbs as usize, *luma_w);
-    let mut above = vec![MbParam::ABSENT; width_mbs];
+    let Above(above) = &mut dec.deblock_above;
     let mut left = MbParam::ABSENT;
-    for (i, q) in mbs.iter().enumerate() {
-        let (x, y) = (i % width_mbs, i / width_mbs);
-        let cur = MbParam::new(q, chroma_offsets);
-        let beside = std::mem::replace(&mut left, cur);
-        let top = std::mem::replace(&mut above[x], cur);
-        if !cur.present {
-            continue;
-        }
-        let Some(slice) = dec.slice_deblock.get(cur.slice as usize) else {
+    for x in 0..width_mbs {
+        let i = y * width_mbs + x;
+        let q = &mbs[i];
+        let Some(slice) = dec.slice_deblock.get(q.slice_id as usize) else {
             return Err(crate::io_err("backend_failure", "deblocking: slice parameters missing"));
         };
+        let cur = MbParam::new(q, slice.chroma_offsets);
+        let beside = std::mem::replace(&mut left, cur);
+        let top = std::mem::replace(&mut above[x], cur);
         if slice.idc == 1 {
             continue;
         }
