@@ -113,6 +113,9 @@ fn a_new_size_keeps_the_pictures_their_times_and_everything_else() {
         check_pictures(&input, &output, size);
         let [was, is] = [&input, &output].map(|file| Movie::open(file.path()).unwrap());
         assert_eq!(samples(&was, 1), samples(&is, 1));
+        // The second key frame comes exactly two seconds after the first one.
+        let keys: Vec<_> = (0..).zip(is.tracks[0].samples.iter()).filter(|(_, sample)| sample.sync).map(|(number, _)| number).collect();
+        assert_eq!(keys, [0, 60]);
         // The header states the new size, or else what it stated before.
         let header = if size == SIZE { (320.0, 180.0) } else { (size.0 as f64, size.1 as f64) };
         let ([a, _, _, _, d, _, x, y, _], width, height) = is.display(0).unwrap();

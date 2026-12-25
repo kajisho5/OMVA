@@ -13,12 +13,13 @@
 use std::sync::Arc;
 
 use super::cabac::write::{self, Levels, Writer};
-use super::dpb::{self, Pool, RefPic, RefSlot};
+use super::dpb::{self, Pool, Publisher, RefPic, RefSlot};
 use super::inter::{self, InterMb, Predictor};
 use super::pred::{self, ModesBeside, Near};
 use super::transform::{Block, Coefficients, LevelScale, Quantiser};
-use super::{luma4_pos, mc, tables, BitReader, ColorInfo, Config, Decoder, MbInfo, MbKind, Picture, Pps, Sps};
+use super::{luma4_pos, mc, tables, BitReader, ColorInfo, Config, Decoder, MbInfo, MbKind, Picture, Pps, SliceHeader, Sps};
 use crate::digest::Digest;
+use crate::parallel::{self, Helpers};
 use crate::{unsupported, PErr, R};
 
 // ---- Bits of headers ----
@@ -326,10 +327,11 @@ pub fn digest(planes: Planes) -> String {
     digest.finish()
 }
 
-fn squared_error(a: &[u8], b: &[u8]) -> u64 {
-    // The sum of a part fits 32 bits.
-    let parts = a.chunks(1 << 15).zip(b.chunks(1 << 15));
-    parts.map(|(a, b)| a.iter().zip(b).map(|(&a, &b)| a.abs_diff(b) as u32).fold(0u32, |sum, d| sum.wrapping_add(d * d)) as u64).sum()
+/// Of the display area of a picture, and of the padded one, whose rows are longer.
+fn squared_error(shown: &[u8], width: usize, source: &Padded) -> u64 {
+    // The sum of a row fits 32 bits: it has 8192 samples at most.
+    let rows = shown.chunks_exact(width).zip(source.planes[0].chunks_exact(source.width));
+    rows.map(|(a, b)| a.iter().zip(b).map(|(&a, &b)| a.abs_diff(b) as u32).fold(0u32, |sum, d| sum.wrapping_add(d * d)) as u64).sum()
 }
 
 /// A picture whose size is a multiple of 16. Outside the display area, the last
@@ -341,19 +343,24 @@ struct Padded {
 }
 
 impl Padded {
-    fn fill(&mut self, from: Planes, (width, height): (usize, usize), rows: usize) {
-        for (c, (to, from)) in self.planes.iter_mut().zip(from.0).enumerate() {
+    /// From a picture of `width` samples a row, for one of the size `to`.
+    fn new(mut planes: [Vec<u8>; 3], width: usize, to: (usize, usize)) -> Padded {
+        for (c, plane) in planes.iter_mut().enumerate() {
             let half = usize::from(c > 0);
-            let (width, height, stride, rows) = (width >> half, height >> half, self.width >> half, rows >> half);
-            to.clear();
-            for row in from.chunks_exact(width).take(height) {
-                to.extend_from_slice(row);
-                to.resize(to.len() + stride - width, row[width - 1]);
+            let (width, stride, all) = (width >> half, to.0 >> half, (to.0 >> half) * (to.1 >> half));
+            if width < stride {
+                let mut padded = Vec::with_capacity(all);
+                for row in plane.chunks_exact(width) {
+                    padded.extend_from_slice(row);
+                    padded.resize(padded.len() + stride - width, row[width - 1]);
+                }
+                *plane = padded;
             }
-            for _ in height..rows {
-                to.extend_from_within(to.len() - stride..);
+            while plane.len() < all {
+                plane.extend_from_within(plane.len() - stride..);
             }
         }
+        Padded { planes, width: to.0 }
     }
 
     /// The square of W samples that begins at `at`.
@@ -534,11 +541,8 @@ pub struct Encoder {
     sps: Sps,
     pps: Pps,
     pool: Arc<Pool>,
-    source: Padded,
     /// The picture before, which the next one is predicted from.
     reference: Option<Arc<RefPic>>,
-    /// The motion of each macroblock of that picture.
-    motion: Vec<[i16; 2]>,
     /// The number that the next key frame gets.
     idr_pic_id: u32,
     /// How many pictures there were, and how many since the last key frame.
@@ -566,9 +570,7 @@ impl Encoder {
             sps,
             pps,
             pool: Arc::new(Pool::new(size, false)),
-            source: Padded { planes: [const { Vec::new() }; 3], width: size.0 },
             reference: None,
-            motion: vec![[0; 2]; size.0 / 16 * (size.1 / 16)],
             idr_pic_id: section % 2,
             pictures: 0,
             since_key: 0,
@@ -586,13 +588,56 @@ impl Encoder {
 
     /// Encodes the next picture.
     pub fn encode(&mut self, picture: Planes) -> R<Encoded> {
+        self.prepare(picture.0.map(<[u8]>::to_vec), dpb::WHOLE)?.run()
+    }
+
+    /// Encodes pictures on all processors. `feed` hands them one after the other to
+    /// the function that it gets, each with something that belongs to it. `finish`
+    /// gets both where the picture was encoded, and `sink` what comes out of it, in
+    /// the order of the pictures and on this thread.
+    ///
+    /// The bytes and the first error do not depend on the number of processors.
+    pub fn side_by_side<W: Send, T: Send>(
+        &mut self,
+        feed: impl FnOnce(&mut dyn FnMut(NewPicture, W) -> R<()>) -> R<()>,
+        finish: impl Fn(Encoded, W) -> R<T> + Sync,
+        sink: impl FnMut(T) -> R<()>,
+    ) -> R<()> {
+        let request = &self.settings.request;
+        let threads = threads(request.width as usize * request.height as usize, parallel::processors());
+        self.with_helpers(&Helpers::new(threads - 1), feed, finish, sink)
+    }
+
+    fn with_helpers<W: Send, T: Send>(
+        &mut self,
+        helpers: &Helpers,
+        feed: impl FnOnce(&mut dyn FnMut(NewPicture, W) -> R<()>) -> R<()>,
+        finish: impl Fn(Encoded, W) -> R<T> + Sync,
+        mut sink: impl FnMut(T) -> R<()>,
+    ) -> R<()> {
+        // What a picture needs of the one before, it waits for. That one has always
+        // been begun, because the queue is in order.
+        let job = |(task, with): (Task, W)| finish(task.run()?, with);
+        parallel::in_order(helpers, job, |result| result.and_then(&mut sink), |push, is_shared| {
+            feed(&mut |picture, with| {
+                if picture.is_key {
+                    self.restart();
+                }
+                let division = if is_shared() { dpb::PARTS } else { dpb::WHOLE };
+                push((self.prepare(picture.planes, division)?, with), 0)
+            })
+        })
+    }
+
+    /// Decides all that later pictures depend on, but the samples. The task can be run
+    /// at any time and on any thread. Later pictures wait for what they need of it.
+    fn prepare(&mut self, planes: [Vec<u8>; 3], division: dpb::Division) -> R<Task> {
         let request = &self.settings.request;
         let (width, height) = (request.width as usize, request.height as usize);
         let sizes = [width * height, width * height / 4, width * height / 4];
-        if picture.0.map(<[u8]>::len) != sizes {
+        if planes.each_ref().map(Vec::len) != sizes {
             return Err(invalid(format!("the planes of a picture of {width}x{height} have {sizes:?} samples")));
         }
-        self.source.fill(picture, (width, height), self.pool.size.1);
 
         let is_key = self.reference.is_none() || self.since_key == request.key_interval;
         // Every later picture depends on a key frame, so it is worth more bits.
@@ -628,19 +673,85 @@ impl Encoder {
         };
 
         let poc = 2 * self.since_key as i32;
-        let (stored, publisher) = RefPic::new(self.pictures as i32, poc, dpb::WHOLE, &self.pool);
-        let slot = |pic: &Arc<RefPic>| Some(RefSlot { pic: pic.clone(), long_term: false, num: 0 });
-        let lists = [self.reference.iter().map(slot).collect(), Vec::new()];
-        let mut dec =
-            Decoder::new(self.sps.clone(), self.pps.clone(), Picture::new(&self.pool), Some(publisher), poc);
-        let kind = parsed.kind;
-        dec.begin_slice(0, parsed, lists);
-        let mut slice = Slice {
-            writer: Writer::new(header, qp, kind, 0)?,
-            source: &self.source,
-            reference: self.reference.as_deref(),
-            before: &self.motion,
+        let (stored, publisher) = RefPic::new(self.pictures as i32, poc, division, &self.pool);
+        let reference = self.reference.replace(stored);
+        self.pictures += 1;
+        self.since_key += 1;
+        Ok(Task {
+            planes,
+            size: (request.width, request.height),
+            is_key,
+            qp,
+            header,
+            parsed,
+            first_byte: (nal_ref_idc << 5 | nal_type) as u8,
             reach: self.settings.level.reach,
+            poc,
+            reference,
+            publisher,
+            sps: self.sps.clone(),
+            pps: self.pps.clone(),
+            pool: self.pool.clone(),
+        })
+    }
+}
+
+/// How many threads encode pictures with so many luma samples side by side. Each of
+/// them holds a picture, and two more pictures wait. Together they take about
+/// [`HELD`] bytes at most, however many processors there are.
+fn threads(samples: usize, processors: usize) -> usize {
+    (HELD / (samples * BYTES_PER_SAMPLE)).saturating_sub(2).clamp(1, processors)
+}
+
+/// The memory for the pictures that are encoded side by side.
+const HELD: usize = 1 << 30;
+/// What a picture takes for each luma sample while it is encoded: the picture that
+/// was handed over, the one that a decoder shows, the parts of it that later
+/// pictures refer to, and the choices for each macroblock (measured).
+const BYTES_PER_SAMPLE: usize = 10;
+
+/// A picture to encode.
+pub struct NewPicture {
+    /// Y, Cb and Cr of the display area, without padding.
+    pub planes: [Vec<u8>; 3],
+    /// Whether it has to be a key frame, even if the interval has not ended.
+    pub is_key: bool,
+}
+
+/// A picture whose header is written.
+struct Task {
+    planes: [Vec<u8>; 3],
+    size: (u32, u32),
+    is_key: bool,
+    qp: i32,
+    header: Vec<u8>,
+    /// The same as the decoder reads it.
+    parsed: SliceHeader,
+    /// Of the NAL unit.
+    first_byte: u8,
+    reach: i32,
+    poc: i32,
+    reference: Option<Arc<RefPic>>,
+    publisher: Publisher,
+    sps: Sps,
+    pps: Pps,
+    pool: Arc<Pool>,
+}
+
+impl Task {
+    fn run(self) -> R<Encoded> {
+        let Task { size: (width, height), qp, reference, .. } = self;
+        let source = Padded::new(self.planes, width as usize, self.pool.size);
+        let slot = |pic: &Arc<RefPic>| Some(RefSlot { pic: pic.clone(), long_term: false, num: 0 });
+        let lists = [reference.iter().map(slot).collect(), Vec::new()];
+        let mut dec = Decoder::new(self.sps, self.pps, Picture::new(&self.pool), Some(self.publisher), self.poc);
+        let kind = self.parsed.kind;
+        dec.begin_slice(0, self.parsed, lists);
+        let mut slice = Slice {
+            writer: Writer::new(self.header, qp, kind, 0)?,
+            source: &source,
+            reference: reference.as_deref(),
+            reach: self.reach,
             qp,
             // √(0.85 · 2^((QP - 12) / 3)), the price of a bit beside a sum of
             // magnitudes, in sixteenths.
@@ -656,25 +767,19 @@ impl Encoder {
         }
         dec.end_picture()?;
 
-        let unit = nal_unit((nal_ref_idc << 5 | nal_type) as u8, &slice.writer.finish());
-        for (motion, mb) in self.motion.iter_mut().zip(&dec.pic.mbs) {
-            *motion = mb.mv[0][0];
-        }
+        let unit = nal_unit(self.first_byte, &slice.writer.finish());
         let mut data = (unit.len() as u32).to_be_bytes().to_vec();
         data.extend_from_slice(&unit);
         let Decoder { sps, pic, publisher, .. } = dec;
-        let crop = super::CropRect::of(&sps, pic.luma_w, request.width, request.height);
+        let crop = super::CropRect::of(&sps, pic.luma_w, width, height);
         let shown = crop.copy_planes(&pic.luma, &pic.cb, &pic.cr);
         let digest = digest(Planes([&shown[0].data, &shown[1].data, &shown[2].data]));
-        let squared_error = squared_error(&shown[0].data, picture.0[0]);
+        let squared_error = squared_error(&shown[0].data, width as usize, &source);
         if let Some(publisher) = publisher {
             publisher.finish(pic);
         }
-        self.reference = Some(stored);
-        self.pictures += 1;
-        self.since_key += 1;
         let [luma, ..] = shown;
-        Ok(Encoded { data, is_key, digest, squared_error, luma: luma.data })
+        Ok(Encoded { data, is_key: self.is_key, digest, squared_error, luma: luma.data })
     }
 }
 
@@ -683,7 +788,6 @@ struct Slice<'a> {
     writer: Writer,
     source: &'a Padded,
     reference: Option<&'a RefPic>,
-    before: &'a [[i16; 2]],
     reach: i32,
     qp: i32,
     /// What a bit costs, in sixteenths of the units of `left_over`.
@@ -1048,7 +1152,8 @@ impl Slice<'_> {
         let mut centre = whole(predicted);
         look(centre)?;
         let beside = |dx, dy| dec.neighbour(at.addr, dx, dy).map(|other| dec.pic.mbs[other].mv[0][15]);
-        let candidates = [Some([0; 2]), beside(-1, 0), beside(0, -1), beside(1, -1), Some(self.before[at.addr])];
+        let before = reference.mb(at.x / 16, at.y / 16)?.mv[0][0];
+        let candidates = [Some([0; 2]), beside(-1, 0), beside(0, -1), beside(1, -1), Some(before)];
         for place in candidates.into_iter().flatten().map(whole) {
             if place != centre && look(place)? {
                 centre = place;
@@ -1160,6 +1265,14 @@ mod tests {
         }
     }
 
+    #[test]
+    fn large_pictures_are_encoded_on_fewer_threads() {
+        let [small, hd, uhd, largest] = [320 * 180, 1920 * 1080, 3840 * 2160, 8192 * 4320];
+        assert_eq!([small, hd, uhd, largest].map(|samples| threads(samples, 4)), [4, 4, 4, 1]);
+        assert_eq!([small, hd, uhd, largest].map(|samples| threads(samples, 256)), [256, 49, 10, 1]);
+        assert_eq!([small, largest].map(|samples| threads(samples, 1)), [1, 1]);
+    }
+
     fn request(width: u32, height: u32, qp: u8, key_interval: u32) -> Request {
         let (rate, sample_aspect) = ((30, 1), None);
         Request { width, height, rate, is_rate_constant: true, qp, key_interval, color: ColorInfo::default(), sample_aspect }
@@ -1192,6 +1305,9 @@ mod tests {
             assert_eq!(frame.random_access, unit.is_key, "picture {count}");
             let shown = [&frame.planes[0].data[..], &frame.planes[1].data, &frame.planes[2].data];
             assert!(digest(Planes(shown)) == unit.digest, "picture {count} is another one");
+            assert!(shown[0] == unit.luma, "picture {count} states other samples");
+            let errors = shown[0].iter().zip(&picture[0]).map(|(a, b)| a.abs_diff(*b) as u64);
+            assert_eq!(errors.map(|error| error * error).sum::<u64>(), unit.squared_error, "picture {count}");
             for (shown, wanted) in shown.iter().zip(picture) {
                 error = shown.iter().zip(wanted).map(|(a, b)| a.abs_diff(*b)).fold(error, u8::max);
             }
@@ -1256,8 +1372,7 @@ mod tests {
             assert_eq!(units.iter().filter(|unit| unit.is_key).count(), 2);
         }
 
-        let mut padded = Padded { planes: [const { Vec::new() }; 3], width: 16 };
-        padded.fill(Planes([&[1, 2, 3, 4], &[5], &[6]]), (2, 2), 16);
+        let padded = Padded::new([vec![1, 2, 3, 4], vec![5], vec![6]], 2, (16, 16));
         let luma: mc::Block<16> = padded.block(0, 0);
         assert_eq!((luma[0][..3].to_vec(), luma[1][..3].to_vec()), (vec![1, 2, 2], vec![3, 4, 4]));
         assert_eq!(luma[2..], [luma[1]; 14]);
@@ -1334,6 +1449,52 @@ mod tests {
             for pair in headers(&units, request(48, 48, 30, key_interval)).windows(2) {
                 let numbers = [pair[0].idr_pic_id, pair[1].idr_pic_id];
                 assert!(numbers[0] != numbers[1] || numbers == [None; 2], "{length}, {key_interval}: {numbers:?}");
+            }
+        }
+    }
+
+    /// Nothing depends on how many threads take part. The pictures are large enough to
+    /// be divided into several parts.
+    #[test]
+    fn threads_change_nothing() {
+        let (width, height) = (208, 232);
+        let pictures = moving(width, height, 14);
+        let settings = Settings::new(request(width, height, 28, 9)).ok().unwrap();
+        let key_frames = [4, 5];
+        let mut encoder = Encoder::new(&settings, 0).ok().unwrap();
+        let alone: Vec<_> = (0..).zip(&pictures).map(|(number, picture)| {
+            if key_frames.contains(&number) {
+                encoder.restart();
+            }
+            encoder.encode(planes(picture)).ok().unwrap()
+        }).collect();
+        let keys: Vec<_> = (0..).zip(&alone).filter(|(_, picture)| picture.is_key).map(|(number, _)| number).collect();
+        assert_eq!(keys, [0, 4, 5]);
+        for workers in [1, 2, 3, 8] {
+            // The one behind `wrong` has another size. Before it, everything comes out.
+            for wrong in [None, Some(0), Some(7)] {
+                let mut encoder = Encoder::new(&settings, 0).ok().unwrap();
+                let mut seen = 0;
+                let end = encoder.with_helpers(
+                    &Helpers::new(workers - 1),
+                    |push| {
+                        (0..).zip(&pictures).try_for_each(|(number, picture)| {
+                            let mut planes = picture.clone();
+                            planes[2].truncate(if wrong == Some(number) { 5 } else { usize::MAX });
+                            push(NewPicture { planes, is_key: key_frames.contains(&number) }, number)
+                        })
+                    },
+                    |encoded, number| Ok((encoded, number)),
+                    |(encoded, number)| {
+                        assert_eq!(number, seen);
+                        let Encoded { data, is_key, digest, squared_error, luma } = &alone[seen];
+                        assert!(encoded.data == *data && encoded.luma == *luma && encoded.digest == *digest, "{workers}, {number}");
+                        assert_eq!((encoded.is_key, encoded.squared_error), (*is_key, *squared_error));
+                        seen += 1;
+                        Ok(())
+                    },
+                );
+                assert_eq!((seen, end.is_err()), (wrong.unwrap_or(pictures.len()), wrong.is_some()));
             }
         }
     }

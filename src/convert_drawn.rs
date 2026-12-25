@@ -10,6 +10,7 @@ use omva::subtitles::{self, Changes, Cue, Shown, Subtitles};
 use omva::{PErr, R};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
+use std::sync::Arc;
 
 /// A text may appear and disappear so many seconds away from the time that the file
 /// states. Where no picture begins as near as that, one is divided.
@@ -337,49 +338,60 @@ pub struct Pen<'a> {
     width: usize,
     color: ColorInfo,
     /// The last text, with the first shot that shows it.
-    overlay: Option<(usize, Overlay)>,
+    overlay: Option<(usize, Arc<Overlay>)>,
     pub contrasts: Contrasts,
 }
 
-impl Pen<'_> {
-    fn overlay(&mut self, shot: usize) -> R<Option<&Overlay>> {
-        let Some((range, shown)) = self.drawing.text(shot) else { return Ok(None) };
-        if self.overlay.as_ref().is_none_or(|overlay| overlay.0 != range.start) {
-            self.overlay = Some((range.start, self.drawing.lettering.draw(shown, self.color.chroma_location.unwrap_or(0))?));
-        }
-        Ok(self.overlay.as_ref().map(|overlay| &overlay.1))
-    }
+/// A shot in which the last check looks for the letters.
+pub struct Witness {
+    overlay: Arc<Overlay>,
+    width: usize,
+    line: usize,
+    /// The contrast of the letters before and after they were drawn.
+    drawn: (f64, f64),
+}
 
-    /// Draw the text of a shot into its picture.
-    pub fn draw(&mut self, shot: usize, planes: &mut [Vec<u8>; 3]) -> R<()> {
-        let (width, color) = (self.width, self.color);
-        let is_witness = self.drawing.looked_at.contains(&shot);
-        let Some(overlay) = self.overlay(shot)? else { return Ok(()) };
-        let before = is_witness.then(|| overlay.contrast(&planes[0], width));
-        overlay.put(planes, width, color.full_range);
-        if let Some(before) = before {
-            let after = overlay.contrast(&planes[0], width);
-            self.contrasts.insert(shot, (before, after));
-        }
-        Ok(())
-    }
-
-    /// Whether the letters are still there after encoding, in the shots that the last
-    /// check looks at. `luma` is what a decoder shows. It is an error if they are not.
-    pub fn judge(&mut self, shot: usize, luma: &[u8], qp: u8) -> R<()> {
-        let Some(&drawn) = self.contrasts.get(&shot) else { return Ok(()) };
-        let width = self.width;
-        let is = self.overlay(shot)?.map_or(0.0, |overlay| overlay.contrast(luma, width));
-        if is_as_drawn(drawn, is) {
+impl Witness {
+    /// Whether the letters are still there after encoding. `luma` is what a decoder
+    /// shows. It is an error if they are not.
+    pub fn judge(&self, luma: &[u8], qp: u8) -> R<()> {
+        let is = self.overlay.contrast(luma, self.width);
+        if is_as_drawn(self.drawn, is) {
             return Ok(());
         }
         let message = format!(
             "the subtitle in line {} cannot be read with --qp {qp}: the letters were {:.0} steps brighter than what is around \
              them, and are {is:.0} after encoding; a smaller --qp keeps more",
-            self.drawing.line(shot),
-            drawn.1
+            self.line, self.drawn.1
         );
         Err(PErr::new("verification_failed", "target_unreachable", message))
+    }
+}
+
+impl Pen<'_> {
+    fn overlay(&mut self, shot: usize) -> R<Option<Arc<Overlay>>> {
+        let Some((range, shown)) = self.drawing.text(shot) else { return Ok(None) };
+        if self.overlay.as_ref().is_none_or(|overlay| overlay.0 != range.start) {
+            let overlay = self.drawing.lettering.draw(shown, self.color.chroma_location.unwrap_or(0))?;
+            self.overlay = Some((range.start, Arc::new(overlay)));
+        }
+        Ok(self.overlay.as_ref().map(|overlay| overlay.1.clone()))
+    }
+
+    /// Draw the text of a shot into its picture. Returns what can judge the encoded
+    /// picture, if the last check looks at this shot.
+    pub fn draw(&mut self, shot: usize, planes: &mut [Vec<u8>; 3]) -> R<Option<Witness>> {
+        let (width, color) = (self.width, self.color);
+        let Some(overlay) = self.overlay(shot)? else { return Ok(None) };
+        if !self.drawing.looked_at.contains(&shot) {
+            overlay.put(planes, width, color.full_range);
+            return Ok(None);
+        }
+        let before = overlay.contrast(&planes[0], width);
+        overlay.put(planes, width, color.full_range);
+        let drawn = (before, overlay.contrast(&planes[0], width));
+        self.contrasts.insert(shot, drawn);
+        Ok(Some(Witness { overlay, width, line: self.drawing.line(shot), drawn }))
     }
 }
 
@@ -579,10 +591,10 @@ mod tests {
         let (drawing, _) = Drawing::new(&texts, VIEW, pictures(&[1000]), 1000).unwrap();
         let mut pen = drawing.pen(320, ColorInfo::default());
         let mut planes = [vec![90; 320 * 180], vec![128; 160 * 90], vec![128; 160 * 90]];
-        pen.draw(0, &mut planes).unwrap();
+        let witness = pen.draw(0, &mut planes).unwrap().unwrap();
         let washed = |part: i32| -> Vec<u8> { planes[0].iter().map(|&sample| (90 + (sample as i32 - 90) * part / 100) as u8).collect() };
-        assert!(pen.judge(0, &washed(100), 22).is_ok() && pen.judge(0, &washed(55), 45).is_ok());
-        let error = pen.judge(0, &washed(40), 51).unwrap_err();
+        assert!(witness.judge(&washed(100), 22).is_ok() && witness.judge(&washed(55), 45).is_ok());
+        let error = witness.judge(&washed(40), 51).unwrap_err();
         assert!(error.code == "target_unreachable" && error.message.starts_with("the subtitle in line 2 cannot be read with --qp 51: "), "{}", error.message);
     }
 }

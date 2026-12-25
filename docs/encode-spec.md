@@ -3,7 +3,7 @@
 | Item | Content |
 |---|---|
 | Document name | OMVA Encode Backend Contract Specification |
-| Version | 0.4-draft (2026-12-25) |
+| Version | 0.5-draft (2026-12-25) |
 | Status | **Draft, unpublished**. The contract for encoders: H.264 (§2 to §10) and AAC-LC (§11) |
 | Reference implementation | `src/h264_encode.rs` with `src/h264_cabac_write.rs`: H.264 Main profile, and `src/aac_encode.rs`: AAC-LC. Pure Rust, without external crates |
 | Primary standard references | ITU-T H.264 / ISO/IEC 14496-10 (the syntax and the decoding process that a stream has to follow), ISO/IEC 14496-15 (the length in front of a NAL unit), ISO/IEC 14496-3 (AAC) |
@@ -35,7 +35,7 @@
 
 ## 3. Response
 
-For each picture, before the next one is handed over:
+For each picture, in the order in which they were handed over:
 
 | Item | Meaning |
 |---|---|
@@ -52,6 +52,13 @@ The configuration record with the parameter sets can be had before the first pic
 **Sections can be joined.** The parameter sets must depend on the request alone and not on the pictures, and the first picture is a key frame. So several workers can encode sections of a movie at the same time, and the sections follow each other in one track without being encoded again.
 
 - Two key frames in a row must differ in `idr_pic_id` (§7.4.3 of H.264), also where two sections meet. So an encoder is told which section it encodes, counted from 0. The first key frame of a section has the number 0 or 1, in turn from section to section, and the ones after it have 2 and 3 in turn
+
+**Pictures can be encoded side by side.** What a picture needs of the one before are samples and motion, row by row, and nothing that is known only at its end. So the encoder begins a picture as soon as a processor core is free, and lets it wait for the rows that it looks at.
+
+- The bytes, the digests and the first error must not depend on the number of cores
+- At most two pictures more than there are threads are held at a time. With one core each picture is encoded when it is handed over
+- There are so many threads at most that these pictures take about 1 GiB, at 10 bytes for each luma sample. For 3840x2160 that is 10 threads, for 1920x1080 it is 49. More memory for more cores would have no end
+- This rests on a QP that is known before the picture. A later version that chooses the QP by the size of the pictures before may only use those that every number of cores has finished
 
 ## 4. The stream
 
@@ -99,7 +106,7 @@ With ffmpeg 9.1 (libx264, single reference, 832x480, 24 pictures per second, 72 
 | `-preset medium -bf 0 -refs 1` | 17 % more bits | 7 % more bits |
 | `-preset medium` | 29 % more bits | 1 % fewer bits |
 
-- **Behind: speed.** One picture after the other on one processor core: about 55 to 200 pictures per second at this size, where libx264 on four cores reaches 160 to 460 with `medium`
+- **Speed.** On four processor cores (Intel Xeon) 155 to 480 pictures per second at this size and with QP 22 to 37, where libx264 reaches 195 to 385 with `medium`. The larger the pictures and the finer the QP, the further libx264 is ahead: its instructions are written by hand for each kind of processor
 - **Behind: size** against `medium`. What is missing is listed in §4
 
 ## 9. What is not shown
@@ -118,7 +125,7 @@ An encoder conforms if
 3. it writes the same bytes on Linux, macOS and Windows, and
 4. sections encoded separately decode to the stated pictures when they follow each other.
 
-`tests/encode/run_tests.py` lets another decoder show 28 streams and compares every sample. It passes with ffmpeg 9.1's own decoder and with OpenH264 2.7.0, which does not derive from ffmpeg. The unit tests in `src/h264_encode.rs` cover the rest, among them a stream whose digest has to be the same on every system.
+`tests/encode/run_tests.py` lets another decoder show 28 streams and compares every sample. It passes with ffmpeg 9.1's own decoder and with OpenH264 2.7.0, which does not derive from ffmpeg. The unit tests in `src/h264_encode.rs` cover the rest, among them a stream whose digest has to be the same on every system, and one that 1, 2, 3 and 8 threads encode.
 
 ## 11. Sound: AAC-LC
 
@@ -227,3 +234,4 @@ An encoder of sound conforms if
 | 0.2-draft | 2026-12-25 | §11 added: AAC-LC |
 | 0.3-draft | 2026-12-25 | §3: the squared error of a picture, and key frames on demand. The stream states where the colour samples lie |
 | 0.4-draft | 2026-12-25 | §3: the response has the luma samples of the picture that a decoder shows |
+| 0.5-draft | 2026-12-25 | §3: pictures are encoded side by side on all processor cores. Measured again (§8) |

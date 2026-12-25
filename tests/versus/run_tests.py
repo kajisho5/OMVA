@@ -58,13 +58,13 @@ UNANSWERED = {
 # accepted, and why it is more. The newer the processor, the faster is ffmpeg in
 # comparison, so the limits come from the computers of the CI.
 SLOW_PICTURES = "ffmpeg's H.264 decoder uses instructions that were written by hand for each kind of processor"
-SLOW_ENCODING = "OMVA encodes on one processor core, and x264 on all of them with instructions written by hand"
+SLOW_ENCODING = "x264 has vector instructions written by hand, and OMVA encodes at a finer quality by default"
 SLOWER = {
     ("black", "1 min of 1080p"): (1.7, SLOW_PICTURES),
     ("black", "20 s of 1080p with one key frame"): (2.6, SLOW_PICTURES),
     ("frame", "a picture 10 s behind the only key frame"): (2.4, SLOW_PICTURES),
-    ("convert", "5 s of 1080p as 720p"): (5.0, SLOW_ENCODING),
-    ("convert", "subtitles drawn into 5 s of 1080p"): (5.0, SLOW_ENCODING),
+    ("convert", "5 s of 1080p as 720p"): (2.6, SLOW_ENCODING),
+    ("convert", "subtitles drawn into 5 s of 1080p"): (2.6, SLOW_ENCODING),
 }
 LARGER = {
     ("black", "1 min of 1080p"): (1.4, "each thread has a decoder of its own, with the pictures that it refers to"),

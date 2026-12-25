@@ -4,7 +4,7 @@
 use super::drawn::{Contrasts, Drawing, Shot, Texts};
 use super::{read_back, Data, Made, Making};
 use omva::digest::Digest;
-use omva::h264::encode::{digest, Encoder, Planes, Request, Settings};
+use omva::h264::encode::{digest, Encoder, NewPicture, Planes, Request, Settings};
 use omva::h264::{Config, DecodedFrame, Stated};
 use omva::lettering::View;
 use omva::math::log10;
@@ -284,36 +284,38 @@ impl<'a> Change<'a> {
         let mut pen = self.drawing.as_ref().map(|drawing| drawing.pen(self.to.0, *color));
         let mut shots = self.shots.iter().enumerate();
         let (mut since_key, second) = (0, self.timescale as u64);
-        self.pictures.each(scaled, |mut planes| {
-            // More than one shot only if a text appears or disappears in between.
-            for (number, shot) in shots.by_ref() {
-                let clean = (!shot.is_last).then(|| planes.clone());
-                if let Some(pen) = &mut pen {
-                    pen.draw(number, &mut planes)?;
-                }
-                if since_key >= KEY_SECONDS * second {
-                    encoder.restart();
-                }
-                let picture = encoder.encode(Planes(planes.each_ref().map(Vec::as_slice)))?;
-                if let Some(pen) = &mut pen {
-                    pen.judge(number, &picture.luma, *qp)?;
-                }
-                if picture.is_key {
-                    since_key = 0;
-                    encoded.key_frames += 1;
-                }
-                since_key += shot.duration as u64;
+        encoder.side_by_side(
+            |push| {
+                self.pictures.each(scaled, |mut planes| {
+                    // More than one shot only if a text appears or disappears in between.
+                    for (number, shot) in shots.by_ref() {
+                        let clean = (!shot.is_last).then(|| planes.clone());
+                        let witness = pen.as_mut().map(|pen| pen.draw(number, &mut planes)).transpose()?.flatten();
+                        let is_key = number == 0 || since_key >= KEY_SECONDS * second;
+                        since_key = shot.duration as u64 + if is_key { 0 } else { since_key };
+                        push(NewPicture { planes, is_key }, (shot.duration, witness))?;
+                        match clean {
+                            Some(clean) => planes = clean,
+                            None => break,
+                        }
+                    }
+                    Ok(())
+                })
+            },
+            |mut picture, (duration, witness)| {
+                witness.map_or(Ok(()), |witness| witness.judge(&picture.luma, *qp))?;
+                // Nobody needs the samples while the picture waits for its turn.
+                picture.luma = Vec::new();
+                Ok((picture, duration))
+            },
+            |(picture, duration)| {
+                encoded.key_frames += picture.is_key as u64;
                 digests.update(picture.digest.as_bytes());
                 encoded.errors += picture.squared_error;
                 encoded.greatest = encoded.greatest.max(picture.squared_error);
-                data.add(&mut made, &picture.data, shot.duration, picture.is_key)?;
-                match clean {
-                    Some(clean) => planes = clean,
-                    None => break,
-                }
-            }
-            Ok(())
-        })?;
+                data.add(&mut made, &picture.data, duration, picture.is_key)
+            },
+        )?;
         encoded.contrasts = pen.map(|pen| pen.contrasts).unwrap_or_default();
         encoded.made = made.finish();
         encoded.digest = digests.finish();
