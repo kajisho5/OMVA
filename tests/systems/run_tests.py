@@ -31,6 +31,7 @@ CHAPTERS = ";FFMETADATA1\n" + "".join(
     for start, title in ((0, "Opening"), (2000, "第2章"), (4000, "End")))
 
 LINES = "1\n00:00:01,000 --> 00:00:03,500\nOne\n\n2\n00:00:04,000 --> 00:00:05,000\n字幕\n"
+STYLED = "WEBVTT\n\n00:00.500 --> 00:00.900 line:0\n<b>A</b> &amp; <i.x>B</i>\n\n00:00.700 --> 01:00:00.000\n<v 話者>終わり</v>\n"
 
 INPUTS = {
     "av.mp4": ["-f", "lavfi", "-i", PICTURES, "-f", "lavfi", "-i", SOUND, *X264, "-bf", "2", "-c:a", "aac", "-b:a", "96k"],
@@ -91,6 +92,11 @@ def commands():
         yield ["cut", name, "--start", "0.4", "--duration", "1.3", "--output", "out.mp4"]
         yield ["extract", name, "--output", "out.m4a"]
         yield ["join", name, name, "--output", "出力.mp4"]
+    for name in [*MOVIES, "moving.mov", "hevc.mp4", "early.mp4", "subtitles.mp4", "mono.m4a", "large.mp4", "short.mp4", "text.mp4"]:
+        yield ["convert", name, "--loudness", "-20", "--output", "out.mp4"]
+        yield ["convert", name, "--gain", "-3", "--true-peak", "-6", "--sound-bit-rate", "80000", "--output", "out.mp4"]
+        yield ["convert", name, "--subtitles", "lines.srt", "--language", "jpn", "--output", "out.mp4"]
+        yield ["convert", name, "--subtitles", "字幕 [1].vtt", "--gain", "-2.5", "--output", "出力.mp4"]
 
 
 def make_inputs():
@@ -98,10 +104,11 @@ def make_inputs():
         f.write(CHAPTERS)
     with open("lines.srt", "w", encoding="utf-8", newline="\n") as f:
         f.write(LINES)
+    with open("字幕 [1].vtt", "w", encoding="utf-8", newline="\n") as f:
+        f.write(STYLED)
     for name, arguments in INPUTS.items():
         subprocess.run(["ffmpeg", "-y", "-v", "error", *arguments, "-fflags", "+bitexact", name], check=True)
     os.remove("chapters.txt")
-    os.remove("lines.srt")
     with open("av.mp4", "rb") as f, open("short.mp4", "wb") as short:
         short.write(f.read()[:5000])
     with open("text.mp4", "wb") as f:

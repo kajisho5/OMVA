@@ -200,6 +200,8 @@ Beside ffmpeg 9.1's encoder `aac`, on 7 sounds of 12 seconds (5 pieces of music,
 - The text of ISO/IEC 14496-3 could not be opened while this was written. The syntax rests on OMVA's decoder, which was compared with other decoders on real files, and on decoders of other origin that read the streams
 - The formulas of §11.6 for Bark (Traunmüller) and the threshold in quiet (Terhardt) are widely published. The papers, and 3GPP TS 26.403, which describes an encoder, could not be opened from here
 - Whether a decoder of the smallest buffer is always kept from running empty rests on the rule of §11.3 and was not tried on devices
+- A pure tone gets more noise than necessary. At 128,000 bits per second for two channels, a tone of 440 Hz is 37 dB above the noise, with ffmpeg 9.1's encoder 64 dB; for white noise it is the other way round, 7 against 5 dB. Listening was not tested. The windows of the other shape (Kaiser-Bessel) and a measure for how tonal a band is are not used yet
+- Few bits change how loud noise is. Pink noise in one channel became 0.35 LU louder at 80,000 bits per second, and white noise in two channels differed by up to 1.9 LU at 64,000, depending on its volume. convert makes up for it (convert-spec.md §4.5), but not always. The step size of a band should be chosen so that its energy stays
 - AAC is covered by patents in some countries. Before OMVA is sold, this has to be settled with a lawyer
 
 ### 11.9 Conformance

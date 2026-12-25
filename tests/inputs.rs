@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-const COMPONENTS: [(&str, &str, &[&str]); 11] = [
+const COMPONENTS: [(&str, &str, &[&str]); 12] = [
     ("probe", env!("CARGO_BIN_EXE_probe"), &[]),
     ("analyze", env!("CARGO_BIN_EXE_analyze"), &[]),
     ("loudness", env!("CARGO_BIN_EXE_loudness"), &[]),
@@ -21,6 +21,7 @@ const COMPONENTS: [(&str, &str, &[&str]); 11] = [
     ("cut", env!("CARGO_BIN_EXE_cut"), &["--start", "0", "--output", "out.mp4"]),
     ("extract", env!("CARGO_BIN_EXE_extract"), &["--output", "out.m4a"]),
     ("join", env!("CARGO_BIN_EXE_join"), &["other.mp4", "--output", "out.mp4"]),
+    ("convert", env!("CARGO_BIN_EXE_convert"), &["--gain", "-3", "--output", "out.mp4"]),
 ];
 
 /// Inputs that are no regular files. Windows has names that stand for devices

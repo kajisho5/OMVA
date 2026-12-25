@@ -58,7 +58,10 @@ pub(crate) fn name(d: &[u8], b: &BoxFull) -> String {
         }
         // Behind version and flags: the type of the grouping.
         (b"sgpd" | b"sbgp", &[_, _, _, _, a, b, c, d, ..]) => format!("{typ}({})", text(&[a, b, c, d])),
-        (b"----", _) if gapless::is_item(d, b) => format!("{typ}(iTunSMPB)"),
+        (b"----", _) => match gapless::item_name(d, b) {
+            Some(own) => format!("{typ}({})", String::from_utf8_lossy(own)),
+            None => typ,
+        },
         _ => typ,
     }
 }
@@ -1048,6 +1051,11 @@ impl Movie {
         Ok(stated)
     }
 
+    /// The bytes of the file.
+    pub fn input(&self) -> &Input {
+        &self.input
+    }
+
     /// Read the bytes of the file from the position `at` on.
     pub fn read(&self, at: u64, into: &mut [u8]) -> R<()> {
         self.input.read_at(at, into)
@@ -1108,12 +1116,10 @@ impl Movie {
     /// d, v, x, y and w of the matrix, the width and the height. The matrix is
     /// that of the track, followed by that of the movie.
     pub fn display(&self, index: usize) -> Option<([f64; 9], f64, f64)> {
-        let content = |boxes, typ| find(boxes, typ).map(|b| body(&self.moov, b));
-        let is_long = |d: &[u8]| d.first() == Some(&1);
-        let tkhd = content(&self.tracks[index].trak, b"tkhd")?;
-        let at = if is_long(tkhd) { 52 } else { 40 };
+        let tkhd = body(&self.moov, find(&self.tracks[index].trak, b"tkhd")?);
+        let at = if tkhd.first() == Some(&1) { 52 } else { 40 };
         let mut placed = matrix(tkhd, at)?;
-        if let Some(movie) = content(&self.children, b"mvhd").and_then(|d| matrix(d, if is_long(d) { 48 } else { 36 })) {
+        if let Some(movie) = self.matrix() {
             let track = placed;
             for (i, value) in placed.iter_mut().enumerate() {
                 let (row, column) = (i / 3 * 3, i % 3);
@@ -1121,6 +1127,12 @@ impl Movie {
             }
         }
         Some((placed, fixed(tkhd, at + 36, 16)?, fixed(tkhd, at + 40, 16)?))
+    }
+
+    /// The matrix that applies to all tracks, behind their own ones.
+    pub fn matrix(&self) -> Option<[f64; 9]> {
+        let mvhd = body(&self.moov, find(&self.children, b"mvhd")?);
+        matrix(mvhd, if mvhd.first() == Some(&1) { 48 } else { 36 })
     }
 
     /// The timescales with which the file states times.

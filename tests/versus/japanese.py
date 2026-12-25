@@ -43,5 +43,7 @@ JAPANESE = {
     "a picture in 1 min of 1080p": "1080p の動画1分から画像1枚",
     "20 s of 1080p with one key frame": "キーフレームが1枚だけの 1080p の動画20秒",
     "a picture 10 s behind the only key frame": "1枚だけのキーフレームから10秒後の画像",
+    "the sound of 1 min of 1080p at another loudness": "1080p の動画1分の音量を変える",
+    "subtitles added to 1 min of 1080p": "1080p の動画1分に字幕を付ける",
     "reasons": "負けている理由は [ffmpeg との比較](https://github.com/kajisho5/OMVA/blob/main/docs/ja/comparison-with-ffmpeg.md) の §4.1 にある。",
 }

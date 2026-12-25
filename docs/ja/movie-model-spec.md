@@ -2,7 +2,7 @@
 
 2026-12-23 作成。MP4/MOV を読むときに各部品が共有する内容（ムービーモデル。§3・§4）と、remux・cut・extract・join が再エンコードなしで MP4/MOV を書くときに共有する内容（§5〜§8）を定める。各部品がこのモデルを使って何をするかは、それぞれの仕様に書く。remux は stage2-spec.md、cut・extract・join は cut-extract-join-spec.md、probe は probe-spec.md、decode は audio-decode-spec.md、frame は frame-extract-spec.md、black は black-spec.md、analyze は analyze-spec.md である。エラーコードは OMVA エラー分類レジストリ 0.8 に従う。
 
-状態: ドラフト。参照実装は `src/movie.rs`（モデル）、`src/gapless.rs`（`iTunSMPB`）、`src/mux/`（書き出しと出口検証）、`src/writer.rs`（書き出す4部品に共通の処理）である。MP4/MOV を読むすべての部品が、これを使う。remux・cut・extract・join・probe・decode・frame・black・analyze である。
+状態: ドラフト。参照実装は `src/movie.rs`（モデル）、`src/gapless.rs`（`iTunSMPB`）、`src/mux/`（書き出しと出口検証）、`src/writer.rs`（書き出す部品に共通の処理）である。MP4/MOV を読むすべての部品が、これを使う。remux・cut・extract・join・convert・probe・decode・frame・black・analyze である。
 
 ## 1. この仕様がある理由
 
@@ -259,7 +259,7 @@ extract で選ばれなかったトラックは、1つずつ書き出さない�
 |---|---|
 | `start_time`（入力ごと） | §4.2 の開始時刻（秒） |
 | `unreferenced_media_bytes`（入力ごと） | 入力の `mdat` にあり、どのトラックのサンプルにも属さないバイト数。出力には含まれない |
-| `not_carried_over` | 入力にあり出力にないボックスのパス。例: `moov/trak[1]/mdia/minf/stbl/subs`。トラックの番号は、0 から数えた入力でのインデックスである。`uuid`・`sgpd`・`sbgp` の後ろには、識別子または種別を括弧で付ける。`iTunSMPB` の項目は `----(iTunSMPB)` と書く。該当がなければ空である |
+| `not_carried_over` | 入力にあり出力にないボックスのパス。例: `moov/trak[1]/mdia/minf/stbl/subs`。トラックの番号は、0 から数えた入力でのインデックスである。`uuid`・`sgpd`・`sbgp` の後ろには、識別子または種別を括弧で付ける。独自の名前を持つ iTunes の項目には、その名前を付ける。例: `----(iTunSMPB)`。該当がなければ空である |
 
 - XML: `start_time` と `unreferenced_media_bytes` は `input` の属性とし、パスは1つずつ `<not_carried_over path="…"/>` 要素とする
 - CSV: 2つの値は `input` 行の末尾に足し、パスは1つずつ `not_carried_over,<パス>` の行とする

@@ -161,6 +161,9 @@ fn answers(seed: u64, with_subtitles: bool) -> Vec<(String, String)> {
             note(format!("cut {}", all[1..].join(" ")), run("cut", env!("CARGO_BIN_EXE_cut"), &all));
         }
     }
+    // They end behind any movie. The first one may begin there too.
+    let lines = TestFile::new(b"1\n00:00:00,000 --> 00:00:00,050\nfirst\n\n2\n00:00:00,020 --> 99:00:00,000\nsecond\n");
+    note("convert".to_string(), run("convert", env!("CARGO_BIN_EXE_convert"), &[paths[0], "--subtitles", lines.path()]));
     if paths.len() > 1 {
         note("join".to_string(), run("join", env!("CARGO_BIN_EXE_join"), &paths));
     }
@@ -191,7 +194,8 @@ fn every_movie_can_be_copied() {
             let is_right = match code.as_str() {
                 "" => true,
                 // The range contains nothing, or less than a unit.
-                "range_out_of_bounds" | "invalid_range" => name.starts_with("cut"),
+                "invalid_range" => name.starts_with("cut"),
+                "range_out_of_bounds" => name.starts_with("cut") || name.starts_with("convert"),
                 "no_audio_track" => name.starts_with("extract"),
                 // The sum of the lengths does not fit into its field.
                 "unsupported_format" => name.starts_with("join"),

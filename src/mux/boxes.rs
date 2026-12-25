@@ -170,7 +170,7 @@ pub(super) fn own_roll(plan: &Plan, parts: &[Part]) -> Option<Vec<u8>> {
 
 // ===================== The front of the file =====================
 
-fn boxed(typ: &[u8; 4], content: &[u8]) -> R<Vec<u8>> {
+pub(super) fn boxed(typ: &[u8; 4], content: &[u8]) -> R<Vec<u8>> {
     let size = u32::try_from(content.len() + 8).map_err(|_| too_long())?;
     Ok([&size.to_be_bytes(), &typ[..], content].concat())
 }
@@ -285,7 +285,7 @@ impl Header<'_> {
         read().ok_or_else(|| corrupt("truncated", &format!("{} ends inside its fields", text(&b.typ))))
     }
 
-    fn write(&self) -> Vec<u8> {
+    pub fn write(&self) -> Vec<u8> {
         let wide = [self.created, self.modified, self.duration].iter().any(|&t| t > u32::MAX as u64);
         let time = |t: u64| if wide { t.to_be_bytes().to_vec() } else { (t as u32).to_be_bytes().to_vec() };
         let version = (wide as u32) << 24 | self.flags;

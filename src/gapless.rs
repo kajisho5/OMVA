@@ -51,14 +51,20 @@ pub(crate) fn metadata(d: &[u8], b: &BoxFull) -> Option<(usize, Vec<BoxFull>)> {
     })
 }
 
-/// Whether the box `b` is an item `iTunSMPB`.
-pub(crate) fn is_item(d: &[u8], b: &BoxFull) -> bool {
+/// The name of an item of iTunes that has a name of its own.
+pub(crate) fn item_name<'a>(d: &'a [u8], b: &BoxFull) -> Option<&'a [u8]> {
     let field = |typ: &[u8; 4]| {
         let fields = parse_boxes_full(d, b.body_start, b.end).ok()?;
         // Behind version and flags.
         body(d, find(&fields, typ)?).get(4..)
     };
-    &b.typ == b"----" && field(b"mean") == Some(b"com.apple.iTunes") && field(b"name") == Some(b"iTunSMPB")
+    let is_named = &b.typ == b"----" && field(b"mean") == Some(b"com.apple.iTunes");
+    field(b"name").filter(|_| is_named)
+}
+
+/// Whether the box `b` is an item `iTunSMPB`.
+pub(crate) fn is_item(d: &[u8], b: &BoxFull) -> bool {
+    item_name(d, b) == Some(b"iTunSMPB")
 }
 
 /// What the file states, if it has exactly one item. `boxes` are those in

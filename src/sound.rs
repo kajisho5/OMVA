@@ -586,7 +586,8 @@ fn config_of(movie: &Movie, index: usize, entry: usize) -> R<aac::Config> {
 }
 
 impl Sound {
-    fn of_movie(movie: Movie, track: usize) -> R<Sound> {
+    /// Find the sound of the track `track`, counted like in [`Sound::open`].
+    pub fn of_movie(movie: Movie, track: usize) -> R<Sound> {
         let audio: Vec<usize> = (0..movie.tracks.len()).filter(|&index| movie.tracks[index].kind == "audio").collect();
         if audio.is_empty() {
             return Err(unsupported("no_audio_track", "the file has no audio track"));

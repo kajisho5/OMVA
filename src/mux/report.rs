@@ -90,7 +90,7 @@ pub struct Report {
     several: bool,
     inputs: Vec<Fields>,
     output: Fields,
-    section: Option<Section>,
+    sections: Vec<Section>,
     streams: Vec<Fields>,
     not_carried_over: Vec<String>,
     checks: Vec<Fields>,
@@ -98,7 +98,13 @@ pub struct Report {
 
 impl Report {
     /// The report on `written`, a file that has passed its verification.
-    pub fn new(root: &'static str, options: &Options, inputs: &[Movie], section: Option<Section>, written: Written) -> Report {
+    pub fn new(
+        root: &'static str,
+        options: &Options,
+        inputs: &[Movie],
+        sections: impl IntoIterator<Item = Section>,
+        written: Written,
+    ) -> Report {
         let input = |(path, movie): (&String, &Movie)| {
             let seconds = |ticks| movie.clock.seconds(ticks);
             vec![
@@ -137,7 +143,7 @@ impl Report {
                 ("size", written.size.into()),
                 ("faststart", options.faststart.into()),
             ],
-            section,
+            sections: sections.into_iter().collect(),
             streams: written.streams.iter().enumerate().map(stream).collect(),
             checks: written.checks.iter().map(check).collect(),
             not_carried_over: written.not_carried_over,
@@ -147,6 +153,11 @@ impl Report {
     /// Add a field to each of the inputs.
     pub fn add_to_inputs(&mut self, name: &'static str, values: impl Iterator<Item = Value>) {
         self.inputs.iter_mut().zip(values).for_each(|(input, value)| input.push((name, value)));
+    }
+
+    /// Add a field to each of the streams.
+    pub fn add_to_streams(&mut self, name: &'static str, values: impl Iterator<Item = Value>) {
+        self.streams.iter_mut().zip(values).for_each(|(stream, value)| stream.push((name, value)));
     }
 
     pub fn json(&self) -> String {
@@ -164,7 +175,7 @@ impl Report {
             false => ("input", self.inputs.first().map(object).unwrap_or_default()),
         }];
         members.push(("output", object(&self.output)));
-        members.extend(self.section.iter().map(|s| (s.name, object(&s.fields))));
+        members.extend(self.sections.iter().map(|s| (s.name, object(&s.fields))));
         members.push(("streams", objects(&self.streams)));
         let paths = self.not_carried_over.iter().map(|path| Value::from(path.as_str()).json());
         members.push(("not_carried_over", array(paths.collect())));
@@ -189,7 +200,7 @@ impl Report {
         };
         let mut lines: Vec<String> = self.inputs.iter().map(|input| element("input", input)).collect();
         lines.push(element("output", &self.output));
-        lines.extend(self.section.iter().map(|s| element(s.element, &s.fields)));
+        lines.extend(self.sections.iter().map(|s| element(s.element, &s.fields)));
         lines.push("<streams>".to_string());
         lines.extend(self.streams.iter().map(|stream| "    ".to_string() + &element("stream", stream)));
         lines.push("</streams>".to_string());
@@ -210,7 +221,7 @@ impl Report {
         };
         let mut out: String = self.inputs.iter().map(|input| row("input", input)).collect();
         out += &row("output", &self.output);
-        if let Some(section) = &self.section {
+        for section in &self.sections {
             if section.row_per_field {
                 let field = |(name, value): &(&str, Value)| format!("{}.{name},{}\n", section.name, value.csv());
                 out.extend(section.fields.iter().map(field));

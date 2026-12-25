@@ -380,11 +380,8 @@ def loudness(score, folder):
     def make_louder(source, look):
         """To -14 LUFS with peaks of at most -1 dBTP, by the same factor everywhere."""
         limits = "loudnorm=I=-14:TP=-1:LRA=50:print_format=json"
-        log = tool("ffmpeg", "-i", source, "-af", limits, "-f", "null", "-")
-        first = json.loads(log[log.rindex("{"):log.rindex("}") + 1])
-        known = ":".join(f"measured_{name}={first['input_' + key]}" for name, key in (("I", "i"), ("TP", "tp"), ("LRA", "lra"), ("thresh", "thresh")))
         return score.files(look, "louder.wav", [source, "--target", "-14", "--true-peak", "-1"],
-                           ["-i", source, "-af", f"{limits}:linear=true:{known}", "-ar", str(RATE), "-c:a", "pcm_s16le"])
+                           ["-i", source, "-af", f"{limits}:linear=true:{measured(source, limits)}", "-ar", str(RATE), "-c:a", "pcm_s16le"])
 
     def levels(path):
         """The peaks of the tones in both halves, in decibels."""
@@ -473,5 +470,91 @@ def analyze(score, folder):
               [float(value) for value in re.findall(r"silence_(?:start|end): (-?[\d.]+)", log)], 0.03)
 
 
+# ---------- converting ----------
+
+def convert(score, folder):
+    plain = folder("plain.mp4")
+
+    def with_sound(name, *parts):
+        channel = [value for part in parts for value in part]
+        source = wave(folder(name + ".wav"), channel, channel)
+        return folder(name + ".mp4", lambda path: ffmpeg("-i", plain, "-i", source, "-map", "0:v", "-map", "1", "-c:v", "copy",
+                                                         "-c:a", "aac", "-b:a", "192k", path))
+
+    def levels(path):
+        """The peaks of the tones in both halves, in decibels. ffmpeg plays what both have written."""
+        ffmpeg("-i", path, "-vn", "-c:a", "pcm_s16le", folder("heard.wav"))
+        sound = samples(folder("heard.wav"))[0]
+        middle, edge = len(sound) // 2, RATE
+        return [round(10 * math.log10(2 * sum(v * v for v in part) / len(part) / 32768 ** 2), 2)
+                for part in (sound[edge:middle - edge], sound[middle + edge:-edge])]
+
+    def make_louder(source, look):
+        limits = "loudnorm=I=-14:TP=-1:LRA=50:print_format=json"
+        return score.files(look, "louder.mp4", [source, "--loudness", "-14", "--true-peak", "-1"],
+                           ["-i", source, "-map", "0", "-c:v", "copy", "-af", f"{limits}:linear=true:{measured(source, limits)}",
+                            "-ar", str(RATE), "-c:a", "aac", "-b:a", "192k"])
+
+    source = with_sound("two-levels", tone(5, -26), tone(5, -20))
+    louder = -14 - 10 * math.log10((10 ** (loudness_of(-26, -26) / 10) + 10 ** (loudness_of(-20, -20) / 10)) / 2)
+    score.ask("two levels of the sound made louder", [round(-26 + louder, 2), round(-20 + louder, 2)], *make_louder(source, levels), 0.15)
+    truth = {"vide": played(source)["vide"]}
+    score.ask("the pictures beside a sound that is made louder", "the same", *make_louder(source, lambda path: compared(truth, played(path))))
+    burst = with_sound("one-burst", tone(5, -30), tone(0.02, -3), tone(4.98, -30))
+    score.ask("louder than the peaks allow", "refused", *make_louder(burst, lambda path: "success with a sound that differs by more than a factor"))
+    # A tone with a peak of 4 dB cannot be played.
+    volume = lambda decibels: ["-map", "0", "-c:v", "copy", "-af", f"volume={decibels}dB", "-c:a", "aac", "-b:a", "192k"]
+    score.ask_of_files("so loud that the samples exceed full scale", "refused", lambda path: "success", "distorted.mp4",
+                       [source, "--gain", "24"], ["-i", source, *volume(24)])
+    late = with_edits(plain, folder("late.mp4"), [(0.5, None), (9.5, PRIMING)], b"soun")
+    score.ask_of_files("when a sound that begins late is heard after it was changed", 0.5,
+                       begin_of_sound, "late-changed.mp4", [late, "--gain", "-6"],
+                       ["-i", late, *volume(-6)], 0.001)
+
+    def add(question, expected, look, *lines, within=0):
+        """Both add the subtitles to the plain movie."""
+        path = write(folder("added.srt"), *lines)
+        score.ask_of_files(question, expected, look, "added.mp4", [plain, "--subtitles", path],
+                           ["-i", plain, "-i", path, "-map", "0", "-map", "1", "-c", "copy", "-c:s", "mov_text"], within)
+
+    def shown(path):
+        """The subtitles as (from, until, text)."""
+        texts = {media.checksum(struct.pack(">H", len(text)) + text, False): text.decode() for text in (b"", b"one", "二".encode(), b"three")}
+        tracks = played(path)
+        return " ".join(f"{float(a):.2f}-{float(b):.2f} {texts.get(packet, '?')}" for a, b, packet, _ in tracks.get("sbtl", tracks.get("text"))[0]
+                        if texts.get(packet) != "" and b - a > MILLISECOND)
+
+    first = b"1\n00:00:01,000 --> 00:00:03,000\none\n\n"
+    add("texts and times of subtitles that are added", "1.00-3.00 one 5.00-7.50 二", shown, first, "2\n00:00:05,000 --> 00:00:07,500\n二\n".encode())
+    add("subtitles that overlap", "at 2.5 s both", lambda path: overlapping(path), first, b"2\n00:00:02,000 --> 00:00:04,000\nthree\n")
+    add("length of a movie with a subtitle that ends 5 s too late", 10,
+        lambda path: max(b for tracks in played(path).values() for track in tracks for _, b, _, _ in track),
+        first, b"2\n00:00:08,000 --> 00:00:15,000\nthree\n", within=0.03)
+    add("a subtitle whose time cannot be read", "refused", lambda path: "success with " + shown(path), first, b"2\n00:00:O5,000 --> 00:00:07,000\nthree\n")
+    add("a subtitle file in an unknown encoding", "refused", lambda path: "success", first, "2\n00:00:05,000 --> 00:00:07,000\n字幕\n".encode("shift_jis"))
+
+
+def measured(source, limits):
+    """What the first run of loudnorm hands to the second one."""
+    log = tool("ffmpeg", "-i", source, "-af", limits, "-f", "null", "-")
+    first = json.loads(log[log.rindex("{"):log.rindex("}") + 1])
+    return ":".join(f"measured_{name}={first['input_' + key]}" for name, key in (("I", "i"), ("TP", "tp"), ("LRA", "lra"), ("thresh", "thresh")))
+
+
+def begin_of_sound(path):
+    """When a movie plays the first sample of the recording. In the media 1024 samples
+    of the encoder lie in front of it, whether an edit list leaves them out or not."""
+    at, _, packet, skipped = heard(played(path)["soun"][0])[0]
+    return at - skipped + float(PRIMING) - media.packets_of_sound(path).index(packet) * 1024 / RATE
+
+
+def overlapping(path):
+    """What is on the screen at 2.5 s: one subtitle from 1 s to 3 s, the other from 2 s to 4 s."""
+    data, tracks = read(path), played(path)
+    now = [packet for a, b, packet, _ in tracks.get("sbtl", tracks.get("text"))[0] if a <= 2.5 < b]
+    texts = {media.checksum(struct.pack(">H", len(text)) + text, False): text.decode() for text in (b"one", b"three")}
+    return " and ".join(texts.get(packet, "both") for packet in now).replace("both", "at 2.5 s both") or "nothing"
+
+
 COMPONENTS = {function.__name__: function for function in
-              (probe, remux, cut, extract, join, decode, loudness, silence, black, frame, analyze)}
+              (probe, remux, cut, extract, join, decode, loudness, silence, black, frame, analyze, convert)}

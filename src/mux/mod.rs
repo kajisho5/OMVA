@@ -5,6 +5,7 @@
 
 mod boxes;
 mod command;
+pub mod compose;
 mod entries;
 mod parameters;
 mod report;
@@ -22,7 +23,7 @@ use std::ops::Range;
 pub use command::{describe_tracks, Options};
 pub use entries::differences;
 pub use report::{Report, Section, Value};
-pub use verify::Check;
+pub use verify::{passed, Check};
 
 /// The media is copied in blocks of at most this many bytes.
 const BLOCK: u64 = 1 << 20;
@@ -91,7 +92,18 @@ pub struct Written {
     pub not_carried_over: Vec<String>,
 }
 
-impl Plan<'_> {
+impl<'a> Plan<'a> {
+    /// What copies all tracks of the only input as they are.
+    pub fn copy(inputs: &'a [Movie], faststart: bool) -> Plan<'a> {
+        let clock = Clock::new(inputs[0].timescales());
+        let to = length(&inputs[0], clock);
+        let part = |(track, source): (usize, &crate::movie::Track)| {
+            vec![Part { input: 0, track, samples: 0..source.samples.count(), from: 0, to, at: 0, hold: false, closed: true }]
+        };
+        let tracks = inputs[0].tracks.iter().enumerate().map(part).collect();
+        Plan { inputs, clock, tracks, whole: true, sound: false, faststart, names: Names::Numbered }
+    }
+
     fn source(&self, part: &Part) -> &crate::movie::Track {
         &self.inputs[part.input].tracks[part.track]
     }
@@ -442,6 +454,14 @@ fn copy(plan: &Plan, blocks: &[Block], out: &mut impl Write) -> R<Vec<String>> {
 /// Write the file that `plan` describes, check it, and only then give it the
 /// name `output`.
 pub fn write(plan: &Plan, output: &str, overwrite: bool) -> R<Written> {
+    let temporary = Temporary::create(output)?;
+    let written = write_into(plan, &temporary)?;
+    temporary.put_in_place(output, overwrite)?;
+    Ok(written)
+}
+
+/// Write the file that `plan` describes into a temporary file, and check it.
+pub fn write_into(plan: &Plan, temporary: &Temporary) -> R<Written> {
     let mut tracks = plan.tracks.iter().map(|parts| assemble(plan, parts)).collect::<R<Vec<_>>>()?;
     let blocks = interleave(plan, &tracks);
     let bytes: u64 = blocks.iter().map(|b| b.bytes).sum();
@@ -465,7 +485,6 @@ pub fn write(plan: &Plan, output: &str, overwrite: bool) -> R<Written> {
     place(&blocks, &mut tracks, start);
     let moov = boxes::moov(plan, &tracks, wide)?;
 
-    let temporary = Temporary::create(output)?;
     let mut out = BufWriter::with_capacity(BLOCK as usize, &temporary.file);
     out.write_all(&front.bytes).map_err(write_failed)?;
     if plan.faststart {
@@ -481,9 +500,7 @@ pub fn write(plan: &Plan, output: &str, overwrite: bool) -> R<Written> {
 
     let size = front.bytes.len() + moov.bytes.len() + data.len();
     let dropped = [front.dropped, moov.dropped].concat();
-    let written = verify::verify(plan, &temporary.path, size as u64 + bytes, &digests, &dropped)?;
-    temporary.put_in_place(output, overwrite)?;
-    Ok(written)
+    verify::verify(plan, &temporary.path, size as u64 + bytes, &digests, &dropped)
 }
 
 #[cfg(test)]

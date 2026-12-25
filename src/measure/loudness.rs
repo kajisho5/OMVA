@@ -14,6 +14,39 @@ pub struct Measurement {
     pub momentary_max_lufs: Option<f64>,
     pub shortterm_max_lufs: Option<f64>,
     pub note: Option<String>,
+    /// The sum of the mean squares of each block behind the K-weighting.
+    blocks: Vec<f64>,
+}
+
+impl Measurement {
+    /// The integrated loudness of the same sound with another gain in decibels.
+    /// It is not always the sum of both: the absolute gate does not move with
+    /// the sound, so other blocks can count.
+    pub fn loudness_with(&self, gain: f64) -> Option<f64> {
+        let factor = from_decibels(gain);
+        integrated(&self.blocks, factor * factor).map(|gated| gated.1)
+    }
+
+    /// The gain in decibels with which the sound has this integrated loudness,
+    /// or the nearest one found if there is none. `None` if the sound has no
+    /// loudness.
+    pub fn gain_to(&self, target: f64) -> Option<f64> {
+        let mut gain = target - self.integrated_lufs?;
+        let mut best = (f64::INFINITY, gain);
+        // Each step is right unless another block comes in or drops out.
+        for _ in 0..32 {
+            let Some(loudness) = self.loudness_with(gain) else { break };
+            let off = target - loudness;
+            if off.abs() < best.0 {
+                best = (off.abs(), gain);
+            }
+            if off.abs() < 1e-6 {
+                break;
+            }
+            gain += off;
+        }
+        Some(best.1)
+    }
 }
 
 // ===================== K-weighting =====================
@@ -440,6 +473,7 @@ impl Meter {
             momentary_max_lufs: None,
             shortterm_max_lufs: None,
             note: Some(note.to_string()),
+            blocks: Vec::new(),
         };
         if self.frames == 0 {
             return nothing("no audio samples present");
@@ -454,10 +488,7 @@ impl Meter {
             true => self.energy.means(block),
             false => vec![self.energy.total() / self.frames as f64],
         };
-        let is_loud = |z: &f64, gate: f64| loudness(*z) > gate;
-        let gated = |gate: f64| mean(blocks.iter().copied().filter(|z| is_loud(z, -70.0) && is_loud(z, gate)));
-        let ungated = gated(-70.0).map(loudness);
-        let integrated = ungated.and_then(|all| gated(all - 10.0)).map(loudness);
+        let (ungated, integrated) = integrated(&blocks, 1.0).unzip();
         let short: Vec<f64> = self.energy.means(window).into_iter().map(loudness).collect();
         let highest = |values: &mut dyn Iterator<Item = f64>| values.filter(|l| l.is_finite()).reduce(f64::max);
         Measurement {
@@ -468,8 +499,21 @@ impl Meter {
             momentary_max_lufs: highest(&mut blocks.iter().copied().map(loudness)),
             shortterm_max_lufs: highest(&mut short.iter().copied()),
             note: integrated.is_none().then(|| "all blocks at or below the -70 LUFS absolute gate".to_string()),
+            blocks,
         }
     }
+}
+
+/// The loudness of the blocks above the absolute gate, and the integrated
+/// loudness, if the energy of each block is `factor` times as large (§2.1).
+fn integrated(blocks: &[f64], factor: f64) -> Option<(f64, f64)> {
+    let is_loud = |z: &f64, gate: f64| loudness(*z) > gate;
+    let gated = |gate: f64| {
+        let blocks = blocks.iter().map(|z| z * factor);
+        mean(blocks.filter(|z| is_loud(z, -70.0) && is_loud(z, gate))).map(loudness)
+    };
+    let all = gated(-70.0)?;
+    Some((all, gated(all - 10.0)?))
 }
 
 /// The loudness of a sum of mean squares (§2.1).
@@ -533,6 +577,37 @@ mod tests {
 
     /// Sounds whose peak lies between samples, at a sample, at the ends, and at a
     /// place that is hardly louder than the rest.
+    /// A quiet part below the absolute gate becomes louder than it with some
+    /// gains, and counts then.
+    #[test]
+    fn a_gain_leads_to_the_loudness_although_the_gate_stays() {
+        let mut random = Random(5);
+        let mut noise = |level: f64| from_decibels(level) * (random.below(2001) as f64 / 1000.0 - 1.0);
+        let samples = sound(48000 * 12, 1, 24, |frame, _| match frame / 48000 {
+            0..3 => noise(-40.0),
+            3..6 => noise(-54.0),
+            _ => noise(-72.0),
+        });
+        let measured = |gain: f64| {
+            let gained: Vec<i32> = samples.iter().map(|&x| (x as f64 * from_decibels(gain)).round() as i32).collect();
+            let mut meter = Meter::new(1, 48000, 24);
+            meter.push(&gained);
+            meter.finish()
+        };
+        let plain = measured(0.0);
+        let mut furthest = 0.0f64;
+        for target in [-60.0, -43.0, -30.0, -23.0, -14.0] {
+            let gain = plain.gain_to(target).unwrap();
+            let reached = measured(gain).integrated_lufs.unwrap();
+            assert!((reached - target).abs() < 0.001, "{target}: {reached} with {gain} dB");
+            assert!((plain.loudness_with(gain).unwrap() - target).abs() < 1e-6);
+            furthest = furthest.max((gain - (target - plain.integrated_lufs.unwrap())).abs());
+        }
+        assert!(furthest > 0.5, "the test needs a sound for which the difference is wrong: {furthest}");
+        assert_eq!(plain.loudness_with(-60.0), None);
+        assert_eq!(measured(-200.0).gain_to(-23.0), None);
+    }
+
     #[test]
     fn the_true_peak_is_the_formula_of_the_specification_to_the_last_bit() {
         let mut random = Random(1);

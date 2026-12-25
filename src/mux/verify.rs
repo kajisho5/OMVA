@@ -119,7 +119,13 @@ fn compare(plan: &Plan, path: &str, size: u64, digests: &[String], dropped: &[St
     checks.same(faststart.to_string(), plan.faststart, output.faststart());
     checks.same("output_size".to_string(), size, output.len);
 
-    let failed: Vec<&Check> = checks.list.iter().filter(|c| !c.ok).collect();
+    let checks = passed(checks.list)?;
+    Ok(Written { size, streams, checks, not_carried_over: boxes.missing })
+}
+
+/// The checks if all of them have passed, and an error with the others if not.
+pub fn passed(checks: Vec<Check>) -> R<Vec<Check>> {
+    let failed: Vec<&Check> = checks.iter().filter(|c| !c.ok).collect();
     if !failed.is_empty() {
         let names: Vec<&str> = failed.iter().map(|c| c.name.as_str()).collect();
         let details = failed.iter().map(|c| {
@@ -131,7 +137,7 @@ fn compare(plan: &Plan, path: &str, size: u64, digests: &[String], dropped: &[St
             ..mismatch(format!("verification checks failed: {}", names.join(", ")))
         });
     }
-    Ok(Written { size, streams, checks: checks.list, not_carried_over: boxes.missing })
+    Ok(checks)
 }
 
 // ===================== Tracks =====================
