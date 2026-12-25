@@ -132,6 +132,162 @@ fn cut_keeps_every_picture_that_appears_before_the_end() {
     }
 }
 
+/// A part begins with the picture that is on the screen at the requested time,
+/// wherever the sync pictures are. What only the decoder needs is in front of
+/// it, but not played.
+#[test]
+fn cut_begins_with_the_picture_on_the_screen() {
+    let input = TestFile::new(&progressive(&[video(12), late()]));
+    let whole = Movie::open(input.path()).unwrap();
+    let behind = |track: usize, time: i128| {
+        let rest = played(&whole, track).into_iter().filter(|s| s.2 > time);
+        rest.map(|(bytes, start, end)| (bytes, (start - time).max(0), end - time)).collect::<Vec<_>>()
+    };
+    // Every fourth picture is a sync picture, and each is shown for 1600 units.
+    for (number, picture) in played(&whole, 0).iter().enumerate() {
+        let (start, lead) = (picture.1, number as i128 / 4 * 6400);
+        for time in [start, start + 1, start + 1599] {
+            let time = format!("{:.9}", time as f64 / 48000.0);
+            let (report, output) = succeed("cut", &[input.path(), "--start", &time]);
+            assert!(report.contains(&format!("\"actual_start\":{:.6}", start as f64 / 48000.0)), "{time}: {report}");
+            assert_eq!(played(&output, 0), behind(0, start), "{time}");
+            assert_eq!(played(&output, 1), behind(1, start), "{time}");
+            // Without the edit lists, both tracks begin at the sync picture.
+            let first = |track: usize| {
+                let sample = output.tracks[track].samples.iter().next()?;
+                let mut bytes = vec![0; sample.size as usize];
+                output.read(sample.offset, &mut bytes).unwrap();
+                Some(bytes)
+            };
+            assert_eq!(first(0), Some(video(12).payload(number / 4 * 4)), "{time}");
+            // The sound has one frame more, which its decoder needs. A track
+            // that plays nothing in the range stays without samples.
+            let frame = ((lead - 4800).max(0) / 1024 - 1).max(0) as usize;
+            let is_over = behind(1, start).is_empty();
+            assert_eq!(first(1), (!is_over).then(|| late().payload(frame)), "{time}");
+
+            let (report, output) = succeed("cut", &[input.path(), "--start", &time, "--lead-in", "show"]);
+            assert!(report.contains(&format!("\"actual_start\":{:.6}", lead as f64 / 48000.0)), "{time}: {report}");
+            assert_eq!((played(&output, 0), played(&output, 1)), (behind(0, lead), behind(1, lead)), "{time}");
+        }
+    }
+}
+
+/// A movie that leaves out pictures plays the rest as a piece of its own. The
+/// lead-in never reaches back into the piece in front.
+#[test]
+fn the_lead_in_stays_within_its_piece() {
+    // The pictures 0 to 3 and 6 to 11. Every fourth is a sync picture.
+    let edits = vec![(4 * 1600, 1024, NORMAL), (6 * 1600, 1024 + 6 * 512, NORMAL)];
+    let input = TestFile::new(&progressive(&[TestTrack { edits, ..video(12) }]));
+    for (lead_in, start, first) in [("hide", "0.166667", 7), ("show", "0.133333", 6)] {
+        let (report, output) = succeed("cut", &[input.path(), "--start", "0.17", "--lead-in", lead_in]);
+        assert!(report.contains(&format!("\"actual_start\":{start}")), "{report}");
+        let shown: Vec<_> = played(&output, 0).into_iter().map(|(bytes, ..)| bytes).collect();
+        let whole = Movie::open(input.path()).unwrap();
+        let expected: Vec<_> = played(&whole, 0).into_iter().map(|(bytes, ..)| bytes).skip(first - 2).collect();
+        assert_eq!(shown, expected, "{lead_in}");
+    }
+}
+
+/// In an open group, pictures that are decoded behind the sync picture appear in
+/// front of it, and need the pictures of the group before. A movie can begin
+/// with one of them. Every cut in such a place writes a movie like that.
+#[test]
+fn cut_copies_the_group_that_the_first_picture_needs() {
+    let mut open = video(12);
+    // When the pictures appear, in decoding order. 4 and 8 are sync pictures.
+    let order = [0, 2, 1, 3, 6, 4, 5, 7, 10, 8, 9, 11];
+    for (index, place) in order.into_iter().enumerate() {
+        open.samples[index].shift = (place - index as i32) * 512 + 1024;
+    }
+    for (first, copied, hidden) in [(4, 0, "0.133333"), (5, 0, "0.166667"), (6, 4, "0.066667"), (7, 4, "0.100000")] {
+        let edits = vec![(1600 * (12 - first), 1024 + first as i32 * 512, NORMAL)];
+        let input = TestFile::new(&progressive(&[TestTrack { edits, ..open.clone() }]));
+        let (report, output) = succeed("cut", &[input.path(), "--start", "0"]);
+        assert_eq!(played(&output, 0), played(&Movie::open(input.path()).unwrap(), 0), "{first}");
+        assert_eq!(output.tracks[0].samples.count(), 12 - copied, "{first}");
+        assert!(report.replace(' ', "").contains(&format!("\"hidden_before\":{hidden}")), "{first}: {report}");
+    }
+}
+
+/// A track can end earlier than the others, or begin later. It plays nothing
+/// then, which is no reason to refuse the range.
+#[test]
+fn cut_keeps_a_track_that_plays_nothing_in_the_range() {
+    // The pictures are there from 0.0333 to 0.3333 s, the sound from 0.1 to 0.356 s.
+    let pause = TestTrack { edits: vec![(1600, -1, NORMAL), (9 * 1600, 1024, NORMAL)], ..video(12) };
+    let input = TestFile::new(&progressive(&[pause, late()]));
+    for (range, is_empty) in [(["0.05", "0.09"], [false, true]), (["0.34", "0.35"], [true, false])] {
+        let arguments = [input.path(), "--start", range[0], "--end", range[1]];
+        let (report, output) = succeed("cut", &arguments);
+        let nothing = (0..2).map(|track| output.tracks[track].samples.count() == 0 && played(&output, track).is_empty());
+        assert_eq!(nothing.collect::<Vec<_>>(), is_empty, "{range:?}");
+        assert!(report.replace(' ', "").contains("\"samples\":0,\"duration\":0.000000"), "{report}");
+        // Such a file can be joined with others.
+        let part = TestFile::new(&[]);
+        assert!(run("cut", &[&arguments[..], &["--overwrite", "--output", part.path()]].concat()).status.success());
+        let (_, joined) = succeed("join", &[part.path(), input.path()]);
+        let whole = Movie::open(input.path()).unwrap();
+        for track in 0..2 {
+            let shown = played(&output, track).len() + played(&whole, track).len();
+            assert_eq!(played(&joined, track).len(), shown, "{range:?}");
+        }
+    }
+    let error = fail("cut", &[input.path(), "--start", "0", "--end", "0.02"]);
+    assert!(error.contains("\"range_out_of_bounds\""), "{error}");
+}
+
+/// What is cut away but still in the file is part of the report.
+#[test]
+fn cut_states_what_it_hides() {
+    let pictures = TestFile::new(&progressive(&[video(12)]));
+    let both = TestFile::new(&progressive(&[video(12), sound(20)]));
+    let sound = TestFile::new(&progressive(&[sound(20)]));
+    // The movie begins before its first picture, and ends after the last one.
+    let plays = |length: u32, media| {
+        let edits = vec![(length * 1600, media, NORMAL)];
+        TestFile::new(&progressive(&[TestTrack { edits, ..video(12) }]))
+    };
+    let (early, long) = (plays(10, 0), plays(14, 1024));
+    let cases = [
+        // The pictures 4 and 5 of 1/30 s. The picture that is shown behind the
+        // last one is decoded in front of it.
+        (&pictures, vec!["--start", "0.2", "--end", "0.23"], "0.066667", "0.000000"),
+        (&pictures, vec!["--start", "0.2", "--end", "0.2"], "", ""),
+        (&pictures, vec!["--start", "0.17", "--end", "0.2"], "0.033333", "0.033333"),
+        (&pictures, vec!["--start", "0.2", "--end", "0.23", "--lead-in", "show"], "0.000000", "0.000000"),
+        (&pictures, vec!["--start", "0.2", "--end", "0.23", "--lead-in", "hide"], "0.066667", "0.000000"),
+        (&pictures, vec!["--start", "0"], "0.000000", "0.000000"),
+        (&early, vec!["--start", "0", "--end", "0.2"], "0.000000", "0.000000"),
+        (&long, vec!["--start", "0"], "0.000000", "0.000000"),
+        // The track that hides most counts: here the sound, from 0.106667 s on.
+        (&both, vec!["--start", "0.2", "--end", "0.23"], "0.093333", "0.001333"),
+        // One frame of 1024 samples in front, and parts of the first and the last.
+        (&sound, vec!["--start", "0.05", "--end", "0.06"], "0.028667", "0.004000"),
+    ];
+    for (input, range, before, after) in cases {
+        let arguments = [&[input.path()], &range[..]].concat();
+        if before.is_empty() {
+            assert!(fail("cut", &arguments).contains("\"invalid_range\""));
+            continue;
+        }
+        let (report, _) = succeed("cut", &arguments);
+        let expected = format!("\"hidden_before\":{before},\"hidden_between\":0.000000,\"hidden_after\":{after}");
+        assert!(report.replace(char::is_whitespace, "").contains(&expected), "{range:?}: {report}");
+    }
+    // The movie leaves out the pictures 3 to 6, and shows the picture 8 twice.
+    // It also repeats the picture 1, which lies within the first part.
+    let part = |pictures: u32, first: i32| (pictures * 1600, 1024 + first * 512, NORMAL);
+    let edits = vec![part(3, 0), part(1, 1), part(2, 7), part(4, 8)];
+    let parts = TestFile::new(&progressive(&[TestTrack { edits, ..video(12) }]));
+    let (report, _) = succeed("cut", &[parts.path(), "--start", "0"]);
+    let expected = "\"hidden_before\":0.000000,\"hidden_between\":0.133333,\"hidden_after\":0.000000";
+    assert!(report.replace(char::is_whitespace, "").contains(expected), "{report}");
+    let unknown = run("cut", &[pictures.path(), "--start", "0", "--lead-in", "drop", "--output", "never"]);
+    assert_eq!(unknown.status.code(), Some(2));
+}
+
 /// The file counts time in units of 2.6 microseconds. A requested time 0.8
 /// microseconds from the appearance of a picture is another time all the same.
 #[test]
@@ -140,7 +296,7 @@ fn cut_distinguishes_times_that_the_file_cannot_state() {
     let sound = TestFile::new(&progressive(&[sound(20)]));
     let cases = [
         // The second sync picture appears at 4 / 30 s.
-        (&input, "0.1333325", "--end", "0.2", "0.000000", "0.200000"),
+        (&input, "0.1333325", "--end", "0.2", "0.100000", "0.200000"),
         (&input, "0.1333329", "--end", "0.2", "0.133333", "0.200000"),
         // A picture appears at 0.1 s.
         (&input, "0", "--end", "0.1000004", "0.000000", "0.100000"),
@@ -296,12 +452,26 @@ fn a_last_picture_without_a_duration_is_kept() {
         assert_eq!((shown.len(), shown.last().unwrap().0 == last), (count, count == 8), "{to}");
     }
     // Decoding begins at the last sync picture, as for every other picture.
-    for start in ["0.2", "0.233333"] {
-        let (report, output) = succeed("cut", &[input.path(), "--start", start]);
-        assert!(report.contains("\"actual_start\":0.133333"), "{report}");
-        assert_eq!(played(&output, 0).last(), Some(&(last.clone(), 11200 - 6400, 11200 - 6400)));
+    for (start, more, from) in [
+        ("0.2", &[][..], 9600),
+        ("0.233333", &[], 11200),
+        ("0.2", &["--lead-in", "show"], 6400),
+        ("0.233333", &["--lead-in", "show"], 6400),
+    ] {
+        let (report, output) = succeed("cut", &[&[input.path(), "--start", start], more].concat());
+        assert!(report.contains(&format!("\"actual_start\":{:.6}", from as f64 / 48000.0)), "{report}");
+        assert_eq!(output.tracks[0].samples.count(), 4);
+        assert_eq!(played(&output, 0).last(), Some(&(last.clone(), 11200 - from, 11200 - from)));
     }
-    let error = fail("cut", &[input.path(), "--start", "0.3"]);
+    // Alone, it appears when the movie ends, which is no time to start at.
+    for lead_in in ["hide", "show"] {
+        let error = fail("cut", &[alone.path(), "--start", "0.233333", "--lead-in", lead_in]);
+        assert!(error.contains("\"range_out_of_bounds\""), "{error}");
+    }
+    // Behind it there is only sound, and then nothing.
+    let (_, output) = succeed("cut", &[input.path(), "--start", "0.3"]);
+    assert_eq!((output.tracks[0].samples.count(), played(&output, 0).len()), (0, 0));
+    let error = fail("cut", &[input.path(), "--start", "0.6"]);
     assert!(error.contains("\"range_out_of_bounds\""), "{error}");
 
     // In a joined file, it stays until the next input begins.

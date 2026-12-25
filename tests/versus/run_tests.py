@@ -56,8 +56,6 @@ UNANSWERED = {
     ("remux", "chapters"): OTHER_TRACKS,
     ("remux", "the timecode of a camera"): OTHER_TRACKS,
     ("remux", "uncompressed sound in MOV"): "remux takes only what MP4 can hold, even if the output is a MOV file (stage2-spec.md §4.1)",
-    ("cut", "beginning of a part, between key frames, to one picture"):
-        "cut begins at the key frame in front and states it as actual_start (cut-extract-join-spec.md §11-4)",
     ("loudness", "six channels"): "more than two channels are refused (loudness-spec.md §3.1)",
     ("frame", "size of a picture from a phone that was held upright"): "frame writes a picture as it is stored and does not say that it has to be turned",
 }

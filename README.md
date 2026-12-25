@@ -23,7 +23,7 @@ OMVA is ahead and where it is behind.
 |---|---|
 | `probe` | Read: inspect MP4/MOV/MP3/WAV, report measured values as JSON / XML / CSV |
 | `remux` | Stream-copy remux to MP4 (faststart by default), with built-in verification |
-| `cut` | Stream-copy cutting; reports the actual keyframe-aligned start instead of silently shifting it |
+| `cut` | Stream-copy cutting that starts with the picture on the screen at the requested time; reports the actual start, and how much is still in the file but not played |
 | `extract` | Extract one audio track to M4A; the chosen track is stated in the report |
 | `join` | Stream-copy concatenation; refuses inputs whose stream parameters do not match |
 | `decode` | Decode AAC-LC audio (in MP4/M4A) and MP3 (MPEG-1/2/2.5 Layer III) to WAV with self-contained decoders; the report includes measured peak/RMS statistics of the decoded audio |

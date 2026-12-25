@@ -209,8 +209,7 @@ def main():
               str(cu))
         check("cut keyframe_after == 4.0", cu.get("keyframe_after") == 4.0,
               str(cu))
-        check("cut keyframe_before == actual_start",
-              cu.get("keyframe_before") == cu.get("actual_start"), str(cu))
+        check("cut actual_start == 3.2", cu.get("actual_start") == 3.2, str(cu))
         ch = checks_by_name(rep)
         check("cut check stream[0].payload_digest ok",
               ch.get("stream[0].payload_digest", {}).get("ok") is True,

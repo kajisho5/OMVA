@@ -182,7 +182,7 @@
 | code | 定義 | 発生条件の要旨 | リトライ | 使用部品 | 導入元 |
 |---|---|---|---|---|---|
 | invalid_range | 引数の値が、許容範囲の外にある、または数値として解釈できない | 目標値・閾値・時刻等のパラメータが範囲外、または数値でない | 可（引数を直す） | loudness / silence / frame / black / cut | loudness / silence 仕様 |
-| range_out_of_bounds | 指定された範囲が、入力の範囲を超えている | 切り出し範囲等が入力の終わりより後から始まるか、範囲内で何も再生しないトラックがある | 可（引数を直す） | cut | 家族（probe 仕様 §9 の参考記載） |
+| range_out_of_bounds | 指定された範囲が、入力の範囲を超えている | 切り出し範囲等が入力の終わりより後から始まるか、範囲内でどのトラックも何も再生しない | 可（引数を直す） | cut | 家族（probe 仕様 §9 の参考記載） |
 | track_out_of_range | 指定されたトラック番号が、対象トラックの数を超えている | `--track` が対象トラック数を超える | 可（引数を直す） | frame / black / extract / decode | 家族（probe 仕様 §9 の参考記載） |
 | incompatible_streams | 結合・連結の対象同士で、ストリームの仕様が一致しない | コーデック・寸法・サンプルレート・タイムスケール・パラメータセット等が入力間で一致しない | 不可 | join | 家族（probe 仕様 §9 の参考記載） |
 | too_few_inputs | 入力の数が、処理に必要な最小数を満たさない | 連結対象が1つしか無い等 | 可（引数を直す） | join | 家族（probe 仕様 §9 の参考記載） |
@@ -299,6 +299,7 @@
 
 ## 変更履歴
 
+- 0.8-draft 訂正（2026-12-25）: `range_out_of_bounds` は、範囲内でどのトラックも何も再生しないことを意味する。これまで cut は、何も再生しないトラックが1つでもあれば、このコードを返していた（cut / extract / join 部品仕様 0.3）。コード、カテゴリ、終了コードは変わらない
 - 0.8-draft（2026-12-24）: `no_keyframe` を廃止した。frame は、最も近いキーフレームではなく、ムービーが表示するピクチャを返すようになった。black は、もともとキーフレームを使っていない（frame 契約仕様 0.3、black 契約仕様 0.3）。サンプルの無いトラックのコードは、ほかの全部品と同じ `no_samples` になった。コードの廃止は、§8 によれば重大な変更である。メジャーバージョンが 0 のドラフトの中で行い、ここに記録する。`no_samples`、`external_media_data`、`unsupported_edit_list` の「使用部品」に frame と black を加え、最後のコードの概要に、ムービーモデル §4.4 の上限を加えた。カテゴリ・終了コードと、ほかのコードの定義は変えていない（53件、うち廃止2件）
 - 0.7-draft（2026-12-24）: どの部品も返しうるコードを2件登録した: `not_unicode`（invalid_argument）と `internal_error`（verification_failed）。これまで、このような実行は終了コード 101 で終わり、メッセージは JSON ではなかった。§2.1 に、失敗は全て構造化エラーで返し、出力を残さないことと、残る例外を書いた。`write_failed` は、レポートを書き出せない場合も対象にし、「使用部品」を全部品にした。カテゴリ・終了コード・定義は変えていない（53件、うち廃止1件）
 - 0.6-draft（2026-12-23）: decode と、analyze の音声のセクションが、ほかの部品と同じコードでファイルを読むようになった（decode 契約仕様 0.4、analyze 契約仕様 0.3）。「使用部品」に、`file_not_found`、`io_error`、`external_media_data`、`no_audio_frames` では decode を、`no_samples` では decode と analyze（節内）を、`mismatch` では analyze（節内）を加えた。`probe_unavailable` からは decode を除いた。`unsupported_format`、`no_samples`、`unsupported_edit_list`、`truncated`、`missing_required_box`、`invalid_bitstream`、`mismatch` の発生条件の要旨と、§3.6 のリトライの原則を明確にした。未決事項2は解決した。decode は、登録していないコードを返さなくなった。コードの追加は無く、カテゴリ・終了コード・定義・リトライ可否の変更も無い（51件。うち廃止1件）
