@@ -3,11 +3,11 @@
 | Item | Content |
 |---|---|
 | Document name | OMVA Encode Backend Contract Specification |
-| Version | 0.1-draft (2026-12-25) |
-| Status | **Draft, unpublished**. The first contract for encoders. It covers H.264. AAC follows in the next version |
-| Reference implementation | `src/h264_encode.rs` with `src/h264_cabac_write.rs`: H.264 Main profile, pure Rust, without external crates |
-| Primary standard references | ITU-T H.264 / ISO/IEC 14496-10 (the syntax and the decoding process that a stream has to follow), ISO/IEC 14496-15 (the length in front of a NAL unit) |
-| Referenced specifications | Video decode backend specification 0.10 (configuration record, access unit, the decoding process), contracts and proofs 0.9 |
+| Version | 0.2-draft (2026-12-25) |
+| Status | **Draft, unpublished**. The contract for encoders: H.264 (§2 to §10) and AAC-LC (§11) |
+| Reference implementation | `src/h264_encode.rs` with `src/h264_cabac_write.rs`: H.264 Main profile, and `src/aac_encode.rs`: AAC-LC. Pure Rust, without external crates |
+| Primary standard references | ITU-T H.264 / ISO/IEC 14496-10 (the syntax and the decoding process that a stream has to follow), ISO/IEC 14496-15 (the length in front of a NAL unit), ISO/IEC 14496-3 (AAC) |
+| Referenced specifications | Video decode backend specification 0.10 (configuration record, access unit, the decoding process), audio decode specification (§5, what the decoder of AAC-LC reads), contracts and proofs 0.10 |
 
 ## 1. Positioning of this Specification
 
@@ -116,8 +116,106 @@ An encoder conforms if
 
 `tests/encode/run_tests.py` lets another decoder show 28 streams and compares every sample. It passes with ffmpeg 9.1's own decoder and with OpenH264 2.7.0, which does not derive from ffmpeg. The unit tests in `src/h264_encode.rs` cover the rest, among them a stream whose digest has to be the same on every system.
 
+## 11. Sound: AAC-LC
+
+Sections 1, 5 and 9 apply to sound as well. This section states what differs.
+
+### 11.1 Request
+
+| Item | Type | Meaning |
+|---|---|---|
+| sample_rate | Integer | One of the 12 rates that AAC-LC has, 8000 to 96000 Hz (88200 and 64000 among them) |
+| channels | 1 or 2 | One channel, or a left and a right one |
+| bit_rate | Integer | Bits per second on average, of all channels together. At least 100 and at most 6144 bits for each channel of a frame of 1024 samples. At 48000 Hz that is 4688 to 288000 for each channel |
+
+- The samples are real numbers with full scale at 1, handed over in parts of any length. The parts must not change the result: the same samples give the same bytes however they are divided
+- A sample beyond 8 times full scale, or one that is no number, is an error. Samples between 1 and 8 are encoded as they are, because the decoder may return them, and whoever writes them into integers has to deal with them
+
+### 11.2 Response
+
+For each frame:
+
+| Item | Meaning |
+|---|---|
+| data | The access unit: a `raw_data_block` with a single channel or a pair |
+| played | The samples that every decoder plays for it, but for the rounding of its calculation (§11.4) |
+
+- The AudioSpecificConfig can be had before the first frame. It states AAC-LC without extensions
+- **The sound begins 1024 samples late.** The first frame of any AAC stream has nothing before it to overlap with. `PRIMING` states the number, and a component that writes a file must state it in the edit list, so that players leave these samples out
+- There are as many frames as the sound needs, and one more. What the last one has behind the end of the sound is silence. A component must state the length of the sound as well
+- Without samples there are no frames
+- Sections of sound encoded separately **cannot** be joined yet. The frame at the seam would overlap with one that the other encoder has not seen. This needs a run-up of frames that are thrown away, and comes with the work on several processor cores
+
+### 11.3 The stream
+
+- All frames are complete in themselves, but for the overlap of the windows. No frame may have more than 6144 bits per channel
+- The bit rate holds on average. A decoder keeps up to 6144 bits per channel in advance, so a difficult frame may have more bits if the frames before it had fewer. At the beginning this reserve is full. The stream therefore never has more bits than the rate allows plus this reserve
+- Sound that needs fewer bits gets fewer. Silence takes 6 bytes a frame for two channels
+- Currently used: long, start, short and stop windows with the sine form, groups of short windows, all codebooks, middle and side by band. Not used: the Kaiser-Bessel windows, temporal noise shaping, pulses, intensity stereo
+- **Noise substitution is deliberately not used.** Each decoder makes other noise for it, so nobody could state what is played
+
+### 11.4 Verification
+
+1. The encoder must read each frame that it writes with OMVA's decoder, before it returns it. Every line of the spectrum must have exactly the value that the encoder meant. If one differs, or the frame is too large, the work fails with `mismatch`
+2. `played` comes from that decoder
+3. Unlike pictures, sound is decoded with real numbers, and the standard fixes no rounding. Decoders of other origin must play the same samples up to 0.000002 of full scale. Tests let ffmpeg read the streams
+4. The stream must be the same on every system. All decisions use only operations whose result IEEE 754 fixes, in a fixed order
+
+### 11.5 Errors
+
+| Situation | code | category |
+|---|---|---|
+| A sample rate that AAC-LC does not have | `unsupported_sample_rate` | `unsupported_format` |
+| More than 2 channels, or none | `unsupported_channel_config` | `unsupported_format` |
+| A bit rate outside the limits of §11.1, channels with different numbers of samples, a sample beyond 8 times full scale or without a value | `invalid_request` | `invalid_argument` |
+| A frame that does not say what the encoder meant | `mismatch` | `verification_failed` |
+
+### 11.6 How decisions are made (informative)
+
+- Noise that a band may have: the energy of the band and its neighbours, spread by 10 dB for each Bark upwards and 30 dB downwards, less 16 dB for noise and up to 24 dB for tones. What is a tone is told by how unequal the lines of the band are. Bands that are narrow compared with a Bark get less noise, because it costs few bits there
+- A band is never called inaudible only because it is quiet, unless it is below -70 dB of full scale or, at 1 to 10 kHz, much lower still. Somebody may make the sound louder later
+- If the bits are not enough, the fourth roots of the thresholds of all bands grow by the same amount. If that is still not enough, bands are left out
+- An attack is a part of 128 samples that is 5 times as loud as what comes before it, without the low frequencies. It gets short windows, so that the noise does not begin before it
+- Codebooks and sections are chosen by trying all of them, with the fewest bits for given values
+- With fewer than 96 kbit/s for each channel, the highest frequencies are left out: from 20 kHz at 64 kbit/s, 14 kHz at 32 kbit/s, 8.5 kHz at 16 kbit/s
+- As with pictures, a bad choice costs quality, not correctness
+
+### 11.7 Measurements
+
+Beside ffmpeg 9.1's encoder `aac`, on 7 sounds of 12 seconds (5 pieces of music, speech, effects). Six of them were not used to choose the constants above. Two measures of audible difference that do not come from OMVA are used, since neither of them alone is the ear: Zimtohrli 0.2.1 (a distance, less is better) and ViSQOL 3.8 (an estimated opinion from 1 to 5, more is better). Means:
+
+| For each channel | Zimtohrli, OMVA / ffmpeg | ViSQOL, OMVA / ffmpeg |
+|---|---|---|
+| 48 kbit/s | 0.00071 / 0.00056 | 4.58 / 4.50 |
+| 64 kbit/s | 0.00030 / 0.00031 | 4.63 / 4.66 |
+| 96 kbit/s | 0.00008 / 0.00014 | 4.68 / 4.72 |
+
+- The measures contradict each other at 48 and at 96 kbit/s. This does not show that one encoder is better than the other
+- **Ahead: speed.** 108 seconds of stereo music at 128 kbit/s take 1.6 s of one processor core, where ffmpeg takes 2.7 s and 3.0 s of processor time (Intel Xeon). This includes reading every frame again
+- **Behind:** ViSQOL sees less above about 14 kHz than in ffmpeg's sound at 64 and 96 kbit/s
+- Nobody has compared the two by listening
+
+### 11.8 What is not shown
+
+- The text of ISO/IEC 14496-3 could not be opened while this was written. The syntax rests on OMVA's decoder, which was compared with other decoders on real files, and on decoders of other origin that read the streams
+- The formulas of §11.6 for Bark (Traunmüller) and the threshold in quiet (Terhardt) are widely published. The papers, and 3GPP TS 26.403, which describes an encoder, could not be opened from here
+- Whether a decoder of the smallest buffer is always kept from running empty rests on the rule of §11.3 and was not tried on devices
+- AAC is covered by patents in some countries. Before OMVA is sold, this has to be settled with a lawyer
+
+### 11.9 Conformance
+
+An encoder of sound conforms if
+
+1. decoders of other origin play every stream as it states, up to the difference of §11.4, for each sample rate, one and two channels, the lowest and the highest bit rate, tones, noise, attacks, silence, samples beyond full scale, and sounds of 1, 1023, 1024 and 1025 samples,
+2. it refuses each request of §11.5,
+3. it writes the same bytes on Linux, macOS and Windows, and whatever the parts are in which it gets the samples, and
+4. it keeps the bit rate as §11.3 states.
+
+`tests/encode/run_tests.py` does this with 32 streams and ffmpeg 9.1's decoder. FAAD2 2.11.1, which does not derive from ffmpeg, played 15 streams of music, speech and test signals in the same way. The unit tests in `src/aac_encode.rs` cover the rest.
+
 ## Change History
 
 | Version | Date | Content |
 |---|---|---|
 | 0.1-draft | 2026-12-25 | First version: H.264 |
+| 0.2-draft | 2026-12-25 | §11 added: AAC-LC |

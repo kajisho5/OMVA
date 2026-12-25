@@ -1,6 +1,6 @@
-//! The inverse MDCT of AAC: from the lines of a window to its samples. An MDCT
-//! of 2 N lines is a DCT-IV, which is calculated with a complex Fourier
-//! transform of N values, a quarter of the number of samples.
+//! The MDCT of AAC and its inverse: from the samples of a window to its lines,
+//! and back. An MDCT of 2 N lines is a DCT-IV, which is calculated with a complex
+//! Fourier transform of N values, a quarter of the number of samples.
 
 use crate::math::turn;
 
@@ -119,22 +119,13 @@ impl<const N: usize, S: Steps<N>> Transform<N, S> {
     /// scale is 1. With M = 2 N, the sample n is the sum over all lines k of
     /// line(k) · cos(π / M · (n + (M + 1) / 2) · (k + 1 / 2)) / M / 32768.
     pub fn run(&self, lines: &[f32], out: &mut [f32]) {
-        let (lines, out) = (&lines[..2 * N], &mut out[..4 * N]);
-        let [cos, sin] = &self.turns;
-        let (mut re, mut im) = ([0.0f64; N], [0.0f64; N]);
-        for k in 0..N {
-            let (a, b) = (lines[2 * k] as f64, lines[2 * N - 1 - 2 * k] as f64);
-            let place = self.places[k] as usize % N;
-            re[place] = a * cos[k] - b * sin[k];
-            im[place] = a * sin[k] + b * cos[k];
-        }
-        self.steps.run(&mut re, &mut im);
-        // The DCT-IV: even[n] is its value 2 n, odd[n] its value M - 1 - 2 n.
+        let out = &mut out[..4 * N];
+        let (re, im) = self.values(lines);
         let scale = (1.0 / (2 * N) as f64) * (1.0 / 32768.0);
         let (mut even, mut odd) = ([0.0f32; N], [0.0f32; N]);
         for n in 0..N {
-            even[n] = (scale * (re[n] * cos[n] - im[n] * sin[n])) as f32;
-            odd[n] = (-scale * (re[n] * sin[n] + im[n] * cos[n])) as f32;
+            even[n] = (scale * re[n]) as f32;
+            odd[n] = (-scale * im[n]) as f32;
         }
         // The samples are its second half, the same backwards and negated, and
         // then the first half negated, first backwards and then forwards.
@@ -147,6 +138,49 @@ impl<const N: usize, S: Steps<N>> Transform<N, S> {
             (second[N - 1 - 2 * n], second[N - 2 - 2 * n]) = (-a, -b);
             (second[N + 2 * n], second[N + 2 * n + 1]) = (-a, -b);
         }
+    }
+
+    /// The 2 N lines of a window from its 4 N samples, scaled so that [`run`]
+    /// undoes it, but for what the overlap with the next window takes away. The
+    /// line k is the sum over all samples n of 2 · 32768 · sample(n) ·
+    /// cos(π / M · (n + (M + 1) / 2) · (k + 1 / 2)), with M = 2 N.
+    ///
+    /// [`run`]: Self::run
+    pub fn forward(&self, samples: &[f32], lines: &mut [f32]) {
+        let (samples, lines) = (&samples[..4 * N], &mut lines[..2 * N]);
+        // The samples whose cosines are the same, or the same negated, are added
+        // first. What is left is a DCT-IV.
+        let mut folded = [[0.0f32; N]; 2];
+        let [first, second] = &mut folded;
+        for n in 0..N {
+            first[n] = -samples[3 * N - 1 - n] - samples[3 * N + n];
+            second[n] = samples[n] - samples[2 * N - 1 - n];
+        }
+        let (re, im) = self.values(folded.as_flattened());
+        for n in 0..N {
+            lines[2 * n] = (65536.0 * re[n]) as f32;
+            lines[2 * N - 1 - 2 * n] = (-65536.0 * im[n]) as f32;
+        }
+    }
+
+    /// The DCT-IV of 2 N = M values: in the first array its values 2 n, in the
+    /// second one its values M - 1 - 2 n, negated.
+    #[inline(always)]
+    fn values(&self, lines: &[f32]) -> ([f64; N], [f64; N]) {
+        let lines = &lines[..2 * N];
+        let [cos, sin] = &self.turns;
+        let (mut re, mut im) = ([0.0f64; N], [0.0f64; N]);
+        for k in 0..N {
+            let (a, b) = (lines[2 * k] as f64, lines[2 * N - 1 - 2 * k] as f64);
+            let place = self.places[k] as usize % N;
+            re[place] = a * cos[k] - b * sin[k];
+            im[place] = a * sin[k] + b * cos[k];
+        }
+        self.steps.run(&mut re, &mut im);
+        for n in 0..N {
+            (re[n], im[n]) = (re[n] * cos[n] - im[n] * sin[n], re[n] * sin[n] + im[n] * cos[n]);
+        }
+        (re, im)
     }
 }
 
@@ -169,6 +203,25 @@ mod tests {
             let largest = lines.iter().fold(0.0, |largest: f32, line| largest.max(line.abs())) as f64 / 32768.0;
             assert!((sample as f64 - expected).abs() <= largest * 1e-7, "{n}: {sample} instead of {expected}");
         }
+    }
+
+    fn check_forward<const N: usize, S: Steps<N>>(samples: &[f32]) {
+        let mut lines = vec![0.0; 2 * N];
+        Transform::<N, S>::new().forward(samples, &mut lines);
+        let m = 2 * N;
+        for (k, &line) in lines.iter().enumerate() {
+            let angle = |n: usize| ((2 * n + m + 1) * (2 * k + 1) % (8 * m)) as f64 / (4 * m) as f64;
+            let sum: f64 = samples.iter().enumerate().map(|(n, &sample)| sample as f64 * cos_pi(angle(n))).sum();
+            assert!((line as f64 - 65536.0 * sum).abs() <= 65536.0 * m as f64 * 1e-7, "{k}: {line} instead of {}", 65536.0 * sum);
+        }
+    }
+
+    #[test]
+    fn the_lines_are_those_of_the_definition() {
+        let mut random = Random(4);
+        let mut noise = |count: usize| (0..count).map(|_| random.value() as f32).collect::<Vec<f32>>();
+        check_forward::<64, (Turns<4>, Turns<16>)>(&noise(256));
+        check_forward::<512, (Turns<8>, Turns<32>, Turns<128>)>(&noise(2048));
     }
 
     #[test]
