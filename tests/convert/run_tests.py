@@ -28,6 +28,9 @@ RELEASE = os.path.join(ROOT, "target", "release")
 VIDEO = "testsrc2=size={size}:rate=30000/1001:duration={length}"
 # The second channel is another tone, so that swapped channels are found.
 SOUND = "aevalsrc='0.1*sin(880*PI*t)*(1+0.5*sin(3*t))|0.07*sin(2*PI*1501*t)':s={rate}:d={length},aformat=channel_layouts={layout}"
+# Every half second 10 ms are 14 dB louder.
+BURSTS = ("aevalsrc='0.1*sin(880*PI*t)*(1+4*between(mod(t,0.5),0.2,0.21))|0.1*sin(2*PI*1501*t)*(1+4*between(mod(t,0.5),0.2,0.21))'"
+          ":s={rate}:d={length},aformat=channel_layouts={layout}")
 H264 = "-c:v libx264 -preset ultrafast -bf 2 -g 24 -pix_fmt yuv420p"
 AAC = "-c:a aac -b:a 160k"
 
@@ -49,8 +52,8 @@ SHOWN = [(250, "The first line"), (1000, "The first line\nOverlapping &amp; slan
          (2000, "字幕の最後\n二行目")]
 
 
-def movie(options, size="640x360", rate=48000, layout="stereo", length=4, ending="mp4", video=VIDEO):
-    return size, rate, layout, length, ending, video, options
+def movie(options, size="640x360", rate=48000, layout="stereo", length=4, ending="mp4", video=VIDEO, sound=SOUND):
+    return size, rate, layout, length, ending, video, sound, options
 
 
 # name: how ffmpeg makes the movie, and the request
@@ -59,6 +62,7 @@ CASES = {
     "quieter": (movie(f"{H264} {AAC}"), "--loudness -36"),
     "by a gain": (movie(f"{H264} {AAC}"), "--gain -4.5"),
     "with a limit for peaks": (movie(f"{H264} {AAC}"), "--loudness -20 --true-peak -3"),
+    "with a limiter": (movie(f"{H264} {AAC}", sound=BURSTS), "--loudness -11 --true-peak -1 --limiter 8"),
     "with a bit rate": (movie(f"{H264} {AAC}"), "--gain 0 --sound-bit-rate 96000"),
     "one channel at 44.1 kHz": (movie(f"{H264} -c:a aac -b:a 64k", rate=44100, layout="mono"), "--loudness -23"),
     "32 kHz": (movie(f"{H264} {AAC}", rate=32000), "--loudness -23"),
@@ -152,10 +156,10 @@ def check(work, name):
     if name == WHOLE_JOB:
         return check_whole_job(path, lines)
 
-    (size, rate, layout, length, ending, video, options), request = CASES[name]
+    (size, rate, layout, length, ending, video, sound, options), request = CASES[name]
     source, output = f"{path}.{ending}", f"{path}-converted.{ending}"
     ffmpeg("-f", "lavfi", "-i", video.format(size=size, length=length), "-f", "lavfi", "-i",
-           SOUND.format(rate=rate, layout=layout, length=length), *options.split(), source)
+           sound.format(rate=rate, layout=layout, length=length), *options.split(), source)
     request = request.format(lines=lines).split()
     report = omva("convert", source, "--output", output, *request)
     demand(report["verified"] is True, "it is not verified")
@@ -186,6 +190,11 @@ def check(work, name):
 
     old, new = samples(source), samples(output)
     factor = 10 ** (gain / 20)
+    if "--limiter" in request:
+        # The rest of the sound only gets the gain. The limiter reaches 3 ms from a peak.
+        demand(report["sound"]["limiter_db"] > 3, "nothing was limited")
+        near = [0.195 < i // 2 / rate % 0.5 < 0.215 for i in range(len(old))]
+        old, new = ([0 if skip else value for value, skip in zip(values, near)] for values in (old, new))
     # The last frame of the original can play some samples behind its end.
     channels = 1 if layout == "mono" else 2
     demand(0 <= len(old) - len(new) <= 1024 * channels or len(new) - len(old) <= channels, f"{len(new)} samples instead of {len(old)}")

@@ -5,6 +5,7 @@
 use omva::aac::encode::{Encoded, Encoder, Request as Wish, Settings, PRIMING};
 use omva::digest::Digest;
 use omva::input::{read_file, Input};
+use omva::limiter::{Limited, Limiter};
 use omva::math::from_decibels;
 use omva::measure::loudness::{Measurement, Meter};
 use omva::movie::{Movie, Sample, Samples};
@@ -28,6 +29,15 @@ const TOLERANCE: f64 = 0.1;
 /// few bits needs more than one, because its loudness follows the gain in leaps.
 const ATTEMPTS: usize = 8;
 
+/// Encoding raises the peaks of a limited sound, most often by less than this. So a
+/// limiter begins so many decibels below the limit, if it is allowed to do as much.
+const ROOM: f64 = 0.3;
+
+/// So many gains are tried to reach the target with a limiter, before the sound is
+/// encoded. One is good if the loudness is this close to the target.
+const SEARCHES: usize = 12;
+const CLOSE: f64 = 0.02;
+
 /// Results up to so many LUFS are not compared more closely.
 const FAINT: f64 = -60.0;
 
@@ -46,14 +56,15 @@ fn main() {
             "--loudness",
             "--gain",
             "--true-peak",
+            "--limiter",
             "--track",
             "--sound-bit-rate",
             "--subtitles",
             "--language",
         ],
         arguments: "[--format json|xml|csv] [--faststart | --no-faststart] [--overwrite] <input> --output <path> \
-                    [--loudness <LUFS> | --gain <dB>] [--true-peak <dBTP>] [--track <n>] [--sound-bit-rate <bits/s>] \
-                    [--subtitles <path> [--language <code>]]",
+                    [--loudness <LUFS> | --gain <dB>] [--true-peak <dBTP> [--limiter <dB>]] [--track <n>] \
+                    [--sound-bit-rate <bits/s>] [--subtitles <path> [--language <code>]]",
         several_inputs: false,
         request: Request::read,
         run,
@@ -71,6 +82,8 @@ enum Volume {
 struct Wanted {
     volume: Volume,
     true_peak: Option<f64>,
+    /// By how many decibels a limiter may lower peaks. `None` if there is to be none.
+    limiter: Option<f64>,
     /// The number of the track among those with sound, from 1.
     track: usize,
     bit_rate: Option<u32>,
@@ -97,6 +110,7 @@ impl Request {
             (None, gain) => gain.map(Volume::Gain),
         };
         let true_peak = options.value("--true-peak", number)?;
+        let limiter = options.value("--limiter", number)?;
         let track = options.value("--track", |value| value.parse().ok())?;
         let bit_rate = options.value("--sound-bit-rate", |value| value.parse().ok())?;
         let is_about_sound = true_peak.is_some() || track.is_some() || bit_rate.is_some();
@@ -105,15 +119,18 @@ impl Request {
         if volume.is_none() && (is_about_sound || subtitles.is_none()) || subtitles.is_none() && language.is_some() {
             return None;
         }
+        if limiter.is_some() && true_peak.is_none() {
+            return None;
+        }
         Some(Request {
-            sound: volume.map(|volume| Wanted { volume, true_peak, track: track.unwrap_or(1), bit_rate }),
+            sound: volume.map(|volume| Wanted { volume, true_peak, limiter, track: track.unwrap_or(1), bit_rate }),
             subtitles: subtitles.map(|path| (path, language.unwrap_or(*b"und"))),
         })
     }
 
     fn check_numbers(&self) -> R<()> {
         let refuse = |message: &str| Err(PErr::new("invalid_argument", "invalid_range", message));
-        let Some(Wanted { volume: Volume::Loudness(value) | Volume::Gain(value), true_peak, .. }) = &self.sound else {
+        let Some(Wanted { volume: Volume::Loudness(value) | Volume::Gain(value), true_peak, limiter, .. }) = &self.sound else {
             return Ok(());
         };
         if !value.is_finite() {
@@ -121,6 +138,9 @@ impl Request {
         }
         if true_peak.is_some_and(|peak| !(peak.is_finite() && peak <= 0.0)) {
             return refuse("--true-peak must be a finite number and at most 0");
+        }
+        if limiter.is_some_and(|most| !(most.is_finite() && most >= 0.0)) {
+            return refuse("--limiter must be a finite number and at least 0");
         }
         Ok(())
     }
@@ -161,46 +181,191 @@ fn borrowed(samples: &[Vec<f32>]) -> Vec<&[f32]> {
     samples.iter().map(Vec::as_slice).collect()
 }
 
-fn measure(sound: &Sound) -> R<Measurement> {
-    let mut level = Level::new(sound);
+/// What becomes of the samples: a gain, and a limiter if there is a ceiling. Both
+/// in decibels.
+#[derive(Clone, Copy)]
+struct Shape {
+    gain: f64,
+    ceiling: Option<f64>,
+}
+
+/// Hands on the samples in their new shape, part by part.
+fn shaped(sound: &Sound, shape: Shape, mut take: impl FnMut(&[Vec<f32>]) -> R<()>) -> R<Limited> {
+    let factor = from_decibels(shape.gain);
+    let limiter = |ceiling| Limiter::new(sound.channels, sound.sample_rate, shape.gain, ceiling);
+    let mut limiter = shape.ceiling.map(limiter);
+    let mut output = vec![Vec::new(); sound.channels];
     sound.decode(|samples| {
+        match &mut limiter {
+            Some(limiter) => limiter.push(&borrowed(samples), &mut output),
+            None => {
+                for (output, samples) in output.iter_mut().zip(samples) {
+                    output.clear();
+                    output.extend(samples.iter().map(|&sample| (sample as f64 * factor) as f32));
+                }
+            }
+        }
+        take(&output)
+    })?;
+    let Some(limiter) = limiter else { return Ok(Limited::default()) };
+    let limited = limiter.finish(&mut output);
+    take(&output)?;
+    Ok(limited)
+}
+
+fn measure(sound: &Sound, shape: Shape) -> R<Measurement> {
+    let mut level = Level::new(sound);
+    shaped(sound, shape, |samples| {
         level.push(&borrowed(samples));
         Ok(())
     })?;
     Ok(level.meter.finish())
 }
 
-/// The gain in decibels that fulfils the request.
-fn choose_gain(wanted: &Wanted, sound: &Measurement) -> R<f64> {
-    let gain = match wanted.volume {
-        Volume::Gain(gain) => gain,
-        // Nothing is worth a second encoding if the target is reached already.
-        Volume::Loudness(target) if sound.integrated_lufs.is_some_and(|is| (is - target).abs() <= TOLERANCE) => 0.0,
-        Volume::Loudness(target) => sound.gain_to(target).ok_or_else(|| {
-            let reason = sound.note.as_deref().unwrap_or("it is not measurable");
-            unreachable(format!("the loudness cannot be changed to {target:.2} LUFS because the sound has none: {reason}"))
-        })?,
-    };
-    check_peak(wanted, sound, gain)?;
-    Ok(gain)
+/// The sound of the input, and what is to become of it.
+struct Change {
+    sound: Sound,
+    level: Measurement,
+    shape: Shape,
+    /// The loudness that it has in this shape before it is encoded, and the one
+    /// that it is to have.
+    shaped: Option<f64>,
+    loudness: Option<f64>,
+    limited: Limited,
+    /// The bits per second, and the settings of the encoder. `None` if the
+    /// sound is copied.
+    encoder: Option<(u32, Settings)>,
 }
 
-/// Refuse a gain with which the sound would become too loud for its peaks.
-fn check_peak(wanted: &Wanted, sound: &Measurement, gain: f64) -> R<()> {
+/// The gain in decibels that fulfils the request if nothing else is done.
+fn choose_gain(wanted: &Wanted, level: &Measurement) -> R<f64> {
+    match wanted.volume {
+        Volume::Gain(gain) => Ok(gain),
+        // Nothing is worth a second encoding if the target is reached already.
+        Volume::Loudness(target) if level.integrated_lufs.is_some_and(|is| (is - target).abs() <= TOLERANCE) => Ok(0.0),
+        Volume::Loudness(target) => level.gain_to(target).ok_or_else(|| {
+            let reason = level.note.as_deref().unwrap_or("it is not measurable");
+            unreachable(format!("the loudness cannot be changed to {target:.2} LUFS because the sound has none: {reason}"))
+        }),
+    }
+}
+
+/// The shape with this gain in which no peak is above the limit. `room` is how far
+/// below the limit the peaks have to be, which is known only after the sound was
+/// encoded. Refused if that takes a limiter, and it is not allowed to do as much.
+fn choose_shape(wanted: &Wanted, sound: &Sound, level: &Measurement, gain: f64, room: Option<f64>) -> R<Shape> {
     let (name, unit, peak, limit) = match wanted.true_peak {
-        Some(limit) => ("true peak", "dBTP", sound.true_peak_dbtp, limit),
+        Some(limit) => ("true peak", "dBTP", level.true_peak_dbtp, limit),
         // What is beyond full scale already can stay there.
-        None => ("sample peak", "dBFS", sound.sample_peak_dbfs, sound.sample_peak_dbfs.map_or(0.0, |peak| peak.max(0.0))),
+        None => ("sample peak", "dBFS", level.sample_peak_dbfs, level.sample_peak_dbfs.map_or(0.0, |peak| peak.max(0.0))),
     };
-    let Some(peak) = peak.filter(|peak| peak.is_finite() && peak + gain > limit) else { return Ok(()) };
+    let ceiling = limit - room.unwrap_or(0.0);
+    let Some(peak) = peak.filter(|peak| peak.is_finite() && peak + gain > ceiling) else {
+        return Ok(Shape { gain, ceiling: None });
+    };
+    let reduction = peak + gain - ceiling;
+    let most = wanted.limiter.unwrap_or(0.0);
+    if wanted.limiter.is_some() && reduction <= most {
+        let further = if room.is_none() { ROOM.min(most - reduction) } else { 0.0 };
+        return Ok(Shape { gain, ceiling: Some(ceiling - further) });
+    }
+
+    let stated = |loudness: Option<f64>| loudness.map_or(String::new(), |loudness| format!(", which gives {loudness:.2} LUFS"));
     // Rounded down, so that it is possible as it is stated.
-    let greatest = ((limit - peak) * 100.0).floor() / 100.0;
-    let result = sound.loudness_with(greatest).map_or(String::new(), |loudness| format!(", which gives {loudness:.2} LUFS"));
-    Err(unreachable(format!(
-        "a gain of {gain:.2} dB would raise the {name} from {peak:.2} to {:.2} {unit}, above {limit:.2}; the greatest \
-         possible gain is {greatest:.2} dB{result}",
-        peak + gain
-    )))
+    let rounded = |gain: f64| (gain * 100.0).floor() / 100.0;
+    Err(unreachable(if wanted.limiter.is_some() {
+        // Only an estimate, because it depends on how far encoding raises the peaks.
+        let ceiling = if room.is_none() { ceiling - ROOM } else { ceiling };
+        let possible = rounded(ceiling + most - peak);
+        let result = stated(measure(sound, Shape { gain: possible, ceiling: Some(ceiling) })?.integrated_lufs);
+        let reason = if room.is_some() { "; encoding raises the peaks, which a higher bit rate does less" } else { "" };
+        format!(
+            "with a gain of {gain:.2} dB the limiter would have to lower peaks by {reduction:.2} dB, more than the \
+             {most:.2} dB that --limiter allows; a gain of about {possible:.2} dB is possible{result}{reason}"
+        )
+    } else {
+        let greatest = rounded(ceiling - peak);
+        let result = stated(level.loudness_with(greatest));
+        format!(
+            "a gain of {gain:.2} dB would raise the {name} from {peak:.2} to {:.2} {unit}, above {limit:.2}; the greatest \
+             possible gain is {greatest:.2} dB{result}; for more, --true-peak and --limiter together lower only the peaks",
+            peak + gain
+        )
+    }))
+}
+
+/// The shape in which the sound has the loudness `target` before it is encoded, and
+/// the loudness that it really has. The search begins with `gain`.
+fn search(wanted: &Wanted, sound: &Sound, level: &Measurement, target: f64, gain: f64, room: Option<f64>) -> R<(Shape, Option<f64>)> {
+    // Without a limiter, the first gain is right or refused.
+    let greatest = match (wanted.limiter, wanted.true_peak, level.true_peak_dbtp) {
+        (Some(most), Some(limit), Some(peak)) => limit - room.unwrap_or(0.0) + most - peak - 1e-9,
+        _ => f64::INFINITY,
+    };
+    let shape_with = |gain| choose_shape(wanted, sound, level, gain, room);
+    let found = solve(target, gain, greatest, |gain| loudness_in(sound, level, shape_with(gain)?))?;
+    match found {
+        Solved::Nearest(gain, loudness) => Ok((shape_with(gain)?, loudness)),
+        // This is refused, with the reason.
+        Solved::Beyond(gain) => shape_with(gain).map(|shape| (shape, None)),
+    }
+}
+
+/// What a search for a gain has found.
+#[derive(Debug, PartialEq)]
+enum Solved {
+    /// The gain with which the loudness is nearest to the target, and this loudness.
+    Nearest(f64, Option<f64>),
+    /// It takes more than the greatest gain, about this one.
+    Beyond(f64),
+}
+
+/// Search the gain with which `loudness_at` gives the target. The loudness rises
+/// with the gain, by at most a decibel for each, but it can leap where a part of
+/// the sound begins to count.
+fn solve(target: f64, first: f64, greatest: f64, mut loudness_at: impl FnMut(f64) -> R<Option<f64>>) -> R<Solved> {
+    let mut gain = first;
+    let mut last: Option<(f64, f64)> = None;
+    let (mut below, mut above) = (None, None);
+    let mut best = (f64::INFINITY, first, None);
+    for _ in 0..SEARCHES {
+        let tried = gain.min(greatest);
+        let result = loudness_at(tried)?;
+        let Some(loudness) = result else { return Ok(Solved::Nearest(tried, None)) };
+        let missing = target - loudness;
+        if missing.abs() < best.0 {
+            best = (missing.abs(), tried, result);
+        }
+        if missing.abs() <= CLOSE {
+            break;
+        }
+        if tried == greatest && missing > 0.0 {
+            match missing > TOLERANCE {
+                true => return Ok(Solved::Beyond(gain.max(tried + missing))),
+                false => break,
+            }
+        }
+        *(if missing > 0.0 { &mut below } else { &mut above }) = Some((tried, loudness));
+        gain = match (below, above) {
+            (Some(below), Some(above)) => {
+                let part = (target - below.1) / (above.1 - below.1);
+                below.0 + (above.0 - below.0) * f64::clamp(part, 0.1, 0.9)
+            }
+            // A limiter takes some of the loudness away. How much, the last step
+            // has shown.
+            _ => tried + missing / last.map_or(1.0, |last| ((loudness - last.1) / (tried - last.0)).clamp(0.1, 1.0)),
+        };
+        last = Some((tried, loudness));
+    }
+    Ok(Solved::Nearest(best.1, best.2))
+}
+
+/// The loudness of the sound in this shape before it is encoded.
+fn loudness_in(sound: &Sound, level: &Measurement, shape: Shape) -> R<Option<f64>> {
+    Ok(match shape.ceiling {
+        Some(_) => measure(sound, shape)?.integrated_lufs,
+        None => level.loudness_with(shape.gain),
+    })
 }
 
 // ===================== New samples =====================
@@ -313,20 +478,14 @@ fn rates(samples: &Samples, sound: &Sound) -> Rates {
     Rates { buffer: 6144 / 8 * sound.channels as u32, greatest: bits(greatest), average: bits(average) }
 }
 
-/// Encode the sound with this gain in decibels.
-fn encode(sound: &Sound, settings: &Settings, gain: f64, data: &mut Data) -> R<SoundTrack> {
-    let factor = from_decibels(gain);
+/// Encode the sound in this shape.
+fn encode(sound: &Sound, settings: &Settings, shape: Shape, data: &mut Data) -> R<(SoundTrack, Limited)> {
     let mut encoder = Encoder::new(settings);
     let mut frames = Frames { data, made: Making::new(), level: Level::new(sound), priming: PRIMING, left: sound.samples };
-    let mut gained = vec![Vec::new(); sound.channels];
     let mut count = 0;
-    sound.decode(|samples| {
-        for (gained, samples) in gained.iter_mut().zip(samples) {
-            gained.clear();
-            gained.extend(samples.iter().map(|&sample| (sample as f64 * factor) as f32));
-        }
+    let limited = shaped(sound, shape, |samples| {
         count += samples[0].len() as u64;
-        frames.take(encoder.push(&borrowed(&gained))?)
+        frames.take(encoder.push(&borrowed(samples))?)
     })?;
     frames.take(encoder.finish()?)?;
     if count != sound.samples || frames.left > 0 {
@@ -337,23 +496,51 @@ fn encode(sound: &Sound, settings: &Settings, gain: f64, data: &mut Data) -> R<S
     let behind = made.samples.length() - (PRIMING as u64 + sound.samples) as i64;
     made.samples.lengthen(-behind).ok_or_else(|| unsupported("unsupported_format", "the sound is too long"))?;
     let rates = rates(&made.samples, sound);
-    Ok(SoundTrack { made, level: level.meter.finish(), rates })
+    Ok((SoundTrack { made, level: level.meter.finish(), rates }, limited))
 }
 
-/// Encode the sound with the gain of `change`. If encoding changes the loudness
-/// too much, as the noise of a low bit rate can, again with other gains. `change`
-/// states the last one then.
-fn encode_to(expected: Option<f64>, wanted: &Wanted, change: &mut Change, settings: &Settings, data: &mut Data) -> R<SoundTrack> {
-    let mut track = encode(&change.sound, settings, change.gain, data)?;
+/// Encode the sound in the shape of `change`. If encoding changes the loudness too
+/// much, as the noise of a low bit rate can, or raises a peak above the limit, again
+/// in other shapes. `change` states the last one then.
+fn encode_to(wanted: &Wanted, change: &mut Change, settings: &Settings, data: &mut Data) -> R<SoundTrack> {
+    let (mut track, mut limited) = encode(&change.sound, settings, change.shape, data)?;
+    let mut room = None;
     for _ in 0..ATTEMPTS {
-        let actual = track.level.integrated_lufs;
-        let Some((expected, actual)) = expected.zip(actual).filter(|_| !is_near(expected, actual)) else { break };
-        let gain = change.gain + expected - actual;
-        check_peak(wanted, &change.level, gain)?;
-        change.gain = gain;
+        let (level, limit) = (&track.level, wanted.true_peak.filter(|_| wanted.limiter.is_some()));
+        let above = level.true_peak_dbtp.zip(limit).map_or(0.0, |(peak, limit)| peak - limit);
+        let is_good = is_near(change.loudness, level.integrated_lufs);
+        if above <= 0.0 && is_good {
+            break;
+        }
+        if let Some(limit) = limit.filter(|_| above > 0.0) {
+            // Where the peaks were before the sound was encoded, less what that has
+            // added, and a little more, because the next noise is another one.
+            let raised = change.level.true_peak_dbtp.map_or(limit, |peak| peak + change.shape.gain);
+            let ceiling = change.shape.ceiling.map_or(raised, |ceiling| ceiling.min(raised)) - above - 0.05;
+            room = Some(f64::max(room.unwrap_or(0.0), limit - ceiling));
+        }
+        if let (Volume::Gain(requested), true) = (&wanted.volume, above > 0.0) {
+            // With another ceiling, the requested gain gives another loudness.
+            let shape = choose_shape(wanted, &change.sound, &change.level, *requested, room)?;
+            change.loudness = loudness_in(&change.sound, &change.level, shape)?;
+            if is_good {
+                // Only the peaks are wrong, so the gain stays.
+                change.shape = choose_shape(wanted, &change.sound, &change.level, change.shape.gain, room)?;
+                change.shaped = loudness_in(&change.sound, &change.level, change.shape)?;
+                (track, limited) = encode(&change.sound, settings, change.shape, data)?;
+                continue;
+            }
+        }
+        // What encoding adds is taken away before.
+        let target = change.loudness.zip(level.integrated_lufs).zip(change.shaped).map(|((is_to, is), was)| is_to - (is - was));
+        let Some(target) = target else { break };
+        let Change { sound, level, shape, .. } = &*change;
+        let gain = shape.gain + if is_good { 0.0 } else { target - change.shaped.unwrap_or(target) };
+        (change.shape, change.shaped) = search(wanted, sound, level, target, gain, room)?;
         // What was written before stays in the temporary file. Nothing refers to it.
-        track = encode(&change.sound, settings, gain, data)?;
+        (track, limited) = encode(&change.sound, settings, change.shape, data)?;
     }
+    change.limited = limited;
     Ok(track)
 }
 
@@ -365,9 +552,9 @@ fn is_near(a: Option<f64>, b: Option<f64>) -> bool {
     a.zip(b).is_some_and(|(a, b)| (a - b).abs() <= TOLERANCE) || is_faint(a) && is_faint(b)
 }
 
-/// Refuse a result that is not what was requested. `loudness` is what it was to
-/// have.
-fn check_level(level: &Measurement, loudness: Option<f64>, true_peak: Option<f64>) -> R<Vec<Check>> {
+/// Refuse a result that is not what was requested. `level` is that of the new track.
+fn check_level(level: &Measurement, change: &Change, wanted: &Wanted) -> R<Vec<Check>> {
+    let loudness = change.loudness;
     let mut checks = Vec::new();
     let text = |value: Option<f64>| value.map_or("none".to_string(), |value| format!("{value:.2}"));
     let name = |name: &str| format!("sound.{name}");
@@ -377,10 +564,17 @@ fn check_level(level: &Measurement, loudness: Option<f64>, true_peak: Option<f64
         actual: text(level.integrated_lufs),
         ok: is_near(level.integrated_lufs, loudness),
     });
-    if let Some(limit) = true_peak {
+    if let Some(limit) = wanted.true_peak {
         let ok = level.true_peak_dbtp.is_none_or(|peak| peak <= limit);
         let (expected, actual) = (format!("at most {limit:.2}"), text(level.true_peak_dbtp));
         checks.push(Check { name: name("true_peak"), expected, actual, ok });
+    }
+    if let Some(most) = wanted.limiter {
+        // What the limiter did, not what was calculated before. The peaks may be
+        // limited by a hundredth more, because its gains are rounded down.
+        let ok = change.limited.reduction <= most + 0.01;
+        let actual = text(Some(change.limited.reduction));
+        checks.push(Check { name: name("limiter"), expected: format!("at most {most:.2}"), actual, ok });
     }
     match checks.iter().find(|check| !check.ok) {
         Some(Check { name, expected, actual, .. }) => {
@@ -473,16 +667,6 @@ fn sound_of(movie: &Movie, track: usize) -> R<Sound> {
     Ok(sound)
 }
 
-/// The sound of the input, and what is to become of it.
-struct Change {
-    sound: Sound,
-    level: Measurement,
-    gain: f64,
-    /// The bits per second, and the settings of the encoder. `None` if the
-    /// sound is copied.
-    encoder: Option<(u32, Settings)>,
-}
-
 /// The bits per second if none are requested (specification §4.4).
 fn default_rate(movie: &Movie, sound: &Sound) -> u32 {
     let track = &movie.tracks[sound.stream_index];
@@ -513,11 +697,26 @@ fn run(options: &Options, request: &Request) -> R<Report> {
     let text = path.map(|path| read_subtitles(path, movie)).transpose()?;
     let mut change = match sound {
         Some((wanted, sound, bit_rate, settings)) => {
-            let level = measure(&sound)?;
+            let level = measure(&sound, Shape { gain: 0.0, ceiling: None })?;
             let gain = choose_gain(wanted, &level)?;
+            let shape = choose_shape(wanted, &sound, &level, gain, None);
+            let (shape, shaped, loudness) = match (&wanted.volume, shape) {
+                (Volume::Gain(_), shape) => {
+                    let shape = shape?;
+                    let loudness = loudness_in(&sound, &level, shape)?;
+                    (shape, loudness, loudness)
+                }
+                // Near enough, so the gain stays 0.
+                (Volume::Loudness(target), Ok(shape @ Shape { gain: 0.0, ceiling: None })) => (shape, level.integrated_lufs, Some(*target)),
+                (Volume::Loudness(target), _) => {
+                    let (shape, loudness) = search(wanted, &sound, &level, *target, gain, None)?;
+                    (shape, loudness, Some(*target))
+                }
+            };
             let is_below = wanted.true_peak.is_none_or(|limit| level.true_peak_dbtp.is_none_or(|peak| peak <= limit));
-            let is_good = gain.abs() <= TOLERANCE && is_below && wanted.bit_rate.is_none();
-            Some(Change { sound, level, gain, encoder: (!is_good).then_some((bit_rate, settings)) })
+            let is_good = shape.gain.abs() <= TOLERANCE && is_below && wanted.bit_rate.is_none();
+            let encoder = (!is_good).then_some((bit_rate, settings));
+            Some(Change { sound, level, shape, shaped, loudness, limited: Limited::default(), encoder })
         }
         None => None,
     };
@@ -552,12 +751,8 @@ fn run(options: &Options, request: &Request) -> R<Report> {
     let mut encoded = None;
     if let (Some(change), Some(wanted)) = (&mut change, &request.sound) {
         if let Some((_, settings)) = change.encoder.clone() {
-            let loudness = match wanted.volume {
-                Volume::Loudness(target) => Some(target),
-                Volume::Gain(gain) => change.level.loudness_with(gain),
-            };
-            let track = encode_to(loudness, wanted, change, &settings, &mut data)?;
-            checks.extend(check_level(&track.level, loudness, wanted.true_peak)?);
+            let track = encode_to(wanted, change, &settings, &mut data)?;
+            checks.extend(check_level(&track.level, change, wanted)?);
             encoded = Some(track);
         }
     }
@@ -670,6 +865,7 @@ fn sound_section(change: &Change, new: Option<(&Measurement, u32)>) -> Section {
     };
     let output = new.map_or(&change.level, |new| new.0);
     let is_encoded = change.encoder.is_some();
+    let seconds = change.limited.samples as f64 / change.sound.sample_rate as f64;
     let reason = "the volume is as requested already, so encoding would only cost quality";
     Section {
         name: "sound",
@@ -680,7 +876,9 @@ fn sound_section(change: &Change, new: Option<(&Measurement, u32)>) -> Section {
             ("reason", if is_encoded { Value::Nothing } else { reason.into() }),
             ("input_lufs", decibels(change.level.integrated_lufs)),
             ("input_true_peak_dbtp", decibels(change.level.true_peak_dbtp)),
-            ("gain_db", decibels(Some(if is_encoded { change.gain } else { 0.0 }))),
+            ("gain_db", decibels(Some(if is_encoded { change.shape.gain } else { 0.0 }))),
+            ("limiter_db", decibels(change.shape.ceiling.map(|_| change.limited.reduction))),
+            ("limited_seconds", change.shape.ceiling.map_or(Value::Nothing, |_| Value::Plain(format!("{seconds:.3}")))),
             ("output_lufs", decibels(output.integrated_lufs)),
             ("output_true_peak_dbtp", decibels(output.true_peak_dbtp)),
             ("samples", change.sound.samples.into()),
@@ -688,5 +886,52 @@ fn sound_section(change: &Change, new: Option<(&Measurement, u32)>) -> Section {
             ("average_bit_rate", new.map_or(Value::Nothing, |new| Value::from(new.1 as u64))),
         ],
         row_per_field: false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The result, and how often the loudness was measured.
+    fn solved(target: f64, first: f64, greatest: f64, loudness_at: impl Fn(f64) -> f64) -> (Solved, usize) {
+        let mut count = 0;
+        let found = solve(target, first, greatest, |gain| {
+            assert!(gain <= greatest, "{gain}");
+            count += 1;
+            Ok(Some(loudness_at(gain)))
+        });
+        (found.unwrap(), count)
+    }
+
+    #[test]
+    fn a_gain_is_found_if_there_is_one() {
+        // The loudness rises less and less, and near the greatest gain faster again.
+        let bent = |gain: f64| match gain {
+            ..10.0 => gain - 30.0,
+            10.0..19.7 => -20.0 + (gain - 10.0) * 0.5,
+            _ => -15.15 + (gain - 19.7),
+        };
+        for step in 0..=1000 {
+            let right = step as f64 / 50.0;
+            let target = bent(right);
+            let (found, count) = solved(target, target + 30.0, 20.0, bent);
+            let Solved::Nearest(gain, loudness) = found else { panic!("{found:?} instead of {right}") };
+            assert!((loudness.unwrap() - target).abs() <= CLOSE && loudness == Some(bent(gain)), "{gain} instead of {right}");
+            assert!(count <= 7, "{count} for {right}");
+        }
+        assert!(matches!(solved(bent(20.0) + 0.09, 15.24, 20.0, bent).0, Solved::Nearest(20.0, _)));
+        assert!(matches!(solved(bent(20.0) + 0.11, 15.26, 20.0, bent).0, Solved::Beyond(gain) if gain > 20.1));
+    }
+
+    #[test]
+    fn the_nearest_gain_is_kept_if_the_loudness_leaps() {
+        for leap in 1..100 {
+            let at = leap as f64 / 10.0;
+            // From 0.05 below the target to 0.3 above it.
+            let leaping = |gain: f64| if gain < at { -20.05 + (gain - at) * 0.7 } else { -19.7 + (gain - at) * 0.7 };
+            let (Solved::Nearest(gain, _), _) = solved(-20.0, 5.0, 50.0, leaping) else { panic!("{at}") };
+            assert!((at - 0.07..at).contains(&gain), "{gain} instead of {at}");
+        }
     }
 }

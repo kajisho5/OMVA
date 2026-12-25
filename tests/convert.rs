@@ -34,7 +34,8 @@ fn succeed(input: &TestFile, arguments: &[&str]) -> (String, TestFile) {
 
 /// Run a request that has to fail with this code and a message that contains
 /// `about`. The file in its way stays as it is, and nothing is left behind.
-fn fail(input: &TestFile, arguments: &[&str], code: &str, about: &str) {
+/// Returns the error.
+fn fail(input: &TestFile, arguments: &[&str], code: &str, about: &str) -> String {
     let output = TestFile::new(b"mine");
     let result = run(&[&[input.path()], arguments, &["--overwrite", "--output", output.path()]].concat());
     let error = String::from_utf8(result.stderr).unwrap();
@@ -45,6 +46,7 @@ fn fail(input: &TestFile, arguments: &[&str], code: &str, about: &str) {
     let is_rest = |file: &str| file.starts_with(name) && file != name;
     let files = std::fs::read_dir(folder).unwrap().map(|file| file.unwrap().file_name().to_string_lossy().into_owned());
     assert_eq!(files.filter(|file| is_rest(file)).collect::<Vec<_>>(), Vec::<String>::new());
+    error
 }
 
 /// A tone in both channels. `level` tells its peak in decibels at a sample.
@@ -275,6 +277,99 @@ fn peaks_limit_the_volume() {
     fail(&input, &["--gain", "0.5"], "target_unreachable", "greatest possible gain is 0.00 dB");
 }
 
+/// The value of a number in the report.
+fn number(report: &str, name: &str) -> Option<f64> {
+    let (_, behind) = report.split_once(&format!("\"{name}\":")).unwrap();
+    behind.split([',', ' ', '}']).next().unwrap().parse().ok()
+}
+
+#[test]
+fn a_limiter_lowers_only_the_peaks() {
+    // Every half second 10 ms are 14 dB louder.
+    let is_loud = |i: usize| i % 24_000 / 480 == 20;
+    let sound = tone(144_000, |i| if is_loud(i) { -6.0 } else { -20.0 });
+    let input = TestFile::new(&progressive(&[aac_track(&sound, 0)]));
+    let request = ["--loudness", "-10", "--true-peak", "-1"];
+    fail(&input, &request, "target_unreachable", "--true-peak and --limiter together lower only the peaks");
+    let limited = |most| [&request[..], &["--limiter", most]].concat();
+    // The error states what is possible, except that encoding raises the peaks.
+    let error = fail(&input, &limited("4"), "target_unreachable", "more than the 4.00 dB that --limiter allows; a gain of about ");
+    let (_, possible) = error.split_once("a gain of about ").unwrap();
+    let words: Vec<&str> = possible.split(' ').collect();
+    assert_eq!((words[1], words[5]), ("dB", "gives"), "{error}");
+    let (report, _) = succeed(&input, &["--gain", words[0], "--true-peak", "-1", "--limiter", "4.5"]);
+    let difference = number(&report, "output_lufs").unwrap() - words[6].parse::<f64>().unwrap();
+    // The ceiling is a little lower in the end.
+    assert!(difference.abs() < 0.2 && number(&report, "limiter_db").unwrap() > 3.99, "{error}: {report}");
+
+    let (report, output) = succeed(&input, &limited("9"));
+    let value = |name| number(&report, name).unwrap_or_else(|| panic!("no {name}: {report}"));
+    let (gain, reduction) = (value("gain_db"), value("limiter_db"));
+    assert!((value("output_lufs") + 10.0).abs() <= 0.1 && value("output_true_peak_dbtp") <= -1.0, "{report}");
+    let needed = value("input_true_peak_dbtp") + gain + 1.0;
+    // It starts to limit a little lower if encoding raises the peaks.
+    assert!((needed - 0.01..needed + 1.0).contains(&reduction) && reduction <= 9.0, "{needed}: {report}");
+    // 10 ms of peaks and 3 ms on each side, six times.
+    assert!((0.06..0.1).contains(&value("limited_seconds")), "{report}");
+    assert!(report.contains(&format!("\"name\":\"sound.limiter\", \"expected\":\"at most 9.00\", \"actual\":\"{reduction:.2}\"")), "{report}");
+
+    // Between the peaks the sound only gets the gain, and the peaks lose no more
+    // than that.
+    let (before, after) = (played(&input, 1).1, played(&output, 1).1);
+    let energy = |sound: &[Vec<f32>], range: std::ops::Range<usize>| sound[0][range].iter().map(|&x| x as f64 * x as f64).sum::<f64>();
+    for start in (0..144_000).step_by(24_000) {
+        let change = |range: std::ops::Range<usize>| 10.0 * log10(energy(&after, range.clone()) / energy(&before, range));
+        let quiet = change(start + 12_000..start + 22_000);
+        assert!((quiet - gain).abs() < 0.1, "{quiet} instead of {gain}");
+        let loud = change(start + 9_700..start + 9_980);
+        assert!((gain - reduction - 0.2..gain - 1.0).contains(&loud), "{loud} with {gain} and {reduction}");
+    }
+
+    // A sound that has the loudness already keeps it if its peaks are too high.
+    let target = value("input_lufs").to_string();
+    let (report, _) = succeed(&input, &["--loudness", &target, "--true-peak", "-9", "--limiter", "9"]);
+    let difference = number(&report, "output_lufs").unwrap() - value("input_lufs");
+    assert!(difference.abs() <= 0.1 && number(&report, "gain_db").unwrap() > 0.1, "{report}");
+
+    // The gain is the one that was requested if there is no target.
+    let (report, _) = succeed(&input, &["--gain", "9", "--true-peak", "-1", "--limiter", "6"]);
+    assert_eq!(number(&report, "gain_db"), Some(9.0), "{report}");
+    // Nothing is limited without need.
+    let (_, plain) = succeed(&input, &["--gain", "3", "--true-peak", "-1"]);
+    let (report, unlimited) = succeed(&input, &["--gain", "3", "--true-peak", "-1", "--limiter", "6"]);
+    assert_eq!((number(&report, "limiter_db"), number(&report, "limited_seconds")), (None, None), "{report}");
+    assert!(plain.read() == unlimited.read());
+}
+
+/// Encoding raises the peaks of a limited sound, the more the fewer bits there are.
+/// Then the next attempt has to begin lower.
+#[test]
+fn a_limited_sound_keeps_its_limit_although_it_is_encoded() {
+    let mut random = Random(5);
+    // A dull noise that is much louder ten times a second.
+    let mut noise = |loud: f32| {
+        let mut last = 0.0;
+        let next = |i: usize| {
+            last += 0.2 * (random.value() as f32 - last);
+            last * if i % 4800 < 600 { loud } else { 0.1 }
+        };
+        (0..60_000).map(next).collect::<Vec<f32>>()
+    };
+    let input = TestFile::new(&progressive(&[aac_track(&[noise(0.8), noise(0.6)], 0)]));
+    for request in [["--loudness", "-10"], ["--gain", "12"]] {
+        let more = ["--true-peak", "-2", "--limiter", "20", "--sound-bit-rate", "48000"];
+        let (report, _) = succeed(&input, &[&request[..], &more].concat());
+        assert!(number(&report, "output_true_peak_dbtp").unwrap() <= -2.0, "{report}");
+        match request[0] {
+            "--loudness" => assert!((number(&report, "output_lufs").unwrap() + 10.0).abs() <= 0.1, "{report}"),
+            _ => assert!(number(&report, "gain_db").unwrap() >= 12.0, "{report}"),
+        }
+        // More than what is needed in front of the encoder, and the room there.
+        let needed = number(&report, "input_true_peak_dbtp").unwrap() + number(&report, "gain_db").unwrap() + 2.0;
+        assert!(number(&report, "limiter_db").unwrap() > needed + 0.35, "{needed}: {report}");
+    }
+}
+
 #[test]
 fn a_faint_or_silent_sound_gets_its_gain() {
     let faint = TestFile::new(&progressive(&[aac_track(&tone(48_000, |_| -75.0), 0)]));
@@ -457,6 +552,7 @@ fn what_cannot_be_done_is_refused_before_the_work() {
     fail(&no_picture, &["--subtitles", good.path()], "no_video_track", "");
     fail(&both, &["--gain", "1", "--sound-bit-rate", "1000"], "invalid_request", "");
     fail(&both, &["--gain", "1", "--true-peak", "0.1"], "invalid_range", "--true-peak");
+    fail(&both, &["--gain", "1", "--true-peak", "-1", "--limiter", "-0.1"], "invalid_range", "--limiter");
     fail(&both, &["--loudness", "nan"], "invalid_range", "--loudness");
     fail(&both, &["--gain", "inf"], "invalid_range", "--gain");
     let late = text_file(&TWO_LINES.replace("00:00:00,500", "00:00:01,000"));
@@ -494,6 +590,7 @@ fn a_request_that_makes_no_sense_is_a_usage_error() {
         &["--gain", "1", "--language", "jpn"],
         &["--gain", "1", "--loudness", "-20"],
         &["--gain", "loud"],
+        &["--gain", "1", "--limiter", "3"],
         &["--gain"],
         &["--subtitles", "a.srt", "--true-peak", "-1"],
         &["--subtitles", "a.srt", "--language", "Japanese"],

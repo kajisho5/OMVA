@@ -50,6 +50,7 @@ mod gapless;
 pub mod h264;
 mod imdct;
 pub mod input;
+pub mod limiter;
 pub mod math;
 pub mod measure;
 pub mod mp3;
