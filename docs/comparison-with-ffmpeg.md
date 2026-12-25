@@ -102,7 +102,7 @@ Measured on 2026-12-25 with ffmpeg 9.1 on Linux with 4 processors (Intel Xeon, 2
 |---|---|---|
 | loudness | More than two channels are refused | loudness-spec.md §3.1 |
 | convert | No target codec for sound but AAC-LC, and more than two channels are refused | convert-spec.md §1 |
-| convert | Drawn subtitles have one look, and only fonts with TrueType outlines of a fixed weight can be used. libass draws the styles of ASS and nearly every script, with any font | convert-spec.md §6.5, §11 |
+| convert | Drawn subtitles have one look, and variable fonts cannot be used. libass draws the styles of ASS and nearly every script, with any font | convert-spec.md §6.5, §11 |
 | convert | Pictures in another size take 1.3 times the time. The files are larger: 12 % for the same signal-to-noise ratio (5 s of 1080p as 720p, 50.5 dB). With the defaults of both it is three times the size, 50.5 dB against 44.1 dB of x264 | The encoder has no vector instructions written by hand and no B pictures (encode-spec.md §4, §8), and works at a finer quality by default |
 | frame | A picture from a phone that was held upright lies on its side, without a word | The picture is written as it is stored |
 | decode | If a computer has only one processor core, 1.4 times the time for AAC and 1.6 times for MP3 (audio-decode-spec.md §11) | The output is read back and compared, and the decoders have few vector instructions. With several cores the work is divided among them |

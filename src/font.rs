@@ -1,10 +1,10 @@
-//! Reads TrueType outlines from a font file. Convert specification §6.5.
+//! Reads a font file. Convert specification §6.5.
 //!
 //! Sources: Microsoft's description of OpenType, chapters otff, head, maxp, hhea,
 //! hmtx, cmap, loca, glyf and name
 //! (<https://learn.microsoft.com/en-us/typography/opentype/spec/>).
 
-use crate::{unsupported, PErr, R};
+use crate::{cff, unsupported, PErr, R};
 use std::ops::Range;
 
 /// A glyph can consist of glyphs, but not deeper than this.
@@ -22,6 +22,8 @@ pub enum Piece {
     Line(Point),
     /// A parabola: the control point and the end.
     Curve(Point, Point),
+    /// A curve with two control points, and the end.
+    Cubic(Point, Point, Point),
 }
 
 /// A closed outline. The last piece ends at the start.
@@ -45,16 +47,28 @@ pub struct Font {
     metrics: Range<usize>,
     /// How many glyphs have a width of their own.
     widths: usize,
-    places: Range<usize>,
-    has_long_places: bool,
-    outlines: Range<usize>,
+    outlines: Outlines,
 }
 
-fn invalid(what: &str) -> PErr {
+enum Outlines {
+    TrueType(TrueType),
+    Cff(cff::Outlines),
+}
+
+/// Outlines in the table `glyf`.
+struct TrueType {
+    glyphs: usize,
+    descriptions: Range<usize>,
+    /// The table `loca`, which states where the description of each glyph lies.
+    places: Range<usize>,
+    has_long_places: bool,
+}
+
+pub(crate) fn invalid(what: &str) -> PErr {
     PErr::new("corrupt_file", "invalid_font", format!("the font file is damaged: {what}"))
 }
 
-fn u16_at(data: &[u8], at: usize) -> R<u16> {
+pub(crate) fn u16_at(data: &[u8], at: usize) -> R<u16> {
     let bytes = data.get(at..).and_then(|rest| rest.first_chunk());
     bytes.map(|&bytes| u16::from_be_bytes(bytes)).ok_or_else(|| invalid("a table ends too early"))
 }
@@ -116,44 +130,53 @@ impl Font {
         let directory = if is_collection { u32_at(&data, 12 + 4 * (number - 1))? as usize } else { 0 };
         let version = data.get(directory..).and_then(|rest| rest.first_chunk::<4>());
         match version {
-            Some([0, 1, 0, 0] | b"true") => {}
-            Some(b"OTTO") => return Err(refuse("the font has outlines in CFF; one with TrueType outlines is needed")),
+            Some([0, 1, 0, 0] | b"true" | b"OTTO") => {}
             _ => return Err(refuse("this is not a TrueType or OpenType font")),
         }
         let table = |tag: &[u8; 4]| table(&data, directory, tag);
+        let (descriptions, compact) = (table(b"glyf")?, table(b"CFF ")?);
+        if descriptions.is_none() && compact.is_none() {
+            return Err(refuse("the font has outlines neither in glyf nor in CFF"));
+        }
         let need = |tag: &[u8; 4]| {
             table(tag)?.ok_or_else(|| invalid(&format!("the table {} is missing", String::from_utf8_lossy(tag))))
         };
         if table(b"fvar")?.is_some() {
             return Err(refuse("the font is variable, and its default weight can be the thinnest one; a file with a fixed weight is needed"));
         }
-        let Some(outlines) = table(b"glyf")? else {
-            return Err(refuse("the font has no TrueType outlines"));
-        };
 
         let head = need(b"head")?;
-        let units_per_em = u16_at(&data[head.clone()], 18)?;
-        if !(16..=16384).contains(&units_per_em) {
+        let units_per_em = u16_at(&data[head.clone()], 18)? as f64;
+        if !(16.0..=16384.0).contains(&units_per_em) {
             return Err(invalid("the size of its grid is not one from 16 to 16384"));
         }
-        let has_long_places = match i16_at(&data[head], 50)? {
-            0 => false,
-            1 => true,
-            _ => return Err(invalid("the table loca has an unknown format")),
-        };
         let glyphs = u16_at(&data[need(b"maxp")?], 4)? as usize;
         let widths = u16_at(&data[need(b"hhea")?], 34)? as usize;
         if widths == 0 || widths > glyphs {
             return Err(invalid("the number of widths does not fit the number of glyphs"));
         }
-        let (metrics, places) = (need(b"hmtx")?, need(b"loca")?);
-        if metrics.len() < 4 * widths + 2 * (glyphs - widths) || places.len() < (glyphs + 1) * if has_long_places { 4 } else { 2 } {
-            return Err(invalid("a table is too short for the number of glyphs"));
+        let too_short = || Err(invalid("a table is too short for the number of glyphs"));
+        let metrics = need(b"hmtx")?;
+        if metrics.len() < 4 * widths + 2 * (glyphs - widths) {
+            return too_short();
         }
+        let outlines = if let Some(descriptions) = descriptions {
+            let has_long_places = match i16_at(&data[head], 50)? {
+                0 => false,
+                1 => true,
+                _ => return Err(invalid("the table loca has an unknown format")),
+            };
+            let places = need(b"loca")?;
+            if places.len() < (glyphs + 1) * if has_long_places { 4 } else { 2 } {
+                return too_short();
+            }
+            Outlines::TrueType(TrueType { glyphs, descriptions, places, has_long_places })
+        } else {
+            Outlines::Cff(cff::Outlines::read(&data, compact.unwrap_or_default(), glyphs, units_per_em)?)
+        };
         let characters = Font::find_characters(&data, need(b"cmap")?)?;
         let name = table(b"name")?.and_then(|name| full_name(&data[name]));
-        let units_per_em = units_per_em as f64;
-        Ok(Font { name, fonts, units_per_em, glyphs, characters, metrics, widths, places, has_long_places, outlines, data })
+        Ok(Font { name, fonts, units_per_em, glyphs, characters, metrics, widths, outlines, data })
     }
 
     fn find_characters(data: &[u8], cmap: Range<usize>) -> R<(Range<usize>, bool)> {
@@ -205,48 +228,55 @@ impl Font {
         self.units_per_em
     }
 
-    fn description(&self, glyph: usize) -> R<&[u8]> {
+    /// The outlines of a glyph, and how far the next one is away, in units of the font.
+    /// Points inside have a winding number that is not 0.
+    pub fn outline(&self, glyph: usize) -> R<(Vec<Contour>, f64)> {
+        match &self.outlines {
+            Outlines::TrueType(outlines) => {
+                let (points, metrics) = outlines.points(&self.data, glyph, 0, &mut 0)?;
+                let (advance, bearing) = self.metric(metrics)?;
+                // The outline begins as far from the origin as `hmtx` states.
+                let description = outlines.description(&self.data, metrics)?;
+                let shift = if description.is_empty() { 0.0 } else { bearing - i16_at(description, 2)? as f64 };
+                Ok((points.contours(shift), advance))
+            }
+            // Here the outline states itself where it begins.
+            Outlines::Cff(outlines) => Ok((outlines.outline(&self.data, glyph)?, self.metric(glyph)?.0)),
+        }
+    }
+}
+
+impl TrueType {
+    fn description<'a>(&self, data: &'a [u8], glyph: usize) -> R<&'a [u8]> {
         if glyph >= self.glyphs {
             return Err(invalid("a glyph consists of one that does not exist"));
         }
-        let table = &self.data[self.places.clone()];
+        let table = &data[self.places.clone()];
         let place = |number: usize| match self.has_long_places {
             true => u32_at(table, 4 * number).map(|place| place as usize),
             false => u16_at(table, 2 * number).map(|place| 2 * place as usize),
         };
         let (start, end) = (place(glyph)?, place(glyph + 1)?);
-        self.data[self.outlines.clone()].get(start..end).ok_or_else(|| invalid("an outline lies outside of its table"))
-    }
-
-    /// The outlines of a glyph, and how far the next one is away, in units of the font.
-    /// Points inside have a winding number that is not 0.
-    pub fn outline(&self, glyph: usize) -> R<(Vec<Contour>, f64)> {
-        let mut parts = 0;
-        let (points, metrics) = self.points(glyph, 0, &mut parts)?;
-        let (advance, bearing) = self.metric(metrics)?;
-        // The outline begins as far from the origin as `hmtx` states.
-        let description = self.description(metrics)?;
-        let shift = if description.is_empty() { 0.0 } else { bearing - i16_at(description, 2)? as f64 };
-        Ok((points.contours(shift), advance))
+        data[self.descriptions.clone()].get(start..end).ok_or_else(|| invalid("an outline lies outside of its table"))
     }
 
     /// The points of a glyph, and the glyph whose metrics it has.
-    fn points(&self, glyph: usize, depth: usize, parts: &mut usize) -> R<(Points, usize)> {
+    fn points(&self, data: &[u8], glyph: usize, depth: usize, parts: &mut usize) -> R<(Points, usize)> {
         *parts += 1;
         if depth > DEPTH || *parts > PARTS {
             return Err(invalid("a glyph consists of too many others"));
         }
-        let d = self.description(glyph)?;
+        let d = self.description(data, glyph)?;
         if d.is_empty() {
             return Ok((Points::default(), glyph));
         }
         match usize::try_from(i16_at(d, 0)?) {
             Ok(contours) => Ok((simple(d, contours)?, glyph)),
-            Err(_) => self.composite(d, glyph, depth, parts),
+            Err(_) => self.composite(data, d, glyph, depth, parts),
         }
     }
 
-    fn composite(&self, d: &[u8], glyph: usize, depth: usize, parts: &mut usize) -> R<(Points, usize)> {
+    fn composite(&self, data: &[u8], d: &[u8], glyph: usize, depth: usize, parts: &mut usize) -> R<(Points, usize)> {
         let (mut all, mut metrics, mut at) = (Points::default(), glyph, 10);
         loop {
             let (flags, component) = (u16_at(d, at)?, u16_at(d, at + 2)? as usize);
@@ -283,7 +313,7 @@ impl Font {
             };
             let apply = |(x, y): Point| (a * x + c * y, b * x + e * y);
 
-            let (mut points, own) = self.points(component, depth + 1, parts)?;
+            let (mut points, own) = self.points(data, component, depth + 1, parts)?;
             points.points.iter_mut().for_each(|point| point.0 = apply(point.0));
             let offset = if are_offsets {
                 let offset = (arguments.0 as f64, arguments.1 as f64);
@@ -459,7 +489,7 @@ fn contour(points: &[(Point, bool)]) -> Contour {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_files::{font, font_file, halves, outlines, words, TestFont};
+    use crate::test_files::{cff_font, font, font_file, halves, outlines, words, TestFont};
 
     fn read(font: &TestFont) -> Font {
         Font::read(font.file(), 1).unwrap()
@@ -592,6 +622,22 @@ mod tests {
         assert_eq!(outline(&read, 'L'), (lines(&L.map(|(x, y)| (x + 10.0, y))), 400.0));
     }
 
+    /// The same letters, once in `glyf` and once in `CFF `.
+    #[test]
+    fn both_kinds_of_outlines_are_read() {
+        let (one, other) = (read(&font()), Font::read(font_file(&cff_font(), 0), 1).unwrap());
+        assert_eq!((&one.name, one.units_per_em()), (&other.name, other.units_per_em()));
+        for character in ['L', 'l', '字', ' '] {
+            assert_eq!(outline(&one, character), outline(&other, character), "{character}");
+        }
+        // Where the outline begins in `hmtx` is not where this one does.
+        assert_eq!(outline(&other, 'o').0[0].start, (100.0, 250.0));
+        assert_eq!(outline(&other, 'o').0.len(), 2);
+        let mut tables = cff_font();
+        tables.iter_mut().find(|table| &table.0 == b"maxp").unwrap().1[5] += 1;
+        assert_eq!(Font::read(font_file(&tables, 0), 1).err().unwrap().code, "invalid_font");
+    }
+
     #[test]
     fn a_file_can_have_several_fonts() {
         let mut other = font();
@@ -614,9 +660,13 @@ mod tests {
         let without = |tag: &[u8; 4]| font().tables().into_iter().filter(|table| &table.0 != tag).collect::<Vec<_>>();
         assert_eq!(code(b"a text, but no font".to_vec()), "unsupported_font");
         assert_eq!(code(Vec::new()), "unsupported_font");
-        assert_eq!(code([b"OTTO", &font().file()[4..]].concat()), "unsupported_font");
+        // What the file says that it is does not matter, only what it has.
+        assert_eq!(code([b"OTTO", &font().file()[4..]].concat()), "");
+        assert_eq!(code([b"typ1", &font().file()[4..]].concat()), "unsupported_font");
         assert_eq!(code(font_file(&without(b"glyf"), 0)), "unsupported_font");
         assert_eq!(code(font_file(&[font().tables(), vec![(*b"fvar", vec![0; 20])]].concat(), 0)), "unsupported_font");
+        // Fonts of bitmaps can lack other tables as well.
+        assert_eq!(code(font_file(&font().tables()[..1], 0)), "unsupported_font");
         for tag in [b"cmap", b"head", b"hhea", b"hmtx", b"loca", b"maxp"] {
             assert_eq!(code(font_file(&without(tag), 0)), "invalid_font", "{tag:?}");
         }
@@ -642,10 +692,10 @@ mod tests {
     #[test]
     fn damaged_fonts_end_with_an_error_or_outlines() {
         let mut random = crate::test_files::Random(8);
-        let files = [font().file(), TestFont { has_long_places: true, has_long_characters: true, ..font() }.file()];
+        let files = [font().file(), TestFont { has_long_places: true, has_long_characters: true, ..font() }.file(), font_file(&cff_font(), 0)];
         let mut read = 0;
-        for number in 0..20_000 {
-            let mut file = files[number % 2].clone();
+        for number in 0..30_000 {
+            let mut file = files[number % 3].clone();
             for _ in 0..1 + random.below(4) {
                 let at = random.below(file.len() as u64) as usize;
                 file[at] = random.one_of(&[0, 1, 0x7f, 0x80, 0xff, file[at] ^ 1]);
@@ -657,6 +707,6 @@ mod tests {
                 let _ = font.glyph(character).map(|glyph| font.outline(glyph.unwrap_or(0)));
             }
         }
-        assert!(read > 5_000, "{read}");
+        assert!(read > 8_000, "{read}");
     }
 }

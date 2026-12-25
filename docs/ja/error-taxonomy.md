@@ -166,7 +166,7 @@
 | unsupported_gain_control | ビットストリームが、その部品の復号しないゲイン制御を使っている | AAC の gain_control_present | 不可 | decode / share / convert / analyze（節内） | decode 仕様 |
 | unsupported_extension | ビットストリームに、復号しないと音声が不完全になる拡張が含まれている | AAC の fill 要素にある SBR のデータ（HE-AAC） | 不可 | decode / share / convert / analyze（節内） | decode 仕様 |
 | unsupported_text_encoding | テキストファイルの文字コードが、部品の読めるものではない | UTF-8 でも、バイト順マークつきの UTF-16 でもない字幕ファイル。文字コードはファイルに書かれておらず、推測を誤ると文字が変わる | 不可 | convert / share | convert 仕様 |
-| unsupported_font | フォントファイルが、部品の描ける種類ではない | `CFF ` か `CFF2` のアウトライン、ビットマップだけのフォント、バリアブルフォント、フォントでないファイル | 可（別のフォント） | convert | convert 仕様 |
+| unsupported_font | フォントファイルが、部品の描ける種類ではない | `CFF2` のアウトラインか、`CFF ` のまれな種類のアウトライン、ビットマップだけのフォント、バリアブルフォント、フォントでないファイル | 可（別のフォント） | convert | convert 仕様 |
 | unsupported_script | テキストに、1文字ずつ並べるだけでは描けない文字がある | 文字の姿や順序が変わる文字、右から左へ書く文字、記号の付く文字。メッセージに行番号を示す | 不可 | convert | convert 仕様 |
 
 ### 4.4 corrupt_file
@@ -309,6 +309,7 @@
 
 ## 変更履歴
 
+- 0.11-draft 訂正（2026-12-26）: `CFF ` のアウトラインを持つフォントは、まれな種類を除いて `unsupported_font` ではなくなった（convert 仕様書 0.5）。コード、カテゴリ、終了コードは変わらない
 - 0.11-draft（2026-12-26）: 1つのジョブを複数のエージェントに分担させる部品 share のために、コードを3件登録した（share 仕様 0.1）: `invalid_job`（corrupt_file）、`unknown_claim` と `job_not_finished`（invalid_argument）。share が使うコードの「使用部品」に share を加えた。`unsupported_output` と `range_out_of_bounds` に、share での発生条件を書き加えた
 - 0.10-draft（2026-12-25）: convert が画像に描き込む字幕のために、コードを5件登録した（convert 仕様 0.4）: `unsupported_font` と `unsupported_script`（unsupported_format）、`invalid_font`（corrupt_file）、`missing_characters` と `text_too_long`（invalid_argument）
 - 0.9-draft（2026-12-25）: convert が読む字幕ファイルのために、コードを2件登録した: `unsupported_text_encoding`（unsupported_format）と `invalid_subtitles`（corrupt_file）。convert（convert 仕様 0.1）を、使うコードの「使用部品」に加えた。`invalid_request` は convert も返す（エンコーダが書けないビットレートのとき）
