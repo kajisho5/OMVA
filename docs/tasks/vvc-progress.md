@@ -58,6 +58,12 @@
 - Standalone tests passed 51/51. Six generated sequences with deblocking alone, six with SAO alone and six with both matched ffmpeg 9.1 byte for byte (120 pictures). Added a case from each set to the release script. cargo clippy --lib reported two unused fields.
 - Of 63 official inputs previously stopped at deblocking, 60 passed the first-picture probe. All three exceptions were 16b444 wavefront inputs (Iwpp, SPwpp, wpp). Excluding the upper-right CTU during wavefront synchronization (§6.4.4) fixed all three first-picture Y hash mismatches. ffmpeg 9.1 could not decode the 16-bit Iwpp input. This is still first-picture coverage only.
 
+## Stage 4, part 2
+
+- Implemented ALF classification, fixed and signalled banks, clipping, line buffer and virtual boundaries and cross-component filters (§8.8.5). Extracted and transposed the two fixed arrays from (90) and (91). All 53 standalone unit tests and 15 release comparisons in python3 tests/vvc/run_tests.py passed. cargo clippy --lib has two unused fields.
+- ACT_A_3 first differed in Cb at (493,27) after filtering. The underlying 64×64 CU at (320,64) used the left-only chroma linear model. Its second 32×32 transform could not see the first. Sharing availability with angular prediction fixed ACT_A_3 (65 pictures), TRANS_A_2 (63), TRANS_D_4 (64) and 16b444errc_B_2 (33). All four match both embedded hashes and the archive MD5, using the documented GBR-to-RGB order for the 16-bit archive.
+- Official checks continue. In particular 16b400P16_A_2 differs at coded picture 48, plane Y. GDR recovery, the schedule exceptions and checks across all output pictures remain open.
+
 ## Next
 
-Implement adaptive and cross-component filtering and probe all official streams.
+Handle gradual refresh and continue full comparisons, grouping failures by tool.

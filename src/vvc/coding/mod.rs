@@ -6,6 +6,7 @@ use cabac::{Cabac,Models};
 mod tree;
 mod filter;
 mod deblock;
+mod alf;
 mod unit;
 mod residual;
 mod transform;
@@ -196,9 +197,7 @@ pub(super) fn decode(a: &Access, s: &Sequence, p: &Picture, aps: &Adaptation, po
         bounds.deblock(&mut canvas.planes,sub,&canvas.grid,&canvas.vectors);
     }
     bounds.sao(&mut canvas.planes,sub);
-    if canvas.units.iter().any(|ctb| ctb.alf != [None;3] || ctb.cc != [0;2]) {
-        return Err(missing("VVC adaptive loop filter"));
-    }
+    bounds.alf(&mut canvas.planes,sub,aps)?;
     let field = MotionField::store(&canvas,a,p,s,poc);
     Ok((canvas.planes,field))
 }

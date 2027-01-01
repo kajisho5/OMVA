@@ -66,6 +66,22 @@ fn extend(mut refs: Vec<i32>, corner: usize, mid: i32, smooth: bool) -> Edges {
     Edges { top,left:refs }
 }
 
+// Earlier transform blocks are available before the CU is marked in
+// the picture grid. Both angular and linear-model prediction use them.
+fn previous(cu: Rect, tb: Rect, x: usize, y: usize) -> bool {
+    x >= cu.x && x < cu.x+cu.w && y >= cu.y && y < cu.y+cu.h
+        && (y < tb.y || y < tb.y+tb.h && x < tb.x)
+}
+
+#[test]
+fn linear_model_sees_the_previous_transform() {
+    let cu = Rect { x:320,y:64,w:64,h:64 };
+    let tb = Rect { x:352,y:64,w:32,h:32 };
+    assert!(previous(cu,tb,351,64));
+    assert!(!previous(cu,tb,351,96));
+    assert!(!previous(cu,tb,352,64));
+}
+
 impl Coding<'_,'_> {
     fn references(&self, tb: &Transform, cu: Rect, line: usize, size: Rect, smooth: bool) -> Edges {
         let (k,r) = (tb.k,tb.rect);
@@ -74,10 +90,7 @@ impl Coding<'_,'_> {
         let stride = self.p.w as usize/sub.0;
         let get = |x:usize,y:usize| {
             if x >= stride || y >= self.p.h as usize/sub.1 { return -1; }
-            let local = x >= c.x && x < c.x+c.w && y >= c.y && y < c.y+c.h;
-            // Transform blocks within the CU are visited in raster order.
-            if if local { y < r.y || y < r.y+r.h && x < r.x }
-                else { self.neighbour(k.min(1),x*sub.0,y*sub.1).is_some() } {
+            if previous(c,r,x,y) || self.neighbour(k.min(1),x*sub.0,y*sub.1).is_some() {
                 self.canvas.planes[k][y*stride+x] as i32
             } else { -1 }
         };
@@ -116,7 +129,7 @@ impl Coding<'_,'_> {
         let (w,h) = (r.w,r.h);
         let mut data = vec![0;w*h];
         if let Some(id) = mip { e.matrix(w,h,id,max,&mut data)?; }
-        else if mode >= 81 { self.cross_component(r,mode,&e,&mut data)?; }
+        else if mode >= 81 { self.cross_component(r,cu.plane(self.sub),mode,&e,&mut data)?; }
         else if mode == 0 { e.planar(w,h,&mut data); }
         else if mode == 1 { data.fill(e.dc(w,h,line)); }
         else {
@@ -238,11 +251,11 @@ fn fit(mut p: [(i32,i32);4]) -> (i32,i32,i32) {
 }
 
 impl Coding<'_,'_> {
-    fn cross_component(&self, r: Rect, mode: i32, e: &Edges, out: &mut [i32]) -> R<()> {
+    fn cross_component(&self, r: Rect, cu: Rect, mode: i32, e: &Edges, out: &mut [i32]) -> R<()> {
         let (sx,sy) = self.sub;
         let (x,y) = (r.x*sx,r.y*sy);
         let (w,h) = (r.w,r.h);
-        let has = |i:usize,j:usize| self.neighbour(1,i,j).is_some();
+        let has = |i:usize,j:usize| previous(cu,r,i/sx,j/sy) || self.neighbour(1,i,j).is_some();
         let left = has(x.wrapping_sub(1),y);
         let top = has(x,y.wrapping_sub(1));
         let nt = if !top || mode == 82 { 0 } else if mode == 81 { w }
