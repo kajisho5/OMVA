@@ -307,7 +307,7 @@ fn letters_that_encoding_destroys_are_an_error() {
     let input = TestFile::new(&progressive(&[grey_track((320, 180), 6, Stream::default())]));
     let font = TestFile::new(&font().file());
     let text = always("\u{200e}o");
-    let (code, about) = ("target_unreachable", "the subtitle in line 2 cannot be read with --qp 51: the letters were ");
+    let (code, about) = ("target_unreachable", "the subtitle in line 2 cannot be read with --qp 51, which encodes this picture with ");
     fail(&input, &draw(&text, &font, &["--qp", "51"]), code, about);
     succeed(&input, &draw(&text, &font, &["--qp", "30"]));
 }

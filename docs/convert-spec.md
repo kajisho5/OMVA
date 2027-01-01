@@ -329,7 +329,7 @@ Compared with ffmpeg 9.1, which does the same with `-af loudnorm` or `-af volume
 
 ## Change History
 
-- v0.6 (2026-12-26): The encoder uses B pictures. So there are composition offsets, and an edit list wherever pictures are encoded (§5.4)
+- v0.6 (2027-01-01): The encoder uses B pictures. So there are composition offsets, and an edit list wherever pictures are encoded (§5.4)
 - v0.5 (2026-12-26): Fonts with outlines in `CFF ` (§6.5)
 - v0.4 (2026-12-25): Subtitles drawn into the pictures (§6.5 to §6.8)
 - v0.3 (2026-12-25): Another size and quality of the pictures (§5). The former sections 5 to 10 are 6 to 11 now

@@ -3,7 +3,7 @@
 | Item | Content |
 |---|---|
 | Document name | OMVA Encode Backend Contract Specification |
-| Version | 0.7-draft (2026-12-26) |
+| Version | 0.7-draft (2027-01-01) |
 | Status | **Draft, unpublished**. The contract for encoders: H.264 (§2 to §10) and AAC-LC (§11) |
 | Reference implementation | `src/h264_encode.rs` with `src/h264_encode_order.rs`, `src/h264_encode_motion.rs` and `src/h264_cabac_write.rs`: H.264 Main profile, and `src/aac_encode.rs`: AAC-LC. Pure Rust, without external crates |
 | Primary standard references | ITU-T H.264 / ISO/IEC 14496-10 (the syntax and the decoding process that a stream has to follow), ISO/IEC 14496-15 (the length in front of a NAL unit), ISO/IEC 14496-3 (AAC) |
@@ -76,7 +76,7 @@ Pictures come in groups. The last picture of a group is encoded first, as a P pi
 
 - How long a group is depends on how many reference pictures the level lets a decoder keep, at most 5. With 5 it has 16 pictures, with 4 it has 8, with 3 it has 4, with 2 it has 2, and with 1 there are no B pictures. For 1920x1080 at 30 pictures per second a decoder keeps 4
 - A group ends early in front of a key frame and at the end. It then has fewer pictures and is halved in the same way
-- A picture that others are predicted from is encoded finer than those, because its faults are passed on. In a group of 16 the picture in the middle has QP + 2, those of the next halves + 3 and + 5, and the pictures that nothing is predicted from + 6. Key frames have QP - 4
+- A picture that others are predicted from is encoded finer than those, because its faults are passed on. In a group of 16 the picture in the middle has QP + 2, those of the next halves + 3 and + 5, and the pictures that nothing is predicted from + 6. But this adds nothing above 46: small letters fade away there, which limited `--draw-subtitles` to a QP of about 42 instead of 48 (measured, twelve movies). Key frames have QP - 4
 - A P picture can refer to the three nearest pictures in front of it, a B picture to two in front of it and one behind it, as far as the decoder has them
 - If the decoder has as many pictures as it can keep, the one that is shown first leaves. The stream says so where a decoder would let go of another one by itself
 - The encoder must compare the reference pictures that a decoder finds by the header of a picture with those that it meant, before it encodes the picture. If they differ, the work fails with `internal_error`
@@ -121,7 +121,7 @@ With ffmpeg 9.1 (libx264, 832x480, 24 pictures per second, 72 pictures, QP 22 to
 
 - The four settings of `-qp` leave out what libx264 gains by dividing the bits within a picture. With libx264 as ffmpeg uses it by default, on six movies that are harder, the files are 0.8 to 1.3 times as large at the same quality (comparison-with-ffmpeg.md §4). CI measures this for every change. Version 0.6, without B pictures and with one reference picture, needed 1.2 to 2.9 times
 - **Behind: size** for slides with text and for things that pass each other (1.1 to 1.3 times by each of the three measures). One real movie with fast motion that is not in the repository takes 1.6 to 2.1 times. The cause is not known yet
-- **Speed.** On four processor cores (Intel Xeon) 160 to 710 pictures per second at this size and with QP 22 to 37, where libx264 reaches 190 to 380 with `medium`. With fine quality and many details this encoder is behind: 1920x1080 made into 1280x720 takes 1.3 times the time of version 0.6, and 1.8 times that of ffmpeg
+- **Speed.** On four processor cores (Intel Xeon) 160 to 710 pictures per second at this size and with QP 22 to 37, where libx264 reaches 190 to 380 with `medium`. With fine quality and many details this encoder is behind: 1920x1080 made into 1280x720 takes 1.3 times the time of version 0.6, and 1.6 times that of ffmpeg
 
 ## 9. What is not shown
 
@@ -251,4 +251,4 @@ An encoder of sound conforms if
 | 0.4-draft | 2026-12-25 | §3: the response has the luma samples of the picture that a decoder shows |
 | 0.5-draft | 2026-12-25 | §3: pictures are encoded side by side on all processor cores. Measured again (§8) |
 | 0.6-draft | 2026-12-26 | §8: size at the same quality beside ffmpeg's defaults |
-| 0.7-draft | 2026-12-26 | B pictures in groups of up to 16 and up to three reference pictures (§4.1). The response comes in decoding order (§3). Measured again (§8) |
+| 0.7-draft | 2027-01-01 | B pictures in groups of up to 16 and up to three reference pictures (§4.1). The response comes in decoding order (§3). Measured again (§8) |

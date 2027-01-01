@@ -324,7 +324,7 @@ impl<'a> Change<'a> {
                 })
             },
             |mut picture, (start, witness)| {
-                witness.map_or(Ok(()), |witness| witness.judge(&picture.luma, *qp))?;
+                witness.map_or(Ok(()), |witness| witness.judge(&picture.luma, *qp, picture.qp))?;
                 // Nobody needs the samples while the picture waits for its turn.
                 picture.luma = Vec::new();
                 Ok((picture, start))

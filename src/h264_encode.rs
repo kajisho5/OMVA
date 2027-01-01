@@ -330,6 +330,8 @@ pub struct Encoded {
     /// The access unit, whose NAL units follow their length in 4 bytes.
     pub data: Vec<u8>,
     pub is_key: bool,
+    /// The quantisation parameter of the picture.
+    pub qp: u8,
     /// Of the picture that a decoder shows.
     pub digest: String,
     /// The sum of the squared differences between its luma samples and those of the
@@ -1079,7 +1081,7 @@ impl Task {
             publisher.finish(pic);
         }
         let [luma, ..] = shown;
-        Ok(Encoded { number: self.number, data, is_key: self.is_key, digest, squared_error, luma: luma.data })
+        Ok(Encoded { number: self.number, data, is_key: self.is_key, qp: qp as u8, digest, squared_error, luma: luma.data })
     }
 }
 
@@ -1450,6 +1452,53 @@ impl Slice<'_> {
     }
 }
 
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// Four numbers whose magnitude is `limit` at most.
+    fn numbers(limit: i16) -> [i16; 4] {
+        let numbers: [i16; 4] = kani::any();
+        kani::assume(numbers.iter().all(|number| (-limit..=limit).contains(number)));
+        numbers
+    }
+
+    /// The second pass gets six times a difference of two samples.
+    #[kani::proof]
+    fn a_forward_pass_is_exact() {
+        let numbers = numbers(6 * 255);
+        let [a, b, c, d] = numbers.map(i32::from);
+        let expected = [a + b + c + d, 2 * a + b - c - 2 * d, a - b - c + d, a - 2 * b + 2 * c - d];
+        assert_eq!(forward_pass(numbers).map(i32::from), expected);
+        // Six times the greatest magnitude at most.
+        let greatest = numbers.map(|number| number.unsigned_abs() as u32).into_iter().max().unwrap_or(0);
+        assert!(expected.iter().all(|value| value.unsigned_abs() <= 6 * greatest));
+    }
+
+    #[kani::proof]
+    fn a_hadamard_pass_is_exact() {
+        let numbers = numbers(255);
+        let [a, b, c, d] = numbers.map(i32::from);
+        let expected = [a + b + c + d, a + b - c - d, a - b - c + d, a - b + c - d];
+        assert_eq!(hadamard_pass(numbers).map(i32::from), expected);
+        assert!(expected.iter().all(|value| value.abs() <= 4 * 255));
+    }
+
+    /// The second pass gets four times a difference of two samples. So its first step
+    /// gives eight times one.
+    #[kani::proof]
+    fn a_larger_one_replaces_two_results() {
+        let [a, b, c, d] = numbers(4 * 255);
+        let steps = [[a, b], [c, d]].map(|[a, b]| [a.wrapping_add(b) as i32, a.wrapping_sub(b) as i32]);
+        assert_eq!(steps, [[a, b], [c, d]].map(|[a, b]| [a as i32 + b as i32, a as i32 - b as i32]));
+        let [x, y, ..] = numbers(8 * 255);
+        let larger = x.unsigned_abs().max(y.unsigned_abs()) as i32;
+        assert_eq!((x as i32 + y as i32).abs() + (x as i32 - y as i32).abs(), 2 * larger);
+        // `magnitudes` adds two of them, and `left_over` four such sums.
+        assert!(4 * 2 * larger <= 16320);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1736,9 +1785,9 @@ mod tests {
                     },
                     |encoded, number| Ok((encoded, number)),
                     |(encoded, number)| {
-                        let Encoded { number: own, data, is_key, digest, squared_error, luma } = &alone[seen];
+                        let Encoded { number: own, data, is_key, qp, digest, squared_error, luma } = &alone[seen];
                         assert!(encoded.data == *data && encoded.luma == *luma && encoded.digest == *digest, "{workers}, {number}");
-                        assert_eq!((encoded.is_key, encoded.squared_error), (*is_key, *squared_error));
+                        assert_eq!((encoded.is_key, encoded.qp, encoded.squared_error), (*is_key, *qp, *squared_error));
                         assert_eq!((encoded.number, *own as usize), (*own, number));
                         seen += 1;
                         Ok(())

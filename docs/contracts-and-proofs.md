@@ -3,7 +3,7 @@
 | Item | Content |
 |---|---|
 | Document name | OMVA Contracts and Proofs |
-| Version | 0.17-draft (2026-12-26) |
+| Version | 0.17-draft (2027-01-01) |
 | Status | Draft |
 | Scope | What functions of OMVA guarantee to each other, what of it is proven, and what is not |
 
@@ -116,7 +116,7 @@ This works on Linux and macOS. The automated tests do the same on Linux for ever
 
 ## 7. Change History
 
-- 0.17-draft (2026-12-26): The order of the pictures of the H.264 encoder is in §3.2
+- 0.17-draft (2027-01-01): The order of the pictures of the H.264 encoder is in §3.2
 - 0.16-draft (2026-12-26): The division of a job among several agents is in §3.2
 - 0.15-draft (2026-12-25): The transforms of the H.264 encoder are in §3.1
 - 0.14-draft (2026-12-25): The threads that encode pictures side by side are in §3.2

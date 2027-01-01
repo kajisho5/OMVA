@@ -11,6 +11,10 @@ use crate::h264::SliceKind;
 /// How many times a group is halved at most.
 pub const MOST_HALVES: usize = 4;
 
+/// A B picture is encoded no coarser than this because of its depth. Beyond it, small letters
+/// fade away (measured).
+const COARSEST: i32 = 46;
+
 /// The part that a picture has in its group.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Role {
@@ -26,12 +30,12 @@ impl Role {
 
     /// The quantisation parameter, if P pictures have `qp`.
     pub fn qp(self, qp: u8) -> i32 {
-        let more = match self.kind {
-            SliceKind::I => -4,
-            SliceKind::P => 0,
-            SliceKind::B => [0, 2, 3, 5, 6][self.depth],
-        };
-        (qp as i32 + more).clamp(0, 51)
+        let qp = qp as i32;
+        match self.kind {
+            SliceKind::I => (qp - 4).max(0),
+            SliceKind::P => qp,
+            SliceKind::B => (qp + [0, 2, 3, 5, 6][self.depth]).min(COARSEST.max(qp)),
+        }
     }
 
     /// How many pictures of each list it can refer to at most: of those in front of it,
@@ -250,6 +254,6 @@ mod tests {
             assert!(order[at + 1..].iter().filter(is_beside).all(|other| other.1.qp(26) > role.qp(26)));
         }
         assert!(Role::KEY.qp(26) < order[0].1.qp(26));
-        assert_eq!((Role::KEY.qp(2), order[15].1.qp(50)), (0, 51));
+        assert_eq!((Role::KEY.qp(2), order[15].1.qp(38), order[15].1.qp(43), order[15].1.qp(50)), (0, 44, 46, 50));
     }
 }

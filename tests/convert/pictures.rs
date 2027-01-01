@@ -191,6 +191,21 @@ fn a_fine_timescale_leaves_room_for_the_offsets() {
     }
 }
 
+/// QuickTime defines version 0 of the box with the offsets only.
+#[test]
+fn the_offsets_are_written_in_the_version_that_every_reader_knows() {
+    let mut file = progressive(&[grey_track((32, 18), 24, Stream::default())]);
+    for brand in [b"isom", b"qt  "] {
+        file[8..12].copy_from_slice(brand);
+        let input = TestFile::new(&file);
+        let (_, output) = succeed(&input, &["--size", "16x"]);
+        check_pictures(&input, &output, (16, 10));
+        let content = output.read();
+        let boxes: Vec<_> = content.windows(8).filter(|bytes| bytes.starts_with(b"ctts")).map(|bytes| bytes[4]).collect();
+        assert_eq!(boxes, [0], "{brand:?}");
+    }
+}
+
 /// Two parts that follow each other without a pause, but lie in the other order in the
 /// media, and far apart.
 #[test]
