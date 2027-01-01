@@ -51,7 +51,8 @@ layer.
 Stage 4 (encode and conversion) has begun: the library has encoders of
 its own for H.264 and AAC, and `convert` uses both. With it, cutting,
 joining, setting the volume, changing the size, and adding or drawing
-subtitles work without ffmpeg. The staged plan is in the design document.
+subtitles work without ffmpeg. The [roadmap](docs/roadmap.md)
+says what comes next.
 
 ## Usage recording (opt-in)
 
