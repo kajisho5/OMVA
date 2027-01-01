@@ -82,6 +82,23 @@
 - Review found a separate overflow risk with extended precision. The first column of the active 32 rows of DCT64 sums to 2,595. At coefficient 1,048,575 the pre-shift sum is 2,721,052,125. Accumulate in 64 bits in both directions. 56 standalone module tests passed, including the new regression. Another mutation restoring a 32-bit sum failed it.
 - Rechecked ACT_B_3 after the CCLM change: 38/38 matched. Additional hostile testing with 104 official seeds and the full sample comparison are ongoing.
 
+## Stage 9 — filter and prediction speed
+
+- Reuse extended samples on each classification block, split independent CTU row bands of SAO and ALF over up to four scoped threads, copy integer phases directly where possible, then process two or four adjacent ALF outputs together. The serial fallback restores the source if a helper cannot start. Entropy decoding, picture dependencies and deblocking remain sequential.
+- Wall seconds to raw output in /dev/null, median of three interleaved runs per case on three logical CPUs (other corpus work in the background). Four testsrc2 frames per case, libvvenc faster QP 32, QPA off. Standalone rustc -O with overflow checks, same Annex B code and decoder. Separate raw comparisons matched ffmpeg 9.1 exactly before and after each change.
+
+|Decoder|1080p8|1080p10|2160p8|2160p10|Sum|
+|---|---:|---:|---:|---:|---:|
+|Before|1.1088|1.0115|3.5687|4.1931|9.8821|
+|Shared boundaries, parallel filters and integer motion|0.5415|0.9697|2.2635|2.2743|6.0490|
+|Adjacent outputs|0.4723|0.5898|2.0787|2.0437|5.1845|
+|Sparse transform loop experiment, discarded|0.5353|0.6237|2.0479|2.0044|5.2113|
+|ffmpeg -threads 1|0.1835|0.2747|0.8338|1.1936|2.4856|
+|ffmpeg default|0.1604|0.2357|0.6709|0.6351|1.7021|
+
+- Combined median time fell by 47.5%. Still 2.09× the single-thread ffmpeg time and 3.05× the default time. These short runs include startup. The sparse transform variant missed the 5% threshold.
+- 59 standalone tests passed. cargo clippy --lib was clean. The test script with the standalone optimized driver matched 22 synthetic streams plus a seek to the repeated SPS before a CRA, comparing the last seven pictures with a full 70-picture decode. RAP_B_1 and RAP_B_2 match 33/33 from their first SPS at offsets 58 and 59. The complete inputs start with an orphan suffix and are rejected as before. A mutation that accepted a partially padded reference escaped the first version of the test. Added an asymmetric case that detects it.
+
 ## Next
 
-Measure filter and interpolation changes, rerun the generated tests and corpus, and report remaining failures.
+Finish the full optimized corpus pass, both hostile checks and repository tests. Document differences in the pull request.

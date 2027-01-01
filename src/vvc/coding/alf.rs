@@ -26,39 +26,6 @@ impl Window<'_> {
         self.data[y as usize*self.stride+x as usize] as i32
     }
 
-    fn classify(&self, x: i32, y: i32, bottom: i32, depth: u32) -> (usize,usize) {
-        let (min,max,scale) = match bottom-y { 8 => (-2,3,3),4 => (0,5,3),_ => (-2,5,2) };
-        let mut sums = [0i64;4];
-        for j in min..=max {
-            for i in (-2+(j&1)..=5).step_by(2) {
-                let (u,v) = (x+i,y+j);
-                let mid = self.sample(u,v)*2;
-                for (sum,(dx,dy)) in sums.iter_mut().zip([(1,0),(0,1),(1,1),(-1,1)]) {
-                    *sum += (mid-self.sample(u+dx,v+dy)-self.sample(u-dx,v-dy)).abs() as i64;
-                }
-            }
-        }
-        class(sums,depth,scale)
-    }
-
-    fn filtered(&self, pos: (i32,i32), distance: i32, depth: u32, f: Filter, perm: usize, luma: bool) -> u16 {
-        let (x,y) = pos;
-        let curr = self.sample(x,y);
-        let taps: &[_] = if luma { &LUMA } else { &CHROMA };
-        let mut sum = 0;
-        for (i,&(dx,dy)) in taps.iter().enumerate() {
-            let j = PERM[perm][i];
-            if f.coeff[j] == 0 { continue; }
-            let limit = 1<<(depth-[0,3,5,7][f.clip[j] as usize]);
-            let dy = dy.min(distance);
-            let a = (self.sample(x+dx,y+dy)-curr).clamp(-limit,limit);
-            let b = (self.sample(x-dx,y-dy)-curr).clamp(-limit,limit);
-            sum += f.coeff[j]*(a+b);
-        }
-        let shift = if distance == 0 { 10 } else { 7 };
-        (curr+((sum+(1<<(shift-1)))>>shift)).clamp(0,(1<<depth)-1) as u16
-    }
-
     fn cross(&self, pos: (i32,i32), distance: i32, depth: u32, coeff: [i32;7], chroma: u16) -> u16 {
         let (x,y) = pos;
         let a = distance.min(1);
@@ -68,6 +35,63 @@ impl Window<'_> {
         let sum = taps.into_iter().zip(coeff).map(|((i,j),c)| (self.sample(x+i,y+j)-curr)*c).sum::<i32>();
         let limit = 1<<(depth-1);
         (chroma as i32+((sum+64)>>7).clamp(-limit,limit-1)).clamp(0,2*limit-1) as u16
+    }
+}
+
+// A 4×4 classification region and its three-sample halo. Reuse
+// boundary extension across the Laplacians and the symmetric taps.
+struct Patch([[i32;10];10]);
+
+impl Patch {
+    fn new(window: &Window<'_>, x: i32, y: i32, luma: bool) -> Self {
+        let mut patch = Self([[0;10];10]);
+        let range = if luma { 0..10 } else { 1..7 };
+        for j in range.clone() {
+            for i in range.clone() {
+                patch.0[j][i] = window.sample(x+i as i32-3,y+j as i32-3);
+            }
+        }
+        patch
+    }
+
+    fn at(&self, x: i32, y: i32) -> i32 {
+        self.0[y as usize][x as usize]
+    }
+
+    fn classify(&self, remaining: i32, depth: u32) -> (usize,usize) {
+        let (min,max,scale) = match remaining { 8 => (-2,3,3),4 => (0,5,3),_ => (-2,5,2) };
+        let mut sums = [0i64;4];
+        for j in min..=max {
+            for i in (-2+(j&1)..=5).step_by(2) {
+                let (u,v) = (3+i,3+j);
+                let mid = self.at(u,v)*2;
+                for (sum,(dx,dy)) in sums.iter_mut().zip([(1,0),(0,1),(1,1),(-1,1)]) {
+                    *sum += (mid-self.at(u+dx,v+dy)-self.at(u-dx,v-dy)).abs() as i64;
+                }
+            }
+        }
+        class(sums,depth,scale)
+    }
+
+    fn filtered<const N: usize>(&self, y: i32, distance: i32, depth: u32, f: Filter, perm: usize) -> [u16;N] {
+        let curr: [i32;N] = std::array::from_fn(|i| self.at(3+i as i32,y));
+        let taps: &[_] = if N == 4 { &LUMA } else { &CHROMA };
+        let mut sum = [0;N];
+        for (i,&(dx,dy)) in taps.iter().enumerate() {
+            let j = PERM[perm][i];
+            if f.coeff[j] == 0 { continue; }
+            let limit = 1<<(depth-[0,3,5,7][f.clip[j] as usize]);
+            let dy = dy.min(distance);
+            let upper = &self.0[(y-dy) as usize][(3-dx) as usize..][..N];
+            let lower = &self.0[(y+dy) as usize][(3+dx) as usize..][..N];
+            for k in 0..N {
+                let a = (upper[k]-curr[k]).clamp(-limit,limit);
+                let b = (lower[k]-curr[k]).clamp(-limit,limit);
+                sum[k] += f.coeff[j]*(a+b);
+            }
+        }
+        let shift = if distance == 0 { 10 } else { 7 };
+        std::array::from_fn(|k| (curr[k]+((sum[k]+(1<<(shift-1)))>>shift)).clamp(0,(1<<depth)-1) as u16)
     }
 }
 
@@ -128,50 +152,62 @@ impl Boundaries<'_> {
         // Finish chroma before overwriting any luma.
         for k in (0..planes.len()).rev() {
             if self.units.iter().all(|u| u.alf[k].is_none() && (k == 0 || u.cc[k-1] == 0)) { continue; }
-            let src = planes[k].clone();
+            let (before,rest) = planes.split_at_mut(k);
+            let src = rest[0].clone();
             let (sx,sy) = if k == 0 { (1,1) } else { (sub.0 as i32,sub.1 as i32) };
-            for (addr,ctb) in self.units.iter().enumerate() {
-                let a = &self.a.slices[ctb.slice-1].alf;
-                let left = addr as i32%cols*size;
-                let top = addr as i32/cols*size;
-                let right = (left+size).min(width);
-                let bottom = top+size;
-                let line = if bottom <= height { bottom } else { i32::MAX/2 };
-                if let Some(id) = ctb.alf[k] {
-                    let step = if k == 0 { 4 } else { 1 };
-                    let offset = if k == 0 { 4 } else { 2*sy };
-                    let bank = if k > 0 {
-                        Some(&aps.filter(a.chroma[k-1].ok_or_else(|| bad("VVC missing chroma ALF index"))?)?.chroma)
-                    } else if id >= 16 { Some(&aps.filter(id-16)?.luma) } else { None };
-                    for y in (top/sy..bottom.min(height)/sy).step_by(step) {
-                        for x in (left/sx..right/sx).step_by(step) {
-                            let window = self.window(&src,[x*sx,y*sy],[sx,sy],offset);
-                            let (class,perm) = if k == 0 { window.classify(x,y,line,depth) } else { (id,0) };
-                            let filter = if let Some(bank) = bank {
-                                *bank.get(class).ok_or_else(|| bad("VVC adaptive filter class out of range"))?
-                            } else { Filter { coeff:fixed::FIXED[fixed::MAP[id][class]],clip:[0;12] } };
-                            for j in y..y+step as i32 {
-                                let d = distance(j,(line-offset)/sy);
-                                for i in x..x+step as i32 {
-                                    let at = j as usize*window.stride+i as usize;
-                                    planes[k][at] = window.filtered((i,j),d,depth,filter,perm,k == 0);
+            let row = (size/sy*(width/sx)) as usize;
+            filter::bands(&mut rest[0],&src,row,|first,dst| {
+                let start = first*cols as usize;
+                let base = first*row;
+                let count = dst.len().div_ceil(row)*cols as usize;
+                for (i,ctb) in self.units[start..start+count].iter().enumerate() {
+                    let addr = start+i;
+                    let a = &self.a.slices[ctb.slice-1].alf;
+                    let left = addr as i32%cols*size;
+                    let top = addr as i32/cols*size;
+                    let right = (left+size).min(width);
+                    let bottom = top+size;
+                    let line = if bottom <= height { bottom } else { i32::MAX/2 };
+                    if let Some(id) = ctb.alf[k] {
+                        let step = if k == 0 { 4 } else { 2 };
+                        let offset = if k == 0 { 4 } else { 2*sy };
+                        let bank = if k > 0 {
+                            Some(&aps.filter(a.chroma[k-1].ok_or_else(|| bad("VVC missing chroma ALF index"))?)?.chroma)
+                        } else if id >= 16 { Some(&aps.filter(id-16)?.luma) } else { None };
+                        for y in (top/sy..bottom.min(height)/sy).step_by(step) {
+                            for x in (left/sx..right/sx).step_by(step) {
+                                let window = self.window(&src,[x*sx,y*sy],[sx,sy],offset);
+                                let patch = Patch::new(&window,x,y,k == 0);
+                                let (class,perm) = if k == 0 { patch.classify(line-y,depth) } else { (id,0) };
+                                let filter = if let Some(bank) = bank {
+                                    *bank.get(class).ok_or_else(|| bad("VVC adaptive filter class out of range"))?
+                                } else { Filter { coeff:fixed::FIXED[fixed::MAP[id][class]],clip:[0;12] } };
+                                for j in y..y+step as i32 {
+                                    let d = distance(j,(line-offset)/sy);
+                                    let at = j as usize*window.stride+x as usize-base;
+                                    if k == 0 {
+                                        dst[at..at+4].copy_from_slice(&patch.filtered::<4>(j-y+3,d,depth,filter,perm));
+                                    } else {
+                                        dst[at..at+2].copy_from_slice(&patch.filtered::<2>(j-y+3,d,depth,filter,perm));
+                                    }
                                 }
                             }
                         }
                     }
-                }
-                if k == 0 || ctb.cc[k-1] == 0 { continue; }
-                let id = a.cc[k-1].ok_or_else(|| bad("VVC missing cross-component ALF index"))?;
-                let coeff = *aps.filter(id)?.cc[k-1].get(ctb.cc[k-1]-1).ok_or_else(|| bad("VVC cross-component ALF index out of range"))?;
-                for y in (top..bottom.min(height)).step_by(sy as usize) {
-                    if sy == 1 && matches!(bottom-y,3|4) { continue; }
-                    for x in (left..right).step_by(sx as usize) {
-                        let window = self.window(&planes[0],[x,y],[1,1],4);
-                        let at = (y/sy*(width/sx)+x/sx) as usize;
-                        planes[k][at] = window.cross((x,y),distance(y,line-4),depth,coeff,planes[k][at]);
+                    if k == 0 || ctb.cc[k-1] == 0 { continue; }
+                    let id = a.cc[k-1].ok_or_else(|| bad("VVC missing cross-component ALF index"))?;
+                    let coeff = *aps.filter(id)?.cc[k-1].get(ctb.cc[k-1]-1).ok_or_else(|| bad("VVC cross-component ALF index out of range"))?;
+                    for y in (top..bottom.min(height)).step_by(sy as usize) {
+                        if sy == 1 && matches!(bottom-y,3|4) { continue; }
+                        for x in (left..right).step_by(sx as usize) {
+                            let window = self.window(&before[0],[x,y],[1,1],4);
+                            let at = (y/sy*(width/sx)+x/sx) as usize;
+                            dst[at-base] = window.cross((x,y),distance(y,line-4),depth,coeff,dst[at-base]);
+                        }
                     }
                 }
-            }
+                Ok(())
+            })?;
         }
         Ok(())
     }
@@ -194,4 +230,17 @@ fn filter_classes_and_permutations() {
     }
     assert!(fixed::MAP.iter().flatten().all(|&v| v < 64));
     assert_eq!(fixed::FIXED[0].iter().sum::<i32>(),8);
+}
+
+#[test]
+fn extend_before_classification() {
+    let data: Vec<u16> = (0..64).collect();
+    let w = Window { data:&data,stride:8,lo:[0,0],hi:[7,7],start:[4,4],end:[7,7],diagonal:[true,false] };
+    let p = Patch::new(&w,4,4,true);
+    assert_eq!(p.at(0,0),12);
+    assert_eq!(p.at(9,9),63);
+    assert_eq!(p.at(2,3),35);
+    let p = Patch::new(&w,6,6,false);
+    assert_eq!(p.at(1,1),36);
+    assert_eq!(p.at(6,6),63);
 }

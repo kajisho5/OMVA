@@ -1,5 +1,6 @@
 """Construct VVC access units with the pinned ffmpeg and compare every sample."""
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 
@@ -44,6 +45,25 @@ def compare(tmp, title, size, preset, qp, method, frames=1, extra="", deblock=Fa
         stream.write_bytes(damaged)
         reject(stream, "picture 0, plane Cr")
     print(f"{title} exact, {output.stat().st_size} bytes")
+    return stream, oracle
+
+
+def random_access(tmp):
+    stream, oracle = compare(tmp, "open-gop", "128x128", "faster", 32, 1, 70,
+                             ":IntraPeriod=32:DecodingRefreshType=1:ReWriteParamSets=1", adaptive=True)
+    data = stream.read_bytes()
+    nals = [(m.start(), data[m.end()+1] >> 3) for m in re.finditer(rb"\x00\x00\x00?\x01", data)]
+    start = max(pos for pos, kind in nals if kind == 15)
+    if not start or not any(pos > start and kind == 9 for pos, kind in nals):
+        raise AssertionError("expected repeated parameter sets and a CRA picture")
+    suffix = tmp / "cra.bit"
+    suffix.write_bytes(data[start:])
+    output = tmp / "cra.yuv"
+    run(DECODER, suffix, output)
+    run(DECODER, "--check", suffix)
+    if output.read_bytes() != oracle.read_bytes()[-7*128*128*3:]:
+        raise AssertionError("incorrect output starting at CRA")
+    print("CRA exact, seven output pictures")
 
 
 def main():
@@ -72,6 +92,7 @@ def main():
         compare(tmp, "tiles-wavefront", "512x384", "fast", 32, 1, 4,
                 ":Tiles=2x2:Level=4.1:WaveFrontSynchro=1", adaptive=True)
         compare(tmp, "adaptive", "256x192", "medium", 32, 1, 5, adaptive=True)
+        random_access(tmp)
         compare(tmp, "combined-filters", "256x192", "fast", 32, 1, 10, deblock=True, sao=True)
 
 

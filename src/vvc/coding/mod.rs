@@ -196,7 +196,7 @@ pub(super) fn decode(a: &Access, s: &Sequence, p: &Picture, aps: &Adaptation, po
     if a.slices.iter().any(|sh| !sh.deblock.off) {
         bounds.deblock(&mut canvas.planes,sub,&canvas.grid,&canvas.vectors);
     }
-    bounds.sao(&mut canvas.planes,sub);
+    bounds.sao(&mut canvas.planes,sub)?;
     bounds.alf(&mut canvas.planes,sub,aps)?;
     let field = MotionField::store(&canvas,a,p,s,poc);
     Ok((canvas.planes,field))

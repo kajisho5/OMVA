@@ -73,6 +73,31 @@ pub(super) struct Boundaries<'a> {
     pub units: &'a [Ctb],
 }
 
+// Filter only complete CTU rows in each band. All reads are from
+// the previous filtering stage, so these writes are independent.
+pub(super) fn bands(dst: &mut [u16], src: &[u16], row: usize,
+    apply: impl Fn(usize,&mut [u16]) -> R<()> + Sync) -> R<()> {
+    if dst.len() < 131072 { return apply(0,dst); }
+    let workers = std::thread::available_parallelism().map_or(1,|v| v.get().min(4));
+    let rows = dst.len().div_ceil(row).div_ceil(workers);
+    if rows*row >= dst.len() { return apply(0,dst); }
+    let run = &apply;
+    std::thread::scope(|scope| {
+        let mut tasks = Vec::new();
+        let mut blocks = dst.chunks_mut(rows*row);
+        let first = blocks.next()?;
+        for (i,block) in blocks.enumerate() {
+            let task = std::thread::Builder::new().spawn_scoped(scope,move || run((i+1)*rows,block));
+            tasks.push(task.ok()?);
+        }
+        let mut result = run(0,first);
+        for task in tasks {
+            result = result.and(task.join().unwrap_or_else(|e| std::panic::resume_unwind(e)));
+        }
+        Some(result)
+    }).unwrap_or_else(|| { dst.copy_from_slice(src); apply(0,dst) })
+}
+
 impl Boundaries<'_> {
     pub fn addr(&self, x: usize, y: usize) -> usize {
         (y>>self.s.ctu)*self.p.layout.stride as usize+(x>>self.s.ctu)
@@ -87,7 +112,7 @@ impl Boundaries<'_> {
         self.p.layout.slice_filter && (self.s.sub.areas[sub].filter || sub == self.a.slices[d.slice-1].sub)
     }
 
-    pub fn sao(&self, planes: &mut [Vec<u16>], sub: (usize,usize)) {
+    pub fn sao(&self, planes: &mut [Vec<u16>], sub: (usize,usize)) -> R<()> {
         let cols = self.p.layout.stride as usize;
         let size = 1<<self.s.ctu;
         for (k,dst) in planes.iter_mut().enumerate() {
@@ -95,34 +120,43 @@ impl Boundaries<'_> {
             let src = dst.clone();
             let (sx,sy) = if k == 0 { (1,1) } else { sub };
             let (w,h) = (self.p.w as usize/sx,self.p.h as usize/sy);
-            for (addr,ctb) in self.units.iter().enumerate() {
-                let sao = ctb.sao[k];
-                if sao.kind == 0 { continue; }
-                let left = addr%cols*(size/sx);
-                let top = addr/cols*(size/sy);
-                for y in top..(top+size/sy).min(h) {
-                    for x in left..(left+size/sx).min(w) {
-                        let index = y*w+x;
-                        let v = src[index] as i32;
-                        let change = if sao.kind == 1 { sao.band(v,self.s.depth) }
-                        else {
-                            let (dx,dy) = [(1isize,0isize),(0,1),(1,1),(-1,1)][sao.class as usize];
-                            let other = |sign:isize| {
-                                let i = x.wrapping_add_signed(sign*dx);
-                                let j = y.wrapping_add_signed(sign*dy);
-                                if i >= w || j >= h || !self.across(addr,self.addr(i*sx,j*sy)) { return None; }
-                                if x != i && self.h.edges[0].contains(&((x.max(i)*sx) as u32))
-                                    || y != j && self.h.edges[1].contains(&((y.max(j)*sy) as u32)) { return None; }
-                                Some(src[j*w+i] as i32)
+            let row = size/sy*w;
+            bands(dst,&src,row,|first,dst| {
+                let base = first*row;
+                let start = first*cols;
+                let count = dst.len().div_ceil(row)*cols;
+                for (i,ctb) in self.units[start..start+count].iter().enumerate() {
+                    let addr = start+i;
+                    let sao = ctb.sao[k];
+                    if sao.kind == 0 { continue; }
+                    let left = addr%cols*(size/sx);
+                    let top = addr/cols*(size/sy);
+                    for y in top..(top+size/sy).min(h) {
+                        for x in left..(left+size/sx).min(w) {
+                            let index = y*w+x;
+                            let v = src[index] as i32;
+                            let change = if sao.kind == 1 { sao.band(v,self.s.depth) }
+                            else {
+                                let (dx,dy) = [(1isize,0isize),(0,1),(1,1),(-1,1)][sao.class as usize];
+                                let other = |sign:isize| {
+                                    let i = x.wrapping_add_signed(sign*dx);
+                                    let j = y.wrapping_add_signed(sign*dy);
+                                    if i >= w || j >= h || !self.across(addr,self.addr(i*sx,j*sy)) { return None; }
+                                    if x != i && self.h.edges[0].contains(&((x.max(i)*sx) as u32))
+                                        || y != j && self.h.edges[1].contains(&((y.max(j)*sy) as u32)) { return None; }
+                                    Some(src[j*w+i] as i32)
+                                };
+                                let (Some(a),Some(b)) = (other(-1),other(1)) else { continue };
+                                sao.edge(a,v,b)
                             };
-                            let (Some(a),Some(b)) = (other(-1),other(1)) else { continue };
-                            sao.edge(a,v,b)
-                        };
-                        dst[index] = (v+change).clamp(0,(1<<self.s.depth)-1) as u16;
+                            dst[index-base] = (v+change).clamp(0,(1<<self.s.depth)-1) as u16;
+                        }
                     }
                 }
-            }
+                Ok(())
+            })?;
         }
+        Ok(())
     }
 }
 
@@ -145,4 +179,18 @@ fn wrapping_bands_and_edge_signs() {
     let sao = Sao { kind:1,class:30,offset:[3,1,-2,-4] };
     assert_eq!([959,960,1023,0,63,64].map(|v| sao.band(v,10)),[0,3,1,-2,-4,0]);
     assert_eq!([1,2,3,4,5].map(|v| sao.edge(2,v,4)),[3,1,0,-2,-4]);
+}
+
+#[test]
+fn partial_last_ctu_row() {
+    let row = 512*64;
+    let mut dst = vec![0;512*280];
+    let src = dst.clone();
+    bands(&mut dst,&src,row,|first,part| {
+        for (i,v) in part.iter_mut().enumerate() { *v = (first+i/row) as u16; }
+        Ok(())
+    }).unwrap();
+    for (i,v) in dst.chunks(row).enumerate() {
+        assert!(v.iter().all(|&x| x == i as u16));
+    }
 }

@@ -42,6 +42,31 @@ impl Source<'_> {
         let bits = if self.luma { 4 } else { 5 };
         let centre = if self.luma { 3 } else { 1 };
         let shift = (self.depth-8).min(4);
+        // At integer displacement the phase-zero filters are impulses.
+        // Copy entire rows when the block needs no edge extension.
+        if w > 0 && hor.ratio == 16384 && ver.ratio == 16384 {
+            let x = hor.coordinate(0,bits);
+            let y = ver.coordinate(0,bits);
+            if (x|y)&((1<<bits)-1) == 0 {
+                let (x,y) = (x>>bits,y>>bits);
+                let last = x+w as i32-1;
+                let direct = x >= hor.low && last <= hor.high && hor.pad.is_none_or(|(a,b)| a <= x && last <= b);
+                for (j,row) in result.chunks_exact_mut(w).enumerate() {
+                    let offset = ver.index(y+j as i32)*self.stride;
+                    let samples = &self.plane[offset..offset+self.stride];
+                    if direct {
+                        for (v,&s) in row.iter_mut().zip(&samples[x as usize..]) {
+                            *v = (s as i32)<<(6-shift);
+                        }
+                    } else {
+                        for (i,v) in row.iter_mut().enumerate() {
+                            *v = (samples[hor.index(x+i as i32)] as i32)<<(6-shift);
+                        }
+                    }
+                }
+                return result;
+            }
+        }
         let mut cols = Vec::with_capacity(w);
         for x in 0..w {
             let u = hor.coordinate(x,bits);
@@ -185,3 +210,18 @@ fn interpolation_preserves_constant_samples() {
 
 mod geometry;
 mod affine_prediction;
+
+#[test]
+fn integer_motion_across_edges() {
+    let samples: Vec<u16> = (0..32).collect();
+    let x = Axis { ratio:16384,origin:2048,low:0,high:7,wrap:0,pad:None };
+    let y = Axis { origin:1024,high:3,..x };
+    let mut s = Source { plane:&samples,stride:8,axes:[x,y],luma:true,half:false,affine:false,depth:10 };
+    assert_eq!(s.interpolate(4,2),[10,11,12,13,18,19,20,21].map(|v| v<<4));
+    s.axes[0].pad = Some((2,4));
+    assert_eq!(s.interpolate(4,1),[10,11,12,12].map(|v| v<<4));
+    s.axes[0].pad = Some((3,4));
+    assert_eq!(s.interpolate(4,1),[11,11,12,12].map(|v| v<<4));
+    s.axes[0] = Axis { origin:-2048,wrap:8,..x };
+    assert_eq!(s.interpolate(4,1),[14,15,8,9].map(|v| v<<4));
+}
