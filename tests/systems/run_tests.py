@@ -66,6 +66,12 @@ INPUTS = {
     "s24.wav": ["-f", "lavfi", "-i", SOUND, "-ar", "48000", "-c:a", "pcm_s24le"],
     "f32.wav": ["-f", "lavfi", "-i", SOUND, "-ar", "96000", "-c:a", "pcm_f32le"],
 }
+# Made from others, after all of them.
+REPACKED = {
+    "moving.mkv": ["-i", "moving.mp4", "-i", "lines.srt", "-i", "chapters.txt", "-map", "0", "-map", "1", "-c", "copy", "-c:s", "srt"],
+    "open.webm": ["-f", "lavfi", "-i", "testsrc2=size=160x90:rate=30000/1001:duration=1", "-f", "lavfi", "-i", SOUND, "-t", "1",
+                  "-c:v", "libvpx-vp9", "-deadline", "realtime", "-cpu-used", "8", "-threads", "1", "-c:a", "libopus"],
+}
 # Names that the systems treat differently. The files are copies.
 NAMED = {"日本語の 名前 [1].mp4": "av.mp4", "ガギグゲゴ.wav": "s16.wav"}
 
@@ -75,7 +81,7 @@ SOUNDS = ["s16.wav", "s24.wav", "f32.wav", "ガギグゲゴ.wav"]
 
 def commands():
     """Every command: the component and its arguments."""
-    everything = [*INPUTS, *NAMED, "short.mp4", "text.mp4", "missing.mp4"]
+    everything = [*INPUTS, *REPACKED, *NAMED, "short.mp4", "text.mp4", "missing.mp4"]
     for notation in ("json", "xml", "csv"):
         for name in everything:
             yield ["probe", "--format", notation, name]
@@ -85,28 +91,28 @@ def commands():
         yield ["loudness", name]
         yield ["loudness", name, "--output", "out.wav", "--target", "-20", "--true-peak", "-1"]
         yield ["silence", name]
-    for name in [*MOVIES, "large.mp4", "short.mp4", "s16.wav"]:
+    for name in [*MOVIES, "large.mp4", "moving.mkv", "short.mp4", "s16.wav"]:
         yield ["black", name]
         yield ["frame", name, "--output", "out.png"]
         yield ["frame", name, "--time", "0.7", "--output", "out.png"]
-    for name in [*MOVIES, "mono.m4a", "constant.mp3", "variable.mp3", "low.mp3", "short.mp4", "text.mp4"]:
+    for name in [*MOVIES, "moving.mkv", "mono.m4a", "constant.mp3", "variable.mp3", "low.mp3", "short.mp4", "text.mp4"]:
         yield ["decode", name, "--output", "out.wav"]
-    for name in ["moving.mp4", "moving.mov", "hevc.mp4", "early.mp4", "subtitles.mp4", "marked.mp4", "timecode.mov"]:
+    for name in ["moving.mp4", "moving.mov", "moving.mkv", "open.webm", "hevc.mp4", "early.mp4", "subtitles.mp4", "marked.mp4", "timecode.mov"]:
         yield ["cut", name, "--start", "3.21", "--duration", "1.5", "--output", "out.mp4"]
         yield ["cut", name, "--start", "3.21", "--duration", "1.5", "--lead-in", "show", "--output", "out.mp4"]
     for name in [*MOVIES, "hevc.mp4", "early.mp4", "subtitles.mp4", "marked.mp4", "timecode.mov", "camera.mov", "large.mp4",
-                 "mono.m4a", "short.mp4"]:
+                 "moving.mkv", "open.webm", "mono.m4a", "short.mp4"]:
         yield ["remux", name, "--output", "out.mp4"]
         yield ["cut", name, "--start", "0.4", "--duration", "1.3", "--output", "out.mp4"]
         yield ["extract", name, "--output", "out.m4a"]
         yield ["join", name, name, "--output", "出力.mp4"]
-    for name in [*MOVIES, "moving.mov", "hevc.mp4", "early.mp4", "subtitles.mp4", "mono.m4a", "large.mp4", "short.mp4", "text.mp4"]:
+    for name in [*MOVIES, "moving.mov", "moving.mkv", "hevc.mp4", "early.mp4", "subtitles.mp4", "mono.m4a", "large.mp4", "short.mp4", "text.mp4"]:
         yield ["convert", name, "--loudness", "-20", "--output", "out.mp4"]
         yield ["convert", name, "--gain", "-3", "--true-peak", "-6", "--sound-bit-rate", "80000", "--output", "out.mp4"]
         yield ["convert", name, "--loudness", "-9", "--true-peak", "-2", "--limiter", "30", "--output", "out.mp4"]
         yield ["convert", name, "--subtitles", "lines.srt", "--language", "jpn", "--output", "out.mp4"]
         yield ["convert", name, "--subtitles", "字幕 [1].vtt", "--gain", "-2.5", "--output", "出力.mp4"]
-    for name in [*MOVIES, "moving.mov", "hevc.mp4", "early.mp4", "subtitles.mp4", "wide.mov", "upright.mp4", "mono.m4a", "large.mp4",
+    for name in [*MOVIES, "moving.mov", "moving.mkv", "hevc.mp4", "early.mp4", "subtitles.mp4", "wide.mov", "upright.mp4", "mono.m4a", "large.mp4",
                  "text.mp4"]:
         yield ["convert", name, "--size", "480x", "--output", "out.mp4"]
         yield ["convert", name, "--size", "x144", "--qp", "31", "--subtitles", "lines.srt", "--output", "out.mov"]
@@ -135,7 +141,7 @@ def make_inputs():
     sys.path.insert(0, os.path.join(ROOT, "tests", "versus"))
     import media
     media.font("blocks.ttf")
-    for name, arguments in INPUTS.items():
+    for name, arguments in {**INPUTS, **REPACKED}.items():
         subprocess.run(["ffmpeg", "-y", "-v", "error", *arguments, "-fflags", "+bitexact", name], check=True)
     os.remove("chapters.txt")
     with open("av.mp4", "rb") as f, open("short.mp4", "wb") as short:

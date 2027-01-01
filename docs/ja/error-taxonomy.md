@@ -139,12 +139,12 @@
 |---|---|---|---|---|---|
 | unsupported_format | 形式の判定で、いずれの対応形式にも該当しない（カテゴリ名と同名の受け皿コード） | 形式判定手順で該当なし。または、認識できるが、どの部品も読まない形式である（Matroska、FLAC など。このとき `details` が形式の名前を示す）。部品の受理範囲外の入力形式・PCM 形式・チャンネル構成。サンプルレートやチャンネル数が途中で変わるストリーム（decode） | 不可 | probe / remux / cut / extract / join / convert / decode / share / loudness / silence / frame / black / analyze（節内でも使う） | probe 仕様 |
 | unsupported_track_type | 対応できない種別のトラックが入力に含まれている | ヒントトラック等、その部品が扱えないトラック種の存在。字幕、チャプター、タイムコード、時刻つきメタデータはコピーする。cut と join は、サンプルがトラックの先頭から数えた時刻を持つ字幕（`stpp`）を拒否する | 不可 | remux / cut / join / convert | 家族（probe 仕様 §9 の参考記載） |
-| unsupported_combination | コーデックと格納先コンテナの組み合わせが成立しない | 部品が作り直さないボックスなしには格納できないサンプル（暗号化）であるか、ファイルが音声のフレームを数えており、それを含むパケットを数えていない（古い QuickTime の音声） | 不可 | remux / cut / extract / join / convert | 第2段仕様 |
+| unsupported_combination | コーデックと格納先コンテナの組み合わせが成立しない | 部品が作り直さないボックスなしには格納できないサンプル（暗号化）であるか、ファイルが音声のフレームを数えており、それを含むパケットを数えていない（古い QuickTime の音声）。Matroska のファイルが暗号化されているか、ムービーで表せない部分を持つ（Matroska 仕様 §3・§4・§6） | 不可 | probe / remux / cut / extract / join / convert / decode / frame / black / analyze | 第2段仕様 |
 | no_streams | 映像・音声トラックが1つも無い | 対象トラックの本数が 0 | 不可 | remux / cut / extract / join / convert | 第2段仕様 |
 | no_audio_track | 音声トラックが無い | 音声を必要とする処理・節に対して、音声ストリームが存在しない | 不可 | extract / decode / share / convert / analyze（節内） | 家族（probe 仕様 §9 の参考記載） |
 | no_video_track | 映像トラックが無い | 映像を必要とする処理に対して、映像トラックが存在しない | 不可 | frame / black / convert | frame 仕様 |
 | decode_required | 処理に必要なデコード済みデータが得られていない。前提としてデコードが必要である | loudness / silence: MP4/MOV または MP3、つまり decode が読む形式が直接渡された。それ以外の形式は unsupported_format になる。extract: 出力に WAV ファイルが指定された。または、節の導出にデコード済みデータ（画素・サンプル）が必要だが得られていない | 可（前提処理）。ただし解消手段が未実装の場合は、その旨を message で明示しなければならない | loudness / silence / extract / analyze（節内） | loudness / silence 仕様（§5 決定 D1 で定義を一般化） |
-| unsupported_codec | 対象のコーデックが、その部品（または選択可能なバックエンド）の対応範囲に無い | バックエンド: codec を宣言するバックエンドが存在しない。frame / black: 対象サンプルの stsd エントリの fourcc が `avc1` でない。decode: 音声トラックが AAC でない。analyze（節内）: ISO BMFF の音声が aac でない | 不可 | 映像デコードバックエンド / frame / black / decode / share / convert / analyze（節内） | バックエンド契約仕様（§5 決定 D6 で意味を統一） |
+| unsupported_codec | 対象のコーデックが、その部品（または選択可能なバックエンド）の対応範囲に無い | バックエンド: codec を宣言するバックエンドが存在しない。frame / black: 対象サンプルの stsd エントリの fourcc が `avc1` でない。decode: 音声トラックが AAC でない。analyze（節内）: ISO BMFF の音声が aac でない。remux / cut / join / convert: コピーする Matroska のトラックのコーデックに、MP4 のサンプルエントリが無い | 不可 | 映像デコードバックエンド / remux / cut / join / frame / black / decode / share / convert / analyze（節内） | バックエンド契約仕様（§5 決定 D6 で意味を統一） |
 | unsupported_profile | 対象のプロファイルが、その部品（または全バックエンド）の対応範囲に無い | バックエンド: profile_idc を宣言するバックエンドが存在しない（選択規則の第2段）。decode: audioObjectType が AAC-LC でない | 不可 | 映像デコードバックエンド / decode / share / convert / analyze（節内） | バックエンド契約仕様 |
 | unsupported_chroma_format | 対象のクロマ形式を覆うバックエンドが存在しない | chroma_format_idc を宣言するバックエンドが存在しない（第3段） | 不可 | 映像デコードバックエンド | バックエンド契約仕様 |
 | unsupported_bit_depth | 対象のビット深度を覆うバックエンドが存在しない | luma / chroma のビット深度を宣言するバックエンドが存在しない（第4段） | 不可 | 映像デコードバックエンド | バックエンド契約仕様 |
@@ -189,7 +189,7 @@
 |---|---|---|---|---|---|
 | invalid_range | 引数の値が、許容範囲の外にある、または数値として解釈できない | 目標値・閾値・時刻等のパラメータが範囲外、または数値でない | 可（引数を直す） | loudness / silence / frame / black / cut / convert / share | loudness / silence 仕様 |
 | range_out_of_bounds | 指定された範囲が、入力の範囲を超えている | 切り出し範囲等が入力の終わりより後から始まるか、範囲内でどのトラックも何も再生しない。share: 字幕が、その対象の音の終わりより後から始まる。メッセージに行番号を示す | 可（引数を直す） | cut / convert / share | 家族（probe 仕様 §9 の参考記載） |
-| track_out_of_range | 指定されたトラック番号が、対象トラックの数を超えている | `--track` が対象トラック数を超える | 可（引数を直す） | frame / black / extract / decode / share / convert | 家族（probe 仕様 §9 の参考記載） |
+| track_out_of_range | 指定されたトラック番号が、対象トラックの数を超えている | `--track` が対象トラック数を超える | 可（引数を直す） | remux / frame / black / extract / decode / share / convert | 家族（probe 仕様 §9 の参考記載） |
 | incompatible_streams | 結合・連結の対象同士で、ストリームの仕様が一致しない | コーデック・寸法・サンプルレート・タイムスケール・パラメータセット等が入力間で一致しない | 不可 | join | 家族（probe 仕様 §9 の参考記載） |
 | too_few_inputs | 入力の数が、処理に必要な最小数を満たさない | 連結対象が1つしか無い等 | 可（引数を直す） | join | 家族（probe 仕様 §9 の参考記載） |
 | not_unicode | 引数が Unicode のテキストではない | 引数（多くはファイル名）に、UTF-8 ではないバイトが含まれる（Windows では、対になっていないサロゲート）。そのような名前は、レポートに書けない | 可（引数を直す） | 全部品 | 本書 |
@@ -309,6 +309,7 @@
 
 ## 変更履歴
 
+- 0.11-draft 訂正（2027-01-01）: MP4/MOV を読む部品では、Matroska と WebM のファイルが `unsupported_format` ではなくなった（ムービーモデル仕様 0.8）。`unsupported_combination`、`unsupported_codec`、`track_out_of_range` に、これらの形式と `remux --without` で生じる条件を加えた。コード、カテゴリ、終了コードは変わらない
 - 0.11-draft 訂正（2026-12-26）: `CFF ` のアウトラインを持つフォントは、まれな種類を除いて `unsupported_font` ではなくなった（convert 仕様書 0.5）。コード、カテゴリ、終了コードは変わらない
 - 0.11-draft（2026-12-26）: 1つのジョブを複数のエージェントに分担させる部品 share のために、コードを3件登録した（share 仕様 0.1）: `invalid_job`（corrupt_file）、`unknown_claim` と `job_not_finished`（invalid_argument）。share が使うコードの「使用部品」に share を加えた。`unsupported_output` と `range_out_of_bounds` に、share での発生条件を書き加えた
 - 0.10-draft（2026-12-25）: convert が画像に描き込む字幕のために、コードを5件登録した（convert 仕様 0.4）: `unsupported_font` と `unsupported_script`（unsupported_format）、`invalid_font`（corrupt_file）、`missing_characters` と `text_too_long`（invalid_argument）

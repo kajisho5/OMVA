@@ -418,7 +418,6 @@ def test_other_formats(tmp):
     sound = ["-f", "lavfi", "-i", SOUND]
     mp3 = ["-c:v", "mpeg4", "-c:a", "libmp3lame"]
     cases = [
-        ("a.mkv", video + sound + mp3, "matroska"), ("a.webm", video + ["-c:v", "libvpx-vp9"], "matroska"),
         ("a.avi", video + sound + mp3, "avi"), ("a.ts", video + sound + ["-c:v", "mpeg2video", "-c:a", "mp2"], "mpegts"),
         ("a.m2ts", video + sound + ["-c:v", "mpeg2video", "-c:a", "ac3"], "mpegts"),
         ("a.mpg", video + sound + ["-c:v", "mpeg2video", "-c:a", "mp2"], "mpegps"),

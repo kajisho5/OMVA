@@ -13,7 +13,7 @@
 
 ### 対象（v1）
 
-- 入力コンテナ: MP4 / MOV。サンプルがサンプルテーブルに書かれているものと、ムービーフラグメントに書かれているもの
+- 入力コンテナ: MP4 / MOV、Matroska、WebM（movie-model-spec.md §3.6）。サンプルがサンプルテーブルに書かれているものと、ムービーフラグメントに書かれているもの
 - 出力コンテナ: MP4 のみ。QuickTime ファイル（MOV）の出力は、QuickTime のブランドとサンプルエントリのままになる（movie-model-spec.md §12-5）
 - ストリーム: 映像、音声、字幕、チャプター、タイムコード、時刻つきメタデータの全トラックをコピーする（「黙って落とさない」を契約とする。落とす場合は必ずエラーにする）
 - faststart（moov を mdat より前に配置）への対応
@@ -22,7 +22,7 @@
 ### 対象外（v1）
 
 - 再エンコードを伴う一切の変換（第4段の領分）
-- MP4/MOV 以外の入力（MKV、MPEG-TS 等）と MP4 以外の出力
+- そのほかの入力（MPEG-TS 等）と MP4 以外の出力
 - 時間範囲の切り出し（cut の領分。本部品は全区間コピーのみ）
 - デコードが要る処理（WAV 抽出、フレーム抽出など）
 
@@ -31,17 +31,18 @@
 probe v1 の流儀（`probe [--format json|xml|csv] <file>`、エラーは構造化 JSON を stderr へ、終了コード 1）に揃える。
 
 ```
-remux [--format json|xml|csv] [--faststart | --no-faststart] [--overwrite] <input> --output <output>
+remux [--format json|xml|csv] [--faststart | --no-faststart] [--overwrite] [--without <track>[,<track>...]] <input> --output <output>
 ```
 
 | 引数 | 必須 | 説明 |
 |---|---|---|
-| `<input>` | ○ | 入力ファイルパス（MP4/MOV） |
+| `<input>` | ○ | 入力ファイルパス（MP4、MOV、MKV、WebM） |
 | `--output <path>` | ○ | 出力ファイルパス（.mp4）。入力と同一パスは常に拒否する |
 | `--format json\|xml\|csv` | | 実行レポートの形式。デフォルト json（probe と同一） |
 | `--faststart` | | moov を先頭に配置する。既定は faststart であり、指定しなくても先頭に配置する（§9 の分岐3 で確定） |
 | `--no-faststart` | | moov を末尾に配置する |
 | `--overwrite` | | 出力先が既存の場合に上書きを許可する。指定なしで既存なら失敗（§6） |
+| `--without <track>[,<track>...]` | | 指定した番号のトラックを外す。番号は probe のレポートと同じく 0 から数える。この引数なしでトラックが外れることはない。外したのは指定によるものなので、レポートの `not_carried_over` には載せない。残った同じ種類のトラックがどれも有効でなければ、最初の1つを有効にする。そうしないと、プレーヤーはどれも再生しない |
 
 v1 では部品ごとのバイナリとする（§9 の分岐1 で確定）。単一バイナリへの統合は将来の統合段で扱う。本書では `remux` を部品名として書く。
 
@@ -154,7 +155,10 @@ probe の出力構造と同格の1文書で、少なくとも次を含む。
 | io_error | write_failed | 書き込み中に I/O 失敗が発生する |
 | unsupported_format | unsupported_format | 入力が MP4/MOV でない、moov が圧縮されている、またはどのフィールドにも収まらない時刻が必要になる |
 | unsupported_format | unsupported_track_type | 対応できない種別のトラック（ヒントトラック等）が含まれている |
-| unsupported_format | unsupported_combination | ファイルが暗号化されているか、音声の1パケットが複数のフレームを持つ（§4.1） |
+| unsupported_format | unsupported_combination | ファイルが暗号化されているか、音声の1パケットが複数のフレームを持つ（§4.1）。Matroska のファイルに、ムービーで表せない部分がある（matroska-spec.md §3・§4・§6） |
+| unsupported_format | unsupported_codec | Matroska のファイルに、MP4 のサンプルエントリが無いコーデックのトラックがあり（matroska-spec.md §5）、`--without` で外していない。外すための引数をメッセージに示す |
+| invalid_argument | track_out_of_range | `--without` の番号のトラックが無い |
+| invalid_argument | invalid_request | `--without` がすべてのトラックを外す |
 | unsupported_format | no_streams | 映像・音声トラックが1つも無い |
 | unsupported_format | no_samples | どのトラックにもサンプルが無い |
 | unsupported_format | external_media_data | トラックのメディアが別のファイルにある |
@@ -169,7 +173,7 @@ probe の出力構造と同格の1文書で、少なくとも次を含む。
 
 **2. 本仕様で新規定義するコード。** 上記のコードのうち、以下は本仕様によって導入され、remux を利用部品として OMVA Error Taxonomy Registry 0.4 に登録されている: `output_exists`、`output_is_input`、`write_failed`（OMVA Error Taxonomy Registry 0.4、§4.1）；`unsupported_combination`、`no_streams`（§4.3）；`mismatch`（§4.6）。本仕様はこれら以外のコードを定義しない。上記に残る `file_not_found`、`io_error`（§4.1）、`unsupported_format`、`unsupported_track_type`、`no_samples`、`external_media_data`、`unsupported_edit_list`（§4.3）、`truncated`、`invalid_header`、`missing_required_box`（§4.4）は、OMVA 家族の他所で導入されたコードの参照である
 
-- 注意: OMVA 家族の他部品は追加のカテゴリ・コード（例: `invalid_argument`）を用いる。これらは OMVA Error Taxonomy Registry 0.4 で定義されており、本仕様の契約の範囲外である
+- 注意: OMVA 家族の他部品は追加のカテゴリ・コードを用いる。これらは OMVA Error Taxonomy Registry 0.4 で定義されており、本仕様の契約の範囲外である
 ## 9. 判断の分岐と決定
 
 分岐1〜4と6は v1 の規範として確定し、本文へ反映済みである（確定の根拠は実装の確定した挙動と、OMVA Error Taxonomy Registry (0.1) の決定）。分岐5のみ未決として残す。
@@ -205,6 +209,7 @@ probe の出力構造と同格の1文書で、少なくとも次を含む。
 
 ## 変更履歴
 
+- v0.6（2027-01-01）: Matroska と WebM のファイルを読む（movie-model-spec.md v0.8）。`--without` で、指定したトラックを外せる
 - v0.5（2026-12-25）: movie-model-spec.md v0.7 に合わせた。字幕、チャプター、タイムコード、時刻つきメタデータをコピーする。§4.1 の組み合わせのリストをなくした。このリストは、コンテナを別の系統に変える remux を想定していた。本部品はコンテナの系統を変えないので、入力で正しいものは出力でも正しい。リストは、QuickTime ファイルの非圧縮音声と ProRes、MP4 の Opus・FLAC・ALAC という正しいファイルを拒否するだけだった
 - v0.4（2026-12-24）: movie-model-spec.md v0.4 に合わせた。メディアを何百万回も繰り返す編集リストを拒否する（同 §4.4）。フラグメント化された入力が AAC の始まりを示していれば、出力も、Apple のソフトウェアが必要とする方法でそれを示す（同 §5.3）。`iTunSMPB` のあるファイルでは、レポートの長さが収録の長さになる。フラグメント化されていない入力では、出力は1バイトも変わらない。例外は1つで、この項目と長さ 0 の編集が両方ある場合、`mvhd` と `tkhd` の長さが収録の長さになる
 - v0.3（2026-12-23）: 読み取り、書き出し、出口検証を movie-model-spec.md に移し、cut・extract・join と共有した。フラグメント化されたファイルを読む（v0.2 までは出力が空になり、`verified` は true だった）。出口検証は、書いたファイルそのものを読む。v0.2 までは、ファイルへ書く途中のバイト列からペイロードのダイジェストを計算していたので、サンプルの位置が誤っていても合格した。検査 `sample_table`・`presentation`・`sample_entries`・`header_times`・`box_versions`・`file_type`・`carried_boxes` を加えた。`output_size` は書いたバイト数と比べる。レポートに `start_time`・`unreferenced_media_bytes`・`not_carried_over` を加えた。エラー `no_samples`・`external_media_data`・`unsupported_edit_list` と、フィールド `details` を加えた。§11 を加えた。レジストリのバージョンは 0.4 とした

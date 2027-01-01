@@ -155,6 +155,17 @@ pub fn parse(bytes: &[u8]) -> R<Subtitles> {
     Ok(found)
 }
 
+/// The cue with this text, and how much of its markup is not kept. `None` if it
+/// shows nothing. Empty lines in it do not count.
+pub fn cue(start: u64, end: u64, text: &str, is_web: bool) -> R<(Option<Cue>, usize)> {
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    let lines: Vec<&str> = text.split('\n').filter(|line| !line.trim().is_empty()).collect();
+    let content = lines.join("\n");
+    let (text, styles, removed) = if is_web { web_text(&content, 1)? } else { plain_text(&content) };
+    let is_shown = !text.trim().is_empty() && start < end;
+    Ok((is_shown.then_some(Cue { start, end, text, styles, line: 1 }), removed))
+}
+
 // ===================== Text and its styles =====================
 
 /// Text that is put together from characters and tags.

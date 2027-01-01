@@ -95,11 +95,11 @@ impl Options {
     /// Open the inputs. Their samples have to be of a kind that can be copied,
     /// at least in the tracks for which `is_copied` holds. `moves` tells
     /// whether the output plays them at other times.
-    pub fn open(&self, moves: bool, is_copied: impl Fn(&Track) -> bool) -> R<Vec<Movie>> {
+    pub fn open(&self, moves: bool, is_copied: impl Fn(&Movie, usize) -> bool) -> R<Vec<Movie>> {
         let open = |path: &String| {
             let movie = Movie::open(path)?;
             for (index, track) in movie.tracks.iter().enumerate() {
-                if let Some(obstacle) = obstacle(track, moves).filter(|_| is_copied(track)) {
+                if let Some(obstacle) = obstacle(track, moves).filter(|_| is_copied(&movie, index)) {
                     return Err(PErr {
                         details: Some(describe_tracks(&movie)),
                         ..unsupported("unsupported_track_type", &format!("track {index} {obstacle}"))
@@ -109,7 +109,7 @@ impl Options {
             if movie.tracks.is_empty() {
                 return Err(unsupported("no_streams", "no video or audio track found"));
             }
-            check_input(&movie)?;
+            check_input(&movie, &is_copied)?;
             Ok(movie)
         };
         self.inputs.iter().map(open).collect()

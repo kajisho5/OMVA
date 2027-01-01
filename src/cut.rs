@@ -73,7 +73,7 @@ impl Request {
 
 fn run(options: &Options, request: &Request) -> R<Report> {
     options.check_output()?;
-    let inputs = options.open(true, |_| true)?;
+    let inputs = options.open(true, |_, _| true)?;
     let movie = &inputs[0];
     let clock = Clock::new(movie.timescales());
     let length = mux::length(movie, clock);

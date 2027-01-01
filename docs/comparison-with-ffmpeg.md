@@ -3,7 +3,7 @@
 | Item | Content |
 |---|---|
 | Document name | OMVA Comparison with ffmpeg |
-| Version | 0.26-draft (2027-01-01) |
+| Version | 0.27-draft (2027-01-01) |
 | Status | Draft |
 | Scope | How every change of OMVA is compared with ffmpeg, and where OMVA is ahead and behind |
 
@@ -40,40 +40,41 @@ Measured on 2027-01-01 with ffmpeg 9.1 on Linux with 4 processors (Intel Xeon, 2
 
 | | OMVA | ffmpeg |
 |---|---|---|
-| Right answers to 87 questions | 85 | 53 |
-| Wrong answers reported as success | 1 | 34 |
-| Results in JSON, of 22 jobs | 22 | 2 |
-| Commands for 22 jobs | 22 | 26 |
+| Right answers to 89 questions | 87 | 54 |
+| Wrong answers reported as success | 1 | 35 |
+| Results in JSON, of 23 jobs | 23 | 2 |
+| Commands for 23 jobs | 23 | 27 |
 
-| 22 jobs | OMVA ahead | level | OMVA behind |
+| 23 jobs | OMVA ahead | level | OMVA behind |
 |---|---|---|---|
-| time | 15 | 3 | 4 |
-| memory | 22 | 0 | 0 |
+| time | 16 | 3 | 4 |
+| memory | 23 | 0 | 0 |
 
 | job | time | memory | time, OMVA / ffmpeg | memory, OMVA / ffmpeg |
 |---|---|---|---|---|
 | probe: 1 min of 1080p | level | **at least 3.4 times less** | ≤ 0.01 / 0.02 s | ≤ 11 / 37 MB |
-| probe: 5 min of MP3 without an index | level | **at least 2.7 times less** | ≤ 0.01 / ≤ 0.01 s | ≤ 11 / 30 MB |
-| remux: 1 min of 1080p | **1.7 times faster** | **at least 3.5 times less** | 0.05 / 0.08 s | ≤ 11 / 38 MB |
-| cut: 30 s out of 1 min of 1080p | **2.0 times faster** | **at least 3.4 times less** | 0.03 / 0.05 s | ≤ 11 / 38 MB |
-| cut: 8 min out of 10 min of uncompressed sound | **3.6 times faster** | **at least 3.0 times less** | 0.09 / 0.34 s | ≤ 11 / 33 MB |
-| extract: the sound of 1 min of 1080p | **at least 5.1 times faster** | **at least 3.4 times less** | ≤ 0.01 / 0.05 s | ≤ 11 / 38 MB |
-| join: three times 1 min of 1080p | **2.1 times faster** | **at least 4.1 times less** | 0.13 / 0.28 s | ≤ 11 / 45 MB |
-| decode: 5 min of AAC | **2.6 times faster** | **at least 3.0 times less** | 0.15 / 0.39 s | ≤ 11 / 33 MB |
-| decode: 5 min of MP3 | **2.3 times faster** | **at least 2.9 times less** | 0.18 / 0.42 s | ≤ 11 / 32 MB |
-| loudness: measure 10 min of WAV | **9.7 times faster** | **at least 3.3 times less** | 0.20 / 1.96 s | ≤ 11 / 36 MB |
-| loudness: make 1 min of WAV louder | **20 times faster** | **at least 6.9 times less** | 0.08 / 1.49 s | ≤ 11 / 76 MB |
-| silence: 10 min of WAV | **5.5 times faster** | **at least 2.9 times less** | 0.05 / 0.30 s | ≤ 11 / 32 MB |
-| black: 1 min of 1080p | level | **1.3 times less** | 1.90 / 2.00 s | 80 / 102 MB |
-| black: 1 min of 1080p, parts of 2 s or more | **11 times faster** | **1.3 times less** | 0.18 / 2.02 s | 73 / 96 MB |
-| black: 20 s of 1080p with one key frame | 1.4 times slower | **1.9 times less** | 0.98 / 0.69 s | 49 / 93 MB |
-| frame: a picture in 1 min of 1080p | **1.5 times faster** | **1.7 times less** | 0.04 / 0.07 s | 65 / 107 MB |
-| frame: a picture 10 s behind the only key frame | 1.3 times slower | **1.6 times less** | 0.52 / 0.41 s | 65 / 108 MB |
-| analyze: 1 min of 1080p | **8.0 times faster** | **at least 4.1 times less** | 0.07 / 0.56 s | ≤ 11 / 46 MB |
-| convert: the sound of 1 min of 1080p at another loudness | **3.8 times faster** | **5.4 times less** | 0.60 / 2.27 s | 15 / 80 MB |
+| probe: 5 min of MP3 without an index | level | **at least 2.8 times less** | ≤ 0.01 / ≤ 0.01 s | ≤ 11 / 30 MB |
+| remux: 1 min of 1080p | **1.9 times faster** | **at least 3.4 times less** | 0.05 / 0.09 s | ≤ 11 / 37 MB |
+| remux: 1 min of 1080p from MKV | **1.7 times faster** | **at least 3.4 times less** | 0.05 / 0.09 s | ≤ 11 / 38 MB |
+| cut: 30 s out of 1 min of 1080p | **2.2 times faster** | **at least 3.5 times less** | 0.02 / 0.05 s | ≤ 11 / 38 MB |
+| cut: 8 min out of 10 min of uncompressed sound | **3.9 times faster** | **at least 3.0 times less** | 0.09 / 0.35 s | ≤ 11 / 32 MB |
+| extract: the sound of 1 min of 1080p | **at least 5.3 times faster** | **at least 3.5 times less** | ≤ 0.01 / 0.05 s | ≤ 11 / 38 MB |
+| join: three times 1 min of 1080p | **2.1 times faster** | **at least 4.2 times less** | 0.13 / 0.28 s | ≤ 11 / 46 MB |
+| decode: 5 min of AAC | **2.6 times faster** | **at least 3.0 times less** | 0.15 / 0.40 s | ≤ 11 / 32 MB |
+| decode: 5 min of MP3 | **2.3 times faster** | **at least 2.9 times less** | 0.18 / 0.41 s | ≤ 11 / 32 MB |
+| loudness: measure 10 min of WAV | **9.9 times faster** | **at least 3.3 times less** | 0.20 / 1.98 s | ≤ 11 / 36 MB |
+| loudness: make 1 min of WAV louder | **21 times faster** | **at least 7.0 times less** | 0.07 / 1.52 s | ≤ 11 / 76 MB |
+| silence: 10 min of WAV | **5.8 times faster** | **at least 2.9 times less** | 0.05 / 0.30 s | ≤ 11 / 32 MB |
+| black: 1 min of 1080p | level | **1.2 times less** | 1.83 / 1.90 s | 80 / 99 MB |
+| black: 1 min of 1080p, parts of 2 s or more | **11 times faster** | **1.3 times less** | 0.17 / 1.93 s | 73 / 96 MB |
+| black: 20 s of 1080p with one key frame | 1.4 times slower | **2.0 times less** | 0.95 / 0.67 s | 50 / 99 MB |
+| frame: a picture in 1 min of 1080p | **1.5 times faster** | **1.6 times less** | 0.04 / 0.06 s | 65 / 107 MB |
+| frame: a picture 10 s behind the only key frame | 1.3 times slower | **1.6 times less** | 0.51 / 0.39 s | 65 / 107 MB |
+| analyze: 1 min of 1080p | **8.1 times faster** | **at least 4.1 times less** | 0.07 / 0.55 s | ≤ 11 / 46 MB |
+| convert: the sound of 1 min of 1080p at another loudness | **3.9 times faster** | **5.3 times less** | 0.60 / 2.33 s | 15 / 80 MB |
 | convert: subtitles added to 1 min of 1080p | **1.9 times faster** | **at least 3.4 times less** | 0.05 / 0.09 s | ≤ 11 / 38 MB |
-| convert: 5 s of 1080p as 720p | 2.2 times slower | **2.3 times less** | 2.26 / 1.05 s | 140 / 326 MB |
-| convert: subtitles drawn into 5 s of 1080p | 1.9 times slower | **2.8 times less** | 3.75 / 1.96 s | 215 / 610 MB |
+| convert: 5 s of 1080p as 720p | 2.1 times slower | **2.3 times less** | 2.27 / 1.09 s | 142 / 326 MB |
+| convert: subtitles drawn into 5 s of 1080p | 1.9 times slower | **2.8 times less** | 3.84 / 2.02 s | 222 / 611 MB |
 
 | size of a movie at the same quality, ffmpeg = 1 | PSNR | SSIM | VMAF |
 |---|---|---|---|
@@ -87,7 +88,7 @@ Measured on 2027-01-01 with ffmpeg 9.1 on Linux with 4 processors (Intel Xeon, 2
 | right answers | OMVA | ffmpeg | questions |
 |---|---|---|---|
 | probe | 8 | 3 | 8 |
-| remux | 11 | 7 | 11 |
+| remux | 13 | 8 | 13 |
 | cut | 9 | 7 | 9 |
 | extract | 5 | 2 | 5 |
 | join | 2 | 0 | 2 |
@@ -101,7 +102,7 @@ Measured on 2027-01-01 with ffmpeg 9.1 on Linux with 4 processors (Intel Xeon, 2
 
 | what ffmpeg lists | ffmpeg | OMVA can do it too |
 |---|---|---|
-| formats to read | 378 | 5 |
+| formats to read | 378 | 6 |
 | formats to write | 193 | 4 |
 | decoders | 561 | 9 |
 | encoders | 231 | 8 |
@@ -122,7 +123,7 @@ Measured on 2027-01-01 with ffmpeg 9.1 on Linux with 4 processors (Intel Xeon, 2
 
 ### 4.2 Where ffmpeg answers wrongly
 
-The right column says what else can be asked of ffmpeg 9.1, as tried on 2026-12-25. It avoids 15 of the 31 wrong answers. All 31 come with exit code 0. With OMVA, the caller does not have to know such things. That is its purpose. The one of its own is that of `frame` (§4.1).
+The right column says what else can be asked of ffmpeg 9.1, as tried on 2026-12-25. It avoided 15 of the 31 wrong answers that were known then. All of them come with exit code 0. With OMVA, the caller does not have to know such things. That is its purpose. The one of its own is that of `frame` (§4.1).
 
 | Job | What ffmpeg does | What helps |
 |---|---|---|
@@ -133,6 +134,7 @@ The right column says what else can be asked of ffmpeg 9.1, as tried on 2026-12-
 | probe | A ZIP archive with an MP3 in it is reported as an MP3 | Nothing found |
 | remux, extract | A sound that begins late begins 21 ms early, with what the encoder has put in front of it. A pause of 1 s is filled with the second in front of it, which is heard twice. Where a part is to be played twice, the last 13 ms of the first time are missing | Nothing found |
 | remux, decode | Half a file becomes a file, with exit code 0 and a message in the log | `-xerror` |
+| remux | A movie with 29.97 pictures per second, copied from MKV, has pictures of 33 and 34 ms in turn, because MKV states whole milliseconds | Nothing found |
 | cut | The pictures end 0.13 s and 0.17 s later than requested | `-shortest` in the first case. In the second it leaves out the last picture |
 | join | In every clip but the last, 5 ms or 9 ms of the sound are lost | Nothing found |
 | decode | A pause in AAC sound is left out | `aresample=async=1` puts it in, but then the sound behind it comes 5 ms early |
@@ -162,7 +164,7 @@ Found outside the questions:
 ### 4.3 What the figures do not say
 
 - The questions were chosen from what went wrong in OMVA or in ffmpeg while the components were examined. They do not tell how often either of them is wrong in everyday use.
-- ffmpeg does many more jobs, as the last table shows. OMVA reads MP4 and MOV, MP3 and WAV, and writes MP4, MOV, M4A and WAV. It decodes AAC-LC, MP3, H.264 (progressive, 4:2:0, 8 bit) and PCM of 8, 16, 24 and 32 bits, and encodes H.264 (High profile), AAC-LC, PCM and PNG. It reads subtitles from SubRip and WebVTT files. Of the filters it has the loudness, measured and changed by one factor, a limiter, silence, black pictures, and another size, part, frame, direction and rate of the pictures. The counts do not tell how important an entry is. A job that OMVA does not have is not in the other tables.
+- ffmpeg does many more jobs, as the last table shows. OMVA reads MP4, MOV, MKV, WebM, MP3 and WAV, and writes MP4, MOV, M4A and WAV. It decodes AAC-LC, MP3, H.264 (progressive, 4:2:0, 8 bit) and PCM of 8, 16, 24 and 32 bits, and encodes H.264 (High profile), AAC-LC, PCM and PNG. It reads subtitles from SubRip and WebVTT files. Of the filters it has the loudness, measured and changed by one factor, a limiter, silence, black pictures, and another size, part, frame, direction and rate of the pictures. The counts do not tell how important an entry is. A job that OMVA does not have is not in the other tables.
 - Time and memory were measured on Linux only. The answers are the same on macOS and Windows, because the components write the same bytes there (`tests/systems`).
 - The material is encoded with x264, LAME and ffmpeg's AAC encoder, so that OMVA does not read its own files only.
 - How good encoded sound is does not count here. encode-spec.md §11 compares the AAC encoders of both: which one is ahead depends on the bit rate, the sound and the measure.
@@ -197,3 +199,4 @@ Found outside the questions:
 | 0.24-draft | 2027-01-01 | The encoder uses the 8x8 transform and chooses levels by their cost: smaller files, more time (§4.1). Measured again (§4) |
 | 0.25-draft | 2027-01-01 | The encoder's groups follow cross-fades and cuts: files of slides with text are a third to a half smaller and no longer behind (§4.1). Measured again (§4) |
 | 0.26-draft | 2027-01-01 | Parts, frames, directions and rates of the pictures: 14 filters of ffmpeg have a counterpart now (§4). Measured again |
+| 0.27-draft | 2027-01-01 | OMVA reads Matroska and WebM: two questions and one job more (§4). Measured again |

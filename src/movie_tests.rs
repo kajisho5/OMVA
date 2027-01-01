@@ -658,7 +658,7 @@ fn a_packet_of_sound_is_one_sample() {
     put(&mut single, at + 36, 1 << 20);
     assert_eq!(code(open(&single)), "truncated");
     // Such samples are not copied.
-    let refused = crate::mux::check_input(&open(&packed(&[12], &[6])).unwrap()).unwrap_err();
+    let refused = crate::mux::check_input(&open(&packed(&[12], &[6])).unwrap(), |_, _| true).unwrap_err();
     assert_eq!(refused.code, "unsupported_combination");
     // Entries for which the tables would mean different things.
     assert!(open(&packed(&[12], &[6, 6])).is_ok());

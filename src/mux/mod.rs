@@ -7,6 +7,8 @@ mod boxes;
 mod command;
 pub mod compose;
 mod entries;
+pub mod foreign;
+pub mod new_entries;
 mod parameters;
 pub mod report;
 mod text;
@@ -15,6 +17,7 @@ mod verify;
 use crate::digest::Digest;
 use crate::movie::{Chunk, Clock, Movie, Piece, Places, Samples, Shown, Timeline};
 use crate::output::{write_failed, Temporary};
+use crate::sample_entry::foreign_codec;
 use crate::{unsupported, PErr, R};
 use parameters::ParameterSets;
 use std::io::{BufWriter, Write};
@@ -122,12 +125,19 @@ impl<'a> Plan<'a> {
     }
 }
 
-/// Refuse a movie whose samples cannot be copied into another file.
-pub fn check_input(movie: &Movie) -> R<()> {
-    for track in &movie.tracks {
+/// Refuse a movie whose samples cannot be copied into another file. Some reasons
+/// only count in the tracks for which `is_copied` holds.
+pub fn check_input(movie: &Movie, is_copied: impl Fn(&Movie, usize) -> bool) -> R<()> {
+    for (index, track) in movie.tracks.iter().enumerate() {
         // `encv`, `enca`, `enct` and so on.
         if track.entries.iter().any(|(typ, _)| typ.starts_with(b"enc")) {
             return Err(unsupported("unsupported_combination", "the file is encrypted"));
+        }
+        if let Some((_, place)) = track.entries.iter().find(|(typ, _)| typ == b"mkv " && is_copied(movie, index)) {
+            let codec = foreign_codec(&movie.moov[place.clone()], track.stsd_version, track.kind);
+            let codec = String::from_utf8_lossy(codec).into_owned();
+            let message = format!("track {index} has the codec {codec}, which cannot be written to an MP4 or MOV file yet; `remux --without {index}` leaves the track out");
+            return Err(PErr { details: Some(describe_tracks(movie)), ..unsupported("unsupported_codec", &message) });
         }
         if track.counts_frames {
             let message = "the file counts the frames of sound and not the packets that contain them";

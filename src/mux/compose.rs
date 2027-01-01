@@ -221,7 +221,9 @@ pub fn compose(movie: &Movie, data: Input, tracks: &[NewTrack], resize: Option<&
         at = b.start + 8;
     }
     pieces.extend([movie.input().part(at..end), header.into(), data, boxed(b"moov", &content)?.into()]);
-    Ok(Composed { movie: Movie::read_input(Input::joined(pieces))?, left_out })
+    let mut composed = Movie::read_input(Input::joined(pieces))?;
+    composed.foreign = movie.foreign.clone();
+    Ok(Composed { movie: composed, left_out })
 }
 
 /// What states something about the sound of a track that is replaced: the
@@ -271,12 +273,12 @@ pub fn unchanged(movie: &Movie, composed: &Movie, is_replaced: impl Fn(usize) ->
 
 // ===================== The boxes of a track =====================
 
-fn full(typ: &[u8; 4], content: &[u8]) -> R<Vec<u8>> {
+pub(super) fn full(typ: &[u8; 4], content: &[u8]) -> R<Vec<u8>> {
     boxed(typ, &[&[0; 4], content].concat())
 }
 
 /// `edts` for the edit list of a new track. Nothing if it needs none.
-fn edts(new: &NewTrack) -> R<Vec<u8>> {
+pub(super) fn edts(new: &NewTrack) -> R<Vec<u8>> {
     if new.edits.is_empty() {
         return Ok(Vec::new());
     }
@@ -293,7 +295,7 @@ fn edts(new: &NewTrack) -> R<Vec<u8>> {
 }
 
 /// `stbl` for the samples of a new track, whose data begins at `origin`.
-fn stbl(new: &NewTrack, origin: u64, quicktime: bool) -> R<Vec<u8>> {
+pub(super) fn stbl(new: &NewTrack, origin: u64, quicktime: bool) -> R<Vec<u8>> {
     let samples = &new.samples;
     let words = |values: &[u32]| values.iter().flat_map(|value| value.to_be_bytes()).collect::<Vec<u8>>();
     let durations = samples.durations().runs();
@@ -307,8 +309,11 @@ fn stbl(new: &NewTrack, origin: u64, quicktime: bool) -> R<Vec<u8>> {
     let runs: Vec<u32> = counts.flat_map(|(i, (chunk, end))| [i as u32 + 1, (end - chunk.first) as u32, 1]).collect();
     let positions: Vec<u8> = chunks.iter().flat_map(|chunk| (origin + chunk.offset).to_be_bytes()).collect();
     let sizes: Vec<u32> = samples.sizes().from(0).collect();
+    // An entry of version 1, for sound with more than 65535 samples a second, needs a
+    // box of version 1 around it. In QuickTime, this version means something else.
+    let version = (!quicktime && new.entry.get(16..18) == Some(&[0, 1])) as u8;
     let content = [
-        full(b"stsd", &[&words(&[1]), &new.entry[..]].concat())?,
+        boxed(b"stsd", &[&[version, 0, 0, 0], &words(&[1])[..], &new.entry].concat())?,
         full(b"stts", &[words(&[durations.len() as u32]), words(&rows)].concat())?,
         match shifts.iter().all(|run| run.1 == 0) {
             true => Vec::new(),
@@ -387,13 +392,13 @@ impl Changes<'_> {
     }
 }
 
-fn fixed(value: f64) -> [u8; 4] {
+pub(super) fn fixed(value: f64) -> [u8; 4] {
     ((value * 65536.0).round() as i32).to_be_bytes()
 }
 
 /// The fields of a matrix whose third column is that of all matrices which only
 /// move, turn and scale.
-fn matrix_fields([a, b, c, d, x, y]: [f64; 6]) -> Vec<u8> {
+pub(super) fn matrix_fields([a, b, c, d, x, y]: [f64; 6]) -> Vec<u8> {
     let [a, b, c, d, x, y] = [a, b, c, d, x, y].map(fixed);
     [a, b, [0; 4], c, d, [0; 4], x, y, (1i32 << 30).to_be_bytes()].concat()
 }
@@ -646,7 +651,5 @@ pub fn aac_entry(movie: &Movie, config: &[u8], sample_rate: u32, channels: usize
 /// The sample groups that state for `count` frames of AAC that a decoder needs
 /// one frame in front of them.
 pub fn aac_roll(count: u32) -> R<Vec<u8>> {
-    let description = [&[1, 0, 0, 0][..], b"roll", &[0, 0, 0, 2, 0, 0, 0, 1], &(-1i16).to_be_bytes()].concat();
-    let assignment = [&b"roll"[..], &[0, 0, 0, 1], &count.to_be_bytes(), &[0, 0, 0, 1]].concat();
-    Ok([boxed(b"sgpd", &description)?, full(b"sbgp", &assignment)?].concat())
+    super::foreign::roll(count, 1)
 }

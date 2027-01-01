@@ -755,7 +755,7 @@ fn run(options: &Options, request: &Request) -> R<Report> {
     differs_from(&options.output, &read.collect::<Vec<_>>())?;
     options.check_output()?;
     request.check_numbers()?;
-    let inputs = options.open(false, |_| true)?;
+    let inputs = options.open(false, |_, _| true)?;
     let movie = &inputs[0];
 
     let sound = match &request.sound {

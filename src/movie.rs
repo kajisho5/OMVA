@@ -7,7 +7,9 @@ use crate::decimal::Dec;
 use crate::edit_list::{read_edit_list, Edit, NORMAL_RATE};
 use crate::gapless;
 use crate::input::{Input, Source};
+use crate::matroska;
 use crate::mpeg_audio;
+use crate::mux::foreign::Foreign;
 use crate::sample_entry::{self, Description};
 use crate::{box_lengths, corrupt, parse_boxes_full, unsupported, BadBox, BoxFull, PErr, R};
 use std::ops::Range;
@@ -791,6 +793,9 @@ pub struct Movie {
     /// Paths of the boxes that say something about samples and that the model
     /// does not contain, with the number of the track.
     pub ignored: Vec<(Option<usize>, String)>,
+    /// What is to be said about the file if it has another format. Then `len` and
+    /// all positions are those of the movie that stands for it.
+    pub foreign: Option<Foreign>,
 }
 
 pub struct Track {
@@ -851,6 +856,10 @@ fn box_header<S: Source + ?Sized>(source: &S, at: u64) -> R<([u8; 4], Result<(u6
 
 /// Whether one of the first eight boxes has a type of this format.
 pub fn is_recognized<S: Source + ?Sized>(source: &S) -> R<bool> {
+    Ok(has_boxes(source)? || matroska::is_matroska(source)?)
+}
+
+fn has_boxes<S: Source + ?Sized>(source: &S) -> R<bool> {
     let mut at = 0;
     for _ in 0..8 {
         if source.length() - at < 8 {
@@ -866,7 +875,7 @@ pub fn is_recognized<S: Source + ?Sized>(source: &S) -> R<bool> {
 }
 
 fn top_level(input: &Input) -> R<Vec<FileBox>> {
-    if !is_recognized(input)? {
+    if !has_boxes(input)? {
         return Err(unsupported("unsupported_format", "unsupported or unrecognized media format"));
     }
     let (mut boxes, mut at) = (Vec::new(), 0);
@@ -923,6 +932,14 @@ impl Movie {
     }
 
     pub fn read_input(input: Input) -> R<Movie> {
+        if !has_boxes(&input)? && matroska::is_matroska(&input)? {
+            let (input, foreign) = matroska::read(input)?;
+            return Ok(Movie { foreign: Some(foreign), ..Movie::read_boxes(input)? });
+        }
+        Movie::read_boxes(input)
+    }
+
+    fn read_boxes(input: Input) -> R<Movie> {
         let len = input.length();
         let boxes = top_level(&input)?;
         let fragments = boxes.iter().filter(|b| &b.typ == b"moof");
@@ -993,6 +1010,7 @@ impl Movie {
             start: 0,
             clock,
             ignored,
+            foreign: None,
         };
         // A recording that was joined while it was running, or one that
         // counts from another moment than its start.
@@ -1090,6 +1108,16 @@ impl Movie {
         self.boxes.iter().filter(|b| &b.typ == b"mdat").map(|b| b.end - b.body).sum()
     }
 
+    /// The name of the format of the file, as ffprobe states it.
+    pub fn format_name(&self) -> &'static str {
+        self.foreign.as_ref().map_or("mov,mp4,m4a,3gp,3g2,mj2", |foreign| foreign.format)
+    }
+
+    /// The number of bytes of the file.
+    pub fn file_size(&self) -> u64 {
+        self.foreign.as_ref().map_or(self.len, |foreign| foreign.size)
+    }
+
     /// The number of bytes in the `mdat` boxes that belong to no sample.
     pub fn unreferenced_bytes(&self) -> u64 {
         let mut extents: Vec<Range<u64>> = self.tracks.iter().flat_map(|t| t.samples.extents()).collect();
@@ -1110,6 +1138,15 @@ impl Movie {
             }
         }
         self.media_bytes() - used
+    }
+
+    /// State that players show the track `index` by default.
+    pub fn enable(&mut self, index: usize) {
+        // The last of three bytes behind the version.
+        let at = find(&self.tracks[index].trak, b"tkhd").map(|b| b.body_start + 3);
+        if let Some(flags) = at.and_then(|at| self.moov.get_mut(at)) {
+            *flags |= 1;
+        }
     }
 
     /// How the track `index` is placed in the picture: the numbers a, b, u, c,
