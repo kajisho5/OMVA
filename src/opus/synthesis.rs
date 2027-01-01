@@ -2,12 +2,15 @@
 use super::{invalid,lpc,parse,silk::{self,Parameters,rate},R};
 use crate::{math::{cos_pi,sin_pi},unsupported};
 
-pub(super) fn gain(log: i32) -> f64 {
+fn linear_gain(log: i32) -> i32 {
     let q = ((0x1d1c71*log)>>16)+2090;
     let base = 1<<(q>>7);
     let f = q&127;
-    let linear = base+(((-174*f*(128-f))>>16)+f)*(base>>7);
-    f64::from(linear)/65536.0
+    base+(((-174*f*(128-f))>>16)+f)*(base>>7)
+}
+
+pub(super) fn gain(log: i32) -> f64 {
+    f64::from(linear_gain(log))/65536.0
 }
 
 fn update(last: i32, code: i32) -> i32 {
@@ -21,19 +24,52 @@ const HISTORY: usize = 306;
 #[derive(Clone)]
 struct Channel {
     log: i32,
+    previous_gain: i32,
     frequencies: Option<[i32;16]>,
-    lpc: [f64;16],
-    out: [f64;HISTORY],
+    lpc: [i32;16],
+    out: [i16;HISTORY],
 }
 
 impl Default for Channel {
     fn default() -> Self {
-        Self { log: 0, frequencies: None, lpc: [0.0;16], out: [0.0;HISTORY] }
+        Self { log: 0, previous_gain: 0, frequencies: None, lpc: [0;16], out: [0;HISTORY] }
     }
 }
 
 pub(super) fn predict(a: &[f64], samples: &[f64]) -> f64 {
     a.iter().zip(samples.iter().rev()).map(|(c,s)| c*s).sum()
+}
+
+// Normalize both Q16 gains into [2^30, 2^31). Use the short
+// reciprocal and one residual correction as in §4.2.7.5.8.
+// Truncation matters even when the exact ratio is representable.
+fn ratio(old: i32, new: i32) -> i64 {
+    if old==0 { return 0; }
+    let u=old.leading_zeros()-1;
+    let v=new.leading_zeros()-1;
+    let a=i64::from(old)<<u;
+    let b=i64::from(new)<<v;
+    let inv=((1<<29)-1)/(b>>16);
+    let estimate=(a*inv)>>16;
+    let error=a-(((estimate*b)>>32)<<3);
+    let corrected=estimate+((error*inv)>>16);
+    ((corrected<<16)>>(29+u-v)).min(i64::from(i32::MAX))
+}
+
+// Reciprocal gain in Q31 for converting rewhitened i16 samples
+// to the normalized Q15 pitch history.
+fn inverse(gain: i32, scale: Option<i32>) -> i64 {
+    let v=i64::from(gain);
+    let bits=64-v.leading_zeros();
+    let inv=((1<<29)-1)/(v>>(bits-15));
+    let err=(1<<29)-(((v<<(31-bits))*inv)>>16);
+    let reciprocal=(inv<<16)+((err*inv)>>13);
+    let q=((reciprocal<<17)>>bits).min(i64::from(i32::MAX));
+    if let Some(s)=scale { ((q*i64::from(s))>>16)<<2 } else { q }
+}
+
+fn narrow(x: i64) -> R<i32> {
+    i32::try_from(x).map_err(|_| invalid("SILK prediction exceeds signed 32-bit range"))
 }
 
 impl Channel {
@@ -50,44 +86,69 @@ impl Channel {
             lpc::coefficients(&prev,wide)
         } else { a };
         self.frequencies = Some(current);
-        let mut out = self.out.to_vec();
-        let mut work = out.clone();
+        let a=a.map(|v| (v*4096.0) as i64);
+        let early=early.map(|v| (v*4096.0) as i64);
+        let mut out=self.out.to_vec();
+        let mut work=vec![0i32;HISTORY];
         work[HISTORY-16..].copy_from_slice(&self.lpc);
-        let mut residual = [0.0;HISTORY+320];
+        let mut residual=[0i32;HISTORY+320];
         for (s,e) in p.excitation.chunks_exact(n).enumerate() {
-            let taps = if s<2 { &early[..d] } else { &a[..d] };
-            self.log = update(self.log,p.gains[s]);
-            let g = gain(self.log);
-            let start = out.len();
-            let lag = p.lag[s];
-            if lag!=0 {
-                let second = s>=2 && interpolate;
-                let boundary = HISTORY+if second { 2*n } else { 0 };
-                let scale = if second { 1.0 } else { f64::from(p.scale)/16384.0 };
+            let taps=if s<2 { &early[..d] } else { &a[..d] };
+            self.log=update(self.log,p.gains[s]);
+            let g=linear_gain(self.log);
+            let start=out.len();
+            let lag=p.lag[s];
+            let rewhite=s==0 || (s==2 && interpolate);
+            // Work in units of the current gain. With unchanged LPC
+            // coefficients the residual only needs rescaling (§4.2.7.9.1).
+            if g!=self.previous_gain {
+                let factor=ratio(self.previous_gain,g);
+                let adjust=|v: &mut i32| -> R<()> {
+                    *v=narrow((i64::from(*v)*factor)>>16)?;
+                    Ok(())
+                };
+                for v in &mut work[start-d..] { adjust(v)?; }
+                if lag!=0 && !rewhite {
+                    for v in &mut residual[start-lag-2..start] { adjust(v)?; }
+                }
+                self.previous_gain=g;
+            }
+            if lag!=0 && rewhite {
+                let scale=inverse(g,(s==0).then_some(p.scale));
                 for j in start-lag-2..start {
-                    residual[j] = if j<boundary {
-                        (out[j]-predict(taps,&out[..j])).clamp(-1.0,1.0)*scale/g
-                    } else {
-                        (work[j]-predict(taps,&work[..j]))/g
-                    };
+                    let prediction: i64=taps.iter().zip(out[..j].iter().rev())
+                        .map(|(&c,&x)| c*i64::from(x)).sum();
+                    let v=i64::from(out[j])-((prediction+2047)>>12);
+                    residual[j]=narrow((v.clamp(-32768,32767)*scale)>>16)?;
                 }
             }
             for &code in e {
-                let i = out.len();
-                let mut r = f64::from(code)/8388608.0;
-                for (k,&b) in p.taps[s].iter().enumerate() {
-                    r += residual[i-lag+2-k]*(f64::from(b)/128.0);
+                let i=out.len();
+                // e_Q23 scaled to i16 units with 14 fractional bits.
+                let mut r=i64::from(code)<<6;
+                if lag!=0 {
+                    // Q15 * Q7 -> Q13. Compensate for the downward
+                    // rounding of each product, here and in the LPC sum.
+                    let mut pitch=2;
+                    for (k,&b) in p.taps[s].iter().enumerate() {
+                        pitch+=(i64::from(residual[i-lag+2-k])*i64::from(b))>>9;
+                    }
+                    r+=pitch<<1;
+                    residual[i]=narrow(r<<1)?;
                 }
-                residual[i] = r;
-                let v = r*g+predict(taps,&work);
-                if !v.is_finite() { return Err(invalid("unstable SILK synthesis")); }
+                let mut pred=(d/2) as i64;
+                for (&c,&x) in taps.iter().zip(work.iter().rev()) {
+                    pred+=(c*i64::from(x))>>16;
+                }
+                let v=narrow(r+(pred<<4))?;
                 work.push(v);
-                out.push(v.clamp(-1.0,1.0));
+                let sample=(i64::from(v)*i64::from(g)+(1<<29))>>30;
+                out.push(sample.clamp(-32768,32767) as i16);
             }
         }
         self.lpc.copy_from_slice(&work[work.len()-16..]);
         self.out.copy_from_slice(&out[out.len()-HISTORY..]);
-        Ok(out)
+        Ok(out.into_iter().map(|x| f64::from(x)/32768.0).collect())
     }
 }
 
@@ -223,6 +284,27 @@ mod tests {
         assert_eq!(update(16,-5),16);
         assert_eq!(update(1,-1),0);
         assert_eq!(predict(&[0.25,-0.5],&[2.0,8.0]),1.0);
+    }
+
+    #[test]
+    fn normalization() {
+        assert_eq!(ratio(0,linear_gain(0)),0);
+        // Inverse and gain change both use the same short reciprocal.
+        // Compare every legal gain against an exact division.
+        for log in 0..64 {
+            let g=linear_gain(log);
+            for scale in [None,Some(15565),Some(12288),Some(8192)] {
+                let expected=(1i64<<33)*i64::from(scale.unwrap_or(16384))/i64::from(g);
+                assert!((inverse(g,scale)-expected).abs()<=8);
+            }
+            for old in 0..=(log+16).min(63) {
+                let prev=linear_gain(old);
+                let expected=(i64::from(prev)<<16)/i64::from(g);
+                assert!((ratio(prev,g)-expected).abs()<=1);
+            }
+        }
+        assert!(narrow(1<<31).is_err());
+        assert!(narrow(-(1<<31)-1).is_err());
     }
 
     #[test]

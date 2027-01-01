@@ -76,6 +76,14 @@ Rust was faster here but 64% and 182% larger at the two close SNRs. At 16 kHz, f
 
 cargo test passed 673 tests. Both example targets built (no local tests). Rechecked the 14 Opus tests and clippy for the library and both examples after the resampler change, all clean. python3 .claude/skills/verify/check.py opus failed on the 8 kHz external sweep described above. All nine self-encoded signals and the other two external sweeps passed. This is partial SILK support, with a known interoperability failure.
 
+## Correction — cumulative prediction error on the NB sweep
+
+The unchanged integration check now passes in the standalone release build. Re-read §4.2.7.9 and used the reciprocal refinement in §4.2.7.5.8 to implement fixed-point gain changes and rewhitening. Keep LPC state in Q14 and residual history in Q15 relative to the gain. Truncation of individual products and gain ratios affects subsequent predictions. Added checks across every gain and every legal downward transition. All 15 isolated tests passed. No implementation source used.
+
+The first floating-point result differed from the local libopus.so.0 output even on sample one at 8 kHz. With fixed-point history all 8,155 aligned samples agree before rate conversion. The same external ffmpeg 9.1 NB sweep now measures 42.18 dB, up from 5.49 dB. MB and WB measure 32.53 and 42.11 dB. All nine encoder cases passed. Rechecked all twelve official vectors and both PCM alternatives: same 4,512 matching final ranges, PCM SNR on supported parts of 02, 03, 04, 08, 09 and 12 respectively 16.94, 18.38, 19.28, 19.62, 26.82 and 15.55 dB. The non-normative resampler still differs. Repeated both sets of 20,000 mutations: unchanged counts, maxima 28.044 and 40.190 ms, peak RSS 8,448 KiB.
+
+Retimed the stage 6 resampler with fixed-point synthesis on both sides. Same 120 s cases, three interleaved runs, byte-identical on every comparison. In order of 8, 12 and 16 kHz, median seconds before were 0.3808, 0.8033, 0.9465 and after 0.2911, 0.4806, 0.9635. Total down 18.6%, with a 1.8% slowdown on WB in this run. ffmpeg single thread 1.9355, 2.0033, 2.2067 and default 1.6144, 2.3041, 2.7284. Shared host under concurrent test load.
+
 ## Next
 
-No merge requested. The external NB sweep, fixed-point interoperability and CELT source limitations remain unresolved.
+Repeat repository checks with fixed-point synthesis. CELT remains unavailable from the prose.
