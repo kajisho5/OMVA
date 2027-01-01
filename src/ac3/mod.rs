@@ -1,5 +1,9 @@
 //! AC-3 and Enhanced AC-3 syncframes. ETSI TS 102 366 V1.4.1.
 use crate::{corrupt,unsupported,PErr,R};
+mod tables;
+mod syntax;
+mod transform;
+mod allocation;
 
 fn invalid(s: &str) -> PErr { corrupt("invalid_bitstream",&format!("AC-3: {s}")) }
 fn feature(s: &str) -> PErr { unsupported("unsupported_format",&format!("AC-3: {s}")) }
