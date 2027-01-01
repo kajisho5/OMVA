@@ -77,6 +77,13 @@ pub(super) fn samples(q: &[i32;64], weights: &[u8;64], scale: i32, depth: u8) ->
     // The rows are scaled by 32 relative to the final 9-bit signal. Add
     // mid-grey and the half-sample rounding bias to the DC term.
     let bias = 256*32 + (1 << (13-depth));
+    if q[1..].iter().all(|&v| v == 0) {
+        let (dc,b) = if depth == 12 { (32767,15) } else { (16384,14) };
+        let row = (i64::from(q[0])*i64::from(weights[0])*i64::from(scale)*dc + (1 << b)) >> (b+1);
+        let value = ((row+bias)*dc) >> (b+14-depth);
+        let step = 1i64 << (depth-8);
+        return [value.clamp(step,255*step-1) as u16;64];
+    }
     let result = columns(q,weights,scale,depth,bias);
     let step = 1i64 << (depth-8);
     let shift = if depth == 12 { 17 } else { 28-depth };

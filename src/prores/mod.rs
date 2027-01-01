@@ -71,10 +71,53 @@ pub fn decode(data: &[u8], depth: u8) -> R<Frame> {
     let layout = layout::parse(data)?;
     let f = layout.format;
     let step = if f.interlace == 0 { 1 } else { 2 };
-    let scan = if step == 1 { &scan::FRAME } else { &scan::FIELD };
     let mut planes: Vec<_> = (0..3+(f.alpha!=0) as usize)
         .map(|p| vec![0; f.stride(p)*f.height]).collect();
+    let mut rest: Vec<_> = planes.iter_mut().map(Vec::as_mut_slice).collect();
+    let group = rows_per_group(f.height,16*step);
+    let mut jobs = Vec::new();
+    for start in (0..f.height).step_by(group) {
+        let end = (start+group).min(f.height);
+        let section: Vec<_> = rest.iter_mut().enumerate().map(|(p,b)| {
+            let (current,tail) = std::mem::take(b).split_at_mut((end-start)*f.stride(p));
+            *b = tail;
+            current
+        }).collect();
+        jobs.push((start,end,section));
+    }
+    parallel(jobs, |(start,end,mut section)| {
+        reconstruct(&layout,depth,start,end,&mut section)
+    })?;
+    Ok(Frame { format: f, depth, planes })
+}
+
+fn rows_per_group(height: usize, alignment: usize) -> usize {
+    if height < 256 { return height; }
+    height.div_ceil(4).next_multiple_of(alignment)
+}
+
+fn parallel<T: Send,U: Send>(jobs: Vec<T>, work: impl Fn(T) -> R<U> + Sync) -> R<Vec<U>> {
+    if jobs.len() < 2 { return jobs.into_iter().map(work).collect(); }
+    std::thread::scope(|scope| {
+        let work = &work;
+        let mut handles = Vec::new();
+        for job in jobs {
+            let h = std::thread::Builder::new().spawn_scoped(scope, move || work(job))
+                .map_err(|e| crate::io_err("backend_failure",&format!("ProRes worker: {e}")))?;
+            handles.push(h);
+        }
+        handles.into_iter().map(|h| {
+            h.join().map_err(|_| crate::io_err("backend_failure","ProRes worker failed"))?
+        }).collect()
+    })
+}
+
+fn reconstruct(layout: &layout::Layout<'_>, depth: u8, start: usize, end: usize, planes: &mut [&mut [u16]]) -> R<()> {
+    let f = layout.format;
+    let step = if f.interlace == 0 { 1 } else { 2 };
+    let scan = if step == 1 { &scan::FRAME } else { &scan::FIELD };
     for (index,s) in layout.slices.iter().enumerate() {
+        if s.y < start || s.y >= end { continue; }
         for (p,plane) in planes[..3].iter_mut().enumerate() {
             let stride = f.stride(p);
             let half = p != 0 && f.chroma == 2;
@@ -91,7 +134,7 @@ pub fn decode(data: &[u8], depth: u8) -> R<Frame> {
                 let v = transform::samples(q,&layout.weights[p.min(1)],s.scale,depth);
                 let n = (stride-x).min(8);
                 for y in 0..(s.rows-8*by).min(8) {
-                    let pos = (s.y+(8*by+y)*step)*stride+x;
+                    let pos = (s.y-start+(8*by+y)*step)*stride+x;
                     plane[pos..pos+n].copy_from_slice(&v[8*y..8*y+n]);
                 }
             }
@@ -106,12 +149,12 @@ pub fn decode(data: &[u8], depth: u8) -> R<Frame> {
             let max = (1u32 << f.alpha)-1;
             let out = (1u32 << depth)-1;
             for y in 0..s.rows {
-                let start = (s.y+y*step)*f.width+s.x;
+                let start = (s.y-start+y*step)*f.width+s.x;
                 for x in 0..width.min(f.width-s.x) {
                     planes[3][start+x] = ((u32::from(alpha[y*width+x])*out+max/2)/max) as u16;
                 }
             }
         }
     }
-    Ok(Frame { format: f, depth, planes })
+    Ok(())
 }

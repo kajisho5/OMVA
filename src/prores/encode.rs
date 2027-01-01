@@ -150,17 +150,29 @@ impl Encoder {
             out.push(3 << 4);
             let mut table = out.len();
             out.resize(table+count*2,0);
-            for y in (0..height).step_by(16) {
-                let mut x = 0;
-                for &mbs in &widths {
-                    let offset = out.len();
-                    let region = Region { x, y: y*step+parity, rows: (height-y).min(16), mbs, step };
-                    self.slice(planes,&region,&mut out)?;
-                    let size = u16::try_from(out.len()-offset).map_err(|_| invalid("encoded slice exceeds 65535 bytes"))?;
-                    out[table..table+2].copy_from_slice(&size.to_be_bytes());
-                    table += 2;
-                    x += 16*mbs;
+            let group = super::rows_per_group(height,16);
+            let starts = (0..height).step_by(group).collect();
+            let parts = super::parallel(starts, |first| {
+                let mut bytes = Vec::new();
+                let mut sizes = Vec::new();
+                for y in (first..(first+group).min(height)).step_by(16) {
+                    let mut x = 0;
+                    for &mbs in &widths {
+                        let offset = bytes.len();
+                        let region = Region { x, y: y*step+parity, rows: (height-y).min(16), mbs, step };
+                        self.slice(planes,&region,&mut bytes)?;
+                        let size = u16::try_from(bytes.len()-offset)
+                            .map_err(|_| invalid("encoded slice exceeds 65535 bytes"))?;
+                        sizes.extend_from_slice(&size.to_be_bytes());
+                        x += 16*mbs;
+                    }
                 }
+                Ok((sizes,bytes))
+            })?;
+            for (sizes,bytes) in parts {
+                out[table..table+sizes.len()].copy_from_slice(&sizes);
+                table += sizes.len();
+                out.extend(bytes);
             }
             let len = (out.len()-start) as u32;
             out[start+1..start+5].copy_from_slice(&len.to_be_bytes());
@@ -191,6 +203,10 @@ impl Encoder {
                     let sample = src[row*stride+(x+i%8).min(stride-1)];
                     f64::from(sample)*512.0/f64::from(1 << self.depth)-256.0
                 });
+                if pixels[1..].iter().all(|&v| v == pixels[0]) {
+                    q[0] = (pixels[0]*16.0/f64::from(self.scale)).round() as i32;
+                    continue;
+                }
                 let coeff = transform::forward(&pixels);
                 *q = coeff.map(|v| (v*2.0/f64::from(self.scale)).round() as i32);
             }
@@ -309,6 +325,28 @@ mod tests {
             let mut bad = data.clone();
             bad[i] = v;
             assert!(decode(&bad,10).is_err(), "byte {i}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod parallel_tests {
+    use super::*;
+    use crate::prores::decode;
+
+    #[test]
+    fn field_boundaries_and_flat_samples() {
+        for order in 0..3 {
+            let f = Format { width: 17,height: 533,chroma: 2,alpha: 0,interlace: order };
+            let enc = Encoder::new(f,10,4).unwrap();
+            let c = vec![512;9*f.height];
+            let y: Vec<_> = (0..f.width*f.height).map(|i| (i/f.width+128) as u16).collect();
+            let coded = enc.encode(&[&y,&c,&c]).unwrap();
+            let out = decode(&coded,10).unwrap();
+            assert_eq!(out.planes[1],c);
+            for (a,b) in y.iter().zip(out.planes[0].iter()) {
+                assert!(a.abs_diff(*b) <= 2);
+            }
         }
     }
 }
