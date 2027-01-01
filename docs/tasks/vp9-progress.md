@@ -16,6 +16,12 @@ Branch `codex/vp9-decoder` from main at 1ef8eef. The specification, input stream
 - A scratch driver consumed compressed headers through Boolean exit on all 746 inputs, with the same three schedule observations as stage 1. No tile counts yet. All 19 long inputs passed the header checks. No new errors.
 - `cargo test --lib vp9::` passed 11 and `cargo clippy` was clean. Five more scratch mutations were detected.
 
+## Stage 3 — intra blocks and coefficients
+
+- Added tile recursion, ten intra predictions, dequantization, all inverse transforms and coefficient decoding (§§6.4, 8.5–7, 9.3). The fixed key partition table reproduces generated key frames. The conditions for the two tables appear reversed in §9.3.2. Filtered and inter pictures return unsupported at this stage. Added an IVF example with raw output or per-picture MD5.
+- `cargo test --lib vp9::` passed 14, including each transform frequency against trigonometric definitions and directional predictions on ramps. `cargo test --example vp9_decode` passed the digest test. Clean `cargo clippy`. `python3 tests/vp9/run_tests.py` matched all 13 generated lossless pictures including odd dimensions and four profiles.
+- ffmpeg 9.1 gave the same bytes with or without -skip_loop_filter all. In scratch IVF copies with the six filter level bits set to zero, 12 more lossy key pictures matched the pre-filter reconstruction. Original filtered pictures still differ (first luma row, byte 30 for 210×158 profile 0). Five more planted faults caught.
+
 ## Next
 
-Stage 3. Decode intra blocks, transforms, coefficients and lossless pictures.
+Stage 4. Inter modes, reference frames, motion compensation and redisplay.

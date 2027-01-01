@@ -3,6 +3,7 @@
 pub(super) const COEF: usize = 0; // 4 × 2 × 2 × 6 × 6 × 3
 pub(super) const PARTITION: usize = 1728; // 16 × 3
 pub(super) const Y_MODE: usize = 1776; // 4 × 9
+#[cfg(test)]
 pub(super) const UV_MODE: usize = 1812; // 10 × 9
 pub(super) const SKIP: usize = 1902; // 3
 pub(super) const IS_INTER: usize = 1905; // 4

@@ -58,6 +58,7 @@ pub(super) static CAT_PROBS: [[u8;14];7] = [
     [254, 254, 254, 252, 249, 243, 230, 196, 177, 153, 140, 133, 130, 129],
 ];
 
+#[cfg(test)]
 pub(super) static MV_REF_BLOCKS: [[[i32;2];8];13] = [
     [[-1, 0], [0, -1], [-1, -1], [-2, 0], [0, -2], [-2, -1], [-1, -2], [-2, -2]],
     [[-1, 0], [0, -1], [-1, -1], [-2, 0], [0, -2], [-2, -1], [-1, -2], [-2, -2]],
@@ -74,14 +75,18 @@ pub(super) static MV_REF_BLOCKS: [[[i32;2];8];13] = [
     [[-1, 3], [3, -1], [-1, 4], [4, -1], [-1, -1], [-1, 0], [0, -1], [-1, 6]],
 ];
 
+#[cfg(test)]
 pub(super) static MODE_2_COUNTER: [usize;14] = [9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 0, 0, 3, 1];
 
+#[cfg(test)]
 pub(super) static COUNTER_TO_CONTEXT: [usize;19] = [
     2, 3, 4, 1, 3, 9, 0, 9, 9, 5, 5, 9, 5, 9, 9, 9, 9, 9, 6,
 ];
 
+#[cfg(test)]
 pub(super) static IDX_N_COLUMN_TO_SUBBLOCK: [[usize;2];4] = [[1, 2], [1, 3], [3, 2], [3, 3]];
 
+#[cfg(test)]
 pub(super) static SUBPEL_FILTERS: [[[i32;8];16];4] = [
     [
         [0, 0, 0, 128, 0, 0, 0, 0],
@@ -286,16 +291,21 @@ pub(super) static TX_SIZE_16_TREE: [i8;4] = [0, 2, -1, -2];
 
 pub(super) static TX_SIZE_8_TREE: [i8;2] = [0, -1];
 
+#[cfg(test)]
 pub(super) static INTER_MODE_TREE: [i8;6] = [-2, 2, 0, 4, -1, -3];
 
+#[cfg(test)]
 pub(super) static INTERP_FILTER_TREE: [i8;4] = [0, 2, -1, -2];
 
+#[cfg(test)]
 pub(super) static MV_JOINT_TREE: [i8;6] = [0, 2, -1, 4, -2, -3];
 
+#[cfg(test)]
 pub(super) static MV_CLASS_TREE: [i8;20] = [
     0, 2, -1, 4, 6, 8, -2, -3, 10, 12, -4, -5, -6, 14, 16, 18, -7, -8, -9, -10,
 ];
 
+#[cfg(test)]
 pub(super) static MV_FR_TREE: [i8;6] = [0, 2, -1, 4, -2, -3];
 
 pub(super) static TOKEN_TREE: [i8;20] = [
@@ -444,10 +454,12 @@ pub(super) static MI_WIDTH_LOG2_LOOKUP: [usize;13] = [0, 0, 0, 0, 0, 1, 1, 1, 2,
 
 pub(super) static NUM_8X8_BLOCKS_WIDE_LOOKUP: [usize;13] = [1, 1, 1, 1, 1, 2, 2, 2, 4, 4, 4, 8, 8];
 
+#[cfg(test)]
 pub(super) static MI_HEIGHT_LOG2_LOOKUP: [usize;13] = [0, 0, 0, 0, 1, 0, 1, 2, 1, 2, 3, 2, 3];
 
 pub(super) static NUM_8X8_BLOCKS_HIGH_LOOKUP: [usize;13] = [1, 1, 1, 1, 2, 1, 2, 4, 2, 4, 8, 4, 8];
 
+#[cfg(test)]
 pub(super) static SIZE_GROUP_LOOKUP: [usize;13] = [0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3, 3];
 
 pub(super) static TX_MODE_TO_BIGGEST_TX_SIZE: [usize;5] = [0, 1, 2, 3, 3];

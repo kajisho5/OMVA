@@ -4,12 +4,13 @@
 use crate::{bits::BitReader as Bits, corrupt, unsupported, PErr, R};
 
 mod header;
-#[cfg(test)]
 mod defaults;
-#[cfg(test)]
 mod tables;
-#[cfg(test)]
 mod symbol;
+mod transform;
+mod intra;
+mod coef;
+mod tile;
 use header::{Header, State};
 
 fn invalid(why: &str) -> PErr { corrupt("invalid_bitstream",why) }
@@ -60,6 +61,7 @@ pub struct Frame {
 #[derive(Default)]
 pub struct Decoder {
     state: State,
+    contexts: symbol::Contexts,
     index: u32,
 }
 
@@ -94,7 +96,18 @@ impl Decoder {
 
     /// Decode one chunk, including any hidden frames on which its output depends.
     pub fn decode(&mut self, data: &[u8]) -> R<Vec<Frame>> {
-        self.chunk(data,|_,_,_,_| Err(unsupported("unsupported_codec","VP9 tile reconstruction is not implemented")))
+        let mut contexts = self.contexts.clone();
+        let output = self.chunk(data,|index,h,c,tiles| {
+            if !h.intra || h.existing.is_some() {
+                return Err(unsupported("unsupported_codec","VP9 inter prediction and redisplay are not implemented"));
+            }
+            let mut m = contexts.load(h,c)?;
+            let frame = tile::decode(index,h,&mut m,tiles)?;
+            contexts.update(h,m);
+            Ok(frame)
+        })?;
+        self.contexts = contexts;
+        Ok(output)
     }
 }
 
