@@ -240,7 +240,8 @@ impl Output {
         for channel in block {
             let peak = channel.iter().map(|sample| sample.unsigned_abs()).max().unwrap_or(0);
             self.peak = self.peak.max(peak as f64 * scale);
-            self.squares += channel.iter().map(|&sample| (sample as f64 * scale).powi(2)).sum::<f64>();
+            let values = channel.iter().map(|&sample| sample as f64 * scale);
+            self.squares += values.map(|value| value * value).sum::<f64>();
         }
         match form.width() {
             1 => self.compare_exact::<1>(block),
