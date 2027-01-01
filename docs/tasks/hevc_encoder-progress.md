@@ -25,6 +25,21 @@
 - A trial computing differences in rows saved only 2.2% in a pinned comparison and was removed. Kept scoped parallel encoding of up to four independently prepared pictures, reading the preceding lossless raw frame. The batch is validated before workers start. The CLI reduces the batch size for large inputs. Parallel and sequential output were compared byte for byte.
 - Initial five-run medians in seconds for 4-frame 4:2:0 testsrc2, in order 1080p8, 1080p10, 2160p8, 2160p10. Serial 0.2254 / 0.2655 / 0.7751 / 0.9870. Parallel 0.1284 / 0.1424 / 0.5428 / 0.4959. Sum 2.2530 to 1.3095 s, down 41.9%. Other tests shared the machine.
 
+## Final checks and matched-quality comparison
+
+cargo test passed (602 tests), cargo test --example hevc_encode completed (no separate example unit cases), cargo clippy and cargo clippy --example hevc_encode were clean. python3 .claude/skills/verify/check.py hevc_encoder passed in 19.1 s for the component.
+
+Each row uses the same four 4:2:0 testsrc2 frames at 24 fps. Times are wall seconds including file I/O, median of three interleaved runs on a shared four-core machine. ffmpeg 9.1 used libx265 with lossless=1, default settings or -threads 1 with pools=none, frame-threads=1 and wpp=0. The first output of each variant matched the raw samples via ffmpeg. Both Rust variants also matched via OMVA and produced byte-identical streams.
+
+|Size/depth|Before s|After s|ffmpeg single s|ffmpeg default s|Rust bytes|ffmpeg single bytes|ffmpeg default bytes|
+|---|---:|---:|---:|---:|---:|---:|---:|
+|1080p 8|0.2523|0.2387|1.3013|1.9348|535861|460475|463613|
+|1080p 10|0.2945|0.2233|1.9026|2.9518|746440|623168|635455|
+|2160p 8|0.8993|0.4994|5.3562|4.6313|1964698|1705943|1714037|
+|2160p 10|1.1027|0.7546|6.7972|5.6118|2742530|2360927|2373451|
+
+Sum of medians fell from 2.5488 s to 1.7160 s (32.7%). Faster here, but 14.6–17.5% more bytes than default x265. Short synthetic clips favor limited search. No speed or size claim for other footage.
+
 ## Next
 
-Finish the repository checks and interleaved comparison with x265.
+No merge. Remaining limits include independent 14–16 bit verification, lossy rate control, motion search and B pictures.
