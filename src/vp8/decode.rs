@@ -1,5 +1,6 @@
 //! Picture reconstruction in coded order. Only shown pictures are returned.
-use super::{Plane,feature,header::Config,R};
+use std::sync::Arc;
+use super::{invalid,motion::Motion,Plane,feature,header::Config,R};
 
 pub struct Frame {
     pub source_index: u32,
@@ -16,6 +17,8 @@ pub struct Frame {
 pub struct Decoder {
     cfg: Config,
     index: u32,
+    refs: [Option<Arc<[Plane;3]>>;3],
+    segments: Vec<u8>,
 }
 
 impl Decoder {
@@ -24,7 +27,6 @@ impl Decoder {
     pub fn decode(&mut self, data: &[u8]) -> R<Option<Frame>> {
         let mut cfg=self.cfg.clone();
         let mut h=cfg.parse(data)?;
-        if !h.key { return Err(feature("inter prediction")); }
         let (width,height)=(cfg.width,cfg.height);
         let cols=width.div_ceil(16);
         let rows=height.div_ceil(16);
@@ -33,29 +35,61 @@ impl Decoder {
             let n=if c==0 {16} else {8};
             Plane::new(cols*n,rows*n)
         });
+        let mut segments=if h.key {vec![0;cols*rows]} else {self.segments.clone()};
+        let mut motion=vec![Motion::default();cols];
         let mut modes=vec![[0;4];cols];
         let mut coeff=vec![[0;9];cols];
         let mut filters=Vec::with_capacity(cols*rows);
         for y in 0..rows {
+            let mut side=Motion::default();
+            let mut corner=Motion::default();
             let mut left=[0;4];
             let mut ctx=[0;9];
             for x in 0..cols {
-                let segment=if let Some(map)=h.map {
+                let slot=&mut segments[y*cols+x];
+                if let Some(map)=h.map {
                     let i=usize::from(h.modes.read(map[0])?);
-                    2*i+usize::from(h.modes.read(map[1+i])?)
-                } else {0};
+                    *slot=2*i as u8+u8::from(h.modes.read(map[1+i])?);
+                }
+                let segment=usize::from(*slot);
                 let skip=if let Some(p)=h.skip {h.modes.read(p)?} else {false};
-                let m=h.intra(&mut left,&mut modes[x])?;
-                let split=m.y==4;
-                let (residual,nz)=h.residual(&cfg,segment,y,split,skip,(&mut ctx,&mut coeff[x]))?;
-                m.reconstruct(&mut image,x,y,&residual);
-                filters.push(h.filter(&cfg,segment,0,split.then_some(0),split || nz));
+                let current=if !h.key && h.modes.read(h.reference[0])? {
+                    let m=h.inter([&motion[x],&side,&corner],[y,x],[rows,cols])?;
+                    let split=m.mode==4;
+                    let (r,nz)=h.residual(&cfg,segment,y,split,skip,(&mut ctx,&mut coeff[x]))?;
+                    let src=self.refs[m.reference-1].as_ref().ok_or_else(|| invalid("missing VP8 reference"))?;
+                    m.reconstruct(&mut image,src,x,y,h.version,&r);
+                    let adjust=match m.mode {0=>1,4=>3,_=>2};
+                    filters.push(h.filter(&cfg,segment,m.reference,Some(adjust),split || nz));
+                    m
+                } else {
+                    let m=h.intra(&mut left,&mut modes[x])?;
+                    let split=m.y==4;
+                    let (r,nz)=h.residual(&cfg,segment,y,split,skip,(&mut ctx,&mut coeff[x]))?;
+                    m.reconstruct(&mut image,x,y,&r);
+                    filters.push(h.filter(&cfg,segment,0,split.then_some(0),split || nz));
+                    Motion::default()
+                };
+                corner=motion[x];
+                side=current;
+                motion[x]=current;
             }
         }
         for (i,f) in filters.iter().enumerate() { f.apply(&mut image,i%cols,i/cols); }
         let source_index=self.index;
         self.index=self.index.checked_add(1).ok_or_else(|| feature("too many pictures"))?;
+        let image=Arc::new(image);
+        self.segments=segments;
         self.cfg=cfg;
+        for i in [1,0] {
+            if h.copy[i]!=0 {
+                let src=if h.copy[i]==1 {0} else {2-i};
+                self.refs[i+1]=self.refs[src].clone();
+            }
+        }
+        for (slot,refresh) in self.refs.iter_mut().zip(h.refresh) {
+            if refresh { *slot=Some(image.clone()); }
+        }
         if !h.show { return Ok(None); }
         let planes=std::array::from_fn(|c| {
             let scale=if c==0 {1} else {2};

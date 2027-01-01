@@ -12,6 +12,12 @@ Mode contexts, directional prediction, token decoding with per-plane contexts, i
 
 §14.1 describes scaling and clamping without giving every number outside the excluded reference attachment. Tested the numerical choices (2× Y2 DC, floor of 1.55× Y2 AC with minimum 8, chroma DC ceiling 132) using temporary §7.2 interval-coded probes. All 128 indices × three coefficient positions × ten magnitudes, 3,840 synthetic 16×16 pictures. Calculated sample values matched ffmpeg 9.1 and both decoders produced identical complete raw output. No external implementation source used.
 
+## Stage 3 — prediction and conformance
+
+Implemented §§16–18, including the adjacent vector census, splits, sign biases, reference replacement, chroma averaging and two-pass filtering. Decode hidden frames into the reference pool. Commit the header state and buffers only on success. Keep coded pixels beyond the display rectangle. Limit padded picture area to 65,536 macroblocks.
+
+The initial run matched 12 complete files. The three-bit small vector tree must follow the §17.1 probability indices in depth-first order. The §16.4 split contexts for a zero left neighbor and a zero above neighbor were reversed. Added tests covering all eight magnitudes and all five contexts. Eleven unit tests passed. All 62 official streams now match all 1,932 displayed MD5s, including the four cases handled as described in stage 1. Six generated 10-frame flat and moving clips at versions 0 and 1 also matched ffmpeg 9.1.
+
 ## Next
 
-Decode motion and reference buffers and compare every displayed picture.
+Exercise more generated streams, hostile input and test sensitivity.

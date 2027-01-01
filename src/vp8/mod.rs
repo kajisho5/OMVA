@@ -128,3 +128,4 @@ impl Plane {
 mod filter;
 mod decode;
 pub use decode::{Decoder,Frame};
+mod motion;
