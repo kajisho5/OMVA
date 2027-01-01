@@ -80,6 +80,10 @@ Used four generated 12-frame testsrc2 sequences at 24 fps, 4:2:0, CRF 27, libvpx
 - `cargo test` passed 653 tests, `cargo test --example vp9_decode` passed one, `cargo clippy` had no warnings and `python3 .claude/skills/verify/check.py vp9` passed in 39.8 seconds.
 - Repeated the 20,000 damaged inputs. 377 returned pictures and 19,623 returned errors, with zero panics or timeouts. Longest 1.101 s with concurrent comparisons, peak RSS 8,448 KiB.
 
+## Full-length verification
+
+All 19 WebM project streams without published picture checksums completed. Compared every displayed frame from the optimized Rust decoder against native VP9 decoding by ffmpeg 9.1, using per-picture MD5s of the raw planar samples. All 390,518 of 390,518 frames matched at their display positions with identical counts. The PR lists these separately from the 727 published lists. This completes the comparison of 746 distinct inputs, without resolving the 191 published-list discrepancies described in stage 7.
+
 ## Next
 
-Finish all 19 long comparisons against ffmpeg 9.1. Preserve the outstanding differences in the report.
+No merge. The remaining discrepancies and reasons are in stage 7. Keep coefficient precision and superframe checks enabled.
