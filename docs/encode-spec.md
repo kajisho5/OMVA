@@ -3,9 +3,9 @@
 | Item | Content |
 |---|---|
 | Document name | OMVA Encode Backend Contract Specification |
-| Version | 0.8-draft (2027-01-01) |
+| Version | 0.9-draft (2027-01-01) |
 | Status | **Draft, unpublished**. The contract for encoders: H.264 (§2 to §10) and AAC-LC (§11) |
-| Reference implementation | `src/h264_encode.rs` with `src/h264_encode_order.rs`, `src/h264_encode_motion.rs`, `src/h264_encode_path.rs` and `src/h264_cabac_write.rs`: H.264 Main profile, and `src/aac_encode.rs`: AAC-LC. Pure Rust, without external crates |
+| Reference implementation | `src/h264_encode.rs` with `src/h264_encode_order.rs`, `src/h264_encode_motion.rs`, `src/h264_encode_path.rs`, `src/h264_encode_large.rs`, `src/h264_cabac_choose.rs` and `src/h264_cabac_write.rs`: H.264 High profile, and `src/aac_encode.rs`: AAC-LC. Pure Rust, without external crates |
 | Primary standard references | ITU-T H.264 / ISO/IEC 14496-10 (the syntax and the decoding process that a stream has to follow), ISO/IEC 14496-15 (the length in front of a NAL unit), ISO/IEC 14496-3 (AAC) |
 | Referenced specifications | Video decode backend specification 0.10 (configuration record, access unit, the decoding process), audio decode specification (§5, what the decoder of AAC-LC reads), contracts and proofs 0.10 |
 
@@ -63,12 +63,12 @@ The configuration record with the parameter sets can be had before the first pic
 
 ## 4. The stream
 
-- Main profile (77) with constraint_set1_flag, progressive, one slice per picture, CABAC
+- High profile (100) without constraint flags, 4:2:0 with 8 bits, no scaling matrices, the same quantiser for luma and chroma, progressive, one slice per picture, CABAC
 - The level is the first one of Table A-1 whose limits for macroblocks per second, macroblocks per picture, width, height and reference pictures are kept. The limit for the bit rate is **not** looked at, because the rate is not known in advance. Vertical motion keeps to what the level allows
 - Pictures are not decoded in the order in which they are shown (§4.1). The stream states how many pictures a decoder has to put in order (`max_num_reorder_frames`) and how many it keeps (`max_dec_frame_buffering`). A file needs composition offsets
 - A picture refers to nothing before its key frame, and all pictures in front of a key frame are decoded before it
 - The stream must be the same on every system. All decisions are made with integers, and of equal costs the first one wins
-- Currently used: Intra_4x4, Intra_16x16, I_PCM, P_Skip and B_Skip, P and B macroblocks of 16x16, 16x8, 8x16 and 8x8, spatial direct prediction, motion by quarters of a sample, up to three reference pictures, the deblocking filter. Not used: weighted prediction, the 8x8 transform, a QP that varies within a picture
+- Currently used: Intra_4x4, Intra_8x8, Intra_16x16, I_PCM, P_Skip and B_Skip, P and B macroblocks of 16x16, 16x8, 8x16 and 8x8, spatial direct prediction, motion by quarters of a sample, up to three reference pictures, the 8x8 transform, the deblocking filter. Not used: weighted prediction, a QP that varies within a picture
 
 ### 4.1 The order of the pictures
 
@@ -102,11 +102,13 @@ A level that does not fit 16 bits after scaling, or a macroblock of more than 32
 ## 7. How decisions are made (informative)
 
 - A choice costs its remaining difference, as the sum of magnitudes after a Hadamard transform of each 4x4 block, plus the bits it needs times a price. The price follows the step: √(0.85 · 2^((QP − 12) / 3)). The relation is widely published; the papers themselves could not be opened from here (§9)
-- A macroblock is skipped if nothing of the residual would be left with the motion that a skipped macroblock has
+- A macroblock is skipped if nothing of the residual would be left with the motion that a skipped macroblock has. After an inter macroblock is written, its bits are known. If the squared error of a skipped one is not greater than its own plus the price of these bits, it is taken back and skipped after all. Here a bit costs 0.85 · 2^((QP − 12) / 3) of squared error
 - In a B picture each part of a macroblock takes the motion from the front, from behind, the mean of both, or the one that the decoder derives (direct prediction), whichever costs least
 - Motion: from the predicted vector, no motion, the neighbours, the same place in the reference picture, and the path through the small copies (below), a hexagon moves to its best corner until none is better. Where much is left then, all places up to 12 samples to the side and 2 up and down are compared, because in a fine pattern that repeats itself, such as cloth, a place can be better than all around it and still be wrong. The further pictures of a list are searched like this only if it helped in the first one. Then a square, half samples, and quarter samples. The best shape in whole samples is refined next to the undivided macroblock
 - Small copies: each picture is also kept at a quarter of its width and height. For each part of 32x32 samples they show how it came here from the picture in front, up to 28 samples in each direction. These steps, one after the other, lead to a reference picture up to 48 pictures away, where a last look corrects the sum. So something fast is found although no neighbour knows its motion
-- Quantisation cuts off at a third of a step for intra and at a sixth for inter macroblocks
+- The levels of a block are those with the lowest cost, and not the nearest ones. For each coefficient the nearest level, the one below it, and 0 are possible. From the last coefficient to the first, the cheapest way to go on is kept for each state in which CABAC can be (8 of them). The bits of a symbol come from a table with the context variables as they are before the block. A bit costs 0.136 squared steps in the luma of inter macroblocks, 0.078 in the luma of intra macroblocks, and 0.102 in chroma. The first value follows from the price above. The others are lower, because with it SSIM and the colours became worse in the movies used for the choice
+- The coefficients that stand for the mean of a block in Intra_16x16 and in chroma are rounded instead: they are cut off at a third of a step for intra and at a sixth for inter macroblocks
+- Transform: an inter macroblock gets the 4x4 transform first. If that leaves no level, it stays. Otherwise the 8x8 transform is tried too, and the cheaper of the two is taken, by squared error and bits. An intra macroblock takes Intra_8x8 if its modes cost less than those of Intra_4x4. In P and B pictures this is only tried if Intra_4x4 costs less than everything else
 - The steps of the QP and the length of the groups (§4.1) were chosen by the size at the same quality of ten movies, six of them made by formulas. Six more movies that were not used for it confirm the choice: files 18 to 28 % smaller than those of version 0.6, by three measures of quality. That pictures lower in the hierarchy should be coarser is widely published ([Schwarz, Marpe and Wiegand, 2006](https://publica.fraunhofer.de/handle/publica/353156)). Only the abstract could be read from here, so the steps do not come from there
 - None of this can make a stream wrong. Whatever is chosen, the pictures are rebuilt from what is written, with the decoder's own functions, and the digest is taken from them. A bad choice costs bits, not correctness
 
@@ -116,13 +118,14 @@ With ffmpeg 9.1 (libx264, 832x480, 24 pictures per second, 72 pictures, QP 22 to
 
 | Beside | Movie 1 | Movie 2 |
 |---|---|---|
-| `-preset ultrafast` | 72 % fewer bits | 44 % fewer bits |
-| `-preset medium -bf 0 -refs 1` | 25 % fewer bits | 9 % fewer bits |
-| `-preset medium` | 18 % fewer bits | 16 % fewer bits |
+| `-preset ultrafast` | 76 % fewer bits | 49 % fewer bits |
+| `-preset medium -bf 0 -refs 1` | 33 % fewer bits | 17 % fewer bits |
+| `-preset medium` | 27 % fewer bits | 24 % fewer bits |
 
-- The four settings of `-qp` leave out what libx264 gains by dividing the bits within a picture. With libx264 as ffmpeg uses it by default, on six movies that are harder, the files are 0.8 to 1.3 times as large at the same quality (comparison-with-ffmpeg.md §4). CI measures this for every change. Version 0.6, without B pictures and with one reference picture, needed 1.2 to 2.9 times
-- **Behind: size** for slides with text and for things that pass each other (1.1 to 1.3 times by each of the three measures). One real movie that is not in the repository, in which a finely patterned belt moves fast, took 1.6 to 2.1 times until version 0.7. The search for motion stopped too early in the pattern (§7). Now it takes 1.05, 1.55 and 1.09 times by PSNR, SSIM and VMAF
-- **Speed.** On four processor cores (Intel Xeon) 240 to 1080 pictures per second for the same two movies with QP 22 to 37, where libx264 reaches 190 to 480 with `medium` and CRF 18 to 33. With fine quality and many details this encoder is behind: 1920x1080 made into 1280x720 takes 1.9 times the time of ffmpeg
+- The four settings of `-qp` leave out what libx264 gains by dividing the bits within a picture. With libx264 as ffmpeg uses it by default, on six movies that are harder, the files are 0.6 to 1.2 times as large at the same quality (comparison-with-ffmpeg.md §4). CI measures this for every change. Version 0.6, without B pictures and with one reference picture, needed 1.2 to 2.9 times
+- The 8x8 transform, the choice of the levels and the later decision to skip make files about 10 % smaller by PSNR and by SSIM and 17 % by VMAF than version 0.8, as the mean of movies that were not used for any choice. Encoding takes about 15 to 20 % longer
+- **Behind: size** for slides with text (1.2 times by each of the three measures), and by one or two measures for things that pass each other and a zoom into fine detail (up to 1.1 times). One real movie that is not in the repository, in which a finely patterned belt moves fast, took 1.6 to 2.1 times until version 0.7. The search for motion stopped too early in the pattern (§7). Now it takes 0.80, 1.20 and 0.82 times by PSNR, SSIM and VMAF
+- **Speed.** On four processor cores (Intel Xeon) 180 to 880 pictures per second for the same two movies with QP 22 to 37, where libx264 reaches 250 to 470 with `medium` and the same QP. With fine quality and many details this encoder is behind: 1920x1080 made into 1280x720 takes 2.2 times the time of ffmpeg
 
 ## 9. What is not shown
 
@@ -254,3 +257,4 @@ An encoder of sound conforms if
 | 0.6-draft | 2026-12-26 | §8: size at the same quality beside ffmpeg's defaults |
 | 0.7-draft | 2027-01-01 | B pictures in groups of up to 16 and up to three reference pictures (§4.1). The response comes in decoding order (§3). Measured again (§8) |
 | 0.8-draft | 2027-01-01 | The search for motion finds what moves fast and what has a fine pattern (§7). Measured again (§8) |
+| 0.9-draft | 2027-01-01 | High profile with the 8x8 transform and Intra_8x8 (§4). Levels are chosen by their cost, and macroblocks are skipped if their bits are not worth it (§7). Measured again (§8) |

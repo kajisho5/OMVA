@@ -5,8 +5,9 @@
 //! it. So what later pictures are predicted from is what every decoder gets.
 //! What belongs to the encoder alone is here: the parameter sets, the choice of
 //! modes and motion, the forward transform and the quantisation. The syntax of
-//! the macroblocks is in h264_cabac_write.rs, the order of the pictures in
-//! h264_encode_order.rs, and the search for motion in h264_encode_motion.rs.
+//! the macroblocks is in h264_cabac_write.rs, the choice of the levels in
+//! h264_cabac_choose.rs, the order of the pictures in h264_encode_order.rs, the search for
+//! motion in h264_encode_motion.rs, and the transform of 8x8 in h264_encode_large.rs.
 //!
 //! All decisions are made with integers, and of equal costs the first one wins,
 //! so that every system writes the same bytes.
@@ -14,6 +15,7 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
+use super::cabac::choose::choose;
 use super::cabac::write::{self, Levels, Writer};
 use super::dpb::{self, Pool, Publisher, RefPic, RefSlot, RefState};
 use super::inter::{self, InterMb, Predictor};
@@ -24,6 +26,8 @@ use crate::digest::Digest;
 use crate::parallel::{self, Helpers};
 use crate::{unsupported, PErr, R};
 
+#[path = "h264_encode_large.rs"]
+mod large;
 #[path = "h264_encode_motion.rs"]
 mod motion;
 #[path = "h264_encode_order.rs"]
@@ -233,10 +237,15 @@ impl Settings {
     pub fn config(&self) -> Config {
         let Request { width, height, rate, color, sample_aspect, .. } = &self.request;
         let mut sps = Bits::default();
-        sps.put(77, 8); // Main profile
-        sps.put(0b0100_0000, 8); // constraint_set1_flag
+        sps.put(100, 8); // High profile
+        sps.put(0, 8); // no constraint_set flag
         sps.put(self.level.level_idc as u32, 8);
         sps.ue(0); // seq_parameter_set_id
+        sps.ue(1); // chroma_format_idc: 4:2:0
+        sps.ue(0); // bit_depth_luma_minus8
+        sps.ue(0); // bit_depth_chroma_minus8
+        sps.flag(false); // qpprime_y_zero_transform_bypass_flag
+        sps.flag(false); // seq_scaling_matrix_present_flag
         sps.ue(0); // log2_max_frame_num_minus4
         sps.ue(0); // pic_order_cnt_type
         sps.ue(4); // log2_max_pic_order_cnt_lsb_minus4
@@ -312,6 +321,9 @@ impl Settings {
         pps.flag(false); // deblocking_filter_control_present_flag
         pps.flag(false); // constrained_intra_pred_flag
         pps.flag(false); // redundant_pic_cnt_present_flag
+        pps.flag(true); // transform_8x8_mode_flag
+        pps.flag(false); // pic_scaling_matrix_present_flag
+        pps.se(0); // second_chroma_qp_index_offset
         Config {
             sps: vec![nal_unit(0x67, &sps.finish())],
             pps: vec![nal_unit(0x68, &pps.finish())],
@@ -405,6 +417,12 @@ fn read<const W: usize>(plane: &[u8], at: usize, stride: usize) -> mc::Block<W> 
     block
 }
 
+fn write_block<const W: usize>(plane: &mut [u8], at: usize, stride: usize, block: &mc::Block<W>) {
+    for (y, row) in block.iter().enumerate() {
+        plane[at + y * stride..][..W].copy_from_slice(row);
+    }
+}
+
 // ---- Transform and quantisation ----
 
 /// The factors of the quantisation, by QP % 6 and by the class of the position
@@ -431,12 +449,12 @@ const FACTORS: [[i64; 3]; 6] = {
 /// The class of a position in a block, by its row and column.
 const CLASS: [[usize; 4]; 4] = [[0, 2, 0, 2], [2, 1, 2, 1], [0, 2, 0, 2], [2, 1, 2, 1]];
 
-/// The greatest magnitude of a coefficient whose level is 0: for intra and for inter
-/// macroblocks, by QP and by the class.
-const LIMITS: [[[u16; 3]; 52]; 2] = {
-    let mut limits = [[[0; 3]; 52]; 2];
+/// The greatest magnitude of a coefficient whose level is 0, by the rounding, by QP and by
+/// the class.
+const LIMITS: [[[u16; 3]; 52]; 3] = {
+    let mut limits = [[[0; 3]; 52]; 3];
     let mut i = 0;
-    while i < 2 * 52 * 3 {
+    while i < 3 * 52 * 3 {
         let (kind, qp, class) = (i / (52 * 3), i / 3 % 52, i % 3);
         let one = 1 << shift(qp as i32);
         limits[kind][qp][class] = ((one - one / PARTS[kind] - 1) / FACTORS[qp % 6][class]) as u16;
@@ -445,9 +463,35 @@ const LIMITS: [[[u16; 3]; 52]; 2] = {
     limits
 };
 
-/// What is added before the fraction is cut off: a third for intra, a sixth for inter
-/// macroblocks. Fewer bits for small levels are worth the error.
-const PARTS: [i64; 2] = [3, 6];
+/// What is added before the fraction is cut off: half of a step, or less, where fewer bits
+/// for small levels are worth the error.
+#[derive(Clone, Copy)]
+enum Rounding {
+    /// A third, for what belongs to intra macroblocks.
+    Intra,
+    /// A sixth, for inter macroblocks.
+    Inter,
+    /// Half. Then `choose` says which levels are worth their bits.
+    Nearest,
+}
+
+const PARTS: [i64; 3] = [3, 6, 2];
+
+impl Rounding {
+    fn of(is_inter: bool) -> Rounding {
+        if is_inter { Rounding::Inter } else { Rounding::Intra }
+    }
+}
+
+/// What 1 / 256 of a bit may cost, in 1 / 65536 of a squared step. The usual price is
+/// 0.85 · 2^((QP - 12) / 3) for a bit, and a step is 0.625 · 2^(QP / 6), so that it is
+/// 0.136 squared steps for every QP, which is 35 here. What intra macroblocks and chroma
+/// lose is taken over by the pictures that are predicted from them, so there bits cost less.
+mod price {
+    pub const INTER: u64 = 35;
+    pub const INTRA: u64 = 20;
+    pub const CHROMA: u64 = 26;
+}
 
 const fn shift(qp: i32) -> u32 {
     15 + qp as u32 / 6
@@ -463,8 +507,8 @@ struct Quantise {
 }
 
 impl Quantise {
-    fn new(qp: i32, is_inter: bool) -> Quantise {
-        let (shift, kind) = (shift(qp), usize::from(is_inter));
+    fn new(qp: i32, rounding: Rounding) -> Quantise {
+        let (shift, kind) = (shift(qp), rounding as usize);
         Quantise { factors: FACTORS[qp as usize % 6], limits: LIMITS[kind][qp as usize], shift, round: (1 << shift) / PARTS[kind] }
     }
 
@@ -474,19 +518,30 @@ impl Quantise {
         if value < 0 { -size as i32 } else { size as i32 }
     }
 
-    /// The levels of a transformed block in the order of the scan, from the
-    /// position `first` on.
+    /// The coefficients of one of 16 blocks in the order of the scan, in 1 / 256 of a step.
+    /// Without the first one, if there are only 15.
     #[inline(always)]
-    fn block(&self, block: &[[i32; 4]; 4], first: usize) -> [i32; 16] {
-        let mut levels = [0; 16];
-        for (scan, level) in levels.iter_mut().enumerate().skip(first) {
-            let (y, x) = (tables::ZIGZAG_4X4[scan] / 4, tables::ZIGZAG_4X4[scan] % 4);
-            *level = self.level(block[y][x], CLASS[y][x], 0);
-        }
-        levels
+    fn values<const N: usize>(&self, coefficients: &Transformed, number: usize) -> [i32; N] {
+        std::array::from_fn(|i| {
+            let at = tables::ZIGZAG_4X4[16 - N + i];
+            self.value(coefficients.0[at % 4][16 * (at / 4) + number] as i32, CLASS[at / 4][at % 4])
+        })
     }
 
-    /// The same for one of 16 blocks.
+    /// The same for a block alone.
+    #[inline(always)]
+    fn single(&self, block: &[[i32; 4]; 4]) -> [i32; 16] {
+        tables::ZIGZAG_4X4.map(|at| self.value(block[at / 4][at % 4], CLASS[at / 4][at % 4]))
+    }
+
+    /// The product is less than 2^31, because a coefficient is 9180 at most, and a factor
+    /// 13107.
+    #[inline(always)]
+    fn value(&self, coefficient: i32, class: usize) -> i32 {
+        coefficient.wrapping_mul(self.factors[class] as i32) >> (self.shift - 8)
+    }
+
+    /// The levels of one of 16 blocks in the order of the scan, from the position `first` on.
     #[inline(always)]
     fn one_of(&self, coefficients: &Transformed, number: usize, first: usize) -> [i32; 16] {
         let mut levels = [0; 16];
@@ -649,6 +704,12 @@ impl Transformed {
         }
         Transformed(out)
     }
+}
+
+/// A block of a macroblock, whose first sample is in column x and row y.
+#[inline(always)]
+fn part<const W: usize>(block: &mc::Block<16>, x: usize, y: usize) -> mc::Block<W> {
+    std::array::from_fn(|j| std::array::from_fn(|i| block[y + j][x + i]))
 }
 
 /// Puts a small block into a macroblock, whose blocks of this size are counted row by
@@ -1092,6 +1153,7 @@ impl Task {
             // √(0.85 · 2^((QP - 12) / 3)), the price of a bit beside a sum of
             // magnitudes, in sixteenths.
             price: (16.0 * 0.921954 * crate::math::exp2((qp - 12) as f64 / 6.0) + 0.5) as u32,
+            worth: (256.0 * 0.85 * crate::math::exp2((qp - 12) as f64 / 3.0) + 0.5) as u64,
             coefficients: Coefficients::new(),
         };
         let count = dec.pic.mbs.len();
@@ -1134,6 +1196,8 @@ struct Slice<'a> {
     qp: i32,
     /// What a bit costs, in sixteenths of the units of `left_over`.
     price: u32,
+    /// How much a bit may add to the sum of the squared errors, in 1 / 256.
+    worth: u64,
     coefficients: Coefficients,
 }
 
@@ -1157,10 +1221,73 @@ fn put<const N: usize>(block: &mut Block<N>, levels: &[i32]) {
     }
 }
 
-/// The samples of a macroblock that is encoded.
-struct Source {
+/// Scales the 16 or 64 levels of a luma block, whose first block of 4x4 is `block`. False
+/// if a coefficient does not fit.
+fn luma_block(to: &mut Coefficients, block: usize, levels: &[i32], scale: &LevelScale, q: Quantiser) -> bool {
+    if levels.iter().all(|&level| level == 0) {
+        return true;
+    }
+    let result = if levels.len() == 64 {
+        let mut scaled = to.luma8(block / 4, scale, q);
+        put(&mut scaled, levels);
+        scaled.finish()
+    } else {
+        let mut scaled = to.luma4(block, scale, q);
+        put(&mut scaled, levels);
+        scaled.finish()
+    };
+    to.use_luma(block, levels[1..].iter().any(|&level| level != 0));
+    result.is_ok()
+}
+
+/// What the prediction from blocks of 4x4 or of 8x8 samples makes of an intra macroblock.
+struct Squares {
+    by8: bool,
+    cost: u32,
+    /// By the number of the 4x4 block, and by the order in which they are written.
+    modes: [u8; 16],
+    rem_modes: [Option<u8>; 16],
+    levels: [[i32; 16]; 16],
+}
+
+/// The samples of a macroblock.
+struct Samples {
     luma: mc::Block<16>,
-    /// The same.
+    chroma: [mc::Block<8>; 2],
+}
+
+impl Samples {
+    fn of(pic: &Picture, at: Place) -> Samples {
+        let chroma = [&pic.cb, &pic.cr].map(|plane| read(plane, at.chroma, at.stride / 2));
+        Samples { luma: read(&pic.luma, at.luma, at.stride), chroma }
+    }
+
+    fn put(&self, pic: &mut Picture, at: Place) {
+        write_block(&mut pic.luma, at.luma, at.stride, &self.luma);
+        write_block(&mut pic.cb, at.chroma, at.stride / 2, &self.chroma[0]);
+        write_block(&mut pic.cr, at.chroma, at.stride / 2, &self.chroma[1]);
+    }
+
+    /// The sum of the squared differences.
+    fn squares(&self, other: &Samples) -> u64 {
+        fn sum(a: &[u8], b: &[u8]) -> u32 {
+            a.iter().zip(b).map(|(a, b)| a.abs_diff(*b) as u32).fold(0, |sum, d| sum.wrapping_add(d.wrapping_mul(d)))
+        }
+        let chroma = sum(self.chroma.as_flattened().as_flattened(), other.chroma.as_flattened().as_flattened());
+        (sum(self.luma.as_flattened(), other.luma.as_flattened()) + chroma) as u64
+    }
+}
+
+/// What a macroblock becomes if it is skipped.
+struct Skipped {
+    mb: MbInfo,
+    samples: Samples,
+}
+
+/// A macroblock that is encoded.
+struct Source {
+    samples: Samples,
+    /// Its luma samples once more.
     blocks: Blocks,
     /// Cb above Cr, both twice beside each other.
     chroma: Blocks,
@@ -1168,12 +1295,12 @@ struct Source {
 
 impl Source {
     fn of(picture: &Padded, at: Place) -> Source {
-        let luma = picture.block(0, at.luma);
+        let samples = Samples { luma: picture.block(0, at.luma), chroma: [1, 2].map(|c| picture.block(c, at.chroma)) };
         let mut chroma = [[0; 16]; 16];
         for number in 0..4 {
-            put_block::<8>(&mut chroma, number, &picture.block(1 + number / 2, at.chroma));
+            put_block::<8>(&mut chroma, number, &samples.chroma[number / 2]);
         }
-        Source { blocks: Blocks::of(&luma), luma, chroma: Blocks::of(&chroma) }
+        Source { blocks: Blocks::of(&samples.luma), samples, chroma: Blocks::of(&chroma) }
     }
 }
 
@@ -1202,7 +1329,8 @@ impl Slice<'_> {
         let at = Place { addr, x, y, luma: y * stride + x, chroma: y / 2 * (stride / 2) + x / 2, stride };
         let source = Source::of(self.source, at);
         let is_inter = !self.references[0].is_empty();
-        let mut direct = None;
+        let mut skipped = None;
+        let mut direct_left = None;
 
         if is_inter {
             super::decode_skip_mb(dec, addr)?;
@@ -1210,12 +1338,13 @@ impl Slice<'_> {
                 write::skip_flag(dec, &mut self.writer, addr, true);
                 return Ok(());
             }
-            let motion = std::mem::take(&mut dec.pic.mbs[addr]);
+            let skip = Skipped { mb: std::mem::take(&mut dec.pic.mbs[addr]), samples: Samples::of(&dec.pic, at) };
             if self.is_b() {
-                let left = left_over(&source.blocks, &Blocks::of(&read(&dec.pic.luma, at.luma, stride)));
-                direct = Some(Direct { motion, left: by_quadrant(left) });
+                direct_left = Some(by_quadrant(left_over(&source.blocks, &Blocks::of(&skip.samples.luma))));
             }
+            skipped = Some(skip);
         }
+        let direct = skipped.as_ref().zip(direct_left).map(|(skip, left)| Direct { motion: &skip.mb, left });
         let moved = if is_inter { Some(self.search(dec, at, &source, direct.as_ref())?) } else { None };
         let to_beat = moved.as_ref().map_or(u32::MAX, |moved| moved.cost);
 
@@ -1230,25 +1359,32 @@ impl Slice<'_> {
                 best16 = (cost, mode);
             }
         }
-        // Intra_4x4 is tried only if intra prediction is not hopeless.
-        let mut levels = Levels::NONE;
-        let mut rem_modes = [None; 16];
-        let limit = to_beat.min(best16.0);
-        let modes = if best16.0 / 2 < to_beat {
-            self.intra4(dec, at, near, &source.luma, limit, &mut levels, &mut rem_modes)?
-        } else {
-            None
-        };
+        // Smaller blocks are tried only if intra prediction is not hopeless.
+        let mut squares = None;
+        if best16.0 / 2 < to_beat {
+            let limit = to_beat.min(best16.0);
+            squares = self.intra_squares(dec, at, near, &source, limit, false)?;
+            let kept: mc::Block<16> = read(&dec.pic.luma, at.luma, stride);
+            let limit = squares.as_ref().map_or(limit, |squares| squares.cost);
+            // Beside an inter macroblock, blocks of 8x8 win where those of 4x4 do.
+            let large = if is_inter && squares.is_none() { None } else { self.intra_squares(dec, at, near, &source, limit, true)? };
+            if large.is_some() {
+                squares = large;
+            } else if squares.is_some() {
+                write_block(&mut dec.pic.luma, at.luma, stride, &kept);
+            }
+        }
 
         let mut mb = MbInfo { slice_id: dec.slice_id, qp: self.qp, ..Default::default() };
-        let inter = if let Some(modes) = modes {
-            (mb.kind, mb.intra4_modes) = (MbKind::INxN, modes);
-            None
-        } else {
-            levels = Levels::NONE;
-            moved.filter(|moved| moved.cost <= best16.0)
-        };
-        let is_i16 = inter.is_none() && modes.is_none();
+        let mut levels = Levels::NONE;
+        let mut rem_modes = [None; 16];
+        let is_square = squares.is_some();
+        let inter = moved.filter(|moved| !is_square && moved.cost <= best16.0);
+        if let Some(squares) = squares {
+            (mb.kind, mb.intra4_modes, mb.use_8x8) = (MbKind::INxN, squares.modes, squares.by8);
+            (levels.luma, rem_modes) = (squares.levels, squares.rem_modes);
+        }
+        let is_i16 = inter.is_none() && !is_square;
         if let Some(Moved { inter, vectors, .. }) = &inter {
             (mb.kind, mb.direct16) = (MbKind::Inter, inter.direct16);
             dec.pic.mbs[addr] = mb.clone();
@@ -1267,14 +1403,16 @@ impl Slice<'_> {
             mb.chroma_mode = self.choose_chroma(dec, at, near, &source);
         }
         let quantiser = dec.quantiser(inter.is_some(), self.qp);
-        if modes.is_none() {
-            self.luma_levels(dec, at, &source, is_i16, &mut levels);
+        if is_i16 {
+            self.i16_levels(dec, at, &source, &mut levels);
+        } else if !is_square {
+            mb.use_8x8 = self.inter_levels(dec, at, &source, &mut levels);
         }
         self.chroma_levels(dec, at, &source, quantiser, &mut levels);
         mb.cbp = levels.pattern(is_i16);
-        // The luma samples of Intra_4x4 are there already.
-        if !self.place(&dec.scale, quantiser, &levels, is_i16, modes.is_none()) {
-            return self.pcm(dec, at, is_inter, &source.luma);
+        // The luma samples of Intra_4x4 and Intra_8x8 are there already.
+        if !self.place(&dec.scale, quantiser, &levels, is_i16, !is_square, mb.use_8x8) {
+            return self.pcm(dec, at, is_inter, &source.samples);
         }
 
         let mark = self.writer.mark();
@@ -1284,24 +1422,37 @@ impl Slice<'_> {
         }
         let motion = inter.as_ref().map(|moved| &moved.inter);
         let mb = write::macroblock(dec, &mut self.writer, addr, mb, motion, &rem_modes, &levels, 0)?;
-        if self.writer.bits() - before > MOST_BITS {
+        let bits = self.writer.bits() - before;
+        if bits > MOST_BITS {
             self.writer.go_back(mark);
             self.coefficients = Coefficients::new();
-            return self.pcm(dec, at, is_inter, &source.luma);
+            return self.pcm(dec, at, is_inter, &source.samples);
         }
-        if modes.is_none() {
-            self.coefficients.add_luma(false, &mut dec.pic.luma, at.luma, stride);
+        if !is_square {
+            self.coefficients.add_luma(mb.use_8x8, &mut dec.pic.luma, at.luma, stride);
         }
         self.coefficients.add_chroma(0, &mut dec.pic.cb, at.chroma, stride / 2);
         self.coefficients.add_chroma(1, &mut dec.pic.cr, at.chroma, stride / 2);
         self.coefficients.clear();
+        if let Some(skip) = skipped {
+            // Now that both are known, perhaps the bits are not worth what they bring.
+            let lost = [&skip.samples, &Samples::of(&dec.pic, at)].map(|samples| 256 * source.samples.squares(samples));
+            if lost[0] <= lost[1] + self.worth * bits {
+                self.writer.go_back(mark);
+                skip.samples.put(&mut dec.pic, at);
+                dec.pic.mbs[addr] = skip.mb;
+                // As `decode_skip_mb` leaves it.
+                dec.prev_mb_qp_delta_nonzero = false;
+                write::skip_flag(dec, &mut self.writer, addr, true);
+                return Ok(());
+            }
+        }
         dec.pic.mbs[addr] = MbInfo { present: true, ..mb };
         Ok(())
     }
 
     /// Writes the macroblock as it is.
-    fn pcm(&mut self, dec: &mut Decoder, at: Place, is_inter: bool, luma: &mc::Block<16>) -> R<()> {
-        let chroma: [mc::Block<8>; 2] = [1, 2].map(|c| self.source.block(c, at.chroma));
+    fn pcm(&mut self, dec: &mut Decoder, at: Place, is_inter: bool, Samples { luma, chroma }: &Samples) -> R<()> {
         let samples = [luma.as_flattened(), chroma[0].as_flattened(), chroma[1].as_flattened()].concat();
         if is_inter {
             write::skip_flag(dec, &mut self.writer, at.addr, false);
@@ -1313,20 +1464,53 @@ impl Slice<'_> {
 
     // ---- Levels ----
 
-    /// The levels of the luma residual, from the prediction in the picture.
-    fn luma_levels(&self, dec: &Decoder, at: Place, source: &Source, is_i16: bool, levels: &mut Levels) {
-        let quantise = Quantise::new(self.qp, !is_i16);
+    /// The luma levels of an Intra_16x16 macroblock, from the prediction in the picture.
+    fn i16_levels(&self, dec: &Decoder, at: Place, source: &Source, levels: &mut Levels) {
+        let quantise = Quantise::new(self.qp, Rounding::Intra);
         let transformed = Transformed::of(&source.blocks, &Blocks::of(&read(&dec.pic.luma, at.luma, at.stride)));
-        let first = usize::from(is_i16);
-        let has_levels = quantise.with_levels(&transformed, first);
+        let has_levels = quantise.with_levels(&transformed, 1);
         for (block, levels) in levels.luma.iter_mut().enumerate() {
             let (x, y) = luma4_pos(block);
-            *levels = if has_levels[4 * y + x] { quantise.one_of(&transformed, 4 * y + x, first) } else { [0; 16] };
+            *levels = if has_levels[4 * y + x] { quantise.one_of(&transformed, 4 * y + x, 1) } else { [0; 16] };
         }
-        if is_i16 {
-            let dc = std::array::from_fn(|y| std::array::from_fn(|x| transformed.0[0][4 * y + x] as i32));
-            levels.luma_dc = quantise.luma_dc(dc);
+        let dc = std::array::from_fn(|y| std::array::from_fn(|x| transformed.0[0][4 * y + x] as i32));
+        levels.luma_dc = quantise.luma_dc(dc);
+    }
+
+    /// The luma levels of an inter macroblock, with the transform that costs less. Returns
+    /// whether it is the one of 8x8, which needs a level.
+    fn inter_levels(&self, dec: &Decoder, at: Place, source: &Source, levels: &mut Levels) -> bool {
+        let predicted: mc::Block<16> = read(&dec.pic.luma, at.luma, at.stride);
+        let quantise = Quantise::new(self.qp, Rounding::Nearest);
+        let transformed = Transformed::of(&source.blocks, &Blocks::of(&predicted));
+        let contexts = self.writer.contexts();
+        let mut beside = write::luma_grid(dec, at.addr, true);
+        let mut costs = [0, 0];
+        for (block, levels) in levels.luma.iter_mut().enumerate() {
+            let (x, y) = luma4_pos(block);
+            let values = quantise.values(&transformed, 4 * y + x);
+            let found = choose::<2, 16>(contexts, &values, Some(beside.increment(x, y)), price::INTER);
+            *levels = found.levels;
+            beside.set(x, y, found.levels != [0; 16]);
+            costs[0] += found.cost;
         }
+        // Where small blocks need no level, large ones hardly ever bring anything.
+        if levels.luma == [[0; 16]; 16] {
+            return false;
+        }
+        let mut large = [[0; 16]; 16];
+        for (q, levels) in large.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let [source, predicted] = [&source.samples.luma, &predicted].map(|block| part(block, q % 2 * 8, q / 2 * 8));
+            let values = large::values(&large::minus(&source, &predicted), self.qp);
+            let found = choose::<5, 64>(contexts, &values, None, price::INTER);
+            levels.as_flattened_mut().copy_from_slice(&found.levels);
+            costs[1] += found.cost;
+        }
+        if costs[1] >= costs[0] {
+            return false;
+        }
+        levels.luma = large;
+        large != [[0; 16]; 16]
     }
 
     fn chroma_levels(&self, dec: &Decoder, at: Place, source: &Source, quantiser: Quantiser, levels: &mut Levels) {
@@ -1336,12 +1520,21 @@ impl Slice<'_> {
         }
         let transformed = Transformed::of(&source.chroma, &Blocks::of(&predicted));
         for c in 0..2 {
-            let quantise = Quantise::new(quantiser.qp[1 + c], quantiser.inter);
+            let quantise = Quantise::new(quantiser.qp[1 + c], Rounding::Nearest);
             let has_levels = quantise.with_levels(&transformed, 1);
+            let mut beside = write::chroma_grid(dec, at.addr, quantiser.inter, c);
             let numbers = [0, 1, 4, 5].map(|number| 8 * c + number);
-            for (levels, number) in levels.chroma[c].iter_mut().zip(numbers) {
-                *levels = if has_levels[number] { quantise.one_of(&transformed, number, 1) } else { [0; 16] };
+            for (block, (levels, number)) in levels.chroma[c].iter_mut().zip(numbers).enumerate() {
+                let (x, y) = (block % 2, block / 2);
+                *levels = [0; 16];
+                if has_levels[number] {
+                    let values = quantise.values(&transformed, number);
+                    let found = choose::<4, 15>(self.writer.contexts(), &values, Some(beside.increment(x, y)), price::CHROMA);
+                    levels[1..].copy_from_slice(&found.levels);
+                }
+                beside.set(x, y, *levels != [0; 16]);
             }
+            let quantise = Quantise::new(quantiser.qp[1 + c], Rounding::of(quantiser.inter));
             levels.chroma_dc[c] = quantise.chroma_dc(numbers.map(|number| transformed.0[0][number] as i32));
         }
     }
@@ -1350,7 +1543,7 @@ impl Slice<'_> {
     fn is_nothing_left(&self, dec: &Decoder, at: Place, source: &Source) -> bool {
         let predicted = Blocks::of(&read(&dec.pic.luma, at.luma, at.stride));
         let transformed = Transformed::of(&source.blocks, &predicted);
-        if Quantise::new(self.qp, true).with_levels(&transformed, 0) != [false; 16] {
+        if Quantise::new(self.qp, Rounding::Inter).with_levels(&transformed, 0) != [false; 16] {
             return false;
         }
         let mut levels = Levels::NONE;
@@ -1361,17 +1554,20 @@ impl Slice<'_> {
     /// Scales the levels as the decoder does. False if a coefficient does not fit
     /// the 16 bits that the standard allows, which is the only reason for which
     /// the decoder refuses levels.
-    fn place(&mut self, scale: &LevelScale, q: Quantiser, levels: &Levels, is_i16: bool, luma: bool) -> bool {
+    fn place(&mut self, scale: &LevelScale, q: Quantiser, levels: &Levels, is_i16: bool, luma: bool, by8: bool) -> bool {
         let to = &mut self.coefficients;
         let mut fits = true;
         if is_i16 && levels.luma_dc != [0; 16] {
             fits &= to.luma_dc(scale, q, |block| Ok(put(block, &levels.luma_dc))).is_ok();
         }
-        for (n, levels) in levels.luma.iter().enumerate().filter(|(_, levels)| luma && **levels != [0; 16]) {
-            let mut block = to.luma4(n, scale, q);
-            put(&mut block, levels);
-            fits &= block.finish().is_ok();
-            to.use_luma(n, levels[1..] != [0; 15]);
+        if luma && by8 {
+            for (n, levels) in levels.luma.as_chunks::<4>().0.iter().enumerate() {
+                fits &= luma_block(to, 4 * n, levels.as_flattened(), scale, q);
+            }
+        } else if luma {
+            for (n, levels) in levels.luma.iter().enumerate() {
+                fits &= luma_block(to, n, levels, scale, q);
+            }
         }
         for c in 0..2 {
             if levels.chroma_dc[c] != [0; 4] {
@@ -1392,66 +1588,76 @@ impl Slice<'_> {
 
     // ---- Intra ----
 
-    /// Chooses the mode of each 4x4 block, and reconstructs the blocks one after
-    /// the other, because each is predicted from the ones before. Nothing if this
+    /// Chooses the mode of each block of 4x4 or 8x8 samples, and reconstructs the blocks one
+    /// after the other, because each is predicted from the ones before. Nothing if this
     /// costs `limit` or more.
-    fn intra4(
-        &mut self,
-        dec: &mut Decoder,
-        at: Place,
-        near: Near,
-        source: &mc::Block<16>,
-        limit: u32,
-        levels: &mut Levels,
-        rem_modes: &mut [Option<u8>; 16],
-    ) -> R<Option<[u8; 16]>> {
-        let quantise = Quantise::new(self.qp, false);
+    fn intra_squares(&mut self, dec: &mut Decoder, at: Place, near: Near, source: &Source, limit: u32, by8: bool) -> R<Option<Squares>> {
+        let source = &source.samples.luma;
+        let quantise = Quantise::new(self.qp, Rounding::Nearest);
         let quantiser = dec.quantiser(false, self.qp);
         let beside = ModesBeside::of(dec, at.addr);
+        let mut counts = write::luma_grid(dec, at.addr, false);
+        let contexts = self.writer.contexts();
         let (one_bit, four_bits) = (self.bits(1), self.bits(4));
         let mut cost = self.bits(self.intra_bits()[1]);
         let (luma, scale, stride) = (&mut dec.pic.luma, &dec.scale, at.stride);
+        let (mut levels, mut rem_modes) = ([[0; 16]; 16], [None; 16]);
         let mut fits = true;
-        let modes = beside.each_block(false, |block, predicted| {
+        let predict: fn(u8, Near, &mut [u8], usize, usize) -> R<()> = if by8 { pred::predict_8x8 } else { pred::predict_4x4 };
+        let blocks = if by8 { 4 } else { 1 };
+        let modes = beside.each_block(by8, |block, predicted| {
             if cost >= limit || !fits {
                 return Ok(2);
             }
             let (x, y) = luma4_pos(block);
-            let near = near.block((x, y), 4, pred::is_decoded_before(x, y, block));
+            let near = if by8 { near.block((x / 2, y / 2), 2, x == 0) } else { near.block((x, y), 4, pred::is_decoded_before(x, y, block)) };
             let to = at.luma + 4 * (y * stride + x);
-            let wanted: mc::Block<4> = std::array::from_fn(|j| std::array::from_fn(|i| source[4 * y + j][4 * x + i]));
-            let mut best = (u32::MAX, 0);
             let allowed = || (0..9).filter(|&mode| near.allows_square(mode) == Some(true));
-            let mut tried = [[0; 16]; 16];
+            let large: mc::Block<8> = if by8 { part(source, 4 * x, 4 * y) } else { [[0; 8]; 8] };
+            let small: mc::Block<4> = part(source, 4 * x, 4 * y);
+            let (mut left, mut tried) = ([0; 9], [[0; 16]; 16]);
             for mode in allowed() {
-                pred::predict_4x4(mode, near, luma, to, stride)?;
-                put_block::<4>(&mut tried, mode as usize, &read(luma, to, stride));
+                predict(mode, near, luma, to, stride)?;
+                if by8 {
+                    left[mode as usize] = large::left_over(&large::minus(&large, &read(luma, to, stride)));
+                } else {
+                    put_block::<4>(&mut tried, mode as usize, &read(luma, to, stride));
+                }
             }
-            let left = left_over(&Blocks::repeated(&wanted), &Blocks::of(&tried));
+            if !by8 {
+                let all = left_over(&Blocks::repeated(&small), &Blocks::of(&tried));
+                left = std::array::from_fn(|mode| all[mode] as u32);
+            }
+            let mut best = (u32::MAX, 0);
             for mode in allowed() {
-                let cost = left[mode as usize] as u32 + if mode == predicted { one_bit } else { four_bits };
+                let cost = left[mode as usize] + if mode == predicted { one_bit } else { four_bits };
                 if cost < best.0 {
                     best = (cost, mode);
                 }
             }
             let mode = best.1;
             cost += best.0;
-            rem_modes[block] = (mode != predicted).then(|| mode - (mode > predicted) as u8);
-            pred::predict_4x4(mode, near, luma, to, stride)?;
-            let transformed = forward(difference(&wanted, &read(luma, to, stride), 0, 0));
-            let found = quantise.block(&transformed, 0);
-            levels.luma[block] = found;
-            if found != [0; 16] {
-                let mut scaled = self.coefficients.luma4(block, scale, quantiser);
-                put(&mut scaled, &found);
-                fits = scaled.finish().is_ok();
-                self.coefficients.use_luma(block, found[1..] != [0; 15]);
+            rem_modes[block / blocks] = (mode != predicted).then(|| mode - (mode > predicted) as u8);
+            predict(mode, near, luma, to, stride)?;
+            let levels = levels[block..block + blocks].as_flattened_mut();
+            if by8 {
+                let values = large::values(&large::minus(&large, &read(luma, to, stride)), self.qp);
+                levels.copy_from_slice(&choose::<5, 64>(contexts, &values, None, price::INTRA).levels);
+            } else {
+                let values = quantise.single(&forward(difference(&small, &read(luma, to, stride), 0, 0)));
+                levels.copy_from_slice(&choose::<2, 16>(contexts, &values, Some(counts.increment(x, y)), price::INTRA).levels);
+                counts.set(x, y, levels.iter().any(|&level| level != 0));
+            }
+            fits = luma_block(&mut self.coefficients, block, levels, scale, quantiser);
+            if by8 {
+                self.coefficients.add_luma8(block / 4, luma, to, stride);
+            } else {
                 self.coefficients.add_luma4(block, luma, to, stride);
             }
             Ok(mode)
         })?;
         self.coefficients.clear();
-        Ok((cost < limit && fits).then_some(modes))
+        Ok((cost < limit && fits).then_some(Squares { by8, cost, modes, rem_modes, levels }))
     }
 
     /// Chooses the chroma mode, and leaves its prediction in the picture.
@@ -1663,7 +1869,7 @@ mod tests {
         let (units, _) = round_trip(request(208, 112, 24, 5), &moving(208, 112, 8));
         let mut digest = Digest::new();
         units.iter().for_each(|unit| digest.update(&unit.data));
-        assert_eq!((units.iter().map(|unit| unit.data.len()).sum::<usize>(), digest.finish().as_str()), (4234, "3722870dbd0370e8aba36fc78ffd4db9"));
+        assert_eq!((units.iter().map(|unit| unit.data.len()).sum::<usize>(), digest.finish().as_str()), (4108, "6a37d4ed6b6bdd88f61b3326c02681fb"));
     }
 
     #[test]
@@ -1773,6 +1979,21 @@ mod tests {
         assert!(fast < 500, "{fast}");
     }
 
+    /// Weak grain that changes from picture to picture, in luma and in chroma: many
+    /// macroblocks have levels that turn out not to be worth their bits, and are skipped
+    /// after all. Then everything has to be as if they had never been encoded.
+    #[test]
+    fn what_is_not_worth_its_bits_is_skipped() {
+        let mut random = Random(17);
+        let mut at = |_| picture(96, 80, |c, x, y| (110 + 20 * c as i32 + (x + 2 * y) / 8 + random.below(15) as i32) as u8);
+        let pictures: Vec<_> = (0..7).map(&mut at).collect();
+        for qp in [26, 28, 30] {
+            let (units, _) = round_trip(request(96, 80, qp, 60), &pictures);
+            let rest: usize = units[1..].iter().map(|unit| unit.data.len()).sum();
+            assert!(8 * rest < 6 * units[0].data.len(), "QP {qp}: {rest} beside {}", units[0].data.len());
+        }
+    }
+
     /// What moves is found again, and what stays costs next to nothing.
     #[test]
     fn motion_is_found() {
@@ -1880,7 +2101,8 @@ mod tests {
         let config = Settings::new(asked).ok().unwrap().config();
         let sps = crate::h264::parse_sps(&crate::h264::rbsp_of_nal(&config.sps[0]).ok().unwrap()).ok().unwrap();
         assert_eq!((sps.frame_width(), sps.frame_height()), (1920, 1088));
-        assert_eq!(config.sps[0][..4], [0x67, 77, 0x40, 42]);
+        assert_eq!(config.sps[0][..4], [0x67, 100, 0, 42]);
+        assert_eq!(sps.chroma_format_idc, 1);
         assert_eq!((sps.colour_primaries, sps.transfer_characteristics), (Some(1), Some(2)));
         assert_eq!((sps.matrix_coefficients, sps.full_range), (Some(1), true));
         assert_eq!((sps.chroma_loc_top, sps.chroma_loc_bottom, sps.sample_aspect), (Some(2), Some(2), Some((4, 3))));
@@ -1955,13 +2177,13 @@ mod tests {
     }
 
     /// Two thirds of a step are enough for a level in an intra macroblock, five
-    /// sixths in an inter macroblock.
+    /// sixths in an inter macroblock, and half of one where the levels are chosen later.
     #[test]
     fn where_levels_begin() {
         for qp in 0..52 {
             let step = tables::LEVEL_SCALE_4X4[qp as usize % 6][0] as f64 * f64::from(1 << (qp / 6)) / 4.0;
-            for (is_inter, part) in [(false, 2.0 / 3.0), (true, 5.0 / 6.0)] {
-                let quantise = Quantise::new(qp, is_inter);
+            for (rounding, part) in [(Rounding::Intra, 2.0 / 3.0), (Rounding::Inter, 5.0 / 6.0), (Rounding::Nearest, 0.5)] {
+                let quantise = Quantise::new(qp, rounding);
                 let begin = (step * part).ceil() as i32;
                 assert_eq!(quantise.level(begin - 2, 0, 0), 0, "QP {qp}");
                 assert_eq!((quantise.level(begin + 1, 0, 0) > 0, quantise.level(-begin - 1, 0, 0) < 0), (true, true));
@@ -1989,8 +2211,8 @@ mod tests {
     /// Every magnitude that a coefficient can have.
     #[test]
     fn the_limits_are_where_the_levels_begin() {
-        for (qp, is_inter) in (0..52).flat_map(|qp| [(qp, false), (qp, true)]) {
-            let quantise = Quantise::new(qp, is_inter);
+        for (qp, rounding) in (0..52).flat_map(|qp| [Rounding::Intra, Rounding::Inter, Rounding::Nearest].map(|rounding| (qp, rounding))) {
+            let quantise = Quantise::new(qp, rounding);
             for class in 0..3 {
                 for value in 0..=9180 {
                     let is_none = value <= quantise.limits[class] as i32;
@@ -2015,14 +2237,25 @@ mod tests {
             let (source, other) = (Blocks::of(&a), Blocks::of(&b));
             let (left, transformed) = (left_over(&source, &other), Transformed::of(&source, &other));
             let (qp, first) = (random.below(52) as i32, random.below(2) as usize);
-            let quantise = Quantise::new(qp, number % 2 == 0);
+            let quantise = Quantise::new(qp, [Rounding::Intra, Rounding::Inter, Rounding::Nearest][number % 3]);
             let has_levels = quantise.with_levels(&transformed, first);
             for block in 0..16 {
                 let alone = difference(&a, &b, block % 4 * 4, block / 4 * 4);
                 let sum: u32 = hadamard(alone).as_flattened().iter().map(|value| value.unsigned_abs()).sum();
                 assert_eq!(left[block] as u32, sum / 2, "{number}, {block}");
-                let levels = quantise.block(&forward(alone), first);
+                let alone = forward(alone);
+                let levels: [i32; 16] = std::array::from_fn(|scan| {
+                    let (y, x) = (tables::ZIGZAG_4X4[scan] / 4, tables::ZIGZAG_4X4[scan] % 4);
+                    if scan < first { 0 } else { quantise.level(alone[y][x], CLASS[y][x], 0) }
+                });
                 assert_eq!(quantise.one_of(&transformed, block, first), levels, "{number}, {block}");
+                let values: [i32; 16] = quantise.values(&transformed, block);
+                assert_eq!(values, quantise.single(&alone));
+                assert_eq!(quantise.values::<15>(&transformed, block), values[1..]);
+                if number % 3 == 2 {
+                    // Nothing that the factors keep from being exact: the nearest level.
+                    assert!(levels.iter().zip(values).skip(first).all(|(level, value)| (256 * level - value).abs() <= 129));
+                }
                 assert_eq!(has_levels[block], levels != [0; 16], "{number}, {block}");
                 let single: mc::Block<4> = std::array::from_fn(|j| std::array::from_fn(|i| a[block / 4 * 4 + j][block % 4 * 4 + i]));
                 assert_eq!(left_over(&Blocks::repeated(&single), &other)[block], left[block]);
@@ -2038,7 +2271,7 @@ mod tests {
     #[test]
     fn factors_undo_the_scaling() {
         for qp in 0..52 {
-            let mut quantise = Quantise::new(qp, false);
+            let mut quantise = Quantise::new(qp, Rounding::Intra);
             quantise.round = 0;
             for class in 0..3 {
                 let factor = tables::LEVEL_SCALE_4X4[qp as usize % 6][class] as f64 * f64::from(1 << (qp / 6));

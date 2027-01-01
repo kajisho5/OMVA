@@ -311,7 +311,7 @@ pub fn predict_4x4(mode: u8, near: Near, plane: &mut [u8], at: usize, stride: us
     predict_square::<4, 16>("Intra_4x4", mode, near, &line, plane, at, stride)
 }
 
-fn predict_8x8(mode: u8, near: Near, plane: &mut [u8], at: usize, stride: usize) -> R<()> {
+pub fn predict_8x8(mode: u8, near: Near, plane: &mut [u8], at: usize, stride: usize) -> R<()> {
     const CORNER: usize = 9;
     let line: Line<32> = line_around::<8, 32>(near, plane, at, stride);
     // §8.3.2.2.1. Where the corner is missing, the samples next to it are

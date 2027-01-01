@@ -169,7 +169,7 @@ def check(work, name):
     stream = report["streams"][0]
     stated = [stream[key] for key in ("profile", "width", "height", "has_b_frames")]
     # How many pictures a decoder has to hold back depends on how many it can.
-    if stated != ["Main", width, height, HELD_BACK.get(size, 4)]:
+    if stated != ["High", width, height, HELD_BACK.get(size, 4)]:
         return f"the stream states {stated}", 0
     keys = [i for i, packet in enumerate(report["packets"]) if "K" in packet["flags"]]
     if keys != list(range(0, count, interval)):

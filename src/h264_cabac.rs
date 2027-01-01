@@ -10,6 +10,8 @@ use crate::h264::tables::{
 };
 use crate::{R, corrupt};
 
+#[path = "h264_cabac_choose.rs"]
+pub mod choose;
 #[path = "h264_cabac_write.rs"]
 pub mod write;
 
@@ -64,7 +66,7 @@ const ABS_BASE: [usize; 6] = [227, 237, 247, 257, 266, 426];
 // ---------------------------------------------------------------------
 /// The number of context variables that frame macroblocks of 4:2:0 video use is
 /// 460. An array of 512 lets every index be masked instead of checked.
-type Contexts = [u8; 512];
+pub type Contexts = [u8; 512];
 
 /// The registers of the arithmetic decoder. They are copied while a residual
 /// block is read, so that they can stay in the processor's registers.
@@ -323,7 +325,7 @@ fn suffix(r: &mut Registers) -> i32 {
 /// How many levels the blocks on the left and above have, for one component:
 /// row and column 0 are those of the neighbouring macroblocks, and the others
 /// are filled in while the macroblock is read.
-struct Grid<const W: usize>([[u8; W]; W]);
+pub struct Grid<const W: usize>([[u8; W]; W]);
 
 impl<const W: usize> Grid<W> {
     /// `of` returns the count of a block of a macroblock. `missing` stands for
@@ -340,8 +342,13 @@ impl<const W: usize> Grid<W> {
     /// The context increment of coded_block_flag for the block in column x and
     /// row y.
     #[inline(always)]
-    fn increment(&self, x: usize, y: usize) -> usize {
+    pub fn increment(&self, x: usize, y: usize) -> usize {
         (self.0[y + 1][x] > 0) as usize + 2 * (self.0[y][x + 1] > 0) as usize
+    }
+
+    /// Notes whether the block in column x and row y has levels.
+    pub fn set(&mut self, x: usize, y: usize, has_levels: bool) {
+        self.0[y + 1][x + 1] = has_levels as u8;
     }
 }
 

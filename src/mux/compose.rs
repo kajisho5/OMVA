@@ -545,7 +545,9 @@ pub fn avc_entry(
     // The profile, its constraints and the level stand in front of the first set.
     let front = config.sps.first().and_then(|set| set.get(1..4)).unwrap_or(&[0; 3]);
     let counts = (0xFC | (config.nal_length_size as u8 - 1), 0xE0 | config.sps.len() as u8, config.pps.len() as u8);
-    let avcc = [&[1][..], front, &[counts.0, counts.1], &sets(&config.sps)?, &[counts.2], &sets(&config.pps)?].concat();
+    // 4:2:0 with 8 bits, and no extension of a set. Main profile does not have these fields.
+    let high: &[u8] = if front[0] == 100 { &[0xFC | 1, 0xF8, 0xF8, 0] } else { &[] };
+    let avcc = [&[1][..], front, &[counts.0, counts.1], &sets(&config.sps)?, &[counts.2], &sets(&config.pps)?, high].concat();
 
     let [width, height] = [size.0, size.1].map(|size| (size as u16).to_be_bytes());
     let mut entry = vec![0, 0, 0, 0, 0, 0, 0, 1];
