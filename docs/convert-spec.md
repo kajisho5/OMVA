@@ -152,7 +152,7 @@ If the input does not state its matrix, players guess it from the size: BT.709 f
 ### 5.5 Encoding
 
 - The encoder is the one of encode-spec.md. `--qp` is its quantisation parameter, from 0 (finest) to 51, default 22. Six more make about half as many bits. It applies to the pictures at the ends of the groups. The ones between them are coarser, and key frames are finer (encode-spec.md §4.1)
-- The first picture that begins 2 seconds or more after a key frame is one again, so that a player can jump. What counts is the time and not the number of pictures
+- The first picture that begins 2 seconds or more after a key frame is one again, so that a player can jump. What counts is the time and not the number of pictures. The encoder adds key frames where a new scene begins (encode-spec.md §4.1), and the 2 seconds count from there
 - One size, one set of colours and one shape of samples for all pictures. A movie that changes them on the way is refused
 - The pictures are decoded, scaled and encoded on all processor cores. The output does not depend on the number of cores
 

@@ -259,8 +259,7 @@ impl<'a> Change<'a> {
                 let durations: Vec<u32> = shots.iter().map(|shot| shot.duration).collect();
                 let (rate, is_rate_constant) = rate(&durations, timescale);
                 let qp = wanted.qp.unwrap_or(QP);
-                // Key frames are due by the time, not by the number of pictures.
-                let key_interval = u32::MAX;
+                let key_interval = (KEY_SECONDS * timescale as u64).min(MOST_UNITS) as u32;
                 let (width, height) = to;
                 let request = Request { width, height, rate, is_rate_constant, qp, key_interval, color, sample_aspect };
                 Some((qp, Settings::new(request)?))
@@ -291,8 +290,6 @@ impl<'a> Change<'a> {
         let mut made = Making::new();
         let mut pen = self.drawing.as_ref().map(|drawing| drawing.pen(self.to.0, *color));
         let mut shots = self.shots.iter().enumerate();
-        let mut since_key = 0;
-        let key_after = (KEY_SECONDS * self.timescale as u64).min(MOST_UNITS);
         // A decoder shows the last picture for as long as the file states for it. All others
         // it shows until the next one, whatever durations their samples have.
         let last = self.shots.len() - 1;
@@ -310,10 +307,8 @@ impl<'a> Change<'a> {
                     for (number, shot) in shots.by_ref() {
                         let clean = (!shot.is_last).then(|| planes.clone());
                         let witness = pen.as_mut().map(|pen| pen.draw(number, &mut planes)).transpose()?.flatten();
-                        let is_key = number == 0 || since_key >= key_after;
-                        since_key = shot.duration as u64 + if is_key { 0 } else { since_key };
                         let is_apart = number == last && !ends_evenly;
-                        push(NewPicture { planes, is_key, is_apart }, (shown, witness))?;
+                        push(NewPicture { planes, duration: shot.duration, is_apart }, (shown, witness))?;
                         shown += shot.duration as i64;
                         match clean {
                             Some(clean) => planes = clean,

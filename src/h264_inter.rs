@@ -787,6 +787,13 @@ struct Prediction<'a> {
     poc: i32,
 }
 
+/// The weights of two pictures that follow from their distances in time (8.4.2.3.1). `None` if
+/// both are 32 with a logWD of 5, which is the default prediction.
+pub fn weights_by_distance(poc: i32, others: [i32; 2]) -> Option<Weights> {
+    let w = (dist_scale_factor(poc, others[0], others[1])? >> 2) as i32;
+    ((-64..=128).contains(&w) && w != 32).then_some((5, 64 - w, 0, w, 0))
+}
+
 /// The pictures and the weights a block is predicted with.
 struct Sources<'a> {
     /// The picture of each list in use.
@@ -807,14 +814,7 @@ impl<'a> Prediction<'a> {
         let slots = [slot(0)?, slot(1)?];
         let weights = match (self.weight_mode, slots) {
             (1, _) => self.explicit_weights(refs)?,
-            // Weights from the distances in time (8.4.2.3.1). Without them
-            // both are 32 with a logWD of 5, which is the default prediction.
-            (2, [Some(a), Some(b)]) if !a.long_term && !b.long_term => {
-                match dist_scale_factor(self.poc, a.pic.poc, b.pic.poc).map(|scale| (scale >> 2) as i32) {
-                    Some(w) if (-64..=128).contains(&w) && w != 32 => [Some((5, 64 - w, 0, w, 0)); 3],
-                    _ => [None; 3],
-                }
-            }
+            (2, [Some(a), Some(b)]) if !a.long_term && !b.long_term => [weights_by_distance(self.poc, [a.pic.poc, b.pic.poc]); 3],
             _ => [None; 3],
         };
         Ok(Sources { pics: slots.map(|slot| slot.map(|slot| &*slot.pic)), weights })

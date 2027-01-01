@@ -61,6 +61,10 @@ struct Side<'a> {
     cost: u32,
 }
 
+/// The prediction from the other side, and the weights of both. Those of the side that moves
+/// come first.
+type Other<'a> = (&'a mc::Block<16>, Option<mc::Weights>);
+
 /// The macroblock that the search compares with.
 struct Target<'a> {
     source: &'a Source,
@@ -78,14 +82,14 @@ impl<'a> Target<'a> {
     }
 
     /// What up to four vectors leave of a partition. With `other`, the prediction is the
-    /// mean of both.
-    fn left(&self, reference: &RefPic, at: Place, quadrants: &[usize], vectors: &[[i16; 2]], other: Option<&mc::Block<16>>) -> R<[u32; 4]> {
+    /// mean of both, with its weights.
+    fn left(&self, reference: &RefPic, at: Place, quadrants: &[usize], vectors: &[[i16; 2]], other: Option<Other>) -> R<[u32; 4]> {
         let mut costs = [0; 4];
         if quadrants.len() == 4 {
             for (cost, &mv) in costs.iter_mut().zip(vectors) {
                 let mut moved = whole(reference, at, mv)?;
                 if let Some(other) = other {
-                    moved = mc::combine(&moved, other, None);
+                    moved = mc::combine(&moved, other.0, other.1);
                 }
                 *cost = by_quadrant(left_over(&self.source.blocks, &Blocks::of(&moved))).iter().sum();
             }
@@ -96,8 +100,9 @@ impl<'a> Target<'a> {
             for (number, &mv) in vectors.iter().enumerate() {
                 let mut moved = quarter(reference, at, q, mv)?;
                 if let Some(other) = other {
+                    let (other, weights) = other;
                     let other = std::array::from_fn(|j| std::array::from_fn(|i| other[q / 2 * 8 + j][q % 2 * 8 + i]));
-                    moved = mc::combine(&moved, &other, None);
+                    moved = mc::combine(&moved, &other, weights);
                 }
                 put_block(&mut tried, number, &moved);
             }
@@ -340,7 +345,7 @@ impl Slice<'_> {
 
     /// Goes from the vector of `side` to the best one around it, `step` quarters of a sample
     /// away. `more` is what the partition costs besides this side.
-    fn step(&self, at: Place, target: &Target, quadrants: &[usize], side: &mut Side, step: i16, other: Option<&mc::Block<16>>, more: u32) -> R<()> {
+    fn step(&self, at: Place, target: &Target, quadrants: &[usize], side: &mut Side, step: i16, other: Option<Other>, more: u32) -> R<()> {
         let limits = self.limits(side.reference, at);
         let is_allowed = |mv: &[i16; 2]| (0..2).all(|k| (4 * limits[k].0 - 3..=4 * limits[k].1 + 3).contains(&(mv[k] as i32)));
         let mut vectors = [[0; 2]; 9];
@@ -425,12 +430,17 @@ impl Slice<'_> {
         let side = |list: usize| Side { cost: u32::MAX, ..*sides[list] };
         let numbers = self.bits(self.number_bits(0, sides[0].number)) + self.bits(self.number_bits(1, sides[1].number));
         let vector = |list: usize, mv: [i16; 2]| self.bits(vector_bits(mv, sides[list].predicted));
+        let weights = match self.is_weighted {
+            true => inter::weights_by_distance(self.poc, sides.map(|side| side.reference.poc)),
+            false => None,
+        };
+        let turned = weights.map(|(log, front, _, behind, _)| (log, behind, 0, front, 0));
         let behind = part(sides[1].reference, at, quadrants, sides[1].mv)?;
         let mut first = side(0);
-        self.step(at, target, quadrants, &mut first, 1, Some(&behind), more + numbers + vector(1, sides[1].mv))?;
+        self.step(at, target, quadrants, &mut first, 1, Some((&behind, weights)), more + numbers + vector(1, sides[1].mv))?;
         let front = part(first.reference, at, quadrants, first.mv)?;
         let mut second = side(1);
-        self.step(at, target, quadrants, &mut second, 1, Some(&front), more + numbers + vector(0, first.mv))?;
+        self.step(at, target, quadrants, &mut second, 1, Some((&front, turned)), more + numbers + vector(0, first.mv))?;
         Ok(Mean { vectors: [first.mv, second.mv], cost: second.cost })
     }
 }

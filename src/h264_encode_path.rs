@@ -29,6 +29,9 @@ const QUIET: i32 = (PART * PART) as i32;
 /// How many places are looked at at once.
 const LANES: usize = 16;
 
+/// How many samples are added up in 16 bits.
+const RUN: usize = 128;
+
 type Part = [[u8; PART]; PART];
 
 /// A small copy of a picture.
@@ -56,6 +59,64 @@ impl Small {
             samples.extend(sums.iter().map(|sum| ((sum + 8) >> 4) as u8));
         }
         Small { width: small[0], height: small[1], samples, steps: OnceLock::new() }
+    }
+
+    /// How much a picture differs from another one at the same places, as the mean for one
+    /// sample in 1 / 256.
+    pub fn change(&self, other: &Small) -> u32 {
+        let rows = self.samples.chunks(RUN).zip(other.samples.chunks(RUN));
+        let sum: u64 = rows.map(|(a, b)| a.iter().zip(b).map(|(a, b)| a.abs_diff(*b) as u16).sum::<u16>() as u64).sum();
+        (256 * sum / self.samples.len().max(1) as u64) as u32
+    }
+
+    /// Whether two thirds of what is in a picture cannot be predicted from the one before,
+    /// even if things moved or became brighter. What is in a part is how far its samples are
+    /// from their mean.
+    pub fn is_new_beside(&self, before: &Small) -> bool {
+        if self.is_too_small() {
+            return false;
+        }
+        let steps = self.steps(before);
+        let [columns, rows] = self.parts();
+        let places = (0..rows).flat_map(|row| (0..columns).map(move |column| self.place(column, row)));
+        let (mut all, mut new) = (0, 0);
+        for (at, step) in places.zip(steps) {
+            let part = self.part(at);
+            let mean = |part: &Part| part.as_flattened().iter().map(|&sample| sample as i32).sum::<i32>() / (PART * PART) as i32;
+            let (light, flat) = (mean(&part), [[0; PART]; PART]);
+            let left = |other: &Part, more: i32| -> u64 {
+                let samples = part.as_flattened().iter().zip(other.as_flattened());
+                samples.map(|(&a, &b)| (a as i32 - b as i32 - more).unsigned_abs() as u64).sum()
+            };
+            let own = left(&flat, light);
+            let most = [self.width - PART, self.height - PART];
+            let from = std::array::from_fn(|k| (at[k] + (step[k] + UNITS / 2).div_euclid(UNITS)).clamp(0, most[k] as i32));
+            all += own;
+            let from = before.part(from);
+            // A light that is switched on can mislead the search for motion.
+            let same = before.part(at);
+            new += own.min(left(&from, light - mean(&from))).min(left(&same, light - mean(&same)));
+        }
+        all >= self.samples.len() as u64 && 3 * new >= 2 * all
+    }
+
+    /// Whether the mean of two pictures comes clearly closer to this one if the second one counts
+    /// `weight` of 64 parts, and not half.
+    pub fn is_weighted_mean(&self, others: [&Small; 2], weight: i32) -> bool {
+        let [a, b] = others.map(|other| other.samples.chunks(RUN));
+        let (mut plain, mut weighted) = (0, 0);
+        for (own, (a, b)) in self.samples.chunks(RUN).zip(a.zip(b)) {
+            let (mut sums, weight) = ([0u32; 2], weight as i16);
+            for (&own, (&a, &b)) in own.iter().zip(a.iter().zip(b)) {
+                let [own, a, b] = [own, a, b].map(|sample| sample as i16);
+                sums[0] += (2 * own - a - b).unsigned_abs() as u32;
+                // The same as 64 * own - (64 - weight) * a - weight * b, over 32.
+                sums[1] += (2 * (own - a) as i32 * 32 - weight as i32 * (b - a) as i32).unsigned_abs();
+            }
+            plain += sums[0] as u64;
+            weighted += sums[1] as u64;
+        }
+        8 * weighted < 7 * 32 * plain
     }
 
     fn is_too_small(&self) -> bool {
