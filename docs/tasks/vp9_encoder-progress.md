@@ -18,6 +18,12 @@ Batches of one to four raw pictures begin with a key frame. When the entire next
 
 Eight Rust unit tests passed. The integration test logic against standalone binaries matched 288 pictures through each decoder. It includes repeated maximum and random pictures in all twelve formats.
 
+## Stage 4 — hostile input and fault tests
+
+An overflow-checked Rust driver tried 20,000 seeded mutations on batches formed by repeating a mutated buffer twice. Changes included flips, swaps, omitted and duplicated ranges, invalid depths and sampling codes, huge dimensions and missing final samples. Actual source dimensions before mutation were bounded by 67x67. 3,067 calls returned output and 16,933 returned errors, with no panic or ten-second timeout. Slowest call 47.92 ms. Peak child RSS 8,320 KiB.
+
+Tested 24 individual faults in scratch copies. Each was detected by a Rust test or an OMVA byte comparison from the integration test.
+
 ## Next
 
-Finish hostile input and mutation checks, optimize the measured paths and compare lossless streams.
+Measure serial and parallel encoding and check every output against both decoders.
