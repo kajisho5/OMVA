@@ -70,6 +70,12 @@
 - FIELD_A_4 and FIELD_B_2 matched after interleaving fields in the comparison driver. OLSMultiProfile_A_2 and C_2 matched all 18 base-layer .opl digests. The CCLM fix also resolved both MTS_LFNST streams (475 pictures).
 - Four 512×384 four-picture encodes with wavefronts, 2×1 or 2×2 tiles and combined 2×2 tiles and wavefronts matched ffmpeg 9.1 in a standalone driver. Added three to the test script. cargo test --lib vvc:: passed 54 tests and cargo clippy --lib was clean. The stage 1 rejections remain open.
 
+## Stages 6 and 7 — bit depths and chroma, partial conformance
+
+- Added 8-bit cases via libvvenc InternalBitDepth=8 and conformance windows at 194×138 in both 8 and 10 bits. python3 tests/vvc/run_tests.py passed all 21 comparisons against ffmpeg 9.1. Four additional 4-frame testsrc2 encodes (1080p and 2160p at both depths) also matched. The pinned encoder accepts only 4:2:0, 8 or 10 internal bits, and rejected Lossless. Testing other formats using the official corpus.
+- The running full comparison has results for 314/444 distinct inputs. 305 match (7,621 output pictures), including 12- and 16-bit formats. STILL_B_1 asks for the first picture in its accompanying text. That complete access unit matches the first-edition YUV MD5 24295aa7c9060124f5bceb6a6694eddd. The later five-picture lists are still rejected at the second header. The CCLM correction resolved 16b444etsrc_A_3 (8/8).
+- H.266 §8.8.5.3 (1475–1478) compares full products. A scratch change truncating both products to unsigned 32 bits reproduced the old digests of 16b400P16_A_2 and B_2 (50 pictures each) and the first-picture digests of 16b400P16_{B,C,D}_2, 16b420P16_{B,C}_2, 16b422P16_{B,C,D,E}_2 and 16b444etsrc_A_2. Their _3 first pictures match with the full products. Keep 64-bit products and report the older mismatches. The added 16-bit test catches truncation. 55 standalone module tests passed.
+
 ## Next
 
-Continue the full 444-stream pass, check high bit depths and investigate first mismatches.
+Complete official comparisons and hostile-input checks. Measure loop filtering and motion compensation.

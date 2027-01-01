@@ -178,6 +178,12 @@ impl Boundaries<'_> {
 }
 
 #[test]
+fn high_depth_direction_products() {
+    // Equation (1475) compares 9,000,000,000 with 3,000,000,000.
+    assert_eq!(class([100000,45000,200000,30000],16,2),(13,1));
+}
+
+#[test]
 fn filter_classes_and_permutations() {
     assert_eq!(class([0;4],10,2),(0,3));
     assert_eq!(class([0,10000,0,0],10,2),(24,2));
