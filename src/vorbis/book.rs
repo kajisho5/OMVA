@@ -180,3 +180,8 @@ mod tests {
         assert_eq!(unpack((1<<31)+(788<<21)+3),-3.0);
     }
 }
+
+#[cfg(test)]
+pub(super) fn test_book(values: Vec<f64>) -> Book {
+    Book { dim:values.len(),entries:1,nodes:vec![[0;2],[-1,-1]],values,lattice:false,sequence:false }
+}

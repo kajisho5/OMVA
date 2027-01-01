@@ -20,6 +20,12 @@ Implemented §4.3.7–9 IMDCT by factoring the cosine into Fourier sums and rota
 
 For 0.54 s test signals, default ffmpeg 9.1 returned lengths differing by −256 to +448 samples per channel from the original PCM and final granule. With `-flags2 +skip_manual`, discarding half the initial short block and selecting the known source span, all 12 initial streams matched to 8.95e-8 absolute error or better. The generated integration test additionally uses independent channel frequencies, explicit speaker layouts, qualities 2/4/6 and multiple pages. All 18 streams (1 through 8 channels) matched the original length and every sample was within 2e-6 of ffmpeg, after channel reordering. Concatenating two links doubled the exact PCM. Altering the last byte failed CRC validation.
 
+## Stage 5 — error handling and test sensitivity
+
+Added exact one-band floor 0, silent and bad selector cases and explicit residue 0/1/2 vector layouts. All 12 unit tests passed. Of 27 temporary source changes, the tests caught 26 initially. The remaining change incorrectly skipped the merged classword when only channel two was active. After adding that case, layouts detected the change.
+
+Ran 20,000 deterministic flips, deletions, duplications and swaps on twelve generated streams, recalculating the Ogg CRC for flips and swaps. 5,126 returned normally and 14,874 returned errors. No panic or 10 s timeout. Maximum 1.182 s and peak RSS 12,060 KiB. A successful return on a changed packet does not imply undamaged audio.
+
 ## Next
 
-Test hostile inputs, floor 0 and residue edge cases, then benchmark.
+Measure and improve release decoding, repeat hostile and repository checks.

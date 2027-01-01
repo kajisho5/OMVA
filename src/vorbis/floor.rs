@@ -279,4 +279,18 @@ mod tests {
         assert!(DB.windows(2).all(|w| w[0]<w[1]));
         assert_eq!(bark(0.0),0.0);
     }
+
+    #[test]
+    fn single_band() {
+        let cfg=Lsp { order:1,rate:48000,bark:1,bits:2,offset:20,books:vec![0] };
+        let books=[crate::vorbis::book::test_book(vec![std::f64::consts::FRAC_PI_2])];
+        for amp in 0..=3 {
+            let got=cfg.curve(&mut Bits::new(&[amp]),&books,32).unwrap();
+            if amp==0 { assert!(got.is_none()); continue; }
+            // At Bark bin zero the denominator is one for this angle.
+            let expected=[0.0,0.2154435,0.4641589,1.0][amp as usize];
+            assert!(got.unwrap().iter().all(|x| (x-expected).abs()<1e-6));
+        }
+        assert!(cfg.curve(&mut Bits::new(&[7]),&books,32).is_err());
+    }
 }

@@ -147,4 +147,27 @@ mod tests {
         assert_eq!(uncouple(-3.,-1.),(-2.,-3.));
         assert_eq!(uncouple(0.,2.),(0.,2.));
     }
+
+    #[test]
+    fn layouts() {
+        let books=[crate::vorbis::book::test_book(vec![1.0,2.0])];
+        let mut passes=[None;8];
+        passes[0]=Some(0);
+        for kind in 0..=2 {
+            let cfg=Residue { kind,begin:0,end:4,size:4,master:0,passes:vec![passes] };
+            let mut out=vec![vec![0.0;4];2];
+            let mut b=Bits::new(&[0]);
+            cfg.decode(&mut b,&books,&[0,1],&[true,false],&mut out).unwrap();
+            assert_eq!(b.pos,3);
+            assert_eq!(out[0],[[1.,1.,2.,2.],[1.,2.,1.,2.],[1.,1.,0.,0.]][kind]);
+            assert_eq!(out[1],if kind==2 {[2.,2.,0.,0.]} else {[0.;4]});
+            if kind==2 {
+                let mut b=Bits::new(&[0]);
+                let mut other=vec![vec![0.0;4];2];
+                cfg.decode(&mut b,&books,&[0,1],&[false,true],&mut other).unwrap();
+                assert_eq!(b.pos,3);
+                assert_eq!(other,out);
+            }
+        }
+    }
 }
