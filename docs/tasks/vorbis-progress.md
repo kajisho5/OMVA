@@ -10,6 +10,10 @@ Implemented Ogg lacing, page CRC, chaining, least-significant-bit packing and Vo
 
 Implemented identification, comment framing, block sizes, codebook loading, floor 0 and 1 configuration, residue 0/1/2 cascades, submaps, coupling and mode checks (§§4–8). Cap the combined codebook entries and scalar lookup values at 4,194,304. Six isolated tests passed. All 12 generated streams parsed with expected channel counts, sample rates and block sizes (512/512, 512/1024 and 256/2048).
 
+## Stage 3 — frequency-domain decoding
+
+Implemented floor 0 LSP and Bark mapping, floor 1 piecewise integer reconstruction using the §10.1 table, residue 0/1/2, submaps and reverse polar coupling. Preserve the different packet exhaustion semantics in §§4.3.2 and 8.6.2. Eight isolated tests passed. All 272 generated audio packets produced finite spectral peaks. These checks do not establish waveform accuracy.
+
 ## Next
 
-Reconstruct the floor and residue vectors, uncouple channels and synthesize PCM.
+Synthesize the PCM waveform, trim by granule position and compare with known signals and ffmpeg.

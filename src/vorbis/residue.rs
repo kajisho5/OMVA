@@ -41,3 +41,110 @@ impl Residue {
         Ok(Self { kind,begin,end,size,master,passes })
     }
 }
+
+impl Residue {
+    fn decode(&self, b: &mut Bits, books: &[Book], channels: &[usize],
+              active: &[bool], out: &mut [Vec<f64>]) -> R<()> {
+        if !channels.iter().any(|&c| active[c]) { return Ok(()); }
+        let merged=self.kind==2;
+        let width=out[0].len()*if merged {channels.len()} else {1};
+        let partitions=(self.end.min(width)-self.begin.min(width))/self.size;
+        let rows=if merged {1} else {channels.len()};
+        let mut classes=vec![vec![0;partitions];rows];
+        let master=&books[self.master];
+        for pass in 0..8 {
+            for start in (0..partitions).step_by(master.dim) {
+                let end=partitions.min(start+master.dim);
+                if pass==0 {
+                    for (j,row) in classes.iter_mut().enumerate() {
+                        if !merged && !active[channels[j]] { continue; }
+                        let mut word=master.scalar(b)?;
+                        // Take the high digits even in the final partial group.
+                        for i in (0..master.dim).rev() {
+                            if start+i<end { row[start+i]=word%self.passes.len(); }
+                            word/=self.passes.len();
+                        }
+                    }
+                }
+                for k in start..end {
+                    for (j,row) in classes.iter().enumerate() {
+                        if !merged && !active[channels[j]] { continue; }
+                        let Some(id)=self.passes[row[k]][pass] else { continue };
+                        let book=&books[id];
+                        let base=self.begin+k*self.size;
+                        let vectors=self.size/book.dim;
+                        for i in 0..vectors {
+                            book.vector(b,book.dim,|d,value| {
+                                let at=base+if self.kind==0 {i+d*vectors} else {i*book.dim+d};
+                                if merged {
+                                    out[channels[at%channels.len()]][at/channels.len()]+=value;
+                                } else { out[channels[j]][at]+=value; }
+                            })?;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn uncouple(m: f64, a: f64) -> (f64,f64) {
+    let delta=if m>0.0 {a} else {-a};
+    if a>0.0 {(m,m-delta)} else {(m+delta,m)}
+}
+
+impl super::Setup {
+    pub(super) fn spectrum(&self, b: &mut Bits, mapping: usize, n: usize) -> R<Vec<Vec<f64>>> {
+        let m=&self.maps[mapping];
+        let mut out=vec![vec![0.0;n];self.channels];
+        let mut curves=Vec::new();
+        let mut active=Vec::new();
+        for &sub in &m.mux {
+            let f=&self.floors[m.submaps[sub].0];
+            let curve=f.decode(b,&self.books,n)?;
+            // §4.3.2 discards all channels on a short floor packet.
+            if b.ended { return Ok(out); }
+            active.push(curve.is_some());
+            curves.push(curve);
+        }
+        for &(x,y) in &m.pairs {
+            if active[x] || active[y] { active[x]=true; active[y]=true; }
+        }
+        for (i,&(_,index)) in m.submaps.iter().enumerate() {
+            let channels: Vec<_>=(0..self.channels).filter(|&c| m.mux[c]==i).collect();
+            if let Err(e)=self.residues[index].decode(b,&self.books,&channels,&active,&mut out) {
+                // §8.6.2 keeps the coefficients read before packet exhaustion.
+                if b.ended { break; }
+                return Err(e);
+            }
+        }
+        for &(x,y) in m.pairs.iter().rev() {
+            for i in 0..n {
+                let (u,v)=uncouple(out[x][i],out[y][i]);
+                out[x][i]=u;
+                out[y][i]=v;
+            }
+        }
+        for (plane,curve) in out.iter_mut().zip(curves) {
+            if let Some(c)=curve {
+                for (v,f) in plane.iter_mut().zip(c) { *v*=f; }
+            } else { plane.fill(0.0); }
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn polar() {
+        assert_eq!(uncouple(3.,1.),(3.,2.));
+        assert_eq!(uncouple(3.,-1.),(2.,3.));
+        assert_eq!(uncouple(-3.,1.),(-3.,-2.));
+        assert_eq!(uncouple(-3.,-1.),(-2.,-3.));
+        assert_eq!(uncouple(0.,2.),(0.,2.));
+    }
+}
