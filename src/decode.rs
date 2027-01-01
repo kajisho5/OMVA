@@ -405,6 +405,7 @@ fn run(args: &Args) -> R<String> {
             ("streams", plain(input.streams.len())),
             ("unrecognized_bytes", plain(input.format.unrecognized_bytes)),
             ("missing_frames", input.format.missing_frames.and_then(plain)),
+            ("left_out", input.format.left_out()),
         ],
         output: vec![("path", text(&args.output)), ("size", plain(size))],
         decode: vec![

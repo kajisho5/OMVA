@@ -892,7 +892,8 @@ def case_formats(work, cache):
         if code != 0:
             return "csv: exit status %d: %s" % (code, err[:300])
         rows = list(csv.reader(io.StringIO(out)))
-        want = [["input"] + list(j["input"].values()), ["parameters"] + list(j["parameters"].values())]
+        # The last column of the input says what the movie lacks, which is nothing here.
+        want = [["input"] + list(j["input"].values()) + [""], ["parameters"] + list(j["parameters"].values())]
         want += [["segment"] + list(s.values()) for s in j["segments"]]
         want += [["summary"] + list(j["summary"].values())]
         want += [["check"] + [text(v) for v in c.values()] for c in j["checks"]]

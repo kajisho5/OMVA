@@ -14,6 +14,7 @@ use std::collections::BTreeSet;
 pub enum Value {
     Text(String),
     Plain(String),
+    List(Vec<String>),
 }
 
 impl Value {
@@ -21,12 +22,17 @@ impl Value {
         match self {
             Value::Text(text) => format!("\"{}\"", json_escape(text)),
             Value::Plain(value) => value.clone(),
+            Value::List(values) => {
+                let values: Vec<String> = values.iter().map(|value| format!("\"{}\"", json_escape(value))).collect();
+                format!("[{}]", values.join(", "))
+            }
         }
     }
 
-    pub fn plain(&self) -> &str {
+    pub fn plain(&self) -> String {
         match self {
-            Value::Text(value) | Value::Plain(value) => value,
+            Value::Text(value) | Value::Plain(value) => value.clone(),
+            Value::List(values) => values.join("; "),
         }
     }
 }
@@ -104,9 +110,16 @@ pub struct Format {
     pub start_time: f64,
     pub unrecognized_bytes: u64,
     pub missing_frames: Option<u64>,
+    /// What the file contains and the streams do not.
+    pub left_out: Vec<String>,
 }
 
 impl Format {
+    /// The field of this name, if there is anything to state.
+    pub fn left_out(&self) -> Option<Value> {
+        (!self.left_out.is_empty()).then(|| Value::List(self.left_out.clone()))
+    }
+
     pub fn fields(&self) -> Fields {
         let bit_rate = self.duration.and_then(|duration| bit_rate(self.size, duration));
         vec![
@@ -117,6 +130,7 @@ impl Format {
             ("start_time", seconds(self.start_time)),
             ("unrecognized_bytes", plain(self.unrecognized_bytes)),
             ("missing_frames", self.missing_frames.and_then(plain)),
+            ("left_out", self.left_out()),
         ]
     }
 }
@@ -270,6 +284,7 @@ fn of_movie(movie: &Movie) -> R<Report> {
         start_time: clock.seconds(movie.start),
         unrecognized_bytes: movie.foreign.as_ref().map_or(movie.len - last, |foreign| foreign.unrecognized),
         missing_frames: None,
+        left_out: movie.foreign.as_ref().map_or_else(Vec::new, |foreign| foreign.left_out.clone()),
     };
     Ok(Report { streams, format })
 }
@@ -290,13 +305,13 @@ pub fn object(fields: &Fields) -> String {
 
 /// The fields as attributes of an element of XML, each with a space in front.
 pub fn xml(fields: &Fields) -> String {
-    let attribute = |(name, value): &(&str, Option<Value>)| Some(format!(" {name}=\"{}\"", xml_escape(value.as_ref()?.plain())));
+    let attribute = |(name, value): &(&str, Option<Value>)| Some(format!(" {name}=\"{}\"", xml_escape(&value.as_ref()?.plain())));
     fields.iter().filter_map(attribute).collect()
 }
 
 /// The fields as columns of CSV, each with a comma in front.
 pub fn csv(fields: &Fields) -> String {
-    let column = |(_, value): &(&str, Option<Value>)| format!(",{}", csv_escape(value.as_ref().map_or("", Value::plain)));
+    let column = |(_, value): &(&str, Option<Value>)| format!(",{}", csv_escape(&value.as_ref().map_or_else(String::new, Value::plain)));
     fields.iter().map(column).collect()
 }
 
@@ -375,6 +390,10 @@ mod tests {
             let named = ("unsupported_format".to_string(), name.to_string());
             let ape = [&b"APETAGEX"[..], &[208, 7, 0, 0, 32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xA0], &[0; 8], &[0; 32]].concat();
             for tag in [&b""[..], b"ID3\x04\0\0\0\0\0\x05abcde", &ape] {
+                // Without a tag, it is read.
+                if name == "mpegts" && tag.is_empty() {
+                    continue;
+                }
                 assert_eq!(refusal(&[tag, start, &mp3(20)].concat()), named);
             }
         }
@@ -445,7 +464,7 @@ mod tests {
         assert_eq!(report.render("json"), REPORT.replace("SIZE", &size).replace("RATE", &rate));
         let csv = "stream,0,h264,video,320,180,30,,,10440,0.266667,0.000000,320,180,0,false,1\n\
                    stream,1,aac,audio,,,,48000,2,8156,0.256000,0.000000,,,,,1\n\
-                   format,\"mov,mp4,m4a,3gp,3g2,mj2\",0.266667,SIZE,RATE,0.000000,0,\n";
+                   format,\"mov,mp4,m4a,3gp,3g2,mj2\",0.266667,SIZE,RATE,0.000000,0,,\n";
         assert_eq!(report.render("csv"), csv.replace("SIZE", &size).replace("RATE", &rate));
         let xml = report.render("xml");
         assert!(xml.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<omva>\n    <streams>\n        <stream index=\"0\" codec_name=\"h264\""));
@@ -532,13 +551,13 @@ mod tests {
         assert_eq!((report.format.unrecognized_bytes, report.format.size), (7, content.len() as u64 + 7));
         let report = probe_bytes(&[&mp3(5)[..], b"remains"].concat()).unwrap();
         assert_eq!((report.format.unrecognized_bytes, report.format.missing_frames), (7, None));
-        let csv = "stream,0,mp3,audio,,,,44100,2,128000,0.130612,0.000000,,,,,\nformat,mp3,0.130612,2092,128135,0.000000,7,\n";
+        let csv = "stream,0,mp3,audio,,,,44100,2,128000,0.130612,0.000000,,,,,\nformat,mp3,0.130612,2092,128135,0.000000,7,,\n";
         assert_eq!(report.render("csv"), csv);
     }
 
     #[test]
     fn numbers_are_rounded_as_the_specification_states() {
-        let text = |value: Option<Value>| value.unwrap().plain().to_string();
+        let text = |value: Option<Value>| value.unwrap().plain();
         let decimals = [30.0, 30000.0 / 1001.0, 23.9764, 0.0004, 0.0005, 100.0].map(|v| text(short(v)));
         assert_eq!(decimals, ["30", "29.97", "23.976", "0", "0.001", "100"]);
         assert_eq!([0.0078125, 0.0234375, 10.0].map(|v| text(seconds(v))), ["0.007812", "0.023438", "10.000000"]);

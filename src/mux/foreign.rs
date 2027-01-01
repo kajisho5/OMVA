@@ -7,8 +7,8 @@ use super::boxes::{boxed, common, Header};
 use super::compose::{edts, fixed, full, matrix_fields, stbl, NewTrack, Place};
 use crate::chapters::{self, Mark};
 use crate::input::{Input, Source};
-use crate::movie::Samples;
-use crate::R;
+use crate::movie::{Sample, Samples};
+use crate::{unsupported, PErr, R};
 
 /// What the movie model does not say about a file of another format.
 #[derive(Debug, Clone, PartialEq)]
@@ -53,6 +53,39 @@ pub struct ForeignTrack {
     pub groups: Vec<u8>,
 }
 
+pub fn too_long() -> PErr {
+    unsupported("unsupported_format", "a frame lasts too long for a movie")
+}
+
+/// The samples of frames that are each shown until the next one, and by how much all of
+/// them are shown later than `times` says. The frames are in the order in which they are
+/// decoded, and `order` has their numbers in that of their times. `place` tells where a
+/// frame lies, how long it is, and whether a decoder can begin with it. `length` is for
+/// how long the last one is shown.
+pub fn in_order(place: impl Fn(usize) -> (u64, u32, bool), times: &[i64], order: &[usize], length: i64) -> R<(Samples, i64)> {
+    let begins = |number: usize| times[order[number]];
+    // A frame is decoded when as many frames have been shown as were decoded.
+    let delay = (0..times.len()).map(|number| begins(number) - times[number]).max().unwrap_or(0);
+    let mut samples = Samples::default();
+    for (number, &shown) in times.iter().enumerate() {
+        let time = begins(number);
+        let duration = if number + 1 < times.len() { begins(number + 1) - time } else { length };
+        let (offset, size, sync) = place(number);
+        let sample = Sample {
+            offset,
+            size,
+            time: time - begins(0),
+            duration: u32::try_from(duration).map_err(|_| too_long())?,
+            shift: i32::try_from(shown - time + delay).map_err(|_| too_long())?,
+            sync,
+            depends: 0,
+            entry: 0,
+        };
+        samples.push(1, &sample);
+    }
+    Ok((samples, delay))
+}
+
 #[derive(Default)]
 pub struct Facts {
     /// When the file was made, in seconds since 1904.
@@ -87,7 +120,9 @@ fn edit_list(track: &ForeignTrack, timescale: u32) -> (Vec<(u64, i64)>, u64) {
         return (vec![(1, -1)], 1);
     }
     let whole = Played { start: 0, media: 0, length: track.samples.length() };
-    if track.played == [whole] && track.samples.shifts().runs().iter().all(|run| run.1 == 0) {
+    // Sound that needs samples in front of it keeps the list, which states that
+    // it begins at 0. Apple's software would assume something else without it.
+    if track.played == [whole] && track.groups.is_empty() && track.samples.shifts().runs().iter().all(|run| run.1 == 0) {
         edits.clear();
     }
     (edits, at as u64)

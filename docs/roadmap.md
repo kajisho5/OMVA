@@ -14,7 +14,7 @@ The final form (design.md §9):
 
 ## 2. Where OMVA Stands
 
-ffmpeg 9.1 lists 1,930 functions: 378 demuxers, 193 muxers, 561 decoders, 231 encoders and 567 filters. **OMVA does the work of 43 of them, about 2 percent.** The list is `COUNTERPARTS` in `tests/versus/run_tests.py`.
+ffmpeg 9.1 lists 1,930 functions: 378 demuxers, 193 muxers, 561 decoders, 231 encoders and 567 filters. **OMVA does the work of 44 of them, about 2 percent.** The list is `COUNTERPARTS` in `tests/versus/run_tests.py`.
 
 The number counts a format that everybody uses like one that hardly anybody does. So it says how far it is to the goal, and not how much of the daily work is possible. What OMVA does better and worse than ffmpeg is measured in [comparison-with-ffmpeg.md](comparison-with-ffmpeg.md).
 
@@ -37,7 +37,7 @@ From top to bottom, what is used most comes first. "Functions" is the number of 
 | Step | Functions | Done | State |
 |---|---|---|---|
 | 1. The foundation | 43 | 43 | Done |
-| 2. Transport streams (TS) | 3 | 0 | **In progress** |
+| 2. Transport streams (TS) | 3 | 1 | **In progress** |
 | 3. Read the formats in use today | 160 | 0 | Next |
 | 4. Common ways to change pictures and sound | 123 | 0 | |
 | 5. Images and subtitles | 154 | 0 | |
@@ -60,7 +60,8 @@ From top to bottom, what is used most comes first. "Functions" is the number of 
 ### Step 2: Transport Streams — In Progress
 
 - **Possible then**: recordings of broadcasts, streams and camcorders are cut and put into MP4 without loss
-- [ ] Read TS and M2TS: several programs, times that wrap around, packets that are lost or repeated
+- [x] Read TS and M2TS: times that wrap around, packets that are repeated, recordings that begin and end anywhere ([specification](mpegts-spec.md))
+- [ ] Read files with several programs, and join recordings with gaps on request. Until then they are refused
 - [ ] Write TS
 - What is missing in a recording is reported and never skipped silently
 

@@ -323,6 +323,7 @@ The report consists of six parts: `input` / `output` / `decode` / `streams` / `v
 | input.streams | Integer | - | Always | Total number of streams of probe |
 | input.unrecognized_bytes | Integer | bytes | Always | format.unrecognized_bytes of probe: bytes at places where the format has no use for any |
 | input.missing_frames | Integer | - | MP3, and if the file states a number of frames | format.missing_frames of probe: how many of the stated frames the file does not have |
+| input.left_out | Array of strings | - | When probe states it | format.left_out of probe: what of the file is not in the result |
 | output.path | String | - | Always | The output path passed as an argument, as-is |
 | output.size | Integer | bytes | Always | Number of bytes in the output file |
 | decode.audio_tracks | Integer | - | Always | MP4 path: total number of audio tracks. MP3 path: always 1 |
@@ -373,7 +374,7 @@ The report consists of six parts: `input` / `output` / `decode` / `streams` / `v
 
 - No header row is attached. Lines end with LF
 - The structure of rows is fixed:
-  - `input, path, format_name, duration, size, streams, unrecognized_bytes, missing_frames` (8 columns)
+  - `input, path, format_name, duration, size, streams, unrecognized_bytes, missing_frames, left_out` (9 columns)
   - `output, path, size` (3 columns)
   - `decode, audio_tracks, selected_audio_track, selected_stream_index, codec_name, profile, frames, samples_per_channel, priming_samples, trailing_samples, sample_rate, channels, peak_abs, rms, start_time, silence_samples, drift, silent_frames, trim_source` (19 columns)
   - `stream, index, codec_name, codec_type, samples, duration` (6 columns. One row per element of streams, but the element is always exactly one)
@@ -555,6 +556,7 @@ The other eight departures that this section listed up to 0.3 no longer exist: t
 
 | Version | Date | Content |
 |---|---|---|
+| 0.6-draft correction | 2027-01-01 | **MPEG transport streams (§9.2).** They are read like MP4/MOV files (movie model specification 0.9). New field `input.left_out`, and one more column in CSV |
 | 0.6-draft | 2026-12-25 | **Several threads (§2.5, §12-18).** Frames may be decoded side by side. The rules say what a thread has to decode in front of its own frames, and that nothing may depend on the number of threads. The samples are those of 0.5. **Speed measured again (§11):** decode was up to 3.3 times slower than ffmpeg for long sound, and is now ahead at every length |
 | 0.5-draft correction | 2026-12-25 | **Speed and memory beside ffmpeg measured again (§11),** with a build of ffmpeg that starts in 13 ms instead of 52 ms. That decode is faster for short files was a property of the other build. The provisions are unchanged |
 | 0.5-draft | 2026-12-24 | **iTunSMPB (§5.3).** Files that state only there which part of the sound is the recording are decoded without the samples of the encoder. `afconvert` of macOS and fdkaac write such files with the extension `.m4a`. Until 0.4 all samples were output, so the sound began 2,112 or 2,048 samples (48 or 46 ms) late and had silence at its end, and the report did not say so. The new field decode.trim_source names what states the samples that are not output, or that the file states nothing (§9.1). In CSV it is a new last column of the row `decode` |
