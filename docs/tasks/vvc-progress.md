@@ -16,6 +16,11 @@
 - Added filter parameters, LMCS curves and scaling list decoding, including deferred suffix APS updates. Repeating all 444 schedule comparisons with APS parsing produced an identical report.
 - 24 module tests passed in a standalone rustc test harness. Three further scratch mutations failed the expected tests. This is an intermediate step, not a claim of sample decoding.
 
+## Stage 2, part 2 — coding trees and sample reconstruction
+
+- Added split rules and contexts, quantization groups, regular and transform-skip coefficients, joint chroma, inverse quantization and integer kernels, BDPCM, ordinary directional, planar, DC and cross-component prediction. Extracted transform tables from H.266 §8.7.4 and interpolation weights from Table 25. Added CTU filter syntax. Pending filters still give an error where they can affect the result.
+- Standalone rustc harness passed 34 module tests. Seven more scratch faults each failed an independent test. In a temporary Annex B driver, three of four 128×128 10-bit signals made with ffmpeg 9.1 libvvenc (midpoint, grey and red) matched all 49,152 bytes each. The fourth, testsrc2, reached IBC at bit 437 in the first CTU. These are synthetic probes, not conformance results.
+
 ## Next
 
-Decode coding trees, prediction and residual data with the arithmetic decoder.
+Continue intra reconstruction, including IBC and matrix prediction. Check nonconstant images and official streams.

@@ -12,6 +12,7 @@ mod dpb;
 mod contexts;
 mod cabac;
 mod adaptation;
+mod coding;
 use picture::Picture;
 use sequence::{Sequence,width};
 use nal::{Nal,Reader};
@@ -194,7 +195,7 @@ impl Decoder {
             self.index = index.checked_add(1).ok_or_else(|| bad("too many VVC access units"))?;
             let order = self.dpb.prepare(s,h,&mut a.slices,tid,&mut out)?;
             if !order.skip {
-                let frame = reconstruct(&a,s,p,order,index)?;
+                let frame = reconstruct(&a,s,p,order,index,&self.aps)?;
                 self.dpb.store(s.buffer,order,tid,!h.non_ref,frame,&mut out)?;
             }
         }
@@ -210,8 +211,34 @@ impl Decoder {
     }
 }
 
-fn reconstruct(_a: &Access, _s: &Sequence, _p: &Picture, _order: Order, _index: u32) -> R<Frame> {
-    Err(missing("VVC slice reconstruction"))
+fn reconstruct(a: &Access, s: &Sequence, p: &Picture, order: Order, index: u32, aps: &adaptation::Adaptation) -> R<Frame> {
+    let h = a.header.as_ref().ok_or_else(|| bad("missing VVC picture header"))?;
+    if h.lmcs.is_some() { return Err(missing("VVC luma mapping")); }
+    let mut planes = coding::decode(a,s,p,aps)?;
+    let [left,right,top,bottom] = p.crop;
+    let width = p.w-left-right;
+    let height = p.h-top-bottom;
+    if p.crop != [0;4] {
+        for (k,plane) in planes.iter_mut().enumerate() {
+            let (sx,sy) = if k == 0 { (1,1) } else { sequence::subsampling(s.format) };
+            let stride = (p.w/sx) as usize;
+            let row = (width/sx) as usize;
+            let rows = (height/sy) as usize;
+            let start = (top/sy) as usize*stride+(left/sx) as usize;
+            for y in 0..rows {
+                let at = start+y*stride;
+                plane.copy_within(at..at+row,y*row);
+            }
+            plane.truncate(row*rows);
+        }
+    }
+    let mut color = s.display.color;
+    if let Some(locations) = s.display.locations {
+        let bottom = a.messages.bottom.ok_or_else(|| missing("distinct VVC chroma locations without field indication"))?;
+        color.chroma_location = Some(locations[bottom as usize]);
+    }
+    Ok(Frame { source_index:index,random_access:order.random_access,width,height,
+        depths:[s.depth;2],chroma_format:s.format,planes,color,sample_aspect:s.display.aspect })
 }
 
 #[test]
