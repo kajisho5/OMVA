@@ -1,0 +1,216 @@
+//! Versatile Video Coding. Clause numbers refer to Rec. ITU-T H.266
+//! (01/2026), except where another specification is named.
+
+use crate::{bits::BitReader,corrupt,unsupported,PErr,R};
+
+mod nal;
+mod params;
+mod sequence;
+mod picture;
+mod header;
+mod dpb;
+use picture::Picture;
+use sequence::{Sequence,width};
+use nal::{Nal,Reader};
+
+fn bad(why: &str) -> PErr { corrupt("invalid_bitstream",why) }
+fn missing(why: &str) -> PErr { unsupported("unsupported_codec",why) }
+fn check(ok: bool, why: &str) -> R<()> {
+    if ok { Ok(()) } else { Err(bad(why)) }
+}
+
+use dpb::{Dpb,Order};
+use header::{Header,Slice};
+use nal::Messages;
+use params::Video;
+
+#[derive(Clone)]
+pub struct Frame {
+    pub source_index: u32,
+    pub random_access: bool,
+    pub width: u32,
+    pub height: u32,
+    pub depths: [u32;2],
+    pub chroma_format: u32,
+    pub planes: Vec<Vec<u16>>,
+    pub color: crate::h264::ColorInfo,
+    pub sample_aspect: Option<(u16,u16)>,
+}
+
+pub struct Decoder {
+    index: u32,
+    base: Option<u8>,
+    videos: [Option<Video>;16],
+    sequences: [Option<Sequence>;16],
+    pictures: [Option<Picture>;64],
+    dpb: Dpb<Frame>,
+}
+
+impl Default for Decoder {
+    fn default() -> Self {
+        Self { index:0,base:None,videos:std::array::from_fn(|_| None),
+            sequences:std::array::from_fn(|_| None),pictures:std::array::from_fn(|_| None),
+            dpb:Dpb::default() }
+    }
+}
+
+#[derive(Default)]
+struct Access {
+    header: Option<Header>,
+    slices: Vec<Slice>,
+    nals: Vec<Nal>,
+    messages: Messages,
+    next: usize,
+    inline: bool,
+    eos: bool,
+}
+
+impl Decoder {
+    pub fn new() -> Self { Self::default() }
+
+    fn sets<'a>(sequences: &'a [Option<Sequence>;16], pictures: &'a [Option<Picture>;64],
+        h: &Header) -> R<(&'a Sequence,&'a Picture)> {
+        let p = pictures[h.pps].as_ref().ok_or_else(|| bad("missing VVC picture parameters"))?;
+        let s = sequences[p.sps].as_ref().ok_or_else(|| bad("missing VVC sequence parameters"))?;
+        Ok((s,p))
+    }
+
+    fn slice(&self, a: &mut Access, n: Nal) -> R<()> {
+        let b = &mut n.bits();
+        let inline = b.flag()?;
+        check(!a.inline && (!inline || a.header.is_none()),"multiple VVC picture headers in access unit")?;
+        if inline {
+            a.header = Some(Header::read(b,&self.sequences,&self.pictures)?);
+            a.inline = true;
+        }
+        let h = a.header.as_ref().ok_or_else(|| bad("VVC slice without picture header"))?;
+        let (s,p) = Self::sets(&self.sequences,&self.pictures,h)?;
+        check(n.tid as u32 <= s.max,"VVC slice exceeds maximum temporal id")?;
+        check(a.nals.first().is_none_or(|v| v.tid == n.tid && (p.mixed || v.kind == n.kind)),
+            "inconsistent VVC slice NAL types or sublayers")?;
+        check(a.slices.len() < s.limits.slices as usize,"too many VVC slices for level")?;
+        let sh = Slice::read(b,&n,inline,h,s,p)?;
+        let l = &p.layout;
+        if l.rect {
+            let prior: usize = l.slices[..sh.sub].iter().map(Vec::len).sum();
+            let local = a.slices.len().checked_sub(prior).ok_or_else(|| bad("out-of-order VVC subpictures"))?;
+            check(l.slices[sh.sub].get(local) == Some(&sh.addrs),"missing or out-of-order VVC slice")?;
+        } else {
+            check(l.tile(sh.addrs[0]) == a.next,"nonconsecutive raster VVC slices")?;
+            a.next = l.tile(*sh.addrs.last().unwrap())+1;
+        }
+        a.slices.push(sh);
+        a.nals.push(n);
+        Ok(())
+    }
+
+    fn unit(&mut self, a: &mut Access, n: Nal) -> R<()> {
+        if n.kind == 14 {
+            let v = Video::read(&mut n.bits())?;
+            let id = v.id;
+            self.base = Some(v.layers[0] as u8);
+            self.videos[id] = Some(v);
+            return Ok(());
+        }
+        if n.kind == 15 { self.base.get_or_insert(n.layer); }
+        if self.base.is_some_and(|layer| layer != n.layer) && !matches!(n.kind,12|13|20|22) {
+            return Ok(());
+        }
+        check(!a.slices.is_empty() || !matches!(n.kind,18|24|25),"VVC suffix before first slice")?;
+        check(a.header.is_none() || !matches!(n.kind,13..=16),"VVC parameter set after picture header")?;
+        check(!a.eos || matches!(n.kind,21|22),"misplaced VVC end of sequence")?;
+        check(a.slices.is_empty() || !matches!(n.kind,12..=17|19|20|23),"prefix NAL after VVC slice")?;
+        let mut b = n.bits();
+        match n.kind {
+            0..=3|7..=10 => self.slice(a,n)?,
+            12 => params::point(&mut b)?,
+            13 => params::capability(&mut b)?,
+            15 => {
+                let s = Sequence::read(&mut b)?;
+                if s.vps != 0 {
+                    let v = self.videos[s.vps].as_ref().ok_or_else(|| bad("missing VVC VPS for SPS"))?;
+                    check(s.max <= v.max,"VVC SPS exceeds VPS sublayers")?;
+                }
+                let id = s.id;
+                for p in &mut self.pictures {
+                    if p.as_ref().is_some_and(|p| p.sps == id) { *p = None; }
+                }
+                self.sequences[id] = Some(s);
+            }
+            16 => {
+                let p = Picture::read(&mut b,&self.sequences)?;
+                let id = p.id;
+                self.pictures[id] = Some(p);
+            }
+            19 => {
+                check(a.header.is_none(),"duplicate VVC picture header")?;
+                a.header = Some(Header::read(&mut b,&self.sequences,&self.pictures)?);
+                b.end()?;
+            }
+            20 => { b.skip(4)?; b.end()?; }
+            21|22 => a.eos = true,
+            23|24 => {
+                let messages = n.sei()?;
+                if let Some(hash) = messages.hash {
+                    check(a.messages.hash.replace(hash).is_none(),"multiple VVC decoded picture hashes")?;
+                }
+                if messages.bottom.is_some() { a.messages.bottom = messages.bottom; }
+            }
+            25 => check(n.data.last() == Some(&128) && n.data[..n.data.len()-1].iter().all(|&v| v == 255),
+                "invalid VVC filler bytes")?,
+            _ => (),
+        }
+        Ok(())
+    }
+
+    /// Decode an access unit without start codes or lengths. Parameter
+    /// sets may also arrive separately, before the first access unit.
+    pub fn decode(&mut self, units: &[&[u8]]) -> R<Vec<Frame>> {
+        let mut a = Access::default();
+        for (i,&unit) in units.iter().enumerate() {
+            Nal::read(unit).and_then(|n| if let Some(n) = n { self.unit(&mut a,n) } else { Ok(()) })
+                .map_err(|mut e| {
+                    e.message = format!("VVC access unit {}, NAL {i}: {}",self.index,e.message);
+                    e
+                })?;
+        }
+        let mut out = Vec::new();
+        if let Some(ref h) = a.header {
+            let tid = a.nals.first().ok_or_else(|| bad("VVC picture header without slices"))?.tid;
+            let (s,p) = Self::sets(&self.sequences,&self.pictures,h)?;
+            let layout = &p.layout;
+            let total = layout.stride*layout.height;
+            check(a.slices.iter().map(|v| v.addrs.len()).sum::<usize>() == total as usize,
+                "incomplete VVC picture")?;
+            check(!p.mixed || a.slices.iter().any(|v| v.nal != a.slices[0].nal),"missing mixed VVC slice types")?;
+            let index = self.index;
+            self.index = index.checked_add(1).ok_or_else(|| bad("too many VVC access units"))?;
+            let order = self.dpb.prepare(s,h,&mut a.slices,tid,&mut out)?;
+            if !order.skip {
+                let frame = reconstruct(&a,s,p,order,index)?;
+                self.dpb.store(s.buffer,order,tid,!h.non_ref,frame,&mut out)?;
+            }
+        }
+        if a.eos { self.dpb.eos(); }
+        Ok(out)
+    }
+
+    pub fn finish(&mut self) -> R<Vec<Frame>> {
+        let mut out = Vec::new();
+        self.dpb.finish(&mut out)?;
+        Ok(out)
+    }
+}
+
+fn reconstruct(_a: &Access, _s: &Sequence, _p: &Picture, _order: Order, _index: u32) -> R<Frame> {
+    Err(missing("VVC slice reconstruction"))
+}
+
+#[test]
+fn orphan_suffix_does_not_apply_to_the_next_picture() {
+    let mut d = Decoder::new();
+    match d.decode(&[&[0,193,132,4,1,128,7,9,128]]) {
+        Err(e) => assert!(e.message.contains("suffix before first slice")),
+        Ok(_) => panic!("accepted an orphan decoded picture hash"),
+    }
+}

@@ -1,0 +1,15 @@
+# H.266 decoder
+
+## Stage 1 — syntax and output order, with exceptions
+
+- Implemented RBSP reading, VPS, SPS, PPS, VUI, field and hash SEI extraction, tile and slice mapping, picture and slice headers, reference lists, POC and Annex C.5.2 output order. The public decoder returns an unsupported error at reconstruction. No placeholder pictures are returned.
+- Read [H.266 (01/2026)](https://www.itu.int/rec/T-REC-H.266-202601-I/en) §§6–8 and Annexes A–C, H.274 (01/2026) §§7, 8.8, 8.16 and H.273 (07/2024) Table 7. Used the [ITU exchange](https://www.itu.int/wftp3/av-arch/jvet-site/bitstream_exchange/) directories VVC/FDIS_r1, VVC2ndEd/FDIS and VVC3rdEd/DIS. No media or standards checked in.
+- 1,112 archives, 444 distinct coded streams by digest. A temporary Rust driver recorded the POC and cropped dimensions at output instead of reconstructing samples. 431 distinct streams matched a complete base-layer .opl schedule (32,207 pictures). Full-list matches by edition were 275/283, 404/411 and 409/418. GDR_A_2 includes the GDR picture itself when the recovery interval is zero, following §7.4.3.8, Annex A.3.1 and the published outputs. The literal GDR exclusion in §8.1.2 does not distinguish that case.
+- Rejections: LTRP_A_3 at AU 21 and RPL_A_2 at AU 7 signal temporal id 1 above SPS maximum 0. RAP_B_1 and RAP_B_2 begin with a suffix SEI before any VCL (§7.4.2.4.4). STILL_B_1 has STSA slices flagged as GDR after the first picture. VPS_C_2 and VPS_C_3 signal no output layer in OLS 2 (§7.4.3.3). Keep these failures visible.
+- No base-layer .opl rows for SPATSCAL444_A_2/_3, SPATSCAL_A_3/_4, ILRPL_B_1 or OLSMultiProfile_B_2. Check base output against available per-layer digests at reconstruction. The first-edition STILL444_B_1 list has only the first picture, which matches, later lists cover all five.
+- Tested six temporary mutations in separate scratch builds. All six were detected.
+- `cargo test --lib vvc::` passed 17 tests. `cargo clippy --lib` reported nine dead-code warnings for fields and methods awaiting reconstruction.
+
+## Next
+
+Stage 2. Derive the CABAC tables, decode coding trees and reconstruct intra pictures. Revisit the schedule exceptions and compare samples, including in-stream hashes, as reconstruction becomes available.
