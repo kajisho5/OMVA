@@ -1,6 +1,8 @@
 //! Apple ProRes, SMPTE RDD 36:2015. The input unit is one complete icpf frame.
 use crate::{corrupt, unsupported, PErr, R};
 mod layout;
+mod scan;
+mod vlc;
 
 fn invalid(message: &str) -> PErr {
     corrupt("invalid_bitstream", &format!("ProRes: {message}"))
