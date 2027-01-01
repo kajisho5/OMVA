@@ -141,7 +141,11 @@ impl Sound {
     /// Find the sound of the track `track`, counted from 1 among those with
     /// sound, of the file at `path`.
     pub fn open(path: &str, track: usize) -> R<Sound> {
-        let input = Input::open(path)?;
+        Sound::of_input(Input::open(path)?, track)
+    }
+
+    /// The same for a file that is open.
+    pub fn of_input(input: Input, track: usize) -> R<Sound> {
         match probe::kind(&input)? {
             Kind::Wav => Err(unsupported("unsupported_format", "a WAV file has nothing to decode")),
             Kind::Movie => Sound::of_movie(Movie::read_input(input)?, track),

@@ -48,8 +48,8 @@ COUNTERPARTS = {
     "muxers": ("formats to write", ["ipod", "matroska", "mov", "mp4", "wav", "webm"]),
     "decoders": ("decoders", ["aac", "flac", "h264", "hevc", "mp3", "pcm_s16le", "pcm_s24le", "pcm_s32le", "pcm_u8", "subrip", "webvtt"]),
     "encoders": ("encoders", ["aac", "libx264", "mov_text", "pcm_s16le", "pcm_s24le", "pcm_s32le", "pcm_u8", "png"]),
-    "filters": ("filters", ["alimiter", "blackdetect", "crop", "ebur128", "fps", "hflip", "loudnorm", "pad", "scale",
-                            "silencedetect", "subtitles", "transpose", "vflip", "volume"]),
+    "filters": ("filters", ["alimiter", "aphasemeter", "blackdetect", "crop", "ebur128", "fps", "freezedetect", "hflip", "loudnorm", "pad", "scale",
+                            "silencedetect", "subtitles", "transpose", "vflip", "vfrdet", "volume"]),
 }
 
 # Questions that OMVA does not answer rightly, and why.
@@ -69,6 +69,7 @@ SLOWER = {
     ("black", "1 min of 1080p"): (1.7, SLOW_PICTURES),
     ("black", "20 s of 1080p with one key frame"): (2.6, SLOW_PICTURES),
     ("black", "20 s of HEVC in 1080p"): (14, SLOW_HEVC + ". OMVA also compares the checksum of each picture"),
+    ("faults", "1 min of 1080p"): (3.0, SLOW_PICTURES + ". Every picture has to be decoded"),
     ("frame", "a picture 10 s behind the only key frame"): (2.4, SLOW_PICTURES),
     ("frame", "a picture in 20 s of HEVC in 1080p"): (3.0, SLOW_HEVC),
     ("convert", "5 s of 1080p as 720p"): (2.4, SLOW_ENCODING),

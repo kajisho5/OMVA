@@ -1,8 +1,8 @@
-# OMVA silence Component Specification (Stage 3, Second Component) v0.3 Draft
+# OMVA silence Component Specification (Stage 3, Second Component) v0.4 Draft
 
-Created 2026-12-05. Revised 2026-12-23 (v0.2) and 2026-12-25 (v0.3). The implementation specification for silence, the second component of Stage 3, "Measure and Adjust," in §4 of the overall design v0.3 (video-editing-engine-overall-design.md). Prerequisites: the loudness specification (omva-stage3-loudness-spec.md), the probe contract specification 0.3 (how a WAV file is read), the actual CLI, report, and error classification of the existing components (probe / remux / cut / extract / join / decode / loudness), and actual measurements of the silencedetect filter of ffmpeg 9.1 (§8 of this document).
+Created 2026-12-05. Revised 2026-12-23 (v0.2), 2026-12-25 (v0.3) and 2027-01-02 (v0.4). The implementation specification for silence, the second component of Stage 3, "Measure and Adjust," in §4 of the overall design v0.3 (video-editing-engine-overall-design.md). Prerequisites: the loudness specification (omva-stage3-loudness-spec.md), the probe contract specification 0.3 (how a WAV file is read), the actual CLI, report, and error classification of the existing components (probe / remux / cut / extract / join / decode / loudness), and actual measurements of the silencedetect filter of ffmpeg 9.1 (§8 of this document).
 
-Status: Draft. The reference implementation silence v0.1 has been implemented; its acceptance tests are in tests/silence/run_tests.py. v0.2 reads the file by the rules of the probe specification (§3, §7); v0.3 takes the sound part by part and changes how the two scans go through it (§5.2). The reference implementation follows both.
+Status: Draft. The reference implementation silence v0.1 has been implemented; its acceptance tests are in tests/silence/run_tests.py. v0.2 reads the file by the rules of the probe specification (§3, §7); v0.3 takes the sound part by part and changes how the two scans go through it (§5.2); v0.4 corrects the minimum number of samples (§2.4). The reference implementation follows all of them.
 
 ## 1. Role and Responsibility
 
@@ -33,7 +33,7 @@ Status: Draft. The reference implementation silence v0.1 has been implemented; i
 ### 2.4 Segments
 
 - A **silence run** is a maximal sequence of consecutive silent frames. It is expressed by the start sample s (the index of the first silent frame), the end sample e (the index of the last silent frame + 1, an exclusive end), and the length L = e − s (a number of samples)
-- The minimum sample count M is M = ceil(D × sample_rate) (the method of computation itself — computing the product of D and sample_rate in f64 and taking its ceiling — is the definition)
+- The minimum sample count M is M = ceil(D × sample_rate) for D as it is written. In numbers of 64 bits the product can lie above a whole number by its rounding error, as with 1.1 × 48,000. So it is made smaller by 10^−15 of itself first
 - A silence run is **reported as a segment** if and only if L >= M. A run with L < M is not reported (it is not silently discarded: the fact that it was not reported can be read from the summary counts, which count only segments. Aggregation of short runs themselves is open question §9-5)
 - A run that starts at the beginning of the file (s = 0) and a run that ends at the end of the file (e = the total number of frames) are handled by the same rule. A run at the end is reported as closed at the end of the file
 - The representation of a segment in seconds is start = s / sample_rate, end = e / sample_rate, duration = L / sample_rate, output to 6 decimal places (the manner of numeric notation of the probe specification). Seconds are for display; the authoritative boundaries are the sample indices
@@ -171,6 +171,7 @@ The axis in which this component is inferior is declared without concealment:
 
 ## Change History
 
+- v0.4 draft (2027-01-02): Silence that lasts exactly as long as the minimum duration is found for every duration (§2.4). Until now, `--min-duration 1.1` asked for 52,801 samples at 48,000 Hz instead of 52,800, and silence of exactly 1.1 s was not reported. The default of 2 s is not concerned.
 - v0.3 draft (2026-12-25): The sound is taken part by part, and both scans were rewritten (§5.2). Until now the first one went frame by frame, the second one block by block, and the whole sound lay in memory as numbers of 8 bytes. The definition of detection is unchanged; in 896 runs over 448 files, every report was the same as before. §8 was measured anew with ffmpeg 9.1. It states speed, memory, and where this component is behind, and no longer claims that ffmpeg reports the end of a silence less exactly: both report the same position
 - v0.2 draft (2026-12-23): The format of the input is decided, and a WAV file is read, by the rules of the probe specification 0.3 (§3). The consequences are those listed in the change history of the loudness specification v0.5. The definition of detection and all values for files that were accepted before are unchanged. The status line, which still said that the component was not implemented, was corrected
 - v0.1 draft correction (2026-12-08): §7 reference unified to the OMVA Error Taxonomy Registry 0.1 (§4.x); restructured into the Registry's two-part form (referenced-codes list with occurrence conditions + declaration of no newly defined codes). No code, category, or meaning changed.

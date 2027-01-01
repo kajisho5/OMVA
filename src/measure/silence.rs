@@ -14,6 +14,12 @@ pub fn amp_to_dbfs(p: f64) -> Option<f64> {
     }
 }
 
+/// How many samples a duration in seconds has at least. 1.1 s at 48,000 Hz are
+/// 52800.00000000001 in numbers of 64 bits, which must not become one sample more.
+pub fn least_frames(duration: f64, rate: u32) -> u64 {
+    (duration * rate as f64 * (1.0 - 1e-15)).ceil() as u64
+}
+
 /// Silence of at least the minimum length: the first frame, the one behind the
 /// last, and the largest amplitude in between.
 #[derive(Clone, Copy, Debug, PartialEq)]

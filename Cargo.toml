@@ -45,6 +45,10 @@ name = "silence"
 path = "src/silence.rs"
 
 [[bin]]
+name = "faults"
+path = "src/faults.rs"
+
+[[bin]]
 name = "frame"
 path = "src/frame.rs"
 
