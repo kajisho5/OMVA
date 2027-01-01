@@ -82,6 +82,7 @@ pub mod picture;
 pub mod presented;
 pub mod probe;
 pub mod process;
+pub mod prores;
 mod raster;
 pub mod sample_entry;
 pub mod reshape;
