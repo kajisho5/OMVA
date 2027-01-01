@@ -112,6 +112,9 @@ def commands():
         yield ["convert", name, "--size", "x144", "--qp", "31", "--subtitles", "lines.srt", "--output", "out.mov"]
         yield ["convert", name, "--qp", "26", "--gain", "-3", "--output", "out.mp4"]
         yield ["convert", name, "--draw-subtitles", "squares.vtt", "--font", "blocks.ttf", "--output", "out.mp4"]
+        yield ["convert", name, "--turn", "90", "--output", "out.mp4"]
+        yield ["convert", name, "--crop", "64x48+8+4", "--turn", "270", "--fit", "96x96", "--upright", "--rate", "23.976", "--output", "out.mp4"]
+        yield ["convert", name, "--fill", "90x160", "--mirror", "--output", "out.mov"]
     for name in ["av.mp4", "wide.mov", "upright.mp4"]:
         yield ["convert", name, "--draw-subtitles", "squares.vtt", "--font", "blocks.ttf", "--size", "x144", "--gain", "-3", "--output", "out.mov"]
 

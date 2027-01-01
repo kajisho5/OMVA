@@ -23,12 +23,14 @@ const SHORTEST: f64 = 0.012;
 /// A picture or a part of one, as it is encoded.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Shot {
+    /// The number of the picture among those that the movie shows.
+    pub picture: usize,
     /// When the movie begins and ends to show it, in seconds.
     pub start: f64,
     pub end: f64,
     /// In units of the timescale of the new track.
     pub duration: u32,
-    /// Whether the next one belongs to another picture.
+    /// Whether no text divides the picture behind it.
     pub is_last: bool,
 }
 
@@ -413,7 +415,7 @@ mod tests {
             let start = now;
             now += time.abs() as f64 / 1000.0;
             if time > 0 {
-                pictures.push(Shot { start, end: now, duration: time as u32, is_last: true });
+                pictures.push(Shot { picture: pictures.len(), start, end: now, duration: time as u32, is_last: true });
             }
         }
         pictures

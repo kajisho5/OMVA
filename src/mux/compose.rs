@@ -7,6 +7,7 @@ use super::boxes::{boxed, contents, is_quicktime, Header};
 use crate::input::{Input, Source};
 use crate::h264::Config;
 use crate::movie::{find, name, u32_at, Movie, Samples, Track};
+use crate::reshape::Orientation;
 use crate::{gapless, parse_boxes_full, unsupported, BoxFull, R};
 
 /// A track whose samples are new. The writer states how long it is.
@@ -41,30 +42,30 @@ pub struct Area {
     pub height: f64,
 }
 
-/// Another size for the pictures of a track, and with them for everything that the
-/// movie shows. What lies on them keeps its place.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// What becomes of the place of the pictures and of everything that lies on them, once
+/// the pictures have another size or are turned.
+#[derive(Debug, Clone, Copy)]
 pub struct Resize {
     pub track: usize,
-    /// The width and the height of the track in the units of its header, before the
-    /// movie turns it. If its matrix makes it wider than high, that is in here.
-    pub from: (f64, f64),
-    pub to: (u32, u32),
-    /// Whether the movie shows the rows as columns.
-    pub is_turned: bool,
+    /// How much wider and higher everything becomes, as it is shown.
+    pub factors: (f64, f64),
+    /// How much larger texts become if that is not the same in both directions. They keep
+    /// their shape, and only their boxes get another one.
+    pub texts: f64,
+    /// How far everything moves after that.
+    pub shift: (f64, f64),
+    /// The new size of the stored pictures, whose samples are square. `None` if they stay,
+    /// and only the movie turns them in another way.
+    pub size: Option<(u32, u32)>,
+    /// How the movie has to turn them from now on.
+    pub orientation: Orientation,
 }
 
 impl Resize {
-    /// How much wider and higher everything becomes, as it is shown.
-    fn factors(&self) -> (f64, f64) {
-        let (width, height) = (self.to.0 as f64 / self.from.0, self.to.1 as f64 / self.from.1);
-        if self.is_turned { (height, width) } else { (width, height) }
-    }
-
     /// The new place of an area.
     pub fn area(&self, area: Area) -> Area {
-        let (across, down) = self.factors();
-        Area { x: area.x * across, y: area.y * down, width: area.width * across, height: area.height * down }
+        let (across, down) = self.factors;
+        Area { x: area.x * across + self.shift.0, y: area.y * down + self.shift.1, width: area.width * across, height: area.height * down }
     }
 
     /// The box `tkhd` of the track `index`, for the new size. `None` if the old one
@@ -79,16 +80,47 @@ impl Resize {
             return Ok(None);
         }
         let [a, b_, u, c, d, v, x, y, w] = matrix;
-        let (across, down) = self.factors();
-        let mut placed = [a * across, b_ * down, c * across, d * down, x * across, y * down];
+        let (across, down) = self.factors;
+        let mut placed = [a * across, b_ * down, c * across, d * down, x * across + self.shift.0, y * down + self.shift.1];
         let mut size = (width, height);
-        if is_own {
-            // It is larger or smaller itself, so its matrix does not have to be. And it
-            // has its shape itself, so the matrix must not change that.
-            let (wide, high) = scales(&matrix);
-            let same = if wide > 0.0 && high > 0.0 { high / wide } else { 1.0 };
-            placed = [a * same, b_ * same, c, d, placed[4], placed[5]];
-            size = (self.to.0 as f64, self.to.1 as f64);
+        let (wide, high) = scales(&matrix);
+        let is_even = (across / down - 1.0).abs() <= 0.01;
+        if wide > 0.0 && high > 0.0 && (is_own || !is_even) {
+            let (new, orientation) = if is_own {
+                size = self.size.map_or(size, |(width, height)| (width as f64, height as f64));
+                // A header without a size says only where the pictures begin.
+                let new = area_of(movie, index).map(|old| self.area(old)).unwrap_or_else(|| {
+                    let (width, height) = self.orientation.size((size.0 * high, size.1 * high));
+                    let begins = |to: f64, at: f64, length: f64| if to < 0.0 { at - length } else { at };
+                    let (x, y) = (begins(a + c, placed[4], width), begins(b_ + d, placed[5], height));
+                    Area { x, y, width, height }
+                });
+                (new, self.orientation)
+            } else {
+                let message = "another shape of the pictures would distort a track whose matrix turns it by another angle than a right one";
+                let orientation = orientation_of(&matrix).ok_or_else(|| unsupported("unsupported_format", message))?;
+                (area_of(movie, index).map_or(Area { x: 0.0, y: 0.0, width, height }, |old| self.area(old)), orientation)
+            };
+            let (wide, high) = match (is_own, self.size) {
+                // Stored pictures of a new size are larger or smaller themselves, so the matrix
+                // does not have to be. And they have their shape themselves, so it must not
+                // change that.
+                (true, Some(_)) => (high, high),
+                (true, None) => (wide, high),
+                (false, _) => (wide * self.texts, high * self.texts),
+            };
+            if !is_own {
+                let (width, height) = orientation.size((new.width, new.height));
+                size = (width / wide, height / high);
+            }
+            let Orientation { is_turned, is_mirrored } = orientation;
+            let signed = |scale: f64, is_mirrored: bool| if is_mirrored { -scale } else { scale };
+            let (wide, high) = (signed(wide, is_mirrored.0), signed(high, is_mirrored.1));
+            let begins = |scale: f64, start: f64, length: f64| if scale < 0.0 { start + length } else { start };
+            let (to_right, to_bottom) = if is_turned { (high, wide) } else { (wide, high) };
+            let start = [begins(to_right, new.x, new.width), begins(to_bottom, new.y, new.height)];
+            let [a, b, c, d] = if is_turned { [0.0, wide, high, 0.0] } else { [wide, 0.0, 0.0, high] };
+            placed = [a, b, c, d, start[0], start[1]];
         }
         if (u, v, w) != (0.0, 0.0, 1.0) {
             return Err(unsupported("unsupported_format", "the matrix of a track does more than to move, turn and scale it"));
@@ -163,7 +195,7 @@ pub fn compose(movie: &Movie, data: Input, tracks: &[NewTrack], resize: Option<&
             }
             b"trak" => {
                 let header = resize.map(|resize| resize.header(movie, number)).transpose()?.flatten();
-                let is_resized = resize.is_some_and(|resize| resize.track == number);
+                let is_resized = resize.is_some_and(|resize| resize.track == number && resize.size.is_some());
                 let (track, new) = (&movie.tracks[number], place(number));
                 match (&new, &header) {
                     (None, None) => content.extend(&d[child.hdr_start..child.end]),
@@ -453,6 +485,13 @@ pub fn scales([a, b, _, c, d, ..]: &[f64; 9]) -> (f64, f64) {
     (a.abs() + b.abs(), c.abs() + d.abs())
 }
 
+/// How a matrix turns a track. `None` if it does not turn it by right angles.
+pub fn orientation_of([a, b, _, c, d, ..]: &[f64; 9]) -> Option<Orientation> {
+    let is_turned = *a == 0.0 && *d == 0.0;
+    let is_mirrored = if is_turned { (*b < 0.0, *c < 0.0) } else { (*a < 0.0, *d < 0.0) };
+    (is_turned || *b == 0.0 && *c == 0.0).then_some(Orientation { is_turned, is_mirrored })
+}
+
 /// Where the movie shows the picture of the track `track`. `None` if it is smaller than
 /// one unit, or if its header does not state a size.
 pub fn picture_area(movie: &Movie, track: usize) -> Option<Area> {
@@ -513,10 +552,13 @@ pub fn avc_entry(
     config: &Config,
     size: (u32, u32),
     is_resized: bool,
+    is_rearranged: bool,
 ) -> R<(Vec<u8>, Vec<String>)> {
     // What the samples mean, and how pictures of this size are shown.
     let is_kept = |typ: &[u8; 4]| match typ {
-        b"colr" | b"mdcv" | b"clli" | b"amve" | b"gama" | b"st3d" | b"sv3d" => true,
+        b"colr" | b"mdcv" | b"clli" | b"amve" | b"gama" => true,
+        // Which part of a picture is for which eye, and where it lies on a sphere.
+        b"st3d" | b"sv3d" => !is_rearranged,
         b"pasp" | b"clap" => !is_resized,
         _ => false,
     };

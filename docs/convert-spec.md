@@ -1,8 +1,8 @@
-# OMVA convert Component Specification v0.6 Draft
+# OMVA convert Component Specification v0.7 Draft
 
-Created 2026-12-25. The first component of Stage 4. It changes what the other components only copy: this version sets the volume of the sound, gives the pictures another size or quality, and adds subtitles, as a track or drawn into the pictures. Reading and writing are stated in movie-model-spec.md, decoding in audio-decode-spec.md and video-decode-backend-spec.md, encoding in encode-spec.md, measuring in loudness-spec.md. Error codes are those of the OMVA Error Taxonomy Registry 0.10.
+Created 2026-12-25. The first component of Stage 4. It changes what the other components only copy: this version sets the volume of the sound, gives the pictures another size, part, direction, rate or quality, and adds subtitles, as a track or drawn into the pictures. Reading and writing are stated in movie-model-spec.md, decoding in audio-decode-spec.md and video-decode-backend-spec.md, encoding in encode-spec.md, measuring in loudness-spec.md. Error codes are those of the OMVA Error Taxonomy Registry 0.10.
 
-Status: Draft. Reference implementation: `src/convert.rs`, `src/convert_pictures.rs`, `src/presented.rs`, `src/scale.rs`, `src/mux/compose.rs`, `src/subtitles.rs`, `src/convert_drawn.rs`, `src/lettering.rs`, `src/font.rs`, `src/raster.rs`.
+Status: Draft. Reference implementation: `src/convert.rs`, `src/convert_pictures.rs`, `src/presented.rs`, `src/scale.rs`, `src/reshape.rs`, `src/mux/compose.rs`, `src/subtitles.rs`, `src/convert_drawn.rs`, `src/lettering.rs`, `src/font.rs`, `src/raster.rs`.
 
 ## 1. Role and Responsibility
 
@@ -18,7 +18,9 @@ convert [--format json|xml|csv] [--faststart | --no-faststart] [--overwrite] <in
         [--loudness <LUFS> | --gain <dB>] [--true-peak <dBTP> [--limiter <dB>]] [--track <n>]
         [--sound-bit-rate <bits/s>] [--subtitles <path> [--language <code>]]
         [--draw-subtitles <path> --font <path> [--font-number <n>]]
-        [--size <W>x<H> | <W>x | x<H>] [--qp <0-51>]
+        [--crop <W>x<H>+<X>+<Y>] [--turn 90|180|270] [--mirror] [--upright]
+        [--size <W>x<H> | --size <W>x | --size x<H> | --fit <W>x<H> | --fill <W>x<H>]
+        [--rate <N>[/<D>] | --rate <decimal>] [--qp <0-51>]
 ```
 
 - `--loudness` is the integrated loudness that the sound is to have, `--gain` the change of its volume
@@ -29,7 +31,8 @@ convert [--format json|xml|csv] [--faststart | --no-faststart] [--overwrite] <in
 - `--subtitles` is a SubRip (`.srt`) or WebVTT (`.vtt`) file. The content decides about the format, not the name. `--language` is its language, three lower-case letters of ISO 639-2 (default `und`, undetermined)
 - `--draw-subtitles` is a file of the same kinds. Its text becomes a part of the pictures (§6.5 to §6.8), so every player shows it and nobody can switch it off. `--font` is the font file for it, `--font-number` the font in a file with several, counted from 1 (default 1)
 - `--size` is the size of the pictures as they are shown, `--qp` how finely they are encoded (§5)
-- A request without `--loudness`, `--gain`, `--subtitles`, `--draw-subtitles`, `--size` and `--qp` changes nothing and is a usage error, like an unknown or missing argument, `--loudness` together with `--gain`, an option without the one to which it belongs, and a value that is not a number: one line on stderr, exit code 2. A processing failure is one line of JSON on stderr with exit code 1. The report goes to stdout with exit code 0
+- `--crop` is the part of the pictures that remains, `--fit` and `--fill` are sizes of another shape, `--turn`, `--mirror` and `--upright` are about the direction (§5.7), `--rate` is the number of pictures in a second (§5.8)
+- A request without `--loudness`, `--gain`, `--subtitles`, `--draw-subtitles` and any of those about the pictures changes nothing and is a usage error, like an unknown or missing argument, `--loudness` together with `--gain`, two of `--size`, `--fit` and `--fill`, an option without the one to which it belongs, and a value that is not a number: one line on stderr, exit code 2. A processing failure is one line of JSON on stderr with exit code 1. The report goes to stdout with exit code 0
 
 ## 3. Checks Before the Work
 
@@ -37,11 +40,11 @@ In this order. The first one that fails ends the run. Encoding begins only when 
 
 1. The output is neither the input nor a subtitle file nor the font: io_error / output_is_input
 2. The output does not exist, or `--overwrite` is given: io_error / output_exists
-3. A number is outside of its range (`--true-peak` above 0, `--limiter` below 0, `--qp` above 51, a value that is not finite): invalid_argument / invalid_range
+3. A number is outside of its range (`--true-peak` above 0, `--limiter` below 0, `--qp` above 51, `--rate` outside of §5.8, a value that is not finite): invalid_argument / invalid_range
 4. The input is read by movie-model-spec.md §3, and its tracks can be copied (cut-extract-join-spec.md §3, 6 to 8)
 5. (sound) The track exists: unsupported_format / no_audio_track, invalid_argument / track_out_of_range. It can be decoded, and its times agree with its sound (audio-decode-spec.md §3 to §5)
 6. (sound) The encoder can write the sound with the requested rate: invalid_argument / invalid_request, with the rates that are possible
-7. (pictures) The input has a video track that shows pictures (unsupported_format / no_video_track, no_samples), and they can be decoded (video-decode-backend-spec.md §4). The size is possible (§5.1), and the encoder can write it: invalid_argument / invalid_request, unsupported_format / dimensions_exceeded. That a picture is damaged is found when its turn comes
+7. (pictures) The input has a video track that shows pictures (unsupported_format / no_video_track, no_samples), and they can be decoded (video-decode-backend-spec.md §4), unless only the file turns them (§5.7). The size and the part are possible (§5.1, §5.7), and the encoder can write it: invalid_argument / invalid_request, unsupported_format / dimensions_exceeded. That a picture is damaged is found when its turn comes
 8. (drawn subtitles) The font can be used and has every character of the text (§6.5), the text fits into the picture (§6.6), and each subtitle appears while the movie shows a picture (§6.7)
 9. (subtitles) The file can be read (§6.1), the input has a video track (unsupported_format / no_video_track), and no subtitle begins behind the end of the movie (§6.3)
 10. (sound) The sound is measured, and the target can be reached (§4.2)
@@ -109,7 +112,7 @@ With `--limiter`, peaks above the limit are lowered, and nothing else. Every sam
 
 ## 5. The Pictures
 
-`--size` and `--qp` encode the pictures again. They are those of the first video track; the others are copied.
+`--size` and `--qp` encode the pictures again, and so does what is stated in §5.7 and §5.8, except for a turn that the file can state. They are those of the first video track; the others are copied.
 
 ### 5.1 The Size
 
@@ -160,6 +163,27 @@ If the input does not state its matrix, players guess it from the size: BT.709 f
 
 - The track header states the new size. The place of everything else that lies on the picture, such as existing subtitles, is scaled with it
 - `btrt` states something about the old stream. It is left out, as is every box of the sample entry that §5.3 does not name, and listed in `not_carried_over`. With a new size, the same holds for `pasp`, `clap` and `tapt`, and a `clap` that shows only a part of the picture is refused. Without one, all three stay
+
+### 5.7 Part, Frame and Direction
+
+The steps come in this order, whatever the order of the options: the part, the turn, the mirroring, the size, the rate, the drawn subtitles.
+
+- `--crop <W>x<H>+<X>+<Y>` keeps this part. The numbers count samples of the picture **as the file shows it**: turned, and with square samples. So they are those that one reads from a screenshot. All four are even, because a colour sample belongs to 2x2 samples. A part that goes beyond the picture is refused, and the message states the size of the picture. If the samples are not square, the part begins and ends at the nearest even one
+- `--turn` turns what is shown clockwise, `--mirror` exchanges left and right after that. **The samples are copied**: only the matrix of the track header changes, which every player follows that shows the movies of phones correctly. Nothing is lost, it takes no longer than copying the file, and it does not matter how the pictures are encoded
+- `--upright` turns the samples, so that the file does not have to do it. It is for players and programs that ignore the matrix. It works with and without `--turn`, and makes the samples square
+- `--fit <W>x<H>` makes the pictures as large as they can be within this size, and puts black (luma 16 or 0 by the stated range, chroma 128) beside or above and below them. They lie in the middle, at an even place. `--fill <W>x<H>` covers the whole size, and cuts off what goes beyond it, the same on both sides. Both numbers are those of the picture as it is shown in the end
+- The scaler sees only the part that remains, so nothing from beside it gets in, and the black does not mix with the picture. If a turn exchanges the directions, the place of the colour samples (§5.3) is considered, so that the colours do not move
+- What else lies on the picture is moved and scaled with the whole picture as it is shown, as in §5.6. For a part and for a frame, that keeps its place relative to the edges and not to what is seen. If the shape changes, the boxes of texts get the new one, but the letters do not: they are scaled by one factor, that of the height or of three quarters of the width, whichever is less. If no other track has a place on the screen, the picture begins at 0, 0
+- A second track with pictures would be distorted by another shape, and would not follow a turn or a part. Such a movie is refused: unsupported_format. So is a matrix that turns by another angle than a right one
+- Which part of a picture is for which eye (`st3d`), and where it lies on a sphere (`sv3d`), is no longer true if the samples get other places. Then both boxes are left out and listed in `not_carried_over`
+
+### 5.8 The Rate
+
+- `--rate` is the number of pictures in a second: a whole number, a fraction such as `30000/1001`, or a decimal number. `23.976`, `23.98`, `29.97`, `47.95`, `47.952`, `59.94`, `119.88` and `239.76` mean the fractions with the divisor 1001 that television uses, every other decimal number exactly what it says. The report states the fraction. Possible is 1/1000 to 1000, with a numerator of at most 1,000,000: invalid_range
+- The picture k of the new movie begins at k / rate and is **the one that the movie shows at this time**. So pictures are repeated or left out, and none is calculated from its neighbours. One that begins at most 1 ms later (or a quarter of the new distance, if that is less) is meant as well, because many programs round times to milliseconds
+- Each stretch without a pause is divided for itself, from its beginning. Pauses, the beginning and the end stay where they are, and the sound with them. The last picture of a stretch lasts until its end, half a distance to one and a half
+- Pictures that have this rate already, up to and including the last one, are copied, unless something else is requested
+- `repeated` counts the pictures that are shown again, `dropped` those of the input that are not shown at all
 
 ## 6. The Subtitles
 
@@ -277,6 +301,7 @@ These statements about the old sound are left out and listed in `not_carried_ove
   - `pictures.times`: the new track shows as many pictures as the old one, and each of them appears and disappears when it did, to the unit of the movie timescale. A picture that was divided (§6.7) counts as two
   - `pictures.decoded`: the pictures are decoded once more, from the first to the last one. Every sample has to be the one that the encoder states. So neither the encoder nor the writing can have damaged a picture without being noticed
   - `pictures.place`: everything that is on the screen lies where it did, scaled with the pictures (§5.6). The pictures themselves are shown in the shape of their new size
+  - `pictures.orientation`, `pictures.area`: the file turns the pictures as it should, and shows them at the place that follows from §5.7
   - `sound.payload_digest`, `pictures.payload_digest`, `subtitles.payload_digest`: the samples of the new tracks are those that were written, in the same order and with the same sizes
   - `sound.integrated_loudness`, `sound.true_peak`: §4.5
   - `sound.limiter`: the largest reduction in the envelope that was applied is not above `--limiter`. Volume and peak alone could also be right for a sound that was flattened as a whole
@@ -292,19 +317,21 @@ As in movie-model-spec.md §7, with `action` for each stream and up to four more
 | Section | Fields |
 |---|---|
 | `sound` | `track`, `action`, `reason` (if it was copied), `input_lufs`, `input_true_peak_dbtp`, `gain_db`, `limiter_db` (the largest reduction), `limited_seconds` (for how long the sound was lowered by more than 0.1 dB), `output_lufs`, `output_true_peak_dbtp`, `samples`, `bit_rate` (requested or chosen), `average_bit_rate` |
-| `pictures` | `track`, `action`, `reason` (if they were copied), `input_size`, `size` (both as shown), `qp`, `pictures`, `key_frames`, `psnr_db` and `lowest_psnr_db` (how far the brightness is from what was encoded, over all pictures and in the worst one), `input_bytes`, `bytes`, `average_bit_rate` |
+| `pictures` | `track`, `action`, `reason` (if they were not encoded), `input_size`, `size` (both as shown), `qp`, `pictures`, `key_frames`, `psnr_db` and `lowest_psnr_db` (how far the brightness is from what was encoded, over all pictures and in the worst one), `input_bytes`, `bytes`, `average_bit_rate`, `used_part` (of the input) and `filled_part` (of the output, as `<W>x<H>+<X>+<Y>` and as they are shown), `orientation` (how the file turns the pictures now), `rate`, `repeated`, `dropped` |
 | `drawn_subtitles` | `path`, `syntax`, `cues`, `left_out`, `shortened`, `markup_removed`, `font` (its full name, from `name`), `fonts` (how many the file has), `font_size` (in samples of the picture as it is shown), `most_lines`, `pictures` (with text), `divided` (pictures, §6.7), `largest_shift_ms` |
 | `subtitles` | `path`, `syntax` (`subrip` or `webvtt`), `language`, `enabled`, `cues`, `left_out`, `shortened`, `markup_removed` |
 
-`psnr_db` compares the encoded pictures with the scaled ones. It does not say what scaling has taken away.
+The `action` of the pictures is `turned` if only the track header changed. `psnr_db` compares the encoded pictures with the scaled ones. It does not say what scaling has taken away.
 
 A value that cannot be measured is `null`, and so are `limiter_db` and `limited_seconds` if nothing was limited. `output_*` are those of the input if the track was copied.
 
 ## 10. Conformance
 
-`tests/convert.rs` runs the component on files that are built box by box, `src/subtitles_tests.rs` reads thousands of damaged subtitle files, `src/font.rs` thousands of damaged fonts, and `tests/convert/run_tests.py` lets ffmpeg 9.1 play what convert wrote: the loudness, the sound compared with the original times the gain, the packets of the copied tracks, and the subtitles. Pictures of another size are compared with ones that ffmpeg calculates in that size from the formula of the movie, and not with scaled ones. Subtitles are drawn with a font that has only squares. Their number, size and shape are known for every picture. One of its cases is a whole job without ffmpeg: two ranges are cut out and joined, and get another volume and subtitles. `tests/systems` demands the same bytes on Linux, macOS and Windows, and `tests/apple` lets AVFoundation read the results: Apple's H.264 decoder has to give the same samples as OMVA's, and the pictures have to have the same shape and times as before. Both also draw a text with the fonts of the system on which they run.
+`tests/convert.rs` runs the component on files that are built box by box, `src/subtitles_tests.rs` reads thousands of damaged subtitle files, `src/font.rs` thousands of damaged fonts, and `tests/convert/run_tests.py` lets ffmpeg 9.1 play what convert wrote: the loudness, the sound compared with the original times the gain, the packets of the copied tracks, and the subtitles. Pictures of another size are compared with ones that ffmpeg calculates in that size from the formula of the movie, and not with scaled ones. For parts, frames, turns and rates, ffmpeg does the same with the same movie (`crop`, `pad`, `transpose`, `hflip`, `vflip`, `fps=round=up`), and every picture is compared. Subtitles are drawn with a font that has only squares. Their number, size and shape are known for every picture. One of its cases is a whole job without ffmpeg: two ranges are cut out and joined, and get another volume and subtitles. `tests/systems` demands the same bytes on Linux, macOS and Windows, and `tests/apple` lets AVFoundation read the results: Apple's H.264 decoder has to give the same samples as OMVA's, and the pictures have to have the same shape and times as before. Both also draw a text with the fonts of the system on which they run.
 
 `src/cff.rs` tests each operator against what it stands for by 5177. Beside other programs: of nine fonts with `CFF ` outlines (Noto Sans CJK, Noto Serif CJK, Inter, Loma, Unifont), 27,539 glyphs have the same points as in [fontTools](https://github.com/fonttools/fonttools) 4.69.1, without any difference. Every character of 77 such fonts can be read. In a picture of 1280x720, the samples at the edges of the letters differ by 1.0 to 1.4 % on average from what FreeType draws in 24 times the size.
+
+`src/reshape.rs` tests its steps with hundreds of random sizes, parts, turns and places: each sample has to lie where a calculation for this sample alone puts it.
 
 `src/scale.rs` holds the scaler and its plain form, which adds up what §5.2 defines. A test demands the same samples from both for hundreds of sizes, and Kani proves that no sum overflows (contracts-and-proofs.md §3.1).
 
@@ -313,7 +340,8 @@ A value that cannot be measured is `null`, and so are `limiter_db` and `limited_
 Compared with ffmpeg 9.1, which does the same with `-af loudnorm` or `-af volume`, `-vf scale` with `-c:v libx264`, `-c:s mov_text`, and `-vf subtitles`, which calls libass:
 
 - Better: the loudness of the result is measured and guaranteed, a limiter works only if it is allowed, only around the peaks, and the report states how much it did (`loudnorm` decides by itself whether it processes the sound dynamically; for short peaks its result is right as well), one encoding is most often enough, peaks beyond full scale and an unreachable target are refused before the work, a request that is fulfilled already changes nothing, subtitles behind the end of the movie and lines that cannot be understood are errors, and statements about the old volume do not stay in the file. Every written picture is read back, a damaged one ends the work with an error, and a movie that begins within a picture keeps that picture and its times. Subtitles are drawn at their time even if one picture lasts for minutes, with the font that was named and no other, and in proportion on samples that are not square
-- Worse: a new size takes 1.9 times as long, and the file is larger for the same quality (comparison-with-ffmpeg.md §4.1). No other target codecs than H.264 and AAC-LC, no text encodings other than UTF-8 and UTF-16, and two subtitle formats of many. Drawn subtitles have one look: no choice of size, colour and place, no styles of ASS, no scripts that need rules for their letters, no kerning, and no variable fonts
+- Better: a turn costs no quality and no time, where `transpose` encodes again. `-vf fps` takes the nearest picture by default, which can be one that the movie does not show yet; the request here has one meaning
+- Worse: a new size takes about twice as long (comparison-with-ffmpeg.md §4.1). Pictures between two others are not calculated (`minterpolate`, `framerate`), and the colour beside a picture is always black. No other target codecs than H.264 and AAC-LC, no text encodings other than UTF-8 and UTF-16, and two subtitle formats of many. Drawn subtitles have one look: no choice of size, colour and place, no styles of ASS, no scripts that need rules for their letters, no kerning, and no variable fonts
 
 ## 11. Open Items
 
@@ -329,6 +357,7 @@ Compared with ffmpeg 9.1, which does the same with `-af loudnorm` or `-af volume
 
 ## Change History
 
+- v0.7 (2027-01-01): Parts, frames, directions and rates (§5.7, §5.8)
 - v0.6 (2027-01-01): The encoder uses B pictures. So there are composition offsets, and an edit list wherever pictures are encoded (§5.4)
 - v0.5 (2026-12-26): Fonts with outlines in `CFF ` (§6.5)
 - v0.4 (2026-12-25): Subtitles drawn into the pictures (§6.5 to §6.8)

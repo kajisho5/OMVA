@@ -1,8 +1,8 @@
-# OMVA convert 部品仕様 v0.6 ドラフト
+# OMVA convert 部品仕様 v0.7 ドラフト
 
-2026-12-25 作成。第4段の最初の部品。ほかの部品がコピーするだけの内容を変更する。このバージョンでは、音量を変えること、画像の大きさや画質を変えること、字幕をトラックとして加えること、または画像に描き込むことができる。読み取りと書き出しは movie-model-spec.md、デコードは audio-decode-spec.md と video-decode-backend-spec.md、エンコードは encode-spec.md、測定は loudness-spec.md に定める。エラーコードは OMVA Error Taxonomy Registry 0.10 のものを使う。
+2026-12-25 作成。第4段の最初の部品。ほかの部品がコピーするだけの内容を変更する。このバージョンでは、音量を変えること、画像の大きさ、使う範囲、向き、コマ数、画質を変えること、字幕をトラックとして加えること、または画像に描き込むことができる。読み取りと書き出しは movie-model-spec.md、デコードは audio-decode-spec.md と video-decode-backend-spec.md、エンコードは encode-spec.md、測定は loudness-spec.md に定める。エラーコードは OMVA Error Taxonomy Registry 0.10 のものを使う。
 
-状態: ドラフト。参照実装: `src/convert.rs`、`src/convert_pictures.rs`、`src/presented.rs`、`src/scale.rs`、`src/mux/compose.rs`、`src/subtitles.rs`、`src/convert_drawn.rs`、`src/lettering.rs`、`src/font.rs`、`src/raster.rs`。
+状態: ドラフト。参照実装: `src/convert.rs`、`src/convert_pictures.rs`、`src/presented.rs`、`src/scale.rs`、`src/reshape.rs`、`src/mux/compose.rs`、`src/subtitles.rs`、`src/convert_drawn.rs`、`src/lettering.rs`、`src/font.rs`、`src/raster.rs`。
 
 ## 1. 役割と責任
 
@@ -18,7 +18,9 @@ convert [--format json|xml|csv] [--faststart | --no-faststart] [--overwrite] <in
         [--loudness <LUFS> | --gain <dB>] [--true-peak <dBTP> [--limiter <dB>]] [--track <n>]
         [--sound-bit-rate <bits/s>] [--subtitles <path> [--language <code>]]
         [--draw-subtitles <path> --font <path> [--font-number <n>]]
-        [--size <W>x<H> | <W>x | x<H>] [--qp <0-51>]
+        [--crop <W>x<H>+<X>+<Y>] [--turn 90|180|270] [--mirror] [--upright]
+        [--size <W>x<H> | --size <W>x | --size x<H> | --fit <W>x<H> | --fill <W>x<H>]
+        [--rate <N>[/<D>] | --rate <decimal>] [--qp <0-51>]
 ```
 
 - `--loudness` は、音が持つべき Integrated ラウドネス。`--gain` は、音量の変化量
@@ -29,7 +31,8 @@ convert [--format json|xml|csv] [--faststart | --no-faststart] [--overwrite] <in
 - `--subtitles` は、SubRip（`.srt`）か WebVTT（`.vtt`）のファイル。形式は、名前ではなく内容で決める。`--language` はその言語で、ISO 639-2 の小文字3文字（既定は `und`、不明）
 - `--draw-subtitles` も、同じ種類のファイル。そのテキストは画像の一部になる（§6.5 から §6.8）。だから、どのプレーヤーでも表示され、消すことはできない。`--font` は、そのためのフォントファイル。`--font-number` は、複数のフォントが入ったファイルで使うフォントを、1から数えた番号（既定は1）
 - `--size` は、表示されるときの画像の大きさ。`--qp` は、どれだけ細かくエンコードするか（§5）
-- `--loudness`、`--gain`、`--subtitles`、`--draw-subtitles`、`--size`、`--qp` のどれも無い要求は何も変えないので、使い方の誤りとする。知らない引数、足りない引数、`--loudness` と `--gain` の併用、必要な相手の無いオプション、数でない値も同じ。stderr に1行を書き、終了コードは 2。処理の失敗は stderr に JSON を1行書き、終了コードは 1。レポートは stdout に書き、終了コードは 0
+- `--crop` は、画像のうち残す範囲。`--fit` と `--fill` は、縦横比の違う大きさ。`--turn`、`--mirror`、`--upright` は、向き（§5.7）。`--rate` は、1秒あたりの画像の数（§5.8）
+- `--loudness`、`--gain`、`--subtitles`、`--draw-subtitles` も、画像についてのオプションも無い要求は何も変えないので、使い方の誤りとする。知らない引数、足りない引数、`--loudness` と `--gain` の併用、`--size`、`--fit`、`--fill` のうち2つ以上の併用、必要な相手の無いオプション、数でない値も同じ。stderr に1行を書き、終了コードは 2。処理の失敗は stderr に JSON を1行書き、終了コードは 1。レポートは stdout に書き、終了コードは 0
 
 ## 3. 作業前の確認
 
@@ -37,11 +40,11 @@ convert [--format json|xml|csv] [--faststart | --no-faststart] [--overwrite] <in
 
 1. 出力が、入力でも字幕ファイルでもフォントでもない: io_error / output_is_input
 2. 出力が存在しないか、`--overwrite` がある: io_error / output_exists
-3. 数が範囲内にある（`--true-peak` が 0 を超えない、`--limiter` が 0 以上である、`--qp` が 51 を超えない、値が有限である）: invalid_argument / invalid_range
+3. 数が範囲内にある（`--true-peak` が 0 を超えない、`--limiter` が 0 以上である、`--qp` が 51 を超えない、`--rate` が §5.8 の範囲にある、値が有限である）: invalid_argument / invalid_range
 4. 入力を movie-model-spec.md §3 のとおりに読め、そのトラックをコピーできる（cut-extract-join-spec.md §3 の 6 から 8）
 5. （音）トラックが存在する: unsupported_format / no_audio_track、invalid_argument / track_out_of_range。デコードでき、時刻が音と合っている（audio-decode-spec.md §3 から §6）
 6. （音）エンコーダが、要求されたビットレートでその音を書ける: invalid_argument / invalid_request。可能なビットレートを示す
-7. （画像）入力に、画像を表示する映像トラックがあり（unsupported_format / no_video_track、no_samples）、デコードできる（video-decode-backend-spec.md §4）。要求された大きさにでき（§5.1）、エンコーダが書ける: invalid_argument / invalid_request、unsupported_format / dimensions_exceeded。画像が壊れていることは、その画像の番が来たときに分かる
+7. （画像）入力に、画像を表示する映像トラックがあり（unsupported_format / no_video_track、no_samples）、デコードできる（video-decode-backend-spec.md §4）。ファイルに回転を書くだけなら（§5.7）、デコードできなくてもよい。要求された大きさと範囲にでき（§5.1、§5.7）、エンコーダが書ける: invalid_argument / invalid_request、unsupported_format / dimensions_exceeded。画像が壊れていることは、その画像の番が来たときに分かる
 8. （描き込む字幕）フォントを使え、テキストのすべての文字がある（§6.5）。テキストが画像に収まる（§6.6）。どの字幕も、ムービーが画像を表示している間に現れる（§6.7）
 9. （字幕）ファイルを読め（§6.1）、入力に映像トラックがあり（unsupported_format / no_video_track）、ムービーの終わりより後に始まる字幕が無い（§6.3）
 10. （音）音を測定し、目標に到達できる（§4.2）
@@ -161,6 +164,27 @@ convert [--format json|xml|csv] [--faststart | --no-faststart] [--overwrite] <in
 - トラックヘッダーには新しい大きさを書く。もとからある字幕のように、画像の上に置かれているものは、位置と大きさを画像に合わせて変える
 - `btrt` は古いストリームについての記述なので、書かない。§5.3 に挙げていないサンプルエントリのボックスも同じで、`not_carried_over` に示す。大きさを変えるときは、`pasp`、`clap`、`tapt` も書かず、画像の一部だけを表示する `clap` は断る。変えないときは、3つとも残す
 
+### 5.7 範囲、枠、向き
+
+オプションの順番に関係なく、次の順に処理する。範囲、回転、反転、大きさ、コマ数、描き込む字幕。
+
+- `--crop <W>x<H>+<X>+<Y>` は、この範囲を残す。数は、**ファイルが表示するとおりの**画像のサンプルで数える。つまり、回転した後の、正方形のサンプルで数える。だから、スクリーンショットから読み取った数をそのまま使える。色差サンプルは 2x2 のサンプルに1つなので、4つの数はすべて偶数とする。画像からはみ出す範囲は断り、画像の大きさをメッセージに示す。サンプルが正方形でなければ、最も近い偶数のサンプルで始まり、終わる
+- `--turn` は、表示される画像を時計回りに回す。`--mirror` は、その後で左右を入れ替える。**サンプルはコピーする。** 変わるのはトラックヘッダーの行列だけで、スマートフォンの動画を正しく表示するプレーヤーは、どれもこれに従う。画質は落ちず、時間もファイルのコピーと変わらない。画像がどの形式でエンコードされていてもよい
+- `--upright` は、サンプルそのものを回し、ファイルによる回転を不要にする。行列を無視するプレーヤーやプログラムのためにある。`--turn` があっても無くても使え、サンプルは正方形になる
+- `--fit <W>x<H>` は、この大きさに収まる範囲で画像をできるだけ大きくし、左右か上下に黒（明るさは、示されている範囲に応じて 16 か 0、色差は 128）を置く。画像は中央の、偶数の位置に置く。`--fill <W>x<H>` は、この大きさ全体を覆い、はみ出す部分を両側から同じだけ切り落とす。どちらの数も、最後に表示されるときの大きさである
+- 拡大縮小は、残る範囲だけを使う。だから、範囲の外の画像は入り込まず、黒が画像と混ざることも無い。回転で縦と横が入れ替わるときは、色差サンプルの位置（§5.3）も考えに入れるので、色はずれない
+- 画像の上に置かれているほかのものは、§5.6 と同じく、表示される画像全体に合わせて位置と大きさを変える。範囲や枠を指定したときに保たれるのは、画像の端に対する位置であり、映っているものに対する位置ではない。縦横比が変わるとき、テキストの枠は新しい縦横比になるが、文字は歪ませない。文字は1つの倍率で拡大縮小する。倍率は、高さと、幅の4分の3のうち、小さいほうの変化で決める。ほかに画面上の位置を持つトラックが無ければ、画像は 0, 0 から始める
+- 画像のトラックがもう1つあると、縦横比が変わったときに歪み、回転や範囲の指定にも付いてこない。そのようなムービーは断る: unsupported_format。直角でない角度に回す行列も断る
+- 画像のどの部分がどちらの目のためのものか（`st3d`）、球面のどこにあるか（`sv3d`）という記述は、サンプルの位置が変わると正しくなくなる。そのときは、どちらのボックスも書かず、`not_carried_over` に示す
+
+### 5.8 コマ数
+
+- `--rate` は、1秒あたりの画像の数。整数、`30000/1001` のような分数、小数のどれかで書く。`23.976`、`23.98`、`29.97`、`47.95`、`47.952`、`59.94`、`119.88`、`239.76` は、テレビで使う、分母が 1001 の分数を意味する。ほかの小数は、書かれたとおりの値とする。レポートには分数を示す。1/1000 から 1000 までで、分子は 1,000,000 以下とする: invalid_range
+- 新しいムービーの k 番目の画像は、k ÷ コマ数の時刻に始まり、**その時刻にムービーが表示している画像**とする。だから、画像は繰り返されるか、省かれる。前後の画像から新しい画像を計算することは無い。多くのプログラムは時刻をミリ秒に丸めるので、その時刻から 1 ms 以内（新しい間隔の4分の1のほうが短ければ、それ以内）に始まる画像も、その時刻の画像とみなす
+- 休止で区切られた区間ごとに、その始まりから分ける。休止、始まり、終わりの時刻は変わらず、音もずれない。区間の最後の画像は、区間の終わりまで続く。長さは、間隔の半分から1.5倍になる
+- 最後の1枚まで、すでにこのコマ数になっている画像は、ほかの要求が無ければコピーする
+- `repeated` は、繰り返して表示する画像の数。`dropped` は、入力の画像のうち、一度も表示しないものの数
+
 ## 6. 字幕
 
 ### 6.1 ファイルの読み取り
@@ -277,6 +301,7 @@ movie-model-spec.md §5 の書き出しは、ムービーのトラックをコ�
   - `pictures.times`: 新しいトラックが、元のトラックと同じ数の画像を表示し、それぞれが同じ時刻に現れ、消える（ムービーのタイムスケールの1単位まで）。分けた画像（§6.7）は2枚と数える
   - `pictures.decoded`: 画像を、最初から最後までもう一度デコードする。どのサンプルも、エンコーダが示した値と同じでなければならない。だから、エンコーダも書き出しも、気付かれずに画像を壊すことは無い
   - `pictures.place`: 画面にあるものがすべて、画像に合わせて拡大縮小した、元と同じ位置にある（§5.6）。画像そのものは、新しい大きさの縦横比で表示される
+  - `pictures.orientation`、`pictures.area`: ファイルが画像を正しい向きに回し、§5.7 から決まる位置に表示する
   - `sound.payload_digest`、`pictures.payload_digest`、`subtitles.payload_digest`: 新しいトラックのサンプルが、書いたものと同じで、順序と大きさも同じである
   - `sound.integrated_loudness`、`sound.true_peak`: §4.5
   - `sound.limiter`: 実際に掛けたエンベロープで最も大きく下げた量が、`--limiter` を超えない。音量とピークだけなら、全体を潰した音でも正しい値になりうる
@@ -292,19 +317,21 @@ movie-model-spec.md §7 と同じ。各ストリームに `action` を加える�
 | 節 | フィールド |
 |---|---|
 | `sound` | `track`、`action`、`reason`（コピーしたとき）、`input_lufs`、`input_true_peak_dbtp`、`gain_db`、`limiter_db`（最も大きく下げた量）、`limited_seconds`（0.1 dB を超えて下げた時間）、`output_lufs`、`output_true_peak_dbtp`、`samples`、`bit_rate`（要求された値か、選んだ値）、`average_bit_rate` |
-| `pictures` | `track`、`action`、`reason`（コピーしたとき）、`input_size`、`size`（どちらも表示されるときの大きさ）、`qp`、`pictures`、`key_frames`、`psnr_db` と `lowest_psnr_db`（エンコードする前の画像と明るさがどれだけ近いか。全体の値と、最も悪い1枚の値）、`input_bytes`、`bytes`、`average_bit_rate` |
+| `pictures` | `track`、`action`、`reason`（エンコードしなかったとき）、`input_size`、`size`（どちらも表示されるときの大きさ）、`qp`、`pictures`、`key_frames`、`psnr_db` と `lowest_psnr_db`（エンコードする前の画像と明るさがどれだけ近いか。全体の値と、最も悪い1枚の値）、`input_bytes`、`bytes`、`average_bit_rate`、`used_part`（入力のうち使った範囲）と `filled_part`（出力のうち画像がある範囲。どちらも `<W>x<H>+<X>+<Y>` で、表示されるとおりに数える）、`orientation`（ファイルが画像をどう回すか）、`rate`、`repeated`、`dropped` |
 | `drawn_subtitles` | `path`、`syntax`、`cues`、`left_out`、`shortened`、`markup_removed`、`font`（`name` にある完全な名前）、`fonts`（ファイルにあるフォントの数）、`font_size`（表示されるときの画像のサンプルで）、`most_lines`、`pictures`（テキストのある画像の数）、`divided`（分けた画像の数、§6.7）、`largest_shift_ms` |
 | `subtitles` | `path`、`syntax`（`subrip` か `webvtt`）、`language`、`enabled`、`cues`、`left_out`、`shortened`、`markup_removed` |
 
-`psnr_db` は、エンコードした画像と、拡大縮小した後の画像を比べたものである。拡大縮小で失われたものは示さない。
+トラックヘッダーだけを変えたとき、画像の `action` は `turned` とする。`psnr_db` は、エンコードした画像と、拡大縮小した後の画像を比べたものである。拡大縮小で失われたものは示さない。
 
 測定できない値は `null` とする。リミッタが働かなかったときの `limiter_db` と `limited_seconds` も `null` とする。トラックをコピーしたときの `output_*` は、入力の値とする。
 
 ## 10. 適合
 
-`tests/convert.rs` は、ボックスごとに組み立てたファイルで部品を実行する。`src/subtitles_tests.rs` は壊れた字幕ファイルを、`src/font.rs` は壊れたフォントを、それぞれ数千個読む。`tests/convert/run_tests.py` は、convert が書いたファイルを ffmpeg 9.1 で再生し、ラウドネス、元の音にゲインを掛けたものとの比較、コピーしたトラックのパケット、字幕を確かめる。大きさを変えた画像は、元の画像を拡大縮小したものではなく、動画の式から ffmpeg がその大きさで計算した画像と比べる。描き込む字幕には、四角しか無いフォントを使う。どの画像でも、四角の数、大きさ、縦横比が分かっている。事例の1つは、ffmpeg を使わない一連の作業である。2つの範囲を切り出してつなぎ、音量を変えて字幕を加える。`tests/systems` は、Linux、macOS、Windows で同じバイト列になることを求め、`tests/apple` は、AVFoundation に結果を読ませる。Apple の H.264 デコーダが OMVA のデコーダと同じサンプルを出し、画像の縦横比と時刻が元と同じでなければならない。どちらのテストも、実行しているシステムのフォントでテキストを描く。
+`tests/convert.rs` は、ボックスごとに組み立てたファイルで部品を実行する。`src/subtitles_tests.rs` は壊れた字幕ファイルを、`src/font.rs` は壊れたフォントを、それぞれ数千個読む。`tests/convert/run_tests.py` は、convert が書いたファイルを ffmpeg 9.1 で再生し、ラウドネス、元の音にゲインを掛けたものとの比較、コピーしたトラックのパケット、字幕を確かめる。大きさを変えた画像は、元の画像を拡大縮小したものではなく、動画の式から ffmpeg がその大きさで計算した画像と比べる。範囲、枠、向き、コマ数については、ffmpeg が同じ動画に同じことをし（`crop`、`pad`、`transpose`、`hflip`、`vflip`、`fps=round=up`）、すべての画像を比べる。描き込む字幕には、四角しか無いフォントを使う。どの画像でも、四角の数、大きさ、縦横比が分かっている。事例の1つは、ffmpeg を使わない一連の作業である。2つの範囲を切り出してつなぎ、音量を変えて字幕を加える。`tests/systems` は、Linux、macOS、Windows で同じバイト列になることを求め、`tests/apple` は、AVFoundation に結果を読ませる。Apple の H.264 デコーダが OMVA のデコーダと同じサンプルを出し、画像の縦横比と時刻が元と同じでなければならない。どちらのテストも、実行しているシステムのフォントでテキストを描く。
 
 `src/cff.rs` のテストは、オペレータを1つずつ、5177 が定める意味と比べる。ほかのプログラムとも比べた。`CFF ` のアウトラインを持つ9個のフォント（Noto Sans CJK、Noto Serif CJK、Inter、Loma、Unifont）で、27,539個のグリフの点が、[fontTools](https://github.com/fonttools/fonttools) 4.69.1 とすべて一致した。こうしたフォント77個の全文字を読むことができた。1280x720 の画像では、文字の縁のサンプルが、FreeType が24倍の大きさで描いたものと平均で 1.0〜1.4 % 違う。
+
+`src/reshape.rs` のテストは、大きさ、範囲、向き、位置の無作為な組み合わせ数百通りで、各サンプルが、そのサンプルだけを計算した位置にあることを求める。
 
 `src/scale.rs` には、拡大縮小の実装と、§5.2 の定義どおりに足すだけの単純な実装がある。テストは、数百通りの大きさで、両方が同じサンプルを出すことを求める。合計が桁あふれしないことは、Kani で証明している（contracts-and-proofs.md §3.1）。
 
@@ -313,7 +340,8 @@ movie-model-spec.md §7 と同じ。各ストリームに `action` を加える�
 `-af loudnorm` か `-af volume`、`-vf scale` と `-c:v libx264`、`-c:s mov_text`、libass を呼び出す `-vf subtitles` で同じことをする ffmpeg 9.1 と比べると、次のようになる。
 
 - 優る点: 結果のラウドネスを測定して保証する。リミッタは、許されたときだけ、ピークの周りだけで働き、どれだけ下げたかをレポートに示す（`loudnorm` は、動的な処理をするかどうかを自分で決める。短いピークなら、その結果も正しい）。ほとんどの場合、1回のエンコードで済む。フルスケールを超えるピークと、到達できない目標は、作業の前に断る。すでに満たしている要求では何も変えない。ムービーの終わりより後の字幕と、解釈できない行はエラーにする。古い音量についての記述がファイルに残らない。書いた画像はすべて読み戻す。壊れた画像があれば、エラーで終わる。画像の途中から始まるムービーでも、その画像と時刻を保つ。字幕は、1枚の画像が何分続いていても、その時刻に描く。指定されたフォントだけを使い、正方形でないサンプルでも縦横比を保つ
-- 劣る点: 大きさの変更には、1.9倍の時間がかかる。同じ画質なら、ファイルも大きい（comparison-with-ffmpeg.md §4.1）。書き出せるのは H.264 と AAC-LC だけ。文字コードは UTF-8 と UTF-16 だけ。字幕の形式は、多数あるうちの2つだけ。描き込む字幕の見た目は1つだけである。大きさ、色、位置は選べない。ASS の書式、文字の並べ方に規則の要る文字、カーニングには対応しない。バリアブルフォントも使えない
+- 優る点: 回転で画質が落ちず、時間もかからない（`transpose` はエンコードし直す）。`-vf fps` は、既定では最も近い画像を選ぶので、ムービーがまだ表示していない画像になることがある。ここでの要求の意味は1つだけである
+- 劣る点: 大きさの変更には、約2倍の時間がかかる（comparison-with-ffmpeg.md §4.1）。2つの画像の間の画像は計算しない（`minterpolate`、`framerate`）。画像の周りの色は黒だけである。書き出せるのは H.264 と AAC-LC だけ。文字コードは UTF-8 と UTF-16 だけ。字幕の形式は、多数あるうちの2つだけ。描き込む字幕の見た目は1つだけである。大きさ、色、位置は選べない。ASS の書式、文字の並べ方に規則の要る文字、カーニングには対応しない。バリアブルフォントも使えない
 
 ## 11. 未決事項
 
@@ -329,6 +357,7 @@ movie-model-spec.md §7 と同じ。各ストリームに `action` を加える�
 
 ## 変更履歴
 
+- v0.7（2027-01-01）: 範囲、枠、向き、コマ数（§5.7、§5.8）
 - v0.6（2027-01-01）: エンコーダが B ピクチャを使う。そのため合成オフセットがあり、画像をエンコードすれば必ず編集リストが付く（§5.4）
 - v0.5（2026-12-26）: `CFF ` のアウトラインを持つフォント（§6.5）
 - v0.4（2026-12-25）: 画像に描き込む字幕（§6.5 から §6.8）

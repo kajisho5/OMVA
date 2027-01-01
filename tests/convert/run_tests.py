@@ -4,7 +4,8 @@
 ffmpeg makes movies, convert changes them, and ffmpeg reads the results: the
 loudness, how the sound differs from the original times the gain, the packets
 that must be the same as before, and the subtitles. Pictures of another size are
-compared with ones that ffmpeg calculates in this size. Subtitles are drawn with a
+compared with ones that ffmpeg calculates in this size, and parts of them, turned ones
+and those of another rate with what ffmpeg makes of the same movie. Subtitles are drawn with a
 font that has only squares, which are counted. The last case is a whole job: two
 ranges are cut out and joined, and get another volume and subtitles.
 
@@ -107,6 +108,25 @@ PICTURES = {
     "59.94 pictures in a second": pictures("--size 480x270", "480x270", rate="60000/1001"),
     "size, volume and subtitles": pictures("--size 320x --loudness -23 --subtitles {lines}", "320x180"),
 }
+# name: the request, the size in which the pictures must be shown, the filters with which
+# ffmpeg gets the same pictures, what has to become of them, and how the input differs
+RESHAPED = {
+    "a part": ("--crop 300x200+64+32", (300, 200), "crop=300:200:64:32", "encoded", {}),
+    "a part of a turned picture": ("--crop 300x200+20+32", (300, 200), "crop=300:200:20:32", "encoded", {"header": "90"}),
+    "turned by the file": ("--turn 90", (360, 640), "transpose=clock", "turned", {}),
+    "turned twice": ("--turn 270 --mirror", (640, 360), "transpose=cclock,hflip", "turned", {"header": "90"}),
+    "hevc turned by the file": ("--turn 90", (360, 640), "transpose=clock", "turned", {"codec": "libx265 -x265-params log-level=error -tag:v hvc1"}),
+    "turned samples": ("--turn 270 --upright", (360, 640), "transpose=cclock", "encoded", {}),
+    "a turned picture that becomes upright": ("--upright", (360, 640), "null", "encoded", {"header": "-90"}),
+    "black beside the picture": (
+        "--fit 400x400", (400, 400), "scale=400:226:flags=bicubic,pad=400:400:0:86", "encoded", {}),
+    "a filled frame": ("--fill 360x360 --turn 180", (360, 360), "crop=360:360,hflip,vflip", "encoded", {}),
+    "fewer pictures": ("--rate 12.5", (640, 360), "{early}fps=25/2:round=up:start_time=0", "encoded", {}),
+    "more pictures": ("--rate 59.94", (640, 360), "{early}fps=60000/1001:round=up:start_time=0", "encoded", {"rate": "25"}),
+    "other pictures in every respect": (
+        "--crop 320x320+0+20 --turn 90 --fit 300x200 --upright --rate 24", (300, 200),
+        "crop=320:320:0:20,transpose=clock,scale=200:200:flags=bicubic,pad=300:200:50:0,{early}fps=24:round=up:start_time=0", "encoded", {}),
+}
 DARK = WAVES.replace("128+70", "90+50")  # nothing in it is nearly white
 # name: the request, the stored size and the size in which the pictures are shown
 DRAWN = {
@@ -200,6 +220,8 @@ def check(work, name):
         return check_whole_job(path, lines)
     if name in PICTURES:
         return check_pictures(work, name, lines)
+    if name in RESHAPED:
+        return check_reshaped(work, name)
     if name in DRAWN:
         return check_drawn(path, name, lines)
 
@@ -305,6 +327,41 @@ def check_pictures(work, name, lines):
     demand(min(worst) >= 42, f"the planes differ from the calculated pictures: PSNR {worst} dB")
 
 
+def check_reshaped(work, name):
+    """ffmpeg does the same with the same movie. Both results are compared as they are shown."""
+    request, size, filters, action, given = RESHAPED[name]
+    path = os.path.join(work, name.replace(" ", "-"))
+    before, flat, after = f"{path}.mp4", f"{path}-flat.mp4", f"{path}-new.mp4"
+    waves = WAVES.format(size="640x360", rate=given.get("rate", "30000/1001"), length=4)
+    sound = SOUND.format(rate=48000, length=4, layout="stereo")
+    ffmpeg("-f", "lavfi", "-i", waves, "-f", "lavfi", "-i", sound,
+           *f"-c:v {given.get('codec', 'libx264')} -preset fast -crf 6 -bf 2 {AAC}".split(), flat)
+    header = given.get("header")
+    ffmpeg(*(["-display_rotation", header] if header else []), "-i", flat, "-c", "copy", before)
+    report = omva("convert", before, "--output", after, *request.split(), *([] if action == "turned" else ["--qp", "12"]))
+    demand(report["verified"] is True and report["pictures"]["action"] == action, f"the pictures are {report['pictures']['action']}")
+    demand(packets(before, "a") == packets(after, "a"), "the sound is not the same")
+    if action == "turned":
+        demand(packets(before, "v") == packets(after, "v"), "the pictures are not the same")
+    if "--upright" in request:
+        demand(not any("rotation" in side for side in streams(after)[0].get("side_data_list", [])), "the file turns the pictures")
+    old, new = streams(before)[0], streams(after)[0]
+    demand(abs(float(old["duration"]) - float(new["duration"])) < 0.001, f"{old['duration']} s became {new['duration']} s")
+
+    number = "settb=AVTB,setpts=N/TB"
+    # A picture that begins within the next millisecond is meant as well.
+    filters = filters.format(early="settb=AVTB,setpts=PTS-0.001/TB,")
+    graph = f"[0:v]{number}[a];[1:v]{filters},setsar=1,{number}[b];[a][b]psnr=stats_file=-"
+    found = ffmpeg("-i", after, "-i", before, "-lavfi", graph, "-f", "null", "-").decode()
+    values = [[float(value) for value in re.findall(r"psnr_[yuv]:([0-9.]+)", line.replace("inf", "99"))] for line in found.splitlines()]
+    shown = len(times(after))
+    demand(abs(len(values) - shown) <= 1, f"{shown} pictures, but ffmpeg makes another number: {len(values)} were compared")
+    worst = [min(plane) for plane in zip(*values[:shown])]
+    demand(min(worst) >= 38, f"the planes differ from ffmpeg's pictures: PSNR {worst} dB")
+    size_shown = ffmpeg("-i", after, "-frames:v", "1", "-f", "image2pipe", "-c:v", "pgm", "-").split(maxsplit=3)[1:3]
+    demand(tuple(map(int, size_shown)) == size, f"the pictures are shown with {size_shown}")
+
+
 def check_drawn(path, name, lines):
     request, stored, shown = DRAWN[name]
     before, after, font, cues = path + ".mp4", path + "-new.mp4", path + ".ttf", path + ".vtt"
@@ -367,7 +424,7 @@ def check_whole_job(path, lines):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("-k", default="", help="only cases whose name contains this")
-    chosen = [name for name in [*CASES, *PICTURES, *DRAWN, WHOLE_JOB] if parser.parse_args().k in name]
+    chosen = [name for name in [*CASES, *PICTURES, *RESHAPED, *DRAWN, WHOLE_JOB] if parser.parse_args().k in name]
     for tool in ("cargo", "ffmpeg", "ffprobe"):
         if not shutil.which(tool):
             print(f"{tool} is missing")

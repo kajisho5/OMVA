@@ -72,6 +72,7 @@ pub mod probe;
 pub mod process;
 mod raster;
 pub mod sample_entry;
+pub mod reshape;
 pub mod scale;
 pub mod sections;
 pub mod sound;

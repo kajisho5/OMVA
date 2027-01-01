@@ -260,7 +260,7 @@ fn a_last_picture_without_a_duration_is_kept() {
 fn pictures_that_have_the_size_already_are_copied() {
     let input = TestFile::new(&progressive(&[grey_track(SIZE, 8, Stream::default()), sound(5)]));
     let (report, output) = succeed(&input, &["--size", "64x36"]);
-    assert!(report.contains("\"pictures\":{ \"track\":1, \"action\":\"copied\", \"reason\":\"the pictures have"), "{report}");
+    assert!(report.contains("\"pictures\":{ \"track\":1, \"action\":\"copied\", \"reason\":\"the pictures are as requested"), "{report}");
     let [was, is] = [&input, &output].map(|file| Movie::open(file.path()).unwrap());
     assert_eq!(samples(&was, 0), samples(&is, 0));
 }
@@ -503,4 +503,255 @@ fn pictures_that_cannot_be_changed_are_refused_before_the_work() {
     // The same twice is no change.
     let input = changed(track.clone());
     check_pictures(&input, &succeed(&input, &["--size", "32x"]).1, (32, 18));
+}
+
+/// The means of the luma samples of four parts of a picture: above on the left and on the
+/// right, and below.
+fn quarters(frame: &DecodedFrame) -> [u8; 4] {
+    let (width, height) = (frame.width as usize, frame.height as usize);
+    [(0, 0), (1, 0), (0, 1), (1, 1)].map(|(x, y)| {
+        let rows = frame.planes[0].data.chunks_exact(width).skip(y * height / 2 + 4).take(height / 2 - 8);
+        let samples: Vec<u32> = rows.flat_map(|row| &row[x * width / 2 + 4..][..width / 2 - 8]).map(|&sample| sample as u32).collect();
+        (samples.iter().sum::<u32>() as f64 / samples.len() as f64).round() as u8
+    })
+}
+
+/// A picture with another grey in each quarter: 50 and 90 above, 130 and 170 below.
+fn four_greys(count: usize, (width, height): (u32, u32)) -> TestTrack {
+    let wish = Wish { width, height, rate: (30, 1), is_rate_constant: true, qp: 10, key_interval: 30, color: ColorInfo::default(), sample_aspect: None };
+    let settings = Choices::new(wish).unwrap();
+    let mut encoder = Pictures::new(&settings, 0).unwrap();
+    let at = |index: u32| 50 + 40 * (index % width * 2 / width) as u8 + 80 * (index / width * 2 / height) as u8;
+    let luma: Vec<u8> = (0..width * height).map(at).collect();
+    let chroma = vec![128; luma.len() / 4];
+    let mut units: Vec<Vec<u8>> = Vec::new();
+    let push = |push: &mut dyn FnMut(NewPicture) -> omva::R<()>| {
+        (0..count).try_for_each(|_| push(NewPicture { planes: [luma.clone(), chroma.clone(), chroma.clone()], duration: 1, is_apart: true }))
+    };
+    let end = encoder.side_by_side(|to| push(&mut |picture| to(picture, ())), |encoded, ()| Ok(encoded.data), |data| {
+        units.push(data);
+        Ok(())
+    });
+    end.unwrap();
+    let samples = video(count).samples.into_iter().zip(&units).map(|(sample, unit)| Stated { size: unit.len() as u32, shift: 0, ..sample });
+    let config = settings.config();
+    TestTrack { entries: vec![entry(&config.sps[0], &config.pps[0], (width, height))], samples: samples.collect(), units, ..video(count) }
+}
+
+/// A file whose first track is shown in this size.
+fn with_size(mut file: Vec<u8>, (width, height): (u32, u32)) -> TestFile {
+    let header = file.windows(4).position(|bytes| bytes == b"tkhd").unwrap() + 4 + 76;
+    put(&mut file, header, width << 16);
+    put(&mut file, header + 4, height << 16);
+    TestFile::new(&file)
+}
+
+/// The picture as a player shows it: turned as the header says.
+fn as_shown(movie: &Movie) -> ((u32, u32), [u8; 4]) {
+    let (frame, (matrix, ..)) = (&decoded(movie, 0)[0], movie.display(0).unwrap());
+    let [a, b, _, c, d, ..] = matrix;
+    let stored = quarters(frame);
+    let is_turned = a == 0.0 && d == 0.0;
+    // The quarter of the stored picture that is seen at the place (x, y).
+    let seen = [(0, 0), (1, 0), (0, 1), (1, 1)].map(|(x, y): (usize, usize)| {
+        let (p, q) = if is_turned { (if b < 0.0 { 1 - y } else { y }, if c < 0.0 { 1 - x } else { x }) } else { (if a < 0.0 { 1 - x } else { x }, if d < 0.0 { 1 - y } else { y }) };
+        stored[2 * q + p]
+    });
+    (if is_turned { (frame.height, frame.width) } else { (frame.width, frame.height) }, seen)
+}
+
+#[test]
+fn pictures_are_turned_by_the_file_or_themselves() {
+    let input = with_size(progressive(&[four_greys(4, (96, 64)), sound(5)]), (96, 64));
+    let turns: [(&[&str], [u8; 4], &str); 7] = [
+        (&["--turn", "90"], [130, 50, 170, 90], "turned by 90"),
+        (&["--turn", "180"], [170, 130, 90, 50], "turned by 180"),
+        (&["--turn", "270"], [90, 170, 50, 130], "turned by 270"),
+        (&["--mirror"], [90, 50, 170, 130], "mirrored"),
+        (&["--turn", "90", "--mirror"], [50, 130, 90, 170], "turned by 90 and mirrored"),
+        (&["--turn", "180", "--mirror"], [130, 170, 50, 90], "turned by 180 and mirrored"),
+        (&["--turn", "270", "--mirror"], [170, 90, 130, 50], "turned by 270 and mirrored"),
+    ];
+    for (request, expected, words) in turns {
+        let size = if request.contains(&"90") || request.contains(&"270") { (64, 96) } else { (96, 64) };
+        let (report, output) = succeed(&input, request);
+        let movie = Movie::open(output.path()).unwrap();
+        assert!(report.contains("\"action\":\"turned\"") && report.contains(&format!("\"orientation\":\"{words}\"")), "{report}");
+        // Nothing was encoded, and the whole picture lies where it did.
+        assert_eq!(samples(&movie, 0), samples(&Movie::open(input.path()).unwrap(), 0));
+        assert_eq!(as_shown(&movie), (size, expected), "{request:?}");
+        let area = omva::mux::compose::area_of(&movie, 0).unwrap();
+        assert_eq!((area.x, area.y, area.width, area.height), (0.0, 0.0, size.0 as f64, size.1 as f64));
+
+        let is_near = |seen: [u8; 4], wanted: [u8; 4]| seen.iter().zip(wanted).all(|(a, b)| a.abs_diff(b) <= 1);
+        let (report, upright) = succeed(&input, &[request, &["--upright"]].concat());
+        let movie = Movie::open(upright.path()).unwrap();
+        assert!(report.contains("\"orientation\":\"upright\""), "{report}");
+        assert_eq!((movie.display(0).unwrap().0[0], as_shown(&movie).0), (1.0, size));
+        assert!(is_near(as_shown(&movie).1, expected), "{request:?}: {:?}", as_shown(&movie));
+        // What the file turns can be made upright later as well, and be cut.
+        let (_, later) = succeed(&TestFile::new(&std::fs::read(output.path()).unwrap()), &["--upright"]);
+        assert_eq!(decoded(&Movie::open(later.path()).unwrap(), 0)[0].planes[0].data, decoded(&movie, 0)[0].planes[0].data);
+        for options in [&["--upright"][..], &[]] {
+            let crop = format!("{}x{}+0+{}", size.0, size.1 / 2, size.1 / 2);
+            let (_, part) = succeed(&TestFile::new(&std::fs::read(output.path()).unwrap()), &[&["--crop", &crop], options].concat());
+            let movie = Movie::open(part.path()).unwrap();
+            let (left, right) = (expected[2], expected[3]);
+            assert_eq!(as_shown(&movie).0, (size.0, size.1 / 2));
+            assert!(is_near(as_shown(&movie).1, [left, right, left, right]), "{request:?} {options:?}: {:?}", as_shown(&movie));
+        }
+    }
+    let (report, _) = succeed(&input, &["--upright"]);
+    assert!(report.contains("\"action\":\"copied\""), "{report}");
+}
+
+#[test]
+fn pictures_fit_into_a_size_or_fill_it() {
+    let input = with_size(progressive(&[four_greys(4, (96, 64))]), (96, 64));
+    let first = |request: &[&str]| {
+        let (report, output) = succeed(&input, request);
+        (report, decoded(&Movie::open(output.path()).unwrap(), 0).remove(0))
+    };
+    let (report, frame) = first(&["--fit", "96x120"]);
+    assert!(report.contains("\"used_part\":\"96x64+0+0\", \"filled_part\":\"96x64+0+28\""), "{report}");
+    let line = |y: usize| &frame.planes[0].data[96 * y..][..96];
+    assert!([0, 20, 100, 119].iter().all(|&y| line(y).iter().all(|sample| sample.abs_diff(16) <= 1)));
+    assert!(line(40)[..40].iter().all(|sample| sample.abs_diff(50) <= 2) && line(80)[60..].iter().all(|sample| sample.abs_diff(170) <= 2));
+
+    let (report, frame) = first(&["--fill", "48x96"]);
+    assert!(report.contains("\"used_part\":\"32x64+32+0\", \"filled_part\":\"48x96+0+0\""), "{report}");
+    assert!(quarters(&frame).iter().zip([50, 90, 130, 170]).all(|(a, b)| a.abs_diff(b) <= 2));
+
+    let (report, frame) = first(&["--crop", "48x32+48+32", "--size", "96x"]);
+    assert!(report.contains("\"size\":\"96x64\"") && quarters(&frame).iter().all(|grey| grey.abs_diff(170) <= 1), "{report}");
+
+    for (request, message) in [
+        (["--crop", "50x31+0+0"], "--crop: the width and the height must be even"),
+        (["--crop", "48x32+1+0"], "--crop: the place must be even, not 1 and 0"),
+        (["--crop", "96x64+2+0"], "--crop: the part goes beyond the pictures, which are shown with 96x64"),
+        (["--crop", "4294967294x64+4294967294+0"], "--crop: the part goes beyond"),
+        (["--fit", "0x10"], "--fit: the width and the height must be even and greater than 0"),
+        (["--fill", "9x10"], "--fill: the width and the height must be even"),
+    ] {
+        fail(&input, &request, "invalid_request", message);
+    }
+}
+
+/// Which pictures of `input` the movie `output` shows, and when, in milliseconds.
+fn shown_of(input: &TestFile, output: &TestFile) -> (Vec<usize>, Vec<(i64, i64)>) {
+    let [input, output] = [input, output].map(|file| seen(&Movie::open(file.path()).unwrap(), 0));
+    let known: Vec<f64> = input.iter().map(|(_, frame)| mean(frame, 0)).collect();
+    let milliseconds = |seconds: f64| (1000.0 * seconds).round() as i64;
+    let number = |frame: &DecodedFrame| {
+        let distance = |index: &usize| (1000.0 * (known[*index] - mean(frame, 0)).abs()) as u64;
+        (0..known.len()).min_by_key(distance).unwrap()
+    };
+    output.iter().map(|((_, start, end), frame)| (number(frame), (milliseconds(*start), milliseconds(*end)))).unzip()
+}
+
+#[test]
+fn another_rate_shows_what_the_movie_shows_at_each_time() {
+    // 15 pictures, 30 in a second.
+    let input = TestFile::new(&progressive(&[grey_track(SIZE, 15, Stream::default()), sound(20)]));
+    let (report, output) = succeed(&input, &["--rate", "15"]);
+    assert!(report.contains("\"pictures\":8,") && report.contains("\"repeated\":0, \"dropped\":7"), "{report}");
+    let (seen, times) = shown_of(&input, &output);
+    assert_eq!(seen, [0, 2, 4, 6, 8, 10, 12, 14]);
+    // The last one ends when the movie did.
+    assert_eq!((times[1].0, times[7]), (67, (467, 500)));
+
+    let (report, output) = succeed(&input, &["--rate", "59.94"]);
+    assert!(report.contains("\"rate\":\"60000/1001\", \"repeated\":15, \"dropped\":0"), "{report}");
+    let (seen, times) = shown_of(&input, &output);
+    assert_eq!(seen, (0..30).map(|k| k / 2).collect::<Vec<_>>());
+    assert_eq!((times[0].0, times[29].1), (0, 500));
+
+    let (_, output) = succeed(&input, &["--rate", "24"]);
+    assert_eq!(shown_of(&input, &output).0, [0, 1, 2, 3, 5, 6, 7, 8, 10, 11, 12, 13]);
+
+    for rate in ["60/2", "30.0"] {
+        let (report, _) = succeed(&input, &["--rate", rate]);
+        assert!(report.contains("\"action\":\"copied\""), "{report}");
+    }
+    // The last picture can be held for long, as at the end of a recorded screen.
+    let mut held = grey_track(SIZE, 15, Stream::default());
+    held.samples.last_mut().unwrap().duration *= 90;
+    held.edits = vec![(2 * 48_000, held.edits.first().map_or(0, |edit| edit.1), NORMAL)];
+    let input = TestFile::new(&progressive(&[held]));
+    let (report, output) = succeed(&input, &["--rate", "30"]);
+    assert!(report.contains("\"action\":\"encoded\""), "{report}");
+    let times = shown_of(&input, &output).1;
+    assert!(times.len() == 60 && times.iter().all(|(start, end)| end - start <= 50), "{times:?}");
+
+    // A pause stays as long as it is, and so does what is shown around it.
+    let paused = |edits: &[(u32, i32, u32)]| {
+        let track = TestTrack { edits: edits.to_vec(), ..grey_track(SIZE, 16, Stream::default()) };
+        TestFile::new(&progressive(&[track]))
+    };
+    let second = 48_000;
+    let input = paused(&[(second / 5, -1, NORMAL), (second / 3, 0, NORMAL), (second / 10, -1, NORMAL), (second / 5, 5120, NORMAL)]);
+    let before = shown_of(&input, &input).1;
+    for rate in ["15", "24", "50", "60"] {
+        let (_, output) = succeed(&input, &["--rate", rate]);
+        let (_, times) = shown_of(&input, &output);
+        let pauses = |times: &[(i64, i64)]| times.windows(2).filter(|pair| pair[1].0 - pair[0].1 > 1).map(|pair| (pair[0].1, pair[1].0)).collect::<Vec<_>>();
+        assert_eq!(pauses(&before).len(), 1);
+        assert_eq!(pauses(&times), pauses(&before), "{rate}");
+        assert_eq!((times[0].0, times.last().unwrap().1), (before[0].0, before.last().unwrap().1), "{rate}");
+    }
+    for rate in ["0", "30/0", "1001", "1000001/2000", "1/1001"] {
+        fail(&input, &["--rate", rate], "invalid_range", "--rate must be between");
+    }
+}
+
+#[test]
+fn what_lies_on_the_pictures_follows_them_into_another_shape() {
+    let tracks = [grey_track(SIZE, 4, Stream::default()), subtitles(&[200, 100])];
+    let input = TestFile::new(&progressive(&tracks));
+    let old = Movie::open(input.path()).unwrap();
+    let area = |movie: &Movie, track: usize| omva::mux::compose::area_of(movie, track).unwrap();
+    let (whole, text) = (area(&old, 0), area(&old, 1));
+    for request in [&["--turn", "90"][..], &["--crop", "20x36+10+0"], &["--fit", "64x200"]] {
+        let (_, output) = succeed(&input, request);
+        let movie = Movie::open(output.path()).unwrap();
+        let (new_whole, new_text) = (area(&movie, 0), area(&movie, 1));
+        let (across, down) = (new_whole.width / whole.width, new_whole.height / whole.height);
+        assert!((across / down - 1.0).abs() > 0.1, "{request:?}");
+        let expected = omva::mux::compose::Area { x: text.x * across, y: text.y * down, width: text.width * across, height: text.height * down };
+        assert!(omva::mux::compose::is_same_area(new_text, expected), "{request:?}: {new_text:?} instead of {expected:?}");
+        // The letters keep their shape.
+        let ([a, b, _, c, d, ..], ..) = movie.display(1).unwrap();
+        assert!(a > 0.0 && (a - d).abs() < 1e-4 && b == 0.0 && c == 0.0, "{request:?}: {a} {d}");
+    }
+}
+
+#[test]
+fn what_would_be_wrong_after_a_turn_is_refused() {
+    // Another picture would stay as it is.
+    let input = TestFile::new(&progressive(&[grey_track(SIZE, 4, Stream::default()), grey_track(SIZE, 4, Stream::default())]));
+    for request in [&["--turn", "180"][..], &["--mirror"], &["--crop", "32x18+0+0"], &["--turn", "90", "--upright"]] {
+        fail(&input, request, "unsupported_format", "a second track with pictures");
+    }
+    succeed(&input, &["--size", "128x"]);
+
+    // Half of a right angle.
+    let mut file = progressive(&[grey_track(SIZE, 4, Stream::default())]);
+    let matrix = inside(&file, b"tkhd") + 40;
+    let part = NORMAL / 10 * 7;
+    for (at, value) in [(0, part), (4, part), (12, part.wrapping_neg()), (16, part)] {
+        put(&mut file, matrix + at, value);
+    }
+    for request in [&["--upright"][..], &["--turn", "90"], &["--crop", "32x18+0+0"]] {
+        fail(&TestFile::new(&file), request, "unsupported_format", "another angle than 90, 180 or 270 degrees");
+    }
+}
+
+#[test]
+fn a_part_of_a_stereo_picture_is_no_stereo_picture() {
+    let input = TestFile::new(&progressive(&[with_box(grey_track(SIZE, 4, Stream::default()), b"st3d", &[0, 0, 0, 0, 2])]));
+    for (request, is_kept) in [(&["--size", "128x"][..], true), (&["--turn", "180"], true), (&["--crop", "32x36+0+0"], false), (&["--mirror", "--upright"], false)] {
+        let (report, output) = succeed(&input, request);
+        assert_eq!(has(&output, b"st3d"), is_kept, "{request:?}");
+        assert_eq!(report.contains("st3d"), !is_kept, "{report}");
+    }
 }

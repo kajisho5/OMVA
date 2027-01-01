@@ -404,6 +404,30 @@ def sizes(folder):
         check(f"{source} in the size {size}: samples", facts[made]["digest"] == decoded, f"{facts[made]['digest']} instead of {decoded}")
 
 
+def reshaped(folder):
+    """Parts, turned pictures and another rate. Apple's players have to show them in the size that the report states."""
+    for source, request, rate in (
+        ("moving.mp4", "--turn 90", None), ("upright.mp4", "--upright", None), ("moving.mov", "--fit 300x300 --mirror", None),
+        ("upright.mp4", "--crop 120x200+40+60 --turn 270", None), ("moving.mp4", "--rate 24", 24), ("moving.mov", "--rate 59.94", 60000 / 1001),
+    ):
+        path, made = os.path.join(folder, source), f"reshaped{source[-4:]}"
+        report = json.loads(run(f"{PROGRAMS}/convert", path, *request.split(), "--output", made, "--overwrite"))
+        before, after = (Pictures(file, []) for file in (path, made))
+        times = [time for time, _ in after.read]
+        expected = [number / rate for number in range(round(6 * rate))] if rate else [time for time, _ in before.read]
+        is_same = len(times) == len(expected) and all(abs(a - b) < 0.001 for a, b in zip(times, expected))
+        check(f"{source} with {request}: times", after.is_playable and is_same and abs(after.duration - before.duration) < 0.002,
+              f"playable: {after.is_playable}, {before.duration} s became {after.duration} s, {len(expected)} pictures expected: {times}")
+        facts = dict(line.split(" ", 1) for line in run(PLANES, made).splitlines())
+        shown = "x".join(f"{float(number):.0f}" for number in facts["shown"].split())
+        check(f"{source} with {request}: size", shown == report["pictures"]["size"], f"{facts} instead of {report['pictures']['size']}")
+        if report["pictures"]["action"] == "turned":
+            check(f"{source} with {request}: samples", before.read == after.read, "other samples")
+        else:
+            decoded = next(done for done in report["checks"] if done["name"] == "pictures.decoded")["actual"]
+            check(f"{source} with {request}: samples", facts["digest"] == decoded, f"{facts['digest']} instead of {decoded}")
+
+
 def drawn(folder):
     """Subtitles that convert draws with a font of macOS. Apple's decoder has to give the same samples as OMVA's, at the same times."""
     for source in ("moving.mp4", "wide.mov", "upright.mp4"):
@@ -432,6 +456,7 @@ def main():
         pictures(FOLDER)
         other_tracks(FOLDER)
         sizes(FOLDER)
+        reshaped(FOLDER)
         drawn(FOLDER)
     print(f"{len(failures)} failures")
     return 1 if failures else 0
