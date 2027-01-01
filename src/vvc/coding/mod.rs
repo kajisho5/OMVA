@@ -13,6 +13,7 @@ mod weights;
 mod predict;
 mod ibc;
 mod mapping;
+mod palette;
 
 #[derive(Clone,Copy,Default,Debug)]
 struct Rect { x: usize, y: usize, w: usize, h: usize }
@@ -68,6 +69,7 @@ struct Coding<'a,'b> {
     c: Cabac<'a>, ctu: usize, max_tb: usize, sub: (usize,usize),
     addr: usize, slice: usize, tile: usize,
     ibc: ibc::Buffer, curve: Option<&'a adaptation::Curve>,
+    palettes: [Vec<[u16;3]>;2],
     prev_qp: i32, qpred: Option<i32>, stat: [u32;3], qg: (usize,usize), delta: Option<i32>, offsets: Option<[i32;3]>,
 }
 
@@ -120,13 +122,16 @@ pub(super) fn decode(a: &Access, s: &Sequence, p: &Picture, aps: &Adaptation) ->
     for (i,(sh,n)) in a.slices.iter().zip(&a.nals).enumerate() {
         let init = Models::new(sh.kind,sh.swap,sh.qp);
         let mut synced = None;
+        let mut palette_sync = Default::default();
         let mut next = sh.starts[0];
         let mut point = 0;
         let mut at = 0;
         while at < sh.addrs.len() {
             let addr = sh.addrs[at];
             let tile = l.tile(addr);
+            let mut palettes = Default::default();
             let model = if at > 0 && tile == l.tile(sh.addrs[at-1]) {
+                palettes = std::mem::take(&mut palette_sync);
                 synced.take().ok_or_else(|| bad("VVC wavefront state unavailable"))?
             } else { init.clone() };
             let end = sh.starts.get(point+1).copied().unwrap_or(n.data.len());
@@ -134,12 +139,12 @@ pub(super) fn decode(a: &Access, s: &Sequence, p: &Picture, aps: &Adaptation) ->
             let c = Cabac::new(&n.data[next..end],model)?;
             let mut dec = Coding { s,p,h,sh,aps,canvas:&mut canvas,c,ctu:1<<s.ctu,
                 max_tb:if s.tools.large { 64 } else { 32 },sub,addr:0,slice:i+1,tile,
-                ibc:ibc::Buffer::new(s),curve:curve.as_ref(),
+                ibc:ibc::Buffer::new(s),palettes,curve:curve.as_ref(),
                 prev_qp:sh.qp,qpred:None,stat:[if s.tools.persistent { 2*(s.depth-10).ilog2() } else { 0 };3],qg:(0,0),delta:None,offsets:None };
             loop {
                 let a = sh.addrs[at];
                 dec.ctb(a)?;
-                if s.sync && a == addr { synced = Some(dec.c.models.clone()); }
+                if s.sync && a == addr { synced = Some(dec.c.models.clone()); palette_sync = dec.palettes.clone(); }
                 at += 1;
                 if at == sh.addrs.len() || l.tile(sh.addrs[at]) != tile
                     || s.sync && sh.addrs[at]/l.stride != addr/l.stride { break; }

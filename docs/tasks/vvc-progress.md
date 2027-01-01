@@ -28,6 +28,12 @@
 - A first-picture pass requiring embedded hashes matched all planes of BOUNDARY_A_3, DMVR_B_4, LOSSLESS_A_3 and the sixteen ENT high/main tier streams (including 4:4:4). Only the first picture of each was tested here. Other streams still reach unfinished features.
 - Standalone rustc harness passed 40 module tests. Five further temporary mutations were detected.
 
+## Stage 2, part 4 — palettes, Annex B and initial end-to-end tests
+
+- Added palette prediction, reuse, run contexts and escape levels, including wavefront synchronization. Added the Annex B example with raw output and a strict --check mode. Added five generated libvvenc conformance probes, still with loop filters disabled.
+- First-picture triage across all 444 distinct streams, rerunning affected cases after adding LMCS and palettes: 19 verified by embedded hash, 355 reached pending SAO or ALF, 63 reached pending deblocking, 3 reached inter prediction (GDR_B_2, GDR_C_2, GDR_D_1). RAP_B_1/_2 and VPS_C_2/_3 still fail their syntax checks. No picture matches are claimed for streams stopped at a filter. Five first pictures without embedded hashes were retried without requiring SEI.
+- 41 standalone module tests and cargo test --example vvc_decode (1 test) passed. python3 tests/vvc/run_tests.py matched all five generated pictures against ffmpeg 9.1, including a partial CTU. Verified MD5, CRC and checksum, and detected both a missing hash and a corrupted Cr digest. The library build has eight dead-code warnings pending later stages.
+
 ## Next
 
-Continue the first-picture comparisons and implement palette coding, inter prediction and loop filters.
+Implement inter prediction with the uncropped pictures and motion data retained in the DPB. Complete filter stages before counting conformance matches.

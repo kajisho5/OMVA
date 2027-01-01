@@ -1,0 +1,57 @@
+"""Construct VVC access units with the pinned ffmpeg and compare every sample."""
+from pathlib import Path
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[2]
+DECODER = ROOT / "target" / "release" / "examples" / "vvc_decode"
+
+
+def run(*args):
+    subprocess.run(args, check=True, timeout=90)
+
+
+def reject(path, message):
+    result = subprocess.run([DECODER, "--check", path], capture_output=True, text=True, timeout=10)
+    if result.returncode != 1 or message not in result.stderr:
+        raise AssertionError(f"Expected {message} for {path}, got {result.returncode} {result.stderr}")
+
+
+def compare(tmp, title, size, preset, qp, method):
+    stream = tmp / (title + ".bit")
+    oracle = tmp / "oracle.yuv"
+    output = tmp / "decoded.yuv"
+    options = f"LoopFilterDisable=1:SAO=0:ALF=0:CCALF=0:EDO=0:SEIDecodedPictureHash={method}"
+    run("ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", f"testsrc2=s={size}",
+        "-frames:v", "1", "-c:v", "libvvenc", "-pix_fmt", "yuv420p10le", "-preset", preset,
+        "-threads", "1", "-qpa", "0", "-qp", str(qp), "-vvenc-params", options, "-f", "vvc", stream)
+    run("ffmpeg", "-v", "error", "-y", "-xerror", "-c:v", "vvc", "-i", stream,
+        "-pix_fmt", "yuv420p10le", "-f", "rawvideo", oracle)
+    run(DECODER, stream, output)
+    if oracle.stat().st_size == 0 or oracle.read_bytes() != output.read_bytes():
+        raise AssertionError(f"{title} differs from ffmpeg")
+    if method:
+        run(DECODER, "--check", stream)
+    else:
+        reject(stream, "no decoded picture hash")
+    if method == 1:
+        damaged = bytearray(stream.read_bytes())
+        damaged[-2] ^= 1
+        stream.write_bytes(damaged)
+        reject(stream, "picture 0, plane Cr")
+    print(f"{title} exact, {output.stat().st_size} bytes")
+
+
+def main():
+    subprocess.run(["cargo", "build", "--release", "--example", "vvc_decode"], check=True, cwd=ROOT)
+    with tempfile.TemporaryDirectory() as directory:
+        tmp = Path(directory)
+        compare(tmp, "block-copy", "128x128", "faster", 32, 1)
+        compare(tmp, "reference-lines", "128x128", "fast", 32, 2)
+        compare(tmp, "matrix", "256x192", "medium", 19, 3)
+        compare(tmp, "vertical-strips", "128x128", "slow", 37, 1)
+        compare(tmp, "partial-ctu", "192x136", "fast", 19, 0)
+
+
+if __name__ == "__main__":
+    main()

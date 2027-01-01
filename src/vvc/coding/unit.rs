@@ -128,7 +128,7 @@ impl Coding<'_,'_> {
         }
         let samples = if luma { r.w*r.h } else { r.w*r.h/self.sub.0/self.sub.1 };
         if t.palette && small && samples > 16 && (luma || mode != Mode::Intra) && self.c.bin(67,0)? {
-            return Err(missing("VVC palette coding"));
+            return self.palette(r,n);
         }
         let mut pred = Prediction { act:t.act && n.tree == Tree::Both && self.c.bin(68,0)?,..Prediction::default() };
         if luma { self.luma_mode(r,nb,&mut pred)?; }
@@ -235,7 +235,7 @@ impl Coding<'_,'_> {
         Ok(qp)
     }
 
-    fn qp_changes(&mut self, tree: Tree, large: bool, y: bool, chroma: bool) -> R<()> {
+    pub(super) fn qp_changes(&mut self, tree: Tree, large: bool, y: bool, chroma: bool) -> R<()> {
         if (large || y || chroma) && tree != Tree::Chroma && self.p.delta && self.delta.is_none() {
             let mut d = 0;
             while d < 5 && self.c.bin(115,(d != 0) as usize)? { d += 1; }
