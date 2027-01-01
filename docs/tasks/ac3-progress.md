@@ -29,6 +29,40 @@ Long transforms (§7.2.3.2), one D15 spectral envelope per channel across six bl
 
 Eleven unit tests passed. Generated integration test ran against standalone release builds. Cross-decoded nine Rust streams (54 frames) through OMVA and ffmpeg 9.1, maximum difference one s16 count. Checked source RMS per channel after compensating delay. Compared all samples for 18 external streams, including 5.1 AC-3 with a mono source, and verified the three separate 448 kb/s 5.1 boundary rejections. No multichannel downmix or target loudness processing.
 
+## Stage 5 — hostile data and regression tests
+
+20,000 changed, truncated, repeated or exchanged frames, including mutations with regenerated CRCs to reach block syntax. 4,064 yielded PCM and 15,936 errors, maximum 22.774 ms. 20,000 similarly modified mono PCM buffers, 10,000 encoded and decoded, 10,000 length errors, maximum 26.938 ms. Combined peak RSS 8,448 KiB. No panic or timeout. Tested 29 faults in temporary builds. An incorrect initial exponent limit of 14 survived, then failed after adding a silent-envelope test. All eleven unit tests now pass on unmodified builds.
+
+## Stage 6 — speed and quality
+
+Precompute the cosines of §7.2.3.2, accumulate independent bins with the same summation order and reuse a phase table in both inverse transforms. Every timed bitstream and PCM file matched baseline byte for byte. Repeated the generated comparisons successfully. cargo clippy for the library and both examples passed.
+
+30 frames per case, mono or multichannel generated two-tone signals, median seconds of three interleaved release runs including startup and file I/O on a shared machine. ffmpeg 9.1 encoded at the same nominal rate. Decoding uses the same Rust elementary stream throughout.
+
+|Rate, channels, kb/s|Operation|Before|After|ffmpeg -threads 1|ffmpeg default|
+|---|---|---:|---:|---:|---:|
+|32k 1 96|encode|0.5755|0.0157|0.0320|0.0390|
+|44.1k 2 192|encode|1.2953|0.0427|0.0440|0.0687|
+|48k 2 192|encode|1.2730|0.0399|0.0321|0.0347|
+|48k 6 448|encode|2.6028|0.0643|0.0332|0.0339|
+|32k 1 96|decode|0.0114|0.0042|0.0323|0.0325|
+|44.1k 2 192|decode|0.0158|0.0104|0.0675|0.0675|
+|48k 2 192|decode|0.0196|0.0077|0.0793|0.0323|
+|48k 6 448|decode|0.0321|0.0092|0.0324|0.0338|
+
+Summed medians 5.7466 to 0.1626 s encoding, 0.0789 to 0.0315 s decoding. Encoding was slower than ffmpeg at 48 kHz, especially 5.1. Short process timings are sensitive to scheduling.
+
+Sample SNR vs original using ffmpeg decoding after compensating 256 samples of delay. Counted 30 coded frames, excluding the extra ffmpeg flush frame. For equal SNR estimated ffmpeg size by linear interpolation between adjacent rates. Timings at both endpoints include the flush.
+
+|Case|Rust dB / bytes|ffmpeg dB at bracketing rates|Estimated ffmpeg bytes|ffmpeg seconds at endpoints|
+|---|---:|---|---:|---|
+|32k 1|50.34 / 17280|58.72 at minimum 32 kb/s|No match, 5760 already better|0.0158|
+|44.1k 2|43.57 / 25076|39.37–44.81 at 56–64|8122|0.0322–0.0862|
+|48k 2|44.81 / 23040|41.55–49.33 at 64–80|8485|0.0322–0.0321|
+|48k 6|45.55 / 53760|43.39–50.62 at 160–192|20350|0.0323–0.0320|
+
+The fixed spectral envelope and uncoupled encoder cost about 2.6–3.1 times the bytes at comparable waveform SNR on these signals. No perceptual quality claim.
+
 ## Next
 
-Exercise mutations and time both directions.
+Finish repository checks. No merge requested.

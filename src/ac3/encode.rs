@@ -20,14 +20,18 @@ impl Writer {
 }
 
 fn forward(input: &[f64;512], end: usize) -> [f64;256] {
+    // §7.2.3.2 samples a cosine at odd multiples of pi/1024. Rows
+    // are contiguous in frequency to accumulate several bins in parallel.
+    static MATRIX: std::sync::OnceLock<Vec<[f64;256]>> = std::sync::OnceLock::new();
+    let matrix=MATRIX.get_or_init(|| {
+        let cos: Vec<_>=(0..2048).map(|i| cos_pi(i as f64/1024.0)).collect();
+        (0..512).map(|n| std::array::from_fn(|k| cos[((2*n+257)*(2*k+1))&2047])).collect()
+    });
     let mut x = [0.0;256];
-    for (k,v) in x[..end].iter_mut().enumerate() {
-        for (n,&sample) in input.iter().enumerate() {
-            let phase = ((2*n+257)*(2*k+1)) as f64/1024.0;
-            *v -= sample*cos_pi(phase);
-        }
-        *v /= 256.0;
+    for (&sample,row) in input.iter().zip(matrix) {
+        for (v,&c) in x[..end].iter_mut().zip(row) { *v-=sample*c; }
     }
+    for v in &mut x[..end] { *v/=256.0; }
     x
 }
 
@@ -267,6 +271,8 @@ mod tests {
 
     #[test]
     fn quantizers() {
+        let silent=Spectrum::new([[0.0;256];6],253,&Allocation::new(0));
+        assert_eq!(silent.band.exponents[..6],[15,17,19,21,23,24]);
         assert_eq!(quantize(-1.0,1),0);
         assert_eq!(quantize(0.0,2),2);
         assert_eq!(quantize(1.0,4),10);

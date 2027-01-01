@@ -6,8 +6,10 @@ use crate::math::turn;
 struct Complex(f64,f64);
 
 impl Complex {
-    fn rotate(self, angle: f64) -> Self {
-        let (c,s) = turn(angle);
+    fn rotate(self, index: usize) -> Self {
+        static PHASES: std::sync::OnceLock<Vec<(f64,f64)>> = std::sync::OnceLock::new();
+        let phases=PHASES.get_or_init(|| (0..2048).map(|i| turn(i as f64/2048.0)).collect());
+        let (c,s) = phases[index];
         Self(self.0*c-self.1*s,self.1*c+self.0*s)
     }
 }
@@ -19,14 +21,14 @@ fn inverse<const N: usize>(x: &[f64;256], offset: usize) -> [Complex;N] {
         let a = x[(2*N-1-2*k)*stride+offset];
         let b = x[2*k*stride+offset];
         let rev = k.reverse_bits()>>(usize::BITS-N.trailing_zeros());
-        z[rev] = Complex(-a,-b).rotate((k as f64+0.125)/(2*N) as f64);
+        z[rev] = Complex(-a,-b).rotate((8*k+1)*(128/N));
     }
     let mut half = 1;
     while half<N {
         for pair in z.chunks_exact_mut(half*2) {
             for k in 0..half {
                 let u = pair[k];
-                let v = pair[k+half].rotate(k as f64/half as f64);
+                let v = pair[k+half].rotate(k*(2048/half));
                 pair[k] = Complex(u.0+v.0,u.1+v.1);
                 pair[k+half] = Complex(u.0-v.0,u.1-v.1);
             }
@@ -34,7 +36,7 @@ fn inverse<const N: usize>(x: &[f64;256], offset: usize) -> [Complex;N] {
         half*=2;
     }
     for (i,v) in z.iter_mut().enumerate() {
-        *v = Complex(-v.0,-v.1).rotate((i as f64+0.125)/(2*N) as f64);
+        *v = Complex(-v.0,-v.1).rotate((8*i+1)*(128/N));
     }
     z
 }
