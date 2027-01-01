@@ -24,6 +24,12 @@ Branch `codex/hevc-decoder`. Source for the codec is Rec. ITU-T H.265 (01/2026).
 - cip_B_NEC_3 matches the archive MD5. RAP_B_Bossen_2 reaches picture 25, which needs filtering. Full long-term stream coverage awaits filters.
 - One exploratory 64x64 testsrc2 encode (12 pictures, bframes=0, ref=1, no-temporal-mvp=1, no filters or wavefronts) has a Y hash discrepancy at picture 10. After removing suffix SEI for diagnosis, all 73,728 bytes match CI ffmpeg. The Y MD5 from both decodes is 3d2583eee2a373f82b80b879e61eeea0, the stream says b1d1de0e16dcd7ef9bd9175a2b99bfb3. The discrepancy disappears with no-early-skip=1. Cause unconfirmed. Hash checking continues to reject the original stream.
 
+## Stage 4 implemented
+
+- Vertical and horizontal deblocking, boundary strengths, weak and strong filtering, SAO syntax, merge, edge and band offsets. The per-CTU settings include both boundary flags. Stage 5 must supply actual slice and tile addresses before their effects can be verified.
+- All 25 exploratory encodes matched the decoded picture hashes and CI ffmpeg output. Fifteen unit tests passed. The tests caught an inverted third SAO sign, a halved beta threshold and a reversed chroma difference in picture 0.
+- The focused run matched 21 archive MD5s including PCM C and D, DBLK_A_MAIN10, SAO A/C/D/E/F/G, all four WP streams, LTRPSPS_A, RAP_B and TSUNEQBD_A. DBLK A/B/C/D/E/F/G (8-bit), SAO B/H, SAODBLK A/B and RExt SAO A still need partitions or range extensions.
+
 ## Next
 
-Stage 4. Implement deblocking and SAO, then partitions and random access, full HEVC_v1 and RExt checks, damaged input tests and timing.
+Stage 5. Decode slices, tiles and wavefronts, check filtering across their boundaries and test starting at CRA and BLA. Then check all HEVC_v1 and RExt streams, damaged input and timing.

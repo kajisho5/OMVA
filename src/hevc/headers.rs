@@ -219,7 +219,7 @@ pub struct Pcm {
     pub depths: [u32; 2],
     pub min: usize,
     pub max: usize,
-    _unfiltered: bool,
+    pub unfiltered: bool,
 }
 
 pub struct Sps {
@@ -308,7 +308,7 @@ impl Sps {
             require(bits[0] <= depths[0] && (format == 0 || bits[1] <= depths[1]), "PCM depth exceeds SPS depth")?;
             let small = 3 + b.ue(2)?;
             let large = small + b.ue(5 - small)?;
-            Some(Pcm { depths: bits, min: 1 << small, max: 1 << large, _unfiltered: b.flag()? })
+            Some(Pcm { depths: bits, min: 1 << small, max: 1 << large, unfiltered: b.flag()? })
         } else { None };
         let mut short = Vec::new();
         for _ in 0..b.ue(64)? {
@@ -349,8 +349,8 @@ impl Sps {
 #[derive(Clone, Copy, Default)]
 pub struct Filter {
     pub off: bool,
-    _beta: i32,
-    _tc: i32,
+    pub beta: i32,
+    pub tc: i32,
 }
 
 impl Filter {
@@ -358,7 +358,7 @@ impl Filter {
         if b.flag()? {
             Ok(Self { off: true, ..Self::default() })
         } else {
-            Ok(Self { off: false, _beta: 2 * b.se(-6, 6)?, _tc: 2 * b.se(-6, 6)? })
+            Ok(Self { off: false, beta: 2 * b.se(-6, 6)?, tc: 2 * b.se(-6, 6)? })
         }
     }
 }
@@ -382,10 +382,11 @@ pub struct Pps {
     cabac_init: bool,
     refs: [u32; 2],
     qp: i32,
-    offsets: [i32; 2],
+    pub offsets: [i32; 2],
     chroma_qp: bool,
     weights: [bool; 2],
     pub tiles: bool,
+    pub across_tiles: bool,
     pub sync: bool,
     across: bool,
     override_filter: bool,
@@ -423,7 +424,7 @@ impl Pps {
             if !b.flag()? {
                 for _ in 0..cols + rows { b.ue(2111)?; }
             }
-            b.flag()?;
+            p.across_tiles = b.flag()?;
         }
         p.across = b.flag()?;
         if b.flag()? {

@@ -1,4 +1,6 @@
 // Context offsets and initial values from Tables 9-4 through 9-37.
+pub const SAO_MERGE: usize = 0;
+pub const SAO_TYPE: usize = 1;
 pub const SPLIT: usize = 2;
 pub const BYPASS: usize = 5;
 pub const SKIP: usize = 6;

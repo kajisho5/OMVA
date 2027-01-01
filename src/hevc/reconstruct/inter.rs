@@ -278,6 +278,7 @@ impl Tree<'_> {
                 }
             } else { self.explicit_motion(pu)? };
             if pu.w + pu.h == 12 && motion[0].is_some() { motion[1] = None; }
+            self.data.edges(pu.x, pu.y, pu.w, pu.h, false);
             self.predict(pu, motion);
             self.data.update(pu.x, pu.y, pu.w, pu.h, |b| { b.skip = skip; b.motion = motion; });
         }

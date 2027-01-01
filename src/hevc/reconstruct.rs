@@ -4,6 +4,7 @@ use super::*;
 use cabac::{Cabac, Contexts};
 use tables::*;
 mod inter;
+mod filter;
 use inter::{Lists, Motion};
 
 #[derive(Default, Clone, Copy)]
@@ -15,6 +16,10 @@ struct Block {
     ready: [bool; 3],
     skip: bool,
     motion: Motion,
+    unfiltered: bool,
+    nonzero: bool,
+    transform: [bool; 2],
+    prediction: [bool; 2],
 }
 
 struct PictureData {
@@ -22,12 +27,13 @@ struct PictureData {
     height: usize,
     planes: Vec<Vec<u16>>,
     blocks: Vec<Block>,
+    ctus: Vec<filter::Ctu>,
 }
 
 impl PictureData {
     fn new(s: &Sps) -> Self {
         let count = if s.format == 0 { 1 } else { 3 };
-        Self { width: s.width as usize, height: s.height as usize, planes: vec![Vec::new(); count], blocks: Vec::new() }
+        Self { width: s.width as usize, height: s.height as usize, planes: vec![Vec::new(); count], blocks: Vec::new(), ctus: Vec::new() }
     }
 
     // Grow by one CTB row as the data arrive.
@@ -55,6 +61,11 @@ impl PictureData {
             let start = row * stride + x/4;
             for b in &mut self.blocks[start..start + w/4] { f(b); }
         }
+    }
+
+    fn edges(&mut self, x: usize, y: usize, w: usize, h: usize, transform: bool) {
+        self.update(x, y, 4, h, |b| if transform { b.transform[0] = true; } else { b.prediction[0] = true; });
+        self.update(x, y, w, 4, |b| if transform { b.transform[1] = true; } else { b.prediction[1] = true; });
     }
 
     fn write(&mut self, s: &Sps, plane: usize, x: usize, y: usize, w: usize, h: usize, values: &[i32]) {
@@ -179,6 +190,8 @@ impl Tree<'_> {
 
     fn coding_unit(&mut self, x: usize, y: usize, n: usize) -> R<()> {
         let lossless = self.p.bypass && self.c.bin(BYPASS)?;
+        self.data.edges(x, y, n, n, true);
+        if lossless { self.data.update(x, y, n, n, |b| b.unfiltered = true); }
         if self.slice.kind != 2 {
             let left = x > 0 && self.data.block(x-1,y).skip;
             let above = y > 0 && self.data.block(x,y-1).skip;
@@ -190,6 +203,7 @@ impl Tree<'_> {
         let split = n == self.s.min_cb && !self.c.bin(PART)?;
         if let Some(pcm) = &self.s.pcm {
             if !split && (pcm.min..=pcm.max).contains(&n) && self.c.terminate()? {
+                if pcm.unfiltered { self.data.update(x, y, n, n, |b| b.unfiltered = true); }
                 let pad = (8 - self.c.bits.0.position() % 8) % 8;
                 require(self.c.bits.u(pad as u32)? == 0, "nonzero PCM alignment")?;
                 for i in 0..self.data.planes.len() {
@@ -283,6 +297,8 @@ impl Tree<'_> {
         }
         let chroma = cbf.contains(&true);
         let luma = (cu.inter && depth == 0 && !chroma) || self.c.bin(CBF_Y + (depth == 0) as usize)?;
+        if depth > 0 { self.data.edges(x, y, n, n, true); }
+        if luma { self.data.update(x, y, n, n, |b| b.nonzero = true); }
         if luma || chroma { self.quantizer(chroma, cu.lossless)?; }
         self.transform_block(0, x, y, n, luma, cu.lossless)?;
         if s.format == 0 || (s.format != 3 && n == 4 && index != 3) { return Ok(()); }
@@ -374,9 +390,6 @@ pub(super) fn picture(s: &Sps, p: &Pps, pic: &Picture, index: u32, poc: i32,
                       ready: &BTreeMap<u32, Saved>, buffer: &order::Buffer) -> R<Saved> {
     let slice = &pic.slice;
     let lists = Lists::new(s, slice, poc, ready, buffer)?;
-    if !slice.filter.off || slice.sao.contains(&true) {
-        return Err(unsupported("unsupported_element", "HEVC in-loop filters"));
-    }
     if s.separate || p.cross || p.tiles || p.sync || pic.segments.len() != 1 {
         return Err(unsupported("unsupported_element", "HEVC separate planes, cross prediction or partitions"));
     }
@@ -390,12 +403,14 @@ pub(super) fn picture(s: &Sps, p: &Pps, pic: &Picture, index: u32, poc: i32,
         let x = (addr%w*s.ctb) as usize;
         let y = (addr/w*s.ctb) as usize;
         if x == 0 { tree.data.row(s, y)?; }
+        tree.read_filters(addr as usize, 0, 0)?;
         tree.coding_tree(x, y, s.ctb as usize, 0).map_err(|mut e| {
             e.message = format!("CTU {addr}, bit {}: {}", tree.c.bits.0.position(), e.message);
             e
         })?;
         require(tree.c.terminate()? == (addr+1 == w*h), &format!("wrong end of slice at CTU {addr}"))?;
     }
+    data.filter(s, p);
     if let Some(hash) = &pic.hash { hash::check(index, hash, &data.planes, s)?; }
     Ok(data.save(s, poc, pic.nal.irap()))
 }
