@@ -70,3 +70,5 @@ mod setup;
 mod floor;
 mod residue;
 pub use setup::Setup;
+mod synthesis;
+pub use synthesis::{decode,Decoder,Audio};

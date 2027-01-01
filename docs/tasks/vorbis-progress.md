@@ -14,6 +14,12 @@ Implemented identification, comment framing, block sizes, codebook loading, floo
 
 Implemented floor 0 LSP and Bark mapping, floor 1 piecewise integer reconstruction using the §10.1 table, residue 0/1/2, submaps and reverse polar coupling. Preserve the different packet exhaustion semantics in §§4.3.2 and 8.6.2. Eight isolated tests passed. All 272 generated audio packets produced finite spectral peaks. These checks do not establish waveform accuracy.
 
+## Stage 4 — PCM synthesis
+
+Implemented §4.3.7–9 IMDCT by factoring the cosine into Fourier sums and rotations. Added hybrid windows, center-to-center overlap, native Vorbis channel order, chained streams and Appendix A trim. The example writes interleaved f32le. Ten unit tests passed, including direct cosine sums and complementary windows.
+
+For 0.54 s test signals, default ffmpeg 9.1 returned lengths differing by −256 to +448 samples per channel from the original PCM and final granule. With `-flags2 +skip_manual`, discarding half the initial short block and selecting the known source span, all 12 initial streams matched to 8.95e-8 absolute error or better. The generated integration test additionally uses independent channel frequencies, explicit speaker layouts, qualities 2/4/6 and multiple pages. All 18 streams (1 through 8 channels) matched the original length and every sample was within 2e-6 of ffmpeg, after channel reordering. Concatenating two links doubled the exact PCM. Altering the last byte failed CRC validation.
+
 ## Next
 
-Synthesize the PCM waveform, trim by granule position and compare with known signals and ffmpeg.
+Test hostile inputs, floor 0 and residue edge cases, then benchmark.
