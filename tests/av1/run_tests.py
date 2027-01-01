@@ -62,8 +62,21 @@ def inter(directory):
         compare(directory, name, f"testsrc2=size=320x240,format={pix}", pix, options)
 
 
+def filtered(directory):
+    for name, pix, options in [
+        ("deblock", "yuv420p", ["-c:v", "libaom-av1", "-cpu-used", "3", "-enable-cdef", "0",
+                               "-enable-restoration", "0"]),
+        ("restore", "yuv420p10le", ["-c:v", "libaom-av1", "-cpu-used", "3"]),
+        ("upscale", "yuv420p", ["-c:v", "libsvtav1", "-preset", "6", "-svtav1-params",
+                                "lp=3:superres-mode=1:superres-denom=12:superres-kf-denom=12"]),
+    ]:
+        compare(directory, name, f"testsrc2=size=320x240,format={pix}", pix,
+                ["-frames:v", "6", "-threads", "4", *options])
+
+
 if __name__ == "__main__":
     subprocess.run(["cargo", "build", "--release", "--example", "av1_decode"], cwd=ROOT, check=True)
     with tempfile.TemporaryDirectory() as tmp:
         intra(Path(tmp))
         inter(Path(tmp))
+        filtered(Path(tmp))

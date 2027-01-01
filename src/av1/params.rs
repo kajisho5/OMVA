@@ -204,7 +204,7 @@ fn subexp(b: &mut Bits, n: u32) -> R<u32> {
     Err(invalid("invalid AV1 global motion subexponential code"))
 }
 
-fn recenter(r: i32, v: i32) -> i32 {
+pub(super) fn recenter(r: i32, v: i32) -> i32 {
     if v > 2*r { v } else if v & 1 == 1 { r-(v+1)/2 } else { r+v/2 }
 }
 

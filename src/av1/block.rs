@@ -13,6 +13,9 @@ mod inter;
 mod predict;
 mod filters;
 mod warp;
+mod deblock;
+mod cdef;
+mod restore;
 use field::Field;
 use motion::Mv;
 mod palette;
@@ -104,6 +107,7 @@ struct Data {
     stride: usize,
     blocks: Vec<Info>,
     cdef: Vec<Option<u8>>,
+    restoration: [Vec<restore::Unit>;3],
     colors: Vec<[Vec<u16>;2]>,
 }
 
@@ -125,7 +129,7 @@ impl Data {
             Plane { w:w >> sx,h:height >> sy,sx:sx as usize,sy:sy as usize,stride:stride >> sx,
                 data:Vec::new(),cells:Vec::new() }
         }).collect();
-        Self { planes,stride,blocks:Vec::new(),cdef:Vec::new(),colors:Vec::new() }
+        Self { planes,stride,blocks:Vec::new(),cdef:Vec::new(),restoration:Default::default(),colors:Vec::new() }
     }
 
     fn row(&mut self, end: usize) -> R<()> {
@@ -156,6 +160,7 @@ struct Tile<'a> {
     q: i32,
     lf: [i32;4],
     deltas: bool,
+    previous: restore::Previous,
     max_luma: (usize,usize),
 }
 
@@ -304,9 +309,8 @@ pub(super) fn decode(index: u32, s: &Sequence, pic: Picture, grain: bool, slots:
         }
         return Ok(output);
     }
-    if h.params.restoration != [0;3] || h.params.level != [0;4] || h.params.strengths != [[0;2];8] ||
-        h.width != h.up || (grain && h.params.grain.is_some()) {
-        return Err(unsupported("unsupported_element","AV1 frame filtering or grain"));
+    if grain && h.params.grain.is_some() {
+        return Err(unsupported("unsupported_element","AV1 film grain"));
     }
     let mut frame = Data::new(h);
     let size = s.sb as usize;
@@ -324,12 +328,12 @@ pub(super) fn decode(index: u32, s: &Sequence, pic: Picture, grain: bool, slots:
         let right = (h.layout.x[cx+1] as usize*size).min(frame.planes[0].w);
         let bottom = (h.layout.y[cy+1] as usize*size).min(frame.planes[0].h);
         let mut tile = Tile { h,s,r:Symbols::new(bytes,h.adapt)?,c:defaults.clone(),slots,field:&field,frame:&mut frame,
-            left,top,right,bottom,q:h.params.q,lf:[0;4],deltas:false,max_luma:(0,0) };
+            left,top,right,bottom,q:h.params.q,lf:[0;4],deltas:false,previous:Default::default(),max_luma:(0,0) };
         for y in (top..bottom).step_by(size) {
             tile.frame.row(y+size)?;
             for x in (left..right).step_by(size) {
                 tile.deltas = h.params.delta_q.is_some();
-                tile.partition(x,y,if size == 128 { 15 } else { 12 }).map_err(|mut e| {
+                tile.restoration(x,y).and_then(|_| tile.partition(x,y,if size == 128 { 15 } else { 12 })).map_err(|mut e| {
                     e.message = format!("tile {i} superblock ({x},{y}) bit {}: {}",tile.r.position(),e.message);
                     e
                 })?;
@@ -338,6 +342,7 @@ pub(super) fn decode(index: u32, s: &Sequence, pic: Picture, grain: bool, slots:
         tile.r.finish()?;
         if h.save && h.layout.update == i { saved = tile.c; }
     }
+    frame.deblock(h);
     let field = Field::store(s,h,&frame);
     let segments = if h.params.enabled && h.refresh != 0 && h.params.update_map {
         frame.blocks.iter().map(|v| v.segment).collect()
@@ -349,11 +354,7 @@ pub(super) fn decode(index: u32, s: &Sequence, pic: Picture, grain: bool, slots:
             r.h.height.div_ceil(8) == h.height.div_ceil(8))
             .map_or_else(Vec::new,|r| r.segments.clone())
     } else { Vec::new() };
-    let planes = frame.planes.into_iter().map(|p| {
-        let w = (h.up as usize).div_ceil(1 << p.sx);
-        let rows = (h.height as usize).div_ceil(1 << p.sy);
-        p.data.chunks_exact(p.stride).take(rows).flat_map(|row| row[..w].iter().copied()).collect()
-    }).collect();
+    let planes = frame.finish(h)?;
     let output = Frame { source_index:index,random_access:h.key() && h.show,width:h.up,height:h.height,
         render_size:h.render,depth:s.format.depth,subsampling:s.format.sub,planes,color:s.format.color };
     if h.refresh != 0 {

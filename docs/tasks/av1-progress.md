@@ -30,6 +30,13 @@ Branch `codex/av1-decoder`, based on main at 5c0f79d. Source: AV1 Bitstream & De
 - Compared 108 generated libaom streams (60 × 12 and 48 × 16 frames, 1,488 pictures) against dav1d with deblocking, CDEF and restoration disabled. All matched. Includes 2×2 tiles, 161×123, adaptive quantization and six pixel formats. A scratch driver compared the 17 pictures produced so far on the AOM set against their checksums. Four streams complete (quantizer-00 in both depths, 8-bit quantizer-01 and extreme-dv). No mismatching sample found in these checks. The official resized references still need the filter pipeline.
 - cargo test --lib av1:: passed 22 tests. cargo clippy --lib reported four unused items. python3 tests/av1/run_tests.py passed eight cases. Four scratch faults in scaling, temporal projection, distance and shear were detected after adding a missing boundary test for the second shear inequality. After preserving the original per-cell segment map when no update is signalled, reran the 22 tests and 108 comparisons in the scratch driver.
 
+## Stage 5 — frame filtering
+
+- Implemented vertical and horizontal deblocking, direction search and CDEF, super-resolution, arithmetic-coded restoration parameters and both Wiener and self-guided restoration. Stripe boundaries use upscaled samples from before CDEF. Added the §7.16 coefficients to the table generator and checked their sums.
+- Compared 72 libaom streams in six formats (5 pictures each) with dav1d. All 24 with deblocking alone, all 24 with CDEF and all 24 with restoration enabled matched. Also verified six pictures of SVT-AV1 with super-resolution. trace_headers confirmed use_superres and coded_denom 3. The libaom build did not accept superres-mode.
+- With grain off, a scratch driver matched the AOM checksums on 240 complete streams (591 pictures), including both resizes and the conforming scalable streams. Both 23-film_grain-50 files matched dav1d with -filmgrain 0 on all 20 pictures, but their hashes include synthesis. Both level failures from stage 1 remain. No other differences.
+- cargo test --lib av1:: passed 25 tests, cargo clippy --lib had three unused tables. python3 tests/av1/run_tests.py passed 11 comparisons. Scratch faults in wide filter tap weights, CDEF attenuation and stripe boundary selection were detected.
+
 ## Next
 
-Stage 5. Read restoration units before superblocks and run deblocking, CDEF, super-resolution and loop restoration before saving references. Film grain is still unsupported.
+Stage 6. Synthesize film grain after saving references, then compare the example output against all 244 lists.
