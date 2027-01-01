@@ -17,9 +17,15 @@ def run(*args):
 def compare(directory, name, source, pix, count, quality, options):
     stream = directory / (name + ".ivf")
     output = directory / (name + ".raw")
-    run(*FF, "-f", "lavfi", "-i", source, "-frames:v", str(count), "-pix_fmt", pix,
+    encode = [*FF, "-f", "lavfi", "-i", source, "-frames:v", str(count), "-pix_fmt", pix,
         "-c:v", "libvpx-vp9", "-cpu-used", "5", "-threads", "4", "-b:v", "0",
-        "-crf", str(quality), "-lossless", str(int(quality == 0)), *options, stream)
+        "-crf", str(quality), "-lossless", str(int(quality == 0)), *options]
+    if name == "compound":
+        encode += ["-passlogfile", directory / "pass"]
+        for number in ("1", "2"):
+            run(*encode, "-pass", number, stream)
+    else:
+        run(*encode, stream)
     expected = run(*FF, "-c:v", "vp9", "-i", stream, "-pix_fmt", pix, "-f", "rawvideo", "-")
     run(PROGRAM, stream, output)
     actual = output.read_bytes()
@@ -30,6 +36,22 @@ def compare(directory, name, source, pix, count, quality, options):
     if count == 1:
         assert run(PROGRAM, "--md5", stream).decode().split()[0] == hashlib.md5(expected).hexdigest()
     print("ok", name)
+
+
+def redisplay(directory):
+    # A key refreshes all eight slots. Request two copies of the first
+    # picture in the same superframe, through different slots.
+    data = (directory / "odd.ivf").read_bytes()
+    key = data[44:]
+    assert len(key) == int.from_bytes(data[32:36], "little")
+    marker = b"\xca"
+    packet = key + b"\x88\x8f" + marker + len(key).to_bytes(2, "little") + b"\1\0\1\0" + marker
+    stream = directory / "redisplay.ivf"
+    stream.write_bytes(data[:32] + len(packet).to_bytes(4, "little") + data[36:44] + packet)
+    output = directory / "redisplay.raw"
+    run(PROGRAM, stream, output)
+    assert output.read_bytes() == 3 * (directory / "odd.raw").read_bytes()
+    print("ok redisplay")
 
 
 def main():
@@ -47,6 +69,18 @@ def main():
                     pix, 18, 26, ["-tile-rows", "1", "-lag-in-frames", "0", "-cpu-used", "4"])
         compare(directory, "odd", "testsrc2=s=130x118,crop=127:115:0:0:exact=1",
                 "yuv420p", 1, 0, ["-g", "1"])
+        redisplay(directory)
+        compare(directory, "tiles", "testsrc2=s=578x258:r=20", "yuv420p", 20, 25,
+                ["-frame-parallel", "0", "-tile-columns", "1", "-tile-rows", "2",
+                 "-aq-mode", "1", "-sharpness", "7"])
+        compare(directory, "resilient", "testsrc2=s=1026x178:r=20,format=yuv420p10le",
+                "yuv420p10le", 20, 25, ["-tile-columns", "2", "-tile-rows", "1",
+                                       "-error-resilient", "1", "-aq-mode", "3"])
+        compare(directory, "compound", "testsrc2=s=384x216:r=20", "yuv420p", 32, 25,
+                ["-cpu-used", "3", "-threads", "2", "-b:v", "300k",
+                 "-lag-in-frames", "15", "-auto-alt-ref", "1", "-frame-parallel", "0"])
+        compare(directory, "empty-rows", "testsrc2=s=2x2:r=20", "yuv420p", 20, 25,
+                ["-tile-rows", "2"])
 
 
 if __name__ == "__main__":

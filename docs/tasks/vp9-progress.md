@@ -34,6 +34,12 @@ Branch `codex/vp9-decoder` from main at 1ef8eef. The specification, input stream
 - Initial comparisons caught a backward adaptation error. In vp90-2-02-size-66x08 the sixth chunk had nonzero tile padding after five correct frames. §9.3 counts a precision bit of one even when §9.3.1 returns a constant. §8.4.4 adapts these nodes only if the frame allows high precision. After the correction the stream matches all ten checksums, as do the 132×132 and sharpness-3 cases. Added a regression checking both the count and the unchanged bit position.
 - `cargo test --lib vp9::` passed 19, clean `cargo clippy`. Three more faults detected. The full comparison is running. Some older files already differ, including vp90-02-size-66x64 from picture 4, where ffmpeg also first differs.
 
+## Stage 6 — tiles, reference slots and layered display
+
+- All 72 listed tile, resize and SVC streams in groups 08, 14, 21 and 22 of the -2- series match all 2,090 listed digests. They display 2,130 pictures. For vp90-2-22-svc_1280x720_3 the top layer matches all 20 listed digests, and all 60 pictures across the three layers match the native decoder. All 150 pictures in segkey_adpq match despite the size labels.
+- Added tests for uneven and empty tile rows and redisplay after a size change. Generated 2×4 tiles with backward adaptation and sharpness 7, 4×2 tiles with error resilience, and two-pass alternate reference pictures. Scratch comparisons matched ffmpeg for 20, 20 and 32 displayed pictures respectively. The two-pass test encoded 34 frames, with hidden frames and compound selection.
+- `cargo test --lib vp9::` passed 21 tests, clean `cargo clippy`. The full 727-list run has finished, including old stream mismatches.
+
 ## Next
 
-Stage 6. Check tile boundaries, size changes, context inheritance and scalable displays.
+Stage 7. Profile and chroma coverage, list results and remaining differences.

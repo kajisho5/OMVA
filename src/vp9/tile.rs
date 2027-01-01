@@ -330,3 +330,33 @@ pub(super) fn decode(index: u32, h: &Header, m: &mut Model, tiles: &[&[u8]], sav
     saved.update(h,&pic,&frame);
     Ok(frame)
 }
+
+#[test]
+fn uneven_tile_boundaries() {
+    assert_eq!([0,1,2,3,4].map(|i| boundary(i,1,2)),[0,0,0,0,1]);
+    assert_eq!([0,1,2,3,4].map(|i| boundary(i,69,2)),[0,16,32,48,69]);
+    assert_eq!([0,1,2].map(|i| boundary(i,73,1)),[0,40,73]);
+}
+
+#[test]
+fn display_slot_keeps_original_dimensions() {
+    let mut saved = Saved::default();
+    let mut h = Header { width:13,height:21,refresh:255,key:true,show:true,..Header::default() };
+    h.format.sub = (1,1);
+    h.format.depth = 8;
+    for i in 0..2 {
+        let mut pic = Picture::new(&h);
+        pic.start_row(&h,0);
+        pic.planes[0].data.fill(i as u16);
+        saved.update(&h,&pic,&pic.frame(&h,i));
+        h.width = 45;
+        h.key = false;
+        h.refresh = 1;
+    }
+    let first = saved.redisplay(2,7).unwrap();
+    let last = saved.redisplay(3,0).unwrap();
+    assert_eq!((first.source_index,first.width,first.planes[1].len()),(2,13,77));
+    assert_eq!((last.source_index,last.width,last.planes[1].len()),(3,45,253));
+    assert!(!first.random_access && !last.random_access);
+    assert_eq!((first.planes[0][0],last.planes[0][0]),(0,1));
+}
