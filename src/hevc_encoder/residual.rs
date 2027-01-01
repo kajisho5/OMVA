@@ -4,6 +4,7 @@ use super::{Cabac,State};
 
 #[derive(Clone)]
 pub(super) struct Contexts {
+    pub skip: [State;3], pub pred: State,
     pub bypass: State, pub part: State, pub mode: State, pub chroma: State,
     pub cbf: [State;2],
     last: [[State;18];2], group: [State;4], significant: [State;2],
@@ -11,10 +12,22 @@ pub(super) struct Contexts {
 }
 
 impl Contexts {
-    pub fn new() -> Self {
-        // Tables 9-8, 9-11–13, 9-21–22 and 9-26–31, initType 0.
+    pub fn new(inter: bool) -> Self {
+        // Tables 9-8, 9-9–13, 9-21–22 and 9-26–31, initType 0.
         let s = |v| State::new(v,26);
-        Self {
+        let skip = [197,185,201].map(s);
+        let pred = s(149);
+        if inter {
+            return Self { skip,pred,
+                bypass:s(154),part:s(154),mode:s(154),chroma:s(152),cbf:[111,149].map(s),
+                last:[[125,110,94,110,95,79,125,111,110,78,110,111,111,95,94,108,123,108].map(s);2],
+                group:[121,140,61,154].map(s),significant:[140,140].map(s),
+                greater_one:[154,196,196,167,154,152,167,182,182,134,149,136,153,121,136,137,
+                    169,194,166,167,154,167,137,182].map(s),
+                greater_two:[107,167,91,122,107,167].map(s),
+            };
+        }
+        Self { skip,pred,
             bypass:s(154),part:s(184),mode:s(184),chroma:s(63),cbf:[141,94].map(s),
             last:[[110,110,124,125,140,153,125,127,140,109,111,143,127,111,79,108,123,63].map(s);2],
             group:[91,171,134,141].map(s),significant:[141,111].map(s),
@@ -152,7 +165,7 @@ fn intra_contexts_and_diagonal_order() {
     let mut sorted = LARGE;
     sorted.sort_unstable();
     assert_eq!(sorted,std::array::from_fn(|i| i));
-    let ctx = Contexts::new();
+    let ctx = Contexts::new(false);
     // Table 9-4 places the two intra bypass contexts at 126 and 127.
     assert_eq!(ctx.significant,[State::new(141,26),State::new(111,26)]);
 }

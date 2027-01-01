@@ -1,5 +1,5 @@
 //! Planar YUV (little-endian above eight bits) to HEVC Annex B.
-use omva::hevc_encoder::Format;
+use omva::hevc_encoder::{Encoder,Format};
 use std::{env,fs::File,io::{BufWriter,Read,Write}};
 
 fn run() -> Result<(),String> {
@@ -18,6 +18,7 @@ fn run() -> Result<(),String> {
     let length = input.metadata().map_err(io)?.len();
     if length == 0 || !length.is_multiple_of(bytes as u64) { return Err("empty or partial HEVC input picture".into()); }
     let mut out = BufWriter::new(File::create_new(&args[5]).map_err(io)?);
+    let mut encoder = Encoder::new(f).map_err(|e| e.message)?;
     let mut raw = vec![0;bytes];
     let mut samples = vec![0;bytes/step];
     for index in 0..length/bytes as u64 {
@@ -32,7 +33,7 @@ fn run() -> Result<(),String> {
             planes.push(plane);
             rest = tail;
         }
-        let au = f.encode(&planes).map_err(|e| format!("picture {index}: {}",e.message))?;
+        let au = encoder.encode(&planes).map_err(|e| format!("picture {index}: {}",e.message))?;
         out.write_all(&au).map_err(io)?;
     }
     out.flush().map_err(io)

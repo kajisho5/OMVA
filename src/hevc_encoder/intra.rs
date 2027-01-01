@@ -51,8 +51,31 @@ impl Format {
         v < h
     }
 
-    pub(super) fn unit(self, c: &mut Cabac, ctx: &mut Contexts, planes: &[&[u16]], x: u32, y: u32, left: u8) -> u8 {
+    pub(super) fn unchanged(self, planes: &[&[u16]], reference: &[Vec<u16>], x: u32, y: u32) -> bool {
+        for (k,(&plane,prev)) in planes.iter().zip(reference).enumerate() {
+            let (sx,sy) = self.sub(k);
+            let w = self.width/sx;
+            let n = ((self.width-x).min(32)/sx) as usize;
+            for j in y/sy..(y+32).min(self.height)/sy {
+                let i = (j*w+x/sx) as usize;
+                if plane[i..i+n] != prev[i..i+n] { return false; }
+            }
+        }
+        true
+    }
+
+    pub(super) fn unit(self, c: &mut Cabac, ctx: &mut Contexts, planes: &[&[u16]], reference: &[Vec<u16>],
+        (x,y): (u32,u32), left: u8, neighbours: usize) -> (u8,bool) {
         c.decision(&mut ctx.bypass,true);
+        let inter = !reference.is_empty();
+        if inter {
+            // Every inter block uses the same reference at zero displacement.
+            // All spatial merge candidates and the padding candidate coincide.
+            let skip = self.unchanged(planes,reference,x,y);
+            c.decision(&mut ctx.skip[neighbours],skip);
+            if skip { return (1,true); }
+            c.decision(&mut ctx.pred,true);
+        }
         c.decision(&mut ctx.part,true);
         let vertical = self.direction(planes[0],x,y);
         let mode = if vertical { 26 } else { 10 };
@@ -80,13 +103,13 @@ impl Format {
                 if b.nonzero() { ctx.block(c,&b.data,b.size,i > 0); }
             }
             let bits = blocks.iter().map(|b| b.data.len()).sum::<usize>()*self.depth as usize;
-            if c.length() <= start+bits { return mode; }
+            if c.length() <= start+bits { return (mode,false); }
             *ctx = previous;
             c.rewind(mark);
         }
         c.terminate(true);
         self.pcm(&mut c.stream,planes,x,y);
-        1
+        (1,false)
     }
 }
 

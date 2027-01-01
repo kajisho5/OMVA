@@ -74,23 +74,58 @@ impl Format {
 
     /// Return one independently decodable access unit with its parameter sets.
     pub fn encode(self, planes: &[&[u16]]) -> R<Vec<u8>> {
+        self.picture(planes,&[],0)
+    }
+
+    fn picture(self, planes: &[&[u16]], reference: &[Vec<u16>], poc: u8) -> R<Vec<u8>> {
         self.validate(planes)?;
         let mut out = Vec::new();
-        let mut c = Cabac::new(headers::start(&mut out,self));
-        let mut ctx = residual::Contexts::new();
+        let mut c = Cabac::new(headers::start(&mut out,self,poc));
+        let mut ctx = residual::Contexts::new(poc != 0);
         let (w,h) = self.coded();
+        let mut above = vec![false;(w/32) as usize];
         for y in (0..h).step_by(32) {
             let mut left = 1;
+            let mut skipped = false;
             for x in (0..w).step_by(32) {
-                left = self.unit(&mut c,&mut ctx,planes,x,y,left);
+                let top = &mut above[(x/32) as usize];
+                let neighbours = *top as usize+skipped as usize;
+                (left,skipped) = self.unit(&mut c,&mut ctx,planes,reference,(x,y),left,neighbours);
+                *top = skipped;
                 c.terminate(x+32 == w && y+32 == h);
             }
         }
         let start = out.len()+4;
-        c.stream.nal(&mut out,20);
+        c.stream.nal(&mut out,if poc == 0 { 20 } else { 1 });
         let (sx,sy) = self.sub(1);
         let samples = w*h+if planes.len() > 1 { 2*w*h/(sx*sy) } else { 0 };
         stuff(&mut out,start,c.bins,samples as u64*self.depth as u64);
+        Ok(out)
+    }
+}
+
+/// Consecutive raw frames, with an IDR every 256 pictures. Depths above
+/// twelve use the intra-only range extension profile.
+pub struct Encoder {
+    format: Format, previous: Vec<Vec<u16>>, poc: u8,
+}
+
+impl Encoder {
+    pub fn new(format: Format) -> R<Self> {
+        format.sizes()?;
+        Ok(Self { format,previous:Vec::new(),poc:0 })
+    }
+
+    pub fn encode(&mut self, planes: &[&[u16]]) -> R<Vec<u8>> {
+        let out = self.format.picture(planes,&self.previous,self.poc)?;
+        if self.format.depth <= 12 {
+            self.poc = self.poc.wrapping_add(1);
+            if self.poc == 0 { self.previous.clear(); }
+            else if self.previous.is_empty() { self.previous = planes.iter().map(|p| p.to_vec()).collect(); }
+            else {
+                for (prev,p) in self.previous.iter_mut().zip(planes) { prev.copy_from_slice(p); }
+            }
+        }
         Ok(out)
     }
 }
@@ -140,4 +175,41 @@ fn stuffing_after_encapsulation() {
     assert_eq!(bytes.len(),7);
     stuff(&mut bytes,4,65,1024);
     assert_eq!(&bytes[7..],&[0,0,3]);
+}
+
+#[test]
+fn skip_and_refresh() {
+    let f = Format { width:64,height:32,depth:8,chroma_format:0 };
+    let mut e = Encoder::new(f).unwrap();
+    let plane = [47;2048];
+    let idr = e.encode(&[&plane]).unwrap();
+    assert_eq!(idr[4]>>1,32);
+    for i in 1..=255 {
+        assert_eq!(e.poc,i);
+        let p = e.encode(&[&plane]).unwrap();
+        assert_eq!(p[4]>>1,1);
+        assert!(p.len() < 20);
+    }
+    assert_eq!(e.encode(&[&plane]).unwrap(),idr);
+}
+
+#[test]
+fn failed_frame_keeps_reference() {
+    let mut e = Encoder::new(Format { width:32,height:32,depth:10,chroma_format:0 }).unwrap();
+    let mut other = Encoder::new(e.format).unwrap();
+    let plane = [400;1024];
+    for enc in [&mut e,&mut other] { enc.encode(&[&plane]).unwrap(); }
+    assert!(e.encode(&[&[1024;1024]]).is_err());
+    assert_eq!(e.encode(&[&plane]).unwrap(),other.encode(&[&plane]).unwrap());
+}
+
+#[test]
+fn compare_every_plane_before_skip() {
+    let f = Format { width:34,height:34,depth:8,chroma_format:1 };
+    let p = vec![vec![0;1156],vec![1;289],vec![2;289]];
+    let mut other = p.clone();
+    other[2][288] = 3;
+    let planes = [&p[0][..],&p[1][..],&p[2][..]];
+    assert!(f.unchanged(&planes,&other,0,0));
+    assert!(!f.unchanged(&planes,&other,32,32));
 }

@@ -1,12 +1,12 @@
-//! A single layer, no reordering. Each picture starts a new CVS.
+//! A single layer, no reordering. One short-term reference.
 use super::{bits::Bits,Format};
 
-fn profile(b: &mut Bits) {
-    // Main 4:4:4 16 Intra, high tier, level 6.2 (Tables A.3–4).
+fn profile(b: &mut Bits, f: Format) {
+    // Main 4:4:4 12 or Main 4:4:4 16 Intra, high tier, level 6.2 (Tables A.3–4).
     b.put(8,32+4);
     b.put(32,1<<27);
     b.put(4,0b1011);
-    b.put(9,0b000000100);
+    b.put(9,if f.depth <= 12 { 0b100000001 } else { 0b000000100 });
     b.put(32,0);
     b.put(3,0);
     b.put(8,186);
@@ -19,11 +19,11 @@ fn order(b: &mut Bits) {
     b.ue(0);
 }
 
-fn video() -> Bits {
+fn video(f: Format) -> Bits {
     let mut b = Bits::default();
     b.put(16,0x0c01);
     b.put(16,0xffff);
-    profile(&mut b);
+    profile(&mut b,f);
     order(&mut b);
     b.put(6,0);
     b.ue(0);
@@ -35,7 +35,7 @@ fn video() -> Bits {
 fn sequence(f: Format) -> Bits {
     let mut b = Bits::default();
     b.put(8,1);
-    profile(&mut b);
+    profile(&mut b,f);
     b.ue(0);
     b.ue(f.chroma_format);
     if f.chroma_format == 3 { b.flag(false); }
@@ -89,14 +89,29 @@ fn picture() -> Bits {
     b
 }
 
-pub(super) fn start(out: &mut Vec<u8>, f: Format) -> Bits {
-    video().nal(out,32);
-    sequence(f).nal(out,33);
-    picture().nal(out,34);
+pub(super) fn start(out: &mut Vec<u8>, f: Format, poc: u8) -> Bits {
+    if poc == 0 {
+        video(f).nal(out,32);
+        sequence(f).nal(out,33);
+        picture().nal(out,34);
+    }
     let mut b = Bits::default();
-    b.put(2,2);
+    b.flag(true);
+    if poc == 0 { b.flag(false); }
     b.ue(0);
-    b.ue(2);
+    if poc == 0 { b.ue(2); }
+    else {
+        b.ue(1);
+        b.put(8,poc as u32);
+        b.flag(false);
+        // A single negative POC delta of one, used for this picture.
+        b.ue(1);
+        b.ue(0);
+        b.ue(0);
+        b.flag(true);
+        b.flag(false);
+        b.ue(4); // One merge candidate.
+    }
     b.ue(0);
     b.end();
     b

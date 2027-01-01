@@ -40,6 +40,7 @@ def main():
             for fmt in range(4):
                 check(tmp, fmt, depth, (130, 98), 3)
         check(tmp, 1, 8, (32, 32), 1)
+        check(tmp, 1, 8, (34, 34), 257)
         check(tmp, 1, 10, (320, 240), 5)
 
 
