@@ -79,6 +79,14 @@ def main():
         compare(directory, "compound", "testsrc2=s=384x216:r=20", "yuv420p", 32, 25,
                 ["-cpu-used", "3", "-threads", "2", "-b:v", "300k",
                  "-lag-in-frames", "15", "-auto-alt-ref", "1", "-frame-parallel", "0"])
+        for size, pix, opts in [
+            ("143x97", "yuv444p12le", ["-color_range", "pc", "-frame-parallel", "0"]),
+            ("137x116", "yuv440p10le", ["-frame-parallel", "0"]),
+            ("134x119", "yuv422p10le", ["-frame-parallel", "0"]),
+            ("145x141", "gbrp", ["-colorspace", "rgb", "-color_range", "pc"]),
+        ]:
+            compare(directory, "profile-" + pix, f"testsrc2=s={size}:r=20,format={pix}",
+                    pix, 20, 25, opts)
         compare(directory, "empty-rows", "testsrc2=s=2x2:r=20", "yuv420p", 20, 25,
                 ["-tile-rows", "2"])
 

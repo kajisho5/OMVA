@@ -40,6 +40,13 @@ Branch `codex/vp9-decoder` from main at 1ef8eef. The specification, input stream
 - Added tests for uneven and empty tile rows and redisplay after a size change. Generated 2×4 tiles with backward adaptation and sharpness 7, 4×2 tiles with error resilience, and two-pass alternate reference pictures. Scratch comparisons matched ffmpeg for 20, 20 and 32 displayed pictures respectively. The two-pass test encoded 34 frames, with hidden frames and compound selection.
 - `cargo test --lib vp9::` passed 21 tests, clean `cargo clippy`. The full 727-list run has finished, including old stream mismatches.
 
+## Stage 7 — profile coverage and listed comparisons
+
+- Added generated full-range 12-bit 4:4:4, 10-bit 4:4:0 and 4:2:2, and planar RGB. `python3 tests/vp9/run_tests.py` passed all 26 cases in 12.3 s with the release binary built. All eight official 10/12-bit group 20 streams match, including both asymmetric subsamplings.
+- Compared every one of the 727 lists. 536 complete matches, 7,519 of 13,593 listed pictures. This includes every one of the 535 lists reproduced by ffmpeg 9.1's native decoder, plus the top-layer list. Results by stream and first difference are in the PR. Kept all failures in the denominator.
+- 188 differences are in vp90-00 (110), vp90-01 (50) and vp90-02 (28). Their WebM encoder tags are v1.2.0 builds 3070, 3089, 3180 or 3184. Neither ffmpeg decoder reproduced those lists. A version mismatch is plausible but unproven. No attempt to guess a legacy bitstream variant.
+- The two remaining profile 1 yv444 files have identical IVF bytes after remuxing. The first frame exceeds the §8.6.2 signed coefficient limit at superblock (15,5), bit 610578 of tile 0. Both ffmpeg decoders reject them too. The last exception is the truncated fuzz-flicker index from stage 1. No conformance check relaxed.
+
 ## Next
 
-Stage 7. Profile and chroma coverage, list results and remaining differences.
+Stage 8. Damaged chunks, allocation and rollback. Compare the 19 long benchmark streams with native ffmpeg output separately.
