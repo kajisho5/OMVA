@@ -28,6 +28,12 @@ Branch `codex/vp9-decoder` from main at 1ef8eef. The specification, input stream
 - A scratch Rust driver decoded four generated sequences (18 frames each) with motion, two tile rows, and no lookahead. Every sample matched ffmpeg 9.1 in lossless mode. The same four comparisons at CRF 26 with filter levels set to zero in both inputs matched another 72 pictures. The original filtered streams still differ. Added the lossless cases to the generated tests.
 - `cargo test --lib vp9::` passed 17 tests. Clean `cargo clippy`. Five more temporary faults were detected.
 
+## Stage 5 — loop filtering and implicit motion probabilities
+
+- Implemented §8.8 in superblock order with reference and segment adjustments, edge masks, clipped narrow and wide filters, and the partial chroma edge rules. The 16 generated sequences from stages 3 and 4 now match unmodified ffmpeg 9.1 output, all 168 frames including the original CRF 23 and 26 streams.
+- Initial comparisons caught a backward adaptation error. In vp90-2-02-size-66x08 the sixth chunk had nonzero tile padding after five correct frames. §9.3 counts a precision bit of one even when §9.3.1 returns a constant. §8.4.4 adapts these nodes only if the frame allows high precision. After the correction the stream matches all ten checksums, as do the 132×132 and sharpness-3 cases. Added a regression checking both the count and the unchanged bit position.
+- `cargo test --lib vp9::` passed 19, clean `cargo clippy`. Three more faults detected. The full comparison is running. Some older files already differ, including vp90-02-size-66x64 from picture 4, where ffmpeg also first differs.
+
 ## Next
 
-Stage 5. Loop filter, then compare complete decoded pictures.
+Stage 6. Check tile boundaries, size changes, context inheritance and scalable displays.

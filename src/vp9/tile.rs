@@ -5,6 +5,7 @@ use std::sync::Arc;
 mod refs;
 mod motion;
 mod inter;
+mod filter;
 
 type Mv = [i32;2];
 type Field = Vec<([u8;2],[Mv;2])>;
@@ -324,7 +325,7 @@ pub(super) fn decode(index: u32, h: &Header, m: &mut Model, tiles: &[&[u8]], sav
         }
         t.r.finish()?;
     }
-    if h.level != 0 { return Err(unsupported("unsupported_codec","VP9 loop filter is not implemented")); }
+    if h.level != 0 { pic.filter(h); }
     let frame = pic.frame(h,index);
     saved.update(h,&pic,&frame);
     Ok(frame)

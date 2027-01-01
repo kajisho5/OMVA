@@ -41,6 +41,10 @@ def main():
                     pix, 3, 0, ["-g", "1", "-tile-rows", "1"])
             compare(directory, "motion-" + pix, f"testsrc2=s=310x238:r=12,format={pix}",
                     pix, 18, 0, ["-tile-rows", "1", "-lag-in-frames", "0"])
+            compare(directory, "key-" + pix, f"testsrc2=s=210x158:r=4,format={pix}",
+                    pix, 3, 23, ["-g", "1", "-tile-rows", "1"])
+            compare(directory, "filtered-" + pix, f"testsrc2=s=310x238:r=12,format={pix}",
+                    pix, 18, 26, ["-tile-rows", "1", "-lag-in-frames", "0", "-cpu-used", "4"])
         compare(directory, "odd", "testsrc2=s=130x118,crop=127:115:0:0:exact=1",
                 "yuv420p", 1, 0, ["-g", "1"])
 

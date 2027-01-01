@@ -118,7 +118,9 @@ impl Contexts {
                 let factor = if self.last_key && !h.intra { 128 } else { 112 };
                 for (i,p) in dst.iter_mut().enumerate() {
                     if i < PARTITION { *p = merge(*p,m.counts[i],24,factor); }
-                    else if !h.intra { *p = merge(*p,m.counts[i],20,128); }
+                    else if !h.high_precision && ((MV_CLASS0_HP..MV_FR).contains(&i) || i >= MV_HP) {
+                        // Precision decisions are adapted only in high precision frames.
+                    } else if !h.intra { *p = merge(*p,m.counts[i],20,128); }
                     else if (TX..INTER_MODE).contains(&i) || (SKIP..IS_INTER).contains(&i) {
                         *p = m.p[i];
                     }

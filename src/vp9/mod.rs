@@ -1,7 +1,7 @@
 //! VP9 chunks and superframes. Sections refer to the WebM bitstream
 //! and decoding process specification v0.7.
 
-use crate::{bits::BitReader as Bits, corrupt, unsupported, PErr, R};
+use crate::{bits::BitReader as Bits, corrupt, PErr, R};
 
 mod header;
 mod defaults;

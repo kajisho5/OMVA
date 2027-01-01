@@ -23,6 +23,24 @@ fn sub_candidates(i: usize, local: [Mv;4], external: [Mv;2]) -> [Mv;2] {
     pair
 }
 
+impl Model {
+    fn precision_bit(&mut self, r: &mut Bool, node: usize, hp: bool) -> R<bool> {
+        if hp { return self.bit(r,node); }
+        // A constant tree result still counts as a symbol (§9.3).
+        self.counts[node][1] += 1;
+        Ok(true)
+    }
+}
+
+#[test]
+fn implied_precision_counts_without_reading() {
+    let mut model = symbol::Contexts::default().load(&Header::default(),&[0;32]).unwrap();
+    let mut r = Bool::new(&[0]).unwrap();
+    assert!(model.precision_bit(&mut r,MV_HP,false).unwrap());
+    assert_eq!(model.counts[MV_HP],[0,1]);
+    assert_eq!(r.position(),8);
+}
+
 impl Tile<'_,'_> {
     fn candidates(&self, (x,y): (usize,usize), size: usize, target: u8, sub: Option<usize>) -> ([Mv;2],usize) {
         let mut count = 0;
@@ -97,7 +115,7 @@ impl Tile<'_,'_> {
             (d,MV_FR+comp*3,MV_HP+comp)
         };
         let f = m.tree(r,&MV_FR_TREE,frac)?;
-        let bit = !hp || m.bit(r,low)?;
+        let bit = m.precision_bit(r,low,hp)?;
         let mag = (8*whole+2*f+bit as usize+1) as i32;
         Ok(if sign { -mag } else { mag })
     }
