@@ -3,6 +3,8 @@ use crate::{corrupt, unsupported, PErr, R};
 mod layout;
 mod scan;
 mod vlc;
+mod encode;
+pub use encode::Encoder;
 
 fn invalid(message: &str) -> PErr {
     corrupt("invalid_bitstream", &format!("ProRes: {message}"))

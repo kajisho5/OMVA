@@ -22,6 +22,14 @@ All nine standalone tests passed. Tested all 64 single frequencies. Applied Anne
 
 Every decoded byte matched ffmpeg 9.1 for the 18 progressive streams accepted in stage 2 plus four top-field-first prores_ks streams at 338x96 (4:2:2, 4:4:4 without alpha, 8-bit and 16-bit alpha), 44 pictures in total. These alpha planes were opaque. The four malformed short-row streams remain rejected.
 
+## Stage 4 — encoding
+
+The encoder writes version 0 or 1, full frames or paired fields, uniform quantization weights, adaptive signed DC and AC codes, and optional 8- or 16-bit alpha. Fixed index 1..224. The example takes WIDTH HEIGHT DEPTH CHROMA ALPHA INTERLACE Q in.yuv out.prores, where DEPTH is 8, 10 or 12, CHROMA 2 or 3, ALPHA 0, 8 or 16, INTERLACE 0, 1 or 2. The planes share one input depth. Alpha is rescaled to the requested coded depth.
+
+13 unit tests passed. ffmpeg 9.1 image2 with the prores decoder selects 10-bit output for raw frames, including 4:4:4. At that output depth all color samples matched OMVA on 36 random 160x64 encodes at indices 1, 8, 224 (all three field modes, 4:2:2 or 4:4:4, including alpha) and 21 odd-sized 65x51 encodes at index 3. The 16-bit alpha planes generated from 10-bit inputs also matched. The initial 12-bit assumption for raw 4:4:4 was incorrect. MOV-tagged prores_ks 4:4:4 decodes at 12 bits.
+
+Known differences: for nonconstant alpha coded at 8 bits, and for 16-bit alpha from 12-bit inputs, some alpha samples differ by one at 10-bit output. §7.5.2 requires nearest scaling over the full range. For example, 8-bit alpha 55 becomes round(55 × 1023 / 255) = 221, compared with 220 from ffmpeg. Kept the specified conversion, with a test over every 8-bit value.
+
 ## Next
 
-Implement encoding, compare through both decoders, then test hostile data and measure speed.
+Check both codec directions through the integration harness, plant faults, exercise hostile inputs and benchmark matched quality.
