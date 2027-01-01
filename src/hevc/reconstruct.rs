@@ -139,6 +139,7 @@ struct Tree<'a> {
     slice: &'a Slice,
     lists: Lists<'a>,
     region: (usize, usize),
+    origin: (usize, usize),
     c: Cabac<'a>,
     data: &'a mut PictureData,
     qp: i32,
@@ -158,7 +159,7 @@ impl Tree<'_> {
     fn available(&self, x: usize, y: usize) -> bool {
         if x >= self.data.width || y >= self.data.height { return false; }
         let ctb = self.s.ctb as usize;
-        let addr = y/ctb * self.s.grid().0 as usize + x/ctb;
+        let addr = y/ctb * self.data.width.div_ceil(ctb) + x/ctb;
         self.data.ctus.get(addr).is_some_and(|c| (c.slice,c.tile) == self.region)
     }
 
@@ -425,12 +426,12 @@ fn chroma_qp(qp: i32, format: u32) -> i32 {
 }
 
 pub(super) fn picture(s: &Sps, p: &Pps, pic: &Picture, index: u32, poc: i32,
-                      ready: &BTreeMap<u32, Saved>, buffer: &order::Buffer) -> R<Saved> {
+                      ready: &BTreeMap<u32, Saved>, buffer: &order::Buffer, helpers: &Helpers) -> R<Saved> {
     if s.separate { return Err(unsupported("unsupported_element", "HEVC separate colour planes")); }
     require(!p.cross || s.format == 3, "cross-component prediction without 4:4:4")?;
     require(p.delta_depth.is_none_or(|d| (s.ctb as usize >> d) >= s.min_cb), "invalid quantization group depth")?;
     let mut data = PictureData::new(s);
-    partitions::decode(s, p, pic, poc, ready, buffer, &mut data)?;
+    partitions::decode(s, p, pic, poc, ready, buffer, &mut data, helpers)?;
     data.filter(s, p);
     if let Some(hash) = &pic.hash { hash::check(index, hash, &data.planes, s)?; }
     Ok(data.save(s, poc, pic.nal.irap()))

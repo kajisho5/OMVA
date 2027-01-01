@@ -14,6 +14,7 @@ fn picture_order(previous: i32, lsb: u32, modulus: i32) -> R<i32> {
     previous.checked_add(delta).ok_or_else(|| invalid("picture order count overflow"))
 }
 
+#[derive(Clone)]
 struct Entry {
     poc: i32,
     index: u32,
@@ -21,7 +22,7 @@ struct Entry {
     latency: Option<u64>,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(super) struct Buffer {
     entries: Vec<Entry>,
     previous: Option<i32>,

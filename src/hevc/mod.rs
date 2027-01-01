@@ -16,6 +16,8 @@ use crate::h264::ColorInfo;
 use headers::{Pps, Slice, Sps, Vps};
 use syntax::{Bits, Nal};
 use std::collections::BTreeMap;
+use std::sync::Arc;
+use crate::parallel::{self, Helpers};
 
 fn invalid(why: &str) -> PErr {
     corrupt("invalid_bitstream", why)
@@ -42,8 +44,8 @@ pub use syntax::access_units;
 #[derive(Default)]
 pub struct Decoder {
     vps: BTreeMap<u32, Vps>,
-    sps: BTreeMap<u32, Sps>,
-    pps: BTreeMap<u32, Pps>,
+    sps: BTreeMap<u32, Arc<Sps>>,
+    pps: BTreeMap<u32, Arc<Pps>>,
     next: u32,
     check_hashes: bool,
     ready: BTreeMap<u32, reconstruct::Saved>,
@@ -60,6 +62,29 @@ struct Picture {
 struct Segment {
     slice: Slice,
     data: Vec<u8>,
+}
+
+// Parameter sets can change in the next access unit. Each job retains
+// the versions and the reference markings active at its own picture.
+struct Job {
+    index: u32,
+    poc: i32,
+    pic: Picture,
+    p: Arc<Pps>,
+    s: Arc<Sps>,
+    buffer: order::Buffer,
+    indices: Vec<u32>,
+}
+
+impl Job {
+    fn run(&self, ready: &BTreeMap<u32, reconstruct::Saved>, helpers: &Helpers) -> R<reconstruct::Saved> {
+        reconstruct::picture(&self.s, &self.p, &self.pic, self.index, self.poc, ready, &self.buffer, helpers)
+            .map_err(|mut e| {
+                if e.category == "corrupt_file" { e.code = "invalid_bitstream".into(); }
+                e.message = format!("HEVC picture {}: {}", self.index, e.message);
+                e
+            })
+    }
 }
 
 impl Decoder {
@@ -86,11 +111,11 @@ impl Decoder {
                 }
                 33 => {
                     let (id, s) = Sps::read(b)?;
-                    self.sps.insert(id, s);
+                    self.sps.insert(id, Arc::new(s));
                 }
                 34 => {
                     let (id, p) = Pps::read(b)?;
-                    self.pps.insert(id, p);
+                    self.pps.insert(id, Arc::new(p));
                 }
                 35 => {
                     require(b.u(3)? <= 2, "invalid AUD picture type")?;
@@ -154,42 +179,79 @@ impl Decoder {
         Ok((pic, out))
     }
 
-    fn output(&mut self, indices: Vec<u32>) -> R<Vec<Frame>> {
-        let frames = indices.into_iter().map(|i| self.ready.get(&i).map(|p| p.frame(i)).ok_or_else(|| invalid("missing decoded HEVC frame")))
+    fn output(ready: &mut BTreeMap<u32, reconstruct::Saved>, buffer: &order::Buffer, indices: Vec<u32>) -> R<Vec<Frame>> {
+        let frames = indices.into_iter().map(|i| ready.get(&i).map(|p| p.frame(i)).ok_or_else(|| invalid("missing decoded HEVC frame")))
             .collect::<R<Vec<_>>>()?;
-        self.ready.retain(|&i, _| self.buffer.pending(i) || self.buffer.reference(i).is_some());
+        ready.retain(|&i, _| buffer.pending(i) || buffer.reference(i).is_some());
         Ok(frames)
     }
 
-    /// Decode one access unit. Parameter sets can arrive alone.
-    pub fn decode(&mut self, units: &[&[u8]]) -> R<Vec<Frame>> {
+    fn schedule(&mut self, units: &[&[u8]]) -> R<Option<Job>> {
         let index = self.next;
         let (pic, indices) = self.prepare(units).map_err(|mut e| {
             if e.category == "corrupt_file" { e.code = "invalid_bitstream".into(); }
             e.message = format!("HEVC access unit {index}: {}", e.message);
             e
         })?;
-        if let Some(pic) = pic {
-            let Some(poc) = self.buffer.reference(index) else { return self.output(indices); };
-            let p = &self.pps[&pic.pps];
-            let s = &self.sps[&p.sps];
-            if self.check_hashes && pic.hash.is_none() {
-                return Err(invalid(&format!("no decoded picture hash at picture {index}")));
-            }
-            let frame = reconstruct::picture(s, p, &pic, index, poc, &self.ready, &self.buffer).map_err(|mut e| {
-                if e.category == "corrupt_file" { e.code = "invalid_bitstream".into(); }
-                e.message = format!("HEVC picture {index}: {}", e.message);
-                e
-            })?;
-            self.ready.insert(index, frame);
+        let (Some(pic), Some(poc)) = (pic, self.buffer.reference(index)) else { return Ok(None); };
+        if self.check_hashes && pic.hash.is_none() {
+            return Err(invalid(&format!("no decoded picture hash at picture {index}")));
         }
-        self.output(indices)
+        let p = self.pps[&pic.pps].clone();
+        let s = self.sps[&p.sps].clone();
+        Ok(Some(Job { index, poc, pic, s, p, buffer: self.buffer.clone(), indices }))
+    }
+
+    /// Decode one access unit. Parameter sets can arrive alone.
+    pub fn decode(&mut self, units: &[&[u8]]) -> R<Vec<Frame>> {
+        let Some(job) = self.schedule(units)? else { return Ok(Vec::new()); };
+        let helpers = Helpers::new(parallel::processors().min(8)-1);
+        self.ready.insert(job.index,job.run(&self.ready,&helpers)?);
+        Self::output(&mut self.ready,&job.buffer,job.indices)
+    }
+
+    fn group(&mut self, jobs: &mut Vec<Job>, helpers: &Helpers, emit: &mut impl FnMut(Frame) -> R<()>) -> R<()> {
+        let batch = std::mem::take(jobs);
+        let mut pictures = Vec::new();
+        parallel::in_order(helpers, |job: &Job| job.run(&self.ready,helpers), |result| {
+            pictures.push(result?);
+            Ok(())
+        }, |push,_| {
+            for job in batch.iter() { push(job,0)?; }
+            Ok(())
+        })?;
+        for (job,picture) in batch.into_iter().zip(pictures) {
+            self.ready.insert(job.index,picture);
+            for frame in Self::output(&mut self.ready,&job.buffer,job.indices)? { emit(frame)?; }
+        }
+        Ok(())
+    }
+
+    /// Decode an Annex B stream, sharing the available threads between
+    /// independent pictures and their tiles and wavefronts.
+    pub fn decode_stream(&mut self, bytes: &[u8], mut emit: impl FnMut(Frame) -> R<()>) -> R<()> {
+        let count = parallel::processors().min(8);
+        let helpers = Helpers::new(count-1);
+        let mut jobs = Vec::<Job>::new();
+        let parsed = access_units(bytes, |units| {
+            let Some(job) = self.schedule(units)? else { return Ok(()); };
+            if jobs.len() >= count.min(job.s.limits.capacity) ||
+                jobs.iter().any(|j| job.buffer.reference(j.index).is_some()) {
+                self.group(&mut jobs,&helpers,&mut emit)?;
+            }
+            jobs.push(job);
+            Ok(())
+        });
+        if !jobs.is_empty() { self.group(&mut jobs,&helpers,&mut emit)?; }
+        parsed?;
+        for frame in self.finish()? { emit(frame)?; }
+        Ok(())
     }
 
     pub fn finish(&mut self) -> R<Vec<Frame>> {
         let mut indices = Vec::new();
         self.buffer.flush(&mut indices)?;
-        self.output(indices)
+        Self::output(&mut self.ready,&self.buffer,indices)
     }
 }
 

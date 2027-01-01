@@ -1,6 +1,7 @@
 //! Tile scan (§6.5.1), subset boundaries and CABAC synchronization (§9.3.2).
 
 use super::*;
+mod workers;
 
 #[derive(Clone, Copy)]
 struct Tile {
@@ -49,11 +50,16 @@ fn trailing(bytes: &[u8], position: usize, last: bool) -> R<()> {
 }
 
 pub(super) fn decode(s: &Sps, p: &Pps, pic: &Picture, poc: i32, ready: &BTreeMap<u32, Saved>,
-                     buffer: &order::Buffer, data: &mut PictureData) -> R<()> {
+                     buffer: &order::Buffer, data: &mut PictureData, helpers: &Helpers) -> R<()> {
     let (w,h) = s.grid();
     let width = w as usize;
     let side = s.ctb as usize;
     let tiles = tiles(p,width,h as usize)?;
+    if helpers.free() > 0 && pic.segments.len() == 1 && !pic.segments[0].slice.starts.is_empty() {
+        let segment = &pic.segments[0];
+        let lists = Lists::new(s,&segment.slice,poc,ready,buffer)?;
+        return workers::decode(s,p,segment,lists,&tiles,data,helpers);
+    }
     let mut scan = tiles.iter().enumerate().flat_map(|(i, t)| {
         (t.y..t.bottom).flat_map(move |y| (t.x..t.right).map(move |x| (i,x,y)))
     }).peekable();
@@ -76,7 +82,7 @@ pub(super) fn decode(s: &Sps, p: &Pps, pic: &Picture, poc: i32, ready: &BTreeMap
         let mut start = 0;
         let mut end = starts.next().ok_or_else(|| invalid("empty segment"))?;
         let c = Cabac::new(&segment.data[..end], saved.take().unwrap_or_else(initial))?;
-        let mut tree = Tree { s, p, slice, lists, c, data, qp, region: (slice_id,0),
+        let mut tree = Tree { s, p, slice, lists, c, data, qp, region: (slice_id,0), origin: (0,0),
             delta_pending: false, chroma_pending: false, offsets: [0; 2] };
         loop {
             let (tile,x,y) = scan.next().ok_or_else(|| invalid("CTU past end of picture"))?;

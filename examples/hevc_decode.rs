@@ -1,5 +1,5 @@
 // Decode Annex B HEVC to planar samples in display order.
-use omva::hevc::{access_units, Decoder, Frame};
+use omva::hevc::{Decoder, Frame};
 use omva::output::{differs_from, write_failed, Temporary};
 use omva::{PErr, R};
 use std::io::{BufWriter, Write};
@@ -18,13 +18,10 @@ fn decode(data: &[u8], check: bool, mut emit: impl FnMut(Frame) -> R<()>) -> R<u
     let mut decoder = Decoder::new();
     if check { decoder.require_hashes(); }
     let mut count = 0;
-    let mut output = |frames: Vec<Frame>| {
-        count += frames.len();
-        for frame in frames { emit(frame)?; }
-        Ok(())
-    };
-    access_units(data, |au| output(decoder.decode(au)?))?;
-    output(decoder.finish()?)?;
+    decoder.decode_stream(data, |frame| {
+        count += 1;
+        emit(frame)
+    })?;
     if count == 0 {
         return Err(PErr::new("corrupt_file", "invalid_bitstream", "no HEVC output pictures at end of input"));
     }

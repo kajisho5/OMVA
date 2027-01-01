@@ -60,6 +60,23 @@ Branch `codex/hevc-decoder`. Source for the codec is Rec. ITU-T H.265 (01/2026).
 - The full cargo test run passed 586 tests including 22 HEVC tests. With the added checks, all 147 HEVC_v1 and all 49 RExt results still agree with the stage 6 and 7 checks. A repeat of the damage campaign with Linux wait4 gave 13 nonempty outputs, 19,987 errors, a maximum of 0.120 seconds per process and peak child RSS of 15,488 KiB including process overhead. These measurements cover those four seeds.
 - Results through this stage are in [PR 96](https://github.com/kajisho5/OMVA/pull/96). No macOS or Windows runs or exhaustive conformance claims.
 
+## Stage 9 complete
+
+- The speed branch `codex/hevc-decoder-speed` starts at 6dc2d36 on `codex/hevc-decoder`. Whole-sample inter prediction copies or averages contiguous rows. Single-segment pictures can run tile or wavefront jobs. Annex B decoding shares the available threads between independent pictures and their entry points.
+- Linux x86-64, four-CPU quota, CI ffmpeg 9.1. Median elapsed seconds of three runs including raw output to tmpfs, 12 pictures of x265 testsrc2 per input. Every timed output matched the single-thread ffmpeg MD5.
+
+| Input | ffmpeg -threads 1 | ffmpeg default | Stage 8 | + whole samples | + wavefronts and tiles | + picture batches |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1080p 8-bit | 0.0993 | 0.0822 | 0.9106 | 0.8275 | 0.8280 | 0.5771 |
+| 1080p 10-bit | 0.1472 | 0.1091 | 1.1244 | 0.8168 | 1.0937 | 0.5787 |
+| 2160p 8-bit | 0.3185 | 0.2782 | 3.5673 | 3.7819 | 2.9171 | 2.2018 |
+| 2160p 10-bit | 0.7289 | 0.5128 | 4.2502 | 3.7192 | 2.8674 | 2.2934 |
+
+- The sum of the four medians fell by 7.2%, 15.7% and 26.7% in succession, from 9.8525 to 5.6510 seconds overall. Individual times varied on the shared host and some intermediate medians rose. The timing inputs used wavefronts. Tile-only speed was not measured separately.
+- The 386x258 wavefront test detected three temporary faults. Saving contexts after the first CTU broke picture 0. Rounding the two-list average down changed picture 2 Y. Reversing the dependency check left picture 1 without its reference. A separate trial with 96 mutations of this stream on one, two and four CPUs gave the same result codes for each input.
+- Repeated all 196 ITU decodes. The 147 HEVC_v1 and 49 RExt results match stage 8, including the two mixed-depth outputs. All 586 Rust tests passed, including 22 HEVC tests. Clippy passed for the package and example.
+- The HEVC component passed in 59.3 seconds on its own, including 20,000 damaged inputs and 39 generated encodes. It took 161.2 seconds while the Rust suite and ITU checks ran concurrently.
+
 ## Next
 
-Stage 9. Keep this branch for the correctness review. Measure speed changes on a branch based on it and open a separate PR against this branch. Do not merge.
+All nine stages are ready for review. Review PR 96 against main and the speed changes against `codex/hevc-decoder` separately. Neither branch has been merged.
