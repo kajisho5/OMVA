@@ -47,6 +47,11 @@ Branch `codex/vp9-decoder` from main at 1ef8eef. The specification, input stream
 - 188 differences are in vp90-00 (110), vp90-01 (50) and vp90-02 (28). Their WebM encoder tags are v1.2.0 builds 3070, 3089, 3180 or 3184. Neither ffmpeg decoder reproduced those lists. A version mismatch is plausible but unproven. No attempt to guess a legacy bitstream variant.
 - The two remaining profile 1 yv444 files have identical IVF bytes after remuxing. The first frame exceeds the §8.6.2 signed coefficient limit at superblock (15,5), bit 610578 of tile 0. Both ffmpeg decoders reject them too. The last exception is the truncated fuzz-flicker index from stage 1. No conformance check relaxed.
 
+## Stage 8 — hostile input
+
+- Used an overflow-checked optimized scratch driver with 71 seeds (49 official dimension cases and 22 generated streams), mutating one of the first three chunks. Split 20,000 cases evenly between byte changes, deletions, repetitions and exchanges, including header-focused cases. 377 returned pictures and 19,623 returned errors. No panic or 10 s timeout. Maximum 186.31 ms, peak process RSS 8,448 KiB. Successful mutations are not asserted to preserve the intended pixels.
+- Added a unit test that corrupts the last tile of the second frame of a superframe. The first frame must not leak into a saved slot. Checked five damaged IVF inputs against the example and verified that its existing output survives. `cargo test --lib vp9::` passed 22, clean `cargo clippy`.
+
 ## Next
 
-Stage 8. Damaged chunks, allocation and rollback. Compare the 19 long benchmark streams with native ffmpeg output separately.
+Stage 9. Compare release performance and byte equality before and after each candidate change. Finish the long comparisons and full repository checks.

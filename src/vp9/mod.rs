@@ -131,7 +131,9 @@ mod tests {
     use super::*;
     use crate::bits::BitWriter;
 
-    fn key() -> Vec<u8> {
+    fn key() -> Vec<u8> { header(1) }
+
+    fn header(length: u32) -> Vec<u8> {
         let mut b = BitWriter::default();
         b.put(0x82498342,32);
         b.put(2,4);
@@ -144,7 +146,7 @@ mod tests {
         b.flag(false);
         b.put(3,8);
         b.put(0,5); // no offsets, segments or extra tile rows
-        b.put(1,16);
+        b.put(length,16);
         let mut data = b.finish();
         data.extend([0,0]);
         data
@@ -194,6 +196,30 @@ mod tests {
         assert!(d.chunk(&both,|_,_,_,_| Ok(())).is_err());
         assert!(d.chunk(&[0x88],|_,_,_,_| Ok(())).is_err());
         assert_eq!(d.index,0);
+    }
+
+    #[test]
+    fn failed_tile_does_not_refresh_slots() {
+        // Zero decisions select DC prediction, no coefficients, no
+        // subdivision other than the mandatory splits at the edges.
+        let mut data = header(8);
+        data.extend([0;32]);
+        let mut d = Decoder::new();
+        let mut broken = data.clone();
+        broken.push(1);
+        let mut both = data.clone();
+        both.extend(&broken);
+        both.extend([0xc1,data.len() as u8,broken.len() as u8,0xc1]);
+        let err = d.decode(&both).err().unwrap();
+        assert!(err.message.contains("padding"));
+        assert!(d.decode(&[0x88]).is_err());
+        let frames = d.decode(&data).unwrap();
+        assert_eq!(frames[0].source_index,0);
+        assert!(frames[0].planes.iter().flatten().all(|&v| v == 128));
+        for n in 0..8 { assert!(d.decode(&broken[..n]).is_err()); }
+        let shown = d.decode(&[0x8f]).unwrap();
+        assert_eq!(shown[0].source_index,1);
+        assert_eq!(shown[0].planes,frames[0].planes);
     }
 
     #[test]

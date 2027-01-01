@@ -1,5 +1,6 @@
 """Generate VP9 streams and compare every sample with the native ffmpeg decoder."""
 import hashlib
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -54,6 +55,22 @@ def redisplay(directory):
     print("ok redisplay")
 
 
+def damaged(directory):
+    data = (directory / "odd.ivf").read_bytes()
+    stream = directory / "bad.ivf"
+    output = directory / "kept.raw"
+    output.write_bytes(b"old")
+    for broken in (data[:43], data[:-1], data[:44] + b"\0" + data[45:],
+                   data[:32] + b"\xff" * 4 + data[36:], data[:-1] + b"\xdf"):
+        stream.write_bytes(broken)
+        result = subprocess.run([PROGRAM, stream, output], capture_output=True, timeout=10)
+        assert result.returncode != 0
+        error = json.loads(result.stderr)["error"]
+        assert error["code"] == "invalid_bitstream" and error["message"]
+        assert output.read_bytes() == b"old"
+    print("ok damaged")
+
+
 def main():
     subprocess.run(["cargo", "build", "--release", "--example", "vp9_decode"], cwd=ROOT, check=True)
     with tempfile.TemporaryDirectory() as temp:
@@ -70,6 +87,7 @@ def main():
         compare(directory, "odd", "testsrc2=s=130x118,crop=127:115:0:0:exact=1",
                 "yuv420p", 1, 0, ["-g", "1"])
         redisplay(directory)
+        damaged(directory)
         compare(directory, "tiles", "testsrc2=s=578x258:r=20", "yuv420p", 20, 25,
                 ["-frame-parallel", "0", "-tile-columns", "1", "-tile-rows", "2",
                  "-aq-mode", "1", "-sharpness", "7"])
