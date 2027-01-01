@@ -307,10 +307,8 @@ pub(super) fn decode(index: u32, s: &Sequence, pic: Picture, grain: bool, slots:
             let saved = slots.0[i].clone().ok_or_else(|| invalid("missing AV1 key picture"))?;
             slots.save(255,saved);
         }
+        if let Some(g) = h.params.grain.as_ref().filter(|_| grain) { g.apply(&mut output); }
         return Ok(output);
-    }
-    if grain && h.params.grain.is_some() {
-        return Err(unsupported("unsupported_element","AV1 film grain"));
     }
     let mut frame = Data::new(h);
     let size = s.sb as usize;
@@ -355,11 +353,12 @@ pub(super) fn decode(index: u32, s: &Sequence, pic: Picture, grain: bool, slots:
             .map_or_else(Vec::new,|r| r.segments.clone())
     } else { Vec::new() };
     let planes = frame.finish(h)?;
-    let output = Frame { source_index:index,random_access:h.key() && h.show,width:h.up,height:h.height,
+    let mut output = Frame { source_index:index,random_access:h.key() && h.show,width:h.up,height:h.height,
         render_size:h.render,depth:s.format.depth,subsampling:s.format.sub,planes,color:s.format.color };
     if h.refresh != 0 {
         slots.save(h.refresh,Arc::new(Saved { h:h.clone(),picture:output.clone(),cdf:saved,
             field,segments,stride:frame.stride/4 }));
     }
+    if let Some(g) = h.params.grain.as_ref().filter(|_| grain && h.show) { g.apply(&mut output); }
     Ok(output)
 }

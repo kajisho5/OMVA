@@ -14,6 +14,7 @@ mod cdf;
 mod quant;
 mod transform;
 mod block;
+mod grain;
 use sequence::Sequence;
 use header::{Header, References};
 use tiles::Picture;

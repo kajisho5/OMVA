@@ -37,6 +37,13 @@ Branch `codex/av1-decoder`, based on main at 5c0f79d. Source: AV1 Bitstream & De
 - With grain off, a scratch driver matched the AOM checksums on 240 complete streams (591 pictures), including both resizes and the conforming scalable streams. Both 23-film_grain-50 files matched dav1d with -filmgrain 0 on all 20 pictures, but their hashes include synthesis. Both level failures from stage 1 remain. No other differences.
 - cargo test --lib av1:: passed 25 tests, cargo clippy --lib had three unused tables. python3 tests/av1/run_tests.py passed 11 comparisons. Scratch faults in wide filter tap weights, CDEF attenuation and stripe boundary selection were detected.
 
+## Stage 6 — synthesis, high depth and monochrome
+
+- Added §7.18.3 grain templates, autoregression, interpolated scaling, stripe overlap, clipping and synthesis on displayed pictures only. Reference slots hold ungrained samples. Decoder::new(false) skips synthesis. Both official film grain streams now match all 20 reference hashes. 48 generated libaom streams using film-grain-test 1 through 16, 8, 10 and 12 bits, three pictures each, match dav1d.
+- cargo test --lib av1:: passed 26 tests and cargo clippy was clean. python3 tests/av1/run_tests.py passed 13 generated cases.
+- Ran the release example with --md5 on every listed stream. 611/627 pictures matched on 242 streams. 239 lists were textually identical. Three 22-svc lists omit the IVF extension and revision suffix in their labels. All their picture digests matched. Address the naming convention in stage 7.
+- The two nonconforming level declarations from stage 1 still prevent a 244-stream pass. Annex A explicitly applies MaxPicSize to each operating point of a scalable stream. The check stays in place.
+
 ## Next
 
-Stage 6. Synthesize film grain after saving references, then compare the example output against all 244 lists.
+Stage 7. Verify profiles 1 and 2 against two independent decoders and confirm scalable layer selection.

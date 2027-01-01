@@ -64,6 +64,8 @@ def inter(directory):
 
 def filtered(directory):
     for name, pix, options in [
+        ("grain", "yuv420p10le", ["-c:v", "libaom-av1", "-cpu-used", "6", "-aom-params", "film-grain-test=3"]),
+        ("mono", "gray", ["-c:v", "libaom-av1", "-cpu-used", "5"]),
         ("deblock", "yuv420p", ["-c:v", "libaom-av1", "-cpu-used", "3", "-enable-cdef", "0",
                                "-enable-restoration", "0"]),
         ("restore", "yuv420p10le", ["-c:v", "libaom-av1", "-cpu-used", "3"]),

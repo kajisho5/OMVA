@@ -43,7 +43,7 @@ fn scan(tx: usize, class: usize) -> R<&'static [usize]> {
 
 fn base_context(coeff: &[i32], pos: usize, tx: usize, class: usize, large: bool) -> usize {
     let adjusted = ADJUSTED_TX_SIZE[tx];
-    let (w,h) = (TX_WIDTH[adjusted],TX_HEIGHT[adjusted]);
+    let (w,h) = (1usize << TX_WIDTH_LOG2[adjusted],1usize << TX_HEIGHT_LOG2[adjusted]);
     let (x,y) = (pos%w,pos/w);
     let mut mag = 0;
     let count = if large { 3 } else { 5 };
