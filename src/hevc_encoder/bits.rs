@@ -68,3 +68,7 @@ impl Bits {
         self.left = left;
     }
 }
+
+impl Bits {
+    pub fn len(&self) -> usize { self.bytes.len()*8-self.left as usize }
+}

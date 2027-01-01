@@ -6,6 +6,8 @@ mod headers;
 mod tables;
 mod quant_tables;
 mod quant;
+mod lossy;
+pub use lossy::LossyEncoder;
 mod residual;
 mod intra;
 use cabac::{Cabac,State};

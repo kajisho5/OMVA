@@ -1,4 +1,4 @@
-//! A single layer, no reordering. One short-term reference.
+//! Single-layer Annex B access units (§7.3).
 use super::{bits::Bits,Format};
 
 fn profile(b: &mut Bits, f: Format) {
@@ -12,19 +12,19 @@ fn profile(b: &mut Bits, f: Format) {
     b.put(8,186);
 }
 
-fn order(b: &mut Bits) {
+fn order(b: &mut Bits, reorder: bool) {
     b.flag(false);
-    b.ue(1);
-    b.ue(0);
+    b.ue(if reorder {3} else {1});
+    b.ue(u32::from(reorder));
     b.ue(0);
 }
 
-fn video(f: Format) -> Bits {
+fn video(f: Format, reorder: bool) -> Bits {
     let mut b = Bits::default();
     b.put(16,0x0c01);
     b.put(16,0xffff);
     profile(&mut b,f);
-    order(&mut b);
+    order(&mut b,reorder);
     b.put(6,0);
     b.ue(0);
     b.put(2,0);
@@ -32,7 +32,7 @@ fn video(f: Format) -> Bits {
     b
 }
 
-fn sequence(f: Format) -> Bits {
+fn sequence(f: Format, reorder: bool) -> Bits {
     let mut b = Bits::default();
     b.put(8,1);
     profile(&mut b,f);
@@ -51,7 +51,16 @@ fn sequence(f: Format) -> Bits {
     b.ue(f.depth-8);
     b.ue(f.depth-8);
     b.ue(4);
-    order(&mut b);
+    order(&mut b,reorder);
+    if reorder {
+        // Minimum CU 16, CTU 32, one transform per coding block.
+        for v in [1,1,0,3,0,0] { b.ue(v); }
+        b.put(4,0); // No scaling lists, AMP, SAO or PCM.
+        b.ue(0);
+        b.put(5,0);
+        b.end();
+        return b;
+    }
     // 32×32 coding units and transform sizes from 4 to 32.
     for v in [2,0,0,3,0,0] { b.ue(v); }
     b.put(3,0);
@@ -71,7 +80,7 @@ fn sequence(f: Format) -> Bits {
     b
 }
 
-fn picture() -> Bits {
+fn picture(lossy: bool) -> Bits {
     let mut b = Bits::default();
     b.ue(0);
     b.ue(0);
@@ -80,7 +89,7 @@ fn picture() -> Bits {
     b.put(3,0);
     b.ue(0);
     b.ue(0);
-    b.put(7,0b0001000); // Enable transquant bypass.
+    b.put(7,if lossy {0} else {0b0001000}); // Bypass only in lossless mode.
     b.put(3,0b101); // Deblocking disabled without a slice override.
     b.put(2,0);
     b.ue(0);
@@ -91,9 +100,9 @@ fn picture() -> Bits {
 
 pub(super) fn start(out: &mut Vec<u8>, f: Format, poc: u8) -> Bits {
     if poc == 0 {
-        video(f).nal(out,32);
-        sequence(f).nal(out,33);
-        picture().nal(out,34);
+        video(f,false).nal(out,32);
+        sequence(f,false).nal(out,33);
+        picture(false).nal(out,34);
     }
     let mut b = Bits::default();
     b.flag(true);
@@ -113,6 +122,20 @@ pub(super) fn start(out: &mut Vec<u8>, f: Format, poc: u8) -> Bits {
         b.ue(4); // One merge candidate.
     }
     b.ue(0);
+    b.end();
+    b
+}
+
+pub(super) fn lossy(out: &mut Vec<u8>, f: Format, qp: u32) -> Bits {
+    video(f,true).nal(out,32);
+    sequence(f,true).nal(out,33);
+    picture(true).nal(out,34);
+    let mut b=Bits::default();
+    b.flag(true);
+    b.flag(false);
+    b.ue(0);
+    b.ue(2);
+    b.ue(if qp>26 {2*(qp-26)-1} else {2*(26-qp)});
     b.end();
     b
 }

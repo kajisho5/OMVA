@@ -118,6 +118,7 @@ impl Cabac {
     }
 
     pub fn length(&self) -> usize { self.stream.bytes.len()*8+self.pending }
+    pub fn position(&self) -> usize { self.stream.len()+self.pending }
 }
 
 #[test]

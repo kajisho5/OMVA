@@ -44,6 +44,12 @@ Sum of medians fell from 2.5488 s to 1.7160 s (32.7%). Faster here, but 14.6–1
 
 Continues on the original branch. Extracted (8-319), (8-321) and Tables 9-26 to 9-31 from H.265 (01/2026). Verified all mirrored half-rows. Table sums before removing the bypass-only significance entries were 5,985, 1,489, 18,785, 11,106 and 2,405 for position, group, significance and the two level flags. Implemented integer forward and inverse transforms at sizes 8, 16 and 32, depth-adjusted scaling, the Table 8-10 chroma curve and position-dependent diagonal significance contexts. All 18 standalone tests passed, including row energy, constant reconstruction and the previous lossless tests. No lossy bitstream comparison at this stage.
 
+## Lossy extension 2 — intra rate-distortion search
+
+Added a separate LossyEncoder for 8- and 10-bit 4:2:0 with QP 0–51. Compare a 32×32 coding unit with four 16×16 units using distortion on all three reconstructed planes and CABAC bit positions. Evaluate planar, DC, horizontal and vertical predictions. Use reconstructed neighbours with the §8.4.4.2 substitution, smoothing and boundary rules. An isolated missing-neighbour test initially used the contents of an unavailable reference. Now return the midpoint for that case.
+
+21 standalone tests passed. With a scratch reconstruction dump, all three plane outputs matched both OMVA and ffmpeg 9.1 byte for byte on 24 one-frame streams: testsrc2 at 32×32, 96×64, 130×98 and 320×180, both depths, QP 0, 26 and 42. This comparison checks the decoder loop, not equality with the source.
+
 ## Next
 
-Connect the transform to lossy picture coding and compare reconstructions.
+Add temporal prediction, motion search, filtering and rate control.
