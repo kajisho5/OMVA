@@ -6,6 +6,12 @@ The Rust encoder emits a temporal delimiter, sequence header and shown lossless 
 
 Three standalone Rust tests passed. Both OMVA and ffmpeg 9.1 decoded all 22 neutral 8-bit 4:2:0 pictures exactly at 11 sizes from 1x1 to 3840x2160 including 63x75. That case exposed a second carry into a pending byte, now covered by the carry test. This stage rejects non-neutral samples.
 
+## Stage 2 — lossless 4:2:0 pictures
+
+Reverse the lifting steps of the normative 4x4 inverse Walsh-Hadamard transform, predict DC from each available set of four edge samples, then code the last position, reverse-scan levels, signs and Golomb tails. Use the lossless default tables and separate level and sign histories for each plane. Replicate the last row and column up to the coded grid.
+
+Four Rust tests passed. A scratch script encoded four pictures per geometry (zero, maximum, seeded random bytes, ramp) at 1x1, 3x5, 8x8, 16x16, 32x24, 63x75, 75x63, 67x67, 127x128, 211x345 and 512x256. OMVA and ffmpeg 9.1 both reproduced every byte of all 44 pictures.
+
 ## Next
 
-Add lossless residual coding and verify textured pictures through both decoders.
+Extend to monochrome, other subsampling and bit depths, then test hostile inputs and measure speed.

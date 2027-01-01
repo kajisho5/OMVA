@@ -1,5 +1,7 @@
 //! Lossless AV1 key frames in low-overhead OBU format.
 use crate::{corrupt, unsupported, R};
+mod coeff;
+mod plane;
 mod header;
 mod symbol;
 mod tables;
@@ -30,12 +32,18 @@ impl Encoder {
         if raw.len() != self.frame_bytes() {
             return Err(corrupt("invalid_bitstream", &format!("AV1 input: {} bytes, expected {}", raw.len(), self.frame_bytes())));
         }
+        let luma = self.w*self.h;
+        let (cw,ch) = (self.w.div_ceil(2), self.h.div_ceil(2));
+        let mut planes = Vec::new();
         if raw.iter().any(|&v| v != 128) {
-            return Err(unsupported("unsupported_profile", "AV1 input: only neutral pictures in this stage"));
+            planes.push(plane::Plane::new(raw,self.w,self.h,2));
+            planes.push(plane::Plane::new(&raw[luma..],cw,ch,1));
+            planes.push(plane::Plane::new(&raw[luma+cw*ch..],cw,ch,1));
         }
         let cols = self.w.div_ceil(8);
         let rows = self.h.div_ceil(8);
         let mut t = Tile {
+            planes, models: coeff::Models::new(),
             out: Writer::new(), top: vec![8; cols], left: vec![8; rows],
             small: tables::SMALL, large: tables::LARGE, skip: tables::SKIP,
             y: tables::Y, uv: tables::UV, cfl: tables::CFL,
@@ -50,6 +58,8 @@ impl Encoder {
 }
 
 struct Tile {
+    planes: Vec<plane::Plane>,
+    models: coeff::Models,
     out: Writer,
     top: Vec<usize>,
     left: Vec<usize>,
@@ -79,10 +89,15 @@ impl Tile {
             let end_y = (y+n).min(self.left.len());
             self.top[x..end_x].fill(n);
             self.left[y..end_y].fill(n);
-            self.out.symbol(&mut self.skip[(x > 0) as usize + (y > 0) as usize], 1);
+            let skip = self.planes.is_empty() as usize;
+            let ctx = skip * ((x > 0) as usize + (y > 0) as usize);
+            self.out.symbol(&mut self.skip[ctx], skip);
             self.out.symbol(&mut self.y, 0);
             if n == 1 { self.out.symbol(&mut self.cfl, 0); }
             else { self.out.symbol(&mut self.uv, 0); }
+            for (p, plane) in self.planes.iter_mut().enumerate() {
+                plane.block(&mut self.out, &mut self.models, p.min(1), x, y, n);
+            }
         } else {
             if rows || cols {
                 let p = &self.large[n.ilog2() as usize - 1][ctx];
