@@ -2,7 +2,7 @@
 //! Probability states and the count for byte stuffing survive.
 use super::{bits::Bits,tables::*};
 
-#[derive(Clone,Copy)]
+#[derive(Clone,Copy,Debug,PartialEq)]
 pub(super) struct State { index: usize, mps: bool }
 
 impl State {
@@ -54,6 +54,18 @@ impl Cabac {
         self.bins += 1;
     }
 
+    pub fn bypass(&mut self, bit: bool) {
+        self.bins += 1;
+        self.low = self.low*2+if bit { self.range } else { 0 };
+        if self.low < 512 { self.put(false); }
+        else if self.low >= 1024 { self.put(true); self.low -= 1024; }
+        else { self.low -= 512; self.pending += 1; }
+    }
+
+    pub fn fixed(&mut self, n: u32, v: u32) {
+        for j in (0..n).rev() { self.bypass(v>>j&1 != 0); }
+    }
+
     pub fn terminate(&mut self, end: bool) {
         self.bins += 1;
         self.range -= 2;
@@ -85,4 +97,42 @@ fn termination_without_a_decision() {
     let mut c = Cabac::new(Bits::default());
     c.terminate(true);
     assert_eq!(c.stream.bytes,[0xfe,0x80]);
+}
+
+pub(super) struct Mark {
+    bytes: (usize,u8,u32), low: u16, range: u16, bins: u64, first: bool, pending: usize,
+}
+
+impl Cabac {
+    pub fn mark(&self) -> Mark {
+        Mark { bytes:self.stream.mark(),low:self.low,range:self.range,bins:self.bins,first:self.first,pending:self.pending }
+    }
+
+    pub fn rewind(&mut self, m: Mark) {
+        self.stream.rewind(m.bytes);
+        self.low = m.low;
+        self.range = m.range;
+        self.bins = m.bins;
+        self.first = m.first;
+        self.pending = m.pending;
+    }
+
+    pub fn length(&self) -> usize { self.stream.bytes.len()*8+self.pending }
+}
+
+#[test]
+fn carry_survives_rejected_block() {
+    let mut c = Cabac::new(Bits::default());
+    c.fixed(12,0xabc);
+    let mark = c.mark();
+    c.fixed(20,0x71234);
+    c.terminate(true);
+    c.rewind(mark);
+    c.bypass(true);
+    c.terminate(true);
+    let mut expected = Cabac::new(Bits::default());
+    expected.fixed(13,0x1579);
+    expected.terminate(true);
+    assert_eq!(c.stream.bytes,expected.stream.bytes);
+    assert_eq!(c.bins,14);
 }

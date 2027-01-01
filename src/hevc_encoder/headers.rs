@@ -62,7 +62,11 @@ fn sequence(f: Format) -> Bits {
     b.ue(0);
     b.flag(true);
     b.ue(0);
-    b.put(5,0);
+    b.put(4,0);
+    b.flag(true);
+    b.put(8,0x80);
+    // Common significance context for bypass and implicit residual DPCM.
+    b.put(9,0b011000000);
     b.end();
     b
 }
@@ -76,7 +80,7 @@ fn picture() -> Bits {
     b.put(3,0);
     b.ue(0);
     b.ue(0);
-    b.put(7,0);
+    b.put(7,0b0001000); // Enable transquant bypass.
     b.put(3,0b101); // Deblocking disabled without a slice override.
     b.put(2,0);
     b.ue(0);

@@ -56,3 +56,15 @@ fn prevention_only_after_two_zeros() {
     b.nal(&mut out,32);
     assert_eq!(out,[0,0,0,1,64,1,0,0,3,0,0,3,1,0,0,3,2,0,0,3,3,0,0,4]);
 }
+
+impl Bits {
+    pub fn mark(&self) -> (usize,u8,u32) {
+        (self.bytes.len(),self.bytes.last().copied().unwrap_or(0),self.left)
+    }
+
+    pub fn rewind(&mut self, (size,last,left): (usize,u8,u32)) {
+        self.bytes.truncate(size);
+        if let Some(b) = self.bytes.last_mut() { *b = last; }
+        self.left = left;
+    }
+}

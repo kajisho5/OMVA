@@ -4,6 +4,8 @@ mod bits;
 mod cabac;
 mod headers;
 mod tables;
+mod residual;
+mod intra;
 use cabac::{Cabac,State};
 
 fn bad(why: &str) -> PErr { corrupt("invalid_bitstream",why) }
@@ -75,19 +77,28 @@ impl Format {
         self.validate(planes)?;
         let mut out = Vec::new();
         let mut c = Cabac::new(headers::start(&mut out,self));
-        let mut part = State::new(184,26);
+        let mut ctx = residual::Contexts::new();
         let (w,h) = self.coded();
         for y in (0..h).step_by(32) {
+            let mut left = 1;
             for x in (0..w).step_by(32) {
-                c.decision(&mut part,true);
-                c.terminate(true);
-                self.pcm(&mut c.stream,planes,x,y);
+                left = self.unit(&mut c,&mut ctx,planes,x,y,left);
                 c.terminate(x+32 == w && y+32 == h);
             }
         }
+        let start = out.len()+4;
         c.stream.nal(&mut out,20);
+        let (sx,sy) = self.sub(1);
+        let samples = w*h+if planes.len() > 1 { 2*w*h/(sx*sy) } else { 0 };
+        stuff(&mut out,start,c.bins,samples as u64*self.depth as u64);
         Ok(out)
     }
+}
+
+// §9.3.5.7 counts bytes after emulation prevention, excluding the start code.
+fn stuff(out: &mut Vec<u8>, start: usize, bins: u64, raw: u64) {
+    let minimum = (3*(32*bins).saturating_sub(raw)).div_ceil(1024);
+    while ((out.len()-start) as u64) < minimum { out.extend([0,0,3]); }
 }
 
 #[cfg(test)]
@@ -120,4 +131,13 @@ mod tests {
         assert!(f.encode(&[&[1024;612],&[0;153],&[0;153]]).is_err());
         assert!(f.encode(&[&[1023;612],&[0;153],&[0;153]]).is_ok());
     }
+}
+
+#[test]
+fn stuffing_after_encapsulation() {
+    let mut bytes = vec![1;7];
+    stuff(&mut bytes,4,64,1024);
+    assert_eq!(bytes.len(),7);
+    stuff(&mut bytes,4,65,1024);
+    assert_eq!(&bytes[7..],&[0,0,3]);
 }
