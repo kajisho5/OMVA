@@ -58,6 +58,7 @@ pub mod job;
 pub mod lettering;
 pub mod limiter;
 pub mod math;
+pub mod matroska;
 pub mod measure;
 pub mod mp3;
 mod mp3_tables;

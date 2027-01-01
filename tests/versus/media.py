@@ -380,7 +380,7 @@ def played(path):
         packets += in_fragments(boxes, track, defaults[track]) if track in defaults else []
         kind = boxes.kind(trak).decode()
         shown = sorted((time + shift, duration, data[at:at + size]) for time, shift, duration, at, size in packets)
-        if all(duration == 1 for _, duration, _ in shown):
+        if kind == "soun" and all(duration == 1 for _, duration, _ in shown):
             # Uncompressed sound: 1024 samples in a row count as one packet.
             rows = [shown[i:i + 1024] for i in range(0, len(shown), 1024)]
             shown = [(row[0][0], len(row), b"".join(sample for _, _, sample in row)) for row in rows]

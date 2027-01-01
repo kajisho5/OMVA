@@ -264,11 +264,11 @@ fn of_movie(movie: &Movie) -> R<Report> {
     }
     let last = movie.boxes.last().map_or(0, |b| b.end);
     let format = Format {
-        format_name: "mov,mp4,m4a,3gp,3g2,mj2",
+        format_name: movie.format_name(),
         duration: end.map(|end| clock.seconds(end)),
-        size: movie.len,
+        size: movie.file_size(),
         start_time: clock.seconds(movie.start),
-        unrecognized_bytes: movie.len - last,
+        unrecognized_bytes: movie.foreign.as_ref().map_or(movie.len - last, |foreign| foreign.unrecognized),
         missing_frames: None,
     };
     Ok(Report { streams, format })

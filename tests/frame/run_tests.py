@@ -386,7 +386,7 @@ def test_what_the_movie_shows(tmp):
                               ("speed", [(500, first, 1), (500, first, 2)], "unsupported_edit_list")]:
         edited = with_edits(b, os.path.join(tmp, name + ".mp4"), edits)
         expect_error(name, [edited, "--output", out + ".err"], "unsupported_format", code, out + ".err")
-    for name, more in [("wav", ["-c:a", "pcm_s16le"]), ("mp3", []), ("mkv", ["-c:a", "pcm_s16le"])]:
+    for name, more in [("wav", ["-c:a", "pcm_s16le"]), ("mp3", []), ("avi", ["-c:a", "pcm_s16le"])]:
         path = os.path.join(tmp, "sound." + name)
         r = run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "sine=duration=1", *more, path])
         assert r.returncode == 0, r.stderr

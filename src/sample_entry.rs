@@ -4,7 +4,7 @@
 //! §5.6.
 
 use crate::movie::text;
-use crate::{parse_boxes, wav, BoxRec};
+use crate::{matroska, parse_boxes, wav, BoxRec};
 use std::ops::Range;
 
 /// What an `esds` box states about the decoder.
@@ -132,7 +132,7 @@ fn be(d: &[u8], at: usize, len: usize) -> Option<u32> {
 }
 
 /// The next `len` bits of `d`, of which `at` have been read.
-fn bits(d: &[u8], at: &mut usize, len: usize) -> Option<u32> {
+pub(crate) fn bits(d: &[u8], at: &mut usize, len: usize) -> Option<u32> {
     let first = *at;
     *at += len;
     (first..*at).try_fold(0, |v, i| Some(v << 1 | (d.get(i / 8)? >> (7 - i % 8) & 1) as u32))
@@ -211,6 +211,9 @@ pub fn read_esds(d: &[u8], stsd_version: u8, start: usize, end: usize) -> EsdsIn
     d.get(start..end).map(|entry| Entry::new(entry, stsd_version, true).esds()).unwrap_or_default()
 }
 
+/// The sample rates that an AudioSpecificConfig states by a number.
+pub const AAC_RATES: [u32; 13] = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350];
+
 /// What an AudioSpecificConfig states about the output of the decoder.
 #[derive(Default, Debug, PartialEq)]
 struct AudioConfig {
@@ -223,8 +226,6 @@ struct AudioConfig {
 
 impl AudioConfig {
     fn read(asc: &[u8]) -> Option<AudioConfig> {
-        const RATES: [u32; 13] =
-            [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350];
         let at = &mut 0;
         let object = |at: &mut usize| match bits(asc, at, 5)? {
             31 => Some(32 + bits(asc, at, 6)?),
@@ -232,7 +233,7 @@ impl AudioConfig {
         };
         let rate = |at: &mut usize| match bits(asc, at, 4)? {
             15 => bits(asc, at, 24),
-            i => RATES.get(i as usize).copied(),
+            i => AAC_RATES.get(i as usize).copied(),
         };
         let object_type = object(at)?;
         let mut config = AudioConfig { object_type, ..AudioConfig::default() };
@@ -265,6 +266,32 @@ impl AudioConfig {
         }
         config.channels = config.channels.map(|n| if n == 1 && stereo { 2 } else { n });
         Some(config)
+    }
+}
+
+/// The sample rate of the frames of AAC with this AudioSpecificConfig, and how many
+/// samples a frame has. With SBR, a decoder gives twice as many at twice the rate.
+/// `None` for objects of other types.
+pub fn aac_frames(asc: &[u8]) -> Option<(u32, u32)> {
+    let at = &mut 0;
+    let mut object = bits(asc, at, 5)?;
+    let mut rate = || match bits(asc, at, 4)? {
+        15 => bits(asc, at, 24),
+        index => AAC_RATES.get(index as usize).copied(),
+    };
+    let core = rate().filter(|&rate| rate > 0)?;
+    bits(asc, at, 4)?;
+    if matches!(object, 5 | 29) {
+        if bits(asc, at, 4)? == 15 {
+            bits(asc, at, 24)?;
+        }
+        object = bits(asc, at, 5)?;
+    }
+    let is_short = bits(asc, at, 1)? == 1;
+    match object {
+        1..=4 | 6 | 17 | 19 | 20 => Some((core, if is_short { 960 } else { 1024 })),
+        23 => Some((core, if is_short { 480 } else { 512 })),
+        _ => None,
     }
 }
 
@@ -375,10 +402,22 @@ pub struct Description {
     pub is_mpeg_audio: bool,
 }
 
+/// The name of the codec in the format that a track of the type `mkv ` comes from.
+pub fn foreign_codec<'a>(d: &'a [u8], stsd_version: u8, kind: &str) -> &'a [u8] {
+    let boxes = match kind {
+        "video" | "audio" => entry_boxes(d, stsd_version, kind == "audio"),
+        _ => parse_boxes(d, 16, d.len()).unwrap_or_default(),
+    };
+    boxes.iter().find(|b| &b.0 == b"mkvc").map_or(&[], |b| &d[b.1..b.2])
+}
+
 /// Read the sample entry `d` of a track of the type `kind`.
 pub fn describe(d: &[u8], stsd_version: u8, kind: &str) -> Description {
     let typ: [u8; 4] = d.get(4..8).and_then(|t| t.try_into().ok()).unwrap_or_default();
-    let own = || text(&typ).trim().to_lowercase();
+    let own = || match &typ {
+        b"mkv " => matroska::codec_name(foreign_codec(d, stsd_version, kind)),
+        typ => text(typ).trim().to_lowercase(),
+    };
     match kind {
         "video" => {
             let entry = Entry::new(d, stsd_version, false);
@@ -509,6 +548,7 @@ fn object_codec(esds: &EsdsInfo) -> String {
         Some(0xA6) => "eac3",
         Some(0xA9..=0xAC) => "dts",
         Some(0xAD) => "opus",
+        Some(0xDD) => "vorbis",
         Some(other) => return format!("mp4a.{other:02x}"),
     };
     name.to_string()
@@ -745,7 +785,7 @@ mod tests {
         for (object_type, config, name) in [
             (0x40, "1190", "aac"), (0x40, "", "aac"), (0x40, "f8464000", "mp3"), (0x40, "f8864000", "mp4a.40.36"),
             (0x67, "1190", "aac"), (0x6B, "", "mp4a.6b"), (0xA5, "", "ac3"), (0xA9, "", "dts"), (0xAD, "", "opus"),
-            (0xDD, "", "mp4a.dd"),
+            (0xDD, "", "vorbis"), (0xDE, "", "mp4a.de"),
         ] {
             assert_eq!(sound(b"mp4a", 16, &object(object_type, config)), name);
         }

@@ -183,8 +183,21 @@ def remux(score, folder):
         truth, out = played(source), "copy" + os.path.splitext(source)[1]
         score.ask_of_files(question, "the same", lambda path: compared(truth, played(path)), out,
                            [source], ["-i", source, "-map", "0", "-c", "copy", "-movflags", "+faststart"])
+    plain = folder("plain.mp4")
+    mkv = folder("plain.mkv", lambda path: ffmpeg("-i", plain, "-c", "copy", path))
+    score.ask_of_files("a movie in MKV", "the same", lambda path: compared(played(plain), played(path)), "copy.mp4",
+                       [mkv], ["-i", mkv, "-map", "0", "-c", "copy"])
+    television = folder("television.mkv", lambda path: ffmpeg(
+        "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30000/1001:duration=3", *media.X264, path))
+    score.ask_of_files("lengths of the pictures of an MKV with 29.97 per second", [1001 / 30000], shown_for, "television.mp4",
+                       [television], ["-i", television, "-map", "0", "-c", "copy"], within=1e-6)
     half = half_a_file(folder)
     score.ask_of_files("half a file", "refused", lambda path: "success", "half.mp4", [half], ["-i", half, "-map", "0", "-c", "copy"])
+
+
+def shown_for(path):
+    """Every length that a picture of a movie has."""
+    return sorted({round(float(b - a), 9) for a, b, *_ in played(path)["vide"][0]})
 
 
 def half_a_file(folder):

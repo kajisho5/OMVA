@@ -31,7 +31,10 @@ fn run(options: &Options, number: usize) -> R<Report> {
             "WAV output requires decoding; extract only performs stream copy to M4A",
         ));
     }
-    let inputs = options.open(false, |track| track.kind == "audio")?;
+    let is_sound = |movie: &Movie, index: usize| movie.tracks[index].kind == "audio";
+    let inputs = options.open(false, |movie, index| {
+        is_sound(movie, index) && (0..index).filter(|&before| is_sound(movie, before)).count() + 1 == number
+    })?;
     let movie = &inputs[0];
     let sound: Vec<usize> = (0..movie.tracks.len()).filter(|&i| movie.tracks[i].kind == "audio").collect();
     let track = select(movie, &sound, number)?;

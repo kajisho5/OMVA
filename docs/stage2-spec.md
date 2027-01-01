@@ -11,7 +11,7 @@ Created 2026-12-05, revised 2026-12-07 (v0.2), 2026-12-23 (v0.3), 2026-12-24 (v0
 
 ### In Scope (v1)
 
-- Input containers: MP4 / MOV, with the samples described in the sample tables or in movie fragments
+- Input containers: MP4 / MOV, Matroska and WebM (movie-model-spec.md §3.6), with the samples described in the sample tables or in movie fragments
 - Output container: MP4 only. The output of a QuickTime file (MOV) keeps the brand and the sample entries of QuickTime (movie-model-spec.md §12-5)
 - Streams: all tracks are copied: video, audio, subtitles, chapters, timecodes and timed metadata ("no silent dropping" is the contract. If a track is to be dropped, an error must always be raised)
 - Support for faststart (placing moov before mdat)
@@ -20,7 +20,7 @@ Created 2026-12-05, revised 2026-12-07 (v0.2), 2026-12-23 (v0.3), 2026-12-24 (v0
 ### Out of Scope (v1)
 
 - Any conversion involving re-encoding (the domain of stage 4)
-- Input formats other than MP4/MOV (MKV, MPEG-TS, etc.) and output formats other than MP4
+- Other input formats (MPEG-TS, etc.) and output formats other than MP4
 - Extraction of a time range (the domain of cut; this component only copies the entire range)
 - Processing that requires decoding (WAV extraction, frame extraction, etc.)
 ---
@@ -30,17 +30,18 @@ Created 2026-12-05, revised 2026-12-07 (v0.2), 2026-12-23 (v0.3), 2026-12-24 (v0
 The CLI conforms to the probe v1 convention (`probe [--format json|xml|csv] <file>`, with errors output as structured JSON to stderr and exit code 1).
 
 ```
-remux [--format json|xml|csv] [--faststart | --no-faststart] [--overwrite] <input> --output <output>
+remux [--format json|xml|csv] [--faststart | --no-faststart] [--overwrite] [--without <track>[,<track>...]] <input> --output <output>
 ```
 
 | Argument | Required | Description |
 |---|---|---|
-| `<input>` | ○ | Input file path (MP4/MOV) |
+| `<input>` | ○ | Input file path (MP4, MOV, MKV or WebM) |
 | `--output <path>` | ○ | Output file path (.mp4). A path identical to the input is always rejected |
 | `--format json\|xml\|csv` | | Format of the execution report. Defaults to json (same as probe) |
 | `--faststart` | | Places moov at the beginning. The default is faststart, so moov is placed at the beginning even if this is not specified (confirmed in Branch 3 of §9) |
 | `--no-faststart` | | Places moov at the end |
 | `--overwrite` | | Allows overwriting if the output destination already exists. Without this flag, the operation fails if the destination already exists (§6) |
+| `--without <track>[,<track>...]` | | Leaves out the tracks with these numbers, which count from 0 as in the report of probe. Without this argument a track is never left out. The report does not list these tracks under `not_carried_over`, because leaving them out was the request. If no other track of the same kind is enabled, the first one that is left becomes enabled, because players would show none |
 
 In v1, each component is implemented as a separate binary (confirmed in Branch 1 of §9). Integration into a single binary is addressed in a future integration phase. In this document, `remux` is used as the component name.
 ## 4. Input Types (Pre-Execution Contract Check)
@@ -153,7 +154,10 @@ An error can have an additional field `details`, an object: for `unsupported_tra
 | io_error | write_failed | An I/O failure occurs during writing |
 | unsupported_format | unsupported_format | The input is not MP4/MOV, has a compressed moov, or needs a time that no field can state |
 | unsupported_format | unsupported_track_type | A track of an unsupported type (such as a hint track) is included |
-| unsupported_format | unsupported_combination | The file is encrypted, or packets of its sound hold more than one frame (§4.1) |
+| unsupported_format | unsupported_combination | The file is encrypted, or packets of its sound hold more than one frame (§4.1). A Matroska file has parts that a movie cannot state (matroska-spec.md §3, §4, §6) |
+| unsupported_format | unsupported_codec | A track of a Matroska file has a codec that MP4 has no sample entry for (matroska-spec.md §5), and `--without` does not leave it out. The message has the argument that does |
+| invalid_argument | track_out_of_range | `--without` has a number that no track has |
+| invalid_argument | invalid_request | `--without` leaves out every track |
 | unsupported_format | no_streams | No video or audio track is present |
 | unsupported_format | no_samples | No track has a sample |
 | unsupported_format | external_media_data | The media of a track lies in another file |
@@ -168,7 +172,7 @@ An error can have an additional field `details`, an object: for `unsupported_tra
 
 **2. Codes newly defined in this specification.** Of the codes listed above, the following were introduced by this specification and are registered in the OMVA Error Taxonomy Registry 0.4 with remux as a user component: `output_exists`, `output_is_input`, `write_failed` (OMVA Error Taxonomy Registry 0.4, §4.1); `unsupported_combination`, `no_streams` (§4.3); `mismatch` (§4.6). This specification defines no other codes; the remaining codes listed above — `file_not_found`, `io_error` (§4.1); `unsupported_format`, `unsupported_track_type`, `no_samples`, `external_media_data`, `unsupported_edit_list` (§4.3); `truncated`, `invalid_header`, `missing_required_box` (§4.4) — are references to codes introduced elsewhere in the OMVA family.
 
-- Note: the other components of the OMVA family use additional categories and codes (such as `invalid_argument`); these are defined in the OMVA Error Taxonomy Registry 0.4 and are outside the contract of this specification.
+- Note: the other components of the OMVA family use additional categories and codes; these are defined in the OMVA Error Taxonomy Registry 0.4 and are outside the contract of this specification.
 ---
 
 ## 9. Branching and Decisions in Judgment
@@ -206,6 +210,7 @@ Measured with ffmpeg 9.1 (`-map 0 -c copy -movflags +faststart`) on 2026-12-23. 
 
 ## Change History
 
+- v0.6 (2027-01-01): Matroska and WebM files are read (movie-model-spec.md v0.8). `--without` leaves out tracks on request
 - v0.5 (2026-12-25): follows movie-model-spec.md v0.7. Subtitles, chapters, timecodes and timed metadata are copied. The list of combinations of §4.1 is gone. It was made for a remux that turns one container into another. This one keeps the container family, so that what is right in the input is right in the output, and the list only refused valid files: uncompressed sound and ProRes in QuickTime files, Opus, FLAC and ALAC in MP4
 - v0.4 (2026-12-24): follows movie-model-spec.md v0.4. An edit list that repeats the media millions of times is refused (§4.4 there). If a fragmented input states where AAC begins, so does the output, in the way that Apple's software requires (§5.3 there). The report states the length of the recording for a file with `iTunSMPB`. For inputs that are not fragmented, the output stays the same byte by byte, with one exception: if the item stands beside an edit of length 0, the lengths in `mvhd` and `tkhd` become that of the recording
 - v0.3 (2026-12-23): Reading, writing and exit verification are now stated in movie-model-spec.md, which cut, extract and join use as well. Fragmented files are read (until v0.2 the output was empty and `verified` was true). The exit verification reads the written file itself: until v0.2 the payload digest was computed from the bytes on their way to the file, so wrong sample positions passed. New checks `sample_table`, `presentation`, `sample_entries`, `header_times`, `box_versions`, `file_type` and `carried_boxes`; `output_size` compares with the number of bytes written. The report states `start_time`, `unreferenced_media_bytes` and `not_carried_over`. New errors `no_samples`, `external_media_data` and `unsupported_edit_list`, and the field `details`. §11 added. Version of the registry: 0.4

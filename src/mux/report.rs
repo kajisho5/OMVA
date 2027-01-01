@@ -208,12 +208,12 @@ impl Report {
             let seconds = |ticks| movie.clock.seconds(ticks);
             vec![
                 ("path", path.as_str().into()),
-                ("format_name", "mov,mp4,m4a,3gp,3g2,mj2".into()),
+                ("format_name", movie.format_name().into()),
                 ("duration", seconds(super::length(movie, movie.clock)).into()),
-                ("size", movie.len.into()),
+                ("size", movie.file_size().into()),
                 ("streams", movie.tracks.len().into()),
                 ("start_time", seconds(movie.start).into()),
-                ("unreferenced_media_bytes", movie.unreferenced_bytes().into()),
+                ("unreferenced_media_bytes", if movie.foreign.is_some() { 0 } else { movie.unreferenced_bytes() }.into()),
             ]
         };
         let stream = |(index, stream): (usize, &super::Stream)| {

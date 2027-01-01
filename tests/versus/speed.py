@@ -21,7 +21,8 @@ JOBS = {
     # (what, material, arguments of OMVA, commands of ffmpeg)
     "probe": [("1 min of 1080p", "movie.mp4", "{in}", [REPORT]),
               ("5 min of MP3 without an index", "plain.mp3", "{in}", [REPORT])],
-    "remux": [("1 min of 1080p", "movie.mp4", "{in} --output {out}", ["ffmpeg -i {in} -map 0 " + COPY])],
+    "remux": [("1 min of 1080p", "movie.mp4", "{in} --output {out}", ["ffmpeg -i {in} -map 0 " + COPY]),
+              ("1 min of 1080p from MKV", "movie.mkv", "{in} --output {out}", ["ffmpeg -i {in} -map 0 " + COPY])],
     "cut": [("30 s out of 1 min of 1080p", "movie.mp4", "{in} --output {out} --start 20 --duration 30",
              ["ffmpeg -ss 20 -i {in} -t 30 -map 0 " + COPY]),
             ("8 min out of 10 min of uncompressed sound", "pcm.mov", "{in} --output {out} --start 60 --duration 480",
@@ -66,6 +67,11 @@ def make(name, path):
     """Write the material."""
     if name == "movie.mp4":
         media.movie(path, 1800, size=(1920, 1080), painted=[(900, 959, "black")])
+        return
+    if name == "movie.mkv":
+        media.movie(path + ".mp4", 1800, size=(1920, 1080))
+        ffmpeg("-i", path + ".mp4", "-c", "copy", path)
+        os.remove(path + ".mp4")
         return
     if name == "short.mp4":
         media.movie(path, 150, size=(1920, 1080))

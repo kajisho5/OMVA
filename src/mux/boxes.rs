@@ -295,7 +295,7 @@ impl Header<'_> {
 }
 
 /// The least common multiple of `timescales`, if it fits into its field.
-fn common(timescales: impl Iterator<Item = u32>) -> Option<u32> {
+pub(super) fn common(timescales: impl Iterator<Item = u32>) -> Option<u32> {
     u32::try_from(Clock::new(timescales).rate).ok()
 }
 

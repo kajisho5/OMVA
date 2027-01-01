@@ -3,7 +3,7 @@
 | Item | Content |
 |---|---|
 | Document name | OMVA probe Contract Specification |
-| Version | 0.4-draft (2026-12-24) |
+| Version | 0.5-draft (2027-01-01) |
 | Status | **Draft, unpublished.** The first publication candidate for "OMVA as a standard" in §8 of the overall design v0.3 |
 | Reference implementation | `omva::probe` in kajisho5/OMVA (Rust, zero external crates), used by the component probe and by the info section of analyze. What version 0.2 and its implementation got wrong, and the evidence for the changes, is recorded in §11 |
 | Related specifications | The OMVA Movie Model and Stream-Copy Writer Specification (movie-model-spec.md, below "the movie model") defines how an MP4/MOV file is read. The OMVA Error Taxonomy Registry (error-taxonomy.md) defines the error codes |
@@ -64,13 +64,13 @@ The format is decided by the content of the file alone, never by its name. The s
 
 1. **WAV**: the file has at least 12 bytes, bytes 0–3 are `RIFF`, `RF64` or `BW64`, and bytes 8–11 are `WAVE`. It is read by §7
 2. **ISO BMFF**: one of the first eight boxes has a known type, by the rule of the movie model (§3.1-2 there). It is read by §5
-3. **Other formats**: the file has one of the signatures below. The result is unsupported_format, and the error **must** name the format (`details.format`, §9). If tags (§6.1) are at the start of the file, the signature is looked for behind them, because FLAC and AAC files can have such tags as well
-4. **MPEG audio**: the search of §6.6 finds a stream. It is read by §6. If this stream consists of a tag frame (§6.4) and nothing else, the result is no_audio_frames
-5. **Otherwise** the result is no_audio_frames if the file starts with `ID3`, and unsupported_format if it does not
+3. **Matroska and WebM**: the file begins with an EBML header that states one of these two types. It is read by the Matroska specification (matroska-spec.md), and §5 applies to the movie that results
+4. **Other formats**: the file has one of the signatures below. The result is unsupported_format, and the error **must** name the format (`details.format`, §9). If tags (§6.1) are at the start of the file, the signature is looked for behind them, because FLAC and AAC files can have such tags as well
+5. **MPEG audio**: the search of §6.6 finds a stream. It is read by §6. If this stream consists of a tag frame (§6.4) and nothing else, the result is no_audio_frames
+6. **Otherwise** the result is no_audio_frames if the file starts with `ID3`, and unsupported_format if it does not
 
 | `details.format` | Signature (hexadecimal unless in quotes; at offset 0 unless stated) |
 |---|---|
-| `matroska` (also WebM) | 1A 45 DF A3 |
 | `avi`, `webp` | "RIFF", and "AVI " or "WEBP" at offset 8 |
 | `rifx` | "RIFX" |
 | `wave64` | "riff" 2E 91 CF 11 |
@@ -97,7 +97,7 @@ The format is decided by the content of the file alone, never by its name. The s
 | `gzip` | 1F 8B 08 |
 | `tar` | "ustar" at offset 257 |
 
-- Step 3 is there because MPEG audio has no signature of its own and because other formats can contain it: a ZIP, tar or AVI file can hold long runs of MPEG audio frames
+- Step 4 is there because MPEG audio has no signature of its own and because other formats can contain it: a ZIP, tar or AVI file can hold long runs of MPEG audio frames
 - A still image in ISO BMFF (HEIF, AVIF) matches step 2. It has no `moov`, and the movie model makes it unsupported_format as well (§3.1-3 there)
 - **A 0-byte file** matches no step and becomes unsupported_format. **Exactly 3 bytes, `ID3`** become no_audio_frames
 
@@ -174,8 +174,8 @@ Notation, for each track: `count` is the number of its samples, `bytes` the sum 
 - **format.duration**: the time at which the last piece of all tracks ends. It is omitted if no track plays anything. The durations that `mvhd`, `tkhd` and `mdhd` state are not used: they are copies, and can be wrong
 - **format.start_time**: the start time of the recording (movie model §4.2). It is 0 except in fragments of a live recording
 - **format.bit_rate**: if format.duration is present and greater than 0, round(file size × 8 / format.duration). Otherwise, it is omitted
-- **format.unrecognized_bytes**: the number of bytes behind the last box (at most 7; movie model §3.1-1)
-- **format.format_name**: always the string `mov,mp4,m4a,3gp,3g2,mj2`
+- **format.unrecognized_bytes**: the number of bytes behind the last box (at most 7; movie model §3.1-1). In a Matroska file, those of the incomplete end of a recording
+- **format.format_name**: the string `mov,mp4,m4a,3gp,3g2,mj2`, or `matroska,webm`
 - **format.size**: the number of bytes of the file
 
 ### 5.6 Codec names
@@ -422,7 +422,7 @@ The output consists of two parts: `streams` (an array) and `format` (an object).
 | streams[].rotation | Number (0 or greater, below 360) | degrees | Video only, and by §5.7 | The angle by which the picture has to be turned clockwise (§5.7) |
 | streams[].mirrored | `true` or `false` | - | As for rotation | Whether the picture has to be mirrored left to right before it is turned (§5.7) |
 | streams[].sample_entries | Integer (0 or greater) | - | MP4/MOV only | How many sample entries the samples use. If there is more than one, codec_name, the sizes, sample_rate and channels are those of the first (§5.4) |
-| format.format_name | String | - | Always | One of `mov,mp4,m4a,3gp,3g2,mj2` / `mp3` / `wav` |
+| format.format_name | String | - | Always | One of `mov,mp4,m4a,3gp,3g2,mj2` / `matroska,webm` / `mp3` / `wav` |
 | format.duration | Number (0 or greater) | seconds | By §5.5 / §7.3; always for MPEG audio | When the last stream stops to play. The notation is §8.4 |
 | format.size | Integer (0 or greater) | bytes | Always | The number of bytes of the input file |
 | format.bit_rate | Integer (0 or greater) | bit/s | If duration is present and greater than 0 | File size × 8 / duration, a rounded integer (§8.4) |
@@ -478,7 +478,7 @@ On failure, JSON of the following form is returned to standard error on one line
 |---|---|---|---|
 | io_error | file_not_found | The specified path does not exist | - |
 | io_error | io_error | Any other read failure: the path does not name a regular file (a directory, FIFO, device, socket), there is no permission, a byte of the file cannot be read, or memory cannot be allocated (§2.4) | - |
-| unsupported_format | unsupported_format | The file has none of the three formats (§3, steps 3 and 5), or it is an MP4/MOV file that the movie model does not read (§3 there): still images without a movie, a compressed `moov`, a gap between fragments that no duration can state, sound whose sample entries state packets of different sizes | `format` (a name of the table in §3), if step 3 has decided |
+| unsupported_format | unsupported_format | The file has none of the formats that it reads (§3, steps 4 and 6), or it is an MP4/MOV file that the movie model does not read (§3 there): still images without a movie, a compressed `moov`, a gap between fragments that no duration can state, sound whose sample entries state packets of different sizes | `format` (a name of the table in §3), if step 3 has decided |
 | unsupported_format | external_media_data | The samples of a track of an MP4/MOV file lie in another file (movie model §3.2) | - |
 | corrupt_file | truncated | A box, a table or a sample of an MP4/MOV file ends behind the end of the file (movie model §3), or the `fmt ` or `data` chunk of a WAV file does (§7.1). Or the `fmt ` chunk has less than 16 bytes (§7.2) | `chunk` (`fmt` or `data`), `stated_bytes` and `present_bytes`, if a chunk ends behind the end of the file |
 | corrupt_file | invalid_header | Boxes or tables of an MP4/MOV file contradict each other (movie model §3). Or a WAV file has two `fmt ` or two `data` chunks (§7.1), or a `fmt ` chunk that does not hold what §7.2 requires | - |
@@ -624,7 +624,7 @@ Previously, the byte-identity requirement of section 2.4 was not well-defined ac
 ### 11.15 Format decision (decided on 2026-12-23)
 
 - The last step of version 0.2 looked for a single frame header of MPEG audio anywhere in the file. One occurs in 5,500 bytes of random data on average. 14 of the 19 formats of the table in §10 (Matroska, WebM, AVI, both kinds of MPEG-TS, MPEG-PS, FLV, ASF, MXF, FLAC, AIFF, CAF, Wave64 and GIF) were therefore reported as MP3, MP2 or MP1 with a length and a bitrate, and exit code 0
-- **Decision**: other formats are recognized and named (§3, step 3), so that the message states what the file is. MPEG audio needs a reliable chain of frames, and more meaning than noise (§6.6)
+- **Decision**: other formats are recognized and named (§3, step 4), so that the message states what the file is. MPEG audio needs a reliable chain of frames, and more meaning than noise (§6.6)
 - ffprobe 9.1 reports a ZIP file and a tar file with an MP3 file inside as `mp3`
 
 ### 11.16 MP4/MOV is read through the movie model (decided on 2026-12-23)
@@ -659,6 +659,7 @@ Previously, the byte-identity requirement of section 2.4 was not well-defined ac
 
 ## Change history
 
+- 0.5-draft (2027-01-01): Matroska and WebM files are read (§3). Until now they were unsupported_format. Codecs that MP4 cannot hold are named as well (§5.6)
 - 0.4-draft correction (2026-12-24): a track that shows nothing but a last picture without a duration has a duration and a start time (§5.5). Until now they were omitted, as if it showed nothing
 - 0.4-draft (2026-12-24): the lengths of files that state their recording in `iTunSMPB` no longer contain the samples of the encoder (§11.16). `duration` of the track and of the file, and `bit_rate` of the file, change for them
 - 0.3-draft correction (2026-12-24): §2.4 also requires the same output on every operating system. No value changes

@@ -685,7 +685,7 @@ fn long_recordings_get_wide_fields() {
 
 #[test]
 fn files_without_samples_and_encrypted_files_are_refused() {
-    let check = |content: &[u8]| check_input(&open(&[content])[0]).err().map(|e| e.code).unwrap_or_default();
+    let check = |content: &[u8]| check_input(&open(&[content])[0], |_, _| true).err().map(|e| e.code).unwrap_or_default();
     assert_eq!(check(&initialization(&[video(0)], &[[1, 0, 0, 0]])), "no_samples");
     let mut encrypted = progressive(&[video(4)]);
     let at = inside(&encrypted, b"avc1").pop().unwrap() - 4;
