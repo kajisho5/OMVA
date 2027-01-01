@@ -19,6 +19,10 @@ def compare(directory, name, source, pix, options):
     output = directory / (name + ".raw")
     run(*FF, "-f", "lavfi", "-i", source, "-pix_fmt", pix, *options, "-f", "ivf", stream)
     expected = run(*FF, "-c:v", "libdav1d", "-i", stream, "-pix_fmt", pix, "-f", "rawvideo", "-")
+    if name.startswith("profile"):
+        independent = run(*FF, "-c:v", "libaom-av1", "-i", stream, "-pix_fmt", pix, "-f", "rawvideo", "-")
+        if independent != expected:
+            raise AssertionError(f"{name} reference decoders disagree")
     run(PROGRAM, stream, output)
     actual = output.read_bytes()
     if not expected or actual != expected:
@@ -76,9 +80,19 @@ def filtered(directory):
                 ["-frames:v", "6", "-threads", "4", *options])
 
 
+def profiles(directory):
+    for pix in ["yuv444p", "yuv444p10le", "yuv422p", "yuv422p10le", "yuv422p12le",
+                "yuv420p12le", "yuv444p12le", "gray12le"]:
+        source = f"testsrc2=size=130x118,format={pix},crop=127:115:0:0:exact=1"
+        options = ["-frames:v", "8", "-c:v", "libaom-av1", "-cpu-used", "5",
+                   "-threads", "3", "-g", "30", "-crf", "30", "-b:v", "0"]
+        compare(directory, "profile-" + pix, source, pix, options)
+
+
 if __name__ == "__main__":
     subprocess.run(["cargo", "build", "--release", "--example", "av1_decode"], cwd=ROOT, check=True)
     with tempfile.TemporaryDirectory() as tmp:
         intra(Path(tmp))
         inter(Path(tmp))
         filtered(Path(tmp))
+        profiles(Path(tmp))

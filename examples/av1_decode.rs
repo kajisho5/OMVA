@@ -78,6 +78,16 @@ fn decode(data: &[u8], mut emit: impl FnMut(usize,Frame) -> R<()>) -> R<()> {
     Ok(())
 }
 
+// AOM's scalable lists keep the original stream stem across revisions.
+// This changes only the label after the digest.
+fn label(name: &str) -> &str {
+    let Some(stem) = name.strip_suffix(".ivf").filter(|s| s.contains("-svc-")) else { return name; };
+    match stem.rsplit_once('-') {
+        Some((original,revision)) if !revision.is_empty() && revision.bytes().all(|c| c.is_ascii_digit()) => original,
+        _ => stem,
+    }
+}
+
 fn run() -> R<()> {
     let args: Vec<_> = std::env::args_os().collect();
     let usage = || PErr::new("invalid_argument","invalid_request",
@@ -87,6 +97,7 @@ fn run() -> R<()> {
     let second = b.to_str().ok_or_else(usage)?;
     if first == "--md5" {
         let name = std::path::Path::new(second).file_name().and_then(|n| n.to_str()).ok_or_else(usage)?;
+        let name = label(name);
         let data = omva::input::read_file(second)?;
         let mut out = std::io::stdout().lock();
         return decode(&data,|i,f| {
@@ -114,4 +125,11 @@ fn rfc_1321_examples() {
     assert_eq!(md5(Vec::new()),"d41d8cd98f00b204e9800998ecf8427e");
     assert_eq!(md5(b"abc".to_vec()),"900150983cd24fb0d6963f7d28e17f72");
     assert_eq!(md5(b"1234567890".repeat(8)),"57edf4a22be3c955ac49da2e2107b67a");
+}
+
+#[test]
+fn scalable_labels_keep_the_layer_description() {
+    assert_eq!(label("stream-svc-L1T2.ivf"),"stream-svc-L1T2");
+    assert_eq!(label("stream-svc-L2T1-2.ivf"),"stream-svc-L2T1");
+    assert_eq!(label("stream-2.ivf"),"stream-2.ivf");
 }

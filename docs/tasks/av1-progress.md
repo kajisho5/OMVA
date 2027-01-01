@@ -44,6 +44,12 @@ Branch `codex/av1-decoder`, based on main at 5c0f79d. Source: AV1 Bitstream & De
 - Ran the release example with --md5 on every listed stream. 611/627 pictures matched on 242 streams. 239 lists were textually identical. Three 22-svc lists omit the IVF extension and revision suffix in their labels. All their picture digests matched. Address the naming convention in stage 7.
 - The two nonconforming level declarations from stage 1 still prevent a 244-stream pass. Annex A explicitly applies MaxPicSize to each operating point of a scalable stream. The check stays in place.
 
+## Stage 7 — profiles and scalable streams
+
+- A scratch driver compared 32 libaom streams (256 pictures) with both dav1d and libaom via ffmpeg 9.1. All three decoders agreed. Formats were 4:4:4 and 4:2:2 at 8, 10 and 12 bits, plus 12-bit 4:2:0 and monochrome. Each used 127×115 and 256×192, both lossless and CRF 30. Added eight profile cases to the component suite.
+- Kept the original layer label for revised scalable files when printing picture checksums. cargo test --example av1_decode passed both tests. python3 tests/av1/run_tests.py passed 21 cases, including the eight new comparisons with both decoders.
+- All 242 conforming lists now match the release example line for line (611 pictures). The three conforming SVC streams select operating point 0 and display eight pictures each. The original L2T1 and L2T2 remain invalid under Annex A.
+
 ## Next
 
-Stage 7. Verify profiles 1 and 2 against two independent decoders and confirm scalable layer selection.
+Stage 8. Check hostile temporal units, allocations, metadata and conformance errors.
