@@ -63,6 +63,10 @@ Sample SNR vs original using ffmpeg decoding after compensating 256 samples of d
 
 The fixed spectral envelope and uncoupled encoder cost about 2.6–3.1 times the bytes at comparable waveform SNR on these signals. No perceptual quality claim.
 
+## Repository checks
+
+`cargo test` passed 670 tests. Both example test targets compiled (zero tests). `cargo clippy` and the example checks were clean. `python3 .claude/skills/verify/check.py ac3` passed with ffmpeg 9.1 in 10.1 s.
+
 ## Next
 
-Finish repository checks. No merge requested.
+Review the stage 3 exclusions and comparison limits. No merge requested.
