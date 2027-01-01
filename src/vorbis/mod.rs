@@ -66,3 +66,7 @@ mod tests {
         assert_eq!([0,1,2,3,4,255].map(ilog),[0,1,2,2,3,8]);
     }
 }
+mod setup;
+mod floor;
+mod residue;
+pub use setup::Setup;
