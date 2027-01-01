@@ -49,6 +49,7 @@ pub mod chapters;
 pub mod decimal;
 pub mod digest;
 pub mod edit_list;
+pub mod flac;
 pub mod font;
 mod gapless;
 pub mod h264;
