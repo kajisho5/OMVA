@@ -126,6 +126,8 @@ fn wrong_arguments_are_an_error_like_any_other() {
         for (arguments, reason) in [
             (&[][..], "there are no arguments".to_string()),
             (&["a.mp4", "--no-such-option=1"], format!("{component} has no option --no-such-option")),
+            (&["a.mp4", "--format", "--no-such-option"], "the arguments do not have the form that the usage states".to_string()),
+            (&["--format=json", "--no-such-option"], format!("{component} has no option --no-such-option")),
             (&["--format"], "the arguments do not have the form that the usage states".to_string()),
         ] {
             let run = Command::new(program).args(arguments).env_remove("OMVA_USAGE_LOG").output().unwrap();

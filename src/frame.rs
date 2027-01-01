@@ -112,9 +112,8 @@ fn run(args: &Args) -> R<String> {
     let samples = picture::samples_for(&movie, track, shown.sample, config.nal_length_size)?;
     let units = samples.iter().map(|sample| picture::access_unit(&movie, sample));
     let (backend_id, frame) = h264::decode_last("h264", &config, units, track.timescale, None)?;
-    let wanted = track.samples.range(shown.sample..shown.sample + 1).next().map(|sample| sample.time);
-    let decoded = samples.get(frame.source_index as usize).map(|sample| sample.time);
-    if frame.source_index as usize != samples.len() - 1 || decoded != wanted {
+    let wanted = track.samples.range(shown.sample..shown.sample + 1).next().map_or(0, |sample| sample.composition());
+    if frame.source_index as usize != samples.len() - 1 || frame.pts != wanted {
         return Err(mismatch("the backend returned another picture than the requested one"));
     }
 
@@ -146,9 +145,9 @@ fn run(args: &Args) -> R<String> {
         end_time: fixed6(shown.end, rate),
         // Each of them failed above if it is not right.
         checks: [
-            ("picture_decode_time", wanted.unwrap_or(0) as u64, decoded.unwrap_or(0) as u64),
-            ("output_size", png_bytes.len() as u64, size as u64),
-            ("output_rows", h as u64, rows as u64),
+            ("picture_composition_time", wanted, frame.pts),
+            ("output_size", png_bytes.len() as i64, size as i64),
+            ("output_rows", h as i64, rows as i64),
         ],
     };
 
@@ -171,7 +170,7 @@ struct Report {
     output_size: usize,
     end_time: String,
     /// The name, what was expected, and what was found.
-    checks: [(&'static str, u64, u64); 3],
+    checks: [(&'static str, i64, i64); 3],
 }
 
 impl Report {
@@ -452,8 +451,7 @@ fn verify_png(path: &str, w: u32, h: u32, expected: &[u8]) -> Result<(usize, usi
     holds(chunk(b"IEND")?.is_empty() && data.is_empty())?;
 
     holds(take(&mut stream, 2)? == [0x78, 0x01])?;
-    let rows = expected.chunks_exact(1 + w as usize * 3).count();
-    let (mut expected, mut sums) = (expected, (1, 0));
+    let (mut expected, mut sums, mut unpacked) = (expected, (1, 0), 0);
     loop {
         let &[is_last, a, b, c, d] = take(&mut stream, 5)? else { return Err(()) };
         let length = u16::from_le_bytes([a, b]);
@@ -461,12 +459,13 @@ fn verify_png(path: &str, w: u32, h: u32, expected: &[u8]) -> Result<(usize, usi
         let block = take(&mut stream, length as usize)?;
         holds(block == take(&mut expected, block.len())?)?;
         sums = adler32(sums, block);
+        unpacked += block.len();
         if is_last == 1 {
             break;
         }
     }
     holds(expected.is_empty() && number(&mut stream)? == sums.1 << 16 | sums.0 && stream.is_empty())?;
-    Ok((file.len(), rows))
+    Ok((file.len(), unpacked / (1 + w as usize * 3)))
 }
 
 fn main() {
@@ -496,24 +495,24 @@ mod tests {
             height: 96,
             output_size: 37_000,
             end_time: "0.200000".to_string(),
-            checks: [("picture_decode_time", 3, 3), ("output_size", 37_000, 37_000), ("output_rows", 96, 96)],
+            checks: [("picture_composition_time", 3, 3), ("output_size", 37_000, 37_000), ("output_rows", 96, 96)],
         };
         let json = "{\n  \"frame\": {\n    \"track_index\": 1,\n    \"codec_name\": \"h264\",\n    \
                     \"backend_id\": \"a,b\",\n    \"requested_time\": 0.140000,\n    \"actual_time\": 0.100000,\n    \
                     \"sample_index\": 3,\n    \"width\": 128,\n    \"height\": 96,\n    \"output_size\": 37000,\n    \
                     \"end_time\": 0.200000\n  },\n  \"verified\": true,\n  \"checks\": [\n    \
-                    { \"name\": \"picture_decode_time\", \"expected\": \"3\", \"actual\": \"3\", \"ok\": true },\n    \
+                    { \"name\": \"picture_composition_time\", \"expected\": \"3\", \"actual\": \"3\", \"ok\": true },\n    \
                     { \"name\": \"output_size\", \"expected\": \"37000\", \"actual\": \"37000\", \"ok\": true },\n    \
                     { \"name\": \"output_rows\", \"expected\": \"96\", \"actual\": \"96\", \"ok\": true }\n  ]\n}\n";
         assert_eq!(report.to_json(), json);
         let xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<omva verified=\"true\"><frame track_index=\"1\" codec_name=\"h264\" \
                    backend_id=\"a,b\" requested_time=\"0.140000\" actual_time=\"0.100000\" sample_index=\"3\" \
                    width=\"128\" height=\"96\" output_size=\"37000\" end_time=\"0.200000\" /><checks>\
-                   <check name=\"picture_decode_time\" expected=\"3\" actual=\"3\" ok=\"true\"/>\
+                   <check name=\"picture_composition_time\" expected=\"3\" actual=\"3\" ok=\"true\"/>\
                    <check name=\"output_size\" expected=\"37000\" actual=\"37000\" ok=\"true\"/>\
                    <check name=\"output_rows\" expected=\"96\" actual=\"96\" ok=\"true\"/></checks></omva>\n";
         assert_eq!(report.to_xml(), xml);
-        let csv = "frame,1,h264,\"a,b\",0.140000,0.100000,3,128,96,37000,0.200000\ncheck,picture_decode_time,3,3,true\n\
+        let csv = "frame,1,h264,\"a,b\",0.140000,0.100000,3,128,96,37000,0.200000\ncheck,picture_composition_time,3,3,true\n\
                    check,output_size,37000,37000,true\ncheck,output_rows,96,96,true\nverified,true\n";
         assert_eq!(report.to_csv(), csv);
     }

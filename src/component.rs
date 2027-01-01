@@ -21,8 +21,12 @@ impl Component {
     /// named only if it is certain.
     fn usage_error(&self, arguments: &[String]) -> PErr {
         let name = |argument: &str| argument.split('=').next().unwrap_or_default().to_string();
-        let unknown = arguments.iter().map(|argument| name(argument));
-        let unknown = unknown.filter(|name| name.starts_with("--") && !self.options.contains(&name.as_str())).next();
+        let is_known = |argument: &String| self.options.contains(&name(argument).as_str());
+        // What follows an option of the component can be its value.
+        let unknown = (0..arguments.len())
+            .filter(|&i| arguments[i].starts_with("--") && !is_known(&arguments[i]))
+            .find(|&i| i == 0 || !is_known(&arguments[i - 1]) || arguments[i - 1].contains('='))
+            .map(|i| name(&arguments[i]));
         let message = match unknown {
             _ if arguments.is_empty() => "there are no arguments".to_string(),
             Some(option) => format!("{} has no option {option}", self.name),

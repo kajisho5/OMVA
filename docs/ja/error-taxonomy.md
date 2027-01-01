@@ -138,6 +138,7 @@
 |---|---|---|---|---|---|
 | file_not_found | 指定されたパスが存在せず、読み取りが「存在しない」で失敗した | 入力パスが存在しない | 不可 | probe / remux / cut / extract / join / convert / decode / share / loudness / silence / frame / black / analyze | probe 仕様 |
 | io_error | 読み取りの失敗で、他のコードに分類できないもの（カテゴリ名と同名の受け皿コード） | パスが通常ファイルを指していない（ディレクトリ、名前付きパイプ、デバイス）、権限が無い、その他の読み取り失敗 | 原因による | probe / remux / cut / extract / join / convert / decode / share / loudness / silence / frame / black / analyze | probe 仕様 |
+| input_changed | 部品が読んでいる間に、入力が変わった | 読み終えたときのサイズが、開いたときと違う。誰かがまだ書き込んでいる | 可（条件を変える）: ファイルが完成した後 | probe | 本書（0.12） |
 | output_exists | 出力先が既に存在し、上書きの許可（`--overwrite`）が無い | 出力先が既存である | 可（引数を直す） | remux / cut / extract / join / convert / decode / share / loudness / frame / analyze | 第2段仕様 |
 | output_is_input | 出力先が入力ファイルと同一である | 出力パスが入力と同一である | 可（引数を直す） | remux / cut / extract / join / convert / decode / share / loudness / frame / analyze | 第2段仕様 |
 | write_failed | 出力の書き込み中に発生した入出力の失敗 | 書き込み中の I/O 失敗（ディスク不足、権限、書き込み先の消失等）。読み手がいなくなった等の理由で、レポートを標準出力に書けない場合も含む | 原因による | 全部品（§5 決定 D3 で家族共通化） | 第2段仕様 |
@@ -220,7 +221,7 @@
 
 | code | 定義 | 発生条件の要旨 | リトライ | 使用部品 | 導入元 |
 |---|---|---|---|---|---|
-| mismatch | 出口検証（再測定・再導出との突合）が一致しなかった | 検証項目が1つでも外れたか、書いたファイルを読み返せなかった。decode: 入力が示す時刻が、そのサンプルレートと矛盾する場合も含む | 不可 | remux / cut / extract / join / convert / decode / share / loudness / silence / frame / black / analyze（節内でも使う） | 第2段仕様 |
+| mismatch | 出口検証（再測定・再導出との突合）が一致しなかった | 検証項目が1つでも外れたか、書いたファイルを読み返せなかった。decode: 入力が示す時刻が、そのサンプルレートと矛盾する場合も含む | 不可 | probe / remux / cut / extract / join / convert / decode / share / loudness / silence / frame / black / analyze（節内でも使う） | 第2段仕様 |
 | target_unreachable | 宣言した目標と制約が両立せず、到達できない | 目標 Integrated と True Peak 天井が両立しない等、実行前または出口の判定で到達不能と分かった。convert では、要求された `--qp` でエンコードすると、描き込んだ文字が読めなくなる場合も含む | 可（引数を直す） | loudness / convert | loudness 仕様 |
 | internal_error | 部品が前提にしている規則が成り立たないことを、部品自身が見つけて止まった | 部品の中の検査が失敗した。計算が数の範囲を超えたか、データの範囲の外を読もうとした。これは常に部品の欠陥である。message に、ソースコードの場所を書く | 不可 | 全部品 | 本書 |
 | probe_unavailable | 検証のための再測定・再導出（検証手段）が実行できなかった | 出口の再測定、または内部の再導出が実行できなかった。検証手段の内訳（外部 probe の実行か内蔵の再計算か）は問わない（§5 決定 D4） | 原因による | loudness / analyze | loudness 仕様 |
@@ -332,7 +333,7 @@
 
 ## 変更履歴
 
-- 0.12-draft（2027-01-01）: すべてのレポートとエラーの先頭に、部品、バージョン、出力形式のバージョンを書く（§2.5）。usage エラーを JSON で返す。新しいコード `usage` を登録した（§3.1、§4.7）。終了コードは 2 のままである
+- 0.12-draft（2027-01-01）: すべてのレポートとエラーの先頭に、部品、バージョン、出力形式のバージョンを書く（§2.5）。usage エラーを JSON で返す。新しいコード `usage` を登録した（§3.1、§4.7）。新しいコード `input_changed`（§4.1）は、probe が返す。probe は `mismatch` も返すようになった。終了コードは 2 のままである
 - 0.11-draft 訂正（2027-01-01）: MP4/MOV を読む部品では、MPEG トランスポートストリームが `unsupported_format` ではなくなった（ムービーモデル仕様 0.9）。上の各コードに、それに伴う条件を加えた。コード、カテゴリ、終了コードは変えていない
 - 0.11-draft 訂正（2027-01-01）: `unsupported_codec`、`unsupported_combination`、`unsupported_edit_list` に、ムービーを Matroska や WebM のファイルへ書けない条件を加えた（Matroska 仕様 0.2 §8.3）。コード、カテゴリ、終了コードは変わらない
 - 0.11-draft 訂正（2027-01-01）: MP4/MOV を読む部品では、Matroska と WebM のファイルが `unsupported_format` ではなくなった（ムービーモデル仕様 0.8）。`unsupported_combination`、`unsupported_codec`、`track_out_of_range` に、これらの形式と `remux --without` で生じる条件を加えた。コード、カテゴリ、終了コードは変わらない

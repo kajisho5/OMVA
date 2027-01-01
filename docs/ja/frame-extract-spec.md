@@ -221,7 +221,7 @@ frame [--format <形式>] [--time <秒>] [--track <n>] [--overwrite] <入力フ�
 
 ### 8.1 形式ごとの表現と数値表記
 
-- どの形式でも、エラー分類レジストリ §2.5 の先頭を最初に、`verified` と `checks` を最後に出す。検査は、`picture_decode_time`（§4 で選んだ画像と、バックエンドが返した画像のデコード時刻。単位はトラックの目盛り）、`output_size`（書いたバイト数と読み返したバイト数）、`output_rows`（高さと、展開して比べた行の数）の3つである。1つでも合わなければ、§9 により出力を拒否する
+- どの形式でも、エラー分類レジストリ §2.5 の先頭を最初に、`verified` と `checks` を最後に出す。検査は、`picture_composition_time`（§4 で選んだ画像と、バックエンドが返した画像の表示時刻（composition time）。単位はトラックの目盛り）、`output_size`（書いたバイト数と読み返したバイト数）、`output_rows`（高さと、展開して比べた行の数）の3つである。1つでも合わなければ、§9 により出力を拒否する
 - **JSON**: 構造は `{"omva": {...}, "frame": {...}, "verified": true, "checks": [...]}`。インデントは空白2つ、末尾に改行（LF）を付ける。文字列のエスケープ規則は probe 契約仕様 §8.3 の JSON と同じ
 - **XML**: 1行目に `<?xml version="1.0" encoding="UTF-8"?>` を出し、ルート要素は `omva`、その下に `<frame .../>` 要素を1つと、`<checks>` 要素を置く。フィールドは全て属性として表し、属性の順序は表の順序である。エスケープ規則は probe 契約仕様 §8.3 の XML と同じ
 - **CSV**: ヘッダ行は付けない。先頭の行と検査の行の間に1行を出し、列順は `frame, track_index, codec_name, backend_id, requested_time, actual_time, sample_index, width, height, output_size, end_time`（先頭の `frame` を含めて11列）。引用の規則は probe 契約仕様 §8.3 の CSV と同じ

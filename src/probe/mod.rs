@@ -211,7 +211,6 @@ pub fn probe(path: &str) -> R<Report> {
         expected: samples.clone().map(|samples| samples.sizes().count()).sum(),
         actual: samples.map(|samples| samples_inside(samples, movie.len)).sum(),
     });
-    // Somebody may still be writing the file.
     let now = input.length_now()?.map(|actual| Check { name: "file_size", expected: report.format.size, actual });
     checked(Report { checks: inside.into_iter().chain(now).collect(), ..report })
 }
@@ -225,6 +224,11 @@ fn samples_inside(samples: &Samples, length: u64) -> u64 {
 
 fn checked(report: Report) -> R<Report> {
     let wrong = |check: &&Check| check.expected != check.actual;
+    // Somebody may still be writing the file.
+    if let Some(size) = report.checks.iter().filter(wrong).find(|check| check.name == "file_size") {
+        let message = format!("the file had {} bytes when it was opened, and has {} now", size.expected, size.actual);
+        return Err(crate::io_err("input_changed", &message));
+    }
     let wrong: Vec<String> = report.checks.iter().filter(wrong).map(|c| format!("{} is {}, not {}", c.name, c.actual, c.expected)).collect();
     match wrong.is_empty() {
         true => Ok(report),
@@ -544,15 +548,15 @@ mod tests {
         // Of a WAV file or MPEG audio, only the size is checked.
         assert_eq!(probe_bytes(&mp3(20)).unwrap().checks.len(), 1);
         let report = probe(file.path()).unwrap();
-        let wrong = |change: fn(&mut Check)| {
+        let code = |change: fn(&mut [Check])| {
             let mut report = report.clone();
-            change(&mut report.checks[1]);
-            checked(report).map(|_| ()).map_err(|e| (e.category, e.code))
+            change(&mut report.checks);
+            checked(report).err().map(|e| format!("{}/{}", e.category, e.code)).unwrap_or_default()
         };
-        let mismatch = Err(("verification_failed".to_string(), "mismatch".to_string()));
-        assert_eq!(wrong(|_| ()), Ok(()));
-        assert_eq!(wrong(|check| check.actual += 1), mismatch);
-        assert_eq!(wrong(|check| check.actual -= 1), mismatch);
+        assert_eq!(code(|_| ()), "");
+        assert_eq!(code(|checks| checks[0].actual -= 1), "verification_failed/mismatch");
+        assert_eq!(code(|checks| checks[1].actual += 1), "io_error/input_changed");
+        assert_eq!(code(|checks| checks[1].actual -= 1), "io_error/input_changed");
         // The file becomes longer after it was opened.
         let input = Input::open(file.path()).unwrap();
         assert_eq!(input.length_now().unwrap(), Some(input.length()));

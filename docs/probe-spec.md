@@ -466,10 +466,10 @@ The output consists of two parts: `streams` (an array) and `format` (an object).
 
 ### 8.5 Verification
 
-Before the report is returned, it is checked. If a check fails, `verification_failed` / `mismatch` is returned instead (§9).
+Before the report is returned, it is checked. If a check fails, an error is returned instead (§9).
 
-- `samples_in_file` (movies): expected = the number of samples of all tracks that the file describes, actual = the number of those that lie within the file. A file of which the end is missing is refused earlier, with its own code (§5.2)
-- `file_size` (if the input is a file): expected = the size when it was opened, which the report states, actual = the size after everything was read. They differ if somebody is still writing the file
+- `samples_in_file` (movies): expected = the number of samples of all tracks that the file describes, actual = the number of those that lie within the file. A file of which the end is missing is refused earlier, with its own code (§5.2), so a difference is a defect of probe and returned as `verification_failed` / `mismatch`
+- `file_size` (if the input is a file): expected = the size when it was opened, which the report states, actual = the size after everything was read. They differ if somebody is still writing the file, and then the error is `io_error` / `input_changed`: the same call can succeed when the file is complete
 
 The checks compare the file with what it says about itself. Whether the values of the report are what a player makes of the file is a matter of the tests (§10).
 
@@ -483,12 +483,14 @@ On failure, JSON of the following form is returned to standard error on one line
 
 - What is included in the contract is **category, code, the exit code, and the fields of `details`** that the table below names. message is a human-readable explanation, and its wording is not part of the contract (an implementation may change it)
 - `details` is an object that follows `message`. It is there only in the cases for which the table names fields
-- The error categories and codes across the OMVA family are defined by the **OMVA Error Taxonomy Registry 0.5**. The codes that probe returns are limited to the following; the occurrence condition of each code is defined in the language of the input. This specification defines no other codes
+- The error categories and codes across the OMVA family are defined by the **OMVA Error Taxonomy Registry 0.12**. The codes that probe returns are limited to the following; the occurrence condition of each code is defined in the language of the input. This specification defines no other codes
 
 | category | code | Occurrence condition | `details` |
 |---|---|---|---|
 | io_error | file_not_found | The specified path does not exist | - |
 | io_error | io_error | Any other read failure: the path does not name a regular file (a directory, FIFO, device, socket), there is no permission, a byte of the file cannot be read, or memory cannot be allocated (§2.4) | - |
+| io_error | input_changed | The size of the file changed while it was read (§8.5) | - |
+| verification_failed | mismatch | Another check of the report failed (§8.5). That is a defect of probe | - |
 | unsupported_format | unsupported_format | The file has none of the formats that it reads (§3, steps 5 and 7), or it is an MP4/MOV file that the movie model does not read (§3 there): still images without a movie, a compressed `moov`, a gap between fragments that no duration can state, sound whose sample entries state packets of different sizes | `format` (a name of the table in §3), if step 5 has decided |
 | unsupported_format | external_media_data | The samples of a track of an MP4/MOV file lie in another file (movie model §3.2) | - |
 | corrupt_file | truncated | A box, a table or a sample of an MP4/MOV file ends behind the end of the file (movie model §3), or the `fmt ` or `data` chunk of a WAV file does (§7.1). Or the `fmt ` chunk has less than 16 bytes (§7.2) | `chunk` (`fmt` or `data`), `stated_bytes` and `present_bytes`, if a chunk ends behind the end of the file |
@@ -496,7 +498,7 @@ On failure, JSON of the following form is returned to standard error on one line
 | corrupt_file | missing_required_box | A box that the movie model requires is missing (§3 there). Or a WAV file has no `fmt ` chunk or no `data` chunk, or no `ds64` although it states the size of `data` there (§7.1) | - |
 | corrupt_file | no_audio_frames | The file starts with `ID3`, but neither MPEG audio nor one of the formats of §3 lies behind the tags. Or MPEG audio consists of nothing but a tag frame (§6.4) | - |
 
-- Note: the other components of the OMVA family use additional categories and codes (e.g., `invalid_argument`, `verification_failed`); these are defined in the Registry and are outside the contract of this specification.
+- Note: the other components of the OMVA family use additional categories and codes (e.g., `invalid_argument`); these are defined in the Registry and are outside the contract of this specification.
 
 ## 10. Conformance tests (verifiability)
 
