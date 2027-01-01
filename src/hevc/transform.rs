@@ -140,7 +140,7 @@ fn pass(input: &[i32], n: usize, sine: bool, shift: u32, clip: i64) -> Vec<i32> 
 }
 
 pub fn inverse(mut data: Vec<i32>, n: usize, matrix: usize, depth: u32, qp: u32,
-               list: Option<&Scaling>, skip: bool, extended: bool) -> Vec<i32> {
+               list: Option<&Scaling>, skip: bool, rotate: bool, extended: bool) -> Vec<i32> {
     let range = if extended { 15.max(depth + 6) } else { 15 };
     let limit = 1i64 << range;
     let shift = depth + n.ilog2() + 10 - range;
@@ -152,7 +152,11 @@ pub fn inverse(mut data: Vec<i32>, n: usize, matrix: usize, depth: u32, qp: u32,
         let d = ((*x as i64 * scale * m + (1 << (shift - 1))) >> shift).clamp(-limit, limit - 1);
         *x = if skip { (((d << (5 + n.ilog2())) + (1 << (last - 1))) >> last) as i32 } else { d as i32 };
     }
-    if skip { return data; }
+    if skip {
+        // Equation 8-298 rotates scaled coefficients, preserving each matrix weight.
+        if rotate { data.reverse(); }
+        return data;
+    }
     let sine = n == 4 && matrix == 0;
     let tmp = pass(&data, n, sine, 7, limit);
     pass(&tmp, n, sine, last, 1 << 31)
@@ -161,6 +165,17 @@ pub fn inverse(mut data: Vec<i32>, n: usize, matrix: usize, depth: u32, qp: u32,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn skip_rotation_follows_scaling() {
+        let mut list = Scaling { values: [[[16; 64]; 6]; 4], dc: [[16; 6]; 4] };
+        list.values[0][0][0] = 8;
+        let mut basis = vec![0; 16];
+        basis[0] = 128;
+        let result = inverse(basis,4,0,8,0,Some(&list),true,true,false);
+        assert_eq!(result[15], 40);
+        assert_eq!(result[..15], [0; 15]);
+    }
 
     #[test]
     fn every_frequency_against_the_standard_matrices() {

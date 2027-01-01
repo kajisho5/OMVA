@@ -30,6 +30,8 @@ pub const RDPCM: usize = 157;
 pub const RDPCM_DIR: usize = 159;
 pub const OFFSET_FLAG: usize = 161;
 pub const OFFSET_IDX: usize = 162;
+pub const SCALE: usize = 163;
+pub const SCALE_SIGN: usize = 171;
 pub const COUNT: usize = 173;
 pub const INIT: [[u8; COUNT]; 3] = [
     [

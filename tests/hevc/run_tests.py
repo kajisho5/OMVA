@@ -67,6 +67,8 @@ def main():
     subprocess.run(["cargo", "build", "--release", "--example", "hevc_decode"], cwd=ROOT, check=True)
     with tempfile.TemporaryDirectory() as tmp:
         crc_picture(Path(tmp))
+        for fmt in ("gray12le", "yuv422p12le", "yuv444p12le"):
+            compare(Path(tmp), "146x114", fmt, "wpp=0:bframes=3:tskip=1", 8, 1)
         for fmt, opt in [
             ("yuv420p", "slices=1"),
             ("yuv420p10le", "slices=2"),

@@ -13,6 +13,7 @@ struct Block {
     depth: usize,
     mode: u8,
     chroma: u8,
+    derived: bool,
     qp: i32,
     ready: [bool; 3],
     skip: bool,
@@ -255,7 +256,7 @@ impl Tree<'_> {
                 let (u, v) = (x+i%2*size, y+i/2*size);
                 let code = if self.c.bin(CHROMA)? { self.c.fixed(2)? as usize } else { 4 };
                 let mode = intra::chroma(code, self.data.block(u,v).mode, self.s.format);
-                self.data.update(u, v, size, size, |b| b.chroma = mode);
+                self.data.update(u, v, size, size, |b| { b.chroma = mode; b.derived = code == 4; });
             }
         }
         self.transform_tree(x, y, n, 0, 0, [false; 4], Cu { split, lossless, inter: false })
@@ -310,20 +311,31 @@ impl Tree<'_> {
         if depth > 0 { self.data.edges(x, y, n, n, true); }
         if luma { self.data.update(x, y, n, n, |b| b.nonzero = true); }
         if luma || chroma { self.quantizer(chroma, cu.lossless)?; }
-        self.transform_block(0, x, y, n, luma, cu.lossless)?;
+        let residual = self.transform_block(0, x, y, n, luma, cu.lossless, &[], 0)?;
         if s.format == 0 || (s.format != 3 && n == 4 && index != 3) { return Ok(()); }
         let (sx, sy) = s.subsampling(1);
         let size = (n / sx).max(4);
         let (u, v) = (x / (size*sx) * size, y / (size*sx) * (size*sx/sy));
+        let cross = self.p.cross && luma && (cu.inter || self.data.block(x,y).derived);
         for plane in 1..3 {
+            let scale = if cross { self.cross_scale(plane-1)? } else { 0 };
             for t in 0..sx/sy {
-                self.transform_block(plane, u, v + t*size, size, cbf[2*(plane-1)+t], cu.lossless)?;
+                self.transform_block(plane, u, v + t*size, size, cbf[2*(plane-1)+t], cu.lossless, &residual, scale)?;
             }
         }
         Ok(())
     }
 
-    fn transform_block(&mut self, plane: usize, x: usize, y: usize, n: usize, coded: bool, lossless: bool) -> R<()> {
+    fn cross_scale(&mut self, c: usize) -> R<i32> {
+        let mut log = 0;
+        while log < 4 && self.c.bin(SCALE + 4*c + log)? { log += 1; }
+        if log == 0 { return Ok(0); }
+        let scale = 1 << (log-1);
+        Ok(if self.c.bin(SCALE_SIGN + c)? { -scale } else { scale })
+    }
+
+    fn transform_block(&mut self, plane: usize, x: usize, y: usize, n: usize, coded: bool,
+                       lossless: bool, luma_residual: &[i32], scale: i32) -> R<Vec<i32>> {
         let (s, p) = (self.s, self.p);
         let (sx, sy) = s.subsampling(plane);
         let block = self.data.block(x*sx, y*sy);
@@ -332,7 +344,7 @@ impl Tree<'_> {
         let depth = s.depths[(!luma) as usize];
         let inter = block.motion != [None; 2];
         let mut values = if inter {
-            if !coded { return Ok(()); }
+            if !coded && scale == 0 { return Ok(Vec::new()); }
             let stride = self.data.width/sx;
             let mut samples = Vec::with_capacity(n*n);
             for row in y..y+n {
@@ -352,15 +364,17 @@ impl Tree<'_> {
                 } else { Some(self.data.planes[plane][v*(self.data.width/sx)+u]) }
             })
         };
-        if coded {
+        let residual = if coded {
             let skip = !lossless && n <= p.transform_skip && self.c.bin(TS + (!luma) as usize)?;
             let rdpcm = (skip || lossless) && if inter {
                 s.range.explicit && self.c.bin(RDPCM + (!luma) as usize)?
             } else { s.range.implicit && matches!(mode, 10 | 26) };
             let vertical = if rdpcm && inter { self.c.bin(RDPCM_DIR + (!luma) as usize)? } else { mode == 26 };
             let mut r = residual::coefficients(&mut self.c, s, p, n, plane, (!inter).then_some(mode), lossless, skip, rdpcm)?;
-            if (lossless || skip) && n == 4 && !inter && s.range.rotate { r.reverse(); }
-            if !lossless {
+            let rotate = n == 4 && !inter && s.range.rotate;
+            if lossless {
+                if rotate { r.reverse(); }
+            } else {
                 let offset = 6 * (depth as i32 - 8);
                 let mut qp = self.qp;
                 if !luma {
@@ -368,7 +382,7 @@ impl Tree<'_> {
                     qp = chroma_qp(qp, s.format);
                 }
                 r = transform::inverse(r, n, plane + 3 * inter as usize, depth, (qp + offset) as u32,
-                    p.scaling.as_ref().or(s.scaling.as_ref()), skip, s.range.extended);
+                    p.scaling.as_ref().or(s.scaling.as_ref()), skip, rotate, s.range.extended);
             }
             if rdpcm {
                 let step = if vertical { n } else { 1 };
@@ -378,13 +392,27 @@ impl Tree<'_> {
                     }
                 }
             }
-            for (pred, add) in values.iter_mut().zip(r) {
-                *pred = pred.checked_add(add).ok_or_else(|| invalid("sample reconstruction overflow"))?;
+            r
+        } else { Vec::new() };
+        for (pred, &add) in values.iter_mut().zip(&residual) {
+            *pred = pred.checked_add(add).ok_or_else(|| invalid("sample reconstruction overflow"))?;
+        }
+        if scale != 0 {
+            // Equation 8-324 uses the residual before adding and clipping the luma prediction.
+            require(luma_residual.len() == n*n, "missing luma residual for cross prediction")?;
+            for (pred, &y) in values.iter_mut().zip(luma_residual) {
+                let add = cross_prediction(y, scale, s.depths)?;
+                *pred = pred.checked_add(add).ok_or_else(|| invalid("chroma reconstruction overflow"))?;
             }
         }
         self.data.write(s, plane, x, y, n, n, &values);
-        Ok(())
+        Ok(residual)
     }
+}
+
+fn cross_prediction(y: i32, scale: i32, depths: [u32; 2]) -> R<i32> {
+    let v = ((y as i64) << depths[1]) >> depths[0];
+    i32::try_from((scale as i64 * v) >> 3).map_err(|_| invalid("cross-component prediction overflow"))
 }
 
 fn chroma_qp(qp: i32, format: u32) -> i32 {
@@ -398,13 +426,25 @@ fn chroma_qp(qp: i32, format: u32) -> i32 {
 
 pub(super) fn picture(s: &Sps, p: &Pps, pic: &Picture, index: u32, poc: i32,
                       ready: &BTreeMap<u32, Saved>, buffer: &order::Buffer) -> R<Saved> {
-    if s.separate || p.cross {
-        return Err(unsupported("unsupported_element", "HEVC separate planes or cross-component prediction"));
-    }
+    if s.separate { return Err(unsupported("unsupported_element", "HEVC separate colour planes")); }
+    require(!p.cross || s.format == 3, "cross-component prediction without 4:4:4")?;
     require(p.delta_depth.is_none_or(|d| (s.ctb as usize >> d) >= s.min_cb), "invalid quantization group depth")?;
     let mut data = PictureData::new(s);
     partitions::decode(s, p, pic, poc, ready, buffer, &mut data)?;
     data.filter(s, p);
     if let Some(hash) = &pic.hash { hash::check(index, hash, &data.planes, s)?; }
     Ok(data.save(s, poc, pic.nal.irap()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cross_component_precision() {
+        assert_eq!(cross_prediction(-9, -8, [10,8]).unwrap(), 3);
+        assert_eq!(cross_prediction(9, -4, [8,10]).unwrap(), -18);
+        assert_eq!(cross_prediction(-1, 1, [16,16]).unwrap(), -1);
+        assert_eq!(cross_prediction(65535, 8, [8,16]).unwrap(), 16776960);
+    }
 }

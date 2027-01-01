@@ -44,6 +44,13 @@ Branch `codex/hevc-decoder`. Source for the codec is Rec. ITU-T H.265 (01/2026).
 - Eighteen HEVC unit tests passed. The new checksum test covers 10/8 and 8/10 using known constant planes. Using the luma byte count for both planes failed this test.
 - In RExt, 34 archive MD5s match. The remaining 15 streams reach the unsupported separate-plane or cross-component prediction check.
 
+## Stage 7 complete
+
+- Cross-component prediction uses the signed residual before luma reconstruction and accounts for both bit depths. The range tools also include explicit and implicit RDPCM, extended precision, Rice adaptation, CABAC bypass alignment, transform skip rotation and context selection.
+- All 49 RExt streams match. For 47 the output MD5 matches the archive directly. Bitdepth A and B have 12/8 and 8/12 bits. All 16 pictures in each pass their SEI checks. Zero-extending only the 8-bit samples to 16 bits for comparison reproduces the two archive MD5s. The example retains one byte per 8-bit sample.
+- QMATRIX_A_RExt_Sony_1 first differed on picture 0 Y at (139,0). Equation 8-298 rotates after scaling. The regression test with a nonuniform 4x4 matrix fails with the old order. The corrected output matches the archive. Changing the shift in equation 8-324 also fails the signed precision test.
+- Twenty unit tests, clippy for the example and 39 generated cases passed, including monochrome, 4:2:2 and 4:4:4 at 12 bits. Separate colour planes are outside the A.3.5 profiles and are unsupported.
+
 ## Next
 
-Stage 7. Implement cross-component residual prediction, check all 49 RExt streams, then test hostile input. Timing and speed changes belong in a separate PR on top of this branch.
+Stage 8. Audit limits, truncated data, references, arithmetic and errors. Run the damaged-stream campaign and the full test commands. Stage 9 follows in a stacked PR.
