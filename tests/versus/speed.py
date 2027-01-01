@@ -34,7 +34,7 @@ JOBS = {
               ["ffmpeg -f concat -safe 0 -i {list} -map 0 " + COPY])],
     "decode": [("5 min of AAC", "sound.m4a", "{in} --output {out}.wav", ["ffmpeg -i {in} -c:a pcm_s16le {out}.wav"]),
                ("5 min of MP3", "sound.mp3", "{in} --output {out}.wav", ["ffmpeg -i {in} -c:a pcm_s16le {out}.wav"]),
-               ("5 min of FLAC", "sound.flac", "{in} --output {out}.wav", ["ffmpeg -i {in} -c:a pcm_s16le {out}.wav"])],
+               ("5 min of FLAC", "sound.flac", "{in} --output {out}.wav", ["ffmpeg -i {in} -c:a pcm_s24le {out}.wav"])],
     "loudness": [("measure 10 min of WAV", "sound.wav", "{in}", ["ffmpeg -i {in} -af ebur128=peak=true:framelog=quiet -f null -"]),
                  ("make 1 min of WAV louder", "short.wav", "{in} --output {out} --target -20 --true-peak -1",
                   [f"ffmpeg -i {{in}} -af {LOUDNORM} -f null -", f"ffmpeg -i {{in}} -af {LOUDNORM}:{KNOWN} -ar 48000 {{out}}"])],
