@@ -8,12 +8,12 @@ mod sequence;
 mod header;
 mod tiles;
 mod params;
-#[cfg(test)]
 mod symbol;
-#[cfg(test)]
 mod tables;
-#[cfg(test)]
 mod cdf;
+mod quant;
+mod transform;
+mod block;
 use sequence::Sequence;
 use header::{Header, References};
 use tiles::Picture;
@@ -222,11 +222,7 @@ impl Decoder {
     }
 
     pub fn decode(&mut self, unit: &[u8]) -> R<Vec<Frame>> {
-        self.stream.unit(unit, |_,s,p| {
-            p.validate(s)?;
-            let _ = self.grain;
-            Err(unsupported("unsupported_element","AV1 tile reconstruction"))
-        })
+        self.stream.unit(unit, |i,s,p| block::decode(i,s,p,self.grain))
     }
 }
 

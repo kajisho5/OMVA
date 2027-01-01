@@ -1,0 +1,56 @@
+"""Generate AV1 streams and compare every decoded sample with dav1d."""
+import hashlib
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[2]
+PROGRAM = ROOT / "target/release/examples" / ("av1_decode.exe" if os.name == "nt" else "av1_decode")
+FF = ["ffmpeg", "-nostdin", "-loglevel", "error", "-y"]
+
+
+def run(*args):
+    return subprocess.run(args, stdout=subprocess.PIPE, check=True, timeout=90).stdout
+
+
+def compare(directory, name, source, pix, options):
+    stream = directory / (name + ".ivf")
+    output = directory / (name + ".raw")
+    run(*FF, "-f", "lavfi", "-i", source, "-pix_fmt", pix, *options, "-f", "ivf", stream)
+    expected = run(*FF, "-c:v", "libdav1d", "-i", stream, "-pix_fmt", pix, "-f", "rawvideo", "-")
+    run(PROGRAM, stream, output)
+    actual = output.read_bytes()
+    if not expected or actual != expected:
+        first = next((i for i, (x, y) in enumerate(zip(expected, actual)) if x != y),
+                     min(len(expected), len(actual)))
+        raise AssertionError(f"{name} at byte {first}, lengths {len(actual)} and {len(expected)}")
+    if name == "odd":
+        label = f"{hashlib.md5(expected).hexdigest()}  odd.ivf-127x115-0001.i420"
+        assert run(PROGRAM, "--md5", stream).decode().strip() == label
+    print("ok", name)
+
+
+def intra(directory):
+    for name, pix, q, speed, size, args in [
+        ("odd", "yuv420p", 27, 6, "testsrc2=size=130x118,crop=127:115:0:0:exact=1", []),
+        ("matrix", "yuv420p10le", 27, 3, "testsrc2=size=256x192,format=yuv420p10le", ["enable-qm=1"]),
+        ("lossless", "yuv444p12le", 0, 6, "testsrc2=size=128x96,format=yuv444p12le", []),
+        ("palette", "yuv420p", 0, 4, "testsrc2=size=120x96", ["tune-content=screen"]),
+        ("copy", "yuv420p", 19, 1, "testsrc2=size=126x92", ["tune-content=screen"]),
+    ]:
+        if name in ("palette", "copy"):
+            size += ",format=yuv420p,loop=loop=200:size=1:start=0,tile=13x8,crop=768:384:0:0"
+        options = ["-frames:v", "1", "-c:v", "libaom-av1", "-cpu-used", str(speed),
+                   "-threads", "4", "-g", "120" if name == "copy" else "1",
+                   "-crf", str(q), "-b:v", "0", "-enable-cdef", "0", "-enable-restoration", "0",
+                   "-aom-params", ":".join(["loopfilter-control=0", *args])]
+        if name == "copy":
+            options += ["-enable-intrabc", "1"]
+        compare(directory, name, size, pix, options)
+
+
+if __name__ == "__main__":
+    subprocess.run(["cargo", "build", "--release", "--example", "av1_decode"], cwd=ROOT, check=True)
+    with tempfile.TemporaryDirectory() as tmp:
+        intra(Path(tmp))

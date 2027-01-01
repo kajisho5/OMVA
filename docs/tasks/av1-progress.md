@@ -17,6 +17,13 @@ Branch `codex/av1-decoder`, based on main at 5c0f79d. Source: AV1 Bitstream & De
 - Thirteen AV1 tests passed. A scratch copy with each of five changes failed as expected (interval boundary, adaptation threshold, repeated scan position, equal adjacent probabilities and ignored stop bit).
 - cargo clippy passed. The additional cargo clippy --lib --tests failed on disallowed methods in existing test code outside the task.
 
+## Stage 3 — intra reconstruction
+
+- Added partitions, segmentation, delta quantizers, intra predictors including recursive filters, palettes and chroma from luma, intra block copy with displacement checks, transform splitting, coefficients, quantization matrices, inverse transforms and lossless reconstruction. The IVF example writes raw samples or per-picture checksums. The two monochrome reference lists hash neutral chroma too, unlike the raw output.
+- Linux, ffmpeg 9.1. A scratch driver compared 204 single-picture libaom streams byte for byte with dav1d, with deblocking, CDEF and restoration off. All matched. The set includes six pixel formats, odd dimensions, CRF 0 and 27, 60 matrix cases and 24 screen cases. Three screen streams initially failed. Comparing blocks in decode order isolated sub-8 chroma palettes on the right and bottom edges. The map must include at least four columns and rows. The palette test covers the right edge.
+- The release example matched all checksums for av1-1-b8-16-intra_only-intrabc-extreme-dv.ivf, including the extreme displacement. Eight other first pictures matched (8-bit size-32x16 and quantizer-00 through -03, 10-bit quantizer-00 and both monochrome streams). The other pictures require later stages. Of 627 expected checksums, 10 produced, 10 matching. No claim for the other 617.
+- cargo test --lib av1:: passed 18 tests. cargo test --example av1_decode passed RFC 1321 checks. cargo clippy --lib reported eight dead-code warnings for tables and fields pending use in stages 4–6. python3 tests/av1/run_tests.py passed all five generated cases. Six scratch faults were detected in prediction, segmentation, transforms, palettes and copy displacements.
+
 ## Next
 
-Stage 3. Connect tile symbols to partition and block syntax, intra prediction, coefficients, inverse transforms and reconstruction. The header-only results above are not picture checksums.
+Stage 4. Preserve decoded reference pictures, probability states, segmentation maps and motion fields, and implement inter prediction. Filtering and grain remain unsupported.
