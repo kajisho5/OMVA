@@ -28,9 +28,11 @@ pub struct Pictures<'a> {
     line: Timeline<'a>,
     parts: Vec<Part>,
     /// The edit list for a track that has these pictures one after the other: lengths
-    /// in units of the timescale of the movie, and media times or -1. Empty if none is
-    /// needed.
+    /// in units of the timescale of the movie, and media times or -1.
     pub edits: Vec<(u64, i64)>,
+    /// Whether the track needs no edit list, because the movie plays it from its start to
+    /// its end.
+    pub is_whole: bool,
     /// Of the first picture. All have the same.
     pub stated: Stated,
     /// The numbers of the sample entries in use.
@@ -41,13 +43,14 @@ fn too_long() -> PErr {
     unsupported("unsupported_format", "a picture is shown for too long")
 }
 
-/// Form the edit list. If rounded times make a part longer, its last picture gets a
-/// longer duration, so that the edit does not go on into the pictures of the next one.
-fn edits(movie: &Movie, timescale: u32, line: &Timeline, parts: &mut [Part]) -> R<Vec<(u64, i64)>> {
+/// Form the edit list, and say whether the track can do without it. If rounded times make
+/// a part longer, its last picture gets a longer duration, so that the edit does not go on
+/// into the pictures of the next one.
+fn edits(movie: &Movie, timescale: u32, line: &Timeline, parts: &mut [Part]) -> R<(Vec<(u64, i64)>, bool)> {
     let clock = line.clock();
     if let [Part { start: 0, end, .. }] = parts[..] {
         if clock.is_whole(end, timescale) && line.moment().is_none() {
-            return Ok(Vec::new());
+            return Ok((vec![(clock.units_up(end, movie.timescale) as u64, 0)], true));
         }
     }
     let (mut edits, mut at, mut media) = (Vec::new(), 0, 0);
@@ -77,7 +80,7 @@ fn edits(movie: &Movie, timescale: u32, line: &Timeline, parts: &mut [Part]) -> 
         }
         media += length.max(own) as i64;
     }
-    Ok(edits)
+    Ok((edits, false))
 }
 
 impl<'a> Pictures<'a> {
@@ -130,8 +133,8 @@ impl<'a> Pictures<'a> {
         }
         let stated = stated.ok_or_else(picture::nothing_shown)?;
         let entries = entries.iter().map(|entry| entry.0 as usize).collect();
-        let edits = edits(movie, track.timescale, &line, &mut parts)?;
-        Ok(Pictures { movie, track, line, parts, edits, stated, entries })
+        let (edits, is_whole) = edits(movie, track.timescale, &line, &mut parts)?;
+        Ok(Pictures { movie, track, line, parts, edits, is_whole, stated, entries })
     }
 
     /// For how long each picture is shown, in units of the timescale of the track.

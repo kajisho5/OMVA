@@ -473,22 +473,19 @@ struct CabacPred<'d, 'e, 'a> {
     mb_addr: usize,
 }
 
-impl<'d, 'e, 'a> CabacPred<'d, 'e, 'a> {
-    /// ref_idx context term of the neighbouring partition covering the
-    /// 4x4 block (x, y) (9.3.3.1.1.6): 1 when it refers to a reference
-    /// index above 0 and is not predicted in direct mode.
-    fn ref_term(&self, list: usize, x: i32, y: i32, cur: &[[i8; 16]; 2]) -> usize {
-        if x >= 0 && y >= 0 {
-            return (cur[list][(y * 4 + x) as usize] > 0) as usize;
-        }
-        let m = match nb(self.dec, self.mb_addr, if x < 0 { -1 } else { 0 }, if y < 0 { -1 } else { 0 }) {
-            Some(m) => m,
-            None => return 0,
-        };
-        let q = if x < 0 { (y as usize / 2) * 2 + 1 } else { 2 + x as usize / 2 };
-        (m.ref_idx[list][q] > 0 && !m.direct[q] && !m.skip) as usize
+/// ref_idx context term of the neighbouring partition covering the
+/// 4x4 block (x, y) (9.3.3.1.1.6): 1 when it refers to a reference
+/// index above 0 and is not predicted in direct mode.
+fn ref_term(dec: &Decoder, mb_addr: usize, list: usize, x: i32, y: i32, cur: &[[i8; 16]; 2]) -> usize {
+    if x >= 0 && y >= 0 {
+        return (cur[list][(y * 4 + x) as usize] > 0) as usize;
     }
-
+    let m = match nb(dec, mb_addr, if x < 0 { -1 } else { 0 }, if y < 0 { -1 } else { 0 }) {
+        Some(m) => m,
+        None => return 0,
+    };
+    let q = if x < 0 { (y as usize / 2) * 2 + 1 } else { 2 + x as usize / 2 };
+    (m.ref_idx[list][q] > 0 && !m.direct[q] && !m.skip) as usize
 }
 
 /// Absolute mvd component of the neighbouring partition covering the 4x4 block
@@ -548,7 +545,8 @@ impl<'d, 'e, 'a> PredSyntax for CabacPred<'d, 'e, 'a> {
 
     fn ref_idx(&mut self, list: usize, x: usize, y: usize, cur: &[[i8; 16]; 2]) -> R<u32> {
         let (x, y) = (x as i32, y as i32);
-        let mut ctx = self.ref_term(list, x - 1, y, cur) + 2 * self.ref_term(list, x, y - 1, cur);
+        let term = |x, y| ref_term(self.dec, self.mb_addr, list, x, y, cur);
+        let mut ctx = term(x - 1, y) + 2 * term(x, y - 1);
         let mut v = 0u32;
         while self.eng.decode_bin(CTX_REF_IDX + ctx) == 1 {
             v += 1;

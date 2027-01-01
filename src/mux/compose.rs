@@ -15,8 +15,7 @@ pub struct NewTrack {
     /// The only sample entry.
     pub entry: Vec<u8>,
     pub timescale: u32,
-    /// They are shown in this order. Their positions count from the start of the new
-    /// data.
+    /// Their positions count from the start of the new data.
     pub samples: Samples,
     /// Lengths in units of the movie timescale, and media times or -1. Empty if
     /// the movie plays the media from its start to its end.
@@ -169,7 +168,7 @@ pub fn compose(movie: &Movie, data: Input, tracks: &[NewTrack], resize: Option<&
                 match (&new, &header) {
                     (None, None) => content.extend(&d[child.hdr_start..child.end]),
                     _ => {
-                        let changes = Changes { new, header, is_resized, origin };
+                        let changes = Changes { new, header, is_resized, origin, quicktime };
                         content.extend(changes.apply(&d, track, &mut left_out, number)?);
                     }
                 }
@@ -262,11 +261,13 @@ fn edts(new: &NewTrack) -> R<Vec<u8>> {
 }
 
 /// `stbl` for the samples of a new track, whose data begins at `origin`.
-fn stbl(new: &NewTrack, origin: u64) -> R<Vec<u8>> {
+fn stbl(new: &NewTrack, origin: u64, quicktime: bool) -> R<Vec<u8>> {
     let samples = &new.samples;
     let words = |values: &[u32]| values.iter().flat_map(|value| value.to_be_bytes()).collect::<Vec<u8>>();
     let durations = samples.durations().runs();
     let rows: Vec<u32> = durations.iter().flat_map(|&(count, duration)| [count, duration]).collect();
+    let shifts = samples.shifts().runs();
+    let offsets: Vec<u32> = shifts.iter().flat_map(|&(count, shift)| [count, shift as u32]).collect();
     let syncs: Vec<u32> = (1..).zip(samples.iter()).filter(|(_, sample)| sample.sync).map(|(number, _)| number).collect();
     let chunks = samples.chunks();
     let ends = chunks.iter().skip(1).map(|chunk| chunk.first).chain([samples.count()]);
@@ -277,6 +278,15 @@ fn stbl(new: &NewTrack, origin: u64) -> R<Vec<u8>> {
     let content = [
         full(b"stsd", &[&words(&[1]), &new.entry[..]].concat())?,
         full(b"stts", &[words(&[durations.len() as u32]), words(&rows)].concat())?,
+        match shifts.iter().all(|run| run.1 == 0) {
+            true => Vec::new(),
+            // In version 1 the offsets have a sign. QuickTime knows version 0 only, where they
+            // always have one.
+            false => {
+                let version = u8::from(!quicktime && shifts.iter().any(|run| run.1 < 0));
+                boxed(b"ctts", &[&[version, 0, 0, 0], &words(&[shifts.len() as u32])[..], &words(&offsets)].concat())?
+            }
+        },
         match syncs.len() == samples.count() {
             // Without this box, decoding can begin with every sample.
             true => Vec::new(),
@@ -300,6 +310,8 @@ struct Changes<'a> {
     is_resized: bool,
     /// Where the data of new samples begins.
     origin: u64,
+    /// Whether the movie is a QuickTime file.
+    quicktime: bool,
 }
 
 impl Changes<'_> {
@@ -329,7 +341,7 @@ impl Changes<'_> {
         let copy = |b: &BoxFull| d[b.hdr_start..b.end].to_vec();
         let mut minf = Vec::new();
         for b in &track.minf {
-            minf.extend(if &b.typ == b"stbl" { stbl(new, self.origin)? } else { copy(b) });
+            minf.extend(if &b.typ == b"stbl" { stbl(new, self.origin, self.quicktime)? } else { copy(b) });
         }
         let mut mdia = Vec::new();
         for b in &track.mdia {
@@ -424,7 +436,7 @@ fn subtitle_track(
     }
     // The samples lie in the same file.
     let dref = full(b"dref", &[&1u32.to_be_bytes()[..], &boxed(b"url ", &[0, 0, 0, 1])?].concat())?;
-    minf.extend([boxed(b"dinf", &dref)?, stbl(new, origin)?].concat());
+    minf.extend([boxed(b"dinf", &dref)?, stbl(new, origin, quicktime)?].concat());
     let kind = if quicktime { b"mhlr" } else { &[0; 4] };
     let mdia = [boxed(b"mdhd", &mdhd.write())?, handler(kind, b"sbtl")?, boxed(b"minf", &minf)?].concat();
     boxed(b"trak", &[boxed(b"tkhd", &tkhd.write())?, edts(new)?, boxed(b"mdia", &mdia)?].concat())
