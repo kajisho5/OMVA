@@ -105,6 +105,12 @@
 - Second pre-optimization campaign with 104 small official seeds as well as generated streams (up to 24,000 input bytes per seed before edits): 623 inputs produced pictures, 19,377 were rejected. Maximum 8.292 s, child peak RSS 11,988 KiB. Fresh optimized run on generated seeds: 140 produced pictures, 19,860 rejected, maximum 0.648 s, child peak RSS 9,728 KiB. No panic or timeout in either 20,000-input run. Both treat empty output as an error, as the example does.
 - Interim tally: 350/362 distinct streams matched, 11,549 displayed pictures. Of these 362 attempts the optimized driver repeated 216 so far, with identical output lengths, raw digests and exit status, including the same errors. No result claimed yet for the rest.
 
+## Complete first comparison
+
+Compared all 444 distinct bitstreams from 1,112 archives, including the targeted CCLM and GDR reruns. 423 match completely, with 31,623 displayed base-layer pictures. 409 were direct checks, eight used RGB order, two interleaved fields, two matched the later digest for the same bytes and two used the base-layer .opl records. The pull request contains a row for every distinct stream.
+
+Seven syntax rejections and 14 second-edition 16-bit luma hash mismatches remain. These failures are included in the table. At this point 402 of the 444 optimized results are available. They repeat the previous byte counts, digests, status and errors.
+
 ## Next
 
-Continue both comparison runs to 444. Recheck mismatches after all corrections and publish final counts.
+Finish the optimized comparison and diagnose the remaining older 16-bit digests.
