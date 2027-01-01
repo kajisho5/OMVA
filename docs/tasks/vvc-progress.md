@@ -46,6 +46,12 @@
 - Standalone Rust harness passed 47 VVC unit tests. Compared 30 six-picture 128×128 sequences to ffmpeg 9.1, using frozen and moving patterns, three presets and five tool configurations. All 24 with affine disabled and four of six with it enabled matched all planes byte for byte. The fast and medium moving patterns stop at affine merge. Loop filters were disabled in these tests.
 - Added three generated cases to the test script. The updated script still needs a release run.
 
+## Stage 3, part 3
+
+- Implemented affine merge and explicit predictors, four- and six-parameter models, fallback and per-sample optical flow (§§8.5.5–6). A 256×192 test reached an invalid block-copy reference in its second coded picture. The decoder had read an IBC bin for a skipped intra-only block where §7.4.12 infers the flag. Fixed it and added the implicit-ibc regression.
+- Standalone Rust harness passed 48 VVC tests and all 42 generated sequences (384 pictures). This includes the previous 30, six 17-picture 256×192 sequences and six more disabling one tool at a time. Exact comparisons with ffmpeg 9.1 and embedded MD5, loop filters off.
+- python3 tests/vvc/run_tests.py passed all 11 comparisons. cargo clippy --lib still reports five unused fields. Official inter reconstruction with filtering enabled, reference resampling and gradual refresh remain unverified.
+
 ## Next
 
-Implement affine motion. Check longer sequences before loop filtering.
+Implement the in-loop filters and compare all planes with decoded hashes.

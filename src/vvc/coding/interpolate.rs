@@ -184,3 +184,4 @@ fn interpolation_preserves_constant_samples() {
 }
 
 mod geometry;
+mod affine_prediction;

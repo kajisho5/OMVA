@@ -56,6 +56,8 @@ def main():
         compare(tmp, "refinement", "128x128", "medium", 32, 1, 6, ":Affine=0:SbTMVP=0:CIIP=0:Geo=0")
         compare(tmp, "combined", "128x128", "fast", 32, 1, 6, ":Affine=0:SbTMVP=0")
         compare(tmp, "temporal", "128x128", "medium", 32, 1, 6, ":Affine=0:CIIP=0:Geo=0")
+        compare(tmp, "affine", "128x128", "medium", 32, 1, 6)
+        compare(tmp, "implicit-ibc", "256x192", "medium", 32, 1, 17)
 
 
 if __name__ == "__main__":

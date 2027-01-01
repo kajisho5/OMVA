@@ -7,6 +7,7 @@ use motion::Vector;
 
 enum Selection {
     Regular(Motion,bool),
+    Affine(Affine),
     Temporal(Vec<Motion>),
     Combined(Motion),
     Geometric(usize,[usize;2]),
@@ -34,19 +35,21 @@ impl Coding<'_,'_> {
             .is_some_and(|row| row.iter().any(|w| w.coded)))
     }
 
-    fn explicit_mv(&mut self, r: Rect) -> R<(Motion,bool)> {
+    fn explicit_mv(&mut self, r: Rect) -> R<Selection> {
         let mut m = Motion::default();
         let tools = &self.s.tools;
         let lists = if self.sh.kind == 1 { [true,false] }
             else if r.w+r.h > 12 && self.c.bin(83,7-((1+r.w.ilog2()+r.h.ilog2())>>1) as usize)? { [true,true] }
             else { let l1 = self.c.bin(83,5)?; [!l1,l1] };
-        if tools.affine && r.w.min(r.h) >= 16 && self.c.bin(84,self.sub_context(r))? { return Err(missing("VVC affine motion")); }
+        let affine = tools.affine && r.w.min(r.h) >= 16 && self.c.bin(84,self.sub_context(r))?;
+        let six = affine && tools.six && self.c.bin(85,0)?;
         let mut sym = None;
-        if lists == [true,true] && tools.smvd && !self.h.zero {
+        if !affine && lists == [true,true] && tools.smvd && !self.h.zero {
             sym = self.symmetric();
             if sym.is_some() && !self.c.bin(86,0)? { sym = None; }
         }
         let mut diff = [[0;2];2];
+        let mut extra = [[[0;2];2];2];
         let mut index = [0;2];
         for i in 0..2 {
             if !lists[i] { continue; }
@@ -61,14 +64,36 @@ impl Coding<'_,'_> {
             if i == 1 && sym.is_some() {
                 check(!diff[0].contains(&-131072),"invalid VVC symmetric difference")?;
                 diff[1] = diff[0].map(|v| -v);
-            } else if i == 0 || !lists[0] || !self.h.zero { diff[i] = self.difference()?; }
+            } else if i == 0 || !lists[0] || !self.h.zero {
+                diff[i] = self.difference()?;
+                if affine {
+                    extra[i][0] = self.difference()?;
+                    if six { extra[i][1] = self.difference()?; }
+                }
+            }
             index[i] = self.c.bin(88,0)? as usize;
         }
-        let shift = if tools.amvr && diff != [[0;2];2] && self.c.bin(89,0)? {
+        let shift = if affine {
+            if tools.affine_amvr && (diff != [[0;2];2] || extra != [[[0;2];2];2]) && self.c.bin(89,1)? {
+                if self.c.bin(90,2)? { 4 } else { 0 }
+            } else { 2 }
+        } else if tools.amvr && diff != [[0;2];2] && self.c.bin(89,0)? {
             if !self.c.bin(90,0)? { 3 } else if self.c.bin(90,1)? { 6 } else { 4 }
         } else { 2 };
         if tools.bcw && lists == [true,true] && !self.weighted(m.refs) && r.w*r.h >= 256 && self.c.bin(91,0)? {
             m.bcw = 1+self.c.unary(if self.low_delay() { 3 } else { 1 })? as usize;
+        }
+        if affine {
+            let mut a = Affine { r,m,six,..Affine::default() };
+            for i in 0..2 {
+                if !lists[i] { continue; }
+                let pred = self.affine_predictor(r,i,m.refs[i] as usize-1,six,shift,index[i])?;
+                for (j,v) in pred.into_iter().enumerate().take(2+six as usize) {
+                    let d = add(v,diff[i],shift);
+                    a.cp[i][j] = if j == 0 { d } else { add(d,extra[i][j-1],shift) };
+                }
+            }
+            return Ok(Selection::Affine(a));
         }
         m.half = shift == 3;
         for i in 0..2 {
@@ -77,7 +102,7 @@ impl Coding<'_,'_> {
                 m.mv[i] = add(v,diff[i],shift);
             }
         }
-        Ok((m,sym.is_some()))
+        Ok(Selection::Regular(m,sym.is_some()))
     }
 
     fn differences(&self, m: Motion) -> R<[i32;2]> {
@@ -97,10 +122,10 @@ impl Coding<'_,'_> {
         let t = &self.s.tools;
         if t.subblock > 0 && r.w.min(r.h) >= 8 && self.c.bin(107,self.sub_context(r))? {
             let index = if t.subblock > 1 && self.c.bin(108,0)? { 1+self.c.unary(t.subblock-2)? } else { 0 };
-            if index == 0 {
-                if let Some(blocks) = self.temporal_blocks(r)? { return Ok(Selection::Temporal(blocks)); }
-            }
-            return Err(missing("VVC affine merge"));
+            let temporal = self.temporal_blocks(r)?;
+            let offset = temporal.is_some() as usize;
+            if let (0,Some(blocks)) = (index,temporal) { return Ok(Selection::Temporal(blocks)); }
+            return Ok(Selection::Affine(self.affine_merge(r,index as usize-offset)?));
         }
         let geo = t.gpm > 0 && self.sh.kind == 0 && r.w.min(r.h) >= 8 && r.w.max(r.h) < 8*r.w.min(r.h);
         let combined = t.ciip && !skip && r.w*r.h >= 64;
@@ -174,14 +199,18 @@ impl Coding<'_,'_> {
 
     pub(super) fn inter_unit(&mut self, r: Rect, n: Node, skip: bool) -> R<()> {
         let merge = skip || self.c.bin(82,0)?;
-        let choice = if merge { self.merged(r,skip)? } else {
-            let (m,sym) = self.explicit_mv(r)?;
-            Selection::Regular(m,sym)
-        };
+        let choice = if merge { self.merged(r,skip)? } else { self.explicit_mv(r)? };
         let chroma = n.tree == Tree::Both && self.s.format != 0;
-        let subblock = matches!(choice,Selection::Temporal(_));
+        let subblock = matches!(choice,Selection::Temporal(_) | Selection::Affine(_));
         let combined = matches!(choice,Selection::Combined(_));
+        let mut affine = 0;
         let inter = match choice {
+            Selection::Affine(a) => {
+                let out = self.predict_affine(a,chroma)?;
+                self.canvas.affine.push(a);
+                affine = self.canvas.affine.len() as u32;
+                out
+            }
             Selection::Temporal(blocks) => {
                 let mut data = vec![vec![0;r.w*r.h]];
                 if chroma { data.resize(3,vec![0;r.w*r.h/self.sub.0/self.sub.1]); }
@@ -232,7 +261,7 @@ impl Coding<'_,'_> {
             let act = self.s.tools.act && n.tree == Tree::Both && self.c.bin(68,0)?;
             self.transforms(r,n,&Prediction { inter,act,sbt,..Prediction::default() })?
         } else { self.qp(r,n.tree) };
-        let cell = Cell { w:r.w as u8,h:r.h as u8,qt:n.qt,qp:qp as i8,skip,subblock,..Cell::default() };
+        let cell = Cell { w:r.w as u8,h:r.h as u8,qt:n.qt,qp:qp as i8,skip,subblock,affine,..Cell::default() };
         self.canvas.grid[0].mark(r,cell);
         if chroma { self.canvas.grid[1].mark(r,cell); }
         self.ibc.save(r,self.p.w as usize,&self.canvas.planes,true,chroma);

@@ -119,10 +119,10 @@ impl Coding<'_,'_> {
             let skip = luma && (normal || allow_ibc) && self.c.bin(64,nb.iter().flatten().filter(|c| c.skip).count())?;
             let intra = !skip && (self.sh.kind == 2 || !normal || mode == Mode::Any
                 && self.c.bin(66,nb.iter().flatten().any(|c| c.intra) as usize)?);
-            let signalled = self.sh.kind == 2 && !skip || self.sh.kind != 2 && (!intra || !normal);
+            let signalled = self.sh.kind == 2 && !skip || self.sh.kind != 2 && (if normal { !intra } else { !skip });
             if allow_ibc && mode != Mode::Inter && (if signalled {
                 self.c.bin(65,nb.iter().flatten().filter(|c| c.ibc).count())?
-            } else { skip && self.sh.kind == 2 }) {
+            } else { skip && (self.sh.kind == 2 || !normal) }) {
                 return self.copy_unit(r,n,skip);
             }
             if !intra { return self.inter_unit(r,n,skip); }

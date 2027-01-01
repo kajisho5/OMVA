@@ -94,7 +94,7 @@ impl Coding<'_,'_> {
         self.sh.refs.iter().flatten().flatten().all(|&p| p <= self.poc)
     }
 
-    fn motion_at(&self, x: usize, y: usize) -> Option<Motion> {
+    pub(super) fn motion_at(&self, x: usize, y: usize) -> Option<Motion> {
         self.neighbour(0,x,y)?;
         let m = self.canvas.vectors[y/4*self.canvas.grid[0].stride+x/4];
         (m.refs != [0;2]).then_some(m)
@@ -126,7 +126,7 @@ impl Coding<'_,'_> {
         })
     }
 
-    fn temporal(&self, r: Rect, list: usize, id: usize) -> R<Option<Vector>> {
+    pub(super) fn temporal(&self, r: Rect, list: usize, id: usize, corner: bool) -> R<Option<Vector>> {
         if !self.h.tmvp || r.w*r.h <= 32 { return Ok(None); }
         let (l,index) = self.sh.coloc;
         let col = self.reference(l,index)?;
@@ -138,7 +138,7 @@ impl Coding<'_,'_> {
         let long = matches!(self.sh.lists[list][id],Reference::Long(..));
         let area = self.s.sub.areas[self.sh.sub];
         let points = [(r.x+r.w,r.y+r.h),(r.x+r.w/2,r.y+r.h/2)];
-        for (x,y) in points {
+        for (x,y) in points.into_iter().take(if corner { 1 } else { 2 }) {
             if y/self.ctu != r.y/self.ctu || x >= self.p.w as usize || y >= self.p.h as usize { continue; }
             if area.separate && !area.contains((x/self.ctu) as u32,(y/self.ctu) as u32) { continue; }
             let Some(c) = field.data.get(y/8*field.stride+x/8) else { continue };
@@ -169,7 +169,7 @@ impl Coding<'_,'_> {
             }
         }
         if list_mv.len() < 2 {
-            if let Some(v) = self.temporal(r,list,id)? { list_mv.push(rounded(v)); }
+            if let Some(v) = self.temporal(r,list,id,false)? { list_mv.push(rounded(v)); }
         }
         for m in self.history.iter().take(4) {
             for i in [list,1-list] {
@@ -192,7 +192,7 @@ impl Coding<'_,'_> {
         if list.len() < max {
             let mut col = Motion::default();
             for i in 0..if self.sh.kind == 0 { 2 } else { 1 } {
-                if let Some(v) = self.temporal(r,i,0)? { col.refs[i] = 1; col.mv[i] = v; }
+                if let Some(v) = self.temporal(r,i,0,false)? { col.refs[i] = 1; col.mv[i] = v; }
             }
             if col.refs != [0;2] { list.push(col); }
         }

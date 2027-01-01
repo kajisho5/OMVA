@@ -15,6 +15,8 @@ mod ibc;
 mod mapping;
 mod palette;
 mod motion;
+mod affine;
+use affine::Affine;
 mod inter;
 mod interpolate;
 mod taps;
@@ -32,7 +34,7 @@ impl Rect {
 
 #[derive(Clone,Copy,Default)]
 struct Cell {
-    w: u8, h: u8, qt: u8, subblock: bool, mip: bool, isp: bool, skip: bool,
+    w: u8, h: u8, qt: u8, affine: u32, subblock: bool, mip: bool, isp: bool, skip: bool,
     intra: bool, ibc: bool, bv: [i16;2], mode: u8, qp: i8,
 }
 
@@ -66,6 +68,7 @@ struct Ctb {
 }
 
 struct Surface {
+    affine: Vec<Affine>,
     vectors: Vec<Motion>,
     refined: Vec<Option<[[i32;2];2]>>,
     grid: [Grid;2], units: Vec<Ctb>, planes: Vec<Vec<u16>>,
@@ -126,7 +129,7 @@ pub(super) fn decode(a: &Access, s: &Sequence, p: &Picture, aps: &Adaptation, po
         Some(aps.maps[i].as_ref().ok_or_else(|| bad("VVC missing LMCS APS"))?.derive(s.depth)?)
     } else { None };
     let l = &p.layout;
-    let mut canvas = Surface { refined:vec![None;w/8*(height/8)],vectors:vec![Motion::default();w/4*(height/4)],grid:[Grid::new(w,height),Grid::new(w,height)],
+    let mut canvas = Surface { affine:Vec::new(),refined:vec![None;w/8*(height/8)],vectors:vec![Motion::default();w/4*(height/4)],grid:[Grid::new(w,height),Grid::new(w,height)],
         units:vec![Ctb::default();(l.stride*l.height) as usize],planes };
     for (i,(sh,n)) in a.slices.iter().zip(&a.nals).enumerate() {
         let init = Models::new(sh.kind,sh.swap,sh.qp);

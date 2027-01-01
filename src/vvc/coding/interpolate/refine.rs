@@ -29,7 +29,7 @@ impl Source<'_> {
         out
     }
 
-    fn border(&self, data: &[i32], w: usize, h: usize) -> Vec<i32> {
+    pub(super) fn border(&self, data: &[i32], w: usize, h: usize) -> Vec<i32> {
         let mut out = vec![0;(w+2)*(h+2)];
         let shift = 6-(self.depth-8).min(4);
         let [hor,ver] = self.axes;
