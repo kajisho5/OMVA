@@ -20,21 +20,26 @@ fn run() -> Result<(),String> {
     let mut out = BufWriter::new(File::create_new(&args[5]).map_err(io)?);
     let mut encoder = Encoder::new(f).map_err(|e| e.message)?;
     let mut raw = vec![0;bytes];
-    let mut samples = vec![0;bytes/step];
-    for index in 0..length/bytes as u64 {
-        input.read_exact(&mut raw).map_err(io)?;
-        for (v,b) in samples.iter_mut().zip(raw.chunks_exact(step)) {
-            *v = if step == 1 { b[0] as u16 } else { u16::from_le_bytes([b[0],b[1]]) };
+    let count = length/bytes as u64;
+    let group = 4.min(1+(48*1024*1024)/(bytes/step));
+    let mut index = 0;
+    while index < count {
+        let n = (count-index).min(group as u64) as usize;
+        let mut samples = Vec::with_capacity(n);
+        for _ in 0..n {
+            input.read_exact(&mut raw).map_err(io)?;
+            let data: Vec<u16> = if step == 1 { raw.iter().map(|&v| v as u16).collect() }
+                else { raw.as_chunks::<2>().0.iter().copied().map(u16::from_le_bytes).collect() };
+            samples.push(data);
         }
-        let mut rest = samples.as_slice();
-        let mut planes = Vec::new();
-        for &size in &sizes {
-            let (plane,tail) = rest.split_at(size);
-            planes.push(plane);
-            rest = tail;
-        }
-        let au = encoder.encode(&planes).map_err(|e| format!("picture {index}: {}",e.message))?;
-        out.write_all(&au).map_err(io)?;
+        let planes: Vec<Vec<_>> = samples.iter().map(|frame| {
+            let mut rest = frame.as_slice();
+            sizes.iter().map(|&size| rest.split_off(..size).unwrap()).collect()
+        }).collect();
+        let frames: Vec<_> = planes.iter().map(Vec::as_slice).collect();
+        let aus = encoder.encode_batch(&frames).map_err(|e| format!("batch at picture {index}: {}",e.message))?;
+        for au in aus { out.write_all(&au).map_err(io)?; }
+        index += n as u64;
     }
     out.flush().map_err(io)
 }

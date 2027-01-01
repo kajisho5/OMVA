@@ -18,6 +18,13 @@
 - During development, coding nonzero inter residuals with transform bypass reconstructed the input in OMVA but differed in ffmpeg 9.1, first Cb (40,33) of output picture 1 in 130×98 4:2:0. Explicit horizontal residual DPCM also differed. Neither experimental path is in this branch. No motion search, B pictures or lossy quantization.
 - 15 standalone tests passed. Checked a rejected picture leaves the reference untouched, the last Cr sample participates in skip, and frame 256 resets POC and emits the same IDR. All 19 generated cases including a 257-picture sequence (311 frames in total) matched in both decoders with the standalone CLI. The 320×240 sequence dropped from 71,429 to 66,225 bytes at identical samples.
 
+## Stages 4 and 5 — hostile inputs and speed
+
+- 20,000 deterministic mutations of small plane sets and format parameters with overflow checks enabled. Byte changes, deletions, insertions, swaps, missing planes, excessive dimensions, depths and chroma formats. 3,070 encodes and 16,930 errors, no panics or timeouts, maximum 0.033 s for two frames and child peak RSS 8,448 KiB.
+- Checked 23 temporary faults in scratch builds, including one in the batch API. All were detected. The standalone suite passed 16 tests and the generated driver still matched both decoders on 311 pictures. cargo clippy and cargo clippy --example hevc_encode were clean.
+- A trial computing differences in rows saved only 2.2% in a pinned comparison and was removed. Kept scoped parallel encoding of up to four independently prepared pictures, reading the preceding lossless raw frame. The batch is validated before workers start. The CLI reduces the batch size for large inputs. Parallel and sequential output were compared byte for byte.
+- Initial five-run medians in seconds for 4-frame 4:2:0 testsrc2, in order 1080p8, 1080p10, 2160p8, 2160p10. Serial 0.2254 / 0.2655 / 0.7751 / 0.9870. Parallel 0.1284 / 0.1424 / 0.5428 / 0.4959. Sum 2.2530 to 1.3095 s, down 41.9%. Other tests shared the machine.
+
 ## Next
 
-Measure and improve the encoder, test mutations, and complete repository checks.
+Finish the repository checks and interleaved comparison with x265.

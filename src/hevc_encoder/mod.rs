@@ -74,11 +74,11 @@ impl Format {
 
     /// Return one independently decodable access unit with its parameter sets.
     pub fn encode(self, planes: &[&[u16]]) -> R<Vec<u8>> {
-        self.picture(planes,&[],0)
+        self.validate(planes)?;
+        Ok(self.picture(planes,&[],0))
     }
 
-    fn picture(self, planes: &[&[u16]], reference: &[Vec<u16>], poc: u8) -> R<Vec<u8>> {
-        self.validate(planes)?;
+    fn picture(self, planes: &[&[u16]], reference: &[&[u16]], poc: u8) -> Vec<u8> {
         let mut out = Vec::new();
         let mut c = Cabac::new(headers::start(&mut out,self,poc));
         let mut ctx = residual::Contexts::new(poc != 0);
@@ -100,7 +100,7 @@ impl Format {
         let (sx,sy) = self.sub(1);
         let samples = w*h+if planes.len() > 1 { 2*w*h/(sx*sy) } else { 0 };
         stuff(&mut out,start,c.bins,samples as u64*self.depth as u64);
-        Ok(out)
+        out
     }
 }
 
@@ -117,9 +117,43 @@ impl Encoder {
     }
 
     pub fn encode(&mut self, planes: &[&[u16]]) -> R<Vec<u8>> {
-        let out = self.format.picture(planes,&self.previous,self.poc)?;
+        let mut result = self.encode_batch(&[planes])?;
+        Ok(result.remove(0))
+    }
+
+    /// Encode in display order. A lossless reference is identical to the
+    /// preceding input, so the pictures may be coded concurrently. Validate
+    /// the whole batch before a worker can read another picture's samples.
+    pub fn encode_batch(&mut self, frames: &[&[&[u16]]]) -> R<Vec<Vec<u8>>> {
+        for &frame in frames { self.format.validate(frame)?; }
+        let Some(&planes) = frames.last() else { return Ok(Vec::new()); };
+        let previous: Vec<_> = self.previous.iter().map(Vec::as_slice).collect();
+        let encode = |i:usize| {
+            let poc = if self.format.depth > 12 { 0 } else { self.poc.wrapping_add(i as u8) };
+            let reference = if poc == 0 { &[][..] } else if i == 0 { &previous[..] } else { frames[i-1] };
+            self.format.picture(frames[i],reference,poc)
+        };
+        let workers = if frames.len() == 1 || self.format.width*self.format.height < 65536 { 1 }
+            else { std::thread::available_parallelism().map_or(1,|v| v.get().min(4)) };
+        let mut out = Vec::with_capacity(frames.len());
+        for start in (0..frames.len()).step_by(workers) {
+            let end = (start+workers).min(frames.len());
+            if start+1 == end { out.push(encode(start)); continue; }
+            std::thread::scope(|scope| {
+                let tasks: Vec<_> = (start+1..end).map(|i| {
+                    std::thread::Builder::new().spawn_scoped(scope,move || encode(i))
+                }).collect();
+                out.push(encode(start));
+                for (i,task) in (start+1..end).zip(tasks) {
+                    out.push(match task {
+                        Ok(handle) => handle.join().unwrap_or_else(|e| std::panic::resume_unwind(e)),
+                        Err(_) => encode(i),
+                    });
+                }
+            });
+        }
         if self.format.depth <= 12 {
-            self.poc = self.poc.wrapping_add(1);
+            self.poc = self.poc.wrapping_add(frames.len() as u8);
             if self.poc == 0 { self.previous.clear(); }
             else if self.previous.is_empty() { self.previous = planes.iter().map(|p| p.to_vec()).collect(); }
             else {
@@ -210,6 +244,25 @@ fn compare_every_plane_before_skip() {
     let mut other = p.clone();
     other[2][288] = 3;
     let planes = [&p[0][..],&p[1][..],&p[2][..]];
+    let other = [&other[0][..],&other[1][..],&other[2][..]];
     assert!(f.unchanged(&planes,&other,0,0));
     assert!(!f.unchanged(&planes,&other,32,32));
+}
+
+#[test]
+fn batches_match_sequential_across_idr() {
+    let mut e = Encoder::new(Format { width:256,height:256,depth:8,chroma_format:0 }).unwrap();
+    let mut seq = Encoder::new(e.format).unwrap();
+    let a = vec![15;65536];
+    let b = vec![17;65536];
+    for enc in [&mut e,&mut seq] {
+        enc.encode(&[&a]).unwrap();
+        enc.poc = 254;
+    }
+    let frames: [&[&[u16]];5] = [&[&a],&[&b],&[&b],&[&b],&[&a]];
+    assert!(e.encode_batch(&[frames[0],&[&a[..64]]]).is_err());
+    assert_eq!(e.poc,254);
+    let expected: Vec<_> = frames.iter().map(|p| seq.encode(p).unwrap()).collect();
+    assert_eq!(e.encode_batch(&frames).unwrap(),expected);
+    assert_eq!(e.encode(&[&a]).unwrap(),seq.encode(&[&a]).unwrap());
 }

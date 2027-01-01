@@ -51,7 +51,7 @@ impl Format {
         v < h
     }
 
-    pub(super) fn unchanged(self, planes: &[&[u16]], reference: &[Vec<u16>], x: u32, y: u32) -> bool {
+    pub(super) fn unchanged(self, planes: &[&[u16]], reference: &[&[u16]], x: u32, y: u32) -> bool {
         for (k,(&plane,prev)) in planes.iter().zip(reference).enumerate() {
             let (sx,sy) = self.sub(k);
             let w = self.width/sx;
@@ -64,7 +64,7 @@ impl Format {
         true
     }
 
-    pub(super) fn unit(self, c: &mut Cabac, ctx: &mut Contexts, planes: &[&[u16]], reference: &[Vec<u16>],
+    pub(super) fn unit(self, c: &mut Cabac, ctx: &mut Contexts, planes: &[&[u16]], reference: &[&[u16]],
         (x,y): (u32,u32), left: u8, neighbours: usize) -> (u8,bool) {
         c.decision(&mut ctx.bypass,true);
         let inter = !reference.is_empty();
