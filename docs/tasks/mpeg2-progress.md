@@ -48,6 +48,10 @@ All-sample PSNR, linear interpolation of ffmpeg intra q=3 and 4 at OMVA q=4 qual
 |46.75|604124|592299|2.00%|.1043|
 |48.18|691553|681098|1.53%|.1064|
 
+## Repository checks
+
+`cargo test` passed 672 tests. Both example targets compiled under `cargo test --example mpeg2_decode --example mpeg2_encode` (zero example tests). `cargo clippy` and the example checks were clean. `python3 .claude/skills/verify/check.py mpeg2` passed in 13.0 s with ffmpeg 9.1.
+
 ## Next
 
-Finish repository checks. No merge requested.
+Review the scope and conformance limits noted above. No merge requested.
