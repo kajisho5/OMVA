@@ -122,8 +122,15 @@ impl Picture {
             frame_only:b.bit()?,conceal:b.bit()?,nonlinear:b.bit()?,intra_vlc:b.bit()?,
             alternate:b.bit()?,repeat:b.bit()?,progressive:false,
         };
-        b.get(1)?;
+        let chroma_flag=b.bit()?;
         p.progressive=b.bit()?;
+        if chroma_flag!=(s.chroma==1 && p.progressive) || (p.repeat && !p.progressive) ||
+            (s.progressive && p.top && !p.repeat) || (p.structure!=3 && p.top) {
+            return Err(invalid("inconsistent chroma or field flags"));
+        }
+        if (p.kind==1 && !p.conceal && f[0]!=[15;2]) || (p.kind!=3 && f[1]!=[15;2]) {
+            return Err(invalid("non-reserved f_code in an unused direction"));
+        }
         if b.bit()? { b.get(20)?; }
         b.padding()?;
         if p.structure==0 || (p.structure!=3 && (p.frame_only || p.progressive || p.repeat))

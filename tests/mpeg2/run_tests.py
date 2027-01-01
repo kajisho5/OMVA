@@ -35,11 +35,24 @@ def external(d, fmt, b, alt):
     verify(d, stream, 174*98*12*(3 if fmt == 420 else 4)//2)
 
 
+def internal(d, fmt, q):
+    raw = d/'in.yuv'
+    run(*FF, '-f', 'lavfi', '-i', 'testsrc2=size=174x98:r=25', '-pix_fmt', f'yuv{fmt}p',
+        '-frames:v', '12', '-f', 'rawvideo', raw)
+    stream = d/f'own-{fmt}-{q}.m2v'
+    run(BIN/'mpeg2_encode', '174', '98', str(fmt), str(q), raw, stream)
+    original = raw.read_bytes()
+    decoded = verify(d, stream, len(original))
+    assert sum((x-y)**2 for x,y in zip(original,decoded)) < len(decoded)*(3+q)**2
+
+
 if __name__ == '__main__':
-    run('cargo','build','--release','--example','mpeg2_decode')
+    run('cargo','build','--release','--example','mpeg2_decode','--example','mpeg2_encode')
     with TemporaryDirectory() as tmp:
         for fmt in (420,422):
+            for q in (1,4,9,31):
+                internal(Path(tmp), fmt, q)
             for b in (0,2):
                 for alt in (False,True):
                     external(Path(tmp), fmt, b, alt)
-    print('96 external frames matched')
+    print('96 external and 96 OMVA frames matched')

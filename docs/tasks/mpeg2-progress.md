@@ -14,6 +14,12 @@ Extracted the scan orders and Annex B codebooks from the official text. Added I/
 
 Slice addressing, motion prediction and half-pel interpolation, skipped blocks, interlaced DCT, field and dual-prime paths, I/P/B references and reordered output with an elementary stream example. Eight unit tests passed. Compared the same eight generated streams against ffmpeg 9.1, including nonlinear quantization, alternate intra VLCs and scan order. All 96 frames matched byte for byte. The initial IDCT differed by up to two sample levels after prediction. Comparing adjacent Q14 representations of the Annex A basis on generated pictures selected 16383 at unit magnitude and a half-step in the column DC input. The 4,096-block precision test still passes. No external field-picture or dual-prime corpus tested. Scalable coding and 4:4:4 are outside this implementation.
 
+## Stage 4 — encoding
+
+Added a 25 fps progressive intra encoder for planar 8-bit 4:2:0 (Main at High level) and 4:2:2 (4:2:2 at High level). One slice per row, fixed linear scale code, default matrices, differential DC and Table B.14 with escapes. Reject frames over a conservative per-picture rate budget. No inter coding, adaptive rate control or full VBV simulation. Added checks on picture flags and unused motion directions.
+
+Twelve unit tests passed including paired fields, constant source planes and partial frame rejection. The integration script with standalone release builds compared 96 generated external frames and 96 OMVA frames byte for byte with ffmpeg 9.1 (linear scale codes 1, 4, 9, 31 for OMVA). Both decoders matched on all 192 pictures. This is lossy coding.
+
 ## Next
 
-Build a progressive intra encoder and cross-check it with both decoders.
+Exercise hostile input, plant faults in temporary copies and measure performance.

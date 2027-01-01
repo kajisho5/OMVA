@@ -81,3 +81,6 @@ mod tests {
 mod motion;
 mod decode;
 pub use decode::{decode,Frame};
+
+mod encode;
+pub use encode::encode;
