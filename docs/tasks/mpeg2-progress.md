@@ -20,6 +20,12 @@ Added a 25 fps progressive intra encoder for planar 8-bit 4:2:0 (Main at High le
 
 Twelve unit tests passed including paired fields, constant source planes and partial frame rejection. The integration script with standalone release builds compared 96 generated external frames and 96 OMVA frames byte for byte with ffmpeg 9.1 (linear scale codes 1, 4, 9, 31 for OMVA). Both decoders matched on all 192 pictures. This is lossy coding.
 
+## Stage 5 — hostile input and test sensitivity
+
+A separate optimized build with overflow checks exercised 20,000 altered four-picture streams (48×34, 4:2:0/4:2:2, B pictures and both scan orders) and 20,000 altered 32×32 planar inputs. Deterministic bit flips, deletions, duplications and swaps. Decoder 3,094 successes and 16,906 errors, encoder 9,914 successes with successful reconstruction and 10,086 errors. No panic or timeout. Maximum 19.294 and 18.726 ms respectively. Peak child RSS 8,448 KiB. A successful parse does not detect every change to unprotected data.
+
+The first unit test run detected 26/28 independent temporary edits. Added a 721-pixel Main level boundary and an inter block followed by intra with known zero DC differences. Both remaining changes failed on re-test. All 13 unmodified tests passed.
+
 ## Next
 
-Exercise hostile input, plant faults in temporary copies and measure performance.
+Time both directions and compare size at comparable distortion.

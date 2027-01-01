@@ -164,6 +164,8 @@ mod tests {
         s.profile_level=0x48;
         s.height=576;
         assert!(s.validate().is_err());
+        s.width=721;
+        assert!(s.validate().is_err());
         s.width=720;
         s.validate().unwrap();
         s.height=33;

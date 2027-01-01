@@ -251,6 +251,41 @@ mod tests {
     }
 
     #[test]
+    fn inter_then_intra() {
+        let mut out=Writer { bytes:encode(32,16,1,4,&[21;768]).unwrap(),used:0 };
+        out.bytes.truncate(out.bytes.len()-4);
+        out.start(0);
+        out.put(10,1);
+        out.put(3,2);
+        out.put(16,65535);
+        out.put(4,7);
+        out.put(1,0);
+        out.start(0xb5);
+        out.put(4,8);
+        out.put(16,0x11ff);
+        out.put(4,3);
+        out.put(10,0b0100000110);
+        out.start(1);
+        out.put(6,8);
+        out.put(6,0b100111); // Forward prediction, zero motion.
+        out.put(6,0b100011); // Intra, all DC differences zero.
+        for _ in 0..4 { out.put(5,0b10010); }
+        for _ in 0..2 { out.put(4,0b0010); }
+        let mut frames=0;
+        decode(&out.bytes,|f| {
+            if frames==1 {
+                for row in f.planes[0].chunks_exact(32) {
+                    assert_eq!(row[..16],[21;16]);
+                    assert_eq!(row[16..],[128;16]);
+                }
+            }
+            frames+=1;
+            Ok(())
+        }).unwrap();
+        assert_eq!(frames,2);
+    }
+
+    #[test]
     fn reject() {
         for (w,h,c,q) in [(0,16,1,4),(16,0,2,4),(16,16,0,4),(16,16,1,0),(16,16,1,32),(16,16,2,3)] {
             assert!(encode(w,h,c,q,&[0;384]).is_err());
