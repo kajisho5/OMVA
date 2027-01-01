@@ -62,6 +62,10 @@ def main():
         compare(tmp, "implicit-ibc", "256x192", "medium", 32, 1, 17)
         compare(tmp, "deblock", "256x192", "medium", 32, 1, 5, deblock=True)
         compare(tmp, "sao", "256x192", "medium", 32, 1, 5, sao=True)
+        compare(tmp, "wavefront", "512x384", "fast", 32, 1, 4, ":WaveFrontSynchro=1", adaptive=True)
+        compare(tmp, "tiles", "512x384", "fast", 32, 1, 4, ":Tiles=2x2:Level=4.1", adaptive=True)
+        compare(tmp, "tiles-wavefront", "512x384", "fast", 32, 1, 4,
+                ":Tiles=2x2:Level=4.1:WaveFrontSynchro=1", adaptive=True)
         compare(tmp, "adaptive", "256x192", "medium", 32, 1, 5, adaptive=True)
         compare(tmp, "combined-filters", "256x192", "fast", 32, 1, 10, deblock=True, sao=True)
 

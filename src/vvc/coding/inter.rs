@@ -110,7 +110,7 @@ impl Coding<'_,'_> {
         for (i,x) in d.iter_mut().enumerate() {
             if m.refs[i] > 0 {
                 let p = self.sh.refs[i].get(m.refs[i] as usize-1).copied().flatten()
-                    .ok_or_else(|| missing("VVC unavailable gradual refresh picture"))?;
+                    .ok_or_else(|| bad("VVC unavailable motion reference"))?;
                 *x = self.poc.checked_sub(p).ok_or_else(|| bad("VVC POC difference overflow"))?;
                 check((-32768..32768).contains(x) && *x != 0,"VVC reference distance out of range")?;
             }

@@ -46,7 +46,7 @@ pub struct Frame {
 // the conformance window only to pictures leaving the DPB.
 #[derive(Clone)]
 struct Stored {
-    frame: Frame, crop: [u32;4], scale: [i32;4],
+    frame: std::sync::Arc<Frame>, crop: [u32;4], scale: [i32;4],
     motion: std::sync::Arc<coding::MotionField>,
 }
 
@@ -149,6 +149,7 @@ impl Decoder {
                 if s.vps != 0 {
                     let v = self.videos[s.vps].as_ref().ok_or_else(|| bad("missing VVC VPS for SPS"))?;
                     check(s.max <= v.max,"VVC SPS exceeds VPS sublayers")?;
+                    v.limits.capacity(s.w,s.h)?;
                 }
                 let id = s.id;
                 for p in &mut self.pictures {
@@ -199,6 +200,7 @@ impl Decoder {
         if let Some(ref h) = a.header {
             let tid = a.nals.first().ok_or_else(|| bad("VVC picture header without slices"))?.tid;
             let (s,p) = Self::sets(&self.sequences,&self.pictures,h)?;
+            check(s.fields == a.messages.bottom.is_some(),"VVC field sequence and frame-field SEI disagree")?;
             let layout = &p.layout;
             let total = layout.stride*layout.height;
             check(a.slices.iter().map(|v| v.addrs.len()).sum::<usize>() == total as usize,
@@ -206,12 +208,20 @@ impl Decoder {
             check(!p.mixed || a.slices.iter().any(|v| v.nal != a.slices[0].nal),"missing mixed VVC slice types")?;
             let index = self.index;
             self.index = index.checked_add(1).ok_or_else(|| bad("too many VVC access units"))?;
-            let order = self.dpb.prepare(s,h,&mut a.slices,tid,&mut out)?;
+            let order = self.dpb.prepare(s,h,&mut a.slices,tid,&mut out,|| Stored::blank(s,p))?;
             if !order.skip {
                 if self.require_hash && a.messages.hash.is_none() {
                     return Err(bad(&format!("VVC picture {index} has no decoded picture hash")));
                 }
                 let frame = reconstruct(&a,s,p,order,index,&self.aps,&self.dpb)?;
+                // Starting at a GDR only guarantees identical samples
+                // from the recovery point on (§7.4.3.8, Note 3).
+                // Keep --check strict even for non-output pictures.
+                if let Some(hash) = &a.messages.hash {
+                    if self.require_hash || !order.recovering {
+                        digest::verify(hash,&frame.frame.planes,p.w as usize,s.format,s.depth,index)?;
+                    }
+                }
                 self.dpb.store(s.buffer,order,tid,!h.non_ref,frame,&mut out)?;
             }
         }
@@ -229,9 +239,6 @@ impl Decoder {
 
 fn reconstruct(a: &Access, s: &Sequence, p: &Picture, order: Order, index: u32, aps: &adaptation::Adaptation, dpb: &Dpb<Stored>) -> R<Stored> {
     let (planes,motion) = coding::decode(a,s,p,aps,order.poc,dpb)?;
-    if let Some(hash) = &a.messages.hash {
-        digest::verify(hash,&planes,p.w as usize,s.format,s.depth,index)?;
-    }
     let mut color = s.display.color;
     if let Some(locations) = s.display.locations {
         let bottom = a.messages.bottom.ok_or_else(|| missing("distinct VVC chroma locations without field indication"))?;
@@ -239,12 +246,22 @@ fn reconstruct(a: &Access, s: &Sequence, p: &Picture, order: Order, index: u32, 
     }
     let frame = Frame { source_index:index,random_access:order.random_access,width:p.w,height:p.h,
         depths:[s.depth;2],chroma_format:s.format,planes,color,sample_aspect:s.display.aspect };
-    Ok(Stored { frame,crop:p.crop,scale:p.scale,motion:std::sync::Arc::new(motion) })
+    Ok(Stored { frame:frame.into(),crop:p.crop,scale:p.scale,motion:std::sync::Arc::new(motion) })
 }
 
 impl Stored {
+    fn blank(s: &Sequence, p: &Picture) -> Self {
+        let (sx,sy) = sequence::subsampling(s.format);
+        let mid = 1<<(s.depth-1);
+        let mut planes = vec![vec![mid;(p.w*p.h) as usize]];
+        if s.format != 0 { planes.resize(3,vec![mid;((p.w/sx)*(p.h/sy)) as usize]); }
+        let frame = Frame { source_index:0,random_access:false,width:p.w,height:p.h,depths:[s.depth;2],
+            chroma_format:s.format,planes,color:s.display.color,sample_aspect:s.display.aspect };
+        Self { frame:frame.into(),crop:p.crop,scale:p.scale,motion:Default::default() }
+    }
+
     fn display(self) -> Frame {
-        let mut frame = self.frame;
+        let mut frame = std::sync::Arc::unwrap_or_clone(self.frame);
         let [left,right,top,bottom] = self.crop;
         let width = frame.width-left-right;
         let height = frame.height-top-bottom;

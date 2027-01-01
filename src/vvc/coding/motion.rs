@@ -32,6 +32,7 @@ struct Temporal {
     mv: [Vector;2], delta: [i32;2], long: [bool;2],
 }
 
+#[derive(Default)]
 pub(in crate::vvc) struct MotionField {
     stride: usize, data: Vec<Temporal>,
 }
@@ -86,7 +87,7 @@ impl MotionField {
 impl Coding<'_,'_> {
     pub(super) fn reference(&self, i: usize, id: usize) -> R<&Stored> {
         let poc = self.sh.refs[i].get(id).copied().flatten()
-            .ok_or_else(|| missing("VVC unavailable picture during gradual refresh"))?;
+            .ok_or_else(|| bad("VVC unavailable motion reference"))?;
         self.dpb.get(poc)
     }
 

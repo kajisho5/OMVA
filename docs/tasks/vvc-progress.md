@@ -64,6 +64,12 @@
 - ACT_A_3 first differed in Cb at (493,27) after filtering. The underlying 64×64 CU at (320,64) used the left-only chroma linear model. Its second 32×32 transform could not see the first. Sharing availability with angular prediction fixed ACT_A_3 (65 pictures), TRANS_A_2 (63), TRANS_D_4 (64) and 16b444errc_B_2 (33). All four match both embedded hashes and the archive MD5, using the documented GBR-to-RGB order for the 16-bit archive.
 - Official checks continue. In particular 16b400P16_A_2 differs at coded picture 48, plane Y. GDR recovery, the schedule exceptions and checks across all output pictures remain open.
 
+## Stage 5 — access points and partitioning
+
+- Added unavailable references for initial gradual refresh (§8.3.4), bounded to the recovery interval, and checks on VPS dimensions and field indications. GDR_A_2, B_2, C_2 and D_1 matched their output digests (29, 74, 11 and 29 pictures). D_1 starts at POC 5 and recovers at 26. The 21 suppressed pictures differ from embedded hashes. §7.4.3.8 guarantees identical samples starting at recovery. Ordinary output verifies embedded hashes from recovery onward. Strict --check includes the suppressed pictures and reports the first difference at picture 0. B and C have incomplete hash coverage.
+- FIELD_A_4 and FIELD_B_2 matched after interleaving fields in the comparison driver. OLSMultiProfile_A_2 and C_2 matched all 18 base-layer .opl digests. The CCLM fix also resolved both MTS_LFNST streams (475 pictures).
+- Four 512×384 four-picture encodes with wavefronts, 2×1 or 2×2 tiles and combined 2×2 tiles and wavefronts matched ffmpeg 9.1 in a standalone driver. Added three to the test script. cargo test --lib vvc:: passed 54 tests and cargo clippy --lib was clean. The stage 1 rejections remain open.
+
 ## Next
 
-Handle gradual refresh and continue full comparisons, grouping failures by tool.
+Continue the full 444-stream pass, check high bit depths and investigate first mismatches.

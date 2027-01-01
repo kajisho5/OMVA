@@ -21,12 +21,12 @@ fn poc(previous: Option<i32>, bits: u32, low: u32, cycle: Option<u32>, reset: bo
 }
 
 struct Slot<T> {
-    poc: i32, tid: u8, reference: bool, output: bool, latency: u64, data: T,
+    poc: i32, tid: u8, reference: bool, generated: bool, output: bool, latency: u64, data: T,
 }
 
 #[derive(Clone,Copy)]
 pub(super) struct Order {
-    pub poc: i32, pub random_access: bool, pub output: bool, pub skip: bool,
+    pub poc: i32, pub random_access: bool, pub output: bool, pub skip: bool, pub recovering: bool,
 }
 
 pub(super) struct Dpb<T> {
@@ -62,17 +62,26 @@ impl<T: Clone> Dpb<T> {
         Ok(())
     }
 
-    fn lookup(&self, r: Reference, base: &mut i64, current: i32, bits: u32) -> R<Option<usize>> {
+    fn key(r: Reference, base: &mut i64, current: i32, bits: u32) -> R<(i64,bool)> {
         let span = 1i64 << bits;
         let mask = span-1;
-        let (value,only_low) = match r {
+        Ok(match r {
             Reference::Short(delta) => { *base += delta as i64; (*base,false) }
             Reference::Long(Some(low),Some(cycle)) =>
                 (((current as i64)&!mask)-cycle as i64*span+low as i64,false),
             Reference::Long(Some(low),None) => (low as i64,true),
             Reference::Long(None,_) => return Err(bad("missing VVC long-term picture number")),
             Reference::Layer(_) => return Err(missing("VVC inter-layer reference in base layer")),
-        };
+        })
+    }
+
+    fn lookup(&self, r: Reference, base: &mut i64, current: i32, bits: u32) -> R<Option<usize>> {
+        let (value,only_low) = Self::key(r,base,current,bits)?;
+        self.find(value,only_low,bits)
+    }
+
+    fn find(&self, value: i64, only_low: bool, bits: u32) -> R<Option<usize>> {
+        let mask = (1i64<<bits)-1;
         let mut found = None;
         for (i,s) in self.slots.iter().enumerate() {
             if !s.reference { continue; }
@@ -85,7 +94,24 @@ impl<T: Clone> Dpb<T> {
         Ok(found)
     }
 
-    fn mark(&mut self, slices: &mut [Slice], order: Order, bits: u32, tid: u8, recovering: bool) -> R<()> {
+    // §8.3.4 generates one reference for each distinct missing POC
+    // at the start of a gradual refresh. All share the same samples.
+    fn generate(&mut self, slice: &Slice, current: i32, tid: u8, s: &Sequence, blank: impl FnOnce() -> T) -> R<()> {
+        let picture = std::cell::LazyCell::new(blank);
+        for list in &slice.lists {
+            let mut base = current as i64;
+            for &r in list {
+                let (value,low) = Self::key(r,&mut base,current,s.lists.bits)?;
+                if self.find(value,low,s.lists.bits)?.is_some() { continue; }
+                let poc = i32::try_from(value).map_err(|_| bad("VVC generated POC overflow"))?;
+                check(poc != current && self.slots.len()+1 < s.buffer.size as usize,"invalid VVC GDR reference set")?;
+                self.slots.push(Slot { poc,tid,reference:true,generated:true,output:false,latency:0,data:(*picture).clone() });
+            }
+        }
+        Ok(())
+    }
+
+    fn mark(&mut self, slices: &mut [Slice], order: Order, bits: u32, tid: u8) -> R<()> {
         let mut keep = None;
         for slice in slices {
             let mut used = [0u16;2];
@@ -94,13 +120,14 @@ impl<T: Clone> Dpb<T> {
                 for (j,&r) in list.iter().enumerate() {
                     let active = j < slice.active[i];
                     let Some(index) = self.lookup(r,&mut base,order.poc,bits)? else {
-                        if active && !order.skip && !recovering {
+                        if active && !order.skip {
                             return Err(bad(&format!("missing VVC reference L{i}[{j}] at POC {}",order.poc)));
                         }
                         if active { slice.refs[i].push(None); }
                         continue;
                     };
                     let slot = &self.slots[index];
+                    check(!slot.generated || order.recovering,"VVC generated reference after gradual refresh")?;
                     let long = matches!(r,Reference::Long(..));
                     used[long as usize] |= 1 << index;
                     if active {
@@ -121,7 +148,7 @@ impl<T: Clone> Dpb<T> {
         Ok(())
     }
 
-    pub fn prepare(&mut self, s: &Sequence, h: &Header, slices: &mut [Slice], tid: u8, out: &mut Vec<T>) -> R<Order> {
+    pub fn prepare(&mut self, s: &Sequence, h: &Header, slices: &mut [Slice], tid: u8, out: &mut Vec<T>, blank: impl FnOnce() -> T) -> R<Order> {
         let first = slices.first().ok_or_else(|| bad("no VVC slice header"))?;
         let same = slices.iter().all(|v| v.nal == first.nal);
         let irap = same && matches!(first.nal,7..=9);
@@ -148,8 +175,9 @@ impl<T: Clone> Dpb<T> {
         // recovery point (§7.4.3.8, Eq. 76 and Annex A.3.1).
         let recovering = self.recovery.is_some_and(|limit| current < limit);
         let output = h.output && !skip && !recovering;
-        let order = Order { poc:current,random_access:irap,output,skip };
-        self.mark(slices,order,s.lists.bits,tid,recovering)?;
+        let order = Order { poc:current,random_access:irap,output,skip,recovering };
+        if gdr && reset && recovering { self.generate(first,current,tid,s,blank)?; }
+        self.mark(slices,order,s.lists.bits,tid)?;
         while self.slots.len() >= s.buffer.size as usize { self.bump(out)?; }
         Ok(order)
     }
@@ -166,7 +194,7 @@ impl<T: Clone> Dpb<T> {
             }
         }
         if reference || order.output {
-            self.slots.push(Slot { poc:order.poc,tid,reference,output:order.output,latency:0,data });
+            self.slots.push(Slot { poc:order.poc,tid,reference,generated:false,output:order.output,latency:0,data });
         }
         while self.slots.iter().filter(|s| s.output).count() > buffer.reorder as usize
             || buffer.latency.is_some_and(|limit| self.slots.iter().any(|s| s.output && s.latency >= limit)) {
@@ -179,6 +207,16 @@ impl<T: Clone> Dpb<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn generated_reference_keys() {
+        let mut base = 5;
+        let mut key = |r| Dpb::<i32>::key(r,&mut base,5,8).unwrap();
+        assert_eq!(key(Reference::Short(-2)),(3,false));
+        assert_eq!(key(Reference::Long(Some(255),Some(1))),(-1,false));
+        assert_eq!(key(Reference::Short(-3)),(0,false));
+        assert_eq!(key(Reference::Long(Some(255),None)),(255,true));
+    }
 
     #[test]
     fn asymmetric_half_cycle_and_explicit_msb() {
@@ -196,7 +234,7 @@ mod tests {
         let mut d = Dpb::default();
         let mut out = Vec::new();
         for poc in [5,1,2] {
-            let order = Order { poc,random_access:false,output:true,skip:false };
+            let order = Order { poc,random_access:false,output:true,skip:false,recovering:false };
             d.store(b,order,0,poc == 5,poc,&mut out).unwrap();
         }
         assert_eq!(out,[1,2,5]);
@@ -210,7 +248,7 @@ mod tests {
     fn long_term_cycle_and_short_term_base_are_independent() {
         let mut d = Dpb::default();
         for poc in [3,17,19] {
-            d.slots.push(Slot { poc,tid:0,reference:true,output:false,latency:0,data:poc });
+            d.slots.push(Slot { poc,tid:0,reference:true,generated:false,output:false,latency:0,data:poc });
         }
         let mut base = 20;
         assert_eq!(d.lookup(Reference::Short(-1),&mut base,20,4).unwrap(),Some(2));
