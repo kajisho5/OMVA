@@ -2,6 +2,7 @@
 use crate::{PErr,R,corrupt,unsupported};
 mod tables;
 mod syntax;
+mod block;
 pub use syntax::Sequence;
 
 fn invalid(s: &str) -> PErr { corrupt("invalid_bitstream",&format!("MPEG-2: {s}")) }

@@ -6,6 +6,10 @@ Started at main 60d1061. Source: [ITU-T H.262 (02/2000)](https://www.itu.int/rec
 
 Start codes, sequence and picture syntax, matrix loading, level dimension limits, scans. Three unit tests passed. Parsed sequence headers and counted 96 pictures in eight generated ffmpeg 9.1 streams, 174×98, 4:2:0 and 4:2:2 with and without B pictures and alternate scan. No pixel comparison yet. Table 8-11 limits High level to 1920×1088 and the samples are 8-bit, so 4K and 10-bit timings would be outside this specification.
 
+## Stage 2 — block syntax and transform
+
+Extracted the scan orders and Annex B codebooks from the official text. Added I/P/B macroblock type, address, motion, pattern and coefficient VLCs, signed DC prediction, first-coefficient and escape handling, inverse scan, quantization and parity correction. A separable fixed-point IDCT is derived from the Annex A cosine matrix. Six unit tests passed, including every VLC entry and all 4,096 Annex A item 4 blocks against the analytic reference with at most one count of error. This does not verify the separate IEEE 1180 criteria.
+
 ## Next
 
-Decode macroblocks and reconstruct transform coefficients.
+Connect slices, frame reconstruction, prediction and display ordering.
