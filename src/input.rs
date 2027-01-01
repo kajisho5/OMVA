@@ -108,6 +108,13 @@ impl Input {
         all
     }
 
+    /// The length that the file has now. `None` if it is none, or not a whole one.
+    pub fn length_now(&self) -> R<Option<u64>> {
+        let [Piece { origin: Origin::File(file), .. }] = &self.pieces[..] else { return Ok(None) };
+        let file = file.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(Some(file.metadata().map_err(|e| io_error(format!("io error: {e}")))?.len()))
+    }
+
     /// The whole content.
     pub fn read_all(&self) -> R<Vec<u8>> {
         let mut bytes = Vec::new();

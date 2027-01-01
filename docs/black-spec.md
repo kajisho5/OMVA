@@ -34,7 +34,7 @@ black [--format <format>] [--track <n>] [--pixel-threshold <p>] [--picture-ratio
 
 ### 2.2 Argument Syntax Errors (usage errors)
 
-In the following cases a single usage line is written to stderr and the exit code is 2 (no JSON is written; Registry §3.1):
+In the following cases an error of the category `usage` is returned (Registry §3.1), and the exit code is 2:
 
 1. An unknown option, or an argument other than a lone `-` that begins with `-` and is not the value of an option
 2. An option that requires a value has none
@@ -263,7 +263,7 @@ What the comparison of a whole report covers is what the report exposes: which p
 | §4.1 Memory | With a single IDR access unit in front of 200 pictures of 1280×720, which take 276 MB together, the peak stays below 60 MB plus 2 MB for each processor | Acceptance case `memory` |
 | §6 Report | XML and CSV carry the values of JSON; the report is byte-identical across runs and environments; the last of a repeated option takes effect; `--name=value` | Acceptance cases `formats`, `repeatable` |
 | §7 Verification | All four checks are present and ok in every compared report | Every acceptance case that compares a report |
-| §2.2 Usage errors | 23 argument lists give exit code 2 and a single line that is not JSON | Acceptance case `usage_errors`; unit tests |
+| §2.2 Usage errors | 23 argument lists give exit code 2 and an error of the category `usage` as one line of JSON | Acceptance case `usage_errors`; unit tests |
 | §2.4, §8 Errors | `invalid_range` is returned before the file is opened; boundary values are accepted; `file_not_found`, `unsupported_format` (empty file, WAV, MP3, Matroska), `no_video_track`, `no_samples`, `unsupported_edit_list` (another speed), `unsupported_codec`, `truncated`, `interlaced_not_supported`, `unsupported_profile`, `track_out_of_range` occur under their conditions | Acceptance cases `argument_values`, `input_errors`, `second_video_track`, `parts_and_pauses`; unit tests |
 | §2.6 Telemetry | The report and the exit code are unchanged with the usage record on; a successful run is recorded as `completed`, a failed one with its category and code; the input path is not recorded | Acceptance case `usage_record` |
 | §10 Comparison | The differences from ffmpeg `blackdetect` stated in §10 points 1 and 2 are observed as stated | Acceptance cases `blackdetect_difference`, `hidden_pictures` |

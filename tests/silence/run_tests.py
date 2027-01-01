@@ -299,7 +299,7 @@ def main():
     if r.returncode == 0:
         rows = [ln.split(",")[0] for ln in r.stdout.strip().split("\n")]
         check("csv: row order",
-              rows == ["input", "parameters", "segment", "summary",
+              rows == ["omva", "input", "parameters", "segment", "summary",
                        "check", "check", "check", "verified"],
               ",".join(rows))
 

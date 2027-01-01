@@ -336,7 +336,7 @@ fn what_may_be_missing_is_stated() {
     assert_eq!(field(&merged, "next"), "{}");
 
     let xml = place.succeed(&["status", "a job", "--format", "xml"]);
-    assert!(xml.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<share job=\"a job\"") && xml.ends_with("</share>\n"), "{xml}");
+    assert!(xml.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<share component=\"share\" version=\"") && xml.contains(" job=\"a job\"") && xml.ends_with("</share>\n"), "{xml}");
     let csv = place.succeed(&["status", "a job", "--format", "csv"]);
     assert_eq!(csv.lines().filter(|line| line.starts_with("section,")).count(), 2, "{csv}");
 }

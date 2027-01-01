@@ -3,7 +3,7 @@
 | Item | Content |
 |---|---|
 | Document name | OMVA Error Taxonomy Registry |
-| Version | 0.11-draft (2026-12-26) |
+| Version | 0.12-draft (2027-01-01) |
 | Status | **Draft, unpublished**. Drafted as the single source of truth for the error taxonomy of the OMVA family, in response to Fable review (2026-12-07) finding #1 |
 | Reference implementation | None. This document defines the taxonomy and does not follow the actual behavior of any specific implementation; each component's implementation must conform to both its own component specification and this document. As of this writing, the component implementations already return the categories and codes registered here as structured errors |
 | Referenced documents | Overall Design v0.3 (§2.1 Principle 4 "Failures are classified and returned"), probe contract specification 0.4, movie model specification v0.6, Stage 2 specification (remux) v0.4, cut / extract / join component specification v0.2, decode contract specification 0.5, loudness component specification v0.5, silence component specification v0.2, video decode backend contract specification 0.5, frame contract specification 0.3, analyze contract specification 0.5, black contract specification 0.3 |
@@ -20,10 +20,10 @@
 
 ### 2.1 How Errors Are Returned
 
-- A processing failure is returned to standard error as a single line of JSON (terminated by a newline) in the following form (always JSON, regardless of the value of the report's `--format`):
+- A failure is returned to standard error as a single line of JSON (terminated by a newline) in the following form (always JSON, regardless of the value of the report's `--format`):
 
 ```
-{"error":{"code":"<code>","category":"<category>","message":"<human-readable explanation>"}}
+{"error":{"code":"<code>","category":"<category>","message":"<human-readable explanation>"},"omva":{"component":"<component>","version":"<version>","output_version":1}}
 ```
 
 - What is included in the contract is **category, code, and exit code**. The message is a human-readable explanation, and its wording is not part of the contract (implementations may vary it). However, matters that §5 decisions have made mandatory to state in the message (e.g., explicitly stating that no resolution exists) are part of the contract to that extent
@@ -41,7 +41,7 @@
 | Argument syntax error (usage error) | 2 |
 
 - The exit code is fixed to these three values. Exit codes must not be differentiated by category (§5 Decision D7). The distinction between types of failure is made by category and code
-- A usage error does not return a structured error; it writes only a single line of usage text to standard error. The occurrence conditions for usage errors (the enumeration of argument syntax errors) are defined by each component specification
+- A usage error is returned like any other (§2.1), with the category and the code `usage`. Until 0.11 it was a line of text, which a program could not read. The occurrence conditions for usage errors (the enumeration of argument syntax errors) are defined by each component specification
 
 ### 2.3 Where Codes Appear
 
@@ -64,6 +64,23 @@ The "Retry" column of the registry is written using the following vocabulary:
 | Depends on cause | May succeed if the cause of the failure (disk space, permissions, etc.) is resolved. Retrying under the same conditions is not effective |
 | Automatic retry not possible | Not a failure, or is a matter of the caller's intent. Must not be retried automatically |
 
+### 2.5 The Head of Every Result
+
+Every report and every error says which component returned it, so that a caller that keeps results can read them later:
+
+| Field | Meaning |
+|---|---|
+| component | The name of the component, as it is called |
+| version | The version of OMVA |
+| output_version | The version of the output format, an integer. It is 1 |
+
+- **JSON**: the first member of the report, `"omva": { "component": "cut", "version": "0.1.0", "output_version": 1 }`. In an error the same member follows `error`
+- **XML**: three attributes of the root element, in front of its others
+- **CSV**: the first row, `omva,<component>,<version>,<output_version>`
+- output_version is raised if a field is removed or renamed or gets another meaning. It is not raised if a field, a row or an element is added, so **a caller must pass over what it does not know**
+- A component that writes its report into a file (`analyze --output`) writes the head into this file as well
+- **Every report has `verified: true` and `checks`**, the list of what was compared, each with name, expected, actual and ok. The component specifications say which checks there are. A report whose checks do not hold is not returned (§3.6). In CSV, each check is a row `check,name,expected,actual,ok`, and the last row is `verified,true`. In XML, `verified` is an attribute of the root element. The only exception are the operations of share that do no more than change or return the state of a job (take, done, give-up, reopen and status)
+
 ## 3. Definition of Categories
 
 Categories are limited to the following 7. The establishment of new categories is performed only through a major change to this document (§6).
@@ -71,7 +88,7 @@ Categories are limited to the following 7. The establishment of new categories i
 ### 3.1 usage (Argument Syntax Error)
 
 - **Meaning**: The shape of the call's arguments itself is broken (number of positional arguments, unknown options, missing values, value grammar violations). A failure that has not reached either the input data or processing
-- **Return method**: Not a structured error, but a single line of usage and exit code 2 (§2.2). As a category it does not appear in JSON, but this document defines it as the outermost layer of the taxonomy
+- **Return method**: An error with the code `usage`, whose `details` always have the field `usage`, the form that the call must have, and exit code 2 (§2.2). The message names the reason only if it is certain: that there are no arguments, or which option the component does not have
 - **Retry principle**: Can be retried if the arguments are corrected
 
 ### 3.2 io_error (Input/Output Failure)
@@ -121,6 +138,7 @@ Categories are limited to the following 7. The establishment of new categories i
 |---|---|---|---|---|---|
 | file_not_found | The specified path does not exist, and the read failed with "does not exist" | The input path does not exist | Not possible | probe / remux / cut / extract / join / convert / decode / share / loudness / silence / frame / black / analyze | probe specification |
 | io_error | A read failure that cannot be classified into another code (a catch-all code with the same name as the category) | The path does not name a regular file (a directory, a named pipe, a device), there is no permission, or another read failure | Depends on cause | probe / remux / cut / extract / join / convert / decode / share / loudness / silence / frame / black / analyze | probe specification |
+| input_changed | The input changed while the component read it | Its size at the end is not the one that it had when it was opened. Somebody is still writing it | Possible (change conditions): when the file is complete | probe | This document (0.12) |
 | output_exists | The output destination already exists and overwrite permission (`--overwrite`) is not given | The output destination already exists | Possible (fix the argument) | remux / cut / extract / join / convert / decode / share / loudness / frame / analyze | Stage 2 specification |
 | output_is_input | The output destination is identical to the input file | The output path is identical to the input | Possible (fix the argument) | remux / cut / extract / join / convert / decode / share / loudness / frame / analyze | Stage 2 specification |
 | write_failed | An I/O failure that occurred while writing the output | I/O failure during writing (disk full, permission, loss of write destination, etc.). Also if the report cannot be written to standard output, for example because nobody reads it anymore | Depends on cause | All (unified across the family by §5 Decision D3) | Stage 2 specification |
@@ -203,10 +221,16 @@ Categories are limited to the following 7. The establishment of new categories i
 
 | code | Definition | Occurrence conditions (summary) | Retry | Used by components | Introduced in |
 |---|---|---|---|---|---|
-| mismatch | Exit verification (cross-check against re-measurement/re-derivation) did not match | Even one verification item was off, or the written file cannot be read back. decode: also if the times that the input states contradict its sample rate | Not possible | remux / cut / extract / join / convert / decode / share / loudness / silence / frame / black / analyze (also within sections) | Stage 2 specification |
+| mismatch | Exit verification (cross-check against re-measurement/re-derivation) did not match | Even one verification item was off, or the written file cannot be read back. decode: also if the times that the input states contradict its sample rate | Not possible | probe / remux / cut / extract / join / convert / decode / share / loudness / silence / frame / black / analyze (also within sections) | Stage 2 specification |
 | target_unreachable | The declared target and constraints are mutually incompatible and cannot be reached | The target Integrated and the True Peak ceiling are mutually incompatible, etc., determined to be unreachable either before execution or at the exit-check. convert: also if encoding with the `--qp` of the request destroys drawn letters | Possible (fix the argument) | loudness / convert | loudness specification |
 | internal_error | The component found that a rule on which it relies does not hold, and stopped | A check in the component failed: a calculation left the range of its numbers, or an access lay outside of its data. This is always a defect of the component. The message names the place in the source code | Not possible | All | This document |
 | probe_unavailable | The re-measurement/re-derivation for verification (verification means) could not be executed | The exit re-measurement, or an internal re-derivation, could not be executed. The specifics of the verification means (whether an external probe execution or an internal recomputation) are not at issue (§5 Decision D4) | Depends on the cause | loudness / analyze | loudness specification |
+
+### 4.7 usage
+
+| code | Definition | Occurrence conditions (summary) | Retry | Used by components | Introduced in |
+|---|---|---|---|---|---|
+| usage | The arguments do not have the form that the component states | An argument is missing or unknown, or a value does not follow its grammar. The conditions are in §2.2 of each component specification, or in its section on the command line | Possible (fix arguments) | all | This document (0.12) |
 
 ## 5. Resolution Decisions for Known Drift
 
@@ -293,7 +317,7 @@ Main migration work for each specification:
 
 ## 8. Versioning Policy
 
-- The version of this document is expressed as `major.minor` (this document is 0.11-draft)
+- The version of this document is expressed as `major.minor` (this document is 0.12-draft)
 - **Changes that raise the minor version**: changes that do not break existing users, such as adding codes, clarifying the gist of occurrence conditions (within a range that does not change the meaning), or adding components used by components
 - **Changes that raise the major version**: establishment of a new category, changes to the definition/meaning of an existing code, changes to category membership, changes to retryability, deprecation of a code, changes to exit codes
 - Rather than changing the meaning of an existing code, priority is given to cutting a new code (so as not to silently break the error handling of users)
@@ -309,6 +333,7 @@ Main migration work for each specification:
 
 ## Change History
 
+- 0.12-draft (2027-01-01): Every report and every error has a head with the component, the version and the version of the output format (§2.5). Usage errors are returned as JSON, with the new code `usage` (§3.1, §4.7). New code `input_changed` (§4.1), returned by probe, which also returns `mismatch` now. Their exit code is 2 as before
 - 0.11-draft correction (2027-01-01): MPEG transport streams are no longer `unsupported_format` in the components that read MP4/MOV (movie model specification 0.9). The codes above have the conditions that come with them. No code, category or exit code changed
 - 0.11-draft correction (2027-01-01): `unsupported_codec`, `unsupported_combination` and `unsupported_edit_list` have the conditions under which a movie cannot be written to a Matroska or WebM file (Matroska specification 0.2 §8.3). No code, category or exit code changed
 - 0.11-draft correction (2027-01-01): Matroska and WebM files are no longer `unsupported_format` in the components that read MP4/MOV (movie model specification 0.8). `unsupported_combination`, `unsupported_codec` and `track_out_of_range` have the conditions that come with them and with `remux --without`. No code, category or exit code changed

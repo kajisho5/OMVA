@@ -35,7 +35,7 @@ decode [--format <形式>] [--overwrite] [--track <n>] <入力ファイル> --ou
 
 ### 2.2 引数の構文ミス（usage エラー）
 
-次のいずれかに該当する場合、実装は usage エラーとし、標準エラーに `Usage: decode [--format json|xml|csv] [--overwrite] [--track <n>] <input> --output <path>` の1行だけを書いて終了コード **2** で終了しなければならない。構造化エラー（§10）は返さず、標準出力には何も書かない。
+次のいずれかに該当する場合、実装は usage エラーとし、カテゴリ `usage` のエラー（Registry §3.1）を、`details` に使い方 `decode [--format json|xml|csv] [--overwrite] [--track <n>] <input> --output <path>` を入れて返し、終了コード **2** で終了しなければならない。標準出力には何も書かない。
 
 1. 位置引数が無い、または2個以上ある
 2. `--output` が無い、または `--output` の値が後続引数として与えられていない（引数列の末尾にある）
@@ -49,7 +49,7 @@ decode [--format <形式>] [--overwrite] [--track <n>] <入力ファイル> --ou
 |---|---|---|---|
 | 成功 | 0 | §9 のレポート | 何も書かない |
 | 処理の失敗 | 1 | 何も書かない | §10 の構造化エラー（JSON 1行） |
-| 引数の構文ミス | 2 | 何も書かない | usage の1行 |
+| 引数の構文ミス | 2 | 何も書かない | カテゴリ `usage` のエラー（JSON 1行） |
 
 ### 2.4 事前チェックの順序
 

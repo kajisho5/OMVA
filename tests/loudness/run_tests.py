@@ -344,8 +344,7 @@ def main():
     check("csv: exit 0", r.returncode == 0, r.stderr.strip()[:160])
     if r.returncode == 0:
         rows = [ln.split(",")[0] for ln in r.stdout.strip().split("\n")]
-        check("csv: input+measurement rows",
-              rows[:2] == ["input", "measurement"], ",".join(rows))
+        check("csv: rows", rows == ["omva", "input", "measurement", "check", "verified"], ",".join(rows))
 
     # ---- telemetry hook ----
     log = os.path.join(tmp, "usage.jsonl")
