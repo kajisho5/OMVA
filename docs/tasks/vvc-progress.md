@@ -99,6 +99,12 @@
 - Combined median time fell by 47.5%. Still 2.09× the single-thread ffmpeg time and 3.05× the default time. These short runs include startup. The sparse transform variant missed the 5% threshold.
 - 59 standalone tests passed. cargo clippy --lib was clean. The test script with the standalone optimized driver matched 22 synthetic streams plus a seek to the repeated SPS before a CRA, comparing the last seven pictures with a full 70-picture decode. RAP_B_1 and RAP_B_2 match 33/33 from their first SPS at offsets 58 and 59. The complete inputs start with an orphan suffix and are rejected as before. A mutation that accepted a partially padded reference escaped the first version of the test. Added an asymmetric case that detects it.
 
+## Verification after optimization
+
+- cargo test passed 688 tests, cargo test --example vvc_decode passed one, cargo clippy was clean. python3 .claude/skills/verify/check.py vvc passed with the pinned ffmpeg 9.1 in 42.1 s.
+- Second pre-optimization campaign with 104 small official seeds as well as generated streams (up to 24,000 input bytes per seed before edits): 623 inputs produced pictures, 19,377 were rejected. Maximum 8.292 s, child peak RSS 11,988 KiB. Fresh optimized run on generated seeds: 140 produced pictures, 19,860 rejected, maximum 0.648 s, child peak RSS 9,728 KiB. No panic or timeout in either 20,000-input run. Both treat empty output as an error, as the example does.
+- Interim tally: 350/362 distinct streams matched, 11,549 displayed pictures. Of these 362 attempts the optimized driver repeated 216 so far, with identical output lengths, raw digests and exit status, including the same errors. No result claimed yet for the rest.
+
 ## Next
 
-Finish the full optimized corpus pass, both hostile checks and repository tests. Document differences in the pull request.
+Continue both comparison runs to 444. Recheck mismatches after all corrections and publish final counts.
