@@ -217,7 +217,7 @@ impl Tile<'_> {
         let (w,h) = (b.w(),b.h());
         let (sx,sy) = self.s.format.sub;
         b.chroma = !self.s.format.mono && (w != 4 || sx == 0 || x & 4 != 0) && (h != 4 || sy == 0 || y & 4 != 0);
-        require(!b.chroma || sx == sy || w >= h, "invalid AV1 4:2:2 block shape")?;
+        require(sx == sy || w >= h, "invalid AV1 4:2:2 block shape")?;
         self.mode(&mut b)?;
         self.residual(&b)?;
         let palette = if b.colors.iter().all(Vec::is_empty) { 0 } else {
@@ -281,7 +281,7 @@ struct Saved {
     stride: usize,
 }
 
-#[derive(Default)]
+#[derive(Clone,Default)]
 pub(super) struct Slots([Option<Arc<Saved>>;8]);
 
 impl Slots {

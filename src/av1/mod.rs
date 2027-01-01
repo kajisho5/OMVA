@@ -5,6 +5,7 @@ use crate::{bits::BitReader as Bits, corrupt, h264::ColorInfo, unsupported, PErr
 use std::sync::Arc;
 
 mod sequence;
+mod metadata;
 mod header;
 mod tiles;
 mod params;
@@ -110,9 +111,9 @@ pub struct Frame {
     pub color: ColorInfo,
 }
 
-#[derive(Default)]
+#[derive(Clone,Default)]
 struct Stream {
-    sequence: Option<Sequence>,
+    sequence: Option<Arc<Sequence>>,
     refs: References,
     next: u32,
 }
@@ -125,16 +126,34 @@ impl Stream {
         let mut data = input;
         let mut pictures = 0;
         let mut shown = Vec::new();
-        let mut highest = None;
+        let mut last = None;
+        let mut extension = None;
+        let mut sequence_seen = false;
+        let mut coded = 0u8;
+        let mut displayed = 0u8;
         while !data.is_empty() {
             let byte = input.len()-data.len();
             let mut parse = || -> R<()> {
                 let obu = Obu::read(&mut data)?;
                 let mut b = Bits::new(obu.payload);
+                if let Some(layer) = obu.layer {
+                    require(!matches!(obu.kind,1 | 2 | 8),"extension on non-layer AV1 OBU")?;
+                    require(self.sequence.as_ref().is_none_or(|s| s.op != 0),"extension in unlayered AV1 stream")?;
+                    require(last.is_none_or(|prev: Layer| prev == layer || prev.spatial() < layer.spatial()),
+                        "inconsistent AV1 layer order or temporal ID")?;
+                    last = Some(layer);
+                }
                 match obu.kind {
                     1 => {
                         require(pending.is_none(), "AV1 sequence header between tiles")?;
-                        self.sequence = Some(Sequence::read(&mut b)?);
+                        require(sequence_seen || pictures == 0,"late AV1 sequence header")?;
+                        let seq = Sequence::read(&mut b)?;
+                        if self.sequence.as_ref().is_some_and(|s| s.identity != seq.identity) {
+                            require(!sequence_seen,"different AV1 sequence headers in one unit")?;
+                            self.refs = References::default();
+                        }
+                        sequence_seen = true;
+                        self.sequence = Some(Arc::new(seq));
                         return Ok(());
                     }
                     2 => {
@@ -142,20 +161,28 @@ impl Stream {
                         return Ok(());
                     }
                     3 | 4 | 6 | 7 | 8 => {}
-                    5 => {
-                        let mut bytes = obu.payload;
-                        leb128(&mut bytes)?;
-                        return require(bytes.iter().any(|&x| x != 0), "missing AV1 metadata trailing bit");
-                    }
+                    5 => return metadata::read(obu.payload,obu.layer.is_some()),
+                    15 => return require(obu.payload.is_empty() || obu.payload.iter().any(|&v| v != 0),
+                        "missing AV1 padding trailing bit"),
                     _ => return Ok(()),
                 }
                 let s = self.sequence.as_ref().ok_or_else(|| invalid("missing AV1 sequence header"))?;
                 if obu.layer.is_some_and(|l| !l.included(s.op)) { return Ok(()); }
+                // §6.3.2 infers the base layer for absent extensions. The
+                // AOM scalable streams use this form on their base frames.
                 let layer = obu.layer.unwrap_or_default();
+                let mask = 1 << layer.spatial();
                 match obu.kind {
                     3 | 6 => {
                         require(pending.is_none(), "new AV1 header before final tile")?;
+                        extension = obu.layer;
+                        let first = self.refs.empty();
                         let h = self.refs.read(&mut b,s,layer)?;
+                        require(!first || (h.key() && h.show && h.existing.is_none() && layer.0 >> 5 == 0),
+                            "AV1 sequence does not begin with a shown key frame")?;
+                        require(displayed & mask == 0 || (s.op == 0 && !h.show),
+                            "extra frame after AV1 layer display")?;
+                        coded |= mask;
                         if obu.kind == 3 {
                             trailing(&mut b)?;
                         } else {
@@ -168,7 +195,7 @@ impl Stream {
                     }
                     4 | 7 => {
                         let p = pending.as_mut().ok_or_else(|| invalid("missing AV1 frame header"))?;
-                        require(p.layer == layer, "different AV1 layers within frame")?;
+                        require(p.layer == layer && extension == obu.layer, "different AV1 layers within frame")?;
                         if obu.kind == 7 {
                             require(obu.payload == p.header, "inconsistent redundant AV1 header")?;
                         } else {
@@ -186,13 +213,11 @@ impl Stream {
                     // §7.18.1. Decode lower layers as references but display
                     // only the highest layer present in this temporal unit.
                     if h.show {
-                        if s.op == 0 {
-                            shown.push(output);
-                        } else if highest.is_none_or(|id| id < layer.spatial()) {
-                            highest = Some(layer.spatial());
+                        if mask > displayed {
                             shown.clear();
                             shown.push(output);
                         }
+                        displayed |= mask;
                     }
                     self.refs.update(h);
                     pictures += 1;
@@ -206,6 +231,9 @@ impl Stream {
             })?;
         }
         require(pending.is_none(), "missing AV1 tiles at end of temporal unit")?;
+        if coded != displayed {
+            return Err(invalid(&format!("AV1 temporal unit {index} missing layer display")));
+        }
         if pictures != 0 {
             self.next = index.checked_add(1).ok_or_else(|| invalid("AV1 temporal unit index overflow"))?;
         }
@@ -225,7 +253,14 @@ impl Decoder {
     }
 
     pub fn decode(&mut self, unit: &[u8]) -> R<Vec<Frame>> {
-        self.stream.unit(unit, |i,s,p| block::decode(i,s,p,self.grain,&mut self.pictures))
+        // A late error (even after a complete hidden frame) must not
+        // publish a partial refresh or advance the temporal unit index.
+        let mut stream = self.stream.clone();
+        let mut pictures = self.pictures.clone();
+        let output = stream.unit(unit, |i,s,p| block::decode(i,s,p,self.grain,&mut pictures))?;
+        self.stream = stream;
+        self.pictures = pictures;
+        Ok(output)
     }
 }
 
@@ -302,15 +337,42 @@ mod tests {
     }
 
     #[test]
+    fn failure_does_not_replace_the_sequence() {
+        let mut decoder = Decoder::new(false);
+        let mut data = still();
+        data.extend([0x2a,2,1,128]); // truncated content light level
+        let error = decoder.decode(&data).err().unwrap();
+        assert!(error.message.contains("OBU at byte"));
+        assert!(decoder.stream.sequence.is_none());
+        decoder.decode(&still()).unwrap();
+        for data in [&[0x16,0,0][..], &[0x36,0,0], &[0x7a,1,0]] {
+            assert!(decoder.decode(data).is_err());
+        }
+        assert_eq!(decoder.stream.next,0);
+        assert_eq!(decoder.stream.sequence.unwrap().max,(16,17));
+    }
+
+    #[test]
+    fn duplicate_operating_point() {
+        let mut bits = BitWriter::default();
+        bits.put(0,7);
+        bits.put(1,5);
+        for _ in 0..2 { bits.put(257,12); bits.put(0,5); }
+        let bytes = bits.finish();
+        let err = Sequence::read(&mut Bits::new(&bytes)).err().unwrap();
+        assert!(err.message.contains("duplicate"));
+    }
+
+    #[test]
     fn show_existing_key_refreshes_all_slots_only_once() {
-        let mut st = Stream { sequence: Some(Sequence::default()), ..Stream::default() };
+        let mut st = Stream { sequence: Some(Arc::new(Sequence::default())), ..Stream::default() };
         st.refs.update(Arc::new(Header { showable:true, refresh:4, up:52, ..Header::default() }));
         let unit = [0x1a,1,0xa8];
         let out = st.unit(&unit,|_,_,p| Ok((p.h.existing,p.h.up))).unwrap();
         assert_eq!(out,[(Some(2),52)]);
         for i in 0..8 { assert_eq!(st.refs.get(i).unwrap().up,52); }
         assert!(st.unit(&unit,|_,_,_| Ok(())).is_err());
-        let mut empty = Stream { sequence: Some(Sequence::default()), ..Stream::default() };
+        let mut empty = Stream { sequence: Some(Arc::new(Sequence::default())), ..Stream::default() };
         assert!(empty.unit(&unit,|_,_,_| Ok(())).is_err());
     }
 

@@ -1,5 +1,6 @@
 """Generate AV1 streams and compare every decoded sample with dav1d."""
 import hashlib
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -89,6 +90,33 @@ def profiles(directory):
         compare(directory, "profile-" + pix, source, pix, options)
 
 
+def damaged(directory):
+    data = (directory / "inter.ivf").read_bytes()
+    size = int.from_bytes(data[32:36], "little")
+    first = data[44:44+size]
+    rest = data[44+size:]
+    assert first[:3] == b"\x12\x00\x0a" and first[3] < 128
+    frame = first[4+first[3]:]
+    assert frame[0] >> 3 in (3, 6)
+    twice = first + frame
+    stream = directory / "broken.ivf"
+    output = directory / "keep.raw"
+    output.write_bytes(b"keep")
+    for name, packet in [
+        ("short packet", data[32:-1]),
+        ("forbidden bit", data[32:44] + bytes([first[0] | 128]) + first[1:]),
+        ("no reference", rest),
+        ("bad metadata", data[32:44+size] + b"\x04" + bytes(11) + b"\x2a\x02\x01\x80"),
+        ("extra display", len(twice).to_bytes(4, "little") + bytes(8) + twice),
+        ("bad length", b"\x09" + bytes(11) + b"\x32" + b"\xff"*8),
+    ]:
+        stream.write_bytes(data[:32] + packet)
+        got = subprocess.run([PROGRAM, stream, output], capture_output=True, timeout=10)
+        assert got.returncode == 1 and json.loads(got.stderr)["error"]["code"] == "invalid_bitstream", name
+        assert output.read_bytes() == b"keep", name
+        print("ok", name)
+
+
 if __name__ == "__main__":
     subprocess.run(["cargo", "build", "--release", "--example", "av1_decode"], cwd=ROOT, check=True)
     with tempfile.TemporaryDirectory() as tmp:
@@ -96,3 +124,4 @@ if __name__ == "__main__":
         inter(Path(tmp))
         filtered(Path(tmp))
         profiles(Path(tmp))
+        damaged(Path(tmp))

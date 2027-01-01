@@ -50,6 +50,12 @@ Branch `codex/av1-decoder`, based on main at 5c0f79d. Source: AV1 Bitstream & De
 - Kept the original layer label for revised scalable files when printing picture checksums. cargo test --example av1_decode passed both tests. python3 tests/av1/run_tests.py passed 21 cases, including the eight new comparisons with both decoders.
 - All 242 conforming lists now match the release example line for line (611 pictures). The three conforming SVC streams select operating point 0 and display eight pictures each. The original L2T1 and L2T2 remain invalid under Annex A.
 
+## Stage 8 — hostile input
+
+- Enforced sequence identity except for operating parameters, distinct operating points, frame and layer order, one display per coded layer, metadata and padding bounds, and 4:2:2 partition restrictions. A failed temporal unit publishes neither reference refreshes nor a partial sequence change. Legacy SVC base frames without extension headers use the inferred zero IDs per §6.3.2. The five AOM 22-svc streams omit those base extensions despite §7.5. This decoder does not certify all timing, metadata semantics or Annex A rate constraints.
+- Tested 20,000 deterministic mutations of AOM and generated IVF temporal units in a scratch Rust harness with overflow checks. Flips, deletions, repetitions and exchanges, including adjusted OBU lengths and up to two clean preceding units. 575 accepted, 19,425 errors, zero panics or ten-second overruns, longest 129 ms, peak RSS 8,576 KiB on Linux. This measures the selected corpus, not all possible inputs.
+- `cargo test --lib av1::` passed 29, `cargo clippy` clean. `python3 tests/av1/run_tests.py` passed 21 comparisons and six negative cases including preservation of existing output. Scratch driver matched 465 generated streams and 242 AOM streams. The same two invalid level declarations remain. Three more temporary faults detected in grain overlap, scalability mode and operating point checks.
+
 ## Next
 
-Stage 8. Check hostile temporal units, allocations, metadata and conformance errors.
+Stage 9. Measure frame and tile parallelism and vectorizable loops. Keep the speed commits in the same draft per the one-PR instruction.

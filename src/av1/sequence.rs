@@ -11,8 +11,9 @@ pub(super) struct Format {
     pub color: ColorInfo,
 }
 
-#[derive(Default)]
+#[derive(Clone,Default)]
 pub(super) struct Sequence {
+    pub identity: Vec<u8>,
     pub format: Format,
     pub still: bool,
     pub reduced: bool,
@@ -47,6 +48,8 @@ pub(super) struct Sequence {
 impl Sequence {
     pub fn read(b: &mut Bits) -> R<Self> {
         let mut s = Self::default();
+        let mut original = b.clone();
+        let mut variable = Vec::new();
         s.format.profile = b.read(3)?;
         require(s.format.profile <= 2, "reserved AV1 profile")?;
         s.still = b.flag()?;
@@ -55,7 +58,7 @@ impl Sequence {
             require(s.still, "reduced header without still_picture")?;
             s.level = b.read(5)?;
         } else {
-            s.timing(b)?;
+            s.timing(b,&mut variable)?;
         }
         s.size_bits = (b.read(4)?+1,b.read(4)?+1);
         s.max = s.dimensions(b)?;
@@ -86,11 +89,17 @@ impl Sequence {
         s.restoration = b.flag()?;
         s.color(b)?;
         s.grain = b.flag()?;
+        // §7.5 excludes only operating_parameters_info from equality.
+        // Copy the bounded syntax bits, never the optional trailing padding.
+        for i in 0..b.position() {
+            let bit = original.read(1)? as u8;
+            s.identity.push(if variable.iter().any(|r| r.contains(&i)) { 0 } else { bit });
+        }
         trailing(b)?;
         Ok(s)
     }
 
-    fn timing(&mut self, b: &mut Bits) -> R<()> {
+    fn timing(&mut self, b: &mut Bits, variable: &mut Vec<std::ops::Range<usize>>) -> R<()> {
         let mut delay = 0;
         if b.flag()? {
             require(b.read(32)? != 0 && b.read(32)? != 0, "zero AV1 display clock")?;
@@ -112,8 +121,11 @@ impl Sequence {
             }
         }
         let initial = b.flag()?;
+        let mut points = Vec::new();
         for i in 0..=b.read(5)? {
             let op = b.read(12)?;
+            require(!points.contains(&op),"duplicate AV1 operating point")?;
+            points.push(op);
             let level = b.read(5)?;
             if i == 0 {
                 self.op = op;
@@ -122,7 +134,9 @@ impl Sequence {
             if level > 7 { b.flag()?; }
             if delay > 0 && b.flag()? {
                 self.timed.push(op);
+                let start = b.position();
                 b.skip((2*delay+1) as usize)?;
+                variable.push(start..b.position());
             }
             if initial && b.flag()? {
                 require(b.read(4)? < 10, "invalid initial display delay")?;

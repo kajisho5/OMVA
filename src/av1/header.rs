@@ -64,13 +64,15 @@ impl Header {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone,Default)]
 pub(super) struct References {
     slots: [Option<Arc<Header>>;8],
     previous: Option<u32>,
 }
 
 impl References {
+    pub fn empty(&self) -> bool { self.previous.is_none() }
+
     pub fn get(&self, i: usize) -> R<&Header> {
         self.slots[i].as_deref().ok_or_else(|| invalid(&format!("missing AV1 reference slot {i}")))
     }
