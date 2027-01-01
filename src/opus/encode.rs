@@ -112,6 +112,7 @@ pub struct Encoder {
     band: usize,
     last_gain: i32,
     history: [f64;16],
+    filters: [[f64;16];32],
 }
 
 impl Encoder {
@@ -122,7 +123,9 @@ impl Encoder {
             16000 => 2,
             _ => return Err(unsupported("unsupported_format",&format!("Opus: input rate {sample_rate} Hz"))),
         };
-        Ok(Self { band, last_gain: 0, history: [0.0;16] })
+        let wide = band==2;
+        let filters = std::array::from_fn(|i| lpc::coefficients(&lpc::frequencies(wide,i,&[0;16]),wide));
+        Ok(Self { band, last_gain: 0, history: [0.0;16], filters })
     }
 
     /// Encode exactly 20 ms of signed mono PCM. No lookahead or implicit padding.
@@ -141,11 +144,21 @@ impl Encoder {
         let mut first = 0;
         let mut a = [0.0;16];
         for i in 0..32 {
-            let trial = lpc::coefficients(&lpc::frequencies(wide,i,&[0;16]),wide);
+            let trial = self.filters[i];
             let mut score = 0.0;
-            for j in 16..signal.len() {
-                let error = signal[j]-predict(&trial[..d],&signal[..j]);
-                score += error*error;
+            // Four independent samples per tap, with the original summation order.
+            for j in (16..signal.len()).step_by(4) {
+                let mut prediction = [0.0;4];
+                for (k,&tap) in trial[..d].iter().enumerate() {
+                    let pos = j-1-k;
+                    let window = &signal[pos..pos+4];
+                    for x in 0..4 { prediction[x] += tap*window[x]; }
+                }
+                for x in 0..4 {
+                    let error = signal[j+x]-prediction[x];
+                    score += error*error;
+                }
+                if score>=best { break; }
             }
             if score<best { best=score; first=i; a=trial; }
         }

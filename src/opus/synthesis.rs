@@ -95,7 +95,8 @@ impl Channel {
 // are rounded to the nearest output sample.
 #[derive(Clone,Default)]
 struct Resampler {
-    kernels: Vec<Vec<f64>>,
+    kernels: Vec<[f64;6]>,
+    phases: usize,
     history: Vec<[f64;2]>,
 }
 
@@ -104,7 +105,7 @@ impl Resampler {
         let ratio = 48/rate(band);
         let delay = [26,33,34][band];
         let taps = 2*delay/ratio+2;
-        let mut kernels = Vec::new();
+        let mut kernels = vec![[0.0;6];taps];
         for phase in 0..ratio {
             let mut kernel = Vec::new();
             for i in 0..taps {
@@ -116,18 +117,30 @@ impl Resampler {
             }
             let total: f64 = kernel.iter().sum();
             for x in &mut kernel { *x/=total; }
-            kernels.push(kernel);
+            for (row,x) in kernels.iter_mut().zip(kernel) { row[phase]=x; }
         }
-        Self { kernels, history: vec![[0.0;2];taps] }
+        Self { kernels, phases: ratio, history: vec![[0.0;2];taps] }
     }
 
     fn push(&mut self, pair: [f64;2], channels: usize, samples: &mut Vec<i16>) {
         self.history.rotate_right(1);
         self.history[0] = pair;
-        for kernel in &self.kernels {
-            for c in 0..channels {
-                let v: f64 = self.history.iter().zip(kernel).map(|(h,k)| h[c]*k).sum();
-                samples.push((v*32768.0).round() as i16);
+        // Accumulate the phases together so every tap reads the history once.
+        let filter = |channel: usize| {
+            let mut sum = [0.0;6];
+            for (row,h) in self.kernels.iter().zip(&self.history) {
+                for i in 0..6 { sum[i] += h[channel]*row[i]; }
+            }
+            sum
+        };
+        let left = filter(0);
+        if channels==1 {
+            samples.extend(left[..self.phases].iter().map(|&x| (x*32768.0).round() as i16));
+        } else {
+            let right = filter(1);
+            for i in 0..self.phases {
+                samples.push((left[i]*32768.0).round() as i16);
+                samples.push((right[i]*32768.0).round() as i16);
             }
         }
     }

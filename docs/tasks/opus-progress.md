@@ -47,6 +47,31 @@ Reverse direction: ffmpeg 12 kb/s CBR SILK sweep, 51 packets each. MB 27.16 and 
 
 20,000 changed, truncated, repeated and exchanged packets from all 12 vectors: 2,720 decoded, 17,280 errors, maximum 30.69 ms. 20,000 mutated PCM buffers: 10,000 encoded and decoded with matching final range, 10,000 length errors, maximum 23.53 ms. 8,448 KiB process peak RSS, no panic or timeout.
 
+## Stage 6 — speed and size
+
+Cached the encoder's fixed filter set and evaluated four predictions together with an early exit when accumulated squared error reaches the best score. Resampling accumulates all phases together with a separate mono path. The first resampler change (interleaved channels per tap) took 1.2902 s summed versus 1.2806 s and was discarded. Final bitstreams and PCM were byte identical to baseline on each timing input. All three full vector outputs also matched baseline. Repeated both hostile runs: same counts, maximum 21.467 and 26.566 ms, peak 8,192 KiB. All 26 planted faults detected after adding reflection boundary and single-factor polynomial tests for two initial escapes.
+
+120 s 432 Hz mono tone, wall seconds including I/O, medians of three, shared host. ffmpeg 9.1 uses libopus, voip 48 kb/s for encoding, Ogg-wrapped Rust packets for decoding. The Rust example uses IETF framing. Decoding produces stereo at 48 kHz. The retained decoder was remeasured against baseline after the first experiment.
+
+|kHz|Direction|Before|After|ffmpeg -threads 1|ffmpeg default|
+|---:|---|---:|---:|---:|---:|
+|8|encode|0.5364|0.2312|1.0771|0.9705|
+|12|encode|0.8017|0.2865|1.3912|1.1772|
+|16|encode|1.0576|0.5435|1.5026|1.4349|
+|8|decode|0.3380|0.2850|0.6662|1.2431|
+|12|decode|0.6198|0.3491|1.3891|1.1290|
+|16|decode|0.7016|0.5241|0.8758|0.7699|
+
+Summed reductions of 55.7% for encoding and 30.2% for decoding. This signal did not give comparable fidelity at 48 kb/s. For a quality comparison, used ten seconds of 581 Hz plus 1420 Hz at amplitudes 11000 and 3000. Measured sample SNR through ffmpeg 9.1 libopus at the original sample instants after delay compensation, counted only packet bytes, and timed three encodes per selected rate. ffmpeg libopus lowdelay can use CELT. SNR is a waveform metric only.
+
+|kHz|Rust dB / bytes / s|ffmpeg dB / bytes / s|ffmpeg setting|
+|---:|---:|---:|---|
+|8|34.01 / 60454 / 0.0361|34.09 / 36945 / 0.2717|24640 b/s VBR|
+|12|31.46 / 87560 / 0.0452|31.68 / 31062 / 0.1743|24765 b/s CBR, 6 kHz cutoff|
+|16|45.91 / 115666 / 0.0826|43.07 / 180159 / 0.1562|127531 b/s VBR, unmatched|
+
+Rust was faster here but 64% and 182% larger at the two close SNRs. At 16 kHz, ffmpeg remained at 43.07 dB even at 239546 b/s CBR. No matched-quality conclusion for that case.
+
 ## Next
 
-Measure the speed of both directions, compare output sizes and run repository checks.
+Finish repository checks. The external 8 kHz sweep and CELT limitations remain open.

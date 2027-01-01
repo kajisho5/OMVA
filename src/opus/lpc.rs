@@ -169,6 +169,8 @@ mod tests {
         }
         assert!(stable(&[2048,0]));
         assert!(!stable(&[-4096,0]));
+        assert!(!stable(&[-4095]));
+        assert_eq!(polynomial(&[65536])[1],-65536);
         assert!(!stable(&[3000,2000]));
         assert_eq!(polynomial(&[65536,0,-65536])[..3],[65536,0,65536]);
     }
