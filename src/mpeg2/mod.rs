@@ -77,3 +77,7 @@ mod tests {
         for mut bad in [&[0,1,3][..],&[0,0,1],&[0,0,2,3]] { assert!(unit(&mut bad).is_err()); }
     }
 }
+
+mod motion;
+mod decode;
+pub use decode::{decode,Frame};

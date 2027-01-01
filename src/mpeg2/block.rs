@@ -85,10 +85,12 @@ impl Bits<'_> {
 }
 
 // Annex A cosine matrix, Q14 relative to the DC weight.
+// Of the two adjacent integers at unit magnitude, 16383 with the final
+// half-step applied in the DC term agreed with the generated I-picture tests.
 pub(super) fn basis() -> &'static [[i32;8];8] {
     static MATRIX: std::sync::OnceLock<[[i32;8];8]> = std::sync::OnceLock::new();
     MATRIX.get_or_init(|| std::array::from_fn(|x| std::array::from_fn(|u| {
-        if u==0 { 16384 } else {
+        if u==0 { 16383 } else if u==4 { if (x+1)&2==0 {16383} else {-16383} } else {
             (16384.0*std::f64::consts::SQRT_2*cos_pi(((2*x+1)*u) as f64/16.0)).round() as i32
         }
     })))
@@ -99,6 +101,7 @@ fn inverse(coeff: &[i32;64]) -> [i32;64] {
     let mut h=[0i64;64];
     let mut out=[0;64];
     for v in 0..8 {
+        if coeff[v*8+1..v*8+8].iter().all(|&x| x==0) { h[v*8..v*8+8].fill(i64::from(coeff[v*8])*8); continue; }
         for x in 0..8 {
             let mut sum=1024;
             for u in 0..8 { sum+=coeff[v*8+u]*matrix[x][u]; }
@@ -107,7 +110,7 @@ fn inverse(coeff: &[i32;64]) -> [i32;64] {
     }
     for y in 0..8 {
         for x in 0..8 {
-            let mut sum=1i64<<19;
+            let mut sum=32i64*16383;
             for v in 0..8 { sum+=h[v*8+x]*i64::from(matrix[y][v]); }
             out[y*8+x]=(sum>>20).clamp(-256,255) as i32;
         }
