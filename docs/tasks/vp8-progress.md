@@ -18,6 +18,12 @@ Implemented §§16–18, including the adjacent vector census, splits, sign bias
 
 The initial run matched 12 complete files. The three-bit small vector tree must follow the §17.1 probability indices in depth-first order. The §16.4 split contexts for a zero left neighbor and a zero above neighbor were reversed. Added tests covering all eight magnitudes and all five contexts. Eleven unit tests passed. All 62 official streams now match all 1,932 displayed MD5s, including the four cases handled as described in stage 1. Six generated 10-frame flat and moving clips at versions 0 and 1 also matched ffmpeg 9.1.
 
+## Stage 4 — safety and generated inputs
+
+The new generated comparison ran on 24 libvpx streams (576 pictures), versions 0–3, 1/2/4/8 token partitions, all-key, inter, error-resilient and non-multiple sizes. Every byte matched ffmpeg 9.1 native VP8. Twelve isolated unit tests passed. An all-zero interval test checks odd sizes, hidden reference updates and recovery after a rejected frame. Of 27 faults planted separately in scratch copies, 26 were caught immediately. Added both exceptional vertical-left positions to the direction test and confirmed the last fault now fails.
+
+20,000 deterministic bit flips, deletions, duplications and swaps on six generated IVF streams and four official first frames, optimized with overflow checks. 5,488 successful parses, 14,512 errors, longest case 75.566 ms, peak RSS 8,448 KiB. No panic or timeout.
+
 ## Next
 
-Exercise more generated streams, hostile input and test sensitivity.
+Benchmark and repeat conformance checks.

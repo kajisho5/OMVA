@@ -103,3 +103,36 @@ impl Decoder {
         Ok(Some(Frame { source_index,random_access:h.key,width,height,scale:self.cfg.scale,planes }))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zero_intervals() {
+        // The lower endpoint chooses the first branch everywhere. Each
+        // block starts with EOB and the chroma uses boundary DC.
+        let mut key=vec![16,8,0,0x9d,1,42,15,0,11,0];
+        key.resize(106,0);
+        let mut d=Decoder::new();
+        let mut inter=vec![0;99];
+        inter[..3].copy_from_slice(&[17,8,0]);
+        assert!(d.decode(&inter).is_err());
+        let f=d.decode(&key).unwrap().unwrap();
+        assert_eq!((f.width,f.height,f.source_index),(15,11,0));
+        assert!(f.random_access);
+        assert_eq!(f.planes,[[vec![128;60],vec![129;105]].concat(),vec![128;48],vec![128;48]]);
+        key[6]=0;
+        assert!(d.decode(&key).is_err());
+        key[6]=16;
+        key[3]=0;
+        assert!(d.decode(&key).is_err());
+        key[3]=0x9d;
+        key[0]=0;
+        assert!(d.decode(&key).unwrap().is_none());
+        let f=d.decode(&inter).unwrap().unwrap();
+        assert_eq!((f.width,f.height,f.source_index),(16,11,2));
+        assert!(!f.random_access);
+        assert_eq!(f.planes[0],[128;176]);
+    }
+}

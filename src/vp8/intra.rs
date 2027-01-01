@@ -150,6 +150,9 @@ mod tests {
             p.predict(16,16,4,mode);
             assert_eq!(p.pixels[16*32+16],want,"mode {mode}");
         }
+        p.predict(16,16,4,7);
+        assert_eq!(p.pixels[18*32+19],84);
+        assert_eq!(p.pixels[19*32+19],88);
         assert_eq!(p.edge(12,24,4).0[4..8],[64,68,72,76]);
         assert_eq!(p.edge(28,24,4).0[4..8],[124;4]);
     }
