@@ -4,6 +4,8 @@ mod bits;
 mod cabac;
 mod headers;
 mod tables;
+mod quant_tables;
+mod quant;
 mod residual;
 mod intra;
 use cabac::{Cabac,State};

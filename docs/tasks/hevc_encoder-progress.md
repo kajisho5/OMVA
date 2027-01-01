@@ -40,6 +40,10 @@ Each row uses the same four 4:2:0 testsrc2 frames at 24 fps. Times are wall seco
 
 Sum of medians fell from 2.5488 s to 1.7160 s (32.7%). Faster here, but 14.6–17.5% more bytes than default x265. Short synthetic clips favor limited search. No speed or size claim for other footage.
 
+## Lossy extension 1 — transform and coefficient coding
+
+Continues on the original branch. Extracted (8-319), (8-321) and Tables 9-26 to 9-31 from H.265 (01/2026). Verified all mirrored half-rows. Table sums before removing the bypass-only significance entries were 5,985, 1,489, 18,785, 11,106 and 2,405 for position, group, significance and the two level flags. Implemented integer forward and inverse transforms at sizes 8, 16 and 32, depth-adjusted scaling, the Table 8-10 chroma curve and position-dependent diagonal significance contexts. All 18 standalone tests passed, including row energy, constant reconstruction and the previous lossless tests. No lossy bitstream comparison at this stage.
+
 ## Next
 
-No merge. Remaining limits include independent 14–16 bit verification, lossy rate control, motion search and B pictures.
+Connect the transform to lossy picture coding and compare reconstructions.

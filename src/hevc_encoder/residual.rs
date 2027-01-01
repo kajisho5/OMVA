@@ -1,5 +1,5 @@
 //! H.265 §§7.3.8.11, 9.3.3.11 and 9.3.4.2.3–7. Intra, diagonal
-//! scan, shared significance contexts and no hidden signs.
+//! scan, shared or position-dependent significance, no hidden signs.
 use super::{Cabac,State};
 
 #[derive(Clone)]
@@ -8,32 +8,26 @@ pub(super) struct Contexts {
     pub bypass: State, pub part: State, pub mode: State, pub chroma: State,
     pub cbf: [State;2],
     last: [[State;18];2], group: [State;4], significant: [State;2],
+    position: Option<[State;42]>,
     greater_one: [State;24], greater_two: [State;6],
 }
 
 impl Contexts {
     pub fn new(inter: bool) -> Self {
-        // Tables 9-8, 9-9–13, 9-21–22 and 9-26–31, initType 0.
-        let s = |v| State::new(v,26);
-        let skip = [197,185,201].map(s);
-        let pred = s(149);
-        if inter {
-            return Self { skip,pred,
-                bypass:s(154),part:s(154),mode:s(154),chroma:s(152),cbf:[111,149].map(s),
-                last:[[125,110,94,110,95,79,125,111,110,78,110,111,111,95,94,108,123,108].map(s);2],
-                group:[121,140,61,154].map(s),significant:[140,140].map(s),
-                greater_one:[154,196,196,167,154,152,167,182,182,134,149,136,153,121,136,137,
-                    169,194,166,167,154,167,137,182].map(s),
-                greater_two:[107,167,91,122,107,167].map(s),
-            };
-        }
-        Self { skip,pred,
-            bypass:s(154),part:s(184),mode:s(184),chroma:s(63),cbf:[141,94].map(s),
-            last:[[110,110,124,125,140,153,125,127,140,109,111,143,127,111,79,108,123,63].map(s);2],
-            group:[91,171,134,141].map(s),significant:[141,111].map(s),
-            greater_one:[140,92,137,138,140,152,138,139,153,74,149,92,139,107,122,152,
-                140,179,166,182,140,227,122,197].map(s),
-            greater_two:[138,153,136,167,152,152].map(s),
+        Self::init(usize::from(inter),26,false)
+    }
+
+    pub fn init(kind: usize, qp: i32, quantized: bool) -> Self {
+        use super::quant_tables::*;
+        let s=|v| State::new(v,qp);
+        Self {
+            skip:[197,185,201].map(s),pred:s([149,149,134][kind]),bypass:s(154),
+            part:s([184,154,154][kind]),mode:s([184,154,183][kind]),chroma:s([63,152,152][kind]),
+            cbf:[[141,94],[111,149],[111,149]][kind].map(s),
+            last:[LAST[kind].map(s);2],group:GROUP[kind].map(s),
+            significant:if kind==0 { [141,111].map(s) } else { [140,140].map(s) },
+            position:quantized.then(|| SIG[kind].map(s)),
+            greater_one:ONE[kind].map(s),greater_two:TWO[kind].map(s),
         }
     }
 }
@@ -57,6 +51,21 @@ const fn scan<const N: usize>(side: usize) -> [usize;N] {
 const LOCAL: [usize;16] = scan(4);
 const SMALL: [usize;16] = scan(4);
 const LARGE: [usize;64] = scan(8);
+
+// H.265 (9-42) through (9-55), diagonal scan, transform sizes 8 to 32.
+fn significance(size: usize, chroma: bool, g: usize, j: usize, right: bool, below: bool) -> usize {
+    let base=if chroma {27} else {0};
+    if g==0 && j==0 { return base; }
+    let (x,y)=(j%4,j/4);
+    let local=match (right,below) {
+        (false,false) => if x+y==0 {2} else {usize::from(x+y<3)},
+        (true,false) => 2usize.saturating_sub(y),
+        (false,true) => 2usize.saturating_sub(x),
+        (true,true) => 2,
+    };
+    let offset=if size==8 {9} else if chroma {12} else {21};
+    base+offset+local+3*usize::from(!chroma && g!=0)
+}
 
 fn prefix(c: &mut Cabac, ctx: &mut [State;18], n: u32, log: u32, chroma: bool) -> u32 {
     let bits = if n < 4 { 0 } else { n.ilog2()-1 };
@@ -112,7 +121,7 @@ impl Contexts {
     }
 
     pub fn block(&mut self, c: &mut Cabac, data: &[i32], size: usize, chroma: bool) {
-        let groups = if size == 32 { &LARGE[..] } else { &SMALL[..] };
+        let groups = match size { 32 => &LARGE[..], 16 => &SMALL[..], 8 => &scan::<4>(2)[..], _ => unreachable!() };
         let width = size/4;
         let k = chroma as usize;
         let mut flags = [false;64];
@@ -147,7 +156,14 @@ impl Contexts {
             } else { 16 };
             for &j in LOCAL[..end].iter().rev() {
                 let v = at(j);
-                if j != 0 || !inner || len > 0 { c.decision(&mut self.significant[k],v != 0); }
+                if j != 0 || !inner || len > 0 {
+                    let state=if let Some(states)=&mut self.position {
+                        let right=g%width+1<width && flags[g+1];
+                        let below=g/width+1<width && flags[g+width];
+                        &mut states[significance(size,chroma,g,j,right,below)]
+                    } else { &mut self.significant[k] };
+                    c.decision(state,v!=0);
+                }
                 if v != 0 { values[len] = v; len += 1; }
             }
             if len > 0 {
