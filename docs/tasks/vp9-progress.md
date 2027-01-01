@@ -74,6 +74,12 @@ Used four generated 12-frame testsrc2 sequences at 24 fps, 4:2:0, CRF 27, libvpx
 - F adds C's shortcuts to E, retained after a separate paired measurement showed a 7.4% improvement. Both 1080p cases slowed slightly in that pair. The final sum is 77.4% below stage 8 but still 2.23× the single-threaded ffmpeg time and 3.89× default. The test has frequent key frames. The gain may be smaller with long groups or one tile column. The worker also needs more memory.
 - Added tests of serial versus parallel tile counts, context continuity and the separate cosine rounding points. The temporary harness passed 24 tests and the optimized F example passed the 27 generated cases. D reproduced all 727 previous comparison results. Full suite, release verification and replay of the published comparisons are running, as are 19 full-length ffmpeg comparisons with no published lists.
 
+## Optimized decoder verification
+
+- Repeated all 727 listed comparisons. Both the sorted comparison report and all per-picture digest files matched the pre-optimization run exactly (`diff` and `diff -qr`). This includes the 191 outstanding differences from the distributed lists.
+- `cargo test` passed 653 tests, `cargo test --example vp9_decode` passed one, `cargo clippy` had no warnings and `python3 .claude/skills/verify/check.py vp9` passed in 39.8 seconds.
+- Repeated the 20,000 damaged inputs. 377 returned pictures and 19,623 returned errors, with zero panics or timeouts. Longest 1.101 s with concurrent comparisons, peak RSS 8,448 KiB.
+
 ## Next
 
-Finish verification of the optimized decoder. Keep the 191 unresolved lists visible.
+Finish all 19 long comparisons against ffmpeg 9.1. Preserve the outstanding differences in the report.
