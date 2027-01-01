@@ -46,7 +46,7 @@ FOLDER = MEMORY if os.path.isdir(MEMORY) and shutil.disk_usage(MEMORY).free > 4e
 COUNTERPARTS = {
     "demuxers": ("formats to read", ["flac", "matroska,webm", "mov,mp4,m4a,3gp,3g2,mj2", "mp3", "mpegts", "srt", "wav", "webvtt"]),
     "muxers": ("formats to write", ["ipod", "matroska", "mov", "mp4", "wav", "webm"]),
-    "decoders": ("decoders", ["aac", "flac", "h264", "mp3", "pcm_s16le", "pcm_s24le", "pcm_s32le", "pcm_u8", "subrip", "webvtt"]),
+    "decoders": ("decoders", ["aac", "flac", "h264", "hevc", "mp3", "pcm_s16le", "pcm_s24le", "pcm_s32le", "pcm_u8", "subrip", "webvtt"]),
     "encoders": ("encoders", ["aac", "libx264", "mov_text", "pcm_s16le", "pcm_s24le", "pcm_s32le", "pcm_u8", "png"]),
     "filters": ("filters", ["alimiter", "blackdetect", "crop", "ebur128", "fps", "hflip", "loudnorm", "pad", "scale",
                             "silencedetect", "subtitles", "transpose", "vflip", "volume"]),
@@ -61,18 +61,24 @@ UNANSWERED = {
 # accepted, and why it is more. The newer the processor, the faster is ffmpeg in
 # comparison, so the limits come from the computers of the CI.
 SLOW_PICTURES = "ffmpeg's H.264 decoder uses instructions that were written by hand for each kind of processor"
+SLOW_HEVC = "ffmpeg's HEVC decoder uses instructions that were written by hand for each kind of processor, and divides a picture among threads"
 SLOW_ENCODING = "x264 has vector instructions written by hand, and OMVA encodes at a finer quality by default"
 SLOWER = {
     ("remux", "1 min of 1080p to MKV"): (2.0, "the movie is verified in memory before it is written, and the file again afterwards"),
     ("decode", "5 min of FLAC"): (1.9, "the MD5 checksum of the samples is compared, and the output is read back and compared, on one thread"),
     ("black", "1 min of 1080p"): (1.7, SLOW_PICTURES),
     ("black", "20 s of 1080p with one key frame"): (2.6, SLOW_PICTURES),
+    ("black", "20 s of HEVC in 1080p"): (14, SLOW_HEVC + ". OMVA also compares the checksum of each picture"),
     ("frame", "a picture 10 s behind the only key frame"): (2.4, SLOW_PICTURES),
+    ("frame", "a picture in 20 s of HEVC in 1080p"): (3.0, SLOW_HEVC),
     ("convert", "5 s of 1080p as 720p"): (2.4, SLOW_ENCODING),
     ("convert", "subtitles drawn into 5 s of 1080p"): (2.4, SLOW_ENCODING),
 }
+LARGE_HEVC = "the HEVC decoder keeps every sample in 16 bits, also those of a stream with 8 bits"
 LARGER = {
     ("black", "1 min of 1080p"): (1.4, "each thread has a decoder of its own, with the pictures that it refers to"),
+    ("black", "20 s of HEVC in 1080p"): (3.2, LARGE_HEVC),
+    ("frame", "a picture in 20 s of HEVC in 1080p"): (1.6, LARGE_HEVC),
 }
 
 # How many times as large as those of ffmpeg OMVA's movies may be at the same quality, by

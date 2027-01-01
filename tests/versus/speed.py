@@ -44,10 +44,14 @@ JOBS = {
                ["ffmpeg -i {in} -an -vf blackdetect=d=0.1:pic_th=0.98:pix_th=0.10 -f null -"]),
               ("1 min of 1080p, parts of 2 s or more", "movie.mp4", "{in}",
                ["ffmpeg -i {in} -an -vf blackdetect=d=2:pic_th=0.98:pix_th=0.10 -f null -"]),
+              ("20 s of HEVC in 1080p", "hevc.mp4", "{in} --min-duration 0.1",
+               ["ffmpeg -i {in} -an -vf blackdetect=d=0.1:pic_th=0.98:pix_th=0.10 -f null -"]),
               ("20 s of 1080p with one key frame", "one-key.mp4", "{in} --min-duration 0.1",
                ["ffmpeg -i {in} -an -vf blackdetect=d=0.1:pic_th=0.98:pix_th=0.10 -f null -"])],
     "frame": [("a picture in 1 min of 1080p", "movie.mp4", "{in} --output {out}.png --time 30.5",
                ["ffmpeg -ss 30.5 -i {in} -frames:v 1 {out}.png"]),
+              ("a picture in 20 s of HEVC in 1080p", "hevc.mp4", "{in} --output {out}.png --time 10.5",
+               ["ffmpeg -ss 10.5 -i {in} -frames:v 1 {out}.png"]),
               ("a picture 10 s behind the only key frame", "one-key.mp4", "{in} --output {out}.png --time 10",
                ["ffmpeg -ss 10 -i {in} -frames:v 1 {out}.png"])],
     "analyze": [("1 min of 1080p", "movie.mp4", "{in}",
@@ -78,6 +82,11 @@ def make(name, path):
         return
     if name == "short.mp4":
         media.movie(path, 150, size=(1920, 1080))
+        return
+    if name == "hevc.mp4":
+        media.movie(path + ".mp4", 600, size=(1920, 1080))
+        ffmpeg("-i", path + ".mp4", "-c", "copy", *media.X265, "-g", "30", path)
+        os.remove(path + ".mp4")
         return
     if name == "one-key.mp4":
         media.movie(path, 600, size=(1920, 1080), keys=600)

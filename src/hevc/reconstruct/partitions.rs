@@ -49,15 +49,15 @@ fn trailing(bytes: &[u8], position: usize, last: bool) -> R<()> {
         "data after HEVC CABAC termination")
 }
 
-pub(super) fn decode(s: &Sps, p: &Pps, pic: &Picture, poc: i32, ready: &BTreeMap<u32, Saved>,
-                     buffer: &order::Buffer, data: &mut PictureData, helpers: &Helpers) -> R<()> {
+pub(super) fn decode(s: &Sps, p: &Pps, pic: &Picture, poc: i32, references: &[Arc<Slot>],
+                     data: &mut PictureData, helpers: &Helpers) -> R<()> {
     let (w,h) = s.grid();
     let width = w as usize;
     let side = s.ctb as usize;
     let tiles = tiles(p,width,h as usize)?;
     if helpers.free() > 0 && pic.segments.len() == 1 && !pic.segments[0].slice.starts.is_empty() {
         let segment = &pic.segments[0];
-        let lists = Lists::new(s,&segment.slice,poc,ready,buffer)?;
+        let lists = Lists::new(s,&segment.slice,poc,references,helpers)?;
         return workers::decode(s,p,segment,lists,&tiles,data,helpers);
     }
     let mut scan = tiles.iter().enumerate().flat_map(|(i, t)| {
@@ -69,7 +69,7 @@ pub(super) fn decode(s: &Sps, p: &Pps, pic: &Picture, poc: i32, ready: &BTreeMap
     let mut wave = None;
     for (segment_id, segment) in pic.segments.iter().enumerate() {
         let slice = &segment.slice;
-        let lists = Lists::new(s, slice, poc, ready, buffer)?;
+        let lists = Lists::new(s, slice, poc, references, helpers)?;
         require(scan.peek().is_some_and(|&(_,x,y)| y*width+x == slice.address), "slice outside tile scan order")?;
         if !slice.dependent {
             slice_id = segment_id;

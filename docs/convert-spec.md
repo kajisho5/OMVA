@@ -1,4 +1,4 @@
-# OMVA convert Component Specification v0.8 Draft
+# OMVA convert Component Specification v0.9 Draft
 
 Created 2026-12-25. The first component of Stage 4. It changes what the other components only copy: this version sets the volume of the sound, gives the pictures another size, part, direction, rate or quality, and adds subtitles, as a track or drawn into the pictures. Reading and writing are stated in movie-model-spec.md, decoding in audio-decode-spec.md and video-decode-backend-spec.md, encoding in encode-spec.md, measuring in loudness-spec.md. Error codes are those of the OMVA Error Taxonomy Registry 0.10.
 
@@ -9,7 +9,7 @@ Status: Draft. Reference implementation: `src/convert.rs`, `src/convert_pictures
 - Input: an MP4 or MOV file, and a list of changes. Output: one file with all changes
 - **Everything that the request does not mention is copied**, bit by bit, as remux does. The report states for each track whether it was `copied`, `encoded` or `added`
 - All changes are stated in one request because each encoding costs quality. Someone who changes the volume and later something else about the same sound would encode it twice
-- Not in this version: pictures that are not H.264 as the decoder accepts it, sound that is not AAC-LC. An input that needs them is refused with a reason
+- Not in this version: pictures that are neither H.264 nor HEVC as the decoders accept them (video-decode-backend-spec.md §7.8 and §12), sound that is not AAC-LC. An input that needs them is refused with a reason
 
 ## 2. Interface
 
@@ -44,7 +44,7 @@ In this order. The first one that fails ends the run. Encoding begins only when 
 4. The input is read by movie-model-spec.md §3, and its tracks can be copied (cut-extract-join-spec.md §3, 6 to 8)
 5. (sound) The track exists: unsupported_format / no_audio_track, invalid_argument / track_out_of_range. It can be decoded, and its times agree with its sound (audio-decode-spec.md §3 to §5)
 6. (sound) The encoder can write the sound with the requested rate: invalid_argument / invalid_request, with the rates that are possible
-7. (pictures) The input has a video track that shows pictures (unsupported_format / no_video_track, no_samples), and they can be decoded (video-decode-backend-spec.md §4), unless only the file turns them (§5.7). The size and the part are possible (§5.1, §5.7), and the encoder can write it: invalid_argument / invalid_request, unsupported_format / dimensions_exceeded. That a picture is damaged is found when its turn comes
+7. (pictures) The input has a video track that shows pictures (unsupported_format / no_video_track, no_samples), and they can be decoded (video-decode-backend-spec.md §4, and frame-extract-spec.md §3.3 for Dolby Vision), unless only the file turns them (§5.7). The size and the part are possible (§5.1, §5.7), and the encoder can write it: invalid_argument / invalid_request, unsupported_format / dimensions_exceeded. That a picture is damaged is found when its turn comes
 8. (drawn subtitles) The font can be used and has every character of the text (§6.5), the text fits into the picture (§6.6), and each subtitle appears while the movie shows a picture (§6.7)
 9. (subtitles) The file can be read (§6.1), the input has a video track (unsupported_format / no_video_track), and no subtitle begins behind the end of the movie (§6.3)
 10. (sound) The sound is measured, and the target can be reached (§4.2)
@@ -118,7 +118,7 @@ With `--limiter`, peaks above the limit are lowered, and nothing else. Every sam
 
 - `--size <W>x<H>` is the size of the pictures as they are shown. If the file turns them by 90 or 270 degrees, as phones do, the stored size has width and height exchanged. The turn stays
 - With `<W>x` or `x<H>` the other one follows from the shape, rounded to an even number
-- **The shape stays.** It is the width and the height of the stored picture, times the shape of a sample (`pasp`, or if there is none, the VUI of H.264). If neither states it, the shape is that of the track header with its matrix, which can make the pictures wider or higher. The pictures have this shape themselves then, and the matrix only turns, moves and scales them. A size with another shape is refused, and the message names sizes that keep it. Half a step of 2 in one of the numbers is no other shape: 854x480 fits 16:9
+- **The shape stays.** It is the width and the height of the stored picture, times the shape of a sample (`pasp`, or if there is none, the VUI of H.264 or HEVC). If neither states it, the shape is that of the track header with its matrix, which can make the pictures wider or higher. The pictures have this shape themselves then, and the matrix only turns, moves and scales them. A size with another shape is refused, and the message names sizes that keep it. Half a step of 2 in one of the numbers is no other shape: 854x480 fits 16:9
 - With a new size, the samples are square. Without one, their shape stays
 - Pictures can become larger. That adds no detail
 - If the pictures have that size and square samples already, and there is no `--qp`, they are copied
@@ -357,6 +357,7 @@ Compared with ffmpeg 9.1, which does the same with `-af loudnorm` or `-af volume
 
 ## Change History
 
+- v0.9 (2027-01-01): Pictures in HEVC can be changed. The result is H.264 with 8 bits. Colour boxes stay, also those of high dynamic range, and what the output does not have any more, such as a second layer, is in `not_carried_over`
 - v0.8 (2027-01-01): the name of the output can lead to a Matroska or WebM file (matroska-spec.md §8)
 - v0.7 (2027-01-01): Parts, frames, directions and rates (§5.7, §5.8)
 - v0.6 (2027-01-01): The encoder uses B pictures. So there are composition offsets, and an edit list wherever pictures are encoded (§5.4)

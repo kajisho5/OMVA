@@ -14,6 +14,7 @@ mod syntax;
 use crate::{corrupt, unsupported, PErr, R};
 use crate::h264::ColorInfo;
 use headers::{Pps, Slice, Sps, Vps};
+use reconstruct::Slot;
 use syntax::{Bits, Nal};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -48,7 +49,7 @@ pub struct Decoder {
     pps: BTreeMap<u32, Arc<Pps>>,
     next: u32,
     check_hashes: bool,
-    ready: BTreeMap<u32, reconstruct::Saved>,
+    ready: BTreeMap<u32, Arc<Slot>>,
     buffer: order::Buffer,
 }
 
@@ -64,27 +65,103 @@ struct Segment {
     data: Vec<u8>,
 }
 
-// Parameter sets can change in the next access unit. Each job retains
-// the versions and the reference markings active at its own picture.
-struct Job {
+/// The head of a picture, read in decoding order. It can be decoded at any time and on
+/// any thread: what it needs of other pictures, it waits for. If it is dropped
+/// instead, the pictures that refer to it fail.
+pub struct Task {
     index: u32,
-    poc: i32,
     pic: Picture,
     p: Arc<Pps>,
     s: Arc<Sps>,
-    buffer: order::Buffer,
-    indices: Vec<u32>,
+    slot: Arc<Slot>,
+    references: Vec<Arc<Slot>>,
+    /// The pictures that are to be shown next as soon as this one is decoded.
+    shown: Vec<(u32, Arc<Slot>)>,
 }
 
-impl Job {
-    fn run(&self, ready: &BTreeMap<u32, reconstruct::Saved>, helpers: &Helpers) -> R<reconstruct::Saved> {
-        reconstruct::picture(&self.s, &self.p, &self.pic, self.index, self.poc, ready, &self.buffer, helpers)
+impl Task {
+    /// Whether the stream wants the picture to be shown.
+    pub fn is_shown(&self) -> bool {
+        self.pic.segments[0].slice.output
+    }
+
+    /// Whether the picture is one field of an interlaced frame.
+    pub fn is_field(&self) -> bool {
+        self.s.is_fields
+    }
+
+    pub fn run(self, helpers: &Helpers) -> R<Decoded> {
+        let saved = reconstruct::picture(&self.s, &self.p, &self.pic, self.index, self.slot.poc, &self.references, helpers)
             .map_err(|mut e| {
                 if e.category == "corrupt_file" { e.code = "invalid_bitstream".into(); }
                 e.message = format!("HEVC picture {}: {}", self.index, e.message);
                 e
-            })
+            })?;
+        self.slot.set(Some(saved));
+        Ok(Decoded { index: self.index, slot: self.slot.clone() })
     }
+}
+
+impl Drop for Task {
+    fn drop(&mut self) {
+        // Without effect if it has been decoded.
+        self.slot.set(None);
+    }
+}
+
+/// A decoded picture.
+pub struct Decoded {
+    index: u32,
+    slot: Arc<Slot>,
+}
+
+/// The luma samples of a picture, where the decoder has written them. The row `y`
+/// begins at `y * stride`.
+pub struct Luma<'a> {
+    pub data: &'a [u16],
+    pub stride: usize,
+    pub width: u32,
+    pub height: u32,
+    pub depth: u32,
+    pub full_range: bool,
+}
+
+impl Decoded {
+    pub fn frame(&self) -> R<Frame> {
+        Ok(self.slot.get(&Helpers::new(0))?.frame(self.index))
+    }
+
+    pub fn luma(&self) -> R<Luma<'_>> {
+        Ok(self.slot.get(&Helpers::new(0))?.luma())
+    }
+}
+
+/// What a sequence parameter set states about the pictures.
+pub struct Stated {
+    pub width: u32,
+    pub height: u32,
+    pub depths: [u32; 2],
+    pub chroma_format: u32,
+    pub is_fields: bool,
+    /// The layers in time: pictures of one of them refer only to those of the same and
+    /// of lower ones.
+    pub temporal_layers: u32,
+    pub color: ColorInfo,
+    pub sample_aspect: Option<(u16, u16)>,
+}
+
+/// Read a sequence parameter set, with its NAL unit header. `None` if it belongs to
+/// another layer than the base layer.
+pub fn stated(unit: &[u8]) -> R<Option<Stated>> {
+    let nal = Nal::parse(unit)?;
+    require(nal.kind == 33, "not a sequence parameter set")?;
+    if nal.layer != 0 { return Ok(None); }
+    let data = syntax::rbsp(&unit[2..])?;
+    let (_, s) = Sps::read(&mut Bits::new(&data)?)?;
+    let [left, right, top, bottom] = s.crop;
+    Ok(Some(Stated { width: s.width - left - right, height: s.height - top - bottom, depths: s.depths,
+        chroma_format: s.format, is_fields: s.is_fields, temporal_layers: s.layers + 1, color: s.color,
+        sample_aspect: s.aspect }))
 }
 
 impl Decoder {
@@ -121,6 +198,9 @@ impl Decoder {
                     require(b.u(3)? <= 2, "invalid AUD picture type")?;
                     b.end()?;
                 }
+                // It belongs to the picture in front. Some programs write it into the next access
+                // unit, where it says the same.
+                36 | 37 if pic.is_none() => self.buffer.end_sequence(),
                 36 | 37 => *end = true,
                 40 => {
                     let picture = pic.as_mut().ok_or_else(|| invalid("suffix SEI before a picture"))?;
@@ -165,7 +245,7 @@ impl Decoder {
         })
     }
 
-    fn prepare(&mut self, units: &[&[u8]]) -> R<(Option<Picture>, Vec<u32>)> {
+    fn read(&mut self, units: &[&[u8]]) -> R<(Option<Picture>, Vec<u32>)> {
         let mut pic = None;
         let mut end = false;
         for &unit in units { self.unit(unit, &mut pic, &mut end)?; }
@@ -179,16 +259,25 @@ impl Decoder {
         Ok((pic, out))
     }
 
-    fn output(ready: &mut BTreeMap<u32, reconstruct::Saved>, buffer: &order::Buffer, indices: Vec<u32>) -> R<Vec<Frame>> {
-        let frames = indices.into_iter().map(|i| ready.get(&i).map(|p| p.frame(i)).ok_or_else(|| invalid("missing decoded HEVC frame")))
+    /// The slots of these pictures. Those that nobody needs any more are given up.
+    fn take(&mut self, indices: Vec<u32>) -> R<Vec<(u32, Arc<Slot>)>> {
+        let shown = indices.into_iter().map(|i| self.ready.get(&i).map(|slot| (i, slot.clone())).ok_or_else(|| invalid("missing decoded HEVC frame")))
             .collect::<R<Vec<_>>>()?;
+        let Self { ready, buffer, .. } = self;
         ready.retain(|&i, _| buffer.pending(i) || buffer.reference(i).is_some());
-        Ok(frames)
+        Ok(shown)
     }
 
-    fn schedule(&mut self, units: &[&[u8]]) -> R<Option<Job>> {
+    fn frames(shown: &[(u32, Arc<Slot>)]) -> R<Vec<Frame>> {
+        shown.iter().map(|(index, slot)| Decoded { index: *index, slot: slot.clone() }.frame()).collect()
+    }
+
+    /// Read the headers of an access unit. `None` if it has no picture, or one that
+    /// cannot be decoded because it refers to pictures in front of the first one
+    /// (§8.3.3.1).
+    pub fn prepare(&mut self, units: &[&[u8]]) -> R<Option<Task>> {
         let index = self.next;
-        let (pic, indices) = self.prepare(units).map_err(|mut e| {
+        let (pic, indices) = self.read(units).map_err(|mut e| {
             if e.category == "corrupt_file" { e.code = "invalid_bitstream".into(); }
             e.message = format!("HEVC access unit {index}: {}", e.message);
             e
@@ -199,59 +288,45 @@ impl Decoder {
         }
         let p = self.pps[&pic.pps].clone();
         let s = self.sps[&p.sps].clone();
-        Ok(Some(Job { index, poc, pic, s, p, buffer: self.buffer.clone(), indices }))
+        let references = self.buffer.references().filter_map(|i| self.ready.get(&i).cloned()).collect();
+        let slot = Slot::new(poc);
+        self.ready.insert(index, slot.clone());
+        let shown = self.take(indices)?;
+        Ok(Some(Task { index, pic, s, p, slot, references, shown }))
     }
 
     /// Decode one access unit. Parameter sets can arrive alone.
     pub fn decode(&mut self, units: &[&[u8]]) -> R<Vec<Frame>> {
-        let Some(job) = self.schedule(units)? else { return Ok(Vec::new()); };
+        let Some(mut task) = self.prepare(units)? else { return Ok(Vec::new()); };
         let helpers = Helpers::new(parallel::processors().min(8)-1);
-        self.ready.insert(job.index,job.run(&self.ready,&helpers)?);
-        Self::output(&mut self.ready,&job.buffer,job.indices)
+        let shown = std::mem::take(&mut task.shown);
+        task.run(&helpers)?;
+        Self::frames(&shown)
     }
 
-    fn group(&mut self, jobs: &mut Vec<Job>, helpers: &Helpers, emit: &mut impl FnMut(Frame) -> R<()>) -> R<()> {
-        let batch = std::mem::take(jobs);
-        let mut pictures = Vec::new();
-        parallel::in_order(helpers, |job: &Job| job.run(&self.ready,helpers), |result| {
-            pictures.push(result?);
-            Ok(())
-        }, |push,_| {
-            for job in batch.iter() { push(job,0)?; }
-            Ok(())
-        })?;
-        for (job,picture) in batch.into_iter().zip(pictures) {
-            self.ready.insert(job.index,picture);
-            for frame in Self::output(&mut self.ready,&job.buffer,job.indices)? { emit(frame)?; }
-        }
-        Ok(())
-    }
-
-    /// Decode an Annex B stream, sharing the available threads between
-    /// independent pictures and their tiles and wavefronts.
+    /// Decode an Annex B stream, sharing the available threads between pictures and
+    /// their tiles and wavefronts.
     pub fn decode_stream(&mut self, bytes: &[u8], mut emit: impl FnMut(Frame) -> R<()>) -> R<()> {
-        let count = parallel::processors().min(8);
-        let helpers = Helpers::new(count-1);
-        let mut jobs = Vec::<Job>::new();
-        let parsed = access_units(bytes, |units| {
-            let Some(job) = self.schedule(units)? else { return Ok(()); };
-            if jobs.len() >= count.min(job.s.limits.capacity) ||
-                jobs.iter().any(|j| job.buffer.reference(j.index).is_some()) {
-                self.group(&mut jobs,&helpers,&mut emit)?;
-            }
-            jobs.push(job);
-            Ok(())
-        });
-        if !jobs.is_empty() { self.group(&mut jobs,&helpers,&mut emit)?; }
-        parsed?;
-        for frame in self.finish()? { emit(frame)?; }
-        Ok(())
+        let helpers = Helpers::new(parallel::processors().min(8)-1);
+        let job = |mut task: Task| {
+            let shown = std::mem::take(&mut task.shown);
+            task.run(&helpers).map(|_| shown)
+        };
+        let sink = |shown: R<Vec<(u32, Arc<Slot>)>>| Self::frames(&shown?)?.into_iter().try_for_each(&mut emit);
+        parallel::in_order(&helpers, job, sink, |push, _| {
+            access_units(bytes, |units| match self.prepare(units)? {
+                Some(task) => push(task, 0),
+                None => Ok(()),
+            })
+        })?;
+        self.finish()?.into_iter().try_for_each(emit)
     }
 
     pub fn finish(&mut self) -> R<Vec<Frame>> {
         let mut indices = Vec::new();
         self.buffer.flush(&mut indices)?;
-        Self::output(&mut self.ready,&self.buffer,indices)
+        let shown = self.take(indices)?;
+        Self::frames(&shown)
     }
 }
 
@@ -355,12 +430,142 @@ mod tests {
         assert!(dec.decode(&[&p, &s, &v]).unwrap().is_empty());
         let mut out = Vec::new();
         for (kind, poc) in [(19, 0), (1, 3), (1, 1), (1, 2)] {
-            out.extend(dec.prepare(&[&intra(kind, poc)]).unwrap().1);
+            out.extend(dec.read(&[&intra(kind, poc)]).unwrap().1);
         }
         assert_eq!(out, [0, 2]);
-        out.extend(dec.prepare(&[&[72, 1]]).unwrap().1);
-        out.extend(dec.prepare(&[&intra(21, 5)]).unwrap().1);
+        out.extend(dec.read(&[&[72, 1]]).unwrap().1);
+        out.extend(dec.read(&[&intra(21, 5)]).unwrap().1);
         dec.buffer.flush(&mut out).unwrap();
         assert_eq!(out, [0, 2, 4]);
+    }
+
+    /// A decoder that knows the parameter sets of `parameters`, changed by `change`.
+    pub(super) fn decoder(change: impl FnOnce(&mut Sps)) -> Decoder {
+        let [v, s, p] = parameters([8, 8]);
+        let mut dec = Decoder::new();
+        dec.decode(&[&v, &s, &p]).unwrap();
+        change(Arc::get_mut(dec.sps.get_mut(&0).unwrap()).unwrap());
+        dec
+    }
+
+    #[test]
+    fn pictures_that_look_past_the_first_key_picture_are_left_out() {
+        let mut dec = decoder(|_| {});
+        let mut number = |kind, poc| dec.prepare(&[&intra(kind, poc)]).unwrap().map(|task| (task.index, task.slot.poc));
+        assert_eq!(number(21, 4), Some((0, 4)));
+        assert_eq!([number(9, 2), number(8, 3)], [None; 2]);
+        assert_eq!(number(1, 5), Some((3, 5)));
+        // Behind a later one, what they refer to is there.
+        assert_eq!(number(21, 8), Some((4, 8)));
+        assert_eq!(number(9, 6), Some((5, 6)));
+    }
+
+    #[test]
+    fn a_sequence_ends_behind_a_picture_or_in_front_of_the_next_one() {
+        let end: &[u8] = &[36 << 1, 1];
+        for place in 0..3 {
+            let mut dec = decoder(|_| {});
+            let first = intra(19, 0);
+            let key = intra(21, 8);
+            let last: &[&[u8]] = if place == 1 { &[&first, end] } else { &[&first] };
+            assert!(dec.prepare(last).unwrap().is_some());
+            let next: &[&[u8]] = if place == 2 { &[end, &key] } else { &[&key] };
+            assert!(dec.prepare(next).unwrap().is_some());
+            // What looks back can be decoded only if the sequence goes on.
+            assert_eq!(dec.prepare(&[&intra(9, 6)]).unwrap().is_some(), place == 0, "{place}");
+        }
+    }
+
+    #[test]
+    fn only_pictures_behind_a_new_one_become_late() {
+        let mut dec = decoder(|s| s.limits = headers::Limits { capacity: 16, reorder: 15, latency: Some(2) });
+        let mut shown = |kind, poc| dec.read(&[&intra(kind, poc)]).unwrap().1;
+        // The picture 8 has to wait for 4 and for 2. Then it is late, and what
+        // stands in front of it is shown first.
+        assert_eq!([shown(19, 0), shown(1, 8), shown(1, 4)], [vec![], vec![], vec![]]);
+        assert_eq!(shown(1, 2), [0, 3, 2, 1]);
+    }
+
+    #[test]
+    fn distances_of_long_term_references_add_up() {
+        let mut dec = decoder(|s| s.long = Some(Vec::new()));
+        dec.prepare(&[&intra(19, 0)]).unwrap();
+        let mut w = BitWriter::default();
+        w.flag(true);
+        put_ue(&mut w, 0);
+        put_ue(&mut w, 2);
+        w.put(1, 4);
+        // No short-term references, and two others that no picture uses yet.
+        w.put(3, 3);
+        put_ue(&mut w, 2);
+        for (lsb, cycle) in [(5, 1), (6, 2)] {
+            w.put(lsb, 4);
+            w.put(1, 2);
+            put_ue(&mut w, cycle);
+        }
+        put_ue(&mut w, 0);
+        let mut nal = unit(1, w);
+        nal.extend([0xfe, 0x80]);
+        let task = dec.prepare(&[&nal]).unwrap().unwrap();
+        let long = &task.pic.segments[0].slice.long;
+        assert_eq!(long.iter().map(|l| (l.lsb, l.used, l.cycle)).collect::<Vec<_>>(), [(5, false, Some(1)), (6, false, Some(3))]);
+    }
+
+    /// Four blocks with raw samples of one value each. Returns the luma samples of the
+    /// decoded picture.
+    fn raw_blocks(unfiltered: bool) -> Vec<u16> {
+        let mut dec = decoder(|s| {
+            (s.ctb, s.min_cb) = (16, 16);
+            s.pcm = Some(headers::Pcm { min: 16, max: 16, depths: [8, 8], unfiltered });
+        });
+        let mut contexts = cabac::Contexts::new(0, 26);
+        let mut data = Vec::new();
+        for (block, value) in [100u8, 104, 108, 112].into_iter().enumerate() {
+            // The bytes that say: the slice goes on, the block is not divided, and its
+            // samples are raw.
+            let head = (0..=u16::MAX).map(u16::to_be_bytes).find(|head| {
+                let bytes = [&head[..], &[0; 4]].concat();
+                let Ok(mut c) = cabac::Cabac::new(&bytes, contexts.clone()) else { return false };
+                let says = (block == 0 || !c.terminate().unwrap()) && c.bin(tables::PART).unwrap() && c.terminate().unwrap();
+                let position = c.bits.0.position();
+                // Nothing but zeros may fill the last byte.
+                let is_whole = position > 8 && position <= 16 && head[1] & ((1u32 << (16 - position)) - 1) as u8 == 0;
+                if says && is_whole { contexts = c.contexts.clone(); }
+                says && is_whole
+            });
+            data.extend(head.unwrap());
+            data.extend([value; 256]);
+            data.extend([128; 128]);
+        }
+        data.extend([0xfe, 0x80]);
+        let mut nal = intra(19, 0);
+        nal.truncate(nal.len() - 2);
+        nal.extend(data);
+        let frames = dec.prepare(&[&nal]).unwrap().unwrap().run(&Helpers::new(0)).unwrap().frame().unwrap();
+        frames.planes[0].clone()
+    }
+
+    #[test]
+    fn raw_samples_can_be_exempt_from_the_filters() {
+        let expected: Vec<u16> = (0..1024).map(|i| 100 + 4 * (i % 32 / 16 + i / 512 * 2) as u16).collect();
+        assert_eq!(raw_blocks(true), expected);
+        assert_ne!(raw_blocks(false), expected);
+    }
+
+    #[test]
+    fn a_picture_without_its_reference_fails_instead_of_waiting() {
+        let slot = Slot::new(0);
+        let waiting = std::thread::scope(|scope| {
+            let waiting = scope.spawn(|| slot.get(&Helpers::new(0)).map(|_| ()).map_err(|e| e.code));
+            slot.set(None);
+            waiting.join().unwrap()
+        });
+        assert_eq!(waiting, Err("invalid_bitstream".to_string()));
+        // A task that is dropped says so to the others.
+        let mut dec = decoder(|_| {});
+        let task = dec.prepare(&[&intra(19, 0)]).unwrap().unwrap();
+        let slot = task.slot.clone();
+        drop(task);
+        assert!(slot.get(&Helpers::new(0)).is_err());
     }
 }

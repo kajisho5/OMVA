@@ -125,7 +125,7 @@ impl Vps {
     }
 }
 
-fn vui(b: &mut Bits, layers: u32) -> R<(ColorInfo, Option<(u16, u16)>)> {
+fn vui(b: &mut Bits, layers: u32) -> R<(ColorInfo, Option<(u16, u16)>, bool)> {
     let mut color = ColorInfo::default();
     let mut aspect = None;
     if b.flag()? {
@@ -155,7 +155,9 @@ fn vui(b: &mut Bits, layers: u32) -> R<(ColorInfo, Option<(u16, u16)>)> {
         color.chroma_location = Some(b.ue(5)? as u8);
         b.ue(5)?;
     }
-    b.skip(3)?;
+    b.skip(1)?;
+    let is_fields = b.flag()?;
+    b.skip(1)?;
     if b.flag()? {
         for _ in 0..4 { b.ue(u32::MAX)?; }
     }
@@ -167,7 +169,7 @@ fn vui(b: &mut Bits, layers: u32) -> R<(ColorInfo, Option<(u16, u16)>)> {
         b.skip(3)?;
         for max in [4095, 16, 16, 15, 15] { b.ue(max)?; }
     }
-    Ok((color, aspect))
+    Ok((color, aspect, is_fields))
 }
 
 // Negative deltas nearest first, followed by positive deltas nearest first.
@@ -287,6 +289,8 @@ pub struct Sps {
     pub temporal: bool,
     pub color: ColorInfo,
     pub aspect: Option<(u16, u16)>,
+    /// Each picture is a field (`field_seq_flag`).
+    pub is_fields: bool,
 }
 
 impl Sps {
@@ -360,7 +364,7 @@ impl Sps {
         let temporal = b.flag()?;
         let strong = b.flag()?;
         let mut tools = RangeTools::default();
-        let (color, aspect) = if b.flag()? { vui(b, layers)? } else { Default::default() };
+        let (color, aspect, is_fields) = if b.flag()? { vui(b, layers)? } else { Default::default() };
         if b.flag()? {
             let range = b.flag()?;
             if b.u(3)? != 0 { return Err(unsupported("unsupported_extension", "HEVC SPS extension")); }
@@ -377,7 +381,7 @@ impl Sps {
         b.end()?;
         Ok((id, Self { level, min_cb: 1 << min, min_tb: 1 << min_tb, max_tb: 1 << max_tb,
             hierarchy, scaling, amp, pcm, strong, range: tools, vps, layers, format, separate, width, height, crop, depths, poc_bits,
-            limits, ctb, sao, short, long, temporal, color, aspect }))
+            limits, ctb, sao, short, long, temporal, color, aspect, is_fields }))
     }
 }
 

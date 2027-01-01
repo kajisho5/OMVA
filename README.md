@@ -30,16 +30,17 @@ OMVA is ahead and where it is behind.
 | `decode` | Decode AAC-LC audio (in MP4/M4A), MP3 (MPEG-1/2/2.5 Layer III) and FLAC (every bit, compared with the checksum in the file) to WAV with self-contained decoders; the report includes measured peak/RMS statistics of the decoded audio |
 | `loudness` | Measure loudness (ITU-R BS.1770 / EBU R128) and normalize by gain adjustment; the normalized output is re-measured and verified against the target |
 | `silence` | Detect silent segments in PCM WAV audio; reports sample-exact segment boundaries with measured peaks, and verifies the detection with an independent second scan before reporting |
-| `black` | Detect black segments in the H.264 video track of an MP4/MOV; every picture that the movie shows is decoded by the in-house backend and examined; reports picture-exact boundaries (positions, ticks, seconds) with the luma threshold it used, and verifies the detection with independent second counts and a second scan before reporting. Slower than ffmpeg's `blackdetect` |
-| `frame` | Extract the picture that is on the screen at a specified time from an MP4/MOV with an H.264 video track (decoded by an in-house backend) and write it as PNG (stored blocks only; a larger PNG file size than ffmpeg's is a known, recorded inferior axis); the report states when this picture appears and disappears |
+| `black` | Detect black segments in the video track (H.264 or HEVC) of a movie; every picture that the movie shows is decoded by an in-house backend and examined; reports picture-exact boundaries (positions, ticks, seconds) with the luma threshold it used, and verifies the detection with independent second counts and a second scan before reporting. Slower than ffmpeg's `blackdetect` |
+| `frame` | Extract the picture that is on the screen at a specified time from a movie in H.264 or HEVC (decoded by an in-house backend) and write it as PNG (stored blocks only; a larger PNG file size than ffmpeg's is a known, recorded inferior axis); the report states when this picture appears and disappears |
 | `share` | Divide the subtitling of one file among several agents (AIs, programs or people) that work at the same time: cuts the sound at pauses, gives each section to one agent at a time, takes sections back from agents that stopped, and puts the results together, stating where there is sound but no subtitle. It does not recognize speech itself |
 | `analyze` | Cross-cutting "material map": in a single invocation, return a structured report bundling basic information (probe), silence intervals, loudness values, keyframe times, and chapters; produces no output media |
 
 `loudness` is the first component of Stage 3 (measure and adjust);
 `silence` is the second and `black` is the third. `frame` is the first
-consuming component of the in-house H.264 video decode backend. The
-backend decodes I, P and B slices (progressive, 4:2:0, 8 bit; a request
-must start at an IDR picture). `frame` hands it the pictures that one
+consuming component of the in-house video decode backends for H.264 and
+HEVC. The one for H.264 decodes I, P and B slices (progressive, 4:2:0,
+8 bit; a request must start at an IDR picture), the one for HEVC the
+version 1 and range extension profiles. `frame` hands it the pictures that one
 picture depends on, and `black` all pictures one after the other. The
 inter-frame paths are exercised by `tests/h264/run_tests.py`,
 `tests/frame/run_tests.py` and `tests/black/run_tests.py`, and what is
@@ -63,19 +64,19 @@ request.
 
 | | OMVA | ffmpeg 9.1 |
 |---|---|---|
-| Functions (formats, codecs and filters) | 46 | 1,930 |
-| Right answers to 95 questions about the jobs that both can do | 93 | 58 |
-| Wrong answers reported as success | 1 | 37 |
-| Jobs whose result is JSON, of 26 | 26 | 2 |
+| Functions (formats, codecs and filters) | 47 | 1,930 |
+| Right answers to 97 questions about the jobs that both can do | 95 | 59 |
+| Wrong answers reported as success | 1 | 38 |
+| Jobs whose result is JSON, of 28 | 28 | 2 |
 | Result | Verified before it is returned | The caller has to check it |
 | Failure | One line of JSON with a registered code, no output left behind | Text in the log, often with exit code 0 |
-| Faster, of 26 jobs (5 are level) | 17 | 4 |
-| Less memory, of 26 jobs | 26 | 0 |
+| Faster, of 28 jobs (5 are level) | 17 | 6 |
+| Less memory, of 28 jobs | 26 | 2 |
 | Dependencies | The standard library of Rust | Optional libraries, dozens of them in the usual builds |
 | License of the code (patents on codecs are a separate matter for both) | MIT | LGPL or GPL, depending on the build |
 
 - **Take ffmpeg** for everything that OMVA does not do yet, which is
-  most of it: HEVC, VP9, AV1, ProRes and Opus cannot be decoded, sound
+  most of it: VP9, AV1, ProRes and Opus cannot be decoded, sound
   with more than two channels cannot be changed, and there is no
   streaming and no hardware acceleration. ffmpeg is also faster if the
   pictures have to be encoded again

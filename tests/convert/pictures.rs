@@ -6,6 +6,7 @@ use omva::h264::encode::{Encoder as Pictures, NewPicture, Request as Wish, Setti
 use omva::h264::{ColorInfo, DecodedFrame, Frames};
 use omva::movie::Shown;
 use omva::picture;
+use omva::video::Config;
 
 const SIZE: (u32, u32) = (64, 36);
 
@@ -72,7 +73,7 @@ pub fn with_box(mut track: TestTrack, typ: &[u8; 4], content: &[u8]) -> TestTrac
 pub fn decoded(movie: &Movie, track: usize) -> Vec<DecodedFrame> {
     let own = &movie.tracks[track];
     let units: Vec<_> = own.samples.iter().map(|sample| picture::access_unit(movie, &sample)).collect();
-    let config = picture::configuration(movie, own, 0).unwrap();
+    let Config::H264(config) = picture::configuration(movie, own, 0).unwrap() else { panic!("not H.264") };
     Frames::new("h264", &config, units.into_iter(), own.timescale, None).unwrap().map(|frame| frame.unwrap()).collect()
 }
 

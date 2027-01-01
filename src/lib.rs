@@ -90,6 +90,8 @@ pub mod sections;
 pub mod sound;
 pub mod subtitles;
 pub mod transport;
+// The decoders behind one interface.
+pub mod video;
 #[cfg(test)]
 mod test_files;
 pub mod wav;

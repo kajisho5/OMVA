@@ -29,12 +29,12 @@ pub(super) struct Lists<'a> {
 }
 
 impl<'a> Lists<'a> {
-    pub(super) fn new(s: &Sps, slice: &Slice, poc: i32, ready: &'a BTreeMap<u32, Saved>,
-                      buffer: &order::Buffer) -> R<Self> {
+    pub(super) fn new(s: &Sps, slice: &Slice, poc: i32, references: &'a [Arc<Slot>],
+                      helpers: &Helpers) -> R<Self> {
         let mut groups: [Vec<Reference>; 3] = Default::default();
         let find = |target: i64, mask: i64, long| -> R<Reference<'a>> {
-            let pic = ready.iter().find(|(i, p)| buffer.reference(**i).is_some() && p.poc as i64 & mask == target)
-                .ok_or_else(|| invalid("missing HEVC reference picture"))?.1;
+            let pic = references.iter().find(|p| p.poc as i64 & mask == target)
+                .ok_or_else(|| invalid("missing HEVC reference picture"))?.get(helpers)?;
             require(pic.width == s.width as usize && pic.height == s.height as usize &&
                 pic.format == s.format && pic.depths == s.depths, "incompatible HEVC reference format")?;
             Ok(Reference { pic, long })
@@ -319,24 +319,39 @@ fn interpolate(pic: &Saved, plane: usize, pu: Pu, mv: Vector, sx: usize, sy: usi
     let y0 = pu.y as i32 + dy;
     let centre = fx.len()/2 - 1;
     let extra = if fy[centre] == 64 { 0 } else { fy.len()-1 };
+    let (first,len) = (x0 - centre as i32,pu.w + fx.len()-1);
+    let inside = first >= 0 && first as usize + len <= width;
     let mut rows = Vec::with_capacity(pu.w*(pu.h+extra));
+    let mut extended = Vec::new();
     for j in 0..pu.h+extra {
         let y = (y0 + j as i32 - (extra/2) as i32).clamp(0,height as i32-1) as usize;
         let row = &samples[y*width..(y+1)*width];
-        for i in 0..pu.w {
-            let x = x0 + i as i32;
-            let at = |u: i32| row[u.clamp(0,width as i32-1) as usize] as i32;
-            if fx[centre] == 64 {
-                rows.push(at(x) << shift);
-            } else {
-                let sum = fx.iter().enumerate().map(|(k,c)| c * at(x+k as i32-centre as i32)).sum::<i32>();
-                rows.push(sum >> (6-shift));
+        // With the samples beyond the border that repeat those at the border.
+        let row = if inside { &row[first as usize..][..len] } else {
+            extended.clear();
+            extended.extend((first..first + len as i32).map(|x| row[x.clamp(0,width as i32-1) as usize]));
+            &extended
+        };
+        if fx[centre] == 64 {
+            rows.extend(row[centre..][..pu.w].iter().map(|&v| (v as i32) << shift));
+        } else {
+            let mut sums = [0; 64];
+            let sums = &mut sums[..pu.w];
+            // One tap after the other, so that the compiler can use vector instructions.
+            for (k, &c) in fx.iter().enumerate() {
+                for (sum, &v) in sums.iter_mut().zip(&row[k..]) { *sum += c * v as i32; }
             }
+            rows.extend(sums.iter().map(|sum| sum >> (6-shift)));
         }
     }
     if extra > 0 {
-        for i in 0..pu.w*pu.h {
-            rows[i] = fy.iter().enumerate().map(|(k,c)| c * rows[i+k*pu.w]).sum::<i32>() >> 6;
+        for j in 0..pu.h {
+            let mut sums = [0; 64];
+            let sums = &mut sums[..pu.w];
+            for (k, &c) in fy.iter().enumerate() {
+                for (sum, &v) in sums.iter_mut().zip(&rows[(j+k)*pu.w..]) { *sum += c * v; }
+            }
+            for (out, sum) in rows[j*pu.w..].iter_mut().zip(sums) { *out = *sum >> 6; }
         }
         rows.truncate(pu.w*pu.h);
     }

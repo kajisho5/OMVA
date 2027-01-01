@@ -164,12 +164,12 @@
 | decode_required | 処理に必要なデコード済みデータが得られていない。前提としてデコードが必要である | loudness / silence: MP4/MOV、MP3、FLAC、つまり decode が読む形式が直接渡された。それ以外の形式は unsupported_format になる。extract: 出力に WAV ファイルが指定された。または、節の導出にデコード済みデータ（画素・サンプル）が必要だが得られていない | 可（前提処理）。ただし解消手段が未実装の場合は、その旨を message で明示しなければならない | loudness / silence / extract / analyze（節内） | loudness / silence 仕様（§5 決定 D1 で定義を一般化） |
 | unsupported_codec | 対象のコーデックが、その部品（または選択可能なバックエンド）の対応範囲に無い | バックエンド: codec を宣言するバックエンドが存在しない。frame / black: 対象サンプルの stsd エントリの fourcc が `avc1` でない。decode: 音声トラックが AAC でも FLAC でもない。analyze（節内）: 同上。remux / cut / join / convert: コピーする Matroska やトランスポートストリームのトラックのコーデックに、MP4 のサンプルエントリが無い | 不可 | 映像デコードバックエンド / remux / cut / join / frame / black / decode / share / convert / analyze（節内） | バックエンド契約仕様（§5 決定 D6 で意味を統一） |
 | unsupported_profile | 対象のプロファイルが、その部品（または全バックエンド）の対応範囲に無い | バックエンド: profile_idc を宣言するバックエンドが存在しない（選択規則の第2段）。decode: audioObjectType が AAC-LC でない | 不可 | 映像デコードバックエンド / decode / share / convert / analyze（節内） | バックエンド契約仕様 |
-| unsupported_chroma_format | 対象のクロマ形式を覆うバックエンドが存在しない | chroma_format_idc を宣言するバックエンドが存在しない（第3段） | 不可 | 映像デコードバックエンド | バックエンド契約仕様 |
-| unsupported_bit_depth | 対象のビット深度を覆うバックエンドが存在しない | luma / chroma のビット深度を宣言するバックエンドが存在しない（第4段） | 不可 | 映像デコードバックエンド | バックエンド契約仕様 |
+| unsupported_chroma_format | 対象のクロマ形式を覆うバックエンドが存在しない | chroma_format_idc を宣言するバックエンドが存在しない（第3段） | 不可 | 映像デコードバックエンド（frame / black / convert へ伝播する。frame と convert は、デコードした 4:2:2 と 4:4:4 にも返す） | バックエンド契約仕様 |
+| unsupported_bit_depth | 対象のビット深度を覆うバックエンドが存在しない | luma / chroma のビット深度を宣言するバックエンドが存在しない（第4段） | 不可 | 映像デコードバックエンド（frame / black / convert へ伝播する） | バックエンド契約仕様 |
 | dimensions_exceeded | 符号化フレーム寸法が全バックエンドの宣言上限を超える | 寸法が全バックエンドの max_width / max_height を超える（第5段） | 不可 | 映像デコードバックエンド | バックエンド契約仕様 |
-| interlaced_not_supported | インターレース形式を覆うバックエンドが存在しない | frame_mbs_only_flag = 0 のストリームを宣言するバックエンドが存在しない（第6段） | 不可 | 映像デコードバックエンド | バックエンド契約仕様 |
+| interlaced_not_supported | インターレース形式を覆うバックエンドが存在しない | frame_mbs_only_flag = 0 のストリームを宣言するバックエンドが存在しない（第6段） | 不可 | 映像デコードバックエンド（frame / black / convert へ伝播する） | バックエンド契約仕様 |
 | inter_frame_not_supported | ランダムアクセス専用のバックエンドに対する要求に、IDR でない AU が含まれている | random_access_only のバックエンドへの要求に非 IDR の AU が含まれる | 不可 | 映像デコードバックエンド（frame へ伝播する） | バックエンド契約仕様 |
-| non_idr_start_not_supported | 要求の最初の AU が IDR AU でなく、復号の開始点がない | random_access_only でないバックエンドへの要求で、（復号順で）最初の AU が IDR AU でない。要求より前の参照ピクチャはバックエンドから参照できない | 不可 | 映像デコードバックエンド（frame / black へ伝播する） | バックエンド契約仕様 |
+| non_idr_start_not_supported | 要求の最初の AU が IDR AU でなく、復号の開始点がない | random_access_only でないバックエンドへの要求で、（復号順で）最初の AU が IDR AU でない。要求より前の参照ピクチャはバックエンドから参照できない | 不可 | 映像デコードバックエンド（frame / black / convert へ伝播する） | バックエンド契約仕様 |
 | unsupported_color_matrix | 色変換で対応できない色行列が指定されている | matrix_coefficients が色変換の対応範囲に無い | 不可 | frame | frame 仕様 |
 | requires_video_decode | `decode_required` に統合した（§5 決定 D1）。再利用してはならない | （analyze 0.1 がシーン節で使用していた） | — | analyze 0.1 のみ（旧版） | analyze 仕様（廃止） |
 | no_samples | ファイルにトラックの記述はあるが、処理するサンプルが無い | メディアセグメントのない初期化セグメントのように、どのトラックにもサンプルが無い。extract / decode / frame / black: 選択したトラックにサンプルが無い。decode / frame / black: ファイルがどのサンプルも再生しない | 不可 | remux / cut / extract / join / convert / decode / share / frame / black / analyze（節内） | ムービーモデル仕様 |
@@ -179,10 +179,10 @@
 | unsupported_sample_rate | サンプルレートが、その部品の対応範囲に無い | AudioSpecificConfig の指標が予約値であるか、標準の表に無いサンプルレートである | 不可 | decode / share / convert / analyze（節内）/ エンコードバックエンド | decode 仕様、エンコードバックエンド仕様 |
 | unsupported_channel_config | チャンネルの構成が、その部品の対応範囲に無い | AAC の channelConfiguration が 1 でも 2 でもない。3 チャンネル以上の音をエンコードする（convert）、または測定する（analyze） | 不可 | decode / share / convert / analyze（節内）/ エンコードバックエンド | decode 仕様、エンコードバックエンド仕様 |
 | unsupported_frame_length | 1フレームのサンプル数が、その部品の対応範囲に無い | 1フレームが 960 サンプルの AAC | 不可 | decode / share / convert / analyze（節内） | decode 仕様 |
-| unsupported_element | ビットストリームが、その部品の復号しない要素を使っている | AAC の CCE・LFE・PCE 要素 | 不可 | decode / share / convert / analyze（節内） | decode 仕様 |
+| unsupported_element | ビットストリームが、その部品の復号しない要素を使っている | AAC の CCE・LFE・PCE 要素、HEVC のストリームで、デコーダにない要素 | 不可 | decode / share / convert / analyze（節内） / frame / black / convert（HEVC。映像デコードバックエンドから伝播する） | decode 仕様 |
 | unsupported_prediction | ビットストリームが、その部品の復号しない予測を使っている | AAC の predictor_present | 不可 | decode / share / convert / analyze（節内） | decode 仕様 |
 | unsupported_gain_control | ビットストリームが、その部品の復号しないゲイン制御を使っている | AAC の gain_control_present | 不可 | decode / share / convert / analyze（節内） | decode 仕様 |
-| unsupported_extension | ビットストリームに、復号しないと音声が不完全になる拡張が含まれている | AAC の fill 要素にある SBR のデータ（HE-AAC） | 不可 | decode / share / convert / analyze（節内） | decode 仕様 |
+| unsupported_extension | ビットストリームに、復号しないと音声が不完全になる拡張が含まれている | AAC の fill 要素にある SBR のデータ（HE-AAC）。HEVC の範囲拡張・画面コンテンツ拡張・多層拡張のうち、デコーダにないツール | 不可 | decode / share / convert / analyze（節内） / frame / black / convert（HEVC。映像デコードバックエンドから伝播する） | decode 仕様 |
 | unsupported_text_encoding | テキストファイルの文字コードが、部品の読めるものではない | UTF-8 でも、バイト順マークつきの UTF-16 でもない字幕ファイル。文字コードはファイルに書かれておらず、推測を誤ると文字が変わる | 不可 | convert / share | convert 仕様 |
 | unsupported_font | フォントファイルが、部品の描ける種類ではない | `CFF2` のアウトラインか、`CFF ` のまれな種類のアウトライン、ビットマップだけのフォント、バリアブルフォント、フォントでないファイル | 可（別のフォント） | convert | convert 仕様 |
 | unsupported_script | テキストに、1文字ずつ並べるだけでは描けない文字がある | 文字の姿や順序が変わる文字、右から左へ書く文字、記号の付く文字。メッセージに行番号を示す | 不可 | convert | convert 仕様 |
@@ -335,6 +335,7 @@
 
 - 0.12-draft 訂正（2027-01-01）: FLAC を読むようになった（flac-spec.md）。上の各コードに、それに伴う条件を加えた。コード、カテゴリ、終了コードは変えていない
 - 0.12-draft（2027-01-01）: すべてのレポートとエラーの先頭に、部品、バージョン、出力形式のバージョンを書く（§2.5）。usage エラーを JSON で返す。新しいコード `usage` を登録した（§3.1、§4.7）。新しいコード `input_changed`（§4.1）は、probe が返す。probe は `mismatch` も返すようになった。終了コードは 2 のままである
+- 0.12-draft 訂正（2027-01-01）: `frame`、`black`、`convert` が HEVC をデコードする（映像デコードバックエンド契約仕様 0.13）。`unsupported_extension` と `unsupported_element` に、それに伴う条件を加え、バックエンドのコードを返す部品の名前を書いた。コード、カテゴリ、終了コードは変えていない
 - 0.11-draft 訂正（2027-01-01）: MP4/MOV を読む部品では、MPEG トランスポートストリームが `unsupported_format` ではなくなった（ムービーモデル仕様 0.9）。上の各コードに、それに伴う条件を加えた。コード、カテゴリ、終了コードは変えていない
 - 0.11-draft 訂正（2027-01-01）: `unsupported_codec`、`unsupported_combination`、`unsupported_edit_list` に、ムービーを Matroska や WebM のファイルへ書けない条件を加えた（Matroska 仕様 0.2 §8.3）。コード、カテゴリ、終了コードは変わらない
 - 0.11-draft 訂正（2027-01-01）: MP4/MOV を読む部品では、Matroska と WebM のファイルが `unsupported_format` ではなくなった（ムービーモデル仕様 0.8）。`unsupported_combination`、`unsupported_codec`、`track_out_of_range` に、これらの形式と `remux --without` で生じる条件を加えた。コード、カテゴリ、終了コードは変わらない

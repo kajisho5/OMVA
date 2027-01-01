@@ -15,7 +15,7 @@ import zipfile
 from fractions import Fraction
 
 import media
-from media import RATE, ffmpeg, number_of, played, read, samples, size_of, tone, wave, with_edits, write
+from media import RATE, X265, ffmpeg, number_of, played, read, samples, size_of, tone, wave, with_edits, write
 
 PROGRAMS = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "target", "release")
 MILLISECOND, PICTURE = Fraction(1, 1000), Fraction(1, 30)
@@ -525,6 +525,17 @@ def frame(score, folder):
     ask("the picture at 2 s, when it appears", 60, plain, 2)
     ask("the picture on the screen at 1.51 s, between two changes", 45, plain, 1.51)
     ask("the last picture, 0.01 s before the end", 299, plain, 9.99)
+    hevc = folder("hevc.mp4", lambda path: ffmpeg("-i", plain, "-an", *X265, "-pix_fmt", "yuv420p10le", "-g", "60", path))
+    ask("a picture of HEVC with 10 bits", 75, hevc, 2.5)
+    # Each picture of this stream comes with its checksum.
+    data = bytearray(read(hevc))
+    first = data.index(b"mdat") + 4
+    length, kind = struct.unpack(">IB", data[first:first + 5])
+    if kind >> 1 not in (19, 20):
+        raise RuntimeError(f"the media begin with a NAL unit of type {kind >> 1} and not with a picture")
+    data[first + length // 2] ^= 0x10
+    score.ask_of_files("HEVC with a changed bit in the first picture", "refused", lambda path: "success", "picture.png",
+                       [write(folder("changed.mp4"), data), "--time", "0"], ["-i", folder("changed.mp4"), "-frames:v", "1"])
     turned = folder("turned.mp4", lambda path: ffmpeg("-display_rotation:v:0", "90", "-i", plain, "-an", "-c", "copy", path))
     ask("size of a picture from a phone that was held upright", [180, 320], turned, 1, size_of)
 
