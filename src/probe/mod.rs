@@ -5,7 +5,7 @@ mod formats;
 mod picture;
 
 use crate::input::{Input, Source};
-use crate::movie::{is_recognized, Movie};
+use crate::movie::{is_recognized, Movie, Samples};
 use crate::{csv_escape, json_escape, mpeg_audio, wav, xml_escape, PErr, R};
 use std::collections::BTreeSet;
 
@@ -145,6 +145,27 @@ pub(crate) fn bit_rate(bytes: u64, seconds: f64) -> Option<u64> {
 pub struct Report {
     pub streams: Vec<Stream>,
     pub format: Format,
+    /// What [`probe`] checked at the end.
+    pub checks: Vec<Check>,
+}
+
+/// Two numbers that have to be equal.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Check {
+    pub name: &'static str,
+    pub expected: u64,
+    pub actual: u64,
+}
+
+impl Check {
+    fn fields(&self) -> Fields {
+        vec![
+            ("name", text(self.name)),
+            ("expected", text(&self.expected.to_string())),
+            ("actual", text(&self.actual.to_string())),
+            ("ok", plain(self.expected == self.actual)),
+        ]
+    }
 }
 
 fn refused(message: &str) -> PErr {
@@ -180,9 +201,39 @@ pub fn kind<S: Source + ?Sized>(source: &S) -> R<Kind> {
     }
 }
 
-/// Read the file at `path`.
+/// Read the file at `path`, and check what can be checked (specification §8.5).
 pub fn probe(path: &str) -> R<Report> {
-    read(Input::open(path)?)
+    let input = Input::open(path)?;
+    let (report, movie) = open(input.clone())?;
+    let samples = movie.iter().flat_map(|movie| &movie.tracks).map(|track| &track.samples);
+    let inside = movie.as_ref().map(|movie| Check {
+        name: "samples_in_file",
+        expected: samples.clone().map(|samples| samples.sizes().count()).sum(),
+        actual: samples.map(|samples| samples_inside(samples, movie.len)).sum(),
+    });
+    let now = input.length_now()?.map(|actual| Check { name: "file_size", expected: report.format.size, actual });
+    checked(Report { checks: inside.into_iter().chain(now).collect(), ..report })
+}
+
+/// The number of samples whose chunk ends within the first `length` bytes.
+fn samples_inside(samples: &Samples, length: u64) -> u64 {
+    let chunks = samples.chunks();
+    let counts = (0..chunks.len()).map(|i| chunks.get(i + 1).map_or(samples.count(), |next| next.first) - chunks[i].first);
+    counts.zip(samples.extents()).filter(|(_, extent)| extent.end <= length).map(|(count, _)| count as u64).sum()
+}
+
+fn checked(report: Report) -> R<Report> {
+    let wrong = |check: &&Check| check.expected != check.actual;
+    // Somebody may still be writing the file.
+    if let Some(size) = report.checks.iter().filter(wrong).find(|check| check.name == "file_size") {
+        let message = format!("the file had {} bytes when it was opened, and has {} now", size.expected, size.actual);
+        return Err(crate::io_err("input_changed", &message));
+    }
+    let wrong: Vec<String> = report.checks.iter().filter(wrong).map(|c| format!("{} is {}, not {}", c.name, c.actual, c.expected)).collect();
+    match wrong.is_empty() {
+        true => Ok(report),
+        false => Err(PErr::new("verification_failed", "mismatch", format!("verification failed: {}", wrong.join("; ")))),
+    }
 }
 
 pub fn read(input: Input) -> R<Report> {
@@ -206,7 +257,7 @@ pub fn open(input: Input) -> R<(Report, Option<Movie>)> {
 fn of_sound(stream: Stream, format: Format) -> Report {
     let duration = stream.duration;
     let stream = Stream { codec_type: "audio", start_time: duration.map(|_| 0.0), ..stream };
-    Report { streams: vec![stream], format: Format { duration, ..format } }
+    Report { streams: vec![stream], format: Format { duration, ..format }, checks: Vec::new() }
 }
 
 fn of_wav(wav: &wav::Wav, size: u64) -> Report {
@@ -286,7 +337,7 @@ fn of_movie(movie: &Movie) -> R<Report> {
         missing_frames: None,
         left_out: movie.foreign.as_ref().map_or_else(Vec::new, |foreign| foreign.left_out.clone()),
     };
-    Ok(Report { streams, format })
+    Ok(Report { streams, format, checks: Vec::new() })
 }
 
 // ===================== Output =====================
@@ -319,19 +370,30 @@ impl Report {
     /// The report in `format`: json, xml or csv.
     pub fn render(&self, format: &str) -> String {
         let (streams, format_fields) = (self.streams.iter().map(Stream::fields), self.format.fields());
+        let checks = self.checks.iter().map(Check::fields);
         match format {
             "xml" => {
                 let streams: String = streams.map(|s| format!("        <stream{}/>\n", xml(&s))).collect();
+                let checks: String = checks.map(|c| format!("        <check{}/>\n", xml(&c))).collect();
                 format!(
-                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<omva>\n    <streams>\n{streams}    </streams>\n    <format{}/>\n</omva>\n",
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<omva verified=\"true\">\n    <streams>\n{streams}    </streams>\n    <format{}/>\n    <checks>\n{checks}    </checks>\n</omva>\n",
                     xml(&format_fields)
                 )
             }
             "csv" => {
                 let streams: String = streams.map(|s| format!("stream{}\n", csv(&s))).collect();
-                format!("{streams}format{}\n", csv(&format_fields))
+                let checks: String = checks.map(|c| format!("check{}\n", csv(&c))).collect();
+                format!("{streams}format{}\n{checks}verified,true\n", csv(&format_fields))
             }
-            _ => format!("{{\n  \"streams\": {},\n  \"format\": {}\n}}\n", self.json_streams("  "), json(&format_fields, "  ")),
+            _ => {
+                let checks: Vec<String> = checks.map(|c| format!("    {}", object(&c))).collect();
+                format!(
+                    "{{\n  \"streams\": {},\n  \"format\": {},\n  \"verified\": true,\n  \"checks\": [\n{}\n  ]\n}}\n",
+                    self.json_streams("  "),
+                    json(&format_fields, "  "),
+                    checks.join(",\n")
+                )
+            }
         }
     }
 
@@ -451,7 +513,12 @@ mod tests {
     "bit_rate": RATE,
     "start_time": 0.000000,
     "unrecognized_bytes": 0
-  }
+  },
+  "verified": true,
+  "checks": [
+    {"name":"samples_in_file","expected":"20","actual":"20","ok":true},
+    {"name":"file_size","expected":"SIZE","actual":"SIZE","ok":true}
+  ]
 }
 "#;
 
@@ -464,12 +531,49 @@ mod tests {
         assert_eq!(report.render("json"), REPORT.replace("SIZE", &size).replace("RATE", &rate));
         let csv = "stream,0,h264,video,320,180,30,,,10440,0.266667,0.000000,320,180,0,false,1\n\
                    stream,1,aac,audio,,,,48000,2,8156,0.256000,0.000000,,,,,1\n\
-                   format,\"mov,mp4,m4a,3gp,3g2,mj2\",0.266667,SIZE,RATE,0.000000,0,,\n";
+                   format,\"mov,mp4,m4a,3gp,3g2,mj2\",0.266667,SIZE,RATE,0.000000,0,,\n\
+                   check,samples_in_file,20,20,true\ncheck,file_size,SIZE,SIZE,true\nverified,true\n";
         assert_eq!(report.render("csv"), csv.replace("SIZE", &size).replace("RATE", &rate));
         let xml = report.render("xml");
-        assert!(xml.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<omva>\n    <streams>\n        <stream index=\"0\" codec_name=\"h264\""));
+        assert!(xml.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<omva verified=\"true\">\n    <streams>\n        <stream index=\"0\" codec_name=\"h264\""));
         assert!(xml.contains(" bit_rate=\"8156\" duration=\"0.256000\" start_time=\"0.000000\" sample_entries=\"1\"/>\n    </streams>\n"));
-        assert!(xml.ends_with(" start_time=\"0.000000\" unrecognized_bytes=\"0\"/>\n</omva>\n"));
+        assert!(xml.contains(" start_time=\"0.000000\" unrecognized_bytes=\"0\"/>\n    <checks>\n        <check name=\"samples_in_file\""));
+        assert!(xml.ends_with(&format!(" expected=\"{size}\" actual=\"{size}\" ok=\"true\"/>\n    </checks>\n</omva>\n")));
+    }
+
+    #[test]
+    fn a_report_with_a_wrong_number_is_no_report() {
+        let content = progressive(&[video(8), sound(12)]);
+        let file = TestFile::new(&content);
+        // Of a WAV file or MPEG audio, only the size is checked.
+        assert_eq!(probe_bytes(&mp3(20)).unwrap().checks.len(), 1);
+        let report = probe(file.path()).unwrap();
+        let code = |change: fn(&mut [Check])| {
+            let mut report = report.clone();
+            change(&mut report.checks);
+            checked(report).err().map(|e| format!("{}/{}", e.category, e.code)).unwrap_or_default()
+        };
+        assert_eq!(code(|_| ()), "");
+        assert_eq!(code(|checks| checks[0].actual -= 1), "verification_failed/mismatch");
+        assert_eq!(code(|checks| checks[1].actual += 1), "io_error/input_changed");
+        assert_eq!(code(|checks| checks[1].actual -= 1), "io_error/input_changed");
+        // The file becomes longer after it was opened.
+        let input = Input::open(file.path()).unwrap();
+        assert_eq!(input.length_now().unwrap(), Some(input.length()));
+        std::fs::write(file.path(), [&content[..], b"more"].concat()).unwrap();
+        assert_eq!((input.length(), input.length_now().unwrap()), (content.len() as u64, Some(content.len() as u64 + 4)));
+        assert_eq!(Input::from(content).length_now().unwrap(), None);
+    }
+
+    #[test]
+    fn samples_behind_the_end_are_not_counted() {
+        let movie = open(Input::from(progressive(&[video(8), sound(12)]))).unwrap().1.unwrap();
+        for track in &movie.tracks {
+            let (samples, all) = (&track.samples, track.samples.count() as u64);
+            let end = samples.extents().last().unwrap().end;
+            let last = (all as usize - samples.chunks().last().unwrap().first) as u64;
+            assert_eq!([end + 1, end, end - 1, 0].map(|length| samples_inside(samples, length)), [all, all, all - last, 0]);
+        }
     }
 
     #[test]
@@ -551,7 +655,7 @@ mod tests {
         assert_eq!((report.format.unrecognized_bytes, report.format.size), (7, content.len() as u64 + 7));
         let report = probe_bytes(&[&mp3(5)[..], b"remains"].concat()).unwrap();
         assert_eq!((report.format.unrecognized_bytes, report.format.missing_frames), (7, None));
-        let csv = "stream,0,mp3,audio,,,,44100,2,128000,0.130612,0.000000,,,,,\nformat,mp3,0.130612,2092,128135,0.000000,7,,\n";
+        let csv = "stream,0,mp3,audio,,,,44100,2,128000,0.130612,0.000000,,,,,\nformat,mp3,0.130612,2092,128135,0.000000,7,,\ncheck,file_size,2092,2092,true\nverified,true\n";
         assert_eq!(report.render("csv"), csv);
     }
 

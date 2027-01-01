@@ -35,7 +35,7 @@ decode [--format <format>] [--overwrite] [--track <n>] <input file> --output <ou
 
 ### 2.2 Argument Syntax Errors (usage errors)
 
-If any of the following applies, the implementation must treat it as a usage error, write to standard error exactly one line, `Usage: decode [--format json|xml|csv] [--overwrite] [--track <n>] <input> --output <path>`, and exit with exit code **2**. A structured error (§10) is not returned, and nothing is written to standard output.
+If any of the following applies, the implementation must treat it as a usage error, return an error of the category `usage` (Registry §3.1) with the usage `decode [--format json|xml|csv] [--overwrite] [--track <n>] <input> --output <path>` in `details`, and exit with exit code **2**. Nothing is written to standard output.
 
 1. There is no positional argument, or there are two or more
 2. `--output` is absent, or the value of `--output` is not given as a following argument (it is at the end of the argument list)
@@ -49,7 +49,7 @@ If any of the following applies, the implementation must treat it as a usage err
 |---|---|---|---|
 | Success | 0 | The report in §9 | Nothing is written |
 | Processing failure | 1 | Nothing is written | The structured error in §10 (one line of JSON) |
-| Argument syntax error | 2 | Nothing is written | One line of usage |
+| Argument syntax error | 2 | Nothing is written | An error of the category `usage` as one line of JSON |
 
 ### 2.4 Order of Pre-checks
 

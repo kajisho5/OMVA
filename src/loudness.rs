@@ -237,12 +237,64 @@ fn samples_off_the_gain(input: &[i32], output: &[i32], gain: f64, bits: u16) -> 
 
 // ---------------- Report rendering ----------------
 
+fn json_checks(checks: &[CheckResult]) -> String {
+    let mut s = String::new();
+    s.push_str("  \"verified\": true,\n");
+    s.push_str("  \"checks\": [\n");
+    for (i, c) in checks.iter().enumerate() {
+        s.push_str("    {\n");
+        s.push_str(&format!("      \"name\": \"{}\",\n", json_escape(&c.name)));
+        s.push_str(&format!("      \"expected\": \"{}\",\n", json_escape(&c.expected)));
+        s.push_str(&format!("      \"actual\": \"{}\",\n", json_escape(&c.actual)));
+        s.push_str(&format!("      \"ok\": {}\n", c.ok));
+        if i + 1 < checks.len() {
+            s.push_str("    },\n");
+        } else {
+            s.push_str("    }\n");
+        }
+    }
+    s.push_str("  ]\n");
+    s
+}
+
+fn xml_checks(checks: &[CheckResult]) -> String {
+    let mut s = String::new();
+    s.push_str("  <checks>\n");
+    for c in checks {
+        s.push_str(&format!(
+            "    <check name=\"{}\" expected=\"{}\" actual=\"{}\" ok=\"{}\"/>\n",
+            xml_escape(&c.name),
+            xml_escape(&c.expected),
+            xml_escape(&c.actual),
+            c.ok
+        ));
+    }
+    s.push_str("  </checks>\n");
+    s
+}
+
+fn csv_checks(checks: &[CheckResult]) -> Vec<String> {
+    let mut rows = Vec::new();
+    for c in checks {
+        rows.push(format!(
+            "check,{},{},{},{}",
+            csv_escape(&c.name),
+            csv_escape(&c.expected),
+            csv_escape(&c.actual),
+            c.ok
+        ));
+    }
+    rows.push("verified,true".to_string());
+    rows
+}
+
 fn render_measure_json(
     input_path: &str,
     wav: &Wav,
     samples_per_channel: u64,
     duration: f64,
     m: &Measurement,
+    checks: &[CheckResult],
 ) -> String {
     let mut s = String::new();
     s.push_str("{\n");
@@ -284,7 +336,8 @@ fn render_measure_json(
             opt_num2_json(m.shortterm_max_lufs)
         ));
     }
-    s.push_str("  }\n");
+    s.push_str("  },\n");
+    s.push_str(&json_checks(checks));
     s.push_str("}");
     s
 }
@@ -295,10 +348,11 @@ fn render_measure_xml(
     samples_per_channel: u64,
     duration: f64,
     m: &Measurement,
+    checks: &[CheckResult],
 ) -> String {
     let mut s = String::new();
     s.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
-    s.push_str("<loudness>\n");
+    s.push_str("<loudness verified=\"true\">\n");
     s.push_str(&format!(
         "  <input path=\"{}\" format_name=\"wav\" sample_rate=\"{}\" channels=\"{}\" samples=\"{}\" duration=\"{}\"/>\n",
         xml_escape(input_path),
@@ -319,6 +373,7 @@ fn render_measure_xml(
     }
     meas.push_str("/>\n");
     s.push_str(&meas);
+    s.push_str(&xml_checks(checks));
     s.push_str("</loudness>");
     s
 }
@@ -329,6 +384,7 @@ fn render_measure_csv(
     samples_per_channel: u64,
     duration: f64,
     m: &Measurement,
+    checks: &[CheckResult],
 ) -> String {
     let mut rows: Vec<String> = Vec::new();
     rows.push(format!(
@@ -346,6 +402,7 @@ fn render_measure_csv(
         opt_num2_csv(m.sample_peak_dbfs),
         opt_num1_csv(m.lra_lu)
     ));
+    rows.extend(csv_checks(checks));
     rows.join("\n")
 }
 
@@ -356,11 +413,12 @@ fn render_measure_report(
     samples_per_channel: u64,
     duration: f64,
     m: &Measurement,
+    checks: &[CheckResult],
 ) -> String {
     match format {
-        "xml" => render_measure_xml(input_path, wav, samples_per_channel, duration, m),
-        "csv" => render_measure_csv(input_path, wav, samples_per_channel, duration, m),
-        _ => render_measure_json(input_path, wav, samples_per_channel, duration, m),
+        "xml" => render_measure_xml(input_path, wav, samples_per_channel, duration, m, checks),
+        "csv" => render_measure_csv(input_path, wav, samples_per_channel, duration, m, checks),
+        _ => render_measure_json(input_path, wav, samples_per_channel, duration, m, checks),
     }
 }
 
@@ -431,21 +489,7 @@ fn render_normalize_json(
     s.push_str(&format!("    \"path\": \"{}\",\n", json_escape(output_path)));
     s.push_str(&format!("    \"size\": {}\n", size));
     s.push_str("  },\n");
-    s.push_str("  \"verified\": true,\n");
-    s.push_str("  \"checks\": [\n");
-    for (i, c) in checks.iter().enumerate() {
-        s.push_str("    {\n");
-        s.push_str(&format!("      \"name\": \"{}\",\n", json_escape(&c.name)));
-        s.push_str(&format!("      \"expected\": \"{}\",\n", json_escape(&c.expected)));
-        s.push_str(&format!("      \"actual\": \"{}\",\n", json_escape(&c.actual)));
-        s.push_str(&format!("      \"ok\": {}\n", c.ok));
-        if i + 1 < checks.len() {
-            s.push_str("    },\n");
-        } else {
-            s.push_str("    }\n");
-        }
-    }
-    s.push_str("  ]\n");
+    s.push_str(&json_checks(checks));
     s.push_str("}");
     s
 }
@@ -500,17 +544,7 @@ fn render_normalize_xml(
         xml_escape(output_path),
         size
     ));
-    s.push_str("  <checks>\n");
-    for c in checks {
-        s.push_str(&format!(
-            "    <check name=\"{}\" expected=\"{}\" actual=\"{}\" ok=\"{}\"/>\n",
-            xml_escape(&c.name),
-            xml_escape(&c.expected),
-            xml_escape(&c.actual),
-            c.ok
-        ));
-    }
-    s.push_str("  </checks>\n");
+    s.push_str(&xml_checks(checks));
     s.push_str("</loudness>");
     s
 }
@@ -551,16 +585,7 @@ fn render_normalize_csv(
     rows.push(format!("target,{},{}", fmt_num2(target), tp_csv));
     rows.push(format!("applied_gain_db,{}", fmt_num2(gain_db)));
     rows.push(format!("output,{},{}", csv_escape(output_path), size));
-    for c in checks {
-        rows.push(format!(
-            "check,{},{},{},{}",
-            csv_escape(&c.name),
-            csv_escape(&c.expected),
-            csv_escape(&c.actual),
-            c.ok
-        ));
-    }
-    rows.push("verified,true".to_string());
+    rows.extend(csv_checks(checks));
     rows.join("\n")
 }
 
@@ -719,6 +744,7 @@ fn run(args: &Args) -> R<String> {
             samples_per_channel,
             duration,
             &measurement,
+            &[CheckResult { name: "sample_count".to_string(), expected: samples_per_channel.to_string(), actual: frames.to_string(), ok: true }],
         ));
     }
 

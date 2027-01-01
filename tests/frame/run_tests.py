@@ -27,7 +27,7 @@ from fractions import Fraction
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 BIN = os.path.join(ROOT, "target/release/frame")
-USAGE = ("Usage: frame [--format json|xml|csv] [--time <seconds>] "
+USAGE = ("frame [--format json|xml|csv] [--time <seconds>] "
          "[--track <n>] [--overwrite] <input> --output <path>")
 FAILURES = []
 
@@ -255,7 +255,7 @@ def expect_shown(name, src, out, shows, order, pictures, size, pixels=True):
         start, end, number = max(appeared, key=lambda s: s[0]) if appeared else shows[0]
         r = extract(name, src, out, ("--time", six(t), "--format", "csv", "--overwrite"))
         expected = [six(t), six(start), str(order[number])]
-        fields = r.stdout.rstrip("\n").split(",")
+        fields = next((line for line in r.stdout.split("\n") if line.startswith("frame,")), "," * 10).split(",")
         if r.returncode or fields[4:7] != expected or fields[10] != six(end):
             wrong.append((six(t), expected + [six(end)], r.stdout.strip() or r.stderr.strip()))
         elif pixels and number not in seen:
@@ -415,7 +415,7 @@ def expect_error(name, args, category, code, out_path=None):
 def expect_usage(name, args):
     r = run([BIN] + args)
     ok = (r.returncode == 2 and r.stdout == ""
-          and r.stderr.strip() == USAGE)
+          and json.loads(r.stderr)["error"]["details"]["usage"] == USAGE)
     check(f"usage {name}", ok,
           f"rc={r.returncode} stderr={r.stderr.strip()[:120]!r}")
 
@@ -520,11 +520,13 @@ def main():
           and 'sample_index="0"' in r.stdout, r.stdout[:160])
     r = extract("csv", base, xout, ("--format=csv", "--overwrite"))
     size = os.path.getsize(xout)
-    check("csv report", r.returncode == 0 and r.stdout ==
-          f"frame,0,h264,omva-cpu-h264,0.000000,0.000000,0,320,180,{size},0.100000\n",
-          r.stdout[:160])
+    rows = r.stdout.split("\n")
+    check("csv report", r.returncode == 0 and rows[0].startswith("omva,frame,") and rows[1:] ==
+          [f"frame,0,h264,omva-cpu-h264,0.000000,0.000000,0,320,180,{size},0.100000", "check,picture_composition_time,0,0,true",
+           f"check,output_size,{size},{size},true", "check,output_rows,180,180,true", "verified,true", ""],
+          r.stdout[:400])
     r = extract("json", base, xout, ("--overwrite",))
-    check("json report ends with one line feed", r.stdout.endswith("  }\n}\n"), repr(r.stdout[-20:]))
+    check("json report ends with one line feed", r.stdout.endswith("  ]\n}\n"), repr(r.stdout[-20:]))
 
     # ---- usage errors (exit 2) ----------------------------------------
     expect_usage("no-args", [])

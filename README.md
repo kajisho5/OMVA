@@ -54,6 +54,68 @@ joining, setting the volume, changing the size, and adding or drawing
 subtitles work without ffmpeg. The [roadmap](docs/roadmap.md)
 says what comes next.
 
+## OMVA and ffmpeg
+
+Measured on 2027-01-01 with ffmpeg 9.1 on Linux. The
+[comparison](docs/comparison-with-ffmpeg.md) has the method, every job
+and every case in which OMVA is behind, and CI repeats it for each pull
+request.
+
+| | OMVA | ffmpeg 9.1 |
+|---|---|---|
+| Functions (formats, codecs and filters) | 44 | 1,930 |
+| Right answers to 93 questions about the jobs that both can do | 91 | 57 |
+| Wrong answers reported as success | 1 | 36 |
+| Jobs whose result is JSON, of 25 | 25 | 2 |
+| Result | Verified before it is returned | The caller has to check it |
+| Failure | One line of JSON with a registered code, no output left behind | Text in the log, often with exit code 0 |
+| Faster, of 25 jobs (4 are level) | 17 | 4 |
+| Less memory, of 25 jobs | 25 | 0 |
+| Dependencies | The standard library of Rust | Optional libraries, dozens of them in the usual builds |
+| License of the code (patents on codecs are a separate matter for both) | MIT | LGPL or GPL, depending on the build |
+
+- **Take ffmpeg** for everything that OMVA does not do yet, which is
+  most of it: HEVC, VP9, AV1, ProRes and Opus cannot be decoded, sound
+  with more than two channels cannot be changed, and there is no
+  streaming and no hardware acceleration. ffmpeg is also faster if the
+  pictures have to be encoded again
+- **Take OMVA** if a program or an AI is the caller, nobody looks at
+  the result, and the job is one of those above
+- The questions were chosen from what went wrong in one of the two while
+  OMVA was built. They do not tell how often either is wrong in everyday
+  use
+
+### Why there are no dependencies
+
+- A result can be verified only as far as the code behind it is
+  understood. All of it is in this repository
+- The same input gives the same bytes on Linux, macOS and Windows.
+  Libraries with code for each processor rarely promise that
+- Nothing has to be installed, updated or trusted besides the compiler
+
+The price is time: every codec has to be written anew, and they have no
+instructions written by hand for particular processors.
+
+### What a result looks like
+
+Every report begins with what wrote it, and ends with what was verified.
+Errors come on standard error in the same way, with exit code 1, or 2
+if the arguments are wrong.
+
+```json
+{
+  "omva": { "component": "cut", "version": "0.1.0", "output_version": 1 },
+  ...
+  "verified": true,
+  "checks": [
+    { "name": "...", "expected": "...", "actual": "...", "ok": true }
+  ]
+}
+```
+
+`output_version` changes only if a field is removed, renamed or gets
+another meaning ([registry, §2.5](docs/error-taxonomy.md)).
+
 ## Usage recording (opt-in)
 
 Every component can keep a local usage record, off by default. Set the
@@ -120,6 +182,11 @@ outputs when run with the fixtures present.
 On Linux, `python3 .claude/skills/verify/check.py` writes the fixtures,
 gets the ffmpeg version they need and runs all of these scripts but
 `tests/versus/run_tests.py`, which compares the components with ffmpeg.
+
+## Security
+
+[SECURITY.md](SECURITY.md) says how to report a defect privately, and what
+OMVA does and does not do against hostile files.
 
 ## License
 

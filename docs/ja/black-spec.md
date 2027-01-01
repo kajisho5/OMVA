@@ -34,7 +34,7 @@ black [--format <形式>] [--track <n>] [--pixel-threshold <p>] [--picture-ratio
 
 ### 2.2 引数の構文ミス（usage エラー）
 
-次の場合は、usage の1行を stderr に出力し、終了コード 2 を返す（JSON は出力しない。Registry §3.1）:
+次の場合は、カテゴリ `usage` のエラーを返し（Registry §3.1）、終了コードは 2 とする:
 
 1. 未知のオプション、または `-` 単独以外で `-` から始まり、オプションの値でもない引数
 2. 値を必要とするオプションに値が無い
@@ -263,7 +263,7 @@ black [--format <形式>] [--track <n>] [--pixel-threshold <p>] [--picture-ratio
 | §4.1 メモリ | 1280×720 の 200 ピクチャ（合計 276 MB）の先頭にだけ IDR アクセスユニットがある入力で、ピークが 60 MB にプロセッサ1個あたり 2 MB を足した値を超えない | 受け入れケース `memory` |
 | §6 レポート | XML と CSV が JSON の値を持つ。レポートが実行と環境をまたいでバイト単位で同一である。同じオプションを繰り返すと最後の指定が有効になる。`--名前=値` | 受け入れケース `formats`、`repeatable` |
 | §7 検証 | 比較した全てのレポートに、4つの検証項目が全てあり、全て ok である | レポートを比較する全ての受け入れケース |
-| §2.2 usage エラー | 23通りの引数の並びが、終了コード 2 と、JSON でない1行になる | 受け入れケース `usage_errors`、単体テスト |
+| §2.2 usage エラー | 23通りの引数の並びが、終了コード 2 と、カテゴリ `usage` のエラー（JSON 1行）になる | 受け入れケース `usage_errors`、単体テスト |
 | §2.4、§8 エラー | `invalid_range` がファイルを開く前に返る。境界の値は受け付ける。`file_not_found`、`unsupported_format`（空のファイル、WAV、MP3、Matroska）、`no_video_track`、`no_samples`、`unsupported_edit_list`（別の速度）、`unsupported_codec`、`truncated`、`interlaced_not_supported`、`unsupported_profile`、`track_out_of_range` がそれぞれの条件で発生する | 受け入れケース `argument_values`、`input_errors`、`second_video_track`、`parts_and_pauses`、単体テスト |
 | §2.6 テレメトリ | 利用記録を有効にしてもレポートと終了コードが変わらない。成功した実行は `completed`、失敗した実行はそのカテゴリとコードで記録される。入力パスは記録されない | 受け入れケース `usage_record` |
 | §10 比較 | §10 の 1 と 2 に書いた ffmpeg `blackdetect` との差が、書いたとおりに観測される | 受け入れケース `blackdetect_difference`、`hidden_pictures` |

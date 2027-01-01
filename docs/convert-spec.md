@@ -32,7 +32,7 @@ convert [--format json|xml|csv] [--faststart | --no-faststart] [--overwrite] <in
 - `--draw-subtitles` is a file of the same kinds. Its text becomes a part of the pictures (§6.5 to §6.8), so every player shows it and nobody can switch it off. `--font` is the font file for it, `--font-number` the font in a file with several, counted from 1 (default 1)
 - `--size` is the size of the pictures as they are shown, `--qp` how finely they are encoded (§5)
 - `--crop` is the part of the pictures that remains, `--fit` and `--fill` are sizes of another shape, `--turn`, `--mirror` and `--upright` are about the direction (§5.7), `--rate` is the number of pictures in a second (§5.8)
-- A request without `--loudness`, `--gain`, `--subtitles`, `--draw-subtitles` and any of those about the pictures changes nothing and is a usage error, like an unknown or missing argument, `--loudness` together with `--gain`, two of `--size`, `--fit` and `--fill`, an option without the one to which it belongs, and a value that is not a number: one line on stderr, exit code 2. A processing failure is one line of JSON on stderr with exit code 1. The report goes to stdout with exit code 0
+- A request without `--loudness`, `--gain`, `--subtitles`, `--draw-subtitles` and any of those about the pictures changes nothing and is a usage error, like an unknown or missing argument, `--loudness` together with `--gain`, two of `--size`, `--fit` and `--fill`, an option without the one to which it belongs, and a value that is not a number, with exit code 2. A processing failure has exit code 1. Both are one line of JSON on stderr. The report goes to stdout with exit code 0
 
 ## 3. Checks Before the Work
 

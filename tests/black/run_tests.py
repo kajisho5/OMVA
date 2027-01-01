@@ -309,6 +309,7 @@ def expected_report(clip, work, track_index, p, r, d):
     inside = {clip.shows[k][2] for s in segments for k in range(int(s["start_frame"]), int(s["end_frame"]))}
     least = (len(inside), sum(shown[number] for number in inside))
     return {
+        "omva": {"component": "black", "version": "0.1.0", "output_version": "1"},
         "input": {"path": clip.path, "track_index": str(track_index), "codec_name": "h264",
                   "backend_id": "omva-cpu-h264", "width": str(w), "height": str(h),
                   "range": "full" if clip.full else "limited", "timescale": str(ts), "frames": str(n),
@@ -873,7 +874,8 @@ def case_formats(work, cache):
             want = {k: text(v) for k, v in obj.items()}
             return None if got == want and list(got) == list(want) else "xml %s: %s, json has %s" % (where, got, want)
 
-        if root.tag != "black" or root.attrib != {"verified": text(j["verified"])}:
+        head = {"component": "black", "version": j["omva"]["version"], "output_version": str(j["omva"]["output_version"])}
+        if root.tag != "black" or root.attrib != {**head, "verified": text(j["verified"])}:
             return "xml: root element %s %s" % (root.tag, root.attrib)
         if [c.tag for c in root] != ["input", "parameters", "segments", "summary", "checks"]:
             return "xml: children %s" % [c.tag for c in root]
@@ -893,7 +895,7 @@ def case_formats(work, cache):
             return "csv: exit status %d: %s" % (code, err[:300])
         rows = list(csv.reader(io.StringIO(out)))
         # The last column of the input says what the movie lacks, which is nothing here.
-        want = [["input"] + list(j["input"].values()) + [""], ["parameters"] + list(j["parameters"].values())]
+        want = [["omva", *head.values()], ["input"] + list(j["input"].values()) + [""], ["parameters"] + list(j["parameters"].values())]
         want += [["segment"] + list(s.values()) for s in j["segments"]]
         want += [["summary"] + list(j["summary"].values())]
         want += [["check"] + [text(v) for v in c.values()] for c in j["checks"]]
@@ -955,8 +957,9 @@ def case_usage_errors(work, cache):
         shown = " ".join(a if a != clip.path else "<clip>" for a in args)
         if code != 2 or out != "":
             return "'%s': expected exit status 2 and no stdout, got %d %r %r" % (shown, code, out[:80], err[:200])
-        if len(err.splitlines()) != 1 or err.lstrip().startswith("{"):
-            return "'%s': expected one usage line on stderr, got %r" % (shown, err[:300])
+        error = json.loads(err)["error"] if len(err.splitlines()) == 1 else {}
+        if error.get("category") != "usage" or not error["details"]["usage"].startswith("black "):
+            return "'%s': expected a usage error on stderr, got %r" % (shown, err[:300])
     return None
 
 

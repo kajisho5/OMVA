@@ -59,7 +59,7 @@ silence [--format json|xml|csv] <input.wav> [--threshold <dB>] [--min-duration <
 ```
 
 - 測定のみを行い、ファイルは一切作らない・書き換えない
-- 終了コードと入出力の流儀は既存部品に統一する: 成功 0 ／ 構造化エラー 1（stderr に JSON）／ 引数の構文ミスは usage 表示で 2
+- 終了コードと入出力の流儀は既存部品に統一する: 成功 0 ／ 構造化エラー 1（stderr に JSON）／ 引数の構文ミスはカテゴリ `usage` のエラーで 2
 - パラメータの値が不正な場合（数値でない、閾値が正、最小継続時間が負、等）は `invalid_argument / invalid_range` とする
 
 ## 5. 検証設計（共通フロー: 入口 probe → 実行 → 内部再測定で突合）
