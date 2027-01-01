@@ -46,6 +46,7 @@
 use std::fmt::Write as _;
 
 pub mod aac;
+pub mod av1;
 mod aac_tables;
 mod bits;
 mod cff;
