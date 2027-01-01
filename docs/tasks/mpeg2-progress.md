@@ -26,6 +26,28 @@ A separate optimized build with overflow checks exercised 20,000 altered four-pi
 
 The first unit test run detected 26/28 independent temporary edits. Added a 721-pixel Main level boundary and an inter block followed by intra with known zero DC differences. Both remaining changes failed on re-test. All 13 unmodified tests passed.
 
+## Stage 6 — speed and size
+
+Release builds with overflow checks. Median wall seconds of three runs including file I/O on a shared four-CPU quota. Each case uses six testsrc2 pictures at 25 Hz. Encode intra at q=4. Decode ffmpeg 9.1 q=4 with two B pictures allowed. No 2160p or 10-bit in this edition. Pairs are encode / decode.
+
+|Size, chroma|Initial|Short coefficient prefixes, symmetric forward transform and byte writer|Parallel encoding by row groups, constant block decoding|ffmpeg -threads 1|ffmpeg default|
+|---|---|---|---|---|---|
+|720×576 420|.1127 / .1177|.0351 / .0278|.0349 / .0297|.0282 / .0298|.0323 / .0291|
+|720×576 422|.1054 / .0892|.0937 / .0542|.0343 / .0338|.0334 / .0501|.0459 / .0376|
+|1920×1080 420|.3507 / .2353|.1477 / .1365|.1236 / .1181|.0625 / .0576|.1013 / .0635|
+|1920×1080 422|.4785 / .2934|.1755 / .2274|.1950 / .1827|.0753 / .0855|.1207 / .0808|
+
+Summed encode times 1.0473 → 0.4520 → 0.3878 s, decode 0.7356 → 0.4459 → 0.3643 s. At 1080p both remain slower than ffmpeg. Dropped another inverse transform and DC lookup experiment (decode 0.4851 s). One preliminary comparison shared output paths between two concurrent runs and failed. Repeated serially with distinct encoded files and checked every case. Identical bitstreams across builds, all external and self-encoded pictures match ffmpeg. Repeated the 192-frame integration comparison and both mutation runs. Same counts, maxima 26.833 / 23.436 ms, peak RSS 8,448 KiB.
+
+All-sample PSNR, linear interpolation of ffmpeg intra q=3 and 4 at OMVA q=4 quality, in the same order. Time is a separate three-run median at each endpoint, interpolated. Quality here measures waveform error only.
+
+|dB|OMVA bytes|ffmpeg estimated bytes|Excess|ffmpeg estimated s|
+|---|---|---|---|---|
+|45.00|193307|190941|1.24%|.0408|
+|46.14|232461|229184|1.43%|.0386|
+|46.75|604124|592299|2.00%|.1043|
+|48.18|691553|681098|1.53%|.1064|
+
 ## Next
 
-Time both directions and compare size at comparable distortion.
+Finish repository checks. No merge requested.

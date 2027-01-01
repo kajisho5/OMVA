@@ -9,11 +9,15 @@ struct Writer {
 
 impl Writer {
     fn put(&mut self, n: usize, value: usize) {
-        for i in (0..n).rev() {
+        let mut left=n;
+        while left!=0 {
             if self.used==0 { self.bytes.push(0); }
+            let take=left.min(8-self.used);
+            left-=take;
+            let chunk=(value>>left)&((1<<take)-1);
             let k=self.bytes.len()-1;
-            self.bytes[k]|=(((value>>i)&1)<<(7-self.used)) as u8;
-            self.used=(self.used+1)&7;
+            self.bytes[k]|=(chunk<<(8-self.used-take)) as u8;
+            self.used=(self.used+take)&7;
         }
     }
 
@@ -77,6 +81,10 @@ impl Writer {
             return Err(invalid("unrepresentable DC difference"));
         }
         self.put(len,(diff-i32::from(diff<0)) as usize);
+        if coeff[1..].iter().all(|&v| v==0) {
+            self.put(2,2);
+            return Ok(());
+        }
         let mut run=0;
         for &k in &ZIG[1..] {
             let step=i32::from(INTRA[k])*q as i32;
@@ -106,9 +114,16 @@ fn forward(samples: &[u8;64]) -> [i32;64] {
     let m=basis();
     let mut tmp=[0i32;64];
     for y in 0..8 {
-        for x in 0..8 {
+        let row=&samples[y*8..y*8+8];
+        if row.iter().all(|&v| v==row[0]) {
+            tmp[y*8]=i32::from(row[0])*8*m[0][0];
+            continue;
+        }
+        for x in 0..4 {
+            let a=i32::from(row[x]);
+            let b=i32::from(row[7-x]);
             for u in 0..8 {
-                tmp[y*8+u]+=i32::from(samples[y*8+x])*m[x][u];
+                tmp[y*8+u]+=if u%2==0 {a+b} else {a-b}*m[x][u];
             }
         }
     }
@@ -116,7 +131,11 @@ fn forward(samples: &[u8;64]) -> [i32;64] {
     for v in 0..8 {
         for u in 0..8 {
             let mut sum=1i64<<30;
-            for y in 0..8 { sum+=i64::from(tmp[y*8+u])*i64::from(m[y][v]); }
+            for y in 0..4 {
+                let a=tmp[y*8+u];
+                let b=tmp[(7-y)*8+u];
+                sum+=i64::from(if v%2==0 {a+b} else {a-b})*i64::from(m[y][v]);
+            }
             out[v*8+u]=(sum>>31) as i32;
         }
     }
@@ -179,7 +198,31 @@ pub fn encode(width: usize, height: usize, chroma: usize, q: usize, raw: &[u8]) 
     for (i,frame) in raw.chunks_exact(size).enumerate() {
         let src=Source { width,height,chroma,planes:[&frame[..n],&frame[n..n+uv],&frame[n+uv..]] };
         out.picture(i,chroma);
-        for y in 0..height.div_ceil(16) { src.row(&mut out,y,q)?; }
+        let rows=height.div_ceil(16);
+        if width*height<262144 {
+            for y in 0..rows { src.row(&mut out,y,q)?; }
+        } else {
+            // A slice resets all predictors. Join successive groups in raster order.
+            let workers=std::thread::available_parallelism().map_or(1,|n| n.get().min(4));
+            let chunk=rows.div_ceil(workers);
+            std::thread::scope(|scope| -> R<()> {
+                let mut tasks=Vec::new();
+                let input=&src;
+                for first in (0..rows).step_by(chunk) {
+                    let task=std::thread::Builder::new().spawn_scoped(scope,move || -> R<Vec<u8>> {
+                        let mut part=Writer::default();
+                        for y in first..rows.min(first+chunk) { input.row(&mut part,y,q)?; }
+                        Ok(part.bytes)
+                    }).map_err(|_| feature("cannot start slice worker"))?;
+                    tasks.push(task);
+                }
+                for task in tasks {
+                    let bytes=task.join().map_err(|_| feature("slice worker failed"))??;
+                    out.bytes.extend_from_slice(&bytes);
+                }
+                Ok(())
+            })?;
+        }
         // Bound every removal interval independently, including the final start code.
         if out.bytes.len()-last+4>rate/(8*25) {
             return Err(feature(&format!("picture {i} exceeds High level rate, raise quantizer")));

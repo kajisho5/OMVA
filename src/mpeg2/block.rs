@@ -14,7 +14,40 @@ pub(super) const B: &[Code] = &[
     (3,5,1),(2,5,30),(3,6,26),(2,6,22),(1,6,17),
 ];
 
+// Expand the common short prefixes at compile time. A zero length leaves
+// uncommon longer words and invalid prefixes to the general reader.
+const fn prefixes(table: &[Code]) -> [(i16,u8);1024] {
+    let mut map=[(0,0);1024];
+    let mut i=0;
+    while i<table.len() {
+        let (word,len,value)=table[i];
+        if len<=10 {
+            let mut j=(word as usize)<<(10-len);
+            while j<((word as usize+1)<<(10-len)) {
+                map[j]=(value,len);
+                j+=1;
+            }
+        }
+        i+=1;
+    }
+    map
+}
+
 impl Bits<'_> {
+    fn run_level(&mut self, one: bool) -> R<i16> {
+        static MAP: [[(i16,u8);1024];2]=[prefixes(ZERO),prefixes(ONE)];
+        let data=&self.data[self.pos/8..];
+        if data.len()>=3 {
+            let word=u32::from_be_bytes([data[0],data[1],data[2],0]);
+            let (v,n)=MAP[usize::from(one)][((word<<(self.pos%8))>>22) as usize];
+            if n!=0 {
+                self.pos+=usize::from(n);
+                return Ok(v);
+            }
+        }
+        self.code(if one {ONE} else {ZERO})
+    }
+
     pub(super) fn code(&mut self, table: &[Code]) -> R<i16> {
         let mut word=0;
         for n in 1..=16 {
@@ -49,7 +82,7 @@ impl Bits<'_> {
     fn coefficient(&mut self, first: bool, one: bool) -> R<Option<(usize,i32)>> {
         let v=if first && self.bit()? { 1 } else {
             if first { self.pos-=1; }
-            self.code(if one { ONE } else { ZERO })? as usize
+            self.run_level(one)? as usize
         };
         if v==0 { return Ok(None); }
         if v==usize::MAX {
@@ -79,6 +112,9 @@ impl Bits<'_> {
             parity^=coeff[k];
             n+=1;
         }
+        // For an integral constant block, a unit mismatch term changes
+        // each sample by less than a quarter before final rounding.
+        if n==1 && intra && coeff[0]%8==0 { return Ok([coeff[0]/8;64]); }
         coeff[63]^=1-(parity&1);
         Ok(inverse(&coeff))
     }
