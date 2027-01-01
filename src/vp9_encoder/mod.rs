@@ -2,6 +2,8 @@
 use crate::{corrupt, unsupported, R};
 mod bool_writer;
 mod header;
+mod coeff;
+mod plane;
 mod tables;
 use bool_writer::Writer;
 
@@ -46,15 +48,34 @@ impl Encoder {
         if raw.len() != self.frame_bytes() {
             return Err(corrupt("invalid_bitstream", &format!("VP9 input: {} bytes, expected {}", raw.len(), self.frame_bytes())));
         }
-        let neutral = if self.depth == 8 {
+        let bytes = self.depth.div_ceil(8);
+        let mid = 1 << (self.depth - 1);
+        let neutral = if bytes == 1 {
             raw.iter().all(|&v| v == 128)
         } else {
-            raw.chunks_exact(2).all(|b| u16::from_le_bytes([b[0],b[1]]) == 1 << (self.depth - 1))
+            let mut neutral = true;
+            for (i,b) in raw.chunks_exact(2).enumerate() {
+                let v = u16::from_le_bytes([b[0],b[1]]);
+                if v >= 1 << self.depth {
+                    return Err(corrupt("invalid_bitstream", &format!("VP9 sample {i}: {v} exceeds {} bits", self.depth)));
+                }
+                neutral &= i32::from(v) == mid;
+            }
+            neutral
         };
-        if !neutral { return Err(unsupported("unsupported_profile","VP9 input: only neutral pictures in this stage")); }
+        let mut planes = Vec::new();
+        if !neutral {
+            planes.push(plane::Plane::new(raw,self.w,self.h,[2,2],mid));
+            let (cw,ch) = self.chroma();
+            let scale = [1 + (self.sampling > 2) as usize, 1 + matches!(self.sampling,2|3) as usize];
+            for p in 0..2 {
+                let offset = (self.w*self.h + p*cw*ch)*bytes;
+                planes.push(plane::Plane::new(&raw[offset..],cw,ch,scale,mid));
+            }
+        }
         let cols = self.w.div_ceil(8);
         let rows = self.h.div_ceil(8);
-        let mut t = Tile { out: Writer::new(), top: vec![8;cols], left: vec![8;rows] };
+        let mut t = Tile { planes, depth: self.depth, out: Writer::new(), top: vec![8;cols], left: vec![8;rows] };
         for r in (0..rows).step_by(8) {
             for c in (0..cols).step_by(8) {
                 t.partition(c,r,8);
@@ -65,6 +86,8 @@ impl Encoder {
 }
 
 struct Tile {
+    planes: Vec<plane::Plane>,
+    depth: usize,
     out: Writer,
     top: Vec<usize>,
     left: Vec<usize>,
@@ -86,9 +109,14 @@ impl Tile {
             self.out.bit(p[0], false);
             self.top[x..end_x].fill(n);
             self.left[y..end_y].fill(n);
-            self.out.bit(tables::SKIP[(x > 0) as usize + (y > 0) as usize],true);
+            let skip = self.planes.is_empty();
+            let ctx = if skip { (x > 0) as usize + (y > 0) as usize } else { 0 };
+            self.out.bit(tables::SKIP[ctx],skip);
             self.out.bit(tables::Y_DC,false);
             self.out.bit(tables::UV_DC,false);
+            for (p,plane) in self.planes.iter_mut().enumerate() {
+                plane.block(&mut self.out,self.depth,p.min(1),x,y,n);
+            }
         } else {
             if cols { self.out.bit(p[1],true); }
             if rows { self.out.bit(p[2],true); }

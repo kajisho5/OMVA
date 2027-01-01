@@ -6,6 +6,12 @@ From codex/vp9-decoder at d6c2292. Source: [WebM VP9 Bitstream & Decoding Proces
 
 Three Rust tests passed. OMVA and ffmpeg 9.1 returned the input bytes for 22 neutral 8-bit 4:2:0 pictures at 11 sizes (1x1 to 3840x2160), plus all 12 combinations of depth and sampling at 63x75. This stage rejects other sample values.
 
+## Stage 2 — lossless residuals
+
+Use the inverse of the lifting operations in §8.7.1.10, 4x4 DC prediction, the default scan, energy classes and context selection in §§6.4 and 9.3, category probabilities and sign bits. Tables were extracted from the text with a script. All wide samples are range checked. The lossless lifting and DC arithmetic coincide with those in the AV1 encoder.
+
+Six unit tests passed. A scratch driver fed 48 streams to OMVA and ffmpeg 9.1, four geometries (1x1, 7x9, 63x75, 135x67), three depths (8, 10, 12) and four sampling formats (4:2:0, 4:2:2, 4:4:4, 4:4:0). All 192 zero, maximum, random and neutral pictures reproduced the raw bytes through each decoder.
+
 ## Next
 
-Code lossless residuals, test every profile and verify hostile inputs, speed and size.
+Add redisplay of repeated pictures, then hostile input checks, fault tests and timing comparisons.
