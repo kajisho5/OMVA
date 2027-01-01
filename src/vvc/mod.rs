@@ -9,6 +9,9 @@ mod sequence;
 mod picture;
 mod header;
 mod dpb;
+mod contexts;
+mod cabac;
+mod adaptation;
 use picture::Picture;
 use sequence::{Sequence,width};
 use nal::{Nal,Reader};
@@ -44,13 +47,14 @@ pub struct Decoder {
     sequences: [Option<Sequence>;16],
     pictures: [Option<Picture>;64],
     dpb: Dpb<Frame>,
+    aps: adaptation::Adaptation,
 }
 
 impl Default for Decoder {
     fn default() -> Self {
         Self { index:0,base:None,videos:std::array::from_fn(|_| None),
             sequences:std::array::from_fn(|_| None),pictures:std::array::from_fn(|_| None),
-            dpb:Dpb::default() }
+            dpb:Dpb::default(),aps:Default::default() }
     }
 }
 
@@ -63,6 +67,7 @@ struct Access {
     next: usize,
     inline: bool,
     eos: bool,
+    suffix: Vec<Nal>,
 }
 
 impl Decoder {
@@ -142,6 +147,8 @@ impl Decoder {
                 let id = p.id;
                 self.pictures[id] = Some(p);
             }
+            17 => self.aps.read(&mut b)?,
+            18 => a.suffix.push(n),
             19 => {
                 check(a.header.is_none(),"duplicate VVC picture header")?;
                 a.header = Some(Header::read(&mut b,&self.sequences,&self.pictures)?);
@@ -191,6 +198,7 @@ impl Decoder {
                 self.dpb.store(s.buffer,order,tid,!h.non_ref,frame,&mut out)?;
             }
         }
+        for n in a.suffix { self.aps.read(&mut n.bits())?; }
         if a.eos { self.dpb.eos(); }
         Ok(out)
     }

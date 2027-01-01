@@ -10,6 +10,12 @@
 - Tested six temporary mutations in separate scratch builds. All six were detected.
 - `cargo test --lib vvc::` passed 17 tests. `cargo clippy --lib` reported nine dead-code warnings for fields and methods awaiting reconstruction.
 
+## Stage 2, part 1 — CABAC and adaptation parameters
+
+- Extracted Tables 52–126 from the H.266 PDF text. All table lengths agree with Table 51. The 1,097 initialization values sum to 31,128. The shifts sum to 6,907 before sharing them across slice types. Implemented the two probability states, arithmetic decoding, bypass and termination, and bounded binarizations.
+- Added filter parameters, LMCS curves and scaling list decoding, including deferred suffix APS updates. Repeating all 444 schedule comparisons with APS parsing produced an identical report.
+- 24 module tests passed in a standalone rustc test harness. Three further scratch mutations failed the expected tests. This is an intermediate step, not a claim of sample decoding.
+
 ## Next
 
-Stage 2. Derive the CABAC tables, decode coding trees and reconstruct intra pictures. Revisit the schedule exceptions and compare samples, including in-stream hashes, as reconstruction becomes available.
+Decode coding trees, prediction and residual data with the arithmetic decoder.
