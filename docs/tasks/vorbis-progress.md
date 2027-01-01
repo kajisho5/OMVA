@@ -41,6 +41,10 @@ Eight seconds of a synthetic 311 Hz plus 1789 Hz signal per case, libvorbis qual
 
 Sum 1.02344 → 0.20480 s, down 80.0%. Still slower than ffmpeg default in the six-channel and 96 kHz cases.
 
+## Repository checks
+
+`cargo test` passed 671 tests. `cargo test --example vorbis_decode` built the example (no additional tests). `cargo clippy` and `cargo clippy --example vorbis_decode` were clean. `python3 .claude/skills/verify/check.py vorbis` passed in 9.8 s. No official archive located. Floor 0 and residue 0 were exercised with synthetic unit tests. Multiplexed Ogg and setup above the stage 2 limit are unsupported.
+
 ## Next
 
-Finish repository checks.
+No merge requested. Review coverage limits before integration.
