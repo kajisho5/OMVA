@@ -11,6 +11,7 @@
 //! All decisions are made with integers, and of equal costs the first one wins,
 //! so that every system writes the same bytes.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use super::cabac::write::{self, Levels, Writer};
@@ -27,9 +28,12 @@ use crate::{unsupported, PErr, R};
 mod motion;
 #[path = "h264_encode_order.rs"]
 mod order;
+#[path = "h264_encode_path.rs"]
+mod path;
 
 use motion::{Direct, Moved};
 use order::{Buffer, Held, Role};
+use path::{Path, Small};
 
 // ---- Bits of headers ----
 
@@ -711,18 +715,24 @@ fn by_quadrant(sums: [u16; 16]) -> [u32; 4] {
     std::array::from_fn(|q| [0, 1, 4, 5].iter().map(|b| sums[q / 2 * 8 + q % 2 * 2 + b] as u32).sum())
 }
 
-/// The sum of the absolute differences, for each quadrant of a macroblock.
+/// The sum of the absolute differences. Written like this, it is one instruction.
+#[inline(always)]
+fn distance(a: &[u8; 8], b: &[u8; 8]) -> u32 {
+    let mut sum = 0;
+    for i in 0..8 {
+        sum += a[i].abs_diff(b[i]) as u32;
+    }
+    sum
+}
+
+/// The same for each quadrant of a macroblock.
 #[inline(always)]
 fn distances(source: &mc::Block<16>, other: &mc::Block<16>) -> [u32; 4] {
     let mut sums = [0; 4];
     for (y, (a, b)) in source.iter().zip(other).enumerate() {
-        for half in 0..2 {
-            let mut sum = 0u16;
-            for x in 8 * half..8 * half + 8 {
-                sum += a[x].abs_diff(b[x]) as u16;
-            }
-            sums[y / 8 * 2 + half] += sum as u32;
-        }
+        let ((a, _), (b, _)) = (a.as_chunks(), b.as_chunks());
+        sums[y / 8 * 2] += distance(&a[0], &b[0]);
+        sums[y / 8 * 2 + 1] += distance(&a[1], &b[1]);
     }
     sums
 }
@@ -749,6 +759,10 @@ pub struct Encoder {
     key: u32,
     /// How many reference pictures there were since the last key frame.
     references: u32,
+    /// Small copies of the pictures, in the order in which they are shown, and the number of
+    /// the first one.
+    small: VecDeque<Arc<Small>>,
+    first_small: u32,
 }
 
 impl Encoder {
@@ -777,6 +791,8 @@ impl Encoder {
             pictures: 0,
             key: 0,
             references: 0,
+            small: VecDeque::new(),
+            first_small: 0,
         })
     }
 
@@ -822,6 +838,8 @@ impl Encoder {
                 let number = self.pictures + group.len() as u32;
                 let is_due = number == 0 || number - self.key == self.settings.request.key_interval;
                 let is_key = picture.is_key || is_due;
+                let width = self.settings.request.width as usize;
+                self.small.push_back(Arc::new(Small::new(&picture.planes[0], width)));
                 if is_key || picture.is_apart {
                     self.group(&mut group, &division, push)?;
                 }
@@ -878,6 +896,12 @@ impl Encoder {
         let poc = 2 * (number - self.key) as i32;
         let new = Held { count: self.references, number };
         let lists = self.buffer.lists(number, role);
+        // No later picture needs a copy of one that was shown before all that are held.
+        let oldest = self.buffer.oldest().unwrap_or(number);
+        self.small.drain(..(oldest - self.first_small) as usize);
+        self.first_small = oldest;
+        let (first_small, last) = lists.iter().flatten().fold((number, number), |(first, last), held| (first.min(held.number), last.max(held.number)));
+        let small = self.small.range((first_small - oldest) as usize..=(last - oldest) as usize).cloned().collect();
         let (nal_type, nal_ref_idc) = if is_key { (5, 3) } else { (1, if role.is_reference { 2 } else { 0 }) };
         let mut header = Bits::default();
         header.ue(0); // first_mb_in_slice
@@ -965,6 +989,8 @@ impl Encoder {
             sps: self.sps.clone(),
             pps: self.pps.clone(),
             pool: self.pool.clone(),
+            small,
+            first_small,
         })
     }
 
@@ -1038,6 +1064,10 @@ struct Task {
     sps: Sps,
     pps: Pps,
     pool: Arc<Pool>,
+    /// Small copies of all pictures from the first one of these to the last one, and the number
+    /// of the first one.
+    small: Vec<Arc<Small>>,
+    first_small: u32,
 }
 
 impl Task {
@@ -1045,6 +1075,9 @@ impl Task {
         let Task { size: (width, height), qp, .. } = self;
         let source = Padded::new(self.planes, width as usize, self.pool.size);
         let references = self.lists.each_ref().map(|list| list.iter().flatten().map(|slot| slot.pic.clone()).collect::<Vec<_>>());
+        let place = |number: u32| (number - self.first_small) as usize;
+        let path = |other: &Arc<RefPic>| Path::new(&self.small, place(self.number), place(other.id as u32));
+        let paths = references.each_ref().map(|list| list.iter().map(path).collect());
         let mut dec = Decoder::new(self.sps, self.pps, Picture::new(&self.pool), self.publisher, self.poc);
         let kind = self.parsed.kind;
         dec.begin_slice(0, self.parsed, self.lists);
@@ -1052,6 +1085,7 @@ impl Task {
             writer: Writer::new(self.header, qp, kind, 0)?,
             source: &source,
             references: references.each_ref().map(Vec::as_slice),
+            paths,
             number: self.number as i32,
             reach: self.reach,
             qp,
@@ -1091,6 +1125,8 @@ struct Slice<'a> {
     source: &'a Padded,
     /// The pictures in front of this one, and those behind it, by their number in the list.
     references: [&'a [Arc<RefPic>]; 2],
+    /// For each of them, where things are in it.
+    paths: [Vec<Path>; 2],
     /// The place of the picture among those that are shown. The `id` of a reference picture
     /// is the same of that one.
     number: i32,
@@ -1627,7 +1663,7 @@ mod tests {
         let (units, _) = round_trip(request(208, 112, 24, 5), &moving(208, 112, 8));
         let mut digest = Digest::new();
         units.iter().for_each(|unit| digest.update(&unit.data));
-        assert_eq!((units.iter().map(|unit| unit.data.len()).sum::<usize>(), digest.finish().as_str()), (4379, "4bc9abae8271c3e058465061cc3e2c4b"));
+        assert_eq!((units.iter().map(|unit| unit.data.len()).sum::<usize>(), digest.finish().as_str()), (4234, "3722870dbd0370e8aba36fc78ffd4db9"));
     }
 
     #[test]
@@ -1702,6 +1738,39 @@ mod tests {
             crate::h264::parse_slice_header(&mut reader, &encoder.sps, &encoder.pps, nal_type, nal_ref_idc).ok().unwrap()
         };
         units.iter().map(header).collect()
+    }
+
+    /// A fine pattern that repeats itself, like cloth, looks wrong everywhere but at a few
+    /// places. Steps from one place to a better one beside it do not lead there.
+    #[test]
+    fn a_fine_pattern_is_found_again() {
+        let mut random = Random(11);
+        let thread: Vec<u8> = (0..23 * 3).map(|_| 60 + random.below(120) as u8).collect();
+        let at = |t: i32| picture(160, 96, |c, x, y| if c > 0 { 128 } else { thread[(y % 3 * 23 + (x + 9 * t) % 23) as usize] });
+        let pictures: Vec<_> = (0..2).map(at).collect();
+        let (units, _) = round_trip(request(160, 96, 26, 60), &pictures);
+        // Without a look at everything close by, 2213 bytes.
+        assert!(units[1].data.len() < 800, "{}", units[1].data.len());
+    }
+
+    /// Something that flies through the picture after a while. The small copies that lead to
+    /// it have to be those of the right pictures.
+    #[test]
+    fn something_fast_is_found_after_a_still() {
+        let mut random = Random(3);
+        let rough: Vec<u8> = (0..32 * 32).map(|_| random.below(200) as u8).collect();
+        let at = |t: i32| {
+            let left = if t < 30 { 0 } else { 21 * (t - 30) };
+            picture(320, 64, |c, x, y| match (x - left, y - 16) {
+                (x @ 0..32, y @ 0..32) if c == 0 => (rough[(y / 4 * 32 + x / 4) as usize] / 2).saturating_add(rough[(y * 32 + x) as usize] / 8),
+                _ => 128,
+            })
+        };
+        let pictures: Vec<_> = (0..44).map(at).collect();
+        let (units, _) = round_trip(request(320, 64, 26, 17), &pictures);
+        let fast: usize = units.iter().filter(|unit| unit.number > 34).map(|unit| unit.data.len()).sum();
+        // Without the copies, 1258 bytes.
+        assert!(fast < 500, "{fast}");
     }
 
     /// What moves is found again, and what stays costs next to nothing.
