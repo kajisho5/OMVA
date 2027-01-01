@@ -30,6 +30,14 @@ The encoder writes version 0 or 1, full frames or paired fields, uniform quantiz
 
 Known differences: for nonconstant alpha coded at 8 bits, and for 16-bit alpha from 12-bit inputs, some alpha samples differ by one at 10-bit output. §7.5.2 requires nearest scaling over the full range. For example, 8-bit alpha 55 becomes round(55 × 1023 / 255) = 221, compared with 220 from ffmpeg. Kept the specified conversion, with a test over every 8-bit value.
 
+## Stage 5 — integration and hostile data
+
+The integration test logic against standalone binaries matched all 40 frames produced by ffmpeg and 45 by OMVA, including odd dimensions, both field orders, nonconstant 16-bit alpha from 10-bit samples and binary 8-bit alpha. The all-level alpha conversion test uses the equation in the text. Fourteen Rust tests passed.
+
+An overflow-checked harness tried 20,000 byte or header mutations across 18 generated streams (flips, swaps, repetitions, deletions, overwritten ranges, changed sizes). It returned 3,102 pictures and 16,898 errors, maximum 29.80 ms. A second 20,000 trials changed encoder dimensions, format, sample values and buffer lengths, with 1,852 outputs and 18,148 errors, maximum 22.73 ms. No panic or timeout. Peak child RSS 8,448 KiB.
+
+All 24 temporary faults were detected. Removing the version-zero restriction was initially missed because a second error in the same input caused a later rejection. A new test changes only the version of a valid 4:4:4 picture and failed on replanting.
+
 ## Next
 
-Check both codec directions through the integration harness, plant faults, exercise hostile inputs and benchmark matched quality.
+Benchmark bit-identical shortcuts and parallelism, compare encoding at similar PSNR and run repository checks.

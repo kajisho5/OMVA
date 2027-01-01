@@ -285,6 +285,16 @@ mod tests {
     }
 
     #[test]
+    fn version_zero_forbids_444() {
+        let f = Format { width: 16,height: 16,chroma: 3,alpha: 0,interlace: 0 };
+        let e = Encoder::new(f,10,8).unwrap();
+        let mut b = e.encode(&[&[512;256][..];3]).unwrap();
+        assert!(decode(&b,10).is_ok());
+        b[11] = 0;
+        assert!(decode(&b,10).is_err());
+    }
+
+    #[test]
     fn reject_bad_inputs() {
         let f = Format { width: 1,height: 1,chroma: 2,alpha: 0,interlace: 0 };
         assert!(Encoder::new(f,10,0).is_err());
