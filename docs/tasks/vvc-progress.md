@@ -40,6 +40,12 @@
 - 45 standalone module tests passed. Six synthetic 128×128 sequences of six frames each (still and moving, faster through medium presets) matched every picture hash and ffmpeg 9.1 display-order bytes. Disabled loop filters, DMVR, BDOF, affine motion, SbTMVP, CIIP and geometric partitioning to isolate the translational path. The same sources with advanced modes enabled still encounter unsupported tools.
 - python3 tests/vvc/run_tests.py now also tests one such sequence. All six cases matched. Five dead-code warnings remain.
 
+## Stage 3, part 2
+
+- Added decoder-side motion refinement, bidirectional optical flow, combined planar/inter prediction, geometric partitioning and subblock temporal predictors (§§8.5.3, 8.5.5–7).
+- Standalone Rust harness passed 47 VVC unit tests. Compared 30 six-picture 128×128 sequences to ffmpeg 9.1, using frozen and moving patterns, three presets and five tool configurations. All 24 with affine disabled and four of six with it enabled matched all planes byte for byte. The fast and medium moving patterns stop at affine merge. Loop filters were disabled in these tests.
+- Added three generated cases to the test script. The updated script still needs a release run.
+
 ## Next
 
-Implement bidirectional refinement, affine and subblock modes and combined and geometric prediction. Check the remaining stages against the official data.
+Implement affine motion. Check longer sequences before loop filtering.

@@ -381,3 +381,22 @@ fn matrix_tables_and_transposition() {
     Edges { top:e.left,left:e.top }.matrix(4,4,(true,0),255,&mut tr).unwrap();
     for i in 0..16 { assert_eq!(out[i],tr[(i%4)*4+i/4]); }
 }
+
+impl Coding<'_,'_> {
+    pub(super) fn combine_planar(&self, r: Rect, samples: &mut [Vec<i32>]) {
+        let a = self.neighbour(0,r.x.wrapping_sub(1),r.y+r.h-1);
+        let b = self.neighbour(0,r.x+r.w-1,r.y.wrapping_sub(1));
+        let weight = 1+[a,b].into_iter().flatten().filter(|c| c.intra).count() as i32;
+        for (k,plane) in samples.iter_mut().enumerate() {
+            let rect = if k == 0 { r } else { r.plane(self.sub) };
+            let (w,h) = (rect.w,rect.h);
+            if w < 4 { continue; }
+            let tb = Transform { rect,k,skip:false,joint:0,data:Vec::new() };
+            let edge = self.references(&tb,r,0,rect,k == 0 && w*h > 32);
+            let mut intra = vec![0;w*h];
+            edge.planar(w,h,&mut intra);
+            if h >= 4 { edge.combine(w,h,0,(1<<self.s.depth)-1,&mut intra); }
+            for (v,p) in plane.iter_mut().zip(intra) { *v = (*v*(4-weight)+p*weight+2)>>2; }
+        }
+    }
+}

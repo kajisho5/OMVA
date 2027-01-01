@@ -5,6 +5,13 @@ use unit::Prediction;
 use sequence::Reference;
 use motion::Vector;
 
+enum Selection {
+    Regular(Motion,bool),
+    Temporal(Vec<Motion>),
+    Combined(Motion),
+    Geometric(usize,[usize;2]),
+}
+
 fn add(a: Vector, b: Vector, shift: u32) -> Vector {
     [0,1].map(|i| ((a[i]+(b[i]<<shift)+131072)&262143)-131072)
 }
@@ -33,7 +40,7 @@ impl Coding<'_,'_> {
         let lists = if self.sh.kind == 1 { [true,false] }
             else if r.w+r.h > 12 && self.c.bin(83,7-((1+r.w.ilog2()+r.h.ilog2())>>1) as usize)? { [true,true] }
             else { let l1 = self.c.bin(83,5)?; [!l1,l1] };
-        if tools.affine && r.w.min(r.h) >= 16 && self.c.bin(84,0)? { return Err(missing("VVC affine motion")); }
+        if tools.affine && r.w.min(r.h) >= 16 && self.c.bin(84,self.sub_context(r))? { return Err(missing("VVC affine motion")); }
         let mut sym = None;
         if lists == [true,true] && tools.smvd && !self.h.zero {
             sym = self.symmetric();
@@ -86,15 +93,26 @@ impl Coding<'_,'_> {
         Ok(d)
     }
 
-    fn merged(&mut self, r: Rect, skip: bool) -> R<(Motion,bool)> {
+    fn merged(&mut self, r: Rect, skip: bool) -> R<Selection> {
         let t = &self.s.tools;
-        if t.subblock > 0 && r.w.min(r.h) >= 8 && self.c.bin(107,0)? {
-            return Err(missing("VVC subblock merge"));
+        if t.subblock > 0 && r.w.min(r.h) >= 8 && self.c.bin(107,self.sub_context(r))? {
+            let index = if t.subblock > 1 && self.c.bin(108,0)? { 1+self.c.unary(t.subblock-2)? } else { 0 };
+            if index == 0 {
+                if let Some(blocks) = self.temporal_blocks(r)? { return Ok(Selection::Temporal(blocks)); }
+            }
+            return Err(missing("VVC affine merge"));
         }
         let geo = t.gpm > 0 && self.sh.kind == 0 && r.w.min(r.h) >= 8 && r.w.max(r.h) < 8*r.w.min(r.h);
         let combined = t.ciip && !skip && r.w*r.h >= 64;
         if r.w.max(r.h) < 128 && (geo || combined) && !self.c.bin(102,(!skip) as usize)? {
-            return Err(missing("VVC combined or geometric merge"));
+            if combined && (!geo || self.c.bin(106,0)?) {
+                let index = self.merge_index(t.merge)?;
+                return Ok(Selection::Combined(self.merge_list(r)?[index]));
+            }
+            let split = self.c.bits(6)? as usize;
+            let a = self.merge_index(t.gpm)?;
+            let b = self.merge_index(t.gpm-1)?;
+            return Ok(Selection::Geometric(split,[a,b+(b >= a) as usize]));
         }
         let mmvd = t.mmvd && self.c.bin(103,0)?;
         let index = if mmvd { (t.merge > 1 && self.c.bin(104,0)?) as usize } else { self.merge_index(t.merge)? };
@@ -119,7 +137,7 @@ impl Coding<'_,'_> {
             }
         }
         if r.w+r.h == 12 && m.refs[0] != 0 { m.refs[1] = 0; m.mv[1] = [0;2]; m.bcw = 0; }
-        Ok((m,mmvd))
+        Ok(Selection::Regular(m,mmvd))
     }
 
     fn short_term(&self, m: Motion) -> bool {
@@ -136,19 +154,70 @@ impl Coding<'_,'_> {
         Ok(Some((horizontal,quarter,self.c.bin(96,0)?)))
     }
 
-    pub(super) fn inter_unit(&mut self, r: Rect, n: Node, skip: bool) -> R<()> {
-        let merge = skip || self.c.bin(82,0)?;
-        let (m,special) = if merge { self.merged(r,skip)? } else { self.explicit_mv(r)? };
-        let chroma = n.tree == Tree::Both && self.s.format != 0;
+    fn regular(&mut self, r: Rect, m: Motion, merge: bool, special: bool, chroma: bool) -> R<Vec<Vec<i32>>> {
+        let (mut dmvr,mut bdof) = (false,false);
         if self.short_term(m) && r.w.min(r.h) >= 8 && r.w*r.h >= 128 && m.bcw == 0 && !self.weighted(m.refs) {
             let d = self.differences(m)?;
-            if d[0] == -d[1] && (merge && !special && self.h.dmvr || (merge || !special) && self.h.bdof) {
-                return Err(missing("VVC bidirectional motion refinement"));
+            if d[0] == -d[1] {
+                let mut scaled = false;
+                for i in 0..2 {
+                    let image = self.reference(i,m.refs[i] as usize-1)?;
+                    scaled |= image.frame.width != self.p.w || image.frame.height != self.p.h || image.scale != self.p.scale;
+                }
+                dmvr = !scaled && merge && !special && self.h.dmvr;
+                bdof = !scaled && (merge || !special) && self.h.bdof;
             }
         }
-        let inter = self.predict_inter(r,m,chroma)?;
+        if dmvr || bdof { self.refine(r,m,chroma,dmvr,bdof) }
+            else { self.predict_inter(r,m,chroma) }
+    }
+
+    pub(super) fn inter_unit(&mut self, r: Rect, n: Node, skip: bool) -> R<()> {
+        let merge = skip || self.c.bin(82,0)?;
+        let choice = if merge { self.merged(r,skip)? } else {
+            let (m,sym) = self.explicit_mv(r)?;
+            Selection::Regular(m,sym)
+        };
+        let chroma = n.tree == Tree::Both && self.s.format != 0;
+        let subblock = matches!(choice,Selection::Temporal(_));
+        let combined = matches!(choice,Selection::Combined(_));
+        let inter = match choice {
+            Selection::Temporal(blocks) => {
+                let mut data = vec![vec![0;r.w*r.h]];
+                if chroma { data.resize(3,vec![0;r.w*r.h/self.sub.0/self.sub.1]); }
+                for (i,m) in blocks.into_iter().enumerate() {
+                    let x = r.x+i%(r.w/8)*8;
+                    let y = r.y+i/(r.w/8)*8;
+                    let b = Rect { x,y,w:8,h:8 };
+                    let planes = self.predict_inter(b,m,chroma)?;
+                    self.mark_motion(b,m);
+                    for (k,src) in planes.iter().enumerate() {
+                        let (sx,sy) = if k == 0 { (1,1) } else { self.sub };
+                        for (j,line) in src.chunks_exact(8/sx).enumerate() {
+                            let at = ((y-r.y)/sy+j)*(r.w/sx)+(x-r.x)/sx;
+                            data[k][at..at+line.len()].copy_from_slice(line);
+                        }
+                    }
+                }
+                data
+            }
+            Selection::Geometric(split,indices) => self.geometric(r,chroma,split,indices)?,
+            Selection::Combined(m) => {
+                let mut data = self.predict_inter(r,Motion { bcw:0,..m },chroma)?;
+                self.combine_planar(r,&mut data);
+                self.mark_motion(r,m);
+                self.remember(r,m);
+                data
+            }
+            Selection::Regular(m,special) => {
+                let data = self.regular(r,m,merge,special,chroma)?;
+                self.mark_motion(r,m);
+                self.remember(r,m);
+                data
+            }
+        };
         let coded = !skip && (merge || self.c.bin(92,0)?);
-        let sbt = if coded { self.sub_transform(r)? } else { None };
+        let sbt = if coded && !combined { self.sub_transform(r)? } else { None };
         if !coded || sbt.is_some() {
             for (k,data) in inter.iter().enumerate() {
                 let (sx,sy) = if k == 0 { (1,1) } else { self.sub };
@@ -163,9 +232,7 @@ impl Coding<'_,'_> {
             let act = self.s.tools.act && n.tree == Tree::Both && self.c.bin(68,0)?;
             self.transforms(r,n,&Prediction { inter,act,sbt,..Prediction::default() })?
         } else { self.qp(r,n.tree) };
-        self.mark_motion(r,m);
-        self.remember(r,m);
-        let cell = Cell { w:r.w as u8,h:r.h as u8,qt:n.qt,qp:qp as i8,skip,..Cell::default() };
+        let cell = Cell { w:r.w as u8,h:r.h as u8,qt:n.qt,qp:qp as i8,skip,subblock,..Cell::default() };
         self.canvas.grid[0].mark(r,cell);
         if chroma { self.canvas.grid[1].mark(r,cell); }
         self.ibc.save(r,self.p.w as usize,&self.canvas.planes,true,chroma);

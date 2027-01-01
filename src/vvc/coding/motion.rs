@@ -69,7 +69,8 @@ impl MotionField {
                             let j = id as usize;
                             if let Some(&Some(ref_poc)) = sh.refs[i].get(j) {
                                 c.delta[i] = poc.saturating_sub(ref_poc);
-                                c.mv[i] = m.mv[i].map(compress);
+                                let mv = canvas.refined[y/8*stride+x/8].unwrap_or(m.mv);
+                                c.mv[i] = mv[i].map(compress);
                                 c.long[i] = matches!(sh.lists[i][j],Reference::Long(..));
                             }
                         }
@@ -227,4 +228,65 @@ fn pair_rounds_both_directions_toward_zero() {
     let c = Motion::pair(a,b);
     assert_eq!(c.refs,[1,1]);
     assert_eq!(c.mv,[[4,-4],[9,0]]);
+}
+
+impl Coding<'_,'_> {
+    pub(super) fn sub_context(&self, r: Rect) -> usize {
+        self.neighbours(0,r).into_iter().flatten().filter(|v| v.subblock).count()
+    }
+
+    // §§8.5.5.3–4. Unlike ordinary temporal prediction, a missing list
+    // can use the other direction only for a low-delay picture.
+    pub(super) fn temporal_blocks(&self, r: Rect) -> R<Option<Vec<Motion>>> {
+        if !self.h.tmvp || !self.s.tools.sbtmvp { return Ok(None); }
+        let (list,index) = self.sh.coloc;
+        let pic = self.reference(list,index)?;
+        let field = &pic.motion;
+        if field.data.is_empty() { return Ok(None); }
+        let col = self.sh.refs[list][index];
+        let mut temp = [0;2];
+        if let Some(a) = self.spatial(r,true)[1] {
+            for i in 0..2 {
+                if a.refs[i] > 0 && self.sh.refs[i].get(a.refs[i] as usize-1) == Some(&col) {
+                    temp = a.mv[i].map(|v| ibc::rounded(v,4)>>4);
+                    break;
+                }
+            }
+        }
+        let left = r.x/self.ctu*self.ctu;
+        let top = r.y/self.ctu*self.ctu;
+        let area = self.s.sub.areas[self.sh.sub];
+        let mut right = (left+self.ctu+4).min(self.p.w as usize);
+        if area.separate { right = right.min((area.x+area.w) as usize*self.ctu); }
+        let bottom = (top+self.ctu).min(self.p.h as usize);
+        check(left < right && top < bottom,"empty VVC collocated subpicture")?;
+        let low = self.low_delay();
+        let at = |x:usize,y:usize| {
+            let mut m = Motion::default();
+            let i = x.saturating_add_signed(temp[0] as isize).clamp(left,right-1);
+            let j = y.saturating_add_signed(temp[1] as isize).clamp(top,bottom-1);
+            let Some(c) = field.data.get(j/8*field.stride+i/8) else { return m };
+            for k in 0..if self.sh.kind == 0 { 2 } else { 1 } {
+                let src = if c.delta[k] == 0 && low { 1-k } else { k };
+                let Some(&Some(poc)) = self.sh.refs[k].first() else { continue };
+                let long = matches!(self.sh.lists[k][0],Reference::Long(..));
+                if c.delta[src] == 0 || c.long[src] != long { continue; }
+                let d = self.poc.saturating_sub(poc);
+                m.refs[k] = 1;
+                m.mv[k] = if long || d == c.delta[src] { c.mv[src].map(|v| v.clamp(-131072,131071)) }
+                    else { scale_mv(c.mv[src],c.delta[src],d) };
+            }
+            m
+        };
+        let center = at(r.x+r.w/2,r.y+r.h/2);
+        if center.refs == [0;2] { return Ok(None); }
+        let mut blocks = Vec::with_capacity(r.w*r.h/64);
+        for y in (r.y..r.y+r.h).step_by(8) {
+            for x in (r.x..r.x+r.w).step_by(8) {
+                let m = at(x+4,y+4);
+                blocks.push(if m.refs == [0;2] { center } else { m });
+            }
+        }
+        Ok(Some(blocks))
+    }
 }

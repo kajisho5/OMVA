@@ -2,10 +2,12 @@
 //! (§§8.5.6.3, 8.5.6.6). Keep the extra precision through blending.
 use super::*;
 use taps::*;
+mod refine;
 
 #[derive(Clone,Copy)]
 struct Axis {
     ratio: i32, origin: i32, low: i32, high: i32, wrap: i32,
+    pad: Option<(i32,i32)>,
 }
 
 impl Axis {
@@ -15,6 +17,7 @@ impl Axis {
     }
 
     fn index(&self, mut x: i32) -> usize {
+        if let Some((a,b)) = self.pad { x = x.clamp(a,b); }
         if x < 0 { x += self.wrap; } else if x > self.high { x -= self.wrap; }
         x.clamp(self.low,self.high) as usize
     }
@@ -102,7 +105,7 @@ impl Coding<'_,'_> {
                 (off<<self.s.ctu,((off+size)<<self.s.ctu).min(ref_len))
             } else { (0,ref_len) };
             check(lo < hi,"VVC reference outside subpicture")?;
-            Ok(Axis { ratio:ratio as i32,origin,low:(lo as i64/sub) as i32,high:((hi-1) as i64/sub) as i32,
+            Ok(Axis { pad:None,ratio:ratio as i32,origin,low:(lo as i64/sub) as i32,high:((hi-1) as i64/sub) as i32,
                 wrap:if i == 0 && !scaled { (self.p.wrap as i64/sub) as i32 } else { 0 } })
         };
         let hor = axis(0,sx,r.x,self.p.w,f.width,area.x,area.w)?;
@@ -174,8 +177,10 @@ fn interpolation_preserves_constant_samples() {
         for row in t { assert_eq!(row.iter().sum::<i32>(),64); }
     }
     for depth in [8,10,12,16] {
-        let axis = Axis { ratio:16384,origin:-384,low:0,high:7,wrap:0 };
+        let axis = Axis { pad:None,ratio:16384,origin:-384,low:0,high:7,wrap:0 };
         let s = Source { plane:&[201;64],stride:8,axes:[axis;2],luma:true,half:false,affine:false,depth };
         assert_eq!(s.interpolate(8,8),vec![201<<(6-(depth-8).min(4));64]);
     }
 }
+
+mod geometry;

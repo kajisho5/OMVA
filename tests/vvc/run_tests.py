@@ -53,6 +53,9 @@ def main():
         compare(tmp, "partial-ctu", "192x136", "fast", 19, 0)
         compare(tmp, "inter", "128x128", "fast", 32, 1, 6,
                 ":DMVR=0:BDOF=0:Affine=0:SbTMVP=0:CIIP=0:Geo=0")
+        compare(tmp, "refinement", "128x128", "medium", 32, 1, 6, ":Affine=0:SbTMVP=0:CIIP=0:Geo=0")
+        compare(tmp, "combined", "128x128", "fast", 32, 1, 6, ":Affine=0:SbTMVP=0")
+        compare(tmp, "temporal", "128x128", "medium", 32, 1, 6, ":Affine=0:CIIP=0:Geo=0")
 
 
 if __name__ == "__main__":
