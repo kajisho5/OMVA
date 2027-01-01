@@ -4,4 +4,4 @@ Parts of OMVA that can be built on their own. Each file is one task for one agen
 
 | Task | State |
 |---|---|
-| [FLAC decoder](flac-decoder.md) | Open |
+| [FLAC decoder](flac-decoder.md) | In review |
