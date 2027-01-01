@@ -22,6 +22,12 @@ Branch `codex/vp9-decoder` from main at 1ef8eef. The specification, input stream
 - `cargo test --lib vp9::` passed 14, including each transform frequency against trigonometric definitions and directional predictions on ramps. `cargo test --example vp9_decode` passed the digest test. Clean `cargo clippy`. `python3 tests/vp9/run_tests.py` matched all 13 generated lossless pictures including odd dimensions and four profiles.
 - ffmpeg 9.1 gave the same bytes with or without -skip_loop_filter all. In scratch IVF copies with the six filter level bits set to zero, 12 more lossy key pictures matched the pre-filter reconstruction. Original filtered pictures still differ (first luma row, byte 30 for 210×158 profile 0). Five more planted faults caught.
 
+## Stage 4 — inter prediction
+
+- Added reference selection, temporal segment maps, spatial and previous motion fields, vector differences, sub-block chroma averaging, scaling, interpolation and compound prediction (§§6.4–5, 8.5.2, 9.3). Saved pictures and contexts change only on success for the whole chunk.
+- A scratch Rust driver decoded four generated sequences (18 frames each) with motion, two tile rows, and no lookahead. Every sample matched ffmpeg 9.1 in lossless mode. The same four comparisons at CRF 26 with filter levels set to zero in both inputs matched another 72 pictures. The original filtered streams still differ. Added the lossless cases to the generated tests.
+- `cargo test --lib vp9::` passed 17 tests. Clean `cargo clippy`. Five more temporary faults were detected.
+
 ## Next
 
-Stage 4. Inter modes, reference frames, motion compensation and redisplay.
+Stage 5. Loop filter, then compare complete decoded pictures.

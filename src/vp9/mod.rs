@@ -62,6 +62,7 @@ pub struct Frame {
 pub struct Decoder {
     state: State,
     contexts: symbol::Contexts,
+    saved: tile::Saved,
     index: u32,
 }
 
@@ -97,15 +98,15 @@ impl Decoder {
     /// Decode one chunk, including any hidden frames on which its output depends.
     pub fn decode(&mut self, data: &[u8]) -> R<Vec<Frame>> {
         let mut contexts = self.contexts.clone();
+        let mut saved = self.saved.clone();
         let output = self.chunk(data,|index,h,c,tiles| {
-            if !h.intra || h.existing.is_some() {
-                return Err(unsupported("unsupported_codec","VP9 inter prediction and redisplay are not implemented"));
-            }
+            if let Some(i) = h.existing { return saved.redisplay(index,i); }
             let mut m = contexts.load(h,c)?;
-            let frame = tile::decode(index,h,&mut m,tiles)?;
+            let frame = tile::decode(index,h,&mut m,tiles,&mut saved)?;
             contexts.update(h,m);
             Ok(frame)
         })?;
+        self.saved = saved;
         self.contexts = contexts;
         Ok(output)
     }

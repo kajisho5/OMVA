@@ -1,5 +1,50 @@
 //! Partition recursion and reconstruction in tile order (§6.4).
 use super::*;
+use std::sync::Arc;
+
+mod refs;
+mod motion;
+mod inter;
+
+type Mv = [i32;2];
+type Field = Vec<([u8;2],[Mv;2])>;
+
+#[derive(Default,Clone)]
+pub(super) struct Saved {
+    frames: [Option<Arc<Frame>>;8],
+    field: Option<Arc<Field>>,
+    segments: Option<Arc<Vec<u8>>>,
+    dimensions: (u32,u32),
+}
+
+impl Saved {
+    fn get(&self, i: usize) -> R<&Frame> {
+        self.frames[i].as_deref().ok_or_else(|| invalid(&format!("missing VP9 picture in slot {i}")))
+    }
+
+    pub fn redisplay(&self, index: u32, i: usize) -> R<Frame> {
+        let mut frame = self.get(i)?.clone();
+        frame.source_index = index;
+        frame.random_access = false;
+        Ok(frame)
+    }
+
+    fn update(&mut self, h: &Header, pic: &Picture, frame: &Frame) {
+        if h.segments && h.update_map {
+            self.segments = Some(Arc::new(pic.info.iter().map(|b| b.segment as u8).collect()));
+        }
+        self.dimensions = (h.width,h.height);
+        self.field = if h.show && !h.intra {
+            Some(Arc::new(pic.info.iter().map(|b| (b.refs,[b.mv[0][3],b.mv[1][3]])).collect()))
+        } else { None };
+        if h.refresh != 0 {
+            let stored = Arc::new(frame.clone());
+            for (i,slot) in self.frames.iter_mut().enumerate() {
+                if h.refresh >> i & 1 != 0 { *slot = Some(stored.clone()); }
+            }
+        }
+    }
+}
 use coef::Coefficients;
 use defaults::*;
 use symbol::{Bool,Model};
@@ -49,6 +94,10 @@ struct Info {
     tx: usize,
     sub: [usize;4],
     uv: usize,
+    refs: [u8;2],
+    mv: [[Mv;4];2],
+    filter: usize,
+    predicted: bool,
 }
 
 struct Picture {
@@ -105,6 +154,8 @@ struct Tile<'a,'b> {
     pic: &'a mut Picture,
     r: Bool<'b>,
     start: usize,
+    end: usize,
+    saved: &'a Saved,
 }
 
 impl Tile<'_,'_> {
@@ -162,11 +213,13 @@ impl Tile<'_,'_> {
             for x in (0..2).step_by(w) {
                 let up = if y != 0 { b.sub[x] } else { a.sub[2+x] };
                 let left = if x != 0 { b.sub[y*2] } else { l.sub[y*2+1] };
-                let mode = self.r.fixed(&INTRA_MODE_TREE,&KF_Y_MODE_PROBS[up][left])?;
+                let mode = if self.h.intra { self.r.fixed(&INTRA_MODE_TREE,&KF_Y_MODE_PROBS[up][left])? }
+                    else { self.m.tree(&mut self.r,&INTRA_MODE_TREE,Y_MODE+9*SIZE_GROUP_LOOKUP[b.size])? };
                 for k in y..y+h { b.sub[2*k+x..2*k+x+w].fill(mode); }
             }
         }
-        b.uv = self.r.fixed(&INTRA_MODE_TREE,&KF_UV_MODE_PROBS[b.sub[3]])?;
+        b.uv = if self.h.intra { self.r.fixed(&INTRA_MODE_TREE,&KF_UV_MODE_PROBS[b.sub[3]])? }
+            else { self.m.tree(&mut self.r,&INTRA_MODE_TREE,UV_MODE+9*b.sub[3])? };
         Ok(())
     }
 
@@ -177,11 +230,30 @@ impl Tile<'_,'_> {
         let l = (x > self.start).then(|| self.pic.info[i-1]);
         let mut b = Info { size,..Info::default() };
         let h = self.h;
-        if h.segments && h.update_map { b.segment = self.r.fixed(&SEGMENT_TREE,&h.tree)?; }
+        if h.segments {
+            if !h.intra && h.update_map && h.temporal {
+                let c = a.is_some_and(|s| s.predicted) as usize+l.is_some_and(|s| s.predicted) as usize;
+                b.predicted = self.r.read(h.prediction[c])?;
+            }
+            if h.update_map && !b.predicted { b.segment = self.r.fixed(&SEGMENT_TREE,&h.tree)?; }
+            else if let Some(map) = &self.saved.segments {
+                let w = NUM_8X8_BLOCKS_WIDE_LOOKUP[size].min(self.pic.cols-x);
+                let rows = (1usize << MI_HEIGHT_LOG2_LOOKUP[size]).min(self.pic.rows-y);
+                b.segment = 7;
+                for dy in 0..rows {
+                    let j = i+dy*stride;
+                    for &id in &map[j..j+w] { b.segment = b.segment.min(id as usize); }
+                }
+            }
+        }
         let ctx = a.is_some_and(|s| s.skip) as usize+l.is_some_and(|s| s.skip) as usize;
         b.skip = h.segments && h.params.features[b.segment][3].is_some() || self.m.bit(&mut self.r,SKIP+ctx)?;
-        b.tx = self.transform_size(size,true,a,l)?;
-        self.intra_modes(&mut b,a.unwrap_or_default(),l.unwrap_or_default())?;
+        let inter = if h.intra { false }
+            else if let Some(f) = h.params.features[b.segment][2].filter(|_| h.segments) { f != 0 }
+            else { self.m.bit(&mut self.r,IS_INTER+refs::Neighbors::new(a,l).intra())? };
+        b.tx = self.transform_size(size,!inter || !b.skip,a,l)?;
+        if inter { self.inter_modes((x,y),&mut b,a,l)?; }
+        else { self.intra_modes(&mut b,a.unwrap_or_default(),l.unwrap_or_default())?; }
         self.reconstruct(x,y,&mut b)?;
         for dy in 0..NUM_8X8_BLOCKS_HIGH_LOOKUP[size] {
             let j = i+dy*stride;
@@ -191,6 +263,8 @@ impl Tile<'_,'_> {
     }
 
     fn reconstruct(&mut self, x: usize, y: usize, b: &mut Info) -> R<()> {
+        let inter = b.refs[0] != 0;
+        let mut any = false;
         for (p,plane) in self.pic.planes.iter_mut().enumerate() {
             let (sx,sy) = shifts(self.h,p);
             let size = SS_SIZE_LOOKUP[b.size.max(3)][sx][sy];
@@ -199,17 +273,19 @@ impl Tile<'_,'_> {
             let (x0,y0) = ((x*8) >> sx,(y*8) >> sy);
             let tx = b.tx.min(MAX_TXSIZE_LOOKUP[size]);
             let n = 4 << tx;
-            let mut co = Coefficients::new(self.h,b.segment,p != 0,false,tx);
+            if inter { self.saved.predict(self.h,b,p,plane,(x0,y0))?; }
+            let mut co = Coefficients::new(self.h,b.segment,p != 0,inter,tx);
             for dy in (0..h).step_by(n) {
                 for dx in (0..w).step_by(n) {
                     let (px,py) = (x0+dx,y0+dy);
                     let mut nz = false;
                     if px < plane.width && py < plane.height {
                         let mode = if p != 0 { b.uv } else if b.size < 3 { b.sub[(dy/4)*2+dx/4] } else { b.sub[3] };
-                        plane.predict((px,py),n,mode,x > self.start || dx != 0,dx+n < w);
+                        if !inter { plane.predict((px,py),n,mode,x > self.start || dx != 0,dx+n < w); }
                         if !b.skip {
-                            if p == 0 && tx < 3 && !co.lossless { co.kind = MODE2TXFM_MAP[mode]; }
+                            if !inter && p == 0 && tx < 3 && !co.lossless { co.kind = MODE2TXFM_MAP[mode]; }
                             nz = plane.residual(&mut self.r,self.m,&co,px,py)?;
+                            any |= nz;
                         }
                     }
                     plane.above[px/4..(px+n)/4].fill(nz);
@@ -218,6 +294,7 @@ impl Tile<'_,'_> {
                 }
             }
         }
+        if inter && b.size >= 3 && !any { b.skip = true; }
         Ok(())
     }
 }
@@ -226,8 +303,8 @@ fn boundary(i: usize, n: usize, log: u32) -> usize {
     (((i*n.div_ceil(8)) >> log)*8).min(n)
 }
 
-pub(super) fn decode(index: u32, h: &Header, m: &mut Model, tiles: &[&[u8]]) -> R<Frame> {
-    require(h.intra,"expected VP9 intra frame")?;
+pub(super) fn decode(index: u32, h: &Header, m: &mut Model, tiles: &[&[u8]], saved: &mut Saved) -> R<Frame> {
+    if h.intra || h.resilient || saved.dimensions != (h.width,h.height) { saved.segments = None; }
     let mut pic = Picture::new(h);
     for (i,bytes) in tiles.iter().enumerate() {
         let (row,col) = (i >> h.cols,i% (1 << h.cols));
@@ -235,7 +312,7 @@ pub(super) fn decode(index: u32, h: &Header, m: &mut Model, tiles: &[&[u8]]) -> 
         let end = boundary(col+1,pic.cols,h.cols);
         let top = boundary(row,pic.rows,h.rows);
         let bottom = boundary(row+1,pic.rows,h.rows);
-        let mut t = Tile { h,m,pic:&mut pic,r:Bool::new(bytes)?,start };
+        let mut t = Tile { h,m,pic:&mut pic,r:Bool::new(bytes)?,start,end,saved };
         for y in (top..bottom).step_by(8) {
             t.pic.start_row(h,y);
             for x in (start..end).step_by(8) {
@@ -248,5 +325,7 @@ pub(super) fn decode(index: u32, h: &Header, m: &mut Model, tiles: &[&[u8]]) -> 
         t.r.finish()?;
     }
     if h.level != 0 { return Err(unsupported("unsupported_codec","VP9 loop filter is not implemented")); }
-    Ok(pic.frame(h,index))
+    let frame = pic.frame(h,index);
+    saved.update(h,&pic,&frame);
+    Ok(frame)
 }
