@@ -1,12 +1,13 @@
-//! decode: writes the sound of an MP4, MOV or MP3 file into a WAV file with
-//! 16 bits. Specification: docs/audio-decode-spec.md.
+//! decode: writes the sound of a movie, an MP3 or a FLAC file into a WAV file,
+//! with 16 bits, or with the bits that it has if nothing was lost. Specification:
+//! docs/audio-decode-spec.md.
 
 use omva::digest::Digest;
 use omva::input::{Input, Source};
 use omva::measure::wav::is_rounded;
 use omva::output::{differs_from, is_free, write_failed, Temporary};
 use omva::probe::{self, plain, seconds, text, Fields};
-use omva::sound::{quantized, Sound};
+use omva::sound::{interleave, quantized, Decoded, Sound};
 use omva::{wav, PErr, R};
 use std::fs::File;
 use std::io::{Read, Write};
@@ -97,6 +98,56 @@ fn level(samples: &[f32]) -> (f64, f64) {
     (peaks.into_iter().fold(0.0, f32::max) as f64, squares.iter().sum())
 }
 
+/// How the samples lie in the output.
+#[derive(Clone, Copy)]
+struct Form {
+    /// The bits of a sample in the file, and how many of them count.
+    bits: [u32; 2],
+    /// The loudspeakers of the channels, if the header states them.
+    mask: Option<u32>,
+}
+
+/// Which loudspeakers 1 to 8 channels are for if nothing is stated (RFC 9639,
+/// §9.1.3), by the bits of a WAV file.
+const USUAL: [u32; 8] = [0x4, 0x3, 0x7, 0x33, 0x37, 0x3F, 0x70F, 0x63F];
+
+impl Form {
+    fn of(sound: &Sound) -> Form {
+        let valid = sound.bits.unwrap_or(16);
+        let bits = [valid.next_multiple_of(8), valid];
+        // A plain header is for one or two channels with up to 16 bits.
+        let is_plain = sound.channels <= 2 && bits[0] <= 16 && bits[0] == bits[1] && sound.mask.is_none();
+        let usual = USUAL.get(sound.channels.wrapping_sub(1)).copied().unwrap_or(0);
+        Form { bits, mask: (!is_plain).then_some(sound.mask.unwrap_or(usual)) }
+    }
+
+    fn width(&self) -> usize {
+        self.bits[0] as usize / 8
+    }
+
+    fn header(&self, sample_rate: u32, channels: usize, samples: u64) -> Vec<u8> {
+        wav::header_with(sample_rate, channels as u16, self.bits.map(|bits| bits as u16), self.mask, samples)
+    }
+
+    /// The four bytes of a sample whose first ones are those in the file. Samples of
+    /// 8 bits have no sign there.
+    #[inline]
+    fn stored(&self, sample: i32) -> [u8; 4] {
+        let value = sample << (self.bits[0] - self.bits[1]);
+        (value ^ if self.bits[0] == 8 { 1 << 7 } else { 0 }).to_le_bytes()
+    }
+
+    /// The sample whose bytes are in the file.
+    #[inline]
+    fn sample(&self, bytes: &[u8]) -> Option<i32> {
+        let value = bytes.iter().rev().fold(0u32, |value, &byte| value << 8 | byte as u32);
+        let value = if self.bits[0] == 8 { value as i64 - 128 } else { (value << (32 - self.bits[0])) as i32 as i64 >> (32 - self.bits[0]) };
+        // The bits that do not count have to be 0.
+        let unused = self.bits[0] - self.bits[1];
+        (value & ((1 << unused) - 1) == 0).then_some((value >> unused) as i32)
+    }
+}
+
 /// What the output has to be by what its input states.
 struct Expected {
     sample_rate: Option<u32>,
@@ -115,6 +166,7 @@ struct Output {
     reader: File,
     /// The length of the header.
     header: u64,
+    form: Form,
     channels: usize,
     samples: u64,
     mismatched: u64,
@@ -128,9 +180,9 @@ struct Output {
 }
 
 impl Output {
-    fn create(path: &str, sample_rate: u32, channels: usize, samples: u64) -> R<Output> {
+    fn create(path: &str, sample_rate: u32, channels: usize, samples: u64, form: Form) -> R<Output> {
         let mut temporary = Temporary::create(path)?;
-        let mut header = wav::header(sample_rate, channels as u16, 16, samples);
+        let mut header = form.header(sample_rate, channels, samples);
         temporary.file.write_all(&header).map_err(write_failed)?;
         let mut reader = File::open(&temporary.path).map_err(write_failed)?;
         reader.read_exact(&mut header).map_err(write_failed)?;
@@ -138,6 +190,7 @@ impl Output {
             temporary,
             reader,
             header: header.len() as u64,
+            form,
             channels,
             samples: 0,
             mismatched: 0,
@@ -178,13 +231,58 @@ impl Output {
         Ok(())
     }
 
+    /// Write a block of samples that are as they were before they were coded.
+    fn write_exact(&mut self, block: &[Vec<i32>]) -> R<()> {
+        let form = self.form;
+        interleave(block, 0..block[0].len(), form.width(), &mut self.bytes, |sample| form.stored(sample));
+        self.temporary.file.write_all(&self.bytes).map_err(write_failed)?;
+        let scale = 1.0 / (1u64 << (form.bits[1] - 1)) as f64;
+        for channel in block {
+            let peak = channel.iter().map(|sample| sample.unsigned_abs()).max().unwrap_or(0);
+            self.peak = self.peak.max(peak as f64 * scale);
+            let values = channel.iter().map(|&sample| sample as f64 * scale);
+            self.squares += values.map(|value| value * value).sum::<f64>();
+        }
+        match form.width() {
+            1 => self.compare_exact::<1>(block),
+            2 => self.compare_exact::<2>(block),
+            3 => self.compare_exact::<3>(block),
+            _ => self.compare_exact::<4>(block),
+        }
+    }
+
+    /// Like [`Output::compare`], but no sample may be different.
+    fn compare_exact<const WIDTH: usize>(&mut self, block: &[Vec<i32>]) -> R<()> {
+        let form = self.form;
+        self.bytes.clear();
+        self.bytes.resize(WIDTH * self.channels * block[0].len(), 0);
+        self.reader.read_exact(&mut self.bytes).map_err(write_failed)?;
+        self.digest.update(&self.bytes);
+        for (at, channel) in block.iter().enumerate() {
+            let read = self.bytes.as_chunks::<WIDTH>().0.iter().skip(at).step_by(block.len());
+            self.mismatched += read.zip(channel).map(|(bytes, &sample)| (form.sample(bytes) != Some(sample)) as u64).sum::<u64>();
+        }
+        self.samples += block[0].len() as u64;
+        Ok(())
+    }
+
     fn rms(&self) -> f64 {
         let count = self.samples * self.channels as u64;
         (self.squares / count.max(1) as f64).sqrt()
     }
 
-    /// Open the finished file anew and check it. `frames` have been decoded.
-    fn verify(&mut self, expected: &Expected, frames: u64) -> R<Vec<Check>> {
+    fn codec_name(&self) -> &'static str {
+        ["pcm_u8", "pcm_s16le", "pcm_s24le", "pcm_s32le"][self.form.width() - 1]
+    }
+
+    /// The bytes of so many samples in every channel.
+    fn sizes(&self, samples: u64) -> u64 {
+        let length = (self.form.width() * self.channels) as u64 * samples;
+        length + wav::padding(length).len() as u64
+    }
+
+    /// Open the finished file anew and check it.
+    fn verify(&mut self, expected: &Expected, decoded: &Decoded) -> R<Vec<Check>> {
         let path = &self.temporary.path;
         let unreadable = |e: PErr| {
             PErr::new("verification_failed", "mismatch", format!("the finished file cannot be read: {}", e.message))
@@ -198,13 +296,13 @@ impl Output {
         }
 
         let stream = output.streams.first().cloned().unwrap_or_default();
-        let size = self.header + 2 * self.channels as u64 * expected.samples;
+        let size = self.header + self.sizes(expected.samples);
         let compared = std::mem::replace(&mut self.digest, Digest::new()).finish();
         let Expected { duration, tolerance, drift, .. } = *expected;
         let mut checks = vec![
             Check::same("stream_count", Some(1), Some(output.streams.len())),
             Check::same("stream0.codec_type", Some("audio"), Some(stream.codec_type)),
-            Check::same("stream0.codec_name", Some("pcm_s16le"), Some(&stream.codec_name)),
+            Check::same("stream0.codec_name", Some(self.codec_name()), Some(&stream.codec_name)),
             Check::same("stream0.sample_rate", expected.sample_rate, stream.sample_rate),
             Check::same("stream0.channels", expected.channels, stream.channels),
         ];
@@ -219,12 +317,17 @@ impl Output {
             ..Check::new("drift", format!("<= {tolerance:.6}"), format!("{drift:.6}"))
         });
         checks.extend([
-            Check::same("frames_decoded", Some(expected.frames), Some(frames)),
+            Check::same("frames_decoded", Some(expected.frames), Some(decoded.frames)),
             Check::same("pcm_samples", Some(expected.samples), read.samples()),
             Check::same("output_size", Some(size), Some(file.length())),
             Check::same("mismatched_samples", Some(0), Some(self.mismatched)),
             Check::same("data_digest", Some(compared), Some(digest.finish())),
         ]);
+        // Without a match, decoding has already ended with an error.
+        if let Some(md5) = decoded.md5 {
+            let md5: String = md5.iter().map(|byte| format!("{byte:02x}")).collect();
+            checks.push(Check::new("source_md5", md5.clone(), md5));
+        }
         Ok(checks)
     }
 }
@@ -388,11 +491,17 @@ fn run(args: &Args) -> R<String> {
         samples: sound.samples,
     };
 
-    let mut output = Output::create(&args.output, sound.sample_rate, sound.channels, sound.samples)?;
-    let decoded = sound.decode(|block| output.write(block))?;
-    let checks = output.verify(&expected, decoded.frames)?;
+    let form = Form::of(&sound);
+    let mut output = Output::create(&args.output, sound.sample_rate, sound.channels, sound.samples, form)?;
+    let decoded = match sound.bits {
+        Some(_) => sound.decode_exact(|block| output.write_exact(block))?,
+        None => sound.decode(|block| output.write(block))?,
+    };
+    let data = (form.width() * output.channels) as u64 * output.samples;
+    output.temporary.file.write_all(wav::padding(data)).map_err(write_failed)?;
+    let checks = output.verify(&expected, &decoded)?;
     failure(&checks)?;
-    let size = output.header + 2 * output.channels as u64 * output.samples;
+    let (size, codec_name) = (output.header + output.sizes(output.samples), output.codec_name());
     let (peak, rms) = (output.peak, output.rms());
     output.temporary.put_in_place(&args.output, args.overwrite)?;
 
@@ -430,10 +539,11 @@ fn run(args: &Args) -> R<String> {
         ],
         stream: vec![
             ("index", plain(0)),
-            ("codec_name", text("pcm_s16le")),
+            ("codec_name", text(codec_name)),
             ("codec_type", text("audio")),
             ("samples", plain(sound.samples)),
             ("duration", seconds(sound.samples as f64 / sound.sample_rate as f64)),
+            ("bits_per_sample", plain(form.bits[1])),
         ],
         checks: checks.iter().map(Check::fields).collect(),
     };
@@ -475,9 +585,13 @@ mod tests {
     }
 
     fn output(channels: usize, samples: u64) -> Output {
+        output_of(Form { bits: [16; 2], mask: None }, channels, samples)
+    }
+
+    fn output_of(form: Form, channels: usize, samples: u64) -> Output {
         static NUMBER: AtomicUsize = AtomicUsize::new(0);
         let name = format!("omva-decode-{}-{}.wav", std::process::id(), NUMBER.fetch_add(1, Ordering::Relaxed));
-        Output::create(std::env::temp_dir().join(name).to_str().unwrap(), 44100, channels, samples).unwrap()
+        Output::create(std::env::temp_dir().join(name).to_str().unwrap(), 44100, channels, samples, form).unwrap()
     }
 
     /// The checks that fail in a file of 44.1 kHz with these channels and
@@ -492,7 +606,7 @@ mod tests {
             frames: 5,
             samples,
         };
-        output.verify(&expected, 5).unwrap().iter().filter(|check| !check.ok).map(|check| check.name).collect()
+        output.verify(&expected, &Decoded { frames: 5, ..Decoded::default() }).unwrap().iter().filter(|check| !check.ok).map(|check| check.name).collect()
     }
 
     #[test]
@@ -516,6 +630,35 @@ mod tests {
         assert_eq!(failed(&mut mono, 3), [""; 0]);
         assert_eq!((mono.peak, mono.rms()), (0.5, 0.5));
         assert_eq!(failed(&mut output(2, 0), 0), [""; 0]);
+    }
+
+    #[test]
+    fn samples_without_loss_come_back_with_all_their_bits() {
+        for valid in 4..=32u32 {
+            let (least, most) = ((-1i64 << (valid - 1)) as i32, ((1i64 << (valid - 1)) - 1) as i32);
+            for channels in [1, 2, 6] {
+                let form = Form { bits: [valid.next_multiple_of(8), valid], mask: Some(USUAL[channels - 1]) };
+                let block: Vec<Vec<i32>> = (0..channels as i32).map(|c| vec![least, most, 0, -1, c, 1, c % 2 - 1]).collect();
+                let mut output = output_of(form, channels, 7);
+                output.write_exact(&block).unwrap();
+                let data = form.width() as u64 * channels as u64 * 7;
+                output.temporary.file.write_all(wav::padding(data)).unwrap();
+                assert_eq!(failed(&mut output, 7), [""; 0], "{valid} bits, {channels} channels");
+                assert_eq!(output.peak, 1.0);
+                // Each bit of a sample counts.
+                for (bit, sample) in (0..form.bits[0]).flat_map(|bit| [(bit, -1), (bit, 1)]) {
+                    let mut bytes = form.stored(sample)[..form.width()].to_vec();
+                    bytes[bit as usize / 8] ^= 1 << (bit % 8);
+                    assert_ne!(form.sample(&bytes), Some(sample), "bit {bit} of {valid}");
+                }
+            }
+        }
+        // The lowest byte comes first, 8 bits have no sign, and 12 are the upper ones of 16.
+        let of = |valid: u32, sample| {
+            let form = Form { bits: [valid.next_multiple_of(8), valid], mask: None };
+            form.stored(sample)[..form.width()].to_vec()
+        };
+        assert_eq!([of(8, -128), of(8, 127), of(12, -2), of(24, 0x123456)], [vec![0], vec![255], vec![0xE0, 0xFF], vec![0x56, 0x34, 0x12]]);
     }
 
     #[test]
@@ -584,7 +727,7 @@ mod tests {
             output.write(&good).unwrap();
             change(&mut output.temporary.file);
             let expected = Expected { sample_rate: None, channels: None, duration: 0.0, tolerance: 0.0, drift: 0.0, frames: 0, samples: 0 };
-            let error = output.verify(&expected, 0).err().unwrap();
+            let error = output.verify(&expected, &Decoded::default()).err().unwrap();
             (error.category, error.code)
         };
         let mismatch = ("verification_failed".to_string(), "mismatch".to_string());
@@ -605,7 +748,7 @@ mod tests {
             frames: 6,
             samples: 4410,
         };
-        let checks = output.verify(&expected, 5).unwrap();
+        let checks = output.verify(&expected, &Decoded { frames: 5, ..Decoded::default() }).unwrap();
         let error = failure(&checks).unwrap_err();
         let names = "stream0.sample_rate, stream0.channels, stream0.duration, format.duration, drift, frames_decoded";
         assert_eq!(error.message, format!("verification failed for checks: {names}"));

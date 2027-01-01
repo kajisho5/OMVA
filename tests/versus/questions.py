@@ -4,6 +4,7 @@ The expected answers follow from how the material is made (media.py). "refused"
 means that the exit code says so. It is the right answer where a job cannot be
 done as asked, and a wrong one everywhere else.
 """
+import hashlib
 import json
 import math
 import os
@@ -406,6 +407,16 @@ def decode(score, folder):
               for mode, start in (("0", 0), ("1", 5))]
     alone = [samples(folder(f"alone-{i}.wav", lambda path: ffmpeg("-i", half, "-c:a", "pcm_s16le", path))) for i, half in enumerate(halves)]
     ask("MP3 that changes to joint stereo", write(folder("changing.mp3"), *map(read, halves)), [a + b for a, b in zip(*alone)])
+    # FLAC loses nothing, so each of the 24 bits has to come back.
+    flac = folder("sound.flac", lambda path: ffmpeg("-f", "lavfi", "-i", "anoisesrc=sample_rate=48000:duration=5:seed=1", "-ac", "2",
+                                                    "-sample_fmt", "s32", "-c:a", "flac", path))
+    stated = read(flac)[26:42].hex()
+    score.ask_of_files("FLAC with 24 bits", stated, lambda path: hashlib.md5(ffmpeg("-i", path, "-f", "s24le", "pipe:1")).hexdigest(),
+                       "deep.wav", [flac], ["-i", flac, "-c:a", "pcm_s24le"])
+    data = bytearray(read(flac))
+    data[len(data) // 2] ^= 0x55
+    score.ask_of_files("FLAC with a changed byte", "refused", lambda path: "success", "changed.wav",
+                       [write(folder("changed.flac"), data)], ["-i", folder("changed.flac"), "-c:a", "pcm_s24le"])
     half = half_a_file(folder)
     score.ask_of_files("half a file", "refused", lambda path: f"success with {len(samples(path)[0])} of 480000 samples", "half.wav",
                        [half], ["-i", half, "-map", "0:a:0", "-c:a", "pcm_s16le"])

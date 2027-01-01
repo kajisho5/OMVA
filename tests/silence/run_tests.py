@@ -352,10 +352,13 @@ def main():
           and details["stated_bytes"] > details["present_bytes"], r.stderr[:200])
     flac = os.path.join(tmp, "other.flac")
     open(flac, "wb").write(b"fLaC" + bytes(60))
-    expect_error("other-format", [flac], "unsupported_format")
-    r = run([SIL, flac])
+    expect_error("flac", [flac], "decode_required")
+    ogg = os.path.join(tmp, "other.ogg")
+    open(ogg, "wb").write(b"OggS" + bytes(60))
+    expect_error("other-format", [ogg], "unsupported_format")
+    r = run([SIL, ogg])
     check("other-format: details name the format",
-          json.loads(r.stderr)["error"].get("details") == {"format": "flac"},
+          json.loads(r.stderr)["error"].get("details") == {"format": "ogg"},
           r.stderr[:200])
     # a WAV without the chunk that holds the samples
     nodata = os.path.join(tmp, "nodata.wav")

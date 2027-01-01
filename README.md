@@ -21,13 +21,13 @@ OMVA is ahead and where it is behind.
 
 | Component | What it does |
 |---|---|
-| `probe` | Read: inspect MP4/MOV/MKV/WebM/MPEG-TS/MP3/WAV, report measured values as JSON / XML / CSV |
+| `probe` | Read: inspect MP4/MOV/MKV/WebM/MPEG-TS/MP3/FLAC/WAV, report measured values as JSON / XML / CSV |
 | `remux` | Stream-copy remux of MP4/MOV/MKV/WebM/MPEG-TS to MP4, MKV or WebM (faststart by default), with built-in verification |
 | `cut` | Stream-copy cutting that starts with the picture on the screen at the requested time; reports the actual start, and how much is still in the file but not played |
 | `extract` | Extract one audio track to M4A; the chosen track is stated in the report |
 | `join` | Stream-copy concatenation; refuses inputs whose stream parameters do not match |
 | `convert` | Change the volume of the sound to a loudness or by a gain (encoded as AAC-LC, measured again on what a decoder plays), give the pictures another size, part, frame, direction or rate (encoded as H.264, every picture decoded again; a turn copies them), add subtitles from SubRip or WebVTT as a track or draw them into the pictures with a font of yours, and copy everything else, in one run |
-| `decode` | Decode AAC-LC audio (in MP4/M4A) and MP3 (MPEG-1/2/2.5 Layer III) to WAV with self-contained decoders; the report includes measured peak/RMS statistics of the decoded audio |
+| `decode` | Decode AAC-LC audio (in MP4/M4A), MP3 (MPEG-1/2/2.5 Layer III) and FLAC (every bit, compared with the checksum in the file) to WAV with self-contained decoders; the report includes measured peak/RMS statistics of the decoded audio |
 | `loudness` | Measure loudness (ITU-R BS.1770 / EBU R128) and normalize by gain adjustment; the normalized output is re-measured and verified against the target |
 | `silence` | Detect silent segments in PCM WAV audio; reports sample-exact segment boundaries with measured peaks, and verifies the detection with an independent second scan before reporting |
 | `black` | Detect black segments in the H.264 video track of an MP4/MOV; every picture that the movie shows is decoded by the in-house backend and examined; reports picture-exact boundaries (positions, ticks, seconds) with the luma threshold it used, and verifies the detection with independent second counts and a second scan before reporting. Slower than ffmpeg's `blackdetect` |
@@ -63,14 +63,14 @@ request.
 
 | | OMVA | ffmpeg 9.1 |
 |---|---|---|
-| Functions (formats, codecs and filters) | 44 | 1,930 |
-| Right answers to 93 questions about the jobs that both can do | 91 | 57 |
-| Wrong answers reported as success | 1 | 36 |
-| Jobs whose result is JSON, of 25 | 25 | 2 |
+| Functions (formats, codecs and filters) | 46 | 1,930 |
+| Right answers to 95 questions about the jobs that both can do | 93 | 58 |
+| Wrong answers reported as success | 1 | 37 |
+| Jobs whose result is JSON, of 26 | 26 | 2 |
 | Result | Verified before it is returned | The caller has to check it |
 | Failure | One line of JSON with a registered code, no output left behind | Text in the log, often with exit code 0 |
-| Faster, of 25 jobs (4 are level) | 17 | 4 |
-| Less memory, of 25 jobs | 25 | 0 |
+| Faster, of 26 jobs (5 are level) | 17 | 4 |
+| Less memory, of 26 jobs | 26 | 0 |
 | Dependencies | The standard library of Rust | Optional libraries, dozens of them in the usual builds |
 | License of the code (patents on codecs are a separate matter for both) | MIT | LGPL or GPL, depending on the build |
 

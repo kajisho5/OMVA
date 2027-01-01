@@ -440,7 +440,7 @@ mod tests {
         for (name, start) in [
             ("matroska", &b"\x1A\x45\xDF\xA3"[..]), ("avi", b"RIFF\0\0\0\0AVI "), ("webp", b"RIFF\0\0\0\0WEBP"),
             ("rifx", b"RIFX\0\0\0\0WAVE"), ("flv", b"FLV\x01"), ("mpegps", b"\0\0\x01\xBA"), ("ogg", b"OggS"),
-            ("flac", b"fLaC"), ("ac3", b"\x0B\x77"), ("aiff", b"FORM\0\0\0\0AIFC"), ("caf", b"caff"),
+            ("ac3", b"\x0B\x77"), ("aiff", b"FORM\0\0\0\0AIFC"), ("caf", b"caff"),
             ("png", b"\x89PNG\r\n\x1A\n"), ("jpeg", b"\xFF\xD8\xFF\xE0"), ("tiff", b"MM\0*"), ("zip", b"PK\x03\x04"),
             ("gzip", b"\x1F\x8B\x08"), ("tar", &tar), ("adts", &adts), ("mpegts", &packets(0, 188)),
             ("mpegts", &packets(4, 192)), ("mpegts", &packets(0, 204)), ("wave64", b"riff\x2E\x91\xCF\x11"),

@@ -6,6 +6,6 @@ Tasks can be worked on at the same time. A long task has stages and a file with 
 
 | Task | State |
 |---|---|
-| [FLAC decoder](flac-decoder.md) | Done. Connecting it to the programs remains |
-| [HEVC decoder](hevc-decoder.md) | [All nine stages complete](hevc-progress.md). In review |
+| [FLAC decoder](flac-decoder.md) | Done |
+| [HEVC decoder](hevc-decoder.md) | [All nine stages complete](hevc-progress.md). Connecting it to the programs remains |
 | [AV1 decoder](av1-decoder.md) | Open. Long |

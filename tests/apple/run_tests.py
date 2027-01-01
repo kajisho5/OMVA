@@ -234,6 +234,27 @@ def writers():
                 [11180] + [30870 + at for at in CLICKS])
 
 
+def lossless():
+    """FLAC by Apple's encoder has to come back without any change. What the components make of it has to be the same for
+    Apple's decoder."""
+    for rate, channels in ((44100, 2), (48000, 1), (96000, 2)):
+        known = noisy(rate, channels)
+        write_wav("noisy.wav", known, rate, channels)
+        for form, extension in (("flac", "flac"), ("mp4f", "mp4")):
+            name = f"FLAC in .{extension}, {rate} Hz, {channels} channels"
+            run("afconvert", "-f", form, "-d", "flac", "noisy.wav", f"noisy.{extension}")
+            sound = Sound(f"noisy.{extension}")
+            check(name, sound.omva == known and sound.lengths() == [2 * rate] * 2 and sound.distance() <= 1,
+                  f"{sound.lengths()} samples, {sound.distance():.2f} steps apart, the same: {sound.omva == known}")
+            for component, more, first, count in (("remux", [], 0, 2 * rate), ("cut", ["--start", "0.3", "--duration", "1.1"],
+                                                                               round(0.3 * rate), round(1.1 * rate))):
+                made = f"{component}.mp4"
+                run(f"{PROGRAMS}/{component}", f"noisy.{extension}", *more, "--output", made, "--overwrite")
+                sound, expected = Sound(made), known[first * channels:(first + count) * channels]
+                check(f"{component} of {name}", sound.omva == expected and sound.lengths() == [count] * 2 and sound.distance() <= 1,
+                      f"{sound.lengths()} samples instead of {count}, {sound.distance():.2f} steps apart, the same: {sound.omva == expected}")
+
+
 def other_encoders(folder):
     """The files that tests/systems keeps: made by ffmpeg, some with pictures."""
     with open(os.path.join(folder, "results.json"), encoding="utf-8") as f:
@@ -451,6 +472,7 @@ def main():
     encoder()
     statements()
     writers()
+    lossless()
     if len(sys.argv) > 2:
         other_encoders(FOLDER)
         pictures(FOLDER)

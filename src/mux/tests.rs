@@ -306,6 +306,40 @@ fn inputs_that_state_other_bit_rates_can_be_joined() {
     assert!(differ(avc1(&SPS, &PPS)).is_empty());
 }
 
+/// A track of FLAC whose STREAMINFO states sizes of frames, a number of samples and an MD5.
+fn flac(seed: u8) -> TestTrack {
+    let info = [&[16, 0, 16, 0, 0, 1, seed, 0, 2, seed, 0x0B, 0xB8, 0x02, 0xF1][..], &[0, 0, 80, seed], &[seed; 16]].concat();
+    let fields = [&[0, 0, 0, 0, 0, 0, 0, 1][..], &[0; 8], &[0, 2, 0, 16, 0, 0, 0, 0, 0xBB, 0x80, 0, 0]].concat();
+    let config = boxed(b"dfLa", &[&[0, 0, 0, 0, 0x80, 0, 0, 34][..], &info].concat());
+    TestTrack { entries: vec![boxed(b"fLaC", &[fields, config].concat())], ..clip() }
+}
+
+#[test]
+fn flac_states_the_totals_of_what_it_contains_or_none() {
+    let inputs = open(&[&progressive(&[flac(7)]), &progressive(&[flac(9)])]);
+    assert!(differences((&inputs[0], 0), (&inputs[1], 0)).is_empty());
+    let stated = |plan: &Plan| {
+        let bytes = written(plan).unwrap().1;
+        let at = inside(&bytes, b"dfLa")[0] + 8;
+        bytes[at..at + 34].to_vec()
+    };
+    let whole = stated(&everything(&inputs[..1]));
+    assert_eq!((&whole[4..10], &whole[13..]), (&[0, 1, 7, 0, 2, 7][..], &[&[0xF1, 0, 0, 80, 7][..], &[7; 16]].concat()[..]));
+    let unknown = [&whole[..4], &[0; 6], &whole[10..13], &[0xF0], &[0; 20]].concat();
+    assert_eq!(stated(&joined(&inputs)), unknown);
+    let mut less = everything(&inputs[..1]);
+    less.whole = false;
+    less.tracks[0][0].samples.end -= 1;
+    less.tracks[0][0].to = less.clock.ticks(1024, 48000);
+    assert_eq!(stated(&less), unknown);
+
+    // What is needed to decode the frames still has to be the same.
+    let mut other = flac(7);
+    let at = other.entries[0].len() - 34;
+    other.entries[0][at] = 8;
+    assert_eq!(differences((&inputs[0], 0), (&open(&[&progressive(&[other])])[0], 0)), ["fLaC/dfLa"]);
+}
+
 /// A sample with these NAL units in front of the picture.
 fn picture(units: &[&[u8]]) -> Vec<u8> {
     let sized = |unit: &&[u8]| [&(unit.len() as u32).to_be_bytes()[..], *unit].concat();

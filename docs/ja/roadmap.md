@@ -71,7 +71,8 @@ ffmpeg 9.1 の一覧には 1,930 個の機能がある。デマルチプレク�
 - [ ] HEVC。続いて、H.264 の10ビット・4:2:2・インターレースと、どのキーフレームからでも始めること
 - [ ] ProRes・DNxHD・MPEG-2・MJPEG・DV
 - [ ] VP9・AV1・VP8
-- [ ] Opus・FLAC（[独立した作業](../tasks/flac-decoder.md)）・AC-3・E-AC-3・Vorbis・ALAC・HE-AAC
+- [x] FLAC（[仕様](flac-spec.md)）
+- [ ] Opus・AC-3・E-AC-3・Vorbis・ALAC・HE-AAC
 - [ ] 3チャンネル以上の音声と、浮動小数点の音声
 - [ ] AVI・MXF・FLV・Ogg・MPEG プログラムストリーム
 

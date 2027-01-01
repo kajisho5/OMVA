@@ -273,7 +273,7 @@ pub fn unchanged(movie: &Movie, composed: &Movie, is_replaced: impl Fn(usize) ->
 
 // ===================== The boxes of a track =====================
 
-pub(super) fn full(typ: &[u8; 4], content: &[u8]) -> R<Vec<u8>> {
+pub(crate) fn full(typ: &[u8; 4], content: &[u8]) -> R<Vec<u8>> {
     boxed(typ, &[&[0; 4], content].concat())
 }
 

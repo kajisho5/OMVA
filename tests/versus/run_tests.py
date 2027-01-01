@@ -44,9 +44,9 @@ FOLDER = MEMORY if os.path.isdir(MEMORY) and shutil.disk_usage(MEMORY).free > 4e
 # What of the things that ffmpeg lists OMVA can do too, within the limits that its
 # specifications state. The names are those of ffmpeg.
 COUNTERPARTS = {
-    "demuxers": ("formats to read", ["matroska,webm", "mov,mp4,m4a,3gp,3g2,mj2", "mp3", "mpegts", "srt", "wav", "webvtt"]),
+    "demuxers": ("formats to read", ["flac", "matroska,webm", "mov,mp4,m4a,3gp,3g2,mj2", "mp3", "mpegts", "srt", "wav", "webvtt"]),
     "muxers": ("formats to write", ["ipod", "matroska", "mov", "mp4", "wav", "webm"]),
-    "decoders": ("decoders", ["aac", "h264", "mp3", "pcm_s16le", "pcm_s24le", "pcm_s32le", "pcm_u8", "subrip", "webvtt"]),
+    "decoders": ("decoders", ["aac", "flac", "h264", "mp3", "pcm_s16le", "pcm_s24le", "pcm_s32le", "pcm_u8", "subrip", "webvtt"]),
     "encoders": ("encoders", ["aac", "libx264", "mov_text", "pcm_s16le", "pcm_s24le", "pcm_s32le", "pcm_u8", "png"]),
     "filters": ("filters", ["alimiter", "blackdetect", "crop", "ebur128", "fps", "hflip", "loudnorm", "pad", "scale",
                             "silencedetect", "subtitles", "transpose", "vflip", "volume"]),
@@ -64,6 +64,7 @@ SLOW_PICTURES = "ffmpeg's H.264 decoder uses instructions that were written by h
 SLOW_ENCODING = "x264 has vector instructions written by hand, and OMVA encodes at a finer quality by default"
 SLOWER = {
     ("remux", "1 min of 1080p to MKV"): (2.0, "the movie is verified in memory before it is written, and the file again afterwards"),
+    ("decode", "5 min of FLAC"): (1.9, "the MD5 checksum of the samples is compared, and the output is read back and compared, on one thread"),
     ("black", "1 min of 1080p"): (1.7, SLOW_PICTURES),
     ("black", "20 s of 1080p with one key frame"): (2.6, SLOW_PICTURES),
     ("frame", "a picture 10 s behind the only key frame"): (2.4, SLOW_PICTURES),

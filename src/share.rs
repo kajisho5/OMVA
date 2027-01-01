@@ -225,6 +225,7 @@ impl Reading {
         if !matches!(kind, Kind::Wav) {
             let has_pictures = matches!(kind, Kind::Movie) && Movie::read_input(input)?.tracks.iter().any(|track| track.kind == "video");
             let sound = Sound::open(path, track)?;
+            sound.is_mono_or_stereo("share")?;
             sound.check_times()?;
             return Ok(Reading::Coded(sound, has_pictures));
         }
@@ -260,6 +261,17 @@ impl Reading {
     fn read(&self, mut sink: impl FnMut(&[i16]) -> R<()>) -> R<()> {
         let mut samples = Vec::new();
         match self {
+            Reading::Coded(sound, _) if sound.bits.is_some() => {
+                let bits = sound.bits.unwrap_or_default();
+                sound.decode_exact(|block| {
+                    let channels = block.len();
+                    samples.resize(channels * block[0].len(), 0);
+                    for (channel, values) in block.iter().enumerate() {
+                        samples[channel..].iter_mut().step_by(channels).zip(values).for_each(|(to, &from)| *to = sixteen(from, bits));
+                    }
+                    sink(&samples)
+                })?;
+            }
             Reading::Coded(sound, _) => {
                 sound.decode(|block| {
                     let channels = block.len();
@@ -826,5 +838,22 @@ mod tests {
         assert_eq!([-32768, -1, 32767].map(|x| sixteen(x, 16)), [-32768, -1, 32767]);
         assert_eq!([-8_388_608, -129, -128, 127, 128, 8_388_607].map(|x| sixteen(x, 24)), [-32768, -1, 0, 0, 1, 32767]);
         assert_eq!([i32::MIN, 32_767, 32_768, i32::MAX].map(|x| sixteen(x, 32)), [-32768, 0, 1, 32767]);
+    }
+
+    #[test]
+    fn sound_without_loss_stays_as_it_is() {
+        // STREAMINFO of RFC 9639, appendix D.1, and its frame: 25588 and 10416.
+        let d = "664c6143800000221000100000000f00000f0ac442f0000000013e84b41807dc690307586a3dad1a2e0ffff869180000bf0358fd03128baa9a";
+        let d: Vec<u8> = (0..d.len()).step_by(2).map(|i| u8::from_str_radix(&d[i..i + 2], 16).unwrap()).collect();
+        let path = std::env::temp_dir().join(format!("omva-share-{}.flac", std::process::id()));
+        std::fs::write(&path, d).unwrap();
+        let mut found = Vec::new();
+        let read = Reading::open(path.to_str().unwrap(), 1).and_then(|reading| reading.read(|samples| {
+            found.extend_from_slice(samples);
+            Ok(())
+        }));
+        std::fs::remove_file(&path).unwrap();
+        read.unwrap();
+        assert_eq!(found, [25588, 10416]);
     }
 }

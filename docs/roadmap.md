@@ -71,7 +71,8 @@ From top to bottom, what is used most comes first. "Functions" is the number of 
 - [ ] HEVC; then H.264 with 10 bits, 4:2:2 and interlaced pictures, and starts at any key frame
 - [ ] ProRes, DNxHD, MPEG-2, MJPEG, DV
 - [ ] VP9, AV1, VP8
-- [ ] Opus, FLAC ([a task of its own](tasks/flac-decoder.md)), AC-3, E-AC-3, Vorbis, ALAC, HE-AAC
+- [x] FLAC ([specification](flac-spec.md))
+- [ ] Opus, AC-3, E-AC-3, Vorbis, ALAC, HE-AAC
 - [ ] Sound with more than two channels, and samples with decimals
 - [ ] AVI, MXF, FLV, Ogg, MPEG program streams
 

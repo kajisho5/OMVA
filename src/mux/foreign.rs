@@ -22,6 +22,14 @@ pub struct Foreign {
     pub left_out: Vec<String>,
 }
 
+impl Foreign {
+    /// What a program loses that reads the movie instead of the file.
+    pub fn lost(&self) -> Vec<String> {
+        let behind = (self.unrecognized > 0).then(|| format!("{} bytes at the end of the file", self.unrecognized));
+        self.left_out.iter().cloned().chain(behind).collect()
+    }
+}
+
 /// A part of the media that is played from `start` on. All times are in units of
 /// the media timescale.
 #[derive(Debug, Clone, Copy, PartialEq)]

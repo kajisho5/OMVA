@@ -7,7 +7,7 @@ use crate::decimal::Dec;
 use crate::edit_list::{read_edit_list, Edit, NORMAL_RATE};
 use crate::gapless;
 use crate::input::{Input, Source};
-use crate::{matroska, transport};
+use crate::{flac_file, matroska, transport};
 use crate::mpeg_audio;
 use crate::mux::foreign::Foreign;
 use crate::sample_entry::{self, Description};
@@ -859,7 +859,7 @@ fn box_header<S: Source + ?Sized>(source: &S, at: u64) -> R<([u8; 4], Result<(u6
 
 /// Whether one of the first eight boxes has a type of this format.
 pub fn is_recognized<S: Source + ?Sized>(source: &S) -> R<bool> {
-    Ok(has_boxes(source)? || matroska::is_matroska(source)? || transport::is_transport(source)?)
+    Ok(has_boxes(source)? || matroska::is_matroska(source)? || flac_file::is_flac(source)? || transport::is_transport(source)?)
 }
 
 fn has_boxes<S: Source + ?Sized>(source: &S) -> R<bool> {
@@ -938,6 +938,7 @@ impl Movie {
         let (input, foreign) = match () {
             _ if has_boxes(&input)? => return Movie::read_boxes(input),
             _ if matroska::is_matroska(&input)? => matroska::read(input)?,
+            _ if flac_file::is_flac(&input)? => flac_file::read(input)?,
             _ if transport::is_transport(&input)? => transport::read(input)?,
             _ => return Movie::read_boxes(input),
         };

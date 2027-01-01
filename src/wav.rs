@@ -9,24 +9,38 @@ use std::ops::Range;
 /// channel, as integers of `bits` bits. A file that is too long for the 32 bits
 /// of its sizes is an RF64 file. Behind the samples follows their [`padding`].
 pub fn header(sample_rate: u32, channels: u16, bits: u16, samples: u64) -> Vec<u8> {
+    header_with(sample_rate, channels, [bits; 2], None, samples)
+}
+
+/// Like [`header`]. Each sample takes the first of `bits`, and the second says how
+/// many of them, from the highest one on, count. `mask` states the loudspeakers of
+/// the channels. Only an extensible header can say so, or that not all bits count.
+pub fn header_with(sample_rate: u32, channels: u16, [bits, valid]: [u16; 2], mask: Option<u32>, samples: u64) -> Vec<u8> {
     let frame = channels as u32 * (bits / 8) as u32;
     let length = samples * frame as u64;
     let padded = length + padding(length).len() as u64;
+    let more = mask.map(|mask| [&[22, 0], &valid.to_le_bytes()[..], &mask.to_le_bytes(), &[1, 0], &SUBFORMAT].concat());
+    let more = more.unwrap_or_default();
     let format = [
-        &b"fmt \x10\0\0\0\x01\0"[..],
+        &b"fmt "[..],
+        &(16 + more.len() as u32).to_le_bytes(),
+        if more.is_empty() { &[1, 0] } else { &[0xFE, 0xFF] },
         &channels.to_le_bytes(),
         &sample_rate.to_le_bytes(),
         &sample_rate.saturating_mul(frame).to_le_bytes(),
         &(frame as u16).to_le_bytes(),
         &bits.to_le_bytes(),
+        &more,
         b"data",
     ];
     let format = format.concat();
-    if 36 + padded < u32::MAX as u64 {
-        let sizes = [36 + padded, length].map(|size| (size as u32).to_le_bytes());
+    // Behind the size of the file come its type, `format` and the size of the data.
+    let front = 4 + format.len() as u64 + 4;
+    if front + padded < u32::MAX as u64 {
+        let sizes = [front + padded, length].map(|size| (size as u32).to_le_bytes());
         [&b"RIFF"[..], &sizes[0], b"WAVE", &format, &sizes[1]].concat()
     } else {
-        let sizes = [72 + padded, length, samples].map(u64::to_le_bytes).concat();
+        let sizes = [front + 36 + padded, length, samples].map(u64::to_le_bytes).concat();
         [&b"RF64\xFF\xFF\xFF\xFFWAVEds64\x1C\0\0\0"[..], &sizes, &[0; 4], &format, &[0xFF; 4]].concat()
     }
 }
@@ -380,6 +394,14 @@ mod tests {
         let long = header(48000, 2, 16, 1 << 40);
         assert_eq!(long[20..28], (72 + (4u64 << 40)).to_le_bytes());
         assert_eq!(long[36..44], (1u64 << 40).to_le_bytes());
+    }
+
+    #[test]
+    fn an_extensible_header_states_the_bits_that_count() {
+        // Three channels with 20 of 24 bits: left, right, and low frequencies.
+        let d = header_with(48000, 3, [24, 20], Some(0xB), 2);
+        let expected = [&[0xFE, 0xFF, 3, 0, 0x80, 0xBB, 0, 0, 0x80, 0x97, 6, 0, 9, 0, 24, 0, 22, 0, 20, 0, 0xB, 0, 0, 0, 1, 0][..], &SUBFORMAT].concat();
+        assert_eq!((&d[12..20], &d[20..60]), (&b"fmt \x28\0\0\0"[..], &expected[..]));
     }
 
     #[test]

@@ -922,7 +922,7 @@ fn detect_with_workers(input: Input, params: &Params, workers: usize) -> R<Repor
         min_black_pixels: min_black_pixels(&params.ratio, pixels),
         segments: scan_runs(pictures(), &params.min_dur, timescale),
         checks: Vec::new(),
-        left_out: movie.foreign.as_ref().map_or_else(Vec::new, |foreign| foreign.left_out.clone()),
+        left_out: movie.foreign.as_ref().map_or_else(Vec::new, |foreign| foreign.lost()),
     };
 
     // Verification (§7).

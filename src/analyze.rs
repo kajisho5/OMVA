@@ -816,10 +816,22 @@ fn listen_to_wav(path: &str) -> R<Listener> {
     Ok(listener)
 }
 
-/// The sound of the first audio track, as decode writes it with 16 bits.
+/// The sound of the first audio track, as decode writes it.
 fn listen_to_decoded(path: &str) -> R<Listener> {
     let sound = Sound::open(path, 1)?;
+    sound.is_mono_or_stereo("analyze")?;
     sound.check_times()?;
+    if let Some(bits) = sound.bits {
+        let width = bits.next_multiple_of(8);
+        let mut listener = Listener::new(sound.sample_rate, sound.channels, width as u16, sound.samples);
+        sound.decode_exact(|block| {
+            let frames = 0..block[0].len();
+            let samples: Vec<i32> = frames.flat_map(|i| block.iter().map(move |channel| channel[i] << (width - bits))).collect();
+            listener.push(&samples);
+            Ok(())
+        })?;
+        return Ok(listener);
+    }
     let mut listener = Listener::new(sound.sample_rate, sound.channels, 16, sound.samples);
     sound.decode(|block| {
         let frames = 0..block[0].len();
