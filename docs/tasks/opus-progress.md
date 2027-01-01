@@ -84,6 +84,10 @@ The first floating-point result differed from the local libopus.so.0 output even
 
 Retimed the stage 6 resampler with fixed-point synthesis on both sides. Same 120 s cases, three interleaved runs, byte-identical on every comparison. In order of 8, 12 and 16 kHz, median seconds before were 0.3808, 0.8033, 0.9465 and after 0.2911, 0.4806, 0.9635. Total down 18.6%, with a 1.8% slowdown on WB in this run. ffmpeg single thread 1.9355, 2.0033, 2.2067 and default 1.6144, 2.3041, 2.7284. Shared host under concurrent test load.
 
+## Repository checks after fixed-point synthesis
+
+`cargo test` passed 674 tests. Both example test targets built (no additional tests). `cargo clippy` and clippy on both examples were clean. `python3 .claude/skills/verify/check.py opus` now passes in 7.7 s with the same nine self-encoded checks and all three external sweeps, including the previously failing 8 kHz input. The SILK-only limitations in stage 1 still apply.
+
 ## Next
 
-Repeat repository checks with fixed-point synthesis. CELT remains unavailable from the prose.
+No merge requested. CELT and hybrid streams still require information absent from the permitted reference text.
