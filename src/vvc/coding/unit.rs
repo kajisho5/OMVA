@@ -4,6 +4,7 @@ use tree::{Mode,Node,Tree};
 
 #[derive(Default,Debug)]
 pub(super) struct Prediction {
+    pub inter: Vec<Vec<i32>>, pub sbt: Option<(bool,bool,bool)>,
     pub bv: Option<[i16;2]>, pub mode: [u8;2], pub mip: Option<(bool,u32)>, pub direct: bool,
     pub line: usize, pub isp: u8, pub bdpcm: [bool;2], pub act: bool,
 }
@@ -124,7 +125,7 @@ impl Coding<'_,'_> {
             } else { skip && self.sh.kind == 2 }) {
                 return self.copy_unit(r,n,skip);
             }
-            if !intra { return Err(missing("VVC merge or inter prediction")); }
+            if !intra { return self.inter_unit(r,n,skip); }
         }
         let samples = if luma { r.w*r.h } else { r.w*r.h/self.sub.0/self.sub.1 };
         if t.palette && small && samples > 16 && (luma || mode != Mode::Intra) && self.c.bin(67,0)? {
@@ -143,11 +144,15 @@ impl Coding<'_,'_> {
     }
 
     pub(super) fn transforms(&mut self, r: Rect, n: Node, pred: &Prediction) -> R<i32> {
-        let intra = pred.bv.is_none();
+        let intra = pred.bv.is_none() && pred.inter.is_empty();
         let mut flags = residual::Flags::default();
         let mut tus = Vec::new();
         let mut blocks = Vec::new();
-        if pred.isp == 0 { divide(r,self.max_tb,&mut blocks); }
+        if let Some((hor,quarter,last)) = pred.sbt {
+            let len = (if hor { r.h } else { r.w })/if quarter { 4 } else { 2 };
+            blocks.push(if hor { Rect { y:if last { r.y+r.h-len } else { r.y },h:len,..r } }
+                else { Rect { x:if last { r.x+r.w-len } else { r.x },w:len,..r } });
+        } else if pred.isp == 0 { divide(r,self.max_tb,&mut blocks); }
         else {
             let count = if r.w*r.h == 32 { 2 } else { 4 };
             for i in 0..count {
@@ -177,9 +182,9 @@ impl Coding<'_,'_> {
                 if k == 0 && n.tree == Tree::Chroma || k != 0 && !chroma { continue; }
                 let rect = if k == 0 { tb } else { (if pred.isp == 0 { tb } else { r }).plane(self.sub) };
                 let bdpcm = pred.bdpcm[k.min(1)];
-                let skip = coded && (bdpcm || rect.w.max(rect.h) <= self.s.tools.skip as usize
+                let skip = coded && pred.sbt.is_none() && (bdpcm || rect.w.max(rect.h) <= self.s.tools.skip as usize
                     && (k != 0 || pred.isp == 0) && self.c.bin(118,k.min(1))?);
-                let data = if coded { self.coefficients(rect,k,skip,bdpcm,&mut flags)? } else { vec![0;rect.w*rect.h] };
+                let data = if coded { self.coefficients(rect,k,skip,bdpcm,pred.sbt.is_some(),&mut flags)? } else { vec![0;rect.w*rect.h] };
                 tus.push(transform::Transform { rect,k,skip,joint:if k == 0 { 0 } else { joint },data });
             }
         }
@@ -193,7 +198,7 @@ impl Coding<'_,'_> {
             lf = 1+self.c.bin(97,2)? as usize;
         }
         let mut mts = 0;
-        if intra && self.s.tools.explicit[0] && n.tree != Tree::Chroma && lf == 0 && !tus[0].skip
+        if pred.bv.is_none() && pred.sbt.is_none() && self.s.tools.explicit[(!intra) as usize] && n.tree != Tree::Chroma && lf == 0 && !tus[0].skip
             && r.w.max(r.h) <= 32 && pred.isp == 0 && !flags.no_mts && flags.mts_ac {
             while mts < 4 && self.c.bin(98,mts)? { mts += 1; }
         }

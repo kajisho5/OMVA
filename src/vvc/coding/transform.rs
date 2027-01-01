@@ -112,7 +112,7 @@ impl Coding<'_,'_> {
         let shift = if tb.skip { 10 } else { bd+rect+log/2+10+dep as u32-range };
         let scale = [[40i64,45,51,57,64,72],[57,64,72,80,90,102]][rect as usize][q%6] << (q/6);
         let matrix = if self.sh.scaling && !tb.skip && !(lf != 0 && t.no_lfnst) && t.space != Some(pred.act) {
-            let inter = pred.bv.is_some() as usize;
+            let inter = (pred.bv.is_some() || !pred.inter.is_empty()) as usize;
             let id = if w.max(h) == 64 { [[26,21,22],[27,24,25]][inter][k] }
                 else if w.max(h) == 2 { k.saturating_sub(1) }
                 else { (w.max(h).ilog2() as usize-2)*6+2+k+3*inter };
@@ -131,7 +131,7 @@ impl Coding<'_,'_> {
         for (pos,v) in tb.data.iter_mut().enumerate() {
             if *v == 0 { continue; }
             let factor = if let Some((id,m)) = matrix {
-                let n = if id < 8 { 4 } else { 8 };
+                let n = if id < 2 { 2 } else if id < 8 { 4 } else { 8 };
                 if id > 13 && pos == 0 { m.dc } else { m.data[(pos/w*n/h)*n+pos%w*n/w] }
             } else { 16 };
             let d = (*v as i64*factor as i64*scale+(1i64<<shift)/2)>>shift;
@@ -148,7 +148,10 @@ impl Coding<'_,'_> {
             lfnst(&mut tb.data,w,h,wide(mode,size.w,size.h),lf,range);
         }
         let types = if k != 0 || pred.isp != 0 && lf != 0 { [0,0] }
-            else if t.mts && (pred.isp != 0 || pred.bv.is_none() && !t.explicit[0] && lf == 0 && pred.mip.is_none()) {
+            else if let Some((hor,_,last)) = pred.sbt {
+                if !t.mts || w.max(h) > 32 { [0,0] }
+                else if last { [1,1] } else if hor { [1,2] } else { [2,1] }
+            } else if t.mts && (pred.isp != 0 || pred.bv.is_none() && pred.inter.is_empty() && !t.explicit[0] && lf == 0 && pred.mip.is_none()) {
                 [w,h].map(|v| (4..=16).contains(&v) as u8)
             } else { [[0,0],[1,1],[2,1],[1,2],[2,2]][mts] };
         separable(&mut tb.data,w,h,types,range,bd);

@@ -14,6 +14,12 @@ mod predict;
 mod ibc;
 mod mapping;
 mod palette;
+mod motion;
+mod inter;
+mod interpolate;
+mod taps;
+use motion::Motion;
+pub(super) use motion::MotionField;
 
 #[derive(Clone,Copy,Default,Debug)]
 struct Rect { x: usize, y: usize, w: usize, h: usize }
@@ -60,11 +66,13 @@ struct Ctb {
 }
 
 struct Surface {
+    vectors: Vec<Motion>,
     grid: [Grid;2], units: Vec<Ctb>, planes: Vec<Vec<u16>>,
 }
 
 struct Coding<'a,'b> {
     s: &'a Sequence, p: &'a Picture, h: &'a Header, sh: &'a Slice,
+    poc: i32, dpb: &'a Dpb<Stored>, history: Vec<Motion>,
     aps: &'a Adaptation, canvas: &'b mut Surface,
     c: Cabac<'a>, ctu: usize, max_tb: usize, sub: (usize,usize),
     addr: usize, slice: usize, tile: usize,
@@ -94,7 +102,7 @@ impl Coding<'_,'_> {
     fn ctb(&mut self, addr: u32) -> R<()> {
         self.addr = addr as usize;
         let stride = self.p.layout.stride;
-        if addr.is_multiple_of(stride) || self.p.layout.tile(addr-1) != self.tile { self.ibc.reset(); }
+        if addr.is_multiple_of(stride) || self.p.layout.tile(addr-1) != self.tile { self.ibc.reset(); self.history.clear(); }
         let x = (addr%stride) as usize*self.ctu;
         let y = (addr/stride) as usize*self.ctu;
         self.canvas.units[self.addr] = self.filters()?;
@@ -106,7 +114,7 @@ impl Coding<'_,'_> {
     }
 }
 
-pub(super) fn decode(a: &Access, s: &Sequence, p: &Picture, aps: &Adaptation) -> R<Vec<Vec<u16>>> {
+pub(super) fn decode(a: &Access, s: &Sequence, p: &Picture, aps: &Adaptation, poc: i32, dpb: &Dpb<Stored>) -> R<(Vec<Vec<u16>>,MotionField)> {
     let h = a.header.as_ref().ok_or_else(|| bad("missing VVC picture header"))?;
     let (w,height) = (p.w as usize,p.h as usize);
     let (sx,sy) = sequence::subsampling(s.format);
@@ -117,7 +125,7 @@ pub(super) fn decode(a: &Access, s: &Sequence, p: &Picture, aps: &Adaptation) ->
         Some(aps.maps[i].as_ref().ok_or_else(|| bad("VVC missing LMCS APS"))?.derive(s.depth)?)
     } else { None };
     let l = &p.layout;
-    let mut canvas = Surface { grid:[Grid::new(w,height),Grid::new(w,height)],
+    let mut canvas = Surface { vectors:vec![Motion::default();w/4*(height/4)],grid:[Grid::new(w,height),Grid::new(w,height)],
         units:vec![Ctb::default();(l.stride*l.height) as usize],planes };
     for (i,(sh,n)) in a.slices.iter().zip(&a.nals).enumerate() {
         let init = Models::new(sh.kind,sh.swap,sh.qp);
@@ -137,7 +145,7 @@ pub(super) fn decode(a: &Access, s: &Sequence, p: &Picture, aps: &Adaptation) ->
             let end = sh.starts.get(point+1).copied().unwrap_or(n.data.len());
             check(next < end,"empty VVC CABAC stream")?;
             let c = Cabac::new(&n.data[next..end],model)?;
-            let mut dec = Coding { s,p,h,sh,aps,canvas:&mut canvas,c,ctu:1<<s.ctu,
+            let mut dec = Coding { s,p,h,sh,aps,poc,dpb,history:Vec::new(),canvas:&mut canvas,c,ctu:1<<s.ctu,
                 max_tb:if s.tools.large { 64 } else { 32 },sub,addr:0,slice:i+1,tile,
                 ibc:ibc::Buffer::new(s),palettes,curve:curve.as_ref(),
                 prev_qp:sh.qp,qpred:None,stat:[if s.tools.persistent { 2*(s.depth-10).ilog2() } else { 0 };3],qg:(0,0),delta:None,offsets:None };
@@ -165,5 +173,6 @@ pub(super) fn decode(a: &Access, s: &Sequence, p: &Picture, aps: &Adaptation) ->
     if a.slices.iter().any(|sh| !sh.deblock.off) && canvas.planes.iter().any(|p| p.iter().any(|&v| v != p[0])) {
         return Err(missing("VVC deblocking"));
     }
-    Ok(canvas.planes)
+    let field = MotionField::store(&canvas,a,p,s,poc);
+    Ok((canvas.planes,field))
 }

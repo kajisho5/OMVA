@@ -3,6 +3,12 @@ use super::*;
 use adaptation::Curve;
 
 impl Curve {
+    pub(super) fn forward(&self, v: i32, depth: u32) -> i32 {
+        let i = (v>>(depth-4)) as usize;
+        let d = v-((i as i32)<<(depth-4));
+        self.pivot[i]+((d*self.scale[i]+1024)>>11)
+    }
+
     fn segment(&self, sample: i32) -> usize {
         let active = &self.pivot[self.start+1..=self.end+1];
         (self.start+active.partition_point(|&p| p <= sample)).min(15)

@@ -29,13 +29,13 @@ impl Scan {
     }
 }
 
-fn prefix(c: &mut Cabac, table: usize, size: usize, luma: bool) -> R<usize> {
+fn prefix(c: &mut Cabac, table: usize, size: usize, limit: usize, luma: bool) -> R<usize> {
     if size == 1 { return Ok(0); }
     let log = size.ilog2() as usize;
     let (offset,shift) = if luma { ([0,0,3,6,10,15][log-1],(log+1)>>2) }
         else { (20,(size>>3).min(2)) };
     let mut n = 0;
-    while n < log.min(5)*2-1 && c.bin(table,offset+(n>>shift))? { n += 1; }
+    while n < limit.ilog2() as usize*2-1 && c.bin(table,offset+(n>>shift))? { n += 1; }
     Ok(n)
 }
 
@@ -87,18 +87,19 @@ impl Coding<'_,'_> {
         if self.s.tools.precision { (self.s.depth+6).clamp(15,20) } else { 15 }
     }
 
-    pub(super) fn coefficients(&mut self, r: Rect, k: usize, skip: bool, bdpcm: bool, flags: &mut Flags) -> R<Vec<i32>> {
+    pub(super) fn coefficients(&mut self, r: Rect, k: usize, skip: bool, bdpcm: bool, sbt: bool, flags: &mut Flags) -> R<Vec<i32>> {
         let (w,h) = (r.w,r.h);
-        check(w*h >= 16 && w <= 64 && h <= 64,"invalid VVC transform shape")?;
+        check(w*h >= 4 && (w*h >= 16 || w.min(h) >= 2) && w <= 64 && h <= 64,"invalid VVC transform shape")?;
         let range = self.range();
         let mut output = vec![0;w*h];
         if skip && !self.sh.disable_ts {
             self.skip_coefficients(w,h,bdpcm,&mut output)?;
         } else {
             let luma = k == 0;
-            let (zw,zh) = (w.min(32),h.min(32));
-            let px = prefix(&mut self.c,120,w,luma)?;
-            let py = prefix(&mut self.c,121,h,luma)?;
+            let max = if luma && sbt && self.s.tools.mts && w.max(h) <= 32 { 16 } else { 32 };
+            let (zw,zh) = (w.min(max),h.min(max));
+            let px = prefix(&mut self.c,120,w,zw,luma)?;
+            let py = prefix(&mut self.c,121,h,zh,luma)?;
             let mut x = suffix(&mut self.c,px)?;
             let mut y = suffix(&mut self.c,py)?;
             if self.sh.reverse { x = zw-1-x; y = zh-1-y; }

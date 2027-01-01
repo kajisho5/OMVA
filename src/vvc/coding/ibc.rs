@@ -53,7 +53,7 @@ impl Buffer {
     }
 }
 
-fn rounded(v: i32, shift: u32) -> i32 {
+pub(super) fn rounded(v: i32, shift: u32) -> i32 {
     let offset = ((1i32<<shift)/2-1).max(0);
     v.signum()*(((v.abs()+offset)>>shift)<<shift)
 }

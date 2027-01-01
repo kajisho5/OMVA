@@ -91,6 +91,18 @@ impl Coding<'_,'_> {
 
     pub(super) fn reconstruct(&mut self, tb: Transform, cu: Rect, pred: &Prediction) -> R<()> {
         let (k,r) = (tb.k,tb.rect);
+        if !pred.inter.is_empty() {
+            let sub = if k == 0 { (1,1) } else { self.sub };
+            let base = cu.plane(sub);
+            let stride = self.p.w as usize/sub.0;
+            let plane = &mut self.canvas.planes[k];
+            for (i,res) in tb.data.into_iter().enumerate() {
+                let (x,y) = (r.x+i%r.w,r.y+i/r.w);
+                let p = pred.inter[k][(y-base.y)*base.w+x-base.x];
+                plane[y*stride+x] = (p+res).clamp(0,(1<<self.s.depth)-1) as u16;
+            }
+            return Ok(());
+        }
         if let Some(bv) = pred.bv { return self.copy_block(tb,bv); }
         let mip = pred.mip.filter(|_| k == 0 || pred.direct);
         let isp = k == 0 && pred.isp != 0;

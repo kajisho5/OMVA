@@ -17,13 +17,13 @@ def reject(path, message):
         raise AssertionError(f"Expected {message} for {path}, got {result.returncode} {result.stderr}")
 
 
-def compare(tmp, title, size, preset, qp, method):
+def compare(tmp, title, size, preset, qp, method, frames=1, extra=""):
     stream = tmp / (title + ".bit")
     oracle = tmp / "oracle.yuv"
     output = tmp / "decoded.yuv"
-    options = f"LoopFilterDisable=1:SAO=0:ALF=0:CCALF=0:EDO=0:SEIDecodedPictureHash={method}"
+    options = f"LoopFilterDisable=1:SAO=0:ALF=0:CCALF=0:EDO=0:SEIDecodedPictureHash={method}{extra}"
     run("ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", f"testsrc2=s={size}",
-        "-frames:v", "1", "-c:v", "libvvenc", "-pix_fmt", "yuv420p10le", "-preset", preset,
+        "-frames:v", str(frames), "-c:v", "libvvenc", "-pix_fmt", "yuv420p10le", "-preset", preset,
         "-threads", "1", "-qpa", "0", "-qp", str(qp), "-vvenc-params", options, "-f", "vvc", stream)
     run("ffmpeg", "-v", "error", "-y", "-xerror", "-c:v", "vvc", "-i", stream,
         "-pix_fmt", "yuv420p10le", "-f", "rawvideo", oracle)
@@ -34,7 +34,7 @@ def compare(tmp, title, size, preset, qp, method):
         run(DECODER, "--check", stream)
     else:
         reject(stream, "no decoded picture hash")
-    if method == 1:
+    if method == 1 and frames == 1:
         damaged = bytearray(stream.read_bytes())
         damaged[-2] ^= 1
         stream.write_bytes(damaged)
@@ -51,6 +51,8 @@ def main():
         compare(tmp, "matrix", "256x192", "medium", 19, 3)
         compare(tmp, "vertical-strips", "128x128", "slow", 37, 1)
         compare(tmp, "partial-ctu", "192x136", "fast", 19, 0)
+        compare(tmp, "inter", "128x128", "fast", 32, 1, 6,
+                ":DMVR=0:BDOF=0:Affine=0:SbTMVP=0:CIIP=0:Geo=0")
 
 
 if __name__ == "__main__":

@@ -34,6 +34,12 @@
 - First-picture triage across all 444 distinct streams, rerunning affected cases after adding LMCS and palettes: 19 verified by embedded hash, 355 reached pending SAO or ALF, 63 reached pending deblocking, 3 reached inter prediction (GDR_B_2, GDR_C_2, GDR_D_1). RAP_B_1/_2 and VPS_C_2/_3 still fail their syntax checks. No picture matches are claimed for streams stopped at a filter. Five first pictures without embedded hashes were retried without requiring SEI.
 - 41 standalone module tests and cargo test --example vvc_decode (1 test) passed. python3 tests/vvc/run_tests.py matched all five generated pictures against ffmpeg 9.1, including a partial CTU. Verified MD5, CRC and checksum, and detected both a missing hash and a corrupted Cr digest. The library build has eight dead-code warnings pending later stages.
 
+## Stage 3, part 1 — translational prediction
+
+- Retain uncropped references and an 8×8 collocated motion field for the DPB. Added merge, AMVP, motion history, symmetric differences, MMVD, motion precision, subblock residual partitions, weighted prediction, interpolation tables from §§8.5.6.3.2 and 8.5.6.3.4 and scaling-window coordinates.
+- 45 standalone module tests passed. Six synthetic 128×128 sequences of six frames each (still and moving, faster through medium presets) matched every picture hash and ffmpeg 9.1 display-order bytes. Disabled loop filters, DMVR, BDOF, affine motion, SbTMVP, CIIP and geometric partitioning to isolate the translational path. The same sources with advanced modes enabled still encounter unsupported tools.
+- python3 tests/vvc/run_tests.py now also tests one such sequence. All six cases matched. Five dead-code warnings remain.
+
 ## Next
 
-Implement inter prediction with the uncropped pictures and motion data retained in the DPB. Complete filter stages before counting conformance matches.
+Implement bidirectional refinement, affine and subblock modes and combined and geometric prediction. Check the remaining stages against the official data.
