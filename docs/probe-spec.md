@@ -3,7 +3,7 @@
 | Item | Content |
 |---|---|
 | Document name | OMVA probe Contract Specification |
-| Version | 0.7-draft (2027-01-01) |
+| Version | 0.8-draft (2027-01-01) |
 | Status | **Draft, unpublished.** The first publication candidate for "OMVA as a standard" in §8 of the overall design v0.3 |
 | Reference implementation | `omva::probe` in kajisho5/OMVA (Rust, zero external crates), used by the component probe and by the info section of analyze. What version 0.2 and its implementation got wrong, and the evidence for the changes, is recorded in §11 |
 | Related specifications | The OMVA Movie Model and Stream-Copy Writer Specification (movie-model-spec.md, below "the movie model") defines how an MP4/MOV file is read. The OMVA Error Taxonomy Registry (error-taxonomy.md) defines the error codes |
@@ -66,9 +66,10 @@ The format is decided by the content of the file alone, never by its name. The s
 2. **ISO BMFF**: one of the first eight boxes has a known type, by the rule of the movie model (§3.1-2 there). It is read by §5
 3. **Matroska and WebM**: the file begins with an EBML header that states one of these two types. It is read by the Matroska specification (matroska-spec.md), and §5 applies to the movie that results
 4. **MPEG transport streams**: 47 stands at five positions with a distance of 188, 192 or 204 bytes, the first of them at offset 0 (188, 204) or 4 (192). The file is read by mpegts-spec.md, and §5 applies to the movie that results
-5. **Other formats**: the file has one of the signatures below. The result is unsupported_format, and the error **must** name the format (`details.format`, §9). If tags (§6.1) are at the start of the file, the signature is looked for behind them, because FLAC and AAC files can have such tags as well
-6. **MPEG audio**: the search of §6.6 finds a stream. It is read by §6. If this stream consists of a tag frame (§6.4) and nothing else, the result is no_audio_frames
-7. **Otherwise** the result is no_audio_frames if the file starts with `ID3`, and unsupported_format if it does not
+5. **FLAC**: the file begins with `fLaC`, possibly behind tags (§6.1). It is read by flac-spec.md, and §5 applies to the movie that results
+6. **Other formats**: the file has one of the signatures below. The result is unsupported_format, and the error **must** name the format (`details.format`, §9). If tags (§6.1) are at the start of the file, the signature is looked for behind them, because AAC files can have such tags as well
+7. **MPEG audio**: the search of §6.6 finds a stream. It is read by §6. If this stream consists of a tag frame (§6.4) and nothing else, the result is no_audio_frames
+8. **Otherwise** the result is no_audio_frames if the file starts with `ID3`, and unsupported_format if it does not
 
 | `details.format` | Signature (hexadecimal unless in quotes; at offset 0 unless stated) |
 |---|---|
@@ -81,7 +82,6 @@ The format is decided by the content of the file alone, never by its name. The s
 | `mxf` | 06 0E 2B 34 02 05 01 01 0D 01 02 |
 | `asf` (also WMV, WMA) | 30 26 B2 75 8E 66 CF 11 |
 | `ogg` | "OggS" |
-| `flac` | "fLaC" |
 | `adts` (AAC) | three frames that follow each other: 12 bits FFF, layer 0, and a frame length (13 bits from bit 30) of at least 7 that leads to the next one |
 | `ac3` (also E-AC-3) | 0B 77 |
 | `dts` | 7F FE 80 01 |
@@ -430,7 +430,7 @@ The output consists of two parts: `streams` (an array) and `format` (an object).
 | format.start_time | Number (0 or greater) | seconds | Always | The time at which the recording starts (§5.5). The times of the streams count from there |
 | format.unrecognized_bytes | Integer (0 or greater) | bytes | Always | Bytes at places where the format has no use for any. 0 states that there are none |
 | format.missing_frames | Integer (0 or greater) | - | MPEG audio only, and if the file states a number of frames | How many of the stated frames the file does not have (§6.5) |
-| format.left_out | Array of strings | - | MPEG transport streams, and only if something was left out | What of the file is not in the result, each with its PID (mpegts-spec.md) |
+| format.left_out | Array of strings | - | MPEG transport streams and FLAC, and only if something was left out | What of the file is not in the result: streams with their PID (mpegts-spec.md), metadata blocks (flac-spec.md §3-4) |
 
 ### 8.3 Representations by format
 
@@ -672,6 +672,7 @@ Previously, the byte-identity requirement of section 2.4 was not well-defined ac
 
 ## Change history
 
+- 0.8-draft (2027-01-01): FLAC files are read (§3). Until now they were unsupported_format
 - 0.7-draft (2027-01-01): The report is checked before it is returned, and has `verified` and `checks` (§8.5). It has the head of the error taxonomy registry §2.5. Usage errors are returned as JSON (§2.2)
 - 0.6-draft (2027-01-01): MPEG transport streams are read (§3). Until now they were unsupported_format. New field `format.left_out` (§8.2), which says what of a file the result does not contain
 - 0.5-draft (2027-01-01): Matroska and WebM files are read (§3). Until now they were unsupported_format. Codecs that MP4 cannot hold are named as well (§5.6)

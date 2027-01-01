@@ -665,7 +665,7 @@ fn compare_boxes(plan: &Plan, output: &Movie, dropped: &[String]) -> R<Boxes> {
         // Sample groups are copied as they are, `sdtp` is always written anew.
         let lost = |path: &str| !plan.is_verbatim() || path.ends_with("/sdtp");
         missing.extend(input.ignored.iter().filter(|i| used(i.0) && lost(&i.1)).map(|i| i.1.clone()));
-        missing.extend(input.foreign.iter().flat_map(|foreign| foreign.left_out.iter().cloned()));
+        missing.extend(input.foreign.iter().flat_map(|foreign| foreign.lost()));
         let prefix = if several { format!("input[{number}]/") } else { String::new() };
         all.extend(missing.into_iter().map(|path| prefix.clone() + &path));
     }

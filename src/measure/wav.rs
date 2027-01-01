@@ -15,7 +15,7 @@ use crate::{corrupt, unsupported, R};
 fn read_header<S: Source + ?Sized>(data: &S, component: &str) -> R<Wav> {
     let other = match probe::kind(data)? {
         Kind::Wav => None,
-        Kind::Movie => Some("a movie (MP4, MOV, MKV, WebM or MPEG-TS)"),
+        Kind::Movie => Some("a movie or FLAC (MP4, MOV, MKV, WebM, MPEG-TS, FLAC)"),
         Kind::MpegAudio(audio) if audio.header.layer == 3 => Some("MP3"),
         Kind::MpegAudio(_) => {
             let message = "the input is MPEG audio of Layer I or II, not PCM WAV; `decode` does not read it either";
@@ -182,7 +182,8 @@ mod tests {
         assert_eq!(code(open(&frames(0xFB, 0x94))), "decode_required", "Layer III");
         assert_eq!(code(open(b"\0\0\0\x08moov")), "decode_required");
         assert_eq!(code(open(&frames(0xFD, 0x84))), "unsupported_format", "Layer II");
-        assert_eq!(code(open(b"fLaC\0\0\0\x22")), "unsupported_format");
+        assert_eq!(code(open(b"fLaC\0\0\0\x22")), "decode_required");
+        assert_eq!(code(open(b"OggS\0\x02")), "unsupported_format");
     }
 
     /// Longer than the parts in which it is read, and with every rest.
@@ -252,7 +253,7 @@ mod tests {
         // Another container, other sound data, and other formats.
         assert_eq!(code(open(&crate::test_files::ftyp())), "decode_required");
         assert_eq!(code(open(&[&[0xFF, 0xFB, 0x90, 0][..], &[0; 413]].concat().repeat(3))), "decode_required");
-        assert_eq!(code(open(b"fLaC and more")), "unsupported_format");
+        assert_eq!(code(open(b"OggS and more")), "unsupported_format");
         assert_eq!(code(open(b"no media at all")), "unsupported_format");
         // Three channels, float, 12 bits in 16, half a frame at the end.
         assert_eq!(code(open(&wav(16, 3, &[1, 2, 3]))), "unsupported_format");

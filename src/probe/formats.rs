@@ -9,7 +9,7 @@ use crate::R;
 /// The name of a format, its signature, and where that lies.
 type Signature = (&'static str, usize, &'static [u8]);
 
-const SIGNATURES: [Signature; 25] = [
+const SIGNATURES: [Signature; 24] = [
     ("matroska", 0, b"\x1A\x45\xDF\xA3"),
     ("rifx", 0, b"RIFX"),
     ("wave64", 0, b"riff\x2E\x91\xCF\x11"),
@@ -18,7 +18,6 @@ const SIGNATURES: [Signature; 25] = [
     ("mxf", 0, b"\x06\x0E\x2B\x34\x02\x05\x01\x01\x0D\x01\x02"),
     ("asf", 0, b"\x30\x26\xB2\x75\x8E\x66\xCF\x11"),
     ("ogg", 0, b"OggS"),
-    ("flac", 0, b"fLaC"),
     ("ac3", 0, b"\x0B\x77"),
     ("dts", 0, b"\x7F\xFE\x80\x01"),
     ("caf", 0, b"caff"),
@@ -58,7 +57,7 @@ fn is_adts(d: &[u8]) -> bool {
 
 /// The name of the format of `source` if it is none that probe reads.
 pub fn unsupported<S: Source + ?Sized>(source: &S) -> R<Option<&'static str>> {
-    // FLAC and AAC files can start with the tags of MP3 files.
+    // AC-3 and AAC files can start with the tags of MP3 files.
     let d = source.bytes(behind_tags(source)?, 3 * 8192)?;
     let riff = |name: &str| matches!(name, "avi" | "webp");
     let known = SIGNATURES.iter().find(|&&(name, at, signature)| {

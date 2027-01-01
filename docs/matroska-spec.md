@@ -24,7 +24,7 @@ Only the following is not taken from the file as it is: texts, which MP4 stores 
 | Lengths of packets of Opus, and `OpusHead` | RFC 6716 §3.1, RFC 7845 §5.1 |
 | Lengths of frames of FLAC | RFC 9639 §9.1 |
 
-`www.rfc-editor.org` could not be reached from the environment in which this version was written. The rules from RFC 6716, 7845 and 9639 are therefore checked with files that ffmpeg 9.1 wrote (libopus, its own encoder of FLAC), and not with the text. The layout of the sample entries for MP4 was compared with files of ffmpeg 9.1 as well.
+`www.rfc-editor.org` could not be reached from the environment in which this version was written. The rules from RFC 6716 and 7845 are therefore checked with files that ffmpeg 9.1 wrote (libopus, its own encoder of FLAC), and not with the text. The layout of the sample entries for MP4 was compared with files of ffmpeg 9.1 as well.
 
 ## 3. The File
 

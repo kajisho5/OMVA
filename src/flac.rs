@@ -1,7 +1,7 @@
 //! FLAC audio frames and native streams (RFC 9639).
 
 use crate::bits::BitReader;
-use crate::{corrupt, PErr, R};
+use crate::{corrupt, flac_file, PErr, R};
 use std::ops::Range;
 
 fn invalid(message: &str) -> PErr {
@@ -9,7 +9,7 @@ fn invalid(message: &str) -> PErr {
 }
 
 /// The block STREAMINFO (section 8.2).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct StreamInfo {
     pub min_block_size: usize,
     pub max_block_size: usize,
@@ -61,11 +61,24 @@ impl StreamInfo {
 
 // ===================== Frame header (section 9.1) =====================
 
-struct Header {
-    variable: bool,
-    number: u64,
-    count: usize,
+/// No header has more bytes.
+pub(crate) const LONGEST_HEADER: usize = 16;
+
+pub(crate) struct Header {
+    /// Whether the blocks can have different sizes. Then `number` is the one of
+    /// the first sample, and else the one of the frame.
+    pub variable: bool,
+    pub number: u64,
+    /// The samples per channel.
+    pub count: usize,
     assignment: u32,
+}
+
+impl Header {
+    /// Read the header at the start of `d`.
+    pub fn read(d: &[u8], info: &StreamInfo) -> R<Header> {
+        header(d, &mut BitReader::new(d), info)
+    }
 }
 
 fn crc(bytes: &[u8], width: u32, polynomial: u32) -> u32 {
@@ -80,6 +93,41 @@ fn crc(bytes: &[u8], width: u32, polynomial: u32) -> u32 {
         }
     }
     value
+}
+
+/// The remainder for each byte with so many bytes of zeros behind it, with the
+/// polynomial of the checksum of a frame.
+const REMAINDERS: [[u16; 256]; 8] = {
+    let (mut all, mut byte) = ([[0; 256]; 8], 0);
+    while byte < 256 {
+        let (mut value, mut bit) = ((byte as u16) << 8, 0);
+        while bit < 8 {
+            value = value << 1 ^ if value & 0x8000 != 0 { 0x8005 } else { 0 };
+            bit += 1;
+        }
+        all[0][byte] = value;
+        byte += 1;
+    }
+    let mut at = 256;
+    while at < 8 * 256 {
+        let value = all[at / 256 - 1][at % 256];
+        all[at / 256][at % 256] = value << 8 ^ all[0][(value >> 8) as usize];
+        at += 1;
+    }
+    all
+};
+
+/// The checksum of a frame after more bytes.
+pub(crate) fn crc16(sum: u16, bytes: &[u8]) -> u16 {
+    let (blocks, rest) = bytes.as_chunks::<8>();
+    // The remainders of the bytes of a block add up, so that none has to wait for the
+    // one in front of it.
+    let sum = blocks.iter().fold(sum, |sum, block| {
+        let [high, low] = sum.to_be_bytes();
+        let first = [block[0] ^ high, block[1] ^ low];
+        (2..8).fold(REMAINDERS[7][first[0] as usize] ^ REMAINDERS[6][first[1] as usize], |sum, i| sum ^ REMAINDERS[7 - i][block[i] as usize])
+    });
+    rest.iter().fold(sum, |sum, &byte| sum << 8 ^ REMAINDERS[0][(sum >> 8) as usize ^ byte as usize])
 }
 
 fn coded_number(bits: &mut BitReader, variable: bool) -> R<u64> {
@@ -269,7 +317,6 @@ fn subframe(bits: &mut BitReader, count: usize, depth: u32) -> R<Vec<i64>> {
 }
 
 struct Frame {
-    header: Header,
     len: usize,
     channels: Vec<Vec<i64>>,
 }
@@ -293,13 +340,10 @@ fn read_frame(data: &[u8], info: &StreamInfo) -> R<Frame> {
         }
         let end = bits.position() / 8;
         let stored = bits.read(16)?;
-        if crc(&data[..end], 16, 0x18005) != stored {
+        if crc16(0, &data[..end]) as u32 != stored {
             return Err(invalid("FLAC frame CRC-16 mismatch"));
         }
         let len = end + 2;
-        if len < info.min_frame_size || (info.max_frame_size != 0 && len > info.max_frame_size) {
-            return Err(invalid("FLAC frame outside STREAMINFO frame size bounds"));
-        }
 
         if let [first, second] = channels.as_mut_slice() {
             for (a, b) in first.iter_mut().zip(second) {
@@ -318,9 +362,9 @@ fn read_frame(data: &[u8], info: &StreamInfo) -> R<Frame> {
                 }
             }
         }
-        Ok(Frame { header, len, channels })
+        Ok(Frame { len, channels })
     };
-    read(&mut bits).map_err(|e| invalid(&format!("FLAC frame bit {}: {}", bits.position(), e.message)))
+    read(&mut bits).map_err(|e| PErr { message: format!("FLAC frame bit {}: {}", bits.position(), e.message), ..e })
 }
 
 pub struct Decoder {
@@ -348,197 +392,20 @@ impl Decoder {
     }
 }
 
-// ===================== Native file metadata (section 8) =====================
-
-fn take<'a>(data: &mut &'a [u8], n: usize) -> R<&'a [u8]> {
-    let (part, rest) = data.split_at_checked(n).ok_or_else(|| invalid("truncated FLAC metadata block"))?;
-    *data = rest;
-    Ok(part)
+/// How many bytes the frame at the start of `d` has.
+pub(crate) fn frame_length(d: &[u8], info: &StreamInfo) -> R<usize> {
+    read_frame(d, info).map(|frame| frame.len)
 }
 
-fn field<const N: usize>(data: &mut &[u8]) -> R<[u8; N]> {
-    take(data, N)?.try_into().map_err(|_| invalid("short FLAC metadata field"))
-}
-
-fn comment_string<'a>(data: &mut &'a [u8]) -> R<&'a str> {
-    let len = u32::from_le_bytes(field(data)?);
-    std::str::from_utf8(take(data, len as usize)?).map_err(|_| invalid("invalid UTF-8 in FLAC Vorbis comment"))
-}
-
-fn comments(mut data: &[u8]) -> R<()> {
-    comment_string(&mut data)?;
-    let count = u32::from_le_bytes(field(&mut data)?);
-    for _ in 0..count {
-        let entry = comment_string(&mut data)?;
-        let (key, _) = entry.split_once('=').ok_or_else(|| invalid("missing '=' in FLAC Vorbis comment"))?;
-        if !key.bytes().all(|b| (32..=126).contains(&b)) {
-            return Err(invalid("invalid FLAC Vorbis comment name"));
-        }
-    }
-    if !data.is_empty() {
-        return Err(invalid("trailing bytes in FLAC Vorbis comment"));
-    }
-    Ok(())
-}
-
-fn picture(mut data: &[u8], icons: &mut [bool; 3]) -> R<()> {
-    let kind = u32::from_be_bytes(field(&mut data)?);
-    if kind > 20 {
-        return Err(invalid("reserved FLAC picture type"));
-    }
-    if matches!(kind, 1 | 2) && std::mem::replace(&mut icons[kind as usize], true) {
-        return Err(invalid("duplicate FLAC picture icon"));
-    }
-    let len = u32::from_be_bytes(field(&mut data)?);
-    if !take(&mut data, len as usize)?.iter().all(|b| (32..=126).contains(b)) {
-        return Err(invalid("invalid FLAC picture media type"));
-    }
-    let len = u32::from_be_bytes(field(&mut data)?);
-    if std::str::from_utf8(take(&mut data, len as usize)?).is_err() {
-        return Err(invalid("invalid UTF-8 in FLAC picture description"));
-    }
-    take(&mut data, 16)?;
-    if u32::from_be_bytes(field(&mut data)?) as usize != data.len() {
-        return Err(invalid("wrong FLAC picture data length"));
-    }
-    Ok(())
-}
-
-fn cuesheet(mut data: &[u8]) -> R<()> {
-    take(&mut data, 128)?;
-    let lead_in = u64::from_be_bytes(field(&mut data)?);
-    let flags = take(&mut data, 259)?;
-    let cd = flags[0] & 128 != 0;
-    let tracks = take(&mut data, 1)?[0];
-    if flags[0] & 127 != 0 || flags[1..].iter().any(|&b| b != 0) {
-        return Err(invalid("reserved FLAC cuesheet bits set"));
-    }
-    if tracks == 0 || (cd && (tracks > 100 || lead_in < 88200)) {
-        return Err(invalid("invalid FLAC cuesheet track count or lead-in"));
-    }
-    let mut seen = [false; 256];
-    for track in 1..=tracks {
-        let offset = u64::from_be_bytes(field(&mut data)?);
-        let id = take(&mut data, 1)?[0];
-        take(&mut data, 12)?;
-        let flags = take(&mut data, 14)?;
-        let points = take(&mut data, 1)?[0];
-        if flags[0] & 63 != 0 || flags[1..].iter().any(|&b| b != 0) {
-            return Err(invalid("reserved FLAC cuesheet track bits set"));
-        }
-        let last = track == tracks;
-        let lead_out = if cd { 170 } else { 255 };
-        if id == 0 || seen[id as usize] || last != (id == lead_out) || last != (points == 0)
-            || (cd && (offset % 588 != 0 || (!last && id > 99) || points > 100)) {
-            return Err(invalid("invalid FLAC cuesheet track"));
-        }
-        seen[id as usize] = true;
-        let mut first = 0;
-        for index in 0..points {
-            let offset = u64::from_be_bytes(field(&mut data)?);
-            let number = take(&mut data, 1)?[0];
-            if index == 0 {
-                first = number;
-            }
-            if first > 1 || number != first + index || (cd && offset % 588 != 0) || field::<3>(&mut data)? != [0; 3] {
-                return Err(invalid("invalid FLAC cuesheet index point"));
-            }
-        }
-    }
-    if !data.is_empty() {
-        return Err(invalid("trailing bytes in FLAC cuesheet"));
-    }
-    Ok(())
-}
-
-fn seek_table(mut data: &[u8]) -> R<()> {
-    let mut previous = None;
-    while !data.is_empty() {
-        let sample = u64::from_be_bytes(field(&mut data)?);
-        take(&mut data, 10)?;
-        if sample != u64::MAX && previous >= Some(sample) {
-            return Err(invalid("duplicate or unordered FLAC seek points"));
-        }
-        previous = Some(sample);
-    }
-    Ok(())
-}
-
-fn metadata(data: &mut &[u8]) -> R<StreamInfo> {
-    if take(data, 4)? != b"fLaC" {
-        return Err(invalid("missing fLaC file marker"));
-    }
-    let mut info = None;
-    let mut seen = [false; 7];
-    let mut icons = [false; 3];
-    loop {
-        let [tag, a, b, c] = field(data)?;
-        let kind = (tag & 127) as usize;
-        if info.is_none() && kind != 0 {
-            return Err(invalid("FLAC first metadata block is not STREAMINFO"));
-        }
-        if matches!(kind, 0 | 3 | 4) && std::mem::replace(&mut seen[kind], true) {
-            return Err(invalid(&format!("duplicate FLAC metadata block type {kind}")));
-        }
-        let block = take(data, u32::from_be_bytes([0, a, b, c]) as usize)?;
-        match kind {
-            0 => info = Some(StreamInfo::parse(block)?),
-            1 if block.iter().any(|&b| b != 0) => return Err(invalid("nonzero FLAC metadata padding")),
-            2 if block.len() < 4 => return Err(invalid("missing FLAC application ID")),
-            1 | 2 => {}
-            3 => seek_table(block)?,
-            4 => comments(block)?,
-            5 => cuesheet(block)?,
-            6 => picture(block, &mut icons)?,
-            _ => return Err(invalid(&format!("reserved or forbidden FLAC metadata block type {kind}"))),
-        }
-        if tag & 128 != 0 {
-            return info.ok_or_else(|| invalid("missing FLAC STREAMINFO"));
-        }
-    }
-}
-
-/// STREAMINFO and the byte range of each complete frame in a native FLAC file.
+/// STREAMINFO, and where the frames of a FLAC file are.
 pub fn frames(file: &[u8]) -> R<(StreamInfo, Vec<Range<usize>>)> {
-    let mut data = file;
-    let info = metadata(&mut data)?;
-    let mut ranges = Vec::new();
-    let mut strategy = None;
-    let mut samples = 0u64;
-    // Read the subframes to their exact end: a sync word, even a whole
-    // header with a valid CRC, can also occur inside verbatim samples.
-    while !data.is_empty() {
-        let start = file.len() - data.len();
-        let frame = read_frame(data, &info).map_err(|e| invalid(&format!("byte {start}: {}", e.message)))?;
-        let h = frame.header;
-        if strategy.replace(h.variable).is_some_and(|previous| previous != h.variable) {
-            return Err(invalid(&format!("FLAC blocking strategy changed at byte {start}")));
-        }
-        // Before the strategy bit was introduced, differing block bounds
-        // signalled that the coded numbers were sample numbers (B.1).
-        let variable = h.variable || info.min_block_size != info.max_block_size;
-        let expected = if variable { samples } else { ranges.len() as u64 };
-        if h.number != expected {
-            return Err(invalid(&format!("FLAC coded number {} at byte {start}, expected {expected}", h.number)));
-        }
-        data = &data[frame.len..];
-        if !data.is_empty() && h.count < info.min_block_size {
-            return Err(invalid(&format!("short non-final FLAC block at byte {start}")));
-        }
-        samples = samples.checked_add(h.count as u64).ok_or_else(|| invalid("FLAC sample count overflow"))?;
-        ranges.push(start..start + frame.len);
-    }
-    if ranges.is_empty() {
-        return Err(invalid("FLAC file contains no frames"));
-    }
-    if info.total_samples != 0 && samples != info.total_samples {
-        return Err(invalid(&format!("FLAC file has {samples} samples, STREAMINFO states {}", info.total_samples)));
-    }
-    Ok((info, ranges))
+    let mut places = Vec::new();
+    let contents = flac_file::scan(file, |place, _| places.push(place.start as usize..place.end as usize))?;
+    Ok((contents.info, places))
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::bits::BitWriter;
 
@@ -601,13 +468,25 @@ mod tests {
         }
     }
 
-    fn finish(header: &[u8], payload: &[u8]) -> Vec<u8> {
+    pub fn finish(header: &[u8], payload: &[u8]) -> Vec<u8> {
         let mut frame = header.to_vec();
         frame.push(crc(header, 8, 0x107) as u8);
         frame.extend(payload);
         let check = crc(&frame, 16, 0x18005) as u16;
         frame.extend(check.to_be_bytes());
         frame
+    }
+
+    /// A frame of one channel in which all of `count` samples have the value `value`.
+    pub fn still(number: u8, count: usize, value: i16) -> Vec<u8> {
+        let [hi, lo] = (count as u16 - 1).to_be_bytes();
+        finish(&[255, 248, 0x70, 0, number, hi, lo], &[&[0][..], &value.to_be_bytes()].concat())
+    }
+
+    /// STREAMINFO of one channel with 48 kHz and 16 bits.
+    pub fn stated(sizes: [u16; 2], total: u32, md5: [u8; 16]) -> Vec<u8> {
+        let form = [0x0B, 0xB8, 0x00, 0xF0];
+        [&sizes[0].to_be_bytes()[..], &sizes[1].to_be_bytes(), &[0; 6], &form, &total.to_be_bytes(), &md5].concat()
     }
 
     fn mono(count: usize, bits: BitWriter) -> Vec<i32> {
@@ -774,7 +653,8 @@ mod tests {
             for change in 1..=255 {
                 let mut bad = frame.to_vec();
                 bad[i] ^= change;
-                assert_eq!(decoder.decode(&bad, &mut out).unwrap_err().code, "invalid_bitstream");
+                let code = decoder.decode(&bad, &mut out).unwrap_err().code;
+                assert!(matches!(&code[..], "invalid_bitstream" | "truncated"), "{code}");
             }
         }
         let mut bad = frame.to_vec();
@@ -807,6 +687,50 @@ mod tests {
         assert_eq!(rice(&mut BitReader::new(&hex("1fffffff80")), 30).unwrap(), i32::MAX as i64);
     }
 
+    /// What a planted mistake in the decoder showed to be without a test.
+    #[test]
+    fn common_block_sizes_short_partitions_and_padding_bits() {
+        for (code, count) in [(1, 192), (2, 576), (3, 1152), (4, 2304), (5, 4608), (8, 256), (15, 32768)] {
+            let header = [255, 248, code << 4, 0, 0];
+            let frame = finish(&header, &[0, 0, 0]);
+            let mut out = [vec![]];
+            Decoder::new(StreamInfo { max_block_size: 32768, ..info(16, 1) }).decode(&frame, &mut out).unwrap();
+            assert_eq!(out[0].len(), count, "code {code}");
+        }
+        // 16 samples in partitions of two. The first one of a predictor of order
+        // 2 has no residual left, and that is not allowed (§9.2.7.2).
+        for (order, is_right) in [(1, true), (2, false), (3, false)] {
+            let mut bits = BitWriter::default();
+            bits.put((8 + order) << 1, 8);
+            (0..order).for_each(|_| bits.put(0, 16));
+            bits.put(0, 2);
+            bits.put(3, 4);
+            for partition in 0..8 {
+                bits.put(0, 4);
+                (0..2 - if partition == 0 { order.min(2) } else { 0 }).for_each(|_| bits.flag(true));
+            }
+            let frame = finish(&[255, 248, 0x60, 0, 0, 15], &bits.finish());
+            assert_eq!(read_frame(&frame, &info(16, 1)).is_ok(), is_right, "order {order}");
+        }
+        // A constant subframe with one wasted bit has 8 + 1 + 15 bits, and with 12 bits
+        // per sample four bits are left in front of the checksum.
+        for left in 0..16 {
+            let frame = finish(&[255, 248, 0x60, 0, 0, 15], &[0, 0, left]);
+            assert_eq!(read_frame(&frame, &info(12, 1)).is_ok(), left == 0, "{left:04b}");
+        }
+    }
+
+    #[test]
+    fn the_checksum_of_many_bytes_at_once() {
+        let bytes: Vec<u8> = (0..40u32).map(|i| (i * i * 37 + 11 * i) as u8).collect();
+        for length in 0..bytes.len() {
+            let expected = crc(&bytes[..length], 16, 0x18005) as u16;
+            for cut in 0..=length {
+                assert_eq!(crc16(crc16(0, &bytes[..cut]), &bytes[cut..length]), expected, "{cut} {length}");
+            }
+        }
+    }
+
     #[test]
     fn metadata_and_frame_boundaries() {
         let mut file = hex(EXAMPLES[2].0);
@@ -823,11 +747,12 @@ mod tests {
         let with = |block: &[u8]| [&file[..], block, &outer].concat();
         let valid = with(&[129, 0, 0, 0]);
         assert_eq!(frames(&valid).unwrap().1, vec![46..valid.len()]);
-        for tag in [128, 135, 254, 255] {
-            assert!(frames(&with(&[tag, 0, 0, 0])).is_err());
+        for (tag, is_right) in [(128, false), (255, false), (135, true), (254, true)] {
+            assert_eq!(frames(&with(&[tag, 0, 0, 0])).is_ok(), is_right, "block type {}", tag & 127);
         }
         assert!(frames(&with(&[129, 255, 255, 255])).is_err());
-        assert!(frames(&with(&[129, 0, 0, 1, 1])).is_err());
+        // Padding should be 0, but what it contains is no part of the sound.
+        assert!(frames(&with(&[129, 0, 0, 1, 1])).is_ok());
         assert!(frames(&[&valid[..], &outer].concat()).is_err());
         assert!(frames(&[&valid[..], &[255, 248]].concat()).is_err());
     }

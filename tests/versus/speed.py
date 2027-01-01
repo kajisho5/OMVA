@@ -33,7 +33,8 @@ JOBS = {
     "join": [("three times 1 min of 1080p", "movie.mp4", "{in} {in} {in} --output {out}",
               ["ffmpeg -f concat -safe 0 -i {list} -map 0 " + COPY])],
     "decode": [("5 min of AAC", "sound.m4a", "{in} --output {out}.wav", ["ffmpeg -i {in} -c:a pcm_s16le {out}.wav"]),
-               ("5 min of MP3", "sound.mp3", "{in} --output {out}.wav", ["ffmpeg -i {in} -c:a pcm_s16le {out}.wav"])],
+               ("5 min of MP3", "sound.mp3", "{in} --output {out}.wav", ["ffmpeg -i {in} -c:a pcm_s16le {out}.wav"]),
+               ("5 min of FLAC", "sound.flac", "{in} --output {out}.wav", ["ffmpeg -i {in} -c:a pcm_s16le {out}.wav"])],
     "loudness": [("measure 10 min of WAV", "sound.wav", "{in}", ["ffmpeg -i {in} -af ebur128=peak=true:framelog=quiet -f null -"]),
                  ("make 1 min of WAV louder", "short.wav", "{in} --output {out} --target -20 --true-peak -1",
                   [f"ffmpeg -i {{in}} -af {LOUDNORM} -f null -", f"ffmpeg -i {{in}} -af {LOUDNORM}:{KNOWN} -ar 48000 {{out}}"])],
@@ -62,7 +63,7 @@ JOBS = {
                  ["ffmpeg -i {in} -map 0 -c copy -c:v libx264 -vf subtitles={few}:fontsdir={fonts}:force_style=FontName=Blocks -movflags +faststart {out}"])],
 }
 NOISE = "anoisesrc=color=pink:amplitude=0.3:sample_rate=48000:duration={},aformat=channel_layouts=stereo"
-SECONDS = {"plain.mp3": 300, "pcm.mov": 600, "sound.m4a": 300, "sound.mp3": 300, "sound.wav": 600, "short.wav": 60}
+SECONDS = {"plain.mp3": 300, "pcm.mov": 600, "sound.m4a": 300, "sound.mp3": 300, "sound.flac": 300, "sound.wav": 600, "short.wav": 60}
 
 
 def make(name, path):
@@ -83,7 +84,7 @@ def make(name, path):
         return
     noise = ["-f", "lavfi", "-i", NOISE.format(SECONDS[name])]
     kind = {"plain.mp3": ["-c:a", "libmp3lame", "-q:a", "2", "-write_xing", "0", "-id3v2_version", "0"],
-            "sound.mp3": ["-c:a", "libmp3lame", "-b:a", "192k"], "sound.m4a": ["-c:a", "aac", "-b:a", "192k"]}
+            "sound.mp3": ["-c:a", "libmp3lame", "-b:a", "192k"], "sound.m4a": ["-c:a", "aac", "-b:a", "192k"], "sound.flac": ["-c:a", "flac"]}
     ffmpeg(*noise, *kind.get(name, ["-c:a", "pcm_s16le"]), path)
 
 

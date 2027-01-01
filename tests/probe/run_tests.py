@@ -421,7 +421,7 @@ def test_other_formats(tmp):
         ("a.avi", video + sound + mp3, "avi"),
         ("a.mpg", video + sound + ["-c:v", "mpeg2video", "-c:a", "mp2"], "mpegps"),
         ("a.flv", video + ["-c:v", "flv"], "flv"), ("a.wmv", video + ["-c:v", "msmpeg4"], "asf"),
-        ("a.mxf", video + ["-c:v", "mpeg2video"], "mxf"), ("a.flac", sound, "flac"), ("a.aac", sound, "adts"),
+        ("a.mxf", video + ["-c:v", "mpeg2video"], "mxf"), ("a.aac", sound, "adts"),
         ("a.ac3", sound, "ac3"), ("a.opus", sound, "ogg"), ("a.aiff", sound, "aiff"), ("a.caf", sound, "caf"),
         ("a.w64", sound, "wave64"), ("a.gif", video, "gif"), ("a.png", video + ["-frames:v", "1"], "png"),
         ("a.jpg", video + ["-frames:v", "1"], "jpeg"),

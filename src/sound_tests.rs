@@ -1,5 +1,6 @@
 use super::*;
 use crate::aac::tests::{frame, MONO_44};
+use crate::flac::tests::{stated, still};
 use crate::mp3::tests as layer3;
 use crate::test_files::*;
 
@@ -584,7 +585,7 @@ fn the_first_frames_can_lack_their_data() {
     let sound = Sound::open(file.path(), 1).unwrap();
     let mut samples: Vec<f32> = Vec::new();
     let decoded = sound.decode(|block| Ok(samples.extend(&block[0]))).unwrap();
-    assert_eq!(decoded, Decoded { frames: 6, silent_frames: 1 });
+    assert_eq!(decoded, Decoded { frames: 6, silent_frames: 1, md5: None });
     assert_eq!(samples.len(), 6 * 1152);
     assert!(samples[..1152].iter().all(|sample| *sample == 0.0));
 }
@@ -740,4 +741,77 @@ fn other_sound_has_no_decoder() {
     assert_eq!(Sound::open("/nonexistent/file.mp4", 1).err().unwrap().code, "file_not_found");
     let file = TestFile::new(&layer3_frames(3).concat());
     assert_eq!(Sound::open(file.path(), 2).err().unwrap().code, "track_out_of_range");
+}
+
+/// A FLAC track whose frames have so many samples and last so long. The samples
+/// of a frame have its number, from 1 on.
+fn lossless(frames: &[(usize, u32)], infos: &[Vec<u8>]) -> TestTrack {
+    let units: Vec<Vec<u8>> = frames.iter().enumerate().map(|(i, frame)| still(i as u8, frame.0, i as i16 + 1)).collect();
+    let samples = units.iter().zip(frames).map(|(unit, frame)| Stated { size: unit.len() as u32, duration: frame.1, shift: 0, sync: true });
+    let fields = [&[0, 0, 0, 0, 0, 0, 0, 1][..], &[0; 8], &[0, 1, 0, 16, 0, 0, 0, 0, 0xBB, 0x80, 0, 0]].concat();
+    let entry = |info: &Vec<u8>| {
+        let config = boxed(b"dfLa", &[&[0, 0, 0, 0, 0x80, 0, 0, 34][..], info].concat());
+        boxed(b"fLaC", &[&fields[..], &config].concat())
+    };
+    TestTrack { entries: infos.iter().map(entry).collect(), timescale: 48000, samples: samples.collect(), units, ..sound(0) }
+}
+
+/// The samples of [`lossless`], and where pauses lie behind its frames.
+fn exact(file: &[u8]) -> R<(Sound, Vec<i32>, Decoded)> {
+    let file = TestFile::new(file);
+    let sound = Sound::open(file.path(), 1)?;
+    let mut samples = Vec::new();
+    let decoded = sound.decode_exact(|block| {
+        samples.extend(&block[0]);
+        Ok(())
+    })?;
+    Ok((sound, samples, decoded))
+}
+
+#[test]
+fn a_pause_is_found_whatever_the_size_of_the_frames() {
+    // 50 ms behind a long frame, and behind a short one among long ones that
+    // lasts as long as they do.
+    for (at, size, duration) in [(10, 4096, 4096 + 2400), (10, 1000, 4096), (10, 1000, 1000 + 768)] {
+        let mut frames = vec![(4096, 4096); 30];
+        frames[at] = (size, duration);
+        let track = lossless(&frames, &[stated([16, 4096], 0, [0; 16])]);
+        let (sound, samples, _) = exact(&movie(48000, &track)).unwrap();
+        let pause = duration as usize - size;
+        let expected: Vec<i32> = frames.iter().enumerate().flat_map(|(i, frame)| {
+            let silence = if i == at { pause } else { 0 };
+            std::iter::repeat_n(i as i32 + 1, frame.0).chain(std::iter::repeat_n(0, silence))
+        }).collect();
+        assert!(samples == expected, "{size} {duration}: {} {}", samples.len(), expected.len());
+        assert_eq!((sound.silence, sound.drift), (pause as u64, 0.0));
+    }
+}
+
+#[test]
+fn flac_of_two_recordings_has_one_decoder() {
+    let (one, other) = (stated([4096, 4096], 8192, [1; 16]), stated([1000, 1000], 2000, [2; 16]));
+    let frames = [(4096, 4096), (4096, 4096), (1000, 1000), (1000, 1000)];
+    let track = TestTrack { second_from: 2, ..lossless(&frames, &[one.clone(), other]) };
+    let (_, samples, decoded) = exact(&movie(48000, &track)).unwrap();
+    assert_eq!((samples.len(), samples[8191], samples[8192], decoded.md5), (10192, 2, 3, None));
+    let mut stereo = stated([1000, 1000], 2000, [2; 16]);
+    stereo[12] |= 2;
+    let track = TestTrack { second_from: 2, ..lossless(&frames, &[one, stereo]) };
+    assert_eq!(code(&movie(48000, &track)), "unsupported_format");
+}
+
+#[test]
+fn the_checksum_of_a_file_counts_even_if_its_length_is_unknown() {
+    let mut md5 = Md5::default();
+    (1..=3i16).for_each(|value| md5.update(&value.to_le_bytes().repeat(64)));
+    let md5 = md5.finish();
+    let file = |total: u32, md5: [u8; 16]| {
+        let frames: Vec<u8> = (0..3).flat_map(|i| still(i, 64, i as i16 + 1)).collect();
+        [&b"fLaC\x80\0\0\x22"[..], &stated([64, 64], total, md5), &frames].concat()
+    };
+    for total in [0, 192] {
+        assert_eq!(exact(&file(total, md5)).unwrap().2.md5, Some(md5));
+        assert_eq!(exact(&file(total, [7; 16])).err().unwrap().code, "invalid_bitstream");
+        assert_eq!(exact(&file(total, [0; 16])).unwrap().2.md5, None);
+    }
 }

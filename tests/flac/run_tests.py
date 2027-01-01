@@ -1,10 +1,16 @@
 #!/usr/bin/env python3
-"""Compare decoded PCM with the encoder input and the STREAMINFO digest."""
+"""Compare decoded PCM with the encoder input and the STREAMINFO digest.
+
+The first part is about the decoder alone. The second one is about the programs: a FLAC
+file is decoded to WAV, and copied, cut and joined as a track of MP4 and Matroska. The
+expected samples are always those that were given to the encoder."""
 import hashlib
 import itertools
+import json
 import math
 from pathlib import Path
 import random
+import struct
 import subprocess
 import tempfile
 
@@ -35,6 +41,127 @@ def signal(kind, channels, depth, rate):
     return pcm
 
 
+def program(name, *args, fails=None):
+    """The report of a program, or its error if it has to fail with the code `fails`."""
+    r = subprocess.run([ROOT / "target/release" / name, *args], capture_output=True, text=True, timeout=60)
+    if (r.returncode != 0) != (fails is not None):
+        raise AssertionError((name, args, r.returncode, r.stderr[:300]))
+    result = json.loads(r.stderr if fails else r.stdout)
+    if fails and result["error"]["code"] != fails:
+        raise AssertionError((name, args, fails, result))
+    return result
+
+
+def wav(path):
+    """The fields of the fmt chunk and the samples of a WAV file."""
+    data = path.read_bytes()
+    found, at = {}, 12
+    while at < len(data):
+        size = struct.unpack_from("<I", data, at + 4)[0]
+        found[data[at:at + 4]] = data[at + 8:at + 8 + size]
+        at += 8 + size + size % 2
+    layout = found[b"fmt "]
+    tag, channels, rate, _, block, bits = struct.unpack_from("<HHIIHH", layout)
+    valid, mask = struct.unpack_from("<HI", layout, 18) if tag == 0xFFFE else (bits, None)
+    return (channels, rate, bits, valid, mask, block), found[b"data"]
+
+
+# Speakers in the order of RFC 9639, §9.1.3, and as bits of a WAV file.
+SPEAKERS = [("mono", 4), ("stereo", 3), ("3.0", 7), ("quad", 0x33), ("5.0", 0x37), ("5.1", 0x3F), ("6.1", 0x70F), ("7.1", 0x63F)]
+
+
+def encode(path, pcm, channels, rate, bits, *options, speakers=None):
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", f"s{bits}le", "-ar", str(rate),
+                    "-ch_layout", speakers or SPEAKERS[channels - 1][0], "-i", "pipe:0", "-c:a", "flac", *options, path], input=pcm, check=True, timeout=30)
+
+
+def expect(case, found, expected):
+    if found != expected:
+        raise AssertionError((case, str(found)[:300], str(expected)[:300]))
+
+
+def programs(tmp):
+    src, dst = tmp / "a.flac", tmp / "a.wav"
+    for channels, (bits, valid) in itertools.product(range(1, 9), [(16, 16), (32, 24), (32, 32)]):
+        pcm = signal("mixture", channels, bits, 48000)
+        if valid < bits:
+            # The encoder takes the upper bits of each sample of 32 bits.
+            keep = -1 << (bits - valid)
+            samples = [x & keep for x in struct.unpack(f"<{len(pcm) // 4}i", pcm)]
+            pcm = struct.pack(f"<{len(samples)}i", *samples)
+            encode(src, pcm, channels, 48000, bits, "-sample_fmt", "s32", "-bits_per_raw_sample", str(valid))
+            # In the WAV file they have 24.
+            pcm = b"".join(pcm[at + 1:at + 4] for at in range(0, len(pcm), 4))
+        else:
+            encode(src, pcm, channels, 48000, bits, "-bits_per_raw_sample", str(bits), "-strict", "experimental")
+        stated = ((src.read_bytes()[20] & 1) << 4 | src.read_bytes()[21] >> 4) + 1
+        expect("bits that the encoder wrote", stated, valid)
+        report = program("decode", src, "--output", dst, "--overwrite")
+        container = (valid + 7) // 8 * 8
+        is_extended = channels > 2 or valid > 16
+        mask = SPEAKERS[channels - 1][1] if is_extended else None
+        layout, samples = wav(dst)
+        expect((channels, valid, "format"), layout, (channels, 48000, container, valid, mask, channels * container // 8))
+        expect((channels, valid, "samples"), samples == pcm, True)
+        checks = {check["name"]: check["ok"] for check in report["checks"]}
+        expect((channels, valid, "source_md5"), checks.get("source_md5"), True)
+        found = program("probe", src)["streams"][0]
+        expect((channels, valid, "probe"), (found["codec_name"], found["sample_rate"], found["channels"], found["duration"]),
+               ("flac", 48000, channels, round(5003 / 48000, 6)))
+
+    # Other speakers are stated in a comment (§8.6.2): left, right, and low frequencies.
+    encode(src, signal("sine", 3, 16, 48000), 3, 48000, 16, speakers="2.1")
+    program("decode", src, "--output", dst, "--overwrite")
+    expect("stated speakers", wav(dst)[0], (3, 48000, 16, 16, 11, 6))
+
+    pcm = signal("mixture", 2, 24, 48000)
+    encode(src, pcm, 2, 48000, 24)
+    for name in ("a.mp4", "a.mkv", "a.mov"):
+        copy = tmp / name
+        if name == "a.mov":
+            program("remux", tmp / "a.mp4", "--output", copy, "--overwrite")
+        else:
+            program("remux", src, "--output", copy, "--overwrite")
+        program("decode", copy, "--output", dst, "--overwrite")
+        expect((name, "OMVA"), wav(dst)[1] == pcm, True)
+        read = subprocess.run(["ffmpeg", "-v", "error", "-i", copy, "-f", "s24le", "-"], capture_output=True, timeout=30)
+        expect((name, "ffmpeg"), (read.stdout == pcm, read.stderr), (True, b""))
+        # Samples 1200 up to 3600.
+        part = tmp / f"part{copy.suffix}"
+        program("cut", copy, "--start", "0.025", "--end", "0.075", "--output", part, "--overwrite")
+        program("decode", part, "--output", dst, "--overwrite")
+        expect((name, "cut"), wav(dst)[1] == pcm[1200 * 6:3600 * 6], True)
+        both = tmp / f"both{copy.suffix}"
+        for what, once in [(copy, pcm), (part, pcm[1200 * 6:3600 * 6])]:
+            if what == part and name == "a.mkv":
+                # Matroska cannot state that only the middle of a frame is played.
+                program("join", part, part, "--output", both, "--overwrite", fails="unsupported_edit_list")
+                continue
+            program("join", what, what, "--output", both, "--overwrite")
+            program("decode", both, "--output", dst, "--overwrite")
+            expect((name, "join", what.name), wav(dst)[1] == once * 2, True)
+
+    whole = src.read_bytes()
+    bad = tmp / "bad.flac"
+    # A second file behind the first one is not part of the sound, and no output has it.
+    bad.write_bytes(whole * 2)
+    for name, *more in [("remux",), ("cut", "--start", "0", "--end", "0.05"), ("join", bad), ("extract",)]:
+        output = tmp / ("lost.m4a" if name == "extract" else "lost.mp4")
+        report = program(name, bad, *more, "--output", output, "--overwrite")
+        behind = [f"{len(whole)} bytes at the end of the file" in path for path in report["not_carried_over"]]
+        expect((name, "bytes at the end"), any(behind), True)
+    first = whole.index(b"\xff\xf8", 42)
+    wrong_md5 = whole[:30] + bytes([whole[30] ^ 1]) + whole[31:]
+    wrong_frame = whole[:first + 900] + bytes([whole[first + 900] ^ 1]) + whole[first + 901:]
+    for name, data, code in [("wrong MD5", wrong_md5, "invalid_bitstream"), ("damaged frame", wrong_frame, "invalid_bitstream"),
+                             ("cut off", whole[:-500], "truncated")]:
+        bad.write_bytes(data)
+        (tmp / "bad.wav").unlink(missing_ok=True)
+        program("decode", bad, "--output", tmp / "bad.wav", fails=code)
+        expect((name, "no output"), (tmp / "bad.wav").exists(), False)
+    print("[OK] the programs keep every bit of FLAC, and refuse damaged files")
+
+
 def main():
     subprocess.run(["cargo", "build", "--release", "--example", "flac_decode"], cwd=ROOT, check=True)
     cases = itertools.product([1, 2, 6, 8], [16, 24], [8000, 44100, 48000, 96000, 192000],
@@ -63,7 +190,8 @@ def main():
                 if data != pcm or hashlib.md5(data).digest() != header[26:42]:
                     raise AssertionError((case, "PCM or MD5 mismatch"))
                 passed += 1
-    print(f"[OK] {passed} FLAC files matched the input bytes and STREAMINFO MD5")
+        print(f"[OK] {passed} FLAC files matched the input bytes and STREAMINFO MD5")
+        programs(Path(tmp))
 
 
 if __name__ == "__main__":
