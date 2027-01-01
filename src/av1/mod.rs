@@ -8,6 +8,12 @@ mod sequence;
 mod header;
 mod tiles;
 mod params;
+#[cfg(test)]
+mod symbol;
+#[cfg(test)]
+mod tables;
+#[cfg(test)]
+mod cdf;
 use sequence::Sequence;
 use header::{Header, References};
 use tiles::Picture;
