@@ -4,6 +4,12 @@
 use crate::{bits::BitReader as Bits, corrupt, unsupported, PErr, R};
 
 mod header;
+#[cfg(test)]
+mod defaults;
+#[cfg(test)]
+mod tables;
+#[cfg(test)]
+mod symbol;
 use header::{Header, State};
 
 fn invalid(why: &str) -> PErr { corrupt("invalid_bitstream",why) }

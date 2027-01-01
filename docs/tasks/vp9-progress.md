@@ -10,6 +10,12 @@ Branch `codex/vp9-decoder` from main at 1ef8eef. The specification, input stream
 - Even before testing this decoder's pixels, ffmpeg's native VP9 decoder reproduced only 535 of 727 lists. Several series predate July 2013. Keep every stream in the comparison, including the older files.
 - `cargo test --lib vp9::` passed six tests and `cargo clippy` was clean. Five temporary faults in sign, refresh, profile and the two size byte orders were detected.
 
+## Stage 2 — Boolean partitions and probabilities
+
+- Implemented forward updates, context reset and save, branch counts and backward adaptation including the post-key coefficient factor. Extracted 75 numerical tables from §§6, 8, 9 and 10 with a Python script, including 2,051 entries in the initial model. Checked shapes, scans, filter sums, unused probability slots and positional sums. The modules are test-only until the tile decoder uses them.
+- A scratch driver consumed compressed headers through Boolean exit on all 746 inputs, with the same three schedule observations as stage 1. No tile counts yet. All 19 long inputs passed the header checks. No new errors.
+- `cargo test --lib vp9::` passed 11 and `cargo clippy` was clean. Five more scratch mutations were detected.
+
 ## Next
 
-Stage 2. Decode the compressed header and Boolean symbols, extract and check the numerical tables, and track adaptive probabilities.
+Stage 3. Decode intra blocks, transforms, coefficients and lossless pictures.
