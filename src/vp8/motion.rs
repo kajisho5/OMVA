@@ -130,12 +130,31 @@ impl Motion {
         for c in 0..3 {
             let n=if c==0 {4} else {2};
             let start=if c==0 {0} else {12+4*c};
+            if self.mode!=4 {
+                let [dy,dx]=if c==0 {self.vectors[0]} else {self.chroma(0,version)};
+                let width=n*4;
+                let (x,y)=(col*width,row*width);
+                let (sx,sy)=(x as i32+(dx>>3),y as i32+(dy>>3));
+                let stride=src[c].stride;
+                if (dx|dy)&7==0 && sx>=0 && sy>=0 && sx as usize+width<=stride &&
+                    sy as usize+width<=src[c].pixels.len()/stride {
+                    for j in 0..width {
+                        let a=(sy as usize+j)*stride+sx as usize;
+                        let b=(y+j)*stride+x;
+                        dst[c].pixels[b..b+width].copy_from_slice(&src[c].pixels[a..a+width]);
+                    }
+                    for (i,v) in residual[start..start+n*n].iter().enumerate() {
+                        if v!=&[0;16] { dst[c].add(x+i%n*4,y+i/n*4,v); }
+                    }
+                    continue;
+                }
+            }
             for i in 0..n*n {
                 let x=4*(col*n+i%n);
                 let y=4*(row*n+i/n);
                 let mv=if c==0 {self.vectors[i]} else {self.chroma(i,version)};
                 dst[c].sample(&src[c],x,y,mv,version);
-                dst[c].add(x,y,&residual[start+i]);
+                if residual[start+i]!=[0;16] { dst[c].add(x,y,&residual[start+i]); }
             }
         }
     }
@@ -151,6 +170,14 @@ impl Plane {
         let (sx,sy)=(x as i32+(dx>>3),y as i32+(dy>>3));
         let w=src.stride as i32;
         let h=(src.pixels.len()/src.stride) as i32;
+        if (dx|dy)&7==0 && sx>=0 && sy>=0 && sx+4<=w && sy+4<=h {
+            for j in 0..4 {
+                let from=(sy as usize+j)*src.stride+sx as usize;
+                let to=(y+j)*self.stride+x;
+                self.pixels[to..to+4].copy_from_slice(&src.pixels[from..from+4]);
+            }
+            return;
+        }
         let a=taps(dx&7,version);
         let b=taps(dy&7,version);
         let mut tmp=[[0;4];9];

@@ -38,6 +38,7 @@ impl Filter {
         let diff=|a,b| i32::from(data[a])-i32::from(data[b]);
         let delta=diff(q(0),p(0));
         let across=diff(p(1),q(1));
+        if delta==0 && across==0 { return; }
         let limit=2*self.level+self.interior+if outer {4} else {0};
         if 2*delta.abs()+across.abs()/2>limit { return; }
         let mut high=self.simple;

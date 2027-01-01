@@ -24,6 +24,19 @@ The new generated comparison ran on 24 libvpx streams (576 pictures), versions 0
 
 20,000 deterministic bit flips, deletions, duplications and swaps on six generated IVF streams and four official first frames, optimized with overflow checks. 5,488 successful parses, 14,512 errors, longest case 75.566 ms, peak RSS 8,448 KiB. No panic or timeout.
 
+## Stage 5 — speed
+
+Median of three complete process wall times in seconds. Each stream is four frames of 8-bit 4:2:0 testsrc2, libvpx, four partitions at 15 Mbit/s. VP8 has no 10-bit mode, so measured version 0 (six-tap) and 1 (bilinear). Release builds with overflow checks. Each cell gives the first measurement and a repeat under changing shared CPU load. A adds integer subblock copies and avoids empty transforms and additions. B adds whole macroblock copies, constant DC prediction fills and skips zero adjustments.
+
+|Height, version|Original|A|B|ffmpeg 9.1 -threads 1|ffmpeg 9.1 default|
+|---|---|---|---|---|---|
+|1080, 0|.3534 / .2775|.1463 / .1715|.0794 / .1091|.1077 / .0722|.1038 / .0562|
+|1080, 1|.2521 / .1784|.1033 / .2177|.0784 / .0870|.0758 / .0762|.0873 / .0858|
+|2160, 0|.9361 / .9800|.4695 / 1.0405|.2792 / .6917|.1320 / .1553|.1155 / .3607|
+|2160, 1|.7684 / 1.1362|.3354 / .6297|.1693 / .4632|.1970 / .2608|.2818 / .1644|
+
+Summed times 2.3100 → 1.0545 → 0.6063 and 2.5721 → 2.0594 → 1.3510. Both changes improved the aggregate by over 5% in both runs. Individual comparisons are noisy, with 2160p version 0 slower than ffmpeg in both runs. All timing outputs match ffmpeg byte for byte. Both optimizations retained 1,932/1,932 matches. The final build passed all 576 generated pictures and the repeated 20,000 mutations with identical totals, maximum 55.463 ms, peak RSS 8,448 KiB.
+
 ## Next
 
-Benchmark and repeat conformance checks.
+Finish repository checks. No merge requested.

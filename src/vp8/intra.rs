@@ -80,6 +80,13 @@ impl Plane {
         if x!=0 || n==4 { sum+=left[..n].iter().sum::<i32>(); count+=n as i32; }
         if y!=0 || n==4 { sum+=top[..n].iter().sum::<i32>(); count+=n as i32; }
         let dc=if count==0 {128} else {(sum+count/2)/count};
+        if mode==0 {
+            for j in 0..n {
+                let k=(y+j)*self.stride+x;
+                self.pixels[k..k+n].fill(dc as u8);
+            }
+            return;
+        }
         for j in 0..n {
             for i in 0..n {
                 let v=if n==4 {
@@ -131,7 +138,7 @@ impl Intra {
                 let x=n*col+4*(i%(n/4));
                 let y=n*row+4*(i/(n/4));
                 if sub { plane.predict(x,y,4,self.blocks[i]); }
-                plane.add(x,y,&residual[start+i]);
+                if residual[start+i]!=[0;16] { plane.add(x,y,&residual[start+i]); }
             }
         }
     }

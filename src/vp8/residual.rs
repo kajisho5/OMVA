@@ -121,7 +121,12 @@ impl Header<'_> {
             left[y]=n;
             above[x]=n;
             nonzero|=n!=0;
-            transform(block,false);
+            if n==0 {
+                // After Y2 only a constant DC signal can remain.
+                let dc=(block[0]+4)>>3; block.fill(dc);
+            } else {
+                transform(block,false);
+            }
         }
         Ok((blocks,nonzero))
     }
