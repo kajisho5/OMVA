@@ -30,6 +30,10 @@ pub(super) struct Buffer {
 }
 
 impl Buffer {
+    pub fn pending(&self, index: u32) -> bool {
+        self.entries.iter().any(|e| e.index == index && e.latency.is_some())
+    }
+
     fn bump(&mut self, out: &mut Vec<u32>) -> R<()> {
         let first = self.entries.iter_mut().filter(|e| e.latency.is_some()).min_by_key(|e| e.poc)
             .ok_or_else(|| invalid("DPB full of references"))?;

@@ -1,0 +1,340 @@
+//! Coding trees, transform trees and reconstruction (§7.3.8, §8.4 and §8.6).
+
+use super::*;
+use cabac::{Cabac, Contexts};
+use tables::*;
+
+#[derive(Default, Clone, Copy)]
+struct Block {
+    depth: usize,
+    mode: u8,
+    chroma: u8,
+    qp: i32,
+    ready: [bool; 3],
+}
+
+struct PictureData {
+    width: usize,
+    height: usize,
+    planes: Vec<Vec<u16>>,
+    blocks: Vec<Block>,
+}
+
+impl PictureData {
+    fn new(s: &Sps) -> Self {
+        let count = if s.format == 0 { 1 } else { 3 };
+        Self { width: s.width as usize, height: s.height as usize, planes: vec![Vec::new(); count], blocks: Vec::new() }
+    }
+
+    // Grow by one CTB row as the data arrive.
+    fn row(&mut self, s: &Sps, y: usize) -> R<()> {
+        let bottom = (y + s.ctb as usize).min(self.height);
+        for (i, plane) in self.planes.iter_mut().enumerate() {
+            let (sx, sy) = s.subsampling(i);
+            let len = self.width / sx * (bottom / sy);
+            plane.try_reserve(len.saturating_sub(plane.len())).map_err(|_| invalid("HEVC plane too large"))?;
+            plane.resize(len, 0);
+        }
+        let len = self.width / 4 * (bottom / 4);
+        self.blocks.try_reserve(len.saturating_sub(self.blocks.len())).map_err(|_| invalid("HEVC grid too large"))?;
+        self.blocks.resize(len, Block::default());
+        Ok(())
+    }
+
+    fn block(&self, x: usize, y: usize) -> Block {
+        self.blocks[y / 4 * (self.width / 4) + x / 4]
+    }
+
+    fn update(&mut self, x: usize, y: usize, w: usize, h: usize, mut f: impl FnMut(&mut Block)) {
+        let stride = self.width / 4;
+        for row in y/4..(y+h)/4 {
+            let start = row * stride + x/4;
+            for b in &mut self.blocks[start..start + w/4] { f(b); }
+        }
+    }
+
+    fn write(&mut self, s: &Sps, plane: usize, x: usize, y: usize, w: usize, h: usize, values: &[i32]) {
+        let (sx, sy) = s.subsampling(plane);
+        let stride = self.width / sx;
+        let max = (1 << s.depths[(plane != 0) as usize]) - 1;
+        for j in 0..h {
+            let start = (y+j)*stride + x;
+            for (dst, &src) in self.planes[plane][start..start+w].iter_mut().zip(&values[j*w..]) {
+                *dst = src.clamp(0, max) as u16;
+            }
+        }
+        self.update(x*sx, y*sy, w*sx, h*sy, |b| b.ready[plane] = true);
+    }
+
+    fn frame(self, s: &Sps, index: u32, irap: bool) -> Frame {
+        let [left, right, top, bottom] = s.crop;
+        let width = s.width - left - right;
+        let height = s.height - top - bottom;
+        let mut planes = self.planes;
+        for (i, data) in planes.iter_mut().enumerate() {
+            let (sx, sy) = s.subsampling(i);
+            let stride = s.width as usize / sx;
+            let w = width as usize / sx;
+            let h = height as usize / sy;
+            for y in 0..h {
+                let start = (y + top as usize / sy) * stride + left as usize / sx;
+                data.copy_within(start..start+w, y*w);
+            }
+            data.truncate(w*h);
+        }
+        Frame { source_index: index, random_access: irap, width, height, depths: s.depths,
+            chroma_format: s.format, planes, color: s.color, sample_aspect: s.aspect }
+    }
+}
+
+struct Tree<'a> {
+    s: &'a Sps,
+    p: &'a Pps,
+    slice: &'a Slice,
+    c: Cabac<'a>,
+    data: &'a mut PictureData,
+    qp: i32,
+    delta_pending: bool,
+    chroma_pending: bool,
+    offsets: [i32; 2],
+}
+
+#[derive(Clone, Copy)]
+struct Cu {
+    split: bool,
+    lossless: bool,
+}
+
+impl Tree<'_> {
+    fn coding_tree(&mut self, x: usize, y: usize, n: usize, depth: usize) -> R<()> {
+        let inside = x+n <= self.data.width && y+n <= self.data.height;
+        let split = if !inside {
+            require(n > self.s.min_cb, "partial minimum coding block")?;
+            true
+        } else if n > self.s.min_cb {
+            let left = x > 0 && self.data.block(x-1,y).depth > depth;
+            let above = y > 0 && self.data.block(x,y-1).depth > depth;
+            self.c.bin(SPLIT + left as usize + above as usize)?
+        } else { false };
+        let ctb = self.s.ctb as usize;
+        let group = ctb >> self.p.delta_depth.unwrap_or(0);
+        if n == group || (!split && n > group) {
+            self.delta_pending = self.p.delta_depth.is_some();
+            let a = if x % ctb == 0 { self.qp } else { self.data.block(x-1,y).qp };
+            let b = if y % ctb == 0 { self.qp } else { self.data.block(x,y-1).qp };
+            self.qp = (a + b + 1) >> 1;
+        }
+        if n >= ctb >> self.p.offset_depth {
+            self.chroma_pending = self.slice.cu_offsets;
+            self.offsets = [0; 2];
+        }
+        if split {
+            for i in 0..4 {
+                let (u, v) = (x + i%2*(n/2), y + i/2*(n/2));
+                if u < self.data.width && v < self.data.height {
+                    self.coding_tree(u, v, n/2, depth+1)?;
+                }
+            }
+        } else {
+            self.data.update(x, y, n, n, |b| { b.depth = depth; b.mode = 1; });
+            self.coding_unit(x, y, n)?;
+            self.data.update(x, y, n, n, |b| b.qp = self.qp);
+        }
+        Ok(())
+    }
+
+    fn coding_unit(&mut self, x: usize, y: usize, n: usize) -> R<()> {
+        let lossless = self.p.bypass && self.c.bin(BYPASS)?;
+        let split = n == self.s.min_cb && !self.c.bin(PART)?;
+        if let Some(pcm) = &self.s.pcm {
+            if !split && (pcm.min..=pcm.max).contains(&n) && self.c.terminate()? {
+                let pad = (8 - self.c.bits.0.position() % 8) % 8;
+                require(self.c.bits.u(pad as u32)? == 0, "nonzero PCM alignment")?;
+                for i in 0..self.data.planes.len() {
+                    let (sx, sy) = self.s.subsampling(i);
+                    let (w, h) = (n/sx, n/sy);
+                    let channel = (i != 0) as usize;
+                    let depth = pcm.depths[channel];
+                    let mut samples = Vec::new();
+                    for _ in 0..w*h {
+                        samples.push((self.c.bits.u(depth)? << (self.s.depths[channel] - depth)) as i32);
+                    }
+                    self.data.write(self.s, i, x/sx, y/sy, w, h, &samples);
+                }
+                return self.c.restart();
+            }
+        }
+        let side = if split { n/2 } else { n };
+        let parts = if split { 4 } else { 1 };
+        let mut flags = [false; 4];
+        for flag in &mut flags[..parts] { *flag = self.c.bin(MPM)?; }
+        for (i, &flag) in flags[..parts].iter().enumerate() {
+            let (u, v) = (x+i%2*side, y+i/2*side);
+            let left = if u == 0 { 1 } else { self.data.block(u-1,v).mode };
+            let above = if v % self.s.ctb as usize == 0 { 1 } else { self.data.block(u,v-1).mode };
+            let mut modes = intra::candidates(left, above);
+            let mode = if flag {
+                modes[self.c.unary(2)? as usize]
+            } else {
+                let mut rem = self.c.fixed(5)? as u8;
+                modes.sort_unstable();
+                for m in modes { if m <= rem { rem += 1; } }
+                rem
+            };
+            self.data.update(u, v, side, side, |b| b.mode = mode);
+        }
+        if self.s.format != 0 {
+            let size = if self.s.format == 3 { side } else { n };
+            for i in 0..if size == n { 1 } else { 4 } {
+                let (u, v) = (x+i%2*size, y+i/2*size);
+                let code = if self.c.bin(CHROMA)? { self.c.fixed(2)? as usize } else { 4 };
+                let mode = intra::chroma(code, self.data.block(u,v).mode, self.s.format);
+                self.data.update(u, v, size, size, |b| b.chroma = mode);
+            }
+        }
+        self.transform_tree(x, y, n, 0, 0, [false; 4], Cu { split, lossless })
+    }
+
+    fn quantizer(&mut self, chroma: bool, lossless: bool) -> R<()> {
+        if self.delta_pending {
+            let mut magnitude = 0;
+            while magnitude < 5 && self.c.bin(DELTA_QP + (magnitude != 0) as usize)? { magnitude += 1; }
+            if magnitude == 5 { magnitude += residual::exp_golomb(&mut self.c, 0, None)? as i32; }
+            let delta = if magnitude > 0 && self.c.bypass()? { -magnitude } else { magnitude };
+            let offset = (self.s.depths[0] as i32 - 8) * 6;
+            require((-(26 + offset/2)..=25 + offset/2).contains(&delta), "invalid CuQpDeltaVal")?;
+            self.qp = (self.qp + delta + 52 + 2*offset) % (52 + offset) - offset;
+            self.delta_pending = false;
+        }
+        if chroma && !lossless && self.chroma_pending {
+            if self.c.bin(OFFSET_FLAG)? {
+                let mut i = 0;
+                while i+1 < self.p.offset_table.len() && self.c.bin(OFFSET_IDX)? { i += 1; }
+                self.offsets = *self.p.offset_table.get(i).ok_or_else(|| invalid("empty chroma offset table"))?;
+            }
+            self.chroma_pending = false;
+        }
+        Ok(())
+    }
+
+    fn transform_tree(&mut self, x: usize, y: usize, n: usize, depth: usize, index: usize,
+                      mut cbf: [bool; 4], cu: Cu) -> R<()> {
+        let s = self.s;
+        let forced = n > s.max_tb || (cu.split && depth == 0);
+        let split = forced || (n > s.min_tb && depth < s.hierarchy[1] + cu.split as usize &&
+            self.c.bin(SPLIT_TU + 5 - n.ilog2() as usize)?);
+        if (n > 4 && s.format != 0) || s.format == 3 {
+            for i in [0, 2] {
+                if depth == 0 || cbf[i] {
+                    cbf[i] = self.c.bin(CBF_C + depth)?;
+                    if s.format == 2 && (!split || n == 8) { cbf[i+1] = self.c.bin(CBF_C + depth)?; }
+                }
+            }
+        }
+        if split {
+            require(n > 4, "transform split below four samples")?;
+            for i in 0..4 {
+                self.transform_tree(x+i%2*(n/2), y+i/2*(n/2), n/2, depth+1, i, cbf, cu)?;
+            }
+            return Ok(());
+        }
+        let luma = self.c.bin(CBF_Y + (depth == 0) as usize)?;
+        let chroma = cbf.contains(&true);
+        if luma || chroma { self.quantizer(chroma, cu.lossless)?; }
+        self.transform_block(0, x, y, n, luma, cu.lossless)?;
+        if s.format == 0 || (s.format != 3 && n == 4 && index != 3) { return Ok(()); }
+        let (sx, sy) = s.subsampling(1);
+        let size = (n / sx).max(4);
+        let (u, v) = (x / (size*sx) * size, y / (size*sx) * (size*sx/sy));
+        for plane in 1..3 {
+            for t in 0..sx/sy {
+                self.transform_block(plane, u, v + t*size, size, cbf[2*(plane-1)+t], cu.lossless)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn transform_block(&mut self, plane: usize, x: usize, y: usize, n: usize, coded: bool, lossless: bool) -> R<()> {
+        let (s, p) = (self.s, self.p);
+        let (sx, sy) = s.subsampling(plane);
+        let block = self.data.block(x*sx, y*sy);
+        let luma = plane == 0;
+        let mode = if luma { block.mode } else { block.chroma };
+        let depth = s.depths[(!luma) as usize];
+        let mut values = intra::predict(n, mode, depth, luma, (luma || s.format == 3) && !s.range.disable_smoothing,
+            s.strong, !(lossless && s.range.implicit && mode != 1), |dx, dy| {
+                let u = (x as i32 + dx) as usize;
+                let v = (y as i32 + dy) as usize;
+                if u >= self.data.width/sx || v >= self.data.planes[plane].len()/(self.data.width/sx) || !self.data.block(u*sx,v*sy).ready[plane] {
+                    None
+                } else { Some(self.data.planes[plane][v*(self.data.width/sx)+u]) }
+            });
+        if coded {
+            let skip = !lossless && n <= p.transform_skip && self.c.bin(TS + (!luma) as usize)?;
+            let rdpcm = (skip || lossless) && s.range.implicit && matches!(mode, 10 | 26);
+            let mut r = residual::coefficients(&mut self.c, s, p, n, plane, Some(mode), lossless, skip, rdpcm)?;
+            if (lossless || skip) && n == 4 && s.range.rotate { r.reverse(); }
+            if !lossless {
+                let offset = 6 * (depth as i32 - 8);
+                let mut qp = self.qp;
+                if !luma {
+                    qp = (qp + self.slice.offsets[plane-1] + self.offsets[plane-1]).clamp(-offset, 57);
+                    qp = chroma_qp(qp, s.format);
+                }
+                r = transform::inverse(r, n, plane, depth, (qp + offset) as u32,
+                    p.scaling.as_ref().or(s.scaling.as_ref()), skip, s.range.extended);
+            }
+            if rdpcm {
+                let step = if mode == 26 { n } else { 1 };
+                for i in step..n*n {
+                    if step != 1 || i%n != 0 {
+                        r[i] = r[i].checked_add(r[i-step]).ok_or_else(|| invalid("RDPCM overflow"))?;
+                    }
+                }
+            }
+            for (pred, add) in values.iter_mut().zip(r) {
+                *pred = pred.checked_add(add).ok_or_else(|| invalid("sample reconstruction overflow"))?;
+            }
+        }
+        self.data.write(s, plane, x, y, n, n, &values);
+        Ok(())
+    }
+}
+
+fn chroma_qp(qp: i32, format: u32) -> i32 {
+    if format != 1 { return qp.min(51); }
+    match qp {
+        30..=43 => [29,30,31,32,33,33,34,34,35,35,36,36,37,37][(qp-30) as usize],
+        44.. => qp - 6,
+        _ => qp,
+    }
+}
+
+pub(super) fn picture(s: &Sps, p: &Pps, pic: &Picture, index: u32) -> R<Frame> {
+    let slice = &pic.slice;
+    if slice.kind != 2 { return Err(unsupported("inter_frame_not_supported", "HEVC inter prediction")); }
+    if !slice.filter.off || slice.sao.contains(&true) {
+        return Err(unsupported("unsupported_element", "HEVC in-loop filters"));
+    }
+    if s.separate || p.cross || p.tiles || p.sync || pic.segments.len() != 1 {
+        return Err(unsupported("unsupported_element", "HEVC separate planes, cross prediction or partitions"));
+    }
+    require(p.delta_depth.is_none_or(|d| (s.ctb as usize >> d) >= s.min_cb), "invalid quantization group depth")?;
+    let mut data = PictureData::new(s);
+    let c = Cabac::new(&pic.segments[0], Contexts::new(slice.init, slice.qp))?;
+    let mut tree = Tree { s, p, slice, c, data: &mut data, qp: slice.qp, delta_pending: false,
+        chroma_pending: false, offsets: [0; 2] };
+    let (w, h) = s.grid();
+    for addr in 0..w*h {
+        let x = (addr%w*s.ctb) as usize;
+        let y = (addr/w*s.ctb) as usize;
+        if x == 0 { tree.data.row(s, y)?; }
+        tree.coding_tree(x, y, s.ctb as usize, 0).map_err(|mut e| {
+            e.message = format!("CTU {addr}, bit {}: {}", tree.c.bits.0.position(), e.message);
+            e
+        })?;
+        require(tree.c.terminate()? == (addr+1 == w*h), &format!("wrong end of slice at CTU {addr}"))?;
+    }
+    if let Some(hash) = &pic.hash { hash::check(index, hash, &data.planes, s)?; }
+    Ok(data.frame(s, index, pic.nal.irap()))
+}

@@ -10,6 +10,13 @@ Branch `codex/hevc-decoder`. Source for the codec is Rec. ITU-T H.265 (01/2026).
 - The unit tests exercise POC wrap, predicted reference sets, bumping, access unit boundaries, suffix hash parsing, and CRA after EOS. EOS leaves pending outputs in the buffer until the next IRAP or the final flush.
 - No pixel comparisons yet. A picture passed to the public decoder returns an unsupported error until reconstruction is available. No synthetic planes are returned.
 
+## Stage 2 complete
+
+- CABAC, coding and transform trees, intra prediction, inverse quantization and transform, scaling lists, transform skip, lossless coding, PCM, QP changes and sign hiding. The example checks Annex D hashes on uncropped planes and writes cropped pictures in display order.
+- Unfiltered intra tests matched the CI ffmpeg 9.1 output byte for byte in 42 exploratory encodes. The repeatable test covers 21 two-picture encodes including lossless, scaling lists, 8 and 10 bits, three chroma formats and monochrome. It also derives a CRC independently and tests failure in a particular plane. In the multi-row CRC example x265 signalled only the last CTU row's chroma CRCs.
+- Archive MD5 matches for ipcm_A_NEC_3, ipcm_B_NEC_3, ipcm_E_NEC_2, IPCM_A_RExt_NEC_2 and IPCM_B_RExt_NEC. The other streams require later stages, including filters on PCM C and D.
+- Eleven HEVC unit tests pass. Seven temporary faults in CABAC decision and initialization, inverse transform indexing, angular direction, MD5 padding, sign hiding and QP averaging were all detected.
+
 ## Next
 
-Stage 2. Retain the parameters needed for reconstruction, implement CABAC and intra coding, then compare unfiltered intra pictures. Check decoded picture hashes on the full coded planes before cropping. Inter prediction, filters, slice and tile boundaries, Main 10, range extensions, damaged streams and timing remain ahead.
+Stage 3. Retain uncropped reference pictures and implement merge, AMVP, temporal candidates, interpolation and weights. Then enable the filters, partitions, random access, full HEVC_v1 and RExt checks, damaged input tests and timing.

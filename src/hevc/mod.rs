@@ -1,6 +1,13 @@
 //! HEVC base-layer decoder. Clause numbers refer to ITU-T H.265 (01/2026).
 
 mod headers;
+mod hash;
+mod residual;
+mod reconstruct;
+mod cabac;
+mod tables;
+mod intra;
+mod transform;
 mod order;
 mod syntax;
 
@@ -38,6 +45,8 @@ pub struct Decoder {
     sps: BTreeMap<u32, Sps>,
     pps: BTreeMap<u32, Pps>,
     next: u32,
+    check_hashes: bool,
+    ready: BTreeMap<u32, Frame>,
     buffer: order::Buffer,
 }
 
@@ -46,11 +55,17 @@ struct Picture {
     pps: u32,
     slice: Slice,
     hash: Option<Vec<u8>>,
+    segments: Vec<Vec<u8>>,
 }
 
 impl Decoder {
     pub fn new() -> Decoder {
         Self::default()
+    }
+
+    /// Require a decoded picture hash in every access unit containing a picture.
+    pub fn require_hashes(&mut self) {
+        self.check_hashes = true;
     }
 
     fn unit(&mut self, bytes: &[u8], pic: &mut Option<Picture>, end: &mut bool) -> R<()> {
@@ -94,13 +109,15 @@ impl Decoder {
                     let v = self.vps.get(&s.vps).ok_or_else(|| invalid("SPS refers to missing VPS"))?;
                     require(nal.tid as u32 <= s.layers && s.layers <= v.layers, "TemporalId exceeds sublayer count")?;
                     let slice = Slice::read(b, nal, discard, p, s, pic.as_ref().map(|p| &p.slice))?;
+                    let segment = data[b.0.position()/8..].to_vec();
                     if let Some(prev) = pic {
+                        prev.segments.push(segment);
                         require(prev.pps == id && prev.nal.tid == nal.tid && prev.nal.kind == nal.kind &&
                             prev.slice.lsb == slice.lsb && prev.slice.output == slice.output &&
                             prev.slice.short == slice.short && prev.slice.long == slice.long,
                             "inconsistent slice headers within one HEVC picture")?;
                     } else {
-                        *pic = Some(Picture { nal, pps: id, slice, hash: None });
+                        *pic = Some(Picture { nal, pps: id, slice, hash: None, segments: vec![segment] });
                     }
                 }
                 10..=31 => return Err(unsupported("unsupported_extension", "reserved HEVC VCL NAL type")),
@@ -129,17 +146,37 @@ impl Decoder {
         Ok((pic, out))
     }
 
-    /// Parameter sets can arrive alone. Never expose a planned picture as decoded.
+    fn output(&mut self, indices: Vec<u32>) -> R<Vec<Frame>> {
+        let frames = indices.into_iter().map(|i| self.ready.remove(&i).ok_or_else(|| invalid("missing decoded HEVC frame")))
+            .collect::<R<Vec<_>>>()?;
+        self.ready.retain(|&i, _| self.buffer.pending(i));
+        Ok(frames)
+    }
+
+    /// Decode one access unit. Parameter sets can arrive alone.
     pub fn decode(&mut self, units: &[&[u8]]) -> R<Vec<Frame>> {
-        if self.prepare(units)?.0.is_some() {
-            return Err(unsupported("unsupported_element", "HEVC slice reconstruction is pending"));
+        let index = self.next;
+        let (pic, indices) = self.prepare(units)?;
+        if let Some(pic) = pic {
+            let p = &self.pps[&pic.pps];
+            let s = &self.sps[&p.sps];
+            if self.check_hashes && pic.hash.is_none() {
+                return Err(invalid(&format!("no decoded picture hash at picture {index}")));
+            }
+            let frame = reconstruct::picture(s, p, &pic, index).map_err(|mut e| {
+                if e.category == "corrupt_file" { e.code = "invalid_bitstream".into(); }
+                e.message = format!("HEVC picture {index}: {}", e.message);
+                e
+            })?;
+            self.ready.insert(index, frame);
         }
-        Ok(Vec::new())
+        self.output(indices)
     }
 
     pub fn finish(&mut self) -> R<Vec<Frame>> {
-        self.buffer.flush(&mut Vec::new())?;
-        Ok(Vec::new())
+        let mut indices = Vec::new();
+        self.buffer.flush(&mut indices)?;
+        self.output(indices)
     }
 }
 
