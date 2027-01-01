@@ -3,9 +3,9 @@
 | Item | Content |
 |---|---|
 | Document name | OMVA Encode Backend Contract Specification |
-| Version | 0.9-draft (2027-01-01) |
+| Version | 0.10-draft (2027-01-01) |
 | Status | **Draft, unpublished**. The contract for encoders: H.264 (§2 to §10) and AAC-LC (§11) |
-| Reference implementation | `src/h264_encode.rs` with `src/h264_encode_order.rs`, `src/h264_encode_motion.rs`, `src/h264_encode_path.rs`, `src/h264_encode_large.rs`, `src/h264_cabac_choose.rs` and `src/h264_cabac_write.rs`: H.264 High profile, and `src/aac_encode.rs`: AAC-LC. Pure Rust, without external crates |
+| Reference implementation | `src/h264_encode.rs` with `src/h264_encode_order.rs`, `src/h264_encode_scene.rs`, `src/h264_encode_motion.rs`, `src/h264_encode_path.rs`, `src/h264_encode_large.rs`, `src/h264_cabac_choose.rs` and `src/h264_cabac_write.rs`: H.264 High profile, and `src/aac_encode.rs`: AAC-LC. Pure Rust, without external crates |
 | Primary standard references | ITU-T H.264 / ISO/IEC 14496-10 (the syntax and the decoding process that a stream has to follow), ISO/IEC 14496-15 (the length in front of a NAL unit), ISO/IEC 14496-3 (AAC) |
 | Referenced specifications | Video decode backend specification 0.10 (configuration record, access unit, the decoding process), audio decode specification (§5, what the decoder of AAC-LC reads), contracts and proofs 0.10 |
 
@@ -25,7 +25,7 @@
 | rate | Fraction | Pictures per second. If the pictures do not all last equally long, how many there are at most |
 | is_rate_constant | Boolean | Whether all pictures last equally long |
 | qp | 0 to 51 | The quantisation parameter of the P pictures. 0 is the finest. 6 more double the step. The other pictures get one that is a fixed step away from it (§4.1) |
-| key_interval | Integer, at least 1 | There is a key frame at least every so many pictures |
+| key_interval | Integer, at least 1 | The first picture that begins so much time or more after a key frame is one again. The unit is that of the durations of the pictures |
 | color | as in the decode backend specification §6.2 | What the samples mean. The encoder states it in the stream and changes no sample because of it |
 | sample_aspect | Two integers, optional | The shape of a sample |
 
@@ -46,7 +46,7 @@ For each picture, in the order in which they have to be decoded (§4.1):
 | squared_error | The sum of the squared differences between that picture and the one that was handed over, over the luma samples of the display area |
 | luma | The luma samples of that picture, for checks that need more than a digest |
 
-The caller can demand that the next picture is a key frame. A component that has key frames by the time, and not by the number of pictures, does this. It can also demand that a picture comes after all earlier ones in decoding order as well. convert needs this at the end of a movie (convert-spec.md §5.4).
+Each picture is handed over with its duration, so that the distance of key frames is a time and not a number of pictures. The caller can demand that a picture comes after all earlier ones in decoding order as well. convert needs this at the end of a movie (convert-spec.md §5.4).
 
 The configuration record with the parameter sets can be had before the first picture. The parameter sets are there and nowhere else.
 
@@ -56,8 +56,8 @@ The configuration record with the parameter sets can be had before the first pic
 
 **Pictures can be encoded side by side.** What a picture needs of others are samples and motion, row by row, and nothing that is known only at its end. So the encoder begins a picture as soon as a processor core is free, and lets it wait for the rows that it looks at.
 
-- The bytes, the digests and the first error must not depend on the number of cores. After an error, up to 16 pictures that were handed over before it can be missing
-- The encoder holds the pictures of a group (§4.1) until the last one of them is there, and at most two pictures more than there are threads while they are encoded
+- The bytes, the digests and the first error must not depend on the number of cores. After an error, up to 18 pictures that were handed over before it can be missing
+- The encoder holds the pictures of a group (§4.1) until the last one of them and two more are there, and at most two pictures more than there are threads while they are encoded
 - There are so many threads at most that all of this takes about 1 GiB: 1.5 bytes for each luma sample of a picture in a group, and 10 bytes while it is encoded. For 3840x2160 that is 8 threads, for 1920x1080 it is 47. More memory for more cores would have no end. Only if this is not enough for one thread, as for 7680x4320, it takes more
 - This rests on a QP that is known before the picture. A later version that chooses the QP by the size of the pictures before may only use those that every number of cores has finished
 
@@ -68,7 +68,7 @@ The configuration record with the parameter sets can be had before the first pic
 - Pictures are not decoded in the order in which they are shown (§4.1). The stream states how many pictures a decoder has to put in order (`max_num_reorder_frames`) and how many it keeps (`max_dec_frame_buffering`). A file needs composition offsets
 - A picture refers to nothing before its key frame, and all pictures in front of a key frame are decoded before it
 - The stream must be the same on every system. All decisions are made with integers, and of equal costs the first one wins
-- Currently used: Intra_4x4, Intra_8x8, Intra_16x16, I_PCM, P_Skip and B_Skip, P and B macroblocks of 16x16, 16x8, 8x16 and 8x8, spatial direct prediction, motion by quarters of a sample, up to three reference pictures, the 8x8 transform, the deblocking filter. Not used: weighted prediction, a QP that varies within a picture
+- Currently used: Intra_4x4, Intra_8x8, Intra_16x16, I_PCM, P_Skip and B_Skip, P and B macroblocks of 16x16, 16x8, 8x16 and 8x8, spatial direct prediction, motion by quarters of a sample, up to three reference pictures, the 8x8 transform, weights by the distance in time (implicit weighted prediction), the deblocking filter. Not used: weights that the stream states, a QP that varies within a picture
 
 ### 4.1 The order of the pictures
 
@@ -76,6 +76,9 @@ Pictures come in groups. The last picture of a group is encoded first, as a P pi
 
 - How long a group is depends on how many reference pictures the level lets a decoder keep, at most 5. With 5 it has 16 pictures, with 4 it has 8, with 3 it has 4, with 2 it has 2, and with 1 there are no B pictures. For 1920x1080 at 30 pictures per second a decoder keeps 4
 - A group ends early in front of a key frame and at the end. It then has fewer pictures and is halved in the same way
+- **Groups follow the content.** A group also ends with the last picture before a cross-fade or a fade begins, and with the one that completes it. In the middle of a cross-fade a picture shows two scenes at once and is of little use as the end of a group. To see this, the encoder waits for two more pictures
+- **The first picture of a new scene is a key frame**, if it has nothing in common with the one before. The caller gets it as one (`is_key`), and the interval of key frames counts from there. A flash of up to four pictures, a text that appears, a light that is switched on and fast motion are no new scene, also if each picture is shown two to four times
+- A B picture is predicted with weights by the distance in time if that comes clearly closer to it than the plain mean. A second picture parameter set, which is otherwise the same, says so. Both sets are there for every request
 - A picture that others are predicted from is encoded finer than those, because its faults are passed on. In a group of 16 the picture in the middle has QP + 2, those of the next halves + 3 and + 5, and the pictures that nothing is predicted from + 6. But this adds nothing above 46: small letters fade away there, which limited `--draw-subtitles` to a QP of about 42 instead of 48 (measured, twelve movies). Key frames have QP - 4
 - A P picture can refer to the three nearest pictures in front of it, a B picture to two in front of it and one behind it, as far as the decoder has them
 - If the decoder has as many pictures as it can keep, the one that is shown first leaves. The stream says so where a decoder would let go of another one by itself
@@ -106,6 +109,8 @@ A level that does not fit 16 bits after scaling, or a macroblock of more than 32
 - In a B picture each part of a macroblock takes the motion from the front, from behind, the mean of both, or the one that the decoder derives (direct prediction), whichever costs least
 - Motion: from the predicted vector, no motion, the neighbours, the same place in the reference picture, and the path through the small copies (below), a hexagon moves to its best corner until none is better. Where much is left then, all places up to 12 samples to the side and 2 up and down are compared, because in a fine pattern that repeats itself, such as cloth, a place can be better than all around it and still be wrong. The further pictures of a list are searched like this only if it helped in the first one. Then a square, half samples, and quarter samples. The best shape in whole samples is refined next to the undivided macroblock
 - Small copies: each picture is also kept at a quarter of its width and height. For each part of 32x32 samples they show how it came here from the picture in front, up to 28 samples in each direction. These steps, one after the other, lead to a reference picture up to 48 pictures away, where a last look corrects the sum. So something fast is found although no neighbour knows its motion
+- Changes: the small copies also show how much a picture differs from the one before, as the mean difference of a sample without regard to motion. A change begins or ends where two differences in a row are at least twice as large as the two beside them and at least a quarter of a brightness step. After a flash the picture is again like the one before it, which is no end. A cut is a single difference as large as that beside the one after it and the four before it, if besides two thirds of what is in the picture cannot be predicted from the one before, even with motion and another brightness. In pictures of 127 movies (camera recordings and test clips) that follow each other this share was at most 24 %, and at most 63 % between pictures with seven others between them, except where black gave way to a picture. Between different movies it was above 60 % in nine of ten pairs
+- Weights are used if they leave less than seven eighths of what the plain mean leaves, in the small copies and without motion. Used everywhere, they made two of ten movies 2 % larger, because the plain mean has less noise
 - The levels of a block are those with the lowest cost, and not the nearest ones. For each coefficient the nearest level, the one below it, and 0 are possible. From the last coefficient to the first, the cheapest way to go on is kept for each state in which CABAC can be (8 of them). The bits of a symbol come from a table with the context variables as they are before the block. A bit costs 0.136 squared steps in the luma of inter macroblocks, 0.078 in the luma of intra macroblocks, and 0.102 in chroma. The first value follows from the price above. The others are lower, because with it SSIM and the colours became worse in the movies used for the choice
 - The coefficients that stand for the mean of a block in Intra_16x16 and in chroma are rounded instead: they are cut off at a third of a step for intra and at a sixth for inter macroblocks
 - Transform: an inter macroblock gets the 4x4 transform first. If that leaves no level, it stays. Otherwise the 8x8 transform is tried too, and the cheaper of the two is taken, by squared error and bits. An intra macroblock takes Intra_8x8 if its modes cost less than those of Intra_4x4. In P and B pictures this is only tried if Intra_4x4 costs less than everything else
@@ -124,7 +129,9 @@ With ffmpeg 9.1 (libx264, 832x480, 24 pictures per second, 72 pictures, QP 22 to
 
 - The four settings of `-qp` leave out what libx264 gains by dividing the bits within a picture. With libx264 as ffmpeg uses it by default, on six movies that are harder, the files are 0.6 to 1.2 times as large at the same quality (comparison-with-ffmpeg.md §4). CI measures this for every change. Version 0.6, without B pictures and with one reference picture, needed 1.2 to 2.9 times
 - The 8x8 transform, the choice of the levels and the later decision to skip make files about 10 % smaller by PSNR and by SSIM and 17 % by VMAF than version 0.8, as the mean of movies that were not used for any choice. Encoding takes about 15 to 20 % longer
-- **Behind: size** for slides with text (1.2 times by each of the three measures), and by one or two measures for things that pass each other and a zoom into fine detail (up to 1.1 times). One real movie that is not in the repository, in which a finely patterned belt moves fast, took 1.6 to 2.1 times until version 0.7. The search for motion stopped too early in the pattern (§7). Now it takes 0.80, 1.20 and 0.82 times by PSNR, SSIM and VMAF
+- Movies with cuts and cross-fades are where the groups that follow the content help, and the slides with text in §4 of the comparison are one of them. Ten movies were made for this from two scenes each: two lengths of cross-fades, a fade through black, two cuts, and a picture that fades in and out on top. Five of them were not used for any choice. They became 10 % smaller by each measure than with version 0.9. All other movies stayed the same within 0.4 %
+- **What the comparison with libx264's defaults leaves open.** They aim at what the eye sees, which costs PSNR and SSIM (`-psy` and its adaptive quantisation). With `-x264-params psy=0`, which leaves out the former, and the six movies that were not used for any choice, the files are 9 % smaller by PSNR, 3 % larger by SSIM and 14 % smaller by VMAF. With `-preset slower` as well, they are level, 13 % larger and 9 % smaller. So by SSIM this encoder is behind
+- **Behind: size** by one or two measures for things that pass each other and a zoom into fine detail (up to 1.1 times). One real movie that is not in the repository, in which a finely patterned belt moves fast, took 1.6 to 2.1 times until version 0.7. The search for motion stopped too early in the pattern (§7). Now it takes 0.80, 1.20 and 0.82 times by PSNR, SSIM and VMAF. A movie with many flashes took 1.10 and 1.20 times by PSNR and SSIM, and 0.94 times by VMAF
 - **Speed.** On four processor cores (Intel Xeon) 180 to 880 pictures per second for the same two movies with QP 22 to 37, where libx264 reaches 250 to 470 with `medium` and the same QP. With fine quality and many details this encoder is behind: 1920x1080 made into 1280x720 takes 2.2 times the time of ffmpeg
 
 ## 9. What is not shown
@@ -258,3 +265,4 @@ An encoder of sound conforms if
 | 0.7-draft | 2027-01-01 | B pictures in groups of up to 16 and up to three reference pictures (§4.1). The response comes in decoding order (§3). Measured again (§8) |
 | 0.8-draft | 2027-01-01 | The search for motion finds what moves fast and what has a fine pattern (§7). Measured again (§8) |
 | 0.9-draft | 2027-01-01 | High profile with the 8x8 transform and Intra_8x8 (§4). Levels are chosen by their cost, and macroblocks are skipped if their bits are not worth it (§7). Measured again (§8) |
+| 0.10-draft | 2027-01-01 | Groups end where a cross-fade begins and ends, a new scene begins with a key frame, and B pictures use weights where they help (§4.1, §7). Beside libx264 without its adjustments for the eye (§8) |

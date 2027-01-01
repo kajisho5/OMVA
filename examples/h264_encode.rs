@@ -39,7 +39,7 @@ fn main() {
         |push| {
             while input.read_exact(&mut picture).is_ok() {
                 let planes = [&picture[..luma], &picture[luma..luma * 5 / 4], &picture[luma * 5 / 4..]].map(<[u8]>::to_vec);
-                push(NewPicture { planes, is_key: false, is_apart: false }, ())?;
+                push(NewPicture { planes, duration: 1, is_apart: false }, ())?;
             }
             Ok(())
         },

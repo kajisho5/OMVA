@@ -3,7 +3,7 @@
 | Item | Content |
 |---|---|
 | Document name | OMVA Comparison with ffmpeg |
-| Version | 0.24-draft (2027-01-01) |
+| Version | 0.25-draft (2027-01-01) |
 | Status | Draft |
 | Scope | How every change of OMVA is compared with ffmpeg, and where OMVA is ahead and behind |
 
@@ -20,7 +20,7 @@ The owner decided on 2026-12-23 that OMVA is compared with the latest ffmpeg, an
 5. **Time** is the best of three runs, or of up to ten if they are short. The files are in memory, so that the speed of a disk does not count. OMVA waits until its output is on the disk, and ffmpeg does not. What that costs is not in the tables. **Memory** is the most that a program holds at one time. Linux counts the memory of the program that starts another one as memory of the other one, so that less than about 11 MB cannot be measured. The tables say "≤ 11" there.
 6. **Level** means a difference of less than 20 percent or 0.02 s in time, and of less than 10 percent in memory.
 7. **The latest stable ffmpeg** is used, in the build that starts fastest of those that were tried. That of FFmpeg-Builds needs 13 ms to start. That of conda-forge, used until version 0.2, needs 52 ms, because it loads 105 shared libraries. For a short file this would be most of the time. The version is in `.github/actions/ffmpeg/action.yml` and `.claude/skills/verify/check.py`.
-8. **Size at the same quality.** Both programs encode six movies of 90 pictures (640x360) in four qualities each, and the curves of size over quality are compared (Bjøntegaard's method). The figure says how many times as large OMVA's files are on average over the qualities that both reach. No single number is the eye, so there are three: PSNR and SSIM of the luma, and VMAF. ffmpeg uses libx264 with its default preset and `-crf`, and a key frame every 2 s as convert does. x264's defaults aim at what the eye sees, which costs PSNR. ffmpeg measures both files, and convert's own statement of the PSNR has to agree with that.
+8. **Size at the same quality.** Both programs encode six movies of 90 pictures (640x360) in four qualities each, and the curves of size over quality are compared (Bjøntegaard's method). The figure says how many times as large OMVA's files are on average over the qualities that both reach. No single number is the eye, so there are three: PSNR and SSIM of the luma, and VMAF. ffmpeg uses libx264 with its default preset and `-crf`, and a key frame every 2 s as convert does. x264's defaults aim at what the eye sees, which costs PSNR and SSIM. How the encoders compare without that is in encode-spec.md §8. ffmpeg measures both files, and convert's own statement of the PSNR has to agree with that.
 
 ## 3. When the comparison fails
 
@@ -52,36 +52,36 @@ Measured on 2027-01-01 with ffmpeg 9.1 on Linux with 4 processors (Intel Xeon, 2
 
 | job | time | memory | time, OMVA / ffmpeg | memory, OMVA / ffmpeg |
 |---|---|---|---|---|
-| probe: 1 min of 1080p | level | **at least 3.4 times less** | ≤ 0.01 / 0.01 s | ≤ 11 / 37 MB |
-| probe: 5 min of MP3 without an index | level | **at least 2.8 times less** | ≤ 0.01 / ≤ 0.01 s | ≤ 11 / 30 MB |
-| remux: 1 min of 1080p | **2.0 times faster** | **at least 3.5 times less** | 0.04 / 0.09 s | ≤ 11 / 38 MB |
-| cut: 30 s out of 1 min of 1080p | **2.2 times faster** | **at least 3.4 times less** | 0.02 / 0.05 s | ≤ 11 / 38 MB |
-| cut: 8 min out of 10 min of uncompressed sound | **3.7 times faster** | **at least 2.9 times less** | 0.09 / 0.32 s | ≤ 11 / 32 MB |
-| extract: the sound of 1 min of 1080p | **at least 4.9 times faster** | **at least 3.4 times less** | ≤ 0.01 / 0.05 s | ≤ 11 / 38 MB |
-| join: three times 1 min of 1080p | **2.3 times faster** | **at least 4.1 times less** | 0.12 / 0.27 s | ≤ 11 / 45 MB |
-| decode: 5 min of AAC | **2.7 times faster** | **at least 2.9 times less** | 0.15 / 0.39 s | ≤ 11 / 32 MB |
+| probe: 1 min of 1080p | level | **at least 3.4 times less** | ≤ 0.01 / 0.02 s | ≤ 11 / 37 MB |
+| probe: 5 min of MP3 without an index | level | **at least 2.7 times less** | ≤ 0.01 / ≤ 0.01 s | ≤ 11 / 30 MB |
+| remux: 1 min of 1080p | **1.9 times faster** | **at least 3.5 times less** | 0.05 / 0.09 s | ≤ 11 / 38 MB |
+| cut: 30 s out of 1 min of 1080p | **2.1 times faster** | **at least 3.5 times less** | 0.03 / 0.05 s | ≤ 11 / 38 MB |
+| cut: 8 min out of 10 min of uncompressed sound | **3.8 times faster** | **at least 3.0 times less** | 0.09 / 0.34 s | ≤ 11 / 33 MB |
+| extract: the sound of 1 min of 1080p | **at least 5.3 times faster** | **at least 3.5 times less** | ≤ 0.01 / 0.05 s | ≤ 11 / 38 MB |
+| join: three times 1 min of 1080p | **2.2 times faster** | **at least 4.2 times less** | 0.13 / 0.28 s | ≤ 11 / 46 MB |
+| decode: 5 min of AAC | **2.6 times faster** | **at least 3.0 times less** | 0.15 / 0.39 s | ≤ 11 / 33 MB |
 | decode: 5 min of MP3 | **2.4 times faster** | **at least 2.9 times less** | 0.17 / 0.41 s | ≤ 11 / 32 MB |
-| loudness: measure 10 min of WAV | **9.7 times faster** | **at least 3.3 times less** | 0.20 / 1.90 s | ≤ 11 / 36 MB |
-| loudness: make 1 min of WAV louder | **19 times faster** | **at least 6.8 times less** | 0.07 / 1.40 s | ≤ 11 / 76 MB |
-| silence: 10 min of WAV | **5.8 times faster** | **at least 2.9 times less** | 0.05 / 0.29 s | ≤ 11 / 32 MB |
-| black: 1 min of 1080p | level | **1.3 times less** | 1.80 / 1.87 s | 80 / 101 MB |
-| black: 1 min of 1080p, parts of 2 s or more | **11 times faster** | **1.5 times less** | 0.17 / 1.89 s | 69 / 102 MB |
-| black: 20 s of 1080p with one key frame | 1.5 times slower | **2.0 times less** | 0.96 / 0.65 s | 47 / 95 MB |
-| frame: a picture in 1 min of 1080p | **1.6 times faster** | **1.6 times less** | 0.04 / 0.06 s | 66 / 107 MB |
-| frame: a picture 10 s behind the only key frame | 1.3 times slower | **1.6 times less** | 0.50 / 0.38 s | 65 / 107 MB |
-| analyze: 1 min of 1080p | **8.0 times faster** | **at least 4.1 times less** | 0.07 / 0.55 s | ≤ 11 / 46 MB |
-| convert: the sound of 1 min of 1080p at another loudness | **3.6 times faster** | **5.3 times less** | 0.58 / 2.08 s | 15 / 80 MB |
-| convert: subtitles added to 1 min of 1080p | **1.9 times faster** | **at least 3.4 times less** | 0.04 / 0.08 s | ≤ 11 / 38 MB |
-| convert: 5 s of 1080p as 720p | 2.2 times slower | **2.3 times less** | 2.13 / 0.99 s | 139 / 326 MB |
-| convert: subtitles drawn into 5 s of 1080p | 1.9 times slower | **2.9 times less** | 3.72 / 2.01 s | 210 / 611 MB |
+| loudness: measure 10 min of WAV | **9.6 times faster** | **at least 3.3 times less** | 0.20 / 1.88 s | ≤ 11 / 36 MB |
+| loudness: make 1 min of WAV louder | **19 times faster** | **at least 6.9 times less** | 0.07 / 1.45 s | ≤ 11 / 77 MB |
+| silence: 10 min of WAV | **5.7 times faster** | **at least 2.9 times less** | 0.05 / 0.28 s | ≤ 11 / 32 MB |
+| black: 1 min of 1080p | level | **1.2 times less** | 1.82 / 1.90 s | 80 / 99 MB |
+| black: 1 min of 1080p, parts of 2 s or more | **11 times faster** | **1.4 times less** | 0.17 / 1.87 s | 73 / 99 MB |
+| black: 20 s of 1080p with one key frame | 1.4 times slower | **2.1 times less** | 0.95 / 0.66 s | 47 / 96 MB |
+| frame: a picture in 1 min of 1080p | **1.5 times faster** | **1.6 times less** | 0.04 / 0.06 s | 66 / 107 MB |
+| frame: a picture 10 s behind the only key frame | 1.2 times slower | **1.7 times less** | 0.49 / 0.39 s | 65 / 108 MB |
+| analyze: 1 min of 1080p | **8.0 times faster** | **at least 4.1 times less** | 0.07 / 0.54 s | ≤ 11 / 45 MB |
+| convert: the sound of 1 min of 1080p at another loudness | **3.7 times faster** | **5.3 times less** | 0.59 / 2.16 s | 15 / 80 MB |
+| convert: subtitles added to 1 min of 1080p | **1.9 times faster** | **at least 3.4 times less** | 0.05 / 0.09 s | ≤ 11 / 38 MB |
+| convert: 5 s of 1080p as 720p | 2.1 times slower | **2.4 times less** | 2.19 / 1.03 s | 137 / 327 MB |
+| convert: subtitles drawn into 5 s of 1080p | 1.9 times slower | **2.8 times less** | 3.66 / 1.97 s | 219 / 611 MB |
 
 | size of a movie at the same quality, ffmpeg = 1 | PSNR | SSIM | VMAF |
 |---|---|---|---|
 | a camera that turns | 0.73 | 0.79 | 0.61 |
 | things that pass each other | 0.96 | 1.06 | 0.99 |
-| a grainy film | 0.77 | 0.74 | 0.98 |
+| a grainy film | 0.76 | 0.74 | 0.98 |
 | somebody in front of a camera that stands still | 0.83 | 0.90 | 0.74 |
-| slides with text | 1.18 | 1.20 | 1.20 |
+| slides with text | 0.76 | 0.64 | 0.79 |
 | a zoom into fine detail | 0.95 | 1.08 | 1.09 |
 
 | right answers | OMVA | ffmpeg | questions |
@@ -115,7 +115,7 @@ Measured on 2027-01-01 with ffmpeg 9.1 on Linux with 4 processors (Intel Xeon, 2
 | convert | No target codec for sound but AAC-LC, and more than two channels are refused | convert-spec.md §1 |
 | convert | Drawn subtitles have one look, and variable fonts cannot be used. libass draws the styles of ASS and nearly every script, with any font | convert-spec.md §6.5, §11 |
 | convert | Pictures in another size take 2.2 times the time, and drawing subtitles into them 1.9 times. Until version 0.21 it was 1.3 times and the same time. B pictures, a more thorough search for motion, and the choice of transforms and levels cost this time, and make files much smaller (next row) | The encoder has no vector instructions written by hand (encode-spec.md §8) |
-| convert | Slides with text make files that are 1.2 times as large at the same quality. Things that pass each other and a zoom into fine detail make files that are up to 1.1 times as large by one or two of the three measures. Until version 0.21 all were 1.2 to 2.9 times as large | The encoder does not divide the bits within a picture (encode-spec.md §4) |
+| convert | Things that pass each other and a zoom into fine detail make files that are up to 1.1 times as large at the same quality by one or two of the three measures. Until version 0.21 all movies took 1.2 to 2.9 times as much, and slides with text 1.2 times until 0.24 | The encoder does not divide the bits within a picture (encode-spec.md §4) |
 | frame | A picture from a phone that was held upright lies on its side, without a word | The picture is written as it is stored |
 | decode | If a computer has only one processor core, 1.4 times the time for AAC and 1.6 times for MP3 (audio-decode-spec.md §11) | The output is read back and compared, and the decoders have few vector instructions. With several cores the work is divided among them |
 | black, frame | In movies with few key frames, 1.8 times the time for black if it has to find parts of 0.1 s, and 1.6 times for a picture 10 s behind the key frame (20 s of 1080p with one key frame). Two movies of 10 s and 15 s in 832x480, with one and two key frames, take 1.6 and 1.1 times the time in black (1.4 and 0.8 times for parts of 2 s or more), but only 0.6 and 0.5 times in frame | ffmpeg's H.264 decoder uses instructions that were written by hand for each kind of processor. Without them (`-cpuflags 0`) it needs about as long as OMVA's: 1.98, 1.47 and 2.48 s against 1.73, 1.37 and 2.44 s for three movies of 90 pictures in 1080p on one processor core, and with them 0.90, 0.62 and 1.32 s. The pictures between two key frames are decoded side by side, but each waits for parts of the ones it refers to |
@@ -195,3 +195,4 @@ Found outside the questions:
 | 0.22-draft | 2027-01-01 | The encoder uses B pictures and several reference pictures: smaller files, more time (§4.1). Measured again (§4) |
 | 0.23-draft | 2027-01-01 | The encoder searches for motion more thoroughly: files of things that pass each other are 6 % smaller (§4.1). Measured again (§4) |
 | 0.24-draft | 2027-01-01 | The encoder uses the 8x8 transform and chooses levels by their cost: smaller files, more time (§4.1). Measured again (§4) |
+| 0.25-draft | 2027-01-01 | The encoder's groups follow cross-fades and cuts: files of slides with text are a third to a half smaller and no longer behind (§4.1). Measured again (§4) |

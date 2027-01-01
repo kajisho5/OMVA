@@ -3,7 +3,7 @@
 | Item | Content |
 |---|---|
 | Document name | OMVA Contracts and Proofs |
-| Version | 0.18-draft (2027-01-01) |
+| Version | 0.19-draft (2027-01-01) |
 | Status | Draft |
 | Scope | What functions of OMVA guarantee to each other, what of it is proven, and what is not |
 
@@ -86,6 +86,7 @@ Everything else is only tested. Much depends on these parts:
 | The levels that the H.264 encoder chooses (`choose` in `src/h264_cabac_choose.rs`) | A search over whole blocks. A test compares it with every combination of levels for short blocks. A wrong choice costs bits and is not an error: what is written is rebuilt with the decoder's functions |
 | Pictures of H.264 that several threads encode (`side_by_side` in `src/h264_encode.rs`) | The same, with the reference pictures of the decoder. A test compares one thread with several, byte by byte, also if a picture fails |
 | Which reference pictures a decoder has for a picture of the H.264 encoder (`src/h264_encode_order.rs`) | Lists that change with every picture. Each run lets the decoder's own functions find the pictures by the header, and fails if they are not those that were meant. A test plays a decoder that has no more room than the stream states, for each size of its buffer and 200 orders with groups of all lengths: it has room for every picture, and shows them in the right order |
+| Where the H.264 encoder ends a group, begins a scene and uses weights (`src/h264_encode_scene.rs`) | Its decisions are comparisons of sums over whole pictures. Tests show it cuts, cross-fades, fades from black, flashes, motion, repeated pictures, noise, a change of light and something that appears. A wrong decision costs bits and is not an error |
 | Transforms of the AAC decoder (`src/imdct.rs`) | Sums of many products of real numbers are too hard for the prover. A test compares every sample with the definition in ISO/IEC 14496-3 |
 | AAC encoder (`src/aac_encode.rs`) | Its decisions are calculations with real numbers and searches through bands. Each run reads every frame that it writes with the decoder, and compares every line with what was meant. So a wrong decision costs quality only |
 | That no two agents get the same section of a job, and that no result is lost (`src/job.rs`) | Threads, programs and the drive are no part of a proof. All rules are functions of the names of the files, and a name is given only once. A test plays 3,000 random jobs with up to five agents that act on what they saw some time ago, others put an event between two steps of an agent, and others run eight threads and five programs on one folder |
@@ -117,6 +118,7 @@ This works on Linux and macOS. The automated tests do the same on Linux for ever
 
 ## 7. Change History
 
+- 0.19-draft (2027-01-01): Where the H.264 encoder ends a group or begins a scene is in §3.2
 - 0.18-draft (2027-01-01): The transforms of 8x8 of the H.264 encoder are in §3.1, and its choice of levels in §3.2
 - 0.17-draft (2027-01-01): The order of the pictures of the H.264 encoder is in §3.2
 - 0.16-draft (2026-12-26): The division of a job among several agents is in §3.2

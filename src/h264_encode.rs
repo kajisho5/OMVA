@@ -6,8 +6,9 @@
 //! What belongs to the encoder alone is here: the parameter sets, the choice of
 //! modes and motion, the forward transform and the quantisation. The syntax of
 //! the macroblocks is in h264_cabac_write.rs, the choice of the levels in
-//! h264_cabac_choose.rs, the order of the pictures in h264_encode_order.rs, the search for
-//! motion in h264_encode_motion.rs, and the transform of 8x8 in h264_encode_large.rs.
+//! h264_cabac_choose.rs, the order of the pictures in h264_encode_order.rs and
+//! h264_encode_scene.rs, the search for motion in h264_encode_motion.rs, and the transform of
+//! 8x8 in h264_encode_large.rs.
 //!
 //! All decisions are made with integers, and of equal costs the first one wins,
 //! so that every system writes the same bytes.
@@ -34,10 +35,13 @@ mod motion;
 mod order;
 #[path = "h264_encode_path.rs"]
 mod path;
+#[path = "h264_encode_scene.rs"]
+mod scene;
 
 use motion::{Direct, Moved};
 use order::{Buffer, Held, Role};
 use path::{Path, Small};
+use scene::Watch;
 
 // ---- Bits of headers ----
 
@@ -129,7 +133,8 @@ pub struct Request {
     /// The quantisation parameter of the pictures that begin a group, from 0 (finest) to
     /// 51. Key frames get a finer one, and those within a group a coarser one.
     pub qp: u8,
-    /// A key frame at least every so many pictures.
+    /// So much time after a key frame the next one begins at the latest, in the units in which
+    /// the pictures state how long they last.
     pub key_interval: u32,
     /// What the samples mean. The encoder hands it on and changes nothing.
     pub color: ColorInfo,
@@ -209,7 +214,7 @@ impl Settings {
             return Err(invalid(format!("the quantisation parameter {qp} is outside 0 to 51")));
         }
         if key_interval == 0 {
-            return Err(invalid("a key frame every 0 pictures is not possible".into()));
+            return Err(invalid("key frames that are no time apart are not possible".into()));
         }
         let [across, down] = [width, height].map(|size| size.div_ceil(16) as u64);
         let size = across * down;
@@ -233,7 +238,8 @@ impl Settings {
         (self.level.buffer / (across * down)).min(5) as usize
     }
 
-    /// The sequence and the picture parameter set (§7.3.2.1, §7.3.2.2).
+    /// The sequence parameter set, and the picture parameter sets (§7.3.2.1, §7.3.2.2): the
+    /// second one is for B pictures that weight two pictures by their distances in time.
     pub fn config(&self) -> Config {
         let Request { width, height, rate, color, sample_aspect, .. } = &self.request;
         let mut sps = Bits::default();
@@ -305,8 +311,12 @@ impl Settings {
         sps.ue(order::halves(self.held()) as u32); // max_num_reorder_frames
         sps.ue(self.held() as u32); // max_dec_frame_buffering
 
+        Config { sps: vec![nal_unit(0x67, &sps.finish())], pps: [false, true].map(Self::picture_set).to_vec(), nal_length_size: 4 }
+    }
+
+    fn picture_set(is_weighted: bool) -> Vec<u8> {
         let mut pps = Bits::default();
-        pps.ue(0); // pic_parameter_set_id
+        pps.ue(is_weighted as u32); // pic_parameter_set_id
         pps.ue(0); // seq_parameter_set_id
         pps.flag(true); // entropy_coding_mode_flag: CABAC
         pps.flag(false); // bottom_field_pic_order_in_frame_present_flag
@@ -314,7 +324,7 @@ impl Settings {
         pps.ue(0); // num_ref_idx_l0_default_active_minus1
         pps.ue(0); // num_ref_idx_l1_default_active_minus1
         pps.flag(false); // weighted_pred_flag
-        pps.put(0, 2); // weighted_bipred_idc
+        pps.put(if is_weighted { 2 } else { 0 }, 2); // weighted_bipred_idc
         pps.se(0); // pic_init_qp_minus26
         pps.se(0); // pic_init_qs_minus26
         pps.se(0); // chroma_qp_index_offset
@@ -324,11 +334,7 @@ impl Settings {
         pps.flag(true); // transform_8x8_mode_flag
         pps.flag(false); // pic_scaling_matrix_present_flag
         pps.se(0); // second_chroma_qp_index_offset
-        Config {
-            sps: vec![nal_unit(0x67, &sps.finish())],
-            pps: vec![nal_unit(0x68, &pps.finish())],
-            nal_length_size: 4,
-        }
+        nal_unit(0x68, &pps.finish())
     }
 }
 
@@ -808,7 +814,8 @@ pub struct Encoder {
     settings: Settings,
     config: Config,
     sps: Sps,
-    pps: Pps,
+    /// Without weights and with them.
+    pps: [Pps; 2],
     pool: Arc<Pool>,
     /// The pictures that later ones can refer to, and the same as the decoder has it.
     buffer: Buffer,
@@ -824,6 +831,9 @@ pub struct Encoder {
     /// the first one.
     small: VecDeque<Arc<Small>>,
     first_small: u32,
+    watch: Watch,
+    /// How long the pictures from the last key frame on are shown.
+    since_key: u64,
 }
 
 impl Encoder {
@@ -838,7 +848,9 @@ impl Encoder {
         let config = settings.config();
         // Read as every decoder reads them.
         let sps = super::parse_sps(&super::rbsp_of_nal(&config.sps[0])?)?;
-        let pps = super::parse_pps(&super::rbsp_of_nal(&config.pps[0])?, &[(0, sps.clone())].into())?;
+        let sets = [(0, sps.clone())].into();
+        let pps = |number: usize| super::parse_pps(&super::rbsp_of_nal(&config.pps[number])?, &sets);
+        let pps = [pps(0)?, pps(1)?];
         let size = (sps.frame_width() as usize, sps.frame_height() as usize);
         Ok(Encoder {
             settings: settings.clone(),
@@ -854,6 +866,8 @@ impl Encoder {
             references: 0,
             small: VecDeque::new(),
             first_small: 0,
+            watch: Watch::default(),
+            since_key: 0,
         })
     }
 
@@ -867,7 +881,7 @@ impl Encoder {
     /// `sink` what comes out of it, in decoding order and on this thread.
     ///
     /// The bytes and the first error do not depend on the number of processors. After an
-    /// error, up to 16 pictures that were handed over before it can be missing.
+    /// error, up to 18 pictures that were handed over before it can be missing.
     pub fn side_by_side<W: Send, T: Send>(
         &mut self,
         feed: impl FnOnce(&mut dyn FnMut(NewPicture, W) -> R<()>) -> R<()>,
@@ -875,7 +889,7 @@ impl Encoder {
         sink: impl FnMut(T) -> R<()>,
     ) -> R<()> {
         let request = &self.settings.request;
-        let group = 1 << order::halves(self.settings.held());
+        let group = (1 << order::halves(self.settings.held())) + scene::AHEAD;
         let threads = threads(request.width as usize * request.height as usize, group, parallel::processors());
         self.with_helpers(&Helpers::new(threads - 1), feed, finish, sink)
     }
@@ -893,44 +907,72 @@ impl Encoder {
         parallel::in_order(helpers, job, |result| result.and_then(&mut sink), |push, is_shared| {
             let division = || if is_shared() { dpb::PARTS } else { dpb::WHOLE };
             let most = 1 << order::halves(self.settings.held());
-            let mut group = Vec::with_capacity(most);
+            // The pictures that wait, without the key frames.
+            let mut waiting = Vec::with_capacity(most + scene::AHEAD);
             feed(&mut |picture, with| {
                 self.check(&picture)?;
-                let number = self.pictures + group.len() as u32;
-                let is_due = number == 0 || number - self.key == self.settings.request.key_interval;
-                let is_key = picture.is_key || is_due;
+                let number = self.pictures + waiting.len() as u32;
                 let width = self.settings.request.width as usize;
-                self.small.push_back(Arc::new(Small::new(&picture.planes[0], width)));
+                let small = Arc::new(Small::new(&picture.planes[0], width));
+                self.watch.next(&small);
+                self.small.push_back(small);
+                // The picture in front of this one, if it begins a scene.
+                if let Some(cut) = waiting.pop_if(|_| self.watch.is_cut()) {
+                    self.groups(&mut waiting, 0, most, &division, push)?;
+                    self.since_key = cut.0.duration as u64;
+                    self.key_frame(cut, &division, push)?;
+                }
+                let is_key = number == 0 || self.since_key >= self.settings.request.key_interval as u64;
+                self.since_key = picture.duration as u64 + if is_key { 0 } else { self.since_key };
                 if is_key || picture.is_apart {
-                    self.group(&mut group, &division, push)?;
+                    self.groups(&mut waiting, 0, most, &division, push)?;
                 }
-                if !is_key {
-                    group.push(Some((picture, with)));
-                    return if group.len() == most { self.group(&mut group, &division, push) } else { Ok(()) };
+                if is_key {
+                    return self.key_frame((picture, with), &division, push);
                 }
-                let task = self.prepare(picture.planes, number, Role::KEY, division())?;
-                self.pictures += 1;
-                push((task, with), 0)
+                waiting.push((picture, with));
+                let is_end = waiting.len() > scene::AHEAD && self.watch.is_end();
+                if is_end || waiting.len() == most + scene::AHEAD {
+                    self.groups(&mut waiting, scene::AHEAD, most, &division, push)?;
+                }
+                Ok(())
             })?;
-            self.group(&mut group, &division, push)
+            self.groups(&mut waiting, 0, most, &division, push)
         })
     }
 
-    /// Prepares pictures that follow each other and are no key frames, in decoding order.
-    fn group<W>(
+    fn key_frame<W>(
         &mut self,
-        pictures: &mut Vec<Option<(NewPicture, W)>>,
+        (picture, with): (NewPicture, W),
         division: &impl Fn() -> dpb::Division,
         push: &mut dyn FnMut((Task, W), usize) -> R<()>,
     ) -> R<()> {
-        for (place, role) in order::group(pictures.len()) {
-            if let Some((picture, with)) = pictures[place - 1].take() {
-                let number = self.pictures + place as u32 - 1;
-                push((self.prepare(picture.planes, number, role, division())?, with), 0)?;
+        let task = self.prepare(picture.planes, self.pictures, Role::KEY, division())?;
+        self.pictures += 1;
+        push((task, with), 0)
+    }
+
+    /// Prepares pictures that follow each other and are no key frames, in groups of up to `most`
+    /// and in decoding order. The last `stay` of them keep waiting.
+    fn groups<W>(
+        &mut self,
+        waiting: &mut Vec<(NewPicture, W)>,
+        stay: usize,
+        most: usize,
+        division: &impl Fn() -> dpb::Division,
+        push: &mut dyn FnMut((Task, W), usize) -> R<()>,
+    ) -> R<()> {
+        while waiting.len() > stay {
+            let count = most.min(waiting.len() - stay);
+            let mut pictures: Vec<_> = waiting.drain(..count).map(Some).collect();
+            for (place, role) in order::group(count) {
+                if let Some((picture, with)) = pictures[place - 1].take() {
+                    let number = self.pictures + place as u32 - 1;
+                    push((self.prepare(picture.planes, number, role, division())?, with), 0)?;
+                }
             }
+            self.pictures += count as u32;
         }
-        self.pictures += pictures.len() as u32;
-        pictures.clear();
         Ok(())
     }
 
@@ -962,7 +1004,18 @@ impl Encoder {
         self.small.drain(..(oldest - self.first_small) as usize);
         self.first_small = oldest;
         let (first_small, last) = lists.iter().flatten().fold((number, number), |(first, last), held| (first.min(held.number), last.max(held.number)));
-        let small = self.small.range((first_small - oldest) as usize..=(last - oldest) as usize).cloned().collect();
+        let small: Vec<_> = self.small.range((first_small - oldest) as usize..=(last - oldest) as usize).cloned().collect();
+        // Weights help in a cross-fade. Elsewhere the plain mean has less noise.
+        let is_weighted = match lists.each_ref().map(|list| list.first()) {
+            [Some(front), Some(behind)] => {
+                let others = [front, behind].map(|held| 2 * (held.number - self.key) as i32);
+                let copy = |number: u32| &*small[(number - first_small) as usize];
+                let weights = inter::weights_by_distance(poc, others);
+                weights.is_some_and(|(.., weight, _)| copy(number).is_weighted_mean([copy(front.number), copy(behind.number)], weight))
+            }
+            _ => false,
+        };
+        let pps = &self.pps[is_weighted as usize];
         let (nal_type, nal_ref_idc) = if is_key { (5, 3) } else { (1, if role.is_reference { 2 } else { 0 }) };
         let mut header = Bits::default();
         header.ue(0); // first_mb_in_slice
@@ -972,7 +1025,7 @@ impl Encoder {
             SliceKind::B => 6,
             SliceKind::I => 7,
         });
-        header.ue(0); // pic_parameter_set_id
+        header.ue(is_weighted as u32); // pic_parameter_set_id
         header.put(new.count % 16, 4); // frame_num
         if is_key {
             header.ue(self.idr_pic_id);
@@ -1019,7 +1072,7 @@ impl Encoder {
         let header = header.aligned();
         let parsed = {
             let mut reader = BitReader::new(&header);
-            super::parse_slice_header(&mut reader, &self.sps, &self.pps, nal_type, nal_ref_idc)?
+            super::parse_slice_header(&mut reader, &self.sps, pps, nal_type, nal_ref_idc)?
         };
 
         // The decoder finds the reference pictures by the header.
@@ -1048,7 +1101,7 @@ impl Encoder {
             lists: slots,
             publisher,
             sps: self.sps.clone(),
-            pps: self.pps.clone(),
+            pps: pps.clone(),
             pool: self.pool.clone(),
             small,
             first_small,
@@ -1094,8 +1147,8 @@ const BYTES_PER_SAMPLE: usize = 10;
 pub struct NewPicture {
     /// Y, Cb and Cr of the display area, without padding.
     pub planes: [Vec<u8>; 3],
-    /// Whether it has to be a key frame, even if the interval has not ended.
-    pub is_key: bool,
+    /// How long it is shown.
+    pub duration: u32,
     /// Whether it has to come after all pictures in front of it in decoding order as well.
     pub is_apart: bool,
 }
@@ -1148,6 +1201,8 @@ impl Task {
             references: references.each_ref().map(Vec::as_slice),
             paths,
             number: self.number as i32,
+            poc: self.poc,
+            is_weighted: dec.pps.weighted_bipred_idc == 2,
             reach: self.reach,
             qp,
             // √(0.85 · 2^((QP - 12) / 3)), the price of a bit beside a sum of
@@ -1192,6 +1247,9 @@ struct Slice<'a> {
     /// The place of the picture among those that are shown. The `id` of a reference picture
     /// is the same of that one.
     number: i32,
+    poc: i32,
+    /// Whether two pictures are weighted by their distances in time.
+    is_weighted: bool,
     reach: i32,
     qp: i32,
     /// What a bit costs, in sixteenths of the units of `left_over`.
@@ -1743,6 +1801,8 @@ mod proofs {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use super::*;
     use crate::h264::{AccessUnitIn, Frames, SliceHeader};
 
@@ -1779,10 +1839,11 @@ mod tests {
     }
 
     /// The access units in decoding order. `is_key` and `is_apart` get the number of a picture.
+    /// A key frame comes because the picture in front of it lasts long enough.
     fn encode(settings: &Settings, section: u32, pictures: &[[Vec<u8>; 3]], is_key: impl Fn(usize) -> bool, is_apart: impl Fn(usize) -> bool) -> Vec<Encoded> {
         let mut units = Vec::new();
         let mut encoder = Encoder::new(settings, section).ok().unwrap();
-        let new = |(n, planes): (usize, &[Vec<u8>; 3])| NewPicture { planes: planes.clone(), is_key: is_key(n), is_apart: is_apart(n) };
+        let new = |(n, planes): (usize, &[Vec<u8>; 3])| NewPicture { planes: planes.clone(), duration: if is_key(n + 1) { settings.request.key_interval } else { 1 }, is_apart: is_apart(n) };
         let end = encoder.with_helpers(
             &Helpers::new(0),
             |push| pictures.iter().enumerate().try_for_each(|picture| push(new(picture), ())),
@@ -1866,10 +1927,19 @@ mod tests {
     /// the digest has to change.
     #[test]
     fn the_bytes_do_not_depend_on_the_system() {
-        let (units, _) = round_trip(request(208, 112, 24, 5), &moving(208, 112, 8));
-        let mut digest = Digest::new();
-        units.iter().for_each(|unit| digest.update(&unit.data));
-        assert_eq!((units.iter().map(|unit| unit.data.len()).sum::<usize>(), digest.finish().as_str()), (4108, "6a37d4ed6b6bdd88f61b3326c02681fb"));
+        let made = |request: Request, pictures: &[[Vec<u8>; 3]]| {
+            let (units, _) = round_trip(request, pictures);
+            let mut digest = Digest::new();
+            units.iter().for_each(|unit| digest.update(&unit.data));
+            (units.iter().map(|unit| unit.data.len()).sum::<usize>(), digest.finish())
+        };
+        assert_eq!(made(request(208, 112, 24, 5), &moving(208, 112, 8)), (4108, "6a37d4ed6b6bdd88f61b3326c02681fb".into()));
+        // While something moves, the picture comes out of a grey one.
+        let mut pictures = moving(208, 112, 20);
+        for (share, picture) in (0..).map(|n: i32| n.clamp(3, 14) - 3).zip(&mut pictures) {
+            picture.iter_mut().flatten().for_each(|sample| *sample = ((*sample as i32 * share + 90 * (11 - share)) / 11) as u8);
+        }
+        assert_eq!(made(request(208, 112, 24, 50), &pictures), (3006, "62471af615ae927c85929072d2816c4e".into()));
     }
 
     #[test]
@@ -1916,6 +1986,49 @@ mod tests {
         assert_eq!(order(|_| true, |_| true), (0..13).collect::<Vec<_>>());
     }
 
+    /// Two scenes of large shapes, and how much of the second one each picture shows, of 18.
+    fn two_scenes(shares: impl Iterator<Item = u32>) -> Vec<[Vec<u8>; 3]> {
+        let scene = |second: u32, c: usize, x: i32, y: i32| {
+            let scale = 1 + u32::from(c > 0);
+            let (x, y) = (x as u32 * scale, y as u32 * scale);
+            20 + ((x / 24 * (37 + 20 * second) + y / 24 * (59 + 30 * second)) * (1 + second) + 40 * c as u32) % 200
+        };
+        shares.map(|share| picture(192, 128, |c, x, y| ((scene(0, c, x, y) * (18 - share) + scene(1, c, x, y) * share + 9) / 18) as u8)).collect()
+    }
+
+    /// The first picture of a new scene is a key frame, and the interval counts from there.
+    #[test]
+    fn a_scene_begins_with_a_key_frame() {
+        let pictures = two_scenes((0..30).map(|n| if n < 11 { 0 } else { 18 }));
+        let (units, _) = round_trip(request(192, 128, 28, 15), &pictures);
+        let mut keys: Vec<u32> = units.iter().filter(|unit| unit.is_key).map(|unit| unit.number).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, [0, 11, 26]);
+        // All that is shown before a key frame comes before it.
+        for (at, key) in units.iter().enumerate().filter(|(_, unit)| unit.is_key) {
+            assert!(units[..at].iter().all(|unit| unit.number < key.number));
+        }
+    }
+
+    /// The ends of a cross-fade are ends of groups, and only the pictures within it are
+    /// predicted with weights.
+    #[test]
+    fn a_cross_fade_is_predicted_with_weights() {
+        let pictures = two_scenes((0..32u32).map(|n| 2 * (n.clamp(6, 15) - 6)));
+        let asked = || request(192, 128, 28, 100);
+        let (units, _) = round_trip(asked(), &pictures);
+        let weighted = |unit: &Encoded| {
+            let rbsp = crate::h264::rbsp_of_nal(&unit.data[4..]).ok().unwrap();
+            let mut reader = BitReader::new(&rbsp);
+            [(); 3].map(|_| reader.ue().ok().unwrap())[2] == 1
+        };
+        let mut with: Vec<u32> = units.iter().filter(|unit| weighted(unit)).map(|unit| unit.number).collect();
+        with.sort_unstable();
+        assert!(!with.is_empty() && with.iter().all(|number| (7..15).contains(number)), "{with:?}");
+        let kinds: BTreeMap<u32, SliceKind> = units.iter().map(|unit| unit.number).zip(headers(&units, asked()).iter().map(|header| header.kind)).collect();
+        assert!([6, 15].iter().all(|end| matches!(kinds[end], SliceKind::P)));
+    }
+
     /// The smallest buffer has room for one picture. Then every picture is predicted from
     /// the one in front of it, and nothing has to be reordered.
     #[test]
@@ -1940,8 +2053,11 @@ mod tests {
         let header = |unit: &Encoded| {
             let rbsp = crate::h264::rbsp_of_nal(&unit.data[4..]).ok().unwrap();
             let (nal_type, nal_ref_idc) = (unit.data[4] as u32 & 31, unit.data[4] as u32 >> 5);
+            // first_mb_in_slice and slice_type stand in front of pic_parameter_set_id.
             let mut reader = BitReader::new(&rbsp);
-            crate::h264::parse_slice_header(&mut reader, &encoder.sps, &encoder.pps, nal_type, nal_ref_idc).ok().unwrap()
+            let [.., set] = [(); 3].map(|_| reader.ue().ok().unwrap());
+            let mut reader = BitReader::new(&rbsp);
+            crate::h264::parse_slice_header(&mut reader, &encoder.sps, &encoder.pps[set as usize], nal_type, nal_ref_idc).ok().unwrap()
         };
         units.iter().map(header).collect()
     }
@@ -2070,7 +2186,7 @@ mod tests {
                         (0..).zip(&pictures).try_for_each(|(number, picture)| {
                             let mut planes = picture.clone();
                             planes[2].truncate(if wrong == Some(number) { 5 } else { usize::MAX });
-                            push(NewPicture { planes, is_key: key_frames.contains(&number), is_apart: false }, number)
+                            push(NewPicture { planes, duration: if key_frames.contains(&(number + 1)) { 60 } else { 1 }, is_apart: false }, number)
                         })
                     },
                     |encoded, number| Ok((encoded, number)),
@@ -2147,7 +2263,7 @@ mod tests {
         }
         let mut encoder = Encoder::new(&Settings::new(fine()).ok().unwrap(), 0).ok().unwrap();
         let planes = [vec![0; 64 * 64], vec![0; 1024], vec![0; 1023]];
-        let wrong = NewPicture { planes, is_key: false, is_apart: false };
+        let wrong = NewPicture { planes, duration: 1, is_apart: false };
         assert!(encoder.side_by_side(|push| push(wrong, ()), |_, ()| Ok(()), |()| Ok(())).is_err());
     }
 

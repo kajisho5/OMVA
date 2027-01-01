@@ -81,7 +81,7 @@ SIZES = {
     "things that pass each other": (0.96, 1.06, 0.99),
     "a grainy film": (0.77, 0.74, 0.98),
     "somebody in front of a camera that stands still": (0.83, 0.90, 0.74),
-    "slides with text": (1.18, 1.20, 1.20),
+    "slides with text": (0.76, 0.64, 0.79),
     "a zoom into fine detail": (0.95, 1.08, 1.09),
 }
 SIZE_MARGIN = 0.02
