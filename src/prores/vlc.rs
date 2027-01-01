@@ -94,6 +94,11 @@ pub(super) fn coefficients(data: &[u8], blocks: &mut [[i32;64]], scan: &[usize;6
         dc = dc.checked_add(diff).ok_or_else(|| invalid("DC overflow"))?;
         block[0] = dc;
     }
+    // With 24-bit magnitudes even the largest scale and matrix weight
+    // leave headroom in both signed 64-bit transform passes.
+    if blocks.iter().any(|b| b[0].unsigned_abs() >= 1<<24) {
+        return Err(invalid("DC exceeds transform range"));
+    }
     let count = blocks.len();
     let mut i = count;
     let (mut run,mut level) = (4,1);
@@ -102,7 +107,8 @@ pub(super) fn coefficients(data: &[u8], blocks: &mut [[i32;64]], scan: &[usize;6
         if run as usize >= 64*count-i { return Err(invalid("AC run past slice")); }
         i += run as usize;
         level = r.code(Code::level(level))?;
-        let mag = i32::try_from(level+1).map_err(|_| invalid("AC level overflow"))?;
+        if level >= (1<<24)-1 { return Err(invalid("AC exceeds transform range")); }
+        let mag = (level+1) as i32;
         blocks[i%count][scan[i/count]] = if r.bits(1)? == 0 { mag } else { -mag };
         i += 1;
     }
