@@ -18,6 +18,12 @@ The library and example now take depth (8, 10, 12) and sampling (0 monochrome, 1
 
 Six Rust unit tests passed. The integration test logic against standalone binaries matched all 216 pictures in both OMVA and ffmpeg 9.1 (36 streams, six patterns, all 12 combinations, 1x1, 63x75 and 135x67). The scratch run also matched 192 pictures including 7x9.
 
+## Stage 4 — hostile input and fault detection
+
+A deterministic standalone harness with overflow checks mutated 20,000 inputs (bit flips, truncation, duplication, swaps, missing samples, extreme widths, heights, depths and sampling codes). 3,058 encoded, 16,942 returned errors, no panics or ten-second timeouts. Maximum encode time was 37.72 ms, peak child RSS 8,320 KiB. These were small real buffers with dimensions up to 67 before corruption.
+
+All 24 temporary faults in scratch copies were detected. Two escaped the initial signals, so small_neighbors now checks the context for neighbors at level three and eob_context_boundaries checks the last-position context changes. Both failed on replanting. Eight unit tests passed on the original.
+
 ## Next
 
-Exercise hostile input, plant faults, benchmark lossless output and check the repository.
+Measure speed and size against lossless libaom and run repository checks.

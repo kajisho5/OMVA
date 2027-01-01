@@ -102,3 +102,29 @@ impl Models {
         Context { level: total.min(63) as u8, dc: q[0].signum() as i8 }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn small_neighbors() {
+        let mut models = Models::new();
+        let c = Context { level: 3, dc: 0 };
+        models.write(&mut Writer::new(), &[0;16], 0, false, [c,c]);
+        assert_eq!(models.zero[4][2], 1);
+        assert_eq!(models.zero[5][2], 0);
+    }
+
+    #[test]
+    fn eob_context_boundaries() {
+        let mut models = Models::new();
+        for (i,k) in [(0,0),(1,1),(4,1),(8,2),(5,2),(2,3),(15,3)] {
+            let mut q = [0;16];
+            q[i] = 1;
+            let count = models.last[0][k][3];
+            models.write(&mut Writer::new(), &q, 0, false, [Context::default();2]);
+            assert_eq!(models.last[0][k][3], count + 1);
+        }
+    }
+}
