@@ -26,6 +26,21 @@ Added exact one-band floor 0, silent and bad selector cases and explicit residue
 
 Ran 20,000 deterministic flips, deletions, duplications and swaps on twelve generated streams, recalculating the Ogg CRC for flips and swaps. 5,126 returned normally and 14,874 returned errors. No panic or 10 s timeout. Maximum 1.182 s and peak RSS 12,060 KiB. A successful return on a changed packet does not imply undamaged audio.
 
+## Stage 6 — speed
+
+Precompute Fourier rotations and the five possible windows after validating block sizes. Traverse independent butterfly pairs within each contiguous group. The 12 initial streams and four timing files gave byte-identical f32le before and after. All 18 generated comparisons still passed. A repeat of the 20,000 mutations gave the same success/error counts, maximum 0.469 s and peak RSS 12,220 KiB.
+
+Eight seconds of a synthetic 311 Hz plus 1789 Hz signal per case, libvorbis quality 4. Wall seconds to decode to f32le including startup and I/O, median of three, release with overflow checks. ffmpeg 9.1 native Vorbis. Shared host, so timing noise is substantial for these short runs.
+
+|Hz|Channels|Before|After|ffmpeg -threads 1|ffmpeg default|
+|---:|---:|---:|---:|---:|---:|
+|8000|1|0.02031|0.00562|0.05505|0.05091|
+|44100|2|0.15937|0.02685|0.04978|0.05126|
+|48000|6|0.44441|0.09853|0.07172|0.05272|
+|96000|2|0.39935|0.07380|0.11681|0.06361|
+
+Sum 1.02344 → 0.20480 s, down 80.0%. Still slower than ffmpeg default in the six-channel and 96 kHz cases.
+
 ## Next
 
-Measure and improve release decoding, repeat hostile and repository checks.
+Finish repository checks.

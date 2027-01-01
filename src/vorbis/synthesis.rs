@@ -7,7 +7,7 @@ type Complex=(f64,f64);
 fn mul((x,y): Complex, (a,b): Complex) -> Complex { (x*a-y*b,x*b+y*a) }
 
 // Positive-sign, unnormalized Fourier sum.
-fn fft(data: &mut [Complex]) {
+fn fft(data: &mut [Complex], phases: &[Complex]) {
     let n=data.len();
     for i in 0..n {
         let j=i.reverse_bits()>>(usize::BITS-n.trailing_zeros());
@@ -15,30 +15,50 @@ fn fft(data: &mut [Complex]) {
     }
     let mut step=1;
     while step<n {
-        for k in 0..step {
-            let phase=turn(k as f64/step as f64);
-            for i in (k..n).step_by(2*step) {
-                let (a,b)=data[i];
-                let (c,d)=mul(data[i+step],phase);
-                data[i]=(a+c,b+d);
-                data[i+step]=(a-c,b-d);
+        for group in data.chunks_exact_mut(2*step) {
+            let (left,right)=group.split_at_mut(step);
+            for ((x,y),&phase) in left.iter_mut().zip(right).zip(&phases[step-1..]) {
+                let (a,b)=*x;
+                let (c,d)=mul(*y,phase);
+                *x=(a+c,b+d);
+                *y=(a-c,b-d);
             }
         }
         step*=2;
     }
 }
 
-// Expand 2π(j+1/2)(k+1/2)/n into a Fourier term and two rotations.
-// The inverse MDCT uses j = t + n/4.
-fn inverse(spectrum: &[f64]) -> Vec<f64> {
-    let n=2*spectrum.len();
-    let mut data=vec![(0.0,0.0);n];
-    for (k,&x) in spectrum.iter().enumerate() {
-        let (a,b)=turn(k as f64/n as f64);
-        data[k]=(a*x,b*x);
+struct Transform {
+    pre: Vec<Complex>,
+    phases: Vec<Complex>,
+    post: Vec<Complex>,
+}
+
+impl Transform {
+    fn new(n: usize) -> Self {
+        let pre=(0..n/2).map(|k| turn(k as f64/n as f64)).collect();
+        let mut phases=Vec::with_capacity(n-1);
+        let mut step=1;
+        while step<n {
+            phases.extend((0..step).map(|k| turn(k as f64/step as f64)));
+            step*=2;
+        }
+        let post=(n/4..n+n/4).map(|j| turn((j as f64+0.5)/n as f64)).collect();
+        Self { pre,phases,post }
     }
-    fft(&mut data);
-    (n/4..n+n/4).map(|j| mul(data[j%n],turn((j as f64+0.5)/n as f64)).0).collect()
+
+    // Expand 2π(j+1/2)(k+1/2)/n into a Fourier term and two rotations.
+    // The inverse MDCT uses j = t + n/4.
+    fn inverse(&self, spectrum: &[f64]) -> Vec<f64> {
+        let n=self.post.len();
+        let mut data=vec![(0.0,0.0);n];
+        for ((v,&x),&(a,b)) in data.iter_mut().zip(spectrum).zip(&self.pre) {
+            *v=(a*x,b*x);
+        }
+        fft(&mut data,&self.phases);
+        let (head,tail)=data.split_at(n/4);
+        tail.iter().chain(head).zip(&self.post).map(|(&x,&phase)| mul(x,phase).0).collect()
+    }
 }
 
 fn window(n: usize, left: usize, right: usize) -> Vec<f64> {
@@ -57,13 +77,19 @@ fn window(n: usize, left: usize, right: usize) -> Vec<f64> {
 
 pub struct Decoder {
     config: Setup,
+    transforms: [Transform;2],
+    windows: [Vec<f64>;5],
     previous: Vec<Vec<f64>>,
     next: Option<usize>,
 }
 
 impl Decoder {
     pub fn new(id: &[u8], comment: &[u8], setup: &[u8]) -> R<Self> {
-        Ok(Self { config:Setup::parse(id,comment,setup)?,previous:Vec::new(),next:None })
+        let config=Setup::parse(id,comment,setup)?;
+        let transforms=config.sizes.map(Transform::new);
+        let [s,l]=config.sizes;
+        let windows=[window(s,s,s),window(l,s,s),window(l,s,l),window(l,l,s),window(l,l,l)];
+        Ok(Self { config,transforms,windows,previous:Vec::new(),next:None })
     }
 
     pub fn setup(&self) -> &Setup { &self.config }
@@ -83,13 +109,15 @@ impl Decoder {
             return Err(invalid("window flags disagree with adjacent blocks"));
         }
         let spectrum=cfg.spectrum(&mut b,map,n/2)?;
-        let w=window(n,left,right);
+        let index=if long {1+2*usize::from(left==n)+usize::from(right==n)} else {0};
+        let w=&self.windows[index];
+        let transform=&self.transforms[usize::from(long)];
         let mut current=Vec::new();
         let count=if prev==0 {0} else {(prev+n)/4};
         let mut samples=vec![0.0;count*cfg.channels];
         for (c,coeff) in spectrum.iter().enumerate() {
-            let mut block=inverse(coeff);
-            for (x,&gain) in block.iter_mut().zip(&w) {
+            let mut block=transform.inverse(coeff);
+            for (x,&gain) in block.iter_mut().zip(w) {
                 *x*=gain;
                 if !x.is_finite() || x.abs()>f64::from(f32::MAX)*0.5 {
                     return Err(invalid(&format!("PCM overflow in channel {c}")));
@@ -166,7 +194,7 @@ mod tests {
     fn direct_sum() {
         for n in [64,128,256] {
             let signal: Vec<_>=(0..n/2).map(|i| ((i*11)%13) as f64-6.0).collect();
-            for (t,x) in inverse(&signal).into_iter().enumerate() {
+            for (t,x) in Transform::new(n).inverse(&signal).into_iter().enumerate() {
                 let phase=2.0*((t+n/4) as f64+0.5)/n as f64;
                 let expected: f64=signal.iter().enumerate().map(|(k,v)| v*crate::math::cos_pi(phase*(k as f64+0.5))).sum();
                 assert!((x-expected).abs()<1e-10);
