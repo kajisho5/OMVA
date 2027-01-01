@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Acceptance tests for reading Matroska and WebM (docs/matroska-spec.md).
+"""Acceptance tests for reading and writing Matroska and WebM (docs/matroska-spec.md).
 
 ffmpeg writes files with many combinations of codecs. OMVA turns them into MP4,
-and ffmpeg reads both: every packet, picture and sample of sound has to be the
-same. The unit tests in src/matroska_tests.rs check the rules on files that are
-put together byte by byte.
+and into the same format again. ffmpeg reads all of them: every packet, picture and
+sample of sound has to be the same. The unit tests in src/matroska_tests.rs and
+src/mux/matroska_tests.rs check the rules on files that are put together byte by byte.
 
 Run: python3 tests/matroska/run_tests.py   (expects target/release built)
 """
@@ -131,6 +131,181 @@ def test_copies(folder):
             check(f"copy: {name} keeps every packet, picture and sample", not wrong, "; ".join(wrong))
 
 
+def apart(before, after):
+    """What differs between two files that should play the same."""
+    wrong = []
+    for index, packed in before.items():
+        found = after.get(index, [])
+        if [packet[1:] for packet in packed] != [packet[1:] for packet in found]:
+            wrong.append(f"track {index}: {len(packed)} packets, and {len(found)} that are not all the same")
+        off = max((abs(a[0] - b[0]) for a, b in zip(packed, found)), default=1)
+        if off > 0.00101:
+            wrong.append(f"track {index}: up to {off * 1000:.2f} ms off")
+    return wrong
+
+
+def test_written(folder):
+    """ffmpeg reads the same from a file that OMVA has written."""
+    def one(item):
+        name, (_, codecs) = item
+        path, wrong = os.path.join(folder, name), []
+        for source, end in ((path, name[-4:] if name.endswith("mkv") else name[-5:]), (path + ".mp4", ".mkv")):
+            copy = os.path.join(folder, f"{name}-{'again' if source == path else 'back'}{end}")
+            report = omva("remux", source, "--output", copy)
+            if "error" in report:
+                wrong.append(str(report)[:300])
+                continue
+            before, after = packets(path), packets(copy)
+            # Uncompressed sound has blocks of another length.
+            for index, codec in enumerate(codecs):
+                if codec.startswith("pcm"):
+                    del before[index]
+            wrong += apart(before, after)
+            (pictures, sound), (copied, heard) = decoded(path), decoded(copy)
+            if pictures != copied or not pictures:
+                wrong.append(f"{len(pictures)} pictures, and {len(copied)} that are not all the same")
+            missing = 64 * 4 if codecs[1] == "vorbis" and source != path else 0
+            if not sound.startswith(heard) or not heard or len(sound) - len(heard) > missing:
+                wrong.append(f"{len(sound) // 4} samples of sound, and {len(heard) // 4} that are not all the same")
+            stated = [stream["codec_name"] for stream in omva("probe", copy)["streams"]]
+            if stated != codecs:
+                wrong.append(f"codecs {stated}")
+            shown = json.loads(media("ffprobe", "-select_streams", "v", "-show_entries", "stream=avg_frame_rate:format=format_name", "-of", "json", copy))
+            if (shown["streams"][0]["avg_frame_rate"], shown["format"]["format_name"]) != ("30000/1001", "matroska,webm"):
+                wrong.append(str(shown))
+        return name, wrong
+
+    with ThreadPoolExecutor(os.cpu_count()) as pool:
+        for name, wrong in pool.map(one, FILES.items()):
+            check(f"written: {name} keeps every packet, picture and sample", not wrong, "; ".join(wrong))
+
+
+def test_written_facts(folder):
+    """Texts, chapters, names, and what each component writes."""
+    source, movie = os.path.join(folder, "texts.mkv"), os.path.join(folder, "texts.mp4")
+    for name, path in (("MKV", source), ("MP4", movie)):
+        copy, again = os.path.join(folder, f"facts-{name}.mkv"), os.path.join(folder, f"facts-{name}.srt")
+        report = omva("remux", path, "--output", copy)
+        check(f"facts from {name}: the movie is copied", report.get("verified") is True, str(report)[:300])
+        media("ffmpeg", "-i", copy, "-map", "0:s", again)
+        with open(again, encoding="utf-8") as f:
+            check(f"facts from {name}: the subtitles are the same", f.read().strip() == TEXT.strip())
+        shown = json.loads(media("ffprobe", "-show_chapters", "-show_format", "-show_streams", "-of", "json", copy))
+        marks = [(round(float(c["start_time"]), 3), c["tags"]["title"]) for c in shown["chapters"]]
+        check(f"facts from {name}: the chapters are the same", marks == [(0, "One"), (0.7, "Two")], str(marks))
+        check(f"facts from {name}: the title is the same", shown["format"]["tags"].get("title") == "Example", str(shown["format"]))
+        tags = shown["streams"][2]["tags"]
+        check(f"facts from {name}: language and name are the same", (tags.get("language"), tags.get("title")) == ("jpn", "Lines"), str(tags))
+
+    path = os.path.join(folder, "turned.mp4")
+    media("ffmpeg", "-display_rotation", "90", "-i", os.path.join(folder, "aac.mkv.mp4"), "-c", "copy", path)
+    copy = os.path.join(folder, "turned.mkv")
+    omva("remux", path, "--output", copy)
+    turned = [[stream.get("rotation") for stream in omva("probe", p)["streams"]][0] for p in (path, copy)]
+    check("facts: pictures stay turned", turned[0] == turned[1] != 0, str(turned))
+    sides = [media("ffprobe", "-select_streams", "v", "-show_entries", "stream_side_data=rotation", "-of", "csv=p=0", p) for p in (path, copy)]
+    check("facts: ffmpeg turns them the same way", sides[0] == sides[1] and sides[0].strip(), str(sides))
+
+    # A frame of MP3 states its length itself, and MKV relies on it.
+    path, broken = os.path.join(folder, "frames.mp4"), os.path.join(folder, "broken.mp4")
+    media("ffmpeg", "-f", "lavfi", "-i", "sine=duration=2", "-c:a", "libmp3lame", path)
+    places = media("ffprobe", "-show_entries", "packet=pos", "-of", "csv=p=0", path).split()
+    with open(path, "rb") as f:
+        data = bytearray(f.read())
+    at = int(places[20].strip(b","))
+    data[at:at + 4] = bytes(4)
+    with open(broken, "wb") as f:
+        f.write(data)
+    error = omva("remux", broken, "--output", broken + ".mkv").get("error", {})
+    check("facts: a damaged frame is the reason that is stated", error.get("code") == "invalid_bitstream"
+          and "frame 20 of the sound" in error["message"] and not os.path.exists(broken + ".mkv"), str(error))
+
+    # Players find a time through the index, which lies at one end or the other.
+    for option in ("--faststart", "--no-faststart"):
+        copy = os.path.join(folder, f"index{option}.mkv")
+        omva("remux", os.path.join(folder, "aac.mkv"), option, "--output", copy)
+        with open(copy, "rb") as f:
+            data = f.read()
+        index, cluster = data.find(b"\x1c\x53\xbb\x6b", 200), data.find(b"\x1f\x43\xb6\x75")
+        check(f"facts: {option} decides where the index lies", 0 < cluster and (index < cluster) == (option == "--faststart"), f"{index} {cluster}")
+        frames = media("ffmpeg", "-ss", "1", "-i", copy, "-map", "0:v", "-frames:v", "1", "-f", "framemd5", "-").splitlines()
+        check(f"facts: {option}: ffmpeg finds a time", frames[-1].split(b",")[-1] == decoded(copy)[0][30], str(frames[-1]))
+
+
+def test_written_by_components(folder):
+    """cut, join, extract and convert write what they write to MP4."""
+    path = os.path.join(folder, "aac.mkv.mp4")
+    keys = os.path.join(folder, "keys.mp4")
+    media("ffmpeg", "-i", path, "-c:v", "libx264", "-g", "10", "-bf", "0", "-c:a", "copy", keys)
+    for name, ends, command in (
+        ("cut", (".mp4", ".mkv"), ["cut", keys, "--start", "0.3337", "--end", "1.2"]),
+        ("join", (".mp4", ".mkv"), ["join", path, path]),
+        ("convert", (".mp4", ".mkv"), ["convert", path, "--gain", "-3"]),
+        ("extract", (".m4a", ".mka"), ["extract", path]),
+    ):
+        results = []
+        for end in ends:
+            output = os.path.join(folder, f"by-{name}{end}")
+            report = omva(*command, "--output", output)
+            wav = omva("decode", output, "--output", output + ".wav")
+            if "error" in report or "error" in wav:
+                results.append(str(report)[:400] + str(wav)[:200])
+                continue
+            with open(output + ".wav", "rb") as f:
+                results.append((packets(output), f.read()))
+        fine = all(isinstance(result, tuple) for result in results)
+        wrong = [str(result)[:500] for result in results if not isinstance(result, tuple)]
+        if fine and name != "extract":
+            wrong = apart({0: results[0][0][0]}, results[1][0])
+        if fine:
+            # A pause at a seam is stated in whole milliseconds, and one of two is none.
+            (_, expected), (_, heard) = results
+            most = 2 * 48 * 2 if name == "join" else 0
+            until = 44 + 2 * 48 * 1490 if name == "join" else len(expected)
+            if abs(len(expected) - len(heard)) > most or expected[44:until] != heard[44:until]:
+                wrong.append(f"{len(expected)} bytes of sound, and {len(heard)} that are not all the same")
+        check(f"by components: {name} writes the same as to MP4", not wrong, "; ".join(wrong))
+
+    for name, command, output, code in (
+        ("H.264 in WebM", ["remux", path], "no.webm", "unsupported_codec"),
+        ("pictures that would only be decoded", ["cut", path, "--start", "0.5", "--end", "1.2"], "no.mkv", "unsupported_edit_list"),
+        ("ASS", ["remux", os.path.join(folder, "ass.mkv")], "no.mkv", "unsupported_codec"),
+    ):
+        output = os.path.join(folder, output)
+        error = omva(*command, "--output", output).get("error", {})
+        check(f"by components: {name} is refused", error.get("code") == code and not os.path.exists(output), str(error))
+
+
+def test_written_sound(folder):
+    """Sound whose frames a movie describes in another way than this format."""
+    tone = ("-f", "lavfi", "-i", "aevalsrc='0.3*sin(2*PI*440*t)|0.2*sin(2*PI*997*t)':s=48000:d=1.01")
+    for name, end, codec in (
+        ("AC-3 with a shorter last frame", ".mp4", ("ac3",)),
+        ("E-AC-3 with a shorter last frame", ".mp4", ("eac3",)),
+        ("FLAC with a shorter last frame", ".mp4", ("flac", "-strict", "-2")),
+        ("ALAC with a shorter last frame", ".m4a", ("alac",)),
+        ("samples of 8 bits", ".mov", ("pcm_u8",)),
+    ):
+        path = os.path.join(folder, codec[0] + "-alone" + end)
+        media("ffmpeg", *tone, "-c:a", *codec, path)
+        report = omva("remux", path, "--output", path + ".mkv")
+        before, after = (media("ffmpeg", "-i", file, "-f", "s16le", "-") if "error" not in report else b"" for file in (path, path + ".mkv"))
+        # ffmpeg plays all of the last frame if the frame is no longer stated shorter.
+        check(f"sound: {name}", before and len(before) - 4 * 48 <= len(after) <= len(before) + 4 * 1536 and before[:190000] == after[:190000],
+              str(report)[:300] + f" {len(before)} {len(after)}")
+
+    path = os.path.join(folder, "vorbis-alone.mp4")
+    media("ffmpeg", *tone, "-c:a", "libvorbis", path)
+    parts = [os.path.join(folder, f"vorbis-{start}.mp4") for start in ("0.1", "0.4")]
+    for part in parts:
+        omva("cut", path, "--start", part[-7:-4], "--end", "0.9", "--output", part)
+    error = omva("join", *parts, "--output", os.path.join(folder, "vorbis-joined.mkv")).get("error", {})
+    check("sound: joined parts of frames without a length are refused", (error.get("code"), "do not tell" in error.get("message", "")) == ("unsupported_edit_list", True), str(error))
+
+    error = omva("remux", "--without", "0", os.path.join(folder, "aac.mkv.mp4"), "--output", os.path.join(folder, "no.webm")).get("error", {})
+    check("sound: a refusal names the track of the input", "track 1 " in error.get("message", ""), str(error))
+
+
 def test_texts(folder):
     source, text, chapters = (os.path.join(folder, name) for name in ("aac.mkv", "lines.srt", "chapters.txt"))
     for path, content in ((text, TEXT), (chapters, CHAPTERS)):
@@ -168,6 +343,17 @@ def test_unknown_codecs(folder):
     for component, name in (("extract", "ass.m4a"), ("decode", "ass.wav")):
         report = omva(component, path, "--output", os.path.join(folder, name))
         check(f"unknown: {component} takes the sound", "error" not in report, str(report)[:300])
+
+    # MKV can hold them. The padding at the end is stated, so that the sound ends where it did.
+    source, copy = os.path.join(folder, "dts.mkv"), os.path.join(folder, "dts-again.mkv")
+    media("ffmpeg", "-f", "lavfi", "-i", "sine=sample_rate=48000:duration=1.01", "-ac", "2", "-c:a", "dca", "-strict", "-2", source)
+    report = omva("remux", source, "--output", copy)
+    check("unknown: DTS is copied to MKV", report.get("verified") is True, str(report)[:300])
+    rows = [json.loads(media("ffprobe", "-show_entries", "packet=pts_time,duration_time,data_hash", "-show_data_hash", "md5", "-of", "json", p))["packets"]
+            for p in (source, copy)]
+    check("unknown: the packets and their lengths are the same", len(rows[0]) > 9 and rows[0] == rows[1], f"{rows[0][-1:]} {rows[1][-1:]}")
+    sounds = [media("ffmpeg", "-i", p, "-f", "s16le", "-") for p in (source, copy)]
+    check("unknown: the sound is the same", len(sounds[0]) > 9 and sounds[0] == sounds[1], str([len(sound) for sound in sounds]))
 
 
 def test_other_tracks(folder):
@@ -244,7 +430,7 @@ def test_cut_short(folder):
 
 def main():
     with tempfile.TemporaryDirectory() as folder:
-        for group in (test_copies, test_texts, test_unknown_codecs, test_other_tracks, test_components, test_cut_short):
+        for group in (test_copies, test_written, test_texts, test_unknown_codecs, test_written_facts, test_written_by_components, test_written_sound, test_other_tracks, test_components, test_cut_short):
             try:
                 group(folder)
             except Exception as e:

@@ -309,6 +309,7 @@ Main migration work for each specification:
 
 ## Change History
 
+- 0.11-draft correction (2027-01-01): `unsupported_codec`, `unsupported_combination` and `unsupported_edit_list` have the conditions under which a movie cannot be written to a Matroska or WebM file (Matroska specification 0.2 §8.3). No code, category or exit code changed
 - 0.11-draft correction (2027-01-01): Matroska and WebM files are no longer `unsupported_format` in the components that read MP4/MOV (movie model specification 0.8). `unsupported_combination`, `unsupported_codec` and `track_out_of_range` have the conditions that come with them and with `remux --without`. No code, category or exit code changed
 - 0.11-draft correction (2026-12-26): `unsupported_font` no longer applies to fonts with outlines in `CFF `, except for rare kinds of them (convert specification 0.5). No code, category or exit code changed
 - 0.11-draft (2026-12-26): Registered three codes for the component share, which divides a job among several agents (share specification 0.1): `invalid_job` (corrupt_file), `unknown_claim` and `job_not_finished` (invalid_argument). Added share to "Used by components" of the codes it uses. `unsupported_output` and `range_out_of_bounds` state the additional conditions of share

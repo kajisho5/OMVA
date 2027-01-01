@@ -341,8 +341,8 @@ fn tracks_of_unknown_codecs_are_described_but_not_copied() {
     let movie = read_all(file(&[], &tracks, &[cluster(0, &blocks)])).unwrap();
     let codecs: Vec<&str> = movie.tracks.iter().map(|track| &*track.codec).collect();
     assert_eq!(codecs, ["pcm_s16le", "ass", "a_example"]);
-    assert!(crate::mux::check_input(&movie, |_, index| index == 0).is_ok());
-    assert_eq!(crate::mux::check_input(&movie, |_, index| index != 1).unwrap_err().code, "unsupported_codec");
+    assert!(crate::mux::check_input(&movie, None, |_, index| index == 0).is_ok());
+    assert_eq!(crate::mux::check_input(&movie, None, |_, index| index != 1).unwrap_err().code, "unsupported_codec");
 }
 
 #[test]
@@ -385,7 +385,7 @@ fn a_track_without_frames_can_be_copied() {
         let movie = read_all(file(&[], &tracks, &[cluster(0, &[simple(1, 0, &[1])])])).unwrap();
         let track = &movie.tracks[1];
         assert_eq!((&*track.codec, track.samples.count()), (name, 0));
-        assert!(crate::mux::check_input(&movie, |_, _| true).is_ok(), "{codec}");
+        assert!(crate::mux::check_input(&movie, None, |_, _| true).is_ok(), "{codec}");
         if codec.starts_with('A') {
             assert_eq!((track.sample_rate, track.channels), (Some(48000), Some(2)), "{codec}");
         }
@@ -469,10 +469,48 @@ fn long_tables_of_sizes_are_read() {
 #[test]
 fn what_a_track_states_about_itself_is_reported() {
     let more = [uint(0x55AB, 1), uint(0x55AF, 1), uint(0x55AE, 0), uint(0x73C5, 77), uint(0x9C, 0), uint(0x4ABC, 1)].concat();
-    let video = [uint(0x9A, 1), uint(0x9D, 6)].concat();
-    let movie = read_all(file(&[], &[picture(1, &video, &more)], &[cluster(0, &[simple(1, 0, &[1])])])).unwrap();
+    // Which field comes first is not stated.
+    let movie = read_all(file(&[], &[picture(1, &uint(0x9A, 1), &more)], &[cluster(0, &[simple(1, 0, &[1])])])).unwrap();
     let names = ["4ABC", "FlagCommentary", "FlagHearingImpaired", "Video/FlagInterlaced"];
     assert_eq!(movie.foreign.unwrap().left_out, names.map(|name| format!("Tracks/TrackEntry[0]/{name}")));
+}
+
+#[test]
+fn the_order_of_the_fields_is_kept() {
+    for (video, expected) in [
+        ([uint(0x9A, 1), uint(0x9D, 6)].concat(), Some([2, 6])),
+        ([uint(0x9A, 1), uint(0x9D, 9)].concat(), Some([2, 9])),
+        (uint(0x9A, 2), Some([1, 0])),
+        (Vec::new(), None),
+    ] {
+        let movie = read_all(file(&[], &[picture(1, &video, &[])], &[cluster(0, &[simple(1, 0, &[1])])])).unwrap();
+        let entry = &movie.moov[movie.tracks[0].entries[0].1.clone()];
+        let found = entry.windows(4).position(|typ| typ == b"fiel").map(|at| [entry[at + 4], entry[at + 5]]);
+        assert_eq!(found, expected);
+        assert!(movie.foreign.unwrap().left_out.is_empty());
+    }
+}
+
+/// RFC 9559: that much of the samples is dropped when they are decoded, and it is
+/// subtracted from the times.
+#[test]
+fn the_start_that_is_hidden_is_hidden_wherever_the_sound_begins() {
+    for (time, expected) in [(0, vec![(180, 20)]), (20, vec![(20, -1), (180, 20)]), (70, vec![(70, -1), (180, 20)])] {
+        let track = sound(1, &uint(0x56AA, 20_000_000));
+        let blocks = [0, 100].map(|later| simple(1, time + later, &[1; 200]));
+        let movie = read_all(file(&[], &[track], &[cluster(0, &blocks)])).unwrap();
+        assert_eq!(edits(&movie, 0), expected, "{time}");
+    }
+}
+
+#[test]
+fn the_last_frame_of_sound_is_as_long_as_the_others() {
+    // Writers state how much of it is heard, and how much is not.
+    let last = element(0xA0, &[element(0xA1, &block(1, 200, 0, &[1])), uint(0x9B, 30), element(0x75A2, &70_000_000u64.to_be_bytes())].concat());
+    let track = entry(1, 2, "A_DTS", &element(0xE1, &[real(0xB5, 1000.0), uint(0x9F, 1)].concat()));
+    let movie = read_all(file(&[], &[track], &[cluster(0, &[simple(1, 0, &[1]), simple(1, 100, &[1]), last])])).unwrap();
+    assert_eq!(movie.tracks[0].samples.length(), 300);
+    assert_eq!(edits(&movie, 0), [(230, 0)]);
 }
 
 #[test]
@@ -497,7 +535,7 @@ fn files_that_play_otherwise_than_they_seem_to_are_refused() {
     assert_eq!(code([twice.clone(), twice].concat()), "unsupported_combination");
     let encrypted = element(0x6D80, &element(0x6240, &uint(0x5033, 1)));
     let movie = read_all(file(&[], &[sound(1, &encrypted)], &one())).unwrap();
-    assert_eq!(crate::mux::check_input(&movie, |_, _| true).unwrap_err().code, "unsupported_combination");
+    assert_eq!(crate::mux::check_input(&movie, None, |_, _| true).unwrap_err().code, "unsupported_combination");
 }
 
 #[test]

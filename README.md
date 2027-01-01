@@ -22,7 +22,7 @@ OMVA is ahead and where it is behind.
 | Component | What it does |
 |---|---|
 | `probe` | Read: inspect MP4/MOV/MKV/WebM/MP3/WAV, report measured values as JSON / XML / CSV |
-| `remux` | Stream-copy remux of MP4/MOV/MKV/WebM to MP4 (faststart by default), with built-in verification |
+| `remux` | Stream-copy remux of MP4/MOV/MKV/WebM to MP4, MKV or WebM (faststart by default), with built-in verification |
 | `cut` | Stream-copy cutting that starts with the picture on the screen at the requested time; reports the actual start, and how much is still in the file but not played |
 | `extract` | Extract one audio track to M4A; the chosen track is stated in the report |
 | `join` | Stream-copy concatenation; refuses inputs whose stream parameters do not match |
@@ -94,7 +94,7 @@ of the same documents are kept under [docs/ja/](docs/ja/).
 - [Silence component specification](docs/silence-spec.md)
 - [Black frame detection component specification](docs/black-spec.md)
 - [Stage 3 seeded-defect probe: method and recorded detection rates](docs/stage3-detection-probe.md)
-- [Specification for reading Matroska and WebM](docs/matroska-spec.md): every component that reads MP4/MOV reads these too
+- [Specification for Matroska and WebM](docs/matroska-spec.md): every component that reads or writes MP4 reads or writes these too
 - [Probe component specification](docs/probe-spec.md)
 - [Video decode backend contract specification](docs/video-decode-backend-spec.md)
 - [Encode backend contract specification](docs/encode-spec.md)

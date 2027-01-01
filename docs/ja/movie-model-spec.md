@@ -103,7 +103,7 @@ Matroska と WebM のファイルは、それと同じ内容のムービーと�
 
 - レポートには、ファイルそのものの形式とサイズを載せる。`unrecognized_bytes` は、完了していない録画の残りのバイト数である
 - その形式が示していて、ムービーで表せないものは、`not_carried_over` に載せる
-- MP4 にサンプルエントリの無いコーデックのトラックは、独自の種別 `mkv ` のエントリを持つ。情報を示すことはできるが、書き出しはしない。コピーする必要がある場合、remux、cut、join、convert は unsupported_format / unsupported_codec を返す
+- MP4 にサンプルエントリの無いコーデックのトラックは、独自の種別 `mkv ` のエントリを持つ。情報を示すことはできるが、MP4 には書き出さない。MP4 へコピーする必要がある場合、remux、cut、join、convert は unsupported_format / unsupported_codec を返す。Matroska のファイルには書ける（matroska-spec.md §8）
 
 ## 4. タイムライン
 

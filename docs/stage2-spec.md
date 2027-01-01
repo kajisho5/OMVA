@@ -1,6 +1,6 @@
-# Phase 2, First Component "remux" Specification Draft (v0.5)
+# Phase 2, First Component "remux" Specification Draft (v0.7)
 
-Created 2026-12-05, revised 2026-12-07 (v0.2), 2026-12-23 (v0.3), 2026-12-24 (v0.4) and 2026-12-25 (v0.5). The subject is **remux (stream-copy remultiplexing)**, selected as the top candidate for Phase 2 in the inventory ("Video Editing Engine: Inventory and Prioritization of Operations"). This document is a design-level specification and does not include implementation.
+Created 2026-12-05, revised 2026-12-07 (v0.2), 2026-12-23 (v0.3), 2026-12-24 (v0.4), 2026-12-25 (v0.5) and 2027-01-01 (v0.7). The subject is **remux (stream-copy remultiplexing)**, selected as the top candidate for Phase 2 in the inventory ("Video Editing Engine: Inventory and Prioritization of Operations"). This document is a design-level specification and does not include implementation.
 ## 1. Purpose and Positioning of the Component
 
 - Role: Copies all streams of the input media sample by sample, without decoding or encoding, and re-wraps them correctly into an MP4 container for output
@@ -36,7 +36,7 @@ remux [--format json|xml|csv] [--faststart | --no-faststart] [--overwrite] [--wi
 | Argument | Required | Description |
 |---|---|---|
 | `<input>` | ○ | Input file path (MP4, MOV, MKV or WebM) |
-| `--output <path>` | ○ | Output file path (.mp4). A path identical to the input is always rejected |
+| `--output <path>` | ○ | Output file path. A name that ends with .mkv, .mka, .mks, .mk3d or .webm leads to a Matroska or WebM file (matroska-spec.md §8), any other to an MP4 file. A path identical to the input is always rejected |
 | `--format json\|xml\|csv` | | Format of the execution report. Defaults to json (same as probe) |
 | `--faststart` | | Places moov at the beginning. The default is faststart, so moov is placed at the beginning even if this is not specified (confirmed in Branch 3 of §9) |
 | `--no-faststart` | | Places moov at the end |
@@ -210,6 +210,7 @@ Measured with ffmpeg 9.1 (`-map 0 -c copy -movflags +faststart`) on 2026-12-23. 
 
 ## Change History
 
+- v0.7 (2027-01-01): the name of the output decides whether an MP4, a Matroska or a WebM file is written
 - v0.6 (2027-01-01): Matroska and WebM files are read (movie-model-spec.md v0.8). `--without` leaves out tracks on request
 - v0.5 (2026-12-25): follows movie-model-spec.md v0.7. Subtitles, chapters, timecodes and timed metadata are copied. The list of combinations of §4.1 is gone. It was made for a remux that turns one container into another. This one keeps the container family, so that what is right in the input is right in the output, and the list only refused valid files: uncompressed sound and ProRes in QuickTime files, Opus, FLAC and ALAC in MP4
 - v0.4 (2026-12-24): follows movie-model-spec.md v0.4. An edit list that repeats the media millions of times is refused (§4.4 there). If a fragmented input states where AAC begins, so does the output, in the way that Apple's software requires (§5.3 there). The report states the length of the recording for a file with `iTunSMPB`. For inputs that are not fragmented, the output stays the same byte by byte, with one exception: if the item stands beside an edit of length 0, the lengths in `mvhd` and `tkhd` become that of the recording

@@ -74,7 +74,8 @@ fn failed_checks(plan: &Plan, content: &[u8], size: usize) -> Vec<String> {
 fn failed_checks_without(plan: &Plan, content: &[u8], size: usize, dropped: &[&str]) -> Vec<String> {
     let file = TestFile::new(content);
     let dropped: Vec<String> = dropped.iter().map(|path| path.to_string()).collect();
-    match verify::verify(plan, file.path(), size as u64, &digests(plan), &dropped) {
+    let output = verify::readable(Movie::open(file.path()));
+    match output.and_then(|output| verify::verify(plan, &output, size as u64, &digests(plan), &dropped)) {
         Ok(_) => Vec::new(),
         Err(e) => {
             assert_eq!((e.category.as_str(), e.code.as_str()), ("verification_failed", "mismatch"), "{}", e.message);
@@ -685,7 +686,7 @@ fn long_recordings_get_wide_fields() {
 
 #[test]
 fn files_without_samples_and_encrypted_files_are_refused() {
-    let check = |content: &[u8]| check_input(&open(&[content])[0], |_, _| true).err().map(|e| e.code).unwrap_or_default();
+    let check = |content: &[u8]| check_input(&open(&[content])[0], None, |_, _| true).err().map(|e| e.code).unwrap_or_default();
     assert_eq!(check(&initialization(&[video(0)], &[[1, 0, 0, 0]])), "no_samples");
     let mut encrypted = progressive(&[video(4)]);
     let at = inside(&encrypted, b"avc1").pop().unwrap() - 4;

@@ -576,7 +576,9 @@ pub fn avc_entry(
             let message = "the meaning or the shape of the samples changes within the track";
             return Err(unsupported("unsupported_format", message));
         }
-        for (typ, _) in boxes.iter().filter(|b| !is_kept(&b.0) && &b.0 != b"avcC") {
+        // That pictures are not interlaced says nothing new.
+        let is_progressive = |b: &([u8; 4], &[u8])| &b.0 == b"fiel" && b.1.ends_with(&[1, 0]);
+        for (typ, _) in boxes.iter().filter(|b| !is_kept(&b.0) && &b.0 != b"avcC" && !is_progressive(b)) {
             let path = format!("moov/trak[{track}]/mdia/minf/stbl/stsd/avc1/{}", String::from_utf8_lossy(typ));
             if !left_out.contains(&path) {
                 left_out.push(path);

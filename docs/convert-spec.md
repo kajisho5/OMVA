@@ -1,4 +1,4 @@
-# OMVA convert Component Specification v0.7 Draft
+# OMVA convert Component Specification v0.8 Draft
 
 Created 2026-12-25. The first component of Stage 4. It changes what the other components only copy: this version sets the volume of the sound, gives the pictures another size, part, direction, rate or quality, and adds subtitles, as a track or drawn into the pictures. Reading and writing are stated in movie-model-spec.md, decoding in audio-decode-spec.md and video-decode-backend-spec.md, encoding in encode-spec.md, measuring in loudness-spec.md. Error codes are those of the OMVA Error Taxonomy Registry 0.10.
 
@@ -357,6 +357,7 @@ Compared with ffmpeg 9.1, which does the same with `-af loudnorm` or `-af volume
 
 ## Change History
 
+- v0.8 (2027-01-01): the name of the output can lead to a Matroska or WebM file (matroska-spec.md §8)
 - v0.7 (2027-01-01): Parts, frames, directions and rates (§5.7, §5.8)
 - v0.6 (2027-01-01): The encoder uses B pictures. So there are composition offsets, and an edit list wherever pictures are encoded (§5.4)
 - v0.5 (2026-12-26): Fonts with outlines in `CFF ` (§6.5)

@@ -342,7 +342,7 @@ fn read_encodings(d: &[u8], entry: &mut Entry) -> R<()> {
 fn read_picture(d: &[u8], entry: &mut Entry) -> R<()> {
     let size = |d: &[u8]| Ok(u16::try_from(unsigned(d)?).unwrap_or(0));
     let side = |d: &[u8]| Ok(unsigned(d)?.min(1 << 20) as u32);
-    let (mut shown, mut unit, mut stereo) = ((None, None), 0, 0);
+    let (mut shown, mut unit, mut stereo, mut fields) = ((None, None), 0, 0, (0, 2));
     let mut projection = None;
     for (id, d) in children(d)? {
         let picture = &mut entry.picture;
@@ -360,14 +360,21 @@ fn read_picture(d: &[u8], entry: &mut Entry) -> R<()> {
             0x53C0 if unsigned(d)? == 1 => entry.left_out.push("Video/AlphaMode".to_string()),
             0x55B0 => read_color(d, picture)?,
             0x7670 => projection = Some(d),
-            0x9A if unsigned(d)? == 1 => entry.left_out.push("Video/FlagInterlaced".to_string()),
-            // The order of the fields goes with that flag. The others are older ways to
-            // state what is stated above.
-            0x53C0 | 0x9A | 0x9D | 0x54B3 | 0x53B9 | 0x2F_B523 | 0x23_83E3 | 0xBF | 0xEC => {}
+            0x9A => fields.0 = unsigned(d)?,
+            0x9D => fields.1 = unsigned(d)?,
+            // Older ways to state what is stated above.
+            0x53C0 | 0x54B3 | 0x53B9 | 0x2F_B523 | 0x23_83E3 | 0xBF | 0xEC => {}
             other => entry.left_out.push(format!("Video/{other:X}")),
         }
     }
     let picture = &mut entry.picture;
+    match fields {
+        (1, order @ (1 | 6 | 9 | 14)) => picture.boxes.extend(boxed(b"fiel", &[2, order as u8])),
+        // Which field comes first is not known.
+        (1, _) => entry.left_out.push("Video/FlagInterlaced".to_string()),
+        (2, _) => picture.boxes.extend(boxed(b"fiel", &[1, 0])),
+        _ => {}
+    }
     let [left, top, right, bottom] = picture.cropped.map(u64::from);
     let (width, height) = (picture.width as u64, picture.height as u64);
     if width == 0 || height == 0 || left + right >= width || top + bottom >= height {
@@ -539,7 +546,11 @@ fn describe(entry: &Entry, first: &[u8]) -> R<Described> {
         let typ = if entry.is_encrypted { b"enc " } else { b"mkv " };
         // There are samples with other depths, which only this number tells.
         let depth = if entry.codec.starts_with("A_PCM/") { format!("/{}", entry.depth) } else { String::new() };
-        let codec = boxed(b"mkvc", format!("{}{depth}", entry.codec).as_bytes());
+        let mut codec = boxed(b"mkvc", format!("{}{depth}", entry.codec).as_bytes());
+        // Without it, the samples cannot be copied.
+        if !entry.is_encrypted && !entry.is_compressed {
+            codec.extend(boxed(b"mkvp", &entry.private));
+        }
         let entry = match entry.kind {
             1 => new_entries::pictures(typ, &codec, &entry.picture)?,
             2 => new_entries::sound(typ, &codec, rate, channels, entry.depth.min(u16::MAX as u64) as u16)?,
@@ -625,6 +636,9 @@ fn describe(entry: &Entry, first: &[u8]) -> R<Described> {
         "A_PCM/INT/LIT" | "A_PCM/INT/BIG" | "A_PCM/FLOAT/IEEE" => {
             let is_float = entry.codec == "A_PCM/FLOAT/IEEE";
             // In MP4, samples of 8 bits have a sign. Here they have none.
+            if entry.depth == 8 && !is_float && channels > 0 {
+                return other().map(|described| Described { length: Length::Bytes(channels as u32), ..described });
+            }
             let fits = if is_float { matches!(entry.depth, 32 | 64) } else { matches!(entry.depth, 16 | 24 | 32) };
             if !fits || channels == 0 {
                 return other();
@@ -768,6 +782,36 @@ fn flac_samples(d: &[u8]) -> Option<u32> {
     })
 }
 
+/// How many samples the frame of sound that begins with `d` has, and how many samples a
+/// second has. `None` if the frames of this codec do not tell. `rate` is what the track
+/// states.
+pub(crate) fn frame_length(codec: &str, private: &[u8], rate: u32, d: &[u8], size: u32) -> Option<(u32, u32)> {
+    let (length, rate) = match codec {
+        "A_AAC" => aac_frames(private).map(|(rate, length)| (Length::Fixed(length), rate))?,
+        "A_MPEG/L1" | "A_MPEG/L2" | "A_MPEG/L3" => (Length::Mpeg, mpeg_audio::Header::read(d)?.sample_rate),
+        "A_OPUS" => (Length::Opus, 48_000),
+        "A_FLAC" => (Length::Flac, rate),
+        "A_AC3" => (Length::Fixed(1536), rate),
+        "A_EAC3" => (Length::Eac3, rate),
+        "A_ALAC" => (Length::Alac(u32::from_be_bytes(*private.first_chunk()?)), rate),
+        _ => return None,
+    };
+    length.of(d, size).filter(|&length| length > 0).map(|length| (length, rate))
+}
+
+/// Whether the frame of sound that begins with `d` has to tell how long it is, and does
+/// not. The reader refuses such a file.
+pub(crate) fn lacks_length(codec: &str, d: &[u8], size: u32) -> bool {
+    let length = match codec {
+        "A_MPEG/L1" | "A_MPEG/L2" | "A_MPEG/L3" => Length::Mpeg,
+        "A_OPUS" => Length::Opus,
+        "A_FLAC" => Length::Flac,
+        "A_EAC3" => Length::Eac3,
+        _ => return false,
+    };
+    length.of(d, size).is_none()
+}
+
 impl Length {
     /// Of the frame that begins with `d` and has `size` bytes.
     fn of(self, d: &[u8], size: u32) -> Option<u32> {
@@ -807,7 +851,7 @@ struct Frame {
     samples: u32,
     /// For how long it is shown, if its block states that.
     duration: Option<i64>,
-    /// How much of its end is not played.
+    /// How much of its end is not played, or as a negative number, of its start.
     discarded: i64,
     is_sync: bool,
 }
@@ -939,7 +983,7 @@ impl Reader<'_> {
                 is_timed: number == 0,
                 samples,
                 duration: if count == 1 { duration } else { duration.and(step) },
-                discarded: if is_last { around.discarded } else { 0 },
+                discarded: if is_last { around.discarded.max(0) } else { 0 } + if number == 0 { around.discarded.min(0) } else { 0 },
                 is_sync,
             });
             offset += size;
@@ -959,7 +1003,7 @@ impl Reader<'_> {
                 0xA1 => block = Some(element.body..end),
                 0x9B => around.duration = Some(unsigned(&content()?)?),
                 0xFB => around.is_sync = false,
-                0x75A2 => around.discarded = signed(&content()?)?.max(0),
+                0x75A2 => around.discarded = signed(&content()?)?,
                 0x75A1 => self.leave_out("Cluster/BlockGroup/BlockAdditions"),
                 0xA4 => return Err(not_supported("the configuration of a decoder changes within a track")),
                 // The priority of a block, when it refers to others, and what else old files
@@ -1144,8 +1188,15 @@ fn shown(frames: &[Frame], entry: &Entry, tick: u64, end: Option<i64>) -> R<Time
     // How long the last one is shown.
     let before = order.len().checked_sub(2).map(|number| times[last] - begins(number));
     let stated = frames[last].duration.or(entry.period.map(|period| period as i64)).map(|length| units(length, timescale));
+    // Writers state for how long the last frame of sound is heard, next to what of it is
+    // not. Both together are about as long as the frames in front of it then.
+    let discarded = units(frames[last].discarded.max(0), timescale);
+    let both = stated.map(|length| length + discarded).filter(|both| {
+        let near = 2 * units(tick as i64, timescale) + 1;
+        discarded > 0 && before.is_some_and(|before| (both - before).abs() <= near)
+    });
     let until_end = || end.map(|end| units(end, timescale) - times[last]);
-    let length = [stated, before, until_end()].into_iter().flatten().find(|&length| length > 0).unwrap_or(1);
+    let length = [both, stated, before, until_end()].into_iter().flatten().find(|&length| length > 0).unwrap_or(1);
 
     // A frame is decoded when as many frames have been shown as were decoded.
     let delay = (0..frames.len()).map(|number| begins(number) - times[number]).max().unwrap_or(0);
@@ -1167,7 +1218,7 @@ fn shown(frames: &[Frame], entry: &Entry, tick: u64, end: Option<i64>) -> R<Time
     }
     let (first, total) = (begins(0), samples.length());
     let hidden = (-first).clamp(0, total);
-    let discarded = units(frames[last].discarded, timescale).min(length);
+    let discarded = discarded.min(length);
     let played = Played { start: first.max(0), media: delay + hidden, length: (total - hidden - discarded).max(1) };
     Ok(Timed { timescale, samples, played: vec![played] })
 }
@@ -1176,30 +1227,46 @@ fn shown(frames: &[Frame], entry: &Entry, tick: u64, end: Option<i64>) -> R<Time
 /// otherwise.
 ///
 /// `is_pcm`: then a movie has a sample for each point in time.
-fn heard(frames: &[Frame], rate: u32, tick: u64, is_pcm: bool) -> R<Timed> {
+fn heard(frames: &[Frame], rate: u32, tick: u64, delay: u64, is_pcm: bool) -> R<Timed> {
     let mut samples = Samples::default();
-    // Where in the media a part begins, and when it is heard.
-    let mut parts: Vec<(i64, i64)> = Vec::new();
-    let most = 2 * units(tick as i64, rate) + 1;
+    let mut played: Vec<Played> = Vec::new();
+    // When the start of the media would be heard, as the last frame has it. And whether
+    // something between that frame and the next one is not played.
+    let (mut origin, mut is_cut): (Option<i64>, bool) = (None, false);
+    let near = 2 * units(tick as i64, rate) + 1;
+    let delay = units(i64::try_from(delay).unwrap_or(i64::MAX), rate);
     for frame in frames {
-        let (at, time) = (samples.length(), units(frame.time, rate));
-        // Times are rounded to ticks, and clocks drift. Half a frame is not heard.
-        let expected = parts.last().map(|(media, start)| start + at - media);
-        if expected.is_none_or(|expected| frame.is_timed && (time - expected).abs() > most.max(frame.samples as i64 / 2)) {
-            parts.push((at, time));
-        }
+        let (at, length) = (samples.length(), frame.samples as i64);
         let (count, duration) = if is_pcm { (frame.samples, 1) } else { (1, frame.samples) };
         let (offset, size) = (frame.offset, frame.size / count.max(1));
         samples.push(count, &Sample { offset, size, time: at, duration, shift: 0, sync: true, depends: 0, entry: 0 });
-    }
-    let total = samples.length();
-    let discarded = frames.last().map_or(0, |frame| units(frame.discarded, rate).min(frame.samples as i64));
-    let ends = parts.iter().skip(1).map(|part| part.0).chain([total - discarded]);
-    let mut played: Vec<Played> = Vec::new();
-    for (&(media, start), end) in parts.iter().zip(ends) {
-        let hidden = (-start).max(0);
-        let start = start + hidden;
+        let discarded = units(frame.discarded.saturating_abs(), rate).min(length);
+        let (front, back) = if frame.discarded < 0 { (discarded, 0) } else { (0, discarded) };
+        if front + back == length {
+            is_cut = true;
+            continue;
+        }
+        // Times are rounded to ticks, and clocks drift. Half a frame is not heard.
+        let most = if is_cut || front > 0 { near } else { near.max(length / 2) };
+        let time = units(frame.time, rate);
+        if origin.is_none_or(|origin| frame.is_timed && (time - origin - at).abs() > most) {
+            // What begins where the part in front of it ends, as far as ticks can tell,
+            // follows it without a gap.
+            let end = played.last().map(|before| before.start + before.length);
+            let begins = end.filter(|end| (time + front - end).abs() <= near).unwrap_or(time + front);
+            origin = Some(begins - front - at);
+        }
+        // Even if that is less than a sample.
+        is_cut = frame.discarded > 0;
+        let begins = origin.unwrap_or(0) + at;
+        // So many samples at the start of the track are never played, whatever their time is.
+        let (mut front, back) = (front.max(-begins).max(delay - at), back);
+        if front + back >= length {
+            continue;
+        }
         // A part that begins before the end of the one in front of it cuts that off.
+        front = front.max(0);
+        let start = begins + front;
         while let Some(before) = played.last_mut().filter(|before| before.start + before.length > start) {
             before.length = start - before.start;
             if before.length > 0 {
@@ -1207,8 +1274,10 @@ fn heard(frames: &[Frame], rate: u32, tick: u64, is_pcm: bool) -> R<Timed> {
             }
             played.pop();
         }
-        if end - media > hidden {
-            played.push(Played { start, media: media + hidden, length: end - media - hidden });
+        let (media, length) = (at + front, length - front - back);
+        match played.last_mut() {
+            Some(before) if before.start + before.length == start && before.media + before.length == media => before.length += length,
+            _ => played.push(Played { start, media, length }),
         }
     }
     Ok(Timed { timescale: rate, samples, played })
@@ -1283,7 +1352,7 @@ const LANGUAGES: &str = "aaaar ababk aeave afafr akaka amamh anarg arara asasm a
     tstso tttat twtwi tytah uguig ukukr ururd uzuzb veven vivie vovol wawln wowol xhxho yiyid yoyor zazha zhzho zuzul";
 
 /// The codes of ISO 639-2/B that differ, which Matroska uses, each with that of 639-2/T.
-const OTHER_CODES: &str = "albsqi armhye baqeus burmya chizho czeces dutnld frefra geokat gerdeu greell iceisl macmkd maomri maymsa \
+pub(crate) const OTHER_CODES: &str = "albsqi armhye baqeus burmya chizho czeces dutnld frefra geokat gerdeu greell iceisl macmkd maomri maymsa \
     perfas rumron sloslk tibbod welcym";
 
 /// The matrix that turns a picture of this size counterclockwise by `angle` degrees,
@@ -1483,8 +1552,14 @@ fn movie(input: &Input, info: Segment, reader: Reader, mut facts: Facts, unrecog
             }
             let timed = match described.length {
                 _ if frames.is_empty() => Timed { timescale: timescale_of(tick), samples: Samples::default(), played: Vec::new() },
-                Length::Unknown => shown(&frames, entry, tick, stated_end)?,
-                length => heard(&frames, described.rate, tick, matches!(length, Length::Bytes(_)))?,
+                Length::Unknown => {
+                    let inner = frames.split_last().map_or(&[][..], |(_, inner)| inner);
+                    if entry.kind == 2 && inner.iter().any(|frame| frame.discarded != 0) {
+                        leave_out(format!("Tracks/TrackEntry[{index}]: DiscardPadding in front of the last frame"));
+                    }
+                    shown(&frames, entry, tick, stated_end)?
+                }
+                length => heard(&frames, described.rate, tick, entry.delay, matches!(length, Length::Bytes(_)))?,
             };
             // So many samples does a decoder need before it is right. Every frame of AAC
             // needs the one in front of it. Movies have to say so: without that, Apple's
@@ -1492,7 +1567,7 @@ fn movie(input: &Input, info: Segment, reader: Reader, mut facts: Facts, unrecog
             let is_aac = entry.codec.starts_with("A_AAC");
             if (entry.preroll > 0 || is_aac) && entry.kind == 2 && timed.samples.count() > 0 {
                 let average = (timed.samples.length() / timed.samples.count() as i64).max(1);
-                let count = units(entry.preroll.min(10 * SECOND as u64) as i64, timed.timescale).div_euclid(average) + 1;
+                let count = (units(entry.preroll.min(10 * SECOND as u64) as i64, timed.timescale) + average - 1).div_euclid(average);
                 groups = foreign::roll(timed.samples.count() as u32, count.clamp(1, 1000) as u16)?;
             }
             (timed, described.entry.clone())
