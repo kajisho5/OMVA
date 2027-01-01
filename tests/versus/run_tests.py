@@ -75,14 +75,14 @@ LARGER = {
 # How many times as large as those of ffmpeg OMVA's movies may be at the same quality, by
 # PSNR, SSIM and VMAF. Each run gives the same values. If the encoder gets better, they
 # have to be lowered here, so that nothing of it can be lost again unnoticed.
-LARGER_FILES = "OMVA's encoder has no transform of 8x8, no search for the cheapest levels, and no plan for how to divide the bits within a picture"
+LARGER_FILES = "OMVA's encoder has no plan for how to divide the bits within a picture"
 SIZES = {
-    "a camera that turns": (0.87, 1.00, 0.81),
-    "things that pass each other": (1.07, 1.23, 1.21),
-    "a grainy film": (0.82, 0.87, 1.18),
-    "somebody in front of a camera that stands still": (0.93, 1.02, 0.87),
-    "slides with text": (1.24, 1.24, 1.33),
-    "a zoom into fine detail": (1.01, 1.10, 1.26),
+    "a camera that turns": (0.73, 0.79, 0.61),
+    "things that pass each other": (0.96, 1.06, 0.99),
+    "a grainy film": (0.77, 0.74, 0.98),
+    "somebody in front of a camera that stands still": (0.83, 0.90, 0.74),
+    "slides with text": (1.18, 1.20, 1.20),
+    "a zoom into fine detail": (0.95, 1.08, 1.09),
 }
 SIZE_MARGIN = 0.02
 

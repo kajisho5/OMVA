@@ -148,6 +148,25 @@ fn a_new_size_keeps_the_pictures_their_times_and_everything_else() {
 }
 
 /// Pauses, hidden and repeated pictures, and edits that end within a picture.
+/// The configuration record of High profile has four more bytes behind the parameter sets
+/// (ISO/IEC 14496-15, §5.3.3.1.2): 4:2:0, 8 bits for luma and for chroma, and no extensions.
+#[test]
+fn the_configuration_record_is_complete() {
+    let input = TestFile::new(&progressive(&[grey_track(SIZE, 8, Stream::default())]));
+    let (_, output) = succeed(&input, &["--qp", "20"]);
+    let content = output.read();
+    let at = content.windows(4).position(|bytes| bytes == b"avcC").unwrap();
+    let size = u32::from_be_bytes(content[at - 4..at].try_into().unwrap()) as usize;
+    let record = &content[at + 4..at - 4 + size];
+    assert_eq!(record[..2], [1, 100]);
+    let set = |at: usize| at + 2 + u16::from_be_bytes([record[at], record[at + 1]]) as usize;
+    // One sequence and one picture parameter set.
+    assert_eq!(record[5], 0xE1);
+    let pictures = set(6);
+    assert_eq!(record[pictures], 1);
+    assert_eq!(record[set(pictures + 1)..], [0xFD, 0xF8, 0xF8, 0]);
+}
+
 #[test]
 fn the_times_of_every_edit_list_stay() {
     let mut random = Random(5);

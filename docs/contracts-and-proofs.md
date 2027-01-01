@@ -3,7 +3,7 @@
 | Item | Content |
 |---|---|
 | Document name | OMVA Contracts and Proofs |
-| Version | 0.17-draft (2027-01-01) |
+| Version | 0.18-draft (2027-01-01) |
 | Status | Draft |
 | Scope | What functions of OMVA guarantee to each other, what of it is proven, and what is not |
 
@@ -59,7 +59,7 @@ A proof of the executable itself is not possible in Rust. Two other checks take 
 | `weight_one`, `weight_two`, `weight_two16` in `src/h264_mc.rs` | A sample with weights is the one that the standard defines (8.4.2.3). `narrow` lets no weights through to `weight_two16` that need more than 16 bits | All samples, weights and offsets of the standard, except for `weight_one` with a weight of 128, which the decoder never asks for |
 | `decision`, `bypass`, `terminate` in `src/h264_cabac.rs` | The symbol, the context variable and the registers become those of the standard (9.3.3.2). codIOffset stays less than codIRange, and a decision takes at most 6 bits | All registers that keep to this, with 16 to 47 bits read ahead, and all context variables |
 | `bin`, `bypass`, `terminate` of the `Writer` in `src/h264_cabac_write.rs` | The register of the arithmetic encoder never overflows, a carry into the bytes is at most 1, and codIRange stays between 256 and 510 | All registers that keep to this, and all context variables. That the reader gets every symbol back is tested, not proven |
-| `forward_pass`, `hadamard_pass`, `magnitudes` in `src/h264_encode.rs` | 16 bits are enough for both passes of the transforms that the encoder uses, and the larger one of two magnitudes replaces the last step of the Hadamard transform | All differences of two samples in the first pass, and all numbers that can come out of it in the second |
+| `forward_pass`, `hadamard_pass`, `magnitudes` in `src/h264_encode.rs`, `forward_pass` and `hadamard_pass` of 8 numbers in `src/h264_encode_large.rs` | 16 bits are enough for both passes of the transforms that the encoder uses, and the larger one of two magnitudes replaces the last step of the Hadamard transform | All differences of two samples in the first pass, and all numbers that can come out of it in the second |
 | `Block::put` in `src/h264_transform.rs` | A coefficient is the one of the standard (8.5.12.1, 8.5.13.1), and its magnitude is added to the sum that says whether the block has to be checked | All levels, factors of 16 bits and quantisation parameters. Coefficients of more than 32 bits are cut off, but the sum is not |
 | `pass4`, `pass8` in `src/h264_transform.rs` | Nothing overflows in a pass of the transforms, because three more bits are enough for its results. `pass4` gives what the standard defines (8.5.12.2) | All numbers of up to 18 bits and a sign. The decoder lets only 16 bits in |
 
@@ -83,6 +83,7 @@ Everything else is only tested. Much depends on these parts:
 | Movie model, the rest of the decoders, chunks of WAV | Too large for one proof, and not yet divided into functions that can be proven one by one. Tests use known signals, files of other programs and damaged files |
 | Sound that several threads decode (`in_order` in `src/parallel.rs`, `decode_with` in `src/sound.rs`) | Kani does not support threads. The results are handed on by one thread, in the order of the work. Tests compare one thread with several, for different divisions of files with pauses, missing data and damage |
 | Pictures of H.264 that several threads decode (`side_by_side` in `src/h264.rs`, `RefPic` and `Publisher` in `src/h264_dpb.rs`, `request` in `src/measure/black.rs`) | The same. A picture waits only for pictures in front of it, threads take the pictures in decoding order, and a picture that fails says so to those that wait. Tests compare one thread with several, also for damaged streams and for pictures that refer to rows far below their own |
+| The levels that the H.264 encoder chooses (`choose` in `src/h264_cabac_choose.rs`) | A search over whole blocks. A test compares it with every combination of levels for short blocks. A wrong choice costs bits and is not an error: what is written is rebuilt with the decoder's functions |
 | Pictures of H.264 that several threads encode (`side_by_side` in `src/h264_encode.rs`) | The same, with the reference pictures of the decoder. A test compares one thread with several, byte by byte, also if a picture fails |
 | Which reference pictures a decoder has for a picture of the H.264 encoder (`src/h264_encode_order.rs`) | Lists that change with every picture. Each run lets the decoder's own functions find the pictures by the header, and fails if they are not those that were meant. A test plays a decoder that has no more room than the stream states, for each size of its buffer and 200 orders with groups of all lengths: it has room for every picture, and shows them in the right order |
 | Transforms of the AAC decoder (`src/imdct.rs`) | Sums of many products of real numbers are too hard for the prover. A test compares every sample with the definition in ISO/IEC 14496-3 |
@@ -116,6 +117,7 @@ This works on Linux and macOS. The automated tests do the same on Linux for ever
 
 ## 7. Change History
 
+- 0.18-draft (2027-01-01): The transforms of 8x8 of the H.264 encoder are in §3.1, and its choice of levels in §3.2
 - 0.17-draft (2027-01-01): The order of the pictures of the H.264 encoder is in §3.2
 - 0.16-draft (2026-12-26): The division of a job among several agents is in §3.2
 - 0.15-draft (2026-12-25): The transforms of the H.264 encoder are in §3.1

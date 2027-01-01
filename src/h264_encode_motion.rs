@@ -34,8 +34,8 @@ pub struct Moved {
 
 /// The direct prediction of a macroblock of a B picture: its motion, and what it leaves of
 /// each quadrant.
-pub struct Direct {
-    pub motion: MbInfo,
+pub struct Direct<'a> {
+    pub motion: &'a MbInfo,
     pub left: [u32; 4],
 }
 
@@ -72,7 +72,7 @@ impl<'a> Target<'a> {
     fn of(source: &'a Source) -> Target<'a> {
         let quarters = std::array::from_fn(|q| {
             let (x, y) = (q % 2 * 8, q / 2 * 8);
-            Blocks::of(&std::array::from_fn(|j| std::array::from_fn(|i| source.luma[y + j % 8][x + i % 8])))
+            Blocks::of(&std::array::from_fn(|j| std::array::from_fn(|i| source.samples.luma[y + j % 8][x + i % 8])))
         });
         Target { source, quarters }
     }
@@ -259,7 +259,7 @@ impl Slice<'_> {
             is_better
         };
         let look = |place: [i32; 2], best: &mut Best| -> R<bool> {
-            let found = distances(&source.luma, &whole(reference, at, place.map(|v| (4 * v) as i16))?);
+            let found = distances(&source.samples.luma, &whole(reference, at, place.map(|v| (4 * v) as i16))?);
             Ok(judge(place, found, best))
         };
 
@@ -319,7 +319,7 @@ impl Slice<'_> {
                     let first = ((corner[1] + y) as usize - plane.first_row) * plane.width;
                     let begin = first + (corner[0] + columns.start()) as usize;
                     let end = first + (corner[0] + columns.end()) as usize + 16;
-                    for (x, found) in columns.clone().zip(in_a_row(&source.luma, &plane.samples[begin..], plane.width, end - begin - 15)) {
+                    for (x, found) in columns.clone().zip(in_a_row(&source.samples.luma, &plane.samples[begin..], plane.width, end - begin - 15)) {
                         if judge([x, y], found, &mut *best) {
                             centre = [x, y];
                         }
@@ -398,7 +398,7 @@ impl Slice<'_> {
                 if left <= cost {
                     total += left;
                     inter.sub_direct[partition] = true;
-                    predictor.choose_direct(partition, &direct.motion);
+                    predictor.choose_direct(partition, direct.motion);
                     continue;
                 }
             }

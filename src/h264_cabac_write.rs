@@ -8,7 +8,7 @@ use super::{
     initial_contexts, mvd_term, nb, neighbour_chroma_cbp, ref_term, Contexts, Grid, ABS_BASE, CBF_BASE, CTX_CBP_CHROMA0,
     CTX_CBP_CHROMA1, CTX_CBP_LUMA, CTX_CHROMA_MODE0, CTX_CHROMA_MODE_CONT, CTX_MB_TYPE, CTX_MB_TYPE_B, CTX_MB_TYPE_P,
     CTX_MVD_X, CTX_MVD_Y, CTX_PREV_INTRA, CTX_QP_DELTA0, CTX_QP_DELTA1, CTX_QP_DELTA2, CTX_REF_IDX, CTX_SKIP_B,
-    CTX_SKIP_P, CTX_SUB_TYPE_B, CTX_SUB_TYPE_P, LAST_BASE, NEXT, SIG_BASE,
+    CTX_SKIP_P, CTX_SUB_TYPE_B, CTX_SUB_TYPE_P, CTX_TRANSFORM8X8, LAST_8X8, LAST_BASE, NEXT, SIG_8X8, SIG_BASE,
 };
 use crate::h264::inter::{InterMb, PredSyntax};
 use crate::h264::tables::RANGE_TAB_LPS;
@@ -50,6 +50,11 @@ impl Writer {
     pub fn new(bytes: Vec<u8>, slice_qp: i32, kind: SliceKind, cabac_init_idc: u32) -> R<Writer> {
         let contexts = initial_contexts(slice_qp, kind, cabac_init_idc)?;
         Ok(Writer { bytes, low: 0, range: 510, held: -1, contexts })
+    }
+
+    /// The states that the next bins start from.
+    pub fn contexts(&self) -> &Contexts {
+        &self.contexts
     }
 
     pub fn mark(&self) -> Mark {
@@ -180,7 +185,8 @@ pub struct Levels {
     /// The DC levels of an Intra_16x16 macroblock.
     pub luma_dc: [i32; 16],
     /// By the number of the 4x4 block in decoding order. Intra_16x16 has no
-    /// level at the first position.
+    /// level at the first position. With the transform of 8x8, four blocks one after the
+    /// other are the 64 levels of one.
     pub luma: [[i32; 16]; 16],
     pub chroma_dc: [[i32; 4]; 2],
     /// Without a level at the first position.
@@ -211,12 +217,13 @@ impl Levels {
 impl Writer {
     /// residual_block_cabac (§7.3.5.3.3) behind its coded_block_flag, for a
     /// block with a level. `CAT` is ctxBlockCat. Returns how many levels it has.
-    fn levels<const CAT: usize>(&mut self, levels: &[i32]) -> u8 {
+    pub(super) fn levels<const CAT: usize>(&mut self, levels: &[i32]) -> u8 {
         let last = levels.iter().rposition(|&level| level != 0).unwrap_or(0);
         for (p, &level) in levels.iter().enumerate().take(levels.len() - 1) {
-            self.bin(SIG_BASE[CAT] + p, level != 0);
+            let (sig, ending) = if CAT == 5 { (SIG_8X8[p] as usize, LAST_8X8[p] as usize) } else { (p, p) };
+            self.bin(SIG_BASE[CAT] + sig, level != 0);
             if level != 0 {
-                self.bin(LAST_BASE[CAT] + p, p == last);
+                self.bin(LAST_BASE[CAT] + ending, p == last);
                 if p == last {
                     break;
                 }
@@ -265,6 +272,16 @@ impl Writer {
         self.bin(CBF_BASE[CAT] + increment, is_coded);
         if is_coded { self.levels::<CAT>(levels) } else { 0 }
     }
+}
+
+/// How many levels the luma blocks beside a macroblock have.
+pub fn luma_grid(dec: &Decoder, addr: usize, is_inter: bool) -> Grid<5> {
+    Grid::new(nb(dec, addr, -1, 0), nb(dec, addr, 0, -1), !is_inter as u8, |mb, x, y| mb.tc_luma[y * 4 + x])
+}
+
+/// The same for the blocks of Cb (`c` = 0) or Cr.
+pub fn chroma_grid(dec: &Decoder, addr: usize, is_inter: bool, c: usize) -> Grid<3> {
+    Grid::new(nb(dec, addr, -1, 0), nb(dec, addr, 0, -1), !is_inter as u8, |mb, x, y| mb.tc_chroma[4 * c + 2 * y + x])
 }
 
 /// mb_skip_flag of a macroblock of a P or a B slice.
@@ -455,6 +472,8 @@ pub fn macroblock(
 ) -> R<MbInfo> {
     let (left, top) = (nb(dec, mb_addr, -1, 0), nb(dec, mb_addr, 0, -1));
     let is_i16 = mb.kind == MbKind::I16;
+    let has_large = |mb: Option<&MbInfo>| mb.is_some_and(|mb| mb.use_8x8) as usize;
+    let transform = CTX_TRANSFORM8X8 + has_large(left) + has_large(top);
     if let Some(inter) = inter {
         let mut again = if dec.slice_kind == SliceKind::B {
             let t = inter.b_type();
@@ -487,7 +506,8 @@ pub fn macroblock(
             }
         }
         if !is_i16 {
-            for rem in rem_modes {
+            w.bin(transform, mb.use_8x8);
+            for rem in &rem_modes[..if mb.use_8x8 { 4 } else { 16 }] {
                 w.bin(CTX_PREV_INTRA, rem.is_none());
                 if let Some(rem) = rem {
                     (0..3).for_each(|bit| w.bin(CTX_PREV_INTRA + 1, rem >> bit & 1 != 0));
@@ -519,6 +539,9 @@ pub fn macroblock(
             w.bin(CTX_CBP_CHROMA1 + (a == 2) as usize + 2 * (b == 2) as usize, chroma == 2);
         }
     }
+    if inter.is_some() && mb.cbp & 15 != 0 {
+        w.bin(transform, mb.use_8x8);
+    }
     if mb.cbp == 0 && !is_i16 {
         return Ok(mb);
     }
@@ -540,7 +563,14 @@ pub fn macroblock(
         mb.tc_luma_dc = w.block::<0>(beside(&|mb| mb.tc_luma_dc), &levels.luma_dc);
     }
     let mut grid = Grid::<5>::new(left, top, missing, |mb, x, y| mb.tc_luma[y * 4 + x]);
-    for block in (0..16).filter(|block| mb.cbp >> (block / 4) & 1 != 0) {
+    for q in (0..4).filter(|q| mb.use_8x8 && mb.cbp >> q & 1 != 0) {
+        let total = w.levels::<5>(levels.luma[4 * q..4 * q + 4].as_flattened());
+        for block in 4 * q..4 * q + 4 {
+            let (x, y) = crate::h264::luma4_pos(block);
+            mb.tc_luma[4 * y + x] = total;
+        }
+    }
+    for block in (0..16).filter(|block| !mb.use_8x8 && mb.cbp >> (block / 4) & 1 != 0) {
         let (x, y) = crate::h264::luma4_pos(block);
         let (increment, levels) = (grid.increment(x, y), &levels.luma[block]);
         let total = if is_i16 { w.block::<1>(increment, &levels[1..]) } else { w.block::<2>(increment, levels) };
