@@ -103,7 +103,7 @@ A Matroska or WebM file is read as the movie that is equivalent to it (matroska-
 
 - The reports state the format and the size of the file itself, and `unrecognized_bytes` is the rest of an unfinished recording
 - What the format states and the movie cannot is in `not_carried_over`
-- A track whose codec has no sample entry in MP4 gets an entry of the private type `mkv `. It can be described, but is not written: remux, cut, join and convert return unsupported_format / unsupported_codec if they would have to copy it
+- A track whose codec has no sample entry in MP4 gets an entry of the private type `mkv `. It can be described, but is not written: remux, cut, join and convert return unsupported_format / unsupported_codec if they would have to copy it to an MP4 file. A Matroska file can hold it (matroska-spec.md §8)
 
 ## 4. The Timeline
 

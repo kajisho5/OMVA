@@ -61,20 +61,24 @@ fn mismatch(message: String) -> PErr {
     PErr::new("verification_failed", "mismatch", message)
 }
 
-/// Compare the file at `path`, of which `size` bytes were written, with the
-/// inputs of `plan`. `digests` are those of the copied samples of each track,
-/// `dropped` the paths of the boxes of the first input that were left out.
-pub(super) fn verify(plan: &Plan, path: &str, size: u64, digests: &[String], dropped: &[String]) -> R<Written> {
-    // The inputs were read before, so what cannot be read is the output.
-    compare(plan, path, size, digests, dropped).map_err(|e| match e.category.as_str() {
+/// The result of reading the output. The inputs were read before, so what cannot be read
+/// is the output.
+pub(super) fn readable<T>(result: R<T>) -> R<T> {
+    result.map_err(|e| match e.category.as_str() {
         "io_error" | "verification_failed" => e,
         _ => mismatch(format!("the written file cannot be read: {}", e.message)),
     })
 }
 
-fn compare(plan: &Plan, path: &str, size: u64, digests: &[String], dropped: &[String]) -> R<Written> {
-    let output = Movie::open(path)?;
-    let clock = Clock::new(plan.inputs.iter().chain([&output]).flat_map(|m| m.timescales()));
+/// Compare the file `output`, of which `size` bytes were written, with the
+/// inputs of `plan`. `digests` are those of the copied samples of each track,
+/// `dropped` the paths of the boxes of the first input that were left out.
+pub(super) fn verify(plan: &Plan, output: &Movie, size: u64, digests: &[String], dropped: &[String]) -> R<Written> {
+    readable(compare(plan, output, size, digests, dropped))
+}
+
+fn compare(plan: &Plan, output: &Movie, size: u64, digests: &[String], dropped: &[String]) -> R<Written> {
+    let clock = Clock::new(plan.inputs.iter().chain([output]).flat_map(|m| m.timescales()));
     let mut checks = Checks { names: plan.names, list: Vec::new() };
 
     checks.same("stream_count".to_string(), plan.tracks.len(), output.tracks.len());
@@ -88,7 +92,7 @@ fn compare(plan: &Plan, path: &str, size: u64, digests: &[String], dropped: &[St
             let length: i128 = edits.iter().map(|e| clock.ticks(e.segment_duration as i64, output.timescale)).sum();
             line.clip(0, length, false);
         }
-        end = end.max(check_track(plan, &output, index, &line, &digests[index], &mut checks)?);
+        end = end.max(check_track(plan, output, index, &line, &digests[index], &mut checks)?);
         streams.push(Stream {
             codec: track.codec.clone(),
             kind: track.kind,
@@ -96,21 +100,21 @@ fn compare(plan: &Plan, path: &str, size: u64, digests: &[String], dropped: &[St
             duration: clock.seconds(line.played()),
         });
     }
-    checks.close("format.duration".to_string(), clock.seconds(end), clock.seconds(length(&output, clock)));
+    checks.close("format.duration".to_string(), clock.seconds(end), clock.seconds(length(output, clock)));
 
-    let (expected, actual) = header_times(plan, &output, clock)?;
+    let (expected, actual) = header_times(plan, output, clock)?;
     checks.same("header_times".to_string(), expected, actual);
-    let (expected, actual) = box_versions(plan, &output)?;
+    let (expected, actual) = box_versions(plan, output)?;
     checks.same("box_versions".to_string(), expected, actual);
     let negative = output.tracks.iter().any(|t| t.samples.shifts().runs().iter().any(|r| r.1 < 0));
     let written = output.boxes.iter().find(|b| &b.typ == b"ftyp").map(|b| output.read_box(b)).transpose()?;
     let written = written.unwrap_or_default();
     checks.same("file_type".to_string(), brands(&file_type(plan, negative)?), brands(&written));
     if !plan.whole && moved_marks(plan).is_some() {
-        let (expected, actual) = compare_marks(plan, &output);
+        let (expected, actual) = compare_marks(plan, output);
         checks.same("chapter_marks".to_string(), expected, actual);
     }
-    let boxes = compare_boxes(plan, &output, dropped)?;
+    let boxes = compare_boxes(plan, output, dropped)?;
     checks.same("carried_boxes".to_string(), boxes.expected, boxes.actual);
 
     let copied = plan.tracks.iter().flatten().map(|p| plan.source(p).samples.bytes(p.samples.clone()));

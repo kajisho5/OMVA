@@ -106,6 +106,8 @@ def commands():
         yield ["cut", name, "--start", "0.4", "--duration", "1.3", "--output", "out.mp4"]
         yield ["extract", name, "--output", "out.m4a"]
         yield ["join", name, name, "--output", "出力.mp4"]
+        yield ["remux", name, "--output", "out.mkv"]
+        yield ["join", name, name, "--no-faststart", "--output", "出力.mkv"]
     for name in [*MOVIES, "moving.mov", "moving.mkv", "hevc.mp4", "early.mp4", "subtitles.mp4", "mono.m4a", "large.mp4", "short.mp4", "text.mp4"]:
         yield ["convert", name, "--loudness", "-20", "--output", "out.mp4"]
         yield ["convert", name, "--gain", "-3", "--true-peak", "-6", "--sound-bit-rate", "80000", "--output", "out.mp4"]
@@ -119,8 +121,11 @@ def commands():
         yield ["convert", name, "--qp", "26", "--gain", "-3", "--output", "out.mp4"]
         yield ["convert", name, "--draw-subtitles", "squares.vtt", "--font", "blocks.ttf", "--output", "out.mp4"]
         yield ["convert", name, "--turn", "90", "--output", "out.mp4"]
+        yield ["convert", name, "--size", "160x", "--gain", "-3", "--subtitles", "lines.srt", "--output", "out.mkv"]
         yield ["convert", name, "--crop", "64x48+8+4", "--turn", "270", "--fit", "96x96", "--upright", "--rate", "23.976", "--output", "out.mp4"]
         yield ["convert", name, "--fill", "90x160", "--mirror", "--output", "out.mov"]
+    yield ["remux", "open.webm", "--output", "out.webm"]
+    yield ["remux", "av.mp4", "--output", "out.webm"]
     for name in ["av.mp4", "wide.mov", "upright.mp4"]:
         yield ["convert", name, "--draw-subtitles", "squares.vtt", "--font", "blocks.ttf", "--size", "x144", "--gain", "-3", "--output", "out.mov"]
 

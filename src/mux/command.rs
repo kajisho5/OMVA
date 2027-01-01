@@ -1,5 +1,6 @@
 //! What the command lines of the four components have in common.
 
+use super::matroska::Format;
 use super::text::obstacle;
 use super::{check_input, Report};
 use crate::movie::{Movie, Track};
@@ -109,7 +110,7 @@ impl Options {
             if movie.tracks.is_empty() {
                 return Err(unsupported("no_streams", "no video or audio track found"));
             }
-            check_input(&movie, &is_copied)?;
+            check_input(&movie, Format::of(&self.output), &is_copied)?;
             Ok(movie)
         };
         self.inputs.iter().map(open).collect()

@@ -1,6 +1,6 @@
-# OMVA cut / extract / join Component Specification v0.4 Draft
+# OMVA cut / extract / join Component Specification v0.5 Draft
 
-Created 2026-12-23, revised 2026-12-25 (v0.4). The three components of Stage 2 that copy samples without re-encoding, next to remux (stage2-spec.md). Until this version their behavior was described by their code alone. Reading, writing and the exit verification are stated in movie-model-spec.md; this document states what each component does with them. Error codes are those of the OMVA Error Taxonomy Registry 0.4.
+Created 2026-12-23, revised 2026-12-25 (v0.4) and 2027-01-01 (v0.5). The three components of Stage 2 that copy samples without re-encoding, next to remux (stage2-spec.md). Until this version their behavior was described by their code alone. Reading, writing and the exit verification are stated in movie-model-spec.md; this document states what each component does with them. Error codes are those of the OMVA Error Taxonomy Registry 0.4.
 
 Status: Draft. Reference implementation: `src/cut.rs`, `src/extract.rs`, `src/join.rs`.
 
@@ -200,6 +200,7 @@ If the parts of a joined file begin behind hidden pictures, as cuts with a lead-
 
 ## Change History
 
+- v0.5 (2027-01-01): the name of the output can lead to a Matroska or WebM file (matroska-spec.md §8)
 - v0.4 (2026-12-25): subtitles, chapters, timecodes and timed metadata are copied, and subtitles and chapters are shortened to what the range shows (§4.3-5; movie-model-spec.md v0.7). Until now cut and join refused files with such tracks, and extract as well. cut and join move chapter marks (`chpl`). §4.3-5 and §4.3-6 are §4.3-6 and §4.3-7 now
 - v0.3 (2026-12-25): cut starts with the picture that is on the screen at the requested time instead of the sync picture in front of it (§4.2). What only the decoder needs is hidden, and the report states how much that is (`hidden_before`, `hidden_between`, `hidden_after`). `--lead-in show` keeps the behavior until now. A track that plays nothing in the range no longer prevents the cut (§4.3-6): until now, a file whose sound ends before the picture could not be cut behind the end of the sound. If the input begins with a picture that appears in front of the sync picture it is decoded behind, the group before is copied as well (§4.3-2). Until now such a picture was lost
 - v0.2 correction (2026-12-24): requested times are compared to the nanosecond (§4.1). Until now they were first rounded to the units of the file. In a file that counts time in milliseconds, a start 0.4 ms before a sync picture was taken for the time of this picture, and an end 0.4 ms after a picture had appeared left it out. The start and the duration were rounded one by one, so that an end could be off by one unit. A last picture without a duration is part of the output (§4.1, §4.2, §6.2; movie-model-spec.md §4.1). Until now cut and join lost it without a word, and joining files that show nothing but one such picture gave a file without any picture. Files whose edit list has several parts are no longer refused with verification_failed / mismatch, which happened if a picture in one of these parts stays longer than its duration states (§4.3-4), or if a joint lies within a unit

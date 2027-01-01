@@ -191,8 +191,38 @@ def remux(score, folder):
         "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30000/1001:duration=3", *media.X264, path))
     score.ask_of_files("lengths of the pictures of an MKV with 29.97 per second", [1001 / 30000], shown_for, "television.mp4",
                        [television], ["-i", television, "-map", "0", "-c", "copy"], within=1e-6)
+    pictures, begin, sound = presented(plain)
+    late = with_edits(plain, folder("late.mp4"), [(0.5, None), (9.5, PRIMING)], b"soun")
+    for question, source, truth in (
+        ("written to MKV", plain, (pictures, begin, sound)),
+        ("a sound that begins late, written to MKV", late, (pictures, begin + 0.5, sound[:len(sound) * 95 // 100])),
+    ):
+        score.ask_of_files(question, "the same", lambda path: unlike(truth, presented(path)) or "the same", "copy.mkv",
+                           [source], ["-i", source, "-map", "0", "-c", "copy"])
     half = half_a_file(folder)
     score.ask_of_files("half a file", "refused", lambda path: "success", "half.mp4", [half], ["-i", half, "-map", "0", "-c", "copy"])
+
+
+def presented(path):
+    """What ffmpeg decodes: each picture as (time, checksum), when the sound begins, and its samples."""
+    def decoded(*arguments):
+        return subprocess.run(["ffmpeg", "-v", "error", "-nostdin", "-i", path, *arguments, "-"], capture_output=True, check=True).stdout
+
+    rows = decoded("-map", "0:v", "-fps_mode", "passthrough", "-f", "framemd5").decode().splitlines()
+    clock = Fraction(next(row.split()[-1] for row in rows if row.startswith("#tb 0:")))
+    pictures = [(float(int(row.split(",")[2]) * clock), row.split(",")[-1]) for row in rows if not row.startswith("#")]
+    frames = tool("ffprobe", "-select_streams", "a", "-show_entries", "frame=pts_time", "-of", "csv=p=0", path).split()
+    return pictures, float(frames[0].strip(",")), decoded("-map", "0:a", "-f", "s16le")
+
+
+def unlike(expected, found):
+    """How two of these differ."""
+    if [picture[1] for picture in expected[0]] != [picture[1] for picture in found[0]]:
+        return f"{len(found[0])} pictures that are not all the same"
+    off = max([abs(a[0] - b[0]) for a, b in zip(expected[0], found[0])] + [abs(expected[1] - found[1])])
+    if off > MILLISECOND * 1.01:
+        return f"up to {off * 1000:.0f} ms off"
+    return None if expected[2] == found[2] else f"{len(found[2])} bytes of sound instead of {len(expected[2])}"
 
 
 def shown_for(path):

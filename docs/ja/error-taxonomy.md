@@ -309,6 +309,7 @@
 
 ## 変更履歴
 
+- 0.11-draft 訂正（2027-01-01）: `unsupported_codec`、`unsupported_combination`、`unsupported_edit_list` に、ムービーを Matroska や WebM のファイルへ書けない条件を加えた（Matroska 仕様 0.2 §8.3）。コード、カテゴリ、終了コードは変わらない
 - 0.11-draft 訂正（2027-01-01）: MP4/MOV を読む部品では、Matroska と WebM のファイルが `unsupported_format` ではなくなった（ムービーモデル仕様 0.8）。`unsupported_combination`、`unsupported_codec`、`track_out_of_range` に、これらの形式と `remux --without` で生じる条件を加えた。コード、カテゴリ、終了コードは変わらない
 - 0.11-draft 訂正（2026-12-26）: `CFF ` のアウトラインを持つフォントは、まれな種類を除いて `unsupported_font` ではなくなった（convert 仕様書 0.5）。コード、カテゴリ、終了コードは変わらない
 - 0.11-draft（2026-12-26）: 1つのジョブを複数のエージェントに分担させる部品 share のために、コードを3件登録した（share 仕様 0.1）: `invalid_job`（corrupt_file）、`unknown_claim` と `job_not_finished`（invalid_argument）。share が使うコードの「使用部品」に share を加えた。`unsupported_output` と `range_out_of_bounds` に、share での発生条件を書き加えた

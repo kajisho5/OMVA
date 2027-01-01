@@ -1,4 +1,4 @@
-//! Writing samples of MP4 and MOV files into a new file without re-encoding
+//! Writing samples into a new MP4, MOV, Matroska or WebM file without re-encoding
 //! them, and checking that file against its inputs. Used by remux, cut,
 //! extract and join. The rules are those of the movie model specification, §5
 //! to §7.
@@ -8,6 +8,7 @@ mod command;
 pub mod compose;
 mod entries;
 pub mod foreign;
+pub mod matroska;
 pub mod new_entries;
 mod parameters;
 pub mod report;
@@ -15,10 +16,12 @@ mod text;
 mod verify;
 
 use crate::digest::Digest;
+use crate::input::Input;
 use crate::movie::{Chunk, Clock, Movie, Piece, Places, Samples, Shown, Timeline};
 use crate::output::{write_failed, Temporary};
 use crate::sample_entry::foreign_codec;
 use crate::{unsupported, PErr, R};
+use matroska::Format;
 use parameters::ParameterSets;
 use std::io::{BufWriter, Write};
 use std::ops::Range;
@@ -126,17 +129,18 @@ impl<'a> Plan<'a> {
 }
 
 /// Refuse a movie whose samples cannot be copied into another file. Some reasons
-/// only count in the tracks for which `is_copied` holds.
-pub fn check_input(movie: &Movie, is_copied: impl Fn(&Movie, usize) -> bool) -> R<()> {
+/// only count in the tracks for which `is_copied` holds, and some depend on the format
+/// of the other file, which is `None` for MP4 and MOV.
+pub fn check_input(movie: &Movie, format: Option<Format>, is_copied: impl Fn(&Movie, usize) -> bool) -> R<()> {
     for (index, track) in movie.tracks.iter().enumerate() {
         // `encv`, `enca`, `enct` and so on.
         if track.entries.iter().any(|(typ, _)| typ.starts_with(b"enc")) {
             return Err(unsupported("unsupported_combination", "the file is encrypted"));
         }
-        if let Some((_, place)) = track.entries.iter().find(|(typ, _)| typ == b"mkv " && is_copied(movie, index)) {
+        if let Some((_, place)) = track.entries.iter().find(|(typ, _)| format.is_none() && typ == b"mkv " && is_copied(movie, index)) {
             let codec = foreign_codec(&movie.moov[place.clone()], track.stsd_version, track.kind);
             let codec = String::from_utf8_lossy(codec).into_owned();
-            let message = format!("track {index} has the codec {codec}, which cannot be written to an MP4 or MOV file yet; `remux --without {index}` leaves the track out");
+            let message = format!("track {index} has the codec {codec}, which cannot be written to an MP4 or MOV file yet; an output whose name ends with .mkv can contain it, and `remux --without {index}` leaves the track out");
             return Err(PErr { details: Some(describe_tracks(movie)), ..unsupported("unsupported_codec", &message) });
         }
         if track.counts_frames {
@@ -462,16 +466,33 @@ fn copy(plan: &Plan, blocks: &[Block], out: &mut impl Write) -> R<Vec<String>> {
 // ===================== The file =====================
 
 /// Write the file that `plan` describes, check it, and only then give it the
-/// name `output`.
+/// name `output`. Its ending decides on the format.
 pub fn write(plan: &Plan, output: &str, overwrite: bool) -> R<Written> {
     let temporary = Temporary::create(output)?;
-    let written = write_into(plan, &temporary)?;
+    let written = match Format::of(output) {
+        Some(format) => {
+            let (movie, not_carried_over) = in_memory(plan)?;
+            matroska::write(&movie, format, plan.faststart, &temporary, not_carried_over)?
+        }
+        None => write_into(plan, &temporary)?,
+    };
     temporary.put_in_place(output, overwrite)?;
     Ok(written)
 }
 
-/// Write the file that `plan` describes into a temporary file, and check it.
-pub fn write_into(plan: &Plan, temporary: &Temporary) -> R<Written> {
+/// The parts of a file. The boxes lie around the samples of all blocks.
+struct Layout {
+    front: Vec<u8>,
+    moov: Vec<u8>,
+    /// The header of the samples, and how many bytes these have.
+    data: Vec<u8>,
+    bytes: u64,
+    blocks: Vec<Block>,
+    /// Paths of the boxes of the inputs that are not in it.
+    dropped: Vec<String>,
+}
+
+fn lay_out(plan: &Plan) -> R<Layout> {
     let mut tracks = plan.tracks.iter().map(|parts| assemble(plan, parts)).collect::<R<Vec<_>>>()?;
     let blocks = interleave(plan, &tracks);
     let bytes: u64 = blocks.iter().map(|b| b.bytes).sum();
@@ -494,23 +515,53 @@ pub fn write_into(plan: &Plan, temporary: &Temporary) -> R<Written> {
     }
     place(&blocks, &mut tracks, start);
     let moov = boxes::moov(plan, &tracks, wide)?;
+    let dropped = [front.dropped, moov.dropped].concat();
+    Ok(Layout { front: front.bytes, moov: moov.bytes, data, bytes, blocks, dropped })
+}
 
+/// The movie that `plan` describes, without a file that contains it. It is checked like
+/// a file. Its samples stay where they are.
+fn in_memory(plan: &Plan) -> R<(Movie, Vec<String>)> {
+    let layout = lay_out(plan)?;
+    let size = (layout.front.len() + layout.moov.len() + layout.data.len()) as u64 + layout.bytes;
+    let digests = copy(plan, &layout.blocks, &mut std::io::sink())?;
+    let mut samples = Vec::new();
+    for block in &layout.blocks {
+        let part = &plan.tracks[block.track][block.part];
+        let mut places = plan.source(part).samples.places(block.samples.clone());
+        while let Some(row) = places.next_row(u64::MAX, usize::MAX) {
+            samples.push(plan.inputs[part.input].input().part(row.offset..row.offset + row.bytes));
+        }
+    }
+    let [front, moov, data] = [layout.front, layout.moov, layout.data].map(Input::from);
+    let (moov_in_front, moov_behind) = if plan.faststart { (Some(moov), None) } else { (None, Some(moov)) };
+    let parts = [front].into_iter().chain(moov_in_front).chain([data]).chain(samples).chain(moov_behind);
+    let mut movie = verify::readable(Movie::read_input(Input::joined(parts)))?;
+    let written = verify::verify(plan, &movie, size, &digests, &layout.dropped)?;
+    for (track, parts) in movie.tracks.iter_mut().zip(&plan.tracks) {
+        track.number = plan.inputs[parts[0].input].tracks[parts[0].track].number;
+    }
+    Ok((movie, written.not_carried_over))
+}
+
+/// Write the file that `plan` describes into a temporary file, and check it.
+pub fn write_into(plan: &Plan, temporary: &Temporary) -> R<Written> {
+    let Layout { front, moov, data, bytes, blocks, dropped } = lay_out(plan)?;
     let mut out = BufWriter::with_capacity(BLOCK as usize, &temporary.file);
-    out.write_all(&front.bytes).map_err(write_failed)?;
+    out.write_all(&front).map_err(write_failed)?;
     if plan.faststart {
-        out.write_all(&moov.bytes).map_err(write_failed)?;
+        out.write_all(&moov).map_err(write_failed)?;
     }
     out.write_all(&data).map_err(write_failed)?;
     let digests = copy(plan, &blocks, &mut out)?;
     if !plan.faststart {
-        out.write_all(&moov.bytes).map_err(write_failed)?;
+        out.write_all(&moov).map_err(write_failed)?;
     }
     out.flush().map_err(write_failed)?;
     drop(out);
 
-    let size = front.bytes.len() + moov.bytes.len() + data.len();
-    let dropped = [front.dropped, moov.dropped].concat();
-    verify::verify(plan, &temporary.path, size as u64 + bytes, &digests, &dropped)
+    let size = front.len() + moov.len() + data.len();
+    verify::verify(plan, &verify::readable(Movie::open(&temporary.path))?, size as u64 + bytes, &digests, &dropped)
 }
 
 #[cfg(test)]

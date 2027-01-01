@@ -211,6 +211,16 @@ pub fn read_esds(d: &[u8], stsd_version: u8, start: usize, end: usize) -> EsdsIn
     d.get(start..end).map(|entry| Entry::new(entry, stsd_version, true).esds()).unwrap_or_default()
 }
 
+/// What the `esds` box of a sample entry for pictures states.
+pub fn picture_esds(d: &[u8]) -> EsdsInfo {
+    Entry::new(d, 0, false).esds()
+}
+
+/// The content of the box `name` in the sample entry `d` of a track of sound or pictures.
+pub fn entry_content<'a>(d: &'a [u8], stsd_version: u8, sound: bool, name: &[u8; 4]) -> Option<&'a [u8]> {
+    Entry::new(d, stsd_version, sound).content(name)
+}
+
 /// The sample rates that an AudioSpecificConfig states by a number.
 pub const AAC_RATES: [u32; 13] = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350];
 
@@ -404,11 +414,20 @@ pub struct Description {
 
 /// The name of the codec in the format that a track of the type `mkv ` comes from.
 pub fn foreign_codec<'a>(d: &'a [u8], stsd_version: u8, kind: &str) -> &'a [u8] {
+    foreign_box(d, stsd_version, kind, b"mkvc").unwrap_or_default()
+}
+
+/// What its decoder needs. `None` if the samples are not as that codec has them.
+pub fn foreign_private<'a>(d: &'a [u8], stsd_version: u8, kind: &str) -> Option<&'a [u8]> {
+    foreign_box(d, stsd_version, kind, b"mkvp")
+}
+
+fn foreign_box<'a>(d: &'a [u8], stsd_version: u8, kind: &str, name: &[u8; 4]) -> Option<&'a [u8]> {
     let boxes = match kind {
         "video" | "audio" => entry_boxes(d, stsd_version, kind == "audio"),
         _ => parse_boxes(d, 16, d.len()).unwrap_or_default(),
     };
-    boxes.iter().find(|b| &b.0 == b"mkvc").map_or(&[], |b| &d[b.1..b.2])
+    boxes.iter().find(|b| &b.0 == name).map(|b| &d[b.1..b.2])
 }
 
 /// Read the sample entry `d` of a track of the type `kind`.

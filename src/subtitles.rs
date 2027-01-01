@@ -294,33 +294,40 @@ pub fn write(cues: &[Cue], syntax: &str) -> String {
             out += &format!("{}\n", number + 1);
         }
         out += &format!("{} --> {}\n", time(cue.start), time(cue.end));
-        let mut style = 0;
-        let mut styles = cue.styles.iter().peekable();
-        let mut looks_empty = true;
-        for (at, c) in cue.text.chars().enumerate() {
-            while styles.peek().is_some_and(|next| next.0.end <= at) {
-                styles.next();
-            }
-            let now = styles.peek().filter(|next| next.0.start <= at).map_or(0, |next| next.1);
-            if now != style {
-                tags(&mut out, style, now);
-                style = now;
-            }
-            match c {
-                '&' if is_web => out += "&amp;",
-                '<' if is_web => out += "&lt;",
-                '>' if is_web => out += "&gt;",
-                '\u{A0}' if is_web => out += "&nbsp;",
-                // A line that looks empty would end the cue. No cue has such a line that
-                // consists of control characters only, and they cannot be stated by number.
-                c if is_web && looks_empty && c.is_whitespace() && !c.is_control() => out += &format!("&#{};", c as u32),
-                c => out.push(c),
-            }
-            looks_empty = c == '\n' || looks_empty && c.is_whitespace();
-        }
-        tags(&mut out, style, 0);
+        out += &styled(&cue.text, &cue.styles, is_web);
         out += "\n\n";
     }
+    out
+}
+
+/// A text with tags for its styles, as both syntaxes have them.
+pub fn styled(text: &str, styles: &[Style], is_web: bool) -> String {
+    let mut out = String::new();
+    let mut style = 0;
+    let mut styles = styles.iter().peekable();
+    let mut looks_empty = true;
+    for (at, c) in text.chars().enumerate() {
+        while styles.peek().is_some_and(|next| next.0.end <= at) {
+            styles.next();
+        }
+        let now = styles.peek().filter(|next| next.0.start <= at).map_or(0, |next| next.1);
+        if now != style {
+            tags(&mut out, style, now);
+            style = now;
+        }
+        match c {
+            '&' if is_web => out += "&amp;",
+            '<' if is_web => out += "&lt;",
+            '>' if is_web => out += "&gt;",
+            '\u{A0}' if is_web => out += "&nbsp;",
+            // A line that looks empty would end the cue. No cue has such a line that
+            // consists of control characters only, and they cannot be stated by number.
+            c if is_web && looks_empty && c.is_whitespace() && !c.is_control() => out += &format!("&#{};", c as u32),
+            c => out.push(c),
+        }
+        looks_empty = c == '\n' || looks_empty && c.is_whitespace();
+    }
+    tags(&mut out, style, 0);
     out
 }
 

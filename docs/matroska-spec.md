@@ -1,8 +1,8 @@
-# OMVA Specification for Reading Matroska and WebM v0.1 Draft
+# OMVA Specification for Matroska and WebM v0.2 Draft
 
-Created 2027-01-01. This document states how the components read Matroska files (`.mkv`, `.mka`) and WebM files. Nothing in OMVA writes these formats yet. Error codes are those of the OMVA Error Taxonomy Registry.
+Created 2027-01-01. This document states how the components read and write Matroska files (`.mkv`, `.mka`) and WebM files. Error codes are those of the OMVA Error Taxonomy Registry.
 
-Status: Draft. Reference implementation: `src/matroska.rs` (the format), `src/mux/new_entries.rs` (the sample entries) and `src/mux/foreign.rs` (the movie).
+Status: Draft. Reference implementation: `src/matroska.rs` (the format), `src/mux/matroska.rs` (writing), `src/mux/new_entries.rs` (the sample entries) and `src/mux/foreign.rs` (the movie).
 
 ## 1. The Design
 
@@ -56,8 +56,10 @@ Files state times in whole milliseconds as a rule, so pictures at 29.97 per seco
 ### 4.2 Sound
 
 - The timescale is the sample rate, and the length of a frame comes from the frame itself (§5), not from the times in the file
-- A block that begins more than half a frame and two ticks before or behind the end of the one in front of it begins a new part. The movie then has a pause there, or ends the earlier part sooner. Smaller deviations come from rounding and are ignored
-- What lies before the time 0 because of `CodecDelay` is not played. `DiscardPadding` of the last block shortens the end
+- A block that begins more than half a frame and two ticks before or behind the end of the one in front of it begins a new part. If something at the end of that one is not heard, two ticks are enough. The movie then has a pause there, or ends the earlier part sooner. Smaller deviations come from rounding and are ignored
+- Uncompressed sound of 8 bits has no sign here, but one in MP4. Its samples are counted, and the track can be written to this format again
+- What lies before the time 0 is not played, and as much as `CodecDelay` states is never played, even if the sound begins later. `DiscardPadding` of a block shortens its end, or its start if it is negative
+- If the length of a frame is only known from the times, and the last one states both how long it is heard (`BlockDuration`) and what of it is not (`DiscardPadding`), it lasts as long as both together, provided that this is the length of the one in front
 - `SeekPreRoll` becomes a sample group of the type `roll`. AAC gets one of at least one frame even if the file states nothing: every frame needs the one in front of it, and Apple's software leaves out 2,112 samples more at the start of a movie that does not say so
 - Uncompressed sound has one sample per point in time, as in all movies
 - If nothing of a track is played, for example because `CodecDelay` hides all of it, an edit list says so. Without one, a player would play all of it
@@ -97,17 +99,69 @@ Files state times in whole milliseconds as a rule, so pictures at 29.97 per seco
 
 ## 7. What Is Reported as Left Out
 
-`not_carried_over` of the writers names, by their path in the file: `Tags`, `Attachments`, chapters that are not shown, `FlagForced`, transparency (`AlphaMode`), stereo modes and projections that MP4 cannot state, `TrackOperation`, additional data of blocks, interlaced pictures (`FlagInterlaced`), emphasis, the flags for commentaries, for the original language, for texts that describe and for people who hear or see little, and every element of a track or of a cluster that the reader does not know, by its number. Numbers that only tell tracks apart, hints for the memory of players and links to decoders are not listed.
+`not_carried_over` of the writers names, by their path in the file: `Tags`, `Attachments`, chapters that are not shown, `FlagForced`, transparency (`AlphaMode`), stereo modes and projections that MP4 cannot state, `TrackOperation`, additional data of blocks, interlaced pictures of which it is not stated which field comes first (`FlagInterlaced`; otherwise the movie has a box `fiel`), emphasis, the flags for commentaries, for the original language, for texts that describe and for people who hear or see little, and every element of a track or of a cluster that the reader does not know, by its number. Numbers that only tell tracks apart, hints for the memory of players and links to decoders are not listed.
 
-## 8. Comparison with ffmpeg
+## 8. Writing
 
-`tests/matroska/run_tests.py` lets ffmpeg 9.1 write files with 17 combinations of codecs. OMVA turns each into MP4, and ffmpeg reads both: every packet, every decoded picture and every decoded sample of sound has to be the same, and no time may differ by more than a millisecond. Vorbis is the exception with up to 64 samples at the end.
+**If the name of the output ends with `.mkv`, `.mka`, `.mks`, `.mk3d` or `.webm`, remux, cut, extract, join and convert write this format** (`src/mux/matroska.rs`). Otherwise they write MP4. The movie that the component plans is put together in memory first, and passes the verification that an MP4 file would have to pass. The file is then written from this movie, so every rule about times and samples exists once.
+
+### 8.1 The File
+
+1. The segment and all clusters state their length. In front are `SeekHead`, `Info`, `Tracks` and `Chapters`. The index (`Cues`) lies in front of the clusters with `--faststart`, which is the default, and behind them with `--no-faststart`
+2. Times are whole milliseconds. A track with pictures at an even rate, or with frames of sound of one length, states `DefaultDuration`, so that a reader can restore the exact times (§4.1)
+3. The same input leads to the same bytes. `TrackUID` is the number of the track, and the time of writing is not stated
+4. A cluster begins with a key frame of the first track with pictures if the one before it has lasted a second, and in any case after 5 seconds or 5 MiB. The index lists key frames, at most two a second, the clusters if there are no pictures, and every subtitle
+5. Blocks are in the order of their times, as far as the order in which pictures are decoded allows
+6. A `SimpleBlock` holds a frame unless something has to be stated about it: how long the last picture and a subtitle are shown, and which part of a frame of sound is not heard
+
+### 8.2 Sound
+
+- What is not heard in front of the first sound is `CodecDelay`. That much is never played, wherever the sound begins; the reader follows the same rule
+- What is not heard later is `DiscardPadding`: at the end of a frame as a positive number, at its start as a negative one. A frame of which only the middle is heard is refused, unless it is the first one
+- Movies state the end of a recording by a shorter length of the last frame. Decoders give all of the frame, so the rest becomes `DiscardPadding`. The length comes from the frame (§5)
+- Movies can also state other lengths for frames in the middle, as recorders do whose clock is not that of the sound. What counts is then the length of the frame, and the time that the movie states for it. What lies behind the end of a frame is silence
+- Readers ignore pauses shorter than half a frame, because clocks drift. In front of such a pause, the frame gets a `DiscardPadding` of one nanosecond. It tells OMVA's reader that the pause is meant, and changes nothing for others. A pause of up to two milliseconds disappears, but several of them do not add up: as soon as the sound would be more than two milliseconds early, the next frame states its time in this way
+- Uncompressed sound is written in blocks of up to 40 ms, and only the samples that are heard
+
+### 8.3 What Is Refused
+
+Nothing is written in these cases, because a player would show something else than the movie does:
+
+| Case | Error |
+|---|---|
+| Pictures that are decoded and not shown, as after a cut between key frames | unsupported_format / unsupported_edit_list |
+| A track of which nothing is played | unsupported_format / unsupported_edit_list |
+| Parts of frames in the middle of the sound that are not heard, if the frames do not tell how long they are (Vorbis, DTS), as after joining clips | unsupported_format / unsupported_edit_list |
+| A pause of 2 to about 10 milliseconds behind a frame that is not heard from its start | unsupported_format / unsupported_edit_list |
+| Times without a picture between two pictures, parts that are played twice, in another order or at another speed | unsupported_format / unsupported_edit_list |
+| A codec that has no name in this format or in §5; in a WebM file all but VP8, VP9, AV1, Vorbis, Opus and WebVTT | unsupported_format / unsupported_codec |
+| A configuration of the decoder that changes within a track | unsupported_format / unsupported_combination |
+| Mirrored pictures, and turns by other angles than multiples of 90 degrees | unsupported_format / unsupported_combination |
+| Pictures that are stored more than 32 seconds away from their time, and more than 126 tracks | unsupported_format / unsupported_combination |
+| A text that a player would take for a tag | unsupported_format / unsupported_combination |
+
+An experiment with ffmpeg 9.1 led to the first rule: it shows blocks that are marked as invisible, and pictures with negative times.
+
+### 8.4 Texts, Chapters and What Is Lost
+
+- `tx3g` and the texts of QuickTime become S_TEXT/UTF8, and D_WEBVTT/SUBTITLES in WebM. Bold, italic and underlined stay, also if only the sample entry states them. Empty lines are left out, because they would end the text. Colours and positions that differ from the usual ones are in `not_carried_over`, and so are the styles of single characters in texts of QuickTime. The size of the letters is left to the player
+- An unknown colour (2), an unknown brightness (0) and an unknown order of the fields are not written, and `nclc` of QuickTime counts as the limited range
+- Chapters come from `chpl`, or else from a track with chapters of QuickTime
+- The title, the time at which the movie was made, names and languages of tracks stay. `not_carried_over` lists the other boxes that say something: other items of metadata, tracks with time codes, Dolby Vision, pictures for two eyes, projections
+
+### 8.5 The Verification
+
+The written file is read by the rules of §3-7 and compared with the movie: number and kind of the tracks, codec and configuration, size, shape, colour and turn of the pictures, rate and channels, number of the samples and a digest of their bytes, key frames, the time of every picture (2 ms), which part of each frame is heard (3 ms and a sample; a part that is not longer can be missing), every text with its styles and times, chapters, title, names and languages. A digest of the whole file is compared with that of the bytes that were written. A unit test changes each byte of a file in three ways, and the verification notices every change.
+
+## 9. Comparison with ffmpeg
+
+`tests/matroska/run_tests.py` lets ffmpeg 9.1 write files with 17 combinations of codecs. OMVA turns each into MP4, and ffmpeg reads both: every packet, every decoded picture and every decoded sample of sound has to be the same, and no time may differ by more than a millisecond. Vorbis is the exception with up to 64 samples at the end. OMVA then writes each file, and the MP4 file made from it, as MKV or WebM, and ffmpeg has to read the same packets, pictures and samples from these. cut, join, extract and convert have to write the same as they write to MP4.
 
 Where the results differ on purpose: ffmpeg copies the rounded times, so its MP4 file of a movie with 29.97 pictures per second has pictures of different lengths. OMVA's has the exact rate (§4.1).
 
-## 9. Open Issues
+## 10. Open Issues
 
-1. Writing Matroska and WebM
+1. Writing subtitles in WebVTT (`wvtt`) from MP4, ASS, and subtitles with pictures
 2. The length of packets of Vorbis, which comes with a decoder for it
 3. Tracks that are compressed with zlib (subtitles in older files)
 4. DTS, TrueHD, subtitles with pictures, ASS
@@ -116,4 +170,5 @@ Where the results differ on purpose: ffmpeg copies the rounded times, so its MP4
 
 ## Change History
 
+- v0.2 (2027-01-01): writing (§8). The reader hides as much of the start as `CodecDelay` states wherever the sound begins, keeps the order of the fields, and reads the padding of every block
 - v0.1 (2027-01-01): first version

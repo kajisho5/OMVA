@@ -799,6 +799,9 @@ pub struct Movie {
 }
 
 pub struct Track {
+    /// By which number messages name it, from 0. For a movie that is put together in
+    /// memory, this is the number in the file that it comes from.
+    pub number: usize,
     pub id: u32,
     pub handler: [u8; 4],
     /// `video`, `audio`, `subtitle` or `data`.
@@ -974,7 +977,8 @@ impl Movie {
         let (mut tracks, mut ignored) = (Vec::new(), Vec::new());
         for (index, trak) in children.iter().filter(|b| &b.typ == b"trak").enumerate() {
             let mut unused = Vec::new();
-            tracks.push(in_track(index, read_track(&moov, trak, movie_timescale, len, &mut unused))?);
+            let track = in_track(index, read_track(&moov, trak, movie_timescale, len, &mut unused))?;
+            tracks.push(Track { number: index, ..track });
             let path = |name| (Some(index), format!("moov/trak[{index}]/mdia/minf/stbl/{name}"));
             ignored.extend(unused.into_iter().map(path));
         }
@@ -1252,6 +1256,7 @@ fn read_track(
         ignored.push("sdtp".to_string());
     }
     Ok(Track {
+        number: 0,
         id,
         handler,
         kind,
