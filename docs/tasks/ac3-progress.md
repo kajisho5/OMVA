@@ -23,6 +23,12 @@ Seven AC-3 streams violate §4.5(1). At 192 kb/s this affects 44.1 and 48 kHz mo
 
 Unsupported E-AC-3 features include additional or dependent substreams, adaptive hybrid transform, spectral extension, enhanced coupling and transient processing. No official test archive found.
 
+## Stage 4 — AC-3 encoding
+
+Long transforms (§7.2.3.2), one D15 spectral envelope per channel across six blocks, no coupling or dither, a shared SNR search, grouped mantissas, both buffer constraints and both CRCs. The initial reverse CRC computation omitted the initial two bytes. The crc_regions regression checks the two zero remainders and single-byte damage. 44.1 kHz alternates word counts using accumulated fractional words. Input is interleaved s16le, 1,536 samples per channel per call, one of 32/44.1/48 kHz, mono, stereo or 5.1, Table 4.13 rates of at least 48 kb/s per channel. No automatic final padding. Delay 256 samples, LFE limited to seven spectral bins.
+
+Eleven unit tests passed. Generated integration test ran against standalone release builds. Cross-decoded nine Rust streams (54 frames) through OMVA and ffmpeg 9.1, maximum difference one s16 count. Checked source RMS per channel after compensating delay. Compared all samples for 18 external streams, including 5.1 AC-3 with a mono source, and verified the three separate 448 kb/s 5.1 boundary rejections. No multichannel downmix or target loudness processing.
+
 ## Next
 
-Encode AC-3 using the forward transform and check both reconstructions.
+Exercise mutations and time both directions.
