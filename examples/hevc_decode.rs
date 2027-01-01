@@ -1,52 +1,61 @@
 // Decode Annex B HEVC to planar samples in display order.
 use omva::hevc::{access_units, Decoder, Frame};
+use omva::output::{differs_from, write_failed, Temporary};
+use omva::{PErr, R};
 use std::io::{BufWriter, Write};
-use std::path::Path;
 
-fn write(out: &mut impl Write, frames: Vec<Frame>) -> omva::R<()> {
-    for frame in frames {
-        for (i, plane) in frame.planes.iter().enumerate() {
-            let bytes = frame.depths[(i != 0) as usize].div_ceil(8) as usize;
-            for value in plane {
-                out.write_all(&value.to_le_bytes()[..bytes])
-                    .map_err(|e| omva::PErr::new("io_error", "write_failed", e.to_string()))?;
-            }
+fn write(out: &mut impl Write, frame: Frame) -> R<()> {
+    for (i, plane) in frame.planes.iter().enumerate() {
+        let bytes = frame.depths[(i != 0) as usize].div_ceil(8) as usize;
+        for value in plane {
+            out.write_all(&value.to_le_bytes()[..bytes]).map_err(write_failed)?;
         }
     }
     Ok(())
 }
 
-fn run(input: &Path, output: &Path) -> Result<(), String> {
-    if input == Path::new("--check") {
-        let data = std::fs::read(output).map_err(|e| e.to_string())?;
-        let mut decoder = Decoder::new();
-        decoder.require_hashes();
-        let mut count = 0;
-        access_units(&data, |au| {
-            count += decoder.decode(au)?.len();
-            Ok(())
-        }).map_err(|e| omva::err_json(&e))?;
-        count += decoder.finish().map_err(|e| omva::err_json(&e))?.len();
-        if count == 0 { return Err("no pictures to check".into()); }
-        println!("verified {count} pictures");
-        return Ok(());
-    }
-    let data = std::fs::read(input).map_err(|e| e.to_string())?;
-    let mut out = BufWriter::new(std::fs::File::create(output).map_err(|e| e.to_string())?);
+fn decode(data: &[u8], check: bool, mut emit: impl FnMut(Frame) -> R<()>) -> R<usize> {
     let mut decoder = Decoder::new();
-    access_units(&data, |au| write(&mut out, decoder.decode(au)?))
-        .and_then(|_| write(&mut out, decoder.finish()?)).map_err(|e| omva::err_json(&e))?;
-    out.flush().map_err(|e| e.to_string())
+    if check { decoder.require_hashes(); }
+    let mut count = 0;
+    let mut output = |frames: Vec<Frame>| {
+        count += frames.len();
+        for frame in frames { emit(frame)?; }
+        Ok(())
+    };
+    access_units(data, |au| output(decoder.decode(au)?))?;
+    output(decoder.finish()?)?;
+    if count == 0 {
+        return Err(PErr::new("corrupt_file", "invalid_bitstream", "no HEVC output pictures at end of input"));
+    }
+    Ok(count)
+}
+
+fn run() -> R<()> {
+    let args: Vec<_> = std::env::args_os().collect();
+    let usage = || PErr::new("invalid_argument", "invalid_request",
+        "usage: hevc_decode <in.bit> <out.yuv> | hevc_decode --check <in.bit>");
+    let [_, first, second] = args.as_slice() else { return Err(usage()); };
+    let input = first.to_str().ok_or_else(usage)?;
+    let output = second.to_str().ok_or_else(usage)?;
+    if input == "--check" {
+        let data = omva::input::read_file(output)?;
+        let count = decode(&data, true, |_| Ok(()))?;
+        return writeln!(std::io::stdout(), "verified {count} pictures").map_err(write_failed);
+    }
+    differs_from(output, &[input])?;
+    let data = omva::input::read_file(input)?;
+    let mut temp = Temporary::create(output)?;
+    let mut out = BufWriter::new(&mut temp.file);
+    decode(&data, false, |frame| write(&mut out, frame))?;
+    out.flush().map_err(write_failed)?;
+    drop(out);
+    temp.put_in_place(output,true)
 }
 
 fn main() {
-    let args: Vec<_> = std::env::args_os().collect();
-    if args.len() != 3 {
-        eprintln!("usage: hevc_decode <in.bit> <out.yuv> | hevc_decode --check <in.bit>");
-        std::process::exit(2);
-    }
-    if let Err(e) = run(args[1].as_ref(), args[2].as_ref()) {
-        eprintln!("{e}");
+    if let Err(e) = run() {
+        eprintln!("{}", omva::err_json(&e));
         std::process::exit(1);
     }
 }

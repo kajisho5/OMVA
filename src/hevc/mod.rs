@@ -112,6 +112,8 @@ impl Decoder {
                     let s = self.sps.get(&p.sps).ok_or_else(|| invalid("PPS refers to missing SPS"))?;
                     let v = self.vps.get(&s.vps).ok_or_else(|| invalid("SPS refers to missing VPS"))?;
                     require(nal.tid as u32 <= s.layers && s.layers <= v.layers, "TemporalId exceeds sublayer count")?;
+                    require(pic.as_ref().is_none_or(|p| p.segments.len() < s.level.segments),
+                        "too many slice segments for HEVC level")?;
                     let previous = pic.as_ref().and_then(|p| p.segments.last()).map(|v| &v.slice);
                     let mut slice = Slice::read(b, nal, discard, p, s, previous)?;
                     let header = b.0.position()/8;
@@ -162,7 +164,11 @@ impl Decoder {
     /// Decode one access unit. Parameter sets can arrive alone.
     pub fn decode(&mut self, units: &[&[u8]]) -> R<Vec<Frame>> {
         let index = self.next;
-        let (pic, indices) = self.prepare(units)?;
+        let (pic, indices) = self.prepare(units).map_err(|mut e| {
+            if e.category == "corrupt_file" { e.code = "invalid_bitstream".into(); }
+            e.message = format!("HEVC access unit {index}: {}", e.message);
+            e
+        })?;
         if let Some(pic) = pic {
             let Some(poc) = self.buffer.reference(index) else { return self.output(indices); };
             let p = &self.pps[&pic.pps];

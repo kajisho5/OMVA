@@ -36,6 +36,18 @@ fn tiles(p: &Pps, width: usize, height: usize) -> R<Vec<Tile>> {
     Ok(out)
 }
 
+// The last bit read into the CABAC offset is the stop or alignment
+// bit (§9.3.5.6). Only the final subset can have cabac_zero_word padding.
+fn trailing(bytes: &[u8], position: usize, last: bool) -> R<()> {
+    let end = position.div_ceil(8);
+    require(end > 0 && end <= bytes.len(), "missing HEVC CABAC trailing bits")?;
+    let mask = 1u8 << ((8-position%8)%8);
+    require(bytes[end-1] & (mask | (mask-1)) == mask, "invalid HEVC CABAC alignment")?;
+    let extra = &bytes[end..];
+    require(extra.is_empty() || (last && extra.len() % 2 == 0 && extra.iter().all(|&b| b == 0)),
+        "data after HEVC CABAC termination")
+}
+
 pub(super) fn decode(s: &Sps, p: &Pps, pic: &Picture, poc: i32, ready: &BTreeMap<u32, Saved>,
                      buffer: &order::Buffer, data: &mut PictureData) -> R<()> {
     let (w,h) = s.grid();
@@ -61,6 +73,7 @@ pub(super) fn decode(s: &Sps, p: &Pps, pic: &Picture, poc: i32, ready: &BTreeMap
         }
         let initial = || Contexts::new(slice.init, slice.qp);
         let mut starts = slice.starts.iter().copied().chain([segment.data.len()]);
+        let mut start = 0;
         let mut end = starts.next().ok_or_else(|| invalid("empty segment"))?;
         let c = Cabac::new(&segment.data[..end], saved.take().unwrap_or_else(initial))?;
         let mut tree = Tree { s, p, slice, lists, c, data, qp, region: (slice_id,0),
@@ -89,13 +102,15 @@ pub(super) fn decode(s: &Sps, p: &Pps, pic: &Picture, poc: i32, ready: &BTreeMap
             if p.sync && x == t.x+1 { wave = Some(tree.c.contexts.clone()); }
             if tree.c.terminate()? {
                 require(starts.next().is_none(), "unused HEVC entry points")?;
+                trailing(&segment.data[start..end],tree.c.bits.0.position(),true)?;
                 saved = Some(tree.c.contexts);
                 qp = tree.qp;
                 break;
             }
             if x+1 == t.right && (p.sync || y+1 == t.bottom) {
                 require(tree.c.terminate()?, "missing end_of_subset_one_bit")?;
-                let start = end;
+                trailing(&segment.data[start..end],tree.c.bits.0.position(),false)?;
+                start = end;
                 end = starts.next().ok_or_else(|| invalid("missing HEVC entry point"))?;
                 tree.c = Cabac::new(&segment.data[start..end],initial())?;
             }
@@ -107,6 +122,16 @@ pub(super) fn decode(s: &Sps, p: &Pps, pic: &Picture, poc: i32, ready: &BTreeMap
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cabac_stop_and_alignment() {
+        assert!(trailing(&[0x88], 5, false).is_ok());
+        assert!(trailing(&[0x80], 5, false).is_err());
+        assert!(trailing(&[0x89], 5, false).is_err());
+        assert!(trailing(&[0x88,0,0], 5, true).is_ok());
+        assert!(trailing(&[0x88,0,0], 5, false).is_err());
+        assert!(trailing(&[0x88,0], 5, true).is_err());
+    }
 
     #[test]
     fn tile_boundaries() {

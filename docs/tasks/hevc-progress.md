@@ -51,6 +51,15 @@ Branch `codex/hevc-decoder`. Source for the codec is Rec. ITU-T H.265 (01/2026).
 - QMATRIX_A_RExt_Sony_1 first differed on picture 0 Y at (139,0). Equation 8-298 rotates after scaling. The regression test with a nonuniform 4x4 matrix fails with the old order. The corrected output matches the archive. Changing the shift in equation 8-324 also fails the signed precision test.
 - Twenty unit tests, clippy for the example and 39 generated cases passed, including monochrome, 4:2:2 and 4:4:4 at 12 bits. Separate colour planes are outside the A.3.5 profiles and are unsupported.
 
+## Stage 8 complete
+
+- Added the level constraints for DPB capacity, slice counts and tile grids, checked entry points and reference counts, and checked CABAC trailing bits, alignment and padding. The example publishes the output only after successful decoding and reports structured errors.
+- The generated suite now mutates four locally encoded streams, producing 5,000 distinct examples each of byte corruption, deletion, repetition and exchange. Each is run separately with a ten-second timeout. All 20,000 ended with nonempty output or a structured error without an output file.
+- Removing the first P reference after an IDR reported the missing POC. A missing PPS, a truncated slice and data after CABAC termination were rejected. Using the wrong comparison at the quarter-size DPB boundary or ignoring nonzero CABAC padding failed the respective unit tests.
+- The Linux check.py hevc run took 103.1 seconds, including the damage campaign and all 39 generated encodes. Clippy passed for the package and the example.
+- The full cargo test run passed 586 tests including 22 HEVC tests. With the added checks, all 147 HEVC_v1 and all 49 RExt results still agree with the stage 6 and 7 checks. A repeat of the damage campaign with Linux wait4 gave 13 nonempty outputs, 19,987 errors, a maximum of 0.120 seconds per process and peak child RSS of 15,488 KiB including process overhead. These measurements cover those four seeds.
+- Results through this stage are in [PR 96](https://github.com/kajisho5/OMVA/pull/96). No macOS or Windows runs or exhaustive conformance claims.
+
 ## Next
 
-Stage 8. Audit limits, truncated data, references, arithmetic and errors. Run the damaged-stream campaign and the full test commands. Stage 9 follows in a stacked PR.
+Stage 9. Keep this branch for the correctness review. Measure speed changes on a branch based on it and open a separate PR against this branch. Do not merge.

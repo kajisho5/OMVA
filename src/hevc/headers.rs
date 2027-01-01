@@ -222,7 +222,45 @@ pub struct Pcm {
     pub unfiltered: bool,
 }
 
+// Table A.8. Level 8.5 has no normative bounds. Apply the largest
+// supported picture dimensions as an implementation limit there.
+#[derive(Clone, Copy)]
+pub struct Level {
+    pub samples: u32,
+    pub segments: usize,
+    pub columns: usize,
+    pub rows: usize,
+}
+
+impl Level {
+    fn read(id: u32) -> R<Self> {
+        let (samples, segments, columns, rows) = match id {
+            30 => (36864,16,1,1),
+            60 => (122880,16,1,1),
+            63 => (245760,20,1,1),
+            90 => (552960,30,2,2),
+            93 => (983040,40,3,3),
+            120 | 123 => (2228224,75,5,5),
+            150 | 153 | 156 => (8912896,200,10,11),
+            180 | 183 | 186 => (35651584,600,20,22),
+            189 => (80216064,600,20,22),
+            210 | 213 | 216 | 255 => (142606336,1800,40,44),
+            _ => return Err(invalid(&format!("invalid HEVC level {id}"))),
+        };
+        Ok(Self { samples, segments, columns, rows })
+    }
+
+    fn capacity(self, size: u32) -> usize {
+        // A-2 for profiles without current-picture referencing.
+        if size <= self.samples/4 { 16 }
+        else if size <= self.samples/2 { 12 }
+        else if size <= 3*self.samples/4 { 8 }
+        else { 6 }
+    }
+}
+
 pub struct Sps {
+    pub level: Level,
     pub min_cb: usize,
     pub min_tb: usize,
     pub max_tb: usize,
@@ -270,13 +308,8 @@ impl Sps {
         let separate = format == 3 && b.flag()?;
         let width = b.ue(33776)?;
         let height = b.ue(33776)?;
-        // Table A.8 and A.4.1. No sample storage has been allocated yet.
-        let max = match level {
-            30 => 36864, 60 => 122880, 63 => 245760, 90 => 552960, 93 => 983040,
-            120 | 123 => 2228224, 150 | 153 | 156 => 8912896, 180 | 183 | 186 => 35651584,
-            189 => 80216064, 210 | 213 | 216 | 255 => 142606336,
-            _ => return Err(invalid(&format!("invalid HEVC level {level}"))),
-        };
+        let level = Level::read(level)?;
+        let max = level.samples;
         require(width * height <= max && width * width <= 8 * max && height * height <= 8 * max,
                 "HEVC dimensions exceed level")?;
         let mut crop = [0; 4];
@@ -289,6 +322,7 @@ impl Sps {
         let depths = [8 + b.ue(8)?, 8 + b.ue(8)?];
         let poc_bits = 4 + b.ue(12)?;
         let limits = ordering(b, layers)?;
+        require(limits.capacity <= level.capacity(width * height), "HEVC DPB exceeds level")?;
         let min = 3 + b.ue(3)?;
         let log = min + b.ue(6 - min)?;
         require(log >= 4 && width % (1 << min) == 0 && height % (1 << min) == 0, "invalid SPS coding block grid")?;
@@ -308,6 +342,7 @@ impl Sps {
             require(bits[0] <= depths[0] && (format == 0 || bits[1] <= depths[1]), "PCM depth exceeds SPS depth")?;
             let small = 3 + b.ue(2)?;
             let large = small + b.ue(5 - small)?;
+            require(large <= log, "PCM size exceeds CTB")?;
             Some(Pcm { depths: bits, min: 1 << small, max: 1 << large, unfiltered: b.flag()? })
         } else { None };
         let mut short = Vec::new();
@@ -340,7 +375,7 @@ impl Sps {
             if extension { b.extension()?; }
         }
         b.end()?;
-        Ok((id, Self { min_cb: 1 << min, min_tb: 1 << min_tb, max_tb: 1 << max_tb,
+        Ok((id, Self { level, min_cb: 1 << min, min_tb: 1 << min_tb, max_tb: 1 << max_tb,
             hierarchy, scaling, amp, pcm, strong, range: tools, vps, layers, format, separate, width, height, crop, depths, poc_bits,
             limits, ctb, sao, short, long, temporal, color, aspect }))
     }
@@ -576,6 +611,7 @@ impl Slice {
             self.rps(b, s)?;
             s.temporal && b.flag()?
         };
+        require(self.short.len() + self.long.len() < s.limits.capacity, "reference set exceeds DPB")?;
         let chroma = s.format != 0 && !s.separate;
         if s.sao {
             self.sao = [b.flag()?, chroma && b.flag()?];
@@ -638,15 +674,19 @@ impl Slice {
         slice.address = address;
         slice.starts.clear();
         if p.tiles || p.sync {
-            let count = b.ue(w * h - 1)?;
+            let [cols,rows] = if p.tiles { p.tile_counts } else { [1,1] };
+            require(cols <= s.level.columns && rows <= s.level.rows &&
+                cols <= w as usize && rows <= h as usize, "tile grid exceeds level or picture")?;
+            let subsets = cols * if p.sync { h as usize } else { rows };
+            let count = b.ue(subsets as u32 - 1)?;
             if count != 0 {
                 let bits = 1 + b.ue(31)?;
+                require(count as usize <= b.0.remaining() / bits as usize, "truncated entry point table")?;
                 let mut bytes = 0u64;
                 for _ in 0..count {
                     bytes += b.u(bits)? as u64 + 1;
                     slice.starts.push(usize::try_from(bytes).map_err(|_| invalid("HEVC entry point overflow"))?);
                 }
-
             }
         }
         if p.extension {
@@ -662,6 +702,15 @@ impl Slice {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dpb_level_thresholds() {
+        let level = Level::read(30).unwrap();
+        for (size,count) in [(9216,16),(9217,12),(18432,12),(18433,8),(27648,8),(27649,6)] {
+            assert_eq!(level.capacity(size),count);
+        }
+        assert!(Level::read(31).is_err());
+    }
 
     #[test]
     fn predicted_set_crosses_zero_and_retains_unused_entries() {

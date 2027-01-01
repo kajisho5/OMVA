@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
 """Check HEVC output bytes and hashes with streams generated in a temporary directory."""
+import hashlib
+import json
+import random
+import re
+import time
 from pathlib import Path
 import subprocess
 import tempfile
@@ -63,9 +68,67 @@ def crc_picture(work):
         raise AssertionError(("changed Cr CRC accepted or mislocated", bad.stderr))
 
 
+def damaged(work):
+    # Keep the seeds small enough to run the entire campaign with a
+    # separate process and an independent timeout for each stream.
+    seeds = []
+    src = work / "damaged.bit"
+    dst = work / "damaged.yuv"
+    for fmt, opt in [("yuv420p", "bframes=0"), ("yuv420p10le", "bframes=2"),
+                     ("yuv422p", "lossless=1"), ("yuv444p12le", "tskip=1")]:
+        params = "log-level=error:pools=none:frame-threads=1:hash=1:wpp=0:" + opt
+        run("ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", f"testsrc2=size=64x64,format={fmt}",
+            "-frames:v", "3", "-c:v", "libx265", "-x265-params", params, "-f", "hevc", src)
+        # The encoder's version message would otherwise take most of the mutations.
+        nals = re.split(b"\x00\x00+\x01", src.read_bytes())[1:]
+        seed = b"".join(b"\x00\x00\x01" + n for n in nals if n[0] >> 1 != 39)
+        src.write_bytes(seed)
+        run(DEC, "--check", src)
+        seeds.append(seed)
+
+    rng = random.Random(265)
+    seen = set()
+    pictures = 0
+    worst = 0
+    while len(seen) < 20000:
+        original = rng.choice(seeds)
+        i, j, k, m = sorted(rng.sample(range(len(original)+1), 4))
+        mode = len(seen) % 4
+        if mode == 0:
+            stream = bytearray(original)
+            for _ in range(rng.randrange(1, 6)):
+                stream[rng.randrange(len(stream))] ^= rng.randrange(1, 256)
+        elif mode == 1:
+            stream = original[:i] + original[j:]
+        elif mode == 2:
+            stream = original[:j] + original[i:j] + original[j:]
+        else:
+            stream = original[:i] + original[k:m] + original[j:k] + original[i:j] + original[m:]
+        key = hashlib.sha256(stream).digest()
+        if key in seen or stream == original:
+            continue
+        seen.add(key)
+        src.write_bytes(stream)
+        dst.unlink(missing_ok=True)
+        start = time.monotonic()
+        result = subprocess.run([DEC, src, dst], capture_output=True, timeout=10)
+        worst = max(worst, time.monotonic() - start)
+        if result.returncode == 0 and dst.stat().st_size > 0:
+            pictures += 1
+        elif result.returncode == 1 and not dst.exists():
+            err = json.loads(result.stderr)["error"]
+            if err["category"] == "unsupported_format" or err["code"] == "invalid_bitstream":
+                continue
+            raise AssertionError((len(seen), err))
+        else:
+            raise AssertionError((len(seen), result.returncode, result.stderr[:500]))
+    print("[OK]", len(seen), "damaged streams,", pictures, "with output, longest", round(worst, 3), "s")
+
+
 def main():
     subprocess.run(["cargo", "build", "--release", "--example", "hevc_decode"], cwd=ROOT, check=True)
     with tempfile.TemporaryDirectory() as tmp:
+        damaged(Path(tmp))
         crc_picture(Path(tmp))
         for fmt in ("gray12le", "yuv422p12le", "yuv444p12le"):
             compare(Path(tmp), "146x114", fmt, "wpp=0:bframes=3:tskip=1", 8, 1)
