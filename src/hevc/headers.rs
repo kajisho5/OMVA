@@ -1,0 +1,588 @@
+//! Parameter sets and slice segment headers (§7.3.2–7.3.7).
+
+use super::*;
+
+#[derive(Default, Clone, Copy)]
+pub struct Limits {
+    pub capacity: usize,
+    pub reorder: usize,
+    pub latency: Option<u64>,
+}
+
+fn sublayers(b: &mut Bits) -> R<u32> {
+    let layers = b.u(3)?;
+    require(layers < 7, "too many temporal sublayers")?;
+    require(b.flag()? || layers != 0, "single sublayer without temporal nesting")?;
+    Ok(layers)
+}
+
+fn tier_level(b: &mut Bits, layers: u32) -> R<u32> {
+    b.skip(88)?;
+    let level = b.u(8)?;
+    let mut extra = 0;
+    for _ in 0..layers {
+        if b.flag()? { extra += 88; }
+        if b.flag()? { extra += 8; }
+    }
+    if layers != 0 {
+        require(b.u(2 * (8 - layers))? == 0, "reserved sublayer bits")?;
+    }
+    b.skip(extra)?;
+    Ok(level)
+}
+
+fn ordering(b: &mut Bits, layers: u32) -> R<Limits> {
+    let mut limits = Limits::default();
+    for _ in (if b.flag()? { 0 } else { layers })..=layers {
+        let size = b.ue(15)?;
+        let reorder = b.ue(size)? as usize;
+        let increase = b.ue(u32::MAX)?;
+        require(size as usize + 1 >= limits.capacity && reorder >= limits.reorder, "decreasing sublayer limits")?;
+        limits = Limits {
+            capacity: size as usize + 1, reorder,
+            latency: increase.checked_sub(1).map(|v| v as u64 + reorder as u64),
+        };
+    }
+    Ok(limits)
+}
+
+fn timing(b: &mut Bits) -> R<()> {
+    require(b.u(32)? != 0 && b.u(32)? != 0, "zero clock rate in timing information")?;
+    if b.flag()? {
+        b.ue(u32::MAX)?;
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct Hrd {
+    nal: bool,
+    vcl: bool,
+    sub: bool,
+}
+
+impl Hrd {
+    fn read(&mut self, b: &mut Bits, layers: u32, common: bool) -> R<()> {
+        if common {
+            self.nal = b.flag()?;
+            self.vcl = b.flag()?;
+            if self.nal || self.vcl {
+                self.sub = b.flag()?;
+                b.skip(if self.sub { 46 } else { 23 })?;
+            }
+        }
+        for _ in 0..=layers {
+            let fixed = b.flag()? || b.flag()?;
+            if fixed { b.ue(2047)?; }
+            let count = if !fixed && b.flag()? { 0 } else { b.ue(31)? };
+            for present in [self.nal, self.vcl] {
+                if present {
+                    for _ in 0..=count {
+                        b.ue(u32::MAX)?;
+                        b.ue(u32::MAX)?;
+                        if self.sub {
+                            b.ue(u32::MAX)?;
+                            b.ue(u32::MAX)?;
+                        }
+                        b.flag()?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+pub struct Vps {
+    pub layers: u32,
+}
+
+impl Vps {
+    pub fn read(b: &mut Bits) -> R<(u32, Self)> {
+        let id = b.u(4)?;
+        let base = b.u(2)?;
+        if base != 3 { return Err(unsupported("unsupported_extension", "HEVC external base layer")); }
+        b.skip(6)?;
+        let layers = sublayers(b)?;
+        require(b.u(16)? == 65535, "wrong VPS reserved bits")?;
+        tier_level(b, layers)?;
+        ordering(b, layers)?;
+        let max_id = b.u(6)?;
+        let sets = b.ue(1023)?;
+        b.skip(((max_id + 1) * sets) as usize)?;
+        if b.flag()? {
+            timing(b)?;
+            let mut hrd = Hrd::default();
+            for i in 0..b.ue(sets + 1)? {
+                b.ue(sets)?;
+                let common = i == 0 || b.flag()?;
+                hrd.read(b, layers, common)?;
+            }
+        }
+        // A base-layer decoder does not use the VPS extension.
+        if !b.flag()? { b.end()?; }
+        Ok((id, Self { layers }))
+    }
+}
+
+fn vui(b: &mut Bits, layers: u32) -> R<(ColorInfo, Option<(u16, u16)>)> {
+    let mut color = ColorInfo::default();
+    let mut aspect = None;
+    if b.flag()? {
+        let table = [(1,1), (12,11), (10,11), (16,11), (40,33), (24,11), (20,11), (32,11),
+                     (80,33), (18,11), (15,11), (64,33), (160,99), (4,3), (3,2), (2,1)];
+        aspect = match b.u(8)? {
+            0 => None,
+            255 => {
+                let (w, h) = (b.u(16)? as u16, b.u(16)? as u16);
+                (w != 0 && h != 0).then_some((w, h))
+            }
+            i @ 1..=16 => Some(table[i as usize - 1]),
+            _ => return Err(invalid("reserved VUI aspect ratio")),
+        };
+    }
+    if b.flag()? { b.flag()?; }
+    if b.flag()? {
+        b.skip(3)?;
+        color.full_range = b.flag()?;
+        if b.flag()? {
+            color.colour_primaries = Some(b.u(8)? as u8);
+            color.transfer_characteristics = Some(b.u(8)? as u8);
+            color.matrix_coefficients = Some(b.u(8)? as u8);
+        }
+    }
+    if b.flag()? {
+        color.chroma_location = Some(b.ue(5)? as u8);
+        b.ue(5)?;
+    }
+    b.skip(3)?;
+    if b.flag()? {
+        for _ in 0..4 { b.ue(u32::MAX)?; }
+    }
+    if b.flag()? {
+        timing(b)?;
+        if b.flag()? { Hrd::default().read(b, layers, true)?; }
+    }
+    if b.flag()? {
+        b.skip(3)?;
+        for max in [4095, 16, 16, 15, 15] { b.ue(max)?; }
+    }
+    Ok((color, aspect))
+}
+
+fn scaling_lists(b: &mut Bits) -> R<()> {
+    for size in 0..4 {
+        for matrix in 0..if size == 3 { 2 } else { 6 } {
+            if b.flag()? {
+                if size > 1 { b.se(-7, 247)?; }
+                for _ in 0..if size == 0 { 16 } else { 64 } { b.se(-128, 127)?; }
+            } else {
+                b.ue(matrix)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+// Negative deltas nearest first, followed by positive deltas nearest first.
+pub type Short = Vec<(i32, bool)>;
+
+fn short_term(b: &mut Bits, sets: &[Short], inline: bool) -> R<Short> {
+    let mut refs = Vec::new();
+    if !sets.is_empty() && b.flag()? {
+        let back = if inline { b.ue(sets.len() as u32 - 1)? as usize } else { 0 };
+        let sign = if b.flag()? { -1 } else { 1 };
+        let delta = sign * (b.ue(32767)? as i32 + 1);
+        let base = &sets[sets.len() - back - 1];
+        for &(poc, _) in base.iter().chain([(0, false)].iter()) {
+            let used = b.flag()?;
+            if (used || b.flag()?) && poc + delta != 0 {
+                refs.push((poc + delta, used));
+            }
+        }
+        refs.sort_by_key(|&(v, _)| (v > 0, v.abs()));
+        require(refs.len() <= 15, "too many predicted references")?;
+    } else {
+        let before = b.ue(15)?;
+        let after = b.ue(15 - before)?;
+        for (count, sign) in [(before, -1), (after, 1)] {
+            let mut delta = 0;
+            for _ in 0..count {
+                delta += sign * (b.ue(32767)? as i32 + 1);
+                refs.push((delta, b.flag()?));
+            }
+        }
+    }
+    Ok(refs)
+}
+
+pub struct Sps {
+    pub vps: u32,
+    pub layers: u32,
+    pub format: u32,
+    pub separate: bool,
+    pub width: u32,
+    pub height: u32,
+    pub depths: [u32; 2],
+    pub poc_bits: u32,
+    pub limits: Limits,
+    pub ctb: u32,
+    pub sao: bool,
+    pub short: Vec<Short>,
+    pub long: Option<Vec<(u32, bool)>>,
+    pub temporal: bool,
+}
+
+impl Sps {
+    pub fn grid(&self) -> (u32, u32) {
+        (self.width.div_ceil(self.ctb), self.height.div_ceil(self.ctb))
+    }
+
+    pub fn read(b: &mut Bits) -> R<(u32, Self)> {
+        let vps = b.u(4)?;
+        let layers = sublayers(b)?;
+        let level = tier_level(b, layers)?;
+        let id = b.ue(15)?;
+        let format = b.ue(3)?;
+        let separate = format == 3 && b.flag()?;
+        let width = b.ue(33776)?;
+        let height = b.ue(33776)?;
+        // Table A.8 and A.4.1. No sample storage has been allocated yet.
+        let max = match level {
+            30 => 36864, 60 => 122880, 63 => 245760, 90 => 552960, 93 => 983040,
+            120 | 123 => 2228224, 150 | 153 | 156 => 8912896, 180 | 183 | 186 => 35651584,
+            189 => 80216064, 210 | 213 | 216 | 255 => 142606336,
+            _ => return Err(invalid(&format!("invalid HEVC level {level}"))),
+        };
+        require(width * height <= max && width * width <= 8 * max && height * height <= 8 * max,
+                "HEVC dimensions exceed level")?;
+        let mut crop = [0; 4];
+        if b.flag()? {
+            let sx = if matches!(format, 1 | 2) { 2 } else { 1 };
+            let sy = if format == 1 { 2 } else { 1 };
+            crop = [b.ue(width)? * sx, b.ue(width)? * sx, b.ue(height)? * sy, b.ue(height)? * sy];
+        }
+        require(crop[0] + crop[1] < width && crop[2] + crop[3] < height, "empty HEVC conformance window")?;
+        let depths = [8 + b.ue(8)?, 8 + b.ue(8)?];
+        let poc_bits = 4 + b.ue(12)?;
+        let limits = ordering(b, layers)?;
+        let min = 3 + b.ue(3)?;
+        let log = min + b.ue(6 - min)?;
+        require(log >= 4 && width % (1 << min) == 0 && height % (1 << min) == 0, "invalid SPS coding block grid")?;
+        let ctb = 1 << log;
+        let min_tb = 2 + b.ue(min - 3)?;
+        require(min_tb <= 5, "invalid SPS minimum transform size")?;
+        b.ue(5.min(log) - min_tb)?;
+        b.ue(log - min_tb)?;
+        b.ue(log - min_tb)?;
+        if b.flag()? && b.flag()? { scaling_lists(b)?; }
+        b.flag()?;
+        let sao = b.flag()?;
+        if b.flag()? {
+            b.skip(8)?;
+            let pcm = 3 + b.ue(2)?;
+            b.ue(5 - pcm)?;
+            b.flag()?;
+        }
+        let mut short = Vec::new();
+        for _ in 0..b.ue(64)? {
+            let set = short_term(b, &short, false)?;
+            short.push(set);
+        }
+        let long = if b.flag()? {
+            let mut entries = Vec::new();
+            for _ in 0..b.ue(32)? {
+                entries.push((b.u(poc_bits)?, b.flag()?));
+            }
+            Some(entries)
+        } else { None };
+        let temporal = b.flag()?;
+        b.flag()?;
+        if b.flag()? { vui(b, layers)?; }
+        if b.flag()? {
+            let range = b.flag()?;
+            if b.u(3)? != 0 { return Err(unsupported("unsupported_extension", "HEVC SPS extension")); }
+            let extension = b.u(4)? != 0;
+            if range { b.skip(9)?; }
+            if extension { b.extension()?; }
+        }
+        b.end()?;
+        Ok((id, Self { vps, layers, format, separate, width, height, depths, poc_bits,
+            limits, ctb, sao, short, long, temporal }))
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct Filter {
+    pub off: bool,
+}
+
+impl Filter {
+    fn read(b: &mut Bits) -> R<Self> {
+        if b.flag()? {
+            Ok(Self { off: true })
+        } else {
+            b.se(-6, 6)?;
+            b.se(-6, 6)?;
+            Ok(Self { off: false })
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Pps {
+    pub sps: u32,
+    dependent: bool,
+    output: bool,
+    extra: usize,
+    cabac_init: bool,
+    refs: [u32; 2],
+    qp: i32,
+    offsets: [i32; 2],
+    chroma_qp: bool,
+    weights: [bool; 2],
+    pub tiles: bool,
+    pub sync: bool,
+    across: bool,
+    override_filter: bool,
+    filter: Filter,
+    lists: bool,
+    extension: bool,
+    offset_list: bool,
+}
+
+impl Pps {
+    pub fn read(b: &mut Bits) -> R<(u32, Self)> {
+        let id = b.ue(63)?;
+        let mut p = Self {
+            sps: b.ue(15)?, dependent: b.flag()?, output: b.flag()?, extra: b.u(3)? as usize,
+            ..Self::default()
+        };
+        b.flag()?;
+        p.cabac_init = b.flag()?;
+        p.refs = [1 + b.ue(14)?, 1 + b.ue(14)?];
+        p.qp = 26 + b.se(-74, 25)?;
+        b.flag()?;
+        let skip = b.flag()?;
+        if b.flag()? { b.ue(3)?; }
+        p.offsets = [b.se(-12, 12)?, b.se(-12, 12)?];
+        p.chroma_qp = b.flag()?;
+        p.weights[1] = b.flag()?;
+        p.weights[0] = b.flag()?;
+        b.flag()?;
+        p.tiles = b.flag()?;
+        p.sync = b.flag()?;
+        if p.tiles {
+            let cols = b.ue(39)?;
+            let rows = b.ue(43)?;
+            if !b.flag()? {
+                for _ in 0..cols + rows { b.ue(2111)?; }
+            }
+            b.flag()?;
+        }
+        p.across = b.flag()?;
+        if b.flag()? {
+            p.override_filter = b.flag()?;
+            p.filter = Filter::read(b)?;
+        }
+        if b.flag()? { scaling_lists(b)?; }
+        p.lists = b.flag()?;
+        b.ue(4)?;
+        p.extension = b.flag()?;
+        if b.flag()? {
+            let range = b.flag()?;
+            if b.u(3)? != 0 { return Err(unsupported("unsupported_extension", "HEVC PPS extension")); }
+            let extension = b.u(4)? != 0;
+            if range {
+                if skip { b.ue(3)?; }
+                b.flag()?;
+                p.offset_list = b.flag()?;
+                if p.offset_list {
+                    b.ue(3)?;
+                    for _ in 0..=b.ue(5)? {
+                        b.se(-12, 12)?;
+                        b.se(-12, 12)?;
+                    }
+                }
+                b.ue(6)?;
+                b.ue(6)?;
+            }
+            if extension { b.extension()?; }
+        }
+        b.end()?;
+        Ok((id, p))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Long {
+    pub lsb: u32,
+    pub used: bool,
+    pub cycle: Option<i64>,
+}
+
+#[derive(Default, Clone)]
+pub struct Slice {
+    pub discard: bool,
+    pub address: usize,
+    pub output: bool,
+    pub lsb: u32,
+    pub short: Short,
+    pub long: Vec<Long>,
+    pub kind: u32,
+    pub sao: [bool; 2],
+    pub qp: i32,
+    pub filter: Filter,
+}
+
+fn weights(b: &mut Bits, chroma: bool, counts: &[u32]) -> R<()> {
+    let denom = b.ue(7)? as i32;
+    if chroma { b.se(-denom, 7 - denom)?; }
+    for &count in counts {
+        let luma = b.u(count)?;
+        let colour = if chroma { b.u(count)? } else { 0 };
+        for i in (0..count).rev() {
+            if luma & (1 << i) != 0 {
+                b.se(-128, 127)?;
+                b.se(-32768, 32767)?;
+            }
+            if colour & (1 << i) != 0 {
+                for _ in 0..2 {
+                    b.se(-128, 127)?;
+                    b.se(-131072, 131071)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+impl Slice {
+    fn rps(&mut self, b: &mut Bits, s: &Sps) -> R<()> {
+        self.lsb = b.u(s.poc_bits)?;
+        self.short = if b.flag()? {
+            s.short[b.index(s.short.len())?].clone()
+        } else {
+            short_term(b, &s.short, true)?
+        };
+        if let Some(table) = &s.long {
+            let count = if table.is_empty() { 0 } else { b.ue(table.len() as u32)? };
+            let n = b.ue(16)?;
+            require(count + n + (self.short.len() as u32) < s.limits.capacity as u32, "RPS exceeds DPB")?;
+            let mut cycle = 0;
+            for i in 0..count + n {
+                let (lsb, used) = if i < count {
+                    table[b.index(table.len())?]
+                } else {
+                    (b.u(s.poc_bits)?, b.flag()?)
+                };
+                if i == count { cycle = 0; }
+                let present = b.flag()?;
+                if present { cycle += b.ue(1 << (32 - s.poc_bits))? as i64; }
+                self.long.push(Long { lsb, used, cycle: present.then_some(cycle) });
+            }
+        }
+        Ok(())
+    }
+
+    fn independent(&mut self, b: &mut Bits, nal: Nal, p: &Pps, s: &Sps) -> R<()> {
+        b.skip(p.extra)?;
+        self.kind = b.ue(2)?;
+        require(!nal.irap() || self.kind == 2, "inter slice in base-layer IRAP")?;
+        self.output = !p.output || b.flag()?;
+        if s.separate { require(b.u(2)? < 3, "invalid colour plane")?; }
+        let temporal = if matches!(nal.kind, 19 | 20) {
+            false
+        } else {
+            self.rps(b, s)?;
+            s.temporal && b.flag()?
+        };
+        let chroma = s.format != 0 && !s.separate;
+        if s.sao {
+            self.sao = [b.flag()?, chroma && b.flag()?];
+        }
+        if self.kind < 2 {
+            let lists = 2 - self.kind as usize;
+            let mut refs = p.refs;
+            if b.flag()? {
+                for n in &mut refs[..lists] { *n = 1 + b.ue(14)?; }
+            }
+            let total = self.short.iter().filter(|r| r.1).count() + self.long.iter().filter(|r| r.used).count();
+            require(total > 0, "inter slice without a current reference")?;
+            if p.lists && total > 1 {
+                for &n in &refs[..lists] {
+                    if b.flag()? {
+                        for _ in 0..n { b.index(total)?; }
+                    }
+                }
+            }
+            if lists == 2 { b.flag()?; }
+            if p.cabac_init { b.flag()?; }
+            if temporal {
+                let list = (lists == 2 && !b.flag()?) as usize;
+                if refs[list] > 1 { b.ue(refs[list] - 1)?; }
+            }
+            if p.weights[self.kind as usize] { weights(b, chroma, &refs[..lists])?; }
+            b.ue(4)?;
+        }
+        self.qp = p.qp + b.se(-99, 99)?;
+        require((-(s.depths[0] as i32 - 8) * 6..=51).contains(&self.qp), "slice QP outside range")?;
+        if p.chroma_qp {
+            for offset in p.offsets {
+                require((offset + b.se(-12, 12)?).abs() <= 12, "slice chroma QP offset outside range")?;
+            }
+        }
+        if p.offset_list { b.flag()?; }
+        self.filter = if p.override_filter && b.flag()? { Filter::read(b)? } else { p.filter };
+        if p.across && (self.sao.contains(&true) || !self.filter.off) { b.flag()?; }
+        Ok(())
+    }
+
+    pub fn read(b: &mut Bits, nal: Nal, discard: bool, p: &Pps, s: &Sps, previous: Option<&Slice>) -> R<Self> {
+        let (w, h) = s.grid();
+        let dependent = previous.is_some() && p.dependent && b.flag()?;
+        let address = if previous.is_some() {
+            let address = b.index((w * h) as usize)?;
+            require(address != 0, "second segment at CTB zero")?;
+            address
+        } else { 0 };
+        let mut slice = if let Some(prev) = previous.filter(|_| dependent) {
+            prev.clone()
+        } else {
+            let mut slice = Slice { discard, ..Self::default() };
+            slice.independent(b, nal, p, s)?;
+            slice
+        };
+        slice.address = address;
+        if p.tiles || p.sync {
+            let count = b.ue(w * h - 1)?;
+            if count != 0 {
+                let bits = 1 + b.ue(31)?;
+                let mut bytes = 0u64;
+                for _ in 0..count { bytes += b.u(bits)? as u64 + 1; }
+                require(bytes <= (b.0.remaining() / 8) as u64, "entry point beyond slice")?;
+            }
+        }
+        if p.extension {
+            let len = b.ue(256)?;
+            b.skip(len as usize * 8)?;
+        }
+        b.align()?;
+        require(b.0.remaining() >= 9, "missing slice data")?;
+        Ok(slice)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn predicted_set_crosses_zero_and_retains_unused_entries() {
+        // Predict from [-3, -5, 1] with delta +3. Remove the zero, keep
+        // -2 as a following reference, then sort 3 before 4.
+        let mut bits = Bits::new(&[0b10011101, 0b11000000]).unwrap();
+        let sets = [vec![(-3, true), (-5, true), (1, true)]];
+        assert_eq!(short_term(&mut bits, &sets, false).unwrap(), [(-2, false), (3, true), (4, true)]);
+    }
+}
