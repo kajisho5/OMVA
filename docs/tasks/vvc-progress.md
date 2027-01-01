@@ -111,6 +111,10 @@ Compared all 444 distinct bitstreams from 1,112 archives, including the targeted
 
 Seven syntax rejections and 14 second-edition 16-bit luma hash mismatches remain. These failures are included in the table. At this point 402 of the 444 optimized results are available. They repeat the previous byte counts, digests, status and errors.
 
+## Second-edition 16-bit diagnosis
+
+Extended the stage 7 arithmetic experiment through the last picture of all 14 affected second-edition streams. A temporary build truncating both ALF direction products to unsigned 32 bits matched all 658 displayed pictures in those archives. The decoder with full-width products matched all 658 displayed pictures of the corresponding third-edition tests. This explains the discrepancy without establishing how the older outputs were generated. No such truncation is present in the branch. All 14 older mismatches count as failures.
+
 ## Next
 
-Finish the optimized comparison and diagnose the remaining older 16-bit digests.
+Finish the optimized replay and publish the final comparison table.
