@@ -21,6 +21,7 @@ struct Reference<'a> {
     long: bool,
 }
 
+#[derive(Clone)]
 pub(super) struct Lists<'a> {
     refs: [Vec<Reference<'a>>; 2],
     poc: i32,
@@ -125,6 +126,7 @@ impl Tree<'_> {
 
     fn temporal(&self, pu: Pu, l: usize, target: Prediction) -> Option<Vector> {
         let (list, index) = self.slice.collocated?;
+        let pu = Pu { x: pu.x+self.origin.0, y: pu.y+self.origin.1, ..pu };
         let col = self.lists.refs[list][index].pic;
         let preferred = if self.lists.forward { l } else { 1-list };
         let at = |x: usize, y: usize| {
@@ -342,10 +344,54 @@ fn interpolate(pic: &Saved, plane: usize, pu: Pu, mv: Vector, sx: usize, sy: usi
 }
 
 impl Tree<'_> {
+    // Whole-sample predictions in the picture interior need no border
+    // extension. Separate the rows so that the two-list average is a
+    // straight loop over contiguous slices.
+    fn whole_samples(&mut self, plane: usize, part: Pu, motion: Motion, sx: usize, sy: usize) -> bool {
+        let mut inputs = [None; 2];
+        let stride = self.s.width as usize / sx;
+        let height = self.s.height as usize / sy;
+        if stride != self.data.width/sx { return false; }
+        for (l, prediction) in motion.into_iter().enumerate() {
+            let Some(p) = prediction else { continue; };
+            let i = p.index as usize;
+            if let Some(w) = self.slice.weights[l].get(i).map(|v| v[plane]) {
+                if w.factor != 1 << w.denom || w.offset != 0 { return false; }
+            }
+            let [dx,dy] = p.mv.map(i32::from);
+            if dx % (4*sx as i32) != 0 || dy % (4*sy as i32) != 0 { return false; }
+            let x = (part.x + self.origin.0/sx) as i32 + dx/(4*sx as i32);
+            let y = (part.y + self.origin.1/sy) as i32 + dy/(4*sy as i32);
+            if x < 0 || y < 0 || x as usize + part.w > stride || y as usize + part.h > height { return false; }
+            let src = &self.lists.refs[l][i].pic.planes[plane];
+            inputs[l] = Some(&src[y as usize*stride + x as usize..]);
+        }
+        let Some(first) = inputs[0].or(inputs[1]) else { return false; };
+        let dest = &mut self.data.planes[plane][part.y*stride + part.x..];
+        if let [Some(a), Some(b)] = inputs {
+            for j in 0..part.h {
+                let at = j*stride;
+                let left = &a[at..at+part.w];
+                let right = &b[at..at+part.w];
+                for ((d, &x), &y) in dest[at..at+part.w].iter_mut().zip(left).zip(right) {
+                    *d = ((x as u32 + y as u32 + 1) >> 1) as u16;
+                }
+            }
+        } else {
+            for j in 0..part.h {
+                let at = j*stride;
+                dest[at..at+part.w].copy_from_slice(&first[at..at+part.w]);
+            }
+        }
+        self.data.update(part.x*sx,part.y*sy,part.w*sx,part.h*sy, |b| b.ready[plane] = true);
+        true
+    }
+
     fn predict(&mut self, pu: Pu, motion: Motion) {
         for plane in 0..self.data.planes.len() {
             let (sx,sy) = self.s.subsampling(plane);
             let part = Pu { x: pu.x/sx, y: pu.y/sy, w: pu.w/sx, h: pu.h/sy };
+            if self.whole_samples(plane,part,motion,sx,sy) { continue; }
             let depth = self.s.depths[(plane != 0) as usize];
             let shift = 6 - (depth-8).min(4);
             let mut sum = vec![0; part.w*part.h];
@@ -359,7 +405,8 @@ impl Tree<'_> {
                     .unwrap_or(Weight { factor: 1, offset: 0, denom: 0 });
                 log = shift + w.denom;
                 offset += w.offset;
-                let samples = interpolate(pic, plane, part, p.mv, sx, sy, shift);
+                let source = Pu { x: part.x+self.origin.0/sx, y: part.y+self.origin.1/sy, ..part };
+                let samples = interpolate(pic, plane, source, p.mv, sx, sy, shift);
                 for (total, v) in sum.iter_mut().zip(samples) { *total += w.factor * v; }
             }
             let bi = motion.iter().all(Option::is_some);

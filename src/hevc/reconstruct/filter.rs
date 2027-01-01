@@ -30,7 +30,7 @@ impl Tree<'_> {
     pub(super) fn read_filters(&mut self, addr: usize, slice: usize, tile: usize) -> R<()> {
         let mut ctu = Ctu { slice, tile, across: self.slice.across, filter: self.slice.filter, ..Ctu::default() };
         if self.slice.sao.contains(&true) {
-            let width = self.s.grid().0 as usize;
+            let width = self.data.width.div_ceil(self.s.ctb as usize);
             let mut merge = None;
             for n in [(addr % width != 0).then(|| addr-1), addr.checked_sub(width)].into_iter().flatten() {
                 let other = &self.data.ctus[n];
