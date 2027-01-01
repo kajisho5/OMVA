@@ -39,6 +39,21 @@ Times in seconds including file I/O, medians of three interleaved runs per confi
 
 Summed medians fell from 4.2254 to 2.9997 to 1.7940 seconds (29.0% and 40.2% reductions). Batching slightly regressed 1080p 10-bit. Measurements have scheduling noise. An initial run shared a temporary output path with another benchmark and was discarded. These runs use distinct paths.
 
+## Matched quality and final checks
+
+The same four inputs were encoded with ffmpeg 9.1 libaom-av1 -g 1 -aom-params lossless=1 -crf 0 -b:v 0. All eight libaom outputs decoded byte-for-byte to the source with ffmpeg. As above, each OMVA result was verified against the source with both decoders. Median of three wall times, seconds. Same shared machine, separate runs under varying load.
+
+|4 pictures|OMVA s / bytes|ffmpeg -threads 1 s / bytes|ffmpeg default threads s / bytes|OMVA size vs default|
+|---|---:|---:|---:|---:|
+|1080p 8|0.2002 / 549409|28.0702 / 409153|16.3177 / 408738|+34.4%|
+|1080p 10|0.3517 / 828358|42.3930 / 631038|24.1555 / 630899|+31.3%|
+|2160p 8|0.4957 / 1987929|166.5031 / 1541315|100.9177 / 1540330|+29.1%|
+|2160p 10|0.7464 / 3022564|211.1678 / 2429889|84.7873 / 2428022|+24.5%|
+
+1.7940 s summed versus 448.1341 / 226.1782 s. OMVA has a much narrower search and loses on bytes in every case. A preliminary libaom run using CRF 0 and zero target bitrate without the explicit lossless and intra options failed the fidelity check for single-thread 2160p 10-bit at byte 44,132,497. OMVA, dav1d and libaom decoding agreed with each other there. That result is excluded from the equal-quality comparison.
+
+cargo test passed 645 tests. cargo test --example av1_encode built the example (no local tests). Both clippy checks were clean. python3 .claude/skills/verify/check.py av1_encoder passed (55.2 s). A post-batching repeat of 20,000 mutations produced 3,064 encodes and 16,936 errors, max 72.32 ms, 8,320 KiB peak, no panic or timeout.
+
 ## Next
 
-Complete repository checks and the comparison with libaom at identical quality.
+No merge requested. The single-tile lossless key-frame limitations remain.
