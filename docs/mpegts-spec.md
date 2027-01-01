@@ -76,7 +76,7 @@ A component that would have to copy a track of the second-last group returns uns
 3. AAC loses its ADTS header. Frames with several blocks, and those whose channels are only stated inside the sound, are unsupported_format
 4. Dependent frames of E-AC-3 belong to the sample of the frame in front of them
 5. If the sample rate, the channels or the codec change, the result is unsupported_format
-6. A track of AAC gets a sample group of the type `roll`, as in matroska-spec.md §4.2
+6. A track of AAC gets a sample group of the type `roll` and an edit list, as in matroska-spec.md §4.2
 
 ## 7. The End of a Recording
 

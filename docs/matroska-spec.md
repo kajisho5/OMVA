@@ -60,7 +60,7 @@ Files state times in whole milliseconds as a rule, so pictures at 29.97 per seco
 - Uncompressed sound of 8 bits has no sign here, but one in MP4. Its samples are counted, and the track can be written to this format again
 - What lies before the time 0 is not played, and as much as `CodecDelay` states is never played, even if the sound begins later. `DiscardPadding` of a block shortens its end, or its start if it is negative
 - If the length of a frame is only known from the times, and the last one states both how long it is heard (`BlockDuration`) and what of it is not (`DiscardPadding`), it lasts as long as both together, provided that this is the length of the one in front
-- `SeekPreRoll` becomes a sample group of the type `roll`. AAC gets one of at least one frame even if the file states nothing: every frame needs the one in front of it, and Apple's software leaves out 2,112 samples more at the start of a movie that does not say so
+- `SeekPreRoll` becomes a sample group of the type `roll`. AAC gets one of at least one frame even if the file states nothing: every frame needs the one in front of it, and Apple's software leaves out 2,112 samples more at the start of a movie that does not say so. It needs the edit list as well, so a track with such a group always has one, even if it plays everything from the start on
 - Uncompressed sound has one sample per point in time, as in all movies
 - If nothing of a track is played, for example because `CodecDelay` hides all of it, an edit list says so. Without one, a player would play all of it
 

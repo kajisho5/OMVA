@@ -865,6 +865,19 @@ fn what_looks_like_an_unsupported_frame_in_front_of_the_first_one_is_passed_over
 }
 
 #[test]
+fn sound_from_the_start_says_that_nothing_is_in_front_of_it() {
+    let mut writer = Writer::default();
+    writer.tables(&[(0x0F, SOUND, &[])]);
+    for i in 0..5 {
+        writer.pes(SOUND, Some(90_000 + 1920 * i), &adts(i as u8, 200, 0));
+    }
+    let movie = read_all(writer.long_file()).unwrap();
+    let track = &movie.tracks[0];
+    let edits: Vec<_> = track.edits.iter().flatten().map(|edit| edit.media_time).collect();
+    assert_eq!((edits, track.has_roll, track.samples.count()), (vec![0], true, 5));
+}
+
+#[test]
 fn a_long_table_can_have_a_packet_twice_or_lose_one() {
     // 60 streams, so that the table takes four packets.
     let mut streams: Vec<(u8, usize, &[u8])> = (0..60).map(|number| (3, SOUND + number, &[0x0A, 4, b'd', b'e', b'u', 0][..])).collect();

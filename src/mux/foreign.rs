@@ -120,7 +120,9 @@ fn edit_list(track: &ForeignTrack, timescale: u32) -> (Vec<(u64, i64)>, u64) {
         return (vec![(1, -1)], 1);
     }
     let whole = Played { start: 0, media: 0, length: track.samples.length() };
-    if track.played == [whole] && track.samples.shifts().runs().iter().all(|run| run.1 == 0) {
+    // Sound that needs samples in front of it keeps the list, which states that
+    // it begins at 0. Apple's software would assume something else without it.
+    if track.played == [whole] && track.groups.is_empty() && track.samples.shifts().runs().iter().all(|run| run.1 == 0) {
         edits.clear();
     }
     (edits, at as u64)
