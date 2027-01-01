@@ -71,6 +71,10 @@ All colors compared at 10 bits with PSNR over all samples at peak 1023. Both dec
 
 Estimated sizes were 11.3–11.6% smaller on these signals. All 15 Rust tests and 85 integration pictures passed. The repeated 20,000 trials in each direction had identical counts to stage 5 and no panics or timeouts (maxima 32.23 and 28.05 ms, 8,448 KiB peak child RSS).
 
+## Repository checks
+
+cargo test passed 657 tests. Both example test targets built (zero example-local tests). cargo clippy and clippy for both examples completed without warnings. python3 .claude/skills/verify/check.py prores passed with ffmpeg 9.1 (22.8 s).
+
 ## Next
 
-Complete repository checks. Keep the field-height and alpha conversion caveats above.
+No merge requested. The alpha interoperability and conformance limitations above remain.
