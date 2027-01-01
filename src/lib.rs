@@ -58,6 +58,7 @@ pub mod flac;
 pub mod font;
 mod gapless;
 pub mod h264;
+pub mod hevc;
 mod imdct;
 pub mod h265;
 pub mod head;
