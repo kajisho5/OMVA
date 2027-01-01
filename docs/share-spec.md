@@ -32,7 +32,7 @@ share merge   [--format …] <folder> --output <path> [--overwrite]
 - `take`, `done` and `give-up` are for everyone who works on it. `status` changes nothing
 - `reopen` and `merge` are for the one that is responsible for the result
 - Each report states the commands that can come next, with their arguments, in the field `next`. An agent needs to know only `share take <folder>`
-- An unknown or missing argument is a usage error: one line on stderr, exit code 2. A failure is one line of JSON on stderr, exit code 1. That no section is free is no failure, but a state (§5.2)
+- An unknown or missing argument is a usage error, exit code 2. A failure has exit code 1. Both are one line of JSON on stderr. That no section is free is no failure, but a state (§5.2)
 
 ## 3. The Sections
 

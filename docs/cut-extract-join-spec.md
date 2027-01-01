@@ -25,7 +25,7 @@ join    [--format json|xml|csv] [--faststart | --no-faststart] [--overwrite] <in
 - `--format` selects the notation of the report (default json), `--no-faststart` places `moov` behind the media data, `--overwrite` permits replacing an existing output
 - Times are decimal numbers of seconds that are not negative. `--track` counts the audio tracks from 1 (default 1)
 - `--lead-in` decides about the pictures in front of the requested start that the decoder needs (§4.2, default `hide`)
-- An argument that is missing, unknown or not a number, and `--end` together with `--duration`, are usage errors: one line on stderr, exit code 2. A processing failure is one line of JSON on stderr with exit code 1. The report goes to stdout with exit code 0
+- An argument that is missing, unknown or not a number, and `--end` together with `--duration`, are usage errors with exit code 2. A processing failure has exit code 1. Both are one line of JSON on stderr. The report goes to stdout with exit code 0
 
 ## 3. Checks Before Anything Is Written
 

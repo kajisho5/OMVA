@@ -425,7 +425,7 @@ def notations(tmp):
           and list(root.find("selection").keys()) == fields and len(root.find("checks")) == len(checks))
     rows = [line.split(",") for line in r["csv"].stdout.splitlines()]
     decode = next(row for row in rows if row[0] == "decode")
-    check("report: csv", [row[0] for row in rows] == ["input", "output", "decode", "stream"] + ["check"] * len(checks) + ["verified"]
+    check("report: csv", [row[0] for row in rows] == ["omva", "input", "output", "decode", "stream"] + ["check"] * len(checks) + ["verified"]
           and len(decode) == len(fields) + 1 and decode[5] == "LC", str(rows)[:300])
 
 

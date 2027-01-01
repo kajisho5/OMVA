@@ -3,7 +3,7 @@
 | Item | Content |
 |---|---|
 | Document name | OMVA frame Contract Specification |
-| Version | 0.3-draft (2026-12-24) |
+| Version | 0.4-draft (2027-01-01) |
 | Status | **Draft, unpublished**. The first consuming component of the video decoding foundation. It is established on top of the backend contract specification (omva-video-decode-backend-spec) |
 | Reference implementation | `src/frame.rs`, with `src/movie.rs` (what the movie shows), `src/picture.rs` (track, configuration record and samples to be decoded) and `src/h264.rs` (the backend) of the `omva` library. Rust, no external crates |
 | Primary standard references | ISO/IEC 14496-12 (ISO BMFF), ISO/IEC 14496-15 (avcC), ITU-T H.264 / ISO/IEC 14496-10 (decoding is delegated to the backend contract specification), PNG specification (W3C / ISO/IEC 15948), RFC 1950 (zlib), RFC 1951 (DEFLATE; this version uses only stored blocks) |
@@ -32,7 +32,7 @@ frame [--format <format>] [--time <seconds>] [--track <n>] [--overwrite] <input 
 
 ### 2.2 Argument Syntax Errors (Usage Errors)
 
-If any of the following applies, the implementation must treat it as a usage error, write only the single line `Usage: frame [--format json|xml|csv] [--time <seconds>] [--track <n>] [--overwrite] <input> --output <path>` to standard error, and exit with exit code **2**. It must not return a structured error (§10), and must write nothing to standard output.
+If any of the following applies, the implementation must treat it as a usage error, return an error of the category `usage` (Registry §3.1) with the usage `frame [--format json|xml|csv] [--time <seconds>] [--track <n>] [--overwrite] <input> --output <path>` in `details`, and exit with exit code **2**. Nothing is written to standard output.
 
 Argument interpretation rules (these fix, including the order of interpretation, the acceptance of both forms described in §2.1):
 
@@ -54,7 +54,7 @@ Argument interpretation rules (these fix, including the order of interpretation,
 |---|---|---|---|
 | Success | 0 | The report in §8 | Nothing is written |
 | Processing failure | 1 | Nothing is written | The structured error in §10 (a single line of JSON) |
-| Argument syntax error | 2 | Nothing is written | The usage line |
+| Argument syntax error | 2 | Nothing is written | An error of the category `usage` as one line of JSON |
 
 ### 2.4 Processing Order
 
@@ -218,9 +218,10 @@ On success, a report with the following fields is returned to standard output. T
 
 ### 8.1 Representation per Format and Numeric Notation
 
-- **JSON**: The structure is `{"frame": {...}}`. Indentation is 2 spaces, and a trailing newline (LF) is appended. The string escaping rules are the same as JSON in probe contract specification §8.3
-- **XML**: `<?xml version="1.0" encoding="UTF-8"?>` is output on the first line; the root element is `omva`, under which a single `<frame .../>` element is placed. All fields are represented as attributes, and the attribute order follows the order of the table. The escaping rules are the same as XML in probe contract specification §8.3
-- **CSV**: No header row is attached. The row is a single line, with column order `frame, track_index, codec_name, backend_id, requested_time, actual_time, sample_index, width, height, output_size, end_time` (11 columns including the leading `frame`). The quoting rules are the same as CSV in probe contract specification §8.3
+- The head of the error taxonomy registry §2.5 comes first in every notation, and `verified` and `checks` come last. The checks are `picture_decode_time` (the decode time of the picture that §4 chose and of the one that the backend returned, in the units of the track), `output_size` (the bytes that were written and those that were read back) and `output_rows` (the height and the number of rows that were unpacked and compared). If one of them does not hold, §9 refuses the output
+- **JSON**: The structure is `{"omva": {...}, "frame": {...}, "verified": true, "checks": [...]}`. Indentation is 2 spaces, and a trailing newline (LF) is appended. The string escaping rules are the same as JSON in probe contract specification §8.3
+- **XML**: `<?xml version="1.0" encoding="UTF-8"?>` is output on the first line; the root element is `omva`, under which a single `<frame .../>` element and a `<checks>` element are placed. All fields are represented as attributes, and the attribute order follows the order of the table. The escaping rules are the same as XML in probe contract specification §8.3
+- **CSV**: No header row is attached. Between the row of the head and those of the checks there is a single row, with column order `frame, track_index, codec_name, backend_id, requested_time, actual_time, sample_index, width, height, output_size, end_time` (11 columns including the leading `frame`). The quoting rules are the same as CSV in probe contract specification §8.3
 - **Notation of Times**: requested_time / actual_time / end_time are always output fixed to 6 decimal places (e.g., `2.000000`, `0.500000`). Digits of the internal value (rational number) beyond the 6th decimal place are rounded at display time, half away from zero
 ## 9. Exit Verification
 
@@ -278,7 +279,7 @@ Conformance is judged by whether each provision can be tested according to the f
 
 | Provision | Verification Viewpoint | Method |
 |---|---|---|
-| §2.2 usage errors | For each of the 6 conditions, exit code 2, only a single usage line, and no structured error | Reproduction |
+| §2.2 usage errors | For each condition, exit code 2 and an error of the category `usage` as one line of JSON | Reproduction |
 | §2.4 Processing order | When input absence and output existence overlap, io_error (input side) must be returned. When the output is identical to the input, output_is_input must precede other parsing errors | Reproduction |
 | §2.5 Determinism | Running the same input twice, the PNG and the report must match byte-for-byte | Fixture match |
 | §3.1 Reading | A fragmented file must give the same PNG and the same times as the file that it was made from. WAV and MP3 → unsupported_format | Definition-based, Reproduction |
@@ -316,6 +317,7 @@ Conformance is judged by whether each provision can be tested according to the f
 - **Finalization of the Component Name `frame`**: The component name will be finalized together with the finalization of the official OMVA name (an open question in Overall Design §10)
 ## Change History
 
+- 0.4-draft (2027-01-01): The report has the head that all components share, `verified` and `checks` (§8.1). Usage errors are returned as JSON (§2.2)
 - 0.3-draft correction (2026-12-25): no provision changed. The conversion (§6), the checksums (§7) and the check of the file (§9) work on many bytes at once, and without copies of the picture. A picture near a key frame of a movie in 1920x1080 takes 0.08 instead of 0.17 s, and the PNG is the same, byte for byte. ffmpeg 9.1 takes 0.12 s
 - 0.3-draft correction (2026-12-25): no provision changed. The pictures in front of the selected one are decoded on several threads (§1), so that the entry on this in §13 is gone. The 90th picture behind the only IDR picture of three movies in 1920x1080 takes 0.75, 0.83 and 1.37 s on 4 processors instead of 1.20, 1.51 and 2.55 s. ffmpeg 9.1 takes 1.47, 1.40 and 1.55 s
 - 0.3-draft (2026-12-24): **frame returns the picture that the movie shows at the requested time**, and no longer the key frame at or before it (§1, §4). The old rule dates from the time when the backend could decode only IDR pictures (until 2026-12-18). It also returned pictures that the movie does not show at all: `ffmpeg -ss 1.55 -i <input> -c copy` hides the pictures between the key frame and 1.55 seconds with an edit list, and for such a file frame returned the hidden key frame, with an actual_time of −1.55. Whoever wants a key frame passes its time, which analyze states. §1 claimed that ffmpeg's input seek silently snaps to a key frame; measurement shows that it returns the next picture instead (§11).

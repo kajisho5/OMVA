@@ -59,7 +59,7 @@ silence [--format json|xml|csv] <input.wav> [--threshold <dB>] [--min-duration <
 ```
 
 - It performs measurement only, and creates or rewrites no file at all
-- Exit codes and the manner of input/output are unified with the existing components: success 0 / structured error 1 (JSON on stderr) / a syntax error in the arguments shows usage and exits 2
+- Exit codes and the manner of input/output are unified with the existing components: success 0 / structured error 1 (JSON on stderr) / a syntax error in the arguments is an error of the category `usage` with 2
 - If a parameter value is invalid (not a number, a positive threshold, a negative minimum duration, etc.), it is `invalid_argument / invalid_range`
 
 ## 5. Verification Design (Common Flow: Entry Probe → Execution → Cross-Check by Internal Re-Measurement)

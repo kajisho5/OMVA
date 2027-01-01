@@ -1,7 +1,10 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<omva>
+<omva component="probe" version="0.1.0" output_version="1" verified="true">
     <streams>
         <stream index="0" codec_name="pcm_s16le" codec_type="audio" sample_rate="44100" channels="1" bit_rate="705600" duration="10.000000" start_time="0.000000"/>
     </streams>
     <format format_name="wav" duration="10.000000" size="882078" bit_rate="705662" start_time="0.000000" unrecognized_bytes="0"/>
+    <checks>
+        <check name="file_size" expected="882078" actual="882078" ok="true"/>
+    </checks>
 </omva>

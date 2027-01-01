@@ -1,4 +1,5 @@
 {
+  "omva": { "component": "probe", "version": "0.1.0", "output_version": 1 },
   "streams": [
     {
       "index": 0,
@@ -35,5 +36,10 @@
     "bit_rate": 158871,
     "start_time": 0.000000,
     "unrecognized_bytes": 0
-  }
+  },
+  "verified": true,
+  "checks": [
+    {"name":"samples_in_file","expected":"732","actual":"732","ok":true},
+    {"name":"file_size","expected":"198589","actual":"198589","ok":true}
+  ]
 }

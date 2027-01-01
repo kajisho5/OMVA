@@ -85,12 +85,12 @@ loudness [--format json|xml|csv] <input.wav> --output <out.wav> --target <LUFS> 
 - **Measurement Mode** (without `--output`): Only performs measurement; it must not rewrite or create any file whatsoever
 - **Normalization Mode** (with `--output`): Measurement → gain calculation → application → output WAV writing → re-measurement and cross-check (§5). The gain is **linear gain only** (dynamic processing such as limiters and compressors is outside the scope of v1). The format and quantization of the output WAV are defined in §4.1
 - Target values (`--target`, `--true-peak`) are accepted as declarations. Presets (EBU R128's -23 LUFS / -1 dBTP, ATSC A/85's -24, podcast's -16, etc.) are not baked into the engine. In accordance with the policy of overall design §6-6, delivery specifications are passed in from outside via an "interface that supplies specification data," and the loudness component itself merely receives target values as arguments
-- The exit codes and the conventions for input/output are unified with those of the existing components: success is 0 / structured error is 1 (JSON to stderr) / a syntax error in arguments results in a usage display with 2
+- The exit codes and the conventions for input/output are unified with those of the existing components: success is 0 / structured error is 1 (JSON to stderr) / a syntax error in arguments is an error of the category `usage` with 2
 
 ### 4.1 Argument Syntax and Usage Errors
 
 - The value of an option is consumed as the value from the argument immediately following the option name. The `--name=value` form is not accepted (that argument is treated as an unknown option). If an option that takes a value (--format / --output / --target / --true-peak) is specified more than once, the last specification takes effect
-- The conditions for a usage error (exit code 2, no structured error is returned) are limited to the following:
+- The conditions for a usage error (exit code 2, Registry §3.1) are limited to the following:
   1. There is no positional argument for the input
   2. There are two or more positional arguments
   3. There is an unknown option (an argument starting with `--` that is not defined)
@@ -129,7 +129,7 @@ loudness [--format json|xml|csv] <input.wav> --output <out.wav> --target <LUFS> 
 
 ### 5.3 Verification in Measurement Mode
 
-- Because measurement mode does not create an output file, the cross-check of §5.2 is not performed. Instead, it is confirmed that the entry probe's measured values (sample_rate, channels, sample count) match the sample count actually read for measurement. If they mismatch, this is treated as `verification_failed / mismatch` (a partial measurement value is not silently returned)
+- Because measurement mode does not create an output file, the cross-check of §5.2 is not performed. Instead, it is confirmed that the entry probe's measured values (sample_rate, channels, sample count) match the sample count actually read for measurement. If they mismatch, this is treated as `verification_failed / mismatch` (a partial measurement value is not silently returned). The report states the comparison as the check `sample_count`
 
 ### 5.4 Output WAV in Normalization Mode (Format, Quantization, Clipping)
 
@@ -148,7 +148,7 @@ loudness [--format json|xml|csv] <input.wav> --output <out.wav> --target <LUFS> 
 ## 6. Report Format
 
 - The format follows the existing components: `--format json|xml|csv`, with the report written to stdout on success, and numeric notation (duration to 6 decimal places, etc.) following the convention of the probe specification. The number of displayed digits for measured values is 2 decimal places for Integrated / True Peak / Sample Peak / Momentary and Short-term max values, and 1 decimal place for LRA (as per §5.2, matching judgments are made on the f64 value, not the displayed value)
-- JSON skeleton (normalization mode):
+- JSON skeleton (normalization mode), behind the head of the error taxonomy registry §2.5:
 
 ```json
 {
@@ -165,7 +165,7 @@ loudness [--format json|xml|csv] <input.wav> --output <out.wav> --target <LUFS> 
 ```
 
 - `applied_gain_db` is returned as the gain computed with unrounded f64 values (§5.1), rounded to the displayed digits
-- In measurement mode, `target` / `applied_gain_db` / `output` / `checks` are not output, and only up through `measurement` is returned. For input whose Integrated cannot be measured, `integrated_lufs: null` is set, and the reason is noted alongside in `measurement.note` (§2). For input in which all samples are 0, every item in measurement is null
+- In measurement mode, `target` / `applied_gain_db` / `output` are not output, and `verified` and `checks` follow `measurement`. For input whose Integrated cannot be measured, `integrated_lufs: null` is set, and the reason is noted alongside in `measurement.note` (§2). For input in which all samples are 0, every item in measurement is null
 - For XML, the root element is the component name (`loudness`), and the same content is expressed through attributes and elements (the remux convention). For CSV, as with probe, a fixed column order without a header is used, with a row of `measurement, integrated_lufs, true_peak_dbtp, sample_peak_dbfs, lra_lu` as the basic form
 ## 7. Error Classification
 
@@ -247,6 +247,7 @@ The axis in which this component is inferior is declared without concealment:
 9. **LRA against the text of EBU Tech 3342**: the document could not be opened while §2.3 was written, nor since. pyloudnorm states that it follows the MATLAB example of that document. It takes the relative gate from the short-term values that pass the absolute gate, not from the 400 ms blocks as §2.3 does. The gate, the percentiles and the silence at the end have to be compared with the document itself, and §2.3 corrected if it differs
 ## Change History
 
+- v0.8 Draft (2027-01-01): The report of measurement mode has `verified` and the check `sample_count` (§5.3). The comparison was made before, but not stated. Every report has the head that all components share, and usage errors are returned as JSON
 - v0.7 Draft (2026-12-25): The gain takes into account that the absolute gate does not move with the sound (§5.1). Until now it was the target minus the Integrated of the input, and a sound with long parts below −70 LUFS could miss a target that is reachable, which ended as `target_unreachable`: 3 s at −42 LUFS, 3 s at −56 and 6 s at −74 with the target −23. Results that were reached before are the same, byte for byte
 - v0.6 Draft (2026-12-25): The sound is taken part by part (§5.5), and values that cannot change the True Peak are not calculated (§2.2.1). The values are formed in another order, so that Integrated, LRA, Momentary and Short-term can differ from v0.5 by less than 10⁻⁹ LU; True Peak and Sample Peak are the same to the last bit. An output with an odd number of bytes of samples (8 or 24 bits, one channel) is padded now, as RIFF requires; until now the byte was missing (§5.4). Apart from this byte, every report and every output file was the same as before in 2,240 runs over 448 files. An output of more than 4 GB is an RF64 file. §8 states speed and memory against ffmpeg 9.1
 - v0.5 Draft, correction (2026-12-24): the temporary file has a name of its own (§5.4). Until now it was always called like the output with `.part` behind it, and a file of the user with this name was overwritten

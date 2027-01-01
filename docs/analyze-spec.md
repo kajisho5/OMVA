@@ -33,7 +33,7 @@ analyze [--format <形式>] [--output <レポートパス>] [--overwrite] <フ�
 
 ### 2.2 Argument Syntax Errors (Usage Errors)
 
-If any of the following applies, the implementation must treat it as a usage error, write exactly one line, `Usage: analyze [--format json|xml|csv] [--output <path>] [--overwrite] <file>`, to standard error, and exit with exit code **2**. A structured error (§14) must not be returned, and nothing must be written to standard output.
+If any of the following applies, the implementation must treat it as a usage error, return an error of the category `usage` (Registry §3.1) with the usage `analyze [--format json|xml|csv] [--output <path>] [--overwrite] <file>` in `details`, and exit with exit code **2**. Nothing is written to standard output.
 
 1. There is no positional argument, or there are two or more
 2. The value for `--format` / `--output` is not given as a following argument (it is at the end of the argument list)
@@ -47,7 +47,7 @@ If any of the following applies, the implementation must treat it as a usage err
 | Success (without --output) | 0 | Report from §13 | Nothing is written |
 | Success (with --output) | 0 | Nothing is written (the report goes to the file) | Nothing is written |
 | Processing failure | 1 | Nothing is written | Structured error from §14 (one line of JSON) |
-| Argument syntax error | 2 | Nothing is written | One line of usage |
+| Argument syntax error | 2 | Nothing is written | An error of the category `usage` as one line of JSON |
 
 ### 2.4 Determinism and Environment Independence
 
@@ -313,7 +313,7 @@ A declaration of Principle 6 (Overall Design §2.1-6). If one attempts to obtain
 
 | Provision | Verification viewpoint | Method |
 |---|---|---|
-| §2.2 Usage errors | For each condition, exit code 2, exactly one line of usage, and no structured error | Reproduction |
+| §2.2 Usage errors | For each condition, exit code 2 and an error of the category `usage` as one line of JSON | Reproduction |
 | §2.4 Determinism | Running the same input twice, the reports must match byte-for-byte | Fixture cross-check |
 | §4 Basic information | The info section matches the output of probe (streams / format) | Fixture cross-check |
 | §5 Keyframes | For a fixture built with a known GOP structure, the time sequence matches the times of its key frames calculated by hand. Without stss, it must be the times of all pictures. For files with B pictures, with an edit list that hides key frames, with an empty edit in front of the first picture, and for a fragmented copy: `frame --time <time>` **must** return a key frame that appears at this time, for every time in the list | Definition-based |

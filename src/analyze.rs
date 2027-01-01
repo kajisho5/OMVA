@@ -10,7 +10,7 @@ use omva::measure::wav::Pcm;
 use omva::output::{differs_from, is_free, Temporary};
 use omva::probe::{self, Report};
 use omva::sound::{quantized, Sound};
-use omva::{csv_escape, json_escape, read_box, xml_escape, PErr, R};
+use omva::{csv_escape, head, json_escape, read_box, xml_escape, PErr, R};
 
 #[path = "component.rs"]
 mod component;
@@ -935,6 +935,9 @@ fn run(args: &Args) -> R<String> {
         checks,
     };
     let mut report = render_report(&report_data, &args.format);
+    if args.output.is_some() {
+        report = head::report("analyze", &report);
+    }
     if !report.ends_with('\n') {
         report.push('\n');
     }

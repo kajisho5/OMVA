@@ -92,7 +92,8 @@ fn without_code(folder: &Path, input: &OsStr, code: &str) -> Vec<String> {
         };
         let mut error = String::new();
         child.stderr.take().unwrap().read_to_string(&mut error).unwrap();
-        let is_stated = error.starts_with("{\"error\":{") && error.contains(code) && error.lines().count() == 1;
+        let head = format!("}},\"omva\":{{\"component\":\"{component}\",\"version\":\"0.1.0\",\"output_version\":1}}}}\n");
+        let is_stated = error.starts_with("{\"error\":{") && error.contains(code) && error.ends_with(&head) && error.lines().count() == 1;
         if status.code() != Some(1) || !is_stated {
             failures.push(format!("{component} with {input:?}: {status}, {error}"));
         }
@@ -116,6 +117,70 @@ fn an_argument_that_is_not_text_is_refused() {
     let folder = Folder::new("not-unicode");
     let failures = without_code(&folder.0, &not_unicode(), "\"not_unicode\",\"category\":\"invalid_argument\"");
     assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// Registry, §3.1: a program learns the form of a call from the error.
+#[test]
+fn wrong_arguments_are_an_error_like_any_other() {
+    for (component, program, _) in COMPONENTS {
+        for (arguments, reason) in [
+            (&[][..], "there are no arguments".to_string()),
+            (&["a.mp4", "--no-such-option=1"], format!("{component} has no option --no-such-option")),
+            (&["--format"], "the arguments do not have the form that the usage states".to_string()),
+        ] {
+            let run = Command::new(program).args(arguments).env_remove("OMVA_USAGE_LOG").output().unwrap();
+            let error = String::from_utf8(run.stderr).unwrap();
+            let front = format!("{{\"error\":{{\"code\":\"usage\",\"category\":\"usage\",\"message\":\"{reason}\",\"details\":{{\"usage\":\"{component} ");
+            let head = format!("}}}},\"omva\":{{\"component\":\"{component}\",\"version\":\"0.1.0\",\"output_version\":1}}}}\n");
+            assert!(error.starts_with(&front) && error.ends_with(&head), "{error}");
+            assert_eq!((run.status.code(), run.stdout.len(), error.lines().count()), (Some(2), 0, 1), "{error}");
+        }
+    }
+}
+
+/// Registry, §2.5.
+#[test]
+fn a_report_says_who_wrote_it_and_what_was_verified() {
+    let folder = Folder::new("heads");
+    std::fs::write(folder.0.join("tone.wav"), tone()).unwrap();
+    for (component, program, _) in COMPONENTS.iter().filter(|c| ["probe", "analyze", "loudness", "silence", "share"].contains(&c.0)) {
+        for (notation, head, verified, check) in [
+            ("json", format!("{{\n  \"omva\": {{ \"component\": \"{component}\", \"version\": \"0.1.0\", \"output_version\": 1 }},\n"), "\"verified\": true", "\"checks\": [\n"),
+            ("xml", format!(" component=\"{component}\" version=\"0.1.0\" output_version=\"1\""), " verified=\"true\"", "<check "),
+            ("csv", format!("omva,{component},0.1.0,1\n"), "\nverified,true\n", "\ncheck,"),
+        ] {
+            let job = ["--job", notation];
+            let run = Command::new(program)
+                .args((*component == "share").then_some("plan"))
+                .args(["tone.wav", "--format", notation])
+                .args(job.iter().filter(|_| *component == "share"))
+                .current_dir(&folder.0)
+                .env_remove("OMVA_USAGE_LOG")
+                .output()
+                .unwrap();
+            let report = String::from_utf8(run.stdout).unwrap();
+            let front = if notation == "xml" { report.split_once("?>\n").unwrap().1.split_once('>').unwrap().0 } else { &report };
+            let has_head = if notation == "xml" { front.contains(&head) } else { front.starts_with(&head) };
+            let states = if notation == "xml" { front.contains(verified) } else { report.contains(verified) };
+            assert!(has_head && states && report.contains(check), "{component} {notation}: {report}{}", String::from_utf8_lossy(&run.stderr));
+        }
+    }
+}
+
+/// The file that `--output` names holds the same report.
+#[test]
+fn a_report_in_a_file_says_who_wrote_it() {
+    let folder = Folder::new("heads-in-files");
+    std::fs::write(folder.0.join("tone.wav"), tone()).unwrap();
+    let program = COMPONENTS.iter().find(|c| c.0 == "analyze").unwrap().1;
+    let run = |more: &[&str]| {
+        let run = Command::new(program).arg("tone.wav").args(more).current_dir(&folder.0).env_remove("OMVA_USAGE_LOG").output().unwrap();
+        String::from_utf8(run.stdout).unwrap()
+    };
+    let printed = run(&[]);
+    assert_eq!(run(&["--output", "report.json"]), "");
+    assert!(printed.starts_with("{\n  \"omva\": { \"component\": \"analyze\""), "{printed}");
+    assert_eq!(std::fs::read_to_string(folder.0.join("report.json")).unwrap(), printed);
 }
 
 /// The end of the second box is calculated from a size near 2⁶⁴. If that wraps

@@ -394,7 +394,7 @@ def main():
     r = run([ANA, "--format", "csv", wav_path])
     lines = r.stdout.rstrip("\n").split("\n")
     check("csv: exit 0", r.returncode == 0, r.stderr)
-    check("csv: first row input", lines[0].startswith("input,"))
+    check("csv: the head, then the input", lines[0].startswith("omva,analyze,") and lines[1].startswith("input,"))
     check("csv: stream row", any(l.startswith("stream,") for l in lines))
     check("csv: silence_parameters row",
           any(l.startswith("silence_parameters,0,48000,2,288000,") for l in lines))
@@ -416,7 +416,7 @@ def main():
           and e.get("error", {}).get("code") == "unsupported_format", r.stderr)
     r = run([ANA])
     check("usage: no args", r.returncode == 2
-          and r.stderr.startswith("Usage: analyze"), r.stderr)
+          and json.loads(r.stderr)["error"]["details"]["usage"].startswith("analyze "), r.stderr)
     r = run([ANA, "--format", "yaml", wav_path])
     check("usage: bad format", r.returncode == 2)
     r = run([ANA, wav_path, wav_path])

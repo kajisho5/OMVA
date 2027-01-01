@@ -3,7 +3,7 @@
 | Item | Content |
 |---|---|
 | Document name | OMVA probe Contract Specification |
-| Version | 0.6-draft (2027-01-01) |
+| Version | 0.7-draft (2027-01-01) |
 | Status | **Draft, unpublished.** The first publication candidate for "OMVA as a standard" in §8 of the overall design v0.3 |
 | Reference implementation | `omva::probe` in kajisho5/OMVA (Rust, zero external crates), used by the component probe and by the info section of analyze. What version 0.2 and its implementation got wrong, and the evidence for the changes, is recorded in §11 |
 | Related specifications | The OMVA Movie Model and Stream-Copy Writer Specification (movie-model-spec.md, below "the movie model") defines how an MP4/MOV file is read. The OMVA Error Taxonomy Registry (error-taxonomy.md) defines the error codes |
@@ -32,7 +32,7 @@ probe [--format=<format>] <file>
 
 ### 2.2 Argument syntax errors (usage errors)
 
-If any of the following applies, the implementation must treat it as a usage error, write only the single line `Usage: probe [--format json|xml|csv] <file>` to standard error, and exit with exit code **2**. It must not return a structured error (§9), and it must write nothing to standard output.
+If any of the following applies, the implementation must treat it as a usage error, return an error of the category `usage` (Registry §3.1) with the usage `probe [--format json|xml|csv] <file>` in `details`, and exit with exit code **2**. Nothing is written to standard output.
 
 1. There is no positional argument, or there are two or more
 2. The value of `--format` is not given as a following argument (it is at the end of the argument list)
@@ -45,7 +45,7 @@ If any of the following applies, the implementation must treat it as a usage err
 |---|---|---|---|
 | Success | 0 | The output of §8 | Writes nothing |
 | Processing failure | 1 | Writes nothing | The structured error of §9 (one line of JSON) |
-| Argument syntax error | 2 | Writes nothing | One line of usage |
+| Argument syntax error | 2 | Writes nothing | An error of the category `usage` as one line of JSON |
 
 ### 2.4 Determinism and environment independence
 
@@ -436,21 +436,21 @@ The output consists of two parts: `streams` (an array) and `format` (an object).
 
 #### JSON
 
-- The structure is `{"streams": [...], "format": {...}}`. The indentation is 2 spaces. A newline (LF) is appended at the end
+- The structure is `{"omva": {...}, "streams": [...], "format": {...}, "verified": true, "checks": [...]}`. `omva` is the head of the error taxonomy registry §2.5, here and in the other notations. The indentation is 2 spaces. A newline (LF) is appended at the end
 - String escaping: `"` is `\"`, `\` is `\\`, LF is `\n`, CR is `\r`, tab is `\t`, and other control characters below U+0020 are `\u00xx` (hexadecimal, lowercase, 4 digits). All other characters are emitted as-is
 - Numeric notation follows §8.4 (times are to the 6th decimal place, and avg_frame_rate, with trailing zeros removed, becomes the JSON numeric literal as-is). `mirrored` is a JSON literal without quotes. If there are no streams, the array is `[]` on the line of `streams`
 
 #### XML
 
 - `<?xml version="1.0" encoding="UTF-8"?>` is emitted on the first line. A newline (LF) is appended at the end
-- The root element is `omva`
-- Under the root, place a `<streams>` element (with `<stream .../>` children arranged in the order of streams) and a `<format .../>` element. All fields are represented as attributes, and the order of the attributes is the order of the table in §8.2. An omitted field does not appear as an attribute at all
+- The root element is `omva`, with the attributes of the head and `verified`
+- Under the root, place a `<streams>` element (with `<stream .../>` children arranged in the order of streams), a `<format .../>` element and a `<checks>` element (with `<check .../>` children). All fields are represented as attributes, and the order of the attributes is the order of the table in §8.2. An omitted field does not appear as an attribute at all
 - Attribute value escaping: `&` is `&amp;`, `<` is `&lt;`, `>` is `&gt;`, `"` is `&quot;`, `'` is `&apos;`
 
 #### CSV
 
 - No header row is attached (decided, §11.5). The line ending is LF
-- For each element of streams, one `stream` line is emitted, and finally one `format` line is emitted
+- The line of the head comes first. For each element of streams, one `stream` line is emitted, then one `format` line, one line `check, name, expected, actual, ok` for each check, and finally `verified, true`
 - The column order is fixed:
   - stream line: `stream, index, codec_name, codec_type, width, height, avg_frame_rate, sample_rate, channels, bit_rate, duration, start_time, display_width, display_height, rotation, mirrored, sample_entries` (17 columns, including the leading `stream`)
   - format line: `format, format_name, duration, size, bit_rate, start_time, unrecognized_bytes, missing_frames, left_out` (9 columns, including the leading `format`). `left_out` is empty or has its texts with `; ` between them
@@ -463,6 +463,15 @@ The output consists of two parts: `streams` (an array) and `format` (an object).
 - **Notation of avg_frame_rate and rotation**: the value is rounded to the 3rd decimal place (0.0005 is rounded in the direction that increases the absolute value), all trailing zeros of the decimal notation are removed, and if a decimal point remains at the end, it is removed as well (examples: `30`, `29.97`, `23.976`). If the rounded result is 0, it is written as `0`. A rotation that is rounded to 360 is `0`
 - **Rounding of bit_rate, display_width and display_height**: the result of the derivation formula is rounded to an integer (0.5 is rounded up)
 - In JSON, XML, and CSV alike, the above notation is identical
+
+### 8.5 Verification
+
+Before the report is returned, it is checked. If a check fails, `verification_failed` / `mismatch` is returned instead (§9).
+
+- `samples_in_file` (movies): expected = the number of samples of all tracks that the file describes, actual = the number of those that lie within the file. A file of which the end is missing is refused earlier, with its own code (§5.2)
+- `file_size` (if the input is a file): expected = the size when it was opened, which the report states, actual = the size after everything was read. They differ if somebody is still writing the file
+
+The checks compare the file with what it says about itself. Whether the values of the report are what a player makes of the file is a matter of the tests (§10).
 
 ## 9. Error taxonomy
 
@@ -497,7 +506,7 @@ Conformance is judged by each provision being testable with the following corres
 
 | Provision | Verification viewpoint | Method |
 |---|---|---|
-| §2.2 usage errors | For each of the conditions, the exit code is 2, there is only the one usage line, and there is no structured error | Reproduction |
+| §2.2 usage errors | For each condition, exit code 2 and an error of the category `usage` as one line of JSON | Reproduction |
 | §2.4 determinism | The same input is run twice, and the outputs agree byte for byte | Fixture comparison |
 | §2.4 input reading | A FIFO and a directory given as input are rejected with io_error at once (no hang), by probe and by every other component | Reproduction |
 | §3 decision procedure | Every signature gives unsupported_format with its name, also with ID3v2 and APE tags in front of it, and also if long runs of MPEG audio frames follow. A known box type in the eighth box makes the file MP4/MOV, one in the ninth does not | Definition-based |
@@ -661,6 +670,7 @@ Previously, the byte-identity requirement of section 2.4 was not well-defined ac
 
 ## Change history
 
+- 0.7-draft (2027-01-01): The report is checked before it is returned, and has `verified` and `checks` (§8.5). It has the head of the error taxonomy registry §2.5. Usage errors are returned as JSON (§2.2)
 - 0.6-draft (2027-01-01): MPEG transport streams are read (§3). Until now they were unsupported_format. New field `format.left_out` (§8.2), which says what of a file the result does not contain
 - 0.5-draft (2027-01-01): Matroska and WebM files are read (§3). Until now they were unsupported_format. Codecs that MP4 cannot hold are named as well (§5.6)
 - 0.4-draft correction (2026-12-24): a track that shows nothing but a last picture without a duration has a duration and a start time (§5.5). Until now they were omitted, as if it showed nothing

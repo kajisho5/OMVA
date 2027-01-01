@@ -2,7 +2,7 @@
 //! module, like `usage.rs`. How a run ends is specified in the error taxonomy
 //! registry, §2.
 
-use omva::{err_json, process, R};
+use omva::{head, process, PErr, R};
 use std::io::Write;
 
 #[path = "usage.rs"]
@@ -16,6 +16,23 @@ pub struct Component {
     pub arguments: &'static str,
 }
 
+impl Component {
+    /// What is wrong with arguments that could not be parsed. The reason is
+    /// named only if it is certain.
+    fn usage_error(&self, arguments: &[String]) -> PErr {
+        let name = |argument: &str| argument.split('=').next().unwrap_or_default().to_string();
+        let unknown = arguments.iter().map(|argument| name(argument));
+        let unknown = unknown.filter(|name| name.starts_with("--") && !self.options.contains(&name.as_str())).next();
+        let message = match unknown {
+            _ if arguments.is_empty() => "there are no arguments".to_string(),
+            Some(option) => format!("{} has no option {option}", self.name),
+            None => "the arguments do not have the form that the usage states".to_string(),
+        };
+        let usage = format!("{} {}", self.name, self.arguments);
+        PErr::with_details("usage", "usage", message, format!("{{\"usage\":\"{}\"}}", omva::json_escape(&usage)))
+    }
+}
+
 /// Run a component with the arguments of the process, and end the process.
 /// `parse` returns `None` if the arguments are not valid. `files` are the paths
 /// of the inputs and the output. `run` returns the text for standard output.
@@ -27,22 +44,17 @@ pub fn main<A>(
 ) {
     let mut record = usage::Usage::start(component.name, component.options);
     let result = process::caught(|| {
-        let Some(args) = parse(&process::arguments()?) else { return Ok(false) };
+        let arguments = process::arguments()?;
+        let Some(args) = parse(&arguments) else { return Err(component.usage_error(&arguments)) };
         record.set_files(&files(&args));
-        process::print(&run(&args)?)?;
-        Ok(true)
+        process::print(&head::report(component.name, &run(&args)?))
     });
-    match &result {
-        Ok(true) => {}
-        Ok(false) => record.set_end("usage", None),
-        Err(e) => record.set_end(&e.category, Some(&e.code)),
+    let is_usage = |e: &PErr| e.category == "usage";
+    if let Err(e) = &result {
+        record.set_end(&e.category, Some(e.code.as_str()).filter(|_| !is_usage(e)));
     }
     drop(record);
-    let (code, message) = match result {
-        Ok(true) => std::process::exit(0),
-        Ok(false) => (2, format!("Usage: {} {}", component.name, component.arguments)),
-        Err(e) => (1, err_json(&e)),
-    };
-    let _ = writeln!(std::io::stderr(), "{message}");
-    std::process::exit(code)
+    let Err(e) = result else { std::process::exit(0) };
+    let _ = writeln!(std::io::stderr(), "{}", head::error(component.name, &e));
+    std::process::exit(if is_usage(&e) { 2 } else { 1 })
 }
