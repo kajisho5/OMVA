@@ -33,7 +33,9 @@ fn separable(data: &mut [i32], w: usize, h: usize, types: [u8;2], range: u32, de
     let nw = w.min(if hor == 0 { 32 } else { 16 });
     let nh = h.min(if ver == 0 { 32 } else { 16 });
     let mut line = [0i32;64];
-    let max = 1<<range;
+    // At 20-bit precision the first 32 DCT64 terms can add to
+    // 2595 times a coefficient before rounding and clipping.
+    let max = 1i64<<range;
     let shift = 5+range-depth+(h == 1 || w == 1) as u32;
     let round = 1 << (shift-1);
     if h > 1 {
@@ -42,9 +44,9 @@ fn separable(data: &mut [i32], w: usize, h: usize, types: [u8;2], range: u32, de
             for y in 0..h {
                 let mut sum = 0;
                 for (j,&a) in line[..nh].iter().enumerate() {
-                    if a != 0 { sum += a*kernel(ver,h,j,y); }
+                    if a != 0 { sum += (a*kernel(ver,h,j,y)) as i64; }
                 }
-                data[y*w+x] = if w == 1 { (sum+round)>>shift } else { ((sum+64)>>7).clamp(-max,max-1) };
+                data[y*w+x] = if w == 1 { (sum+round)>>shift } else { ((sum+64)>>7).clamp(-max,max-1) } as i32;
             }
         }
     }
@@ -54,9 +56,9 @@ fn separable(data: &mut [i32], w: usize, h: usize, types: [u8;2], range: u32, de
             for (x,v) in row.iter_mut().enumerate() {
                 let mut sum = 0;
                 for (j,&a) in line[..nw].iter().enumerate() {
-                    if a != 0 { sum += a*kernel(hor,w,j,x); }
+                    if a != 0 { sum += (a*kernel(hor,w,j,x)) as i64; }
                 }
-                *v = (sum+round)>>shift;
+                *v = ((sum+round)>>shift) as i32;
             }
         }
     }
@@ -174,6 +176,16 @@ mod tests {
         }
         assert_eq!(LFNST4.iter().flatten().map(|&x| x as i32).sum::<i32>(),482);
         assert_eq!(LFNST8.iter().flatten().map(|&x| x as i32).sum::<i32>(),-2183);
+    }
+
+    #[test]
+    fn extended_precision_dct64_accumulation() {
+        for (w,h) in [(64,1),(1,64)] {
+            let mut data = [0;64];
+            data[..32].fill(1048575);
+            separable(&mut data,w,h,[0,0],20,16);
+            assert_eq!(data[0],2657277);
+        }
     }
 
     #[test]

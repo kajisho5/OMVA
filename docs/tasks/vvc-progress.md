@@ -76,6 +76,12 @@
 - The running full comparison has results for 314/444 distinct inputs. 305 match (7,621 output pictures), including 12- and 16-bit formats. STILL_B_1 asks for the first picture in its accompanying text. That complete access unit matches the first-edition YUV MD5 24295aa7c9060124f5bceb6a6694eddd. The later five-picture lists are still rejected at the second header. The CCLM correction resolved 16b444etsrc_A_3 (8/8).
 - H.266 §8.8.5.3 (1475–1478) compares full products. A scratch change truncating both products to unsigned 32 bits reproduced the old digests of 16b400P16_A_2 and B_2 (50 pictures each) and the first-picture digests of 16b400P16_{B,C,D}_2, 16b420P16_{B,C}_2, 16b422P16_{B,C,D,E}_2 and 16b444etsrc_A_2. Their _3 first pictures match with the full products. Keep 64-bit products and report the older mismatches. The added 16-bit test catches truncation. 55 standalone module tests passed.
 
+## Stage 8 — malformed input, initial pass
+
+- Ran a deterministic scratch harness with the Annex B reader, Decoder and overflow checks on 20,000 damaged synthetic streams. 139 produced pictures, 41 produced no pictures (rejected by the example), 19,820 returned errors. No panic or timeout. Maximum 0.574 s per input, child peak RSS 9,728 KiB. The four mutation types were changed bytes, deletion or truncation, duplication and exchanged ranges.
+- Review found a separate overflow risk with extended precision. The first column of the active 32 rows of DCT64 sums to 2,595. At coefficient 1,048,575 the pre-shift sum is 2,721,052,125. Accumulate in 64 bits in both directions. 56 standalone module tests passed, including the new regression. Another mutation restoring a 32-bit sum failed it.
+- Rechecked ACT_B_3 after the CCLM change: 38/38 matched. Additional hostile testing with 104 official seeds and the full sample comparison are ongoing.
+
 ## Next
 
-Complete official comparisons and hostile-input checks. Measure loop filtering and motion compensation.
+Measure filter and interpolation changes, rerun the generated tests and corpus, and report remaining failures.
