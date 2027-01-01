@@ -75,6 +75,10 @@ Implemented E-AC-3 spectral extension from §§E.1.3.3 and E.2.6. Added band str
 
 Repeated 20,000 frame mutations and 20,000 PCM mutations, unchanged counts, maxima 26.831 and 32.525 ms. Additional runs seeded by 27 generated spectral extension cases including noise: 6,562 of 20,000 frames and 10,000 of 20,000 PCM inputs yielded audio. Maximum 32.053 and 39.346 ms, peak 8,448 KiB. No panics or timeouts. Five more temporary changes tested. A range check mutation escaped initially because the test packet also ended early. Added enough backing bytes to isolate that check.
 
+## Repository checks after spectral extension
+
+`cargo test` passed 672 tests. Both example test targets built (no additional tests). `cargo clippy` and clippy on both examples were clean. `python3 .claude/skills/verify/check.py ac3` passed in 10.2 s, including the six new spectral extension comparisons.
+
 ## Next
 
-Recheck the repository after adding spectral extension.
+No merge requested. Remaining E-AC-3 exclusions include dependent and additional substreams, adaptive hybrid transform, enhanced coupling and transient processing.
