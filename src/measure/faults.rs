@@ -477,6 +477,29 @@ fn off_grid(begins: &[i128], slack: i128) -> impl Iterator<Item = usize> + '_ {
     (0..begins.len()).filter(move |&index| distance(index) > 2 * slack * intervals)
 }
 
+/// Whether the mean durations of all pairs of sequences agree within 2 · `slack` over the
+/// shorter one.
+fn is_one_rate(sequences: &[&Sequence], slack: i128) -> bool {
+    // A length, and the number of its pictures.
+    let mut means: Vec<(i128, i128)> = sequences.iter().map(|s| (s[s.len() - 1] - s[0], s.len() as i128 - 1)).collect();
+    means.sort_unstable_by_key(|&(_, count)| std::cmp::Reverse(count));
+    let Some(&first) = means.first() else { return true };
+    // Each one is the shorter one for all in front of it, so that the least and the
+    // greatest mean among those decide.
+    let (mut least, mut greatest) = (first, first);
+    means.iter().all(|&(length, count)| {
+        let apart = |(other, of): (i128, i128)| length * of - other * count;
+        let is_same = apart(greatest) >= -2 * slack * greatest.1 && apart(least) <= 2 * slack * least.1;
+        if apart(least) < 0 {
+            least = (length, count);
+        }
+        if apart(greatest) > 0 {
+            greatest = (length, count);
+        }
+        is_same
+    })
+}
+
 struct Times {
     sequences: Vec<Sequence>,
     /// From the first picture to the end of the last one, in seconds.
@@ -523,14 +546,9 @@ impl Times {
     /// The finding for uneven times, if there is one.
     fn fault(&self, track: usize) -> Option<Fault> {
         let long: Vec<&Sequence> = self.sequences.iter().filter(|sequence| sequence.len() > 1).collect();
-        let mean = |s: &Sequence| (s[s.len() - 1] - s[0], s.len() as i128 - 1);
-        let (length, count) = mean(long.first()?);
+        long.first()?;
         // Each of them can be even and have a rate of its own.
-        let is_same = |s: &&Sequence| {
-            let (this, of) = mean(s);
-            (this * count - length * of).abs() <= 2 * self.slack * count.max(of)
-        };
-        if long.iter().all(|s| is_even(s, self.slack) && is_same(s)) {
+        if long.iter().all(|s| is_even(s, self.slack)) && is_one_rate(&long, self.slack) {
             return None;
         }
 
@@ -930,6 +948,22 @@ mod tests {
         let part = |start: i128, each: i128| (0..20).map(|i| start + i * each).collect::<Sequence>();
         assert_eq!(uneven(vec![part(0, 40), part(5000, 40)], 1), None);
         assert_eq!(uneven(vec![part(0, 40), part(5000, 33)], 1), Some((5000, 19)));
+        // A short part agrees with rates that do not agree with each other, wherever it stands.
+        let row = |from: i128, each: i128| -> Sequence { (0..100).map(|i| from + each * i).collect() };
+        let (short, slow, fast) = (vec![0, 3600], |from| row(from, 3750), |from| row(from, 3600));
+        for parts in [vec![short.clone(), fast(10_000), slow(900_000)], vec![slow(10_000), short.clone(), fast(900_000)], vec![fast(10_000), slow(900_000), short.clone()]] {
+            assert!(uneven(parts, 91).is_some());
+        }
+        // Both agree with the longest part, one from above and one from below.
+        let [above, below] = [3618, 3582].map(|each| row(900_000, each)[..11].to_vec());
+        for parts in [vec![fast(10_000), above.clone(), below.clone()], vec![below.clone(), fast(10_000), above.clone()]] {
+            assert!(uneven(parts, 91).is_some());
+        }
+        for other in [above, below] {
+            assert_eq!(uneven(vec![fast(10_000), other], 91), None);
+        }
+        assert_eq!(uneven(vec![short.clone(), fast(10_000)], 91), None);
+        assert_eq!(uneven(vec![short, slow(10_000)], 91), None);
         assert_eq!(uneven(vec![vec![0], vec![700]], 1), None);
     }
 

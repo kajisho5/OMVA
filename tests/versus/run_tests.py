@@ -65,7 +65,7 @@ SLOW_HEVC = "ffmpeg's HEVC decoder uses instructions that were written by hand f
 SLOW_ENCODING = "x264 has vector instructions written by hand, and OMVA encodes at a finer quality by default"
 SLOWER = {
     ("remux", "1 min of 1080p to MKV"): (2.0, "the movie is verified in memory before it is written, and the file again afterwards"),
-    ("decode", "5 min of FLAC"): (1.9, "the MD5 checksum of the samples is compared, and the output is read back and compared, on one thread"),
+    ("decode", "5 min of FLAC"): (2.2, "the MD5 checksum of the samples is compared, and the output is read back and compared. Each of them is the work of one thread, whose share depends on the processor"),
     ("black", "1 min of 1080p"): (1.7, SLOW_PICTURES),
     ("black", "20 s of 1080p with one key frame"): (2.6, SLOW_PICTURES),
     ("black", "20 s of HEVC in 1080p"): (14, SLOW_HEVC + ". OMVA also compares the checksum of each picture"),

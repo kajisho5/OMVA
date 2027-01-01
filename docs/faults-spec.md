@@ -75,7 +75,7 @@ Such a part is even if all its pictures last equally long. It is even, too, if t
 
 **A picture that is missing between two others is always noticed**: let m be the shortest duration that is left. The pictures of an even part differ by at most s, so each of them lasted at least m − s, and the one in front of the gap now lasts at least 2·(m − s). That is m − 2·s longer than m, which by 2 is more than s, and 1 does not allow it. 3 finds a rate that changes slowly.
 
-If all parts are even, their T must agree within the same 2·s over the shorter part.
+If all parts are even, the T of every two of them must agree within the same 2·s over the shorter part.
 
 Otherwise there is one finding. It is about the pictures whose duration differs from the most frequent one by more than s. If there are none, it is about those that 3 does not allow, and if there are none of them either, about those whose duration differs at all. It begins with the first of them, states how many they are (`pictures`), and in the message the most frequent, the shortest and the longest duration.
 
