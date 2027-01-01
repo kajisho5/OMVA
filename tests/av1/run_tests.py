@@ -50,7 +50,20 @@ def intra(directory):
         compare(directory, name, size, pix, options)
 
 
+def inter(directory):
+    for name, pix, q, extra in [
+        ("inter", "yuv420p", 0, ["-lag-in-frames", "0"]),
+        ("compound", "yuv420p", 30, ["-lag-in-frames", "12"]),
+        ("tiles", "yuv420p10le", 25, ["-lag-in-frames", "15", "-tiles", "2x2", "-aq-mode", "1"]),
+    ]:
+        options = ["-frames:v", "16", "-c:v", "libaom-av1", "-cpu-used", "3", "-threads", "4",
+                   "-g", "60", "-crf", str(q), "-b:v", "0", "-enable-cdef", "0", "-enable-restoration",
+                   "0", "-aom-params", "loopfilter-control=0", *extra]
+        compare(directory, name, f"testsrc2=size=320x240,format={pix}", pix, options)
+
+
 if __name__ == "__main__":
     subprocess.run(["cargo", "build", "--release", "--example", "av1_decode"], cwd=ROOT, check=True)
     with tempfile.TemporaryDirectory() as tmp:
         intra(Path(tmp))
+        inter(Path(tmp))

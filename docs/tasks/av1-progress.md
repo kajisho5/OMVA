@@ -24,6 +24,12 @@ Branch `codex/av1-decoder`, based on main at 5c0f79d. Source: AV1 Bitstream & De
 - The release example matched all checksums for av1-1-b8-16-intra_only-intrabc-extreme-dv.ivf, including the extreme displacement. Eight other first pictures matched (8-bit size-32x16 and quantizer-00 through -03, 10-bit quantizer-00 and both monochrome streams). The other pictures require later stages. Of 627 expected checksums, 10 produced, 10 matching. No claim for the other 617.
 - cargo test --lib av1:: passed 18 tests. cargo test --example av1_decode passed RFC 1321 checks. cargo clippy --lib reported eight dead-code warnings for tables and fields pending use in stages 4–6. python3 tests/av1/run_tests.py passed all five generated cases. Six scratch faults were detected in prediction, segmentation, transforms, palettes and copy displacements.
 
+## Stage 4 — inter reconstruction
+
+- Save reference samples, motion fields, segmentation maps and tile probabilities. Implement spatial and temporal candidate search, scaled interpolation, global and local warping, overlapped prediction, inter-intra, distance, difference and wedge masks. Generated interpolation tables from §7.11.3 and checked all tap sums.
+- Compared 108 generated libaom streams (60 × 12 and 48 × 16 frames, 1,488 pictures) against dav1d with deblocking, CDEF and restoration disabled. All matched. Includes 2×2 tiles, 161×123, adaptive quantization and six pixel formats. A scratch driver compared the 17 pictures produced so far on the AOM set against their checksums. Four streams complete (quantizer-00 in both depths, 8-bit quantizer-01 and extreme-dv). No mismatching sample found in these checks. The official resized references still need the filter pipeline.
+- cargo test --lib av1:: passed 22 tests. cargo clippy --lib reported four unused items. python3 tests/av1/run_tests.py passed eight cases. Four scratch faults in scaling, temporal projection, distance and shear were detected after adding a missing boundary test for the second shear inequality. After preserving the original per-cell segment map when no update is signalled, reran the 22 tests and 108 comparisons in the scratch driver.
+
 ## Next
 
-Stage 4. Preserve decoded reference pictures, probability states, segmentation maps and motion fields, and implement inter prediction. Filtering and grain remain unsupported.
+Stage 5. Read restoration units before superblocks and run deblocking, CDEF, super-resolution and loop restoration before saving references. Film grain is still unsupported.

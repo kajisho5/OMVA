@@ -20,7 +20,27 @@ fn deinterleave(code: usize, pred: usize, last: usize) -> R<usize> {
 }
 
 impl Tile<'_> {
-    fn segment(&mut self, b: &Block, a: Option<Info>, l: Option<Info>) -> R<usize> {
+    fn segment(&mut self, b: &mut Block, a: Option<Info>, l: Option<Info>) -> R<usize> {
+        let p = &self.h.params;
+        if !self.h.intra() {
+            if p.temporal && !b.skip {
+                let ctx = a.is_some_and(|v| v.predicted) as usize+l.is_some_and(|v| v.predicted) as usize;
+                b.predicted = self.r.read(&mut self.c.segment_id_predicted[ctx])? != 0;
+            }
+            if b.predicted || !p.update_map {
+                let Some(id) = self.h.primary else { return Ok(0); };
+                let prev = self.slots.get(id)?;
+                if prev.segments.is_empty() || prev.h.width.div_ceil(8) != self.h.width.div_ceil(8) ||
+                    prev.h.height.div_ceil(8) != self.h.height.div_ceil(8) { return Ok(0); }
+                let mut seg = 7;
+                for j in (b.y..(b.y+b.h()).min(self.bottom)).step_by(4) {
+                    for i in (b.x..(b.x+b.w()).min(self.right)).step_by(4) {
+                        seg = seg.min(prev.segments[j/4*prev.stride+i/4]);
+                    }
+                }
+                return Ok(seg as usize);
+            }
+        }
         let (ctx,pred) = match (a,l) {
             (Some(a),Some(l)) => {
                 let d = self.frame.info(b.x-1,b.y-1).segment;
@@ -163,10 +183,34 @@ impl Tile<'_> {
         let p = &self.h.params;
         if p.pre_skip { b.segment = self.segment(b,a,l)?; }
         let ctx = a.is_some_and(|i| i.skip) as usize+l.is_some_and(|i| i.skip) as usize;
-        b.skip = p.features[b.segment][6].is_some() || self.r.read(&mut self.c.skip[ctx])? != 0;
+        if p.skip.is_some() && b.w().min(b.h()) >= 8 && p.features[b.segment][5..].iter().all(Option::is_none) {
+            let i = a.is_some_and(|v| v.skip_mode) as usize+l.is_some_and(|v| v.skip_mode) as usize;
+            b.skip_mode = self.r.read(&mut self.c.skip_mode[i])? != 0;
+        }
+        b.skip = b.skip_mode || p.features[b.segment][6].is_some() || self.r.read(&mut self.c.skip[ctx])? != 0;
         if p.enabled && !p.pre_skip { b.segment = self.segment(b,a,l)?; }
         b.lossless = p.lossless[b.segment];
         self.updates(b)?;
+        if !self.h.intra() {
+            let f = p.features[b.segment];
+            let ctx = match (a,l) {
+                (Some(u),Some(v)) if !u.inter && !v.inter => 3,
+                (Some(u),Some(v)) => (!u.inter || !v.inter) as usize,
+                (Some(u),_) | (_,Some(u)) => 2*(!u.inter as usize),
+                _ => 0,
+            };
+            b.inter = if b.skip_mode { true } else if let Some(r) = f[5] { r != 0 }
+                else { f[7].is_some() || self.r.read(&mut self.c.is_inter[ctx])? != 0 };
+            if b.inter {
+                self.inter_mode(b,a,l)?;
+                self.inter_tx(b)?;
+                return self.compensate(b);
+            }
+            b.mode[0] = self.r.read(&mut self.c.y_mode[SIZE_GROUP[b.size]])?;
+            self.intra_modes(b)?;
+            b.tx = self.tx_size(b,a,l)?;
+            return Ok(());
+        }
         if self.h.intrabc && self.r.read(&mut self.c.intrabc)? != 0 {
             self.copy_block(b)?;
             return self.inter_tx(b);

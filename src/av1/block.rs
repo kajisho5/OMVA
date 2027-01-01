@@ -8,6 +8,12 @@ mod coeff;
 mod intra;
 mod mode;
 mod motion;
+mod field;
+mod inter;
+mod predict;
+mod filters;
+mod warp;
+use field::Field;
 use motion::Mv;
 mod palette;
 use coeff::Context;
@@ -42,7 +48,13 @@ struct Info {
     segment: u8,
     skip: bool,
     inter: bool,
-    mv: Mv,
+    mv: [Mv;2],
+    refs: [u8;2],
+    filters: [u8;2],
+    predicted: bool,
+    skip_mode: bool,
+    mix: u8,
+    ii: Option<usize>,
     delta: [i8;4],
     palette: u32,
 }
@@ -57,7 +69,13 @@ struct Block {
     lossless: bool,
     skip: bool,
     inter: bool,
-    mv: Mv,
+    mv: [Mv;2],
+    refs: [u8;2],
+    filters: [u8;2],
+    predicted: bool,
+    skip_mode: bool,
+    mix: u8,
+    ii: Option<usize>,
     mode: [usize;2],
     angle: [i32;2],
     alpha: [i32;2],
@@ -65,6 +83,10 @@ struct Block {
     colors: [Vec<u16>;3],
     maps: [Vec<usize>;2],
     tx: usize,
+    wedge: Option<usize>,
+    invert: bool,
+    motion: usize,
+    samples: Vec<[i32;4]>,
     splits: Vec<(usize,usize,usize)>,
 }
 
@@ -125,6 +147,8 @@ struct Tile<'a> {
     r: Symbols<'a>,
     c: Cdfs,
     frame: &'a mut Data,
+    slots: &'a Slots,
+    field: &'a Field,
     left: usize,
     top: usize,
     right: usize,
@@ -196,7 +220,8 @@ impl Tile<'_> {
             self.frame.colors.len() as u32
         };
         let info = Info { size:size as u8, segment:b.segment as u8, mode:b.mode.map(|x| x as u8),
-            inter:b.inter, mv:b.mv, skip:b.skip, delta:self.lf.map(|x| x as i8), palette };
+            inter:b.inter, mv:b.mv, refs:b.refs, filters:b.filters, predicted:b.predicted,
+            skip_mode:b.skip_mode, mix:b.mix, ii:b.ii, skip:b.skip, delta:self.lf.map(|x| x as i8), palette };
         for j in y/4..(y+h)/4 {
             let start = j*(self.frame.stride/4)+x/4;
             self.frame.blocks[start..start+w/4].fill(info);
@@ -242,11 +267,42 @@ impl Tile<'_> {
     }
 }
 
-pub(super) fn decode(index: u32, s: &Sequence, pic: Picture, grain: bool) -> R<Frame> {
+struct Saved {
+    h: Arc<Header>,
+    picture: Frame,
+    cdf: Cdfs,
+    field: Field,
+    segments: Vec<u8>,
+    stride: usize,
+}
+
+#[derive(Default)]
+pub(super) struct Slots([Option<Arc<Saved>>;8]);
+
+impl Slots {
+    fn get(&self, i: usize) -> R<&Saved> {
+        self.0[i].as_deref().ok_or_else(|| invalid("missing decoded AV1 reference"))
+    }
+
+    fn save(&mut self, refresh: u32, pic: Arc<Saved>) {
+        for (i,slot) in self.0.iter_mut().enumerate() {
+            if refresh >> i & 1 != 0 { *slot = Some(pic.clone()); }
+        }
+    }
+}
+
+pub(super) fn decode(index: u32, s: &Sequence, pic: Picture, grain: bool, slots: &mut Slots) -> R<Frame> {
     pic.validate(s)?;
     let h = &pic.h;
-    if !h.intra() || h.existing.is_some() {
-        return Err(unsupported("inter_frame_not_supported","AV1 reference picture prediction"));
+    if let Some(i) = h.existing {
+        let mut output = slots.get(i)?.picture.clone();
+        output.source_index = index;
+        output.random_access = false;
+        if h.key() {
+            let saved = slots.0[i].clone().ok_or_else(|| invalid("missing AV1 key picture"))?;
+            slots.save(255,saved);
+        }
+        return Ok(output);
     }
     if h.params.restoration != [0;3] || h.params.level != [0;4] || h.params.strengths != [[0;2];8] ||
         h.width != h.up || (grain && h.params.grain.is_some()) {
@@ -255,14 +311,19 @@ pub(super) fn decode(index: u32, s: &Sequence, pic: Picture, grain: bool) -> R<F
     let mut frame = Data::new(h);
     let size = s.sb as usize;
     let cols = h.layout.x.len()-1;
-    let defaults = Cdfs::new(h.params.q);
+    let defaults = match h.primary {
+        Some(i) => slots.get(i)?.cdf.load(),
+        None => Cdfs::new(h.params.q),
+    };
+    let mut saved = defaults.clone();
+    let field = Field::estimate(s,h,slots)?;
     for (i,bytes) in pic.tiles.iter().enumerate() {
         let (cx,cy) = (i%cols,i/cols);
         let left = h.layout.x[cx] as usize*size;
         let top = h.layout.y[cy] as usize*size;
         let right = (h.layout.x[cx+1] as usize*size).min(frame.planes[0].w);
         let bottom = (h.layout.y[cy+1] as usize*size).min(frame.planes[0].h);
-        let mut tile = Tile { h,s,r:Symbols::new(bytes,h.adapt)?,c:defaults.clone(),frame:&mut frame,
+        let mut tile = Tile { h,s,r:Symbols::new(bytes,h.adapt)?,c:defaults.clone(),slots,field:&field,frame:&mut frame,
             left,top,right,bottom,q:h.params.q,lf:[0;4],deltas:false,max_luma:(0,0) };
         for y in (top..bottom).step_by(size) {
             tile.frame.row(y+size)?;
@@ -275,12 +336,29 @@ pub(super) fn decode(index: u32, s: &Sequence, pic: Picture, grain: bool) -> R<F
             }
         }
         tile.r.finish()?;
+        if h.save && h.layout.update == i { saved = tile.c; }
     }
+    let field = Field::store(s,h,&frame);
+    let segments = if h.params.enabled && h.refresh != 0 && h.params.update_map {
+        frame.blocks.iter().map(|v| v.segment).collect()
+    } else if h.params.enabled && h.refresh != 0 {
+        // A block uses the minimum segment ID under its footprint,
+        // but the unmodified map survives for subsequent pictures.
+        h.primary.and_then(|i| slots.0[i].as_ref()).filter(|r|
+            r.h.width.div_ceil(8) == h.width.div_ceil(8) &&
+            r.h.height.div_ceil(8) == h.height.div_ceil(8))
+            .map_or_else(Vec::new,|r| r.segments.clone())
+    } else { Vec::new() };
     let planes = frame.planes.into_iter().map(|p| {
         let w = (h.up as usize).div_ceil(1 << p.sx);
         let rows = (h.height as usize).div_ceil(1 << p.sy);
         p.data.chunks_exact(p.stride).take(rows).flat_map(|row| row[..w].iter().copied()).collect()
     }).collect();
-    Ok(Frame { source_index:index,random_access:h.key() && h.show,width:h.up,height:h.height,
-        render_size:h.render,depth:s.format.depth,subsampling:s.format.sub,planes,color:s.format.color })
+    let output = Frame { source_index:index,random_access:h.key() && h.show,width:h.up,height:h.height,
+        render_size:h.render,depth:s.format.depth,subsampling:s.format.sub,planes,color:s.format.color };
+    if h.refresh != 0 {
+        slots.save(h.refresh,Arc::new(Saved { h:h.clone(),picture:output.clone(),cdf:saved,
+            field,segments,stride:frame.stride/4 }));
+    }
+    Ok(output)
 }

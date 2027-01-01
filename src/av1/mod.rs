@@ -96,6 +96,7 @@ impl<'a> Obu<'a> {
     }
 }
 
+#[derive(Clone)]
 pub struct Frame {
     pub source_index: u32,
     pub random_access: bool,
@@ -213,16 +214,17 @@ impl Stream {
 
 pub struct Decoder {
     stream: Stream,
+    pictures: block::Slots,
     grain: bool,
 }
 
 impl Decoder {
     pub fn new(has_grain: bool) -> Self {
-        Self { stream: Stream::default(), grain: has_grain }
+        Self { stream: Stream::default(), pictures:block::Slots::default(), grain: has_grain }
     }
 
     pub fn decode(&mut self, unit: &[u8]) -> R<Vec<Frame>> {
-        self.stream.unit(unit, |i,s,p| block::decode(i,s,p,self.grain))
+        self.stream.unit(unit, |i,s,p| block::decode(i,s,p,self.grain,&mut self.pictures))
     }
 }
 
