@@ -52,6 +52,28 @@ Branch `codex/vp9-decoder` from main at 1ef8eef. The specification, input stream
 - Used an overflow-checked optimized scratch driver with 71 seeds (49 official dimension cases and 22 generated streams), mutating one of the first three chunks. Split 20,000 cases evenly between byte changes, deletions, repetitions and exchanges, including header-focused cases. 377 returned pictures and 19,623 returned errors. No panic or 10 s timeout. Maximum 186.31 ms, peak process RSS 8,448 KiB. Successful mutations are not asserted to preserve the intended pixels.
 - Added a unit test that corrupts the last tile of the second frame of a superframe. The first frame must not leak into a saved slot. Checked five damaged IVF inputs against the example and verified that its existing output survives. `cargo test --lib vp9::` passed 22, clean `cargo clippy`.
 
+## Stage 9 — performance
+
+Used four generated 12-frame testsrc2 sequences at 24 fps, 4:2:0, CRF 27, libvpx-vp9 realtime speed 6 with two six-picture groups, four tile columns and two rows. Median of three wall times in seconds, including IVF and raw output to disk, excluding the SHA-256 check of the whole output after each run. All hashes matched native ffmpeg 9.1. Release baseline and standard library scratch builds of the same example with opt-level 3, fat LTO, one codegen unit and overflow checks. The comparison jobs were paused for this timing run.
+
+| Version | 1080p 8 | 1080p 10 | 2160p 8 | 2160p 10 | Sum |
+|---|---:|---:|---:|---:|---:|
+| ffmpeg -threads 1 | 0.1268 | 0.3035 | 0.4719 | 1.1502 | 2.0524 |
+| ffmpeg default | 0.1070 | 0.1105 | 0.2738 | 0.6823 | 1.1736 |
+| Stage 8 | 1.8543 | 2.3316 | 8.2824 | 7.7545 | 20.2228 |
+| A | 1.3876 | 1.5286 | 5.3763 | 6.9214 | 15.2139 |
+| B | 0.8081 | 0.9503 | 3.5534 | 3.1182 | 8.4300 |
+| C | 0.7030 | 0.6812 | 3.1256 | 2.7826 | 7.2924 |
+| D | 0.5513 | 0.6054 | 2.2433 | 2.5283 | 5.9283 |
+| E | 0.4078 | 0.4724 | 1.9374 | 1.6828 | 4.5004 |
+| E repeat | 0.3620 | 0.4081 | 2.0346 | 2.1289 | 4.9336 |
+| F | 0.4038 | 0.4096 | 1.9240 | 1.8318 | 4.5692 |
+
+- A reuses edge decisions along runs and slides the filter sum. B adds direct copies for integer motion inside the reference. C tried skipped inter, constant intra rows and DC-only transforms on top of B. It missed 5% in an initial simultaneous run (9.2258 to 9.3676), hence the separate branch of measurements.
+- D adds up to four independent groups of tile columns to B, with per-worker probability counts. E adds two-way decode across key frames to D in the example. Tile row dependencies are kept. Output remains in display order.
+- F adds C's shortcuts to E, retained after a separate paired measurement showed a 7.4% improvement. Both 1080p cases slowed slightly in that pair. The final sum is 77.4% below stage 8 but still 2.23× the single-threaded ffmpeg time and 3.89× default. The test has frequent key frames. The gain may be smaller with long groups or one tile column. The worker also needs more memory.
+- Added tests of serial versus parallel tile counts, context continuity and the separate cosine rounding points. The temporary harness passed 24 tests and the optimized F example passed the 27 generated cases. D reproduced all 727 previous comparison results. Full suite, release verification and replay of the published comparisons are running, as are 19 full-length ffmpeg comparisons with no published lists.
+
 ## Next
 
-Stage 9. Compare release performance and byte equality before and after each candidate change. Finish the long comparisons and full repository checks.
+Finish verification of the optimized decoder. Keep the 191 unresolved lists visible.

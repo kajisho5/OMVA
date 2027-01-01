@@ -77,10 +77,12 @@ fn smooth(data: &mut [u16], q: usize, step: usize, radius: usize) {
     let n = 2*radius;
     let first = q-radius*step;
     for i in 0..n { original[i] = data[first+i*step] as i32; }
+    // The center has double weight. Slide the uniform part of
+    // the sum over the original samples with endpoint replication.
+    let mut sum = original[0]*(radius as i32-2)+original[..=radius].iter().sum::<i32>();
     for i in 1..n-1 {
-        let mut sum = original[i];
-        for j in 1..n { sum += original[(i+j).saturating_sub(radius).min(n-1)]; }
-        data[first+i*step] = ((sum+radius as i32)/n as i32) as u16;
+        data[first+i*step] = ((sum+original[i]+radius as i32)/n as i32) as u16;
+        sum += original[(i+radius).min(n-1)]-original[(i+1).saturating_sub(radius)];
     }
 }
 
@@ -94,7 +96,9 @@ impl Picture {
                     for vertical in [true,false] {
                         let (sub,along,step) = if vertical { (sx,sy,1) } else { (sy,sx,plane.stride) };
                         for edge in 0..16 >> sub {
-                            for i in 0..64 >> along {
+                            // All eight samples use the same block metadata,
+                            // including the odd-column chroma exception.
+                            for i in (0..64 >> along).step_by(8) {
                                 let (dx,dy) = if vertical { (edge*4,i) } else { (i,edge*4) };
                                 let x = col*8+(dx << sx);
                                 let y = row*8+(dy << sy);
@@ -118,7 +122,11 @@ impl Picture {
                                     wide = wide.min(1);
                                 }
                                 let q = (y >> sy)*plane.stride+(x >> sx);
-                                limits.apply(&mut plane.data,q,step,wide);
+                                let (inc,len) = if vertical { (plane.stride,plane.height-(y >> sy)) }
+                                    else { (1,plane.width-(x >> sx)) };
+                                for j in 0..len.min(8) {
+                                    limits.apply(&mut plane.data,q+j*inc,step,wide);
+                                }
                             }
                         }
                     }

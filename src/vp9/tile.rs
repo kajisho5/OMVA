@@ -103,6 +103,7 @@ struct Info {
 
 struct Picture {
     planes: [Plane;3],
+    origin: usize,
     cols: usize,
     rows: usize,
     stride: usize,
@@ -115,13 +116,16 @@ fn shifts(h: &Header, p: usize) -> (usize,usize) {
 
 impl Picture {
     fn new(h: &Header) -> Self {
-        let cols = h.width.div_ceil(8) as usize;
+        Self::strip(h,0,h.width.div_ceil(8) as usize)
+    }
+
+    fn strip(h: &Header, origin: usize, cols: usize) -> Self {
         let rows = h.height.div_ceil(8) as usize;
         let planes = std::array::from_fn(|p| {
             let (sx,sy) = shifts(h,p);
             Plane::new(cols*8 >> sx,rows*8 >> sy,h.format.depth)
         });
-        Self { planes,cols,rows,stride:cols.next_multiple_of(8),info:Vec::new() }
+        Self { planes,origin,cols,rows,stride:cols.next_multiple_of(8),info:Vec::new() }
     }
 
     fn frame(&self, h: &Header, source_index: u32) -> Frame {
@@ -242,7 +246,7 @@ impl Tile<'_,'_> {
                 let rows = (1usize << MI_HEIGHT_LOG2_LOOKUP[size]).min(self.pic.rows-y);
                 b.segment = 7;
                 for dy in 0..rows {
-                    let j = i+dy*stride;
+                    let j = (y+dy)*self.h.width.div_ceil(64) as usize*8+x+self.pic.origin;
                     for &id in &map[j..j+w] { b.segment = b.segment.min(id as usize); }
                 }
             }
@@ -274,7 +278,15 @@ impl Tile<'_,'_> {
             let (x0,y0) = ((x*8) >> sx,(y*8) >> sy);
             let tx = b.tx.min(MAX_TXSIZE_LOOKUP[size]);
             let n = 4 << tx;
-            if inter { self.saved.predict(self.h,b,p,plane,(x0,y0))?; }
+            if inter {
+                self.saved.predict(self.h,b,p,plane,(x0,y0),self.pic.origin)?;
+                if b.skip {
+                    plane.above[x0/4..(x0+w)/4].fill(false);
+                    let k = y0/4%16;
+                    plane.left[k..k+h/4].fill(false);
+                    continue;
+                }
+            }
             let mut co = Coefficients::new(self.h,b.segment,p != 0,inter,tx);
             for dy in (0..h).step_by(n) {
                 for dx in (0..w).step_by(n) {
@@ -304,26 +316,87 @@ fn boundary(i: usize, n: usize, log: u32) -> usize {
     (((i*n.div_ceil(8)) >> log)*8).min(n)
 }
 
+impl Picture {
+    // Above contexts survive a tile row boundary. Give a worker
+    // complete columns and add its counts only after the last row.
+    fn columns(&mut self, h: &Header, m: &mut Model, tiles: &[&[u8]], saved: &Saved) -> R<()> {
+        for (i,bytes) in tiles.iter().enumerate() {
+            let (row,col) = (i >> h.cols,i%(1 << h.cols));
+            let width = h.width.div_ceil(8) as usize;
+            let offset = boundary(col,width,h.cols);
+            if offset < self.origin || offset >= self.origin+self.cols { continue; }
+            let start = offset-self.origin;
+            let end = boundary(col+1,width,h.cols)-self.origin;
+            let top = boundary(row,self.rows,h.rows);
+            let bottom = boundary(row+1,self.rows,h.rows);
+            let mut t = Tile { h,m,pic:self,r:Bool::new(bytes)?,start,end,saved };
+            for y in (top..bottom).step_by(8) {
+                t.pic.start_row(h,y);
+                for x in (start..end).step_by(8) {
+                    t.partition(x,y,12).map_err(|mut e| {
+                        e.message = format!("tile {i}, superblock ({},{}), bit {}: {}",
+                            (x+t.pic.origin)/8,y/8,t.r.position(),e.message);
+                        e
+                    })?;
+                }
+            }
+            t.r.finish()?;
+        }
+        Ok(())
+    }
+
+    fn parallel(&mut self, h: &Header, m: &mut Model, tiles: &[&[u8]], saved: &Saved, workers: usize) -> R<()> {
+        let cols = self.cols;
+        let pos = |i| boundary((i << h.cols)/workers,cols,h.cols);
+        let work = |i,mut model:Model| -> R<_> {
+            let mut part = Picture::strip(h,pos(i),pos(i+1)-pos(i));
+            part.columns(h,&mut model,tiles,saved)?;
+            Ok((part,model.counts))
+        };
+        std::thread::scope(|scope| {
+            let mut jobs = Vec::new();
+            for i in 1..workers {
+                let model = m.clone();
+                jobs.push(std::thread::Builder::new().spawn_scoped(scope,move || work(i,model)));
+            }
+            let mut results = vec![work(0,m.clone())];
+            for (k,job) in jobs.into_iter().enumerate() {
+                results.push(match job {
+                    Ok(handle) => handle.join().unwrap_or_else(|_| Err(invalid("VP9 tile worker failed"))),
+                    Err(_) => work(k+1,m.clone()),
+                });
+            }
+            for result in results {
+                let (part,counts) = result?;
+                self.start_row(h,(self.rows-1)/8*8);
+                for (dst,src) in self.info.chunks_exact_mut(self.stride).zip(part.info.chunks_exact(part.stride)) {
+                    dst[part.origin..part.origin+part.stride].copy_from_slice(src);
+                }
+                for (p,plane) in self.planes.iter_mut().enumerate() {
+                    let strip = &part.planes[p];
+                    let start = part.origin*8 >> shifts(h,p).0;
+                    for (dst,src) in plane.data.chunks_exact_mut(plane.stride).zip(strip.data.chunks_exact(strip.stride)) {
+                        dst[start..start+strip.width].copy_from_slice(&src[..strip.width]);
+                    }
+                }
+                for (a,b) in m.counts.iter_mut().zip(counts) { a[0] += b[0]; a[1] += b[1]; }
+            }
+            Ok(())
+        })
+    }
+}
+
 pub(super) fn decode(index: u32, h: &Header, m: &mut Model, tiles: &[&[u8]], saved: &mut Saved) -> R<Frame> {
     if h.intra || h.resilient || saved.dimensions != (h.width,h.height) { saved.segments = None; }
     let mut pic = Picture::new(h);
-    for (i,bytes) in tiles.iter().enumerate() {
-        let (row,col) = (i >> h.cols,i% (1 << h.cols));
-        let start = boundary(col,pic.cols,h.cols);
-        let end = boundary(col+1,pic.cols,h.cols);
-        let top = boundary(row,pic.rows,h.rows);
-        let bottom = boundary(row+1,pic.rows,h.rows);
-        let mut t = Tile { h,m,pic:&mut pic,r:Bool::new(bytes)?,start,end,saved };
-        for y in (top..bottom).step_by(8) {
-            t.pic.start_row(h,y);
-            for x in (start..end).step_by(8) {
-                t.partition(x,y,12).map_err(|mut e| {
-                    e.message = format!("tile {i}, superblock ({},{}), bit {}: {}",x/8,y/8,t.r.position(),e.message);
-                    e
-                })?;
-            }
-        }
-        t.r.finish()?;
+    let columns = 1usize << h.cols;
+    let workers = if columns > 1 && h.width*h.height >= 128*1024 {
+        std::thread::available_parallelism().map_or(1,|n| n.get().min(4).min(columns))
+    } else { 1 };
+    if workers == 1 {
+        pic.columns(h,m,tiles,saved)?;
+    } else {
+        pic.parallel(h,m,tiles,saved,workers)?;
     }
     if h.level != 0 { pic.filter(h); }
     let frame = pic.frame(h,index);
@@ -359,4 +432,22 @@ fn display_slot_keeps_original_dimensions() {
     assert_eq!((last.source_index,last.width,last.planes[1].len()),(3,45,253));
     assert!(!first.random_access && !last.random_access);
     assert_eq!((first.planes[0][0],last.planes[0][0]),(0,1));
+}
+
+#[test]
+fn column_workers_preserve_counts_and_contexts() {
+    let mut h = Header { width:1041,height:141,cols:2,rows:1,intra:true,..Header::default() };
+    h.format.sub = (1,1);
+    h.format.depth = 8;
+    let mut serial = Picture::new(&h);
+    let mut parallel = Picture::new(&h);
+    let saved = Saved::default();
+    let mut first = symbol::Contexts::default().load(&h,&[0;32]).unwrap();
+    let mut second = first.clone();
+    let data = [0;4096];
+    let tiles = [&data[..];8];
+    serial.columns(&h,&mut first,&tiles,&saved).unwrap();
+    parallel.parallel(&h,&mut second,&tiles,&saved,3).unwrap();
+    assert_eq!(first.counts,second.counts);
+    assert_eq!(serial.frame(&h,0).planes,parallel.frame(&h,0).planes);
 }

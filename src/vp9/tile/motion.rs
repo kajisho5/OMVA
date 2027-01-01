@@ -68,7 +68,7 @@ impl Tile<'_,'_> {
         }
         if self.h.previous_mvs {
             if let Some(field) = &self.saved.field {
-                let (refs,mvs) = field[y*pic.stride+x];
+                let (refs,mvs) = field[y*self.h.width.div_ceil(64) as usize*8+x+pic.origin];
                 if let Some(j) = refs.iter().position(|&v| v == target) {
                     append(&mut pair,&mut count,mvs[j]);
                 }
@@ -87,7 +87,7 @@ impl Tile<'_,'_> {
         }
         let bounds = [
             (y,pic.rows,NUM_8X8_BLOCKS_HIGH_LOOKUP[size]),
-            (x,pic.cols,NUM_8X8_BLOCKS_WIDE_LOOKUP[size]),
+            (x+pic.origin,self.h.width.div_ceil(8) as usize,NUM_8X8_BLOCKS_WIDE_LOOKUP[size]),
         ];
         for mv in &mut pair {
             for (v,(pos,limit,len)) in mv.iter_mut().zip(bounds) {

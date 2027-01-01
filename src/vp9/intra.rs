@@ -46,11 +46,14 @@ impl Plane {
         let dc = if count == 0 { mid } else { (sum+count/2)/count };
         for i in 0..n {
             let start = (y+i)*self.stride+x;
+            if mode == 0 || mode == 2 {
+                let v = if mode == 0 { dc } else { edge[31-i] };
+                self.data[start..start+n].fill(v as u16);
+                continue;
+            }
             for j in 0..n {
                 self.data[start+j] = match mode {
-                    0 => dc,
                     1 => edge[33+j],
-                    2 => edge[31-i],
                     9 => (edge[33+j]+edge[31-i]-edge[32]).clamp(0,2*mid-1),
                     _ => diagonal(&edge,mode,j as i32,i as i32,n as i32),
                 } as u16;

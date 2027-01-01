@@ -50,6 +50,30 @@ struct Region {
 
 impl Region {
     fn sample(&self, dst: &mut Plane, src: &[u16], width: usize, filter: usize, blend: bool) {
+        let last = (src.len()/width) as i32-1;
+        let (x,dx) = self.horizontal;
+        let (y,dy) = self.vertical;
+        // Integer motion within the reference picture needs neither
+        // interpolation pass. Leave edge extension to the general case.
+        if dx == 16 && dy == 16 && (x|y)&15 == 0 && x >= 0 && y >= 0 &&
+            (x >> 4) as usize+self.w <= width && (y >> 4) as usize+self.h <= last as usize+1 {
+            let mut input = (y >> 4) as usize*width+(x >> 4) as usize;
+            let mut output = self.y*dst.stride+self.x;
+            for _ in 0..self.h {
+                let row = &src[input..input+self.w];
+                let out = &mut dst.data[output..output+self.w];
+                if blend {
+                    for (d,&s) in out.iter_mut().zip(row) { *d = (*d+s+1) >> 1; }
+                } else { out.copy_from_slice(row); }
+                input += width;
+                output += dst.stride;
+            }
+            return;
+        }
+        self.interpolate(dst,src,width,filter,blend);
+    }
+
+    fn interpolate(&self, dst: &mut Plane, src: &[u16], width: usize, filter: usize, blend: bool) {
         let taps = &SUBPEL_FILTERS[filter];
         let last = (src.len()/width) as i32-1;
         let (x,dx) = self.horizontal;
@@ -87,8 +111,9 @@ impl Region {
 
 impl Saved {
     pub(super) fn predict(&self, h: &Header, b: &Info, p: usize, plane: &mut Plane,
-                          (x0,y0): (usize,usize)) -> R<()> {
+                          (x0,y0): (usize,usize), origin: usize) -> R<()> {
         let (sx,sy) = shifts(h,p);
+        let offset = origin*8 >> sx;
         let width = (8*NUM_8X8_BLOCKS_WIDE_LOOKUP[b.size]) >> sx;
         let height = (8*NUM_8X8_BLOCKS_HIGH_LOOKUP[b.size]) >> sy;
         let (w,bh) = if b.size < 3 { (4,4) } else { (width,height) };
@@ -96,14 +121,14 @@ impl Saved {
             if reference == 0 { continue; }
             let slot = h.refs[reference as usize-1];
             let src = self.get(slot)?;
-            let ax = Axis { sub:sx,origin:x0,length:width,extent:plane.width,source:src.width,target:h.width };
+            let ax = Axis { sub:sx,origin:x0+offset,length:width,extent:h.width.div_ceil(8) as usize*8 >> sx,source:src.width,target:h.width };
             let ay = Axis { sub:sy,origin:y0,length:height,extent:plane.height,source:src.height,target:h.height };
             let stride = (src.width as usize).div_ceil(1 << sx);
             let mut i = 0;
             for y in (y0..y0+height).step_by(bh) {
                 for x in (x0..x0+width).step_by(w) {
                     let [row,col] = average(&b.mv[j],i,sx,sy);
-                    let horizontal = ax.scale(x,col)?;
+                    let horizontal = ax.scale(x+offset,col)?;
                     let vertical = ay.scale(y,row)?;
                     let area = Region { x,y,w,h:bh,horizontal,vertical };
                     area.sample(plane,&src.planes[p],stride,b.filter,j != 0);

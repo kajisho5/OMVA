@@ -158,6 +158,14 @@ impl Line {
 pub(super) fn inverse(block: &mut [i32], tx: usize, kind: usize, depth: u32, lossless: bool) -> R<()> {
     let n = 4 << tx;
     let mut line = Line { t:[0;32],limit:1 << (depth+7),valid:true };
+    // A DC-only cosine transform is two identical rotations.
+    // Preserve the two separate rounding points before normalization.
+    if !lossless && kind == 0 && block[1..].iter().all(|&v| v == 0) {
+        let dc = round(round(block[0] as i64*cos(16))*cos(16));
+        let shift = (tx+4).min(6);
+        block.fill(((dc+(1 << (shift-1))) >> shift) as i32);
+        return Ok(());
+    }
     for row in block.chunks_exact_mut(n) {
         if row.iter().any(|&v| v != 0) { line.run(row,kind & 2 != 0,lossless,false)?; }
     }
@@ -203,4 +211,23 @@ fn dc_lossless_and_precision() {
     assert_eq!(block,[1;16]);
     block.fill(30000);
     assert!(inverse(&mut block,0,0,8,false).is_err());
+}
+
+#[test]
+fn dc_shortcut_preserves_both_rotation_roundings() {
+    for tx in 0..4 {
+        let size = 4 << tx;
+        for dc in [-32768,-91,-15,-1,0,1,15,91,32767] {
+            let mut line = Line { t:[0;32],limit:32768,valid:true };
+            let mut input = vec![0;size];
+            input[0] = dc;
+            line.run(&mut input,false,false,false).unwrap();
+            input[1..].fill(0);
+            line.run(&mut input,false,false,true).unwrap();
+            let mut values = vec![0;size*size];
+            values[0] = dc;
+            inverse(&mut values,tx,0,8,false).unwrap();
+            assert!(values.chunks_exact(size).all(|row| row == input));
+        }
+    }
 }

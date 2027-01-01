@@ -44,6 +44,65 @@ fn samples(frame: Frame) -> Vec<u8> {
     raw
 }
 
+fn segment(decoder: &mut Decoder, packets: &[(usize,&[u8])], emit: &mut impl FnMut(Frame) -> R<()>) -> R<()> {
+    for &(offset,packet) in packets {
+        let decoded = decoder.decode(packet).map_err(|mut e| {
+            e.message = format!("IVF at byte {offset}, decoder segment: {}",e.message);
+            e
+        })?;
+        for frame in decoded { emit(frame)?; }
+    }
+    Ok(())
+}
+
+// At a key frame, all slots and probability contexts are reset.
+// Try an independent decoder only for a packet beginning with a key.
+fn batch(decoder: &mut Decoder, packets: &[(usize,&[u8])], emit: &mut impl FnMut(Frame) -> R<()>) -> R<()> {
+    let split = (1..packets.len()).filter(|&i| {
+        let b = packets[i].1[0];
+        let flags = if b&48 == 48 { 6 } else { 12 };
+        b&192 == 128 && b&flags == 0
+    }).min_by_key(|&i| (2*i).abs_diff(packets.len()));
+    let Some(i) = split.filter(|_| std::thread::available_parallelism().is_ok_and(|n| n.get() > 1)) else {
+        return segment(decoder,packets,emit);
+    };
+    let (a,b) = packets.split_at(i);
+    std::thread::scope(|scope| {
+        let work = || -> R<_> {
+            let mut next = Decoder::new();
+            let mut frames = Vec::new();
+            let mut buffered = 0;
+            let mut used = 0;
+            for &(_,unit) in b {
+                let decoded = next.decode(unit)?;
+                if used == 0 && !decoded.first().is_some_and(|f| f.random_access) { break; }
+                for frame in decoded {
+                    buffered += frame.planes.iter().map(Vec::len).sum::<usize>();
+                    frames.push(frame);
+                }
+                used += 1;
+                if buffered >= 48*1024*1024 { break; }
+            }
+            Ok((next,frames,used))
+        };
+        let Ok(worker) = std::thread::Builder::new().spawn_scoped(scope,work) else {
+            return segment(decoder,packets,emit);
+        };
+        let result = segment(decoder,a,emit);
+        let ahead = worker.join().map_err(|_| PErr::new("corrupt_file","invalid_bitstream","VP9 frame worker failed"))?;
+        result?;
+        if let Ok((next,frames,used)) = ahead {
+            if used != 0 {
+                *decoder = next;
+                for frame in frames { emit(frame)?; }
+                return segment(decoder,&b[used..],emit);
+            }
+        }
+        // Replay in order for the original IVF byte offset on errors.
+        segment(decoder,b,emit)
+    })
+}
+
 fn decode(data: &[u8], mut emit: impl FnMut(usize,Frame) -> R<()>) -> R<()> {
     let bad = |offset,why| PErr::new("corrupt_file","invalid_bitstream",&format!("IVF at byte {offset}: {why}"));
     if data.len() < 32 || &data[..8] != b"DKIF\0\0 \0" || &data[8..12] != b"VP90" {
@@ -52,16 +111,21 @@ fn decode(data: &[u8], mut emit: impl FnMut(usize,Frame) -> R<()>) -> R<()> {
     let mut decoder = Decoder::new();
     let mut pos = 32;
     let mut count = 0;
+    let mut packets = Vec::with_capacity(16);
     while pos < data.len() {
         let hdr = data.get(pos..pos+12).ok_or_else(|| bad(pos,"short packet header"))?;
         let len = u32::from_le_bytes([hdr[0],hdr[1],hdr[2],hdr[3]]) as usize;
         pos += 12;
         if len == 0 || len > data.len()-pos { return Err(bad(pos,"empty or truncated packet")); }
-        for frame in decoder.decode(&data[pos..pos+len])? {
-            count += 1;
-            emit(count,frame)?;
-        }
+        packets.push((pos,&data[pos..pos+len]));
         pos += len;
+        if packets.len() == 16 || pos == data.len() {
+            batch(&mut decoder,&packets,&mut |frame| {
+                count += 1;
+                emit(count,frame)
+            })?;
+            packets.clear();
+        }
     }
     if count == 0 { return Err(bad(pos,"no VP9 pictures for display")); }
     Ok(())

@@ -131,6 +131,7 @@ impl Contexts {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct Model {
     pub p: Probabilities,
     pub counts: Vec<[u32;2]>,
