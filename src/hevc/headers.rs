@@ -386,6 +386,8 @@ pub struct Pps {
     chroma_qp: bool,
     weights: [bool; 2],
     pub tiles: bool,
+    pub tile_counts: [usize; 2],
+    pub tile_sizes: [Vec<usize>; 2],
     pub across_tiles: bool,
     pub sync: bool,
     across: bool,
@@ -421,8 +423,11 @@ impl Pps {
         if p.tiles {
             let cols = b.ue(39)?;
             let rows = b.ue(43)?;
+            p.tile_counts = [cols as usize + 1, rows as usize + 1];
             if !b.flag()? {
-                for _ in 0..cols + rows { b.ue(2111)?; }
+                for (sizes, count) in p.tile_sizes.iter_mut().zip(p.tile_counts) {
+                    for _ in 1..count { sizes.push(b.ue(2111)? as usize + 1); }
+                }
             }
             p.across_tiles = b.flag()?;
         }
@@ -474,6 +479,7 @@ pub struct Slice {
     pub starts: Vec<usize>,
     pub discard: bool,
     pub address: usize,
+    pub dependent: bool,
     pub output: bool,
     pub lsb: u32,
     pub short: Short,
@@ -628,6 +634,7 @@ impl Slice {
             slice.independent(b, nal, p, s)?;
             slice
         };
+        slice.dependent = dependent;
         slice.address = address;
         slice.starts.clear();
         if p.tiles || p.sync {
@@ -639,7 +646,7 @@ impl Slice {
                     bytes += b.u(bits)? as u64 + 1;
                     slice.starts.push(usize::try_from(bytes).map_err(|_| invalid("HEVC entry point overflow"))?);
                 }
-                require(bytes <= (b.0.remaining() / 8) as u64, "entry point beyond slice")?;
+
             }
         }
         if p.extension {

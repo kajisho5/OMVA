@@ -53,9 +53,13 @@ pub struct Decoder {
 struct Picture {
     nal: Nal,
     pps: u32,
-    slice: Slice,
     hash: Option<Vec<u8>>,
-    segments: Vec<Vec<u8>>,
+    segments: Vec<Segment>,
+}
+
+struct Segment {
+    slice: Slice,
+    data: Vec<u8>,
 }
 
 impl Decoder {
@@ -108,17 +112,19 @@ impl Decoder {
                     let s = self.sps.get(&p.sps).ok_or_else(|| invalid("PPS refers to missing SPS"))?;
                     let v = self.vps.get(&s.vps).ok_or_else(|| invalid("SPS refers to missing VPS"))?;
                     require(nal.tid as u32 <= s.layers && s.layers <= v.layers, "TemporalId exceeds sublayer count")?;
-                    let slice = Slice::read(b, nal, discard, p, s, pic.as_ref().map(|p| &p.slice))?;
-                    let segment = data[b.0.position()/8..].to_vec();
+                    let previous = pic.as_ref().and_then(|p| p.segments.last()).map(|v| &v.slice);
+                    let mut slice = Slice::read(b, nal, discard, p, s, previous)?;
+                    let header = b.0.position()/8;
+                    syntax::entry_points(&bytes[2..], header, &mut slice.starts)?;
                     if let Some(prev) = pic {
-                        prev.segments.push(segment);
+                        let first = &prev.segments[0].slice;
                         require(prev.pps == id && prev.nal.tid == nal.tid && prev.nal.kind == nal.kind &&
-                            prev.slice.lsb == slice.lsb && prev.slice.output == slice.output &&
-                            prev.slice.short == slice.short && prev.slice.long == slice.long,
+                            first.lsb == slice.lsb && first.output == slice.output &&
+                            first.short == slice.short && first.long == slice.long,
                             "inconsistent slice headers within one HEVC picture")?;
-                    } else {
-                        *pic = Some(Picture { nal, pps: id, slice, hash: None, segments: vec![segment] });
                     }
+                    let picture = pic.get_or_insert_with(|| Picture { nal, pps: id, hash: None, segments: Vec::new() });
+                    picture.segments.push(Segment { slice, data: data[header..].to_vec() });
                 }
                 10..=31 => return Err(unsupported("unsupported_extension", "reserved HEVC VCL NAL type")),
                 _ => {}
@@ -139,7 +145,7 @@ impl Decoder {
         let mut out = Vec::new();
         if let Some(picture) = &pic {
             let s = &self.sps[&self.pps[&picture.pps].sps];
-            self.buffer.add(self.next, picture.nal, s, &picture.slice, &mut out)?;
+            self.buffer.add(self.next, picture.nal, s, &picture.segments[0].slice, &mut out)?;
             self.next = self.next.checked_add(1).ok_or_else(|| invalid("HEVC source index overflow"))?;
         }
         if end { self.buffer.end_sequence(); }

@@ -4,6 +4,7 @@ use super::*;
 use cabac::{Cabac, Contexts};
 use tables::*;
 mod inter;
+mod partitions;
 mod filter;
 use inter::{Lists, Motion};
 
@@ -39,6 +40,7 @@ impl PictureData {
     // Grow by one CTB row as the data arrive.
     fn row(&mut self, s: &Sps, y: usize) -> R<()> {
         let bottom = (y + s.ctb as usize).min(self.height);
+        if self.planes[0].len() >= self.width * bottom { return Ok(()); }
         for (i, plane) in self.planes.iter_mut().enumerate() {
             let (sx, sy) = s.subsampling(i);
             let len = self.width / sx * (bottom / sy);
@@ -135,6 +137,7 @@ struct Tree<'a> {
     p: &'a Pps,
     slice: &'a Slice,
     lists: Lists<'a>,
+    region: (usize, usize),
     c: Cabac<'a>,
     data: &'a mut PictureData,
     qp: i32,
@@ -151,14 +154,21 @@ struct Cu {
 }
 
 impl Tree<'_> {
+    fn available(&self, x: usize, y: usize) -> bool {
+        if x >= self.data.width || y >= self.data.height { return false; }
+        let ctb = self.s.ctb as usize;
+        let addr = y/ctb * self.s.grid().0 as usize + x/ctb;
+        self.data.ctus.get(addr).is_some_and(|c| (c.slice,c.tile) == self.region)
+    }
+
     fn coding_tree(&mut self, x: usize, y: usize, n: usize, depth: usize) -> R<()> {
         let inside = x+n <= self.data.width && y+n <= self.data.height;
         let split = if !inside {
             require(n > self.s.min_cb, "partial minimum coding block")?;
             true
         } else if n > self.s.min_cb {
-            let left = x > 0 && self.data.block(x-1,y).depth > depth;
-            let above = y > 0 && self.data.block(x,y-1).depth > depth;
+            let left = x > 0 && self.available(x-1,y) && self.data.block(x-1,y).depth > depth;
+            let above = y > 0 && self.available(x,y-1) && self.data.block(x,y-1).depth > depth;
             self.c.bin(SPLIT + left as usize + above as usize)?
         } else { false };
         let ctb = self.s.ctb as usize;
@@ -193,8 +203,8 @@ impl Tree<'_> {
         self.data.edges(x, y, n, n, true);
         if lossless { self.data.update(x, y, n, n, |b| b.unfiltered = true); }
         if self.slice.kind != 2 {
-            let left = x > 0 && self.data.block(x-1,y).skip;
-            let above = y > 0 && self.data.block(x,y-1).skip;
+            let left = x > 0 && self.available(x-1,y) && self.data.block(x-1,y).skip;
+            let above = y > 0 && self.available(x,y-1) && self.data.block(x,y-1).skip;
             let skip = self.c.bin(SKIP + left as usize + above as usize)?;
             if skip || !self.c.bin(PRED)? {
                 return self.inter(x, y, n, skip, lossless);
@@ -226,8 +236,8 @@ impl Tree<'_> {
         for flag in &mut flags[..parts] { *flag = self.c.bin(MPM)?; }
         for (i, &flag) in flags[..parts].iter().enumerate() {
             let (u, v) = (x+i%2*side, y+i/2*side);
-            let left = if u == 0 { 1 } else { self.data.block(u-1,v).mode };
-            let above = if v % self.s.ctb as usize == 0 { 1 } else { self.data.block(u,v-1).mode };
+            let left = if u == 0 || !self.available(u-1,v) { 1 } else { self.data.block(u-1,v).mode };
+            let above = if v % self.s.ctb as usize == 0 || !self.available(u,v-1) { 1 } else { self.data.block(u,v-1).mode };
             let mut modes = intra::candidates(left, above);
             let mode = if flag {
                 modes[self.c.unary(2)? as usize]
@@ -336,7 +346,7 @@ impl Tree<'_> {
                 let u = (x as i32 + dx) as usize;
                 let v = (y as i32 + dy) as usize;
                 if u >= self.data.width/sx || v >= self.data.planes[plane].len()/(self.data.width/sx) ||
-                    !self.data.block(u*sx,v*sy).ready[plane] ||
+                    !self.available(u*sx,v*sy) || !self.data.block(u*sx,v*sy).ready[plane] ||
                     (p.constrained && self.data.block(u*sx,v*sy).motion != [None; 2]) {
                     None
                 } else { Some(self.data.planes[plane][v*(self.data.width/sx)+u]) }
@@ -388,28 +398,12 @@ fn chroma_qp(qp: i32, format: u32) -> i32 {
 
 pub(super) fn picture(s: &Sps, p: &Pps, pic: &Picture, index: u32, poc: i32,
                       ready: &BTreeMap<u32, Saved>, buffer: &order::Buffer) -> R<Saved> {
-    let slice = &pic.slice;
-    let lists = Lists::new(s, slice, poc, ready, buffer)?;
-    if s.separate || p.cross || p.tiles || p.sync || pic.segments.len() != 1 {
-        return Err(unsupported("unsupported_element", "HEVC separate planes, cross prediction or partitions"));
+    if s.separate || p.cross {
+        return Err(unsupported("unsupported_element", "HEVC separate planes or cross-component prediction"));
     }
     require(p.delta_depth.is_none_or(|d| (s.ctb as usize >> d) >= s.min_cb), "invalid quantization group depth")?;
     let mut data = PictureData::new(s);
-    let c = Cabac::new(&pic.segments[0], Contexts::new(slice.init, slice.qp))?;
-    let mut tree = Tree { s, p, slice, lists, c, data: &mut data, qp: slice.qp, delta_pending: false,
-        chroma_pending: false, offsets: [0; 2] };
-    let (w, h) = s.grid();
-    for addr in 0..w*h {
-        let x = (addr%w*s.ctb) as usize;
-        let y = (addr/w*s.ctb) as usize;
-        if x == 0 { tree.data.row(s, y)?; }
-        tree.read_filters(addr as usize, 0, 0)?;
-        tree.coding_tree(x, y, s.ctb as usize, 0).map_err(|mut e| {
-            e.message = format!("CTU {addr}, bit {}: {}", tree.c.bits.0.position(), e.message);
-            e
-        })?;
-        require(tree.c.terminate()? == (addr+1 == w*h), &format!("wrong end of slice at CTU {addr}"))?;
-    }
+    partitions::decode(s, p, pic, poc, ready, buffer, &mut data)?;
     data.filter(s, p);
     if let Some(hash) = &pic.hash { hash::check(index, hash, &data.planes, s)?; }
     Ok(data.save(s, poc, pic.nal.irap()))

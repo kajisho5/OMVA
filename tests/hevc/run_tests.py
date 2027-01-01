@@ -15,7 +15,8 @@ def run(*args):
 def compare(work, size, fmt, options, count, method):
     src, dst = work / "input.bit", work / "decoded.yuv"
     ff = ["ffmpeg", "-v", "error", "-y"]
-    params = f"log-level=error:pools=none:frame-threads=1:hash={method}:{options}"
+    pools = "2" if "wpp=1" in options else "none"
+    params = f"log-level=error:pools={pools}:frame-threads=1:hash={method}:{options}"
     run(*ff, "-f", "lavfi", "-i", f"testsrc2=size={size}:rate=25,format={fmt}",
         "-frames:v", str(count), "-c:v", "libx265", "-x265-params", params, "-f", "hevc", src)
     expected = run(*ff, "-f", "hevc", "-i", src, "-pix_fmt", fmt, "-f", "rawvideo", "-")
@@ -66,6 +67,13 @@ def main():
     subprocess.run(["cargo", "build", "--release", "--example", "hevc_decode"], cwd=ROOT, check=True)
     with tempfile.TemporaryDirectory() as tmp:
         crc_picture(Path(tmp))
+        for fmt, opt in [
+            ("yuv420p", "slices=1"),
+            ("yuv420p10le", "slices=2"),
+            ("yuv444p", "slices=3:lossless=1"),
+            ("yuv420p", "slices=4:bframes=0"),
+        ]:
+            compare(Path(tmp), "386x258", fmt, "wpp=1:" + opt, 6, 1)
         for fmt, opt in [
             ("yuv420p", "no-sao=1"),
             ("yuv420p", "no-deblock=1"),

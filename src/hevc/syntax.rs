@@ -110,6 +110,32 @@ pub(super) fn rbsp(bytes: &[u8]) -> R<Vec<u8>> {
     Ok(data)
 }
 
+// Entry point sizes count emulation prevention bytes, while the CABAC
+// reader operates on RBSP bytes (§7.4.7.1). The aligned header ends in a nonzero byte.
+pub(super) fn entry_points(bytes: &[u8], header: usize, starts: &mut [usize]) -> R<()> {
+    if starts.is_empty() { return Ok(()); }
+    let mut rbsp = 0;
+    let mut zeros = 0;
+    let mut boundary = None;
+    let mut next = starts.iter_mut().peekable();
+    for (raw, &b) in bytes.iter().enumerate() {
+        if rbsp == header && boundary.is_none() { boundary = Some(raw); }
+        if let Some(base) = boundary {
+            if next.peek().is_some_and(|pos| raw - base == **pos) {
+                if let Some(pos) = next.next() { *pos = rbsp - header; }
+                if next.peek().is_none() { return Ok(()); }
+            }
+        }
+        if zeros == 2 && b == 3 {
+            zeros = 0;
+        } else {
+            zeros = if b == 0 { zeros + 1 } else { 0 };
+            rbsp += 1;
+        }
+    }
+    Err(invalid("entry point beyond slice"))
+}
+
 /// Split an Annex B stream at the boundaries in §7.4.2.4.4.
 pub fn access_units(stream: &[u8], mut visit: impl FnMut(&[&[u8]]) -> R<()>) -> R<()> {
     let mut au = Vec::new();
@@ -195,6 +221,15 @@ mod tests {
         assert_eq!(rbsp(&[0, 0, 3, 1, 0, 0, 3, 3]).unwrap(), [0, 0, 1, 0, 0, 3]);
         assert!(rbsp(&[0, 0, 3, 4]).is_err());
         assert!(Nal::parse(&[0, 0]).is_err());
+    }
+
+    #[test]
+    fn entry_offsets_count_emulation_prevention_bytes() {
+        let bytes = [0,0,3,1,128, 1,0,0,3,2, 5,6, 7,8];
+        let mut starts = [5,7];
+        entry_points(&bytes, 4, &mut starts).unwrap();
+        assert_eq!(starts,[4,6]);
+        assert!(entry_points(&bytes,4,&mut [9]).is_err());
     }
 
     #[test]

@@ -118,7 +118,7 @@ fn difference(c: &mut Cabac) -> R<Vector> {
 
 impl Tree<'_> {
     fn neighbour(&self, x: usize, y: usize) -> Option<Motion> {
-        if x >= self.data.width || y >= self.data.blocks.len() / (self.data.width/4) * 4 { return None; }
+        if !self.available(x,y) || y >= self.data.blocks.len() / (self.data.width/4) * 4 { return None; }
         let m = self.data.block(x,y).motion;
         (m != [None; 2]).then_some(m)
     }

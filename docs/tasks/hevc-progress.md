@@ -30,6 +30,13 @@ Branch `codex/hevc-decoder`. Source for the codec is Rec. ITU-T H.265 (01/2026).
 - All 25 exploratory encodes matched the decoded picture hashes and CI ffmpeg output. Fifteen unit tests passed. The tests caught an inverted third SAO sign, a halved beta threshold and a reversed chroma difference in picture 0.
 - The focused run matched 21 archive MD5s including PCM C and D, DBLK_A_MAIN10, SAO A/C/D/E/F/G, all four WP streams, LTRPSPS_A, RAP_B and TSUNEQBD_A. DBLK A/B/C/D/E/F/G (8-bit), SAO B/H, SAODBLK A/B and RExt SAO A still need partitions or range extensions.
 
+## Stage 5 complete
+
+- Tile scan, independent and dependent segments, entry points including emulation prevention bytes, CABAC and QP state at row, tile and slice boundaries, prediction availability and loop filtering across boundaries.
+- All 47 HEVC_v1 streams previously waiting for partitions match their archive MD5s. This includes the 11 remaining HEVC_v1 DBLK, SAO and SAODBLK cases. Seven RExt wavefront and tile cases match too.
+- Tested starting at all ten CRA and BLA locations in NUT_A_ericsson_5 and RAP A/B with parameter sets supplied. Output was byte-identical to ffmpeg, including omission of undecodable RASL pictures.
+- Seventeen unit tests and 36 generated cases passed. Twelve exploratory wavefront encodes also matched. Saving the first CTU instead of the second, dropping saved contexts or resetting QP to zero all failed on the first picture of the 386x258 wavefront test.
+
 ## Next
 
-Stage 5. Decode slices, tiles and wavefronts, check filtering across their boundaries and test starting at CRA and BLA. Then check all HEVC_v1 and RExt streams, damaged input and timing.
+Stage 6. Check Main 10 and unequal depths and run all 147 streams again on the same revision. Then finish range extensions, hostile input and speed.
