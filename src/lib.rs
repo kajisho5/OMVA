@@ -76,6 +76,7 @@ mod mp3_tables;
 pub mod movie;
 pub mod mpeg_audio;
 pub mod mux;
+pub mod opus;
 pub mod output;
 mod parallel;
 pub mod picture;
