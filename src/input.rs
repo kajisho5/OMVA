@@ -58,6 +58,8 @@ enum Origin {
     /// Several threads can read at the same time. A file has only one position.
     File(Arc<Mutex<File>>),
     Memory(Arc<[u8]>),
+    /// Bytes that exist in no file as they are, and are put together when they are read.
+    Made(Arc<dyn Source + Send + Sync>),
 }
 
 impl Input {
@@ -72,6 +74,12 @@ impl Input {
         let file = File::open(path).map_err(|e| file_error(e, path))?;
         let length = regular(file.metadata().map_err(|e| file_error(e, path))?)?;
         Ok(Input::of(Origin::File(Arc::new(Mutex::new(file))), length))
+    }
+
+    /// The bytes that `source` puts together.
+    pub fn made(source: Arc<dyn Source + Send + Sync>) -> Input {
+        let length = source.length();
+        Input::of(Origin::Made(source), length)
     }
 
     fn of(origin: Origin, length: u64) -> Input {
@@ -127,6 +135,7 @@ impl Origin {
                 read.map_err(|e| io_error(format!("io error: {e}")))
             }
             Origin::Memory(bytes) => bytes[..].read_at(at, into),
+            Origin::Made(source) => source.read_at(at, into),
         }
     }
 }

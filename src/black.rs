@@ -4,6 +4,7 @@
 use omva::decimal::parse_dec;
 use omva::input::Input;
 use omva::measure::black::{detect, Params, Report};
+use omva::probe::Value;
 use omva::{csv_escape, json_escape, xml_escape, R};
 
 #[path = "component.rs"]
@@ -72,13 +73,19 @@ fn parse_args(args: &[String]) -> Result<Args, ()> {
 
 // ---------- report (§6) ----------
 
+/// What the file contains and was not measured, if there is anything.
+fn left_out(r: &Report) -> Option<Value> {
+    (!r.left_out.is_empty()).then(|| Value::List(r.left_out.clone()))
+}
+
 fn to_json(path: &str, r: &Report) -> String {
     let mut s = String::new();
     s.push_str("{\n");
     s.push_str(&format!(
-        "  \"input\": {{ \"path\": \"{}\", \"track_index\": {}, \"codec_name\": \"h264\", \"backend_id\": \"{}\", \"width\": {}, \"height\": {}, \"range\": \"{}\", \"timescale\": {}, \"frames\": {}, \"duration\": {} }},\n",
+        "  \"input\": {{ \"path\": \"{}\", \"track_index\": {}, \"codec_name\": \"h264\", \"backend_id\": \"{}\", \"width\": {}, \"height\": {}, \"range\": \"{}\", \"timescale\": {}, \"frames\": {}, \"duration\": {}{} }},\n",
         json_escape(path), r.track_index, json_escape(&r.backend_id), r.width, r.height,
-        r.range(), r.timescale, r.frames, r.secs(r.shown_ticks)
+        r.range(), r.timescale, r.frames, r.secs(r.shown_ticks),
+        left_out(r).map_or_else(String::new, |list| format!(", \"left_out\": {}", list.json()))
     ));
     s.push_str(&format!(
         "  \"parameters\": {{ \"pixel_threshold\": {}, \"luma_threshold\": {}, \"picture_ratio\": {}, \"min_black_pixels\": {}, \"min_duration\": {} }},\n",
@@ -121,9 +128,10 @@ fn to_xml(path: &str, r: &Report) -> String {
     s.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
     s.push_str("<black verified=\"true\">\n");
     s.push_str(&format!(
-        "  <input path=\"{}\" track_index=\"{}\" codec_name=\"h264\" backend_id=\"{}\" width=\"{}\" height=\"{}\" range=\"{}\" timescale=\"{}\" frames=\"{}\" duration=\"{}\"/>\n",
+        "  <input path=\"{}\" track_index=\"{}\" codec_name=\"h264\" backend_id=\"{}\" width=\"{}\" height=\"{}\" range=\"{}\" timescale=\"{}\" frames=\"{}\" duration=\"{}\"{}/>\n",
         xml_escape(path), r.track_index, xml_escape(&r.backend_id), r.width, r.height,
-        r.range(), r.timescale, r.frames, r.secs(r.shown_ticks)
+        r.range(), r.timescale, r.frames, r.secs(r.shown_ticks),
+        left_out(r).map_or_else(String::new, |list| format!(" left_out=\"{}\"", xml_escape(&list.plain())))
     ));
     s.push_str(&format!(
         "  <parameters pixel_threshold=\"{}\" luma_threshold=\"{}\" picture_ratio=\"{}\" min_black_pixels=\"{}\" min_duration=\"{}\"/>\n",
@@ -161,9 +169,10 @@ fn to_xml(path: &str, r: &Report) -> String {
 fn to_csv(path: &str, r: &Report) -> String {
     let mut lines: Vec<String> = Vec::new();
     lines.push(format!(
-        "input,{},{},h264,{},{},{},{},{},{},{}",
+        "input,{},{},h264,{},{},{},{},{},{},{},{}",
         csv_escape(path), r.track_index, csv_escape(&r.backend_id), r.width, r.height,
-        r.range(), r.timescale, r.frames, r.secs(r.shown_ticks)
+        r.range(), r.timescale, r.frames, r.secs(r.shown_ticks),
+        left_out(r).map_or_else(String::new, |list| csv_escape(&list.plain()))
     ));
     lines.push(format!(
         "parameters,{},{},{},{},{}",
@@ -251,6 +260,7 @@ mod tests {
                 check("segments_rescan", "1"),
                 check("segments_consistency", "consistent"),
             ],
+            left_out: Vec::new(),
         }
     }
 
@@ -321,7 +331,7 @@ mod tests {
             "</black>",
         ));
         assert_eq!(to_csv("clip.mp4", &r), concat!(
-            "input,clip.mp4,0,h264,omva-cpu-h264,16,16,limited,10,2,0.200000\n",
+            "input,clip.mp4,0,h264,omva-cpu-h264,16,16,limited,10,2,0.200000,\n",
             "parameters,0.1,37,0.98,251,0.1\n",
             "segment,0,2,2,0,2,0.000000,0.200000,0.200000,1.000000\n",
             "summary,1,2,0.200000,1.000000,2\n",

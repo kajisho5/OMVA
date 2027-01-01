@@ -840,20 +840,20 @@ impl Length {
 
 /// A frame as the file states it.
 #[derive(Debug, Clone, Copy)]
-struct Frame {
-    offset: u64,
-    size: u32,
+pub(crate) struct Frame {
+    pub offset: u64,
+    pub size: u32,
     /// When it is shown or heard, in nanoseconds.
-    time: i64,
+    pub time: i64,
     /// Whether the file states this time. It does for the first frame of a block.
-    is_timed: bool,
+    pub is_timed: bool,
     /// Of sound: how many samples it has. 0 if only the times tell.
-    samples: u32,
+    pub samples: u32,
     /// For how long it is shown, if its block states that.
-    duration: Option<i64>,
+    pub duration: Option<i64>,
     /// How much of its end is not played, or as a negative number, of its start.
-    discarded: i64,
-    is_sync: bool,
+    pub discarded: i64,
+    pub is_sync: bool,
 }
 
 struct Track {
@@ -1167,14 +1167,14 @@ fn on_grid(frames: &[Frame], order: &[usize], period: Option<u64>, tick: u64) ->
     })
 }
 
-struct Timed {
-    timescale: u32,
-    samples: Samples,
-    played: Vec<Played>,
+pub(crate) struct Timed {
+    pub timescale: u32,
+    pub samples: Samples,
+    pub played: Vec<Played>,
 }
 
 fn too_long() -> crate::PErr {
-    not_supported("a frame lasts too long for a movie")
+    foreign::too_long()
 }
 
 /// Frames that are each shown until the next one. They are in the order in which
@@ -1198,24 +1198,8 @@ fn shown(frames: &[Frame], entry: &Entry, tick: u64, end: Option<i64>) -> R<Time
     let until_end = || end.map(|end| units(end, timescale) - times[last]);
     let length = [both, stated, before, until_end()].into_iter().flatten().find(|&length| length > 0).unwrap_or(1);
 
-    // A frame is decoded when as many frames have been shown as were decoded.
-    let delay = (0..frames.len()).map(|number| begins(number) - times[number]).max().unwrap_or(0);
-    let mut samples = Samples::default();
-    for (number, frame) in frames.iter().enumerate() {
-        let time = begins(number);
-        let duration = if number + 1 < frames.len() { begins(number + 1) - time } else { length };
-        let sample = Sample {
-            offset: frame.offset,
-            size: frame.size,
-            time: time - begins(0),
-            duration: u32::try_from(duration).map_err(|_| too_long())?,
-            shift: i32::try_from(times[number] - time + delay).map_err(|_| too_long())?,
-            sync: frame.is_sync || entry.kind != 1,
-            depends: 0,
-            entry: 0,
-        };
-        samples.push(1, &sample);
-    }
+    let place = |number: usize| (frames[number].offset, frames[number].size, frames[number].is_sync || entry.kind != 1);
+    let (samples, delay) = foreign::in_order(place, &times, &order, length)?;
     let (first, total) = (begins(0), samples.length());
     let hidden = (-first).clamp(0, total);
     let discarded = discarded.min(length);
@@ -1227,7 +1211,7 @@ fn shown(frames: &[Frame], entry: &Entry, tick: u64, end: Option<i64>) -> R<Time
 /// otherwise.
 ///
 /// `is_pcm`: then a movie has a sample for each point in time.
-fn heard(frames: &[Frame], rate: u32, tick: u64, delay: u64, is_pcm: bool) -> R<Timed> {
+pub(crate) fn heard(frames: &[Frame], rate: u32, tick: u64, delay: u64, is_pcm: bool) -> R<Timed> {
     let mut samples = Samples::default();
     let mut played: Vec<Played> = Vec::new();
     // When the start of the media would be heard, as the last frame has it. And whether
@@ -1331,7 +1315,11 @@ fn texts(input: &Input, track: &Track, picture: (f64, f64), end: i64) -> R<Texts
 /// The letters of a language that `mdhd` states. If there is a tag of BCP 47, the older
 /// element does not count (RFC 9559, §5.1.4.1.20).
 fn language(entry: &Entry) -> [u8; 3] {
-    let stated = entry.language_tag.as_deref().unwrap_or(&entry.language);
+    language_code(entry.language_tag.as_deref().unwrap_or(&entry.language))
+}
+
+/// The code of ISO 639-2/T for a language that a file states with another one.
+pub(crate) fn language_code(stated: &str) -> [u8; 3] {
     let stated = stated.split('-').next().unwrap_or_default().to_ascii_lowercase();
     let letters = match stated.len() {
         2 => LANGUAGES.split(' ').find_map(|known| known.strip_prefix(&*stated)).unwrap_or("und"),

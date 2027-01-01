@@ -374,7 +374,7 @@ fn without_rest(unit: &[u8]) -> R<&[u8]> {
 }
 
 /// Where the first bytes 0, 0, 1 stand.
-fn start_code(data: &[u8]) -> Option<usize> {
+pub(crate) fn start_code(data: &[u8]) -> Option<usize> {
     // In coded data few bytes are that small. Every third one is looked at.
     let mut at = 2;
     while let Some(&byte) = data.get(at) {
@@ -430,6 +430,8 @@ pub struct Sps {
     pub num_ref_frames_in_pic_order_cnt_cycle: u32,
     pub offset_for_ref_frame: Vec<i32>,
     pub max_num_ref_frames: u32,
+    /// `num_units_in_tick` and `time_scale`. A frame lasts two of these ticks (§E.2.1).
+    pub tick: Option<(u32, u32)>,
     pub gaps_in_frame_num_value_allowed_flag: bool,
     pub pic_width_in_mbs_minus1: u32,
     pub pic_height_in_map_units_minus1: u32,
@@ -451,7 +453,7 @@ pub struct Sps {
 }
 
 /// Table E-1, by `aspect_ratio_idc`.
-const SAMPLE_ASPECTS: [(u16, u16); 17] = [
+pub(crate) const SAMPLE_ASPECTS: [(u16, u16); 17] = [
     (0, 0), (1, 1), (12, 11), (10, 11), (16, 11), (40, 33), (24, 11), (20, 11), (32, 11), (80, 33), (18, 11), (15, 11),
     (64, 33), (160, 99), (4, 3), (3, 2), (2, 1),
 ];
@@ -482,12 +484,13 @@ impl Sps {
         if !self.frame_cropping_flag {
             return (w, h);
         }
-        // only chroma_format_idc == 1 (4:2:0) is supported by this backend.
-        let (sub_w, sub_h) = if self.chroma_format_idc == 1 {
-            (2u32, 2u32 * (2 - self.frame_mbs_only_flag as u32))
-        } else {
-            (1, 1)
+        // §7.4.2.1.1: the units are samples of colour, and pairs of rows if there can be fields.
+        let (sub_w, sub_h) = match self.chroma_format_idc {
+            1 => (2, 2),
+            2 => (2, 1),
+            _ => (1, 1),
         };
+        let sub_h = sub_h * (2 - self.frame_mbs_only_flag as u32);
         let left = |size: u32, a: u32, b: u32, sub: u32| size.saturating_sub(a.saturating_add(b).saturating_mul(sub));
         (left(w, self.crop_left, self.crop_right, sub_w), left(h, self.crop_top, self.crop_bottom, sub_h))
     }
@@ -518,7 +521,7 @@ fn parse_scaling_list(br: &mut BitReader, size: usize) -> R<(Vec<u8>, bool)> {
     Ok((list, use_default))
 }
 
-fn parse_sps(data: &[u8]) -> R<Sps> {
+pub(crate) fn parse_sps(data: &[u8]) -> R<Sps> {
     let mut br = BitReader::new(data);
     let profile_idc = br.bits(8)?;
     let _constraint_flags = br.bits(8)?;
@@ -642,6 +645,7 @@ fn parse_sps(data: &[u8]) -> R<Sps> {
     let mut full_range = false;
     let mut chroma_loc_top = None;
     let mut chroma_loc_bottom = None;
+    let mut tick = None;
     let mut sample_aspect = (0, 0);
 
     let vui_present = br.bit()? == 1;
@@ -677,8 +681,7 @@ fn parse_sps(data: &[u8]) -> R<Sps> {
         }
         let timing_info_present = br.bit()? == 1;
         if timing_info_present {
-            let _num_units_in_tick = br.bits(32)?;
-            let _time_scale = br.bits(32)?;
+            tick = Some((br.bits(32)?, br.bits(32)?));
             let _fixed_frame_rate_flag = br.bit()?;
         }
         let nal_hrd_present = br.bit()? == 1;
@@ -728,6 +731,7 @@ fn parse_sps(data: &[u8]) -> R<Sps> {
         num_ref_frames_in_pic_order_cnt_cycle,
         offset_for_ref_frame,
         max_num_ref_frames,
+        tick,
         gaps_in_frame_num_value_allowed_flag,
         pic_width_in_mbs_minus1,
         pic_height_in_map_units_minus1,

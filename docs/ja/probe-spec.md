@@ -3,7 +3,7 @@
 | 項目 | 内容 |
 |---|---|
 | 文書名 | OMVA probe 契約仕様 |
-| バージョン | 0.5-draft（2027-01-01） |
+| バージョン | 0.6-draft（2027-01-01） |
 | 状態 | **ドラフト・未公開。** 全体設計 v0.3 §8 の「規格としての OMVA」の最初の公開候補 |
 | 参照実装 | kajisho5/OMVA の `omva::probe`（Rust、外部クレートゼロ）。部品 probe と、analyze の info セクションが使う。バージョン 0.2 とその実装の誤り、および変更の根拠は §11 に記録した |
 | 関連する仕様 | MP4/MOV ファイルの読み方は、OMVA ムービーモデルとストリームコピー書き出し 仕様（movie-model-spec.md。以下「ムービーモデル」）が定める。エラーコードは、OMVA エラー分類レジストリ（error-taxonomy.md）が定める |
@@ -65,9 +65,10 @@ probe [--format=<形式>] <ファイル>
 1. **WAV**: ファイル長が12バイト以上で、バイト 0〜3 が `RIFF`、`RF64`、`BW64` のいずれか、バイト 8〜11 が `WAVE` である。§7 に従って読む
 2. **ISO BMFF**: 先頭の8個のボックスのどれかが既知の種別である（ムービーモデルの規則。同 §3.1-2）。§5 に従って読む
 3. **Matroska と WebM**: ファイルが、この2つの種別のどちらかを示す EBML ヘッダーで始まる。Matroska の仕様（matroska-spec.md）に従って読み、得られたムービーに §5 を適用する
-4. **ほかの形式**: ファイルに下の表のシグネチャがある。結果は unsupported_format であり、エラーは形式の名前を示さ**なければならない**（`details.format`、§9）。ファイルの先頭にタグ（§6.1）がある場合は、その後ろでシグネチャを探す。FLAC や AAC のファイルにも、このようなタグが付くことがあるためである
-5. **MPEG オーディオ**: §6.6 の探索でストリームが見つかる。§6 に従って読む。このストリームがタグフレーム（§6.4）だけでできている場合、結果は no_audio_frames になる
-6. **それ以外**: ファイルが `ID3` で始まる場合は no_audio_frames、始まらない場合は unsupported_format になる
+4. **MPEG トランスポートストリーム**: 188、192、204 バイトのいずれかの間隔で並ぶ5か所に 47 がある。最初の位置はオフセット 0（188、204）または 4（192）である。mpegts-spec.md に従って読み、得られたムービーに §5 を適用する
+5. **ほかの形式**: ファイルに下の表のシグネチャがある。結果は unsupported_format であり、エラーは形式の名前を示さ**なければならない**（`details.format`、§9）。ファイルの先頭にタグ（§6.1）がある場合は、その後ろでシグネチャを探す。FLAC や AAC のファイルにも、このようなタグが付くことがあるためである
+6. **MPEG オーディオ**: §6.6 の探索でストリームが見つかる。§6 に従って読む。このストリームがタグフレーム（§6.4）だけでできている場合、結果は no_audio_frames になる
+7. **それ以外**: ファイルが `ID3` で始まる場合は no_audio_frames、始まらない場合は unsupported_format になる
 
 | `details.format` | シグネチャ（引用符で囲んだもの以外は16進。特に書かない限りオフセット 0） |
 |---|---|
@@ -75,7 +76,7 @@ probe [--format=<形式>] <ファイル>
 | `rifx` | "RIFX" |
 | `wave64` | "riff" 2E 91 CF 11 |
 | `flv` | "FLV" 01 |
-| `mpegts` | 188、192、204 バイトのいずれかの間隔で並ぶ5か所の 47。最初の位置はオフセット 0（188、204）または 4（192） |
+| `mpegts` | 手順4のもの。タグの後ろにある場合 |
 | `mpegps` | 00 00 01 BA |
 | `mxf` | 06 0E 2B 34 02 05 01 01 0D 01 02 |
 | `asf`（WMV、WMA も） | 30 26 B2 75 8E 66 CF 11 |
@@ -174,7 +175,7 @@ codec_name、width、height、display_width、display_height、sample_rate、cha
 - **format.duration**: 全トラックの最後の区間が終わる時刻。どのトラックも何も再生しない場合は省略する。`mvhd`、`tkhd`、`mdhd` が示す長さは使わない。これらは写しであり、誤っていることがある
 - **format.start_time**: 収録の開始時刻（ムービーモデル §4.2）。ライブ収録のフラグメント以外では 0 である
 - **format.bit_rate**: format.duration が出力され、かつ 0 より大きい場合は round(ファイルサイズ × 8 / format.duration)。それ以外は省略する
-- **format.unrecognized_bytes**: 最後のボックスの後ろにあるバイト数（最大 7。ムービーモデル §3.1-1）。Matroska のファイルでは、録画の途中で切れた終わりのバイト数
+- **format.unrecognized_bytes**: 最後のボックスの後ろにあるバイト数（最大 7。ムービーモデル §3.1-1）。Matroska のファイルでは、録画の途中で切れた終わりのバイト数。トランスポートストリームでは、最後の完全なパケットより後ろのバイト数
 - **format.format_name**: 文字列 `mov,mp4,m4a,3gp,3g2,mj2`、または `matroska,webm`
 - **format.size**: ファイルのバイト数
 
@@ -429,6 +430,7 @@ streams は常に要素1つ（index 0、codec_type は audio）である。`data
 | format.start_time | 数値（0 以上） | 秒 | 常時 | 収録が始まる時刻（§5.5）。各ストリームの時刻はここから数える |
 | format.unrecognized_bytes | 整数（0 以上） | バイト | 常時 | その形式では何も置かれないはずの場所にあるバイト数。0 は、1つも無いことを示す |
 | format.missing_frames | 整数（0 以上） | - | MPEG オーディオのみ、かつファイルがフレーム数を示す場合 | 示されたフレームのうち、ファイルに無いものの数（§6.5） |
+| format.left_out | 文字列の配列 | - | MPEG トランスポートストリームのみ、かつ省いたものがある場合 | ファイルの中で結果に含まれないもの。それぞれに PID を付ける（mpegts-spec.md） |
 
 ### 8.3 形式ごとの表現
 
@@ -451,7 +453,7 @@ streams は常に要素1つ（index 0、codec_type は audio）である。`data
 - streams の各要素について `stream` 行を1行ずつ、最後に `format` 行を1行出す
 - 列順は固定である:
   - stream 行: `stream, index, codec_name, codec_type, width, height, avg_frame_rate, sample_rate, channels, bit_rate, duration, start_time, display_width, display_height, rotation, mirrored, sample_entries`（先頭の `stream` を含めて17列）
-  - format 行: `format, format_name, duration, size, bit_rate, start_time, unrecognized_bytes, missing_frames`（先頭の `format` を含めて8列）
+  - format 行: `format, format_name, duration, size, bit_rate, start_time, unrecognized_bytes, missing_frames, left_out`（先頭の `format` を含めて9列）。`left_out` は、空であるか、各項目を `; ` でつないだ文字列である
 - 省略されるフィールドは空文字列の列になる
 - 値に `,`、`"`、LF、CR のいずれかが含まれる場合、その値全体を `"` で囲み、値の中の `"` は `""` に置き換える（したがって format_name の `mov,mp4,m4a,3gp,3g2,mj2` は常時引用される）
 
@@ -499,7 +501,7 @@ streams は常に要素1つ（index 0、codec_type は audio）である。`data
 | §2.4 決定性 | 同一入力を2回実行し、出力がバイト単位で一致すること | フィクスチャ突合 |
 | §2.4 入力の読み取り | 入力として FIFO とディレクトリを与えると、probe も、ほかの全ての部品も、すぐに io_error を返す（ハングしない）こと | 再現 |
 | §3 判定手順 | どのシグネチャも、その名前とともに unsupported_format になること。前に ID3v2 や APE のタグがあっても、後ろに MPEG オーディオのフレームが長く続いても同じであること。8番目のボックスに既知の種別があれば MP4/MOV になり、9番目ではならないこと | 定義ベース |
-| §3 ほかの形式 | 少なくとも Matroska、WebM、AVI、MPEG-TS（188 バイトと 192 バイト）、MPEG-PS、FLV、ASF、MXF、FLAC、ADTS、AC-3、Ogg、AIFF、CAF、Wave64、GIF、PNG、JPEG の各形式について、第三者が書いたファイルの名前を示すこと | 再現 |
+| §3 ほかの形式 | 少なくとも Matroska、WebM、AVI、MPEG-PS、FLV、ASF、MXF、FLAC、ADTS、AC-3、Ogg、AIFF、CAF、Wave64、GIF、PNG、JPEG の各形式について、第三者が書いたファイルの名前を示すこと | 再現 |
 | §3 境界 | 0 バイト → unsupported_format。`ID3` の3バイト → no_audio_frames。存在しないパス → file_not_found。ディレクトリ → io_error。テキストファイルと乱数のバイト列 → unsupported_format | 再現 |
 | §5.1 / §5.2 読み取り | ムービーモデルの適合性テスト（同 §10）。サンプルテーブルとフラグメントのそれぞれで書いた同じムービーで、時刻が同じになること | 定義ベース、既知の信号 |
 | §5.3 トラックの選択 | 字幕トラックと、それ以外のハンドラのトラックが報告されること。`trak` の無い `moov` は、streams が空の成功になること | 定義ベース |
@@ -659,6 +661,7 @@ OMVA Error Taxonomy Registry 0.1-draft は、OMVA 家族全体のエラーカテ
 
 ## 変更履歴
 
+- 0.6-draft（2027-01-01）: MPEG トランスポートストリームを読むようにした（§3）。これまでは unsupported_format だった。フィールド `format.left_out` を加えた（§8.2）。ファイルの中で、結果に含まれないものを示す
 - 0.5-draft（2027-01-01）: Matroska と WebM のファイルを読むようにした（§3）。これまでは unsupported_format だった。MP4 に入れられないコーデックにも名前を付ける（§5.6）
 - 0.4-draft 訂正（2026-12-24）: 長さのない最後の画像だけを表示するトラックにも、長さと開始時刻を付ける（§5.5）。これまでは、何も表示しないトラックと同じく省略していた
 - 0.4-draft（2026-12-24）: 収録の位置を `iTunSMPB` で示すファイルの長さに、エンコーダのサンプルを含めないようにした（§11.16）。このようなファイルでは、トラックとファイルの `duration` と、ファイルの `bit_rate` が変わる

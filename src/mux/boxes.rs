@@ -170,7 +170,7 @@ pub(super) fn own_roll(plan: &Plan, parts: &[Part]) -> Option<Vec<u8>> {
 
 // ===================== The front of the file =====================
 
-pub(super) fn boxed(typ: &[u8; 4], content: &[u8]) -> R<Vec<u8>> {
+pub(crate) fn boxed(typ: &[u8; 4], content: &[u8]) -> R<Vec<u8>> {
     let size = u32::try_from(content.len() + 8).map_err(|_| too_long())?;
     Ok([&size.to_be_bytes(), &typ[..], content].concat())
 }

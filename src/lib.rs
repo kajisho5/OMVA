@@ -6,6 +6,8 @@
 //!   structured-error type + its one-line JSON form, and the JSON/XML/CSV
 //!   escapers.
 //! - [`aac`] and [`mp3`]: the audio decoders, used by [`sound`].
+//! - [`byte_stream`] and [`h265`]: pictures and sound that stand one after another without a
+//!   container, used by [`transport`].
 //! - [`decimal`]: decimal numbers of the command line, and times as reports
 //!   state them, without rounding in between.
 //! - [`digest`]: a digest of the bytes that were written or read back.
@@ -16,6 +18,7 @@
 //!   `frame` component.
 //! - [`input`]: opening an input and reading parts of it.
 //! - [`math`]: mathematical functions with the same result on every system.
+//! - [`matroska`]: what a Matroska or WebM file contains, as a [`movie`].
 //! - [`measure`]: the measurements of the Stage 3 components, callable from
 //!   the exit verification of any component.
 //! - [`movie`]: what an MP4 or MOV file contains, whether its samples are
@@ -35,6 +38,7 @@
 //!   component that reads MP4 or MOV files.
 //! - [`sound`]: the decoded sound of a file, with every sample at the time at
 //!   which the file plays it, used by `decode` and `analyze`.
+//! - [`transport`]: what an MPEG transport stream contains, as a [`movie`].
 //! - [`wav`]: what the chunks of a WAV file state.
 //!
 //! `usage.rs` stays out of this crate on purpose.
@@ -45,6 +49,7 @@ pub mod aac;
 mod aac_tables;
 mod bits;
 mod cff;
+pub mod byte_stream;
 pub mod chapters;
 pub mod decimal;
 pub mod digest;
@@ -54,6 +59,7 @@ pub mod font;
 mod gapless;
 pub mod h264;
 mod imdct;
+pub mod h265;
 pub mod input;
 pub mod job;
 pub mod lettering;
@@ -79,6 +85,7 @@ pub mod scale;
 pub mod sections;
 pub mod sound;
 pub mod subtitles;
+pub mod transport;
 #[cfg(test)]
 mod test_files;
 pub mod wav;

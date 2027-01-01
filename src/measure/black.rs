@@ -769,6 +769,8 @@ pub struct Report {
     pub min_black_pixels: u128,
     pub segments: Vec<Segment>,
     pub checks: Vec<Check>,
+    /// What the file contains and was not measured.
+    pub left_out: Vec<String>,
 }
 
 impl Report {
@@ -920,6 +922,7 @@ fn detect_with_workers(input: Input, params: &Params, workers: usize) -> R<Repor
         min_black_pixels: min_black_pixels(&params.ratio, pixels),
         segments: scan_runs(pictures(), &params.min_dur, timescale),
         checks: Vec::new(),
+        left_out: movie.foreign.as_ref().map_or_else(Vec::new, |foreign| foreign.left_out.clone()),
     };
 
     // Verification (§7).

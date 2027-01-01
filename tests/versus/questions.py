@@ -192,6 +192,16 @@ def remux(score, folder):
     score.ask_of_files("lengths of the pictures of an MKV with 29.97 per second", [1001 / 30000], shown_for, "television.mp4",
                        [television], ["-i", television, "-map", "0", "-c", "copy"], within=1e-6)
     pictures, begin, sound = presented(plain)
+    # In a transport stream, the silence in front of the sound is played, too.
+    stream = folder("plain.ts", lambda path: ffmpeg("-i", plain, "-c", "copy", path))
+    d = read(stream)
+    packets = [d[at:at + 188] for at in range(0, len(d), 188)]
+    # The standard allows to send a packet twice, if nothing of it differs.
+    middle = next(i for i in range(len(packets) // 2, len(packets)) if packets[i][1:3] == b"\x01\x00" and packets[i][3] & 0x30 == 0x10)
+    twice = write(folder("twice.ts"), *packets[:middle + 1], *packets[middle:])
+    for question, source in (("a transport stream", stream), ("a transport stream with a packet that is sent twice", twice)):
+        score.ask_of_files(question, "the same", lambda path: unlike_stream(pictures, path), "stream.mp4",
+                           [source], ["-i", source, "-map", "0", "-c", "copy"])
     late = with_edits(plain, folder("late.mp4"), [(0.5, None), (9.5, PRIMING)], b"soun")
     for question, source, truth in (
         ("written to MKV", plain, (pictures, begin, sound)),
@@ -223,6 +233,17 @@ def unlike(expected, found):
     if off > MILLISECOND * 1.01:
         return f"up to {off * 1000:.0f} ms off"
     return None if expected[2] == found[2] else f"{len(found[2])} bytes of sound instead of {len(expected[2])}"
+
+
+def unlike_stream(pictures, path):
+    """How a movie from a transport stream differs from the one that the stream was made of."""
+    found, begin, _ = presented(path)
+    if [picture[1] for picture in pictures] != [picture[1] for picture in found]:
+        return f"{len(found)} pictures that are not all the same"
+    # The times of decoded pictures are rounded to the length of one.
+    times = tool("ffprobe", "-select_streams", "v", "-show_entries", "packet=pts_time", "-of", "csv=p=0", path).split()
+    off = min(float(time.strip(",")) for time in times) - begin - float(PRIMING)
+    return "the same" if abs(off) <= MILLISECOND else f"the sound is {off * 1000:.0f} ms off"
 
 
 def shown_for(path):

@@ -323,6 +323,7 @@ mismatched_samples より上の check が比べるのは、ヘッダと個数で
 | input.streams | 整数 | - | 常時 | probe の streams の総数 |
 | input.unrecognized_bytes | 整数 | バイト | 常時 | probe の format.unrecognized_bytes。形式上、何の役割も持たない位置にあるバイトの数 |
 | input.missing_frames | 整数 | - | MP3 で、ファイルがフレーム数を示している場合 | probe の format.missing_frames。示されたフレームのうち、ファイルに無いものの数 |
+| input.left_out | 文字列の配列 | - | probe が示す場合 | probe の format.left_out。ファイルの中で結果に含まれないもの |
 | output.path | 文字列 | - | 常時 | 引数で渡された出力パスそのもの |
 | output.size | 整数 | バイト | 常時 | 出力ファイルのバイト数 |
 | decode.audio_tracks | 整数 | - | 常時 | MP4 経路: 音声トラックの総数。MP3 経路: 常に 1 |
@@ -373,7 +374,7 @@ mismatched_samples より上の check が比べるのは、ヘッダと個数で
 
 - ヘッダ行は付けない。行の末尾は LF
 - 行の構成は固定である:
-  - `input, path, format_name, duration, size, streams, unrecognized_bytes, missing_frames`（8列）
+  - `input, path, format_name, duration, size, streams, unrecognized_bytes, missing_frames, left_out`（9列）
   - `output, path, size`（3列）
   - `decode, audio_tracks, selected_audio_track, selected_stream_index, codec_name, profile, frames, samples_per_channel, priming_samples, trailing_samples, sample_rate, channels, peak_abs, rms, start_time, silence_samples, drift, silent_frames, trim_source`（19列）
   - `stream, index, codec_name, codec_type, samples, duration`（6列。streams の要素ごとに1行だが、要素は常に1つ）
@@ -555,6 +556,7 @@ decode が一部のデコーダとしか一致しない点は、ISO/IEC 13818-3 
 
 | 版 | 日付 | 内容 |
 |---|---|---|
+| 0.6-draft 訂正 | 2027-01-01 | **MPEG トランスポートストリーム（§9.2）。** MP4/MOV と同じように読む（ムービーモデル仕様 0.9）。フィールド `input.left_out` と、CSV の列を1つ加えた |
 | 0.6-draft | 2026-12-25 | **複数のスレッド（§2.5、§12-18）。** フレームを同時にデコードしてよいことにした。スレッドが担当する範囲より前のどこからデコードするかと、結果がスレッドの数に左右されてはならないことを定めた。サンプルは 0.5 と同じである。**速度を測り直した（§11）。** 長い音では ffmpeg より最大 3.3 倍遅かったが、いまはどの長さでも速い |
 | 0.5-draft 訂正 | 2026-12-25 | **ffmpeg と比べた速度とメモリを測り直した（§11）。** 起動にかかる時間が52 ms ではなく13 ms の ffmpeg のビルドを使った。短いファイルで decode の方が速かったのは、前のビルドのためである。規定は変わらない |
 | 0.5-draft | 2026-12-24 | **iTunSMPB（§5.3）。** 音声のどこが収録かを iTunSMPB だけで示すファイルを、エンコーダのサンプルを除いてデコードするようにした。macOS の `afconvert` と fdkaac は、拡張子が `.m4a` のファイルをこのように書く。0.4 までは全てのサンプルを出力していた。そのため、音が 2,112 または 2,048 サンプル（48 または 46 ミリ秒）遅れて始まり、終わりに無音が付いていた。レポートもそのことを示していなかった。新しいフィールド decode.trim_source は、出力しなかったサンプルを何が示しているか、または、ファイルが何も示していないことを表す（§9.1）。CSV では、`decode` 行の最後の列に加わる |

@@ -418,8 +418,7 @@ def test_other_formats(tmp):
     sound = ["-f", "lavfi", "-i", SOUND]
     mp3 = ["-c:v", "mpeg4", "-c:a", "libmp3lame"]
     cases = [
-        ("a.avi", video + sound + mp3, "avi"), ("a.ts", video + sound + ["-c:v", "mpeg2video", "-c:a", "mp2"], "mpegts"),
-        ("a.m2ts", video + sound + ["-c:v", "mpeg2video", "-c:a", "ac3"], "mpegts"),
+        ("a.avi", video + sound + mp3, "avi"),
         ("a.mpg", video + sound + ["-c:v", "mpeg2video", "-c:a", "mp2"], "mpegps"),
         ("a.flv", video + ["-c:v", "flv"], "flv"), ("a.wmv", video + ["-c:v", "msmpeg4"], "asf"),
         ("a.mxf", video + ["-c:v", "mpeg2video"], "mxf"), ("a.flac", sound, "flac"), ("a.aac", sound, "adts"),

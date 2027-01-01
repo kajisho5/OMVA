@@ -189,7 +189,7 @@ black [--format <形式>] [--track <n>] [--pixel-threshold <p>] [--picture-ratio
 ```
 
 - フィールドの定義:
-  - `input.track_index` は、選択したトラックの、全トラックの中での 0 始まりの番号（frame と同じ）。`input.backend_id` はバックエンドが返した値。`input.range` は `limited` または `full`。`input.timescale` はティックの単位（§3.2）。`input.frames` は N。`input.duration` は、ムービーがこのトラックを表示する時間、すなわち全ての u_j − t_j の合計を timescale で割ったもの。probe が、ストリームの `duration` として報告する値である
+  - `input.track_index` は、選択したトラックの、全トラックの中での 0 始まりの番号（frame と同じ）。`input.backend_id` はバックエンドが返した値。`input.range` は `limited` または `full`。`input.timescale` はティックの単位（§3.2）。`input.frames` は N。`input.duration` は、ムービーがこのトラックを表示する時間、すなわち全ての u_j − t_j の合計を timescale で割ったもの。probe が、ストリームの `duration` として報告する値である。ファイルの中にムービーに含まれないものがある場合だけ、文字列の配列 `input.left_out` が続く（mpegts-spec.md §8）。CSV の `input` 行では、常に最後の列にあり、各項目を `; ` でつなぐ
   - `parameters.pixel_threshold`、`picture_ratio`、`min_duration` は解釈後の値であり、欠落のない10進数で書く（整数部は先頭の 0 なし、小数部は末尾の 0 なし、小数部は最低1桁）。`parameters.luma_threshold` は T。`parameters.min_black_pixels` はピクチャが黒くなる最小の B、すなわち ceil(r × W × H)
   - `segments` は開始の昇順。区間が無ければ空の配列とする（エラーにはしない）。`start_frame` と `end_frame` は表示順の位置 s と e（e は含まない）、`frames` は e − s。`start_pts` と `end_pts` はティック t_s と u_(e−1)。`start`、`end`、`duration` は t_s / timescale、u_(e−1) / timescale、(u_(e−1) − t_s) / timescale。間に休止がある2つの区間では、前の end_frame と後の start_frame は同じ位置になるが、時刻は異なる
   - `summary.black_frames` は、報告した区間の `frames` の合計。`summary.total_black_duration` は、報告した区間の長さの合計。`summary.black_ratio` は、その合計を、ムービーがこのトラックを表示する時間で割ったもの。この時間が 0 なら、値も 0 とする。ムービーが、長さのない最後のピクチャだけを表示する場合である。`summary.examined_frames` は、調べたサンプルの数（§4.4）。何度表示されても1回と数える
@@ -330,3 +330,4 @@ black [--format <形式>] [--track <n>] [--pixel-threshold <p>] [--picture-ratio
   - 検証（§7）: `frame_count` は、レポートに必要な全てのピクチャを調べたことを確かめる。`black_recount` の2回目は、黒くない画素を数える
   - エラー（§4.2）: デコードしないピクチャの破損や、大きさ・レンジの違いは、報告しなくなった。`--min-duration 0` では全てを調べる
 - 0.5-draft（2026-12-25）: **グループの無いスレッドが、要求のピクチャを手伝う**（§4.1、§4.3）。IDR アクセスユニットの少ない動画で、1つのスレッドの速さに縛られなくなった。検出の定義、レポート、調べたことになるピクチャは変えていない。アクセスユニットのヘッダーとピクチャのデータの両方が壊れている場合は、ヘッダーのエラーを返す（バックエンド契約 0.9 §8）
+- 0.5-draft 訂正（2027-01-01）: MPEG トランスポートストリームを読む（mpegts-spec.md）。フィールド `input.left_out` を加えた（§6）

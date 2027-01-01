@@ -3,7 +3,7 @@
 //! extract and join. The rules are those of the movie model specification, §5
 //! to §7.
 
-mod boxes;
+pub(crate) mod boxes;
 mod command;
 pub mod compose;
 mod entries;
