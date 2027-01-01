@@ -120,7 +120,8 @@ impl Coding<'_,'_> {
             if !used[j] { entries.push(v); }
         }
         *list = entries;
-        let cell = Cell { w:r.w as u8,h:r.h as u8,qt:n.qt,qp:qp as i8,..Cell::default() };
+        self.filter_blocks(r,n.tree,qp,&[],None);
+        let cell = Cell { palette:true,w:r.w as u8,h:r.h as u8,qt:n.qt,qp:qp as i8,..Cell::default() };
         if start == 0 { self.canvas.grid[0].mark(r,cell); }
         if end == 3 { self.canvas.grid[1].mark(r,cell); }
         self.ibc.save(r,self.p.w as usize,&self.canvas.planes,start == 0,end == 3);

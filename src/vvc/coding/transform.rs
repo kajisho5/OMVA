@@ -96,13 +96,7 @@ impl Coding<'_,'_> {
         let limit = 1 << range;
         let bd = self.s.depth;
         let offset = 6*(bd as i32-8);
-        let mut q = qp+offset;
-        if k != 0 {
-            let id = if tb.joint == 2 { 2 } else { k-1 };
-            let mapped = t.tables[if t.tables.len() == 1 { 0 } else { id }][q as usize];
-            q = mapped+self.sh.chroma[id]+self.offsets.unwrap_or_default()[id]+offset;
-            q = q.clamp(0,63+offset);
-        }
+        let mut q = if k == 0 { qp } else { self.chroma_qp(qp,if tb.joint == 2 { 2 } else { k-1 }) }+offset;
         if pred.act { q += if tb.joint == 2 && k != 0 { 1 } else { [-5,1,3][k] }; }
         q = q.clamp(if tb.skip { t.min_ts as i32 } else { 0 },63+offset);
         let dep = !tb.skip && self.sh.dep;

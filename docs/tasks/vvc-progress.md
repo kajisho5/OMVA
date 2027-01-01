@@ -52,6 +52,12 @@
 - Standalone Rust harness passed 48 VVC tests and all 42 generated sequences (384 pictures). This includes the previous 30, six 17-picture 256×192 sequences and six more disabling one tool at a time. Exact comparisons with ffmpeg 9.1 and embedded MD5, loop filters off.
 - python3 tests/vvc/run_tests.py passed all 11 comparisons. cargo clippy --lib still reports five unused fields. Official inter reconstruction with filtering enabled, reference resampling and gradual refresh remain unverified.
 
+## Stage 4, part 1
+
+- Implemented deblocking (§8.8.3) with transform, prediction, motion and virtual boundaries, LADF, the short and long filters and chroma rules. Implemented sample adaptive offset (§8.8.4). Generated Table 43 directly from the recommendation.
+- Standalone tests passed 51/51. Six generated sequences with deblocking alone, six with SAO alone and six with both matched ffmpeg 9.1 byte for byte (120 pictures). Added a case from each set to the release script. cargo clippy --lib reported two unused fields.
+- Of 63 official inputs previously stopped at deblocking, 60 passed the first-picture probe. All three exceptions were 16b444 wavefront inputs (Iwpp, SPwpp, wpp). Excluding the upper-right CTU during wavefront synchronization (§6.4.4) fixed all three first-picture Y hash mismatches. ffmpeg 9.1 could not decode the 16-bit Iwpp input. This is still first-picture coverage only.
+
 ## Next
 
-Implement the in-loop filters and compare all planes with decoded hashes.
+Implement adaptive and cross-component filtering and probe all official streams.

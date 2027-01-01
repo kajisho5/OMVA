@@ -67,3 +67,82 @@ impl Coding<'_,'_> {
         Ok(ctb)
     }
 }
+
+pub(super) struct Boundaries<'a> {
+    pub a: &'a Access, pub s: &'a Sequence, pub p: &'a Picture, pub h: &'a Header,
+    pub units: &'a [Ctb],
+}
+
+impl Boundaries<'_> {
+    pub fn addr(&self, x: usize, y: usize) -> usize {
+        (y>>self.s.ctu)*self.p.layout.stride as usize+(x>>self.s.ctu)
+    }
+
+    pub fn across(&self, from: usize, to: usize) -> bool {
+        if from == to { return true; }
+        let (c,d) = (&self.units[from],&self.units[to]);
+        if c.tile != d.tile && !self.p.layout.tile_filter { return false; }
+        if c.slice == d.slice { return true; }
+        let sub = self.a.slices[c.slice-1].sub;
+        self.p.layout.slice_filter && (self.s.sub.areas[sub].filter || sub == self.a.slices[d.slice-1].sub)
+    }
+
+    pub fn sao(&self, planes: &mut [Vec<u16>], sub: (usize,usize)) {
+        let cols = self.p.layout.stride as usize;
+        let size = 1<<self.s.ctu;
+        for (k,dst) in planes.iter_mut().enumerate() {
+            if self.units.iter().all(|ctb| ctb.sao[k].kind == 0) { continue; }
+            let src = dst.clone();
+            let (sx,sy) = if k == 0 { (1,1) } else { sub };
+            let (w,h) = (self.p.w as usize/sx,self.p.h as usize/sy);
+            for (addr,ctb) in self.units.iter().enumerate() {
+                let sao = ctb.sao[k];
+                if sao.kind == 0 { continue; }
+                let left = addr%cols*(size/sx);
+                let top = addr/cols*(size/sy);
+                for y in top..(top+size/sy).min(h) {
+                    for x in left..(left+size/sx).min(w) {
+                        let index = y*w+x;
+                        let v = src[index] as i32;
+                        let change = if sao.kind == 1 { sao.band(v,self.s.depth) }
+                        else {
+                            let (dx,dy) = [(1isize,0isize),(0,1),(1,1),(-1,1)][sao.class as usize];
+                            let other = |sign:isize| {
+                                let i = x.wrapping_add_signed(sign*dx);
+                                let j = y.wrapping_add_signed(sign*dy);
+                                if i >= w || j >= h || !self.across(addr,self.addr(i*sx,j*sy)) { return None; }
+                                if x != i && self.h.edges[0].contains(&((x.max(i)*sx) as u32))
+                                    || y != j && self.h.edges[1].contains(&((y.max(j)*sy) as u32)) { return None; }
+                                Some(src[j*w+i] as i32)
+                            };
+                            let (Some(a),Some(b)) = (other(-1),other(1)) else { continue };
+                            sao.edge(a,v,b)
+                        };
+                        dst[index] = (v+change).clamp(0,(1<<self.s.depth)-1) as u16;
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Sao {
+    fn band(self, v: i32, depth: u32) -> i32 {
+        let i = ((v>>(depth-5))-self.class as i32)&31;
+        self.offset.get(i as usize).copied().unwrap_or(0)
+    }
+
+    fn edge(self, a: i32, v: i32, b: i32) -> i32 {
+        let [low,lower,higher,high] = self.offset;
+        match (v-a).signum()+(v-b).signum() {
+            -2 => low, -1 => lower, 1 => higher, 2 => high, _ => 0,
+        }
+    }
+}
+
+#[test]
+fn wrapping_bands_and_edge_signs() {
+    let sao = Sao { kind:1,class:30,offset:[3,1,-2,-4] };
+    assert_eq!([959,960,1023,0,63,64].map(|v| sao.band(v,10)),[0,3,1,-2,-4,0]);
+    assert_eq!([1,2,3,4,5].map(|v| sao.edge(2,v,4)),[3,1,0,-2,-4]);
+}

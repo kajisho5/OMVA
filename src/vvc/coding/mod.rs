@@ -5,6 +5,7 @@ use cabac::{Cabac,Models};
 
 mod tree;
 mod filter;
+mod deblock;
 mod unit;
 mod residual;
 mod transform;
@@ -35,6 +36,7 @@ impl Rect {
 #[derive(Clone,Copy,Default)]
 struct Cell {
     w: u8, h: u8, qt: u8, affine: u32, subblock: bool, mip: bool, isp: bool, skip: bool,
+    tb: deblock::Block, pos: [u8;2], bdpcm: bool, ciip: bool, palette: bool,
     intra: bool, ibc: bool, bv: [i16;2], mode: u8, qp: i8,
 }
 
@@ -52,7 +54,9 @@ impl Grid {
     fn mark(&mut self, r: Rect, cell: Cell) {
         for y in r.y/4..(r.y+r.h)/4 {
             let start = y*self.stride+r.x/4;
-            self.data[start..start+r.w/4].fill(cell);
+            for c in &mut self.data[start..start+r.w/4] {
+                *c = Cell { pos:[r.x as u8,r.y as u8],tb:c.tb,..cell };
+            }
         }
     }
 }
@@ -85,6 +89,21 @@ struct Coding<'a,'b> {
     prev_qp: i32, qpred: Option<i32>, stat: [u32;3], qg: (usize,usize), delta: Option<i32>, offsets: Option<[i32;3]>,
 }
 
+// With wavefront synchronization the next column of the preceding row
+// might not have been decoded yet (§6.4.4).
+fn reachable(addr: usize, other: usize, stride: usize, sync: bool) -> bool {
+    other <= addr && (!sync || other%stride <= addr%stride)
+}
+
+#[test]
+fn wavefront_excludes_above_right_ctu() {
+    assert!(reachable(5,2,4,false));
+    assert!(!reachable(5,2,4,true));
+    assert!(reachable(5,1,4,true));
+    assert!(reachable(5,4,4,true));
+    assert!(!reachable(5,6,4,false));
+}
+
 impl Coding<'_,'_> {
     fn available(&self, addr: usize) -> bool {
         let ctb = &self.canvas.units[addr];
@@ -94,7 +113,8 @@ impl Coding<'_,'_> {
     fn neighbour(&self, plane: usize, x: usize, y: usize) -> Option<Cell> {
         if x >= self.p.w as usize || y >= self.p.h as usize { return None; }
         let addr = y/self.ctu*self.p.layout.stride as usize+x/self.ctu;
-        if addr != self.addr && !self.available(addr) { return None; }
+        if addr != self.addr && (!self.available(addr)
+            || !reachable(self.addr,addr,self.p.layout.stride as usize,self.s.sync)) { return None; }
         let cell = self.canvas.grid[plane].at(x,y);
         (cell.w != 0).then_some(cell)
     }
@@ -171,11 +191,13 @@ pub(super) fn decode(a: &Access, s: &Sequence, p: &Picture, aps: &Adaptation, po
         check(pad.len().is_multiple_of(2) && pad.iter().all(|&v| v == 0),"invalid VVC CABAC padding")?;
     }
     if let Some(curve) = curve { mapping::inverse(&mut canvas,&curve,a,p,s); }
-    if canvas.units.iter().any(|ctb| ctb.sao.iter().any(|v| v.kind != 0) || ctb.alf != [None;3] || ctb.cc != [0;2]) {
-        return Err(missing("VVC in-loop filtering"));
+    let bounds = filter::Boundaries { a,s,p,h,units:&canvas.units };
+    if a.slices.iter().any(|sh| !sh.deblock.off) {
+        bounds.deblock(&mut canvas.planes,sub,&canvas.grid,&canvas.vectors);
     }
-    if a.slices.iter().any(|sh| !sh.deblock.off) && canvas.planes.iter().any(|p| p.iter().any(|&v| v != p[0])) {
-        return Err(missing("VVC deblocking"));
+    bounds.sao(&mut canvas.planes,sub);
+    if canvas.units.iter().any(|ctb| ctb.alf != [None;3] || ctb.cc != [0;2]) {
+        return Err(missing("VVC adaptive loop filter"));
     }
     let field = MotionField::store(&canvas,a,p,s,poc);
     Ok((canvas.planes,field))

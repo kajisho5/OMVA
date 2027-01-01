@@ -136,9 +136,9 @@ impl Coding<'_,'_> {
         if chroma { self.chroma(r,n,&mut pred)?; }
         let qp = self.transforms(r,n,&pred)?;
         let cell = Cell { w:r.w as u8,h:r.h as u8,qt:n.qt,mip:pred.mip.is_some(),isp:pred.isp != 0,
-            intra:true,mode:pred.mode[0],qp:qp as i8,..Cell::default() };
+            intra:true,bdpcm:pred.bdpcm[0],mode:pred.mode[0],qp:qp as i8,..Cell::default() };
         if luma { self.canvas.grid[0].mark(r,cell); }
-        if chroma { self.canvas.grid[1].mark(r,Cell { mode:pred.mode[1],..cell }); }
+        if chroma { self.canvas.grid[1].mark(r,Cell { bdpcm:pred.bdpcm[1],mode:pred.mode[1],..cell }); }
         self.ibc.save(r,self.p.w as usize,&self.canvas.planes,luma,chroma);
         Ok(())
     }
@@ -189,6 +189,7 @@ impl Coding<'_,'_> {
             }
         }
         let qp = self.qp(r,n.tree);
+        self.filter_blocks(r,n.tree,qp,&tus,pred.sbt);
         let size = if n.tree == Tree::Chroma { r.plane(self.sub) }
             else if pred.isp != 0 { blocks[0] } else { r };
         let mut lf = 0;
@@ -312,7 +313,7 @@ fn thin_isp_strips_share_prediction() {
     assert_eq!(&group.data[..8],&[0,1,2,3,2,3,4,5]);
 }
 
-fn divide(r: Rect, max: usize, list: &mut Vec<Rect>) {
+pub(super) fn divide(r: Rect, max: usize, list: &mut Vec<Rect>) {
     if r.w.max(r.h) <= max { list.push(r); }
     else if r.w > r.h {
         divide(Rect { w:r.w/2,..r },max,list);

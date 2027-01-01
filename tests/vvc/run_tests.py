@@ -17,11 +17,11 @@ def reject(path, message):
         raise AssertionError(f"Expected {message} for {path}, got {result.returncode} {result.stderr}")
 
 
-def compare(tmp, title, size, preset, qp, method, frames=1, extra=""):
+def compare(tmp, title, size, preset, qp, method, frames=1, extra="", deblock=False, sao=False):
     stream = tmp / (title + ".bit")
     oracle = tmp / "oracle.yuv"
     output = tmp / "decoded.yuv"
-    options = f"LoopFilterDisable=1:SAO=0:ALF=0:CCALF=0:EDO=0:SEIDecodedPictureHash={method}{extra}"
+    options = f"LoopFilterDisable={int(not deblock)}:SAO={int(sao)}:ALF=0:CCALF=0:EDO=0:SEIDecodedPictureHash={method}{extra}"
     run("ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", f"testsrc2=s={size}",
         "-frames:v", str(frames), "-c:v", "libvvenc", "-pix_fmt", "yuv420p10le", "-preset", preset,
         "-threads", "1", "-qpa", "0", "-qp", str(qp), "-vvenc-params", options, "-f", "vvc", stream)
@@ -58,6 +58,9 @@ def main():
         compare(tmp, "temporal", "128x128", "medium", 32, 1, 6, ":Affine=0:CIIP=0:Geo=0")
         compare(tmp, "affine", "128x128", "medium", 32, 1, 6)
         compare(tmp, "implicit-ibc", "256x192", "medium", 32, 1, 17)
+        compare(tmp, "deblock", "256x192", "medium", 32, 1, 5, deblock=True)
+        compare(tmp, "sao", "256x192", "medium", 32, 1, 5, sao=True)
+        compare(tmp, "combined-filters", "256x192", "fast", 32, 1, 10, deblock=True, sao=True)
 
 
 if __name__ == "__main__":

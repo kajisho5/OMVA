@@ -129,7 +129,9 @@ impl Coding<'_,'_> {
                 let rect = if k == 0 { r } else { r.plane(self.sub) };
                 self.copy_block(transform::Transform { rect,k,skip:false,joint:0,data:vec![0;rect.w*rect.h] },bv)?;
             }
-            self.qp(r,n.tree)
+            let qp = self.qp(r,n.tree);
+            self.filter_blocks(r,n.tree,qp,&[],None);
+            qp
         };
         let cell = Cell { w:r.w as u8,h:r.h as u8,qt:n.qt,ibc:true,skip,bv,qp:qp as i8,..Cell::default() };
         self.canvas.grid[0].mark(r,cell);

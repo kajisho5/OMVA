@@ -260,8 +260,12 @@ impl Coding<'_,'_> {
         let qp = if coded {
             let act = self.s.tools.act && n.tree == Tree::Both && self.c.bin(68,0)?;
             self.transforms(r,n,&Prediction { inter,act,sbt,..Prediction::default() })?
-        } else { self.qp(r,n.tree) };
-        let cell = Cell { w:r.w as u8,h:r.h as u8,qt:n.qt,qp:qp as i8,skip,subblock,affine,..Cell::default() };
+        } else {
+            let qp = self.qp(r,n.tree);
+            self.filter_blocks(r,n.tree,qp,&[],None);
+            qp
+        };
+        let cell = Cell { w:r.w as u8,h:r.h as u8,qt:n.qt,qp:qp as i8,skip,subblock,affine,ciip:combined,..Cell::default() };
         self.canvas.grid[0].mark(r,cell);
         if chroma { self.canvas.grid[1].mark(r,cell); }
         self.ibc.save(r,self.p.w as usize,&self.canvas.planes,true,chroma);
