@@ -88,6 +88,7 @@ pub(super) struct Syntax {
     pub fine: i32,
     pub strategy: [[usize;7];6],
     pub change: [bool;6],
+    pub attenuation: [Option<usize>;6],
     pub coupled: [bool;6],
 }
 
@@ -95,7 +96,7 @@ impl Syntax {
     pub fn read(b: &mut Bits, h: Header) -> R<Self> {
         let mut s = Self {
             switch:true,dither:true,params:true,fast:true,delta:true,skip:true,snr:2,
-            coarse:0,fine:0,strategy:[[0;7];6],change:[false;6],coupled:[false;6],
+            coarse:0,fine:0,strategy:[[0;7];6],change:[false;6],coupled:[false;6],attenuation:[None;6],
         };
         if !h.enhanced() { return Ok(s); }
         let nf = CHANNELS[h.mode];
@@ -145,7 +146,11 @@ impl Syntax {
                 if b.bit()? { return Err(feature("E-AC-3 transient processing in audio frame")); }
             }
         }
-        if attenuation { for _ in 0..nf { b.optional(5)?; } }
+        if attenuation {
+            for code in &mut s.attenuation[1..=nf] {
+                if b.bit()? { *code=Some(b.get(5)?); }
+            }
+        }
         if h.blocks>1 && b.bit()? {
             let width = (h.bytes/2).next_power_of_two().ilog2() as usize;
             b.skip((h.blocks-1)*(4+width))?;

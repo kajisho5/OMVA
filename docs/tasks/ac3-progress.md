@@ -67,6 +67,14 @@ The fixed spectral envelope and uncoupled encoder cost about 2.6–3.1 times the
 
 `cargo test` passed 670 tests. Both example test targets compiled (zero tests). `cargo clippy` and the example checks were clean. `python3 .claude/skills/verify/check.py ac3` passed with ffmpeg 9.1 in 10.1 s.
 
+## Spectral extension follow-up
+
+Implemented E-AC-3 spectral extension from §§E.1.3.3 and E.2.6. Added band structure, coordinate reuse, ordinary coupling and rematrix boundaries, translation with wrapping, RMS noise blending and attenuation. Extracted Table E.2.12 from the same ETSI text. Added checks of its monotonicity and a midpoint value.
+
+13 isolated tests passed. Generated six mono streams from the syntax, using three extension ranges with and without attenuation. All 9,216 output samples matched ffmpeg 9.1 to one s16 count or better. Noise blending was checked separately with a known noise value. No external comparison of multichannel extension with coupling or of random noise sequences. All original integration comparisons and three expected rejections still passed.
+
+Repeated 20,000 frame mutations and 20,000 PCM mutations, unchanged counts, maxima 26.831 and 32.525 ms. Additional runs seeded by 27 generated spectral extension cases including noise: 6,562 of 20,000 frames and 10,000 of 20,000 PCM inputs yielded audio. Maximum 32.053 and 39.346 ms, peak 8,448 KiB. No panics or timeouts. Five more temporary changes tested. A range check mutation escaped initially because the test packet also ended early. Added enough backing bytes to isolate that check.
+
 ## Next
 
-Review the stage 3 exclusions and comparison limits. No merge requested.
+Recheck the repository after adding spectral extension.

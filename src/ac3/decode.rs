@@ -1,4 +1,5 @@
 //! Audio blocks (§4.3.3 and E.1.2.4). Index 0 is the shared coupling spectrum.
+use super::extension::Extension;
 use super::{allocation::{Allocation,Bandwidth},feature,header,invalid,split,syntax::{information,Syntax},
     transform::synthesize,Bits,Header,R,CHANNELS,RATES};
 
@@ -53,7 +54,7 @@ struct Coupling {
 }
 
 impl Coupling {
-    fn read(&mut self, b: &mut Bits, h: Header, s: &Syntax, block: usize) -> R<()> {
+    fn read(&mut self, b: &mut Bits, h: Header, s: &Syntax, block: usize, extension: &Extension) -> R<()> {
         let enhanced = h.enhanced();
         let changed = if enhanced { s.change[block] } else { b.bit()? };
         if !changed && !enhanced && block==0 { return Err(invalid("missing initial coupling strategy")); }
@@ -68,7 +69,7 @@ impl Coupling {
             if self.selected.iter().filter(|&&v| v).count()<2 { return Err(invalid("fewer than two coupled channels")); }
             self.phase=h.mode==2 && b.bit()?;
             let first = b.get(4)?;
-            let end = b.get(4)?+3;
+            let end = if extension.active { (extension.begin-37)/12 } else { b.get(4)?+3 };
             if first>=end { return Err(invalid(&format!("coupling subbands {first}..{end}"))); }
             self.begin=37+12*first;
             self.end=37+12*end;
@@ -114,6 +115,7 @@ struct Frame {
     h: Header,
     syntax: Syntax,
     coup: Coupling,
+    extension: Extension,
     remat: [bool;4],
     alloc: Allocation,
     channels: [Bandwidth;7],
@@ -133,6 +135,7 @@ impl Frame {
             let (start,end) = if ch==0 { (self.coup.begin,self.coup.end) }
             else if ch>nf { (0,7) }
             else if self.coup.selected[ch] { (0,self.coup.begin) }
+            else if self.extension.selected[ch] { (0,self.extension.begin) }
             else if code!=0 {
                 let width=b.get(6)?;
                 if width>60 { return Err(invalid(&format!("bandwidth {width} at bit {}",b.pos-6))); }
@@ -215,16 +218,15 @@ impl Frame {
         for x in &mut dither[1..=nf] { *x=!self.syntax.dither || b.bit()?; }
         b.optional(8)?;
         if self.h.mode==0 { b.optional(8)?; }
-        if enhanced && (index==0 || b.bit()?) && b.bit()? {
-            return Err(feature(&format!("spectral extension at block {index}")));
-        }
+        if enhanced { self.extension.read(b,index,nf,self.h.mode==1)?; }
         let prior=self.coup.active;
-        self.coup.read(b,self.h,&self.syntax,index)?;
+        self.coup.read(b,self.h,&self.syntax,index,&self.extension)?;
         if !self.coup.active { self.channels[0]=Bandwidth::default(); }
         if self.h.mode==2 {
             if (enhanced && index==0) || b.bit()? {
                 self.remat.fill(false);
-                let limit = if self.coup.active { self.coup.begin } else { 253 };
+                let limit = if self.coup.active { self.coup.begin }
+                    else if self.extension.active { self.extension.begin } else { 253 };
                 for (x,&start) in self.remat.iter_mut().zip(&REMATRIX) {
                     if start<limit { *x=b.bit()?; }
                 }
@@ -284,6 +286,10 @@ impl Frame {
             }
         }
         for ch in 1..=n {
+            if ch<=nf && self.extension.selected[ch] {
+                // Dither is uniform on ±1/sqrt(2). SPX requires unit variance.
+                self.extension.apply(ch,&mut x[ch],self.syntax.attenuation[ch],|| decoder.noise()*6.0f64.sqrt());
+            }
             let samples = synthesize(&x[ch],short[ch],&mut decoder.delay[ch-1]);
             audio.planes[ch-1].extend(samples.map(|v| (v*32768.0).round() as i16));
         }
@@ -335,7 +341,7 @@ impl Decoder {
         let syntax=Syntax::read(&mut b,h)?;
         let rate=RATES.iter().position(|&v| v==h.rate).unwrap();
         let mut frame = Frame {
-            h,syntax,coup:Coupling::default(),remat:[false;4],alloc:Allocation::new(rate),
+            h,syntax,coup:Coupling::default(),extension:Extension::default(),remat:[false;4],alloc:Allocation::new(rate),
             channels:std::array::from_fn(|_| Bandwidth::default()),
         };
         let mut next=self.clone();
@@ -379,6 +385,6 @@ mod tests {
         let mut b=Bits { data:&[0],pos:0 };
         let h=Header { bytes:128,rate:48000,blocks:6,mode:2,lfe:false,bsid:8,stream_type:0,substream:0 };
         let s=Syntax::read(&mut b,h).unwrap();
-        assert!(Coupling::default().read(&mut b,h,&s,0).is_err());
+        assert!(Coupling::default().read(&mut b,h,&s,0,&Extension::default()).is_err());
     }
 }

@@ -3,6 +3,7 @@ use crate::{corrupt,unsupported,PErr,R};
 mod tables;
 mod syntax;
 mod decode;
+mod extension;
 mod encode;
 pub use encode::Encoder;
 pub use decode::{Audio, Decoder};
