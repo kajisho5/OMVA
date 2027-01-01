@@ -2,6 +2,8 @@
 use crate::{corrupt,unsupported,PErr,R};
 mod tables;
 mod syntax;
+mod decode;
+pub use decode::{Audio, Decoder};
 mod transform;
 mod allocation;
 
