@@ -35,6 +35,18 @@ Fixed-point NLSF conversion and stability checks, LTP rewhitening, LPC synthesis
 
 The standalone example reproduced the measured output for 02–04. PCM differs from the references. §4.2.9 leaves resampling non-normative. Moving NB and MB by one output sample changes SNR to 18.37 and 20.41 dB. This does not account for all differences. No opus_compare binary available, so the §6.1 metric and conformance remain unverified. No concealment, hybrid or CELT synthesis.
 
+## Stage 4 — encoding and cross-decoding
+
+Mono 20 ms SILK at 8/12/16 kHz. Search all 32 first-stage spectral entries, use zero spectral residuals, select subframe gains, quantize in a local synthesis loop and encode the shell blocks with a range writer. No pitch search, FEC, VBR target or DTX. The encoder produces packets and final ranges. The decoder example also accepts length-prefixed packets without a range field via --packets. Ogg framing for tests follows RFC 3533 and RFC 7845.
+
+14 unit tests passed. Decoded nine 1 s Rust outputs with both OMVA and ffmpeg 9.1 (libopus). Silence stayed within 2 counts. For a 432 Hz tone and a 160–1120 Hz sweep, pairwise SNR was 43.32/41.73, 37.11/31.72 and 47.70/45.44 dB at 8, 12 and 16 kHz respectively. Both decodes exceeded 20 dB against the original samples after the resampler delay. They are not bit-exact.
+
+Reverse direction: ffmpeg 12 kb/s CBR SILK sweep, 51 packets each. MB 27.16 and WB 41.39 dB pass. NB fails at 5.49 dB. RMS difference rises from 34 counts at packet 9 to 22,594 at 23, falling to 97 by 48. Starting both decoders at packet 23 gives 14 counts there. Rounding output history and rewhitened samples separately to 16 bits did not fix this and was discarded. Rechecked §4.2.7.9 floating-point equations. Divergence accumulates through voiced prediction. Exact fixed-point synthesis rounding is not given in the text. The failing check remains active.
+
+## Stage 5 — hostile input
+
+20,000 changed, truncated, repeated and exchanged packets from all 12 vectors: 2,720 decoded, 17,280 errors, maximum 30.69 ms. 20,000 mutated PCM buffers: 10,000 encoded and decoded with matching final range, 10,000 length errors, maximum 23.53 ms. 8,448 KiB process peak RSS, no panic or timeout.
+
 ## Next
 
-Encode mono speech and test with ffmpeg 9.1.
+Measure the speed of both directions, compare output sizes and run repository checks.

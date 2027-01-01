@@ -6,10 +6,13 @@ use omva::opus::Decoder;
 
 fn main() -> Result<(),String> {
     let args: Vec<_> = std::env::args_os().collect();
-    if args.len()!=3 { return Err("usage: opus_decode <in.bit> <out.pcm>".into()); }
+    // Raw length-prefixed packets (e.g. from Ogg) have no range field.
+    let raw = args.get(1).is_some_and(|arg| arg=="--packets");
+    let i = 1+usize::from(raw);
+    if args.len()!=i+2 { return Err("usage: opus_decode [--packets] <input> <out.pcm>".into()); }
     let io = |e: std::io::Error| e.to_string();
-    let mut input = BufReader::new(File::open(&args[1]).map_err(io)?);
-    let mut output = BufWriter::new(File::create_new(&args[2]).map_err(io)?);
+    let mut input = BufReader::new(File::open(&args[i]).map_err(io)?);
+    let mut output = BufWriter::new(File::create_new(&args[i+1]).map_err(io)?);
     let mut decoder = Decoder::new();
     let mut header = [0;8];
     let mut data = [0;1275*48+100];
@@ -18,13 +21,13 @@ fn main() -> Result<(),String> {
             if index==0 { return Err("empty Opus input".into()); }
             return output.flush().map_err(io);
         }
-        input.read_exact(&mut header[1..]).map_err(io)?;
+        input.read_exact(&mut header[1..if raw {4} else {8}]).map_err(io)?;
         let size = u32::from_be_bytes(header[..4].try_into().unwrap()) as usize;
         let expected = u32::from_be_bytes(header[4..].try_into().unwrap());
         let bytes = data.get_mut(..size).ok_or_else(|| format!("packet {index}: {size} exceeds example size limit"))?;
         input.read_exact(bytes).map_err(io)?;
         let audio = decoder.decode(bytes).map_err(|e| format!("packet {index}: {}",e.message))?;
-        if audio.range!=expected {
+        if !raw && audio.range!=expected {
             return Err(format!("packet {index}: expected range {expected}, decoded {}",audio.range));
         }
         for pair in audio.samples.chunks_exact(audio.channels) {

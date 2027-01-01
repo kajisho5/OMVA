@@ -1,4 +1,5 @@
 //! RFC 6716 §4.1. Range bytes grow from the front, raw bits from the back.
+#[cfg(test)]
 use super::{invalid, R};
 
 pub(super) struct Range<'a> {
@@ -57,6 +58,7 @@ impl<'a> Range<'a> {
         one
     }
 
+    #[cfg(test)]
     pub fn uint(&mut self, total: u32) -> R<u32> {
         if total <= 1 { return Ok(0); }
         let bits = (32-(total-1).leading_zeros()).saturating_sub(8);
@@ -69,6 +71,7 @@ impl<'a> Range<'a> {
         Ok(n)
     }
 
+    #[cfg(test)]
     pub fn raw_bits(&mut self, n: u32) -> R<u32> {
         if self.raw + n as usize > self.data.len()*8 { return Err(invalid("raw bits exceed frame")); }
         let mut v = 0;

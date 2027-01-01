@@ -4,6 +4,8 @@ use crate::{corrupt, PErr, R};
 mod tables;
 mod lpc;
 mod silk;
+mod encode;
+pub use encode::{Encoder, Encoded};
 mod synthesis;
 pub use synthesis::{Decoder, Audio};
 mod range;
