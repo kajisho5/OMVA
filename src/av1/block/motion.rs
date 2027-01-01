@@ -111,10 +111,11 @@ impl Tile<'_> {
                 for i in x..x+w {
                     let u = (i as i32+(dx >> p.sx)) as usize;
                     let v = (j as i32+(dy >> p.sy)) as usize;
-                    let k = v*p.stride+u;
+                    let k = p.index(u,v);
                     let l = k+fy*p.stride;
                     let sum = p.data[k]+p.data[k+fx]+p.data[l]+p.data[l+fx];
-                    p.data[j*p.stride+i] = (sum+2)/4;
+                    let dst = p.index(i,j);
+                    p.data[dst] = (sum+2)/4;
                 }
             }
         }

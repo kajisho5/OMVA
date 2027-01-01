@@ -29,10 +29,53 @@ const DIRECTIONS: [[(i32,i32);2];8] = [
     [(1,1),(2,2)],[(0,1),(1,2)],[(0,1),(0,2)],[(0,1),(-1,2)],
 ];
 
-fn constrain(d: i32, strength: i32, damping: u32) -> i32 {
-    if strength == 0 { return 0; }
-    let shift = damping.saturating_sub(strength.ilog2());
-    d.signum()*(strength-(d.abs() >> shift)).clamp(0,d.abs())
+// At most 12-bit samples and a primary strength of 15 << 4.
+// The weighted sum fits i16 (24 * 240). Keep the lanes independent.
+fn constrain(d: i16, strength: i16, shift: u32) -> i16 {
+    let mag = d.wrapping_abs();
+    let v = strength.wrapping_sub(mag >> shift).max(0).min(mag);
+    if d < 0 { -v } else { v }
+}
+
+fn filter<const W: usize>(p: &Plane, out: &mut [u16], x: usize, y: usize,
+    taps: [(usize,i32,[i16;2]);3], damping: u32) {
+    let taps = taps.map(|(dir,strength,weights)| {
+        let shift = damping.saturating_sub(strength.max(1).ilog2());
+        (DIRECTIONS[dir],strength as i16,weights,shift)
+    });
+    for j in y..y+(8 >> p.sy) {
+        let at = j*p.stride+x;
+        let center: [i16;W] = std::array::from_fn(|i| p.data[at+i] as i16);
+        let (mut lo,mut hi,mut sums) = (center,center,[0i16;W]);
+        for (offsets,strength,weights,shift) in taps {
+            for ((dx,dy),weight) in offsets.into_iter().zip(weights) {
+                for sign in [-1,1] {
+                    let row = (j as i32+sign*dy) as usize;
+                    if row >= p.h { continue; }
+                    let start = x as i32+sign*dx;
+                    let data = &p.data[row*p.stride..row*p.stride+p.w];
+                    // Outside the plane the tap contributes zero and does
+                    // not extend the clipping interval.
+                    let values: [i16;W] = if start >= 0 && start as usize+W <= p.w {
+                        let src = &data[start as usize..start as usize+W];
+                        std::array::from_fn(|i| src[i] as i16)
+                    } else {
+                        std::array::from_fn(|i| data.get((start+i as i32) as usize).map_or(center[i],|&v| v as i16))
+                    };
+                    for i in 0..W {
+                        lo[i] = lo[i].min(values[i]);
+                        hi[i] = hi[i].max(values[i]);
+                        let delta = constrain(values[i].wrapping_sub(center[i]),strength,shift);
+                        sums[i] = sums[i].wrapping_add(weight.wrapping_mul(delta));
+                    }
+                }
+            }
+        }
+        for i in 0..W {
+            let v = center[i]+((8+sums[i]-(sums[i] < 0) as i16) >> 4);
+            out[at+i] = v.clamp(lo[i],hi[i]) as u16;
+        }
+    }
 }
 
 impl Data {
@@ -60,27 +103,9 @@ impl Data {
                         pri = if var == 0 { 0 } else { (pri*(4+scale)+8) >> 4 };
                     }
                     let weights = [[4,2],[3,3]][((pri >> shift)&1) as usize];
-                    for j in y >> p.sy..(y+8) >> p.sy {
-                        for i in x >> p.sx..(x+8) >> p.sx {
-                            let at = j*p.stride+i;
-                            let sample = p.data[at] as i32;
-                            let (mut min,mut max,mut sum) = (sample,sample,0);
-                            for (d,level,taps) in [(dir,pri,weights),((dir+2)%8,sec,[2,1]),((dir+6)%8,sec,[2,1])] {
-                                for ((dx,dy),weight) in DIRECTIONS[d].into_iter().zip(taps) {
-                                    for sign in [-1,1] {
-                                        let u = (i as i32+sign*dx) as usize;
-                                        let t = (j as i32+sign*dy) as usize;
-                                        if u >= p.w || t >= p.h { continue; }
-                                        let v = p.data[t*p.stride+u] as i32;
-                                        min = min.min(v);
-                                        max = max.max(v);
-                                        sum += weight*constrain(v-sample,level,damping);
-                                    }
-                                }
-                            }
-                            out[k][at] = (sample+((8+sum-(sum < 0) as i32) >> 4)).clamp(min,max) as u16;
-                        }
-                    }
+                    let taps = [(dir,pri,weights),((dir+2)%8,sec,[2,1]),((dir+6)%8,sec,[2,1])];
+                    if p.sx == 0 { filter::<8>(p,&mut out[k],x,y >> p.sy,taps,damping); }
+                    else { filter::<4>(p,&mut out[k],x >> 1,y >> p.sy,taps,damping); }
                 }
             }
         }
@@ -118,11 +143,11 @@ pub(super) fn upscale(h: &Header, p: &Plane, data: &[u16]) -> Vec<u16> {
 
 #[test]
 fn direction_and_contrast() {
-    let mut p = Plane { w:8,h:8,sx:0,sy:0,stride:8,data:vec![127;64],cells:Vec::new() };
+    let mut p = Plane { top:0,w:8,h:8,sx:0,sy:0,stride:8,data:vec![127;64],cells:Vec::new() };
     assert_eq!(orientation(&p,0,0,0),(0,0));
     for i in 0..64 { p.data[i] = if i%8 < 4 { 0 } else { 255 }; }
     assert_eq!(orientation(&p,0,0,0).0,6);
-    assert_eq!(constrain(40,8,3),0);
-    assert_eq!(constrain(-2,8,3),-2);
+    assert_eq!(constrain(40,8,0),0);
+    assert_eq!(constrain(-2,8,0),-2);
     for taps in &filters::UPSCALE_FILTER { assert_eq!(taps.iter().sum::<i32>(),128); }
 }

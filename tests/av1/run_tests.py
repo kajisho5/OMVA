@@ -90,6 +90,14 @@ def profiles(directory):
         compare(directory, "profile-" + pix, source, pix, options)
 
 
+def parallel(directory):
+    # Two independent groups and two rows of tiles, with a partial last row.
+    for pix in ["yuv420p", "yuv420p10le"]:
+        compare(directory, "bands-" + pix, f"testsrc2=size=768x410,format={pix}", pix,
+                ["-frames:v", "16", "-c:v", "libsvtav1", "-preset", "10", "-g", "8",
+                 "-svtav1-params", "lp=4:tile-columns=1:tile-rows=1"])
+
+
 def damaged(directory):
     data = (directory / "inter.ivf").read_bytes()
     size = int.from_bytes(data[32:36], "little")
@@ -98,6 +106,17 @@ def damaged(directory):
     assert first[:3] == b"\x12\x00\x0a" and first[3] < 128
     frame = first[4+first[3]:]
     assert frame[0] >> 3 in (3, 6)
+    # Repeat the sequence header in a unit which still needs its references.
+    # A decoder that splits at every sequence header loses the first picture.
+    seq = first[2:4+first[3]]
+    assert rest[12:14] == b"\x12\x00"
+    second = int.from_bytes(rest[:4], "little") + len(seq)
+    repeated = directory / "repeated.ivf"
+    repeated.write_bytes(data[:44+size] + second.to_bytes(4, "little") + rest[4:14] + seq + rest[14:])
+    decoded = directory / "repeated.raw"
+    run(PROGRAM, repeated, decoded)
+    assert decoded.read_bytes() == (directory / "inter.raw").read_bytes()
+    print("ok repeated sequence header")
     twice = first + frame
     stream = directory / "broken.ivf"
     output = directory / "keep.raw"
@@ -124,4 +143,5 @@ if __name__ == "__main__":
         inter(Path(tmp))
         filtered(Path(tmp))
         profiles(Path(tmp))
+        parallel(Path(tmp))
         damaged(Path(tmp))

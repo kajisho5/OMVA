@@ -143,7 +143,7 @@ impl Tile<'_> {
                 let v = ((y+i) << sy).min(bottom-(1 << sy));
                 let mut l = 0;
                 for dy in 0..=sy {
-                    for dx in 0..=sx { l += luma.data[(v+dy)*luma.stride+u+dx] as i32; }
+                    for dx in 0..=sx { l += luma.data[luma.index(u+dx,v+dy)] as i32; }
                 }
                 l <<= 3-sx-sy;
                 sum += l;
@@ -166,7 +166,7 @@ impl Tile<'_> {
         let bottom = self.bottom >> sy;
         let next_a = have_a && x+w < right && plane.cell(x+w,y-1).ready;
         let next_l = have_l && y+h < bottom && ((y+h) << sy)%self.s.sb as usize != 0 && plane.cell(x-1,y+h).ready;
-        let sample = |x,y| plane.data[y*plane.stride+x] as i32;
+        let sample = |x,y| plane.data[plane.index(x,y)] as i32;
         let mid = 1 << (self.s.format.depth-1);
         let max = 2*mid-1;
         let corner = if have_a || have_l { sample(x-have_l as usize,y-have_a as usize) } else { mid };
@@ -224,7 +224,7 @@ impl Tile<'_> {
         }
         let plane = &mut self.frame.planes[p];
         for (i,row) in out.chunks_exact(w).enumerate() {
-            let start = (y+i)*plane.stride+x;
+            let start = plane.index(x,y+i);
             for (d,v) in plane.data[start..start+w].iter_mut().zip(row) { *d = (*v).clamp(0,max) as u16; }
         }
         if p == 0 { self.max_luma = (x+w,y+h); }

@@ -56,6 +56,23 @@ Branch `codex/av1-decoder`, based on main at 5c0f79d. Source: AV1 Bitstream & De
 - Tested 20,000 deterministic mutations of AOM and generated IVF temporal units in a scratch Rust harness with overflow checks. Flips, deletions, repetitions and exchanges, including adjusted OBU lengths and up to two clean preceding units. 575 accepted, 19,425 errors, zero panics or ten-second overruns, longest 129 ms, peak RSS 8,576 KiB on Linux. This measures the selected corpus, not all possible inputs.
 - `cargo test --lib av1::` passed 29, `cargo clippy` clean. `python3 tests/av1/run_tests.py` passed 21 comparisons and six negative cases including preservation of existing output. Scratch driver matched 465 generated streams and 242 AOM streams. The same two invalid level declarations remain. Three more temporary faults detected in grain overlap, scalability mode and operating point checks.
 
-## Next
+## Stage 9 — speed
 
-Stage 9. Measure frame and tile parallelism and vectorizable loops. Keep the speed commits in the same draft per the one-PR instruction.
+- For unit sampling steps, specialize the two interpolation passes by phase and use the identity taps directly for integer motion. Filter CDEF rows in groups of four or eight samples. The x86-64 release disassembly of subpel includes packed integer adds, multiplies and shifts.
+- Decode large pictures with independent tile rows on two threads. Workers own disjoint rows of samples and block state, read shared references and combine the restoration map and context update tile before filtering. In the IVF example, try a second decoder in a 16-packet batch when a sequence header is present. Require a shown key and fall back to the original references if the second group depends on them. Limit read-ahead by the number of decoded samples. Emit in order.
+- Linux, four-CPU quota, CI ffmpeg 9.1. Median wall seconds for three runs including startup and writing a regular raw output file. Each input contains 16 frames of testsrc2 at 30 fps, 4:2:0, SVT-AV1 preset 10, CRF 32, GOP 8, lp=4:tile-columns=1:tile-rows=1. Every timed output matched the corresponding dav1d SHA-256. The threshold is a 5% reduction in the sum of the four medians from the preceding Rust build. The shared host has timing noise, and small differences for a single format are inconclusive. In particular, parallel tile rows alone were slower on both 8-bit runs.
+
+| Build | 1080p 8 | 1080p 10 | 2160p 8 | 2160p 10 | Total | Change in total |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| ffmpeg -threads 1 | 0.236 | 0.265 | 0.574 | 1.214 | 2.290 | — |
+| ffmpeg (default) | 0.090 | 0.142 | 0.255 | 0.474 | 0.961 | — |
+| Stage 8 | 3.607 | 3.426 | 10.882 | 12.344 | 30.259 | — |
+| Constant interpolation phase | 2.251 | 2.182 | 6.697 | 7.510 | 18.640 | -38.4% |
+| CDEF row lanes | 1.948 | 1.935 | 5.859 | 7.504 | 17.246 | -7.5% |
+| Parallel tile rows | 1.958 | 1.895 | 6.008 | 6.066 | 15.927 | -7.6% |
+| Parallel frame groups | 1.364 | 1.245 | 4.557 | 4.730 | 11.896 | -25.3% |
+| Parallel CDEF bands (discarded) | 0.999 | 1.160 | 4.931 | 4.797 | 11.887 | -0.1% |
+
+- The last experiment added less than 5% overall on a rerun after the other tests finished. Removed it. The retained frame group build reduces total time by 60.7% from stage 8, still 5.2 times the single-thread ffmpeg time and 12.4 times its default time. Peak RSS in the retained timing series reached 617,576 KiB at 2160p. Memory and speed outside this workload were not benchmarked.
+- `cargo test -j 2` passed 636 tests including 29 AV1 tests and completed rustdoc. `cargo test --example av1_decode` passed both tests. `cargo clippy` was clean. `python3 .claude/skills/verify/check.py av1` passed in 48.6 s for the component (23 generated comparisons, a repeated sequence header that needs preceding references, and six errors). Also compared four tiled libaom streams in 8-, 10- and 12-bit formats with dav1d. Two further injected faults changed the expected bytes.
+- Repeated the 20,000 mutations with overflow checks. 575 accepted, 19,425 errors, no panic or timeout, longest 280 ms, peak RSS 8,576 KiB. The release CLI still matches 242/244 official lists exactly (611/627 pictures). The two Annex A failures from stage 1 remain open. No macOS or Windows run.

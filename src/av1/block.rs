@@ -22,6 +22,7 @@ mod palette;
 use coeff::Context;
 
 struct Plane {
+    top: usize,
     w: usize,
     h: usize,
     sx: usize,
@@ -32,13 +33,15 @@ struct Plane {
 }
 
 impl Plane {
+    fn index(&self, x: usize, y: usize) -> usize { (y-self.top)*self.stride+x }
+
     fn cell(&self, x: usize, y: usize) -> Context {
-        self.cells[(y/4)*(self.stride/4)+x/4]
+        self.cells[((y-self.top)/4)*(self.stride/4)+x/4]
     }
 
     fn set(&mut self, x: usize, y: usize, tx: usize, cell: Context) {
         for j in y/4..(y+TX_HEIGHT[tx])/4 {
-            let start = j*(self.stride/4)+x/4;
+            let start = (j-self.top/4)*(self.stride/4)+x/4;
             self.cells[start..start+TX_WIDTH[tx]/4].fill(cell);
         }
     }
@@ -103,6 +106,7 @@ impl Block {
 }
 
 struct Data {
+    top: usize,
     planes: Vec<Plane>,
     stride: usize,
     blocks: Vec<Info>,
@@ -120,19 +124,39 @@ fn grow<T: Copy>(v: &mut Vec<T>, n: usize, value: T) -> R<()> {
 }
 
 impl Data {
-    fn new(h: &Header) -> Self {
+    fn new(h: &Header, top: usize) -> Self {
         let w = (h.width as usize).next_multiple_of(8);
         let height = (h.height as usize).next_multiple_of(8);
         let stride = w.next_multiple_of(128);
         let planes = (0..if h.format.mono { 1 } else { 3 }).map(|i| {
             let (sx,sy) = if i == 0 { (0,0) } else { h.format.sub };
-            Plane { w:w >> sx,h:height >> sy,sx:sx as usize,sy:sy as usize,stride:stride >> sx,
+            Plane { top:top >> sy,w:w >> sx,h:height >> sy,sx:sx as usize,sy:sy as usize,stride:stride >> sx,
                 data:Vec::new(),cells:Vec::new() }
         }).collect();
-        Self { planes,stride,blocks:Vec::new(),cdef:Vec::new(),restoration:Default::default(),colors:Vec::new() }
+        Self { top,planes,stride,blocks:Vec::new(),cdef:Vec::new(),restoration:Default::default(),colors:Vec::new() }
+    }
+
+    // Bands are whole rows of tiles. Coordinates in the syntax and
+    // motion fields are global, but each worker owns only its rows.
+    fn append(&mut self, other: Self) -> R<()> {
+        for (p,q) in self.planes.iter_mut().zip(other.planes) {
+            p.data.extend(q.data);
+            p.cells.extend(q.cells);
+        }
+        self.blocks.extend(other.blocks);
+        self.cdef.extend(other.cdef);
+        for (a,b) in self.restoration.iter_mut().zip(other.restoration) {
+            // A restoration unit belongs to the band containing its origin.
+            grow(a,b.len(),restore::Unit::None)?;
+            for (dst,src) in a.iter_mut().zip(b) {
+                if !matches!(src,restore::Unit::None) { *dst = src; }
+            }
+        }
+        Ok(())
     }
 
     fn row(&mut self, end: usize) -> R<()> {
+        let end = end-self.top;
         for p in &mut self.planes {
             let n = (end >> p.sy)*p.stride;
             grow(&mut p.data,n,0)?;
@@ -142,7 +166,7 @@ impl Data {
         grow(&mut self.cdef,end*self.stride/4096,None)
     }
 
-    fn info(&self, x: usize, y: usize) -> Info { self.blocks[y/4*(self.stride/4)+x/4] }
+    fn info(&self, x: usize, y: usize) -> Info { self.blocks[(y-self.top)/4*(self.stride/4)+x/4] }
 }
 
 struct Tile<'a> {
@@ -228,7 +252,7 @@ impl Tile<'_> {
             inter:b.inter, mv:b.mv, refs:b.refs, filters:b.filters, predicted:b.predicted,
             skip_mode:b.skip_mode, mix:b.mix, ii:b.ii, skip:b.skip, delta:self.lf.map(|x| x as i8), palette };
         for j in y/4..(y+h)/4 {
-            let start = j*(self.frame.stride/4)+x/4;
+            let start = (j-self.frame.top/4)*(self.frame.stride/4)+x/4;
             self.frame.blocks[start..start+w/4].fill(info);
         }
         Ok(())
@@ -310,36 +334,57 @@ pub(super) fn decode(index: u32, s: &Sequence, pic: Picture, grain: bool, slots:
         if let Some(g) = h.params.grain.as_ref().filter(|_| grain) { g.apply(&mut output); }
         return Ok(output);
     }
-    let mut frame = Data::new(h);
     let size = s.sb as usize;
     let cols = h.layout.x.len()-1;
     let defaults = match h.primary {
         Some(i) => slots.get(i)?.cdf.load(),
         None => Cdfs::new(h.params.q),
     };
-    let mut saved = defaults.clone();
     let field = Field::estimate(s,h,slots)?;
-    for (i,bytes) in pic.tiles.iter().enumerate() {
-        let (cx,cy) = (i%cols,i/cols);
-        let left = h.layout.x[cx] as usize*size;
-        let top = h.layout.y[cy] as usize*size;
-        let right = (h.layout.x[cx+1] as usize*size).min(frame.planes[0].w);
-        let bottom = (h.layout.y[cy+1] as usize*size).min(frame.planes[0].h);
-        let mut tile = Tile { h,s,r:Symbols::new(bytes,h.adapt)?,c:defaults.clone(),slots,field:&field,frame:&mut frame,
-            left,top,right,bottom,q:h.params.q,lf:[0;4],deltas:false,previous:Default::default(),max_luma:(0,0) };
-        for y in (top..bottom).step_by(size) {
-            tile.frame.row(y+size)?;
-            for x in (left..right).step_by(size) {
-                tile.deltas = h.params.delta_q.is_some();
-                tile.restoration(x,y).and_then(|_| tile.partition(x,y,if size == 128 { 15 } else { 12 })).map_err(|mut e| {
-                    e.message = format!("tile {i} superblock ({x},{y}) bit {}: {}",tile.r.position(),e.message);
-                    e
-                })?;
+    let band = |first: usize, end: usize| -> R<(Data,Option<Cdfs>)> {
+        let mut frame = Data::new(h,h.layout.y[first/cols] as usize*size);
+        let mut saved = None;
+        for i in first..end {
+            let bytes = pic.tiles[i];
+            let (cx,cy) = (i%cols,i/cols);
+            let left = h.layout.x[cx] as usize*size;
+            let top = h.layout.y[cy] as usize*size;
+            let right = (h.layout.x[cx+1] as usize*size).min(frame.planes[0].w);
+            let bottom = (h.layout.y[cy+1] as usize*size).min(frame.planes[0].h);
+            let mut tile = Tile { h,s,r:Symbols::new(bytes,h.adapt)?,c:defaults.clone(),slots,field:&field,frame:&mut frame,
+                left,top,right,bottom,q:h.params.q,lf:[0;4],deltas:false,previous:Default::default(),max_luma:(0,0) };
+            for y in (top..bottom).step_by(size) {
+                tile.frame.row(y+size)?;
+                for x in (left..right).step_by(size) {
+                    tile.deltas = h.params.delta_q.is_some();
+                    tile.restoration(x,y).and_then(|_| tile.partition(x,y,if size == 128 { 15 } else { 12 })).map_err(|mut e| {
+                        e.message = format!("tile {i} superblock ({x},{y}) bit {}: {}",tile.r.position(),e.message);
+                        e
+                    })?;
+                }
             }
+            tile.r.finish()?;
+            if h.save && h.layout.update == i { saved = Some(tile.c); }
         }
-        tile.r.finish()?;
-        if h.save && h.layout.update == i { saved = tile.c; }
-    }
+        Ok((frame,saved))
+    };
+    let n = pic.tiles.len();
+    let split = (n/cols/2)*cols;
+    let (mut frame,saved) = if split != 0 && h.width*h.height >= 512*512 &&
+        std::thread::available_parallelism().is_ok_and(|v| v.get() > 1) {
+        std::thread::scope(|scope| -> R<_> {
+            let Ok(worker) = std::thread::Builder::new().spawn_scoped(scope,|| band(split,n)) else {
+                return band(0,n);
+            };
+            let upper = band(0,split);
+            let lower = worker.join().map_err(|_| invalid("AV1 tile worker failed"))?;
+            let (mut frame,a) = upper?;
+            let (bottom,b) = lower?;
+            frame.append(bottom)?;
+            Ok((frame,a.or(b)))
+        })?
+    } else { band(0,n)? };
+    let saved = saved.unwrap_or(defaults);
     frame.deblock(h);
     let field = Field::store(s,h,&frame);
     let segments = if h.params.enabled && h.refresh != 0 && h.params.update_map {

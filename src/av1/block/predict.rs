@@ -15,6 +15,22 @@ fn axis(x: usize, delta: i32, sub: usize, src: u32, dst: u32) -> (i32,i32) {
     ((base.signum()*((base.abs()+128) >> 8)) as i32+32,(scale+8) >> 4)
 }
 
+// Each input is a 12-bit sample or the rounded horizontal sum.
+// The absolute tap sum is at most 256, so both sums fit i32.
+// Explicit wrapping operations let LLVM vectorize with overflow checks on.
+fn filter_row<T: Copy + Into<i32>>(dst: &mut [i32], src: &[T], step: usize, taps: &[i32;8], shift: u32) {
+    let w = dst.len();
+    dst.fill(1 << (shift-1));
+    for (k,&tap) in taps.iter().enumerate() {
+        if tap == 0 { continue; }
+        let start = k*step;
+        for (d,&s) in dst.iter_mut().zip(&src[start..start+w]) {
+            *d = d.wrapping_add(tap.wrapping_mul(s.into()));
+        }
+    }
+    for d in dst { *d >>= shift; }
+}
+
 fn subpel(hdr: &Header, pic: &Frame, area: Region, mv: Mv, filters: [u8;2], pair: bool) -> Vec<i32> {
     let Region { p,x,y,w,h,sx,sy } = area;
     let (x,dx) = axis(x,mv[1],sx,pic.width,hdr.width);
@@ -26,6 +42,38 @@ fn subpel(hdr: &Header, pic: &Frame, area: Region, mv: Mv, filters: [u8;2], pair
     let (fx,fy) = (taps(w,filters[1]),taps(h,filters[0]));
     let a = if pic.depth == 12 { 5 } else { 3 };
     let b = if pair { 7 } else { 14-a };
+    // With unit steps the filter is constant across a row. Separate
+    // the identity phase so an integer motion vector needs no halo.
+    if dx == 1024 && dy == 1024 {
+        let (u,v) = (((x >> 6)&15) as usize,((y >> 6)&15) as usize);
+        let (x,y) = (x >> 10,y >> 10);
+        let margin = if u == 0 { 0 } else { 3 };
+        if x >= margin && x as usize+w+if u == 0 { 0 } else { 4 } <= width {
+            let rows = if v == 0 { h } else { h+7 };
+            let mut tmp = vec![0;rows*w];
+            for (i,row) in tmp.chunks_exact_mut(w).enumerate() {
+                let sy = y+i as i32-if v == 0 { 0 } else { 3 };
+                let start = sy.clamp(0,height as i32-1) as usize*width+(x-margin) as usize;
+                if u == 0 {
+                    let shift = if v == 0 { 14-a-b } else { 7-a };
+                    for (d,&s) in row.iter_mut().zip(&src[start..start+w]) {
+                        *d = (s as i32) << shift;
+                    }
+                } else {
+                    filter_row(row,&src[start..start+w+7],1,&fx[u],a);
+                    if v == 0 && b > 7 {
+                        for d in row { *d = (*d+(1 << (b-8))) >> (b-7); }
+                    }
+                }
+            }
+            if v == 0 { return tmp; }
+            let mut out = vec![0;w*h];
+            for (i,row) in out.chunks_exact_mut(w).enumerate() {
+                filter_row(row,&tmp[i*w..],w,&fy[v],b);
+            }
+            return out;
+        }
+    }
     let rows = ((h-1)*dy as usize).div_ceil(1024)+8;
     let mut tmp = vec![0;w*rows];
     for j in 0..w {
@@ -141,7 +189,8 @@ impl Tile<'_> {
                     for k in 0..w {
                         let m = mask[if col { k } else { j }];
                         let v = pred[j*w+k].clamp(0,(1 << self.s.format.depth)-1);
-                        let dst = &mut plane.data[(y+j)*plane.stride+x+k];
+                        let at = plane.index(x+k,y+j);
+                        let dst = &mut plane.data[at];
                         *dst = ((m*(*dst as i32)+(64-m)*v+32) >> 6) as u16;
                     }
                 }
@@ -190,7 +239,8 @@ impl Tile<'_> {
         for j in 0..h {
             for i in 0..w {
                 let idx = j*w+i;
-                let dst = &mut plane.data[(y+j)*plane.stride+x+i];
+                let at = plane.index(x+i,y+j);
+                let dst = &mut plane.data[at];
                 let a = first[idx];
                 let v = if let Some(mode) = b.ii {
                     let step = 128/w.max(h);

@@ -58,7 +58,7 @@ impl Tile<'_> {
     fn updates(&mut self, b: &Block) -> R<()> {
         let p = &self.h.params;
         let stride = self.frame.stride/64;
-        let start = b.y/64*stride+b.x/64;
+        let start = (b.y-self.frame.top)/64*stride+b.x/64;
         if !b.skip && self.frame.cdef[start].is_none() {
             let v = self.r.literal(p.cdef_bits)? as u8;
             for j in 0..b.h().div_ceil(64) {

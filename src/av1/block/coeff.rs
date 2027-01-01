@@ -209,7 +209,8 @@ impl Tile<'_> {
         let plane = &mut self.frame.planes[p];
         for (j,row) in residual.chunks_exact(TX_WIDTH[tx]).enumerate() {
             for (i,&v) in row.iter().enumerate() {
-                let dst = &mut plane.data[(y+j)*plane.stride+x+i];
+                let at = plane.index(x+i,y+j);
+                let dst = &mut plane.data[at];
                 *dst = (*dst as i32+v).clamp(0,(1 << self.s.format.depth)-1) as u16;
             }
         }
