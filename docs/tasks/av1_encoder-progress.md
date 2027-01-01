@@ -24,6 +24,21 @@ A deterministic standalone harness with overflow checks mutated 20,000 inputs (b
 
 All 24 temporary faults in scratch copies were detected. Two escaped the initial signals, so small_neighbors now checks the context for neighbors at level three and eob_context_boundaries checks the last-position context changes. Both failed on replanting. Eight unit tests passed on the original.
 
+## Stage 5 — speed
+
+Flat transforms use their exact DC coefficient. A bounded batch of at most four pictures runs in scoped threads and returns units in display order. Nine unit tests passed including serial versus parallel equality. All 216 generated pictures still matched both decoders. Both clippy checks passed.
+
+Times in seconds including file I/O, medians of three interleaved runs per configuration on a shared four-core host. Four lossless 4:2:0 testsrc2 pictures per case at 24 fps. Each retained variant produced identical IVF bytes to the serial baseline and decoded back to the input through both OMVA and ffmpeg 9.1.
+
+|Case|Baseline|Flat DC|Flat DC + batches|Bytes|
+|---|---:|---:|---:|---:|
+|1080p 8|0.4695|0.2393|0.2002|549409|
+|1080p 10|0.5420|0.3348|0.3517|828358|
+|2160p 8|1.6060|0.8438|0.4957|1987929|
+|2160p 10|1.6079|1.5818|0.7464|3022564|
+
+Summed medians fell from 4.2254 to 2.9997 to 1.7940 seconds (29.0% and 40.2% reductions). Batching slightly regressed 1080p 10-bit. Measurements have scheduling noise. An initial run shared a temporary output path with another benchmark and was discarded. These runs use distinct paths.
+
 ## Next
 
-Measure speed and size against lossless libaom and run repository checks.
+Complete repository checks and the comparison with libaom at identical quality.

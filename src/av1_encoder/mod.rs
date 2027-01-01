@@ -46,6 +46,27 @@ impl Encoder {
         (self.w * self.h + 2 * cw * ch) * self.depth.div_ceil(8)
     }
 
+    /// Encode one to four consecutive pictures, returning one temporal unit per picture.
+    pub fn encode_batch(&self, raw: &[u8]) -> R<Vec<Vec<u8>>> {
+        let n = self.frame_bytes();
+        if raw.is_empty() || !raw.len().is_multiple_of(n) || raw.len() / n > 4 {
+            return Err(corrupt("invalid_bitstream", &format!("AV1 batch: {} bytes for 1 to 4 frames of {n} bytes", raw.len())));
+        }
+        if raw.len() == n { return self.encode(raw).map(|unit| vec![unit]); }
+        std::thread::scope(|scope| {
+            let mut jobs = Vec::new();
+            for (i,picture) in raw.chunks_exact(n).enumerate() {
+                let job = std::thread::Builder::new().spawn_scoped(scope, move || self.encode(picture))
+                    .map_err(|e| crate::io_err("backend_failure", &format!("AV1 worker {i}: {e}")))?;
+                jobs.push(job);
+            }
+            jobs.into_iter().enumerate().map(|(i,job)| {
+                job.join().map_err(|_| crate::io_err("backend_failure", &format!("AV1 worker {i} failed")))?
+                    .map_err(|mut e| { e.message = format!("AV1 batch frame {i}: {}", e.message); e })
+            }).collect()
+        })
+    }
+
     /// One raw planar picture without row padding. Samples above 8 bits are little-endian u16.
     pub fn encode(&self, raw: &[u8]) -> R<Vec<u8>> {
         if raw.len() != self.frame_bytes() {
@@ -187,5 +208,24 @@ mod signals {
         for (s,n) in [15,27,35,45].into_iter().enumerate() {
             assert_eq!(Encoder::new(3,5,12,s).unwrap().frame_bytes(), n*2);
         }
+    }
+}
+
+#[cfg(test)]
+mod parallel {
+    use super::*;
+
+    #[test]
+    fn identical_in_decode_order() {
+        let enc = Encoder::new(17,33,8,2).unwrap();
+        let raw: Vec<_> = (0..4*enc.frame_bytes()).map(|i| i as u8).collect();
+        let batch = enc.encode_batch(&raw).unwrap();
+        assert_eq!(batch.len(), 4);
+        for (unit,picture) in batch.iter().zip(raw.chunks_exact(enc.frame_bytes())) {
+            assert_eq!(unit, &enc.encode(picture).unwrap());
+        }
+        assert!(enc.encode_batch(&raw[1..]).is_err());
+        assert!(enc.encode_batch(&[]).is_err());
+        assert!(enc.encode_batch(&raw.repeat(2)).is_err());
     }
 }
