@@ -72,6 +72,10 @@ Summed reductions of 55.7% for encoding and 30.2% for decoding. This signal did 
 
 Rust was faster here but 64% and 182% larger at the two close SNRs. At 16 kHz, ffmpeg remained at 43.07 dB even at 239546 b/s CBR. No matched-quality conclusion for that case.
 
+## Repository checks
+
+cargo test passed 673 tests. Both example targets built (no local tests). Rechecked the 14 Opus tests and clippy for the library and both examples after the resampler change, all clean. python3 .claude/skills/verify/check.py opus failed on the 8 kHz external sweep described above. All nine self-encoded signals and the other two external sweeps passed. This is partial SILK support, with a known interoperability failure.
+
 ## Next
 
-Finish repository checks. The external 8 kHz sweep and CELT limitations remain open.
+No merge requested. The external NB sweep, fixed-point interoperability and CELT source limitations remain unresolved.
