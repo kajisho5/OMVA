@@ -92,17 +92,20 @@ pub fn processors() -> usize {
 /// Threads that can be started beside the calling one. Works that go on at the
 /// same time share them. Each one takes what is free, and gives it back at its
 /// end.
-pub struct Helpers(AtomicIsize);
+pub struct Helpers {
+    free: AtomicIsize,
+    count: usize,
+}
 
 impl Helpers {
     pub fn new(count: usize) -> Helpers {
-        Helpers(AtomicIsize::new(count as isize))
+        Helpers { free: AtomicIsize::new(count as isize), count }
     }
 
     /// How many threads can be started now. Threads that end give themselves back,
     /// so whoever starts one after the other has to ask for the number first.
     pub fn free(&self) -> usize {
-        self.0.load(Ordering::Relaxed).max(0) as usize
+        self.free.load(Ordering::Relaxed).max(0) as usize
     }
 
     /// Starts a thread, if one is free and the system lets it start.
@@ -111,7 +114,7 @@ impl Helpers {
         scope: &'s Scope<'s, '_>,
         work: impl FnOnce() -> T + Send + 's,
     ) -> Option<ScopedJoinHandle<'s, T>> {
-        let was_free = self.0.fetch_sub(1, Ordering::Relaxed) > 0;
+        let was_free = self.free.fetch_sub(1, Ordering::Relaxed) > 0;
         let back = Back(self);
         if !was_free {
             return None;
@@ -128,9 +131,9 @@ impl Helpers {
 
     /// Lets others use the calling thread while it only waits.
     pub fn while_waiting<T>(&self, wait: impl FnOnce() -> T) -> T {
-        self.0.fetch_add(1, Ordering::Relaxed);
+        self.free.fetch_add(1, Ordering::Relaxed);
         let result = wait();
-        self.0.fetch_sub(1, Ordering::Relaxed);
+        self.free.fetch_sub(1, Ordering::Relaxed);
         result
     }
 }
@@ -140,7 +143,7 @@ struct Back<'a>(&'a Helpers);
 
 impl Drop for Back<'_> {
     fn drop(&mut self) {
-        self.0.0.fetch_add(1, Ordering::Relaxed);
+        self.0.free.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -188,8 +191,9 @@ pub fn in_order<I: Send, T: Send, F>(
             shared.lock().waiting.push_back((pushed, input));
             shared.changed.notify_all();
             pushed += 1;
-            // One piece alone needs no helper.
-            if pushed > 1 && helpers.start(scope, move || shared.help(job)).is_some() {
+            // One piece alone needs no helper. Threads that wait for the results of others are
+            // free for other work, but not for more pieces, which would wait as well.
+            if pushed > 1 && threads.get() <= helpers.count && helpers.start(scope, move || shared.help(job)).is_some() {
                 threads.set(threads.get() + 1);
             }
             Ok(())
@@ -246,6 +250,33 @@ mod tests {
     }
 
     #[test]
+    fn pieces_that_wait_for_others_do_not_bring_more_threads() {
+        use std::sync::atomic::AtomicBool;
+        let (helpers, taken, most) = (Helpers::new(3), AtomicUsize::new(0), AtomicUsize::new(0));
+        let is_done: Vec<AtomicBool> = (0..200).map(|_| AtomicBool::new(false)).collect();
+        // Each one needs the result of the one in front of it.
+        let job = |n: usize| {
+            if n > 0 {
+                helpers.while_waiting(|| while !is_done[n - 1].load(Ordering::SeqCst) { std::thread::yield_now() });
+            }
+            std::thread::sleep(std::time::Duration::from_micros(50));
+            is_done[n].store(true, Ordering::SeqCst);
+        };
+        let sink = |()| {
+            taken.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        };
+        let end = in_order(&helpers, job, sink, |push, _| {
+            (0..200).try_for_each(|n| {
+                most.fetch_max(n - taken.load(Ordering::SeqCst), Ordering::SeqCst);
+                push(n, 0)
+            })
+        });
+        assert!(end.is_ok() && taken.load(Ordering::SeqCst) == 200);
+        assert!(most.load(Ordering::SeqCst) <= 6, "{most:?}");
+    }
+
+    #[test]
     fn only_a_few_pieces_are_ahead() {
         // Small pieces, some that fill the space together, and larger ones.
         // Nothing is ahead if no other thread can help.
@@ -293,7 +324,7 @@ mod tests {
                 let helpers = Helpers::new(workers - 1);
                 let run = || in_order(&helpers, job, |_| Ok(()), |push, _| (0..40).try_for_each(|n| push(n, 1)));
                 assert!(std::panic::catch_unwind(run).is_err());
-                assert_eq!(helpers.0.into_inner(), workers as isize - 1);
+                assert_eq!(helpers.free.into_inner(), workers as isize - 1);
             }
         }
     }
@@ -331,7 +362,7 @@ mod tests {
             });
         });
         assert!((2..=4).contains(&most.into_inner()));
-        assert_eq!(helpers.0.into_inner(), 3);
+        assert_eq!(helpers.free.into_inner(), 3);
         assert!(!in_order(&Helpers::new(0), |n: usize| n, |_| Ok(()), |_, is_shared| Ok(is_shared())).ok().unwrap());
     }
 }

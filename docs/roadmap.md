@@ -14,7 +14,7 @@ The final form (design.md §9):
 
 ## 2. Where OMVA Stands
 
-ffmpeg 9.1 lists 1,930 functions: 378 demuxers, 193 muxers, 561 decoders, 231 encoders and 567 filters. **OMVA does the work of 44 of them, about 2 percent.** The list is `COUNTERPARTS` in `tests/versus/run_tests.py`.
+ffmpeg 9.1 lists 1,930 functions: 378 demuxers, 193 muxers, 561 decoders, 231 encoders and 567 filters. **OMVA does the work of 47 of them, about 2 percent.** The list is `COUNTERPARTS` in `tests/versus/run_tests.py`.
 
 The number counts a format that everybody uses like one that hardly anybody does. So it says how far it is to the goal, and not how much of the daily work is possible. What OMVA does better and worse than ffmpeg is measured in [comparison-with-ffmpeg.md](comparison-with-ffmpeg.md).
 
@@ -38,7 +38,7 @@ From top to bottom, what is used most comes first. "Functions" is the number of 
 |---|---|---|---|
 | 1. The foundation | 43 | 43 | Done |
 | 2. Transport streams (TS) | 3 | 1 | **In progress** |
-| 3. Read the formats in use today | 160 | 0 | Next |
+| 3. Read the formats in use today | 160 | 3 | **In progress** |
 | 4. Common ways to change pictures and sound | 123 | 0 | |
 | 5. Images and subtitles | 154 | 0 | |
 | 6. Turn a wish into a plan | none in ffmpeg | | The division of subtitles among agents is done |
@@ -55,7 +55,7 @@ From top to bottom, what is used most comes first. "Functions" is the number of 
 - Reads MP4, MOV, MKV, WebM, MP3 and WAV. Decodes H.264 (progressive, 4:2:0, 8 bits), AAC-LC, MP3 and PCM
 - `probe`, `remux`, `cut`, `extract`, `join`, `decode`, `loudness`, `silence`, `black`, `frame`, `analyze`, and `convert` for size, part, direction, rate, volume and subtitles
 - `share` divides the work on subtitles among several agents
-- Still open in these parts: `frame` returns pictures of phones sideways (step 4); `analyze` does not read all kinds of chapters; statements about the origin of a file (C2PA) stay in it although the file was changed; `frame`, `black` and `convert` cannot start at a key frame that is not an IDR picture (step 3)
+- Still open in these parts: `frame` returns pictures of phones sideways (step 4); `analyze` does not read all kinds of chapters; statements about the origin of a file (C2PA) stay in it although the file was changed; `frame`, `black` and `convert` cannot start at a key frame of H.264 that is not an IDR picture (step 3)
 
 ### Step 2: Transport Streams — In Progress
 
@@ -65,10 +65,11 @@ From top to bottom, what is used most comes first. "Functions" is the number of 
 - [ ] Write TS
 - What is missing in a recording is reported and never skipped silently
 
-### Step 3: Read the Formats in Use Today
+### Step 3: Read the Formats in Use Today — In Progress
 
 - **Possible then**: movies from iPhones, cameras, editing programs and the web open as they are
-- [ ] HEVC; then H.264 with 10 bits, 4:2:2 and interlaced pictures, and starts at any key frame
+- [x] HEVC ([specification](video-decode-backend-spec.md), §7.8)
+- [ ] H.264 with 10 bits, 4:2:2 and interlaced pictures, and starts at any key frame
 - [ ] ProRes, DNxHD, MPEG-2, MJPEG, DV
 - [ ] VP9, AV1, VP8
 - [x] FLAC ([specification](flac-spec.md))

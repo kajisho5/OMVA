@@ -1,7 +1,7 @@
 use omva::decimal::{fixed6, parse_dec, Dec};
 use omva::input::Input;
 use omva::output::{differs_from, is_free, Temporary};
-use omva::{csv_escape, h264, json_escape, picture, xml_escape, PErr, R};
+use omva::{csv_escape, h264, json_escape, picture, video, xml_escape, PErr, R};
 
 #[path = "component.rs"]
 mod component;
@@ -109,9 +109,9 @@ fn run(args: &Args) -> R<String> {
     let line = picture::timeline(&movie, index)?;
     let shown = line.picture_at(&args.time).ok_or_else(picture::nothing_shown)?;
     let config = picture::configuration(&movie, track, shown.sample)?;
-    let samples = picture::samples_for(&movie, track, shown.sample, config.nal_length_size)?;
-    let units = samples.iter().map(|sample| picture::access_unit(&movie, sample));
-    let (backend_id, frame) = h264::decode_last("h264", &config, units, track.timescale, None)?;
+    let samples = picture::samples_for(&movie, track, shown.sample, picture::Units::of(&config)?)?;
+    let units = samples.iter().map(|(_, sample)| picture::access_unit(&movie, sample));
+    let (backend_id, frame) = video::decode_last(&config, units, track.timescale)?;
     let wanted = track.samples.range(shown.sample..shown.sample + 1).next().map_or(0, |sample| sample.composition());
     if frame.source_index as usize != samples.len() - 1 || frame.pts != wanted {
         return Err(mismatch("the backend returned another picture than the requested one"));
@@ -134,7 +134,7 @@ fn run(args: &Args) -> R<String> {
     let rate = line.clock().rate;
     let report = Report {
         track_index: index,
-        codec_name: "h264".to_string(),
+        codec_name: config.codec_name().to_string(),
         backend_id,
         requested_time: args.time.fixed6(),
         actual_time: fixed6(shown.start, rate),

@@ -73,7 +73,7 @@ impl Tree<'_> {
     }
 }
 
-fn strength(a: Block, b: Block, direction: usize) -> i32 {
+fn strength(a: &Block, b: &Block, direction: usize) -> i32 {
     if !b.transform[direction] && !b.prediction[direction] { return 0; }
     if a.motion == [None; 2] || b.motion == [None; 2] { return 2; }
     if b.transform[direction] && (a.nonzero || b.nonzero) { return 1; }
@@ -181,12 +181,11 @@ impl PictureData {
                 for i in (8..cols).step_by(8) {
                     let (x,y) = if vertical { (i*sx,j*sy) } else { (j*sx,i*sy) };
                     let (u,v) = if vertical { (x-1,y) } else { (x,y-1) };
-                    let q = self.ctus[ctu(x,y)];
-                    if q.filter.off || !q.across(&self.ctus[ctu(u,v)],p) { continue; }
-                    let a = self.block(u,v);
-                    let b = self.block(x,y);
+                    let [a,b] = [(u,v),(x,y)].map(|(x,y)| &self.blocks[y/4 * (self.width/4) + x/4]);
                     let bs = strength(a,b,direction);
                     if bs == 0 || (plane != 0 && bs != 2) { continue; }
+                    let q = &self.ctus[ctu(x,y)];
+                    if q.filter.off || !q.across(&self.ctus[ctu(u,v)],p) { continue; }
                     let mut qp = (a.qp + b.qp + 1) >> 1;
                     if plane != 0 { qp = chroma_qp(qp + p.offsets[plane-1],s.format); }
                     let tc = TC[(qp + 2*(bs-1) + q.filter.tc).clamp(0,53) as usize] << (depth-8);
@@ -207,47 +206,167 @@ impl PictureData {
             self.deblock(s,p,0);
             self.deblock(s,p,1);
         }
-        let ctb = s.ctb as usize;
         for plane in 0..self.planes.len() {
             if self.ctus.iter().all(|c| c.sao[plane].kind == 0) { continue; }
-            let (sx,sy) = s.subsampling(plane);
-            let (width,height) = (self.width/sx,self.height/sy);
-            let depth = s.depths[(plane != 0) as usize];
             let input = self.planes[plane].clone();
-            let at = |x: usize,y: usize| &self.ctus[y*sy/ctb * s.grid().0 as usize + x*sx/ctb];
-            for y in 0..height {
-                for x in 0..width {
-                    let ctu = at(x,y);
-                    let sao = ctu.sao[plane];
-                    if sao.kind == 0 || self.block(x*sx,y*sy).unfiltered { continue; }
-                    let i = y*width + x;
-                    let v = input[i] as i32;
-                    let k = if sao.kind == 1 {
-                        ((v >> (depth-5)) - sao.class as i32) & 31
-                    } else {
-                        let (dx,dy) = [(1,0),(0,1),(1,1),(1,-1)][sao.class as usize];
-                        let neighbour = |dx,dy| {
-                            let (u,v) = ((x as i32+dx) as usize,(y as i32+dy) as usize);
-                            if u >= width || v >= height || !ctu.across(at(u,v),p) { return None; }
-                            Some(input[v*width+u] as i32)
-                        };
-                        let (Some(a), Some(b)) = (neighbour(dx,dy),neighbour(-dx,-dy)) else { continue; };
-                        match (v-a).signum() + (v-b).signum() {
-                            -2 => 0, -1 => 1, 1 => 2, 2 => 3, _ => continue,
-                        }
-                    };
-                    if k < 4 {
-                        self.planes[plane][i] = (v + sao.offset[k as usize]).clamp(0,(1 << depth)-1) as u16;
-                    }
+            for index in 0..self.ctus.len() {
+                if self.ctus[index].sao[plane].kind != 0 { self.offset(s,p,plane,index,&input); }
+            }
+        }
+    }
+
+    /// Adds the sample adaptive offsets of one CTU to a plane. `input` is the plane
+    /// before any of them (§8.7.3).
+    fn offset(&mut self, s: &Sps, p: &Pps, plane: usize, index: usize, input: &[u16]) {
+        let (sx,sy) = s.subsampling(plane);
+        let (width,height) = (self.width/sx,self.height/sy);
+        let (columns,rows) = (s.grid().0 as usize,s.grid().1 as usize);
+        let (column,row) = (index%columns,index/columns);
+        let (w,h) = (s.ctb as usize/sx,s.ctb as usize/sy);
+        let (left,top) = (column*w,row*h);
+        let (right,bottom) = ((left+w).min(width),(top+h).min(height));
+        let depth = s.depths[(plane != 0) as usize];
+        let max = (1 << depth)-1;
+        let ctu = self.ctus[index];
+        let sao = ctu.sao[plane];
+        let output = &mut self.planes[plane];
+        if sao.kind == 1 {
+            let mut bands = [0; 32];
+            for (k, offset) in sao.offset.into_iter().enumerate() { bands[(sao.class as usize + k) & 31] = offset; }
+            for y in top..bottom {
+                for (out, &v) in output[y*width+left..y*width+right].iter_mut().zip(&input[y*width+left..]) {
+                    *out = (v as i32 + bands[(v >> (depth-5)) as usize & 31]).clamp(0,max) as u16;
+                }
+            }
+        } else {
+            let (dx,dy) = [(1,0),(0,1),(1,1),(1,-1)][sao.class as usize];
+            // Whether the samples of the CTU so many columns and rows away can be used.
+            let usable = |x: i32,y: i32| {
+                let (u,v) = (column as i32+x,row as i32+y);
+                (x,y) == (0,0) || (0..columns as i32).contains(&u) && (0..rows as i32).contains(&v)
+                    && self.ctus.get(v as usize*columns + u as usize).is_some_and(|other| ctu.across(other,p))
+            };
+            let side = |at: i32,from: usize,to: usize| (at >= to as i32) as i32 - (at < from as i32) as i32;
+            for y in top..bottom {
+                let (above,below) = (side(y as i32-dy,top,bottom),side(y as i32+dy,top,bottom));
+                // The samples at both ends have neighbours in other CTUs than those between them.
+                for (from,to) in [(left,left+1),(left+1,right-1),(right-1,right)] {
+                    let before = side(from as i32-dx,left,right);
+                    let behind = side(to as i32-1+dx,left,right);
+                    if from >= to || !usable(before,above) || !usable(behind,below) { continue; }
+                    let start = y*width+from;
+                    let row = |x: i32,y: i32| &input[(start as i32 + y*width as i32 + x) as usize..][..to-from];
+                    edge_offsets(&mut output[start..][..to-from],row(0,0),row(-dx,-dy),row(dx,dy),sao.offset,max);
+                }
+            }
+        }
+        if !p.bypass && !s.pcm.as_ref().is_some_and(|pcm| pcm.unfiltered) { return; }
+        // Blocks that keep their samples.
+        for y in (top..bottom).step_by(4/sy) {
+            for x in (left..right).step_by(4/sx) {
+                if !self.blocks[y*sy/4 * (self.width/4) + x*sx/4].unfiltered { continue; }
+                for at in (y..y+4/sy).map(|y| y*width+x) {
+                    self.planes[plane][at..at+4/sx].copy_from_slice(&input[at..at+4/sx]);
                 }
             }
         }
     }
 }
 
+/// Each sample gets the offset for its relation to the two neighbours `a` and `b` (Table 8-13).
+fn edge_offsets(output: &mut [u16], input: &[u16], a: &[u16], b: &[u16], offsets: [i32; 4], max: i32) {
+    let sign = |v: u16,other: u16| (v > other) as i32 - (v < other) as i32;
+    for (((out, &v), &a), &b) in output.iter_mut().zip(input).zip(a).zip(b) {
+        let relation = sign(v,a) + sign(v,b);
+        let mut offset = 0;
+        for (k, value) in [-2,-1,1,2].into_iter().zip(offsets) { offset |= if relation == k { value } else { 0 }; }
+        *out = (v as i32 + offset).clamp(0,max) as u16;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every sample by itself, as §8.7.3 has it.
+    fn offset_by_the_text(data: &PictureData, s: &Sps, p: &Pps, plane: usize, (x, y): (usize, usize)) -> u16 {
+        let (sx, sy) = s.subsampling(plane);
+        let (width, height) = (data.width / sx, data.height / sy);
+        let at = |x: usize, y: usize| data.planes[plane][y * width + x] as i32;
+        let index = |x: usize, y: usize| y * sy / s.ctb as usize * s.grid().0 as usize + x * sx / s.ctb as usize;
+        let (here, sample) = (index(x, y), at(x, y));
+        let (ctu, depth) = (&data.ctus[here], s.depths[(plane != 0) as usize]);
+        let sao = ctu.sao[plane];
+        let offset = match sao.kind {
+            0 => 0,
+            _ if data.blocks[y * sy / 4 * (data.width / 4) + x * sx / 4].unfiltered => 0,
+            1 => (0..4).find(|k| (k + sao.class as i32) % 32 == sample >> (depth - 5)).map_or(0, |k| sao.offset[k as usize]),
+            _ => {
+                let (dx, dy) = [(1, 0), (0, 1), (1, 1), (-1, 1)][sao.class as usize];
+                let sign = |side: i32| {
+                    let (u, v) = (x.checked_add_signed((side * dx) as isize)?, y.checked_add_signed((side * dy) as isize)?);
+                    let there = (u < width && v < height).then(|| index(u, v))?;
+                    let other = &data.ctus[there];
+                    // The later of the two slices decides.
+                    let is_open = other.slice == ctu.slice || if here > there { ctu.across } else { other.across };
+                    (is_open && (other.tile == ctu.tile || p.across_tiles)).then(|| (sample - at(u, v)).signum())
+                };
+                match sign(-1).zip(sign(1)).map(|(a, b)| a + b) {
+                    Some(-2) => sao.offset[0],
+                    Some(-1) => sao.offset[1],
+                    Some(1) => sao.offset[2],
+                    Some(2) => sao.offset[3],
+                    _ => 0,
+                }
+            }
+        };
+        (sample + offset).clamp(0, (1 << depth) - 1) as u16
+    }
+
+    #[test]
+    fn offsets_are_those_of_the_text() {
+        let mut random = crate::test_files::Random(5);
+        for round in 0..300 {
+            let (format, depth) = (1 + random.below(3) as u32, 8 + 2 * random.below(3) as u32);
+            let decoder = crate::hevc::tests::decoder(|s| {
+                (s.ctb, s.format, s.depths) = (16, format, [depth; 2]);
+                (s.width, s.height) = (8 * (1 + random.below(7) as u32), 8 * (1 + random.below(7) as u32));
+            });
+            let s = &decoder.sps[&0];
+            let mut p = Pps::default();
+            (p.bypass, p.across_tiles) = (true, round % 2 == 0);
+            let mut data = PictureData::new(s);
+            let (columns, rows) = s.grid();
+            for row in 0..rows { data.row(s, (row * s.ctb) as usize).unwrap(); }
+            // Few values, so that neighbours are equal often enough.
+            let top = random.below(1 << depth);
+            for v in data.planes.iter_mut().flatten() { *v = (top + random.below(4) * 9).min((1 << depth) - 1) as u16; }
+            for block in &mut data.blocks { block.unfiltered = random.below(4) == 0; }
+            let (mut slice, mut tile) = (0, 0);
+            data.ctus = (0..columns * rows).map(|_| {
+                slice += (random.below(3) == 0) as usize;
+                tile += (random.below(5) == 0) as usize;
+                let sao = [(); 3].map(|_| Sao {
+                    kind: random.below(3) as u8,
+                    class: random.below(4) as u8,
+                    offset: [(); 4].map(|_| random.below(63) as i32 - 31),
+                });
+                Ctu { slice, tile, across: false, filter: Filter { off: true, ..Filter::default() }, sao }
+            }).collect();
+            for i in 0..data.ctus.len() {
+                // One value for a whole slice.
+                data.ctus[i].across = (data.ctus[i].slice * 7 + round) % 3 != 0;
+                for sao in data.ctus[i].sao.iter_mut().filter(|sao| sao.kind == 1) { sao.class = random.below(32) as u8; }
+            }
+            let expected: Vec<Vec<u16>> = (0..3).map(|plane| {
+                let (sx, sy) = s.subsampling(plane);
+                let (width, height) = (data.width / sx, data.height / sy);
+                (0..width * height).map(|i| offset_by_the_text(&data, s, &p, plane, (i % width, i / width))).collect()
+            }).collect();
+            data.filter(s, &p);
+            assert!(data.planes == expected, "round {round}");
+        }
+    }
 
     #[test]
     fn thresholds() {

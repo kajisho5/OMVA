@@ -82,8 +82,8 @@ fn to_json(path: &str, r: &Report) -> String {
     let mut s = String::new();
     s.push_str("{\n");
     s.push_str(&format!(
-        "  \"input\": {{ \"path\": \"{}\", \"track_index\": {}, \"codec_name\": \"h264\", \"backend_id\": \"{}\", \"width\": {}, \"height\": {}, \"range\": \"{}\", \"timescale\": {}, \"frames\": {}, \"duration\": {}{} }},\n",
-        json_escape(path), r.track_index, json_escape(&r.backend_id), r.width, r.height,
+        "  \"input\": {{ \"path\": \"{}\", \"track_index\": {}, \"codec_name\": \"{}\", \"backend_id\": \"{}\", \"width\": {}, \"height\": {}, \"range\": \"{}\", \"timescale\": {}, \"frames\": {}, \"duration\": {}{} }},\n",
+        json_escape(path), r.track_index, r.codec_name, json_escape(&r.backend_id), r.width, r.height,
         r.range(), r.timescale, r.frames, r.secs(r.shown_ticks),
         left_out(r).map_or_else(String::new, |list| format!(", \"left_out\": {}", list.json()))
     ));
@@ -128,8 +128,8 @@ fn to_xml(path: &str, r: &Report) -> String {
     s.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
     s.push_str("<black verified=\"true\">\n");
     s.push_str(&format!(
-        "  <input path=\"{}\" track_index=\"{}\" codec_name=\"h264\" backend_id=\"{}\" width=\"{}\" height=\"{}\" range=\"{}\" timescale=\"{}\" frames=\"{}\" duration=\"{}\"{}/>\n",
-        xml_escape(path), r.track_index, xml_escape(&r.backend_id), r.width, r.height,
+        "  <input path=\"{}\" track_index=\"{}\" codec_name=\"{}\" backend_id=\"{}\" width=\"{}\" height=\"{}\" range=\"{}\" timescale=\"{}\" frames=\"{}\" duration=\"{}\"{}/>\n",
+        xml_escape(path), r.track_index, r.codec_name, xml_escape(&r.backend_id), r.width, r.height,
         r.range(), r.timescale, r.frames, r.secs(r.shown_ticks),
         left_out(r).map_or_else(String::new, |list| format!(" left_out=\"{}\"", xml_escape(&list.plain())))
     ));
@@ -169,8 +169,8 @@ fn to_xml(path: &str, r: &Report) -> String {
 fn to_csv(path: &str, r: &Report) -> String {
     let mut lines: Vec<String> = Vec::new();
     lines.push(format!(
-        "input,{},{},h264,{},{},{},{},{},{},{},{}",
-        csv_escape(path), r.track_index, csv_escape(&r.backend_id), r.width, r.height,
+        "input,{},{},{},{},{},{},{},{},{},{},{}",
+        csv_escape(path), r.track_index, r.codec_name, csv_escape(&r.backend_id), r.width, r.height,
         r.range(), r.timescale, r.frames, r.secs(r.shown_ticks),
         left_out(r).map_or_else(String::new, |list| csv_escape(&list.plain()))
     ));
@@ -243,6 +243,7 @@ mod tests {
         Report {
             params: args_of(&["--min-duration", "0.1"]).params,
             track_index: 0,
+            codec_name: "h264",
             backend_id: "omva-cpu-h264".to_string(),
             width: 16,
             height: 16,

@@ -35,6 +35,11 @@ impl Buffer {
         self.entries.iter().find(|e| e.index == index && e.reference).map(|e| e.poc)
     }
 
+    /// The pictures that later ones can refer to.
+    pub fn references(&self) -> impl Iterator<Item = u32> + '_ {
+        self.entries.iter().filter(|e| e.reference).map(|e| e.index)
+    }
+
     pub fn pending(&self, index: u32) -> bool {
         self.entries.iter().any(|e| e.index == index && e.latency.is_some())
     }

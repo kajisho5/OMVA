@@ -65,6 +65,7 @@ INPUTS = {
     "s16.wav": ["-f", "lavfi", "-i", SOUND, "-c:a", "pcm_s16le"],
     "s24.wav": ["-f", "lavfi", "-i", SOUND, "-ar", "48000", "-c:a", "pcm_s24le"],
     "f32.wav": ["-f", "lavfi", "-i", SOUND, "-ar", "96000", "-c:a", "pcm_f32le"],
+    "deep.flac": ["-f", "lavfi", "-i", SOUND, "-c:a", "flac", "-sample_fmt", "s32", "-bits_per_raw_sample", "24"],
 }
 # Made from others, after all of them.
 REPACKED = {
@@ -92,24 +93,24 @@ def commands():
         yield ["loudness", name]
         yield ["loudness", name, "--output", "out.wav", "--target", "-20", "--true-peak", "-1"]
         yield ["silence", name]
-    for name in [*MOVIES, "large.mp4", "moving.mkv", "moving.ts", "short.mp4", "s16.wav"]:
+    for name in [*MOVIES, "large.mp4", "hevc.mp4", "moving.mkv", "moving.ts", "short.mp4", "s16.wav"]:
         yield ["black", name]
         yield ["frame", name, "--output", "out.png"]
         yield ["frame", name, "--time", "0.7", "--output", "out.png"]
-    for name in [*MOVIES, "moving.mkv", "moving.ts", "mono.m4a", "constant.mp3", "variable.mp3", "low.mp3", "short.mp4", "text.mp4"]:
+    for name in [*MOVIES, "moving.mkv", "moving.ts", "mono.m4a", "constant.mp3", "variable.mp3", "low.mp3", "deep.flac", "short.mp4", "text.mp4"]:
         yield ["decode", name, "--output", "out.wav"]
     for name in ["moving.mp4", "moving.mov", "moving.mkv", "moving.ts", "open.webm", "hevc.mp4", "early.mp4", "subtitles.mp4", "marked.mp4", "timecode.mov"]:
         yield ["cut", name, "--start", "3.21", "--duration", "1.5", "--output", "out.mp4"]
         yield ["cut", name, "--start", "3.21", "--duration", "1.5", "--lead-in", "show", "--output", "out.mp4"]
     for name in [*MOVIES, "hevc.mp4", "early.mp4", "subtitles.mp4", "marked.mp4", "timecode.mov", "camera.mov", "large.mp4",
-                 "moving.mkv", "moving.ts", "open.webm", "mono.m4a", "short.mp4"]:
+                 "moving.mkv", "moving.ts", "open.webm", "mono.m4a", "deep.flac", "short.mp4"]:
         yield ["remux", name, "--output", "out.mp4"]
         yield ["cut", name, "--start", "0.4", "--duration", "1.3", "--output", "out.mp4"]
         yield ["extract", name, "--output", "out.m4a"]
         yield ["join", name, name, "--output", "出力.mp4"]
         yield ["remux", name, "--output", "out.mkv"]
         yield ["join", name, name, "--no-faststart", "--output", "出力.mkv"]
-    for name in [*MOVIES, "moving.mov", "moving.mkv", "moving.ts", "hevc.mp4", "early.mp4", "subtitles.mp4", "mono.m4a", "large.mp4", "short.mp4", "text.mp4"]:
+    for name in [*MOVIES, "moving.mov", "moving.mkv", "moving.ts", "hevc.mp4", "early.mp4", "subtitles.mp4", "mono.m4a", "deep.flac", "large.mp4", "short.mp4", "text.mp4"]:
         yield ["convert", name, "--loudness", "-20", "--output", "out.mp4"]
         yield ["convert", name, "--gain", "-3", "--true-peak", "-6", "--sound-bit-rate", "80000", "--output", "out.mp4"]
         yield ["convert", name, "--loudness", "-9", "--true-peak", "-2", "--limiter", "30", "--output", "out.mp4"]

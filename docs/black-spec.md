@@ -3,15 +3,15 @@
 | Item | Content |
 |---|---|
 | Document name | OMVA black Contract Specification |
-| Version | 0.5-draft (2026-12-25) |
+| Version | 0.6-draft (2027-01-01) |
 | Status | **Draft, unpublished**. The third component of Stage 3 (Measure and Adjust) of the Overall Design, and the first component that consumes multi-frame decoding. It stands on the backend contract specification (video-decode-backend-spec) 0.9 |
-| Reference implementation | `src/measure/black.rs` (the measurement, a module of the `omva` library) and `src/black.rs` (the command line and the output formats), with `src/movie.rs` (what the movie shows) and `src/picture.rs` (what black shares with frame). Rust, no external crates |
-| Primary standard references | ISO/IEC 14496-12 (ISO BMFF), ISO/IEC 14496-15 (avcC and the NAL length format), ITU-T H.264 / ISO/IEC 14496-10 (decoding is delegated to the backend contract specification) |
+| Reference implementation | `src/measure/black.rs` (the measurement, a module of the `omva` library) and `src/black.rs` (the command line and the output formats), with `src/movie.rs` (what the movie shows), `src/picture.rs` (what black shares with frame) and `src/video.rs` (both decoders). Rust, no external crates |
+| Primary standard references | ISO/IEC 14496-12 (ISO BMFF), ISO/IEC 14496-15 (avcC, hvcC and the NAL length format), ITU-T H.264 and H.265 (decoding is delegated to the backend contract specification) |
 | Referenced documents | Overall Design v0.3, movie model specification v0.6 (reading the file, and when the movie shows a picture), frame contract specification 0.3 (track selection and configuration record), backend contract specification 0.9, OMVA Error Taxonomy Registry 0.8, silence specification v0.1 (the model for the verification design and the report) |
 
 ## 1. Positioning of this Specification
 
-- black **detects the intervals in which the video is (almost) black** in an H.264 video track of an MP4/MOV file, and reports them. Its responsibility is limited to "detecting black intervals and reporting their measured boundaries". Cutting the intervals out is the responsibility of cut; black does not do it
+- black **detects the intervals in which the video is (almost) black** in a video track of an MP4/MOV file in H.264 or HEVC, and reports them. Its responsibility is limited to "detecting black intervals and reporting their measured boundaries". Cutting the intervals out is the responsibility of cut; black does not do it
 - black **creates no output file**. The deliverable is the report only, and the input file is never rewritten
 - black reports on **every picture that the movie shows** of the track, at the time at which it is shown. Pictures that an edit list hides, as in a file that was cut without re-encoding, are not on the screen and do not count. A picture is examined unless those already examined show that no segment can contain it (§4.4)
 - It follows the flow common to all components: **entry probe (actual measurement) → execution with measured values → exit verification**. Because there is no output file, the target of the exit verification is the detection result itself (§7)
@@ -93,21 +93,21 @@ Processing must be performed in the following order, and the first failure deter
 ### 3.3 Sample Entry and Configuration Record
 
 - **All samples of the track must use the same sample entry.** If they do not, it is `unsupported_format / unsupported_format` (§11 open issue 3)
-- The check of the type of the entry (`avc1`) and the extraction of the configuration record (`avcC`) follow the frame specification §3.3 unchanged, including the errors
+- The check of the type of the entry (`avc1`, `hvc1` or `hev1`) and the extraction of the configuration record (`avcC`, `hvcC`) follow the frame specification §3.3 unchanged, including the errors
 
 ## 4. Decode Delegation
 
 ### 4.1 Splitting into Requests
 
 - A request must start at an IDR access unit (backend contract §7.7), and requests do not depend on one another. black therefore splits the samples, in decoding order (sample index order), into consecutive requests, so that several of them can be processed side by side (§4.3)
-- **Request start**: the first sample of the track is a request start. A later sample is a request start if and only if it contains a NAL unit whose nal_unit_type is 5. This is judged by walking the sample from its first byte as length-prefixed NAL units (the NAL length size of the configuration record): the walk stops at the end of the sample, at a length of 0, or at a length that extends beyond the sample; only NAL units seen before the walk stops are considered
+- **Request start**: the first sample of the track is a request start. A later sample is a request start if and only if it contains a NAL unit whose nal_unit_type is 5, or with HEVC 16 to 20 (an IDR or BLA picture). A CRA picture (21) is no request start, because pictures behind it may refer to those in front of it. This is judged by walking the sample from its first byte as length-prefixed NAL units (the NAL length size of the configuration record): the walk stops at the end of the sample, at a length of 0, or at a length that extends beyond the sample; only NAL units seen before the walk stops are considered
 - A request is a request start together with the following samples up to the last one in front of the next request start that the movie shows. If the movie shows none of the samples between two request starts, there is no request for them
 - black does not judge whether a sample is a valid IDR access unit; that is the backend's job. If a request starts with the first sample of the track and this is not an IDR access unit, the backend's `unsupported_format / non_idr_start_not_supported` is returned
 - The decoder lends each picture of a request for the time of the examination (backend contract §6.3). In memory are, for each worker thread, the reference pictures of at most three requests: the one in progress, the next one, and the first one of the next group (§4.4), and up to two pictures more than there are threads that work on the same request (§4.3). This depends neither on the number of pictures nor on the distance between two IDR access units. In addition, there is a list of some 16 to 32 bytes for each picture that the movie shows, unless there are too many of them (§4.4). The input file is read sample by sample, when the decoder needs the next one
 
 ### 4.2 Request and Response
 
-- Each request is passed in the sequential form (backend contract §6.3) as { codec: `h264`, config: the configuration record, access_units: the sequence of { data: the sample bytes, pts: the composition time, dts: the decode time } for each sample of the request that is to be decoded (§4.4), timescale: that of the track }. No deadline is set
+- Each request is passed in the sequential form (backend contract §6.3) as { codec: `h264` or `hevc`, config: the configuration record, access_units: the sequence of { data: the sample bytes, pts: the composition time, dts: the decode time } for each sample of the request that is to be decoded (§4.4), timescale: that of the track }. No deadline is set
 - An error returned by the backend must be returned unaltered (category, code)
 - **Order of errors**: of the pictures that are decoded, the first one in sample order that gives an error (one of the backend's, or one of the two provisions below) determines the error. This holds also when requests are processed side by side (§4.3), and when the first picture of a request is decoded ahead of the request in front of it (§4.4): a later error is never returned in place of an earlier one. What is wrong with a picture that is not decoded is not noticed. With `--min-duration 0`, every picture that the movie shows is examined
 - For each access unit, the backend must lend the Y plane of its frame, with width >= 1, height >= 1, stride >= width and at least stride × (height − 1) + width bytes. A response that does not satisfy this is `verification_failed / mismatch`
@@ -132,7 +132,7 @@ To examine a picture is to decode it and to count its black pixels. The report c
 - **Within a group**, in this order:
   1. The first picture of the group is decoded, and examined if it is shown. If no sample of the group is open now, the group is finished
   2. If the first picture of the next group is open, it is examined. If it gives an error, it is as if it had not been examined; the next group reports the error
-  3. For each request of the group, in order: if one of its samples is open, the first picture of the next request of the group is examined if it is open, and then the samples of the request are gone through in decoding order, up to the last one that is open. An open sample is decoded and examined. One that is not open is decoded if it is the first one of the request or if other pictures may refer to it (nal_ref_idc is not 0; backend contract §7.7), and is left out otherwise. Which samples are open is determined anew after each picture
+  3. For each request of the group, in order: if one of its samples is open, the first picture of the next request of the group is examined if it is open, and then the samples of the request are gone through in decoding order, up to the last one that is open. An open sample is decoded and examined. One that is not open is decoded if it is the first one of the request or if other pictures may refer to it (nal_ref_idc is not 0; backend contract §7.7, and §7.8 for HEVC), and is left out otherwise. Which samples are open is determined anew after each picture
 - **Too many pictures**: if an edit list repeats the media so often that the movie shows more than twice as many pictures as the track has samples, and 65,536 more, every sample that is shown is open until it is examined. Nothing is settled then, and each request is a group. Otherwise the list of the pictures (§4.1) could take a multiple of the size of the file
 - What other groups have found is not used. The pictures that are examined therefore depend on the file and the arguments only (§2.5)
 
@@ -141,7 +141,7 @@ To examine a picture is to decode it and to count its black pixels. The report c
 ### 5.1 Black Pixel and Black Picture
 
 - Only the Y (luma) plane of the display region (W × H samples) is examined. Chroma is not examined
-- **Luma threshold T**: for limited range (full_range = false), T = 16 + floor(p × 219). For full range (full_range = true), T = floor(p × 255)
+- **Luma threshold T**: for limited range (full_range = false), T = 16 + floor(p × 219). For full range (full_range = true), T = floor(p × 255). If the samples have b bits, more than 8, they are examined with all of them: T = 16 × 2^(b−8) + floor(p × 219 × 2^(b−8)), or T = floor(p × (2^b − 1))
 - **Black pixel**: a pixel whose luma value Y satisfies Y <= T
 - **Black picture**: with B the number of black pixels of the picture, the picture is black if and only if B / (W × H) >= r
 - p and r are the decimal numbers given as arguments, and the floor and the comparison are evaluated **exactly** in integer arithmetic (with p = P / 10^k, floor(P × 219 / 10^k); with r = R / 10^k, B × 10^k >= R × W × H). Binary floating point must not be used for a judgment
@@ -221,8 +221,8 @@ Error codes are those of the OMVA Error Taxonomy Registry (0.8) §4. Exit codes 
 | unsupported_format | no_video_track | There is no video track |
 | unsupported_format | unsupported_edit_list | The edit list of the selected track plays a part at another speed than 1.0 (frame specification §3.2), or repeats the media too often (§3.2) |
 | unsupported_format | no_samples | The movie shows no picture of the selected track |
-| unsupported_format | unsupported_codec | The type of the sample entry is not `avc1` |
-| corrupt_file | truncated / invalid_header / missing_required_box | What the movie model refuses with these codes, and an `avcC` that is damaged, incomplete or absent (frame specification §3.1, §3.3) |
+| unsupported_format | unsupported_codec | The type of the sample entry is not `avc1`, `hvc1` or `hev1`, or the pictures are for Dolby Vision alone (frame specification §3.3) |
+| corrupt_file | truncated / invalid_header / missing_required_box | What the movie model refuses with these codes, and an `avcC` or `hvcC` that is damaged, incomplete or absent (frame specification §3.1, §3.3) |
 | invalid_argument | invalid_range | p, r or D has a leading `-`, or p > 1, or r > 1 |
 | invalid_argument | track_out_of_range | `--track` exceeds the number of video tracks |
 | verification_failed | mismatch | A check of §7 is not ok, or a response of the backend does not satisfy §4.2 |
@@ -307,7 +307,7 @@ Measured with `blackdetect` of ffmpeg 9.1, the latest stable release on 2026-12-
    | the first sample only | 0 | 1.49 s | 0.89 s |
 
    The more of the movie is black, the more pictures are examined. With a single IDR access unit, everything that other pictures refer to has to be decoded. Version 0.4 needed 2.93 s for the last row. The rest is the speed of the decoder. Measured on one machine and two inputs only
-5. **Other codecs and formats**: the acceptance range is that of the backend (H.264, 4:2:0, 8-bit, progressive)
+5. **Other codecs and formats**: the acceptance range is that of the backends (H.264 in 4:2:0 with 8 bits, HEVC with any chroma format and up to 16 bits; progressive)
 6. **Declared sample counts (resolved in 0.3-draft)**: the movie model refuses a track with more samples than the file has bytes (movie-model-spec.md §3.5), and an edit list that repeats the media too often (§3.2)
 7. **Parameter sets in front of a request**: a request has the parameter sets of the configuration record and those in its own samples. If an IDR access unit relies on parameter sets that stand only in the samples of an earlier request, black decodes with the wrong ones (frame specification §13 states the same limit and why such a file is damaged)
 
@@ -331,3 +331,4 @@ Measured with `blackdetect` of ffmpeg 9.1, the latest stable release on 2026-12-
   - Errors (§4.2): damage in a picture that is not decoded, and another size or range of it, is not reported any more. `--min-duration 0` examines everything
 - 0.5-draft (2026-12-25): **threads without a group help with the pictures of a request** (§4.1, §4.3), so that movies with few IDR access units no longer depend on one thread. The definition of detection, the report and the pictures that count as examined are unchanged. If both the headers of an access unit and its picture data are damaged, the error is that of the headers (backend contract 0.9 §8)
 - 0.5-draft correction (2027-01-01): MPEG transport streams are read (mpegts-spec.md). New field `input.left_out` (§6)
+- 0.6-draft (2027-01-01): HEVC (§3.3, §4.1, §5.1, and §7.8 of the backend contract specification). Samples with more than 8 bits are examined with all their bits. `input.codec_name` is the codec of the track

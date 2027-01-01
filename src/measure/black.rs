@@ -10,7 +10,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use crate::decimal::{fixed6, Dec};
-use crate::h264::{self, Luma};
+use crate::picture::Units;
+use crate::video::{Config, Luma, LumaSequence, LumaTask, Samples};
 use crate::input::Input;
 use crate::movie::{Iter, Movie, Shown, Timeline};
 use crate::parallel::{self, Helpers};
@@ -191,7 +192,7 @@ struct Request<'a> {
 /// Finds the requests one after the other, so that no list of them is needed.
 struct Requests<'a> {
     movie: &'a Movie,
-    nal_length_size: usize,
+    units: Units,
     /// Whether the movie shows a sample.
     shown: &'a [bool],
     /// The samples up to the last one that the movie shows, and the number of
@@ -212,7 +213,7 @@ impl<'a> Iterator for Requests<'a> {
             let number = self.next;
             self.next += 1;
             let begins = number == 0
-                || match picture::content(self.movie, &sample, self.nal_length_size) {
+                || match picture::content(self.movie, &sample, self.units) {
                     Ok(content) => content.idr,
                     Err(e) => return Some(Err(e)),
                 };
@@ -252,7 +253,7 @@ struct Beginning<'a> {
 /// behind it until somebody takes it.
 struct Begun<'a> {
     first: Seen,
-    decoder: Option<h264::LumaSequence<'a>>,
+    decoder: Option<LumaSequence<'a>>,
 }
 
 /// Finds the groups one after the other.
@@ -306,11 +307,11 @@ impl<'a> Iterator for Groups<'a> {
 // ---------- black pixels and pictures (§5.1) ----------
 
 /// The luma threshold T (§5.1).
-fn luma_threshold(p: &Dec, full_range: bool) -> u32 {
+fn luma_threshold(p: &Dec, full_range: bool, depth: u32) -> u32 {
     if full_range {
-        (p.num() * 255 / p.pow()) as u32
+        (p.num() * ((1 << depth) - 1) / p.pow()) as u32
     } else {
-        16 + (p.num() * 219 / p.pow()) as u32
+        (16 << (depth - 8)) + (p.num() * (219 << (depth - 8)) / p.pow()) as u32
     }
 }
 
@@ -326,21 +327,28 @@ fn is_black_picture(black_pixels: u64, r: &Dec, pixels: u128) -> bool {
 }
 
 /// How often `is_counted` holds in the display region.
-fn count(luma: &Luma, is_counted: impl Fn(u8) -> bool) -> u64 {
-    let (width, rows) = (luma.width as usize, luma.data.chunks(luma.stride).take(luma.height as usize));
+fn count<T: Copy + Into<u32>>(luma: &Luma, data: &[T], is_counted: impl Fn(u32) -> bool) -> u64 {
+    let (width, rows) = (luma.width as usize, data.chunks(luma.stride).take(luma.height as usize));
     // In parts whose count fits in a byte, which a processor adds up quickly.
-    let part = |part: &[u8]| part.iter().fold(0u8, |n, &v| n.wrapping_add(is_counted(v) as u8)) as u64;
+    let part = |part: &[T]| part.iter().fold(0u8, |n, &v| n.wrapping_add(is_counted(v.into()) as u8)) as u64;
     rows.flat_map(|row| row[..width].chunks(255)).map(part).sum()
 }
 
 /// First count: the pixels whose luma value is T or less.
 fn count_black(luma: &Luma, t: u32) -> u64 {
-    count(luma, |v| v as u32 <= t)
+    match luma.samples {
+        Samples::Eight(data) => count(luma, data, |v| v <= t),
+        Samples::More(data, _) => count(luma, data, |v| v <= t),
+    }
 }
 
 /// Second count: all pixels without the brighter ones.
 fn count_others(luma: &Luma, t: u32) -> u64 {
-    luma.width as u64 * luma.height as u64 - count(luma, |v| v as u32 > t)
+    let brighter = match luma.samples {
+        Samples::Eight(data) => count(luma, data, |v| v > t),
+        Samples::More(data, _) => count(luma, data, |v| v > t),
+    };
+    luma.width as u64 * luma.height as u64 - brighter
 }
 
 // ---------- worker threads (§4.3) ----------
@@ -392,7 +400,7 @@ where
 }
 
 /// (width, height, full_range) of a decoded picture.
-type Format = (u32, u32, bool);
+type Format = (u32, u32, bool, u32);
 
 /// What a decoded picture shows: its format, and, if it was examined, its black
 /// pixels, counted twice (§7).
@@ -414,7 +422,8 @@ fn same_format(first: &mut Option<Format>, this: Format) -> R<()> {
 struct Examiner<'a> {
     movie: &'a Movie,
     timescale: u32,
-    config: &'a h264::Config,
+    config: &'a Config,
+    units: Units,
     presentation: &'a Presentation<'a>,
     params: Params,
     helpers: &'a Helpers,
@@ -430,28 +439,28 @@ struct Outcome {
 }
 
 impl<'a> Examiner<'a> {
-    fn decoder(&self) -> R<h264::LumaSequence<'a>> {
-        h264::LumaSequence::new("h264", self.config, self.timescale, None)
+    fn decoder(&self) -> R<LumaSequence<'a>> {
+        LumaSequence::new(self.config, self.timescale)
     }
 
     /// Decodes a picture, and counts its black pixels if it is to be examined.
-    fn see(&self, picture: h264::LumaTask, is_examined: bool) -> R<Seen> {
-        picture.look(|luma| {
+    fn see(&self, picture: LumaTask, is_examined: bool) -> R<Seen> {
+        picture.look(is_examined, self.helpers, |luma| {
             let (w, h) = (luma.width as usize, luma.height as usize);
             // The last row may end behind its last pixel.
             let need = h.checked_sub(1).and_then(|rows| luma.stride.checked_mul(rows)?.checked_add(w));
-            if w == 0 || luma.stride < w || need.is_none_or(|need| luma.data.len() < need) {
+            if w == 0 || luma.stride < w || need.is_none_or(|need| luma.samples.len() < need) {
                 return Err(mismatch("backend returned a luma plane smaller than the picture"));
             }
-            let threshold = luma_threshold(&self.params.pixel, luma.full_range);
+            let threshold = luma_threshold(&self.params.pixel, luma.full_range, luma.samples.depth());
             let counts = is_examined.then(|| (count_black(luma, threshold), count_others(luma, threshold)));
-            Ok(Seen { format: (luma.width, luma.height, luma.full_range), counts })
+            Ok(Seen { format: (luma.width, luma.height, luma.full_range, luma.samples.depth()), counts })
         })?
     }
 
     /// Decodes the first picture of a request, and examines it if the movie
     /// shows it.
-    fn start(&self, request: &Request) -> R<(Seen, h264::LumaSequence<'a>)> {
+    fn start(&self, request: &Request) -> R<(Seen, LumaSequence<'a>)> {
         let first = request.samples.clone().next().ok_or_else(|| mismatch("a request without a sample"))?;
         let mut decoder = self.decoder()?;
         let picture = decoder.prepare(&picture::access_unit(self.movie, &first)?, true, false)?;
@@ -460,7 +469,7 @@ impl<'a> Examiner<'a> {
 
     /// The first picture of a group, and the decoder behind it for the one who
     /// asks for it first with `take`.
-    fn begin(&self, beginning: &Beginning<'a>, take: bool) -> R<(Seen, Option<h264::LumaSequence<'a>>)> {
+    fn begin(&self, beginning: &Beginning<'a>, take: bool) -> R<(Seen, Option<LumaSequence<'a>>)> {
         // The value is complete or missing, also if another thread has panicked.
         let mut begun = beginning.begun.lock().unwrap_or_else(PoisonError::into_inner);
         let start = || self.start(&beginning.request).map(|(first, d)| Begun { first, decoder: Some(d) });
@@ -565,7 +574,7 @@ impl<'a> Look<'a, '_> {
     /// Other threads decode pictures ahead of this one if they are free. Their
     /// results count in the order of the samples, and only if the samples are
     /// still to be decoded after the results in front of them.
-    fn request(&mut self, request: &Request, samples: Range<usize>, decoder: Option<h264::LumaSequence<'a>>) -> R<()> {
+    fn request(&mut self, request: &Request, samples: Range<usize>, decoder: Option<LumaSequence<'a>>) -> R<()> {
         let examiner = self.examiner;
         let mut decoder = decoder.map_or_else(|| examiner.decoder(), Ok)?;
         let last = self.last_open(samples.clone());
@@ -574,14 +583,22 @@ impl<'a> Look<'a, '_> {
 
         let job = |Ahead { sample, is_needed, picture }: Ahead| {
             let is_open = read().is_open(sample)?;
-            let seen = (is_open || is_needed).then(|| picture.and_then(|picture| examiner.see(picture, is_open)));
-            Some((sample, is_needed, seen?))
+            let refusal = picture.as_ref().ok().and_then(|picture| picture.refusal());
+            // Where a picture is missing, no other one needs it.
+            let is_needed = is_needed && !picture.as_ref().is_ok_and(|picture| picture.is_missing());
+            let is_examined = is_open && refusal.is_none();
+            let seen = (is_examined || is_needed).then(|| picture.and_then(|picture| examiner.see(picture, is_examined)));
+            (is_open || is_needed).then_some((sample, is_needed, refusal, seen))
         };
-        let sink = |ahead: Option<(usize, bool, R<Seen>)>| {
-            let Some((sample, is_needed, seen)) = ahead else { return Ok(()) };
+        let sink = |ahead: Option<(usize, bool, Option<PErr>, Option<R<Seen>>)>| {
+            let Some((sample, is_needed, refusal, seen)) = ahead else { return Ok(()) };
             let mut progress = progress.write().unwrap_or_else(PoisonError::into_inner);
             let Some(is_open) = progress.is_open(sample) else { return Ok(()) };
-            if is_open || is_needed {
+            // Whether it is still to be examined must not depend on how far the threads are.
+            if let Some(refusal) = refusal.filter(|_| is_open) {
+                return Err(refusal);
+            }
+            if let Some(seen) = seen.filter(|_| is_open || is_needed) {
                 let Seen { format, counts } = seen?;
                 progress.look.record(sample, Seen { format, counts: counts.filter(|_| is_open) })?;
             }
@@ -593,13 +610,16 @@ impl<'a> Look<'a, '_> {
                 let Some(is_open) = read().is_open(sample) else { break };
                 // What no other picture refers to can be left out (backend
                 // contract §7.7), but not what cannot be read.
-                let content = picture::content(examiner.movie, &place, examiner.config.nal_length_size);
+                let content = picture::content(examiner.movie, &place, examiner.units);
                 let is_needed = sample == request.first || content.map_or(true, |content| content.is_needed);
                 if !is_open && !is_needed {
                     continue;
                 }
                 let unit = picture::access_unit(examiner.movie, &place);
                 let picture = unit.and_then(|unit| decoder.prepare(&unit, is_needed, is_shared()));
+                if !is_open && picture.as_ref().is_ok_and(|picture| picture.is_missing()) {
+                    continue;
+                }
                 // Nothing can be decoded behind a picture that others need.
                 let is_last = is_needed && picture.is_err();
                 push(Ahead { sample, is_needed, picture }, 0)?;
@@ -617,7 +637,7 @@ struct Ahead {
     sample: usize,
     /// Whether other pictures refer to it.
     is_needed: bool,
-    picture: R<h264::LumaTask>,
+    picture: R<LumaTask>,
 }
 
 /// How far the pictures of a request have been taken into account.
@@ -755,6 +775,7 @@ pub struct Segment { pub start: usize, pub end: usize, pub start_tick: i128, pub
 pub struct Report {
     pub params: Params,
     pub track_index: usize,
+    pub codec_name: &'static str,
     pub backend_id: String,
     pub width: u32,
     pub height: u32,
@@ -841,6 +862,7 @@ fn detect_with_workers(input: Input, params: &Params, workers: usize) -> R<Repor
         return Err(unsupported("unsupported_format", "the samples of the track use more than one sample entry"));
     }
     let config = picture::configuration(&movie, track, 0)?;
+    let units = Units::of(&config)?;
 
     // The groups of requests are processed side by side (§4.3).
     let helpers = Helpers::new(workers.saturating_sub(1));
@@ -848,7 +870,7 @@ fn detect_with_workers(input: Input, params: &Params, workers: usize) -> R<Repor
     let end = shown.iter().rposition(|&is_shown| is_shown).map_or(0, |last| last + 1);
     let requests = Requests {
         movie: &movie,
-        nal_length_size: config.nal_length_size,
+        units,
         shown,
         samples: track.samples.range(0..end),
         next: 0,
@@ -860,6 +882,7 @@ fn detect_with_workers(input: Input, params: &Params, workers: usize) -> R<Repor
         movie: &movie,
         timescale: track.timescale,
         config: &config,
+        units,
         presentation: &presentation,
         params: *params,
         helpers: &helpers,
@@ -892,7 +915,7 @@ fn detect_with_workers(input: Input, params: &Params, workers: usize) -> R<Repor
             counts_agree &= first == second;
         }
     }
-    let (width, height, full_range) = format.ok_or_else(|| mismatch("no picture was decoded"))?;
+    let (width, height, full_range, depth) = format.ok_or_else(|| mismatch("no picture was decoded"))?;
     let pixels = width as u128 * height as u128;
 
     // Detection (§5): black pictures in presentation order, then segments.
@@ -910,7 +933,8 @@ fn detect_with_workers(input: Input, params: &Params, workers: usize) -> R<Repor
     let mut report = Report {
         params: *params,
         track_index,
-        backend_id: h264::capabilities().backend_id.to_string(),
+        codec_name: config.codec_name(),
+        backend_id: config.backend_id().to_string(),
         width,
         height,
         full_range,
@@ -918,7 +942,7 @@ fn detect_with_workers(input: Input, params: &Params, workers: usize) -> R<Repor
         frames: presentation.count,
         examined,
         shown_ticks: pictures().map(|p| p.end - p.start).sum(),
-        luma_threshold: luma_threshold(&params.pixel, full_range),
+        luma_threshold: luma_threshold(&params.pixel, full_range, depth),
         min_black_pixels: min_black_pixels(&params.ratio, pixels),
         segments: scan_runs(pictures(), &params.min_dur, timescale),
         checks: Vec::new(),
@@ -1303,13 +1327,18 @@ mod tests {
 
     #[test]
     fn luma_threshold_follows_the_range() {
-        assert_eq!(luma_threshold(&dec("0.10"), false), 37);
-        assert_eq!(luma_threshold(&dec("0.10"), true), 25);
-        assert_eq!(luma_threshold(&dec("0"), false), 16);
-        assert_eq!(luma_threshold(&dec("0"), true), 0);
-        assert_eq!(luma_threshold(&dec("1"), false), 235);
-        assert_eq!(luma_threshold(&dec("1"), true), 255);
-        assert_eq!(luma_threshold(&dec("0.5"), false), 125); // 16 + floor(109.5)
+        assert_eq!(luma_threshold(&dec("0.10"), false, 8), 37);
+        assert_eq!(luma_threshold(&dec("0.10"), true, 8), 25);
+        assert_eq!(luma_threshold(&dec("0"), false, 8), 16);
+        assert_eq!(luma_threshold(&dec("0"), true, 8), 0);
+        assert_eq!(luma_threshold(&dec("1"), false, 8), 235);
+        assert_eq!(luma_threshold(&dec("1"), true, 8), 255);
+        assert_eq!(luma_threshold(&dec("0.5"), false, 8), 125); // 16 + floor(109.5)
+        // With 10 bits, 64 is black and 940 white, or 0 and 1023.
+        assert_eq!(luma_threshold(&dec("0.10"), false, 10), 64 + 87);
+        assert_eq!(luma_threshold(&dec("1"), false, 10), 940);
+        assert_eq!(luma_threshold(&dec("0.10"), true, 10), 102);
+        assert_eq!(luma_threshold(&dec("1"), true, 12), 4095);
     }
 
     #[test]
@@ -1331,7 +1360,7 @@ mod tests {
 
     /// The first and the second count.
     fn counts(data: &[u8], stride: usize, width: usize, height: usize, t: u32) -> (u64, u64) {
-        let luma = Luma { data, stride, width: width as u32, height: height as u32, full_range: false };
+        let luma = Luma { samples: Samples::Eight(data), stride, width: width as u32, height: height as u32, full_range: false };
         (count_black(&luma, t), count_others(&luma, t))
     }
 
@@ -2026,9 +2055,9 @@ mod tests {
         let entries = vec![good.entries[0].clone(); 2];
         let two = TestTrack { entries, second_from: 1, edits: vec![edit(1, 0)], ..good.clone() };
         assert_eq!(error_of(&two, &[]), pair("unsupported_format", "unsupported_format"));
-        let mut hevc = good.clone();
-        hevc.entries[0][4..8].copy_from_slice(b"hvc1");
-        assert_eq!(error_of(&hevc, &[]), pair("unsupported_format", "unsupported_codec"));
+        let mut other = good.clone();
+        other.entries[0][4..8].copy_from_slice(b"av01");
+        assert_eq!(error_of(&other, &[]), pair("unsupported_format", "unsupported_codec"));
     }
 
     #[test]

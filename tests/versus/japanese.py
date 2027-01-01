@@ -52,6 +52,8 @@ JAPANESE = {
     "make 1 min of WAV louder": "WAV 1分の音量を上げる",
     "10 min of WAV": "WAV 10分",
     "a picture in 1 min of 1080p": "1080p の動画1分から画像1枚",
+    "a picture in 20 s of HEVC in 1080p": "HEVC の 1080p の動画20秒から画像1枚",
+    "20 s of HEVC in 1080p": "HEVC の 1080p の動画20秒",
     "20 s of 1080p with one key frame": "キーフレームが1枚だけの 1080p の動画20秒",
     "a picture 10 s behind the only key frame": "1枚だけのキーフレームから10秒後の画像",
     "the sound of 1 min of 1080p at another loudness": "1080p の動画1分の音量を変える",

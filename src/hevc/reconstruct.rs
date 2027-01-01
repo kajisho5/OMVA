@@ -1,6 +1,7 @@
 //! Coding trees, transform trees and reconstruction (§7.3.8, §8.4 and §8.6).
 
 use super::*;
+use std::sync::OnceLock;
 use cabac::{Cabac, Contexts};
 use tables::*;
 mod inter;
@@ -95,6 +96,32 @@ impl PictureData {
     }
 }
 
+/// A picture that others can refer to before it has been decoded. Whoever needs its
+/// samples waits for them.
+pub(super) struct Slot {
+    pub poc: i32,
+    saved: OnceLock<Option<Saved>>,
+}
+
+impl Slot {
+    pub fn new(poc: i32) -> Arc<Slot> {
+        Arc::new(Slot { poc, saved: OnceLock::new() })
+    }
+
+    /// `None` if it could not be decoded. What was set first stays.
+    pub fn set(&self, saved: Option<Saved>) {
+        let _ = self.saved.set(saved);
+    }
+
+    pub fn get(&self, helpers: &Helpers) -> R<&Saved> {
+        let saved = match self.saved.get() {
+            Some(saved) => saved,
+            None => helpers.while_waiting(|| self.saved.wait()),
+        };
+        saved.as_ref().ok_or_else(|| invalid("a picture that this one refers to could not be decoded"))
+    }
+}
+
 pub(super) struct Saved {
     poc: i32,
     irap: bool,
@@ -110,6 +137,18 @@ pub(super) struct Saved {
 }
 
 impl Saved {
+    pub(super) fn luma(&self) -> Luma<'_> {
+        let [left, right, top, bottom] = self.crop;
+        Luma {
+            data: &self.planes[0][top as usize * self.width + left as usize..],
+            stride: self.width,
+            width: self.width as u32 - left - right,
+            height: self.height as u32 - top - bottom,
+            depth: self.depths[0],
+            full_range: self.color.full_range,
+        }
+    }
+
     pub(super) fn frame(&self, index: u32) -> Frame {
         let [left, right, top, bottom] = self.crop;
         let width = self.width as u32 - left - right;
@@ -426,12 +465,12 @@ fn chroma_qp(qp: i32, format: u32) -> i32 {
 }
 
 pub(super) fn picture(s: &Sps, p: &Pps, pic: &Picture, index: u32, poc: i32,
-                      ready: &BTreeMap<u32, Saved>, buffer: &order::Buffer, helpers: &Helpers) -> R<Saved> {
+                      references: &[Arc<Slot>], helpers: &Helpers) -> R<Saved> {
     if s.separate { return Err(unsupported("unsupported_element", "HEVC separate colour planes")); }
     require(!p.cross || s.format == 3, "cross-component prediction without 4:4:4")?;
     require(p.delta_depth.is_none_or(|d| (s.ctb as usize >> d) >= s.min_cb), "invalid quantization group depth")?;
     let mut data = PictureData::new(s);
-    partitions::decode(s, p, pic, poc, ready, buffer, &mut data, helpers)?;
+    partitions::decode(s, p, pic, poc, references, &mut data, helpers)?;
     data.filter(s, p);
     if let Some(hash) = &pic.hash { hash::check(index, hash, &data.planes, s)?; }
     Ok(data.save(s, poc, pic.nal.irap()))

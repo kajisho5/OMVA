@@ -1,9 +1,10 @@
-//! The pictures of an H.264 track in the order in which the movie shows them,
+//! The pictures of a video track in the order in which the movie shows them,
 //! with everything that an edit list hides left out. Convert specification §5.4.
 
-use crate::h264::{self, Config, DecodedFrame, Stated};
+use crate::h264::{DecodedFrame, Stated};
 use crate::movie::{Movie, Sample, Shown, Timeline, Track};
 use crate::parallel::{processors, Helpers};
+use crate::video::{self, Config};
 use crate::{picture, unsupported, PErr, R};
 use std::collections::BTreeMap;
 
@@ -130,7 +131,7 @@ impl<'a> Pictures<'a> {
             }
         }
         for &(_, sample) in &entries {
-            let this = h264::stated(&picture::configuration(movie, track, sample)?)?;
+            let this = picture::stated(movie, track, sample)?;
             if this.is_none() || stated.is_some_and(|stated| Some(stated) != this) {
                 let message = "the size, the colours or the shape of the samples change within the track";
                 return Err(unsupported("unsupported_format", message));
@@ -250,12 +251,25 @@ impl<'a> Pictures<'a> {
         };
         // What stands in front of the first one is needed to decode it.
         let first = range.start;
-        let mut lead = picture::samples_for(self.movie, self.track, first, config.nal_length_size)?;
-        lead.pop();
+        let content = picture::Units::of(config)?;
+        // Pictures behind an open key picture can need more than that one does.
+        let mut target = first;
+        for (number, sample) in range.clone().zip(self.track.samples.range(range.clone())) {
+            let content = picture::content(self.movie, &sample, content)?;
+            if number > first && (content.idr || content.is_open) {
+                break;
+            }
+            if content.looks_back && place(number).is_some() {
+                target = number;
+                break;
+            }
+        }
+        let mut lead = picture::samples_for(self.movie, self.track, target, content)?;
+        lead.retain(|&(number, _)| number < first);
         let rest = range.clone().zip(self.track.samples.range(range)).filter_map(|(number, sample)| {
             let place = place(number);
             if place.is_none() {
-                match picture::content(self.movie, &sample, config.nal_length_size) {
+                match picture::content(self.movie, &sample, content) {
                     Ok(content) if !content.is_needed && number != first => return None,
                     Ok(_) => {}
                     Err(e) => return Some(Err(e)),
@@ -263,7 +277,7 @@ impl<'a> Pictures<'a> {
             }
             Some(unit(&sample, place))
         });
-        let units = lead.iter().map(|sample| unit(sample, None)).chain(rest);
-        h264::decode_each(config, units, self.track.timescale, helpers, finish, sink)
+        let units = lead.iter().map(|(_, sample)| unit(sample, None)).chain(rest);
+        video::decode_each(config, units, self.track.timescale, helpers, finish, sink)
     }
 }

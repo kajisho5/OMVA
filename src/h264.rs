@@ -69,6 +69,7 @@ fn backend_failure(msg: &str) -> PErr {
 // Public API types
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone, PartialEq)]
 pub struct Config {
     pub sps: Vec<Vec<u8>>,
     pub pps: Vec<Vec<u8>>,

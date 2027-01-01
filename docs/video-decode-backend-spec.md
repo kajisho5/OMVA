@@ -3,9 +3,9 @@
 | Item | Content |
 |---|---|
 | Document name | OMVA Video Decode Backend Contract Specification |
-| Version | 0.12-draft (2027-01-01) |
+| Version | 0.13-draft (2027-01-01) |
 | Status | **Draft, unpublished**. The first contract specification for the decode infrastructure, based on Overall Design v0.3 §5 (Codec and Backend Policy) and §8 (OMVA as a Standard) |
-| Reference implementation | `src/h264.rs` with the modules it names (backend_id `omva-cpu-h264`): a pure Rust, CPU backend conforming to the v1 conformance profile in §12 |
+| Reference implementation | `src/h264.rs` with the modules it names (backend_id `omva-cpu-h264`): a pure Rust, CPU backend conforming to the v1 conformance profile in §12, and `src/hevc/` (`omva-cpu-hevc`, §12.1). `src/video.rs` is the interface that the components call |
 | Primary standard references | ITU-T H.264 / ISO/IEC 14496-10 (H.264 encoding/decoding process), ISO/IEC 14496-15 (avcC / AVCDecoderConfigurationRecord and NAL length format), ISO/IEC 14496-12 (ISO BMFF; container-side reading is specified by the probe contract specification §5) |
 ## 1. Positioning of this Specification
 
@@ -43,7 +43,7 @@ A backend must declare the following items for each codec. The declaration must 
 |---|---|---|
 | backend_id | String | Uniquely identifies the backend. Consists only of lowercase ASCII alphanumerics and hyphens (`-`). Example: `omva-cpu-h264`, `videotoolbox` |
 | kind | Enumeration | One of `cpu` (in-house CPU decoding implementation) / `os` (delegation to an OS platform) / `hw` (hardware decoding) |
-| codec | String | Name of the supported codec. Uses the same vocabulary as the codec_name mapping in probe contract specification §5.6. Only `h264` is defined in this version |
+| codec | String | Name of the supported codec. Uses the same vocabulary as the codec_name mapping in probe contract specification §5.6. `h264` and `hevc` are defined in this version. §7 is about H.264. §7.8 says what is different for HEVC |
 | profiles | Sequence of integers | Sequence of supported H.264 profile_idc values (e.g., 66 = Baseline, 77 = Main, 100 = High) |
 | chroma_formats | Sequence of integers | Sequence of supported chroma_format_idc values (0 = monochrome, 1 = 4:2:0, 2 = 4:2:2, 3 = 4:4:4) |
 | bit_depths | Sequence of integers | Sequence of supported bit depths. Applies to both luma and chroma (§7.3) |
@@ -111,7 +111,7 @@ If an in-band SPS (§7.5) is activated partway through a request, the selected b
 
 | Field | Type | Required | Meaning |
 |---|---|---|---|
-| codec | string | Required | The codec name. In this version, only `h264` is defined |
+| codec | string | Required | The codec name: `h264` or `hevc` |
 | config | Structure in §7.1 | Required | The configuration record |
 | access_units | Array | Required | Each element is { data: byte string, pts: i64, dts: i64 }. There must be one or more elements. Each AU must be arranged in decoding order |
 | timescale | u32 | Required | The unit of pts / dts (ticks per second). It must be 1 or greater |
@@ -223,6 +223,22 @@ This section applies to a backend with random_access_only = false.
 - Every AU of the request produces exactly one frame in the response, including pictures that are not used for reference, unless last_only is set (§6.2). random_access is true only for frames produced by IDR AUs
 - The order of frames in the response is the display order of §6.2 (ascending pts, ties by source_index). The backend does not reorder by picture order count; pts is supplied by the component and passed through unchanged
 
+### 7.8 HEVC
+
+For `hevc`, ITU-T H.265 (01/2026) takes the place of H.264 in this contract. The differences:
+
+- **config** consists of nal_length_size and the NAL units of the hvcC box, in the order of the box. It may have no parameter sets at all, as with the sample entry `hev1`, whose samples contain them. The requirements (§5.1) are then known when the first picture is read, and the same errors are returned there
+- **Only the base layer is decoded.** NAL units with a nuh_layer_id above 0, such as the second view of a stereo movie, are passed over, as H.265 rules for a decoder of the base layer. A component that changes the pictures reports the boxes that state such layers (convert-spec.md §4)
+- **Start of a request**: the first AU must be an IRAP picture (IDR, BLA or CRA). Otherwise it is unsupported_format / non_idr_start_not_supported
+- **Pictures that do not exist.** If a request begins with a CRA picture or contains a BLA picture, the RASL pictures behind it refer to pictures that are not there, and H.265 §8.3.3 does not output them. Some streams also say of a picture that it is not output (pic_output_flag). Such an AU gives no frame. If the movie shows its sample, it is unsupported_format / unsupported_format, because there is nothing right to show. If the movie hides it with an edit list, it is passed over
+- **End of a sequence.** NAL units of type 36 and 37 stand behind a picture. Where a file has one in front of a picture instead, it says the same of the picture before it. The next CRA picture then begins a new sequence, so that the RASL pictures behind it do not exist
+- **Which samples a component passes on.** For a picture that is decoded behind a CRA picture and refers to pictures in front of it, the request begins at an earlier IRAP picture. If an edit list begins with such a picture, this applies to it as well
+- **AUs that a request may leave out**: those whose slices all have a sub-layer non-reference type (the even nal_unit_type values up to 14) in the highest layer in time that the sequence parameter set states, and which have no parameter set. Nothing refers to them (H.265 §7.4.2.2)
+- **Samples with more than 8 bits**: the decoded samples are those of H.265 (§8 of this specification). The frame of §6.2 has 8 bits, each sample rounded to the nearest: min(255, (v + 2^(b−9)) >> (b − 8)) for b bits. A component that asks for the luma plane alone gets the samples with all their bits
+- **Pictures without colours** (4:0:0) give a frame whose chroma samples are all 128. 4:2:2 and 4:4:4 are decoded, but are unsupported_format / unsupported_chroma_format for a component that asks for frames. The luma plane alone is available
+- **Interlaced**: HEVC has no coding of its own for fields. If field_seq_flag says that each picture is one field, it is unsupported_format / interlaced_not_supported
+- **Checksums in the stream**: many streams contain a checksum of each picture (the SEI message decoded picture hash). It is compared, and a difference is corrupt_file / invalid_bitstream
+
 ## 8. Accuracy and Determinism
 
 - **Exact pixel match**: For input within the scope of the capability declaration, the pixels returned by the backend **must match, byte for byte, the pixels defined by the decoding process of the H.264 primary standard**. Approximation, rounding differences, and omission of filters are all conformance violations. Because H.264 decoding is defined deterministically, this requirement is verifiable independently of the implementation method
@@ -322,6 +338,24 @@ The first implementation (reference backend) is defined as having the following 
 - **Speed work and stricter checks in 0.7.** From the levels to the residual the decoder was written anew (`src/h264_transform.rs`, and the parts of `src/h264_cabac.rs`, `src/h264_cavlc.rs` and `src/h264_pred.rs` that use it). A level is scaled when it is read and goes straight to its coefficient, only blocks that have a level are transformed, and an arithmetic decision has no branch that depends on the symbol. One processor needs 9 to 28 % less time for three movies of 1080p. That a level is scaled, and an arithmetic decision made, as the standard says is proven for all inputs, and so is that nothing overflows in a pass of the transforms (contracts-and-proofs.md §3.1). Whole blocks, DC blocks, residual blocks of each category and all modes of intra prediction with every combination of neighbours are tested against the formulas of the standard, and so is the check on 16 bits with blocks that lie at the limit. The checks of §7.6 are new. The decoder before and after this change gives the same pictures, or the same error, for 82 of the 84 streams of the test suite; the other two are damaged on purpose, and their damage was not noticed before. It also does so for 828 of 829 different movies that were at hand; the last one is a copy with four damaged bytes. Of 5,040 damaged copies of the streams, 617 were decoded without an error before and are refused now, and none gives other pictures than before
 - **Verification status of inter-frame decoding (what has and has not been cross-checked).** Cross-checked, byte for byte against ffmpeg's raw yuv420p output decoded on a single thread: 57 streams encoded with libx264 and 13 hand-built streams (`tests/h264/run_tests.py`, `tests/h264/synth.py`). The hand-built streams carry the tools libx264 does not emit: pic_order_cnt_type = 1, long-term reference pictures (memory_management_control_operation 2, 3, 4 and 6, reference list modification that names long-term pictures, long_term_reference_flag on an IDR picture), memory_management_control_operation 5, explicit weighted prediction in B slices, direct_8x8_inference_flag = 0, and disable_deblocking_filter_idc = 2. Every case first checks that its stream really contains the tools it is meant to exercise. Four further cases reproduce the refusals of §7.7 and the frame_num gap refusal above. The reference decode is single-threaded because, with frame threads, the output of ffmpeg 6.1.1 for pictures whose slices differ in direct prediction mode or in reference lists was observed to depend on the thread count. **Not verified:** (1) temporal direct prediction from a co-located picture whose slices used different reference lists; (2) derivations that depend on picture order count (initial reference lists of B slices, temporal direct prediction, implicit weights) when they involve the picture that carried memory_management_control_operation 5. In both, the output of ffmpeg 6.1.1 differs from this backend's, this backend follows the primary standard's wording as its author understands it, and the disposition by the text of the primary standard that §11 requires has not been carried out; the hand-built streams avoid both situations, so neither is covered by any test. (3) The hand-built streams use CAVLC and carry no residual, so the tools listed above are not cross-checked in combination with CABAC or with residual data. (4) The CABAC context initialisation tables for P and B slices and the tC0 table were compared with the data tables of independent implementations, not with the printed primary standard. These four points are tracked in §14
 - The declared values (in particular, the dimension limits) must be within the range that the implementation can actually satisfy. If a future version broadens the declaration, passing the conformance tests (§11) for the broadened range is a condition for doing so
+### 12.1 The Backend for HEVC
+
+| Item | Value |
+|---|---|
+| backend_id | `omva-cpu-hevc` |
+| kind | `cpu` (pure Rust, no external crates, in-house implementation) |
+| codec | `hevc` |
+| profiles | Main, Main 10, Main Still Picture and the range extensions, without separate colour planes. Not: screen content coding, and the layers of the scalable, multiview and 3D extensions |
+| chroma_formats | 0, 1, 2, 3 for the luma plane alone, 0 and 1 for frames (§7.8) |
+| bit_depths | 8 to 16, rounded to 8 in frames (§7.8) |
+| max_width / max_height | What the level in the stream allows (H.265 Table A.8). 142,606,336 samples if it is level 8.5, which has no limit of its own |
+| interlaced | false |
+| random_access_only | false |
+
+- Verified: the output for all 196 conformance streams of ITU-T for the version 1 and range extension profiles is right by their checksums. They are not in the repository. `tests/hevc/run_tests.py` compares streams of libx265 with the pictures that ffmpeg decodes, and runs frame, black and convert on movies with HEVC
+- **Not verified**: combinations of tools that none of these streams contains, and the speed on processors other than that of the development computer
+- The decoder is slower than that of ffmpeg, which uses instructions written by hand (comparison-with-ffmpeg.md §4.1)
+
 ## 13. Versioning Policy
 
 - The version of this specification is expressed as `major.minor` (this document is 0.5-draft)
@@ -341,9 +375,11 @@ The first implementation (reference backend) is defined as having the following 
 - **Parameter Passing To OS Backends**: Whether the conversion rules from SPS / PPS to format descriptors such as those of VideoToolbox are treated as an internal implementation matter of the backend, or whether the correctness of the conversion is also included as subject to contract conformance. This is to be decided when implementation of the OS backend begins
 - **Method Of Stating H.264 Patent / License Information**: Overall Design §5 stipulates that each component must state explicitly "on which rights it rests." Once the distribution form of the reference backend is settled, the wording and scope of this statement are to be examined in detail
 - **Passing Of chroma_sample_loc_type**: The chroma sample location information in the SPS VUI is not currently included in the color field. Once a requirement arises for use on the color conversion side (in conjunction with the open issue of the frame extraction specification), this is to be handled as a field addition (a minor change)
+- **More Than 8 Bits In Frames**: HEVC pictures with more bits are rounded to 8 (§7.8). To be resolved with the next item
 - **Response Model Extension**: Extending the §6.2 response model (a pixel_format enumeration and per-format plane rules, e.g. 2 planes for monochrome, other bit depths) is future work. Capability declarations (§4) are to broaden beyond chroma_formats = {1} / bit_depths = {8} only together with that extension
 ## Change History
 
+- 0.13-draft (2027-01-01): HEVC (§7.8, §12.1). Nothing changes for H.264
 - 0.12-draft (2027-01-01): An end of sequence, or another NAL that says nothing about samples, may stand behind a start code within the length of a slice (§7.2). Before, this was refused with `invalid_bitstream`
 - 0.11-draft (2026-12-25): A frame states the shape of its samples and where the chroma samples lie, if the VUI does (§6.2). Cropping that leaves nothing of the picture is an error (§7.3)
 - 0.10-draft (2026-12-25): All backends are written for OMVA; OS platforms and hardware are no candidates any more (§1). Nothing else changes
