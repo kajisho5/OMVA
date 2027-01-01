@@ -115,6 +115,10 @@ Seven syntax rejections and 14 second-edition 16-bit luma hash mismatches remain
 
 Extended the stage 7 arithmetic experiment through the last picture of all 14 affected second-edition streams. A temporary build truncating both ALF direction products to unsigned 32 bits matched all 658 displayed pictures in those archives. The decoder with full-width products matched all 658 displayed pictures of the corresponding third-edition tests. This explains the discrepancy without establishing how the older outputs were generated. No such truncation is present in the branch. All 14 older mismatches count as failures.
 
+## Final optimized replay
+
+All 444 distinct streams were replayed with the optimized decoder. For all 444, the output byte count and digest, input and output picture counts, number of embedded hash checks, exit status and any error matched the corrected baseline. This covers 31,689 emitted pictures, including partial output before rejection. The official comparison remains 423 full matches with 31,623 displayed pictures, seven syntax rejections and 14 second-edition hash mismatches. The final table in the pull request uses the optimized results.
+
 ## Next
 
-Finish the optimized replay and publish the final comparison table.
+No merge requested. Review the 21 exceptions and base-layer restriction before integration.
