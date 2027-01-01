@@ -21,6 +21,13 @@
 - Added split rules and contexts, quantization groups, regular and transform-skip coefficients, joint chroma, inverse quantization and integer kernels, BDPCM, ordinary directional, planar, DC and cross-component prediction. Extracted transform tables from H.266 §8.7.4 and interpolation weights from Table 25. Added CTU filter syntax. Pending filters still give an error where they can affect the result.
 - Standalone rustc harness passed 34 module tests. Seven more scratch faults each failed an independent test. In a temporary Annex B driver, three of four 128×128 10-bit signals made with ffmpeg 9.1 libvvenc (midpoint, grey and red) matched all 49,152 bytes each. The fourth, testsrc2, reached IBC at bit 437 in the first CTU. These are synthetic probes, not conformance results.
 
+## Stage 2, part 3 — block copy, MIP, LMCS and picture hashes
+
+- Added intra block copy with virtual buffer and history, matrix prediction (weights from equations 276–305), luma mapping and chroma residual scaling. Validate embedded hashes on uncropped planes per H.274 §8.8, including CRC, checksum and MD5 from [RFC 1321 §3](https://www.rfc-editor.org/rfc/rfc1321#section-3). The original testsrc2 now reaches the filter stage.
+- A temporary Annex B driver compared 40 single-picture testsrc2 encodes against ffmpeg 9.1, all byte-exact. Used 128×128, 256×192, 192×136 and 320×240, five libvvenc presets, QP 19 and 37, 10-bit 4:2:0, QPA, deblocking, SAO and ALF disabled. Fixed the second nonzero reference index (§7.4.12.5) and shared four-column prediction for thin vertical ISP strips (§8.4.5.1). Added regression tests.
+- A first-picture pass requiring embedded hashes matched all planes of BOUNDARY_A_3, DMVR_B_4, LOSSLESS_A_3 and the sixteen ENT high/main tier streams (including 4:4:4). Only the first picture of each was tested here. Other streams still reach unfinished features.
+- Standalone rustc harness passed 40 module tests. Five further temporary mutations were detected.
+
 ## Next
 
-Continue intra reconstruction, including IBC and matrix prediction. Check nonconstant images and official streams.
+Continue the first-picture comparisons and implement palette coding, inter prediction and loop filters.

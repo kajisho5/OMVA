@@ -9,7 +9,10 @@ mod unit;
 mod residual;
 mod transform;
 mod matrices;
+mod weights;
 mod predict;
+mod ibc;
+mod mapping;
 
 #[derive(Clone,Copy,Default,Debug)]
 struct Rect { x: usize, y: usize, w: usize, h: usize }
@@ -23,7 +26,7 @@ impl Rect {
 #[derive(Clone,Copy,Default)]
 struct Cell {
     w: u8, h: u8, qt: u8, mip: bool, isp: bool, skip: bool,
-    intra: bool, ibc: bool, mode: u8, qp: i8,
+    intra: bool, ibc: bool, bv: [i16;2], mode: u8, qp: i8,
 }
 
 struct Grid {
@@ -64,6 +67,7 @@ struct Coding<'a,'b> {
     aps: &'a Adaptation, canvas: &'b mut Surface,
     c: Cabac<'a>, ctu: usize, max_tb: usize, sub: (usize,usize),
     addr: usize, slice: usize, tile: usize,
+    ibc: ibc::Buffer, curve: Option<&'a adaptation::Curve>,
     prev_qp: i32, qpred: Option<i32>, stat: [u32;3], qg: (usize,usize), delta: Option<i32>, offsets: Option<[i32;3]>,
 }
 
@@ -88,6 +92,7 @@ impl Coding<'_,'_> {
     fn ctb(&mut self, addr: u32) -> R<()> {
         self.addr = addr as usize;
         let stride = self.p.layout.stride;
+        if addr.is_multiple_of(stride) || self.p.layout.tile(addr-1) != self.tile { self.ibc.reset(); }
         let x = (addr%stride) as usize*self.ctu;
         let y = (addr/stride) as usize*self.ctu;
         self.canvas.units[self.addr] = self.filters()?;
@@ -106,6 +111,9 @@ pub(super) fn decode(a: &Access, s: &Sequence, p: &Picture, aps: &Adaptation) ->
     let sub = (sx as usize,sy as usize);
     let mut planes = vec![vec![0;w*height]];
     if s.format != 0 { planes.resize(3,vec![0;w*height/sub.0/sub.1]); }
+    let curve = if let Some(i) = h.lmcs {
+        Some(aps.maps[i].as_ref().ok_or_else(|| bad("VVC missing LMCS APS"))?.derive(s.depth)?)
+    } else { None };
     let l = &p.layout;
     let mut canvas = Surface { grid:[Grid::new(w,height),Grid::new(w,height)],
         units:vec![Ctb::default();(l.stride*l.height) as usize],planes };
@@ -126,6 +134,7 @@ pub(super) fn decode(a: &Access, s: &Sequence, p: &Picture, aps: &Adaptation) ->
             let c = Cabac::new(&n.data[next..end],model)?;
             let mut dec = Coding { s,p,h,sh,aps,canvas:&mut canvas,c,ctu:1<<s.ctu,
                 max_tb:if s.tools.large { 64 } else { 32 },sub,addr:0,slice:i+1,tile,
+                ibc:ibc::Buffer::new(s),curve:curve.as_ref(),
                 prev_qp:sh.qp,qpred:None,stat:[if s.tools.persistent { 2*(s.depth-10).ilog2() } else { 0 };3],qg:(0,0),delta:None,offsets:None };
             loop {
                 let a = sh.addrs[at];
@@ -144,6 +153,7 @@ pub(super) fn decode(a: &Access, s: &Sequence, p: &Picture, aps: &Adaptation) ->
         let pad = &n.data[next..];
         check(pad.len().is_multiple_of(2) && pad.iter().all(|&v| v == 0),"invalid VVC CABAC padding")?;
     }
+    if let Some(curve) = curve { mapping::inverse(&mut canvas,&curve,a,p,s); }
     if canvas.units.iter().any(|ctb| ctb.sao.iter().any(|v| v.kind != 0) || ctb.alf != [None;3] || ctb.cc != [0;2]) {
         return Err(missing("VVC in-loop filtering"));
     }

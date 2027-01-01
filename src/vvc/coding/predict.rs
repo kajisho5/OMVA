@@ -1,6 +1,6 @@
-//! Intra prediction from reconstructed samples (§8.4.5.2).
+//! Prediction prediction from reconstructed samples (§8.4.5.2).
 use super::*;
-use unit::Intra;
+use unit::Prediction;
 use transform::Transform;
 
 // Tables 24 and 25. Directions on opposite sides of the diagonal
@@ -89,20 +89,22 @@ impl Coding<'_,'_> {
         extend(refs,corner,1<<(self.s.depth-1),smooth)
     }
 
-    pub(super) fn reconstruct(&mut self, tb: Transform, cu: Rect, pred: &Intra) -> R<()> {
+    pub(super) fn reconstruct(&mut self, tb: Transform, cu: Rect, pred: &Prediction) -> R<()> {
         let (k,r) = (tb.k,tb.rect);
-        if pred.mip.is_some() && (k == 0 || pred.direct) { return Err(missing("VVC matrix intra prediction")); }
+        if let Some(bv) = pred.bv { return self.copy_block(tb,bv); }
+        let mip = pred.mip.filter(|_| k == 0 || pred.direct);
         let isp = k == 0 && pred.isp != 0;
-        let size = if isp { cu } else { r };
+        let size = if mip.is_some() { Rect { w:1,h:1,..r } } else if isp { cu } else { r };
         let mode = transform::wide(pred.mode[k.min(1)],size.w,size.h);
         let line = if k == 0 { pred.line } else { 0 };
         let filter = matches!(mode,0|-14|-12|-10|-6|2|34|66|72|76|78|80);
-        let smooth = filter && k == 0 && !isp && line == 0 && r.w*r.h > 32;
+        let smooth = mip.is_none() && filter && k == 0 && !isp && line == 0 && r.w*r.h > 32;
         let e = self.references(&tb,cu,line,size,smooth);
         let max = (1<<self.s.depth)-1;
         let (w,h) = (r.w,r.h);
         let mut data = vec![0;w*h];
-        if mode >= 81 { self.cross_component(r,mode,&e,&mut data)?; }
+        if let Some(id) = mip { e.matrix(w,h,id,max,&mut data)?; }
+        else if mode >= 81 { self.cross_component(r,mode,&e,&mut data)?; }
         else if mode == 0 { e.planar(w,h,&mut data); }
         else if mode == 1 { data.fill(e.dc(w,h,line)); }
         else {
@@ -111,7 +113,7 @@ impl Coding<'_,'_> {
             let gaussian = !filter && line == 0 && !isp && dist > [24,24,24,14,2,0,0][n as usize];
             e.angular(&mut data,Direction { w,h,mode,line,luma:k==0,gaussian,max })?;
         }
-        if w.min(h) >= 4 && line == 0 && !pred.bdpcm[k.min(1)] && mode < 81 && !(19..50).contains(&mode) {
+        if mip.is_none() && w.min(h) >= 4 && line == 0 && !pred.bdpcm[k.min(1)] && mode < 81 && !(19..50).contains(&mode) {
             e.combine(w,h,mode,max,&mut data);
         }
         let stride = self.p.w as usize/if k == 0 { 1 } else { self.sub.0 };
@@ -299,7 +301,7 @@ mod tests {
         let e = extend(vec![-1;39],19,721,false);
         let mut a = [0;64];
         for mode in (-14..0).chain(2..=80) {
-            for line in [0,1,3] {
+            for line in [0,1,2] {
                 e.angular(&mut a,Direction { w:8,h:8,mode,line,luma:true,gaussian:false,max:1023 }).unwrap();
                 if line == 0 && !(19..50).contains(&mode) { e.combine(8,8,mode,1023,&mut a); }
                 assert_eq!(a,[721;64]);
@@ -309,4 +311,61 @@ mod tests {
         assert_eq!(angle(66),(32,512));
         assert_eq!(angle(34),(-32,512));
     }
+}
+
+impl Edges {
+    fn matrix(&self, w: usize, h: usize, (transpose,mode): (bool,u32), max: i32, out: &mut [i32]) -> R<()> {
+        use weights::*;
+        let (n,m,limit) = match (w,h) {
+            (4,4) => (4,2,16),
+            (4,_)|(_,4)|(8,8) => (4,4,8),
+            _ => (8,4,6),
+        };
+        check(w.min(h) >= n && mode < limit,"invalid VVC matrix mode or block size")?;
+        let mut input = [0;8];
+        for (i,(edge,size)) in [(&self.top,w),(&self.left,h)].into_iter().enumerate() {
+            let step = size/m;
+            let base = (i^transpose as usize)*m;
+            for (j,chunk) in edge[1..=size].chunks_exact(step).enumerate() {
+                input[base+j] = (chunk.iter().sum::<i32>()+step as i32/2)/step as i32;
+            }
+        }
+        let origin = input[0];
+        input[0] = (max+1)/2;
+        let samples = &input[(n == 8) as usize..2*m];
+        let (dx,dy) = (w/n,h/n);
+        let blend = |a:i32,b:i32,t:usize,d:usize| (a*(d-t) as i32+b*t as i32+d as i32/2)/d as i32;
+        for y in 0..n {
+            let row = ((y+1)*dy-1)*w;
+            let mut prev = self.left[(y+1)*dy];
+            for x in 0..n {
+                let at = mode as usize*n*n+if transpose { x*n+y } else { y*n+x };
+                let weights: &[u8] = if n == 8 { &W2[at] } else if m == 2 { &W0[at] } else { &W1[at] };
+                let mut sum = 32;
+                for (&s,&v) in samples.iter().zip(weights) { sum += (s-origin)*(v as i32-32); }
+                let next = (origin+(sum>>6)).clamp(0,max);
+                for i in 0..dx { out[row+x*dx+i] = blend(prev,next,i+1,dx); }
+                prev = next;
+            }
+            for x in 0..w {
+                let a = if y == 0 { self.top[x+1] } else { out[row-dy*w+x] };
+                for i in 1..dy { out[row-i*w+x] = blend(out[row+x],a,i,dy); }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn matrix_tables_and_transposition() {
+    use weights::*;
+    let sum = |a:&[u8]| a.iter().map(|&v| v as u32).sum::<u32>();
+    assert_eq!([sum(W0.as_flattened()),sum(W1.as_flattened()),sum(W2.as_flattened())],[45638,40817,111825]);
+    let e = Edges { top:vec![0,10,10,20,20],left:vec![0,30,30,40,40] };
+    let mut out = [0;16];
+    e.matrix(4,4,(false,0),255,&mut out).unwrap();
+    assert_eq!(out[0],26);
+    let mut tr = [0;16];
+    Edges { top:e.left,left:e.top }.matrix(4,4,(true,0),255,&mut tr).unwrap();
+    for i in 0..16 { assert_eq!(out[i],tr[(i%4)*4+i/4]); }
 }

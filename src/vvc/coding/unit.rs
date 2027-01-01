@@ -1,12 +1,14 @@
-//! Intra coding units, mode derivation and transform partitioning.
+//! Prediction coding units, mode derivation and transform partitioning.
 use super::*;
 use tree::{Mode,Node,Tree};
 
 #[derive(Default,Debug)]
-pub(super) struct Intra {
-    pub mode: [u8;2], pub mip: Option<(bool,u32)>, pub direct: bool,
+pub(super) struct Prediction {
+    pub bv: Option<[i16;2]>, pub mode: [u8;2], pub mip: Option<(bool,u32)>, pub direct: bool,
     pub line: usize, pub isp: u8, pub bdpcm: [bool;2], pub act: bool,
 }
+
+fn reference_line(second: bool) -> usize { 1+second as usize }
 
 fn candidates(a: u8, b: u8) -> [u8;5] {
     let (lo,hi) = (a.min(b),a.max(b));
@@ -35,7 +37,7 @@ fn chroma_mode(format: u32, luma: u8, index: usize) -> u8 {
 }
 
 impl Coding<'_,'_> {
-    fn luma_mode(&mut self, r: Rect, nb: [Option<Cell>;2], pred: &mut Intra) -> R<()> {
+    fn luma_mode(&mut self, r: Rect, nb: [Option<Cell>;2], pred: &mut Prediction) -> R<()> {
         let t = &self.s.tools;
         if t.bdpcm && r.w.max(r.h) <= t.skip as usize && self.c.bin(69,0)? {
             pred.bdpcm[0] = true;
@@ -50,7 +52,7 @@ impl Coding<'_,'_> {
             return Ok(());
         }
         if t.mrl && !r.y.is_multiple_of(self.ctu) && self.c.bin(72,0)? {
-            pred.line = if self.c.bin(72,1)? { 3 } else { 1 };
+            pred.line = reference_line(self.c.bin(72,1)?);
         }
         if t.isp && pred.line == 0 && r.w.max(r.h) <= self.max_tb && r.w*r.h > 16 && !pred.act
             && self.c.bin(73,0)? { pred.isp = 1+self.c.bin(74,0)? as u8; }
@@ -79,7 +81,7 @@ impl Coding<'_,'_> {
         n.qt > depth || r.w == 64 && r.h == 64 || n.horizontal && (r.w == 64 && r.h == 32 || n.vertical)
     }
 
-    fn chroma(&mut self, r: Rect, n: Node, pred: &mut Intra) -> R<()> {
+    fn chroma(&mut self, r: Rect, n: Node, pred: &mut Prediction) -> R<()> {
         let t = &self.s.tools;
         let c = r.plane(self.sub);
         if !pred.act && t.bdpcm && c.w.max(c.h) <= t.skip as usize && self.c.bin(77,0)? {
@@ -110,14 +112,17 @@ impl Coding<'_,'_> {
         let allow_ibc = luma && small && t.ibc != 0;
         let mut mode = n.mode;
         if self.sh.kind == 2 && !small { mode = Mode::Intra; }
+        if luma { self.ibc.invalidate(r); }
         if self.sh.kind != 2 || t.ibc != 0 {
             let normal = r.w*r.h != 16 && mode != Mode::Intra;
             let skip = luma && (normal || allow_ibc) && self.c.bin(64,nb.iter().flatten().filter(|c| c.skip).count())?;
             let intra = !skip && (self.sh.kind == 2 || !normal || mode == Mode::Any
                 && self.c.bin(66,nb.iter().flatten().any(|c| c.intra) as usize)?);
-            if allow_ibc && mode != Mode::Inter && (self.sh.kind == 2 && !skip || self.sh.kind != 2 && (!intra || !normal))
-                && self.c.bin(65,nb.iter().flatten().filter(|c| c.ibc).count())? {
-                return Err(missing("VVC intra block copy"));
+            let signalled = self.sh.kind == 2 && !skip || self.sh.kind != 2 && (!intra || !normal);
+            if allow_ibc && mode != Mode::Inter && (if signalled {
+                self.c.bin(65,nb.iter().flatten().filter(|c| c.ibc).count())?
+            } else { skip && self.sh.kind == 2 }) {
+                return self.copy_unit(r,n,skip);
             }
             if !intra { return Err(missing("VVC merge or inter prediction")); }
         }
@@ -125,7 +130,7 @@ impl Coding<'_,'_> {
         if t.palette && small && samples > 16 && (luma || mode != Mode::Intra) && self.c.bin(67,0)? {
             return Err(missing("VVC palette coding"));
         }
-        let mut pred = Intra { act:t.act && n.tree == Tree::Both && self.c.bin(68,0)?,..Intra::default() };
+        let mut pred = Prediction { act:t.act && n.tree == Tree::Both && self.c.bin(68,0)?,..Prediction::default() };
         if luma { self.luma_mode(r,nb,&mut pred)?; }
         if chroma { self.chroma(r,n,&mut pred)?; }
         let qp = self.transforms(r,n,&pred)?;
@@ -133,10 +138,12 @@ impl Coding<'_,'_> {
             intra:true,mode:pred.mode[0],qp:qp as i8,..Cell::default() };
         if luma { self.canvas.grid[0].mark(r,cell); }
         if chroma { self.canvas.grid[1].mark(r,Cell { mode:pred.mode[1],..cell }); }
+        self.ibc.save(r,self.p.w as usize,&self.canvas.planes,luma,chroma);
         Ok(())
     }
 
-    fn transforms(&mut self, r: Rect, n: Node, pred: &Intra) -> R<i32> {
+    pub(super) fn transforms(&mut self, r: Rect, n: Node, pred: &Prediction) -> R<i32> {
+        let intra = pred.bv.is_none();
         let mut flags = residual::Flags::default();
         let mut tus = Vec::new();
         let mut blocks = Vec::new();
@@ -156,13 +163,13 @@ impl Coding<'_,'_> {
             let cb = chroma && self.c.bin(113,pred.bdpcm[1] as usize)?;
             let cr = chroma && self.c.bin(114,if pred.bdpcm[1] { 2 } else { cb as usize })?;
             let infer = if pred.isp != 0 { last && !any }
-                else { pred.act && !cb && !cr && r.w.max(r.h) <= self.max_tb };
+                else { (!intra || pred.act) && !cb && !cr && r.w.max(r.h) <= self.max_tb };
             let ctx = if pred.isp != 0 { 2+prev as usize } else { pred.bdpcm[0] as usize };
             let y = n.tree != Tree::Chroma && (infer || self.c.bin(112,ctx)?);
             prev = y;
             any |= y;
             self.qp_changes(n.tree,r.w.max(r.h) > 64,y,cb || cr)?;
-            let joint = if chroma && self.s.tools.joint && (cb || cr)
+            let joint = if chroma && self.s.tools.joint && (if intra { cb || cr } else { cb && cr })
                 && self.c.bin(119,2*cb as usize+cr as usize-1)? {
                 if !cb { 3 } else if cr { 2 } else { 1 }
             } else { 0 };
@@ -180,13 +187,13 @@ impl Coding<'_,'_> {
         let size = if n.tree == Tree::Chroma { r.plane(self.sub) }
             else if pred.isp != 0 { blocks[0] } else { r };
         let mut lf = 0;
-        if self.s.tools.lfnst && size.w.min(size.h) >= if pred.mip.is_some() { 16 } else { 4 }
+        if intra && self.s.tools.lfnst && size.w.min(size.h) >= if pred.mip.is_some() { 16 } else { 4 }
             && r.w.max(r.h) <= self.max_tb && !tus.iter().any(|b| b.skip)
             && (pred.isp != 0 || flags.lfnst_ac) && !flags.no_lfnst && self.c.bin(97,(n.tree != Tree::Both) as usize)? {
             lf = 1+self.c.bin(97,2)? as usize;
         }
         let mut mts = 0;
-        if self.s.tools.explicit[0] && n.tree != Tree::Chroma && lf == 0 && !tus[0].skip
+        if intra && self.s.tools.explicit[0] && n.tree != Tree::Chroma && lf == 0 && !tus[0].skip
             && r.w.max(r.h) <= 32 && pred.isp == 0 && !flags.no_mts && flags.mts_ac {
             while mts < 4 && self.c.bin(98,mts)? { mts += 1; }
         }
@@ -217,7 +224,14 @@ impl Coding<'_,'_> {
                 }
             }
         }
-        for tb in tus { self.reconstruct(tb,r,pred)?; }
+        let mut parts = tus.into_iter();
+        while let Some(mut tb) = parts.next() {
+            if pred.isp == 2 && tb.k == 0 && tb.rect.w < 4 {
+                tb = group_strips(tb,&mut parts)?;
+            }
+            if tb.k != 0 { self.scale_chroma(&mut tb,r); }
+            self.reconstruct(tb,r,pred)?;
+        }
         Ok(qp)
     }
 
@@ -242,7 +256,7 @@ impl Coding<'_,'_> {
         Ok(())
     }
 
-    fn qp(&mut self, r: Rect, tree: Tree) -> i32 {
+    pub(super) fn qp(&mut self, r: Rect, tree: Tree) -> i32 {
         if !self.p.delta { return self.sh.qp; }
         if tree == Tree::Chroma { return self.canvas.grid[0].at(r.x+r.w/2,r.y+r.h/2).qp as i32; }
         let pred = self.qpred.unwrap_or_else(|| {
@@ -262,6 +276,35 @@ impl Coding<'_,'_> {
         self.prev_qp = (pred+self.delta.unwrap_or(0)+64+2*offset)%(64+offset)-offset;
         self.prev_qp
     }
+}
+
+// §8.4.5.1 uses separate transforms for thin vertical strips, but
+// they share one four-column prediction. Join only after inversion.
+fn group_strips(mut tb: transform::Transform, parts: &mut impl Iterator<Item=transform::Transform>) -> R<transform::Transform> {
+    let w = tb.rect.w;
+    let mut row_data = vec![0;4*tb.rect.h];
+    let mut add = |x:usize,data:&[i32]| {
+        for (row,strip) in row_data.chunks_exact_mut(4).zip(data.chunks_exact(w)) {
+            row[x..x+w].copy_from_slice(strip);
+        }
+    };
+    add(0,&tb.data);
+    for x in (w..4).step_by(w) {
+        let next = parts.next().ok_or_else(|| bad("incomplete VVC vertical ISP group"))?;
+        add(x,&next.data);
+    }
+    tb.rect.w = 4;
+    tb.data = row_data;
+    Ok(tb)
+}
+
+#[test]
+fn thin_isp_strips_share_prediction() {
+    let strip = |x| transform::Transform { rect:Rect { x,y:0,w:2,h:8 },k:0,skip:false,joint:0,
+        data:(0..16).map(|v| v+x as i32).collect() };
+    let group = group_strips(strip(0),&mut std::iter::once(strip(2))).unwrap();
+    assert_eq!(group.rect.w,4);
+    assert_eq!(&group.data[..8],&[0,1,2,3,2,3,4,5]);
 }
 
 fn divide(r: Rect, max: usize, list: &mut Vec<Rect>) {
@@ -284,4 +327,9 @@ fn angular_candidates_and_chroma_substitution() {
     assert_eq!(chroma_mode(1,18,2),66);
     assert_eq!(chroma_mode(2,18,2),60);
     assert_eq!(chroma_mode(2,34,4),40);
+}
+
+#[test]
+fn reference_line_is_truncated_rice_index() {
+    assert_eq!([false,true].map(reference_line),[1,2]);
 }

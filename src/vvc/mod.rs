@@ -13,6 +13,7 @@ mod contexts;
 mod cabac;
 mod adaptation;
 mod coding;
+mod digest;
 use picture::Picture;
 use sequence::{Sequence,width};
 use nal::{Nal,Reader};
@@ -42,6 +43,7 @@ pub struct Frame {
 }
 
 pub struct Decoder {
+    require_hash: bool,
     index: u32,
     base: Option<u8>,
     videos: [Option<Video>;16],
@@ -53,7 +55,7 @@ pub struct Decoder {
 
 impl Default for Decoder {
     fn default() -> Self {
-        Self { index:0,base:None,videos:std::array::from_fn(|_| None),
+        Self { require_hash:false,index:0,base:None,videos:std::array::from_fn(|_| None),
             sequences:std::array::from_fn(|_| None),pictures:std::array::from_fn(|_| None),
             dpb:Dpb::default(),aps:Default::default() }
     }
@@ -73,6 +75,9 @@ struct Access {
 
 impl Decoder {
     pub fn new() -> Self { Self::default() }
+
+    /// Require a decoded picture hash SEI for every reconstructed picture.
+    pub fn require_hashes(&mut self) { self.require_hash = true; }
 
     fn sets<'a>(sequences: &'a [Option<Sequence>;16], pictures: &'a [Option<Picture>;64],
         h: &Header) -> R<(&'a Sequence,&'a Picture)> {
@@ -195,6 +200,9 @@ impl Decoder {
             self.index = index.checked_add(1).ok_or_else(|| bad("too many VVC access units"))?;
             let order = self.dpb.prepare(s,h,&mut a.slices,tid,&mut out)?;
             if !order.skip {
+                if self.require_hash && a.messages.hash.is_none() {
+                    return Err(bad(&format!("VVC picture {index} has no decoded picture hash")));
+                }
                 let frame = reconstruct(&a,s,p,order,index,&self.aps)?;
                 self.dpb.store(s.buffer,order,tid,!h.non_ref,frame,&mut out)?;
             }
@@ -212,9 +220,10 @@ impl Decoder {
 }
 
 fn reconstruct(a: &Access, s: &Sequence, p: &Picture, order: Order, index: u32, aps: &adaptation::Adaptation) -> R<Frame> {
-    let h = a.header.as_ref().ok_or_else(|| bad("missing VVC picture header"))?;
-    if h.lmcs.is_some() { return Err(missing("VVC luma mapping")); }
     let mut planes = coding::decode(a,s,p,aps)?;
+    if let Some(hash) = &a.messages.hash {
+        digest::verify(hash,&planes,p.w as usize,s.format,s.depth,index)?;
+    }
     let [left,right,top,bottom] = p.crop;
     let width = p.w-left-right;
     let height = p.h-top-bottom;

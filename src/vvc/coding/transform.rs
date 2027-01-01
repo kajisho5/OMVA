@@ -1,7 +1,7 @@
 //! Coefficient scaling and inverse transforms (§8.7).
 use super::*;
 use matrices::*;
-use unit::Intra;
+use unit::Prediction;
 
 pub(super) fn wide(mode: u8, w: usize, h: usize) -> i32 {
     let m = mode as i32;
@@ -88,7 +88,7 @@ pub(super) struct Transform {
 }
 
 impl Coding<'_,'_> {
-    pub(super) fn inverse(&self, tb: &mut Transform, cu: Rect, pred: &Intra, qp: i32, lf: usize, mts: usize) -> R<()> {
+    pub(super) fn inverse(&self, tb: &mut Transform, cu: Rect, pred: &Prediction, qp: i32, lf: usize, mts: usize) -> R<()> {
         let (k,r) = (tb.k,tb.rect);
         let (w,h) = (r.w,r.h);
         let t = &self.s.tools;
@@ -112,7 +112,10 @@ impl Coding<'_,'_> {
         let shift = if tb.skip { 10 } else { bd+rect+log/2+10+dep as u32-range };
         let scale = [[40i64,45,51,57,64,72],[57,64,72,80,90,102]][rect as usize][q%6] << (q/6);
         let matrix = if self.sh.scaling && !tb.skip && !(lf != 0 && t.no_lfnst) && t.space != Some(pred.act) {
-            let id = if w.max(h) == 64 { [26,21,22][k] } else { (w.max(h).ilog2() as usize-2)*6+2+k };
+            let inter = pred.bv.is_some() as usize;
+            let id = if w.max(h) == 64 { [[26,21,22],[27,24,25]][inter][k] }
+                else if w.max(h) == 2 { k.saturating_sub(1) }
+                else { (w.max(h).ilog2() as usize-2)*6+2+k+3*inter };
             let aps = self.h.scaling.ok_or_else(|| bad("missing VVC scaling list id"))?;
             let bank = self.aps.matrices[aps].as_ref().ok_or_else(|| bad("missing VVC scaling list APS"))?;
             Some((id,&bank[id]))
@@ -145,7 +148,7 @@ impl Coding<'_,'_> {
             lfnst(&mut tb.data,w,h,wide(mode,size.w,size.h),lf,range);
         }
         let types = if k != 0 || pred.isp != 0 && lf != 0 { [0,0] }
-            else if t.mts && (pred.isp != 0 || !t.explicit[0] && lf == 0 && pred.mip.is_none()) {
+            else if t.mts && (pred.isp != 0 || pred.bv.is_none() && !t.explicit[0] && lf == 0 && pred.mip.is_none()) {
                 [w,h].map(|v| (4..=16).contains(&v) as u8)
             } else { [[0,0],[1,1],[2,1],[1,2],[2,2]][mts] };
         separable(&mut tb.data,w,h,types,range,bd);
