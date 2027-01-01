@@ -208,7 +208,7 @@ mod tests {
         result
     }
 
-    fn parameters() -> [Vec<u8>; 3] {
+    fn parameters(depths: [u32; 2]) -> [Vec<u8>; 3] {
         let mut v = BitWriter::default();
         let mut s = BitWriter::default();
         let mut p = BitWriter::default();
@@ -228,7 +228,8 @@ mod tests {
         v.put(0, 2);
         for n in [0, 1, 32, 32] { put_ue(&mut s, n); }
         s.flag(false);
-        for _ in 0..3 { put_ue(&mut s, 0); }
+        for depth in depths { put_ue(&mut s, depth - 8); }
+        put_ue(&mut s, 0);
         s.flag(false);
         for n in [3, 2, 0, 0, 2, 0, 3, 0, 0] { put_ue(&mut s, n); }
         s.put(0, 4);
@@ -262,8 +263,26 @@ mod tests {
     }
 
     #[test]
+    fn unequal_depths_count_bytes_per_component() {
+        // For the 32x32 plane each xor mask 0..31 occurs 32 times.
+        // In each 16x16 chroma plane the masks 0..15 occur 16 times.
+        for (depths, sums) in [([10,8], [64512u32,6016,10112]), ([8,10], [48640,7936,12032])] {
+            let [v,s,p] = parameters(depths);
+            let mut dec = Decoder::new();
+            dec.decode(&[&v,&s,&p]).unwrap();
+            let s = &dec.sps[&0];
+            assert_eq!(s.depths, depths);
+            let planes = [vec![if depths[0] == 10 { 800 } else { 32 }; 1024],
+                vec![16; 256], vec![32; 256]];
+            let mut expected = vec![2];
+            for sum in sums { expected.extend(sum.to_be_bytes()); }
+            hash::check(0, &expected, &planes, s).unwrap();
+        }
+    }
+
+    #[test]
     fn parameter_sets_activate_at_slice_and_cra_discards_buffered_pictures_after_eos() {
-        let [v, s, p] = parameters();
+        let [v, s, p] = parameters([8,8]);
         let mut dec = Decoder::new();
         assert!(dec.decode(&[&p, &s, &v]).unwrap().is_empty());
         let mut out = Vec::new();

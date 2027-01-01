@@ -37,6 +37,13 @@ Branch `codex/hevc-decoder`. Source for the codec is Rec. ITU-T H.265 (01/2026).
 - Tested starting at all ten CRA and BLA locations in NUT_A_ericsson_5 and RAP A/B with parameter sets supplied. Output was byte-identical to ffmpeg, including omission of undecodable RASL pictures.
 - Seventeen unit tests and 36 generated cases passed. Twelve exploratory wavefront encodes also matched. Saving the first CTU instead of the second, dropping saved contexts or resetting QP to zero all failed on the first picture of the 386x258 wavefront test.
 
+## Stage 6 complete
+
+- All 147 HEVC_v1 streams matched the supplied MD5s in one run of the release example. The checks covered all 9,203 display-order outputs. No fallback to SEI in place of an archive checksum was needed.
+- Bit depth is selected separately for each component in prediction, transforms, quantization, filters, hash verification and output. TSUNEQBD_A_MAIN10_Technicolor_2 matches the archive for all eight pictures with 10-bit luma and 9-bit chroma.
+- Eighteen HEVC unit tests passed. The new checksum test covers 10/8 and 8/10 using known constant planes. Using the luma byte count for both planes failed this test.
+- In RExt, 34 archive MD5s match. The remaining 15 streams reach the unsupported separate-plane or cross-component prediction check.
+
 ## Next
 
-Stage 6. Check Main 10 and unequal depths and run all 147 streams again on the same revision. Then finish range extensions, hostile input and speed.
+Stage 7. Implement cross-component residual prediction, check all 49 RExt streams, then test hostile input. Timing and speed changes belong in a separate PR on top of this branch.
