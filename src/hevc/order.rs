@@ -30,6 +30,10 @@ pub(super) struct Buffer {
 }
 
 impl Buffer {
+    pub fn reference(&self, index: u32) -> Option<i32> {
+        self.entries.iter().find(|e| e.index == index && e.reference).map(|e| e.poc)
+    }
+
     pub fn pending(&self, index: u32) -> bool {
         self.entries.iter().any(|e| e.index == index && e.latency.is_some())
     }
@@ -143,6 +147,20 @@ mod tests {
         assert_eq!(picture_order(8, 0, 16).unwrap(), 16);
         assert_eq!(picture_order(0, 8, 16).unwrap(), 8);
         assert!(picture_order(i32::MAX, 0, 16).is_err());
+    }
+
+    #[test]
+    fn long_term_cycle_disambiguates_references() {
+        let mut buffer = Buffer::default();
+        for (index, poc) in [(0, 1), (1, 17)] {
+            buffer.entries.push(Entry { poc, index, reference: true, latency: None });
+        }
+        let mut slice = Slice { long: vec![headers::Long { lsb: 1, used: true, cycle: None }], ..Slice::default() };
+        assert!(buffer.mark(&slice, 34, 16).is_err());
+        slice.long[0].cycle = Some(2);
+        buffer.mark(&slice, 34, 16).unwrap();
+        assert_eq!(buffer.reference(0), Some(1));
+        assert_eq!(buffer.reference(1), None);
     }
 
     #[test]

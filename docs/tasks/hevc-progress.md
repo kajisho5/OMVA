@@ -17,6 +17,13 @@ Branch `codex/hevc-decoder`. Source for the codec is Rec. ITU-T H.265 (01/2026).
 - Archive MD5 matches for ipcm_A_NEC_3, ipcm_B_NEC_3, ipcm_E_NEC_2, IPCM_A_RExt_NEC_2 and IPCM_B_RExt_NEC. The other streams require later stages, including filters on PCM C and D.
 - Eleven HEVC unit tests pass. Seven temporary faults in CABAC decision and initialization, inverse transform indexing, angular direction, MD5 padding, sign hiding and QP averaging were all detected.
 
+## Stage 3 implemented
+
+- Uncropped reference storage, list construction and modification, long-term selection, merge and AMVP, spatial and temporal candidates, interpolation, explicit weighting and inter residuals. The 16x16 collocated grid survives display and cropping.
+- Fourteen unit tests and 27 generated cases pass, including P and B pictures, lossless and asymmetric partitions. Four more temporary errors in a luma tap, temporal scaling sign, collocated list and B0 availability all failed the 128x96 B-picture hash test. The first failing pictures were 1, 2, 3 and 2 respectively.
+- cip_B_NEC_3 matches the archive MD5. RAP_B_Bossen_2 reaches picture 25, which needs filtering. Full long-term stream coverage awaits filters.
+- One exploratory 64x64 testsrc2 encode (12 pictures, bframes=0, ref=1, no-temporal-mvp=1, no filters or wavefronts) has a Y hash discrepancy at picture 10. After removing suffix SEI for diagnosis, all 73,728 bytes match CI ffmpeg. The Y MD5 from both decodes is 3d2583eee2a373f82b80b879e61eeea0, the stream says b1d1de0e16dcd7ef9bd9175a2b99bfb3. The discrepancy disappears with no-early-skip=1. Cause unconfirmed. Hash checking continues to reject the original stream.
+
 ## Next
 
-Stage 3. Retain uncropped reference pictures and implement merge, AMVP, temporal candidates, interpolation and weights. Then enable the filters, partitions, random access, full HEVC_v1 and RExt checks, damaged input tests and timing.
+Stage 4. Implement deblocking and SAO, then partitions and random access, full HEVC_v1 and RExt checks, damaged input tests and timing.

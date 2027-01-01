@@ -46,7 +46,7 @@ pub struct Decoder {
     pps: BTreeMap<u32, Pps>,
     next: u32,
     check_hashes: bool,
-    ready: BTreeMap<u32, Frame>,
+    ready: BTreeMap<u32, reconstruct::Saved>,
     buffer: order::Buffer,
 }
 
@@ -147,9 +147,9 @@ impl Decoder {
     }
 
     fn output(&mut self, indices: Vec<u32>) -> R<Vec<Frame>> {
-        let frames = indices.into_iter().map(|i| self.ready.remove(&i).ok_or_else(|| invalid("missing decoded HEVC frame")))
+        let frames = indices.into_iter().map(|i| self.ready.get(&i).map(|p| p.frame(i)).ok_or_else(|| invalid("missing decoded HEVC frame")))
             .collect::<R<Vec<_>>>()?;
-        self.ready.retain(|&i, _| self.buffer.pending(i));
+        self.ready.retain(|&i, _| self.buffer.pending(i) || self.buffer.reference(i).is_some());
         Ok(frames)
     }
 
@@ -158,12 +158,13 @@ impl Decoder {
         let index = self.next;
         let (pic, indices) = self.prepare(units)?;
         if let Some(pic) = pic {
+            let Some(poc) = self.buffer.reference(index) else { return self.output(indices); };
             let p = &self.pps[&pic.pps];
             let s = &self.sps[&p.sps];
             if self.check_hashes && pic.hash.is_none() {
                 return Err(invalid(&format!("no decoded picture hash at picture {index}")));
             }
-            let frame = reconstruct::picture(s, p, &pic, index).map_err(|mut e| {
+            let frame = reconstruct::picture(s, p, &pic, index, poc, &self.ready, &self.buffer).map_err(|mut e| {
                 if e.category == "corrupt_file" { e.code = "invalid_bitstream".into(); }
                 e.message = format!("HEVC picture {index}: {}", e.message);
                 e

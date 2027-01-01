@@ -207,10 +207,10 @@ pub struct RangeTools {
     pub rotate: bool,
     pub skip_context: bool,
     pub implicit: bool,
-    _explicit: bool,
+    pub explicit: bool,
     pub extended: bool,
     pub disable_smoothing: bool,
-    _precision: bool,
+    pub precision: bool,
     pub rice: bool,
     pub align: bool,
 }
@@ -228,7 +228,7 @@ pub struct Sps {
     pub max_tb: usize,
     pub hierarchy: [usize; 2],
     pub scaling: Option<transform::Scaling>,
-    _amp: bool,
+    pub amp: bool,
     pub pcm: Option<Pcm>,
     pub strong: bool,
     pub range: RangeTools,
@@ -332,8 +332,8 @@ impl Sps {
             let extension = b.u(4)? != 0;
             if range {
                 tools = RangeTools {
-                    rotate: b.flag()?, skip_context: b.flag()?, implicit: b.flag()?, _explicit: b.flag()?,
-                    extended: b.flag()?, disable_smoothing: b.flag()?, _precision: b.flag()?,
+                    rotate: b.flag()?, skip_context: b.flag()?, implicit: b.flag()?, explicit: b.flag()?,
+                    extended: b.flag()?, disable_smoothing: b.flag()?, precision: b.flag()?,
                     rice: b.flag()?, align: b.flag()?,
                 };
             }
@@ -341,7 +341,7 @@ impl Sps {
         }
         b.end()?;
         Ok((id, Self { min_cb: 1 << min, min_tb: 1 << min_tb, max_tb: 1 << max_tb,
-            hierarchy, scaling, _amp: amp, pcm, strong, range: tools, vps, layers, format, separate, width, height, crop, depths, poc_bits,
+            hierarchy, scaling, amp, pcm, strong, range: tools, vps, layers, format, separate, width, height, crop, depths, poc_bits,
             limits, ctb, sao, short, long, temporal, color, aspect }))
     }
 }
@@ -391,6 +391,7 @@ pub struct Pps {
     override_filter: bool,
     filter: Filter,
     lists: bool,
+    pub parallel: usize,
     extension: bool,
     offset_list: bool,
 }
@@ -431,7 +432,7 @@ impl Pps {
         }
         if b.flag()? { p.scaling = Some(transform::Scaling::read(b, true)?); }
         p.lists = b.flag()?;
-        b.ue(4)?;
+        p.parallel = 2 + b.ue(4)? as usize;
         p.extension = b.flag()?;
         if b.flag()? {
             let range = b.flag()?;
@@ -475,6 +476,11 @@ pub struct Slice {
     pub output: bool,
     pub lsb: u32,
     pub short: Short,
+    pub lists: [Vec<usize>; 2],
+    pub weights: [Vec<[Weight; 3]>; 2],
+    pub collocated: Option<(usize, usize)>,
+    pub zero_l1: bool,
+    pub merge_count: usize,
     pub long: Vec<Long>,
     pub kind: u32,
     pub sao: [bool; 2],
@@ -482,29 +488,47 @@ pub struct Slice {
     pub filter: Filter,
 }
 
-fn weights(b: &mut Bits, chroma: bool, counts: &[u32]) -> R<()> {
-    let denom = b.ue(7)? as i32;
-    if chroma { b.se(-denom, 7 - denom)?; }
-    for &count in counts {
-        let luma = b.u(count)?;
-        let colour = if chroma { b.u(count)? } else { 0 };
-        for i in (0..count).rev() {
-            if luma & (1 << i) != 0 {
-                b.se(-128, 127)?;
-                b.se(-32768, 32767)?;
-            }
-            if colour & (1 << i) != 0 {
-                for _ in 0..2 {
-                    b.se(-128, 127)?;
-                    b.se(-131072, 131071)?;
-                }
-            }
-        }
-    }
-    Ok(())
+#[derive(Clone, Copy, Default)]
+pub struct Weight {
+    pub denom: u32,
+    pub factor: i32,
+    pub offset: i32,
 }
 
 impl Slice {
+    fn weights(&mut self, b: &mut Bits, s: &Sps, chroma: bool, counts: &[u32]) -> R<()> {
+        let y = b.ue(7)? as i32;
+        let c = if chroma { y + b.se(-y, 7 - y)? } else { 0 };
+        let mut flags = 0;
+        for (list, &count) in counts.iter().enumerate() {
+            let luma = b.u(count)?;
+            let colour = if chroma { b.u(count)? } else { 0 };
+            flags += luma.count_ones() + 2 * colour.count_ones();
+            require(flags <= 24, "too many signalled prediction weights")?;
+            for i in (0..count).rev() {
+                let mut weights = [Weight::default(); 3];
+                for (plane, w) in weights.iter_mut().enumerate() {
+                    let channel = (plane != 0) as usize;
+                    w.denom = [y, c][channel] as u32;
+                    w.factor = 1 << w.denom;
+                    if [luma, colour][channel] & (1 << i) == 0 { continue; }
+                    w.factor += b.se(-128, 127)?;
+                    let depth = s.depths[channel];
+                    let shift = if s.range.precision { 0 } else { depth - 8 };
+                    let half = 1 << (depth - shift - 1);
+                    w.offset = if plane == 0 {
+                        b.se(-half, half - 1)?
+                    } else {
+                        let delta = b.se(-4*half, 4*half - 1)?;
+                        (half + delta - ((half * w.factor) >> w.denom)).clamp(-half, half - 1)
+                    } << shift;
+                }
+                self.weights[list].push(weights);
+            }
+        }
+        Ok(())
+    }
+
     fn rps(&mut self, b: &mut Bits, s: &Sps) -> R<()> {
         self.lsb = b.u(s.poc_bits)?;
         self.short = if b.flag()? {
@@ -557,21 +581,21 @@ impl Slice {
             }
             let total = self.short.iter().filter(|r| r.1).count() + self.long.iter().filter(|r| r.used).count();
             require(total > 0, "inter slice without a current reference")?;
-            if p.lists && total > 1 {
-                for &n in &refs[..lists] {
-                    if b.flag()? {
-                        for _ in 0..n { b.index(total)?; }
-                    }
+            for (list, &n) in refs[..lists].iter().enumerate() {
+                let modified = p.lists && total > 1 && b.flag()?;
+                for i in 0..n {
+                    self.lists[list].push(if modified { b.index(total)? } else { i as usize % total });
                 }
             }
-            if lists == 2 { b.flag()?; }
+            self.zero_l1 = lists == 2 && b.flag()?;
             if p.cabac_init && b.flag()? { self.init = 3 - self.init; }
             if temporal {
                 let list = (lists == 2 && !b.flag()?) as usize;
-                if refs[list] > 1 { b.ue(refs[list] - 1)?; }
+                let index = if refs[list] > 1 { b.ue(refs[list] - 1)? } else { 0 };
+                self.collocated = Some((list, index as usize));
             }
-            if p.weights[self.kind as usize] { weights(b, chroma, &refs[..lists])?; }
-            b.ue(4)?;
+            if p.weights[self.kind as usize] { self.weights(b, s, chroma, &refs[..lists])?; }
+            self.merge_count = 5 - b.ue(4)? as usize;
         }
         self.qp = p.qp + b.se(-99, 99)?;
         require((-(s.depths[0] as i32 - 8) * 6..=51).contains(&self.qp), "slice QP outside range")?;

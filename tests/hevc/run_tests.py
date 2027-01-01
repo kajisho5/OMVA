@@ -66,6 +66,15 @@ def main():
     subprocess.run(["cargo", "build", "--release", "--example", "hevc_decode"], cwd=ROOT, check=True)
     with tempfile.TemporaryDirectory() as tmp:
         crc_picture(Path(tmp))
+        for fmt, size, opt in [
+            ("yuv420p", "128x96", "bframes=0"),
+            ("yuv420p", "128x96", "bframes=4"),
+            ("yuv420p", "246x186", "bframes=4:amp=1:rect=1"),
+            ("yuv420p10le", "144x128", "bframes=4:weightb=1:weightp=1:ref=6"),
+            ("yuv422p10le", "146x114", "bframes=3:amp=1:rect=1"),
+            ("yuv444p", "128x96", "bframes=2:lossless=1"),
+        ]:
+            compare(Path(tmp), size, fmt, "no-sao=1:no-deblock=1:wpp=0:" + opt, 12, 1)
         for fmt in ("yuv420p", "yuv422p", "yuv444p", "yuv420p10le", "yuv422p10le", "yuv444p10le", "gray"):
             # Multiple CTU rows exercise unavailable bottom-left reference samples.
             for i, opt in enumerate(("crf=18:tskip=1", "lossless=1", "qp=27:scaling-list=default")):
