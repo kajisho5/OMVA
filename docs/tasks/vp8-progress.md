@@ -37,6 +37,10 @@ Median of three complete process wall times in seconds. Each stream is four fram
 
 Summed times 2.3100 → 1.0545 → 0.6063 and 2.5721 → 2.0594 → 1.3510. Both changes improved the aggregate by over 5% in both runs. Individual comparisons are noisy, with 2160p version 0 slower than ffmpeg in both runs. All timing outputs match ffmpeg byte for byte. Both optimizations retained 1,932/1,932 matches. The final build passed all 576 generated pictures and the repeated 20,000 mutations with identical totals, maximum 55.463 ms, peak RSS 8,448 KiB.
 
+## Repository checks
+
+`cargo test` passed 671 tests. `cargo test --example vp8_decode` built the example (no additional tests). `cargo clippy` and `cargo clippy --example vp8_decode` finished without warnings. `python3 .claude/skills/verify/check.py vp8` passed in 13.0 s.
+
 ## Next
 
-Finish repository checks. No merge requested.
+Review the resource cap and display scaling limitations above before integration. No merge requested.
