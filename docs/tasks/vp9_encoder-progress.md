@@ -24,6 +24,21 @@ An overflow-checked Rust driver tried 20,000 seeded mutations on batches formed 
 
 Tested 24 individual faults in scratch copies. Each was detected by a Rust test or an OMVA byte comparison from the integration test.
 
+## Stage 5 — speed and matched-quality comparison
+
+Four testsrc2 pictures per case, 4:2:0 at 24 fps. Median seconds of three file-to-file runs per variant on a shared four-core host. Rust variants were interleaved, as were ffmpeg 9.1 libvpx-vp9 -lossless 1 with -threads 1 and with the default thread setting. The ffmpeg settings gave equal sizes. Both decoders reproduced the raw samples of each Rust variant and ffmpeg reproduced the raw samples from libvpx. The four Rust variants wrote identical IVF bytes.
+
+|Case|Serial|Flat DC only|Threads only|Both|ffmpeg single|ffmpeg default|Rust bytes|ffmpeg bytes|
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+|1080p 8|0.3503|0.4577|0.2915|0.1808|3.9043|2.1955|720137|445229|
+|1080p 10|0.6551|0.6188|0.4350|0.2869|7.4088|3.0474|1075585|593113|
+|2160p 8|1.7933|1.6185|0.7477|0.7152|12.5812|8.2032|2556616|1702950|
+|2160p 10|1.5953|1.3762|0.7874|0.8155|20.3078|13.5892|3849368|2280756|
+
+Retained both flat-block transform shortcuts and up to four independent scoped workers. Sums of medians 4.3940 → 4.0712 → 1.9984 s, 7.3% and 50.9% reductions. Flat DC alone regressed at 1080p 8-bit and the combination lost slightly to threads alone at 2160p 10-bit. The final encoder was faster here but used 50–81.3% more bytes than libvpx. General inter prediction is absent. Timing is sensitive to other jobs and these are short synthetic clips.
+
+All eight Rust tests and 288 dual-decoder comparisons passed again. The repeated hostile run returned 3,067 outputs and 16,933 errors with a 63.57 ms maximum, 8,320 KiB peak child RSS, no panics or timeouts. Both cargo clippy checks passed.
+
 ## Next
 
-Measure serial and parallel encoding and check every output against both decoders.
+Finish repository tests and the pinned verification script.

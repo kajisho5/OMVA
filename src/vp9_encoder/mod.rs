@@ -49,16 +49,24 @@ impl Encoder {
         if raw.is_empty() || !raw.len().is_multiple_of(n) || raw.len() / n > 4 {
             return Err(corrupt("invalid_bitstream", &format!("VP9 batch: {} bytes for 1 to 4 frames of {n} bytes", raw.len())));
         }
-        raw.chunks_exact(n).enumerate().map(|(i,picture)| {
-            if i != 0 && picture == &raw[(i-1)*n..i*n] {
-                Ok(self.repeat())
-            } else {
-                self.encode(picture).map_err(|mut e| {
-                    e.message = format!("VP9 batch frame {i}: {}", e.message);
-                    e
-                })
+        if raw.len() == n { return self.encode(raw).map(|v| vec![v]); }
+        std::thread::scope(|scope| {
+            let mut jobs = Vec::new();
+            for (i,picture) in raw.chunks_exact(n).enumerate() {
+                let job = if i != 0 && picture == &raw[(i-1)*n..i*n] {
+                    None
+                } else {
+                    Some(std::thread::Builder::new().spawn_scoped(scope, move || self.encode(picture))
+                        .map_err(|e| crate::io_err("backend_failure", &format!("VP9 worker {i}: {e}")))?)
+                };
+                jobs.push(job);
             }
-        }).collect()
+            jobs.into_iter().enumerate().map(|(i,job)| {
+                let Some(job) = job else { return Ok(self.repeat()); };
+                job.join().map_err(|_| crate::io_err("backend_failure", &format!("VP9 worker {i} failed")))?
+                    .map_err(|mut e| { e.message = format!("VP9 batch frame {i}: {}", e.message); e })
+            }).collect()
+        })
     }
 
     /// One raw picture in Y, U, V order. Wider samples are little-endian u16.

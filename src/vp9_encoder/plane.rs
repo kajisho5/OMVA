@@ -64,6 +64,11 @@ impl Plane {
             (0,_) | (_,0) => (sum+2) >> 2,
             _ => (sum+4) >> 3,
         };
+        if (0..4).all(|r| v[i+r*s..i+r*s+4] == [v[i];4]) {
+            let mut q = [0;16];
+            q[0] = (v[i]-dc)*4;
+            return q;
+        }
         transform(std::array::from_fn(|k| v[i+s*(k/4)+k%4]-dc))
     }
 
