@@ -101,3 +101,30 @@ mod tests {
         assert!(ivf(&data,|_| Ok(())).is_err());
     }
 }
+
+mod residual;
+mod intra;
+
+struct Plane {
+    stride: usize,
+    pixels: Vec<u8>,
+}
+
+impl Plane {
+    fn new(width: usize, height: usize) -> Self {
+        Self { stride:width,pixels:vec![0;width*height] }
+    }
+
+    fn add(&mut self, x: usize, y: usize, block: &residual::Block) {
+        for j in 0..4 {
+            let start=(y+j)*self.stride+x;
+            for (d,&v) in self.pixels[start..start+4].iter_mut().zip(&block[j*4..]) {
+                *d=(i32::from(*d)+v).clamp(0,255) as u8;
+            }
+        }
+    }
+}
+
+mod filter;
+mod decode;
+pub use decode::{Decoder,Frame};
