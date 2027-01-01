@@ -1486,8 +1486,11 @@ fn movie(input: &Input, info: Segment, reader: Reader, mut facts: Facts, unrecog
                 Length::Unknown => shown(&frames, entry, tick, stated_end)?,
                 length => heard(&frames, described.rate, tick, matches!(length, Length::Bytes(_)))?,
             };
-            // So many samples does a decoder need before it is right.
-            if entry.preroll > 0 && entry.kind == 2 && timed.samples.count() > 0 {
+            // So many samples does a decoder need before it is right. Every frame of AAC
+            // needs the one in front of it. Movies have to say so: without that, Apple's
+            // software takes the start of the sound for the work of an encoder.
+            let is_aac = entry.codec.starts_with("A_AAC");
+            if (entry.preroll > 0 || is_aac) && entry.kind == 2 && timed.samples.count() > 0 {
                 let average = (timed.samples.length() / timed.samples.count() as i64).max(1);
                 let count = units(entry.preroll.min(10 * SECOND as u64) as i64, timed.timescale).div_euclid(average) + 1;
                 groups = foreign::roll(timed.samples.count() as u32, count.clamp(1, 1000) as u16)?;

@@ -2,7 +2,7 @@
 //! that nothing but the rule decides.
 
 use super::*;
-use crate::movie::Movie;
+use crate::movie::{Movie, Preroll};
 
 /// An element. Its length has as many bytes as it needs, or eight.
 fn element(id: u32, content: &[u8]) -> Vec<u8> {
@@ -235,6 +235,18 @@ fn sound_that_is_not_played_stays_hidden() {
     let movie = read_all(file(&[], &[sound(1, &more)], &[cluster(0, &[simple(1, 0, &[1; 200]), last])])).unwrap();
     assert_eq!(edits(&movie, 0), [(150, 20)]);
     assert!(movie.tracks[0].has_roll);
+}
+
+#[test]
+fn frames_of_aac_need_the_one_in_front() {
+    let audio = element(0xE1, &[real(0xB5, 44_100.0), uint(0x9F, 2)].concat());
+    for (preroll, distance) in [(None, 1), (Some(80_000_000), 4)] {
+        let more = [audio.clone(), element(0x63A2, &[0x12, 0x10]), preroll.map_or(Vec::new(), |time| uint(0x56BB, time))].concat();
+        let blocks = [0, 23, 46].map(|time| simple(1, time, &[1; 200]));
+        let movie = read_all(file(&[], &[entry(1, 2, "A_AAC", &more)], &[cluster(0, &blocks)])).unwrap();
+        assert!(movie.tracks[0].has_roll);
+        assert_eq!(movie.tracks[0].preroll(&movie.moov), Preroll::Samples(distance));
+    }
 }
 
 #[test]

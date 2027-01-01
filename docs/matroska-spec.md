@@ -58,7 +58,7 @@ Files state times in whole milliseconds as a rule, so pictures at 29.97 per seco
 - The timescale is the sample rate, and the length of a frame comes from the frame itself (§5), not from the times in the file
 - A block that begins more than half a frame and two ticks before or behind the end of the one in front of it begins a new part. The movie then has a pause there, or ends the earlier part sooner. Smaller deviations come from rounding and are ignored
 - What lies before the time 0 because of `CodecDelay` is not played. `DiscardPadding` of the last block shortens the end
-- `SeekPreRoll` becomes a sample group of the type `roll`
+- `SeekPreRoll` becomes a sample group of the type `roll`. AAC gets one of at least one frame even if the file states nothing: every frame needs the one in front of it, and Apple's software leaves out 2,112 samples more at the start of a movie that does not say so
 - Uncompressed sound has one sample per point in time, as in all movies
 - If nothing of a track is played, for example because `CodecDelay` hides all of it, an edit list says so. Without one, a player would play all of it
 
