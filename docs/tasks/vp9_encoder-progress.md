@@ -39,6 +39,10 @@ Retained both flat-block transform shortcuts and up to four independent scoped w
 
 All eight Rust tests and 288 dual-decoder comparisons passed again. The repeated hostile run returned 3,067 outputs and 16,933 errors with a 63.57 ms maximum, 8,320 KiB peak child RSS, no panics or timeouts. Both cargo clippy checks passed.
 
+## Final verification
+
+cargo test passed 661 tests. cargo test --example vp9_encode completed without separate example unit cases. cargo clippy and cargo clippy --example vp9_encode were clean. python3 .claude/skills/verify/check.py vp9_encoder passed the pinned component in 21.4 seconds.
+
 ## Next
 
-Finish repository tests and the pinned verification script.
+No merge. Limitations remain as described above, including the size penalty from using key frames for all changed pictures.
