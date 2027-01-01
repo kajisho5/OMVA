@@ -17,6 +17,21 @@ impl Bits {
 use super::Writer;
 
 impl Encoder {
+    fn prefix(&self, bits: &mut Bits) {
+        bits.put(2,2);
+        bits.put((self.sampling != 1) as usize,1);
+        bits.put((self.depth != 8) as usize,1);
+        if self.sampling != 1 && self.depth != 8 { bits.put(0,1); }
+    }
+
+    pub(super) fn repeat(&self) -> Vec<u8> {
+        let mut bits = Bits::default();
+        self.prefix(&mut bits);
+        bits.put(1,1);
+        bits.put(0,3); // slot 0 was refreshed by the last key frame
+        bits.0
+    }
+
     pub(super) fn frame(&self, tile: Vec<u8>) -> Vec<u8> {
         let mut compressed = Writer::new();
         compressed.bit(128,false); // fixed coefficient probabilities
@@ -24,10 +39,7 @@ impl Encoder {
         let compressed = compressed.finish();
 
         let mut bits = Bits::default();
-        bits.put(2,2);
-        bits.put((self.sampling != 1) as usize,1);
-        bits.put((self.depth != 8) as usize,1);
-        if self.sampling != 1 && self.depth != 8 { bits.put(0,1); }
+        self.prefix(&mut bits);
         bits.put(3,4); // shown error-resilient key frame
         bits.put(0x498342,24);
         if self.depth != 8 { bits.put((self.depth == 12) as usize,1); }

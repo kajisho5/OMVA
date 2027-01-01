@@ -12,6 +12,12 @@ Use the inverse of the lifting operations in §8.7.1.10, 4x4 DC prediction, the 
 
 Six unit tests passed. A scratch driver fed 48 streams to OMVA and ffmpeg 9.1, four geometries (1x1, 7x9, 63x75, 135x67), three depths (8, 10, 12) and four sampling formats (4:2:0, 4:2:2, 4:4:4, 4:4:0). All 192 zero, maximum, random and neutral pictures reproduced the raw bytes through each decoder.
 
+## Stage 3 — redisplay and integration
+
+Batches of one to four raw pictures begin with a key frame. When the entire next picture is identical, §6.2 and §8.9 allow a header selecting reference slot zero. Every other picture is a key frame. The test changes the very last source byte to check the exact-match condition. The example uses this batch API.
+
+Eight Rust unit tests passed. The integration test logic against standalone binaries matched 288 pictures through each decoder. It includes repeated maximum and random pictures in all twelve formats.
+
 ## Next
 
-Add redisplay of repeated pictures, then hostile input checks, fault tests and timing comparisons.
+Finish hostile input and mutation checks, optimize the measured paths and compare lossless streams.

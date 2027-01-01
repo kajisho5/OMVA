@@ -43,6 +43,24 @@ impl Encoder {
         (self.w * self.h + 2 * cw * ch) * self.depth.div_ceil(8)
     }
 
+    /// One to four consecutive pictures. Each batch starts with a key frame.
+    pub fn encode_batch(&self, raw: &[u8]) -> R<Vec<Vec<u8>>> {
+        let n = self.frame_bytes();
+        if raw.is_empty() || !raw.len().is_multiple_of(n) || raw.len() / n > 4 {
+            return Err(corrupt("invalid_bitstream", &format!("VP9 batch: {} bytes for 1 to 4 frames of {n} bytes", raw.len())));
+        }
+        raw.chunks_exact(n).enumerate().map(|(i,picture)| {
+            if i != 0 && picture == &raw[(i-1)*n..i*n] {
+                Ok(self.repeat())
+            } else {
+                self.encode(picture).map_err(|mut e| {
+                    e.message = format!("VP9 batch frame {i}: {}", e.message);
+                    e
+                })
+            }
+        }).collect()
+    }
+
     /// One raw picture in Y, U, V order. Wider samples are little-endian u16.
     pub fn encode(&self, raw: &[u8]) -> R<Vec<u8>> {
         if raw.len() != self.frame_bytes() {
@@ -143,5 +161,35 @@ mod tests {
         assert!(Encoder::new(usize::MAX,2,8,1).is_err());
         assert!(Encoder::new(1,1,11,1).is_err());
         assert!(Encoder::new(1,1,12,0).is_err());
+    }
+}
+
+#[cfg(test)]
+mod batch {
+    use super::*;
+
+    #[test]
+    fn repeat_only_after_exact_match() {
+        for (d,s,header) in [(8,1,&[0x88][..]), (8,2,&[0xa8]), (10,1,&[0x98]), (12,3,&[0xb4,0])] {
+            let enc = Encoder::new(5,7,d,s).unwrap();
+            let n = enc.frame_bytes();
+            let mut raw = vec![0;4*n];
+            raw[3*n-1] = 1;
+            let batch = enc.encode_batch(&raw).unwrap();
+            assert_eq!(batch[0], enc.encode(&raw[..n]).unwrap());
+            assert_eq!(batch[1], header);
+            assert_eq!(batch[2], enc.encode(&raw[2*n..3*n]).unwrap());
+            assert_eq!(batch[3], batch[0]);
+            assert!(enc.encode_batch(&raw[1..]).is_err());
+            assert!(enc.encode_batch(&[]).is_err());
+            assert!(enc.encode_batch(&raw.repeat(2)).is_err());
+        }
+    }
+
+    #[test]
+    fn high_bits() {
+        let enc = Encoder::new(1,1,10,1).unwrap();
+        assert!(enc.encode(&[255,3,0,0,0,0]).is_ok());
+        assert!(enc.encode(&[0,4,0,0,0,0]).is_err());
     }
 }

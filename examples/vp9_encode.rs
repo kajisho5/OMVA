@@ -24,13 +24,17 @@ fn main() -> Result<(), String> {
     for v in [w,h] { out.write_all(&(v as u16).to_le_bytes()).map_err(io)?; }
     for v in [24,1,count,0] { out.write_all(&v.to_le_bytes()).map_err(io)?; }
     let mut data = Vec::new();
-    for i in 0..count {
+    for start in (0..count).step_by(4) {
+        let size = bytes * (count-start).min(4) as usize;
         data.clear();
-        input.by_ref().take(bytes as u64).read_to_end(&mut data).map_err(io)?;
-        let unit = enc.encode(&data).map_err(|e| format!("frame {i}: {e:?}"))?;
-        out.write_all(&(unit.len() as u32).to_le_bytes()).map_err(io)?;
-        out.write_all(&u64::from(i).to_le_bytes()).map_err(io)?;
-        out.write_all(&unit).map_err(io)?;
+        input.by_ref().take(size as u64).read_to_end(&mut data).map_err(io)?;
+        if data.len() != size { return Err(format!("truncated input at batch starting at {start}")); }
+        let units = enc.encode_batch(&data).map_err(|e| format!("batch starting at {start}: {e:?}"))?;
+        for (j, unit) in units.iter().enumerate() {
+            out.write_all(&(unit.len() as u32).to_le_bytes()).map_err(io)?;
+            out.write_all(&(u64::from(start)+j as u64).to_le_bytes()).map_err(io)?;
+            out.write_all(unit).map_err(io)?;
+        }
     }
     out.flush().map_err(io)
 }
