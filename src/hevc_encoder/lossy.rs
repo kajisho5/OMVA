@@ -2,6 +2,9 @@
 //! the reference neighbourhood for each subsequent coding unit.
 use super::{bad,headers,quant,residual::Contexts,stuff,Cabac,Format,State,R,unsupported};
 
+mod motion;
+use motion::{Motion,Vector,References};
+
 #[derive(Clone,Copy,Debug)]
 struct Area { x:usize, y:usize, n:usize }
 
@@ -51,7 +54,7 @@ impl Picture {
 }
 
 #[derive(Clone,Copy)]
-struct Cell { mode:u8, split:bool }
+struct Cell { mode:u8, split:bool, motion:Option<Motion>, skipped:bool }
 
 struct Canvas {
     rec:Picture,
@@ -79,7 +82,7 @@ impl Canvas {
     }
 
     fn commit(&mut self, b:&Block) {
-        self.set(b.area,Some(Cell { mode:b.mode,split:b.area.n==16 }));
+        self.set(b.area,Some(Cell { mode:b.mode,split:b.area.n==16,motion:b.motion,skipped:b.skip }));
         for (k,plane) in b.planes.iter().enumerate() {
             let Area {x,y,n}=b.area.plane(k);
             for (j,row) in plane.samples.chunks_exact(n).enumerate() {
@@ -150,6 +153,7 @@ struct Plane {
 
 struct Block {
     area:Area, mode:u8, planes:[Plane;3], mpm:[u8;3],
+    motion:Option<Motion>, predictors:[Vector;2], skip:bool, neighbours:usize,
 }
 
 fn candidates(a:u8,b:u8) -> [u8;3] {
@@ -161,11 +165,10 @@ fn candidates(a:u8,b:u8) -> [u8;3] {
 }
 
 #[derive(Clone)]
-struct Model { ctx:Contexts, split:[State;3] }
+struct Model { ctx:Contexts, split:[State;3], inter:motion::Syntax, kind:usize, two:bool }
 
 impl Block {
-    fn write(&self, c:&mut Cabac, m:&mut Model) {
-        let ctx=&mut m.ctx;
+    fn write_mode(&self,c:&mut Cabac,ctx:&mut Contexts) {
         if self.area.n==16 { c.decision(&mut ctx.part,true); }
         let index=self.mpm.iter().position(|&v| v==self.mode);
         c.decision(&mut ctx.mode,index.is_some());
@@ -176,9 +179,37 @@ impl Block {
             c.fixed(5,u32::from(self.mode)-self.mpm.iter().filter(|&&v| v<self.mode).count() as u32);
         }
         c.decision(&mut ctx.chroma,false);
+    }
+
+    fn write(&self,c:&mut Cabac,m:&mut Model) {
+        let ctx=&mut m.ctx;
+        if m.kind!=0 {
+            c.decision(&mut ctx.skip[self.neighbours],self.skip);
+            if self.skip { return; }
+            c.decision(&mut ctx.pred,self.motion.is_none());
+        }
+        if let Some(pair)=self.motion {
+            c.decision(&mut ctx.part,true);
+            let mv=&mut m.inter;
+            c.decision(&mut mv.merge,false);
+            if m.kind==2 {
+                let both=pair.iter().all(Option::is_some);
+                c.decision(&mut mv.direction[usize::from(self.area.n==16)],both);
+                if !both { c.decision(&mut mv.direction[4],pair[1].is_some()); }
+            } else if m.two {
+                c.decision(&mut mv.reference,pair[1].is_some());
+            }
+            for (i,&v) in pair.iter().enumerate() {
+                if let Some(v)=v { mv.difference(c,v,self.predictors[i]); }
+            }
+        } else { self.write_mode(c,ctx); }
         let flags=self.planes.each_ref().map(|p| !p.levels.is_empty());
+        if self.motion.is_some() {
+            c.decision(&mut m.inter.root,flags.contains(&true));
+            if !flags.contains(&true) { return; }
+        }
         for flag in &flags[1..] { c.decision(&mut ctx.cbf[1],*flag); }
-        c.decision(&mut ctx.cbf[0],flags[0]);
+        if self.motion.is_none() || flags[1] || flags[2] { c.decision(&mut ctx.cbf[0],flags[0]); }
         for (k,p) in self.planes.iter().enumerate() {
             if flags[k] { ctx.block(c,&p.levels,self.area.plane(k).n,k!=0); }
         }
@@ -188,11 +219,11 @@ impl Block {
 }
 
 struct Search<'a> {
-    source:&'a Picture, canvas:Canvas, qp:u32, lambda:u64,
+    source:&'a Picture, refs:References<'a>, canvas:Canvas, qp:u32, lambda:u64,
 }
 
 impl Search<'_> {
-    fn trial(&self,a:Area,mode:u8) -> Block {
+    fn trial(&self,a:Area,mode:u8,motion:Option<Motion>,predictors:[Vector;2],skip:bool) -> Block {
         let (x,y)=(a.x as isize,a.y as isize);
         let left=self.canvas.neighbour(x-1,y).map_or(1,|v| v.mode);
         let above=if a.y%32==0 {1} else {self.canvas.neighbour(x,y-1).map_or(1,|v| v.mode)};
@@ -200,9 +231,12 @@ impl Search<'_> {
         let planes=std::array::from_fn(|k| {
             let n=a.plane(k).n;
             let target=self.source.patch(a,k);
-            let mut samples=self.canvas.intra(a,k,mode);
+            let mut samples=match motion {
+                Some(pair)=>self.refs.predict(a,k,pair),
+                None=>self.canvas.intra(a,k,mode),
+            };
             let diff:Vec<_>=target.iter().zip(&samples).map(|(v,p)| v-p).collect();
-            let mut levels=quant::encode(&diff,n,depth,self.qp,k!=0);
+            let mut levels=if skip {vec![]} else {quant::encode(&diff,n,depth,self.qp,k!=0)};
             if levels.iter().all(|&v| v==0) { levels.clear(); }
             else {
                 let inv=quant::decode(&levels,n,depth,self.qp,k!=0);
@@ -211,12 +245,32 @@ impl Search<'_> {
             let distortion=target.iter().zip(&samples).map(|(v,p)| (v-p).pow(2) as u64).sum();
             Plane { levels,samples,distortion }
         });
-        Block { area:a,mode,planes,mpm:candidates(left,above) }
+        let neighbours=[(x-1,y),(x,y-1)].iter().filter(|&&(i,j)| self.canvas.neighbour(i,j).is_some_and(|v| v.skipped)).count();
+        Block { area:a,mode,planes,mpm:candidates(left,above),motion,predictors,skip,neighbours }
     }
 
     fn choose(&self, a:Area, c:&mut Cabac, m:&Model) -> Block {
-        let mut trials=[1,0,10,26].into_iter().map(|mode| {
-            let b=self.trial(a,mode);
+        let mut predictors=[Vector(0,0);2];
+        let mut modes=vec![];
+        if self.refs.kind()!=0 {
+            let merge=self.refs.merge(&self.canvas,a);
+            modes.push((1,Some(merge),true));
+            let target=self.source.patch(a,0);
+            let mut pair=[None;2];
+            for (i,&pic) in self.refs.pictures.iter().enumerate() {
+                let Some(pic)=pic else { continue };
+                predictors[i]=self.refs.predictor(&self.canvas,a,i);
+                let v=motion::search(&target,pic,a,predictors[i],self.lambda.isqrt());
+                let mut one=[None;2];
+                one[i]=Some(v);
+                modes.push((1,Some(one),false));
+                pair[i]=Some(v);
+            }
+            if self.refs.kind()==2 { modes.push((1,Some(pair),false)); }
+        }
+        modes.extend([1,0,10,26].map(|mode| (mode,None,false)));
+        let mut trials=modes.into_iter().map(|(mode,motion,skip)| {
+            let b=self.trial(a,mode,motion,predictors,skip);
             let mark=c.mark();
             b.write(c,&mut m.clone());
             let cost=b.distortion()+self.lambda*c.position() as u64;
@@ -260,7 +314,9 @@ impl Search<'_> {
 }
 
 /// 4:2:0 encoder with an explicit luma quantization parameter.
-pub struct LossyEncoder { format:Format, qp:u32 }
+pub struct LossyEncoder {
+    format:Format, qp:u32, next:u8, anchors:Vec<(u8,Picture)>,
+}
 
 impl LossyEncoder {
     pub fn new(format:Format,qp:u32) -> R<Self> {
@@ -269,24 +325,51 @@ impl LossyEncoder {
             return Err(unsupported("unsupported_codec","lossy HEVC requires 4:2:0 at 8 or 10 bits"));
         }
         if qp>51 { return Err(bad("HEVC QP outside 0..51")); }
-        Ok(Self { format,qp })
+        Ok(Self { format,qp,next:0,anchors:Vec::new() })
     }
 
     pub fn encode(&mut self,planes:&[&[u16]]) -> R<Vec<u8>> {
-        let f=self.format;
-        f.validate(planes)?;
-        let src=Picture::read(f,planes);
-        let (out,_)=self.picture(&src);
+        self.encode_batch(&[planes]).map(|mut v| v.remove(0))
+    }
+
+    /// Input pictures are in display order. Write the returned access
+    /// units in order. Pairs following an anchor are coded as P then B.
+    pub fn encode_batch(&mut self,frames:&[&[&[u16]]]) -> R<Vec<Vec<u8>>> {
+        for &planes in frames { self.format.validate(planes)?; }
+        let mut out=Vec::with_capacity(frames.len());
+        let mut i=0;
+        while i<frames.len() {
+            let pair=self.next!=0 && self.next<255 && i+1<frames.len();
+            let poc=self.next+u8::from(pair);
+            if poc==0 { self.anchors.clear(); }
+            let pictures=std::array::from_fn(|j| self.anchors.get(j).map(|v| &v.1));
+            let distance=std::array::from_fn(|j| self.anchors.get(j).map_or(0,|v| i32::from(poc-v.0)));
+            let src=Picture::read(self.format,frames[i+usize::from(pair)]);
+            let (au,anchor)=self.picture(&src,poc,References { pictures,distance });
+            out.push(au);
+            if pair {
+                let refs=References { pictures:[pictures[0],Some(&anchor)],distance:[1,-1] };
+                let b=Picture::read(self.format,frames[i]);
+                out.push(self.picture(&b,poc-1,refs).0);
+            }
+            self.anchors.truncate(1);
+            self.anchors.insert(0,(poc,anchor));
+            self.next=poc.wrapping_add(1);
+            i+=1+usize::from(pair);
+        }
         Ok(out)
     }
 
-    fn picture(&self,src:&Picture) -> (Vec<u8>,Picture) {
+    fn picture(&self,src:&Picture,poc:u8,refs:References) -> (Vec<u8>,Picture) {
         let mut out=Vec::new();
-        let mut c=Cabac::new(headers::lossy(&mut out,self.format,self.qp));
+        let mut c=Cabac::new(headers::lossy(&mut out,self.format,self.qp,poc,refs.distance));
         let qp=self.qp as i32;
-        let mut m=Model { ctx:Contexts::init(0,qp,true),split:[139,141,157].map(|v| State::new(v,qp)) };
+        let kind=refs.kind();
+        let split=if kind==0 {[139,141,157]} else {[107,139,126]};
+        let mut m=Model { ctx:Contexts::init(kind,qp,true),split:split.map(|v| State::new(v,qp)),
+            kind,two:refs.distance[1]>0,inter:motion::Syntax::new(kind,qp) };
         let lambda=(([16u64,20,25][self.qp as usize%3]<<(self.qp/3+2*(src.depth-8)))>>9).max(1);
-        let mut search=Search { source:src,canvas:Canvas::new(self.format),qp:self.qp,lambda };
+        let mut search=Search { source:src,refs,canvas:Canvas::new(self.format),qp:self.qp,lambda };
         for y in (0..src.height).step_by(32) {
             for x in (0..src.width).step_by(32) {
                 search.tree(Area { x,y,n:32 },&mut c,&mut m);
@@ -294,7 +377,7 @@ impl LossyEncoder {
             }
         }
         let start=out.len()+4;
-        c.stream.nal(&mut out,20);
+        c.stream.nal(&mut out,if poc==0 {20} else {1});
         stuff(&mut out,start,c.bins,(src.width*src.height*3/2) as u64*u64::from(src.depth));
         (out,search.canvas.rec)
     }
@@ -322,7 +405,7 @@ mod tests {
         let mut s=Canvas::new(format());
         let a=Area {x:16,y:16,n:16};
         assert_eq!(s.intra(a,0,0),[128;256]);
-        s.set(Area {x:0,y:0,n:32},Some(Cell {mode:1,split:true}));
+        s.set(Area {x:0,y:0,n:32},Some(Cell {mode:1,split:true,motion:None,skipped:false}));
         s.rec.planes[0].fill(100);
         for y in 16..32 { s.rec.planes[0][32*y+15]=140; }
         let dc=s.intra(a,0,1);
@@ -335,11 +418,24 @@ mod tests {
         let y:Vec<_>=(0..1024).map(|i| (i*113%256) as u16).collect();
         let src=Picture::read(format(),&[&y,&[128;256],&[128;256]]);
         let result=|q| {
-            let (b,r)=LossyEncoder::new(format(),q).unwrap().picture(&src);
+            let (b,r)=LossyEncoder::new(format(),q).unwrap().picture(&src,0,References::default());
             (b.len(),r.planes[0].iter().zip(&y).map(|(v,t)| (*v-i32::from(*t)).pow(2)).sum::<i32>())
         };
         let (b1,d1)=result(10);
         let (b2,d2)=result(42);
         assert!(b1>b2 && d1<d2);
     }
+}
+
+#[test]
+fn reordered_access_units() {
+    let f=Format {width:32,height:32,depth:8,chroma_format:1};
+    let mut e=LossyEncoder::new(f,25).unwrap();
+    let frame=[&[127;1024][..],&[130;256],&[128;256]];
+    assert!(e.encode_batch(&[&frame,&[]]).is_err());
+    assert_eq!(e.next,0);
+    let units=e.encode_batch(&[&frame[..];5]).unwrap();
+    assert_eq!(units.len(),5);
+    assert_eq!(e.anchors.iter().map(|p| p.0).collect::<Vec<_>>(),[4,2]);
+    assert_eq!(e.next,5);
 }

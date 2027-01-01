@@ -50,6 +50,12 @@ Added a separate LossyEncoder for 8- and 10-bit 4:2:0 with QP 0–51. Compare a 
 
 21 standalone tests passed. With a scratch reconstruction dump, all three plane outputs matched both OMVA and ffmpeg 9.1 byte for byte on 24 one-frame streams: testsrc2 at 32×32, 96×64, 130×98 and 320×180, both depths, QP 0, 26 and 42. This comparison checks the decoder loop, not equality with the source.
 
+## Lossy extension 3 — motion and pictures in both directions
+
+Implemented §8.5.3 spatial MVP and skip, scaled predictors, prediction from up to two prior anchors, reordered P/B pairs with forward, backward and combined prediction, and quarter-luma and eighth-chroma interpolation. Use a coarse diamond and diagonal search followed by half- and quarter-sample refinement, then evaluate the candidates with coded residuals. The search is local. A repeating vertical pattern on a horizontal ramp led to an eight-row local minimum. The quarter-sample unit test uses a pure horizontal ramp to isolate the fractional search.
+
+24 standalone tests passed, including reference order, clipping and filter impulses. Repeated the 24 testsrc2 combinations from extension 2 with six pictures each. Every one of the 144 displayed reconstructions from the scratch driver matched both OMVA and ffmpeg 9.1 byte for byte.
+
 ## Next
 
-Add temporal prediction, motion search, filtering and rate control.
+Implement loop filtering and bitrate targeting, then measure the combined encoder.

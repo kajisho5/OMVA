@@ -126,15 +126,34 @@ pub(super) fn start(out: &mut Vec<u8>, f: Format, poc: u8) -> Bits {
     b
 }
 
-pub(super) fn lossy(out: &mut Vec<u8>, f: Format, qp: u32) -> Bits {
-    video(f,true).nal(out,32);
-    sequence(f,true).nal(out,33);
-    picture(true).nal(out,34);
+pub(super) fn lossy(out:&mut Vec<u8>,f:Format,qp:u32,poc:u8,dist:[i32;2]) -> Bits {
+    if poc==0 {
+        video(f,true).nal(out,32);
+        sequence(f,true).nal(out,33);
+        picture(true).nal(out,34);
+    }
     let mut b=Bits::default();
     b.flag(true);
-    b.flag(false);
+    if poc==0 { b.flag(false); }
     b.ue(0);
-    b.ue(2);
+    let bidir=dist[1]<0;
+    if poc==0 { b.ue(2); } else {
+        b.ue(u32::from(!bidir));
+        b.put(8,u32::from(poc));
+        b.flag(false);
+        b.ue(1+u32::from(dist[1]>0));
+        b.ue(u32::from(bidir));
+        b.ue((dist[0]-1) as u32);
+        b.flag(true);
+        if dist[1]!=0 {
+            b.ue(if bidir {(-dist[1]-1) as u32} else {(dist[1]-dist[0]-1) as u32});
+            b.flag(true);
+        }
+        b.flag(dist[1]>0);
+        if dist[1]>0 { b.ue(1); }
+        if bidir { b.flag(false); }
+        b.ue(4);
+    }
     b.ue(if qp>26 {2*(qp-26)-1} else {2*(26-qp)});
     b.end();
     b
