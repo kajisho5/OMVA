@@ -12,6 +12,12 @@ Reverse the lifting steps of the normative 4x4 inverse Walsh-Hadamard transform,
 
 Four Rust tests passed. A scratch script encoded four pictures per geometry (zero, maximum, seeded random bytes, ramp) at 1x1, 3x5, 8x8, 16x16, 32x24, 63x75, 75x63, 67x67, 127x128, 211x345 and 512x256. OMVA and ffmpeg 9.1 both reproduced every byte of all 44 pictures.
 
+## Stage 3 — profiles and sample formats
+
+The library and example now take depth (8, 10, 12) and sampling (0 monochrome, 1 4:2:0, 2 4:2:2, 3 4:4:4). Samples wider than a byte are little-endian and checked before coding. The sequence selects Main, High or Professional as needed. The example takes WIDTH HEIGHT DEPTH SAMPLING in.yuv out.ivf and creates a new file.
+
+Six Rust unit tests passed. The integration test logic against standalone binaries matched all 216 pictures in both OMVA and ffmpeg 9.1 (36 streams, six patterns, all 12 combinations, 1x1, 63x75 and 135x67). The scratch run also matched 192 pictures including 7x9.
+
 ## Next
 
-Extend to monochrome, other subsampling and bit depths, then test hostile inputs and measure speed.
+Exercise hostile input, plant faults, benchmark lossless output and check the repository.

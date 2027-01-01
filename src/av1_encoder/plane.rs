@@ -26,21 +26,27 @@ pub(super) struct Plane {
     samples: Vec<i32>,
     top: Vec<Context>,
     left: Vec<Context>,
-    scale: usize,
+    scale: [usize;2],
+    mid: i32,
 }
 
 impl Plane {
-    pub fn new(src: &[u8], w: usize, h: usize, scale: usize) -> Self {
-        let stride = w.next_multiple_of(4*scale);
-        let height = h.next_multiple_of(4*scale);
+    pub fn new(src: &[u8], w: usize, h: usize, scale: [usize;2], mid: i32) -> Self {
+        let stride = w.next_multiple_of(4*scale[0]);
+        let height = h.next_multiple_of(4*scale[1]);
         let mut samples = Vec::with_capacity(stride*height);
         for y in 0..height {
             let i = y.min(h-1)*w;
-            samples.extend(src[i..i+w].iter().map(|&v| i32::from(v)));
-            samples.resize((y+1)*stride, i32::from(src[i+w-1]));
+            if mid == 128 {
+                samples.extend(src[i..i+w].iter().map(|&v| i32::from(v)));
+            } else {
+                samples.extend(src[i*2..(i+w)*2].chunks_exact(2)
+                    .map(|b| i32::from(u16::from_le_bytes([b[0],b[1]]))));
+            }
+            samples.resize((y+1)*stride, samples[y*stride+w-1]);
         }
         Self {
-            stride, samples, scale,
+            stride, samples, scale, mid,
             top: vec![Context::default(); stride/4],
             left: vec![Context::default(); height/4],
         }
@@ -54,7 +60,7 @@ impl Plane {
         if x != 0 { for k in 0..4 { sum += v[i+k*s-1]; } }
         if y != 0 { sum += v[i-s..i-s+4].iter().sum::<i32>(); }
         let dc = match (x,y) {
-            (0,0) => 128,
+            (0,0) => self.mid,
             (0,_) | (_,0) => (sum+2) >> 2,
             _ => (sum+4) >> 3,
         };
@@ -62,11 +68,11 @@ impl Plane {
     }
 
     pub fn block(&mut self, out: &mut Writer, models: &mut Models, p: usize, x: usize, y: usize, n: usize) {
-        let s = self.scale;
-        for r in y*s..((y+n)*s).min(self.left.len()) {
-            for c in x*s..((x+n)*s).min(self.top.len()) {
+        let [sx,sy] = self.scale;
+        for r in y*sy..((y+n)*sy).min(self.left.len()) {
+            for c in x*sx..((x+n)*sx).min(self.top.len()) {
                 let q = self.residual(c,r);
-                let ctx = models.write(out, &q, p, n*s == 1, [self.top[c],self.left[r]]);
+                let ctx = models.write(out, &q, p, n*sx*sy == 1, [self.top[c],self.left[r]]);
                 self.top[c] = ctx;
                 self.left[r] = ctx;
             }

@@ -7,43 +7,81 @@ mod symbol;
 mod tables;
 use symbol::Writer;
 
+/// Sampling codes 0 through 3 mean monochrome, 4:2:0, 4:2:2 and 4:4:4.
 pub struct Encoder {
+    depth: usize,
+    sampling: usize,
     w: usize,
     h: usize,
 }
 
 impl Encoder {
-    pub fn new(w: usize, h: usize) -> R<Self> {
+    pub fn new(w: usize, h: usize, depth: usize, sampling: usize) -> R<Self> {
         if w == 0 || h == 0 {
             return Err(corrupt("invalid_bitstream", &format!("AV1 input has size {w}x{h}")));
         }
         if w > 4096 || h > 2304 {
             return Err(unsupported("dimensions_exceeded", &format!("AV1 single tile: {w}x{h} exceeds 4096x2304")));
         }
-        Ok(Self { w, h })
+        if !matches!(depth, 8 | 10 | 12) {
+            return Err(unsupported("unsupported_bit_depth", &format!("AV1 input: {depth} bits")));
+        }
+        if sampling > 3 {
+            return Err(unsupported("unsupported_chroma_format", &format!("AV1 input sampling {sampling}")));
+        }
+        Ok(Self { w, h, depth, sampling })
+    }
+
+    fn chroma(&self) -> (usize,usize) {
+        match self.sampling {
+            0 => (0,0),
+            1 => (self.w.div_ceil(2),self.h.div_ceil(2)),
+            2 => (self.w.div_ceil(2),self.h),
+            _ => (self.w,self.h),
+        }
     }
 
     pub fn frame_bytes(&self) -> usize {
-        self.w * self.h + 2 * self.w.div_ceil(2) * self.h.div_ceil(2)
+        let (cw,ch) = self.chroma();
+        (self.w * self.h + 2 * cw * ch) * self.depth.div_ceil(8)
     }
 
-    /// One raw planar YUV 4:2:0 picture, without row padding.
+    /// One raw planar picture without row padding. Samples above 8 bits are little-endian u16.
     pub fn encode(&self, raw: &[u8]) -> R<Vec<u8>> {
         if raw.len() != self.frame_bytes() {
             return Err(corrupt("invalid_bitstream", &format!("AV1 input: {} bytes, expected {}", raw.len(), self.frame_bytes())));
         }
-        let luma = self.w*self.h;
-        let (cw,ch) = (self.w.div_ceil(2), self.h.div_ceil(2));
+        let bytes = self.depth.div_ceil(8);
+        let mid = 1 << (self.depth - 1);
+        let neutral = if bytes == 1 {
+            raw.iter().all(|&v| v == 128)
+        } else {
+            let mut neutral = true;
+            for (i,b) in raw.chunks_exact(2).enumerate() {
+                let v = u16::from_le_bytes([b[0],b[1]]);
+                if v >= 1 << self.depth {
+                    return Err(corrupt("invalid_bitstream", &format!("AV1 sample {i}: {v} exceeds {} bits", self.depth)));
+                }
+                neutral &= i32::from(v) == mid;
+            }
+            neutral
+        };
         let mut planes = Vec::new();
-        if raw.iter().any(|&v| v != 128) {
-            planes.push(plane::Plane::new(raw,self.w,self.h,2));
-            planes.push(plane::Plane::new(&raw[luma..],cw,ch,1));
-            planes.push(plane::Plane::new(&raw[luma+cw*ch..],cw,ch,1));
+        if !neutral {
+            planes.push(plane::Plane::new(raw,self.w,self.h,[2,2],mid));
+            if self.sampling != 0 {
+                let (cw,ch) = self.chroma();
+                let scale = [1 + (self.sampling == 3) as usize, 1 + (self.sampling != 1) as usize];
+                for p in 0..2 {
+                    let offset = (self.w*self.h + p*cw*ch)*bytes;
+                    planes.push(plane::Plane::new(&raw[offset..],cw,ch,scale,mid));
+                }
+            }
         }
         let cols = self.w.div_ceil(8);
         let rows = self.h.div_ceil(8);
         let mut t = Tile {
-            planes, models: coeff::Models::new(),
+            sampling: self.sampling, planes, models: coeff::Models::new(),
             out: Writer::new(), top: vec![8; cols], left: vec![8; rows],
             small: tables::SMALL, large: tables::LARGE, skip: tables::SKIP,
             y: tables::Y, uv: tables::UV, cfl: tables::CFL,
@@ -58,6 +96,7 @@ impl Encoder {
 }
 
 struct Tile {
+    sampling: usize,
     planes: Vec<plane::Plane>,
     models: coeff::Models,
     out: Writer,
@@ -93,8 +132,11 @@ impl Tile {
             let ctx = skip * ((x > 0) as usize + (y > 0) as usize);
             self.out.symbol(&mut self.skip[ctx], skip);
             self.out.symbol(&mut self.y, 0);
-            if n == 1 { self.out.symbol(&mut self.cfl, 0); }
-            else { self.out.symbol(&mut self.uv, 0); }
+            if self.sampling == 1 && n == 1 {
+                self.out.symbol(&mut self.cfl, 0);
+            } else if self.sampling != 0 {
+                self.out.symbol(&mut self.uv, 0);
+            }
             for (p, plane) in self.planes.iter_mut().enumerate() {
                 plane.block(&mut self.out, &mut self.models, p.min(1), x, y, n);
             }
@@ -118,9 +160,32 @@ mod tests {
 
     #[test]
     fn geometry() {
-        assert!(Encoder::new(usize::MAX, 1).is_err());
-        assert!(Encoder::new(1, 0).is_err());
-        assert_eq!(Encoder::new(3, 5).unwrap().frame_bytes(), 27);
-        assert!(Encoder::new(3, 5).unwrap().encode(&[128;26]).is_err());
+        assert!(Encoder::new(usize::MAX, 1, 8, 1).is_err());
+        assert!(Encoder::new(1, 0, 8, 1).is_err());
+        assert_eq!(Encoder::new(3, 5, 8, 1).unwrap().frame_bytes(), 27);
+        assert!(Encoder::new(3, 5, 8, 1).unwrap().encode(&[128;26]).is_err());
+    }
+}
+
+#[cfg(test)]
+mod signals {
+    use super::*;
+
+    #[test]
+    fn sample_limits() {
+        for d in [0,7,9,11,13,usize::MAX] {
+            assert!(Encoder::new(1,1,d,0).is_err());
+        }
+        assert!(Encoder::new(1,1,10,4).is_err());
+        let enc = Encoder::new(1,1,10,0).unwrap();
+        assert!(enc.encode(&[255,3]).is_ok());
+        assert!(enc.encode(&[0,4]).is_err());
+    }
+
+    #[test]
+    fn odd_sizes() {
+        for (s,n) in [15,27,35,45].into_iter().enumerate() {
+            assert_eq!(Encoder::new(3,5,12,s).unwrap().frame_bytes(), n*2);
+        }
     }
 }

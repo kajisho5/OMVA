@@ -28,14 +28,29 @@ fn obu(dst: &mut Vec<u8>, kind: u8, data: &[u8]) {
 impl Encoder {
     pub(super) fn unit(&self, tile: Vec<u8>) -> Vec<u8> {
         let mut seq = Bits::default();
-        seq.put(0, 24); // Main, one operating point, no timing model
+        let profile = if self.depth == 12 || self.sampling == 2 { 2 }
+            else if self.sampling == 3 { 1 } else { 0 };
+        seq.put(profile, 3);
+        seq.put(0, 21); // one operating point, no timing model
         seq.put(31, 5); // no bitrate or frame rate bound on raw input
         seq.put(0, 1);
         seq.put(255, 8);
         seq.put(self.w - 1, 16);
         seq.put(self.h - 1, 16);
         seq.put(0, 14); // 64x64 superblocks, optional tools disabled
-        seq.put(0, 8); // 8-bit 4:2:0, no separate deltas or grain
+        seq.put((self.depth > 8) as usize, 1);
+        if profile == 2 && self.depth > 8 { seq.put((self.depth == 12) as usize, 1); }
+        if profile != 1 { seq.put((self.sampling == 0) as usize, 1); }
+        seq.put(0, 2); // unspecified color description, limited range
+        if self.sampling != 0 {
+            if self.depth == 12 {
+                seq.put((self.sampling != 3) as usize, 1);
+                if self.sampling != 3 { seq.put((self.sampling == 1) as usize, 1); }
+            }
+            if self.sampling == 1 { seq.put(0, 2); }
+            seq.put(0, 1); // no separate chroma deltas
+        }
+        seq.put(0, 1); // no grain
         seq.put(1, 1);
         let mut frame = Bits::default();
         frame.put(1, 4); // shown key frame
@@ -43,7 +58,7 @@ impl Encoder {
         frame.put(3, 2); // discard final CDFs, uniform tile spacing
         if self.w > 64 { frame.put(0, 1); }
         if self.h > 64 { frame.put(0, 1); }
-        frame.put(0, 14); // lossless, no matrix or segments, full transform set
+        frame.put(0, if self.sampling == 0 { 12 } else { 14 }); // lossless, no matrix or segments, full transform set
         frame.0.extend(tile);
         let mut unit = Vec::with_capacity(frame.0.len() + 32);
         obu(&mut unit, 2, &[]);
