@@ -7,7 +7,7 @@ use crate::output::{differs_from, is_free};
 use crate::{json_escape, unsupported, PErr, R};
 
 /// The options that have no value. All others have one.
-const SWITCHES: [&str; 3] = ["--faststart", "--no-faststart", "--overwrite"];
+const SWITCHES: [&str; 5] = ["--faststart", "--no-faststart", "--overwrite", "--mirror", "--upright"];
 
 /// The notations of a report.
 const FORMATS: [(&str, fn(&Report) -> String); 3] = [("json", Report::json), ("xml", Report::xml), ("csv", Report::csv)];
@@ -37,6 +37,10 @@ impl Options {
                 "--faststart" => faststart = true,
                 "--no-faststart" => faststart = false,
                 "--overwrite" => overwrite = true,
+                switch if SWITCHES.contains(&switch) => match known.contains(&switch) {
+                    true => values.push((switch.to_string(), String::new())),
+                    false => return None,
+                },
                 option if option.starts_with('-') => {
                     let (name, value) = match option.split_once('=') {
                         Some((name, value)) => (name, value),
@@ -66,6 +70,11 @@ impl Options {
     pub fn value<T>(&self, name: &str, read: impl Fn(&str) -> Option<T>) -> Option<Option<T>> {
         let mut given = self.values.iter().filter(|v| v.0 == name);
         given.try_fold(None, |_, v| read(&v.1).map(Some))
+    }
+
+    /// Whether an option that has no value is given.
+    pub fn is_given(&self, name: &str) -> bool {
+        self.values.iter().any(|value| value.0 == name)
     }
 
     /// The paths of all files.

@@ -12,7 +12,7 @@ use omva::movie::Movie;
 use omva::mux::compose::{self, Area, NewTrack, Place, Resize};
 use omva::mux::{Section, Value};
 use omva::presented::Pictures;
-use omva::scale::Scaler;
+use omva::reshape::{Layout, Orientation, Rect, Reshaper};
 use omva::{unsupported, PErr, R};
 use std::collections::BTreeMap;
 
@@ -48,28 +48,104 @@ impl Size {
     }
 }
 
+/// How the pictures come to their new size.
+#[derive(Clone, Copy)]
+pub enum Frame {
+    Size(Size),
+    /// As large as possible within this one, with black beside them.
+    Fit(u32, u32),
+    /// They cover all of this one, and what goes beyond it is cut off.
+    Fill(u32, u32),
+}
+
 /// What the pictures are to be.
 #[derive(Clone, Copy)]
 pub struct Wanted {
-    pub size: Option<Size>,
+    /// The part of the pictures, as they are shown, that remains.
+    pub crop: Option<Rect>,
+    /// How what is shown is turned.
+    pub turn: Orientation,
+    /// Whether the samples are turned, so that no player has to do it.
+    pub is_upright: bool,
+    pub frame: Option<Frame>,
+    /// The number of pictures in a second, as a fraction.
+    pub rate: Option<(u32, u32)>,
     pub qp: Option<u8>,
+}
+
+impl Wanted {
+    /// Whether the samples have to be read, and not only the header.
+    fn is_about_samples(&self) -> bool {
+        self.is_upright || self.frame.is_some() || self.crop.is_some() || self.rate.is_some() || self.qp.is_some()
+    }
+}
+
+/// `<W>x<H>`.
+pub fn both(text: &str) -> Option<(u32, u32)> {
+    match Size::read(text)? {
+        Size::Both(width, height) => Some((width, height)),
+        _ => None,
+    }
+}
+
+/// `<W>x<H>+<X>+<Y>`.
+pub fn part(text: &str) -> Option<Rect> {
+    let mut fields = text.split('+');
+    let (width, height) = both(fields.next()?)?;
+    let mut number = || fields.next().filter(|text| text.bytes().all(|b| b.is_ascii_digit()))?.parse().ok();
+    let part = Rect { x: number()?, y: number()?, width, height };
+    fields.next().is_none().then_some(part)
+}
+
+/// The rates of television are written with two or three digits, but mean these fractions.
+const TELEVISION: [(&str, u32); 8] = [
+    ("23.976", 24),
+    ("23.98", 24),
+    ("29.97", 30),
+    ("47.95", 48),
+    ("47.952", 48),
+    ("59.94", 60),
+    ("119.88", 120),
+    ("239.76", 240),
+];
+
+/// `<N>`, `<N>/<D>` or a decimal number.
+pub fn fraction(text: &str) -> Option<(u32, u32)> {
+    if let Some((_, whole)) = TELEVISION.iter().find(|rate| rate.0 == text) {
+        return Some((whole * 1000, 1001));
+    }
+    let read = |text: &str| text.bytes().all(|b| b.is_ascii_digit()).then(|| text.parse::<u32>().ok())?;
+    if let Some((whole, digits)) = text.split_once('.') {
+        let parts = 10u32.checked_pow(digits.len() as u32)?;
+        return Some((read(whole)?.checked_mul(parts)?.checked_add(read(digits)?)?, parts));
+    }
+    let (number, parts) = text.split_once('/').unwrap_or((text, "1"));
+    Some((read(number)?, read(parts)?))
 }
 
 /// The first video track, and what is to become of it.
 pub struct Change<'a> {
     movie: &'a Movie,
     pub track: usize,
-    pictures: Pictures<'a>,
-    is_turned: bool,
-    /// The size in which the pictures are stored.
-    from: (u32, u32),
+    /// `None` if only the header changes.
+    pictures: Option<Pictures<'a>>,
+    /// What becomes of each picture as it is stored, and the size of the new one.
+    layout: Layout,
     to: (u32, u32),
+    /// How the movie turns the pictures, before and after the change.
+    orientations: [Orientation; 2],
+    /// The parts of the picture that are used, as it is shown before and after the change.
+    used: [Option<Rect>; 2],
     pub resize: Option<Resize>,
-    /// The timescale of the new track, which has so many units for each old one.
     timescale: u32,
-    finer: u32,
     /// The pictures as they are encoded, and the texts that they get.
     shots: Vec<Shot>,
+    /// The edit list for them, in the units of this timescale.
+    edits: Vec<(u64, i64)>,
+    /// The rate that was demanded.
+    wanted_rate: Option<(u32, u32)>,
+    /// How many pictures are shown again, and how many are left out, for it.
+    repeated: Option<(usize, usize)>,
     pub drawing: Option<Drawing<'a>>,
     /// `None` if the pictures are copied.
     encoder: Option<(u8, Settings)>,
@@ -88,6 +164,26 @@ fn even(value: f64) -> u32 {
     (2.0 * f64::clamp((value / 2.0).round(), 1.0, (1u32 << 30) as f64)) as u32
 }
 
+fn check_size(option: &str, (width, height): (u32, u32)) -> R<()> {
+    if width == 0 || height == 0 || width % 2 != 0 || height % 2 != 0 {
+        return Err(invalid(format!("{option}: the width and the height must be even and greater than 0, not {width}x{height}")));
+    }
+    Ok(())
+}
+
+/// The size of a picture of this shape that is as large as possible within `limit`.
+fn largest((width, height): (u32, u32), shape: f64) -> (u32, u32) {
+    match width as f64 > height as f64 * shape {
+        true => (even(height as f64 * shape).min(width), height),
+        false => (width, even(width as f64 / shape).min(height)),
+    }
+}
+
+/// Where something of this size begins in the middle of something larger.
+fn centred(all: (u32, u32), size: (u32, u32)) -> (u32, u32) {
+    ((all.0 - size.0) / 4 * 2, (all.1 - size.1) / 4 * 2)
+}
+
 /// The size that is meant for pictures whose width is `shape` times their height.
 fn choose_size(size: Size, shape: f64) -> R<(u32, u32)> {
     let (width, height) = match size {
@@ -95,9 +191,7 @@ fn choose_size(size: Size, shape: f64) -> R<(u32, u32)> {
         Size::Width(width) => (width, even(width as f64 / shape)),
         Size::Height(height) => (even(height as f64 * shape), height),
     };
-    if width == 0 || height == 0 || width % 2 != 0 || height % 2 != 0 {
-        return Err(invalid(format!("--size: the width and the height must be even and greater than 0, not {width}x{height}")));
-    }
+    check_size("--size", (width, height))?;
     let keeps_shape = |(width, height): (u32, u32)| {
         let (width, height) = (width as f64, height as f64);
         (width - height * shape).abs() <= 1.0 || (height - width / shape).abs() <= 1.0
@@ -151,9 +245,7 @@ struct Placed {
     size: Option<(f64, f64)>,
     /// How much wider than high the matrices make it, before it is turned.
     wider: f64,
-    is_turned: bool,
-    /// Whether the columns and the lines of the pictures run in the other direction.
-    is_mirrored: (bool, bool),
+    orientation: Orientation,
     /// Whether it is turned by right angles or mirrored, and no more than that.
     is_straight: bool,
 }
@@ -161,32 +253,262 @@ struct Placed {
 impl Placed {
     /// A matrix that leaves nothing of the track counts as none.
     fn of(movie: &Movie, track: usize) -> Placed {
-        let nothing = Placed { size: None, wider: 1.0, is_turned: false, is_mirrored: (false, false), is_straight: true };
+        let nothing = Placed { size: None, wider: 1.0, orientation: Orientation::UPRIGHT, is_straight: true };
         let Some((matrix, width, height)) = movie.display(track) else { return nothing };
         let size = (width > 0.0 && height > 0.0).then_some((width, height));
-        let ([a, b, _, c, d, ..], (wide, high)) = (matrix, compose::scales(&matrix));
+        let (wide, high) = compose::scales(&matrix);
         if wide == 0.0 || high == 0.0 {
             return Placed { size, ..nothing };
         }
-        let is_turned = a == 0.0 && d == 0.0;
-        let is_mirrored = if is_turned { (b < 0.0, c < 0.0) } else { (a < 0.0, d < 0.0) };
-        Placed { size, wider: wide / high, is_turned, is_mirrored, is_straight: is_turned || b == 0.0 && c == 0.0 }
+        let orientation = compose::orientation_of(&matrix);
+        Placed { size, wider: wide / high, orientation: orientation.unwrap_or(Orientation::UPRIGHT), is_straight: orientation.is_some() }
     }
 }
 
+fn oblique() -> PErr {
+    unsupported("unsupported_format", "the file turns the pictures by another angle than 90, 180 or 270 degrees")
+}
+
+/// What becomes of the movie if the file turns the same samples in another way.
+fn turned(movie: &Movie, track: usize, turn: Orientation, orientation: Orientation) -> R<Resize> {
+    let message = "the file does not say where it shows the pictures, so they cannot be turned";
+    let area = compose::area_of(movie, track).ok_or_else(|| unsupported("unsupported_format", message))?;
+    let new = turn.size((area.width, area.height));
+    let factors = (new.0 / area.width, new.1 / area.height);
+    Ok(Resize { track, factors, texts: 1.0, shift: (0.0, 0.0), size: None, orientation })
+}
+
+/// The change with what depends on the other tracks. Refuses it if one of them would no
+/// longer fit to the pictures.
+fn settled(movie: &Movie, mut resize: Resize, wanted: &Wanted) -> R<Resize> {
+    let (track, (across, down)) = (resize.track, resize.factors);
+    let others = || (0..movie.tracks.len()).filter(|&other| other != track);
+    if wanted.turn != Orientation::UPRIGHT || wanted.crop.is_some() || (across / down - 1.0).abs() > 0.01 {
+        let is_shown = |other: usize| movie.tracks[other].kind == "video" && compose::picture_area(movie, other).is_some();
+        if others().any(is_shown) {
+            let message = "the movie shows a second track with pictures, which would no longer fit to the first one";
+            return Err(unsupported("unsupported_format", message));
+        }
+    }
+    if let Some(old) = compose::area_of(movie, track) {
+        // Texts are as large as they can be for a picture of this height, or of this width.
+        let limit = |area: Area| f64::min(area.height, 0.75 * area.width);
+        let new = resize.area(old);
+        resize.texts = limit(new) / limit(old);
+        // Some programs leave pictures that they turn beside the place where the picture
+        // begins. Without other tracks there, that says nothing.
+        if others().all(|other| compose::area_of(movie, other).is_none()) {
+            resize.shift = (-new.x, -new.y);
+        }
+    }
+    Ok(resize)
+}
+
+/// How the file makes players turn the pictures.
+fn words(orientation: Orientation) -> String {
+    let mirrored = orientation.then(Orientation::MIRRORED);
+    let turned = |orientation: Orientation| (0..4).find(|&count| Orientation::quarters(count) == orientation);
+    match (turned(orientation), turned(mirrored)) {
+        (Some(0), _) => "upright".to_string(),
+        (Some(count), _) => format!("turned by {}", 90 * count),
+        (_, Some(0)) => "mirrored".to_string(),
+        (_, count) => format!("turned by {} and mirrored", 90 * count.unwrap_or(0)),
+    }
+}
+
+/// How pictures of the size `from` are laid out, whose width is `shape` times their height
+/// without any turn. The movie turns them by the first orientation now and by the second one
+/// later. Also the new size, and the parts that are used of the pictures and filled by them,
+/// as they are shown.
+fn lay_out(wanted: &Wanted, from: (u32, u32), shape: f64, [old, new]: [Orientation; 2]) -> R<(Layout, (u32, u32), [Option<Rect>; 2])> {
+    // With square samples, the pictures have this size.
+    let square = (if (shape * from.1 as f64 - from.0 as f64).abs() < 1.0 { from.0 } else { even(shape * from.1 as f64) }, from.1);
+    let all = old.size(square);
+    let part = wanted.crop.unwrap_or(Rect::whole(all));
+    if wanted.crop.is_some() {
+        check_size("--crop", part.size())?;
+        if part.x % 2 != 0 || part.y % 2 != 0 {
+            return Err(invalid(format!("--crop: the place must be even, not {} and {}", part.x, part.y)));
+        }
+        let is_inside = |start: u32, length: u32, all: u32| start.checked_add(length).is_some_and(|end| end <= all);
+        if !is_inside(part.x, part.width, all.0) || !is_inside(part.y, part.height, all.1) {
+            return Err(invalid(format!("--crop: the part goes beyond the pictures, which are shown with {}x{}", all.0, all.1)));
+        }
+    }
+    let shown_shape = match wanted.crop {
+        Some(part) => part.width as f64 / part.height as f64,
+        None => old.size((shape, 1.0)).0 / old.size((shape, 1.0)).1,
+    };
+    let turned_shape = if wanted.turn.is_turned { 1.0 / shown_shape } else { shown_shape };
+    let (mut part, mut filled, canvas) = match wanted.frame {
+        None => (part, wanted.turn.size(part.size()), wanted.turn.size(part.size())),
+        Some(Frame::Size(size)) => {
+            let size = choose_size(size, turned_shape)?;
+            (part, size, size)
+        }
+        Some(Frame::Fit(width, height)) => {
+            check_size("--fit", (width, height))?;
+            (part, largest((width, height), turned_shape), (width, height))
+        }
+        Some(Frame::Fill(width, height)) => {
+            check_size("--fill", (width, height))?;
+            let (wide, high) = wanted.turn.size((width as f64, height as f64));
+            let size = largest(part.size(), wide / high);
+            let (x, y) = centred(part.size(), size);
+            (Rect { x: part.x + x, y: part.y + y, width: size.0, height: size.1 }, (width, height), (width, height))
+        }
+    };
+    let place = centred(canvas, filled);
+    let used = [Some(part), Some(Rect { x: place.0, y: place.1, width: filled.0, height: filled.1 })];
+
+    part = old.stored(part, square);
+    if square.0 != from.0 {
+        // The samples are not square. The nearest even ones begin and end the part.
+        let stored = |x: u32| ((x as f64 * from.0 as f64 / square.0 as f64 / 2.0).round() as u32 * 2).min(from.0);
+        let start = stored(part.x).min(from.0 - 2);
+        part = Rect { x: start, width: (stored(part.x + part.width).max(start + 2)) - start, ..part };
+    }
+    let (turn, orientation) = if wanted.is_upright { (new, Orientation::UPRIGHT) } else { (Orientation::UPRIGHT, new) };
+    let stored_canvas = orientation.size(canvas);
+    let placed = orientation.stored(Rect { x: place.0, y: place.1, width: filled.0, height: filled.1 }, stored_canvas);
+    filled = new.size(filled);
+    let layout = Layout { from, part, to: filled, turn, canvas: stored_canvas, place: (placed.x, placed.y) };
+    Ok((layout, canvas, used))
+}
+
+/// The pictures for another rate.
+struct Retimed {
+    shots: Vec<Shot>,
+    timescale: u32,
+    edits: Vec<(u64, i64)>,
+    /// How many pictures are shown more than once, all but the first time, and how many
+    /// not at all.
+    repeated: (usize, usize),
+}
+
+/// The pictures at this rate. `None` if they have it already.
+fn at_rate(pictures: &Pictures, (number, parts): (u32, u32)) -> R<Option<Retimed>> {
+    let durations: Vec<u32> = pictures.durations().collect();
+    let is_own = |(own, one): (u32, u32)| own as u64 * parts as u64 == number as u64 * one as u64;
+    // The last picture can last longer than the others.
+    let last = durations.last().map_or(0.0, |&last| last as f64 / pictures.timescale() as f64) * number as f64 / parts as f64;
+    if matches!(rate(&durations, pictures.timescale()), (own, true) if is_own(own)) && (0.499..1.501).contains(&last) {
+        return Ok(None);
+    }
+    // Fine enough for the end of the last picture, which does not wait for the next one.
+    let timescale = number * 10000u32.div_ceil(number);
+    let step = parts as u64 * (timescale / number) as u64;
+    let period = parts as f64 / number as f64;
+    let times: Vec<(f64, f64)> = pictures.times().collect();
+    // Many programs round times to milliseconds. A picture that begins so little later is
+    // meant as well.
+    let late = f64::min(0.001, period / 4.0);
+    let unfit = || PErr::new("verification_failed", "internal_error", "the edit list does not fit the times of the pictures".to_string());
+
+    let (mut shots, mut edits, mut media) = (Vec::<Shot>::new(), Vec::new(), 0);
+    let (mut seen, mut last) = (0, None);
+    let (mut first, mut stretches) = (0, pictures.stretches.iter());
+    for stretch in pictures.edits.chunk_by(|a, b| (a.1 < 0) == (b.1 < 0)) {
+        let length = stretch.iter().map(|edit| edit.0).sum::<u64>();
+        if stretch[0].1 < 0 {
+            edits.push((length, -1));
+            continue;
+        }
+        let count = *stretches.next().unwrap_or(&0);
+        let own = times.get(first..first + count).filter(|own| !own.is_empty()).ok_or_else(unfit)?;
+        let (start, end) = (own[0].0, own[count - 1].1);
+        let new = ((end - start) / period).round().max(1.0) as u64;
+        // The edit must not go on into the pictures of the next one.
+        let whole = (length as u128 * timescale as u128).div_ceil(pictures.movie_timescale() as u128) as u64;
+        let whole = whole.max((new - 1) * step + 1);
+        let mut at = 0;
+        for k in 0..new {
+            let time = start + k as f64 * period;
+            while own.get(at + 1).is_some_and(|next| next.0 <= time + late) {
+                at += 1;
+            }
+            let duration = if k + 1 == new { whole - k * step } else { step };
+            let duration = u32::try_from(duration).map_err(|_| unsupported("unsupported_format", "a picture is shown for too long"))?;
+            let end = if k + 1 == new { end } else { time + period };
+            seen += (last != Some(first + at)) as usize;
+            last = Some(first + at);
+            shots.push(Shot { picture: first + at, start: time, end, duration, is_last: true });
+        }
+        edits.push((length, media as i64));
+        media += whole;
+        first += count;
+    }
+    if first != times.len() {
+        return Err(unfit());
+    }
+    let repeated = (shots.len() - seen, times.len() - seen);
+    Ok(Some(Retimed { shots, timescale, edits, repeated }))
+}
+
 impl<'a> Change<'a> {
+    /// Only the header of the track gets another matrix. So it does not matter how the
+    /// pictures are encoded.
+    fn by_header(movie: &'a Movie, track: usize, wanted: Wanted, placed: Placed) -> R<Change<'a>> {
+        if !placed.is_straight {
+            return Err(oblique());
+        }
+        let orientations = [placed.orientation, placed.orientation.then(wanted.turn)];
+        let resize = settled(movie, turned(movie, track, wanted.turn, orientations[1])?, &wanted)?;
+        let stated = movie.describe(track, 0)?;
+        let from = (stated.width.unwrap_or(0), stated.height.unwrap_or(0));
+        Ok(Change {
+            movie,
+            track,
+            pictures: None,
+            layout: Layout::same(from),
+            to: from,
+            orientations,
+            used: [None, None],
+            resize: Some(resize),
+            timescale: movie.tracks[track].timescale,
+            shots: Vec::new(),
+            edits: Vec::new(),
+            wanted_rate: None,
+            repeated: None,
+            drawing: None,
+            encoder: None,
+        })
+    }
+
+    /// The pictures, whenever their samples are read.
+    fn pictures(&self) -> R<&Pictures<'a>> {
+        let missing = || PErr::new("verification_failed", "internal_error", "the pictures were not read".to_string());
+        self.pictures.as_ref().ok_or_else(missing)
+    }
+
+    /// Whether the samples of a picture have another place in it than before.
+    fn is_rearranged(&self) -> bool {
+        let Layout { from, part, to, turn, canvas, .. } = self.layout;
+        part != Rect::whole(from) || turn != Orientation::UPRIGHT || to != canvas
+    }
+
     /// `texts` are to be drawn into the pictures.
     pub fn new(movie: &'a Movie, wanted: Wanted, texts: Option<&'a Texts>) -> R<Change<'a>> {
         let track = movie.tracks.iter().position(|track| track.kind == "video");
         let track = track.ok_or_else(|| unsupported("no_video_track", "the file has no pictures that could be changed"))?;
+        let placed = Placed::of(movie, track);
+        let orientation = placed.orientation.then(wanted.turn);
+        if texts.is_none() && !wanted.is_about_samples() {
+            return Change::by_header(movie, track, wanted, placed);
+        }
         let pictures = Pictures::new(movie, track)?;
         let Stated { width, height, mut color, mut sample_aspect } = pictures.stated;
         let from = (width, height);
-        let placed = Placed::of(movie, track);
-        let is_turned = placed.is_turned;
-        let (mut to, mut resize) = (from, None);
+        let is_turned_anew = orientation != placed.orientation;
+        let bakes = wanted.is_upright && orientation != Orientation::UPRIGHT;
+        let is_reshaped = wanted.frame.is_some() || wanted.crop.is_some() || bakes;
+        let (mut layout, mut resize) = (Layout::same(from), None);
+        let (mut orientations, mut used) = ([placed.orientation, orientation], [None, None]);
         let mut shape = 1.0;
-        if wanted.size.is_some() || texts.is_some() {
+        if (is_reshaped || is_turned_anew || wanted.is_upright || texts.is_some()) && !placed.is_straight {
+            return Err(oblique());
+        }
+        if is_reshaped || texts.is_some() {
             let mut samples = None;
             for &entry in &pictures.entries {
                 let stated = movie.describe(track, entry)?.pixel;
@@ -205,9 +527,6 @@ impl<'a> Change<'a> {
             let own = (width as f64 * across as f64 / down as f64, height as f64);
             let (wide, high) = placed.size.unwrap_or(own);
             let by_header = (wide * placed.wider, high);
-            if !placed.is_straight {
-                return Err(unsupported("unsupported_format", "the file turns the pictures by another angle than 90, 180 or 270 degrees"));
-            }
             // Some programs write the stored size into the header, whatever shape the
             // samples have. Such a header says nothing about the shape.
             let is_stored_size = by_header == (width as f64, height as f64);
@@ -221,34 +540,59 @@ impl<'a> Change<'a> {
                 );
                 return Err(unsupported("unsupported_format", &message));
             }
-            if let Some(size) = wanted.size {
-                let shown = choose_size(size, if is_turned { 1.0 / shape } else { shape })?;
-                to = if is_turned { (shown.1, shown.0) } else { shown };
-                if to != from || across != down {
-                    resize = Some(Resize { track, from: by_header, to, is_turned });
+            if is_reshaped {
+                let (canvas, parts);
+                (layout, canvas, parts) = lay_out(&wanted, from, shape, [placed.orientation, orientation])?;
+                if layout != Layout::same(from) || across != down {
+                    let old = placed.orientation.size(by_header);
+                    let factors = (canvas.0 as f64 / old.0, canvas.1 as f64 / old.1);
+                    if bakes {
+                        orientations[1] = Orientation::UPRIGHT;
+                    }
+                    resize = Some(Resize { track, factors, texts: 1.0, shift: (0.0, 0.0), size: Some(layout.canvas), orientation: orientations[1] });
                     sample_aspect = Some((1, 1));
+                    used = parts;
                 }
             }
         }
+        if resize.is_none() && is_turned_anew {
+            resize = Some(turned(movie, track, wanted.turn, orientation)?);
+        }
+        let resize = resize.map(|resize| settled(movie, resize, &wanted)).transpose()?;
+        let to = layout.canvas;
+
         // A text can begin and end within a picture, to the millisecond.
-        let finer = if texts.is_some() { 1000u32.div_ceil(pictures.timescale()) } else { 1 };
-        let timescale = pictures.timescale() * finer;
-        let mut shots = Vec::with_capacity(pictures.durations().count());
-        for (duration, (start, end)) in pictures.durations().zip(pictures.times()) {
-            let duration = duration.checked_mul(finer);
-            let duration = duration.ok_or_else(|| unsupported("unsupported_format", "a picture lasts too long to be divided for a text"))?;
-            shots.push(Shot { start, end, duration, is_last: true });
+        let retimed = wanted.rate.map(|rate| at_rate(&pictures, rate)).transpose()?.flatten();
+        let units = retimed.as_ref().map_or(pictures.timescale(), |retimed| retimed.timescale);
+        let finer = if texts.is_some() { 1000u32.div_ceil(units) } else { 1 };
+        let timescale = units * finer;
+        let (mut shots, mut edits, repeated) = match retimed {
+            Some(Retimed { shots, edits, repeated, .. }) => (shots, edits, Some(repeated)),
+            None => {
+                let times = pictures.durations().zip(pictures.times()).enumerate();
+                let shots = times.map(|(picture, (duration, (start, end)))| Shot { picture, start, end, duration, is_last: true });
+                let edits = if pictures.is_whole { Vec::new() } else { pictures.edits.clone() };
+                (shots.collect(), edits, None)
+            }
+        };
+        for shot in &mut shots {
+            let duration = shot.duration.checked_mul(finer);
+            shot.duration = duration.ok_or_else(|| unsupported("unsupported_format", "a picture lasts too long to be divided for a text"))?;
+        }
+        // -1 stands for a pause.
+        for (_, time) in edits.iter_mut().filter(|edit| edit.1 > 0) {
+            *time = time.saturating_mul(finer as i64);
         }
         let mut drawing = None;
         if let Some(texts) = texts {
             // Where only the samples are not square, the lines count.
-            let (wide, high) = if wanted.size.is_some() { (to.0 as f64, to.1 as f64) } else { (to.1 as f64 * shape, to.1 as f64) };
-            let shown = if is_turned { (high, wide) } else { (wide, high) };
-            let view = View { stored: to, shown, is_turned, is_mirrored: placed.is_mirrored };
+            let (wide, high) = if is_reshaped { (to.0 as f64, to.1 as f64) } else { (to.1 as f64 * shape, to.1 as f64) };
+            let Orientation { is_turned, is_mirrored } = orientations[1];
+            let view = View { stored: to, shown: orientations[1].size((wide, high)), is_turned, is_mirrored };
             let (made, divided) = Drawing::new(texts, view, shots, timescale)?;
             (drawing, shots) = (Some(made), divided);
         }
-        let is_changed = resize.is_some() || wanted.qp.is_some() || texts.is_some();
+        let is_changed = resize.is_some_and(|resize| resize.size.is_some()) || repeated.is_some() || wanted.qp.is_some() || texts.is_some();
         let encoder = match is_changed {
             false => None,
             true => {
@@ -265,31 +609,32 @@ impl<'a> Change<'a> {
                 Some((qp, Settings::new(request)?))
             }
         };
-        Ok(Change { movie, track, pictures, is_turned, from, to, resize, finer, timescale, shots, drawing, encoder })
+        Ok(Change { movie, track, pictures: Some(pictures), layout, to, orientations, used, resize, timescale, shots, edits, wanted_rate: wanted.rate, repeated, drawing, encoder })
     }
 
+    /// Whether the track stays as it is.
     pub fn is_copied(&self) -> bool {
-        self.encoder.is_none()
+        self.encoder.is_none() && self.resize.is_none()
+    }
+
+    /// Whether the samples are square now, and the pictures have the shape that is shown.
+    fn is_reshaped(&self) -> bool {
+        self.resize.is_some_and(|resize| resize.size.is_some())
     }
 
     /// Encode the pictures. Nothing if they are copied.
     pub fn encode(&self, data: &mut Data) -> R<Option<Encoded>> {
         let Some((qp, settings)) = &self.encoder else { return Ok(None) };
-        let color = &self.pictures.stated.color;
-        let scaler = (self.to != self.from).then(|| Scaler::new(self.from, self.to, color)).transpose()?;
-        let scaled = |frame: DecodedFrame| {
-            let planes = frame.planes.map(|plane| plane.data);
-            Ok(match &scaler {
-                Some(scaler) => scaler.scale(planes.each_ref().map(Vec::as_slice)),
-                None => planes,
-            })
-        };
+        let color = &self.pictures()?.stated.color;
+        let reshaper = Reshaper::new(self.layout, color)?;
+        let reshaped = |frame: DecodedFrame| Ok(reshaper.apply(frame.planes.map(|plane| plane.data)));
         let mut encoder = Encoder::new(settings, 0)?;
         let (made, config) = (Made::default(), settings.config());
         let mut encoded = Encoded { made, config, key_frames: 0, digest: String::new(), errors: 0, greatest: 0, delay: 0, contrasts: BTreeMap::new() };
         let mut made = Making::new();
         let mut pen = self.drawing.as_ref().map(|drawing| drawing.pen(self.to.0, *color));
-        let mut shots = self.shots.iter().enumerate();
+        let mut shots = self.shots.iter().enumerate().peekable();
+        let mut picture = 0;
         // A decoder shows the last picture for as long as the file states for it. All others
         // it shows until the next one, whatever durations their samples have.
         let last = self.shots.len() - 1;
@@ -302,10 +647,12 @@ impl<'a> Change<'a> {
         let (mut digests, mut waiting, mut next) = (Digest::new(), BTreeMap::new(), 0);
         encoder.side_by_side(
             |push| {
-                self.pictures.each(scaled, |mut planes| {
-                    // More than one shot only if a text appears or disappears in between.
-                    for (number, shot) in shots.by_ref() {
-                        let clean = (!shot.is_last).then(|| planes.clone());
+                self.pictures()?.each(reshaped, |mut planes| {
+                    // More than one shot if a text appears or disappears in between, and any
+                    // number with another rate.
+                    while let Some((number, shot)) = shots.next_if(|(_, shot)| shot.picture == picture) {
+                        let is_needed = shots.peek().is_some_and(|(_, next)| next.picture == picture);
+                        let clean = is_needed.then(|| planes.clone());
                         let witness = pen.as_mut().map(|pen| pen.draw(number, &mut planes)).transpose()?.flatten();
                         let is_apart = number == last && !ends_evenly;
                         push(NewPicture { planes, duration: shot.duration, is_apart }, (shown, witness))?;
@@ -315,6 +662,7 @@ impl<'a> Change<'a> {
                             None => break,
                         }
                     }
+                    picture += 1;
                     Ok(())
                 })
             },
@@ -352,14 +700,17 @@ impl<'a> Change<'a> {
 
     /// The track with these pictures, and the paths of the boxes that it no longer has.
     pub fn new_track(&self, encoded: &Encoded) -> R<(NewTrack, Vec<String>)> {
-        let entries = &self.pictures.entries;
-        let (entry, left_out) = compose::avc_entry(self.movie, self.track, entries, &encoded.config, self.to, self.resize.is_some())?;
-        // -1 stands for a pause.
+        let entries = &self.pictures()?.entries;
+        let (entry, left_out) = compose::avc_entry(self.movie, self.track, entries, &encoded.config, self.to, self.is_reshaped(), self.is_rearranged())?;
         let delay = encoded.delay as i64;
-        let new = |time: i64| if time < 0 { time } else { time.saturating_mul(self.finer as i64).saturating_add(delay) };
-        let edits = match self.pictures.is_whole && delay == 0 {
-            true => Vec::new(),
-            false => self.pictures.edits.iter().map(|&(length, time)| (length, new(time))).collect(),
+        // -1 stands for a pause.
+        let new = |time: i64| if time < 0 { time } else { time.saturating_add(delay) };
+        let edits = match self.edits.is_empty() && delay > 0 {
+            true => {
+                let length = encoded.made.samples.length() as u128 * self.movie.timescale as u128;
+                vec![(length.div_ceil(self.timescale as u128) as u64, delay)]
+            }
+            false => self.edits.iter().map(|&(length, time)| (length, new(time))).collect(),
         };
         let track = NewTrack {
             place: Place::Of(self.track),
@@ -391,7 +742,8 @@ impl<'a> Change<'a> {
             let [luma, ..] = frame.planes;
             Ok((digest, self.drawing.is_some().then_some(luma.data)))
         };
-        let mut drawing = self.drawing.as_ref().map(|drawing| (drawing, drawing.pen(self.to.0, self.pictures.stated.color)));
+        let color = self.pictures()?.stated.color;
+        let mut drawing = self.drawing.as_ref().map(|drawing| (drawing, drawing.pen(self.to.0, color)));
         let (mut number, mut seen) = (0, BTreeMap::new());
         again.each(read, |(digest, luma)| {
             digests.update(digest.as_bytes());
@@ -413,23 +765,48 @@ impl<'a> Change<'a> {
             let old = compose::area_of(self.movie, track)?;
             Some((track, self.resize.map_or(old, |resize| resize.area(old))))
         });
-        let (width, height) = if self.is_turned { (self.to.1, self.to.0) } else { self.to };
+        let (width, height) = self.orientations[1].size(self.to);
         let has_shape = |area: Area| (area.width * height as f64 / (area.height * width as f64) - 1.0).abs() < 0.001;
         let (mut seen, mut kept) = (0, 0);
         for (track, expected) in areas {
             seen += 1;
             let area = compose::area_of(composed, track).filter(|&area| compose::is_same_area(area, expected));
             // The samples are square now.
-            let is_resized = track == self.track && self.resize.is_some();
+            let is_resized = track == self.track && self.is_reshaped();
             kept += area.is_some_and(|area| !is_resized || has_shape(area)) as usize;
         }
         check("pictures.place", seen.to_string(), kept.to_string());
+        self.check_orientation(composed, check);
         Ok(())
+    }
+
+    /// Whether the composed movie turns the pictures as it should.
+    pub fn check_orientation(&self, composed: &Movie, mut check: impl FnMut(&str, String, String)) {
+        let Some(resize) = self.resize else { return };
+        check("pictures.orientation", words(self.orientations[1]), words(Placed::of(composed, self.track).orientation));
+        let expected = compose::area_of(self.movie, self.track).map(|area| resize.area(area));
+        let is_there = match (expected, compose::area_of(composed, self.track)) {
+            (Some(expected), Some(area)) => compose::is_same_area(area, expected),
+            // A header without a size says nothing.
+            (expected, _) => expected.is_none(),
+        };
+        check("pictures.area", "as requested".to_string(), if is_there { "as requested" } else { "elsewhere" }.to_string());
     }
 
     /// What the report states. `encoded` is `None` if the pictures are copied.
     pub fn section(&self, encoded: Option<&Encoded>) -> Section {
-        let shown = |(width, height)| Value::from(if self.is_turned { format!("{height}x{width}") } else { format!("{width}x{height}") }.as_str());
+        let text = |text: String| Value::from(text.as_str());
+        let shown = |orientation: Orientation, size: (u32, u32)| {
+            let (width, height) = orientation.size(size);
+            text(format!("{width}x{height}"))
+        };
+        let part = |part: Option<Rect>| part.map_or(Value::Nothing, |Rect { x, y, width, height }| text(format!("{width}x{height}+{x}+{y}")));
+        let count = |value: fn((usize, usize)) -> usize| self.repeated.map_or(Value::Nothing, |repeated| value(repeated).into());
+        let action = match (encoded, self.resize) {
+            (Some(_), _) => "encoded",
+            (None, Some(_)) => "turned",
+            (None, None) => "copied",
+        };
         let samples = &self.movie.tracks[self.track].samples;
         let luma = self.to.0 as u64 * self.to.1 as u64;
         let psnr = |errors: u64, pictures: u64| match errors {
@@ -444,16 +821,20 @@ impl<'a> Change<'a> {
             let bits = size(&encoded.made.samples) as f64 * 8.0;
             if seconds > 0.0 { Value::from((bits / seconds).round() as u64) } else { Value::Nothing }
         };
-        let reason = "the pictures have this size already, so encoding would only cost quality";
+        let reason = match action {
+            "encoded" => Value::Nothing,
+            "turned" => "the file says how players turn the pictures, so their samples are copied".into(),
+            _ => "the pictures are as requested already, so encoding would only cost quality".into(),
+        };
         Section {
             name: "pictures",
             element: "pictures",
             fields: vec![
                 ("track", 1usize.into()),
-                ("action", if encoded.is_some() { "encoded" } else { "copied" }.into()),
-                ("reason", if encoded.is_some() { Value::Nothing } else { reason.into() }),
-                ("input_size", shown(self.from)),
-                ("size", shown(self.to)),
+                ("action", action.into()),
+                ("reason", reason),
+                ("input_size", shown(self.orientations[0], self.layout.from)),
+                ("size", shown(self.orientations[1], self.to)),
                 ("qp", self.encoder.as_ref().map_or(Value::Nothing, |encoder| Value::from(encoder.0 as u64))),
                 ("pictures", number(|encoded| encoded.made.samples.count() as u64)),
                 ("key_frames", number(|encoded| encoded.key_frames)),
@@ -462,6 +843,12 @@ impl<'a> Change<'a> {
                 ("input_bytes", Value::from(size(samples))),
                 ("bytes", encoded.map_or(Value::Nothing, |encoded| Value::from(size(&encoded.made.samples)))),
                 ("average_bit_rate", encoded.map_or(Value::Nothing, bits)),
+                ("used_part", part(self.used[0])),
+                ("filled_part", part(self.used[1])),
+                ("orientation", text(words(self.orientations[1]))),
+                ("rate", self.wanted_rate.map_or(Value::Nothing, |(number, parts)| text(format!("{number}/{parts}")))),
+                ("repeated", count(|repeated| repeated.0)),
+                ("dropped", count(|repeated| repeated.1)),
             ],
             row_per_field: false,
         }

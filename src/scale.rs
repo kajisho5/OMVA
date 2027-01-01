@@ -35,8 +35,9 @@ struct Axis {
 impl Axis {
     /// `from` samples become `to`. The first one lies `place` samples of luma
     /// behind the first of those, of which there is one every `step`. The number of
-    /// samples that take part is a multiple of `together`.
-    fn new(from: usize, to: usize, step: f64, place: f64, together: usize) -> R<Axis> {
+    /// samples that take part is a multiple of `together`. Of the new samples, the first
+    /// one lies `new_place` behind that one of luma.
+    fn new(from: usize, to: usize, step: f64, (place, new_place): (f64, f64), together: usize) -> R<Axis> {
         let ratio = from as f64 / to as f64;
         let wide = ratio.max(1.0);
         let most = ((2.0 * REACH * wide).ceil() as usize + 1).min(from);
@@ -45,7 +46,7 @@ impl Axis {
         let mut weights = vec![0.0; taps];
         for i in 0..to {
             // Where the new sample lies among the old ones.
-            let at = (ratio * (step * i as f64 + place + 0.5) - place - 0.5) / step;
+            let at = (ratio * (step * i as f64 + new_place + 0.5) - place - 0.5) / step;
             let lowest = (at - REACH * wide).ceil() as i64;
             let first = lowest.clamp(0, (from - most) as i64);
             weights.fill(0.0);
@@ -178,24 +179,29 @@ pub struct Scaler {
     chroma: Plane,
 }
 
+/// Where the first sample of colour lies, behind the first one of luma: how far to the
+/// right and how far down (Figure E-1).
+pub fn color_place(color: &ColorInfo) -> (f64, f64) {
+    match color.chroma_location.unwrap_or(0) {
+        1 => (0.5, 0.5),
+        2 => (0.0, 0.0),
+        3 => (0.5, 0.0),
+        4 => (0.0, 1.0),
+        5 => (0.5, 1.0),
+        _ => (0.0, 0.5),
+    }
+}
+
 impl Scaler {
-    /// All four numbers are even. `color` says where the samples of colour lie.
-    pub fn new(from: (u32, u32), to: (u32, u32), color: &ColorInfo) -> R<Scaler> {
-        // Of the first sample of colour, behind the first one of luma (Figure E-1).
-        let (across, down) = match color.chroma_location.unwrap_or(0) {
-            1 => (0.5, 0.5),
-            2 => (0.0, 0.0),
-            3 => (0.5, 0.0),
-            4 => (0.0, 1.0),
-            5 => (0.5, 1.0),
-            _ => (0.0, 0.5),
-        };
+    /// All four numbers of the sizes are even. The samples of colour lie at `place`
+    /// ([`color_place`]), and those of the new picture at `new_place`.
+    pub fn new(from: (u32, u32), to: (u32, u32), place: (f64, f64), new_place: (f64, f64)) -> R<Scaler> {
         let [from_w, from_h, to_w, to_h] = [from.0, from.1, to.0, to.1].map(|size| size as usize);
         Ok(Scaler {
-            luma: Plane { down: Axis::new(from_h, to_h, 1.0, 0.0, 1)?, across: Axis::new(from_w, to_w, 1.0, 0.0, TOGETHER)? },
+            luma: Plane { down: Axis::new(from_h, to_h, 1.0, (0.0, 0.0), 1)?, across: Axis::new(from_w, to_w, 1.0, (0.0, 0.0), TOGETHER)? },
             chroma: Plane {
-                down: Axis::new(from_h / 2, to_h / 2, 2.0, down, 1)?,
-                across: Axis::new(from_w / 2, to_w / 2, 2.0, across, TOGETHER)?,
+                down: Axis::new(from_h / 2, to_h / 2, 2.0, (place.1, new_place.1), 1)?,
+                across: Axis::new(from_w / 2, to_w / 2, 2.0, (place.0, new_place.0), TOGETHER)?,
             },
         })
     }
@@ -229,8 +235,8 @@ mod tests {
     }
 
     fn plane(from: (usize, usize), to: (usize, usize)) -> Plane {
-        let down = Axis::new(from.1, to.1, 1.0, 0.0, 1).ok().unwrap();
-        Plane { down, across: Axis::new(from.0, to.0, 1.0, 0.0, TOGETHER).ok().unwrap() }
+        let down = Axis::new(from.1, to.1, 1.0, (0.0, 0.0), 1).ok().unwrap();
+        Plane { down, across: Axis::new(from.0, to.0, 1.0, (0.0, 0.0), TOGETHER).ok().unwrap() }
     }
 
     #[test]
@@ -252,7 +258,7 @@ mod tests {
     #[test]
     fn weights() {
         for (from, to) in [(1920, 1280), (1280, 1920), (1080, 1080), (7, 3), (3, 7), (1, 5), (4096, 2), (2, 4096), (854, 853)] {
-            let axis = Axis::new(from, to, 1.0, 0.0, TOGETHER).ok().unwrap();
+            let axis = Axis::new(from, to, 1.0, (0.0, 0.0), TOGETHER).ok().unwrap();
             let ratio = from as f64 / to as f64;
             for (i, weights) in axis.weights.chunks_exact(axis.taps).enumerate() {
                 let at = ratio * (i as f64 + 0.5) - 0.5;
@@ -278,7 +284,7 @@ mod tests {
     #[test]
     fn an_even_area_keeps_its_value() {
         for (from, to) in [((40, 30), (26, 20)), ((26, 20), (40, 30)), ((2, 2), (64, 64)), ((64, 64), (2, 2))] {
-            let scaler = Scaler::new(from, to, &ColorInfo::default()).ok().unwrap();
+            let scaler = Scaler::new(from, to, (0.0, 0.5), (0.0, 0.5)).ok().unwrap();
             for value in 0..=255 {
                 let luma = vec![value; (from.0 * from.1) as usize];
                 let chroma = vec![255 - value; luma.len() / 4];
@@ -300,7 +306,7 @@ mod tests {
         for (chroma_location, (across, down)) in stated {
             let color = ColorInfo { chroma_location, ..Default::default() };
             for (from, to) in [((120, 120), (80, 80)), ((80, 80), (120, 120)), ((120, 120), (50, 50))] {
-                let scaler = Scaler::new(from, to, &color).ok().unwrap();
+                let scaler = Scaler::new(from, to, color_place(&color), color_place(&color)).ok().unwrap();
                 let ratio = from.0 as f64 / to.0 as f64;
                 for is_down in [false, true] {
                     // The slope at this distance from the first sample of luma.

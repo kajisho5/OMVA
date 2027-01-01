@@ -30,6 +30,8 @@ pub struct Pictures<'a> {
     /// The edit list for a track that has these pictures one after the other: lengths
     /// in units of the timescale of the movie, and media times or -1.
     pub edits: Vec<(u64, i64)>,
+    /// How many pictures each stretch of it has that is not interrupted by a pause.
+    pub stretches: Vec<usize>,
     /// Whether the track needs no edit list, because the movie plays it from its start to
     /// its end.
     pub is_whole: bool,
@@ -46,14 +48,14 @@ fn too_long() -> PErr {
 /// Form the edit list, and say whether the track can do without it. If rounded times make
 /// a part longer, its last picture gets a longer duration, so that the edit does not go on
 /// into the pictures of the next one.
-fn edits(movie: &Movie, timescale: u32, line: &Timeline, parts: &mut [Part]) -> R<(Vec<(u64, i64)>, bool)> {
+fn edits(movie: &Movie, timescale: u32, line: &Timeline, parts: &mut [Part]) -> R<(Vec<(u64, i64)>, Vec<usize>, bool)> {
     let clock = line.clock();
-    if let [Part { start: 0, end, .. }] = parts[..] {
+    if let [Part { start: 0, end, ref pictures }] = parts[..] {
         if clock.is_whole(end, timescale) && line.moment().is_none() {
-            return Ok((vec![(clock.units_up(end, movie.timescale) as u64, 0)], true));
+            return Ok((vec![(clock.units_up(end, movie.timescale) as u64, 0)], vec![pictures.len()], true));
         }
     }
-    let (mut edits, mut at, mut media) = (Vec::new(), 0, 0);
+    let (mut edits, mut stretches, mut at, mut media) = (Vec::new(), Vec::new(), 0, 0);
     let mut parts = parts.iter_mut().peekable();
     while let Some(part) = parts.next() {
         // Times that are not whole units come from pictures that begin within an edit.
@@ -70,6 +72,10 @@ fn edits(movie: &Movie, timescale: u32, line: &Timeline, parts: &mut [Part]) -> 
         if start > at {
             edits.push(((start - at) as u64, -1));
         }
+        match stretches.last_mut().filter(|_| start == at) {
+            Some(count) => *count += part.pictures.len(),
+            None => stretches.push(part.pictures.len()),
+        }
         edits.push(((end - start) as u64, media));
         at = end;
 
@@ -80,7 +86,7 @@ fn edits(movie: &Movie, timescale: u32, line: &Timeline, parts: &mut [Part]) -> 
         }
         media += length.max(own) as i64;
     }
-    Ok((edits, false))
+    Ok((edits, stretches, false))
 }
 
 impl<'a> Pictures<'a> {
@@ -133,8 +139,8 @@ impl<'a> Pictures<'a> {
         }
         let stated = stated.ok_or_else(picture::nothing_shown)?;
         let entries = entries.iter().map(|entry| entry.0 as usize).collect();
-        let (edits, is_whole) = edits(movie, track.timescale, &line, &mut parts)?;
-        Ok(Pictures { movie, track, line, parts, edits, is_whole, stated, entries })
+        let (edits, stretches, is_whole) = edits(movie, track.timescale, &line, &mut parts)?;
+        Ok(Pictures { movie, track, line, parts, edits, stretches, is_whole, stated, entries })
     }
 
     /// For how long each picture is shown, in units of the timescale of the track.
@@ -145,6 +151,11 @@ impl<'a> Pictures<'a> {
     /// The units of [`durations`](Self::durations) in a second.
     pub fn timescale(&self) -> u32 {
         self.track.timescale
+    }
+
+    /// The units in a second of the lengths in [`edits`](Self::edits).
+    pub fn movie_timescale(&self) -> u32 {
+        self.movie.timescale
     }
 
     /// When the movie begins and ends to show each picture, in seconds.

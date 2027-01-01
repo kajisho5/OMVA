@@ -48,7 +48,8 @@ COUNTERPARTS = {
     "muxers": ("formats to write", ["ipod", "mov", "mp4", "wav"]),
     "decoders": ("decoders", ["aac", "h264", "mp3", "pcm_s16le", "pcm_s24le", "pcm_s32le", "pcm_u8", "subrip", "webvtt"]),
     "encoders": ("encoders", ["aac", "libx264", "mov_text", "pcm_s16le", "pcm_s24le", "pcm_s32le", "pcm_u8", "png"]),
-    "filters": ("filters", ["alimiter", "blackdetect", "ebur128", "loudnorm", "scale", "silencedetect", "subtitles", "volume"]),
+    "filters": ("filters", ["alimiter", "blackdetect", "crop", "ebur128", "fps", "hflip", "loudnorm", "pad", "scale",
+                            "silencedetect", "subtitles", "transpose", "vflip", "volume"]),
 }
 
 # Questions that OMVA does not answer rightly, and why.

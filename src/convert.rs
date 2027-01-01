@@ -11,6 +11,7 @@ use omva::math::from_decibels;
 use omva::measure::loudness::{Measurement, Meter};
 use omva::movie::{Movie, Sample, Samples};
 use omva::mux::compose::{self, Area, NewTrack, Place, Rates, Resize};
+use omva::reshape::Orientation;
 use omva::mux::{self, passed, Check, Names, Options, Plan, Report, Section, Value};
 use omva::output::{differs_from, write_failed, Temporary};
 use omva::sound::Sound;
@@ -69,13 +70,22 @@ fn main() {
             "--draw-subtitles",
             "--font",
             "--font-number",
+            "--crop",
+            "--turn",
+            "--mirror",
+            "--upright",
             "--size",
+            "--fit",
+            "--fill",
+            "--rate",
             "--qp",
         ],
         arguments: "[--format json|xml|csv] [--faststart | --no-faststart] [--overwrite] <input> --output <path> \
                     [--loudness <LUFS> | --gain <dB>] [--true-peak <dBTP> [--limiter <dB>]] [--track <n>] \
                     [--sound-bit-rate <bits/s>] [--subtitles <path> [--language <code>]] \
-                    [--draw-subtitles <path> --font <path> [--font-number <n>]] [--size <W>x<H>] [--qp <0-51>]",
+                    [--draw-subtitles <path> --font <path> [--font-number <n>]] [--crop <W>x<H>+<X>+<Y>] \
+                    [--turn 90|180|270] [--mirror] [--upright] [--size <W>x<H> | --fit <W>x<H> | --fill <W>x<H>] \
+                    [--rate <N>[/<D>]|<decimal>] [--qp <0-51>]",
         several_inputs: false,
         request: Request::read,
         run,
@@ -137,7 +147,20 @@ impl Request {
         let is_about_sound = true_peak.is_some() || track.is_some() || bit_rate.is_some();
         let subtitles = options.value("--subtitles", |path| Some(path.to_string()))?;
         let language = options.value("--language", language)?;
-        let size = options.value("--size", pictures::Size::read)?;
+        let size = options.value("--size", pictures::Size::read)?.map(pictures::Frame::Size);
+        let fit = options.value("--fit", pictures::both)?.map(|(width, height)| pictures::Frame::Fit(width, height));
+        let fill = options.value("--fill", pictures::both)?.map(|(width, height)| pictures::Frame::Fill(width, height));
+        let mut frames = [size, fit, fill].into_iter().flatten();
+        let frame = frames.next();
+        if frames.next().is_some() {
+            return None;
+        }
+        let crop = options.value("--crop", pictures::part)?;
+        let quarters = |degrees: &str| ["0", "90", "180", "270"].iter().position(|&text| text == degrees).filter(|&count| count > 0);
+        let turned = options.value("--turn", quarters)?.map_or(Orientation::UPRIGHT, |count| Orientation::quarters(count as u32));
+        let turn = if options.is_given("--mirror") { turned.then(Orientation::MIRRORED) } else { turned };
+        let is_upright = options.is_given("--upright");
+        let rate = options.value("--rate", pictures::fraction)?;
         let qp = options.value("--qp", |value| value.parse().ok())?;
         let path = |name| options.value(name, |path| Some(path.to_string()));
         let number = options.value("--font-number", |value| value.parse().ok())?;
@@ -146,7 +169,9 @@ impl Request {
             (None, None) if number.is_none() => None,
             _ => return None,
         };
-        let pictures = (size.is_some() || qp.is_some() || drawn.is_some()).then_some(pictures::Wanted { size, qp });
+        let is_about_pictures = is_upright || turn != Orientation::UPRIGHT || frame.is_some() || crop.is_some() || rate.is_some();
+        let wanted = pictures::Wanted { crop, turn, is_upright, frame, rate, qp };
+        let pictures = (is_about_pictures || qp.is_some() || drawn.is_some()).then_some(wanted);
         if volume.is_none() && is_about_sound || subtitles.is_none() && language.is_some() {
             return None;
         }
@@ -168,6 +193,10 @@ impl Request {
         let refuse = |message: &str| Err(PErr::new("invalid_argument", "invalid_range", message));
         if self.pictures.is_some_and(|wanted| wanted.qp.is_some_and(|qp| qp > 51)) {
             return refuse("--qp must be a number from 0 to 51");
+        }
+        let is_rate = |(number, parts): (u32, u32)| number > 0 && parts > 0 && number <= 1_000_000 && number.div_ceil(parts) <= 1000 && parts / number <= 1000;
+        if self.pictures.is_some_and(|wanted| wanted.rate.is_some_and(|rate| !is_rate(rate))) {
+            return refuse("--rate must be between one picture in 1000 seconds and 1000 in one second, with a numerator of at most 1000000");
         }
         let Some(Wanted { volume: Volume::Loudness(value) | Volume::Gain(value), true_peak, limiter, .. }) = &self.sound else {
             return Ok(());
@@ -868,6 +897,8 @@ fn run(options: &Options, request: &Request) -> R<Report> {
     }
     if let Some((pictures, encoded)) = drawn {
         pictures.check(&composed[0], encoded, &mut check)?;
+    } else if let Some(pictures) = &pictures {
+        pictures.check_orientation(&composed[0], &mut check);
     }
     if let Some(made) = &shown {
         check("subtitles.payload_digest", made.digest.clone(), read_back(&composed[0], last)?);
