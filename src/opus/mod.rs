@@ -2,7 +2,10 @@
 use crate::{corrupt, PErr, R};
 
 mod tables;
+mod lpc;
 mod silk;
+mod synthesis;
+pub use synthesis::{Decoder, Audio};
 mod range;
 
 fn invalid(s: &str) -> PErr {

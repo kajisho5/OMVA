@@ -14,6 +14,27 @@ Transcribed the RFC tables with a script and checked PDF sums, index domains and
 
 Parsed LBRR, mid/side, gain and spectral indices, pitch, shell splits and excitation. Final range agrees on 4,512/4,526 SILK-mode packets, including all of 02 (1,185), 03 (998) and 04 (1,265). In 08 and 09 it agrees on 4/5 each, in 12 on 1,056/1,068. The remaining 14 contain a redundant CELT frame. No PCM claim yet.
 
+## Stage 3 — SILK PCM
+
+Fixed-point NLSF conversion and stability checks, LTP rewhitening, LPC synthesis, stereo and a windowed sinc resampler at the Table 54 delays. The decoder accepts a packet atomically. The example checks the IETF final range and writes 48 kHz stereo s16le, duplicating mono. Eleven tests passed. Checked all 20,075 packets and both .dec alternatives. Partial rows measure only decoded packets, resetting after each unsupported packet, without time alignment or omission of quiet samples. The two references give the same results on those portions.
+
+| Vector | Correct final range / packets | Stereo sample pairs compared | PCM SNR dB | Result |
+|---|---:|---:|---:|---|
+|01|0/2147|0|—|CELT or hybrid|
+|02|1185/1185|1201440|16.93|NB|
+|03|998/998|1015680|18.38|MB|
+|04|1265/1265|1278240|19.27|WB|
+|05|0/2037|0|—|CELT or hybrid|
+|06|0/1876|0|—|CELT or hybrid|
+|07|0/4186|0|—|CELT or hybrid|
+|08|4/1247|3840|19.05|partial|
+|09|4/1337|3840|26.23|partial|
+|10|0/1912|0|—|CELT or hybrid|
+|11|0/553|0|—|CELT or hybrid|
+|12|1056/1332|1013760|15.55|partial|
+
+The standalone example reproduced the measured output for 02–04. PCM differs from the references. §4.2.9 leaves resampling non-normative. Moving NB and MB by one output sample changes SNR to 18.37 and 20.41 dB. This does not account for all differences. No opus_compare binary available, so the §6.1 metric and conformance remain unverified. No concealment, hybrid or CELT synthesis.
+
 ## Next
 
-Reconstruct the signal and compare with both sets of official PCM files.
+Encode mono speech and test with ffmpeg 9.1.
