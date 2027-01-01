@@ -5,6 +5,11 @@ use super::*;
 /// How many steps the search goes at most.
 const STEPS: usize = 24;
 
+/// A macroblock that would take more bits than this, about, is searched for thoroughly:
+/// so far across and down.
+const MUCH_LEFT: u32 = 96;
+const CLOSE_BY: [i32; 2] = [12, 2];
+
 /// The quadrants of each partition, by the shape of the macroblock.
 const QUADRANTS: [&[&[usize]]; 4] = [&[&[0, 1, 2, 3]], &[&[0, 1], &[2, 3]], &[&[0, 2], &[1, 3]], &[&[0], &[1], &[2], &[3]]];
 
@@ -103,6 +108,25 @@ impl<'a> Target<'a> {
     }
 }
 
+/// The places that [`in_a_row`] can compare at most.
+const PLACES: usize = 2 * CLOSE_BY[0] as usize + 1;
+
+/// The sum of the absolute differences for each quadrant of a macroblock, for `count` places
+/// beside each other. The first one begins with the first of these samples.
+#[inline(never)]
+fn in_a_row(source: &mc::Block<16>, samples: &[u8], stride: usize, count: usize) -> impl Iterator<Item = [u32; 4]> {
+    let mut sums = [[0; 4]; PLACES];
+    for (y, row) in source.iter().enumerate() {
+        let (row, _) = row.as_chunks();
+        for (sums, other) in sums.iter_mut().zip(samples[y * stride..][..count + 15].windows(16)) {
+            let (other, _) = other.as_chunks();
+            sums[y / 8 * 2] += distance(&row[0], &other[0]);
+            sums[y / 8 * 2 + 1] += distance(&row[1], &other[1]);
+        }
+    }
+    sums.into_iter().take(count)
+}
+
 /// The prediction of a whole macroblock.
 fn whole(reference: &RefPic, at: Place, mv: [i16; 2]) -> R<mc::Block<16>> {
     let plane = reference.plane(0, mc::first_luma_row(at.y as i32, mv, reference.luma_h))?;
@@ -165,9 +189,10 @@ impl Slice<'_> {
     pub fn search(&self, dec: &Decoder, at: Place, source: &Source, direct: Option<&Direct>) -> R<Moved> {
         let mut best = [[[Found { cost: u32::MAX, place: [0; 2], number: 0 }; 4]; 4]; 2];
         for (list, best) in best.iter_mut().enumerate() {
-            let mut nearest = None;
+            let (mut nearest, mut is_trap) = (None, true);
             for number in 0..self.references[list].len() {
-                let found = self.look_in(dec, at, source, (list, number), nearest, best)?;
+                let (found, was_trapped) = self.look_in(dec, at, source, (list, number), nearest, is_trap, best)?;
+                is_trap = was_trapped;
                 nearest = nearest.or(Some((found, self.number - self.references[list][number].id)));
             }
         }
@@ -207,18 +232,18 @@ impl Slice<'_> {
         source: &Source,
         (list, number): (usize, usize),
         nearest: Option<([i16; 2], i32)>,
+        is_trap: bool,
         best: &mut Best,
-    ) -> R<[i16; 2]> {
+    ) -> R<([i16; 2], bool)> {
         let reference = &*self.references[list][number];
         let distance = self.number - reference.id;
         let predicted = Predictor::new().predict(dec, at.addr, list, 0, 0, number as i8);
         let limits = self.limits(reference, at);
         let within = |mv: [i32; 2]| -> [i32; 2] { std::array::from_fn(|k| mv[k].clamp(limits[k].0, limits[k].1)) };
         let number_bits = self.number_bits(list, number as i8);
-        let mut least = u32::MAX;
-        let mut look = |place: [i32; 2]| -> R<bool> {
+        let least = std::cell::Cell::new(u32::MAX);
+        let judge = |place: [i32; 2], found: [u32; 4], best: &mut Best| -> bool {
             let mv = place.map(|v| (4 * v) as i16);
-            let found = distances(&source.luma, &whole(reference, at, mv)?);
             let vector = self.bits(vector_bits(mv, predicted) + number_bits);
             for (shape, best) in best.iter_mut().enumerate() {
                 for (quadrants, best) in QUADRANTS[shape].iter().zip(best) {
@@ -229,9 +254,13 @@ impl Slice<'_> {
                 }
             }
             let cost = found.iter().sum::<u32>() + vector;
-            let is_better = cost < least;
-            least = least.min(cost);
-            Ok(is_better)
+            let is_better = cost < least.get();
+            least.set(least.get().min(cost));
+            is_better
+        };
+        let look = |place: [i32; 2], best: &mut Best| -> R<bool> {
+            let found = distances(&source.luma, &whole(reference, at, place.map(|v| (4 * v) as i16))?);
+            Ok(judge(place, found, best))
         };
 
         // Vectors of other blocks count for the distance in time to this picture.
@@ -244,16 +273,17 @@ impl Slice<'_> {
         let there = reference.mb(at.x / 16, at.y / 16)?;
         let there = [0, 1].map(|list| own(there, list, 0, 0, reference.id));
         let nearest = nearest.map(|(mv, from)| scaled(mv, from, distance));
-        let candidates = [Some([0; 2])].into_iter().chain(beside).chain(there).chain([nearest]);
+        let path = self.paths[list][number].at(at.x + 8, at.y + 8);
+        let candidates = [Some([0; 2])].into_iter().chain(beside).chain(there).chain([nearest, Some(path)]);
 
         let whole = |mv: [i16; 2]| within(mv.map(|v| (v as i32 + 2) >> 2));
         let mut centre = whole(predicted);
-        look(centre)?;
+        look(centre, &mut *best)?;
         let mut tried = vec![centre];
         for place in candidates.flatten().map(whole) {
             if !tried.contains(&place) {
                 tried.push(place);
-                if look(place)? {
+                if look(place, &mut *best)? {
                     centre = place;
                 }
             }
@@ -264,7 +294,7 @@ impl Slice<'_> {
             let from = centre;
             for step in HEXAGON {
                 let place = within([from[0] + step[0], from[1] + step[1]]);
-                if look(place)? {
+                if look(place, &mut *best)? {
                     centre = place;
                 }
             }
@@ -272,14 +302,40 @@ impl Slice<'_> {
                 break;
             }
         }
+        // Where a fine pattern repeats itself, the steps end at the first place that looks better
+        // than those around it. So where much is left, everything close by is looked at, as far
+        // as it lies within the picture.
+        let from = centre;
+        if is_trap && least.get() > self.bits(MUCH_LEFT) {
+            let corner = [at.x as i32, at.y as i32];
+            let size = [reference.luma_w as i32, reference.luma_h as i32];
+            let [columns, rows] = [0, 1].map(|k| {
+                let (first, last) = (limits[k].0.max(-corner[k]), limits[k].1.min(size[k] - 16 - corner[k]));
+                (centre[k] - CLOSE_BY[k]).max(first)..=(centre[k] + CLOSE_BY[k]).min(last)
+            });
+            if !columns.is_empty() {
+                for y in rows {
+                    let plane = reference.plane(0, (corner[1] + y) as usize)?;
+                    let first = ((corner[1] + y) as usize - plane.first_row) * plane.width;
+                    let begin = first + (corner[0] + columns.start()) as usize;
+                    let end = first + (corner[0] + columns.end()) as usize + 16;
+                    for (x, found) in columns.clone().zip(in_a_row(&source.luma, &plane.samples[begin..], plane.width, end - begin - 15)) {
+                        if judge([x, y], found, &mut *best) {
+                            centre = [x, y];
+                        }
+                    }
+                }
+            }
+        }
+        let was_trapped = centre != from;
         let from = centre;
         for step in AROUND {
             let place = within([from[0] + step[0] as i32, from[1] + step[1] as i32]);
-            if look(place)? {
+            if look(place, &mut *best)? {
                 centre = place;
             }
         }
-        Ok(centre.map(|v| (4 * v) as i16))
+        Ok((centre.map(|v| (4 * v) as i16), was_trapped))
     }
 
     /// Goes from the vector of `side` to the best one around it, `step` quarters of a sample

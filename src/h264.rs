@@ -345,10 +345,46 @@ pub fn split_nals(data: &[u8], nal_length_size: usize) -> R<Vec<&[u8]>> {
             return Err(truncated("NAL length prefix exceeds remaining AU bytes"));
         }
         let end = pos + len as usize;
-        out.push(&data[pos..end]);
+        out.push(without_rest(&data[pos..end])?);
         pos = end;
     }
     Ok(out)
+}
+
+/// A slice or a parameter set without what stands behind it within the same length.
+///
+/// Three bytes 0, 0, 1 cannot occur in such a unit (§7.4.1). Some programs leave the start
+/// code of a byte stream (Annex B) and an end of sequence there. Units that say nothing about
+/// samples are left out. Others are refused: whoever leaves out this access unit because no
+/// picture refers to it would not know of them. In units of other types, such as SEI, some
+/// programs forget to mask these bytes, and nothing depends on them.
+fn without_rest(unit: &[u8]) -> R<&[u8]> {
+    let is_read = |first: Option<&u8>| matches!(first.map(|byte| byte & 31), Some(1..=5 | 7 | 8));
+    let Some(code) = start_code(unit).filter(|_| is_read(unit.first())) else { return Ok(unit) };
+    let mut rest = &unit[code + 3..];
+    loop {
+        if rest.is_empty() || is_read(rest.first()) {
+            return Err(invalid_bitstream("a NAL unit contains a start code"));
+        }
+        let Some(code) = start_code(rest) else { break };
+        rest = &rest[code + 3..];
+    }
+    let zeros = unit[..code].iter().rev().take_while(|&&byte| byte == 0).count();
+    Ok(&unit[..code - zeros])
+}
+
+/// Where the first bytes 0, 0, 1 stand.
+fn start_code(data: &[u8]) -> Option<usize> {
+    // In coded data few bytes are that small. Every third one is looked at.
+    let mut at = 2;
+    while let Some(&byte) = data.get(at) {
+        match byte {
+            0 => at += 1,
+            1 if data[at - 1] == 0 && data[at - 2] == 0 => return Some(at - 2),
+            _ => at += 3,
+        }
+    }
+    None
 }
 
 fn nal_type_of(nal: &[u8]) -> R<u32> {
@@ -2622,6 +2658,33 @@ mod tests {
             zeros = if b == 0 { zeros + 1 } else { 0 };
         }
         out
+    }
+
+    /// Some programs leave start codes within the length of a unit.
+    #[test]
+    fn what_follows_a_start_code_within_a_unit() {
+        let split = |unit: &[u8]| {
+            let data = [&(unit.len() as u32).to_be_bytes(), unit].concat();
+            split_nals(&data, 4).map(|units| units.into_iter().map(<[u8]>::to_vec).collect::<Vec<_>>()).map_err(|e| e.code)
+        };
+        // An end of sequence behind a picture, as in a real file, and more of the kind.
+        for rest in [&[0, 0, 0, 1, 10][..], &[0, 0, 1, 10], &[0, 0, 1, 10, 0, 0, 0, 1, 11], &[0, 0, 0, 0, 1, 6, 5, 1, 9]] {
+            assert_eq!(split(&[&[0x41, 9, 0xC0], rest].concat()), Ok(vec![vec![0x41, 9, 0xC0]]));
+        }
+        // Something that counts, or nothing.
+        for rest in [&[0, 0, 1, 0x41, 7][..], &[0, 0, 0, 1, 0x68, 7], &[0, 0, 1, 10, 0, 0, 1, 0x65, 7], &[0, 0, 1], &[0, 0, 1, 10, 0, 0, 1]] {
+            assert_eq!(split(&[&[0x01, 9, 0xC0], rest].concat()), Err("invalid_bitstream".into()));
+        }
+        // An SEI whose bytes are not masked is as good as one whose bytes are.
+        for whole in [&[6, 5, 0, 0, 1, 0x67, 1][..], &[6, 0, 0, 1], &[0x41], &[0x41, 0, 1, 0, 1, 1], &[0x41, 0, 0, 3, 1], &[0x41, 0, 0]] {
+            assert_eq!(split(whole), Ok(vec![whole.to_vec()]));
+        }
+        // Wherever it stands, and whatever is in front of it.
+        for before in 0..3u32.pow(7) {
+            let front: Vec<u8> = (0..7).map(|i| (before / 3u32.pow(i) % 3) as u8).collect();
+            let expected = front.windows(3).position(|bytes| bytes == [0, 0, 1]);
+            assert_eq!(start_code(&front), expected, "{front:?}");
+        }
     }
 
     /// Baseline profile, one macroblock (16x16), picture order count type 2.

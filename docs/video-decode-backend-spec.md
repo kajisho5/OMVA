@@ -3,7 +3,7 @@
 | Item | Content |
 |---|---|
 | Document name | OMVA Video Decode Backend Contract Specification |
-| Version | 0.11-draft (2026-12-25) |
+| Version | 0.12-draft (2027-01-01) |
 | Status | **Draft, unpublished**. The first contract specification for the decode infrastructure, based on Overall Design v0.3 §5 (Codec and Backend Policy) and §8 (OMVA as a Standard) |
 | Reference implementation | `src/h264.rs` with the modules it names (backend_id `omva-cpu-h264`): a pure Rust, CPU backend conforming to the v1 conformance profile in §12 |
 | Primary standard references | ITU-T H.264 / ISO/IEC 14496-10 (H.264 encoding/decoding process), ISO/IEC 14496-15 (avcC / AVCDecoderConfigurationRecord and NAL length format), ISO/IEC 14496-12 (ISO BMFF; container-side reading is specified by the probe contract specification §5) |
@@ -177,6 +177,7 @@ The data of an AU is a concatenation of length-prefixed NAL units:
 - Each NAL consists of "a big-endian length of nal_length_size bytes + a byte string of that length (the NAL body)"
 - If the length exceeds the number of remaining bytes, this is treated as corrupt_file / truncated
 - A NAL with a length of 0 is treated as corrupt_file / invalid_bitstream
+- If a slice, an SPS or a PPS contains the bytes 0, 0, 1, they are the start code of a byte stream (Annex B), because they cannot occur within such a NAL (H.264 §7.4.1). It ends in front of them, and of the bytes 0 before them. This is found in a real file, whose program left an end of sequence there. If a further slice, SPS or PPS follows, or nothing, this is treated as corrupt_file / invalid_bitstream: a component that leaves out the AU (§7.7) would not know of it. Other NALs are not examined for these bytes
 - An AU whose data is 0 bytes is treated as corrupt_file / truncated
 - The handling of NALs that do not affect pixels (AUD, SEI, filler, etc.) follows the provisions of the H.264 primary standard. The in-band occurrence of SPS / PPS is covered in §7.5
 
@@ -343,6 +344,7 @@ The first implementation (reference backend) is defined as having the following 
 - **Response Model Extension**: Extending the §6.2 response model (a pixel_format enumeration and per-format plane rules, e.g. 2 planes for monochrome, other bit depths) is future work. Capability declarations (§4) are to broaden beyond chroma_formats = {1} / bit_depths = {8} only together with that extension
 ## Change History
 
+- 0.12-draft (2027-01-01): An end of sequence, or another NAL that says nothing about samples, may stand behind a start code within the length of a slice (§7.2). Before, this was refused with `invalid_bitstream`
 - 0.11-draft (2026-12-25): A frame states the shape of its samples and where the chroma samples lie, if the VUI does (§6.2). Cropping that leaves nothing of the picture is an error (§7.3)
 - 0.10-draft (2026-12-25): All backends are written for OMVA; OS platforms and hardware are no candidates any more (§1). Nothing else changes
 - 0.9-draft (2026-12-25): A backend may decode all pictures of a request side by side, and not only the parts between IDR AUs and pictures that no other one refers to (§8, §10). Within an AU, errors in the headers come before errors in the macroblocks (§8). §12 records how the reference backend does this, and that the deblocking filter takes the chroma offsets from the parameter set of each slice

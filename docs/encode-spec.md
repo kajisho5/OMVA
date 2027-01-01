@@ -3,9 +3,9 @@
 | Item | Content |
 |---|---|
 | Document name | OMVA Encode Backend Contract Specification |
-| Version | 0.7-draft (2027-01-01) |
+| Version | 0.8-draft (2027-01-01) |
 | Status | **Draft, unpublished**. The contract for encoders: H.264 (§2 to §10) and AAC-LC (§11) |
-| Reference implementation | `src/h264_encode.rs` with `src/h264_encode_order.rs`, `src/h264_encode_motion.rs` and `src/h264_cabac_write.rs`: H.264 Main profile, and `src/aac_encode.rs`: AAC-LC. Pure Rust, without external crates |
+| Reference implementation | `src/h264_encode.rs` with `src/h264_encode_order.rs`, `src/h264_encode_motion.rs`, `src/h264_encode_path.rs` and `src/h264_cabac_write.rs`: H.264 Main profile, and `src/aac_encode.rs`: AAC-LC. Pure Rust, without external crates |
 | Primary standard references | ITU-T H.264 / ISO/IEC 14496-10 (the syntax and the decoding process that a stream has to follow), ISO/IEC 14496-15 (the length in front of a NAL unit), ISO/IEC 14496-3 (AAC) |
 | Referenced specifications | Video decode backend specification 0.10 (configuration record, access unit, the decoding process), audio decode specification (§5, what the decoder of AAC-LC reads), contracts and proofs 0.10 |
 
@@ -104,7 +104,8 @@ A level that does not fit 16 bits after scaling, or a macroblock of more than 32
 - A choice costs its remaining difference, as the sum of magnitudes after a Hadamard transform of each 4x4 block, plus the bits it needs times a price. The price follows the step: √(0.85 · 2^((QP − 12) / 3)). The relation is widely published; the papers themselves could not be opened from here (§9)
 - A macroblock is skipped if nothing of the residual would be left with the motion that a skipped macroblock has
 - In a B picture each part of a macroblock takes the motion from the front, from behind, the mean of both, or the one that the decoder derives (direct prediction), whichever costs least
-- Motion: from the predicted vector, no motion, the neighbours, and the same place in the reference picture, a hexagon moves to its best corner until none is better. Then a square, half samples, and quarter samples. The best shape in whole samples is refined next to the undivided macroblock
+- Motion: from the predicted vector, no motion, the neighbours, the same place in the reference picture, and the path through the small copies (below), a hexagon moves to its best corner until none is better. Where much is left then, all places up to 12 samples to the side and 2 up and down are compared, because in a fine pattern that repeats itself, such as cloth, a place can be better than all around it and still be wrong. The further pictures of a list are searched like this only if it helped in the first one. Then a square, half samples, and quarter samples. The best shape in whole samples is refined next to the undivided macroblock
+- Small copies: each picture is also kept at a quarter of its width and height. For each part of 32x32 samples they show how it came here from the picture in front, up to 28 samples in each direction. These steps, one after the other, lead to a reference picture up to 48 pictures away, where a last look corrects the sum. So something fast is found although no neighbour knows its motion
 - Quantisation cuts off at a third of a step for intra and at a sixth for inter macroblocks
 - The steps of the QP and the length of the groups (§4.1) were chosen by the size at the same quality of ten movies, six of them made by formulas. Six more movies that were not used for it confirm the choice: files 18 to 28 % smaller than those of version 0.6, by three measures of quality. That pictures lower in the hierarchy should be coarser is widely published ([Schwarz, Marpe and Wiegand, 2006](https://publica.fraunhofer.de/handle/publica/353156)). Only the abstract could be read from here, so the steps do not come from there
 - None of this can make a stream wrong. Whatever is chosen, the pictures are rebuilt from what is written, with the decoder's own functions, and the digest is taken from them. A bad choice costs bits, not correctness
@@ -120,8 +121,8 @@ With ffmpeg 9.1 (libx264, 832x480, 24 pictures per second, 72 pictures, QP 22 to
 | `-preset medium` | 18 % fewer bits | 16 % fewer bits |
 
 - The four settings of `-qp` leave out what libx264 gains by dividing the bits within a picture. With libx264 as ffmpeg uses it by default, on six movies that are harder, the files are 0.8 to 1.3 times as large at the same quality (comparison-with-ffmpeg.md §4). CI measures this for every change. Version 0.6, without B pictures and with one reference picture, needed 1.2 to 2.9 times
-- **Behind: size** for slides with text and for things that pass each other (1.1 to 1.3 times by each of the three measures). One real movie with fast motion that is not in the repository takes 1.6 to 2.1 times. The cause is not known yet
-- **Speed.** On four processor cores (Intel Xeon) 160 to 710 pictures per second at this size and with QP 22 to 37, where libx264 reaches 190 to 380 with `medium`. With fine quality and many details this encoder is behind: 1920x1080 made into 1280x720 takes 1.3 times the time of version 0.6, and 1.6 times that of ffmpeg
+- **Behind: size** for slides with text and for things that pass each other (1.1 to 1.3 times by each of the three measures). One real movie that is not in the repository, in which a finely patterned belt moves fast, took 1.6 to 2.1 times until version 0.7. The search for motion stopped too early in the pattern (§7). Now it takes 1.05, 1.55 and 1.09 times by PSNR, SSIM and VMAF
+- **Speed.** On four processor cores (Intel Xeon) 240 to 1080 pictures per second for the same two movies with QP 22 to 37, where libx264 reaches 190 to 480 with `medium` and CRF 18 to 33. With fine quality and many details this encoder is behind: 1920x1080 made into 1280x720 takes 1.9 times the time of ffmpeg
 
 ## 9. What is not shown
 
@@ -252,3 +253,4 @@ An encoder of sound conforms if
 | 0.5-draft | 2026-12-25 | §3: pictures are encoded side by side on all processor cores. Measured again (§8) |
 | 0.6-draft | 2026-12-26 | §8: size at the same quality beside ffmpeg's defaults |
 | 0.7-draft | 2027-01-01 | B pictures in groups of up to 16 and up to three reference pictures (§4.1). The response comes in decoding order (§3). Measured again (§8) |
+| 0.8-draft | 2027-01-01 | The search for motion finds what moves fast and what has a fine pattern (§7). Measured again (§8) |

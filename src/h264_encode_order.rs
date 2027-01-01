@@ -99,6 +99,11 @@ impl Buffer {
         self.held.clear();
     }
 
+    /// The number of the picture that is shown first.
+    pub fn oldest(&self) -> Option<u32> {
+        self.held.iter().map(|held| held.number).min()
+    }
+
     /// The lists for a picture: the ones in front of it and the ones behind it, the
     /// nearest first.
     pub fn lists(&self, number: u32, role: Role) -> [Vec<Held>; 2] {

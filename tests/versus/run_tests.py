@@ -78,7 +78,7 @@ LARGER = {
 LARGER_FILES = "OMVA's encoder has no transform of 8x8, no search for the cheapest levels, and no plan for how to divide the bits within a picture"
 SIZES = {
     "a camera that turns": (0.87, 1.00, 0.81),
-    "things that pass each other": (1.13, 1.31, 1.29),
+    "things that pass each other": (1.07, 1.23, 1.21),
     "a grainy film": (0.82, 0.87, 1.18),
     "somebody in front of a camera that stands still": (0.93, 1.02, 0.87),
     "slides with text": (1.24, 1.24, 1.33),
