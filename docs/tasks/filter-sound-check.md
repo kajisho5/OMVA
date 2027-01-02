@@ -23,3 +23,8 @@ struct decoded the same output samples. A maximum 32 Mi-sample 8-channel
 fade took 7.02 s under load. Peak child RSS was 1049532 KiB. The example
 still holds whole file buffers. No full cargo test, clippy, pinned
 check.py or cross-platform run.
+
+Releasing raw input bytes after parsing and input samples before packing
+reduced maximum-block RSS to 525364 KiB. The repeat took 3.09 s under
+different load. cmp confirmed bit-exact silent output. The example
+verification script passed again.

@@ -14,6 +14,7 @@ fn main() -> Result<(),String> {
             f64::from_le_bytes(word)
         }).collect(),
     };
+    drop(data);
     let output = match a[5].as_str() {
         "fade"=>dsp::fade(&input,0.0,1.0),
         "stereo"=>dsp::stereo(&input),
@@ -21,6 +22,7 @@ fn main() -> Result<(),String> {
         "split-join"=>dsp::split(&input).and_then(|v| dsp::join(&v)),
         _=>return Err("expected fade, stereo, low or split-join".into()),
     }.map_err(|e| e.message)?;
+    drop(input);
     let bytes:Vec<_> = output.samples.into_iter().flat_map(f64::to_le_bytes).collect();
     std::fs::write(&a[2],bytes).map_err(|e| e.to_string())
 }
