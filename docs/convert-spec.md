@@ -1,4 +1,4 @@
-# OMVA convert Component Specification v0.12 Draft
+# OMVA convert Component Specification v0.13 Draft
 
 Created 2026-12-25. The first component of Stage 4. It changes what the other components only copy: this version sets the volume of the sound, gives the pictures another size, part, direction, rate or quality, and adds subtitles, as a track or drawn into the pictures. Reading and writing are stated in movie-model-spec.md, decoding in audio-decode-spec.md and video-decode-backend-spec.md, encoding in encode-spec.md, measuring in loudness-spec.md. Error codes are those of the OMVA Error Taxonomy Registry 0.10.
 
@@ -149,7 +149,7 @@ The encoder writes 4:2:0. Pictures with more chroma samples (4:2:2, 4:4:4, 4:4:0
 - Cb = 128 + ((−6596 R − 22189 G + 28785 B + 2^15) >> 16)
 - Cr = 128 + ((28784 R − 26145 G − 2639 B + 2^15) >> 16)
 
-The stream then states the matrix 1 and the limited range, and so does a `colr` of the kind `nclx` or `nclc` that stated the matrix 0. Primaries and transfer stay.
+The stream then states the matrix 1 and the limited range, and so does a `colr` of the kind `nclx` or `nclc`. Primaries and transfer stay. The same holds for JPEG and PNG, whose pictures say themselves what their samples are (image-spec.md §4): whatever `colr` the file had around them, the new one states the matrix of the stream, and `nclx` its range. `nclc`, the kind of QuickTime, has no field for the range.
 
 If the input does not state its matrix, players guess it from the size: BT.709 from 1280 samples across or more than 576 down, else BT.601. A new size would change the guess and with it the colours. In this case the new stream states what the old size meant.
 

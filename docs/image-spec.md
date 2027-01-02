@@ -24,11 +24,12 @@ What a picture file states about its appearance is either applied or named. A ph
 
 1. The first bytes decide: FF D8 FF is JPEG, and 89 50 4E 47 0D 0A 1A 0A is PNG (probe-spec.md §3). The name does not count
 2. The file is a movie with one video track, which has one sample and shows it from 0 on. The codec is `mjpeg` or `png`. **Duration, bit rate and frame rate are omitted in every report**, because a picture has none
-3. The Exif orientation of a JPEG becomes the matrix of the track. So probe states `rotation`, `mirrored`, `display_width` and `display_height` for a photo as for a movie. Other values than 1 to 8, and a damaged Exif segment, mean 1
+3. The Exif orientation of a JPEG, or of a PNG with an `eXIf` chunk, becomes the matrix of the track. So probe states `rotation`, `mirrored`, `display_width` and `display_height` for a photo as for a movie. Other values than 1 to 8, and damaged Exif data, mean 1. The standard of PNG advises not to rely on Exif data, because a program may have turned the pixels and left the data. ffmpeg and the browsers turn the picture all the same, and so does OMVA
 4. Bytes behind the picture are not used, and count as `unrecognized_bytes`. Cameras put previews and films there. If the file says by the Multi-Picture Format that other pictures follow, the first one is used
-5. `left_out` names what the file states and the components do not use: `Exif`, `XMP`, `ICC profile`, `comment` and `texts`. **An ICC profile is not applied.** The colours of a picture with one for a wide gamut are taken for those of the usual one
-6. Only probe, analyze and frame accept such a file. Every component that needs a time refuses it with unsupported_format / unsupported_format
-7. Refused, with unsupported_format, are: an animated PNG, several JPEG pictures one behind the other without a statement that they belong together (a raw stream of Motion JPEG, which does not say when its pictures are shown), more than 65,535 pixels in a direction (dimensions_exceeded), and files of more than 1 GiB
+5. `left_out` names what the file states and the components do not use: `Exif`, `XMP`, `ICC profile`, `comment` and `texts`, and for PNG `gamma` (`gAMA`) and `primaries` (`cHRM`), if they are not those of sRGB and no `cICP`, `iCCP` or `sRGB` stands above them. The report of every component that reads the file has this list. **An ICC profile is not applied.** The colours of a picture with one for a wide gamut are taken for those of the usual one
+6. The numbers of pixels per length in the JFIF marker (T.871 §10.1) or in `pHYs` say which shape a pixel has: width : height is the number down : the number across. If it is not a square, the track gets a `pasp` box
+7. Only probe, analyze and frame accept such a file. Every component that needs a time refuses it with unsupported_format / unsupported_format
+8. Refused, with unsupported_format, are: an animated PNG, several JPEG pictures one behind the other without a statement that they belong together (a raw stream of Motion JPEG, which does not say when its pictures are shown), more than 65,535 pixels in a direction (dimensions_exceeded), and files of more than 1 GiB
 
 ## 4. Decoding
 
@@ -40,7 +41,7 @@ What a picture file states about its appearance is either applied or named. A ph
 6. **Transparency**: if at least one pixel is not opaque, frame writes a PNG with alpha. black and convert refuse the picture with unsupported_format / unsupported_format, because it depends on what is behind it. A picture whose pixels are all opaque counts as one without alpha
 7. Damage is an error, and no picture is returned: a file that ends too early, a code that does not exist, a wrong CRC or Adler-32
 
-Refused are arithmetic coding, lossless and hierarchical JPEG, 12 bits, CMYK, other subsampling such as 4:1:1, two JPEG pictures in one sample (the fields of an interlaced picture), and the entries `mjpa` and `mjpb` of QuickTime. The limits are 2²⁰ blocks of coefficients for a JPEG, which is about 44 million pixels in 4:2:0, and 256 MiB of pixels for a PNG, with 4 or 8 bytes each.
+Refused are arithmetic coding, lossless and hierarchical JPEG, 12 bits, CMYK, other subsampling such as 4:1:1, two JPEG pictures in one sample (the fields of an interlaced picture), also with zeros or FF bytes between them, a JPEG with half of the rows that the sample entry states (one field), and the entries `mjpa` and `mjpb` of QuickTime. The limits are 2²² blocks for a JPEG, which is about 178 million pixels in 4:2:0 and 89 million in 4:4:4, 2²¹ for a progressive one, whose coefficients are all needed until its end, and 256 MiB of pixels for a PNG, with 4 or 8 bytes each.
 
 ## 5. Writing
 

@@ -92,6 +92,7 @@ LARGER = {
     ("black", "20 s of HEVC in 1080p"): (3.2, LARGE_HEVC),
     ("frame", "a picture in 20 s of HEVC in 1080p"): (1.6, LARGE_HEVC),
     ("frame", "a photo of 12 megapixels as PNG"): (2.6, "the pixels before and after the writing are in memory for the comparison"),
+    ("frame", "a PNG of 12 megapixels as JPEG"): (1.6, "the same, and the pixels are read with 16 bits each"),
     ("black", "20 s of AV1 in 1080p"): (7, LARGE_AV1),
     ("black", "20 s of VP9 in 1080p"): (6.5, LARGE_AV1),
     ("black", "20 s of VP8 in 1080p"): (2.4, LARGE_AV1),

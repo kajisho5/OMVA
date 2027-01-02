@@ -10,7 +10,7 @@ mod transform;
 use crate::{PErr, R};
 pub use decode::{decode, Decoder};
 pub use encode::{encode, largest_error};
-pub use head::Head;
+pub use head::{orientation, Head};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Image {
@@ -71,6 +71,18 @@ mod tests {
 
     fn gray() -> Image {
         Image { width: 17, height: 9, planes: vec![Plane { h: 1, v: 1, data: vec![201;153] }] }
+    }
+
+    #[test]
+    fn a_photo_of_24_megapixels_is_within_the_limits() {
+        // Only the header, so what is missing is the picture, and not a smaller size.
+        let head = |kind: u8, [a, b]: [u8; 2], [c, d]: [u8; 2]| {
+            let data = [0xFF, 0xD8, 0xFF, kind, 0, 17, 8, a, b, c, d, 3, 1, 0x11, 0, 2, 0x11, 0, 3, 0x11, 0, 0xFF, 0xD9];
+            decode(&data).unwrap_err().code
+        };
+        let (high, wide) = (4000u16.to_be_bytes(), 6000u16.to_be_bytes());
+        assert_eq!([head(0xC0, high, wide), head(0xC2, high, wide)], ["invalid_bitstream"; 2]);
+        assert_eq!(head(0xC0, [0xFF; 2], [0xFF; 2]), "unsupported_format");
     }
 
     #[test]

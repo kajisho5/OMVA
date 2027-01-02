@@ -247,6 +247,7 @@ frame [--format <形式>] [--time <秒>] [--track <n>] [--quality <n>] [--overwr
 | mirrored | 真偽 | 常時 | 回す前に左右を反転したか |
 | display_width、display_height | 整数（1 以上） | 常時 | 正方形の画素で数えた、表示されるときの大きさ（probe-spec.md §5.7）。画素が正方形なら width、height と同じ |
 | is_transparent | 真偽 | 常時 | 不透明でない画素があり、書き出した画像が透明度を持つか |
+| left_out | 文字列のリスト | あるときだけ | ファイルに書かれているか含まれていて、書き出した画像に反映していないもの。`ICC profile` など（image-spec.md §3、matroska-spec.md、mpegts-spec.md）。CSV と XML では `; ` でつなぐ |
 
 - この3つの時刻から、書き出した画像が要求時刻にムービーの表示しているものかどうかが分かる。actual_time ≤ requested_time < end_time ならそうである。そうでなければ、その時刻にムービーはこのトラックの何も表示しておらず、§4.3 の規則 2 か 3 で画像を選んでいる。長さのない最後の画像では、end_time が actual_time と同じになる。ムービーで3つを常時出すことが、「黙ってずらさない」ための契約である。画像1枚だけのファイルは、どの時刻を要求しても、その画像を表示する
 
@@ -255,7 +256,7 @@ frame [--format <形式>] [--time <秒>] [--track <n>] [--quality <n>] [--overwr
 - どの形式でも、エラー分類レジストリ §2.5 の先頭を最初に、`verified` と `checks` を最後に出す。検査は、`picture_composition_time`（§4 で選んだ画像と、バックエンドが返した画像の表示時刻（composition time）。単位はトラックの目盛り）、`output_size`（書いたバイト数と読み返したバイト数）、`output_rows`（高さと、展開して比べた行の数）の3つである。1つでも合わなければ、§9 により出力を拒否する
 - **JSON**: 構造は `{"omva": {...}, "frame": {...}, "verified": true, "checks": [...]}`。インデントは空白2つ、末尾に改行（LF）を付ける。文字列のエスケープ規則は probe 契約仕様 §8.3 の JSON と同じ
 - **XML**: 1行目に `<?xml version="1.0" encoding="UTF-8"?>` を出し、ルート要素は `omva`、その下に `<frame .../>` 要素を1つと、`<checks>` 要素を置く。フィールドは全て属性として表し、属性の順序は表の順序である。エスケープ規則は probe 契約仕様 §8.3 の XML と同じ
-- **CSV**: ヘッダ行は付けない。先頭の行と検査の行の間に1行を出し、列順は `frame, track_index, codec_name, backend_id, requested_time, actual_time, sample_index, width, height, output_size, end_time, is_interlaced, output_format, rotation, mirrored, display_width, display_height, is_transparent`（先頭の `frame` を含めて18列）。end_time が無ければ、その列は空にする。引用の規則は probe 契約仕様 §8.3 の CSV と同じ
+- **CSV**: ヘッダ行は付けない。先頭の行と検査の行の間に1行を出し、列順は `frame, track_index, codec_name, backend_id, requested_time, actual_time, sample_index, width, height, output_size, end_time, is_interlaced, output_format, rotation, mirrored, display_width, display_height, is_transparent, left_out`（先頭の `frame` を含めて19列）。end_time が無ければ、その列は空にする。引用の規則は probe 契約仕様 §8.3 の CSV と同じ
 - **時刻の表記**: requested_time / actual_time / end_time は小数第6位までを常に固定で出す（例: `2.000000`、`0.500000`）。内部値（有理数）の小数第7位以下は、表示時に四捨五入される
 
 ## 9. 出口検証
@@ -360,7 +361,7 @@ frame [--format <形式>] [--time <秒>] [--track <n>] [--quality <n>] [--overwr
 
 ## 変更履歴
 
-- 0.9-draft（2027-01-02）: **画像を正しい向きで書き出す**（§6.4）。これまでは保存された向きのまま書いていたため、スマートフォンの画像が横倒しになり、レポートもそれを示さなかった。PNG は圧縮し、透明度も残す（§7.1）。JPEG の出力と `--quality`（§7.2）。JPEG と PNG の画像でできたムービーと、画像1枚だけのファイルを読む（§3.1、§3.3、image-spec.md）。ほかの画像形式の名前は断る。これまでは、その名前で PNG を書いていた。PQ と HLG を断る（§6.1）。新しいフィールド output_format、rotation、mirrored、display_width、display_height、is_transparent を、全ての形式で最後に加えた（§8）
+- 0.9-draft（2027-01-02）: **画像を正しい向きで書き出す**（§6.4）。これまでは保存された向きのまま書いていたため、スマートフォンの画像が横倒しになり、レポートもそれを示さなかった。PNG は圧縮し、透明度も残す（§7.1）。JPEG の出力と `--quality`（§7.2）。JPEG と PNG の画像でできたムービーと、画像1枚だけのファイルを読む（§3.1、§3.3、image-spec.md）。ほかの画像形式の名前は断る。これまでは、その名前で PNG を書いていた。PQ と HLG を断る（§6.1）。新しいフィールド output_format、rotation、mirrored、display_width、display_height、is_transparent、left_out を、全ての形式で最後に加えた（§8）
 - 0.8-draft（2027-01-02）: すべての色差形式と、G、B、R の画像（§6.1〜§6.3）
 - 0.7-draft 訂正（2027-01-02）: インターレースの H.264（バックエンド契約仕様 §7.6）
 - 0.7-draft（2027-01-02）: VP8 と MPEG-2（§3.3 と、バックエンド契約仕様 §7.10、§7.11）。新しいフィールド is_interlaced を、どの形式でも最後に加えた（§8）

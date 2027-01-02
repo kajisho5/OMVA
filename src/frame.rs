@@ -1,8 +1,10 @@
 use omva::decimal::{fixed6, parse_dec, Dec};
 use omva::input::Input;
 use omva::movie::Movie;
+use omva::mux::compose;
 use omva::output::{differs_from, is_free, Temporary};
 use omva::probe::picture::{shown as shown_as, Turn};
+use omva::probe::Value;
 use omva::reshape::Orientation;
 use omva::{csv_escape, h264, jpeg, json_escape, picture, png, unsupported, video, xml_escape, PErr, R};
 
@@ -177,6 +179,7 @@ fn run(args: &Args) -> R<String> {
         turn: turn.unwrap_or(Turn { rotation: 0.0, mirrored: false }),
         display,
         is_transparent: channels > 3,
+        left_out: movie.foreign.as_ref().map_or_else(Vec::new, |foreign| foreign.lost()),
         // Each of them failed above if it is not right.
         checks: [
             ("picture_composition_time", wanted, frame.pts),
@@ -210,14 +213,16 @@ struct Report {
     /// The size in square pixels.
     display: (u32, u32),
     is_transparent: bool,
+    /// What the file states and the written picture does not show.
+    left_out: Vec<String>,
     /// The name, what was expected, and what was found.
     checks: [(&'static str, i64, i64); 3],
 }
 
 impl Report {
     /// The fields in the order of every format (spec §8). Texts pass through
-    /// `text`; numbers are written as they are.
-    fn fields(&self, text: fn(&str) -> String) -> [(&'static str, Option<String>); 17] {
+    /// `text` and lists through `list`; numbers are written as they are.
+    fn fields(&self, text: fn(&str) -> String, list: fn(&Value) -> String) -> [(&'static str, Option<String>); 18] {
         [
             ("track_index", Some(self.track_index.to_string())),
             ("codec_name", Some(text(&self.codec_name))),
@@ -236,11 +241,12 @@ impl Report {
             ("display_width", Some(self.display.0.to_string())),
             ("display_height", Some(self.display.1.to_string())),
             ("is_transparent", Some(self.is_transparent.to_string())),
+            ("left_out", (!self.left_out.is_empty()).then(|| list(&Value::List(self.left_out.clone())))),
         ]
     }
 
     fn to_json(&self) -> String {
-        let fields = self.fields(|s| format!("\"{}\"", json_escape(s)));
+        let fields = self.fields(|s| format!("\"{}\"", json_escape(s)), Value::json);
         let lines: Vec<String> = fields.into_iter().filter_map(|(name, value)| Some(format!("    \"{name}\": {}", value?))).collect();
         let checks = self.checks.map(|(name, expected, actual)| {
             format!("    {{ \"name\": \"{name}\", \"expected\": \"{expected}\", \"actual\": \"{actual}\", \"ok\": true }}")
@@ -250,7 +256,7 @@ impl Report {
     }
 
     fn to_xml(&self) -> String {
-        let attributes: Vec<String> = self.fields(xml_escape).into_iter().filter_map(|(name, value)| Some(format!("{name}=\"{}\"", value?))).collect();
+        let attributes: Vec<String> = self.fields(xml_escape, |list| xml_escape(&list.plain())).into_iter().filter_map(|(name, value)| Some(format!("{name}=\"{}\"", value?))).collect();
         let head = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n";
         let checks = self.checks.map(|(name, expected, actual)| {
             format!("<check name=\"{name}\" expected=\"{expected}\" actual=\"{actual}\" ok=\"true\"/>")
@@ -260,7 +266,7 @@ impl Report {
 
     fn to_csv(&self) -> String {
         let checks = self.checks.map(|(name, expected, actual)| format!("check,{name},{expected},{actual},true\n"));
-        format!("frame,{}\n{}verified,true\n", self.fields(csv_escape).map(|(_, value)| value.unwrap_or_default()).join(","), checks.concat())
+        format!("frame,{}\n{}verified,true\n", self.fields(csv_escape, |list| csv_escape(&list.plain())).map(|(_, value)| value.unwrap_or_default()).join(","), checks.concat())
     }
 }
 
@@ -497,7 +503,8 @@ fn is_jpeg(output: &str) -> R<bool> {
 
 /// How the pictures of the track `index` have to be turned to be seen as they are meant.
 fn orientation(movie: &Movie, index: usize, turn: Option<Turn>) -> R<Orientation> {
-    if movie.display(index).is_none() {
+    // A matrix that leaves nothing of the pictures says nothing, as in convert.
+    if compose::area_of(movie, index).is_none() {
         return Ok(Orientation::UPRIGHT);
     }
     let quarters = turn.map(|turn| (turn, (turn.rotation / 90.0).round())).filter(|(turn, quarters)| (turn.rotation - 90.0 * quarters).abs() < 1e-3);
@@ -540,13 +547,14 @@ mod tests {
             turn: Turn { rotation: 90.0, mirrored: false },
             display: (128, 96),
             is_transparent: false,
+            left_out: vec!["Exif".to_string(), "a, b".to_string()],
             checks: [("picture_composition_time", 3, 3), ("output_size", 37_000, 37_000), ("output_rows", 96, 96)],
         };
         let json = "{\n  \"frame\": {\n    \"track_index\": 1,\n    \"codec_name\": \"h264\",\n    \
                     \"backend_id\": \"a,b\",\n    \"requested_time\": 0.140000,\n    \"actual_time\": 0.100000,\n    \
                     \"sample_index\": 3,\n    \"width\": 128,\n    \"height\": 96,\n    \"output_size\": 37000,\n    \
                     \"end_time\": 0.200000,\n    \"is_interlaced\": false,\n    \"output_format\": \"png\",\n    \"rotation\": 90,\n    \
-                    \"mirrored\": false,\n    \"display_width\": 128,\n    \"display_height\": 96,\n    \"is_transparent\": false\n  },\n  \"verified\": true,\n  \"checks\": [\n    \
+                    \"mirrored\": false,\n    \"display_width\": 128,\n    \"display_height\": 96,\n    \"is_transparent\": false,\n    \"left_out\": [\"Exif\", \"a, b\"]\n  },\n  \"verified\": true,\n  \"checks\": [\n    \
                     { \"name\": \"picture_composition_time\", \"expected\": \"3\", \"actual\": \"3\", \"ok\": true },\n    \
                     { \"name\": \"output_size\", \"expected\": \"37000\", \"actual\": \"37000\", \"ok\": true },\n    \
                     { \"name\": \"output_rows\", \"expected\": \"96\", \"actual\": \"96\", \"ok\": true }\n  ]\n}\n";
@@ -554,12 +562,12 @@ mod tests {
         let xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<omva verified=\"true\"><frame track_index=\"1\" codec_name=\"h264\" \
                    backend_id=\"a,b\" requested_time=\"0.140000\" actual_time=\"0.100000\" sample_index=\"3\" \
                    width=\"128\" height=\"96\" output_size=\"37000\" end_time=\"0.200000\" is_interlaced=\"false\" output_format=\"png\" rotation=\"90\" mirrored=\"false\" \
-                   display_width=\"128\" display_height=\"96\" is_transparent=\"false\" /><checks>\
+                   display_width=\"128\" display_height=\"96\" is_transparent=\"false\" left_out=\"Exif; a, b\" /><checks>\
                    <check name=\"picture_composition_time\" expected=\"3\" actual=\"3\" ok=\"true\"/>\
                    <check name=\"output_size\" expected=\"37000\" actual=\"37000\" ok=\"true\"/>\
                    <check name=\"output_rows\" expected=\"96\" actual=\"96\" ok=\"true\"/></checks></omva>\n";
         assert_eq!(report.to_xml(), xml);
-        let csv = "frame,1,h264,\"a,b\",0.140000,0.100000,3,128,96,37000,0.200000,false,png,90,false,128,96,false\ncheck,picture_composition_time,3,3,true\n\
+        let csv = "frame,1,h264,\"a,b\",0.140000,0.100000,3,128,96,37000,0.200000,false,png,90,false,128,96,false,\"Exif; a, b\"\ncheck,picture_composition_time,3,3,true\n\
                    check,output_size,37000,37000,true\ncheck,output_rows,96,96,true\nverified,true\n";
         assert_eq!(report.to_csv(), csv);
     }

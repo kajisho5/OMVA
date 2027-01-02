@@ -551,7 +551,7 @@ def main():
     size = os.path.getsize(xout)
     rows = r.stdout.split("\n")
     check("csv report", r.returncode == 0 and rows[0].startswith("omva,frame,") and rows[1:] ==
-          [f"frame,0,h264,omva-cpu-h264,0.000000,0.000000,0,320,180,{size},0.100000,false,png,0,false,320,180,false", "check,picture_composition_time,0,0,true",
+          [f"frame,0,h264,omva-cpu-h264,0.000000,0.000000,0,320,180,{size},0.100000,false,png,0,false,320,180,false,", "check,picture_composition_time,0,0,true",
            f"check,output_size,{size},{size},true", "check,output_rows,180,180,true", "verified,true", ""],
           r.stdout[:400])
     r = extract("json", base, xout, ("--overwrite",))

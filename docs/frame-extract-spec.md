@@ -200,7 +200,7 @@ Notation: Y is the luma of the pixel in question; U / V are the chroma from §6.
 
 - The picture is written as it is shown: turned and mirrored as the matrix of the track says (movie-model-spec.md §3.2, probe-spec.md §5.7), or the Exif orientation of a JPEG (image-spec.md §3). Telephones store pictures as the sensor has them, and state how they are to be turned
 - First it is mirrored, left and right changing places, if `mirrored` is true. Then it is turned clockwise by `rotation`. Both are in the report (§8) as what **was** done, and nothing is left to do for the reader of the file
-- An angle that is not a multiple of 90 degrees is unsupported_format / unsupported_format
+- An angle that is not a multiple of 90 degrees is unsupported_format / unsupported_format. A matrix that leaves nothing of the picture says nothing about its direction, and counts as none (as in convert)
 - Pixels that are not square are not stretched. `display_width` and `display_height` state the size in square pixels
 
 ## 7. Output Formats
@@ -245,6 +245,7 @@ On success, a report with the following fields is returned to standard output. T
 | mirrored | Boolean | Always | Whether left and right changed places before that |
 | display_width, display_height | Integer (1 or greater) | Always | The size in square pixels at which the picture is shown (probe-spec.md §5.7). The same as width and height if the pixels are square |
 | is_transparent | Boolean | Always | Whether there is a pixel that is not opaque, so that the written picture has alpha |
+| left_out | List of strings | If there is anything | What the file states or contains and the written picture does not show, such as `ICC profile` (image-spec.md §3, matroska-spec.md, mpegts-spec.md). In CSV and XML the names are joined with `; ` |
 
 - The three times say whether the written picture is what the movie shows at the requested time. It is if actual_time ≤ requested_time < end_time. Otherwise the movie shows nothing of this track at that time, and rule 2 or 3 of §4.3 has chosen the picture. For a last picture without a duration, end_time equals actual_time. Always outputting all three for a movie is the contract for "not silently shifting". A file with a single picture shows it at every time that is requested
 
@@ -253,7 +254,7 @@ On success, a report with the following fields is returned to standard output. T
 - The head of the error taxonomy registry §2.5 comes first in every notation, and `verified` and `checks` come last. The checks are `picture_composition_time` (the composition time of the picture that §4 chose and of the one that the backend returned, in the units of the track), `output_size` (the bytes that were written and those that were read back) and `output_rows` (the height and the number of rows that were unpacked and compared). If one of them does not hold, §9 refuses the output
 - **JSON**: The structure is `{"omva": {...}, "frame": {...}, "verified": true, "checks": [...]}`. Indentation is 2 spaces, and a trailing newline (LF) is appended. The string escaping rules are the same as JSON in probe contract specification §8.3
 - **XML**: `<?xml version="1.0" encoding="UTF-8"?>` is output on the first line; the root element is `omva`, under which a single `<frame .../>` element and a `<checks>` element are placed. All fields are represented as attributes, and the attribute order follows the order of the table. The escaping rules are the same as XML in probe contract specification §8.3
-- **CSV**: No header row is attached. Between the row of the head and those of the checks there is a single row, with column order `frame, track_index, codec_name, backend_id, requested_time, actual_time, sample_index, width, height, output_size, end_time, is_interlaced, output_format, rotation, mirrored, display_width, display_height, is_transparent` (18 columns including the leading `frame`). Without an end_time its column is empty. The quoting rules are the same as CSV in probe contract specification §8.3
+- **CSV**: No header row is attached. Between the row of the head and those of the checks there is a single row, with column order `frame, track_index, codec_name, backend_id, requested_time, actual_time, sample_index, width, height, output_size, end_time, is_interlaced, output_format, rotation, mirrored, display_width, display_height, is_transparent, left_out` (19 columns including the leading `frame`). Without an end_time its column is empty. The quoting rules are the same as CSV in probe contract specification §8.3
 - **Notation of Times**: requested_time / actual_time / end_time are always output fixed to 6 decimal places (e.g., `2.000000`, `0.500000`). Digits of the internal value (rational number) beyond the 6th decimal place are rounded at display time, half away from zero
 ## 9. Exit Verification
 
@@ -353,7 +354,7 @@ Conformance is judged by whether each provision can be tested according to the f
 - **Finalization of the Component Name `frame`**: The component name will be finalized together with the finalization of the official OMVA name (an open question in Overall Design §10)
 ## Change History
 
-- 0.9-draft (2027-01-02): **The picture is upright** (§6.4). Until now it was written as it is stored, so that pictures of a telephone lay on their side although the report named no problem. The PNG is compressed, and keeps transparency (§7.1). JPEG output with `--quality` (§7.2). Movies of JPEG and PNG pictures, and files with a single one, are read (§3.1, §3.3, image-spec.md). Names of other picture formats are refused; until now a PNG was written under such a name. PQ and HLG are refused (§6.1). New fields output_format, rotation, mirrored, display_width, display_height and is_transparent, as the last ones in every format (§8)
+- 0.9-draft (2027-01-02): **The picture is upright** (§6.4). Until now it was written as it is stored, so that pictures of a telephone lay on their side although the report named no problem. The PNG is compressed, and keeps transparency (§7.1). JPEG output with `--quality` (§7.2). Movies of JPEG and PNG pictures, and files with a single one, are read (§3.1, §3.3, image-spec.md). Names of other picture formats are refused; until now a PNG was written under such a name. PQ and HLG are refused (§6.1). New fields output_format, rotation, mirrored, display_width, display_height, is_transparent and left_out, as the last ones in every format (§8)
 - 0.8-draft (2027-01-02): Every chroma format, and pictures in G, B and R (§6.1 to §6.3)
 - 0.7-draft correction (2027-01-02): Interlaced H.264 (§7.6 of the backend contract specification)
 - 0.7-draft (2027-01-02): VP8 and MPEG-2 (§3.3, and §7.10 and §7.11 of the backend contract specification). New field is_interlaced, as the last one in every format (§8)

@@ -42,7 +42,7 @@ impl Config {
             Config::Vp9(_) => "vp9",
             Config::Vp8(_) => "vp8",
             Config::Mpeg2(..) => "mpeg2video",
-            Config::Single(images::Coding::Jpeg(_)) => "mjpeg",
+            Config::Single(images::Coding::Jpeg(..)) => "mjpeg",
             Config::Single(images::Coding::Png(_)) => "png",
         }
     }
@@ -55,7 +55,7 @@ impl Config {
             Config::Vp9(_) => "omva-cpu-vp9",
             Config::Vp8(_) => "omva-cpu-vp8",
             Config::Mpeg2(..) => "omva-cpu-mpeg2",
-            Config::Single(images::Coding::Jpeg(_)) => "omva-cpu-jpeg",
+            Config::Single(images::Coding::Jpeg(..)) => "omva-cpu-jpeg",
             Config::Single(images::Coding::Png(_)) => "omva-cpu-png",
         }
     }
@@ -205,6 +205,27 @@ fn places_of(format: u32) -> (u32, u32) {
     }
 }
 
+/// BT.709 (Rec. ITU-R BT.709-6, 3.2) in 65536ths. Their sum is 1, so white stays white.
+fn mixed(r: u32, g: u32, b: u32) -> u32 {
+    (13933 * r + 46871 * g + 4732 * b + (1 << 15)) >> 16
+}
+
+/// The luma of a whole picture with 8 bits, row by row without gaps.
+pub fn luma_of(frame: &DecodedFrame) -> R<Vec<u8>> {
+    if frame.alpha.is_some() {
+        return Err(images::transparent());
+    }
+    let width = frame.width as usize;
+    let rows = |plane: &h264::Plane| -> Vec<u8> {
+        plane.data.chunks(plane.stride as usize).take(frame.height as usize).flat_map(|row| &row[..width]).copied().collect()
+    };
+    if frame.places != (1, 1) || frame.color.matrix_coefficients != Some(0) {
+        return Ok(rows(&frame.planes[0]));
+    }
+    let [green, blue, red] = frame.planes.each_ref().map(rows);
+    Ok(green.iter().zip(blue).zip(red).map(|((&g, b), r)| mixed(r as u32, g as u32, b as u32) as u8).collect())
+}
+
 /// The luma of a picture whose planes are G, B and R, with the same bits and range. `None` if
 /// the first plane is the luma.
 fn luma_of_rgb(picture: &Picture) -> R<Option<Vec<u16>>> {
@@ -217,8 +238,7 @@ fn luma_of_rgb(picture: &Picture) -> R<Option<Vec<u16>>> {
     if picture.depths[0] != picture.depths[1] {
         return Err(unsupported("unsupported_bit_depth", "G has another number of bits than B and R"));
     }
-    // BT.709 (Rec. ITU-R BT.709-6, 3.2) in 65536ths. Their sum is 1, so white stays white.
-    let luma = |((&g, &b), &r): ((&u16, &u16), &u16)| ((13933 * r as u32 + 46871 * g as u32 + 4732 * b as u32 + (1 << 15)) >> 16) as u16;
+    let luma = |((&g, &b), &r): ((&u16, &u16), &u16)| mixed(r as u32, g as u32, b as u32) as u16;
     Ok(Some(green.iter().zip(blue).zip(red).map(luma).collect()))
 }
 

@@ -33,12 +33,13 @@ struct Axis {
 }
 
 impl Axis {
-    /// `from` samples become `to`. The first one lies `place` samples of luma
+    /// `from` samples become `to`, in pictures that differ by the factor `ratio`. It is not
+    /// `from / to` if an odd number of luma samples has one of colour for every two, and for
+    /// the last. The first one lies `place` samples of luma
     /// behind the first of those, of which there is one every `step`. The number of
     /// samples that take part is a multiple of `together`. Of the new samples, the first
     /// one lies `new_place` behind that one of luma.
-    fn new(from: usize, to: usize, step: f64, (place, new_place): (f64, f64), together: usize) -> R<Axis> {
-        let ratio = from as f64 / to as f64;
+    fn new(from: usize, to: usize, ratio: f64, step: f64, (place, new_place): (f64, f64), together: usize) -> R<Axis> {
         let wide = ratio.max(1.0);
         let most = ((2.0 * REACH * wide).ceil() as usize + 1).min(from);
         let taps = most.next_multiple_of(together);
@@ -144,13 +145,13 @@ pub(crate) struct Plane {
 
 impl Plane {
     /// The samples of one colour at every `places` of luma become those of 4:2:0, for a
-    /// picture of this even size. The new ones lie at `place`, and so do the old ones where
+    /// picture of this size. The new ones lie at `place`, and so do the old ones where
     /// there are no more of them.
     pub(crate) fn of_color((width, height): (u32, u32), places: (u32, u32), place: (f64, f64)) -> R<Plane> {
         let axis = |size: u32, every: u32, place: f64, together: usize| match every {
-            2 => Axis::new(size as usize / 2, size as usize / 2, 2.0, (place, place), together),
+            2 => Axis::new(size.div_ceil(2) as usize, size.div_ceil(2) as usize, 1.0, 2.0, (place, place), together),
             // The new sample i lies at 2 i + place, which `Axis::new` states as 2 (i + p + 1/2) - 1/2.
-            _ => Axis::new(size as usize, size as usize / 2, 1.0, (0.0, (place - 0.5) / 2.0), together),
+            _ => Axis::new(size as usize, size.div_ceil(2) as usize, 2.0, 1.0, (0.0, (place - 0.5) / 2.0), together),
         };
         Ok(Plane { down: axis(height, places.1, place.1, 1)?, across: axis(width, places.0, place.0, TOGETHER)? })
     }
@@ -205,15 +206,16 @@ pub fn color_place(color: &ColorInfo) -> (f64, f64) {
 }
 
 impl Scaler {
-    /// All four numbers of the sizes are even. The samples of colour lie at `place`
+    /// The numbers of the new size are even. The samples of colour lie at `place`
     /// ([`color_place`]), and those of the new picture at `new_place`.
     pub fn new(from: (u32, u32), to: (u32, u32), place: (f64, f64), new_place: (f64, f64)) -> R<Scaler> {
         let [from_w, from_h, to_w, to_h] = [from.0, from.1, to.0, to.1].map(|size| size as usize);
+        let (across, down) = (from_w as f64 / to_w as f64, from_h as f64 / to_h as f64);
         Ok(Scaler {
-            luma: Plane { down: Axis::new(from_h, to_h, 1.0, (0.0, 0.0), 1)?, across: Axis::new(from_w, to_w, 1.0, (0.0, 0.0), TOGETHER)? },
+            luma: Plane { down: Axis::new(from_h, to_h, down, 1.0, (0.0, 0.0), 1)?, across: Axis::new(from_w, to_w, across, 1.0, (0.0, 0.0), TOGETHER)? },
             chroma: Plane {
-                down: Axis::new(from_h / 2, to_h / 2, 2.0, (place.1, new_place.1), 1)?,
-                across: Axis::new(from_w / 2, to_w / 2, 2.0, (place.0, new_place.0), TOGETHER)?,
+                down: Axis::new(from_h.div_ceil(2), to_h / 2, down, 2.0, (place.1, new_place.1), 1)?,
+                across: Axis::new(from_w.div_ceil(2), to_w / 2, across, 2.0, (place.0, new_place.0), TOGETHER)?,
             },
         })
     }
@@ -247,8 +249,8 @@ mod tests {
     }
 
     fn plane(from: (usize, usize), to: (usize, usize)) -> Plane {
-        let down = Axis::new(from.1, to.1, 1.0, (0.0, 0.0), 1).ok().unwrap();
-        Plane { down, across: Axis::new(from.0, to.0, 1.0, (0.0, 0.0), TOGETHER).ok().unwrap() }
+        let axis = |from: usize, to: usize, together| Axis::new(from, to, from as f64 / to as f64, 1.0, (0.0, 0.0), together).ok().unwrap();
+        Plane { down: axis(from.1, to.1, 1), across: axis(from.0, to.0, TOGETHER) }
     }
 
     #[test]
@@ -270,8 +272,8 @@ mod tests {
     #[test]
     fn weights() {
         for (from, to) in [(1920, 1280), (1280, 1920), (1080, 1080), (7, 3), (3, 7), (1, 5), (4096, 2), (2, 4096), (854, 853)] {
-            let axis = Axis::new(from, to, 1.0, (0.0, 0.0), TOGETHER).ok().unwrap();
             let ratio = from as f64 / to as f64;
+            let axis = Axis::new(from, to, ratio, 1.0, (0.0, 0.0), TOGETHER).ok().unwrap();
             for (i, weights) in axis.weights.chunks_exact(axis.taps).enumerate() {
                 let at = ratio * (i as f64 + 0.5) - 0.5;
                 let filter = |k: i64| lanczos((k as f64 - at) / ratio.max(1.0));
@@ -317,7 +319,7 @@ mod tests {
         let stated = (0..6).map(|place| Some(place as u8)).zip(places).chain([(None, places[0])]);
         for (chroma_location, (across, down)) in stated {
             let color = ColorInfo { chroma_location, ..Default::default() };
-            for (from, to) in [((120, 120), (80, 80)), ((80, 80), (120, 120)), ((120, 120), (50, 50))] {
+            for (from, to) in [((120, 120), (80, 80)), ((80, 80), (120, 120)), ((120, 120), (50, 50)), ((121, 121), (80, 80)), ((79, 79), (120, 120))] {
                 let scaler = Scaler::new(from, to, color_place(&color), color_place(&color)).ok().unwrap();
                 let ratio = from.0 as f64 / to.0 as f64;
                 for is_down in [false, true] {
@@ -331,7 +333,7 @@ mod tests {
                     let (size, new) = (from.0 as usize, to.0 as usize);
                     let stored = |plane: Vec<f64>| plane.iter().map(|value| value.round() as u8).collect::<Vec<u8>>();
                     let luma = stored(plane(size, 1.0, (0.0, 0.0), &slope));
-                    let chroma = stored(plane(size / 2, 2.0, (across, down), &slope));
+                    let chroma = stored(plane(size.div_ceil(2), 2.0, (across, down), &slope));
                     let scaled = scaler.scale([&luma, &chroma, &chroma]);
                     // The first sample of luma lies half a sample from the edge.
                     let moved = |at: f64| slope(ratio * (at + 0.5) - 0.5);

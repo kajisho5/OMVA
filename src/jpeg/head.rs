@@ -14,6 +14,8 @@ pub struct Head {
     /// How the picture has to be turned to be upright, from 1 to 8 (Exif, CIPA DC-008, tag
     /// 0112). 1 if nothing is stated.
     pub orientation: u16,
+    /// How wide a pixel is for how high, if it is not square.
+    pub pixel: Option<(u32, u32)>,
     /// Behind it, the file has further pictures that belong to it (CIPA DC-007).
     pub has_others: bool,
     /// What the file states besides the samples.
@@ -32,7 +34,7 @@ fn short() -> PErr {
 
 /// The orientation that the directory of a TIFF file states. `None` if there is none, or if
 /// the file is damaged: a picture can be seen without it.
-fn orientation(tiff: &[u8]) -> Option<u16> {
+pub fn orientation(tiff: &[u8]) -> Option<u16> {
     let is_little = match tiff.get(..4)? {
         b"II*\0" => true,
         b"MM\0*" => false,
@@ -57,7 +59,7 @@ impl Head {
         if !data.starts_with(&[0xFF, 0xD8]) {
             return Err(bad("missing SOI"));
         }
-        let mut head = Head { width: 0, height: 0, is_jfif: false, is_rgb: false, orientation: 1, has_others: false, left_out: Vec::new(), end: 0 };
+        let mut head = Head { width: 0, height: 0, is_jfif: false, is_rgb: false, orientation: 1, pixel: None, has_others: false, left_out: Vec::new(), end: 0 };
         let (mut names, mut adobe) = (Vec::new(), None);
         let mut at = 2;
         loop {
@@ -98,7 +100,13 @@ impl Head {
                     names = components.chunks_exact(3).take(count as usize).map(|component| component[0]).collect();
                 }
                 0xDA => at = behind_scan(data, at).ok_or_else(short)?,
-                0xE0 if part.starts_with(b"JFIF\0") => head.is_jfif = true,
+                0xE0 if part.starts_with(b"JFIF\0") => {
+                    head.is_jfif = true;
+                    // Pixels per length. The more of them there are, the smaller they are.
+                    if let Some(&[a, b, c, d]) = part.get(8..12) {
+                        head.pixel = crate::images::pixel(u16::from_be_bytes([a, b]) as u32, u16::from_be_bytes([c, d]) as u32);
+                    }
+                }
                 0xE1 if part.starts_with(b"Exif\0") => {
                     head.orientation = orientation(part.get(6..).unwrap_or_default()).unwrap_or(1);
                     leave_out("Exif");
@@ -174,6 +182,8 @@ mod tests {
                 assert_eq!((head.orientation, head.left_out), (expected, vec!["Exif".to_string()]));
             }
         }
+        let pixel = |densities: [u8; 4]| Head::read(&with(&plain, 0xE0, &[&b"JFIF\0\x01\x02\x01"[..], &densities, &[0; 2]].concat())).unwrap().pixel;
+        assert_eq!([pixel([0, 72, 0, 72]), pixel([1, 0, 0, 128]), pixel([0, 0, 0, 1])], [None, Some((1, 2)), None]);
         // A directory that is not where it is stated.
         assert_eq!(Head::read(&with(&plain, 0xE1, b"Exif\0\0II*\0\xFF\xFF\xFF\xFF")).unwrap().orientation, 1);
         let rgb = |d: &[u8]| Head::read(d).unwrap().is_rgb;

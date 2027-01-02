@@ -58,6 +58,8 @@ pub fn configuration(movie: &Movie, track: &Track, sample: usize) -> R<Config> {
     let Some((typ, place)) = samples.next().and_then(|s| track.entries.get(s.entry as usize)) else {
         return Err(corrupt("invalid_header", "a sample uses a sample entry that does not exist"));
     };
+    // Of the pictures, as the entry states it.
+    let rows = u16_at(&movie.moov[place.clone()], 34).unwrap_or(0);
     let name = match typ {
         b"avc1" => b"avcC",
         b"hvc1" | b"hev1" => b"hvcC",
@@ -66,10 +68,10 @@ pub fn configuration(movie: &Movie, track: &Track, sample: usize) -> R<Config> {
         // QuickTime has nothing but the stream.
         b"m2v1" => return Ok(Config::Mpeg2(Vec::new(), colours_of(&movie.moov[place.clone()])?)),
         // The names of QuickTime. Its formats with two fields in a sample have others.
-        b"jpeg" => return Ok(Config::Single(Coding::Jpeg(colours_of(&movie.moov[place.clone()])?))),
+        b"jpeg" => return Ok(Config::Single(Coding::Jpeg(colours_of(&movie.moov[place.clone()])?, rows))),
         b"png " => return Ok(Config::Single(Coding::Png(colours_of(&movie.moov[place.clone()])?))),
         b"mp4v" if picture_esds(&movie.moov[place.clone()]).object_type_indication == Some(0x6C) => {
-            return Ok(Config::Single(Coding::Jpeg(colours_of(&movie.moov[place.clone()])?)));
+            return Ok(Config::Single(Coding::Jpeg(colours_of(&movie.moov[place.clone()])?, rows)));
         }
         // mp4ra.org has this number for PNG.
         b"mp4v" if picture_esds(&movie.moov[place.clone()]).object_type_indication == Some(0x6D) => {

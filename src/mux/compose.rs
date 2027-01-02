@@ -5,7 +5,7 @@
 
 use super::boxes::{boxed, contents, is_quicktime, Header};
 use crate::input::{Input, Source};
-use crate::h264::Config;
+use crate::h264::{ColorInfo, Config};
 use crate::movie::{find, name, u32_at, Movie, Samples, Track};
 use crate::reshape::Orientation;
 use crate::{gapless, parse_boxes_full, unsupported, BoxFull, R};
@@ -547,17 +547,16 @@ pub fn is_cut_off(movie: &Movie, track: usize, entry: usize, size: (u32, u32)) -
     Ok(field(0) != size.0 as u64 * field(1) || field(2) != size.1 as u64 * field(3) || field(4) != 0 || field(6) != 0)
 }
 
-/// A box of a sample entry, as it is for pictures that the encoder made. It gets R, G and B
-/// as Y, Cb and Cr of BT.709 (`chroma::converted`), so a `colr` must not go on to say that
-/// there is no matrix.
-fn converted(content: &[u8]) -> Vec<u8> {
+/// A box of a sample entry, as it is for pictures that the encoder made with these colours.
+/// Players that find a `colr` believe it and not the stream.
+fn converted(content: &[u8], color: &ColorInfo) -> Vec<u8> {
     let mut content = content.to_vec();
     let front = if content.starts_with(&[0, 0, 0, 1]) { 16 } else { 8 };
     if content.get(4..8) == Some(b"colr") {
-        if let Some([b'n', b'c', b'l', b'c' | b'x', _, _, _, _, zero @ 0, matrix @ 0, range @ ..]) = content.get_mut(front..) {
-            (*zero, *matrix) = (0, 1);
+        if let Some([b'n', b'c', b'l', b'c' | b'x', _, _, _, _, zero, matrix, range @ ..]) = content.get_mut(front..) {
+            (*zero, *matrix) = (0, color.matrix_coefficients.unwrap_or(2));
             if let Some(range) = range.first_mut() {
-                *range &= 0x7F;
+                *range = *range & 0x7F | (color.full_range as u8) << 7;
             }
         }
     }
@@ -566,7 +565,8 @@ fn converted(content: &[u8]) -> Vec<u8> {
 
 /// The sample entry `avc1` for pictures that replace those of the track `track`, and
 /// the paths of the boxes of the old one that it does not have. `entries` are the
-/// numbers of the old sample entries in use, which have to agree.
+/// numbers of the old sample entries in use, which have to agree. `color` is what the new
+/// pictures state, if it is not what the old ones did.
 pub fn avc_entry(
     movie: &Movie,
     track: usize,
@@ -575,6 +575,7 @@ pub fn avc_entry(
     size: (u32, u32),
     is_resized: bool,
     is_rearranged: bool,
+    color: Option<&ColorInfo>,
 ) -> R<(Vec<u8>, Vec<String>)> {
     // What the samples mean, and how pictures of this size are shown.
     let is_kept = |typ: &[u8; 4]| match typ {
@@ -588,7 +589,7 @@ pub fn avc_entry(
     let mut left_out = Vec::new();
     for &entry in entries {
         let boxes = boxes_of(movie, track, entry)?;
-        let kept = boxes.iter().filter(|b| is_kept(&b.0)).flat_map(|b| converted(b.1)).collect();
+        let kept = boxes.iter().filter(|b| is_kept(&b.0)).flat_map(|b| color.map_or_else(|| b.1.to_vec(), |color| converted(b.1, color))).collect();
         if described.get_or_insert_with(|| Vec::clone(&kept)) != &kept {
             let message = "the meaning or the shape of the samples changes within the track";
             return Err(unsupported("unsupported_format", message));
@@ -680,14 +681,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn colours_without_a_matrix_get_the_one_of_the_encoder() {
+    fn the_box_states_the_colours_of_the_encoder() {
+        let color = |matrix: u8, full_range: bool| ColorInfo { matrix_coefficients: Some(matrix), full_range, ..ColorInfo::default() };
+        let converted = |content: &[u8]| converted(content, &color(1, false));
         let colr = |size: u8, kind: &[u8; 4], rest: &[u8]| [&[0, 0, 0, size][..], b"colr", kind, rest].concat();
         // The primaries and the transfer stay.
         assert_eq!(converted(&colr(19, b"nclx", &[0, 9, 0, 16, 0, 0, 0x80])), colr(19, b"nclx", &[0, 9, 0, 16, 0, 1, 0]));
         assert_eq!(converted(&colr(18, b"nclc", &[0, 1, 0, 13, 0, 0])), colr(18, b"nclc", &[0, 1, 0, 13, 0, 1]));
         let long = |matrix: u8| [&[0, 0, 0, 1][..], b"colr", &[0, 0, 0, 0, 0, 0, 0, 26], b"nclc", &[0, 1, 0, 1, 0, matrix]].concat();
         assert_eq!(converted(&long(0)), long(1));
-        for same in [colr(19, b"nclx", &[0, 1, 0, 1, 0, 6, 0x80]), colr(18, b"prof", &[0; 6]), colr(12, b"nclx", &[]), vec![0, 0, 0, 8]] {
+        assert_eq!(super::converted(&colr(19, b"nclx", &[0, 1, 0, 1, 0, 1, 0]), &color(6, true)), colr(19, b"nclx", &[0, 1, 0, 1, 0, 6, 0x80]));
+        for same in [colr(18, b"prof", &[0; 6]), colr(12, b"nclx", &[]), vec![0, 0, 0, 8]] {
             assert_eq!(converted(&same), same);
         }
     }

@@ -2,12 +2,15 @@
 import random
 import struct
 import subprocess
+import sys
 import tempfile
 import zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 BIN = ROOT / "target/release/examples"
+sys.path.insert(0, str(ROOT / "tests"))
+import movies  # noqa: E402
 FF = ["ffmpeg", "-v", "error", "-nostdin", "-xerror"]
 
 
@@ -108,8 +111,38 @@ def verify(folder):
     print(f"PNG: {count} exact cross-decoder streams, 16-bit OVER versus source, packed tRNS and APNG compositing checked")
 
 
+def programs(d):
+    """What faults and frame do with movies and files of PNG."""
+    # Only red and blue change, so the plane of green stands still.
+    path, clear = d / "still.mov", d / "clear.mov"
+    run(*FF, "-f", "lavfi", "-i", "testsrc2=size=64x48:rate=10:duration=3", "-vf", "format=gbrp,lutrgb=g=90", "-c:v", "png", path)
+    assert not [f for f in movies.program("faults", path)["faults"] if f["kind"] == "still_picture"]
+    run(*FF, "-f", "lavfi", "-i", "testsrc2=size=64x48:rate=10:duration=3", "-vf", "format=rgba,colorchannelmixer=aa=0.5", "-c:v", "png", clear)
+    result = movies.program("faults", clear)
+    assert [item["kind"] for item in result["not_examined"]] == ["still_picture"], result
+
+    # What the picture of frame does not show is named, and it is shown upright.
+    def picture(*more):
+        head = chunk(b"IHDR", struct.pack(">IIBBBBB", 4, 2, 8, 2, 0, 0, 0))
+        rows = b"".join(b"\0" + bytes(range(30 * y, 30 * y + 12)) for y in range(2))
+        src.write_bytes(b"\x89PNG\r\n\x1a\n" + head + b"".join(more) + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
+        return movies.program("frame", src, "--output", d / "shown.png", "--overwrite")["frame"]
+
+    src = d / "stated.png"
+    assert "left_out" not in picture()
+    upright = movies.decoded(src, "rgb24")
+    assert picture(chunk(b"gAMA", struct.pack(">I", 100000)))["left_out"] == ["gamma"]
+    report = picture(chunk(b"pHYs", struct.pack(">IIB", 1, 2, 0)))
+    assert (report["display_width"], report["display_height"]) == (8, 2), report
+    report = picture(chunk(b"eXIf", b"MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x03\0\0\0\0\0\0"))
+    pixels = [upright[i:i + 3] for i in range(0, len(upright), 3)]
+    assert report["left_out"] == ["Exif"] and movies.decoded(d / "shown.png", "rgb24") == b"".join(reversed(pixels)), report
+    print("[OK] programs: luma of R, G and B, transparency, and what is left out")
+
+
 if __name__ == "__main__":
-    subprocess.run(["cargo", "build", "--release", "--example", "png_encode",
+    subprocess.run(["cargo", "build", "--release", "--bins", "--example", "png_encode",
                     "--example", "png_decode"], cwd=ROOT, check=True)
     with tempfile.TemporaryDirectory() as tmp:
         verify(Path(tmp))
+        programs(Path(tmp))

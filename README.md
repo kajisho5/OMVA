@@ -21,7 +21,7 @@ OMVA is ahead and where it is behind.
 
 | Component | What it does |
 |---|---|
-| `probe` | Read: inspect MP4/MOV/MKV/WebM/MPEG-TS/MP3/FLAC/AC-3/AAC/WAV, report measured values as JSON / XML / CSV |
+| `probe` | Read: inspect MP4/MOV/MKV/WebM/MPEG-TS/MP3/FLAC/AC-3/AAC/WAV and pictures in JPEG/PNG, report measured values as JSON / XML / CSV |
 | `remux` | Stream-copy remux of MP4/MOV/MKV/WebM/MPEG-TS to MP4, MKV or WebM (faststart by default), with built-in verification |
 | `cut` | Stream-copy cutting that starts with the picture on the screen at the requested time; reports the actual start, and how much is still in the file but not played |
 | `extract` | Extract one audio track to M4A; the chosen track is stated in the report |
@@ -39,7 +39,7 @@ OMVA is ahead and where it is behind.
 `loudness` is the first component of Stage 3 (measure and adjust);
 `silence` is the second and `black` is the third. `frame` is the first
 consuming component of the in-house video decode backends for H.264,
-HEVC, AV1, VP9, VP8 and MPEG-2. The one for H.264 decodes I, P and B
+HEVC, AV1, VP9, VP8, MPEG-2, JPEG and PNG. The one for H.264 decodes I, P and B
 slices (4:2:0, 8 bit; a request must start at an IDR picture), the one
 for HEVC the version 1 and range extension profiles, those for AV1, VP9
 and VP8 all profiles. Those for H.264 and MPEG-2 also decode interlaced

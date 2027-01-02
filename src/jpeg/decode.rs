@@ -155,7 +155,10 @@ struct Component {
     q: Option<[u16; 64]>,
     closed: bool,
     low: [u8; 64],
+    /// The coefficients of a progressive picture, which several scans add to.
     blocks: Vec<[i32; 64]>,
+    /// The samples of the others, each block of which is complete at once.
+    done: Vec<[u8; 64]>,
 }
 
 impl Frame {
@@ -184,7 +187,7 @@ impl Frame {
             mv = mv.max(v);
             components.push(Component {
                 id: spec[0], h, v, w: 0, rows: 0, idq: spec[2] as usize,
-                q: None, closed: false, low: [255; 64], blocks: Vec::new(),
+                q: None, closed: false, low: [255; 64], blocks: Vec::new(), done: Vec::new(),
             });
         }
         let cols = width.div_ceil(8 * mh);
@@ -195,8 +198,11 @@ impl Frame {
             c.rows = (height * c.v).div_ceil(mv);
             blocks += cols * rows * c.h * c.v;
         }
-        if blocks > 1_048_576 {
-            return Err(unsupported("unsupported_format", "JPEG exceeds 2^20 coefficient blocks"));
+        // The coefficients of a progressive picture are needed until its end, and take four
+        // times as much as its samples.
+        let most = if kind == 0xc2 { 1 << 21 } else { 1 << 22 };
+        if blocks > most {
+            return Err(unsupported("unsupported_format", &format!("the JPEG picture has more than {most} blocks")));
         }
         Ok(Self { kind, width, height, cols, rows, components })
     }
@@ -233,14 +239,15 @@ impl Frame {
                 return Err(bad("duplicate scan component or discontinuous refinement"));
             }
             band.fill(al);
-            c.q = Some(tables.quant[c.idq].ok_or_else(|| bad("missing DQT at scan"))?);
+            let q = tables.quant[c.idq].ok_or_else(|| bad("missing DQT at scan"))?;
+            c.q = Some(q);
             let (h, v) = if multi { (c.h, c.v) } else {
                 cols = c.w.div_ceil(8);
                 rows = c.rows.div_ceil(8);
                 (1, 1)
             };
             units += h * v;
-            scan.push((i, h, v, tables.dc[td].as_ref(), tables.ac[ta].as_ref()));
+            scan.push((i, h, v, tables.dc[td].as_ref(), tables.ac[ta].as_ref(), q));
         }
         if units > 10 { return Err(bad("more than ten blocks per MCU")); }
         let mut pred = [0; 4];
@@ -253,7 +260,7 @@ impl Frame {
                     rst = (rst + 1) & 7;
                     pred.fill(0);
                 }
-                for &(i, h, v, dc, ac) in &scan {
+                for &(i, h, v, dc, ac, ref q) in &scan {
                     let c = &mut self.components[i];
                     for by in y*v..(y+1)*v {
                         let start = by * self.cols * c.h + x*h;
@@ -261,8 +268,13 @@ impl Frame {
                             // Allocate as coded blocks arrive, never from SOF alone.
                             let mut block = c.blocks.get(j).copied().unwrap_or([0; 64]);
                             bits.block(&mut block, dc, ac, &mut pred[i], params)?;
-                            if j >= c.blocks.len() { c.blocks.resize(j + 1, [0; 64]); }
-                            c.blocks[j] = block;
+                            if self.kind == 0xc2 {
+                                if j >= c.blocks.len() { c.blocks.resize(j + 1, [0; 64]); }
+                                c.blocks[j] = block;
+                            } else {
+                                if j >= c.done.len() { c.done.resize(j + 1, [0; 64]); }
+                                c.done[j] = transform::inverse(&block, q);
+                            }
                         }
                     }
                 }
@@ -279,7 +291,7 @@ impl Frame {
             for y in (0..c.rows).step_by(8) {
                 for x in (0..c.w).step_by(8) {
                     let index = y/8 * self.cols * c.h + x/8;
-                    let pixels = transform::inverse(&c.blocks[index], &q);
+                    let pixels = if self.kind == 0xc2 { transform::inverse(&c.blocks[index], &q) } else { c.done[index] };
                     let n = 8.min(c.w - x);
                     for row in 0..8.min(c.rows - y) {
                         let dst = (y + row) * c.w + x;

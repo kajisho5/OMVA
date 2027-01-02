@@ -13,6 +13,10 @@ pub struct Head {
     pub color: Option<(u8, u8)>,
     /// Black is 0 and white the largest value.
     pub full_range: bool,
+    /// How the picture has to be turned to be upright, from 1 to 8, as in Exif.
+    pub orientation: u16,
+    /// How wide a pixel is for how high, if it is not square.
+    pub pixel: Option<(u32, u32)>,
     /// What the file states besides the samples.
     pub left_out: Vec<String>,
     /// Where the picture ends.
@@ -24,8 +28,9 @@ impl Head {
         if !data.starts_with(SIGNATURE) {
             return Err(bad("invalid signature"));
         }
-        let mut head = Head { width: 0, height: 0, is_animated: false, color: None, full_range: true, left_out: Vec::new(), end: 0 };
+        let mut head = Head { width: 0, height: 0, is_animated: false, color: None, full_range: true, orientation: 1, pixel: None, left_out: Vec::new(), end: 0 };
         let (mut at, mut is_srgb, mut has_profile) = (SIGNATURE.len(), false, false);
+        let (mut has_gamma, mut has_primaries) = (false, false);
         loop {
             let short = || corrupt("truncated", "the PNG picture ends before its chunk IEND");
             let number = |at: usize| data.get(at..at + 4).map(|d| u32::from_be_bytes([d[0], d[1], d[2], d[3]]) as usize);
@@ -58,7 +63,16 @@ impl Head {
                     has_profile = true;
                     leave_out("ICC profile");
                 }
-                (b"eXIf", _) => leave_out("Exif"),
+                // Those of sRGB say nothing new: 1 / 2.2, and the primaries of BT.709.
+                (b"gAMA", _) => has_gamma = content != 45455u32.to_be_bytes(),
+                (b"cHRM", _) => has_primaries = content != [31270, 32900, 64000, 33000, 30000, 60000, 15000, 6000].map(u32::to_be_bytes).as_flattened(),
+                (b"pHYs", &[a, b, c, d, e, f, g, h, _]) => {
+                    head.pixel = crate::images::pixel(u32::from_be_bytes([a, b, c, d]), u32::from_be_bytes([e, f, g, h]));
+                }
+                (b"eXIf", _) => {
+                    head.orientation = crate::jpeg::orientation(content).unwrap_or(1);
+                    leave_out("Exif");
+                }
                 (b"tEXt" | b"zTXt" | b"iTXt", _) => leave_out("texts"),
                 (b"IEND", _) => break,
                 _ => {}
@@ -67,6 +81,11 @@ impl Head {
         // cICP counts before iCCP, and that before sRGB (§4.3).
         if head.color.is_none() && is_srgb && !has_profile {
             head.color = Some((1, 13));
+        }
+        // Both count only if none of the three is there.
+        if head.color.is_none() && !has_profile {
+            let stated = [(has_gamma, "gamma"), (has_primaries, "primaries")];
+            head.left_out.extend(stated.into_iter().filter(|stated| stated.0).map(|stated| stated.1.to_string()));
         }
         head.end = at;
         Ok(head)
@@ -88,7 +107,7 @@ mod tests {
     fn the_chunks_say_how_the_picture_is_meant() {
         let plain = encode_pixels(3, 2, 3, &[7; 18]);
         let head = Head::read(&plain).unwrap();
-        assert_eq!(head, Head { width: 3, height: 2, is_animated: false, color: None, full_range: true, left_out: Vec::new(), end: plain.len() });
+        assert_eq!(head, Head { width: 3, height: 2, is_animated: false, color: None, full_range: true, orientation: 1, pixel: None, left_out: Vec::new(), end: plain.len() });
         let color = |d: &[u8]| Head::read(d).unwrap().color;
         let srgb = with(&plain, b"sRGB", &[0]);
         assert_eq!(color(&srgb), Some((1, 13)));
@@ -100,6 +119,16 @@ mod tests {
         assert!(!Head::read(&with(&plain, b"cICP", &[1, 13, 0, 0])).unwrap().full_range);
         assert!(Head::read(&with(&plain, b"cICP", &[9, 16, 9, 1])).is_err());
         assert!(Head::read(&with(&plain, b"acTL", &[0; 8])).unwrap().is_animated);
+        let left_out = |d: &[u8]| Head::read(d).unwrap().left_out;
+        let linear = with(&plain, b"gAMA", &100000u32.to_be_bytes());
+        assert_eq!(left_out(&linear), ["gamma"]);
+        assert!(left_out(&with(&linear, b"sRGB", &[0])).is_empty() && left_out(&with(&plain, b"gAMA", &45455u32.to_be_bytes())).is_empty());
+        assert_eq!(left_out(&with(&plain, b"cHRM", &[1; 32])), ["primaries"]);
+        // A pixel for each length across and two down.
+        assert_eq!(Head::read(&with(&plain, b"pHYs", &[0, 0, 0, 100, 0, 0, 0, 200, 1])).unwrap().pixel, Some((2, 1)));
+        assert_eq!(Head::read(&with(&plain, b"pHYs", &[0, 0, 0, 100, 0, 0, 0, 100, 1])).unwrap().pixel, None);
+        let exif = with(&plain, b"eXIf", b"MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0");
+        assert_eq!((Head::read(&exif).unwrap().orientation, left_out(&exif)), (6, vec!["Exif".to_string()]));
         let many = with(&with(&with(&plain, b"tEXt", b"a\0b"), b"iTXt", b"c"), b"iCCP", b"d");
         assert_eq!(Head::read(&many).unwrap().left_out, ["ICC profile", "texts"]);
     }

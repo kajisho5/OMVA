@@ -10,10 +10,11 @@ use crate::mux::foreign::{self, Facts, Foreign, ForeignTrack, Played};
 use crate::mux::new_entries::{self, PictureFacts};
 use crate::{jpeg, png, unsupported, PErr, R};
 
-/// The codecs, with the colours that the file states around the pictures.
+/// The codecs, with the colours that the file states around the pictures, and for JPEG the
+/// number of rows.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Coding {
-    Jpeg(ColorInfo),
+    Jpeg(ColorInfo, u16),
     Png(ColorInfo),
 }
 
@@ -49,7 +50,7 @@ impl Coding {
     /// What the picture `data` states.
     pub fn stated(&self, data: &[u8]) -> R<Stated> {
         let (width, height, color) = match self {
-            Coding::Jpeg(file) => {
+            Coding::Jpeg(file, _) => {
                 let head = jpeg::Head::read(data)?;
                 (head.width, head.height, completed(jpeg_color(&head, file), file))
             }
@@ -65,7 +66,9 @@ impl Coding {
     pub fn decode(&self, number: u32, data: &[u8]) -> R<Frame> {
         let Stated { width, height, color, .. } = self.stated(data)?;
         let (depth, chroma_format, planes) = match self {
-            Coding::Jpeg(_) => jpeg_planes(data)?,
+            // Only one field of the picture that the file states.
+            Coding::Jpeg(_, rows) if *rows > 1 && [*rows / 2, rows.div_ceil(2)].contains(&(height as u16)) => return Err(fields()),
+            Coding::Jpeg(..) => jpeg_planes(data)?,
             Coding::Png(_) => png_planes(data)?,
         };
         Ok(Frame {
@@ -88,9 +91,11 @@ type Planes = (u32, u32, Vec<Vec<u16>>);
 /// The number of bits, the chroma format of H.264, and the planes.
 fn jpeg_planes(data: &[u8]) -> R<Planes> {
     let (image, used) = jpeg::Decoder::with_usual_tables().next_frame(data)?;
-    // Behind the picture, cameras leave anything. A second one is the other field.
-    if data[used..].starts_with(&[0xFF, 0xD8, 0xFF]) {
-        return Err(unsupported("interlaced_not_supported", "a sample has two JPEG pictures, which are the fields of one"));
+    // Behind the picture, cameras leave anything. A second one is the other field. Zeros or
+    // FF bytes can stand in front of it.
+    let padding = data[used..].iter().take_while(|byte| matches!(byte, 0 | 0xFF)).count();
+    if data[used + padding..].starts_with(&[0xD8, 0xFF]) && data[used + padding - 1] == 0xFF {
+        return Err(fields());
     }
     let format = match &image.planes[..] {
         [_] => 0,
@@ -133,6 +138,21 @@ fn png_planes(data: &[u8]) -> R<Planes> {
     Ok((image.depth as u32, 3, planes))
 }
 
+fn fields() -> PErr {
+    unsupported("interlaced_not_supported", "a sample has two JPEG pictures, which are the fields of one")
+}
+
+/// The shape of a pixel, from how many there are for a length across and down. `None` if it
+/// is a square, or if there is no such number. `pasp` has the same form.
+pub(crate) fn pixel(across: u32, down: u32) -> Option<(u32, u32)> {
+    let common = greatest_divisor(across, down);
+    (across != down && across > 0 && down > 0).then(|| (down / common, across / common))
+}
+
+fn greatest_divisor(a: u32, b: u32) -> u32 {
+    if b == 0 { a } else { greatest_divisor(b, a % b) }
+}
+
 fn animated() -> PErr {
     unsupported("unsupported_format", "the PNG picture is an animation")
 }
@@ -161,18 +181,18 @@ pub fn read(input: Input) -> R<(Input, Foreign)> {
         return Err(unsupported("unsupported_format", "the file of the picture has more than 1 GiB"));
     }
     let data = input.bytes(0, length as usize)?;
-    let (format, typ, size, end, matrix, left_out) = if is_png(&data) {
+    let (format, typ, size, end, matrix, pixel, left_out) = if is_png(&data) {
         let head = png::Head::read(&data)?;
         if head.is_animated {
             return Err(animated());
         }
-        ("png", b"png ", (head.width, head.height), head.end, turned(1, head.width, head.height), head.left_out)
+        ("png", b"png ", (head.width, head.height), head.end, turned(head.orientation, head.width, head.height), head.pixel, head.left_out)
     } else {
         let head = jpeg::Head::read(&data)?;
         if data[head.end..].starts_with(&[0xFF, 0xD8, 0xFF]) && !head.has_others {
             return Err(unsupported("unsupported_format", "the file has several JPEG pictures, one behind the other, and does not say when they are shown"));
         }
-        ("jpeg", b"jpeg", (head.width, head.height), head.end, turned(head.orientation, head.width, head.height), head.left_out)
+        ("jpeg", b"jpeg", (head.width, head.height), head.end, turned(head.orientation, head.width, head.height), head.pixel, head.left_out)
     };
     let (Ok(width), Ok(height)) = (u16::try_from(size.0), u16::try_from(size.1)) else {
         return Err(unsupported("dimensions_exceeded", &format!("the picture has {}x{} pixels, and more than 65535 in a direction", size.0, size.1)));
@@ -181,7 +201,7 @@ pub fn read(input: Input) -> R<(Input, Foreign)> {
     samples.push(1, &Sample { offset: 0, size: end as u32, time: 0, duration: 1, shift: 0, sync: true, depends: 0, entry: 0 });
     let track = ForeignTrack {
         handler: *b"vide",
-        entry: new_entries::pictures(typ, &[], &PictureFacts { width, height, ..PictureFacts::default() })?,
+        entry: new_entries::pictures(typ, &[], &PictureFacts { width, height, pixel, ..PictureFacts::default() })?,
         timescale: 1,
         played: vec![Played { start: 0, media: 0, length: 1 }],
         samples,
@@ -287,7 +307,7 @@ mod tests {
 
     #[test]
     fn each_kind_of_samples_gets_its_number() {
-        let coding = Coding::Jpeg(ColorInfo::default());
+        let coding = Coding::Jpeg(ColorInfo::default(), 4);
         for (factors, format) in [([(1, 1); 3], 3), ([(2, 2), (1, 1), (1, 1)], 1), ([(2, 1), (1, 1), (1, 1)], 2), ([(1, 2), (1, 1), (1, 1)], 4), ([(2, 2), (1, 2), (1, 2)], 2)] {
             let frame = coding.decode(3, &jpeg_with(factors)).unwrap();
             assert_eq!((frame.source_index, frame.chroma_format, frame.depths), (3, format, [8, 8]), "{factors:?}");
@@ -296,8 +316,12 @@ mod tests {
         for factors in [[(4, 1), (1, 1), (1, 1)], [(2, 2), (1, 1), (1, 2)]] {
             assert_eq!(coding.decode(0, &jpeg_with(factors)).err().unwrap().code, "unsupported_chroma_format");
         }
-        let two = jpeg_with([(1, 1); 3]).repeat(2);
-        assert_eq!(coding.decode(0, &two).err().unwrap().code, "interlaced_not_supported");
+        let one = jpeg_with([(1, 1); 3]);
+        let two = one.repeat(2);
+        for (rows, sample) in [(4, two.clone()), (4, [&one[..], &[0; 5], &one].concat()), (4, [&one[..], &[0xFF; 2], &one].concat()), (8, one.clone()), (9, one.clone())] {
+            assert_eq!(Coding::Jpeg(ColorInfo::default(), rows).decode(0, &sample).err().unwrap().code, "interlaced_not_supported");
+        }
+        assert!(coding.decode(0, &[&one[..], &[0; 5], &one[1..]].concat()).is_ok());
         assert!(read(Input::from(two)).is_err());
     }
 
@@ -307,10 +331,11 @@ mod tests {
         let marked = jpeg_with([(1, 1); 3]);
         let plain = [&marked[..2], &marked[20..]].concat();
         for (data, matrix) in [(&marked, 6), (&plain, 1)] {
-            let color = Coding::Jpeg(file).stated(data).unwrap().color;
+            let color = Coding::Jpeg(file, 4).stated(data).unwrap().color;
             assert_eq!((color.matrix_coefficients, color.full_range, color.colour_primaries), (Some(matrix), true, Some(1)));
+            assert_eq!(color.chroma_location, Some(1));
         }
-        assert_eq!(Coding::Jpeg(ColorInfo::default()).stated(&plain).unwrap().color.matrix_coefficients, Some(6));
+        assert_eq!(Coding::Jpeg(ColorInfo::default(), 4).stated(&plain).unwrap().color.matrix_coefficients, Some(6));
         let color = Coding::Png(file).stated(&png_of(3, 0)).unwrap().color;
         assert_eq!((color.matrix_coefficients, color.full_range), (Some(0), true));
     }
