@@ -24,4 +24,4 @@ Each call processes a complete block starting at rest. No implicit clipping. Ste
 
 ## Repository checks
 
-The full repository checks are running. Next, check cargo test, cargo clippy, the example and the component verifier. Record their results in the draft.
+On Linux, cargo test passed (703 tests), cargo clippy and example Clippy completed without warnings, and cargo test for the example succeeded. python3 .claude/skills/verify/check.py filter-sound passed (1/1) with the pinned ffmpeg toolchain.
