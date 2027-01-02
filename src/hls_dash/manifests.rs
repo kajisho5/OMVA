@@ -99,12 +99,30 @@ pub fn read_hls(text:&str) -> R<Playlist> {
     let (mut duration,mut variant,mut range) = (None,None,None);
     let (mut key,mut init_key,mut init,mut init_range) = (None,None,None::<String>,None);
     let (mut ended,mut discontinuity,mut budget) = (false,false,32usize<<20);
+    let (mut version,mut master,mut media) = (false,false,false);
     for line in lines {
         if line.is_empty() { continue; }
         if line.len()>16384 || line.chars().any(char::is_control) { return Err(bad("invalid HLS line")); }
         if segments.len()+variants.len()+audio.len()>65536 { return Err(no("too many HLS entries")); }
         let (name,v) = line.split_once(':').unwrap_or((line,""));
+        // RFC 8216 §§4.3.2–4.3.4. Classify even tags whose
+        // attributes we do not return, before discarding them.
         match name {
+            "#EXT-X-MEDIA"|"#EXT-X-STREAM-INF"|"#EXT-X-I-FRAME-STREAM-INF"|
+            "#EXT-X-SESSION-DATA"|"#EXT-X-SESSION-KEY" => master = true,
+            "#EXTINF"|"#EXT-X-BYTERANGE"|"#EXT-X-DISCONTINUITY"|"#EXT-X-KEY"|
+            "#EXT-X-MAP"|"#EXT-X-PROGRAM-DATE-TIME"|"#EXT-X-DATERANGE"|
+            "#EXT-X-TARGETDURATION"|"#EXT-X-MEDIA-SEQUENCE"|"#EXT-X-DISCONTINUITY-SEQUENCE"|
+            "#EXT-X-ENDLIST"|"#EXT-X-PLAYLIST-TYPE"|"#EXT-X-I-FRAMES-ONLY" => media = true,
+            _ => (),
+        }
+        if master && media { return Err(bad("mixed master and media HLS tags")); }
+        match name {
+            "#EXT-X-VERSION" => {
+                if version { return Err(bad("duplicate HLS protocol version")); }
+                number(v)?;
+                version = true;
+            },
             "#EXT-X-STREAM-INF" => {
                 if variant.replace(attrs(v)?).is_some() { return Err(bad("missing variant URI")); }
             },
@@ -528,5 +546,25 @@ mod tests {
                 if sample==HLS { let _ = read_hls(&data); } else { let _ = read_dash(&data); }
             }
         }
+    }
+}
+
+#[test]
+fn version_and_playlist_classes_are_exclusive() {
+    let master = "#EXT-X-STREAM-INF:BANDWIDTH=8000\nv.m3u8\n";
+    let media = "#EXT-X-TARGETDURATION:1\n#EXTINF:1,\nv.ts\n";
+    for body in [master,media] {
+        let text = format!("#EXTM3U\n#EXT-X-VERSION:6\n{body}");
+        assert!(read_hls(&text).is_ok());
+        assert!(read_hls(&format!("{text}#EXT-X-VERSION:6\n")).is_err());
+    }
+    for tag in ["#EXT-X-MAP:URI=\"init\"", "#EXT-X-KEY:METHOD=NONE", "#EXT-X-DISCONTINUITY",
+        "#EXT-X-PROGRAM-DATE-TIME:2020-01-01T00:00:00Z", "#EXT-X-PLAYLIST-TYPE:VOD",
+        "#EXT-X-I-FRAMES-ONLY","#EXT-X-DISCONTINUITY-SEQUENCE:1"] {
+        assert!(read_hls(&format!("#EXTM3U\n{tag}\n{master}")).is_err(),"{tag}");
+    }
+    for tag in ["#EXT-X-MEDIA:TYPE=VIDEO,GROUP-ID=\"v\",NAME=\"a\"", "#EXT-X-SESSION-DATA:DATA-ID=\"d\",VALUE=\"v\"",
+        "#EXT-X-I-FRAME-STREAM-INF:BANDWIDTH=1,URI=\"a\""] {
+        assert!(read_hls(&format!("#EXTM3U\n{media}{tag}\n")).is_err(),"{tag}");
     }
 }
