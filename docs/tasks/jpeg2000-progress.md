@@ -76,6 +76,23 @@ Each build recovered the original samples from both encoders. FFmpeg emits 10-bi
   - `99cf3a313f6f3afee71da36c0d664ee4bf8ef40855b43bf48460102bcd64ae3b`
   - `fb003e91c6fb685a3c66f375e81376d7375c7058516db6d16ee1edb586d75323`
 
+## Stage 3 — regression checks
+
+cargo test passed 718 tests. Rechecked the integrated code with cargo test --lib jpeg2000:: (22 tests), cargo clippy for the library and both examples and python3 .claude/skills/verify/check.py jpeg2000 (7.4 s with pinned ffmpeg 9.1). The two example test harnesses passed. All 37 planted faults in the PR were caught after adding a test for the bypass transition.
+
+## JPEG 2000 hostile-input checks
+
+A standalone Rust 2021 runner used `-C opt-level=2 -C overflow-checks=yes` and a 600,000 KiB address-space cap. Mutations ran one at a time with the codec's own tile scheduling. Eleven synthetic images were encoded and checked losslessly as raw JPEG 2000 codestreams and JP2 files. They covered grayscale and RGB, 1 to 16 bits, odd dimensions, singleton axes and multiple tiles.
+
+Each group contained 24,000 distinct mutations, 2,000 per operation. The operations were truncation, changed bits, forged marker lengths, changed SIZ image and tile dimensions, duplicated fragments, exchanged fragments, deleted fragments, changed packet bytes, changed COD fields, changed QCD fields, changed SOT fields, and changes to the wrapper or raw codestream prefix. Dimension changes included values up to 0xffffffff. Duplicate cases and original inputs were discarded. Deterministic seeds were 0x22002000 for raw codestreams and 0x22002001 for JP2.
+
+|Input|Cases|Accepted|PErr|Longest case over both runs|
+|---|---:|---:|---:|---:|
+|Raw codestream|24,000|3,296|20,704|22.961 ms|
+|JP2|24,000|2,766|21,234|35.210 ms|
+
+Both runs completed without a decoder panic, allocation failure, hang or case above 10 seconds. Peak process RSS was 16,624 KiB, including the input deduplication set. The runner checked sample ranges, plane sizes against the declared component sampling, precision, and the presence of error codes and messages. The first version of the runner assumed full-size components. It was updated for subsampling after a mutated stream produced a valid smaller component. Accepted case identifiers, dimensions, precisions and sample bytes were byte-identical across the two complete runs. The damaged streams test robustness and repeatability. They have no independent expected images.
+
 ## Next
 
-Record repository, robustness and fault results.
+Review the conformance table and the remaining unsupported elements in the PR.
