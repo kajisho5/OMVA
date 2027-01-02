@@ -3,7 +3,7 @@
 | Item | Content |
 |---|---|
 | Document name | OMVA Video Decode Backend Contract Specification |
-| Version | 0.18-draft (2027-01-02) |
+| Version | 0.19-draft (2027-01-02) |
 | Status | **Draft, unpublished**. The first contract specification for the decode infrastructure, based on Overall Design v0.3 §5 (Codec and Backend Policy) and §8 (OMVA as a Standard) |
 | Reference implementation | `src/h264.rs` with the modules it names (backend_id `omva-cpu-h264`): a pure Rust, CPU backend conforming to the v1 conformance profile in §12, `src/hevc/` (`omva-cpu-hevc`, §12.1), `src/av1/` (`omva-cpu-av1`, §12.2), `src/vp9/` (`omva-cpu-vp9`, §12.3), `src/vp8/` (`omva-cpu-vp8`, §12.4) and `src/mpeg2/` (`omva-cpu-mpeg2`, §12.5). `src/video.rs` is the interface that the components call |
 | Primary standard references | ITU-T H.264 / ISO/IEC 14496-10 (H.264 encoding/decoding process), ISO/IEC 14496-15 (avcC / AVCDecoderConfigurationRecord and NAL length format), ISO/IEC 14496-12 (ISO BMFF; container-side reading is specified by the probe contract specification §5) |
@@ -285,15 +285,20 @@ For `mpeg2video`, Rec. ITU-T H.262 takes the place of H.264. An access unit is a
 - **MPEG-1**, which has no sequence extension, is unsupported_format
 - H.262 allows a small difference between decoders in the inverse transform (Annex A). This backend computes it in one fixed way
 
-### 7.12 JPEG and PNG
+### 7.12 JPEG, PNG and Other Pictures
 
-For `mjpeg` and `png`, image-spec.md §4 takes the place of the standard for H.264. An access unit is a sample of the track, which is one whole picture:
+For `mjpeg`, `png`, `gif`, `webp`, `jpeg2000` and `ffv1`, image-spec.md §4 takes the place of the standard for H.264. For JPEG, PNG, JPEG 2000 and a WebP file with one picture, an access unit is a sample of the track, which is one whole picture:
 
 - **config**: nothing but the colours that the sample entry states. They count where the picture does not state its own
 - **Every access unit is a start of a request**, no picture refers to another one, and last_only leaves out all but the last
 - **The planes** of a JPEG are as it has them, and a grey one has no planes of colour. Those of a PNG are G, B and R (§6.3)
 - **Alpha** is a fourth plane with 8 bits for each pixel. It is present only if a pixel is not opaque. Consumers that have no use for it must refuse the picture, and not leave it out
 - The size can change from one picture to the next, as with the other codecs
+
+GIF, animations in WebP, and FFV1 are decoded one picture after the other from a key frame on:
+
+- **config**: for GIF the header of the file with its table of colours, for an animation in WebP the size, and for FFV1 the configuration record, the size, and the colours that the sample entry states
+- **An access unit of GIF or WebP** is drawn over the picture before it. The response has the whole picture each time
 
 ## 8. Accuracy and Determinism
 
@@ -478,7 +483,7 @@ The first implementation (reference backend) is defined as having the following 
 - Verified: 560 streams of our own with random, valid syntax, which use all kinds of prediction in frames and fields, are the same as with ffmpeg 9.1. So are 71 that mpeg2enc wrote with random options. `tests/mpeg2/run_tests.py` compares others, and runs the components on movies with MPEG-2
 - **Not verified**: the official conformance streams (ISO/IEC 13818-4), which could not be obtained, and recordings of broadcasts
 
-### 12.6 The Backends for JPEG and PNG
+### 12.6 The Backends for JPEG, PNG and Other Pictures
 
 | Item | `mjpeg` | `png` |
 |---|---|---|
@@ -490,6 +495,15 @@ The first implementation (reference backend) is defined as having the following 
 | max_width / max_height | 2²⁰ blocks of 8x8 coefficients in all planes together | 256 MiB of pixels |
 | interlaced | false | does not apply. The interlacing of PNG is only an order of the data |
 | random_access_only | true | true |
+
+The backends `omva-cpu-gif`, `omva-cpu-webp`, `omva-cpu-jpeg2000` and `omva-cpu-ffv1` have these limits:
+
+| Item | `gif` | `webp` | `jpeg2000` | `ffv1` |
+|---|---|---|---|---|
+| chroma_formats | 3 | 1 and 3 | 0 to 3, and 4:4:0 | 0 to 3, and 4:4:0 |
+| bit_depths | 8 | 8 | 1 to 16, of which fewer than 8 are returned as 8 | 8 to 16 |
+| the largest picture | 2²⁶ pixels | 2²⁶ pixels | 2²⁶ samples | 2²⁴ pixels |
+| random_access_only | false | false for an animation | true | false |
 
 - image-spec.md §7 states what was verified
 
@@ -518,6 +532,7 @@ The backends for AV1, VP9, VP8 and MPEG-2 decode the pictures between two key fr
 - **Response Model Extension**: Frames with more than 8 bits are future work (§6.2). Until then they are rounded (§7.8)
 ## Change History
 
+- 0.19-draft (2027-01-02): GIF, WebP, JPEG 2000 and FFV1 (§7.12, §12.6)
 - 0.18-draft (2027-01-02): JPEG and PNG (§7.12, §12.6). Frames can have a fourth plane that says how opaque the pixels are
 - 0.17-draft (2027-01-02): Frames in 4:2:2, 4:4:4 and 4:4:0 with all their chroma samples (§6.2, §7.8, §12), which were refused before. The luma plane of a stream whose planes are G, B and R is formed from all three (§6.3). Before, G was passed on as luma, so that black reported a magenta picture as black
 - 0.16-draft (2027-01-02): Interlaced H.264 (§7.2, §7.6, §12). Slice groups are refused with unsupported_element instead of backend_failure, which reads like a failure of the program

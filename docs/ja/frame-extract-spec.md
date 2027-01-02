@@ -3,14 +3,14 @@
 | 項目 | 内容 |
 |---|---|
 | 文書名 | OMVA frame 契約仕様 |
-| 版 | 0.9-draft（2027-01-02） |
+| 版 | 0.10-draft（2027-01-02） |
 | 状態 | **ドラフト・未公開**。映像デコード基盤の最初の利用側部品。バックエンド契約仕様（omva-video-decode-backend-spec）の上に成立する |
 | 参照実装 | `src/frame.rs`。`omva` ライブラリの `src/movie.rs`（ムービーが何を表示するか）、`src/picture.rs`（トラック、構成レコード、デコードするサンプル）、`src/video.rs`（バックエンド）を使う。Rust、外部クレートなし |
 | 一次規格への参照 | ISO/IEC 14496-12（ISO BMFF）、ISO/IEC 14496-15（avcC、hvcC）、AV1 と VP Codec の ISO Media File Format Binding（av1C、vpcC）、ITU-T H.264 と H.265、H.262、RFC 6386（VP8）、AV1 と VP9 の仕様（復号はバックエンド契約仕様に委譲）、PNG 仕様（W3C / ISO/IEC 15948）、RFC 1950（zlib）、RFC 1951（DEFLATE）、ITU-T T.81 と T.871（JPEG） |
 
 ## 1. この仕様の位置づけ
 
-- frame は、H.264、HEVC、AV1、VP9、VP8、MPEG-2、JPEG、PNG のどれかの映像トラックを持つムービーから、**指定した時刻にムービーが表示している画像**を PNG か JPEG で書き出す部品である。画像1枚だけのファイル（image-spec.md §3）は、ここでは画像が1枚のムービーとして扱う。契約とは: 何を受け付け（入力と引数）、何を返すか（PNG とレポート）、どう失敗するか（エラー）の3点の約束を指す
+- frame は、H.264、HEVC、AV1、VP9、VP8、MPEG-2、FFV1、JPEG、PNG のどれかの映像トラックを持つムービーから、**指定した時刻にムービーが表示している画像**を PNG、JPEG、WebP、JPEG 2000 のどれかで書き出す部品である。画像1枚だけのファイル（image-spec.md §3）は、ここでは画像が1枚のムービーとして扱う。GIF と WebP のアニメーションもムービーとして扱う。契約とは: 何を受け付け（入力と引数）、何を返すか（PNG とレポート）、どう失敗するか（エラー）の3点の約束を指す
 - 全部品共通の流れ（全体設計 §4）に従う: **入口で probe（実測）→ 実測値で実行 → 出口で probe（突合・検証）**。入力は、ほかの部品と同じくムービーモデル（movie-model-spec.md）で読む。そのため、画像がいつ表示されるかについて、全部品が一致する。デコードはバックエンド契約仕様に委譲し、本仕様はデコードの再定義をしない
 - 本部品が ffmpeg の同等機能（フレーム抽出）より上回る軸: ある時刻にどの画像が対応するかを定めている。それは、その時刻に見る人の目に映っている画像であり、いつからいつまで表示されるかをレポートに書く。ffmpeg 9.1 は、2枚の画像が現れる時刻の間を指定すると次の画像を返し、最後の画像が現れた後の時刻を指定すると、何も書き出さずに終了コード 0 で終わる（§11）。ほかに、出口検証の内蔵と、分類つき構造化エラーがある
 - 劣る軸の明示: 同じ画質の JPEG は、ffmpeg のものよりバイト数が多い（image-spec.md §6）。デコードは IDR ピクチャからしか始められない（§13）。IDR ピクチャから選択した画像までは全てのプロセッサで同時にデコードするが（バックエンド契約 §8）、プロセッサが1つか2つの場合、IDR ピクチャから遠い画像では ffmpeg より時間がかかる。黙って劣るのではなく、ここに記録した上での既知の劣位である
@@ -22,15 +22,15 @@
 ### 2.1 起動形式
 
 ```
-frame [--format <形式>] [--time <秒>] [--track <n>] [--quality <n>] [--overwrite] <入力ファイル> --output <PNGかJPEGのパス>
+frame [--format <形式>] [--time <秒>] [--track <n>] [--quality <n>] [--overwrite] <入力ファイル> --output <画像のパス>
 ```
 
 - 全てのオプションは `--名前 値` と `--名前=値` の両形式を認める。オプションは複数回指定でき、その場合は**最後の指定**が有効になる（`--overwrite` の重複指定は単に冗長である）
 - `--format` は `json` / `xml` / `csv` のいずれか（大文字小文字を区別する）。省略時は `json`
 - `--time` は抽出したい時刻（秒）。省略時は `0`。値の文法と解釈は §4.1
 - `--track` は映像トラックの選択（ファイル内の映像トラックの出現順で 1 始まり）。省略時は 1。意味は §3.3
-- `--output` は必須である。省略は usage エラーになる。名前の末尾で形式が決まる。`.jpg` と `.jpeg` は JPEG、それ以外は PNG とする。ただし、`.webp` など、ほかの画像形式でよく使う末尾は断る（§2.4）。大文字と小文字は区別しない
-- `--quality` は JPEG の画質で、1（小さい）から 100（大きい）の整数。省略時は 90。PNG は何も失わないので、PNG に `--quality` を付けると断る（§2.4）
+- `--output` は必須である。省略は usage エラーになる。名前の末尾で形式が決まる。`.jpg` と `.jpeg` は JPEG、`.webp` は WebP、`.jp2` は JPEG 2000、それ以外は PNG とする。ただし、`.gif` や `.tiff` など、ほかの形式でよく使う末尾は断る（§2.4）。大文字と小文字は区別しない
+- `--quality` は JPEG の画質で、1（小さい）から 100（大きい）の整数。省略時は 90。ほかの形式は何も失わないので、`--quality` を付けると断る（§2.4）
 - 位置引数（入力ファイル）はちょうど1個でなければならない
 
 ### 2.2 引数の構文ミス（usage エラー）
@@ -67,13 +67,13 @@ frame [--format <形式>] [--time <秒>] [--track <n>] [--quality <n>] [--overwr
 1. 引数の解釈（usage エラー、§2.2）
 2. 引数の値の検査（`--time` が負数なら invalid_argument / invalid_range。§4.1）
 3. 入力ファイルを開く（失敗は io_error。§10）
-4. 出力パスが入力ファイルと同一であることの検査（同一なら io_error / output_is_input）。同一性の判定は、絶対パスに正規化した文字列の一致による。続いて出力の形式（§2.1）を見る。ほかの画像形式の末尾なら unsupported_format / unsupported_output、PNG に `--quality` が付いていれば invalid_argument / invalid_range とする
+4. 出力パスが入力ファイルと同一であることの検査（同一なら io_error / output_is_input）。同一性の判定は、絶対パスに正規化した文字列の一致による。続いて出力の形式（§2.1）を見る。ほかの画像形式の末尾なら unsupported_format / unsupported_output、JPEG 以外の形式に `--quality` が付いていれば invalid_argument / invalid_range とする
 5. 出力ファイルの存在検査（存在し、かつ `--overwrite` が無ければ io_error / output_exists）
 6. 入口検証: ファイルの読み取りとトラックの選択（§3.1、§3.2）
 7. 画像の選択（§4.3）
 8. 構成レコードの抽出（§3.3）と、デコードするサンプルの収集（§4.4）
 9. バックエンドによるデコード（§5）
-10. 色変換（§6）、回転（§6.4）、PNG か JPEG の一時ファイルへの書き出し（§7。一時ファイルの置き場所と命名は下記）
+10. 色変換（§6）、回転（§6.4）、画像の一時ファイルへの書き出し（§7。一時ファイルの置き場所と命名は下記）
 11. 出口検証（§9）。検証は一時ファイルに対して行い、全て満たされた場合に限り、一時ファイルを出力パスへ rename する
 
 一時ファイルは、出力パスと同一のディレクトリに作らなければならない（rename を同一ファイルシステム内の原子的操作にするため）。一時ファイルの名前は実装が決めてよいが、既存のファイルと衝突してはならず、いかなる終了の仕方でも残してはならない。
@@ -94,7 +94,7 @@ frame [--format <形式>] [--time <秒>] [--track <n>] [--quality <n>] [--overwr
 
 ### 3.1 ファイルの読み取り
 
-- 形式は、入力の内容だけから、probe 仕様 §3 の手順で決まる。受け付けるのは、ムービーモデルが読む全ての形式である（movie-model-spec.md §3.6）。JPEG か PNG の画像1枚だけのファイルも含む。WAV と MPEG オーディオは unsupported_format / unsupported_format になる。probe のエラーは、同じ `details` を付けてそのまま返す。AVI のように、probe が名前だけを知っている形式なら、unsupported_format / unsupported_format になり、`details` がその名前を示す
+- 形式は、入力の内容だけから、probe 仕様 §3 の手順で決まる。受け付けるのは、ムービーモデルが読む全ての形式である（movie-model-spec.md §3.6）。画像とアニメーションのファイルも含む（image-spec.md §3）。WAV と MPEG オーディオは unsupported_format / unsupported_format になる。probe のエラーは、同じ `details` を付けてそのまま返す。AVI のように、probe が名前だけを知っている形式なら、unsupported_format / unsupported_format になり、`details` がその名前を示す
 - ファイルはムービーモデル（movie-model-spec.md §3）で読む。したがって、ムービーフラグメントに記述されたサンプルも、サンプルテーブルにあるものと同じように読める。モデルが拒否するものは、ここでも同じ category・code・`details` で失敗する。これは、選択したトラックだけでなく、ファイルの全トラックに当てはまる
 
 ### 3.2 トラックの選択
@@ -117,7 +117,7 @@ frame [--format <形式>] [--time <秒>] [--track <n>] [--quality <n>] [--overwr
 - `av01` では av1C ボックスを使う。バイト 0 は 0x81（マーカーとバージョン 1）で、バイト 3 の後ろに OBU が並ぶ。普通はシーケンスヘッダーである。バイト 1〜3 はその内容の繰り返しなので、使わない。バイト 0 がほかの値なら corrupt_file / invalid_header とする。サンプルにもシーケンスヘッダーがあるので、OBU は無くてもよい（[AV1 Codec ISO Media File Format Binding](https://github.com/AOMediaCodec/av1-isobmff) の AV1 Codec Configuration Box）
 - `vp09` と `vp08` では vpcC ボックスを使う。バージョン 1 のフルボックスである（ほかのバージョンは corrupt_file / invalid_header）。使うのは原色、伝達特性、行列の番号だけで、ストリームに記載が無い場合に限る。2 は「不明」を表す。大きさ、ビット数、色の形式は、キーピクチャから読む（[VP Codec ISO Media File Format Binding](https://github.com/webmproject/vp9-dash)）
 - MPEG-2 のエントリは2種類ある。`m2v1` には専用のボックスが無い。`mp4v` は、`esds` の objectTypeIndication が 0x60〜0x65 のものである。`esds` の DecoderSpecificInfo はシーケンスヘッダーで、無くてもよい
-- JPEG は `jpeg` か、objectTypeIndication が 0x6C の `mp4v`、PNG は `png ` か、0x6D の `mp4v` である。構成レコードは無く、どのサンプルも1枚の画像全体である（image-spec.md §4）。ほかの `mp4v` は unsupported_format / unsupported_codec とする
+- JPEG は `jpeg` か、objectTypeIndication が 0x6C の `mp4v`、PNG は `png ` か、0x6D の `mp4v` である。構成レコードは無く、どのサンプルも1枚の画像全体である（image-spec.md §4）。FFV1 は `glbl` を持つ `FFV1` である（image-spec.md §4）。ほかの `mp4v` は unsupported_format / unsupported_codec とする
 - 4:4:0 の色を持つ VP9 には、このボックスに番号が無い。Matroska にあるそのようなトラックは unsupported_format / unsupported_codec とする
 - これらのどのコーデックでも、サンプルエントリに `dvcC`、`dvvC`、`dvwC` のどれかのボックスもあれば、Dolby Vision のストリームである。そのボックスが、ほかの方式の画像としても扱えると示していなければ（プロファイル5のように、バイト 4 の上位4ビットが 0）、unsupported_format / unsupported_format とする。画像が独自の色を持ち、ストリーム自体にはその記述が無いためである。これらのボックスの Dolby の仕様書（"Dolby Vision Streams Within the ISO Base Media File Format"）は、このバージョンでは開けなかった。ボックスの構造と値 0 の意味は一般的な知識によるもので、確認できていない
 - 抽出した { sps, pps, nal_length_size } を、バックエンド契約仕様 §7.1 の config としてバックエンドへ渡す
@@ -225,6 +225,11 @@ frame [--format <形式>] [--time <秒>] [--track <n>] [--quality <n>] [--overwr
 - 色差の標本の数は元の画像に合わせる。4:2:0 は 4:2:0 のまま、RGB の画像は 4:4:4 になる。90 度か 270 度回す場合、4:2:2 と 4:4:0 が入れ替わる
 - 不透明でない画素がある画像は、JPEG に透明度が無いので unsupported_format / unsupported_output とする
 
+### 7.3 WebP と JPEG 2000
+
+- WebP は可逆方式（RFC 9649 §3）で書く。画素は §7.1 と同じで、RGB とする。元の画像に不透明でない画素が1つでもあれば、透明度も書く
+- JPEG 2000 は JP2 ファイルとし、8ビットの R、G、B を、ITU-T T.800 の可逆の変換で書く。したがって何も失わない。不透明でない画素がある画像は、透明度をまだ書けないので unsupported_format / unsupported_output とする
+
 ## 8. レポート
 
 成功時、標準出力に次のフィールドを持つレポートを返す。フィールドの出力順序はこの表の順序で固定する。値が取得できないフィールドは省略する（null は返さない）。省略されうるのは end_time だけである。
@@ -265,7 +270,7 @@ frame [--format <形式>] [--time <秒>] [--track <n>] [--quality <n>] [--overwr
 
 1. 一時ファイルを読み戻し、書いたバイト列と一致すること。さらに、入力用のデコーダー（image-spec.md §4）でデコードできること。これには CRC と zlib の Adler-32 の確認も含む
 2. 幅と高さが、回した後の画像のものと一致すること
-3. PNG: 読み戻した画素が、§6 で得た画素とバイト単位で完全に一致すること
+3. PNG、WebP、JPEG 2000: 読み戻した画素が、§6 で得た画素とバイト単位で完全に一致すること
 4. JPEG: 各プレーンについて、§7.2 で作った標本との差の二乗の合計が、その画質の表で生じうる最大の丸め誤差を超えないこと。この上限は量子化の刻みから計算する（image-spec.md §5）。画質が悪いことは分からないが、ブロックの位置や色の取り違えは検出できる
 
 - いずれかが満たされない場合は、一時ファイルを削除し、verification_failed / mismatch を返さなければならない。出力パスには何も書き込まれず、§2.4 第5段で存在が確認された既存ファイルがある場合も、その内容は変更されない
@@ -293,7 +298,7 @@ frame [--format <形式>] [--time <秒>] [--track <n>] [--quality <n>] [--overwr
 | io_error | output_is_input | 出力パスが入力ファイルと同一である（§2.4 第4段） |
 | io_error | output_exists | 出力ファイルが存在し、`--overwrite` が無い（§2.4 第5段） |
 | unsupported_format | unsupported_format | 入力がムービーモデルの読む形式ではない（§3.1）。ムービーモデルがこのコードで拒否するもの。90 度の倍数でない回転（§6.4）、PQ と HLG（§6.1） |
-| unsupported_format | unsupported_output | 出力の名前が、ほかの画像形式の末尾を持つ（§2.4）。または、透明な画像を JPEG で書こうとした（§7.2） |
+| unsupported_format | unsupported_output | 出力の名前が、ほかの画像形式の末尾を持つ（§2.4）。または、透明な画像を JPEG か JPEG 2000 で書こうとした（§7.2、§7.3） |
 | unsupported_format | external_media_data | トラックのサンプルが別のファイルにある（movie-model-spec.md §3.2） |
 | unsupported_format | no_video_track | 映像トラックが1つも無い（§3.2） |
 | unsupported_format | unsupported_edit_list | 選択トラックの編集リストに、1.0 以外の速度で再生する部分がある（§3.2） |
@@ -303,7 +308,7 @@ frame [--format <形式>] [--time <秒>] [--track <n>] [--quality <n>] [--overwr
 | corrupt_file | truncated | ムービーモデルがこのコードで拒否するもの。ファイルの終わりを超えるボックスやサンプルなど。avcC か hvcC の中の長さがボックスを超える。av1C か vpcC が短すぎる（§3.3） |
 | corrupt_file | invalid_header | ムービーモデルがこのコードで拒否するもの。互いに矛盾するテーブルなど。avcC の configurationVersion が 1 でない、または lengthSizeMinusOne が 2（§3.3） |
 | corrupt_file | missing_required_box | ムービーモデルがこのコードで拒否するもの。avcC、hvcC、av1C、vpcC が無い、または avcC の SPS か PPS が 0 個（§3.3） |
-| invalid_argument | invalid_range | `--time` の値が負数である（§4.1）。または、PNG に `--quality` が付いている（§2.4） |
+| invalid_argument | invalid_range | `--time` の値が負数である（§4.1）。または、JPEG 以外の形式に `--quality` が付いている（§2.4） |
 | invalid_argument | track_out_of_range | `--track` が映像トラックの数を超える（§3.2） |
 | verification_failed | mismatch | 出口検証（§9）の不一致、またはバックエンドの応答が、要求した1枚でない（§5） |
 
@@ -340,7 +345,7 @@ frame [--format <形式>] [--time <秒>] [--track <n>] [--quality <n>] [--overwr
 
 ## 12. バージョニング方針
 
-- 本仕様の版は `メジャー.マイナー` で表す（本書は 0.9-draft）
+- 本仕様の版は `メジャー.マイナー` で表す（本書は 0.10-draft）
 - **マイナーを上げる変更**: レポートフィールドの追加、エラーコードの追加、対応入力の追加（例: avc3 対応）など、既存の利用者が壊れない変更
 - **メジャーを上げる変更**: 既存フィールドの意味・定義の変更、選択規則の変更、色変換式の変更、出力形式の変更、CSV 列順の変更
 - 状態の遷移: draft（起草・未公開）→ published（公開。以後は上記の変更管理に従う）→ superseded（新版に置き換え）。draft の間は予告なく変わりうるが、変更点は本書末尾の変更履歴に残す
@@ -353,7 +358,7 @@ frame [--format <形式>] [--time <秒>] [--track <n>] [--quality <n>] [--overwr
 - **avc3 への対応**: 構成を帯域内に持つ avc3 は、config の抽出方法（最初の IDR AU からの SPS / PPS 取得）を追加定義すれば対応できる。実績が出てから検討する
 - **8ビットを超える画像と、ハイダイナミックレンジ**: HEVC、AV1、VP9 の8ビットを超える画像は、8ビットに丸める（バックエンド契約仕様 §7.8、§7.9）。行列が BT.2020 の画像と、伝達特性が PQ か HLG の画像は断る（§6）
 - **複数時刻の一括抽出**: 本版は1回の起動で1フレームのみ。複数時刻を1プロセスで処理する形式（レポートの配列化を含む）は、計画層の設計と合わせて検討する
-- **出力形式の追加**: WebP、JPEG 2000 などの画像形式は、まだ書き出せない。書き出す画像には、色の基準（原色と伝達特性）を記録しない。PNG にはその場所がある
+- **出力形式の追加**: ほかの画像形式、アニメーション、透明度のある JPEG 2000 は、まだ書き出せない。書き出す画像には、色の基準（原色と伝達特性）を記録しない。PNG にはその場所がある
 - **IDR ピクチャ以外からの開始**: IDR ピクチャをファイルの先頭にだけ書き、その後は別の I ピクチャを書くエンコーダがある（オープン GOP）。その場合、frame は先頭から全てデコードする。ffmpeg は、ファイルの最も近い同期サンプルから始める。バックエンド契約仕様の、非 IDR の I ピクチャについての未決事項（同仕様 §14）と一緒に解決する
 - **デコードするサンプルより前にあるパラメータセット**: IDR ピクチャが必要とするパラメータセットが、構成レコードにも自身のサンプルにも無く、それより前のサンプルにだけある場合、frame は誤ったパラメータセットでデコードする。その画像へ移動したプレーヤーも同じである。このとき、エラーにならずに画像が誤ることがある。サンプルエントリ `avc1` について、ISO/IEC 14496-15 は全てのパラメータセットを構成レコードに置くと定めている（記憶によるもので、規格の原文では確かめていない）。したがって、このようなファイルは壊れている。見つけるには、その画像より前の全サンプルを読む必要がある
 - **別の速度で再生する画像**: ムービーモデルは、別の速度で再生する部分の長さは示すが、その中の画像がいつ現れるかは示さない。このようなトラックは拒否する（§3.2）。この編集リストを持つファイルは手元に無かった
@@ -361,6 +366,7 @@ frame [--format <形式>] [--time <秒>] [--track <n>] [--quality <n>] [--overwr
 
 ## 変更履歴
 
+- 0.10-draft（2027-01-02）: WebP と JPEG 2000 を書き出せる（§7.3）。GIF、WebP、JPEG 2000、FFV1 からも画像を取り出せる
 - 0.9-draft（2027-01-02）: **画像を正しい向きで書き出す**（§6.4）。これまでは保存された向きのまま書いていたため、スマートフォンの画像が横倒しになり、レポートもそれを示さなかった。PNG は圧縮し、透明度も残す（§7.1）。JPEG の出力と `--quality`（§7.2）。JPEG と PNG の画像でできたムービーと、画像1枚だけのファイルを読む（§3.1、§3.3、image-spec.md）。ほかの画像形式の名前は断る。これまでは、その名前で PNG を書いていた。PQ と HLG を断る（§6.1）。新しいフィールド output_format、rotation、mirrored、display_width、display_height、is_transparent、left_out を、全ての形式で最後に加えた（§8）
 - 0.8-draft（2027-01-02）: すべての色差形式と、G、B、R の画像（§6.1〜§6.3）
 - 0.7-draft 訂正（2027-01-02）: インターレースの H.264（バックエンド契約仕様 §7.6）

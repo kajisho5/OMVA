@@ -28,6 +28,8 @@ pub(super) struct Header {
     precision: u8,
     palette: Vec<Column>,
     channels: Vec<Channel>,
+    /// What else the file contains.
+    pub(super) notes: Vec<&'static str>,
 }
 
 struct Column {
@@ -187,6 +189,7 @@ fn header(mut data: &[u8]) -> R<Header> {
     let mut cmap = None;
     let mut cdef = None;
     let mut bpcc = None;
+    let mut notes = Vec::new();
     while !data.is_empty() {
         let (kind, value) = next(&mut data)?;
         match kind {
@@ -198,7 +201,7 @@ fn header(mut data: &[u8]) -> R<Header> {
             b"pclr" | b"cmap" | b"cdef" | b"ihdr" | b"bpcc" => {
                 return Err(bad("duplicate JP2 header field"));
             }
-            _ => {}
+            _ => note(&mut notes, kind),
         }
     }
     let (colours,space) = colour.ok_or_else(|| bad("missing JP2 colour specification"))?;
@@ -239,7 +242,7 @@ fn header(mut data: &[u8]) -> R<Header> {
     } else if !channels.is_empty() && channels.len() < colours {
         return Err(bad("too few JP2 palette channels"));
     }
-    Ok(Header { dimensions, space, colours, has_opacity, precision: d[10], palette, channels })
+    Ok(Header { dimensions, space, colours, has_opacity, precision: d[10], palette, channels, notes })
 }
 
 impl Header {
@@ -289,6 +292,19 @@ pub(super) fn finish(header: Option<Header>, mut image: Image) -> R<Image> {
     Ok(image)
 }
 
+/// Names a box that nothing here makes use of.
+fn note(notes: &mut Vec<&'static str>, kind: &[u8]) {
+    let name = match kind {
+        b"res " => "resolution",
+        b"xml " => "XML",
+        b"uuid" | b"uinf" => "UUID data",
+        b"jp2i" => "statement about rights",
+        b"colr" => "further statement about the colours",
+        _ => "unknown boxes",
+    };
+    if !notes.contains(&name) { notes.push(name); }
+}
+
 pub(super) fn unwrap(input: &[u8]) -> R<(&[u8], Option<Header>)> {
     if input.starts_with(&[255,79]) { return Ok((input,None)); }
     let mut data = input.strip_prefix(SIGNATURE).ok_or_else(|| bad("missing SOC or JP2 signature"))?;
@@ -296,8 +312,9 @@ pub(super) fn unwrap(input: &[u8]) -> R<(&[u8], Option<Header>)> {
     if kind != b"ftyp" || d.len() < 12 || !d.len().is_multiple_of(4)
         || !d[8..].as_chunks::<4>().0.iter().any(|b| b == b"jp2 ")
     { return Err(bad("missing JP2 file type or compatibility")); }
-    let mut dimensions = None;
+    let mut dimensions: Option<Header> = None;
     let mut stream = None;
+    let mut notes = Vec::new();
     while !data.is_empty() {
         let (kind,d) = next(&mut data)?;
         match kind {
@@ -306,9 +323,10 @@ pub(super) fn unwrap(input: &[u8]) -> R<(&[u8], Option<Header>)> {
             b"jp2c" if dimensions.is_none() => return Err(bad("codestream before JP2 header")),
             b"jp2c" if stream.is_some() => return Err(feature("multiple JP2 codestreams")),
             b"jp2c" => stream = Some(d),
-            _ => {}
+            _ => note(&mut notes, kind),
         }
     }
+    if let Some(header) = &mut dimensions { header.notes.extend(notes); }
     Ok((stream.ok_or_else(|| bad("missing JP2 codestream"))?, dimensions))
 }
 

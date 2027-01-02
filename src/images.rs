@@ -324,7 +324,8 @@ pub fn read(input: Input) -> R<(Input, Foreign)> {
     }
     let (format, typ, size, end, matrix, pixel, left_out) = if is_jpeg2000(&data) {
         let look = jpeg2000::look(&data)?;
-        let left_out = if look.colours == Some(0) { vec!["ICC profile".to_string()] } else { Vec::new() };
+        let profile = (look.colours == Some(0)).then_some("ICC profile");
+        let left_out = profile.into_iter().chain(look.notes).map(str::to_string).collect();
         ("jpeg2000", b"jp2 ", (look.width, look.height), data.len(), turned(1, 0, 0), None, left_out)
     } else if is_png(&data) {
         let head = png::Head::read(&data)?;

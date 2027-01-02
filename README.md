@@ -21,7 +21,7 @@ OMVA is ahead and where it is behind.
 
 | Component | What it does |
 |---|---|
-| `probe` | Read: inspect MP4/MOV/MKV/WebM/MPEG-TS/MP3/FLAC/AC-3/AAC/WAV and pictures in JPEG/PNG, report measured values as JSON / XML / CSV |
+| `probe` | Read: inspect MP4/MOV/MKV/WebM/MPEG-TS/MP3/FLAC/AC-3/AAC/WAV and pictures in JPEG/PNG/GIF/WebP/JPEG 2000, report measured values as JSON / XML / CSV |
 | `remux` | Stream-copy remux of MP4/MOV/MKV/WebM/MPEG-TS to MP4, MKV or WebM (faststart by default), with built-in verification |
 | `cut` | Stream-copy cutting that starts with the picture on the screen at the requested time; reports the actual start, and how much is still in the file but not played |
 | `extract` | Extract one audio track to M4A; the chosen track is stated in the report |
@@ -30,16 +30,16 @@ OMVA is ahead and where it is behind.
 | `decode` | Decode AAC-LC audio (in MP4/M4A), MP3 (MPEG-1/2/2.5 Layer III), FLAC (every bit, compared with the checksum in the file), AC-3 and E-AC-3 (up to 5.1 channels) to WAV with self-contained decoders; the report includes measured peak/RMS statistics of the decoded audio |
 | `loudness` | Measure loudness (ITU-R BS.1770 / EBU R128) and normalize by gain adjustment; the normalized output is re-measured and verified against the target |
 | `silence` | Detect silent segments in PCM WAV audio; reports sample-exact segment boundaries with measured peaks, and verifies the detection with an independent second scan before reporting |
-| `black` | Detect black segments in the video track (H.264, HEVC, AV1, VP9, VP8, MPEG-2, Motion JPEG or PNG) of a movie; every picture that the movie shows is decoded by an in-house backend and examined; reports picture-exact boundaries (positions, ticks, seconds) with the luma threshold it used, and verifies the detection with independent second counts and a second scan before reporting. Slower than ffmpeg's `blackdetect` |
+| `black` | Detect black segments in the video track (H.264, HEVC, AV1, VP9, VP8, MPEG-2, FFV1, Motion JPEG or PNG) of a movie, or an animation in GIF or WebP; every picture that the movie shows is decoded by an in-house backend and examined; reports picture-exact boundaries (positions, ticks, seconds) with the luma threshold it used, and verifies the detection with independent second counts and a second scan before reporting. Slower than ffmpeg's `blackdetect` |
 | `faults` | Find what makes somebody send a finished movie back: a silent or clipped channel, channels with opposite phase or the same sound, a picture that stands still, uneven times of the pictures, and sound that is not as long as the pictures. States for each finding where it is, what was measured and the limit, and names everything that it could not examine |
-| `frame` | Extract the picture that is on the screen at a specified time from a movie in H.264, HEVC, AV1, VP9, VP8, MPEG-2, Motion JPEG or PNG, or convert a file with a single picture in JPEG or PNG (decoded by an in-house backend), and write it as PNG or JPEG the way it is shown: upright, with the colours the file states, and with its transparency in PNG; the report states when this picture appears and disappears, and whether it is interlaced |
+| `frame` | Extract the picture that is on the screen at a specified time from a movie in H.264, HEVC, AV1, VP9, VP8, MPEG-2, FFV1, Motion JPEG or PNG, or from an animation in GIF or WebP, or convert a file with a single picture in JPEG, PNG, GIF, WebP or JPEG 2000 (decoded by an in-house backend), and write it as PNG, JPEG, WebP or JPEG 2000 the way it is shown: upright, with the colours the file states, and with its transparency in PNG and WebP; the report states when this picture appears and disappears, and whether it is interlaced |
 | `share` | Divide the subtitling of one file among several agents (AIs, programs or people) that work at the same time: cuts the sound at pauses, gives each section to one agent at a time, takes sections back from agents that stopped, and puts the results together, stating where there is sound but no subtitle. It does not recognize speech itself |
 | `analyze` | Cross-cutting "material map": in a single invocation, return a structured report bundling basic information (probe), silence intervals, loudness values, keyframe times, and chapters; produces no output media |
 
 `loudness` is the first component of Stage 3 (measure and adjust);
 `silence` is the second and `black` is the third. `frame` is the first
 consuming component of the in-house video decode backends for H.264,
-HEVC, AV1, VP9, VP8, MPEG-2, JPEG and PNG. The one for H.264 decodes I, P and B
+HEVC, AV1, VP9, VP8, MPEG-2, FFV1, JPEG, PNG, GIF, WebP and JPEG 2000. The one for H.264 decodes I, P and B
 slices (4:2:0, 8 bit; a request must start at an IDR picture), the one
 for HEVC the version 1 and range extension profiles, those for AV1, VP9
 and VP8 all profiles. Those for H.264 and MPEG-2 also decode interlaced

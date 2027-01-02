@@ -599,6 +599,16 @@ def frame(score, folder):
     ask("a picture of interlaced H.264", 75, folder("interlaced.mp4", lambda path: ffmpeg("-i", plain, "-an", *INTERLACED, "-g", "60", path)), 2.5)
     ask("a picture of Motion JPEG", 75, folder("mjpeg.mov", lambda path: ffmpeg("-i", plain, "-an", "-c:v", "mjpeg", "-q:v", "3", path)), 2.5)
     ask("a picture of PNG in MKV", 75, folder("png.mkv", lambda path: ffmpeg("-i", plain, "-an", "-c:v", "png", path)), 2.5)
+    ask("a picture of FFV1 in MKV", 75, folder("ffv1.mkv", lambda path: ffmpeg("-i", plain, "-an", "-c:v", "ffv1", path)), 2.5)
+    # Pictures that are drawn over the ones before them.
+    animation = ["-i", plain, "-an", "-t", "3", "-r", "10"]
+    ask("a picture of an animation in GIF", 75, folder("moving.gif", lambda path: ffmpeg(*animation, path)), 2.5)
+    ask("a picture of an animation in WebP", 75, folder("moving.webp", lambda path: ffmpeg(*animation, "-c:v", "libwebp_anim", "-lossless", "1", path)), 2.5)
+    # sYCC has all values (IEC 61966-2-1, Amendment 1), so that luma alone is a gray of the same value.
+    gray = folder("gray.jp2", lambda path: ffmpeg("-f", "lavfi", "-i", "color=black:size=64x48,format=yuv444p,geq=lum=200:cb=128:cr=128",
+                                                  "-frames:v", "1", "-c:v", "jpeg2000", "-pred", "1", path))
+    score.ask_of_files("the gray of a JPEG 2000 picture in sYCC", 200, lambda path: ffmpeg("-i", path, "-f", "rawvideo", "-pix_fmt", "rgb24", "-")[0],
+                       "picture.png", [gray], ["-i", gray], 1)
     # Each picture of this stream comes with its checksum.
     data = bytearray(read(hevc))
     first = data.index(b"mdat") + 4

@@ -72,7 +72,7 @@ ffmpeg 9.1 の一覧には 1,930 個の機能がある。デマルチプレク�
 - [x] インターレースの H.264（[仕様書](video-decode-backend-spec.md) §7.2、§7.6）
 - [ ] H.264 の10ビット・4:2:2と、どのキーフレームからでも始めること
 - [ ] ProRes・DNxHD・DV
-- [x] 動画の中の Motion JPEG と PNG（[仕様書](image-spec.md)）
+- [x] 動画の中の Motion JPEG・PNG・FFV1（[仕様書](image-spec.md)）
 - [x] AV1・VP9（[仕様書](video-decode-backend-spec.md) §7.9）
 - [x] VP8 と、インターレースを含む MPEG-2（[仕様書](video-decode-backend-spec.md) §7.10、§7.11）
 - [x] FLAC（[仕様](flac-spec.md)）
@@ -95,7 +95,8 @@ ffmpeg 9.1 の一覧には 1,930 個の機能がある。デマルチプレク�
 
 - **終わるとできること**：画像と動画を互いに変換でき、放送やディスクの字幕を使える
 - [x] JPEG と PNG の読み取りと、圧縮しての書き出し（[仕様書](image-spec.md)）
-- [ ] WebP・GIF・TIFF などの画像と、連番の画像
+- [x] GIF・WebP・JPEG 2000 の読み取り（アニメーションを含む）。WebP と JPEG 2000 は可逆で書き出せる（[仕様書](image-spec.md)）
+- [ ] アニメーションの PNG・TIFF・BMP などの画像、アニメーションの書き出し、連番の画像
 - [ ] 色や位置のついた ASS 字幕
 - [ ] 放送・DVD・Blu-ray の字幕
 

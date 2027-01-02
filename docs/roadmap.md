@@ -72,7 +72,7 @@ From top to bottom, what is used most comes first. "Functions" is the number of 
 - [x] Interlaced H.264 ([specification](video-decode-backend-spec.md), §7.2 and §7.6)
 - [ ] H.264 with 10 bits and 4:2:2, and starts at any key frame
 - [ ] ProRes, DNxHD, DV
-- [x] Motion JPEG and PNG in movies ([specification](image-spec.md))
+- [x] Motion JPEG, PNG and FFV1 in movies ([specification](image-spec.md))
 - [x] AV1 and VP9 ([specification](video-decode-backend-spec.md), §7.9)
 - [x] VP8 and MPEG-2, also interlaced ([specification](video-decode-backend-spec.md), §7.10 and §7.11)
 - [x] FLAC ([specification](flac-spec.md))
@@ -95,7 +95,8 @@ From top to bottom, what is used most comes first. "Functions" is the number of 
 
 - **Possible then**: images and movies turn into each other, and subtitles of broadcasts and discs are usable
 - [x] JPEG and PNG, read and written with compression ([specification](image-spec.md))
-- [ ] WebP, GIF, TIFF and others, and numbered series of images
+- [x] GIF, WebP and JPEG 2000, read with their animations. WebP and JPEG 2000 are written without loss ([specification](image-spec.md))
+- [ ] Animated PNG, TIFF, BMP and others, writing animations, and numbered series of images
 - [ ] ASS with colours and places
 - [ ] Subtitles of broadcasts, DVD and Blu-ray
 

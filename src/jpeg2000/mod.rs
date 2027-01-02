@@ -20,7 +20,7 @@ pub struct Image {
 }
 
 /// What a file says about its picture without decoding it.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Look {
     pub width: usize,
     pub height: usize,
@@ -34,6 +34,8 @@ pub struct Look {
     pub coloured: usize,
     pub has_opacity: bool,
     pub depth: u8,
+    /// What else a JP2 file contains.
+    pub notes: Vec<&'static str>,
 }
 
 struct Coding {

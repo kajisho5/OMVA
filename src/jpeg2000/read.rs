@@ -290,7 +290,8 @@ pub fn look(input: &[u8]) -> R<Look> {
     let g = grid(segment(&mut data)?)?;
     if let Some(h) = &header { h.check([g.w,g.h,g.n],g.depth)?; }
     let (channels,coloured,has_opacity) = header.as_ref().map_or((g.n,g.n,false),|h| (h.channels(),h.colours,h.has_opacity));
-    Ok(Look { width:g.w, height:g.h, channels, colours:header.map(|h| h.space), coloured, has_opacity, depth:g.depth })
+    let (colours,notes) = header.map(|h| (h.space,h.notes)).unzip();
+    Ok(Look { width:g.w, height:g.h, channels, colours, coloured, has_opacity, depth:g.depth, notes:notes.unwrap_or_default() })
 }
 
 /// Component extents on the reference grid, before any JP2 palette mapping.

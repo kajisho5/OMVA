@@ -84,6 +84,19 @@ def programs(d):
             cb, cr = planes[at] - 128, planes[at + size] - 128
             wanted = y + 1.402 * cr, y - 0.344136 * cb - 0.714136 * cr, y + 1.772 * cb
             assert all(abs(min(255, max(0, a)) - b) <= 2 for a, b in zip(wanted, found[3 * i:3 * i + 3])), (fmt, i)
+    # What a file says besides, in boxes that are put in by hand: behind the colours, and at the end.
+    run(*FF, *source, "-pix_fmt", "rgb24", *lossless, d / "a.jp2")
+    data = (d / "a.jp2").read_bytes()
+    wanted = run(*FF, "-i", d / "a.jp2", "-pix_fmt", "rgba", "-f", "rawvideo", "-")
+    box = lambda kind, content: (len(content) + 8).to_bytes(4, "big") + kind + content
+    resolution = box(b"res ", box(b"resd", bytes([0, 200, 0, 1, 0, 100, 0, 1, 0, 0])))
+    head = data.index(b"jp2h") - 4
+    end = head + int.from_bytes(data[head:head + 4], "big")
+    header = box(b"jp2h", data[head + 8:end] + resolution)
+    more = box(b"xml ", b"<a/>") + box(b"uuid", bytes(20)) + box(b"abcd", b"")
+    (d / "a.jp2").write_bytes(data[:head] + header + data[end:] + more)
+    report = movies.check_pixels(d / "a.jp2", "jpeg2000", d, (64, 48), None, wanted)
+    assert report["format"]["left_out"] == ["resolution", "XML", "UUID data", "unknown boxes"], report
     run(*FF, *source, d / "a.png")
     report = movies.program("frame", d / "a.png", "--output", d / "b.jp2", "--overwrite")["frame"]
     assert report["output_format"] == "jpeg2000" and movies.decoded(d / "b.jp2", "rgb24") == movies.decoded(d / "a.png", "rgb24")

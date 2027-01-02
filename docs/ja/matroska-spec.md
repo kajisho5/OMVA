@@ -1,4 +1,4 @@
-# OMVA Matroska・WebM 仕様 v0.3 ドラフト
+# OMVA Matroska・WebM 仕様 v0.4 ドラフト
 
 2027-01-01 作成。Matroska（`.mkv`、`.mka`）と WebM のファイルを、各部品がどう読み、どう書くかを定める。エラーコードは OMVA エラー分類レジストリのものを使う。
 
@@ -75,6 +75,7 @@
 | V_PRORES | `CodecPrivate` にある種別。各フレームに、長さと `icpf` を戻す | |
 | V_MPEG4/ISO/SP、ASP、AP、V_MPEG2、V_MPEG1、V_MJPEG | `mp4v`。オブジェクト種別は 0x20、0x61、0x6A、0x6C | |
 | V_MS/VFW/FOURCC で、`CodecPrivate` にある Windows の BITMAPINFOHEADER のコードが `MPNG` か `MJPG` のもの | `png `、`jpeg`。Matroska には PNG 専用の名前が無いので、PNG はこの方法で書き出す | |
+| V_FFV1、または V_MS/VFW/FOURCC でコードが `FFV1` のもの | `FFV1`。構成は `glbl` に入れる。書き出しでは V_FFV1 にする | |
 | A_AAC、A_AAC/… | `mp4a`、0x40。古い名前は、名前自体が設定を示す | 1024 または 960、LD では 512 または 480 |
 | A_MPEG/L1、L2、L3 | `mp4a`、0x6B または 0x69 | フレームヘッダー |
 | A_OPUS | `Opus`。`dOps` は `OpusHead` から | パケットの最初のバイト |
@@ -171,6 +172,7 @@
 
 ## 変更履歴
 
+- v0.4（2027-01-02）: FFV1（§5）
 - v0.3（2027-01-02）: Windows のコードを使う PNG と Motion JPEG（§5）
 - v0.2（2027-01-01）: 書き出し（§8）。リーダーは、音がどこから始まっても `CodecDelay` の分だけ先頭を隠し、フィールドの順序を残し、すべてのブロックのパディングを読む
 - v0.1（2027-01-01）: 最初のバージョン
