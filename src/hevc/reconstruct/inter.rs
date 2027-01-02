@@ -344,21 +344,29 @@ fn interpolate<T: Sample>(reference: Reference<'_, T>, plane: usize, pu: Pu, mv:
         if fx[centre] == 64 {
             rows.extend(row[centre..][..pu.w].iter().map(|&v| (v.word() as i32) << shift));
         } else {
-            let mut sums = [0; 64];
+            let mut sums = [0i32; 64];
             let sums = &mut sums[..pu.w];
-            // One tap after the other, so that the compiler can use vector instructions.
+            // The largest absolute tap sum is 112. Even before the shifts,
+            // 65535*112*112 fits i32. Avoid a per-lane overflow branch.
             for (k, &c) in fx.iter().enumerate() {
-                for (sum, &v) in sums.iter_mut().zip(&row[k..]) { *sum += c * v.word() as i32; }
+                if c == 0 { continue; }
+                for (sum, &v) in sums.iter_mut().zip(&row[k..k+pu.w]) {
+                    *sum = sum.wrapping_add(c.wrapping_mul(v.word() as i32));
+                }
             }
             rows.extend(sums.iter().map(|sum| sum >> (6-shift)));
         }
     }
     if extra > 0 {
         for j in 0..pu.h {
-            let mut sums = [0; 64];
+            let mut sums = [0i32; 64];
             let sums = &mut sums[..pu.w];
             for (k, &c) in fy.iter().enumerate() {
-                for (sum, &v) in sums.iter_mut().zip(&rows[(j+k)*pu.w..]) { *sum += c * v; }
+                if c == 0 { continue; }
+                let start = (j+k)*pu.w;
+                for (sum, &v) in sums.iter_mut().zip(&rows[start..start+pu.w]) {
+                    *sum = sum.wrapping_add(c.wrapping_mul(v));
+                }
             }
             for (out, sum) in rows[j*pu.w..].iter_mut().zip(sums) { *out = *sum >> 6; }
         }
@@ -451,6 +459,7 @@ mod tests {
         fn check<const N: usize>(table: &[[i32; N]]) {
             for (i,row) in table.iter().enumerate() {
                 assert_eq!(row.iter().sum::<i32>(), 64);
+                assert!(row.iter().map(|x| x.abs()).sum::<i32>() <= 112);
                 if i != 0 { assert!(row.iter().eq(table[table.len()-i].iter().rev())); }
             }
         }
