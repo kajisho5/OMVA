@@ -369,4 +369,45 @@ mod tests {
         assert_eq!(decode_law(&[0], 4, false), [0xfe]);
         assert_eq!(decode_law(&[15], 4, false), [0xff]);
     }
+
+    #[test]
+    fn reconstruction_before_pcm_conversion() {
+        // Seed 126 prefixes. G.726 §§4.2.3–6, in order of use:
+        // MIX, ADDA, signed ANTILOG, ACCUM and signed ADDB.
+        for (bits,codes,expected) in [
+            (2,&[2,2,1,1,1,1,1,2,1,1,2,2][..],(2335,948,-180,-4,-184)),
+            (3,&[4,3,4,4],(811,575,-23,0,-23)),
+            (4,&[7,8,8,7,7,8,7,8,8,8,12,1,7,12,5],(4967,1564,4992,-145,4847)),
+            (4,&[8,7,7,8,8,7,7,13,8,8,8,6],(4598,1522,3872,-1,3871)),
+            (5,&[16,15,16,16,16,15,15],(1395,914,146,-4,142)),
+        ] {
+            let mode = &MODES[bits-2];
+            let mut state = State::reset();
+            let (&last,prefix) = codes.split_last().unwrap();
+            for &code in prefix {
+                state.reconstruct(mode,code,state.predict());
+            }
+            let prediction = state.predict();
+            let (se,_,y) = prediction;
+            let index = usize::from(last.min((1<<bits)-1-last));
+            let dql = (mode.reconstruction[index]+(y>>2)) & 4095;
+            let sr = state.reconstruct(mode,last,prediction);
+            assert_eq!((y,dql,sr-se,se,sr),expected);
+        }
+    }
+
+    #[test]
+    fn overload_does_not_reverse_pcm_polarity() {
+        // ADDB still fits in 16 bits. Scaling SR for the example's
+        // linear interface needs saturation after multiplication.
+        for (code,sr,pcm) in [(7,11820,i16::MAX),(8,-11549,i16::MIN)] {
+            let mut state = State::reset();
+            let mut actual = 0;
+            for _ in 0..12 {
+                actual = state.reconstruct(&MODES[2],code,state.predict());
+            }
+            assert_eq!(actual,sr);
+            assert_eq!(decode(&[code;12],4)[11],pcm);
+        }
+    }
 }
