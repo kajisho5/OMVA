@@ -79,20 +79,113 @@ impl<'a> Reader<'a> {
         Ok(Control { disposal, delay: word(&b[2..]) as u16, transparent:(b[1]&1 != 0).then_some(b[4]) })
     }
 
-    fn application(&mut self, img: &mut Image) -> R<()> {
+    /// How often the pictures are shown again, if the extension says so.
+    fn application(&mut self) -> R<Option<u16>> {
         if self.byte()? != 11 { return Err(bad("GIF invalid application header length")); }
         match self.take(11)? {
             b"NETSCAPE2.0" | b"ANIMEXTS1.0" => {
                 let b = self.take(5)?;
-                if b[..2] != [3,1] || b[4] != 0 || img.loops.is_some() {
-                    return Err(bad("GIF malformed or duplicate loop extension"));
+                if b[..2] != [3,1] || b[4] != 0 {
+                    return Err(bad("GIF malformed loop extension"));
                 }
-                img.loops = Some(word(&b[2..]) as u16);
+                Ok(Some(word(&b[2..]) as u16))
             }
-            _ => { self.blocks(false)?; }
+            _ => { self.blocks(false)?; Ok(None) }
         }
-        Ok(())
     }
+
+    /// Reads to the next picture, whose introducer is the last byte read. `None` at the
+    /// trailer.
+    fn next(&mut self, loops: &mut Option<u16>, mut note: impl FnMut(&'static str)) -> R<Option<Control>> {
+        let mut control = None;
+        loop {
+            match self.byte()? {
+                0x3b if control.is_some() => return Err(bad("GIF unused control")),
+                0x3b => return Ok(None),
+                0x2c => return Ok(Some(control.unwrap_or_default())),
+                0x21 => match self.byte()? {
+                    0xf9 if control.is_none() => control = Some(self.control()?),
+                    0xf9 => return Err(bad("GIF duplicate graphic control")),
+                    0xff => match self.application()? {
+                        Some(_) if loops.is_some() => return Err(bad("GIF duplicate loop extension")),
+                        Some(times) => *loops = Some(times),
+                        None => note("application data"),
+                    },
+                    0x01 => return Err(limit("GIF plain text rendering")),
+                    0xfe => { self.blocks(false)?; note("comment"); }
+                    _ => return Err(limit("GIF unknown extension label")),
+                },
+                _ => return Err(bad("GIF invalid block introducer")),
+            }
+        }
+    }
+}
+
+/// The header of a file, without the table of colours behind it.
+struct Head {
+    width: usize,
+    height: usize,
+    packed: u8,
+    background: u8,
+    aspect: u8,
+}
+
+fn head(r: &mut Reader) -> R<Head> {
+    if !matches!(r.take(6)?, b"GIF87a" | b"GIF89a") { return Err(bad("GIF wrong header or version")); }
+    let b = r.take(7)?;
+    let head = Head { width:word(b), height:word(&b[2..]), packed:b[4], background:b[5], aspect:b[6] };
+    size(head.width,head.height,1)?;
+    Ok(head)
+}
+
+/// Where the pictures of a file lie.
+pub struct Layout {
+    pub width: usize,
+    pub height: usize,
+    /// The shape of a pixel: this number and 15, divided by 64. 0 says nothing.
+    pub aspect: u8,
+    /// The length of the header, which a [`Decoder`] begins with.
+    pub header: usize,
+    pub loops: Option<u16>,
+    pub parts: Vec<Part>,
+    /// Behind the trailer.
+    pub end: usize,
+    /// What else the file contains.
+    pub notes: Vec<&'static str>,
+}
+
+/// A picture with the blocks in front of it that belong to it.
+pub struct Part {
+    pub start: usize,
+    pub end: usize,
+    pub delay_cs: u16,
+    /// Whether nothing of the pictures before it remains visible, now or later.
+    pub is_whole: bool,
+}
+
+/// Reads the structure of a file without decoding its pictures.
+pub fn layout(data: &[u8]) -> R<Layout> {
+    let mut r = Reader(data);
+    let head = head(&mut r)?;
+    r.palette(head.packed)?;
+    let at = |r: &Reader| data.len() - r.0.len();
+    let mut layout = Layout { width:head.width, height:head.height, aspect:head.aspect, header:at(&r), loops:None,
+        parts:Vec::new(), end:0, notes:Vec::new() };
+    let mut notes = Vec::new();
+    loop {
+        let start = at(&r);
+        let Some(control) = r.next(&mut layout.loops,|what| if !notes.contains(&what) { notes.push(what) })? else { break };
+        let b = r.take(9)?;
+        let is_whole = word(&b[4..]) == head.width && word(&b[6..]) == head.height && control.transparent.is_none() && control.disposal != 3;
+        r.palette(b[8])?;
+        r.byte()?;
+        r.blocks(false)?;
+        layout.parts.push(Part { start, end:at(&r), delay_cs:control.delay, is_whole });
+    }
+    if layout.parts.is_empty() { return Err(limit("GIF color table stream without pictures")); }
+    layout.end = at(&r);
+    layout.notes = notes;
+    Ok(layout)
 }
 
 #[derive(Default)]
@@ -102,18 +195,45 @@ struct Control {
     transparent: Option<u8>,
 }
 
-struct Screen {
+/// Decodes pictures one after the other.
+pub struct Decoder {
+    width: usize,
+    height: usize,
     global: Vec<[u8;4]>,
     background: [u8;4],
+    /// What the last picture showed.
+    shown: Option<Vec<u8>>,
+    /// What the next one is drawn over, if that is something else.
     canvas: Option<Vec<u8>>,
 }
 
-impl Screen {
-    fn render(&mut self, r: &mut Reader, img: &mut Image, control: Control) -> R<()> {
-        let n = size(img.width,img.height,img.frames.len()+1)?;
+impl Decoder {
+    /// `header` is the start of the file, up to the first picture.
+    pub fn new(header: &[u8]) -> R<Self> {
+        let mut r = Reader(header);
+        let head = head(&mut r)?;
+        let global = r.palette(head.packed)?;
+        let background = if global.is_empty() { [0;4] }
+            else { *global.get(head.background as usize).ok_or_else(|| bad("GIF background index outside color table"))? };
+        Ok(Decoder { width:head.width, height:head.height, global, background, shown:None, canvas:None })
+    }
+
+    pub fn size(&self) -> (usize,usize) { (self.width,self.height) }
+
+    /// The screen after the picture of `part`, as RGBA. Pixels without a colour are 0.
+    pub fn decode(&mut self, part: &[u8]) -> R<&[u8]> {
+        let mut r = Reader(part);
+        let control = r.next(&mut None,|_| ())?.ok_or_else(|| bad("GIF part without a picture"))?;
+        let display = self.render(&mut r,control)?;
+        if !r.0.is_empty() { return Err(bad("GIF data behind the picture of a part")); }
+        Ok(self.shown.insert(display))
+    }
+
+    fn render(&mut self, r: &mut Reader, control: Control) -> R<Vec<u8>> {
+        let n = size(self.width,self.height,1)?;
         let b = r.take(9)?;
         let (left,top,w,h) = (word(b),word(&b[2..]),word(&b[4..]),word(&b[6..]));
-        if w == 0 || h == 0 || left+w > img.width || top+h > img.height {
+        if w == 0 || h == 0 || left+w > self.width || top+h > self.height {
             return Err(bad("GIF empty image or rectangle outside logical screen"));
         }
         let local = r.palette(b[8])?;
@@ -132,9 +252,8 @@ impl Screen {
         // An image with transparency is displayed over a transparent
         // surface so callers can place the result over their own background.
         let bg = if control.transparent.is_some() { [0;4] } else { self.background };
-        // A retained frame is already available in the output. Only
-        // disposal to the background needs a separate modified canvas.
-        let retained = self.canvas.as_ref().or_else(|| img.frames.last().map(|f| &f.rgba));
+        // Only disposal to the background needs a canvas besides what is shown.
+        let retained = self.canvas.as_ref().or(self.shown.as_ref());
         let mut display = if w*h == n && control.transparent.is_none() {
             vec![0;4*n]
         } else {
@@ -146,7 +265,7 @@ impl Screen {
         let passes: &[(usize,usize)] = if b[8]&64 == 0 { &[(0,1)] } else { &[(0,8),(4,8),(2,4),(1,2)] };
         let rows = passes.iter().flat_map(|&(start,step)| (start..h).step_by(step));
         for (y,row) in rows.zip(indices.chunks_exact(w)) {
-            let start = 4*((top+y)*img.width+left);
+            let start = 4*((top+y)*self.width+left);
             for (p,&idx) in display[start..start+4*w].chunks_exact_mut(4).zip(row) {
                 if Some(idx) != control.transparent {
                     p.copy_from_slice(&colors[idx as usize]);
@@ -156,47 +275,27 @@ impl Screen {
         if control.disposal == 2 {
             let mut restored = display.clone();
             for y in top..top+h {
-                let start = 4*(y*img.width+left);
+                let start = 4*(y*self.width+left);
                 restored[start..start+4*w].as_chunks_mut::<4>().0.fill(bg);
             }
             self.canvas = Some(restored);
         } else if control.disposal < 2 {
             self.canvas = None;
         }
-        img.frames.push(Frame { rgba:display, delay_cs:control.delay });
-        Ok(())
+        Ok(display)
     }
 }
 
 pub fn decode(data: &[u8]) -> R<Image> {
-    let mut r = Reader(data);
-    if !matches!(r.take(6)?, b"GIF87a" | b"GIF89a") { return Err(bad("GIF wrong header or version")); }
-    let b = r.take(7)?;
-    let mut img = Image { width:word(b), height:word(&b[2..]), loops:None, frames:Vec::new() };
-    size(img.width,img.height,1)?;
-    let global = r.palette(b[4])?;
-    let background = if global.is_empty() { [0;4] }
-        else { *global.get(b[5] as usize).ok_or_else(|| bad("GIF background index outside color table"))? };
-    let mut screen = Screen { global, background, canvas:None };
-    let mut control = None;
-    loop {
-        match r.byte()? {
-            0x3b => break,
-            0x2c => screen.render(&mut r,&mut img,control.take().unwrap_or_default())?,
-            0x21 => match r.byte()? {
-                0xf9 if control.is_none() => control = Some(r.control()?),
-                0xf9 => return Err(bad("GIF duplicate graphic control")),
-                0xff => r.application(&mut img)?,
-                0x01 => return Err(limit("GIF plain text rendering")),
-                0xfe => { r.blocks(false)?; }
-                _ => return Err(limit("GIF unknown extension label")),
-            },
-            _ => return Err(bad("GIF invalid block introducer")),
-        }
+    let layout = layout(data)?;
+    if layout.end != data.len() { return Err(bad("GIF data after trailer")); }
+    size(layout.width,layout.height,layout.parts.len())?;
+    let mut decoder = Decoder::new(&data[..layout.header])?;
+    let mut frames = Vec::new();
+    for part in &layout.parts {
+        frames.push(Frame { rgba:decoder.decode(&data[part.start..part.end])?.to_vec(), delay_cs:part.delay_cs });
     }
-    if !r.0.is_empty() || control.is_some() { return Err(bad("GIF data after trailer or unused control")); }
-    if img.frames.is_empty() { return Err(limit("GIF color table stream without pictures")); }
-    Ok(img)
+    Ok(Image { width:layout.width, height:layout.height, loops:layout.loops, frames })
 }
 
 #[cfg(test)]

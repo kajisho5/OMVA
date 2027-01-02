@@ -6,7 +6,7 @@ mod tier1;
 mod wavelet;
 mod read;
 mod write;
-pub use read::{component_sizes, decode};
+pub use read::{component_sizes, decode, look};
 pub use write::encode;
 use crate::{corrupt, unsupported, PErr, R};
 
@@ -17,6 +17,23 @@ pub struct Image {
     pub depth: u8,
     /// Unsigned component planes in row order, without padding.
     pub planes: Vec<Vec<u16>>,
+}
+
+/// What a file says about its picture without decoding it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Look {
+    pub width: usize,
+    pub height: usize,
+    /// How many planes [`decode`] returns.
+    pub channels: usize,
+    /// The number of the colour space in the file (T.800 §I.5.3.3): 16 for sRGB, 17 for
+    /// gray, 18 for sYCC. 0 if it has a profile instead, and `None` for a codestream alone.
+    pub colours: Option<usize>,
+    /// How many of the channels are colours, and whether the one behind them says how
+    /// opaque the picture is.
+    pub coloured: usize,
+    pub has_opacity: bool,
+    pub depth: u8,
 }
 
 struct Coding {

@@ -4,6 +4,7 @@ mod entropy;
 mod transform;
 
 use crate::{corrupt, unsupported, PErr, R};
+use std::ops::Range;
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Image {
@@ -73,41 +74,60 @@ fn alpha(b: &[u8], w: usize, h: usize) -> R<Vec<u8>> {
     Ok(a)
 }
 
-fn pixels(tag: &[u8], b: &[u8], mask: Option<&[u8]>, expected: Option<(usize,usize)>) -> R<(usize, usize, Vec<u8>)> {
+/// A picture as it is coded.
+pub enum Coded {
+    /// The planes Y, Cb and Cr of VP8 in 4:2:0, and how opaque it is, if the file says so.
+    Lossy([Vec<u8>; 3], Option<Vec<u8>>),
+    /// RGBA.
+    Lossless(Vec<u8>),
+}
+
+fn coded(tag: &[u8], b: &[u8], mask: Option<&[u8]>, expected: Option<(usize,usize)>) -> R<(usize, usize, Coded)> {
     let lossless = tag == b"VP8L";
-    let (w,h) = if lossless {
+    let (w,h) = dimensions(tag,b)?;
+    if lossless && mask.is_some() { return Err(limit("WebP separate ALPH with VP8L")); }
+    if expected.is_some_and(|s| s != (w,h)) { return Err(bad("WebP frame dimensions disagree")); }
+    let n = area(w,h,1)?;
+    if lossless {
+        let colors = transform::decode(&b[5..], w,h)?;
+        let mut rgba = Vec::with_capacity(n*4);
+        for p in colors { rgba.extend_from_slice(&p.rotate_left(8).to_be_bytes()); }
+        return Ok((w,h,Coded::Lossless(rgba)));
+    }
+    let frame = crate::vp8::Decoder::new().decode(b)?.ok_or_else(|| bad("WebP invisible VP8"))?;
+    Ok((w,h,Coded::Lossy(frame.planes,mask.map(|m| alpha(m,w,h)).transpose()?)))
+}
+
+/// The size that the data of a picture states.
+fn dimensions(tag: &[u8], b: &[u8]) -> R<(usize,usize)> {
+    if tag == b"VP8L" {
         if b.len() < 5 || b[0] != 47 || b[4] >> 5 != 0 {
             return Err(bad("WebP invalid VP8L signature or version"));
         }
-        if mask.is_some() { return Err(limit("WebP separate ALPH with VP8L")); }
-        (1 + (u24(&b[1..]) & 16383), 1 + ((u24(&b[2..]) >> 6) & 16383))
-    } else {
-        if b.len() < 10 || b[0] & 17 != 16 || b[3..6] != [157,1,42] {
-            return Err(bad("WebP expected a visible VP8 key frame"));
-        }
-        if (b[7] | b[9]) >> 6 != 0 { return Err(limit("WebP scaled VP8 key frame")); }
-        (u24(&b[6..]) & 16383, usize::from(u16::from_le_bytes([b[8],b[9]])))
+        return Ok((1 + (u24(&b[1..]) & 16383), 1 + ((u24(&b[2..]) >> 6) & 16383)));
+    }
+    if b.len() < 10 || b[0] & 17 != 16 || b[3..6] != [157,1,42] {
+        return Err(bad("WebP expected a visible VP8 key frame"));
+    }
+    if (b[7] | b[9]) >> 6 != 0 { return Err(limit("WebP scaled VP8 key frame")); }
+    Ok((u24(&b[6..]) & 16383, usize::from(u16::from_le_bytes([b[8],b[9]]))))
+}
+
+fn pixels(tag: &[u8], b: &[u8], mask: Option<&[u8]>, expected: Option<(usize,usize)>) -> R<(usize, usize, Vec<u8>)> {
+    let (w,h,coded) = coded(tag,b,mask,expected)?;
+    let (planes,a) = match coded {
+        Coded::Lossless(rgba) => return Ok((w,h,rgba)),
+        Coded::Lossy(planes,a) => (planes,a),
     };
-    if expected.is_some_and(|s| s != (w,h)) { return Err(bad("WebP frame dimensions disagree")); }
-    let n = area(w,h,1)?;
-    let mut rgba = Vec::new();
-    if lossless {
-        let colors = transform::decode(&b[5..], w,h)?;
-        rgba.reserve(n*4);
-        for p in colors { rgba.extend_from_slice(&p.rotate_left(8).to_be_bytes()); }
-    } else {
-        let frame = crate::vp8::Decoder::new().decode(b)?.ok_or_else(|| bad("WebP invisible VP8"))?;
-        let a = mask.map(|m| alpha(m,w,h)).transpose()?;
-        rgba.reserve(n*4);
-        let [y,u,v] = frame.planes;
-        let byte = |x: i32| ((x + 128) >> 8).clamp(0,255) as u8;
-        for (i, &luma) in y.iter().enumerate() {
-            let c = i / w / 2 * w.div_ceil(2) + i % w / 2;
-            let (cb,cr) = (i32::from(u[c])-128, i32::from(v[c])-128);
-            let l = (i32::from(luma)-16)*298;
-            rgba.extend_from_slice(&[byte(l+409*cr),byte(l-100*cb-208*cr),byte(l+516*cb),
-                a.as_ref().map_or(255, |a| a[i])]);
-        }
+    let mut rgba = Vec::with_capacity(4*w*h);
+    let [y,u,v] = planes;
+    let byte = |x: i32| ((x + 128) >> 8).clamp(0,255) as u8;
+    for (i, &luma) in y.iter().enumerate() {
+        let c = i / w / 2 * w.div_ceil(2) + i % w / 2;
+        let (cb,cr) = (i32::from(u[c])-128, i32::from(v[c])-128);
+        let l = (i32::from(luma)-16)*298;
+        rgba.extend_from_slice(&[byte(l+409*cr),byte(l-100*cb-208*cr),byte(l+516*cb),
+            a.as_ref().map_or(255, |a| a[i])]);
     }
     Ok((w,h,rgba))
 }
@@ -136,92 +156,81 @@ fn over(dst: &mut [u8], src: &[u8]) {
     dst[3] = ((a+b+127)/255) as u8;
 }
 
-impl Image {
-    fn render(&mut self, b: &[u8], canvas: &mut Vec<u8>) -> R<()> {
-        if b.len() < 16 { return Err(bad("WebP short ANMF")); }
-        let (x,y) = (2*u24(b),2*u24(&b[3..]));
-        let (w,h) = (1+u24(&b[6..]),1+u24(&b[9..]));
-        if x+w > self.width || y+h > self.height { return Err(bad("WebP ANMF outside canvas")); }
-        let n = area(self.width,self.height,self.frames.len()+1)?;
-        let mut data = &b[16..];
-        let mut mask = None;
-        let mut frame = None;
-        while !data.is_empty() {
-            let (tag,p) = chunk(&mut data)?;
-            match tag {
-                b"ALPH" if mask.is_none() && frame.is_none() => mask = Some(p),
-                b"VP8 " | b"VP8L" if frame.is_none() => frame = Some((tag,p)),
-                b"ALPH" | b"VP8 " | b"VP8L" => return Err(bad("WebP duplicate or late ANMF data")),
-                _ => (),
-            }
-        }
-        let (tag,p) = frame.ok_or_else(|| bad("WebP ANMF missing frame"))?;
-        let (_,_,rgba) = pixels(tag,p,mask,Some((w,h)))?;
-        // A full replacement needs neither the background nor a row copy.
-        if (w,h) == (self.width,self.height) && b[15] & 2 != 0 {
-            *canvas = rgba;
-        } else {
-            if canvas.is_empty() { *canvas = self.background.repeat(n); }
-            for (j,row) in rgba.chunks_exact(w*4).enumerate() {
-                let start = 4*((y+j)*self.width+x);
-                let dst = &mut canvas[start..start+4*w];
-                if b[15] & 2 != 0 { dst.copy_from_slice(row); }
-                else {
-                    for (d,s) in dst.chunks_exact_mut(4).zip(row.chunks_exact(4)) { over(d,s); }
-                }
-            }
-        }
-        self.frames.push(Frame { rgba: canvas.clone(), duration_ms: u24(&b[12..]) as u32 });
-        if b[15] & 1 != 0 {
-            for j in y..y+h {
-                let start = (j*self.width+x)*4;
-                for p in canvas[start..start+w*4].chunks_exact_mut(4) { p.copy_from_slice(&self.background); }
-            }
-        }
-        Ok(())
-    }
+/// Where the pictures of a file lie, and what else it says.
+pub struct Layout {
+    pub width: usize,
+    pub height: usize,
+    pub background: [u8; 4],
+    /// `None` for a still picture.
+    pub loops: Option<u16>,
+    /// The contents of the ANMF chunks, or the chunks of the still picture.
+    pub parts: Vec<Part>,
+    pub exif: Option<Range<usize>>,
+    pub has_profile: bool,
+    pub has_xmp: bool,
+    /// Behind the last chunk.
+    pub end: usize,
 }
 
-pub fn decode(data: &[u8]) -> R<Image> {
-    let mut file = data;
-    let (riff,p) = chunk(&mut file)?;
-    if riff != b"RIFF" || !file.is_empty() { return Err(bad("WebP invalid RIFF size or tag")); }
+pub struct Part {
+    pub data: Range<usize>,
+    pub duration_ms: u32,
+    /// Whether nothing of the pictures before it remains visible.
+    pub is_whole: bool,
+}
+
+/// Reads the structure of a file without decoding its pictures. Bytes behind the file are
+/// no error.
+pub fn layout(data: &[u8]) -> R<Layout> {
+    let mut rest = data;
+    let (riff,p) = chunk(&mut rest)?;
+    if riff != b"RIFF" { return Err(bad("WebP invalid RIFF tag")); }
     let mut input = p.strip_prefix(b"WEBP").ok_or_else(|| bad("WebP missing WEBP signature"))?;
-    let mut img = Image { width:0, height:0, background:[0;4], loops:None, frames:Vec::new() };
+    let end = data.len()-rest.len();
+    let mut file = Layout { width:0, height:0, background:[0;4], loops:None, parts:Vec::new(),
+        exif:None, has_profile:false, has_xmp:false, end };
     let mut dims = None;
     let mut animated = false;
     let mut needs_profile = false;
     let mut mask = None;
-    let mut canvas = Vec::new();
     let mut first = true;
+    // A slice of `data` as a range of it.
+    let range = |b: &[u8]| { let start = b.as_ptr().addr()-data.as_ptr().addr(); start..start+b.len() };
     while !input.is_empty() {
         let (tag,b) = chunk(&mut input)?;
         match tag {
             b"VP8X" if first && b.len() >= 10 => {
                 needs_profile = b[0] & 0x20 != 0;
                 animated = b[0] & 2 != 0;
-                img.width = 1+u24(&b[4..]);
-                img.height = 1+u24(&b[7..]);
-                area(img.width,img.height,1)?;
-                dims = Some((img.width,img.height));
+                file.width = 1+u24(&b[4..]);
+                file.height = 1+u24(&b[7..]);
+                area(file.width,file.height,1)?;
+                dims = Some((file.width,file.height));
             }
-            b"ICCP" => return Err(limit("WebP embedded ICC color conversion")),
+            b"ICCP" => file.has_profile = true,
+            b"EXIF" if file.exif.is_none() => file.exif = Some(range(b)),
+            b"XMP " => file.has_xmp = true,
             b"ANIM" | b"ANMF" if !animated => (),
             // RFC 9649 §2.7 requires ICCP before reconstruction chunks.
-            // A present profile already returns unsupported above.
-            b"ANIM" | b"ALPH" | b"VP8 " | b"VP8L" if needs_profile =>
+            b"ANIM" | b"ALPH" | b"VP8 " | b"VP8L" if needs_profile && !file.has_profile =>
                 return Err(bad("WebP missing declared ICC profile before image data")),
-            b"ANIM" if img.loops.is_none() && b.len() == 6 => {
-                img.background = [b[2],b[1],b[0],b[3]];
-                img.loops = Some(u16::from_le_bytes([b[4],b[5]]));
+            b"ANIM" if file.loops.is_none() && b.len() == 6 => {
+                file.background = [b[2],b[1],b[0],b[3]];
+                file.loops = Some(u16::from_le_bytes([b[4],b[5]]));
             }
-            b"ANMF" if img.loops.is_some() => img.render(b,&mut canvas)?,
-            b"ALPH" if !animated && dims.is_some() && img.frames.is_empty() && mask.is_none() => mask = Some(b),
-            b"VP8 " | b"VP8L" if !animated && img.frames.is_empty() => {
-                let (w,h,rgba) = pixels(tag,b,mask,dims)?;
-                img.width = w;
-                img.height = h;
-                img.frames.push(Frame { rgba, duration_ms:0 });
+            b"ANMF" if file.loops.is_some() => {
+                let f = Fragment::read(b,file.width,file.height)?;
+                file.parts.push(Part { data:range(b), duration_ms:f.duration_ms, is_whole:f.is_whole(file.width,file.height) });
+            }
+            b"ALPH" if !animated && dims.is_some() && file.parts.is_empty() && mask.is_none() => mask = Some(range(b)),
+            b"VP8 " | b"VP8L" if !animated && file.parts.is_empty() => {
+                let size = dimensions(tag,b)?;
+                if dims.is_some_and(|dims| dims != size) { return Err(bad("WebP frame dimensions disagree")); }
+                (file.width,file.height) = size;
+                // With the headers of the chunks, as a picture of an animation has them.
+                let b = range(b);
+                let start = mask.take().map_or(b.start,|mask: Range<usize>| mask.start)-8;
+                file.parts.push(Part { data:start..b.end+b.len()%2, duration_ms:0, is_whole:true });
             }
             b"VP8X" | b"ANIM" | b"ANMF" | b"VP8 " | b"VP8L" | b"ALPH" =>
                 return Err(bad("WebP misplaced, duplicate or malformed image chunk")),
@@ -229,8 +238,126 @@ pub fn decode(data: &[u8]) -> R<Image> {
         }
         first = false;
     }
-    if img.frames.is_empty() { return Err(bad("WebP missing image data")); }
-    Ok(img)
+    if file.parts.is_empty() { return Err(bad("WebP missing image data")); }
+    Ok(file)
+}
+
+/// The tag and the data of a picture, and its ALPH chunk.
+type Chunks<'a> = (&'a [u8], &'a [u8], Option<&'a [u8]>);
+
+fn picture(mut data: &[u8]) -> R<Chunks<'_>> {
+    let mut mask = None;
+    let mut frame = None;
+    while !data.is_empty() {
+        let (tag,p) = chunk(&mut data)?;
+        match tag {
+            b"ALPH" if mask.is_none() && frame.is_none() => mask = Some(p),
+            b"VP8 " | b"VP8L" if frame.is_none() => frame = Some((tag,p)),
+            b"ALPH" | b"VP8 " | b"VP8L" => return Err(bad("WebP duplicate or late image data")),
+            _ => (),
+        }
+    }
+    let (tag,p) = frame.ok_or_else(|| bad("WebP picture without data"))?;
+    Ok((tag,p,mask))
+}
+
+/// The part of a still picture.
+pub fn still(part: &[u8]) -> R<(usize, usize, Coded)> {
+    let (tag,p,mask) = picture(part)?;
+    coded(tag,p,mask,None)
+}
+
+/// The size of the picture in the part of a still one, and whether it is lossy.
+pub fn still_size(part: &[u8]) -> R<(usize, usize, bool)> {
+    let (tag,p,_) = picture(part)?;
+    let (w,h) = dimensions(tag,p)?;
+    Ok((w,h,tag == b"VP8 "))
+}
+
+/// The fields in front of a picture of an animation.
+struct Fragment {
+    x: usize, y: usize, w: usize, h: usize,
+    duration_ms: u32,
+    flags: u8,
+}
+
+impl Fragment {
+    fn read(b: &[u8], width: usize, height: usize) -> R<Self> {
+        if b.len() < 16 { return Err(bad("WebP short ANMF")); }
+        let f = Fragment { x:2*u24(b), y:2*u24(&b[3..]), w:1+u24(&b[6..]), h:1+u24(&b[9..]),
+            duration_ms:u24(&b[12..]) as u32, flags:b[15] };
+        if f.x+f.w > width || f.y+f.h > height { return Err(bad("WebP ANMF outside canvas")); }
+        Ok(f)
+    }
+
+    fn is_whole(&self, width: usize, height: usize) -> bool { (self.w,self.h) == (width,height) && self.flags & 2 != 0 }
+}
+
+/// Decodes the pictures of an animation one after the other.
+pub struct Decoder {
+    width: usize,
+    height: usize,
+    background: [u8; 4],
+    shown: Vec<u8>,
+    /// What is to be filled with the background before the next picture.
+    disposed: Option<[usize; 4]>,
+}
+
+impl Decoder {
+    pub fn new(width: usize, height: usize, background: [u8; 4]) -> R<Self> {
+        area(width,height,1)?;
+        Ok(Decoder { width, height, background, shown:Vec::new(), disposed:None })
+    }
+
+    pub fn size(&self) -> (usize,usize) { (self.width,self.height) }
+
+    /// The canvas with the picture of an ANMF chunk, as RGBA.
+    pub fn decode(&mut self, b: &[u8]) -> R<&[u8]> {
+        let f = Fragment::read(b,self.width,self.height)?;
+        let (tag,p,mask) = picture(&b[16..])?;
+        let (_,_,rgba) = pixels(tag,p,mask,Some((f.w,f.h)))?;
+        let canvas = &mut self.shown;
+        // A full replacement needs neither the background nor a row copy.
+        if f.is_whole(self.width,self.height) {
+            *canvas = rgba;
+        } else {
+            if canvas.is_empty() { *canvas = self.background.repeat(self.width*self.height); }
+            if let Some([x,y,w,h]) = self.disposed {
+                for j in y..y+h {
+                    let start = (j*self.width+x)*4;
+                    for p in canvas[start..start+w*4].chunks_exact_mut(4) { p.copy_from_slice(&self.background); }
+                }
+            }
+            for (j,row) in rgba.chunks_exact(f.w*4).enumerate() {
+                let start = 4*((f.y+j)*self.width+f.x);
+                let dst = &mut canvas[start..start+4*f.w];
+                if f.flags & 2 != 0 { dst.copy_from_slice(row); }
+                else {
+                    for (d,s) in dst.chunks_exact_mut(4).zip(row.chunks_exact(4)) { over(d,s); }
+                }
+            }
+        }
+        self.disposed = (f.flags & 1 != 0).then_some([f.x,f.y,f.w,f.h]);
+        Ok(canvas)
+    }
+}
+
+pub fn decode(data: &[u8]) -> R<Image> {
+    let file = layout(data)?;
+    if file.end != data.len() { return Err(bad("WebP invalid RIFF size")); }
+    if file.has_profile { return Err(limit("WebP embedded ICC color conversion")); }
+    area(file.width,file.height,file.parts.len())?;
+    let mut frames = Vec::new();
+    if file.loops.is_some() {
+        let mut decoder = Decoder::new(file.width,file.height,file.background)?;
+        for part in &file.parts {
+            frames.push(Frame { rgba:decoder.decode(&data[part.data.clone()])?.to_vec(), duration_ms:part.duration_ms });
+        }
+    } else {
+        let (tag,p,mask) = picture(&data[file.parts[0].data.clone()])?;
+        frames.push(Frame { rgba:pixels(tag,p,mask,None)?.2, duration_ms:0 });
+    }
+    Ok(Image { width:file.width, height:file.height, frames, background:file.background, loops:file.loops })
 }
 
 fn put24(out: &mut Vec<u8>, v: usize) { out.extend_from_slice(&(v as u32).to_le_bytes()[..3]); }

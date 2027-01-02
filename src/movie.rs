@@ -863,6 +863,10 @@ pub fn is_recognized<S: Source + ?Sized>(source: &S) -> R<bool> {
 }
 
 fn has_boxes<S: Source + ?Sized>(source: &S) -> R<bool> {
+    // A JP2 file consists of boxes as well.
+    if images::is_jpeg2000(&source.bytes(0, 24)?) {
+        return Ok(false);
+    }
     let mut at = 0;
     for _ in 0..8 {
         if source.length() - at < 8 {
@@ -942,7 +946,8 @@ impl Movie {
 
     /// Whether it is a single picture. Its duration then means nothing.
     pub fn is_still(&self) -> bool {
-        self.foreign.as_ref().is_some_and(|foreign| matches!(foreign.format, "jpeg" | "png"))
+        self.foreign.as_ref().is_some_and(|foreign| matches!(foreign.format, "jpeg" | "png" | "gif" | "webp" | "jpeg2000"))
+            && self.tracks.iter().all(|track| track.samples.count() == 1)
     }
 
     /// The same, also for a file with a single picture.

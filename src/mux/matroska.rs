@@ -154,6 +154,7 @@ fn coded(movie: &Movie, index: usize, entry: usize) -> R<Option<Coded>> {
             },
             b"png " => plain("V_MS/VFW/FOURCC", windows_header(d, b"MPNG")),
             b"jpeg" => plain("V_MJPEG", Some(Vec::new())),
+            b"FFV1" => plain("V_FFV1", Some(content(b"glbl").unwrap_or_default().to_vec())),
             b"ap4x" | b"ap4h" | b"apch" | b"apcn" | b"apcs" | b"apco" => {
                 plain("V_PRORES", Some(typ.to_vec())).map(|coded| Coded { header: 8, ..coded })
             }

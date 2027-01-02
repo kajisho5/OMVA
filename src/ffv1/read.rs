@@ -81,6 +81,22 @@ fn format(p: &Params, width: usize, height: usize) -> R<Format> {
     Ok(f)
 }
 
+/// Whether decoding can begin with the packet.
+pub fn is_key(packet: &[u8]) -> R<bool> {
+    Reader::new(packet)?.bit(&mut 128)
+}
+
+/// What the configuration record says about the pictures, or if it is empty, the key frame
+/// `packet`.
+pub fn format_of(width: usize, height: usize, configuration: &[u8], packet: &[u8]) -> R<Format> {
+    let params = if configuration.is_empty() {
+        let mut bits = Reader::new(packet)?;
+        if !bits.bit(&mut 128)? { return Err(bad("first frame is not a keyframe")); }
+        params::parse(&mut bits,false)?
+    } else { params::configuration(configuration)? };
+    format(&params,width,height)
+}
+
 impl Decoder {
     /// Use an empty record for versions zero and one.
     pub fn new(width: usize, height: usize, configuration: &[u8]) -> R<Self> {

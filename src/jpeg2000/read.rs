@@ -1,6 +1,6 @@
 //! T.800 Annexes A, E and G. One tile-part per tile.
 use std::borrow::Cow;
-use super::{bad, boxes, feature, gain, get16, get32, packet, size, take, wavelet, Coding, Image, R};
+use super::{bad, boxes, feature, gain, get16, get32, packet, size, take, wavelet, Coding, Image, Look, R};
 
 #[derive(Clone, Copy)]
 struct Grid {
@@ -281,6 +281,16 @@ fn reconstruct(g: Grid, params: &[Parameters], cod: &[u8], parts: &[Tile<'_>]) -
         }
     })?;
     Ok(Image { width:g.w, height:g.h, depth:g.depth, planes })
+}
+
+/// Reads the headers alone.
+pub fn look(input: &[u8]) -> R<Look> {
+    let (mut data,header) = boxes::unwrap(input)?;
+    if take(&mut data,4)? != [255,79,255,81] { return Err(bad("missing SOC or SIZ")); }
+    let g = grid(segment(&mut data)?)?;
+    if let Some(h) = &header { h.check([g.w,g.h,g.n],g.depth)?; }
+    let (channels,coloured,has_opacity) = header.as_ref().map_or((g.n,g.n,false),|h| (h.channels(),h.colours,h.has_opacity));
+    Ok(Look { width:g.w, height:g.h, channels, colours:header.map(|h| h.space), coloured, has_opacity, depth:g.depth })
 }
 
 /// Component extents on the reference grid, before any JP2 palette mapping.

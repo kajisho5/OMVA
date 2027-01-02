@@ -20,6 +20,11 @@ fn next<'a>(data: &mut &'a [u8]) -> R<(&'a [u8], &'a [u8])> {
 
 pub(super) struct Header {
     dimensions: [usize; 3],
+    pub(super) space: usize,
+    pub(super) colours: usize,
+    /// Whether exactly one channel follows those of colour, and it says how opaque the whole
+    /// picture is, and the colours are not multiplied by it.
+    pub(super) has_opacity: bool,
     precision: u8,
     palette: Vec<Column>,
     channels: Vec<Channel>,
@@ -38,15 +43,16 @@ struct Channel {
 
 // I.3.3 and I.5.3.3. Only the first specification governs the channels.
 // Keep native samples. The restricted profile describes a later display
-// conversion, which this decoder does not perform.
-fn colours(data: &[u8]) -> R<usize> {
+// conversion, which this decoder does not perform. How many colours there
+// are, and the number of their space.
+fn colours(data: &[u8]) -> R<(usize, usize)> {
     if data.len() < 3 { return Err(bad("short JP2 colour specification")); }
     let payload = &data[3..];
     match data[0] {
         1 if payload.len() != 4 => Err(bad("invalid JP2 enumerated colourspace length")),
         1 => match get32(payload) {
-            16 | 18 => Ok(3),
-            17 => Ok(1),
+            space @ (16 | 18) => Ok((3,space)),
+            17 => Ok((1,17)),
             _ => Err(feature("JP2 enumerated colourspace")),
         },
         2 => {
@@ -57,8 +63,8 @@ fn colours(data: &[u8]) -> R<usize> {
                 return Err(feature("JP2 ICC profile class or connection space"));
             }
             match &payload[16..20] {
-                b"RGB " => Ok(3),
-                b"GRAY" => Ok(1),
+                b"RGB " => Ok((3,0)),
+                b"GRAY" => Ok((1,0)),
                 _ => Err(feature("JP2 ICC colourspace")),
             }
         }
@@ -195,7 +201,7 @@ fn header(mut data: &[u8]) -> R<Header> {
             _ => {}
         }
     }
-    let colours = colour.ok_or_else(|| bad("missing JP2 colour specification"))?;
+    let (colours,space) = colour.ok_or_else(|| bad("missing JP2 colour specification"))?;
     let nc = dimensions[2];
     if (d[10] == 255) != bpcc.is_some()
         || bpcc.is_some_and(|p| p.len() != nc || p.iter().any(|v| v & 127 > 37))
@@ -223,15 +229,25 @@ fn header(mut data: &[u8]) -> R<Header> {
         }
         _ => return Err(bad("JP2 palette and component mapping must occur together")),
     };
+    // I.5.3.6: one definition of the type 1 for the whole picture.
+    let has_opacity = cdef.is_some_and(|d| {
+        let others = || d.get(2..).unwrap_or_default().as_chunks::<6>().0.iter().filter(|c| get16(&c[2..]) != 0);
+        others().count() == 1 && others().all(|c| c[2..] == [0,1,0,0])
+    });
     if let Some(definitions) = cdef {
         channels = order(definitions, &channels, colours)?;
     } else if !channels.is_empty() && channels.len() < colours {
         return Err(bad("too few JP2 palette channels"));
     }
-    Ok(Header { dimensions, precision: d[10], palette, channels })
+    Ok(Header { dimensions, space, colours, has_opacity, precision: d[10], palette, channels })
 }
 
 impl Header {
+    /// How many planes the picture has in the end.
+    pub(super) fn channels(&self) -> usize {
+        if self.channels.is_empty() { self.dimensions[2] } else { self.channels.len() }
+    }
+
     pub(super) fn check(&self, dimensions: [usize;3], depth: u8) -> R<()> {
         if self.dimensions != dimensions {
             return Err(bad("JP2 image header disagrees with codestream dimensions"));

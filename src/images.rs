@@ -1,6 +1,6 @@
-//! Pictures that are coded one by one, as JPEG (ITU-T T.81) and PNG: those of a movie, and
-//! files with a single one, which are read as a movie of one picture (movie model
-//! specification, §3.6).
+//! Pictures that are coded one by one, as JPEG (ITU-T T.81), PNG, WebP and JPEG 2000: those of
+//! a movie, and files with a single one, which are read as a movie of one picture (movie model
+//! specification, §3.6). Animations in GIF and WebP are movies as well.
 
 use crate::h264::{ColorInfo, Stated};
 use crate::hevc::Frame;
@@ -8,7 +8,10 @@ use crate::input::{Input, Source};
 use crate::movie::{Sample, Samples};
 use crate::mux::foreign::{self, Facts, Foreign, ForeignTrack, Played};
 use crate::mux::new_entries::{self, PictureFacts};
-use crate::{jpeg, png, unsupported, PErr, R};
+use std::ops::Range;
+use crate::mux::boxes::boxed;
+use crate::video;
+use crate::{gif, jpeg, jpeg2000, png, unsupported, webp, PErr, R};
 
 /// The codecs, with the colours that the file states around the pictures, and for JPEG the
 /// number of rows.
@@ -16,7 +19,18 @@ use crate::{jpeg, png, unsupported, PErr, R};
 pub enum Coding {
     Jpeg(ColorInfo, u16),
     Png(ColorInfo),
+    Webp(ColorInfo),
+    Jpeg2000(ColorInfo),
 }
+
+/// Red, green and blue with all values.
+pub const RGB: ColorInfo = ColorInfo {
+    colour_primaries: None,
+    transfer_characteristics: None,
+    matrix_coefficients: Some(0),
+    full_range: true,
+    chroma_location: None,
+};
 
 /// The colours of the picture, and those of the file where it says nothing.
 fn completed(picture: ColorInfo, file: &ColorInfo) -> ColorInfo {
@@ -58,6 +72,20 @@ impl Coding {
                 let head = png::Head::read(data)?;
                 (head.width, head.height, completed(png_color(&head), file))
             }
+            Coding::Webp(file) => {
+                let (width, height, is_lossy) = webp::still_size(data)?;
+                // Its lossy pictures are those of VP8 (RFC 9649 §2.5).
+                (width, height, completed(if is_lossy { video::VP8_COLOR } else { RGB }, file))
+            }
+            Coding::Jpeg2000(file) => {
+                let look = jpeg2000::look(data)?;
+                let color = match is_rgb(&look, data)? {
+                    true => RGB,
+                    // sYCC (IEC 61966-2-1, Amendment 1) has the matrix of BT.601.
+                    false => ColorInfo { matrix_coefficients: Some(6), ..RGB },
+                };
+                (look.width, look.height, completed(color, file))
+            }
         };
         Ok(Stated { width: width as u32, height: height as u32, color, sample_aspect: None })
     }
@@ -70,6 +98,8 @@ impl Coding {
             Coding::Jpeg(_, rows) if *rows > 1 && [*rows / 2, rows.div_ceil(2)].contains(&(height as u16)) => return Err(fields()),
             Coding::Jpeg(..) => jpeg_planes(data)?,
             Coding::Png(_) => png_planes(data)?,
+            Coding::Webp(_) => webp_planes(data)?,
+            Coding::Jpeg2000(_) => jpeg2000_planes(data)?,
         };
         Ok(Frame {
             source_index: number,
@@ -138,6 +168,101 @@ fn png_planes(data: &[u8]) -> R<Planes> {
     Ok((image.depth as u32, 3, planes))
 }
 
+/// The planes G, B and R of pixels with the channels R, G, B and A, and the last one if it says
+/// something.
+pub(crate) fn planes_of(rgba: &[u8]) -> Vec<Vec<u16>> {
+    let pixels = rgba.as_chunks::<4>().0;
+    let plane = |channel: usize| pixels.iter().map(|pixel| pixel[channel] as u16).collect();
+    let mut planes = vec![plane(1), plane(2), plane(0)];
+    if pixels.iter().any(|pixel| pixel[3] != 255) {
+        planes.push(plane(3));
+    }
+    planes
+}
+
+fn webp_planes(data: &[u8]) -> R<Planes> {
+    Ok(match webp::still(data)?.2 {
+        webp::Coded::Lossless(rgba) => (8, 3, planes_of(&rgba)),
+        webp::Coded::Lossy(planes, alpha) => {
+            let alpha = alpha.filter(|alpha| alpha.iter().any(|&value| value != 255));
+            (8, 1, planes.into_iter().chain(alpha).map(|plane| plane.into_iter().map(u16::from).collect()).collect())
+        }
+    })
+}
+
+/// Whether the planes of a JPEG 2000 are R, G and B. A codestream alone does not say so. Its
+/// three components are taken for these colours, unless two of them have fewer samples.
+fn is_rgb(look: &jpeg2000::Look, data: &[u8]) -> R<bool> {
+    Ok(match look.colours {
+        Some(17 | 18) => false,
+        Some(_) => look.coloured == 3,
+        None => look.channels == 3 && jpeg2000::component_sizes(data)?.iter().all(|&size| size == (look.width, look.height)),
+    })
+}
+
+fn jpeg2000_planes(data: &[u8]) -> R<Planes> {
+    let look = jpeg2000::look(data)?;
+    let has_alpha = look.channels == look.coloured + 1 && look.has_opacity;
+    if !matches!(look.coloured, 1 | 3) || look.channels != look.coloured + has_alpha as usize {
+        let message = format!("the JPEG 2000 picture has {} channels, and does not say what all of them are", look.channels);
+        return Err(unsupported("unsupported_format", &message));
+    }
+    let image = jpeg2000::decode(data)?;
+    let mut planes = image.planes;
+    let sizes = match jpeg2000::component_sizes(data)? {
+        // A palette makes all channels from one component.
+        sizes if sizes.len() != planes.len() => vec![(look.width, look.height); planes.len()],
+        sizes => sizes,
+    };
+    let halves = |(width, height): (usize, usize)| (width == look.width.div_ceil(2), height == look.height.div_ceil(2));
+    let mut format = match &sizes[..] {
+        [_] => 0,
+        [_, blue, red, ..] if blue == red => match halves(*blue) {
+            _ if *blue == (look.width, look.height) => 3,
+            (true, true) => 1,
+            (true, false) if blue.1 == look.height => 2,
+            (false, true) if blue.0 == look.width => 4,
+            _ => 5,
+        },
+        [_, _] => 0,
+        _ => 5,
+    };
+    if format == 5 || sizes.iter().enumerate().any(|(index, &size)| matches!(index, 0 | 3) && size != (look.width, look.height)) {
+        return Err(unsupported("unsupported_chroma_format", "the components of the JPEG 2000 picture have sizes that do not fit together"));
+    }
+    if is_rgb(&look, data)? {
+        planes.rotate_left(1);
+        // G, B, R, or with alpha G, B, A, R.
+        if has_alpha {
+            planes.swap(2, 3);
+        }
+    }
+    if has_alpha {
+        let most = ((1u32 << image.depth) - 1) as u16;
+        let alpha = planes.pop().unwrap_or_default();
+        if alpha.iter().any(|&value| value != most) {
+            if planes.len() == 1 {
+                let gray = vec![1 << (image.depth - 1); planes[0].len()];
+                planes.extend([gray.clone(), gray]);
+                format = 3;
+            }
+            planes.push(alpha);
+        }
+    }
+    Ok((image.depth.max(8) as u32, format, in_eight(planes, image.depth)))
+}
+
+/// Samples with fewer than 8 bits as those with 8, which the other programs need at least.
+pub(crate) fn in_eight(mut planes: Vec<Vec<u16>>, depth: u8) -> Vec<Vec<u16>> {
+    if depth < 8 {
+        let most = (1 << depth) - 1;
+        for value in planes.iter_mut().flatten() {
+            *value = ((*value as u32 * 510 + most) / (2 * most)) as u16;
+        }
+    }
+    planes
+}
+
 fn fields() -> PErr {
     unsupported("interlaced_not_supported", "a sample has two JPEG pictures, which are the fields of one")
 }
@@ -165,23 +290,43 @@ fn is_jpeg(start: &[u8]) -> bool {
     start.starts_with(&[0xFF, 0xD8, 0xFF])
 }
 
-/// Whether `source` is a file with a picture that is read here.
+fn is_gif(start: &[u8]) -> bool {
+    start.starts_with(b"GIF8")
+}
+
+fn is_webp(start: &[u8]) -> bool {
+    start.starts_with(b"RIFF") && start.get(8..12) == Some(b"WEBP")
+}
+
+/// A JP2 file, whose boxes are those of a movie, or a codestream alone.
+pub fn is_jpeg2000(start: &[u8]) -> bool {
+    start.starts_with(b"\0\0\0\x0CjP  \r\n\x87\n\0\0\0") && start.get(16..24) == Some(b"ftypjp2 ") || start.starts_with(&[0xFF, 0x4F, 0xFF, 0x51])
+}
+
+/// Whether `source` is a file with pictures that is read here.
 pub fn is_image<S: Source + ?Sized>(source: &S) -> R<bool> {
-    let start = source.bytes(0, 8)?;
-    Ok(is_png(&start) || is_jpeg(&start))
+    let start = source.bytes(0, 24)?;
+    Ok([is_png, is_jpeg, is_gif, is_webp, is_jpeg2000].iter().any(|is_it| is_it(&start)))
 }
 
 /// The largest file that is read. No picture within the limits of the decoders comes near it.
 const LARGEST: u64 = 1 << 30;
 
-/// The file as a movie with one picture, which has no duration of its own.
+/// The file as a movie. A single picture has no duration of its own.
 pub fn read(input: Input) -> R<(Input, Foreign)> {
     let length = input.length();
     if length > LARGEST {
         return Err(unsupported("unsupported_format", "the file of the picture has more than 1 GiB"));
     }
     let data = input.bytes(0, length as usize)?;
-    let (format, typ, size, end, matrix, pixel, left_out) = if is_png(&data) {
+    if is_gif(&data) || is_webp(&data) {
+        return animation(input, &data);
+    }
+    let (format, typ, size, end, matrix, pixel, left_out) = if is_jpeg2000(&data) {
+        let look = jpeg2000::look(&data)?;
+        let left_out = if look.colours == Some(0) { vec!["ICC profile".to_string()] } else { Vec::new() };
+        ("jpeg2000", b"jp2 ", (look.width, look.height), data.len(), turned(1, 0, 0), None, left_out)
+    } else if is_png(&data) {
         let head = png::Head::read(&data)?;
         if head.is_animated {
             return Err(animated());
@@ -194,16 +339,22 @@ pub fn read(input: Input) -> R<(Input, Foreign)> {
         }
         ("jpeg", b"jpeg", (head.width, head.height), head.end, turned(head.orientation, head.width, head.height), head.pixel, head.left_out)
     };
+    let mut samples = Samples::default();
+    samples.push(1, &Sample { offset: 0, size: end as u32, time: 0, duration: 1, shift: 0, sync: true, depends: 0, entry: 0 });
+    let track = track(typ, &[], size, pixel, matrix, 1, samples)?;
+    let (movie, _) = foreign::movie(input.part(0..end as u64), vec![track], Facts::default())?;
+    Ok((movie, Foreign { format, size: length, unrecognized: length - end as u64, left_out }))
+}
+
+fn track(typ: &[u8; 4], config: &[u8], size: (usize, usize), pixel: Option<(u32, u32)>, matrix: [f64; 6], timescale: u32, samples: Samples) -> R<ForeignTrack> {
     let (Ok(width), Ok(height)) = (u16::try_from(size.0), u16::try_from(size.1)) else {
         return Err(unsupported("dimensions_exceeded", &format!("the picture has {}x{} pixels, and more than 65535 in a direction", size.0, size.1)));
     };
-    let mut samples = Samples::default();
-    samples.push(1, &Sample { offset: 0, size: end as u32, time: 0, duration: 1, shift: 0, sync: true, depends: 0, entry: 0 });
-    let track = ForeignTrack {
+    Ok(ForeignTrack {
         handler: *b"vide",
-        entry: new_entries::pictures(typ, &[], &PictureFacts { width, height, pixel, ..PictureFacts::default() })?,
-        timescale: 1,
-        played: vec![Played { start: 0, media: 0, length: 1 }],
+        entry: new_entries::pictures(typ, config, &PictureFacts { width, height, pixel, ..PictureFacts::default() })?,
+        timescale,
+        played: vec![Played { start: 0, media: 0, length: samples.length() as i64 }],
         samples,
         size: (width as f64, height as f64),
         matrix,
@@ -212,9 +363,76 @@ pub fn read(input: Input) -> R<(Input, Foreign)> {
         name: String::new(),
         is_enabled: true,
         groups: Vec::new(),
-    };
+    })
+}
+
+/// The names of the codecs of animations, and the box with what their decoders begin with. No
+/// format of movies has such tracks, so there is no sample entry of their own.
+pub const GIF: &[u8] = b"GIF";
+pub const WEBP: &[u8] = b"WEBP";
+pub const HEADER: &[u8; 4] = b"omvh";
+
+/// A picture of an animation: its bytes, for how long it is shown, and whether decoding can
+/// begin with it.
+type Part = (Range<usize>, u32, bool);
+
+/// A GIF or WebP file with one or more pictures.
+fn animation(input: Input, data: &[u8]) -> R<(Input, Foreign)> {
+    let length = input.length();
+    let (format, timescale, size, end, loops);
+    let (typ, config, parts, pixel, mut orientation, mut left_out): (_, _, Vec<Part>, _, _, Vec<String>);
+    if is_gif(data) {
+        let file = gif::layout(data)?;
+        (format, timescale, size, end, loops) = ("gif", 100, (file.width, file.height), file.end, file.loops);
+        (typ, config) = (b"mkv ", header(GIF, &data[..file.header])?);
+        parts = file.parts.iter().map(|part| (part.start..part.end, part.delay_cs as u32, part.is_whole)).collect();
+        pixel = if file.aspect == 0 { None } else { self::pixel(64, file.aspect as u32 + 15) };
+        (orientation, left_out) = (1, file.notes.iter().map(|note| note.to_string()).collect());
+    } else {
+        let file = webp::layout(data)?;
+        (format, timescale, size, end, loops) = ("webp", 1000, (file.width, file.height), file.end, file.loops);
+        (typ, config) = match loops {
+            None => (b"webp", Vec::new()),
+            Some(_) => (b"mkv ", header(WEBP, &[file.width as u32, file.height as u32].map(u32::to_be_bytes).concat())?),
+        };
+        parts = file.parts.iter().map(|part| (part.data.clone(), part.duration_ms, part.is_whole)).collect();
+        (pixel, orientation, left_out) = (None, 1, Vec::new());
+        if let Some(place) = file.exif {
+            let exif = &data[place];
+            orientation = jpeg::orientation(exif.strip_prefix(b"Exif\0\0").unwrap_or(exif)).unwrap_or(1);
+            left_out.push("Exif".to_string());
+        }
+        left_out.extend(file.has_xmp.then(|| "XMP".to_string()));
+        left_out.extend(file.has_profile.then(|| "ICC profile".to_string()));
+    }
+    // Nobody can see pictures of a hundredth of a second, and browsers show those that ask for
+    // it ten times as long (RFC 9649 §2.7.1.1 mentions this).
+    let (shortest, usual) = (timescale / 100, timescale / 10);
+    let is_short = |&(_, duration, _): &Part| duration <= shortest;
+    let is_still = parts.len() == 1;
+    if !is_still {
+        left_out.extend(match loops {
+            Some(0) => Some("repetition without end".to_string()),
+            Some(times) => Some(format!("repetition, {times} times")),
+            None => None,
+        });
+        left_out.extend(parts.iter().any(is_short).then(|| "durations of 0.01 s or less, for which 0.1 s count".to_string()));
+    }
+    let (mut samples, mut time) = (Samples::default(), 0);
+    for (number, part) in parts.iter().enumerate() {
+        let (place, duration, is_whole) = part;
+        let duration = if is_still { 1 } else if is_short(part) { usual } else { *duration };
+        let sync = number == 0 || *is_whole;
+        samples.push(1, &Sample { offset: place.start as u64, size: place.len() as u32, time, duration, shift: 0, sync, depends: 0, entry: 0 });
+        time += duration as i64;
+    }
+    let track = track(typ, &config, size, pixel, turned(orientation, size.0, size.1), timescale, samples)?;
     let (movie, _) = foreign::movie(input.part(0..end as u64), vec![track], Facts::default())?;
     Ok((movie, Foreign { format, size: length, unrecognized: length - end as u64, left_out }))
+}
+
+fn header(codec: &[u8], content: &[u8]) -> R<Vec<u8>> {
+    Ok([boxed(b"mkvc", codec)?, boxed(HEADER, content)?].concat())
 }
 
 /// The matrix for an orientation of Exif (CIPA DC-008, tag 0112): what the first row and the

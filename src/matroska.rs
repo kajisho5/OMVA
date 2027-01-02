@@ -484,7 +484,8 @@ pub fn codec_name(codec: &[u8]) -> String {
         "S_DVBSUB" => "dvb_subtitle",
         "S_TEXT/UTF8" | "S_TEXT/ASCII" => "subrip",
         "V_THEORA" => "theora",
-        "V_FFV1" => "ffv1",
+        "GIF" => "gif",
+        "WEBP" => "webp",
         "V_UNCOMPRESSED" => "rawvideo",
         "A_TTA1" => "tta",
         "A_WAVPACK4" => "wavpack",
@@ -590,6 +591,11 @@ fn describe(entry: &Entry, first: &[u8]) -> R<Described> {
         // Windows, which has a code of four characters.
         "V_MS/VFW/FOURCC" if private.get(16..20) == Some(b"MPNG") => picture(b"png ", &[]),
         "V_MS/VFW/FOURCC" if private.get(16..20) == Some(b"MJPG") => picture(b"jpeg", &[]),
+        "V_FFV1" | "V_MS/VFW/FOURCC" if entry.codec == "V_FFV1" || private.get(16..20) == Some(b"FFV1") => {
+            // Behind the header of Windows, which has 40 bytes.
+            let record = if entry.codec == "V_FFV1" { private } else { private.get(40..).unwrap_or_default() };
+            picture(b"FFV1", &if record.is_empty() { Vec::new() } else { boxed(b"glbl", record) })
+        }
         "V_MJPEG" => picture(b"mp4v", &new_entries::esds(0x6C, false, &[])?),
         "V_PRORES" if matches!(private, b"ap4x" | b"ap4h" | b"apch" | b"apcn" | b"apcs" | b"apco") => {
             let typ = private.try_into().unwrap_or(b"apcn");

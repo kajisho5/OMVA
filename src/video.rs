@@ -4,7 +4,7 @@
 
 use crate::h264::{self, AccessUnitIn, ColorInfo, DecodedFrame, Plane, Stated};
 use crate::parallel::{self, Helpers};
-use crate::{av1, corrupt, hevc, images, io_err, mpeg2, unsupported, vp8, vp9, PErr, R};
+use crate::{av1, corrupt, ffv1, gif, hevc, images, io_err, mpeg2, unsupported, vp8, vp9, webp, PErr, R};
 use std::borrow::Cow;
 use std::sync::Arc;
 
@@ -24,6 +24,22 @@ pub enum Config {
     Mpeg2(Vec<u8>, ColorInfo),
     /// Pictures that are coded one by one.
     Single(images::Coding),
+    /// The start of the file, up to the first picture.
+    Gif(Vec<u8>),
+    /// The size of an animation in WebP.
+    Webp(usize, usize),
+    Ffv1(Ffv1Config),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Ffv1Config {
+    pub width: usize,
+    pub height: usize,
+    /// The configuration record, which streams of the versions 0 and 1 don't have.
+    pub record: Vec<u8>,
+    /// What the file states about the colours. The stream says nothing about them but whether
+    /// they are R, G and B.
+    pub color: ColorInfo,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -44,6 +60,10 @@ impl Config {
             Config::Mpeg2(..) => "mpeg2video",
             Config::Single(images::Coding::Jpeg(..)) => "mjpeg",
             Config::Single(images::Coding::Png(_)) => "png",
+            Config::Single(images::Coding::Webp(_)) | Config::Webp(..) => "webp",
+            Config::Single(images::Coding::Jpeg2000(_)) => "jpeg2000",
+            Config::Gif(_) => "gif",
+            Config::Ffv1(_) => "ffv1",
         }
     }
 
@@ -57,6 +77,10 @@ impl Config {
             Config::Mpeg2(..) => "omva-cpu-mpeg2",
             Config::Single(images::Coding::Jpeg(..)) => "omva-cpu-jpeg",
             Config::Single(images::Coding::Png(_)) => "omva-cpu-png",
+            Config::Single(images::Coding::Webp(_)) | Config::Webp(..) => "omva-cpu-webp",
+            Config::Single(images::Coding::Jpeg2000(_)) => "omva-cpu-jpeg2000",
+            Config::Gif(_) => "omva-cpu-gif",
+            Config::Ffv1(_) => "omva-cpu-ffv1",
         }
     }
 
@@ -70,6 +94,10 @@ impl Config {
             Config::Av1(units) => return Ok(av1::stated(units)?.map(|(stated, _)| stated)),
             Config::Vp9(_) | Config::Vp8(_) | Config::Single(_) => return Ok(None),
             Config::Mpeg2(headers, color) => return mpeg2_stated(headers, color),
+            Config::Gif(header) => return Ok(Some(rgb(gif::Decoder::new(header)?.size()))),
+            Config::Webp(width, height) => return Ok(Some(rgb((*width, *height)))),
+            Config::Ffv1(config) if config.record.is_empty() => return Ok(None),
+            Config::Ffv1(config) => return config.stated(&[]).map(Some),
         };
         let mut stated = Vec::new();
         for set in config.sets()? {
@@ -90,13 +118,29 @@ impl Config {
             })),
             Config::Mpeg2(_, color) => mpeg2_stated(sample, color),
             Config::Single(coding) => coding.stated(sample).map(Some),
+            Config::Ffv1(config) => config.stated(sample).map(Some),
             _ => self.stated(),
         }
     }
 }
 
+fn rgb((width, height): (usize, usize)) -> Stated {
+    Stated { width: width as u32, height: height as u32, color: images::RGB, sample_aspect: None }
+}
+
+impl Ffv1Config {
+    fn stated(&self, packet: &[u8]) -> R<Stated> {
+        let format = ffv1::format_of(self.width, self.height, &self.record, packet)?;
+        Ok(Stated { color: self.color(format.rgb), ..rgb((self.width, self.height)) })
+    }
+
+    fn color(&self, is_rgb: bool) -> ColorInfo {
+        if is_rgb { completed(images::RGB, &self.color) } else { self.color }
+    }
+}
+
 /// Its only colour space is that of BT.601 (RFC 6386 §9.2).
-const VP8_COLOR: ColorInfo = ColorInfo {
+pub(crate) const VP8_COLOR: ColorInfo = ColorInfo {
     colour_primaries: None,
     transfer_characteristics: None,
     matrix_coefficients: Some(6),
@@ -304,6 +348,9 @@ enum SerialDecoder {
     Vp8(vp8::Decoder, ColorInfo),
     Mpeg2(mpeg2::Decoder, ColorInfo),
     Single(images::Coding),
+    Gif(gif::Decoder),
+    Webp(webp::Decoder),
+    Ffv1(ffv1::Decoder, Ffv1Config),
 }
 
 /// How many times a picture has fewer places with colours: the number of H.264 and HEVC.
@@ -339,6 +386,13 @@ impl Serial {
                 SerialDecoder::Mpeg2(decoder, *color)
             }
             Config::Single(coding) => SerialDecoder::Single(*coding),
+            Config::Gif(header) => SerialDecoder::Gif(gif::Decoder::new(header)?),
+            // The colour behind an animation is a hint that browsers don't take (RFC 9649
+            // §2.7.1.1). What no picture covers is transparent.
+            Config::Webp(width, height) => SerialDecoder::Webp(webp::Decoder::new(*width, *height, [0; 4])?),
+            Config::Ffv1(config) => {
+                SerialDecoder::Ffv1(ffv1::Decoder::new(config.width, config.height, &config.record)?, config.clone())
+            }
             Config::H264(_) | Config::Hevc(_) => return Ok(None),
         };
         Ok(Some(Serial { decoder, next: 0, last: None }))
@@ -399,6 +453,15 @@ impl Serial {
                 is_interlaced: !frame.progressive,
             }),
             SerialDecoder::Single(coding) => Some(coding.decode(number, &unit.data)?),
+            SerialDecoder::Gif(decoder) => {
+                let size = decoder.size();
+                Some(of_rgba(number, size, decoder.decode(&unit.data)?))
+            }
+            SerialDecoder::Webp(decoder) => {
+                let size = decoder.size();
+                Some(of_rgba(number, size, decoder.decode(&unit.data)?))
+            }
+            SerialDecoder::Ffv1(decoder, config) => Some(of_ffv1(number, decoder.decode(&unit.data)?, config)?),
         };
         let picture = picture.map(Arc::new);
         if matches!(self.decoder, SerialDecoder::Vp8(..)) {
@@ -407,6 +470,59 @@ impl Serial {
         }
         Ok((number, picture))
     }
+}
+
+fn of_rgba(number: u32, size: (usize, usize), rgba: &[u8]) -> Picture {
+    Picture {
+        source_index: number,
+        random_access: number == 0,
+        width: size.0 as u32,
+        height: size.1 as u32,
+        depths: [8; 2],
+        chroma_format: 3,
+        planes: images::planes_of(rgba),
+        color: images::RGB,
+        sample_aspect: None,
+        is_interlaced: false,
+    }
+}
+
+fn of_ffv1(number: u32, frame: ffv1::Frame, config: &Ffv1Config) -> R<Picture> {
+    let format = frame.format;
+    if format.chroma && format.hsub.max(format.vsub) > 1 {
+        let message = format!("FFV1 with 1 sample of colour for {}x{} samples of luma", 1 << format.hsub, 1 << format.vsub);
+        return Err(unsupported("unsupported_chroma_format", &message));
+    }
+    let mut planes = images::in_eight(frame.planes, format.depth);
+    if format.rgb {
+        planes[..3].rotate_left(1);
+    }
+    let chroma_format = match format.alpha && !format.chroma {
+        // The plane behind luma says how opaque the picture is.
+        true => {
+            let gray = vec![1 << (format.depth.max(8) - 1); planes[0].len()];
+            planes.splice(1..1, [gray.clone(), gray]);
+            3
+        }
+        false => chroma_format(format.chroma, (format.hsub as u32, format.vsub as u32)),
+    };
+    let most = ((1u32 << format.depth.max(8)) - 1) as u16;
+    if format.alpha && planes[3].iter().all(|&value| value == most) {
+        planes.pop();
+    }
+    let [across, down] = frame.sar;
+    Ok(Picture {
+        source_index: number,
+        random_access: frame.keyframe,
+        width: format.width as u32,
+        height: format.height as u32,
+        depths: [format.depth.max(8) as u32; 2],
+        chroma_format,
+        planes,
+        color: config.color(format.rgb),
+        sample_aspect: u16::try_from(across).ok().zip(u16::try_from(down).ok()).filter(|shape| shape.0 > 0 && shape.1 > 0),
+        is_interlaced: matches!(frame.picture_structure, 1 | 2),
+    })
 }
 
 /// A HEVC stream whose headers are read in decoding order.

@@ -9,7 +9,7 @@ mod write;
 use crate::{corrupt, unsupported, PErr, R};
 use lines::{Plane, State};
 use params::Params;
-pub use read::Decoder;
+pub use read::{format_of, is_key, Decoder};
 pub use write::Encoder;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
