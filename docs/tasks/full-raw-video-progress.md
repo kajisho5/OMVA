@@ -30,3 +30,16 @@ eight texture variants round-tripped in four packet layouts. Checked
 the compressor table against FFmpeg 9.1 four-chunk Hap1, Hap5 and HapY
 samples. Replacing blocks with known RGB565 and alpha endpoints established
 the integer channel expansion and selector rounding for pixel tests.
+
+## Pixel reconstruction and encoding
+
+Added RGBA conversion for Hap, Alpha, Q, Q Alpha, Alpha Only and R.
+Signed and unsigned Hap HDR expose RGB half-float bit patterns. Fitting
+uses integer arithmetic. GL_ARB_texture_compression_bptc supplies the
+partition, anchor and endpoint bit tables. Tested 4096 blocks for each
+of BC7, BC6H unsigned and BC6H signed, spanning every mode. All output
+bytes matched glGetTexImage with GL_RGBA/UNSIGNED_BYTE or GL_RGB/HALF_FLOAT.
+The latter resolves a discrepancy with comparing an 8-bit DDS output.
+The same checksums are reproducible in the Rust tests. Ran 32,768 damaged
+inputs. Four FFmpeg frames each of Hap1, Hap5 and HapY decoded to the
+same 196608 RGBA bytes per movie.

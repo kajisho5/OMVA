@@ -282,3 +282,8 @@ pub use stream::{Y4mHeader,Y4mReader,Y4mFrame,Interlace,Presentation,FieldOrder,
 mod snappy;
 mod hap;
 pub use hap::{HapFormat,HapFrame,HapCompression};
+mod texture;
+mod bptc_tables;
+mod bptc;
+#[cfg(test)]
+mod file_tests;
