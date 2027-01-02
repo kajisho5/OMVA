@@ -32,4 +32,4 @@ Linux only. Local builds use debug symbols off for dev/test, incremental off, re
 
 ## Repository checks
 
-The full repository checks are running. Next, check cargo test, cargo clippy, the example and the component verifier. Record their results in the draft.
+On Linux, cargo test passed (701 tests), cargo clippy and example Clippy completed without warnings, and cargo test for the example succeeded. python3 .claude/skills/verify/check.py image-formats passed (1/1) with the pinned ffmpeg toolchain.
