@@ -92,3 +92,14 @@ selection. Raw pack and unpack take codec, channels, bits and bytes
 per block after the two paths. Keep the stream instance for successive
 blocks. XA fills the last sector with silence and reports emphasis.
 The decoded PCM is at the original rate before playback processing.
+
+## Final measurements
+
+Using n9.1, decoded PCM matched in 24 signal and noise cases, 14
+forced MS cases and eight FFmpeg-authored WAVE and CAF files. XA
+matched in 40 four-bit comparisons and 40 independent eight-bit
+comparisons. Six additional 60.03-second, 44100 Hz stereo sweeps
+matched byte for byte including the longer payloads in padded WAVE
+mode. Debug and optimized builds matched on 269 outputs and reports
+on Linux x86-64. The final full test, lint and verifier runs are in
+progress.
