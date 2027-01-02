@@ -47,6 +47,10 @@ Two optimized Rust runs with overflow checks and a 600,000 KiB address-space cei
 
 Every accepted result contained nonempty, complete interleaved groups with signed 24-bit samples. No independent PCM oracle was applied to damaged streams. There were 9,089 accepted results and 14,911 errors per run. Neither run panicked or exceeded ten seconds per mutation. Maximum measured call time was 18.66 ms and peak RSS was 10,752 KiB. The 83,970,644-byte accepted output logs were identical across both runs and the earlier build.
 
+## Stage 3 — Repository checks
+
+On Linux, cargo test passed 710 tests. The example test targets and cargo clippy (default and examples) passed. python3 .claude/skills/verify/check.py dts passed with the pinned FFmpeg 9.1 build in 13.2 s for the comparison script.
+
 ## Next
 
-Finish the repository-wide checks and pinned comparison.
+Review the draft and the documented coverage limits.
