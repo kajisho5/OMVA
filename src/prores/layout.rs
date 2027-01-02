@@ -71,6 +71,10 @@ pub(super) fn parse(frame: &[u8]) -> R<Layout<'_>> {
         alpha: (frame[25] & 15)*8,
     };
     format.check()?;
+    // RDD 36:2015 Tables 3 and 4. Zero means unspecified in either field.
+    if frame[21] >> 4 > 3 || frame[21] & 15 > 11 {
+        return Err(invalid("reserved aspect ratio or frame rate at byte 21"));
+    }
     let alpha = format.alpha != 0;
     if version == 0 && (format.chroma != 2 || alpha) {
         return Err(invalid("version 0 requires 4:2:2 without alpha"));
