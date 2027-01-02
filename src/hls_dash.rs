@@ -1,4 +1,4 @@
-//! Single rendition VOD. Integer millisecond playlist times.
+//! HLS and DASH packaging. The original single-rendition API uses milliseconds.
 use crate::{corrupt,unsupported,PErr,R};
 fn bad(s:&str) -> PErr { corrupt("invalid_bitstream",s) }
 fn no(s:&str) -> PErr { unsupported("unsupported_format",s) }
@@ -206,3 +206,10 @@ mod tests {
         }
     }
 }
+
+mod cipher;
+mod mp4;
+mod package;
+mod manifests;
+pub use package::{package,Bundle,Delivery,Protection,Window};
+pub use manifests::{read_hls,read_dash,Playlist,Representation,Segment,Key,Variant,Audio};
