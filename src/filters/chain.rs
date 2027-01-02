@@ -82,34 +82,49 @@ impl Chain {
         Ok(Self {stages,closed:false})
     }
 
-    /// Supply one picture at a time. On failure discard the chain rather than
-    /// attempting to replay an output prefix already accepted by the sink.
-    pub fn push(&mut self,input:Timed,emit:&mut Sink<'_>) -> R<()> {
+    fn check_open(&self) -> R<()> {
         if self.closed { return Err(bad("video chain already finished or failed")); }
+        Ok(())
+    }
+
+    // Transfer ownership for the duration of a step. On any early return
+    // drop retained frames and scratch files even if the caller keeps us.
+    fn step(&mut self,run:impl FnOnce(&mut [Stage])->R<()>) -> R<()> {
+        self.check_open()?;
         self.closed = true;
-        input.frame.validate()?;
-        send(&mut self.stages,input,emit)?;
+        let mut stages = std::mem::take(&mut self.stages);
+        run(&mut stages)?;
+        self.stages = stages;
         self.closed = false;
         Ok(())
     }
 
+    /// Supply one picture at a time. On failure discard the chain rather than
+    /// attempting to replay an output prefix already accepted by the sink.
+    pub fn push(&mut self,input:Timed,emit:&mut Sink<'_>) -> R<()> {
+        self.step(|stages| {
+            input.frame.validate()?;
+            send(stages,input,emit)
+        })
+    }
+
     pub fn extend(&mut self,frames:impl IntoIterator<Item=Timed>,emit:&mut Sink<'_>) -> R<()> {
+        self.check_open()?;
         for frame in frames { self.push(frame,emit)?; }
         Ok(())
     }
 
     /// Clock a source stage without allocating an input picture.
     pub fn generate(&mut self,format:Format,pts:i64,duration:i64,emit:&mut Sink<'_>) -> R<()> {
-        if self.closed { return Err(bad("video chain already finished or failed")); }
-        let (stage,rest) = self.stages.split_first_mut().filter(|(s,_)| s.config.frames==0)
-            .ok_or_else(|| bad("start with a zero-input source such as gradient"))?;
-        self.closed = true;
-        format.check()?;
-        if *stage.format.get_or_insert(format)!=format { return Err(bad("source format changed")); }
-        let frame = effects::apply(&stage.config,&[],format)?;
-        send(rest,Timed::new(frame,pts,duration),emit)?;
-        self.closed = false;
-        Ok(())
+        self.step(|stages| {
+            let (stage,rest) = stages.split_first_mut().filter(|(s,_)| s.config.frames==0)
+                .ok_or_else(|| bad("start with a zero-input source such as gradient"))?;
+            format.check()?;
+            if duration<=0 || pts.checked_add(duration).is_none() { return Err(bad("invalid source interval")); }
+            if *stage.format.get_or_insert(format)!=format { return Err(bad("source format changed")); }
+            let frame = effects::apply(&stage.config,&[],format)?;
+            send(rest,Timed::new(frame,pts,duration),emit)
+        })
     }
 
     /// Drain in stage order so that each downstream stage sees the complete
@@ -117,7 +132,8 @@ impl Chain {
     pub fn finish(&mut self,emit:&mut Sink<'_>) -> R<()> {
         if self.closed { return Err(bad("video chain already finished or failed")); }
         self.closed = true;
-        let mut stages = self.stages.as_mut_slice();
+        let mut owned = std::mem::take(&mut self.stages);
+        let mut stages = owned.as_mut_slice();
         while let Some((stage,rest)) = stages.split_first_mut() {
             if !stage.group.is_empty() {
                 return Err(bad(&format!("{} needs {} images per group, received {}",stage.config.name,
@@ -127,5 +143,48 @@ impl Chain {
             stages = rest;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::filters::Layout;
+
+    fn one() -> Timed {
+        let format = Format{width:1,height:1,depth:8,layout:Layout::Rgb};
+        Timed::new(Frame{format,planes:[vec![1],vec![2],vec![3]]},0,1)
+    }
+
+    #[test]
+    fn terminal_batches_do_not_consume_input_or_claim_success() {
+        let mut chain = Chain::new(vec![]).unwrap();
+        chain.extend([], &mut |_| Ok(())).unwrap();
+        chain.finish(&mut |_| Ok(())).unwrap();
+        assert!(chain.extend([], &mut |_| Ok(())).is_err());
+        let stream = std::iter::from_fn(|| -> Option<Timed> { panic!("consumed after close") });
+        assert!(chain.extend(stream,&mut |_| Ok(())).is_err());
+    }
+
+    #[test]
+    fn failure_releases_buffered_stages() {
+        let mut direct = Chain::new(vec![]).unwrap();
+        let mut broken = one();
+        broken.frame.planes[1].clear();
+        assert!(direct.push(broken,&mut |_| panic!("malformed frame reached sink")).is_err());
+        let config = || Config::new("reverse",&[]).unwrap();
+        let mut chain = Chain::new(vec![config()]).unwrap();
+        chain.push(one(),&mut |_| Ok(())).unwrap();
+        assert!(chain.push(one(),&mut |_| Ok(())).is_err());
+        assert!(chain.stages.is_empty());
+        assert!(chain.extend([], &mut |_| Ok(())).is_err());
+
+        let mut grouped = Chain::new(vec![Config::new("blend",&[]).unwrap()]).unwrap();
+        grouped.push(one(),&mut |_| Ok(())).unwrap();
+        assert!(grouped.finish(&mut |_| Ok(())).is_err());
+        let mut chain = Chain::new(vec![Config::new("weave",&[]).unwrap()]).unwrap();
+        chain.push(one(),&mut |_| Ok(())).unwrap();
+        assert!(chain.finish(&mut |_| Ok(())).is_err());
+        assert!(chain.stages.is_empty());
     }
 }

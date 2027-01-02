@@ -102,6 +102,8 @@ impl<'a> Plane<'a> {
             !(1.0..=179.).contains(&fov) {
             return Err(bad("invalid panorama orientation or field of view"));
         }
+        // Every ray samples the same texel, including at the seam.
+        if self.p.len()==1 { return Ok(vec![self.p[0];n]); }
         // Normalize before adding the per-ray longitude so equivalent
         // headings agree even when a ray lies on a texel boundary.
         let yaw = if yaw>=180. { yaw-360. } else if yaw< -180. { yaw+360. } else { yaw };
