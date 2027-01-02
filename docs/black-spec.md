@@ -335,3 +335,4 @@ Measured with `blackdetect` of ffmpeg 9.1, the latest stable release on 2026-12-
 - 0.7-draft (2027-01-01): AV1 and VP9 (§3.3, §4.1, §5.1, and §7.9 of the backend contract specification)
 - 0.8-draft (2027-01-02): VP8 and MPEG-2 (§4.1, and §7.10 and §7.11 of the backend contract specification)
 - 0.9-draft (2027-01-02): **The luma of pictures in G, B and R is formed from all three planes** (§5.1). Until now their first plane, G, was taken for it, so that a magenta picture was reported as black. Motion JPEG and PNG in movies (§1)
+- 0.10-draft (2027-01-02): animations in GIF and WebP, and FFV1 (§1). A movie with pictures that are transparent in parts is refused, because nothing states what is behind them
