@@ -38,7 +38,9 @@ JOBS = {
     "decode": [("5 min of AAC", "sound.m4a", "{in} --output {out}.wav", ["ffmpeg -i {in} -c:a pcm_s16le {out}.wav"]),
                ("5 min of MP3", "sound.mp3", "{in} --output {out}.wav", ["ffmpeg -i {in} -c:a pcm_s16le {out}.wav"]),
                ("5 min of FLAC", "sound.flac", "{in} --output {out}.wav", ["ffmpeg -i {in} -c:a pcm_s24le {out}.wav"]),
-               ("5 min of AC-3 in 5.1", "sound.ac3", "{in} --output {out}.wav", ["ffmpeg -i {in} {out}.wav"])],
+               ("5 min of AC-3 in 5.1", "sound.ac3", "{in} --output {out}.wav", ["ffmpeg -i {in} {out}.wav"]),
+               ("5 min of MP2", "sound.mp2", "{in} --output {out}.wav", ["ffmpeg -i {in} {out}.wav"]),
+               ("10 min of WAV as FLAC", "sound.wav", "{in} --output {out}.flac", ["ffmpeg -i {in} {out}.flac"])],
     "loudness": [("measure 10 min of WAV", "sound.wav", "{in}", ["ffmpeg -i {in} -af ebur128=peak=true:framelog=quiet -f null -"]),
                  ("make 1 min of WAV louder", "short.wav", "{in} --output {out} --target -20 --true-peak -1",
                   [f"ffmpeg -i {{in}} -af {LOUDNORM} -f null -", f"ffmpeg -i {{in}} -af {LOUDNORM}:{KNOWN} -ar 48000 {{out}}"])],
@@ -57,6 +59,8 @@ JOBS = {
               ("20 s of VP8 in 1080p", "vp8.mkv", "{in} --min-duration 0.1",
                ["ffmpeg -i {in} -an -vf blackdetect=d=0.1:pic_th=0.98:pix_th=0.10 -f null -"]),
               ("20 s of MPEG-2 in 1080p", "mpeg2.mp4", "{in} --min-duration 0.1",
+               ["ffmpeg -i {in} -an -vf blackdetect=d=0.1:pic_th=0.98:pix_th=0.10 -f null -"]),
+              ("20 s of 1080p in 4:2:2 with 10 bits", "deep.mp4", "{in} --min-duration 0.1",
                ["ffmpeg -i {in} -an -vf blackdetect=d=0.1:pic_th=0.98:pix_th=0.10 -f null -"]),
               ("20 s of interlaced 1080p", "interlaced.mp4", "{in} --min-duration 0.1",
                ["ffmpeg -i {in} -an -vf blackdetect=d=0.1:pic_th=0.98:pix_th=0.10 -f null -"]),
@@ -102,7 +106,7 @@ JOBS = {
                  ["ffmpeg -i {in} -map 0 -c copy -c:v libx264 -vf subtitles={few}:fontsdir={fonts}:force_style=FontName=Blocks -movflags +faststart {out}"])],
 }
 NOISE = "anoisesrc=color=pink:amplitude=0.3:sample_rate=48000:duration={},aformat=channel_layouts=stereo"
-SECONDS = {"plain.mp3": 300, "pcm.mov": 600, "sound.m4a": 300, "sound.mp3": 300, "sound.flac": 300, "sound.ac3": 300, "sound.wav": 600, "short.wav": 60}
+SECONDS = {"plain.mp3": 300, "pcm.mov": 600, "sound.m4a": 300, "sound.mp3": 300, "sound.flac": 300, "sound.ac3": 300, "sound.mp2": 300, "sound.wav": 600, "short.wav": 60}
 
 
 def make(name, path):
@@ -120,7 +124,7 @@ def make(name, path):
         return
     encoders = {"hevc.mp4": [*media.X265, "-g", "30"], "av1.mp4": [*media.AV1, "-g", "60"], "vp9.mp4": [*media.VP9, "-g", "60"],
                 "vp8.mkv": [*media.VP8, "-g", "60"], "mpeg2.mp4": [*media.MPEG2, "-g", "15"],
-                "interlaced.mp4": [*media.INTERLACED, "-g", "30"]}
+                "interlaced.mp4": [*media.INTERLACED, "-g", "30"], "deep.mp4": [*media.DEEP, "-g", "30"]}
     if name in encoders:
         media.movie(path + ".mp4", 600, size=(1920, 1080))
         ffmpeg("-i", path + ".mp4", "-c", "copy", *encoders[name], path)
@@ -136,7 +140,7 @@ def make(name, path):
     noise = ["-f", "lavfi", "-i", NOISE.format(SECONDS[name])]
     kind = {"plain.mp3": ["-c:a", "libmp3lame", "-q:a", "2", "-write_xing", "0", "-id3v2_version", "0"],
             "sound.mp3": ["-c:a", "libmp3lame", "-b:a", "192k"], "sound.m4a": ["-c:a", "aac", "-b:a", "192k"], "sound.flac": ["-c:a", "flac"],
-            "sound.ac3": ["-ac", "6", "-c:a", "ac3", "-b:a", "448k"]}
+            "sound.ac3": ["-ac", "6", "-c:a", "ac3", "-b:a", "448k"], "sound.mp2": ["-c:a", "mp2", "-b:a", "256k"]}
     ffmpeg(*noise, *kind.get(name, ["-c:a", "pcm_s16le"]), path)
 
 

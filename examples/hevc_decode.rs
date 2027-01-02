@@ -1,24 +1,14 @@
 // Decode Annex B HEVC to planar samples in display order.
-use omva::hevc::{Decoder, Frame};
+use omva::hevc::{Decoder, Decoded};
 use omva::output::{differs_from, write_failed, Temporary};
 use omva::{PErr, R};
 use std::io::{BufWriter, Write};
 
-fn write(out: &mut impl Write, frame: Frame) -> R<()> {
-    for (i, plane) in frame.planes.iter().enumerate() {
-        let bytes = frame.depths[(i != 0) as usize].div_ceil(8) as usize;
-        for value in plane {
-            out.write_all(&value.to_le_bytes()[..bytes]).map_err(write_failed)?;
-        }
-    }
-    Ok(())
-}
-
-fn decode(data: &[u8], check: bool, mut emit: impl FnMut(Frame) -> R<()>) -> R<usize> {
+fn decode(data: &[u8], check: bool, mut emit: impl FnMut(Decoded) -> R<()>) -> R<usize> {
     let mut decoder = Decoder::new();
     if check { decoder.require_hashes(); }
     let mut count = 0;
-    decoder.decode_stream(data, |frame| {
+    decoder.decode_pictures(data, |frame| {
         count += 1;
         emit(frame)
     })?;
@@ -44,7 +34,7 @@ fn run() -> R<()> {
     let data = omva::input::read_file(input)?;
     let mut temp = Temporary::create(output)?;
     let mut out = BufWriter::new(&mut temp.file);
-    decode(&data, false, |frame| write(&mut out, frame))?;
+    decode(&data, false, |frame| frame.write_planar(&mut out))?;
     out.flush().map_err(write_failed)?;
     drop(out);
     temp.put_in_place(output,true)

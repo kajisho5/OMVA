@@ -11,11 +11,12 @@ use inter::{Lists, Motion};
 
 #[derive(Default, Clone, Copy)]
 struct Block {
-    depth: usize,
+    // Maximum tree depth is six. Luma QP is in -48..=51 even at 16 bits.
+    depth: u8,
     mode: u8,
     chroma: u8,
     derived: bool,
-    qp: i32,
+    qp: i8,
     ready: [bool; 3],
     skip: bool,
     motion: Motion,
@@ -25,15 +26,46 @@ struct Block {
     prediction: [bool; 2],
 }
 
-struct PictureData {
+// Use the sequence depth once, before entering the block and sample loops.
+pub(super) enum Planes {
+    Bytes(Vec<Vec<u8>>),
+    Words(Vec<Vec<u16>>),
+}
+
+pub(super) trait Sample: Copy + Default + Ord + Send + Sync {
+    fn word(self) -> u16;
+    fn clipped(value: u16) -> Self;
+    fn pack(planes: Vec<Vec<Self>>) -> Planes;
+    fn unpack(planes: &Planes) -> Option<&[Vec<Self>]>;
+}
+
+impl Sample for u8 {
+    fn word(self) -> u16 { self as u16 }
+    fn clipped(value: u16) -> Self { value as u8 }
+    fn pack(planes: Vec<Vec<Self>>) -> Planes { Planes::Bytes(planes) }
+    fn unpack(planes: &Planes) -> Option<&[Vec<Self>]> {
+        if let Planes::Bytes(data) = planes { Some(data) } else { None }
+    }
+}
+
+impl Sample for u16 {
+    fn word(self) -> u16 { self }
+    fn clipped(value: u16) -> Self { value }
+    fn pack(planes: Vec<Vec<Self>>) -> Planes { Planes::Words(planes) }
+    fn unpack(planes: &Planes) -> Option<&[Vec<Self>]> {
+        if let Planes::Words(data) = planes { Some(data) } else { None }
+    }
+}
+
+struct PictureData<T = u16> {
     width: usize,
     height: usize,
-    planes: Vec<Vec<u16>>,
+    planes: Vec<Vec<T>>,
     blocks: Vec<Block>,
     ctus: Vec<filter::Ctu>,
 }
 
-impl PictureData {
+impl<T: Sample> PictureData<T> {
     fn new(s: &Sps) -> Self {
         let count = if s.format == 0 { 1 } else { 3 };
         Self { width: s.width as usize, height: s.height as usize, planes: vec![Vec::new(); count], blocks: Vec::new(), ctus: Vec::new() }
@@ -47,7 +79,7 @@ impl PictureData {
             let (sx, sy) = s.subsampling(i);
             let len = self.width / sx * (bottom / sy);
             plane.try_reserve(len.saturating_sub(plane.len())).map_err(|_| invalid("HEVC plane too large"))?;
-            plane.resize(len, 0);
+            plane.resize(len, T::default());
         }
         let len = self.width / 4 * (bottom / 4);
         self.blocks.try_reserve(len.saturating_sub(self.blocks.len())).map_err(|_| invalid("HEVC grid too large"))?;
@@ -79,7 +111,7 @@ impl PictureData {
         for j in 0..h {
             let start = (y+j)*stride + x;
             for (dst, &src) in self.planes[plane][start..start+w].iter_mut().zip(&values[j*w..]) {
-                *dst = src.clamp(0, max) as u16;
+                *dst = T::clipped(src.clamp(0, max) as u16);
             }
         }
         self.update(x*sx, y*sy, w*sx, h*sy, |b| b.ready[plane] = true);
@@ -91,7 +123,7 @@ impl PictureData {
         for y in (0..self.height).step_by(16) {
             for x in (0..self.width).step_by(16) { motion.push(self.block(x,y).motion); }
         }
-        Saved { poc, irap, planes: self.planes, motion, width: self.width, height: self.height,
+        Saved { poc, irap, planes: T::pack(self.planes), motion, width: self.width, height: self.height,
             crop: s.crop, format: s.format, depths: s.depths, color: s.color, aspect: s.aspect }
     }
 }
@@ -125,7 +157,7 @@ impl Slot {
 pub(super) struct Saved {
     poc: i32,
     irap: bool,
-    planes: Vec<Vec<u16>>,
+    planes: Planes,
     motion: Vec<Motion>,
     width: usize,
     height: usize,
@@ -139,8 +171,12 @@ pub(super) struct Saved {
 impl Saved {
     pub(super) fn luma(&self) -> Luma<'_> {
         let [left, right, top, bottom] = self.crop;
+        let first = top as usize * self.width + left as usize;
         Luma {
-            data: &self.planes[0][top as usize * self.width + left as usize..],
+            data: match &self.planes {
+                Planes::Bytes(data) => LumaData::Bytes(&data[0][first..]),
+                Planes::Words(data) => LumaData::Words(&data[0][first..]),
+            },
             stride: self.width,
             width: self.width as u32 - left - right,
             height: self.height as u32 - top - bottom,
@@ -150,37 +186,79 @@ impl Saved {
     }
 
     pub(super) fn frame(&self, index: u32) -> Frame {
+        match &self.planes {
+            Planes::Bytes(data) => self.crop_frame(index, data, |v| v as u16),
+            Planes::Words(data) => self.crop_frame(index, data, |v| v),
+        }
+    }
+
+    pub(super) fn native(&self, index: u32) -> NativeFrame {
+        match &self.planes {
+            Planes::Bytes(data) => NativeFrame::Bytes(self.crop_frame(index, data, |v| v)),
+            Planes::Words(data) => NativeFrame::Words(self.crop_frame(index, data, |v| v)),
+        }
+    }
+
+    fn rows<'a, T>(&self, i: usize, data: &'a [T]) -> impl Iterator<Item = &'a [T]> {
         let [left, right, top, bottom] = self.crop;
         let width = self.width as u32 - left - right;
         let height = self.height as u32 - top - bottom;
-        let mut planes = Vec::new();
-        for (i, data) in self.planes.iter().enumerate() {
-            let sx = if i > 0 && self.format != 3 { 2 } else { 1 };
-            let sy = if i > 0 && self.format == 1 { 2 } else { 1 };
-            let stride = self.width / sx;
-            let w = width as usize / sx;
-            let h = height as usize / sy;
-            let mut plane = Vec::with_capacity(w*h);
-            for y in 0..h {
-                let start = (y + top as usize / sy) * stride + left as usize / sx;
-                plane.extend_from_slice(&data[start..start+w]);
+        let sx = if i > 0 && self.format != 3 { 2 } else { 1 };
+        let sy = if i > 0 && self.format == 1 { 2 } else { 1 };
+        let stride = self.width / sx;
+        let w = width as usize / sx;
+        let h = height as usize / sy;
+        let first = top as usize / sy * stride + left as usize / sx;
+        (0..h).map(move |y| &data[first+y*stride..][..w])
+    }
+
+    pub(super) fn write_planar(&self, out: &mut impl std::io::Write) -> R<()> {
+        use crate::output::write_failed;
+        match &self.planes {
+            Planes::Bytes(data) => {
+                for (i, plane) in data.iter().enumerate() {
+                    for row in self.rows(i, plane) { out.write_all(row).map_err(write_failed)?; }
+                }
             }
-            planes.push(plane);
+            Planes::Words(data) => {
+                let mut bytes = Vec::with_capacity(self.width * 2);
+                for (i, plane) in data.iter().enumerate() {
+                    let wide = self.depths[(i != 0) as usize] > 8;
+                    for row in self.rows(i, plane) {
+                        bytes.clear();
+                        if wide { bytes.extend(row.iter().flat_map(|v| v.to_le_bytes())); }
+                        else { bytes.extend(row.iter().map(|&v| v as u8)); }
+                        out.write_all(&bytes).map_err(write_failed)?;
+                    }
+                }
+            }
         }
+        Ok(())
+    }
+
+    fn crop_frame<T: Sample, U>(&self, index: u32, input: &[Vec<T>], change: impl Fn(T) -> U) -> Frame<U> {
+        let [left, right, top, bottom] = self.crop;
+        let width = self.width as u32 - left - right;
+        let height = self.height as u32 - top - bottom;
+        let planes = input.iter().enumerate().map(|(i, data)| {
+            let mut plane = Vec::with_capacity(data.len());
+            for row in self.rows(i, data) { plane.extend(row.iter().map(|&v| change(v))); }
+            plane
+        }).collect();
         Frame { source_index: index, random_access: self.irap, width, height, depths: self.depths,
             chroma_format: self.format, planes, color: self.color, sample_aspect: self.aspect, is_interlaced: false }
     }
 }
 
-struct Tree<'a> {
+struct Tree<'a, T> {
     s: &'a Sps,
     p: &'a Pps,
     slice: &'a Slice,
-    lists: Lists<'a>,
+    lists: Lists<'a, T>,
     region: (usize, usize),
     origin: (usize, usize),
     c: Cabac<'a>,
-    data: &'a mut PictureData,
+    data: &'a mut PictureData<T>,
     qp: i32,
     delta_pending: bool,
     chroma_pending: bool,
@@ -194,7 +272,7 @@ struct Cu {
     lossless: bool,
 }
 
-impl Tree<'_> {
+impl<T: Sample> Tree<'_, T> {
     fn available(&self, x: usize, y: usize) -> bool {
         if x >= self.data.width || y >= self.data.height { return false; }
         let ctb = self.s.ctb as usize;
@@ -208,16 +286,16 @@ impl Tree<'_> {
             require(n > self.s.min_cb, "partial minimum coding block")?;
             true
         } else if n > self.s.min_cb {
-            let left = x > 0 && self.available(x-1,y) && self.data.block(x-1,y).depth > depth;
-            let above = y > 0 && self.available(x,y-1) && self.data.block(x,y-1).depth > depth;
+            let left = x > 0 && self.available(x-1,y) && self.data.block(x-1,y).depth as usize > depth;
+            let above = y > 0 && self.available(x,y-1) && self.data.block(x,y-1).depth as usize > depth;
             self.c.bin(SPLIT + left as usize + above as usize)?
         } else { false };
         let ctb = self.s.ctb as usize;
         let group = ctb >> self.p.delta_depth.unwrap_or(0);
         if n == group || (!split && n > group) {
             self.delta_pending = self.p.delta_depth.is_some();
-            let a = if x % ctb == 0 { self.qp } else { self.data.block(x-1,y).qp };
-            let b = if y % ctb == 0 { self.qp } else { self.data.block(x,y-1).qp };
+            let a = if x % ctb == 0 { self.qp } else { self.data.block(x-1,y).qp as i32 };
+            let b = if y % ctb == 0 { self.qp } else { self.data.block(x,y-1).qp as i32 };
             self.qp = (a + b + 1) >> 1;
         }
         if n >= ctb >> self.p.offset_depth {
@@ -232,9 +310,9 @@ impl Tree<'_> {
                 }
             }
         } else {
-            self.data.update(x, y, n, n, |b| { b.depth = depth; b.mode = 1; });
+            self.data.update(x, y, n, n, |b| { b.depth = depth as u8; b.mode = 1; });
             self.coding_unit(x, y, n)?;
-            self.data.update(x, y, n, n, |b| b.qp = self.qp);
+            self.data.update(x, y, n, n, |b| b.qp = self.qp as i8);
         }
         Ok(())
     }
@@ -389,7 +467,7 @@ impl Tree<'_> {
             let mut samples = Vec::with_capacity(n*n);
             for row in y..y+n {
                 let at = row*stride + x;
-                samples.extend(self.data.planes[plane][at..at+n].iter().map(|&v| v as i32));
+                samples.extend(self.data.planes[plane][at..at+n].iter().map(|&v| v.word() as i32));
             }
             samples
         } else {
@@ -401,7 +479,7 @@ impl Tree<'_> {
                     !self.available(u*sx,v*sy) || !self.data.block(u*sx,v*sy).ready[plane] ||
                     (p.constrained && self.data.block(u*sx,v*sy).motion != [None; 2]) {
                     None
-                } else { Some(self.data.planes[plane][v*(self.data.width/sx)+u]) }
+                } else { Some(self.data.planes[plane][v*(self.data.width/sx)+u].word()) }
             })
         };
         let residual = if coded {
@@ -469,7 +547,16 @@ pub(super) fn picture(s: &Sps, p: &Pps, pic: &Picture, index: u32, poc: i32,
     if s.separate { return Err(unsupported("unsupported_element", "HEVC separate colour planes")); }
     require(!p.cross || s.format == 3, "cross-component prediction without 4:4:4")?;
     require(p.delta_depth.is_none_or(|d| (s.ctb as usize >> d) >= s.min_cb), "invalid quantization group depth")?;
-    let mut data = PictureData::new(s);
+    if s.depths == [8,8] {
+        reconstruct::<u8>(s, p, pic, index, poc, references, helpers)
+    } else {
+        reconstruct::<u16>(s, p, pic, index, poc, references, helpers)
+    }
+}
+
+fn reconstruct<T: Sample>(s: &Sps, p: &Pps, pic: &Picture, index: u32, poc: i32,
+                          references: &[Arc<Slot>], helpers: &Helpers) -> R<Saved> {
+    let mut data = PictureData::<T>::new(s);
     partitions::decode(s, p, pic, poc, references, &mut data, helpers)?;
     data.filter(s, p);
     if let Some(hash) = &pic.hash { hash::check(index, hash, &data.planes, s)?; }

@@ -71,6 +71,8 @@ pub struct Wav {
     /// How many of them count, from the highest one on. An extensible header can state
     /// less than all.
     pub valid_bits: u16,
+    /// The loudspeakers of the channels, which only an extensible header states.
+    pub mask: Option<u32>,
     /// The content of the `data` chunk.
     pub data: Range<u64>,
     /// The number of samples per channel that the `fact` chunk states.
@@ -171,6 +173,7 @@ pub fn read<S: Source + ?Sized>(source: &S) -> R<Wav> {
         block_align: u16_at(&d, 12),
         bits_per_sample,
         valid_bits: if (1..bits_per_sample).contains(&valid_bits) { valid_bits } else { bits_per_sample },
+        mask: (tag == 0xFFFE && d.len() >= 24).then(|| u32_at(&d, 20)),
         data,
         fact,
         rest: length - at,

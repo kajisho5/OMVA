@@ -64,8 +64,8 @@ The True Peak is a maximum. An interpolated value that is certainly smaller than
   - Sample rate: arbitrary. K-weighting filter coefficients are derived for each sample rate by the procedure in §3.2 (fixed coefficients for 48kHz are not reused). Verified sample rates are stated explicitly as test results
   - Channels: mono / stereo (1 to 2 channels) are accepted. **3 or more channels are rejected in v1** (`unsupported_format`. §7). 5.1ch can be measured if the BS.1770 channel weights are implemented, but it will not be called "supported" until verification fixtures are in place; the behavior for such input is fixed as "rejected" (expansion of the future scope of support is an undecided item, §9-2)
 - Handling when non-WAV input such as MP4 or AAC is passed:
-  - Movies, MP3, FLAC, AC-3, E-AC-3 and files of AAC frames are rejected with `unsupported_format / decode_required` rather than being silently processed, and the message includes an instruction to run decode first (following the precedent of extract returning decode_required in response to a WAV output request)
-  - All other formats are `unsupported_format / unsupported_format`, MP2 and MP1 included. If the format is one of the table in §3 of the probe specification (Ogg, AIFF and others), `details.format` names it. Until v0.4 this was decode_required for some of them, but decode does not read them either
+  - Movies, MPEG audio, FLAC, AC-3, E-AC-3 and files of AAC frames are rejected with `unsupported_format / decode_required` rather than being silently processed, and the message includes an instruction to run decode first (following the precedent of extract returning decode_required in response to a WAV output request)
+  - All other formats are `unsupported_format / unsupported_format`. If the format is one of the table in §3 of the probe specification (Ogg, AIFF and others), `details.format` names it. Until v0.4 this was decode_required for some of them, but decode does not read them either
 
 ### 3.2 Derivation of K-weighting Filter Coefficients
 
@@ -247,6 +247,7 @@ The axis in which this component is inferior is declared without concealment:
 9. **LRA against the text of EBU Tech 3342**: the document could not be opened while §2.3 was written, nor since. pyloudnorm states that it follows the MATLAB example of that document. It takes the relative gate from the short-term values that pass the absolute gate, not from the 400 ms blocks as §2.3 does. The gate, the percentiles and the silence at the end have to be compared with the document itself, and §2.3 corrected if it differs
 ## Change History
 
+- v0.8 Draft correction (2027-01-02): MP1 and MP2 are decode_required too, because decode reads them now
 - v0.8 Draft correction (2027-01-02): So are AC-3, E-AC-3 and files of AAC frames
 - v0.8 Draft correction (2027-01-01): FLAC is decode_required, because decode reads it now (§3.1, §7)
 - v0.8 Draft (2027-01-01): The report of measurement mode has `verified` and the check `sample_count` (§5.3). The comparison was made before, but not stated. Every report has the head that all components share, and usage errors are returned as JSON

@@ -70,6 +70,10 @@ def programs(d):
         for name, more in (("a.jp2", []), ("a.j2k", ["-format", "j2k"])):
             run(*FF, *source, "-pix_fmt", fmt, *lossless, *more, d / name)
             wanted = run(*FF, "-i", d / name, "-pix_fmt", "rgba", "-vf", "scale=sws_dither=none", "-f", "rawvideo", "-")
+            if fmt == "rgb48le":
+                # ffmpeg only takes the upper 8 bits. The nearest value is that of 255 parts.
+                wide = memoryview(run(*FF, "-i", d / name, "-pix_fmt", "rgba64le", "-f", "rawvideo", "-")).cast("H")
+                wanted = bytes((2 * 255 * (v if sys.byteorder == "little" else v >> 8 | (v & 255) << 8) + 65535) // (2 * 65535) for v in wide)
             report = movies.check_pixels(d / name, "jpeg2000", d, (64, 48), None, wanted)
             assert report["format"]["format_name"] == "jpeg2000"
     # sYCC has all values (IEC 61966-2-1, Amendment 1), which ffmpeg does not do. The planes

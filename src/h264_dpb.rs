@@ -10,8 +10,8 @@
 use std::ops::Range;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-use crate::h264::mc::Plane;
-use crate::h264::{MbInfo, Mmco, Picture, RefListMod, SliceHeader, SliceKind, Sps};
+use super::mc::Plane;
+use super::{Layout, Pixel, MbInfo, Mmco, Picture, RefListMod, SliceHeader, SliceKind, Sps};
 use crate::{corrupt, io_err, PErr, R};
 
 #[path = "h264_dpb_fields.rs"]
@@ -26,9 +26,9 @@ fn bad(msg: &str) -> PErr {
 /// Later B slices read their motion for direct prediction (8.4.1.2).
 #[derive(Default)]
 pub struct Part {
-    pub luma: Vec<u8>,
-    pub cb: Vec<u8>,
-    pub cr: Vec<u8>,
+    pub luma: Vec<Pixel>,
+    pub cb: Vec<Pixel>,
+    pub cr: Vec<Pixel>,
     pub mbs: Vec<MbInfo>,
 }
 
@@ -105,11 +105,10 @@ impl RefPic {
     /// samples begins.
     #[inline(always)]
     pub fn plane(&self, component: usize, row: usize) -> R<Plane<'_>> {
-        // Chroma samples have half the size.
-        let half = usize::from(component > 0);
-        let (part, first) = self.part(row << half)?;
+        let (sx, sy) = if component == 0 { (1, 1) } else { self.pool.layout.steps() };
+        let (part, first) = self.part(row * sy)?;
         let samples = [&part.luma, &part.cb, &part.cr][component];
-        Ok(Plane { samples, first_row: first >> half, width: self.luma_w >> half, height: self.luma_h >> half })
+        Ok(Plane { samples, first_row: first / sy, width: self.luma_w / sx, height: self.luma_h / sy })
     }
 
     /// The macroblock in a column and a row.
@@ -152,22 +151,23 @@ impl Publisher {
     }
 
     /// Says that the first `rows` rows of luma samples of the picture, and the
-    /// first `rows / 2` of chroma samples, do not change any more.
+    /// corresponding rows of chroma samples, do not change any more.
     pub fn publish(&mut self, from: &Picture, rows: usize) {
         while self.pic.parts.len() > 1 && self.next < self.pic.parts.len() {
             let luma = self.pic.rows(self.next);
             if luma.end > rows {
                 break;
             }
-            let copy = |to: &mut Vec<u8>, samples: &[u8], rows: Range<usize>, width: usize| {
+            let copy = |to: &mut Vec<Pixel>, samples: &[Pixel], rows: Range<usize>, width: usize| {
                 to.clear();
                 to.extend_from_slice(&samples[rows.start * width..rows.end * width]);
             };
             let mut part = self.pic.pool.take(false).unwrap_or_default();
             if from.has_chroma() {
-                let rows = luma.start / 2..luma.end / 2;
-                copy(&mut part.cb, &from.cb, rows.clone(), from.luma_w / 2);
-                copy(&mut part.cr, &from.cr, rows, from.luma_w / 2);
+                let (sx, sy) = self.pic.pool.layout.steps();
+                let rows = luma.start / sy..luma.end / sy;
+                copy(&mut part.cb, &from.cb, rows.clone(), from.luma_w / sx);
+                copy(&mut part.cr, &from.cr, rows, from.luma_w / sx);
             }
             let width = from.width_mbs as usize;
             let end = (self.next + 1 << self.pic.division.0) / 16;
@@ -206,7 +206,7 @@ pub enum Samples {
 
 impl Samples {
     /// Luma, Cb and Cr of the whole coded picture.
-    pub fn planes(&self) -> R<[&[u8]; 3]> {
+    pub fn planes(&self) -> R<[&[Pixel]; 3]> {
         Ok(match self {
             Samples::Own(Picture { luma, cb, cr, .. }) => [luma, cb, cr],
             Samples::Shared(pic) => {
@@ -224,13 +224,18 @@ pub struct Pool {
     pub size: (usize, usize),
     /// The pictures have no chroma samples (backend contract §6.3).
     pub only_luma: bool,
+    pub(super) layout: Layout,
     /// Parts of divided pictures, and whole pictures.
     spare: Mutex<[Vec<Part>; 2]>,
 }
 
 impl Pool {
     pub fn new(size: (usize, usize), only_luma: bool) -> Pool {
-        Pool { size, only_luma, spare: Mutex::default() }
+        Self::with_layout(size, only_luma, Layout::default())
+    }
+
+    pub(super) fn with_layout(size: (usize, usize), only_luma: bool, layout: Layout) -> Pool {
+        Pool { size, only_luma, layout, spare: Mutex::default() }
     }
 
     pub fn take(&self, is_whole: bool) -> Option<Part> {
@@ -801,7 +806,7 @@ mod tests {
         let mut picture = Picture::new(pool);
         let planes = [&mut picture.luma, &mut picture.cb, &mut picture.cr];
         for (component, plane) in planes.into_iter().enumerate() {
-            plane.iter_mut().enumerate().for_each(|(i, v)| *v = (i * 7 + i / 251 + 100 * component) as u8);
+            plane.iter_mut().enumerate().for_each(|(i, v)| *v = (i * 7 + i / 251 + 100 * component) as Pixel);
         }
         picture.mbs.iter_mut().enumerate().for_each(|(i, mb)| mb.qp = i as i32);
         picture

@@ -142,10 +142,13 @@ def programs(d):
     for fmt in ("bgr0", "bgra", "gbrp16le", "gray", "gray10le"):
         path = make("pixels.mkv", fmt, "-level", "3")
         wanted = run(*FF, "-i", path, "-vf", "scale=sws_dither=none", "-pix_fmt", "rgba", "-fps_mode", "passthrough", "-f", "rawvideo", "-")
-        if fmt == "gbrp16le":
-            # Rounded like all samples with more than 8 bits (specification of frame, section 6).
-            data = run(*FF, "-i", path, "-pix_fmt", "rgba64le", "-fps_mode", "passthrough", "-f", "rawvideo", "-")
-            wanted = bytes(min(255, (int.from_bytes(data[i:i + 2], "little") + 128) >> 8) for i in range(0, len(data), 2))
+        if fmt in ("gbrp16le", "gray10le"):
+            # The nearest of 255 parts, as for all samples that use every value. ffmpeg only takes the upper bits.
+            wide, most = ("rgba64le", 65535) if fmt == "gbrp16le" else (fmt, 1023)
+            data = run(*FF, "-i", path, "-pix_fmt", wide, "-fps_mode", "passthrough", "-f", "rawvideo", "-")
+            wanted = bytes((2 * 255 * int.from_bytes(data[i:i + 2], "little") + most) // (2 * most) for i in range(0, len(data), 2))
+            if fmt == "gray10le":
+                wanted = b"".join(bytes((v, v, v, 255)) for v in wanted)
         # The times of Matroska are whole milliseconds.
         stream = movies.program("probe", path)["streams"][0]
         movies.check_pixels(path, "ffv1", d, (w, h), [*times[:-1], stream["duration"]], wanted)

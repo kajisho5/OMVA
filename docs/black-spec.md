@@ -307,7 +307,7 @@ Measured with `blackdetect` of ffmpeg 9.1, the latest stable release on 2026-12-
    | the first sample only | 0 | 1.49 s | 0.89 s |
 
    The more of the movie is black, the more pictures are examined. With a single IDR access unit, everything that other pictures refer to has to be decoded. Version 0.4 needed 2.93 s for the last row. The rest is the speed of the decoder. Measured on one machine and two inputs only
-5. **Other codecs and formats**: the acceptance range is that of the backends (H.264 in 4:2:0 with 8 bits, HEVC with any chroma format and up to 16 bits, AV1 and VP9 with up to 12 bits, VP8, MPEG-2, Motion JPEG, FFV1, and PNG, GIF and WebP without transparent pixels. H.264 and MPEG-2 can be interlaced. A picture with two fields is examined as one)
+5. **Other codecs and formats**: the acceptance range is that of the backends (H.264 with any chroma format and up to 14 bits, HEVC with any chroma format and up to 16 bits, AV1 and VP9 with up to 12 bits, VP8, MPEG-2, Motion JPEG, FFV1, and PNG, GIF and WebP without transparent pixels. H.264 and MPEG-2 can be interlaced. A picture with two fields is examined as one)
 6. **Declared sample counts (resolved in 0.3-draft)**: the movie model refuses a track with more samples than the file has bytes (movie-model-spec.md §3.5), and an edit list that repeats the media too often (§3.2)
 7. **Parameter sets in front of a request**: a request has the parameter sets of the configuration record and those in its own samples. If an IDR access unit relies on parameter sets that stand only in the samples of an earlier request, black decodes with the wrong ones (frame specification §13 states the same limit and why such a file is damaged)
 

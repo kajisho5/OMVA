@@ -16,11 +16,7 @@ fn read_header<S: Source + ?Sized>(data: &S, component: Option<&str>) -> R<Wav> 
     let other = match probe::kind(data)? {
         Kind::Wav => None,
         Kind::Movie => Some("a movie or coded sound"),
-        Kind::MpegAudio(audio) if audio.header.layer == 3 => Some("MP3"),
-        Kind::MpegAudio(_) => {
-            let message = "the input is MPEG audio of Layer I or II, not PCM WAV; `decode` does not read it either";
-            return Err(unsupported("unsupported_format", message));
-        }
+        Kind::MpegAudio(audio) => Some(["MP1", "MP2", "MP3"][audio.header.layer as usize - 1]),
     };
     if let Some(name) = other {
         let message = format!("the input is {name}, not PCM WAV; pass it through `decode` first");
@@ -187,7 +183,7 @@ mod tests {
         let frames = |a: u8, b: u8| [&[0xFF, a, b, 0][..], &[0; 380]].concat().repeat(3);
         assert_eq!(code(open(&frames(0xFB, 0x94))), "decode_required", "Layer III");
         assert_eq!(code(open(b"\0\0\0\x08moov")), "decode_required");
-        assert_eq!(code(open(&frames(0xFD, 0x84))), "unsupported_format", "Layer II");
+        assert_eq!(code(open(&frames(0xFD, 0x84))), "decode_required", "Layer II");
         assert_eq!(code(open(b"fLaC\0\0\0\x22")), "decode_required");
         assert_eq!(code(open(b"OggS\0\x02")), "decode_required");
         assert_eq!(code(open(b"wvpk\0\x02")), "unsupported_format");

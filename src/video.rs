@@ -284,7 +284,7 @@ pub fn luma_of(frame: &DecodedFrame) -> R<Vec<u8>> {
 
 /// The luma of a picture whose planes are G, B and R, with the same bits and range. `None` if
 /// the first plane is the luma.
-fn luma_of_rgb(picture: &Picture) -> R<Option<Vec<u16>>> {
+fn luma_of_rgb<T: Sample>(picture: &hevc::Frame<T>) -> R<Option<Vec<T>>> {
     if picture.chroma_format != 3 || picture.color.matrix_coefficients != Some(0) {
         return Ok(None);
     }
@@ -294,7 +294,7 @@ fn luma_of_rgb(picture: &Picture) -> R<Option<Vec<u16>>> {
     if picture.depths[0] != picture.depths[1] {
         return Err(unsupported("unsupported_bit_depth", "G has another number of bits than B and R"));
     }
-    let luma = |((&g, &b), &r): ((&u16, &u16), &u16)| mixed(r as u32, g as u32, b as u32) as u16;
+    let luma = |((&g, &b), &r): ((&T, &T), &T)| T::of(mixed(r.into(), g.into(), b.into()));
     Ok(Some(green.iter().zip(blue).zip(red).map(luma).collect()))
 }
 
@@ -322,22 +322,30 @@ fn in_all_of_eight_bits(value: u16, depth: u32, is_chroma: bool) -> u8 {
 
 /// The form that the other programs work with: 8 bits. Pictures without colours get
 /// neutral ones.
-fn frame(frame: &Picture, number: u32, pts: i64) -> DecodedFrame {
+fn frame(picture: Picture, number: u32, pts: i64) -> DecodedFrame {
+    match picture {
+        Picture::Bytes(picture) => in_bytes(picture, number, pts),
+        Picture::Words(picture) => in_bytes(picture, number, pts),
+    }
+}
+
+fn in_bytes<T: Sample>(mut frame: hevc::Frame<T>, number: u32, pts: i64) -> DecodedFrame {
     let places = places_of(frame.chroma_format);
     let width = frame.width.div_ceil(places.0);
     let gray = || Plane { data: vec![128; width as usize * frame.height.div_ceil(places.1) as usize], stride: width };
-    let plane = |index: usize| {
+    let mut plane = |index: usize| {
         let depth = frame.depths[(index > 0) as usize];
         let stride = if index > 0 { width } else { frame.width };
-        let samples = frame.planes.get(index)?;
+        let samples = std::mem::take(frame.planes.get_mut(index)?);
         let is_chroma = index > 0 && frame.color.matrix_coefficients != Some(0);
         let data = match frame.color.full_range && depth > 8 {
-            true => samples.iter().map(|&value| in_all_of_eight_bits(value, depth, is_chroma)).collect(),
-            false => samples.iter().map(|&value| in_eight_bits(value, depth)).collect(),
+            true => T::bytes(samples, |value| in_all_of_eight_bits(value, depth, is_chroma)),
+            false => T::bytes(samples, |value| in_eight_bits(value, depth)),
         };
         Some(Plane { data, stride })
     };
     let planes = [0, 1, 2].map(|index| plane(index).unwrap_or_else(gray));
+    let alpha = frame.planes.pop().filter(|_| frame.planes.len() == 3);
     DecodedFrame {
         source_index: number,
         pts,
@@ -345,7 +353,7 @@ fn frame(frame: &Picture, number: u32, pts: i64) -> DecodedFrame {
         width: frame.width,
         height: frame.height,
         planes,
-        alpha: frame.planes.get(3).map(|samples| samples.iter().map(|&value| in_all_of_eight_bits(value, frame.depths[0], false)).collect()),
+        alpha: alpha.map(|samples| T::bytes(samples, |value| in_all_of_eight_bits(value, frame.depths[0], false))),
         places,
         color: frame.color,
         sample_aspect: frame.sample_aspect,
@@ -353,8 +361,93 @@ fn frame(frame: &Picture, number: u32, pts: i64) -> DecodedFrame {
     }
 }
 
-/// A picture with its samples as the stream has them.
-type Picture = hevc::Frame;
+/// A picture with its samples as the stream has them. With 8 bits they can still be words.
+type Picture = hevc::NativeFrame;
+
+trait Sample: Copy + Into<u32> {
+    fn of(value: u32) -> Self;
+    /// `change` has to leave values of 8 bits as they are.
+    fn bytes(samples: Vec<Self>, change: impl Fn(u16) -> u8) -> Vec<u8>;
+    fn with_depth(samples: &[Self], depth: u32) -> Samples<'_>;
+}
+
+impl Sample for u8 {
+    fn of(value: u32) -> Self {
+        value as u8
+    }
+
+    fn bytes(samples: Vec<Self>, _: impl Fn(u16) -> u8) -> Vec<u8> {
+        samples
+    }
+
+    fn with_depth(samples: &[Self], _: u32) -> Samples<'_> {
+        Samples::Eight(samples)
+    }
+}
+
+impl Sample for u16 {
+    fn of(value: u32) -> Self {
+        value as u16
+    }
+
+    fn bytes(samples: Vec<Self>, change: impl Fn(u16) -> u8) -> Vec<u8> {
+        samples.into_iter().map(change).collect()
+    }
+
+    fn with_depth(samples: &[Self], depth: u32) -> Samples<'_> {
+        Samples::More(samples, depth)
+    }
+}
+
+fn of_av1<T: Clone>(frame: Arc<av1::Frame<T>>, number: u32) -> hevc::Frame<T> {
+    let frame = Arc::unwrap_or_clone(frame);
+    hevc::Frame {
+        source_index: number,
+        random_access: frame.random_access,
+        width: frame.width,
+        height: frame.height,
+        depths: [frame.depth; 2],
+        chroma_format: chroma_format(frame.planes.len() > 1, frame.subsampling),
+        planes: frame.planes,
+        color: frame.color,
+        sample_aspect: None,
+        is_interlaced: false,
+    }
+}
+
+fn of_vp9<T: Clone>(frame: Arc<vp9::Frame<T>>, number: u32, color: &ColorInfo) -> hevc::Frame<T> {
+    let frame = Arc::unwrap_or_clone(frame);
+    hevc::Frame {
+        source_index: number,
+        random_access: frame.random_access,
+        width: frame.width,
+        height: frame.height,
+        depths: [frame.depth; 2],
+        chroma_format: chroma_format(true, frame.subsampling),
+        color: completed(vp9::color(frame.color_space, frame.full_range), color),
+        planes: frame.planes,
+        sample_aspect: None,
+        is_interlaced: false,
+    }
+}
+
+fn of_h264(frame: h264::high::DecodedFrame, number: u32) -> Picture {
+    let [luma, blue, red] = frame.planes;
+    let depth = luma.bit_depth;
+    let depths = [depth, if blue.data.is_empty() { depth } else { blue.bit_depth }];
+    Picture::Words(hevc::Frame {
+        source_index: number,
+        random_access: frame.random_access,
+        width: frame.width,
+        height: frame.height,
+        depths,
+        chroma_format: frame.chroma_format_idc,
+        planes: [luma, blue, red].into_iter().map(|plane| plane.data).filter(|data| !data.is_empty()).collect(),
+        color: frame.color,
+        sample_aspect: frame.sample_aspect,
+        is_interlaced: frame.is_interlaced,
+    })
+}
 
 /// A stream of a codec whose decoder takes whole samples, one after the other. A sample of AV1
 /// and VP9 has one picture that is shown, and in front of it those that are not.
@@ -430,31 +523,15 @@ impl Serial {
         let number = self.next;
         self.next += 1;
         let picture = match &mut self.decoder {
-            SerialDecoder::Av1(decoder) => decoder.decode(&sized(&unit.data)?)?.pop().map(|frame| Picture {
-                source_index: number,
-                random_access: frame.random_access,
-                width: frame.width,
-                height: frame.height,
-                depths: [frame.depth; 2],
-                chroma_format: chroma_format(frame.planes.len() > 1, frame.subsampling),
-                planes: frame.planes,
-                color: frame.color,
-                sample_aspect: None,
-                is_interlaced: false,
+            SerialDecoder::Av1(decoder) => decoder.decode_native(&sized(&unit.data)?)?.pop().map(|frame| match frame {
+                av1::NativeFrame::Bytes(frame) => Picture::Bytes(of_av1(frame, number)),
+                av1::NativeFrame::Words(frame) => Picture::Words(of_av1(frame, number)),
             }),
-            SerialDecoder::Vp9(decoder, color) => decoder.decode(&unit.data)?.pop().map(|frame| Picture {
-                source_index: number,
-                random_access: frame.random_access,
-                width: frame.width,
-                height: frame.height,
-                depths: [frame.depth; 2],
-                chroma_format: chroma_format(true, frame.subsampling),
-                color: completed(vp9::color(frame.color_space, frame.full_range), color),
-                planes: frame.planes,
-                sample_aspect: None,
-                is_interlaced: false,
+            SerialDecoder::Vp9(decoder, color) => decoder.decode_native(&unit.data)?.pop().map(|frame| match frame {
+                vp9::NativeFrame::Byte(frame) => Picture::Bytes(of_vp9(frame, number, color)),
+                vp9::NativeFrame::Wide(frame) => Picture::Words(of_vp9(frame, number, color)),
             }),
-            SerialDecoder::Vp8(decoder, color) => decoder.decode(&unit.data)?.map(|frame| Picture {
+            SerialDecoder::Vp8(decoder, color) => decoder.decode(&unit.data)?.map(|frame| Picture::Bytes(hevc::Frame {
                 source_index: number,
                 random_access: frame.random_access,
                 width: frame.width as u32,
@@ -462,11 +539,11 @@ impl Serial {
                 depths: [8; 2],
                 chroma_format: 1,
                 color: completed(VP8_COLOR, color),
-                planes: frame.planes.map(|plane| plane.into_iter().map(u16::from).collect()).into(),
+                planes: frame.planes.into(),
                 sample_aspect: None,
                 is_interlaced: false,
-            }),
-            SerialDecoder::Mpeg2(decoder, color) => decoder.decode(&unit.data)?.map(|frame| Picture {
+            })),
+            SerialDecoder::Mpeg2(decoder, color) => decoder.decode(&unit.data)?.map(|frame| Picture::Bytes(hevc::Frame {
                 source_index: number,
                 random_access: frame.random_access,
                 width: frame.width as u32,
@@ -477,8 +554,8 @@ impl Serial {
                 planes: frame.cropped().into(),
                 sample_aspect: frame.sample_aspect,
                 is_interlaced: !frame.progressive,
-            }),
-            SerialDecoder::Single(coding) => Some(coding.decode(number, &unit.data)?),
+            })),
+            SerialDecoder::Single(coding) => Some(Picture::Words(coding.decode(number, &unit.data)?)),
             SerialDecoder::Gif(decoder) => {
                 let size = decoder.size();
                 Some(of_rgba(number, size, decoder.decode(&unit.data)?))
@@ -499,7 +576,7 @@ impl Serial {
 }
 
 fn of_rgba(number: u32, size: (usize, usize), rgba: &[u8]) -> Picture {
-    Picture {
+    Picture::Words(hevc::Frame {
         source_index: number,
         random_access: number == 0,
         width: size.0 as u32,
@@ -510,7 +587,7 @@ fn of_rgba(number: u32, size: (usize, usize), rgba: &[u8]) -> Picture {
         color: images::RGB,
         sample_aspect: None,
         is_interlaced: false,
-    }
+    })
 }
 
 fn shape([across, down]: [u32; 2]) -> Option<(u16, u16)> {
@@ -543,7 +620,7 @@ fn of_ffv1(number: u32, frame: ffv1::Frame, config: &Ffv1Config) -> R<Picture> {
     if format.alpha && planes[3].iter().all(|&value| value == most) {
         planes.pop();
     }
-    Ok(Picture {
+    Ok(Picture::Words(hevc::Frame {
         source_index: number,
         random_access: frame.keyframe,
         width: format.width as u32,
@@ -554,7 +631,7 @@ fn of_ffv1(number: u32, frame: ffv1::Frame, config: &Ffv1Config) -> R<Picture> {
         color: config.color(&format),
         sample_aspect: shape(frame.sar),
         is_interlaced: matches!(frame.picture_structure, 1 | 2),
-    })
+    }))
 }
 
 /// A HEVC stream whose headers are read in decoding order.
@@ -586,24 +663,86 @@ impl Hevc {
     }
 }
 
+/// A stream whose headers are read in decoding order, while any thread decodes its pictures.
+// There is one of them for each thread.
+#[allow(clippy::large_enum_variant)]
+enum Ahead<'a> {
+    Hevc(Hevc),
+    /// H.264 with more than 8 bits or other colours than 4:2:0, and the number of the next
+    /// access unit.
+    High(h264::high::Pictures<'a>, u32),
+}
+
+enum AheadTask {
+    Hevc(Box<hevc::Task>),
+    High(h264::high::PictureTask),
+}
+
+impl<'a> Ahead<'a> {
+    /// `None` for other codecs, and for H.264 that the decoder for bytes takes.
+    fn new(config: &'a Config, timescale: u32) -> R<Option<Self>> {
+        Ok(match config {
+            Config::Hevc(config) => Some(Ahead::Hevc(Hevc::new(config)?)),
+            Config::H264(config) if h264::needs_high(config)? => Some(Ahead::High(h264::high::Pictures::new(config, timescale)?, 0)),
+            _ => None,
+        })
+    }
+
+    /// The number of the access unit, and its picture if the stream has one that can be decoded.
+    /// For the rest see [`LumaSequence::prepare`].
+    fn prepare(&mut self, unit: &AccessUnitIn, is_needed: bool, is_shared: bool) -> R<(u32, Option<AheadTask>)> {
+        match self {
+            Ahead::Hevc(stream) => stream.prepare(unit).map(|(number, task)| (number, task.map(|task| AheadTask::Hevc(Box::new(task))))),
+            Ahead::High(stream, next) => {
+                *next += 1;
+                Ok((*next - 1, Some(AheadTask::High(stream.prepare(unit, is_needed, is_shared)?))))
+            }
+        }
+    }
+}
+
+impl AheadTask {
+    fn is_shown(&self) -> bool {
+        match self {
+            AheadTask::Hevc(task) => task.is_shown(),
+            AheadTask::High(_) => true,
+        }
+    }
+
+    /// The picture of the access unit `number`, if it is wanted. The pictures behind it may need
+    /// it in any case.
+    fn run(self, number: u32, is_wanted: bool, helpers: &Helpers) -> R<Option<Picture>> {
+        match self {
+            AheadTask::Hevc(task) => {
+                let decoded = task.run(helpers)?;
+                is_wanted.then(|| decoded.native()).transpose()
+            }
+            AheadTask::High(task) => {
+                let frame = task.run()?;
+                Ok(is_wanted.then(|| of_h264(frame, number)))
+            }
+        }
+    }
+}
+
 /// The frame of the last access unit alone. They are taken one after the other, so that
 /// the memory does not grow with their number.
 pub fn decode_last(config: &Config, units: impl IntoIterator<Item = R<AccessUnitIn>>, timescale: u32) -> R<(String, DecodedFrame)> {
-    let config = match config {
-        Config::H264(config) => return h264::decode_last("h264", config, units, timescale, None),
-        Config::Hevc(config) => config,
-        _ => return decode_last_serial(config, units),
+    let Some(mut stream) = Ahead::new(config, timescale)? else {
+        return match config {
+            Config::H264(config) => h264::decode_last("h264", config, units, timescale, None),
+            _ => decode_last_serial(config, units),
+        };
     };
     let helpers = Helpers::new(parallel::processors() - 1);
-    let (mut stream, mut units, mut last) = (Hevc::new(config)?, units.into_iter().peekable(), None);
-    let job = |(number, pts, is_last, task): (u32, i64, bool, hevc::Task)| {
-        let decoded = task.run(&helpers)?;
-        Ok(if is_last { Some(frame(&decoded.frame()?, number, pts)) } else { None })
+    let (mut units, mut last) = (units.into_iter().peekable(), None);
+    let job = |(number, pts, is_last, task): (u32, i64, bool, AheadTask)| {
+        R::Ok(task.run(number, is_last, &helpers)?.map(|picture| frame(picture, number, pts)))
     };
-    parallel::in_order(&helpers, job, |frame| R::map(frame, |frame| last = frame), |push, _| {
+    parallel::in_order(&helpers, job, |frame| R::map(frame, |frame| last = frame), |push, is_shared| {
         while let Some(unit) = units.next() {
             let (unit, is_last) = (unit?, units.peek().is_none());
-            match stream.prepare(&unit)? {
+            match stream.prepare(&unit, true, is_shared() && !is_last)? {
                 (number, Some(task)) if !is_last || task.is_shown() => push((number, unit.pts, is_last, task), 0)?,
                 (number, _) if is_last => return Err(not_shown(number)),
                 _ => {}
@@ -612,7 +751,7 @@ pub fn decode_last(config: &Config, units: impl IntoIterator<Item = R<AccessUnit
         Ok(())
     })?;
     let last = last.ok_or_else(|| io_err("backend_failure", "the request has no last access unit"))?;
-    Ok((Config::Hevc(config.clone()).backend_id().to_string(), last))
+    Ok((config.backend_id().to_string(), last))
 }
 
 fn decode_last_serial(config: &Config, units: impl IntoIterator<Item = R<AccessUnitIn>>) -> R<(String, DecodedFrame)> {
@@ -624,7 +763,7 @@ fn decode_last_serial(config: &Config, units: impl IntoIterator<Item = R<AccessU
     }
     let ((number, picture), pts) = last.ok_or_else(|| io_err("backend_failure", "the request has no last access unit"))?;
     let picture = picture.ok_or_else(|| not_shown(number))?;
-    Ok((config.backend_id().to_string(), frame(&picture, number, pts)))
+    Ok((config.backend_id().to_string(), frame(Arc::unwrap_or_clone(picture), number, pts)))
 }
 
 /// The frames of all access units. Any thread hands a frame to `finish`, and this one
@@ -639,7 +778,7 @@ pub(crate) fn decode_each<T: Send>(
     mut sink: impl FnMut(T) -> R<()>,
 ) -> R<()> {
     if let Config::Single(coding) = config {
-        let job = |(number, unit): (u32, AccessUnitIn)| finish(frame(&coding.decode(number, &unit.data)?, number, unit.pts));
+        let job = |(number, unit): (u32, AccessUnitIn)| finish(frame(Picture::Words(coding.decode(number, &unit.data)?), number, unit.pts));
         return parallel::in_order(helpers, job, |result| sink(result?), |push, _| {
             for (number, unit) in (0..).zip(units) {
                 let unit = unit?;
@@ -652,7 +791,7 @@ pub(crate) fn decode_each<T: Send>(
         });
     }
     if let Some(mut stream) = Serial::new(config)? {
-        let job = |(number, pts, picture): (u32, i64, Arc<Picture>)| finish(frame(&picture, number, pts));
+        let job = |(number, pts, picture): (u32, i64, Arc<Picture>)| finish(frame(Arc::unwrap_or_clone(picture), number, pts));
         return parallel::in_order(helpers, job, |result| sink(result?), |push, _| {
             for unit in units {
                 let unit = unit?;
@@ -665,20 +804,19 @@ pub(crate) fn decode_each<T: Send>(
             Ok(())
         });
     }
-    let config = match config {
-        Config::H264(config) => return h264::decode_each(config, units, timescale, helpers, finish, sink),
-        Config::Hevc(config) => config,
-        _ => return Err(io_err("backend_failure", "the codec has no decoder")),
+    let Some(mut stream) = Ahead::new(config, timescale)? else {
+        return match config {
+            Config::H264(config) => h264::decode_each(config, units, timescale, helpers, finish, sink),
+            _ => Err(io_err("backend_failure", "the codec has no decoder")),
+        };
     };
-    let mut stream = Hevc::new(config)?;
-    let job = |(number, pts, task): (u32, i64, hevc::Task)| {
-        let decoded = task.run(helpers)?;
-        if pts < 0 { Ok(None) } else { finish(frame(&decoded.frame()?, number, pts)).map(Some) }
+    let job = |(number, pts, task): (u32, i64, AheadTask)| {
+        task.run(number, pts >= 0, helpers)?.map(|picture| finish(frame(picture, number, pts))).transpose()
     };
-    parallel::in_order(helpers, job, |result| result?.map_or(Ok(()), &mut sink), |push, _| {
+    parallel::in_order(helpers, job, |result| result?.map_or(Ok(()), &mut sink), |push, is_shared| {
         for unit in units {
             let unit = unit?;
-            match stream.prepare(&unit)? {
+            match stream.prepare(&unit, true, is_shared())? {
                 (number, Some(task)) if unit.pts < 0 || task.is_shown() => push((number, unit.pts, task), 0)?,
                 (number, _) if unit.pts >= 0 => return Err(not_shown(number)),
                 _ => {}
@@ -733,7 +871,7 @@ pub struct LumaSequence<'a>(Sequence<'a>);
 #[allow(clippy::large_enum_variant)]
 enum Sequence<'a> {
     H264(h264::LumaSequence<'a>),
-    Hevc(Hevc),
+    Ahead(Ahead<'a>),
     Serial(Serial),
     Single(images::Coding, u32),
 }
@@ -746,9 +884,11 @@ impl<'a> LumaSequence<'a> {
         if let Some(stream) = Serial::new(config)? {
             return Ok(LumaSequence(Sequence::Serial(stream)));
         }
+        if let Some(stream) = Ahead::new(config, timescale)? {
+            return Ok(LumaSequence(Sequence::Ahead(stream)));
+        }
         Ok(LumaSequence(match config {
             Config::H264(config) => Sequence::H264(h264::LumaSequence::new("h264", config, timescale, None)?),
-            Config::Hevc(config) => Sequence::Hevc(Hevc::new(config)?),
             _ => return Err(io_err("backend_failure", "the codec has no decoder")),
         }))
     }
@@ -760,8 +900,8 @@ impl<'a> LumaSequence<'a> {
     pub fn prepare(&mut self, unit: &AccessUnitIn, is_needed: bool, is_shared: bool) -> R<LumaTask> {
         Ok(LumaTask(match &mut self.0 {
             Sequence::H264(sequence) => Task::H264(sequence.prepare(unit, is_needed, is_shared)?),
-            Sequence::Hevc(stream) => match stream.prepare(unit)? {
-                (number, Some(task)) => Task::Hevc(number, Box::new(task)),
+            Sequence::Ahead(stream) => match stream.prepare(unit, is_needed, is_shared)? {
+                (number, Some(task)) => Task::Ahead(number, task),
                 (number, None) => Task::Missing(number),
             },
             Sequence::Serial(stream) => match stream.decode(unit)? {
@@ -782,7 +922,7 @@ pub struct LumaTask(Task);
 
 enum Task {
     H264(h264::LumaTask),
-    Hevc(u32, Box<hevc::Task>),
+    Ahead(u32, AheadTask),
     Decoded(Arc<Picture>),
     Single(images::Coding, u32, Vec<u8>),
     /// It refers to pictures in front of the first key picture.
@@ -799,7 +939,7 @@ impl LumaTask {
     pub fn refusal(&self) -> Option<PErr> {
         match &self.0 {
             Task::H264(_) | Task::Decoded(_) | Task::Single(..) => None,
-            Task::Hevc(number, task) => (!task.is_shown()).then(|| not_shown(*number)),
+            Task::Ahead(number, task) => (!task.is_shown()).then(|| not_shown(*number)),
             Task::Missing(number) => Some(not_shown(*number)),
         }
     }
@@ -814,31 +954,48 @@ impl LumaTask {
             }),
             Task::Missing(number) => Err(not_shown(number)),
             Task::Single(coding, number, data) => {
-                LumaTask(Task::Decoded(Arc::new(coding.decode(number, &data)?))).look(is_examined, helpers, look)
+                look_at(&Picture::Words(coding.decode(number, &data)?), look)
             }
-            Task::Decoded(picture) => {
-                let Picture { width, height, depths: [depth, _], ref planes, color, .. } = *picture;
-                if planes.len() > 3 {
-                    return Err(images::transparent());
-                }
-                let mixed = luma_of_rgb(&picture)?;
-                let data = mixed.as_ref().or(planes.first()).ok_or_else(|| io_err("backend_failure", "a picture without samples"))?;
-                Ok(look(&Luma { samples: Samples::More(data, depth), stride: width as usize, width, height, full_range: color.full_range }))
-            }
-            Task::Hevc(number, task) => {
+            Task::Decoded(picture) => look_at(&picture, look),
+            Task::Ahead(number, task) => {
                 if is_examined && !task.is_shown() {
                     return Err(not_shown(number));
                 }
+                let task = match task {
+                    AheadTask::Hevc(task) => task,
+                    AheadTask::High(task) => return look_at(&of_h264(task.run()?, number), look),
+                };
                 let is_rgb = task.is_rgb();
                 let decoded = task.run(helpers)?;
                 if is_rgb {
-                    return LumaTask(Task::Decoded(Arc::new(decoded.frame()?))).look(is_examined, helpers, look);
+                    return look_at(&decoded.native()?, look);
                 }
                 let hevc::Luma { data, stride, width, height, depth, full_range } = decoded.luma()?;
-                Ok(look(&Luma { samples: Samples::More(data, depth), stride, width, height, full_range }))
+                let samples = match data {
+                    hevc::LumaData::Bytes(data) => Samples::Eight(data),
+                    hevc::LumaData::Words(data) => Samples::More(data, depth),
+                };
+                Ok(look(&Luma { samples, stride, width, height, full_range }))
             }
         }
     }
+}
+
+fn look_at<T>(picture: &Picture, look: impl FnOnce(&Luma) -> T) -> R<T> {
+    match picture {
+        Picture::Bytes(picture) => look_at_samples(picture, look),
+        Picture::Words(picture) => look_at_samples(picture, look),
+    }
+}
+
+fn look_at_samples<S: Sample, T>(picture: &hevc::Frame<S>, look: impl FnOnce(&Luma) -> T) -> R<T> {
+    let &hevc::Frame { width, height, depths: [depth, _], ref planes, color, .. } = picture;
+    if planes.len() > 3 {
+        return Err(images::transparent());
+    }
+    let mixed = luma_of_rgb(picture)?;
+    let data = mixed.as_ref().or(planes.first()).ok_or_else(|| io_err("backend_failure", "a picture without samples"))?;
+    Ok(look(&Luma { samples: S::with_depth(data, depth), stride: width as usize, width, height, full_range: color.full_range }))
 }
 
 #[cfg(test)]
@@ -863,16 +1020,16 @@ pub(crate) mod tests {
         let color = ColorInfo { matrix_coefficients: Some(0), full_range: true, ..ColorInfo::default() };
         // Black, white, magenta, green, blue and red.
         let planes = vec![vec![0, 1023, 0, 1023, 0, 0], vec![0, 1023, 1023, 0, 1023, 0], vec![0, 1023, 1023, 0, 0, 1023]];
-        let picture = Picture {
+        let picture = hevc::Frame::<u16> {
             source_index: 0, random_access: true, width: 6, height: 1, depths: [10; 2], chroma_format: 3, planes, color, sample_aspect: None,
             is_interlaced: false,
         };
         assert_eq!(luma_of_rgb(&picture).unwrap().unwrap(), [0, 1023, 291, 732, 74, 217]);
-        let deep = Picture { depths: [16; 2], planes: vec![vec![65535]; 3], ..picture };
+        let deep = hevc::Frame { depths: [16; 2], planes: vec![vec![65535]; 3], ..picture };
         assert_eq!(luma_of_rgb(&deep).unwrap().unwrap(), [65535]);
-        let other = Picture { depths: [16, 8], ..deep };
+        let other = hevc::Frame { depths: [16, 8], ..deep };
         assert_eq!(luma_of_rgb(&other).unwrap_err().code, "unsupported_bit_depth");
-        assert!(luma_of_rgb(&Picture { chroma_format: 1, ..other }).unwrap().is_none());
+        assert!(luma_of_rgb(&hevc::Frame { chroma_format: 1, ..other }).unwrap().is_none());
     }
 
     #[test]

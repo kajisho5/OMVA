@@ -1,8 +1,8 @@
 //! Slice reconstruction and picture reordering.
 use std::sync::Arc;
 use crate::h264::ColorInfo;
-use super::{Bits,R,Sequence,invalid,feature,unit,syntax::Picture,block::{I,P,B},
-            tables::{ADDRESS,PATTERN},motion::{Motion,Predictors,Region}};
+use super::{Bits,R,Sequence,invalid,feature,unit,syntax::Picture,
+            motion::{Motion,Predictors,Region}};
 
 pub struct Frame {
     pub source_index: u32,
@@ -30,7 +30,24 @@ impl Frame {
             planes:[vec![0;size],vec![0;uv],vec![0;uv]] }
     }
 
-    fn display(&self) -> Self { Self { planes:self.cropped(),..*self } }
+    fn display(self: Arc<Self>) -> Self {
+        // B pictures have no later users. Drop the right and bottom
+        // padding in place when this is the last owner.
+        let mut frame=match Arc::try_unwrap(self) {
+            Ok(f) => f,
+            Err(f) => return Self { planes:f.cropped(),..*f },
+        };
+        for (c,plane) in frame.planes.iter_mut().enumerate() {
+            let w=frame.width.div_ceil(if c==0 {1} else {2});
+            let h=frame.height.div_ceil(if c!=0 && frame.chroma==1 {2} else {1});
+            let stride=frame.width.div_ceil(16)*if c==0 {16} else {8};
+            if w!=stride {
+                for y in 1..h { plane.copy_within(y*stride..y*stride+w,y*w); }
+            }
+            plane.truncate(h*w);
+        }
+        frame
+    }
 
     /// The samples without the padding of the rows, as numbers of another size too.
     pub fn cropped<T: From<u8>>(&self) -> [Vec<T>;3] {
@@ -38,6 +55,7 @@ impl Frame {
             let w=self.width.div_ceil(if c==0 {1} else {2});
             let h=self.height.div_ceil(if c!=0 && self.chroma==1 {2} else {1});
             let stride=self.width.div_ceil(16)*if c==0 {16} else {8};
+            if stride==w && self.planes[c].len()>=w*h { return self.planes[c][..w*h].iter().copied().map(T::from).collect(); }
             let mut v=Vec::with_capacity(w*h);
             for row in self.planes[c].chunks_exact(stride).take(h) { v.extend(row[..w].iter().map(|&x| T::from(x))); }
             v
@@ -50,7 +68,9 @@ struct Slice<'a> {
     p: Picture,
     refs: [Option<&'a Frame>;2],
     second: bool,
-    dst: &'a mut Frame,
+    dst: [&'a mut [u8];3],
+    origin: usize,
+    random_access: bool,
     x: usize,
     y: usize,
     pred: Predictors,
@@ -72,7 +92,7 @@ impl Slice<'_> {
             if (part>=2 && mode!=3) || (part%2!=0 && !split) { continue; }
             let parity=if frame {part%2} else {self.p.structure-1};
             let local=self.second && self.p.kind==2 && mv.parity!=parity;
-            if !local && self.second && self.p.kind==2 && self.dst.random_access {
+            if !local && self.second && self.p.kind==2 && self.random_access {
                 return Err(invalid("prediction outside initial I field"));
             }
             for c in 0..3 {
@@ -82,16 +102,24 @@ impl Slice<'_> {
                 let stride=self.s.width.div_ceil(16)*w;
                 let x=self.x*w;
                 let y=if frame {self.y*h} else {self.y*height+part%2*h};
-                let src=if local { &*self.dst } else if let Some(frame)=self.refs[dir] { frame } else {
-                    self.is_lacking=true;
-                    return Err(invalid(&format!("missing reference {dir} at MB {},{}",self.x,self.y)));
-                };
                 let xy=[mv.xy[0]/(16/w as i32),mv.xy[1]/(16/height as i32)];
                 let region=Region { x,y,w,h,stride:stride*step,width:stride };
-                region.read(&src.planes[c][mv.parity*stride..],xy,&mut pixels)?;
+                if !local {
+                    let Some(src)=self.refs[dir] else {
+                        self.is_lacking=true;
+                        return Err(invalid(&format!("missing reference {dir} at MB {},{}",self.x,self.y)));
+                    };
+                    let start=(y*step+parity-self.origin*height)*stride+x;
+                    region.predict(&src.planes[c][mv.parity*stride..],xy,
+                        &mut self.dst[c][start..],step*stride,average || part>=2)?;
+                    continue;
+                }
+                // A field can read from the opposite parity of this very
+                // frame. Keep a separate block for this overlapping case.
+                region.read(&self.dst[c][mv.parity*stride..],xy,&mut pixels)?;
                 for j in 0..h {
-                    let start=((y+j)*step+parity)*stride+x;
-                    let row=&mut self.dst.planes[c][start..start+w];
+                    let start=((y+j)*step+parity-self.origin*height)*stride+x;
+                    let row=&mut self.dst[c][start..start+w];
                     for (d,&v) in row.iter_mut().zip(&pixels[j*w..]) {
                         *d=if average || part>=2 { (u16::from(*d)+u16::from(v)).div_ceil(2) as u8 } else {v};
                     }
@@ -121,7 +149,7 @@ impl Slice<'_> {
     fn macroblock(&mut self, b: &mut Bits) -> R<()> {
         let p=self.p;
         let frame=p.structure==3;
-        let flags=b.code([I,P,B][p.kind-1])?;
+        let flags=b.flags(p.kind)?;
         let intra=flags&1!=0;
         self.dirs=flags&12;
         let mode=if self.dirs!=0 && !p.frame_only { b.get(2)? } else if frame {2} else {1};
@@ -145,7 +173,7 @@ impl Slice<'_> {
         }
         let count=if self.s.chroma==1 {6} else {8};
         let mask=if flags&2!=0 {
-            let high=b.code(PATTERN)? as usize;
+            let high=b.pattern()? as usize;
             (high<<(count-6))|b.get(count-6)?
         } else {0};
         for i in 0..count {
@@ -158,14 +186,15 @@ impl Slice<'_> {
             let x=self.x*w+if c==0 {i%2*8} else {0};
             let split=field_dct && h==16;
             let step=if !frame || split {2} else {1};
-            let y=self.y*h*if frame {1} else {2}
+            let y=(self.y-self.origin)*h*if frame {1} else {2}
                 +if frame {0} else {p.structure-1}
                 +(i/2%2)*if split {1} else {8*step};
             for j in 0..8 {
                 let k=(y+j*step)*stride+x;
-                for (d,v) in self.dst.planes[c][k..k+8].iter_mut().zip(&data[8*j..]) {
+                for (d,v) in self.dst[c][k..k+8].iter_mut().zip(&data[8*j..]) {
                     let base=if intra {0} else {i32::from(*d)};
-                    *d=(base+v).clamp(0,255) as u8;
+                    // Inverse samples are in -256..=255 (§7.5).
+                    *d=base.wrapping_add(*v).clamp(0,255) as u8;
                 }
             }
         }
@@ -181,7 +210,7 @@ impl Slice<'_> {
         loop {
             let mut x=self.x;
             loop {
-                let inc=b.code(ADDRESS)? as usize;
+                let inc=b.address()? as usize;
                 x+=inc-1;
                 if x>=cols { return Err(invalid("macroblock address past row end")); }
                 if inc!=34 { break; }
@@ -210,6 +239,57 @@ pub(super) fn extension<'a>(data: &mut &'a [u8]) -> R<&'a [u8]> {
     Ok(body)
 }
 
+// H.262 §6.1.2 confines each slice to one row. When there is
+// exactly one slice per row, each worker owns disjoint plane slices.
+// A second field can refer back into the destination, so field pairs
+// and pictures with split rows use the general slice reader.
+fn parallel_rows(data: &mut &[u8], s: &Sequence, p: Picture, dst: &mut Frame, refs: [Option<&Frame>;2]) -> R<bool> {
+    let workers=std::thread::available_parallelism().map_or(1,|n| n.get().min(4));
+    if workers<2 { return Ok(false); }
+    let cols=s.width.div_ceil(16);
+    let mut rest=*data;
+    let mut bodies=Vec::with_capacity(s.rows());
+    for i in 1..=s.rows() {
+        let Ok((code,body))=unit(&mut rest) else { return Ok(false); };
+        if usize::from(code)!=i { return Ok(false); }
+        bodies.push(body);
+    }
+    if !rest.is_empty() && !matches!(unit(&mut &*rest),Ok((0 | 0xb0..=0xff,_))) { return Ok(false); }
+    let [luma,cb,cr]=&mut dst.planes;
+    let chroma=cols*if s.chroma==1 {64} else {128};
+    let jobs=std::sync::Mutex::new(bodies.into_iter().enumerate()
+        .zip(luma.chunks_exact_mut(cols*256))
+        .zip(cb.chunks_exact_mut(chroma))
+        .zip(cr.chunks_exact_mut(chroma)));
+    let work=|| -> R<bool> {
+        loop {
+            // Release the lock before reading any macroblocks.
+            let job=jobs.lock().map_err(|_| invalid("row queue unavailable"))?.next();
+            let Some(((((y,body),a),b),c))=job else { return Ok(true); };
+            let mut next=y*cols;
+            let mut slice=Slice { s,p,refs,second:false,random_access:false,origin:y,
+                dst:[a,b,c],x:0,y,pred:Predictors::default(),dc:[128<<p.precision;3],
+                dirs:0,scale:0,is_lacking:false };
+            // Replay an incomplete row in stream order to preserve the
+            // earliest error, including missing references in an open GOP.
+            if slice.parse(body,&mut next).is_err() || next!=(y+1)*cols { return Ok(false); }
+        }
+    };
+    let complete=std::thread::scope(|scope| {
+        let mut handles=Vec::new();
+        for _ in 1..workers {
+            if let Ok(job)=std::thread::Builder::new().spawn_scoped(scope,work) { handles.push(job); }
+        }
+        let mut results=vec![work()];
+        for h in handles {
+            results.push(h.join().unwrap_or_else(|_| Err(invalid("MPEG-2 row worker failed"))));
+        }
+        results.into_iter().try_fold(true,|ok,result| result.map(|done| ok && done))
+    })?;
+    if complete { *data=rest; }
+    Ok(complete)
+}
+
 /// `false` if it refers to a picture that is not there, and `may_lack` allows that.
 fn reconstruct(data: &mut &[u8], s: &mut Sequence, p: Picture, dst: &mut Frame,
                refs: [Option<&Frame>;2], second: bool, may_lack: bool) -> R<bool> {
@@ -220,9 +300,12 @@ fn reconstruct(data: &mut &[u8], s: &mut Sequence, p: Picture, dst: &mut Frame,
         let (code,body)=unit(&mut rest)?;
         match code {
             1..=0xaf => {
+                if next==0 && p.structure==3 && s.width*s.height>=256*1024 &&
+                    parallel_rows(data,s,p,dst,refs)? { return Ok(true); }
                 let y=usize::from(code-1);
                 if y>=rows { return Err(invalid(&format!("slice row {y} exceeds {rows} rows"))); }
-                let mut slice=Slice { s,p,refs,second,dst,x:0,y,pred:Predictors::default(),
+                let mut slice=Slice { s,p,refs,second,random_access:dst.random_access,origin:0,
+                    dst:dst.planes.each_mut().map(Vec::as_mut_slice),x:0,y,pred:Predictors::default(),
                     dc:[128<<p.precision;3],dirs:0,scale:0,is_lacking:false };
                 match slice.parse(body,&mut next) {
                     Err(_) if slice.is_lacking && may_lack => return Ok(false),
@@ -449,6 +532,44 @@ mod tests {
         let field: &[(u32,usize)]=if is_field { &[(1,2),(0,1)] } else { &[] };
         let macroblock=[&[(1,1),(0b0010,4)],field,&[(1,1),(1,1)]].concat();
         made(1,&[&[(8,5),(0,1)][..],&macroblock.repeat(count)].concat())
+    }
+
+    #[test]
+    fn rows_keep_their_own_predictors_and_raster_errors() {
+        // The same residual in every block. Vary the quantizer each
+        // row and compare to decoding that row as a picture by itself.
+        let cols=33;
+        let width=cols*16-2;
+        let mut stream=[sequence(width as u32,512,1),picture(1,3)].concat();
+        let mut expected: [Vec<u8>;3]=std::array::from_fn(|_| Vec::new());
+        let sample=inner(cols);
+        let start=picture(1,3).len();
+        let mut bad=Vec::new();
+        for i in 0..32 {
+            let mut row=sample[start..].to_vec();
+            row[4]=(row[4]&7)|(((i%31)+1)<<3);
+            let single=[sequence(width as u32,16,1),picture(1,3),row.clone()].concat();
+            decode(&single,|frame| {
+                for (all,plane) in expected.iter_mut().zip(frame.planes) { all.extend(plane); }
+                Ok(())
+            }).unwrap();
+            row[3]=i+1;
+            if i==3 || i==19 { bad.push(stream.len()+4); }
+            stream.extend(row);
+        }
+        let mut displayed=0;
+        decode(&stream,|frame| {
+            displayed+=1;
+            assert_eq!(frame.planes,expected);
+            Ok(())
+        }).unwrap();
+        assert_eq!(displayed,1);
+        // A bad address comes before a later zero quantizer. Failure
+        // order must not depend on which worker reaches its row first.
+        stream[bad[0]]&=!2;
+        stream[bad[1]]&=7;
+        let e=decode(&stream,|_| Ok(())).unwrap_err();
+        assert!(e.message.contains("expected MB 99"),"{}",e.message);
     }
 
     #[test]

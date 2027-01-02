@@ -18,9 +18,9 @@ impl View {
     fn convert(&self, pic: &RefPic) -> R<Part> {
         let mut result = Part::default();
         for (k, dst) in [&mut result.luma, &mut result.cb, &mut result.cr].into_iter().enumerate() {
-            let sub = usize::from(k != 0);
-            let w = pic.luma_w >> sub;
-            let h = pic.luma_h >> sub;
+            let (sx, sy) = if k == 0 { (1, 1) } else { pic.pool.layout.steps() };
+            let w = pic.luma_w / sx;
+            let h = pic.luma_h / sy;
             if k != 0 && pic.pool.only_luma {
                 continue;
             }
@@ -409,7 +409,7 @@ pub(crate) mod tests {
             let plane = slot.pic.plane(k, 0)?;
             for (i, row) in plane.samples.chunks(plane.width).enumerate() {
                 let expected = if i % 2 == 0 { 17 } else { 53 };
-                assert!(row.iter().all(|&v| v == expected + k as u8));
+                assert!(row.iter().all(|&v| v == expected + k as Pixel));
             }
         }
         Ok(())
@@ -430,7 +430,7 @@ pub(crate) mod tests {
         assert_eq!((top.poc, bottom.poc), (0, 1));
         assert_ne!(top.id, bottom.id);
         let mut p = Picture::new(&publisher.pic.pool);
-        for (i, row) in p.luma.chunks_mut(16).enumerate() { row.fill(i as u8); }
+        for (i, row) in p.luma.chunks_mut(16).enumerate() { row.fill(i as Pixel); }
         p.mbs[0].kind = MbKind::Inter;
         publisher.finish(p);
         assert_eq!(top.plane(0, 0)?.samples[16], 2);

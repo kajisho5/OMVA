@@ -3,7 +3,7 @@
 | Item | Content |
 |---|---|
 | Document name | OMVA Video Decode Backend Contract Specification |
-| Version | 0.19-draft (2027-01-02) |
+| Version | 0.20-draft (2027-01-02) |
 | Status | **Draft, unpublished**. The first contract specification for the decode infrastructure, based on Overall Design v0.3 §5 (Codec and Backend Policy) and §8 (OMVA as a Standard) |
 | Reference implementation | `src/h264.rs` with the modules it names (backend_id `omva-cpu-h264`): a pure Rust, CPU backend conforming to the v1 conformance profile in §12, `src/hevc/` (`omva-cpu-hevc`, §12.1), `src/av1/` (`omva-cpu-av1`, §12.2), `src/vp9/` (`omva-cpu-vp9`, §12.3), `src/vp8/` (`omva-cpu-vp8`, §12.4) and `src/mpeg2/` (`omva-cpu-mpeg2`, §12.5). `src/video.rs` is the interface that the components call |
 | Primary standard references | ITU-T H.264 / ISO/IEC 14496-10 (H.264 encoding/decoding process), ISO/IEC 14496-15 (avcC / AVCDecoderConfigurationRecord and NAL length format), ISO/IEC 14496-12 (ISO BMFF; container-side reading is specified by the probe contract specification §5) |
@@ -213,6 +213,8 @@ Requirement derivation (§5.1) and frame dimensions are determined, from the SPS
 - **What the standard rules out is refused, not worked around.** A decoder can go on behind many kinds of damage and return pictures that look like a result. Where the standard says that a bitstream does not contain something, finding it shows the damage, and the backend answers corrupt_file / invalid_bitstream. At least the following belong to this: a transform coefficient, a level of a DC block, or a result of a pass of the inverse transform that does not fit into 16 bits (8.5.10 to 8.5.13); intra prediction from samples that are not available (8.3); an arithmetic decoder that starts with codIOffset = 510 or 511 (9.3.1.2); and a slice that ends before the macroblock with which the next slice or the end of the picture begins, or goes on behind it (7.3.4)
 - **The primary coded picture is the one that is returned.** Slices with redundant_pic_cnt > 0 repeat a picture for receivers that lost parts of it (7.4.3). The access units of a request are complete, so the backend leaves these slices out
 - **Frames with two fields** come out as one frame that has the lines of both, with is_interlaced = true. This is so if the frame is coded as two fields, or with mb_adaptive_frame_field_flag = 1, whether or not a part of it uses them. In a stream with frame_mbs_only_flag = 0 it is also so for a frame that is coded as a whole, if its fields have different picture order counts, or if pic_struct in its picture timing message is 3 to 6 (D.2.3, table D-1). Any other frame has is_interlaced = false, also if other frames of the stream have fields
+- The bits in front of the samples of an I_PCM macroblock should be zero (pcm_alignment_zero_bit). x264 writes others there if it uses CABAC. They say nothing about the picture, so they are not checked
+
 ### 7.7 Inter-Frame Decoding and the Start of a Request
 
 This section applies to a backend with random_access_only = false.
@@ -380,15 +382,16 @@ The first implementation (reference backend) is defined as having the following 
 | backend_id | `omva-cpu-h264` |
 | kind | `cpu` (pure Rust, no external crates, in-house implementation) |
 | codec | `h264` |
-| profiles | 66 (Baseline), 77 (Main), 100 (High). An interlaced stream with profile_idc = 88 and constraint_set1_flag = 1 counts as Main (Annex A) |
-| chroma_formats | 1 (4:2:0) only |
-| bit_depths | 8 only |
-| max_width / max_height | 8192 / 8192 |
+| profiles | 66 (Baseline), 77 (Main), 100 (High), 110 (High 10), 122 (High 4:2:2), 244 (High 4:4:4 Predictive) and 44 (CAVLC 4:4:4 Intra). An interlaced stream with profile_idc = 88 and constraint_set1_flag = 1 counts as Main (Annex A) |
+| chroma_formats | 0, 1, 2, 3, with and without separate colour planes |
+| bit_depths | 8 to 14, rounded to 8 in frames (§7.8) |
+| max_width / max_height | 8192 / 8192. With more than 8 bits or other colours than 4:2:0, a stream whose reference pictures and two more need over 1 GiB is refused with dimensions_exceeded, such as 7680x4320 in 4:4:4 with three of them |
 | interlaced | true: both fields of a frame, and frames whose macroblocks choose between frame and field (MBAFF) |
 | random_access_only | false (P / B slices are decoded, §7.7) |
 
-- As a consequence of this declaration, anything other than 4:2:0/8bit results in unsupported_chroma_format / unsupported_bit_depth, and a request whose first AU is not an IDR AU results in non_idr_start_not_supported (§7.7). Each of these is an explicit indication of non-support, not a silent degradation. Because random_access_only is false, this backend does not issue inter_frame_not_supported
+- As a consequence of this declaration, other profiles result in unsupported_profile, and a request whose first AU is not an IDR AU results in non_idr_start_not_supported (§7.7). Each of these is an explicit indication of non-support, not a silent degradation. Because random_access_only is false, this backend does not issue inter_frame_not_supported
 - **Recorded gaps of this backend (explicit refusals, not silent degradation).** Two parts of the normative process are not implemented in this backend and are refused: (1) with io_error / backend_failure, a picture whose frame_num has a gap while gaps_in_frame_num_value_allowed_flag = 1 (the "decoding process for gaps in frame_num" is not implemented); (2) with unsupported_format / unsupported_element, slice groups (num_slice_groups_minus1 > 0). Both are within the declared profiles, so both are deviations from full conformance of the declaration and are tracked in §14
+- **Two sets of routines.** 4:2:0 with 8 bits is decoded in bytes (`src/h264.rs`). Everything else, and streams that are coded without loss, goes through `src/h264_high.rs`, which keeps every sample in 16 bits. Both share the headers, the reference pictures and the order of the work. For a stream that both can decode they give the same pictures. Verified: the test streams of ITU-T for the professional profiles and for High (see the pull request of version 0.20 for the numbers), and streams of x264 in each format with 8 and 10 bits, with CAVLC and CABAC, and without loss. **Not verified:** pictures of cameras, which use these profiles most
 - **Pictures decoded side by side.** This backend uses as many threads of the standard library (no external crate) as the execution environment reports as available. One thread reads the headers of the AUs. The macroblocks of the pictures are decoded by whichever thread is free, in decoding order, and at most two more pictures than there are threads are in progress. A picture hands its samples to the later ones in parts of 64 rows, each as soon as its rows have been through the deblocking filter; 20 rows of the next part are added, so that no block needs two parts. Whoever needs a part that is not there yet waits for it. A picture waits only for pictures in front of it, and threads take the pictures in decoding order, so that a wait always ends. If a picture fails, its missing parts are marked as such, and nobody waits for them. The last picture of a request, and every picture if no other thread can help, is not divided into parts
   - Verified: every case of `tests/h264/run_tests.py` is decoded with the default number of threads, with one and with three, and all give the same frames, or the same error; one case replaces SPS and PPS in-band in the middle of the request, and one damages requests in seven ways. Compared with version 0.8, which divided a request only at its IDR AUs: the same pictures or the same error for the 84 streams of the test suite and for 788 different movies, with one, two and four threads. For 42,000 damaged copies of the streams the answer never depends on the number of threads; 114 of them give another error than version 0.8, because the headers of an AU come first now. Unit tests cover pictures that refer to rows far above and below their own, the parts of a picture, and a picture that is given up while others wait for it
   - **Not verified:** deadline_ms with several threads. A test checks only that a picture whose headers were read in time is not decoded behind the deadline
@@ -532,6 +535,7 @@ The backends for AV1, VP9, VP8 and MPEG-2 decode the pictures between two key fr
 - **Response Model Extension**: Frames with more than 8 bits are future work (§6.2). Until then they are rounded (§7.8)
 ## Change History
 
+- 0.20-draft (2027-01-02): H.264 with up to 14 bits, 4:2:2, 4:4:4, without colours and without loss (§12). Pictures of HEVC, AV1, VP9, VP8 and MPEG-2 are decoded faster, with the same samples
 - 0.19-draft (2027-01-02): GIF, WebP, JPEG 2000 and FFV1 (§7.12, §12.6)
 - 0.18-draft (2027-01-02): JPEG and PNG (§7.12, §12.6). Frames can have a fourth plane that says how opaque the pixels are
 - 0.17-draft (2027-01-02): Frames in 4:2:2, 4:4:4 and 4:4:0 with all their chroma samples (§6.2, §7.8, §12), which were refused before. The luma plane of a stream whose planes are G, B and R is formed from all three (§6.3). Before, G was passed on as luma, so that black reported a magenta picture as black

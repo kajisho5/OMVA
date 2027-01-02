@@ -56,12 +56,13 @@ impl Decoder {
 // frame for those edges and reuse one working picture for both parities.
 fn prepare_edges(frame:&Picture,field:&mut Picture,pair:usize,bottom:bool) {
     let w=frame.width_mbs as usize;
-    for (full,half,n) in [(&frame.luma,&mut field.luma,16),(&frame.cb,&mut field.cb,8),
-                          (&frame.cr,&mut field.cr,8)] {
+    let (sx,sy)=frame.pool.layout.steps();
+    for (full,half,n,h) in [(&frame.luma,&mut field.luma,16,16),(&frame.cb,&mut field.cb,16/sx,16/sy),
+                            (&frame.cr,&mut field.cr,16/sx,16/sy)] {
         if full.is_empty() {continue;}
         let stride=w*n;
         let x=pair%w*n;
-        let y=pair/w*n;
+        let y=pair/w*h;
         if y!=0 {
             let lo=x.saturating_sub(1);
             let len=(x+2*n).min(stride)-lo;
@@ -70,7 +71,7 @@ fn prepare_edges(frame:&Picture,field:&mut Picture,pair:usize,bottom:bool) {
             half[b..b+len].copy_from_slice(&full[a..a+len]);
         }
         if x!=0 {
-            for r in y..y+n {
+            for r in y..y+h {
                 half[r*stride+x-1]=full[(2*r+bottom as usize)*stride+x-1];
             }
         }
@@ -81,11 +82,12 @@ fn weave(frame: &mut Picture, field: &mut Picture, pair: usize, bottom: bool) {
     let w = frame.width_mbs as usize;
     let index = raster(pair,w,bottom);
     frame.mbs[index] = std::mem::take(&mut field.mbs[pair]);
-    for (full,half,n) in [(&mut frame.luma,&field.luma,16),(&mut frame.cb,&field.cb,8),
-                          (&mut frame.cr,&field.cr,8)] {
+    let (sx,sy)=frame.pool.layout.steps();
+    for (full,half,n,h) in [(&mut frame.luma,&field.luma,16,16),(&mut frame.cb,&field.cb,16/sx,16/sy),
+                            (&mut frame.cr,&field.cr,16/sx,16/sy)] {
         if full.is_empty() { continue; }
-        for r in 0..n {
-            let y = pair / w * n + r;
+        for r in 0..h {
+            let y = pair / w * h + r;
             let x = pair % w * n;
             let a = (2*y + bottom as usize) * w*n + x;
             let b = y * w*n + x;
@@ -197,7 +199,7 @@ pub(super) fn decode(dec:&mut Decoder,br:&mut BitReader,start:usize,end:usize)->
                 dec.aff.as_mut().unwrap().flags[pair]=field;
                 if field {
                     dec.aff.as_mut().unwrap().view.get_or_insert_with(|| {
-                        let pool=Arc::new(dpb::Pool::new((dec.pic.luma_w,dec.pic.luma_h/2), !dec.pic.has_chroma()));
+                        let pool=Arc::new(dpb::Pool::with_layout((dec.pic.luma_w,dec.pic.luma_h/2), !dec.pic.has_chroma(), dec.pic.pool.layout));
                         Picture::new(&pool)
                     });
                     if refs.is_none() {refs=Some(field_lists(&dec.ref_lists)?);}
@@ -300,7 +302,7 @@ impl Task {
         let a=&self.slices[0].header;
         let b=&next.slices[0].header;
         if !b.field_pic || a.bottom_field==b.bottom_field || a.frame_num!=b.frame_num ||
-            self.sps.id!=next.sps.id || self.pool.size!=next.pool.size ||
+            self.sps.id!=next.sps.id || self.pool.size!=next.pool.size || self.pool.layout!=next.pool.layout ||
             self.sps.display_size()!=next.sps.display_size() || b.is_idr {
             return Err(invalid_bitstream("expected a complementary field with matching frame number and dimensions"));
         }
@@ -308,6 +310,7 @@ impl Task {
     }
 
     pub(super) fn run_fields(self,second:Self)->R<Decoded> {
+        let layout=self.pool.layout;
         let bottom=self.slices[0].header.bottom_field;
         let mut a=self.run_picture()?;
         let b=second.run_picture()?;
@@ -315,10 +318,10 @@ impl Task {
         if bottom {planes.swap(0,1);}
         let w=a.crop.src_w;
         let h=planes[0][0].len()/w;
-        let pool=Arc::new(dpb::Pool::new((w,2*h),planes[0][1].is_empty()));
+        let pool=Arc::new(dpb::Pool::with_layout((w,2*h),planes[0][1].is_empty(),layout));
         let mut picture=Picture::new(&pool);
         for (i,dst) in [&mut picture.luma,&mut picture.cb,&mut picture.cr].into_iter().enumerate() {
-            let stride=if i==0 {w} else {w/2};
+            let stride=if i==0 {w} else {w/layout.steps().0};
             for (y,row) in dst.chunks_exact_mut(stride).enumerate() {
                 let start=y/2*stride;
                 row.copy_from_slice(&planes[y%2][i][start..start+stride]);
@@ -330,86 +333,6 @@ impl Task {
         a.samples=dpb::Samples::Own(picture);
         Ok(a)
     }
-}
-
-fn access_units(data:&[u8])->R<(Config,Vec<AccessUnitIn>)> {
-    let first=start_code(data).ok_or_else(||invalid_bitstream("no Annex B start code"))?;
-    if data[..first].iter().any(|&b| b!=0) {return Err(invalid_bitstream("nonzero data before first start code"));}
-    let mut config=Config {sps:Vec::new(),pps:Vec::new(),nal_length_size:4};
-    let mut rest=&data[first+3..];
-    let mut units=Vec::new();
-    let mut au=Vec::new();
-    let mut picture=false;
-    loop {
-        let end=start_code(rest).unwrap_or(rest.len());
-        let mut nal=&rest[..end];
-        while nal.last()==Some(&0) {nal=&nal[..nal.len()-1];}
-        let kind=nal_type_of(nal)?;
-        let vcl=matches!(kind,1|5);
-        if matches!(kind,2..=4|19..=21) {
-            return Err(crate::unsupported("unsupported_profile",&format!("H.264 NAL type {kind} in Annex B input")));
-        }
-        if picture && (matches!(kind,6..=9|14..=18) ||
-            (vcl && BitReader::new(&rbsp_of_nal(nal)?).ue()?==0)) {
-            units.push(AccessUnitIn {data:std::mem::take(&mut au),pts:0,dts:0});
-            picture=false;
-        }
-        if units.is_empty() && !picture {
-            if kind==7 {config.sps.push(nal.to_vec());}
-            if kind==8 {config.pps.push(nal.to_vec());}
-        }
-        picture|=vcl;
-        let len=u32::try_from(nal.len()).map_err(|_|invalid_bitstream("oversized Annex B NAL unit"))?;
-        au.extend(len.to_be_bytes());
-        au.extend_from_slice(nal);
-        if end==rest.len() {break;}
-        rest=&rest[end+3..];
-    }
-    if picture {units.push(AccessUnitIn {data:au,pts:0,dts:0});}
-    if units.is_empty() || config.sps.is_empty() || config.pps.is_empty() {
-        return Err(invalid_bitstream("Annex B input needs pictures and initial parameter sets"));
-    }
-    Ok((config,units))
-}
-
-/// Read one Annex B sequence and deliver complete frames in display order.
-/// Complementary fields share the source index of the first coded field.
-pub fn decode_annex_b(data:&[u8],mut sink:impl FnMut(DecodedFrame)->R<()>)->R<()> {
-    let (config,units)=access_units(data)?;
-    let mut sequence=Sequence::new("h264",&config,false,1,None)?;
-    let mut units=units.into_iter();
-    let mut waiting:Vec<(i32,DecodedFrame)>=Vec::new();
-    let mut output=|q:&mut Vec<(i32,DecodedFrame)>| {
-        let i=q.iter().enumerate().min_by_key(|(_,p)| (p.0,p.1.source_index)).unwrap().0;
-        sink(q.swap_remove(i).1)
-    };
-    let mut last=None;
-    while let Some(unit)=units.next() {
-        let mut task=sequence.prepare_picture(&split_nals(&unit.data,4)?,0,dpb::WHOLE)?;
-        if task.is_field() {
-            let unit=units.next().ok_or_else(|| invalid_bitstream("missing complementary field"))?;
-            let second=sequence.prepare_picture(&split_nals(&unit.data,4)?,0,dpb::WHOLE)?;
-            task.check_field(&second)?;
-            task.second=Some(Box::new(second));
-        }
-        let poc=task.second.as_ref().map_or(task.poc,|other| task.poc.min(other.poc));
-        if task.slices[0].header.is_idr {
-            while !waiting.is_empty() {output(&mut waiting)?;}
-            last=None;
-        }
-        if last.is_some_and(|prev| poc<prev) {
-            return Err(invalid_bitstream("H.264 picture exceeds the reorder window"));
-        }
-        let mut frame=task.run()?.into_frame()?;
-        frame.pts=i64::from(poc);
-        waiting.push((poc,frame));
-        if waiting.len()>16 {
-            last=waiting.iter().map(|p| p.0).min();
-            output(&mut waiting)?;
-        }
-    }
-    while !waiting.is_empty() {output(&mut waiting)?;}
-    Ok(())
 }
 
 #[cfg(test)]
@@ -429,12 +352,12 @@ mod tests {
         let mut field=Picture::new(&Arc::new(dpb::Pool::new((32,32),false)));
         for (i,p) in [&mut frame.luma,&mut frame.cb,&mut frame.cr].into_iter().enumerate() {
             for (row,line) in p.chunks_exact_mut(if i==0 {32} else {16}).enumerate() {
-                line.fill((i*64+row) as u8);
+                line.fill((i*64+row) as Pixel);
             }
         }
         for bottom in [true,false] {
             prepare_edges(&frame,&mut field,3,bottom);
-            let parity=bottom as u8;
+            let parity=bottom as Pixel;
             assert_eq!(field.luma[16*32+15],32+parity);
             assert_eq!(field.cb[7*16+8],78+parity);
             assert_eq!(field.cr[15*16+7],158+parity);

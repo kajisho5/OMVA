@@ -70,7 +70,7 @@ impl Grain {
         noise
     }
 
-    pub(super) fn apply(&self, frame: &mut Frame) {
+    pub(super) fn apply<T: Sample>(&self, frame: &mut Frame<T>) {
         let shift = frame.depth-8;
         let center = 128 << shift;
         let max = 2*center-1;
@@ -117,17 +117,17 @@ impl Grain {
                             blend(tail[k],stripe[k],sy,j,center)
                         } else { stripe[k] };
                         let idx = (y+j)*width+x;
-                        let orig = frame.planes[p][idx] as i32;
+                        let orig = frame.planes[p][idx].word() as i32;
                         let merged = if p == 0 { orig } else {
                             let w = frame.width as usize;
                             let a = ((y+j) << sy)*w+(x << sx);
                             let b = if sx == 1 && (x << sx)+1 < w { a+1 } else { a };
-                            let avg = (frame.planes[0][a] as i32+frame.planes[0][b] as i32+1)/2;
+                            let avg = (frame.planes[0][a].word() as i32+frame.planes[0][b].word() as i32+1)/2;
                             let [m,l,o] = self.mult[p-1];
                             if self.from_y { avg } else { (((avg*l+orig*m) >> 6)+(o << shift)).clamp(0,max) }
                         };
                         let delta = round(lut[merged as usize]*g,self.scaling);
-                        frame.planes[p][idx] = (orig+delta).clamp(min,limit) as u16;
+                        frame.planes[p][idx] = T::clipped((orig+delta).clamp(min,limit) as u16);
                     }
                 }
                 tail.copy_from_slice(&stripe[width*(32 >> sy)..]);

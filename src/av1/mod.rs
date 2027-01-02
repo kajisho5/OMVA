@@ -158,7 +158,7 @@ pub fn is_reduced(header: &[u8]) -> bool {
 }
 
 #[derive(Clone)]
-pub struct Frame {
+pub struct Frame<T = u16> {
     pub source_index: u32,
     pub random_access: bool,
     pub width: u32,
@@ -166,8 +166,67 @@ pub struct Frame {
     pub render_size: (u32, u32),
     pub depth: u32,
     pub subsampling: (u32, u32),
-    pub planes: Vec<Vec<u16>>,
+    pub planes: Vec<Vec<T>>,
     pub color: ColorInfo,
+}
+
+/// Native samples can be shared with a reference slot until grain is added.
+#[derive(Clone)]
+pub enum NativeFrame {
+    Bytes(Arc<Frame<u8>>),
+    Words(Arc<Frame>),
+}
+
+impl NativeFrame {
+    pub fn random_access(&self) -> bool {
+        match self { Self::Bytes(f) => f.random_access, Self::Words(f) => f.random_access }
+    }
+
+    pub fn dimensions(&self) -> (u32,u32) {
+        match self { Self::Bytes(f) => (f.width,f.height), Self::Words(f) => (f.width,f.height) }
+    }
+
+    pub fn sample_count(&self) -> usize {
+        match self {
+            Self::Bytes(f) => f.planes.iter().map(Vec::len).sum(),
+            Self::Words(f) => f.planes.iter().map(Vec::len).sum(),
+        }
+    }
+
+    pub fn into_words(self) -> Frame {
+        match self {
+            Self::Words(f) => Arc::unwrap_or_clone(f),
+            Self::Bytes(f) => Frame { source_index:f.source_index, random_access:f.random_access,
+                width:f.width, height:f.height, render_size:f.render_size, depth:f.depth,
+                subsampling:f.subsampling, color:f.color,
+                planes:f.planes.iter().map(|p| p.iter().copied().map(u16::from).collect()).collect() },
+        }
+    }
+}
+
+trait Sample: Copy + Default + Send + Sync + Into<i32> {
+    fn word(self) -> u16;
+    fn clipped(value: u16) -> Self;
+    fn native(f: Arc<Frame<Self>>) -> NativeFrame;
+    fn get(f: &NativeFrame) -> Option<&Frame<Self>>;
+}
+
+impl Sample for u8 {
+    fn word(self) -> u16 { self as u16 }
+    fn clipped(value: u16) -> Self { value as u8 }
+    fn native(f: Arc<Frame<Self>>) -> NativeFrame { NativeFrame::Bytes(f) }
+    fn get(f: &NativeFrame) -> Option<&Frame<Self>> {
+        if let NativeFrame::Bytes(f) = f { Some(f) } else { None }
+    }
+}
+
+impl Sample for u16 {
+    fn word(self) -> u16 { self }
+    fn clipped(value: u16) -> Self { value }
+    fn native(f: Arc<Frame<Self>>) -> NativeFrame { NativeFrame::Words(f) }
+    fn get(f: &NativeFrame) -> Option<&Frame<Self>> {
+        if let NativeFrame::Words(f) = f { Some(f) } else { None }
+    }
 }
 
 #[derive(Clone,Default)]
@@ -303,20 +362,26 @@ impl Stream {
 pub struct Decoder {
     stream: Stream,
     pictures: block::Slots,
+    scratch: block::Scratch,
     grain: bool,
 }
 
 impl Decoder {
     pub fn new(has_grain: bool) -> Self {
-        Self { stream: Stream::default(), pictures:block::Slots::default(), grain: has_grain }
+        Self { stream: Stream::default(), pictures:block::Slots::default(), scratch:Default::default(), grain: has_grain }
     }
 
     pub fn decode(&mut self, unit: &[u8]) -> R<Vec<Frame>> {
+        Ok(self.decode_native(unit)?.into_iter().map(NativeFrame::into_words).collect())
+    }
+
+    /// Decode a temporal unit without widening eight-bit output.
+    pub fn decode_native(&mut self, unit: &[u8]) -> R<Vec<NativeFrame>> {
         // A late error (even after a complete hidden frame) must not
         // publish a partial refresh or advance the temporal unit index.
         let mut stream = self.stream.clone();
         let mut pictures = self.pictures.clone();
-        let output = stream.unit(unit, |i,s,p| block::decode(i,s,p,self.grain,&mut pictures))?;
+        let output = stream.unit(unit, |i,s,p| block::decode(i,s,p,self.grain,&mut pictures,&mut self.scratch))?;
         self.stream = stream;
         self.pictures = pictures;
         Ok(output)

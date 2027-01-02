@@ -1,8 +1,8 @@
-# OMVA Specification for FLAC v0.1 Draft
+# OMVA Specification for FLAC v0.2 Draft
 
-Created 2027-01-01. This document states how the components read FLAC: the files of its own (`.flac`), and its frames in MP4, MOV, Matroska and WebM. Error codes are those of the OMVA Error Taxonomy Registry.
+Created 2027-01-01, last changed 2027-01-02. This document states how the components read FLAC: the files of its own (`.flac`), and its frames in MP4, MOV, Matroska and WebM. Error codes are those of the OMVA Error Taxonomy Registry.
 
-Status: Draft. Reference implementation: `src/flac.rs` (the frames), `src/flac_file.rs` (the file), `src/md5.rs` and `src/sound.rs` (decoding for the components). Writing `.flac` files, and encoding, are not implemented.
+Status: Draft. Reference implementation: `src/flac.rs` (the frames), `src/flac_file.rs` (the file), `src/md5.rs` `src/sound.rs` (decoding for the components) and `src/flac_encoder/` (encoding). decode writes `.flac` files by audio-decode-spec.md §7.5.
 
 ## 1. The Design
 
@@ -70,7 +70,7 @@ What the format rules out is corrupt_file / invalid_bitstream, with the place. A
 | Bits of the output | Those of the source | 16 in a WAV file, unless another codec is asked for |
 | STREAMINFO after a cut with `-c copy` into MP4 | Number of samples and MD5 "not known" | Those of the source |
 | Changes of rate, channels or bits within a file | Refused | Followed |
-| Encoding | No | Yes |
+| Encoding | By decode, with one setting. The finished file is decoded and compared | With a choice of settings. The file is not read back |
 
 ## 8. Conformance Testing
 
@@ -80,12 +80,13 @@ What the format rules out is corrupt_file / invalid_bitstream, with the place. A
 2. Files with 1 to 8 channels and 16, 24 and 32 bits, made from known samples: every sample in the WAV file is the same, with the right format, mask and report. Other numbers of bits are in the unit tests
 3. remux into MP4, MOV and Matroska, cut and join: ffmpeg decodes the expected samples
 4. Damaged files: a changed byte, a wrong MD5, a file that is cut off, a second STREAMINFO
+5. Encoding: known samples with 8 to 32 bits and up to 8 channels, from WAV, AIFF, MOV and Matroska. ffmpeg decodes exactly these samples from the file. The bytes are the same with one thread and with several
 
 The 86 files of the IETF are not in the repository. On 2027-01-01, 71 of them were decoded with the MD5 that they state, and 15 were refused with a reason: the 9 files of the group "faulty", and 6 of the group "uncommon", which change their rate, channels or bits, or have no metadata.
 
 ## 9. Open Issues
 
-1. FLAC in Ogg, `.flac` files as the output, and encoding
+1. Copying FLAC from a movie into a `.flac` file without coding it again, and FLAC as the sound of convert
 2. Files without metadata, which begin with a frame (RFC 9639 §9 allows decoding them)
 3. Changes of the format within a stream
 4. Loudness and silence of more than two channels
@@ -93,4 +94,5 @@ The 86 files of the IETF are not in the repository. On 2027-01-01, 71 of them we
 
 ## Change History
 
+- v0.2 (2027-01-02): decode writes `.flac` files
 - v0.1 (2027-01-01): first version

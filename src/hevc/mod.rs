@@ -28,18 +28,27 @@ fn require(ok: bool, why: &str) -> R<()> {
     if ok { Ok(()) } else { Err(invalid(why)) }
 }
 
-pub struct Frame {
+#[derive(Clone)]
+pub struct Frame<T = u16> {
     pub source_index: u32,
     pub random_access: bool,
     pub width: u32,
     pub height: u32,
     pub depths: [u32; 2],
     pub chroma_format: u32,
-    pub planes: Vec<Vec<u16>>,
+    pub planes: Vec<Vec<T>>,
     pub color: ColorInfo,
     pub sample_aspect: Option<(u16, u16)>,
     /// The odd lines were taken at another moment than the even ones, or may have been.
     pub is_interlaced: bool,
+}
+
+/// A picture with its samples in the size that the decoder keeps them in: bytes if luma and
+/// colours have 8 bits.
+#[derive(Clone)]
+pub enum NativeFrame {
+    Bytes(Frame<u8>),
+    Words(Frame),
 }
 
 pub use syntax::access_units;
@@ -125,7 +134,7 @@ pub struct Decoded {
 /// The luma samples of a picture, where the decoder has written them. The row `y`
 /// begins at `y * stride`.
 pub struct Luma<'a> {
-    pub data: &'a [u16],
+    pub data: LumaData<'a>,
     pub stride: usize,
     pub width: u32,
     pub height: u32,
@@ -133,9 +142,25 @@ pub struct Luma<'a> {
     pub full_range: bool,
 }
 
+#[derive(Debug, PartialEq)]
+pub enum LumaData<'a> {
+    Bytes(&'a [u8]),
+    Words(&'a [u16]),
+}
+
 impl Decoded {
     pub fn frame(&self) -> R<Frame> {
         Ok(self.slot.get(&Helpers::new(0))?.frame(self.index))
+    }
+
+    /// The same without making words of bytes.
+    pub fn native(&self) -> R<NativeFrame> {
+        Ok(self.slot.get(&Helpers::new(0))?.native(self.index))
+    }
+
+    /// Write cropped planar samples in display format, low byte first.
+    pub fn write_planar(&self, out: &mut impl std::io::Write) -> R<()> {
+        self.slot.get(&Helpers::new(0))?.write_planar(out)
     }
 
     pub fn luma(&self) -> R<Luma<'_>> {
@@ -314,19 +339,31 @@ impl Decoder {
     /// Decode an Annex B stream, sharing the available threads between pictures and
     /// their tiles and wavefronts.
     pub fn decode_stream(&mut self, bytes: &[u8], mut emit: impl FnMut(Frame) -> R<()>) -> R<()> {
+        self.decode_pictures(bytes, |picture| emit(picture.frame()?))
+    }
+
+    /// Supply the stored pictures in display order without copying the samples.
+    pub fn decode_pictures(&mut self, bytes: &[u8], mut emit: impl FnMut(Decoded) -> R<()>) -> R<()> {
         let helpers = Helpers::new(parallel::processors().min(8)-1);
         let job = |mut task: Task| {
             let shown = std::mem::take(&mut task.shown);
             task.run(&helpers).map(|_| shown)
         };
-        let sink = |shown: R<Vec<(u32, Arc<Slot>)>>| Self::frames(&shown?)?.into_iter().try_for_each(&mut emit);
-        parallel::in_order(&helpers, job, sink, |push, _| {
+        let mut sink = |shown: R<Vec<(u32, Arc<Slot>)>>| {
+            for (index, slot) in shown? {
+                emit(Decoded { index, slot })?;
+            }
+            Ok(())
+        };
+        parallel::in_order(&helpers, job, &mut sink, |push, _| {
             access_units(bytes, |units| match self.prepare(units)? {
                 Some(task) => push(task, 0),
                 None => Ok(()),
             })
         })?;
-        self.finish()?.into_iter().try_for_each(emit)
+        let mut indices = Vec::new();
+        self.buffer.flush(&mut indices)?;
+        sink(self.take(indices))
     }
 
     pub fn finish(&mut self) -> R<Vec<Frame>> {
@@ -426,7 +463,7 @@ mod tests {
                 vec![16; 256], vec![32; 256]];
             let mut expected = vec![2];
             for sum in sums { expected.extend(sum.to_be_bytes()); }
-            hash::check(0, &expected, &planes, s).unwrap();
+            hash::check::<u16>(0, &expected, &planes, s).unwrap();
         }
     }
 
@@ -548,7 +585,13 @@ mod tests {
         let mut nal = intra(19, 0);
         nal.truncate(nal.len() - 2);
         nal.extend(data);
-        let frames = dec.prepare(&[&nal]).unwrap().unwrap().run(&Helpers::new(0)).unwrap().frame().unwrap();
+        let decoded = dec.prepare(&[&nal]).unwrap().unwrap().run(&Helpers::new(0)).unwrap();
+        let frames = decoded.frame().unwrap();
+        let mut bytes = Vec::new();
+        decoded.write_planar(&mut bytes).unwrap();
+        let LumaData::Bytes(luma) = decoded.luma().unwrap().data else { panic!("8 bits are kept as bytes") };
+        assert!(luma.iter().copied().map(u16::from).eq(frames.planes[0].iter().copied()));
+        assert!(bytes.iter().copied().map(u16::from).eq(frames.planes.iter().flatten().copied()));
         frames.planes[0].clone()
     }
 

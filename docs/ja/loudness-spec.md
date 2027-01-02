@@ -67,8 +67,8 @@ True Peak は最大値である。それまでに見つかった最大値より�
   - サンプルレート: 任意。K 特性フィルタ係数は §3.2 の手順でサンプルレートごとに導出する（48kHz 固定係数の流用はしない）。検証済みサンプルレートはテスト結果として明記する
   - チャンネル: モノラル／ステレオ（1〜2 チャンネル）を受け付ける。**3 チャンネル以上は v1 では弾く**（`unsupported_format`。§7）。5.1ch は BS.1770 のチャンネル重みを実装すれば測れるが、検証フィクスチャが揃うまで「対応」とは言わず、入力時の挙動は「弾く」で確定する（将来の対応範囲の拡張は未決事項 §9-2）
 - MP4 や AAC 等の非 WAV 入力が渡された場合の扱い:
-  - ムービー、MP3、FLAC、AC-3、E-AC-3、AAC のフレームだけのファイルは、黙って処理せず `unsupported_format / decode_required` で弾き、「先に decode を通す」ことをメッセージに含める（extract が WAV 出力要求に対して decode_required を返した前例に倣う）
-  - それ以外の形式は、MP2 と MP1 も含めて、すべて `unsupported_format / unsupported_format` とする。probe 仕様 §3 の表にある形式（Ogg、AIFF など）であれば、`details.format` が名前を示す。v0.4 までは、このうちの一部を decode_required としていたが、decode もそれらを読まない
+  - ムービー、MPEG 音声、FLAC、AC-3、E-AC-3、AAC のフレームだけのファイルは、黙って処理せず `unsupported_format / decode_required` で弾き、「先に decode を通す」ことをメッセージに含める（extract が WAV 出力要求に対して decode_required を返した前例に倣う）
+  - それ以外の形式は、すべて `unsupported_format / unsupported_format` とする。probe 仕様 §3 の表にある形式（Ogg、AIFF など）であれば、`details.format` が名前を示す。v0.4 までは、このうちの一部を decode_required としていたが、decode もそれらを読まない
 
 ### 3.2 K 特性フィルタ係数の導出
 
@@ -255,6 +255,7 @@ loudnorm の値がわずかに低いのは、既定のモードでは 192 kHz �
 
 ## 変更履歴
 
+- v0.8 ドラフト訂正（2027-01-02）: decode が読むようになったので、MP1 と MP2 も decode_required にした
 - v0.8 ドラフト訂正（2027-01-02）: AC-3、E-AC-3、AAC のフレームだけのファイルも、decode_required にした
 - v0.8 ドラフト訂正（2027-01-01）: decode が読むようになったので、FLAC を decode_required にした（§3.1、§7）
 - v0.8 ドラフト（2027-01-01）: 測定モードのレポートに `verified` と `sample_count` の検査を加えた（§5.3）。比較は前から行っていたが、レポートには書いていなかった。どのレポートにも全部品に共通の先頭を付け、usage エラーを JSON で返す

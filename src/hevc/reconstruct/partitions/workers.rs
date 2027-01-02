@@ -5,30 +5,30 @@ use super::*;
 use crate::parallel::{in_order, Helpers};
 use std::sync::mpsc::{channel, Receiver, Sender};
 
-struct Border {
-    samples: [Vec<u16>; 3],
+struct Border<T> {
+    samples: [Vec<T>; 3],
     blocks: Vec<Block>,
     ctu: filter::Ctu,
     contexts: Option<Contexts>,
 }
 
-struct Work<'a> {
+struct Work<'a, T> {
     bytes: &'a [u8],
     last: bool,
     region: Tile,
     tile: usize,
-    above: Option<Receiver<Border>>,
-    below: Option<Sender<Border>>,
+    above: Option<Receiver<Border<T>>>,
+    below: Option<Sender<Border<T>>>,
 }
 
-impl Tree<'_> {
-    fn border(&self, column: usize) -> Border {
+impl<T: Sample> Tree<'_, T> {
+    fn border(&self, column: usize) -> Border<T> {
         let d = &self.data;
         let side = self.s.ctb as usize;
         let x = column*side;
         let w = (d.width-x).min(side);
         let mut samples = Default::default();
-        let lines: &mut [Vec<u16>; 3] = &mut samples;
+        let lines: &mut [Vec<T>; 3] = &mut samples;
         for (i,plane) in d.planes.iter().enumerate() {
             let sx = self.s.subsampling(i).0;
             let start = plane.len() - d.width/sx + x/sx;
@@ -41,7 +41,7 @@ impl Tree<'_> {
         Border { samples, blocks, ctu, contexts }
     }
 
-    fn import(&mut self, column: usize, border: Border) {
+    fn import(&mut self, column: usize, border: Border<T>) {
         let side = self.s.ctb as usize;
         let x = column*side;
         let d = &mut self.data;
@@ -57,14 +57,14 @@ impl Tree<'_> {
     }
 }
 
-struct Piece {
+struct Piece<T> {
     region: Tile,
     top: usize,
-    data: PictureData,
+    data: PictureData<T>,
 }
 
-impl Piece {
-    fn append(self, output: &mut PictureData, s: &Sps) -> R<()> {
+impl<T: Sample> Piece<T> {
+    fn append(self, output: &mut PictureData<T>, s: &Sps) -> R<()> {
         let side = s.ctb as usize;
         let x = self.region.x*side;
         let y = self.region.y*side;
@@ -98,7 +98,7 @@ impl Piece {
     }
 }
 
-fn piece(s: &Sps, p: &Pps, slice: &Slice, lists: &Lists<'_>, work: Work<'_>) -> R<Piece> {
+fn piece<T: Sample>(s: &Sps, p: &Pps, slice: &Slice, lists: &Lists<'_, T>, work: Work<'_, T>) -> R<Piece<T>> {
     let t = work.region;
     let side = s.ctb as usize;
     // The upper CTB row is local padding. Import only its last sample
@@ -145,8 +145,8 @@ fn piece(s: &Sps, p: &Pps, slice: &Slice, lists: &Lists<'_>, work: Work<'_>) -> 
     Ok(Piece { region: t, top, data })
 }
 
-pub(super) fn decode(s: &Sps, p: &Pps, segment: &Segment, lists: Lists<'_>, tiles: &[Tile],
-                     data: &mut PictureData, helpers: &Helpers) -> R<()> {
+pub(super) fn decode<T: Sample>(s: &Sps, p: &Pps, segment: &Segment, lists: Lists<'_, T>, tiles: &[Tile],
+                     data: &mut PictureData<T>, helpers: &Helpers) -> R<()> {
     let slice = &segment.slice;
     let parts = tiles.iter().map(|t| if p.sync { t.bottom-t.y } else { 1 }).sum::<usize>();
     require(parts == slice.starts.len()+1, "wrong HEVC entry point count")?;

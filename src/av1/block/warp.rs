@@ -60,7 +60,7 @@ fn shear(g: [i32;6]) -> Option<[i32;4]> {
     Some([a,b,c,d])
 }
 
-pub(super) fn warp(pic: &Frame, area: Region, params: [i32;6], pair: bool) -> Option<Vec<i32>> {
+pub(super) fn warp<T: Sample>(pic: &Frame<T>, area: Region, params: [i32;6], pair: bool) -> Option<Vec<i32>> {
     let [a,b,c,d] = shear(params)?;
     let Region { p,x,y,w,h,sx,sy } = area;
     let width = pic.width.div_ceil(1 << sx) as usize;
@@ -88,7 +88,7 @@ pub(super) fn warp(pic: &Frame, area: Region, params: [i32;6], pair: bool) -> Op
                     let mut sum = 1 << (shift-1);
                     for (k,&coeff) in taps.iter().enumerate() {
                         let pos = (ix+dx+k as i32-3).clamp(0,width as i32-1) as usize;
-                        sum += coeff*src[r*width+pos] as i32;
+                        sum += coeff*src[r*width+pos].word() as i32;
                     }
                     *value = sum >> shift;
                 }

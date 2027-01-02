@@ -1,16 +1,17 @@
-//! decode: writes the sound of a movie, an MP3 or a FLAC file into a WAV file,
-//! with 16 bits, or with the bits that it has if nothing was lost. Specification:
-//! docs/audio-decode-spec.md.
+//! decode: writes the sound of a movie or of a file with sound into a WAV or a FLAC
+//! file, with 16 bits, or with the bits that it has if nothing was lost.
+//! Specification: docs/audio-decode-spec.md.
 
 use omva::digest::Digest;
+use omva::flac_encoder::Encoder;
 use omva::input::{Input, Source};
 use omva::measure::wav::is_rounded;
 use omva::output::{differs_from, is_free, write_failed, Temporary};
 use omva::probe::{self, plain, seconds, text, Fields};
 use omva::sound::{interleave, quantized, Decoded, Sound};
-use omva::{wav, PErr, R};
+use omva::{unsupported, wav, PErr, R};
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, Write};
 
 #[path = "component.rs"]
 mod component;
@@ -274,11 +275,6 @@ impl Output {
         Ok(())
     }
 
-    fn rms(&self) -> f64 {
-        let count = self.samples * self.channels as u64;
-        (self.squares / count.max(1) as f64).sqrt()
-    }
-
     fn codec_name(&self) -> &'static str {
         ["pcm_u8", "pcm_s16le", "pcm_s24le", "pcm_s32le"][self.form.width() - 1]
     }
@@ -303,16 +299,42 @@ impl Output {
             digest.update(&file.bytes(at, RUN.min(read.data.end - at) as usize).map_err(unreadable)?);
         }
 
-        let stream = output.streams.first().cloned().unwrap_or_default();
         let size = self.header + self.sizes(expected.samples);
         let compared = std::mem::replace(&mut self.digest, Digest::new()).finish();
-        let Expected { duration, tolerance, drift, .. } = *expected;
+        let mut checks = expected.stated(self.codec_name(), &output);
+        checks.extend([
+            Check::same("frames_decoded", Some(expected.frames), Some(decoded.frames)),
+            Check::same("pcm_samples", Some(expected.samples), read.samples()),
+            Check::same("output_size", Some(size), Some(file.length())),
+            Check::same("mismatched_samples", Some(0), Some(self.mismatched)),
+            Check::same("data_digest", Some(compared), Some(digest.finish())),
+        ]);
+        checks.extend(source_md5(decoded));
+        Ok(checks)
+    }
+}
+
+fn hexadecimal(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Without a match, decoding has already ended with an error.
+fn source_md5(decoded: &Decoded) -> Option<Check> {
+    let md5 = hexadecimal(&decoded.md5?);
+    Some(Check::new("source_md5", md5.clone(), md5))
+}
+
+impl Expected {
+    /// The checks of what the finished file states about itself.
+    fn stated(&self, codec: &str, output: &probe::Report) -> Vec<Check> {
+        let stream = output.streams.first().cloned().unwrap_or_default();
+        let Expected { duration, tolerance, drift, .. } = *self;
         let mut checks = vec![
             Check::same("stream_count", Some(1), Some(output.streams.len())),
             Check::same("stream0.codec_type", Some("audio"), Some(stream.codec_type)),
-            Check::same("stream0.codec_name", Some(self.codec_name()), Some(&stream.codec_name)),
-            Check::same("stream0.sample_rate", expected.sample_rate, stream.sample_rate),
-            Check::same("stream0.channels", expected.channels, stream.channels),
+            Check::same("stream0.codec_name", Some(codec), Some(&stream.codec_name)),
+            Check::same("stream0.sample_rate", self.sample_rate, stream.sample_rate),
+            Check::same("stream0.channels", self.channels, stream.channels),
         ];
         for (name, actual) in [("stream0.duration", stream.duration), ("format.duration", output.format.duration)] {
             checks.push(Check {
@@ -324,20 +346,131 @@ impl Output {
             ok: drift <= tolerance,
             ..Check::new("drift", format!("<= {tolerance:.6}"), format!("{drift:.6}"))
         });
+        checks
+    }
+}
+
+// ===================== FLAC =====================
+
+/// A FLAC file while it is written. It is compared as a whole when it is finished: its
+/// samples are decoded again, and have to have the checksum of those that were written.
+struct Lossless {
+    temporary: Temporary,
+    encoder: Encoder,
+    bits: u32,
+    mask: Option<u32>,
+    sizes: u64,
+    peak: f64,
+    squares: f64,
+    bytes: Vec<u8>,
+}
+
+impl Lossless {
+    fn create(path: &str, sound: &Sound) -> R<Lossless> {
+        let bits = sound.bits.unwrap_or(16);
+        let (channels, depth) = (sound.channels.try_into().unwrap_or(u8::MAX), bits.try_into().unwrap_or(u8::MAX));
+        // FLAC has the usual loudspeakers for each number of channels.
+        let usual = USUAL.get(sound.channels.wrapping_sub(1)).copied();
+        let mask = sound.mask.filter(|&mask| Some(mask) != usual);
+        let encoder = Encoder::new(sound.sample_rate, channels, depth, sound.samples, mask)?;
+        let mut temporary = Temporary::create(path)?;
+        let head = encoder.head();
+        temporary.file.write_all(&head).map_err(write_failed)?;
+        Ok(Lossless { temporary, encoder, bits, mask, sizes: head.len() as u64, peak: 0.0, squares: 0.0, bytes: Vec::new() })
+    }
+
+    fn write(&mut self, block: &[Vec<i32>]) -> R<()> {
+        let scale = 1.0 / (1u64 << (self.bits - 1)) as f64;
+        for channel in block {
+            let peak = channel.iter().map(|sample| sample.unsigned_abs()).max().unwrap_or(0);
+            self.peak = self.peak.max(peak as f64 * scale);
+            self.squares += channel.iter().map(|&sample| { let value = sample as f64 * scale; value * value }).sum::<f64>();
+        }
+        interleave(block, 0..block[0].len(), self.bits.div_ceil(8) as usize, &mut self.bytes, i32::to_le_bytes);
+        let Lossless { temporary, encoder, bytes, sizes, .. } = self;
+        encoder.add(bytes, &mut |frame| {
+            *sizes += frame.len() as u64;
+            temporary.file.write_all(&frame).map_err(write_failed)
+        })
+    }
+
+    fn verify(&mut self, expected: &Expected, decoded: &Decoded) -> R<Vec<Check>> {
+        let Lossless { temporary, encoder, sizes, .. } = self;
+        encoder.finish(&mut |frame| {
+            *sizes += frame.len() as u64;
+            temporary.file.write_all(&frame).map_err(write_failed)
+        })?;
+        temporary.file.rewind().map_err(write_failed)?;
+        let head = encoder.head();
+        temporary.file.write_all(&head).map_err(write_failed)?;
+
+        let path = &self.temporary.path;
+        let unreadable = |e: PErr| {
+            PErr::new("verification_failed", "mismatch", format!("the finished file cannot be read: {}", e.message))
+        };
+        let output = probe::probe(path).map_err(unreadable)?;
+        let read = Sound::open(path, 1).map_err(unreadable)?;
+        let mut samples = 0;
+        let again = read.decode_exact(|block| R::Ok(samples += block[0].len() as u64)).map_err(unreadable)?;
+        let mask = |mask: Option<u32>| mask.map_or("usual".to_string(), |mask| format!("0x{mask:X}"));
+        let mut checks = expected.stated("flac", &output);
         checks.extend([
             Check::same("frames_decoded", Some(expected.frames), Some(decoded.frames)),
-            Check::same("pcm_samples", Some(expected.samples), read.samples()),
-            Check::same("output_size", Some(size), Some(file.length())),
-            Check::same("mismatched_samples", Some(0), Some(self.mismatched)),
-            Check::same("data_digest", Some(compared), Some(digest.finish())),
+            Check::same("pcm_samples", Some(expected.samples), Some(samples)),
+            Check::same("bits_per_sample", Some(self.bits), read.bits),
+            Check::same("channel_mask", Some(mask(self.mask)), Some(mask(read.mask))),
+            Check::same("output_size", Some(self.sizes), Some(output.format.size)),
+            Check::same("data_digest", Some(hexadecimal(&self.encoder.checksum())), again.md5.map(|md5| hexadecimal(&md5))),
         ]);
-        // Without a match, decoding has already ended with an error.
-        if let Some(md5) = decoded.md5 {
-            let md5: String = md5.iter().map(|byte| format!("{byte:02x}")).collect();
-            checks.push(Check::new("source_md5", md5.clone(), md5));
-        }
+        checks.extend(source_md5(decoded));
         Ok(checks)
     }
+}
+
+/// What is in the place of the output, once it has been checked.
+struct Written {
+    temporary: Temporary,
+    codec: &'static str,
+    bits: u32,
+    size: u64,
+    peak: f64,
+    squares: f64,
+    checks: Vec<Check>,
+}
+
+fn write_flac(path: &str, sound: &Sound, expected: &Expected) -> R<(Written, Decoded)> {
+    let mut output = Lossless::create(path, sound)?;
+    let decoded = match sound.bits {
+        Some(_) => sound.decode_exact(|block| output.write(block))?,
+        None => {
+            let mut steps = vec![Vec::new(); sound.channels];
+            sound.decode(|block| {
+                for (steps, samples) in steps.iter_mut().zip(block) {
+                    steps.clear();
+                    steps.extend(samples.iter().map(|&sample| quantized(sample) as i32));
+                }
+                output.write(&steps)
+            })?
+        }
+    };
+    let checks = output.verify(expected, &decoded)?;
+    let Lossless { temporary, bits, sizes: size, peak, squares, .. } = output;
+    Ok((Written { temporary, codec: "flac", bits, size, peak, squares, checks }, decoded))
+}
+
+fn write_wav(path: &str, sound: &Sound, expected: &Expected) -> R<(Written, Decoded)> {
+    let form = Form::of(sound);
+    let mut output = Output::create(path, sound.sample_rate, sound.channels, sound.samples, form)?;
+    let decoded = match sound.bits {
+        Some(_) => sound.decode_exact(|block| output.write_exact(block))?,
+        None => sound.decode(|block| output.write(block))?,
+    };
+    let data = (form.width() * output.channels) as u64 * output.samples;
+    output.temporary.file.write_all(wav::padding(data)).map_err(write_failed)?;
+    let checks = output.verify(expected, &decoded)?;
+    let (codec, size) = (output.codec_name(), output.header + output.sizes(output.samples));
+    let Output { temporary, peak, squares, .. } = output;
+    Ok((Written { temporary, codec, bits: form.bits[1], size, peak, squares, checks }, decoded))
 }
 
 /// What was expected of the output, and what it is.
@@ -481,13 +614,19 @@ fn run(args: &Args) -> R<String> {
     if !args.overwrite {
         is_free(&args.output)?;
     }
-    if !args.output.to_lowercase().ends_with(".wav") {
-        let message = "decode writes WAV; the output path must end in .wav";
+    let name = args.output.to_lowercase();
+    let is_flac = name.ends_with(".flac");
+    if !is_flac && !name.ends_with(".wav") {
+        let message = "decode writes WAV and FLAC; the output path must end in .wav or .flac";
         return Err(PErr::new("unsupported_format", "unsupported_output", message));
     }
 
     let input = probe::probe(&args.input)?;
-    let sound = Sound::open(&args.input, args.track)?;
+    // From WAV to WAV there is nothing to do, and the error says so.
+    let sound = if is_flac { Sound::open_any(&args.input, args.track)? } else { Sound::open(&args.input, args.track)? };
+    if is_flac && sound.bits.is_none() && sound.profile == "uncompressed" {
+        return Err(unsupported("unsupported_output", "FLAC has no real numbers, and the sound is stored in them; WAV can be written"));
+    }
     let stream = input.streams.get(sound.stream_index).cloned().unwrap_or_default();
     let expected = Expected {
         sample_rate: stream.sample_rate,
@@ -499,19 +638,11 @@ fn run(args: &Args) -> R<String> {
         samples: sound.samples,
     };
 
-    let form = Form::of(&sound);
-    let mut output = Output::create(&args.output, sound.sample_rate, sound.channels, sound.samples, form)?;
-    let decoded = match sound.bits {
-        Some(_) => sound.decode_exact(|block| output.write_exact(block))?,
-        None => sound.decode(|block| output.write(block))?,
-    };
-    let data = (form.width() * output.channels) as u64 * output.samples;
-    output.temporary.file.write_all(wav::padding(data)).map_err(write_failed)?;
-    let checks = output.verify(&expected, &decoded)?;
+    let write = if is_flac { write_flac } else { write_wav };
+    let (Written { temporary, codec, bits, size, peak, squares, checks }, decoded) = write(&args.output, &sound, &expected)?;
     failure(&checks)?;
-    let (size, codec_name) = (output.header + output.sizes(output.samples), output.codec_name());
-    let (peak, rms) = (output.peak, output.rms());
-    output.temporary.put_in_place(&args.output, args.overwrite)?;
+    temporary.put_in_place(&args.output, args.overwrite)?;
+    let rms = (squares / (sound.samples * sound.channels as u64).max(1) as f64).sqrt();
 
     let report = Report {
         input: vec![
@@ -548,11 +679,11 @@ fn run(args: &Args) -> R<String> {
         ],
         stream: vec![
             ("index", plain(0)),
-            ("codec_name", text(codec_name)),
+            ("codec_name", text(codec)),
             ("codec_type", text("audio")),
             ("samples", plain(sound.samples)),
             ("duration", seconds(sound.samples as f64 / sound.sample_rate as f64)),
-            ("bits_per_sample", plain(form.bits[1])),
+            ("bits_per_sample", plain(bits)),
         ],
         checks: checks.iter().map(Check::fields).collect(),
     };
@@ -637,7 +768,7 @@ mod tests {
         let mut mono = output(1, 3);
         mono.write(&[vec![0.5, -0.5, 0.5]]).unwrap();
         assert_eq!(failed(&mut mono, 3), [""; 0]);
-        assert_eq!((mono.peak, mono.rms()), (0.5, 0.5));
+        assert_eq!((mono.peak, mono.squares), (0.5, 0.75));
         assert_eq!(failed(&mut output(2, 0), 0), [""; 0]);
     }
 
