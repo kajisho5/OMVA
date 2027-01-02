@@ -62,3 +62,12 @@ through LittleCMS. Xmp tracks namespace-qualified attributes, structured
 properties, URI values and language alternatives. Selected changes and
 deletions preserved all other bytes including comments, entity spellings,
 BOM, padding and wrappers in UTF-8 and both byte orders of UTF-16 and UTF-32.
+
+## Embedded still images
+
+JPEG APP1/APP2/APP11 (including split profiles, extended XMP and JUMBF),
+PNG eXIf/iCCP/iTXt/caBX and WebP RIFF support record-level replacement
+and deletion. Synthetic FFmpeg 9.1 files retained identical decoded RGB
+and matched independently assembled bytes after changing descriptions,
+GPS coordinates and removing Exif. Signed manifest stores also passed
+extraction and signature checks from fragmented APP11, PNG and BMFF.

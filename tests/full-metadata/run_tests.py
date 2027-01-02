@@ -139,6 +139,13 @@ def manifests(tmp, alg, key, cert):
     path = tmp/"manifest.c2pa"
     path.write_bytes(store)
     assert "data hash matches" in invoke("manifest", path, asset)
+    for embedded in [b"\x89PNG\r\n\x1a\n"+chunk(b"caBX", store)+chunk(b"IEND", b""),
+                     b"\xff\xd8"+app(235, b"JP\0\1\0\0\0\1"+store[:500])+
+                     app(235, b"JP\0\1\0\0\0\2"+store[:8]+store[500:])+b"\xff\xd9",
+                     box(b"uuid", bytes.fromhex("d8fec3d61b0e483c92975828877ec481")+bytes(4)+b"manifest\0"+bytes(8)+store)]:
+        path.write_bytes(embedded)
+        assert "claim signature and assertions match" in invoke("stores", path)
+    path.write_bytes(store)
     asset.write_bytes(b"header1234payload")
     invoke("manifest", path, asset)
     asset.write_bytes(data+b"!")
@@ -304,9 +311,70 @@ def packets(tmp):
     print("XMP lexical preservation in five byte encodings passed", flush=True)
 
 
+def chunk(name, data):
+    import zlib
+    return len(data).to_bytes(4, "big")+name+data+zlib.crc32(name+data).to_bytes(4, "big")
+
+
+def app(code, data):
+    return bytes([255, code])+(len(data)+2).to_bytes(2, "big")+data
+
+
+def pictures(tmp):
+    import zlib
+    def riff(code, b):
+        return code+len(b).to_bytes(4, "little")+b+bytes(len(b)%2)
+    def pixels(p):
+        return subprocess.check_output(["ffmpeg", "-v", "error", "-i", p, "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
+    icc = (tmp/"profile.icc").read_bytes()
+    xml = (tmp/"meta.xmp").read_bytes().decode("utf-32be").encode()
+    exif = bytes.fromhex("49492a000800000001000e010200060000001a00000000000000")+b"Hello\0"
+    for ext in ["jpg", "png", "webp"]:
+        base, src, dst, end, meta, geo, changed = [tmp/(n+"."+ext) for n in
+            ["base", "embedded", "replace", "removed", "tiff", "geotag", "changed"]]
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=124x80:duration=1",
+                        "-frames:v", "1", base], check=True)
+        raw = base.read_bytes()
+        if ext == "jpg":
+            part = lambda n, b: app(226, b"ICC_PROFILE\0"+bytes([n, 2])+b)
+            x = app(225, b"http://ns.adobe.com/xap/1.0/\0"+xml)
+            other = part(2, icc[120:])+x+part(1, icc[:120])
+            def build(tiff):
+                return raw[:2]+(app(225, b"Exif\0\0"+tiff) if tiff else b"")+other+raw[2:]
+        elif ext == "png":
+            other = chunk(b"iCCP", b"ICC\0\0"+zlib.compress(icc))+chunk(b"iTXt",
+                     b"XML:com.adobe.xmp\0\1\0\0\0"+zlib.compress(xml))
+            def build(tiff):
+                return raw[:33]+(chunk(b"eXIf", tiff) if tiff else b"")+other+raw[33:]
+        else:
+            def build(tiff):
+                header = bytes([44 if tiff else 36, 0, 0, 0, 123, 0, 0, 79, 0, 0])
+                return riff(b"RIFF", b"WEBP"+riff(b"VP8X", header)+riff(b"ICCP", icc)+raw[12:]+
+                            (riff(b"EXIF", tiff) if tiff else b"")+riff(b"XMP ", xml))
+        src.write_bytes(build(exif))
+        ids = {row.split()[1]: row.split()[0] for row in invoke("image", src).splitlines()}
+        invoke("extract", src, ids["Exif"], meta)
+        assert "Hello" in invoke("exif", meta)
+        invoke("gps", meta, geo, "-12123456", "170999999")
+        assert "-12.123456" in invoke("gps", geo)
+        invoke("exif", geo, "0", "010e", changed, "Longer replacement text")
+        assert "Longer replacement text" in invoke("exif", changed)
+        invoke("image", src, ids["Exif"], dst, changed)
+        assert dst.read_bytes() == build(changed.read_bytes().removeprefix(b"Exif\0\0"))
+        for name, expected in [("Xmp", xml), ("Icc", icc)]:
+            path = tmp/(name+ext)
+            invoke("extract", dst, ids[name], path)
+            assert path.read_bytes() == expected
+        invoke("image", dst, ids["Exif"], end)
+        assert end.read_bytes() == build(None)
+        assert pixels(src) == pixels(dst) == pixels(end)
+    print("JPEG, PNG and WebP exact metadata and pixel tests passed", flush=True)
+
+
 def test(tmp):
     packets(tmp)
     profiles(tmp)
+    pictures(tmp)
     id3files(tmp)
     signatures(tmp)
 

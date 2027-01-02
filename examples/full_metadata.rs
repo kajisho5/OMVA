@@ -111,6 +111,35 @@ fn main() -> Result<()> {
                 save(arg(3)?,&data)?;
             }
         },
+        "image"|"extract" => {
+            let image = checked(md::ImageMetadata::read(&input))?;
+            if args.len()==2 {
+                for (i,r) in image.records().iter().enumerate() {
+                    println!("{i} {:?} {} bytes",r.kind,r.data.len());
+                }
+            } else {
+                let i:usize = arg(2)?.parse()?;
+                if op=="extract" {
+                    save(arg(3)?,&image.records().get(i).ok_or("no record")?.data)?;
+                } else {
+                    let new = args.get(4).map(fs::read).transpose()?;
+                    save(arg(3)?,&checked(image.edit(i,new.as_deref()))?)?;
+                }
+            }
+        },
+        "stores" => {
+            let stores = checked(md::manifest_stores(&input))?;
+            if stores.is_empty() { return Err("no embedded manifest store".into()); }
+            for store in stores {
+                for item in checked(md::Manifest::read(&store))? {
+                    if !checked(item.verify_signature())? || !checked(item.assertion_hashes_match())? {
+                        return Err("claim signature or assertion hash mismatch".into());
+                    }
+                    println!("{} claim signature and assertions match",item.label());
+                }
+            }
+            println!("signer trust and asset binding unchecked");
+        },
         "signature" => {
             let envelope = checked(md::ClaimSignature::read(&fs::read(arg(2)?)?))?;
             if !checked(envelope.verify(&input))? { return Err("claim signature mismatch".into()); }

@@ -200,6 +200,11 @@ impl<'a> Icc<'a> {
 fn identifier(bytes:&[u8]) -> [u8;16] {
     let mut b = bytes.to_vec();
     for range in [44..48,64..68,84..100] { b[range].fill(0); }
+    md5(&b)
+}
+
+pub(super) fn md5(bytes:&[u8]) -> [u8;16] {
+    let mut b = bytes.to_vec();
     b.push(128);
     b.resize((b.len()+8).next_multiple_of(64)-8,0);
     b.extend((bytes.len() as u64*8).to_le_bytes());

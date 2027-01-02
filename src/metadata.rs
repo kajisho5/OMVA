@@ -305,3 +305,5 @@ mod profile;
 pub use profile::{Icc,IccTag,Localized};
 mod xmp_packet;
 pub use xmp_packet::{Xmp,XmpField};
+mod image;
+pub use image::{ImageMetadata,Record,RecordKind,manifest_stores};
