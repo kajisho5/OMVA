@@ -311,6 +311,17 @@ mod tests {
     }
 
     #[test]
+    fn aspect_and_rate_codes() {
+        let f = Format { width: 1,height: 1,chroma: 2,alpha: 0,interlace: 0 };
+        let mut frame = Encoder::new(f,10,1).unwrap().encode(&[&[0],&[0],&[0]]).unwrap();
+        for code in 0..=255 {
+            frame[21] = code;
+            assert_eq!(crate::prores::inspect(&frame).is_ok(),
+                code >> 4 <= 3 && code & 15 <= 11, "header byte {code}");
+        }
+    }
+
+    #[test]
     fn reject_bad_inputs() {
         let f = Format { width: 1,height: 1,chroma: 2,alpha: 0,interlace: 0 };
         assert!(Encoder::new(f,10,0).is_err());
