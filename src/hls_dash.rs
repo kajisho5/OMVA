@@ -1,0 +1,147 @@
+//! Single rendition VOD. Integer millisecond playlist times.
+use crate::{corrupt,unsupported,PErr,R};
+fn bad(s:&str) -> PErr { corrupt("invalid_bitstream",s) }
+fn no(s:&str) -> PErr { unsupported("unsupported_format",s) }
+fn uri(s:&str) -> R<()> {
+    if s.is_empty() || s.len()>256 || !s.bytes().all(|x| x.is_ascii_alphanumeric() || b"._-/".contains(&x))
+        || s.starts_with('/') || s.split('/').any(|x| x==".." || x.is_empty()) {
+        return Err(no("need simple relative URI without traversal"));
+    }
+    Ok(())
+}
+fn seconds(ms:u64) -> String { format!("{}.{:03}",ms/1000,ms%1000) }
+fn millis(s:&str) -> R<u32> {
+    let (a,b) = s.split_once('.').unwrap_or((s,""));
+    if b.len()>3 || a.is_empty() || a.len()>7 || !a.bytes().chain(b.bytes()).all(|d| d.is_ascii_digit()) {
+        return Err(no("need decimal seconds to millisecond precision"));
+    }
+    format!("{a}{b:0<3}").parse().map_err(|_| bad("duration overflow"))
+}
+#[derive(Debug,PartialEq)]
+pub struct Hls { pub init:String,pub segments:Vec<(u32,String)> }
+impl Hls {
+    pub fn write(&self) -> R<String> {
+        uri(&self.init)?;
+        if self.segments.is_empty() || self.segments.len()>10000 { return Err(no("need 1..10000 HLS segments")); }
+        let max = self.segments.iter().map(|x| x.0).max().unwrap_or(0).div_ceil(1000);
+        let mut out = format!("#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:{max}\n#EXT-X-MAP:URI=\"{}\"\n",self.init);
+        for (ms,name) in &self.segments {
+            uri(name)?;
+            if *ms==0 { return Err(bad("zero HLS duration")); }
+            out.push_str(&format!("#EXTINF:{},\n{name}\n",seconds(*ms as u64)));
+        }
+        out.push_str("#EXT-X-ENDLIST\n");
+        Ok(out)
+    }
+    pub fn read(text:&str) -> R<Self> {
+        if text.len()>4<<20 { return Err(no("playlist above 4 MiB")); }
+        let mut lines = text.lines();
+        if lines.next()!=Some("#EXTM3U") || lines.next()!=Some("#EXT-X-VERSION:7") {
+            return Err(no("expected version 7 HLS media playlist"));
+        }
+        let target = lines.next().and_then(|x| x.strip_prefix("#EXT-X-TARGETDURATION:"))
+            .and_then(|x| x.parse::<u32>().ok()).ok_or_else(|| bad("missing HLS target"))?;
+        let init = lines.next().and_then(|x| x.strip_prefix("#EXT-X-MAP:URI=\""))
+            .and_then(|x| x.strip_suffix('"')).ok_or_else(|| no("need one initialization map"))?;
+        uri(init)?;
+        let mut segments = Vec::new();
+        loop {
+            let tag = lines.next().ok_or_else(|| bad("missing end tag"))?;
+            if tag=="#EXT-X-ENDLIST" { break; }
+            let ms = millis(tag.strip_prefix("#EXTINF:").and_then(|x| x.strip_suffix(','))
+                .ok_or_else(|| no("expected untitled EXTINF"))?)?;
+            if target==0 || ms==0 || (ms as u64+500)/1000>target as u64 { return Err(bad("invalid HLS duration")); }
+            let name = lines.next().ok_or_else(|| bad("missing media URI"))?;
+            uri(name)?;
+            if segments.len()==10000 { return Err(no("too many HLS entries")); }
+            segments.push((ms,name.to_owned()));
+        }
+        if lines.next().is_some() || segments.is_empty() { return Err(bad("empty or trailing HLS data")); }
+        Ok(Self{init:init.to_owned(),segments})
+    }
+}
+
+#[derive(Debug,PartialEq)]
+pub struct Dash {
+    pub bandwidth:u32,pub width:u16,pub height:u16,pub codecs:String,
+    pub duration_ms:u32,pub segment_ms:u32,
+}
+impl Dash {
+    pub fn write(&self) -> R<String> {
+        if self.bandwidth==0 || self.width==0 || self.height==0 || self.segment_ms==0 || self.duration_ms==0 ||
+            self.codecs.is_empty() || self.codecs.len()>80 || !self.codecs.bytes().all(|x| x.is_ascii_alphanumeric() || x==b'.') {
+            return Err(bad("invalid DASH video attributes"));
+        }
+        Ok(format!(r#"<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" profiles="urn:mpeg:dash:profile:isoff-live:2011" minBufferTime="PT2S" mediaPresentationDuration="PT{}S">
+<Period start="PT0S"><AdaptationSet mimeType="video/mp4" segmentAlignment="true" startWithSAP="1">
+<SegmentTemplate timescale="1000" duration="{}" startNumber="1" initialization="init.mp4" media="$Number$.m4s"/>
+<Representation id="v" bandwidth="{}" width="{}" height="{}" codecs="{}"/>
+</AdaptationSet></Period></MPD>"#,seconds(self.duration_ms as u64),self.segment_ms,self.bandwidth,self.width,self.height,self.codecs))
+    }
+    /// Canonical MPDs only. Never evaluate entities or external references.
+    pub fn read(s:&str) -> R<Self> {
+        if s.len()>2048 { return Err(no("expected compact single representation MPD")); }
+        let attr = |key:&str| s.split_once(key).and_then(|x| x.1.split_once('"')).map(|x| x.0)
+            .ok_or_else(|| bad("missing MPD attribute"));
+        let err = |_| bad("invalid MPD integer");
+        let h = Self{bandwidth:attr(" bandwidth=\"")?.parse().map_err(err)?,
+            width:attr(" width=\"")?.parse().map_err(err)?,height:attr(" height=\"")?.parse().map_err(err)?,
+            codecs:attr(" codecs=\"")?.to_owned(),segment_ms:attr(" duration=\"")?.parse().map_err(err)?,
+            duration_ms:millis(attr(" mediaPresentationDuration=\"PT")?.strip_suffix('S').ok_or_else(|| bad("expected seconds"))?)?};
+        if h.write()?!=s { return Err(no("unsupported MPD structure")); }
+        Ok(h)
+    }
+}
+
+/// First random access point at or beyond each target measured from the last cut.
+pub fn cuts(samples:&[(u32,bool)],target:u64) -> R<Vec<usize>> {
+    if target==0 || samples.len()>1_000_000 || !matches!(samples.first(),Some((_,true))) {
+        return Err(bad("need nonzero target, initial sync and at most one million samples"));
+    }
+    let mut out = vec![0];
+    let mut elapsed = 0u64;
+    for (i,&(d,sync)) in samples.iter().enumerate() {
+        if d==0 { return Err(bad("zero sample duration")); }
+        if sync && elapsed>=target { out.push(i); elapsed=0; }
+        elapsed+=d as u64;
+    }
+    out.push(samples.len());
+    Ok(out)
+}
+
+fn atom(id:&[u8;4],payload:&[u8]) -> Vec<u8> {
+    let mut b = ((payload.len()+8) as u32).to_be_bytes().to_vec();
+    b.extend(id);
+    b.extend(payload);
+    b
+}
+/// Assemble a single track fragment with caller-authored complete mfhd,
+/// tfhd (moof-relative) and tfdt boxes. Samples inherit flags from defaults,
+/// with identical presentation and decode timestamps.
+pub fn fragment(headers:[&[u8];3],samples:&[(u32,&[u8])]) -> R<Vec<u8>> {
+    for (h,id) in headers.iter().zip([b"mfhd",b"tfhd",b"tfdt"]) {
+        if !(16..=128).contains(&h.len()) || &h[4..8]!=id || h[..4]!=(h.len() as u32).to_be_bytes() {
+            return Err(bad("fragment header type or length mismatch"));
+        }
+    }
+    if headers[1][11]&1!=0 { return Err(no("absolute base data offset")); }
+    if samples.is_empty() || samples.len()>65536 { return Err(no("need 1..65536 samples")); }
+    let [mf,tf,dt] = headers;
+    let offset = 8+mf.len()+8+tf.len()+dt.len()+20+8*samples.len()+8;
+    let mut run = vec![0,0,3,1];
+    run.extend((samples.len() as u32).to_be_bytes());
+    run.extend((offset as u32).to_be_bytes());
+    let mut size = 0usize;
+    for &(d,b) in samples {
+        if d==0 || b.is_empty() || b.len()>(64<<20)-size { return Err(bad("empty sample or fragment above 64 MiB")); }
+        size+=b.len();
+        run.extend(d.to_be_bytes());
+        run.extend((b.len() as u32).to_be_bytes());
+    }
+    let traf = atom(b"traf",&[tf,dt,&atom(b"trun",&run)].concat());
+    let mut out = atom(b"moof",&[mf,&traf].concat());
+    out.extend((size as u32+8).to_be_bytes());
+    out.extend(b"mdat");
+    for &(_,b) in samples { out.extend(b); }
+    Ok(out)
+}
