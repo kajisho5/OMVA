@@ -55,6 +55,7 @@ pub mod chapters;
 pub mod decimal;
 pub mod digest;
 pub mod edit_list;
+pub mod ts_writer;
 pub mod flac;
 pub mod flac_file;
 pub mod font;
