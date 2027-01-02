@@ -77,6 +77,35 @@ Standalone Rust 2021 scratch builds used overflow checks. The hostile driver use
 
 The unmodified encoder passed all 29 standalone tests. The tests detected 34 of 34 planted faults. Each fault was compiled separately from a clean copy.
 
+## VP9 matched quality
+
+10 clips at 256×144, 16 frames each. libvpx-vp9 used its default CRF of 32. Rust IVF signals 24 fps and FFmpeg 25 fps. Metrics pair raw frames by display index. Re-encoding all ten references at 24 fps changed only the IVF rate field. Both decoders agreed on every sample in 101 Rust and 10 reference streams.
+The optimized build reproduced all 38 matched endpoints byte for byte on 3 runs each.
+
+| Metric | libvpx-vp9 bytes | Rust bytes | Size ratio | libvpx-vp9 s | Baseline s | Optimized s | Time ratio |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| PSNR | 304,272 | 492,550 | 1.62× | 5.5255 | 21.0126 | 12.4990 | 2.26× |
+| SSIM | 304,272 | 522,726 | 1.72× | 5.5255 | 23.4250 | 13.6044 | 2.46× |
+
+| Clip | PSNR qindex | Size | Time | SSIM qindex | Size | Time |
+|---|---:|---:|---:|---:|---:|---:|
+| motion-8 | 46–47 | 2.30× | 6.93× | 41–42 | 2.46× | 5.31× |
+| quiet-8 | 28–29 | 2.30× | 9.44× | 32–33 | 2.15× | 10.36× |
+| grain-8 | 79–80 | 1.48× | 1.45× | 77–78 | 1.58× | 1.40× |
+| cuts-8 | 66–67 | 1.57× | 4.91× | 63–64 | 1.62× | 8.31× |
+| screen-8 | 28–29 | 2.18× | 4.43× | 22–23 | 2.37× | 5.31× |
+| motion-10 | 52–53 | 2.34× | 3.65× | 47–48 | 2.46× | 4.03× |
+| quiet-10 | 38–39 | 2.20× | 4.34× | 39–40 | 2.13× | 4.36× |
+| grain-10 | 81–82 | 1.49× | 0.82× | 79–80 | 1.58× | 0.94× |
+| cuts-10 | 69–70 | 1.57× | 3.63× | 68–69 | 1.61× | 3.73× |
+| screen-10 | 36–37 | 2.19× | 1.77× | 29–30 | 2.42× | 1.79× |
+
+Ratios divide Rust by libvpx-vp9. Estimates interpolate between adjacent qindices separately for PSNR average and SSIM All. Timings include startup and I/O on a shared machine. libvpx-vp9 and optimized settings use medians of 3 runs. Baseline times use one run per setting. Timing comparisons are approximate because the load varied during compilation and concurrent encoder runs.
+
+No size comparison reached 1.3×. The largest differences were on motion, text and quiet scenes. Likely contributors are the short search, a limited set of predictor combinations and directional modes, the 16×16 partition and 8×8 transform ceilings, fixed probabilities and signaling the same small-block syntax even across smooth areas. Hard cuts lack adaptive key frames. Noise is expensive for both encoders. The time comparison includes serial trials and full reconstruction of several candidate modes. These effects were not measured separately.
+
+cargo test passed 682 tests, cargo test --example vp9_encode completed with no separate tests. cargo clippy and cargo clippy --example vp9_encode were clean. python3 .claude/skills/verify/check.py vp9_encoder passed in 12.4 seconds with the lossless and quantized dual-decoder tests.
+
 ## Next
 
-Record matched-quality sizes and times and repository results.
+Keep this draft open. The measured size gap and remaining tool limits are recorded above.
