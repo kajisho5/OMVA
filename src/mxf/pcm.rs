@@ -305,4 +305,36 @@ mod tests {
             assert!(read(&bytes).is_err(),"offset {pos}");
         }
     }
+
+    #[test]
+    fn partition_keys_and_essence_placement() {
+        let original = write_pcm(Pattern::Op1a,PREFIX,1,16,&[0;3840]).unwrap();
+        let f = read(&original).unwrap();
+        let footer = f.items().iter().find(|p| p.partition() && p.key[13]==4).unwrap();
+        let start = footer.offset;
+        let value = start+17+usize::from(footer.width);
+        let mut closed = original.clone();
+        closed[start+14] = 2;
+        assert!(read(&closed).is_ok());
+        for (pos,v) in [(14,0),(14,5),(15,1),(start+14,1),(start+14,3),(start+15,1)] {
+            let mut data = original.clone();
+            data[pos] = v;
+            assert!(read(&data).is_err(),"partition key byte {pos} = {v}");
+        }
+        let mut data = original.clone();
+        data[value+24..value+32].fill(0);
+        assert!(read(&data).is_err());
+        let rip = f.items().last().unwrap().offset;
+        let mut data = original[..rip].to_vec();
+        assert!(read(&data).is_ok());
+        data[value+59] = 1;
+        assert!(read(&data).is_err());
+        data[value+59] = 0;
+        data[value+63] = 1;
+        assert!(read(&data).is_err());
+        let audio = f.items().iter().find(|p| p.essence().is_some()).unwrap();
+        let mut data = original.clone();
+        data.splice(rip..rip,original[audio.offset..start].iter().copied());
+        assert!(read(&data).is_err());
+    }
 }
