@@ -39,11 +39,29 @@ impl<'a> Frame<'a> {
         [l+1.5748*v,l-0.1873*u-0.4681*v,l+1.8556*u].map(|s| s.clamp(0.,1.))
     }
 
-    /// Return a full-size mask. Hue is in degrees, saturation and value in [0,1].
+    fn matches(self,key:Key,x:usize,y:usize) -> bool {
+        let [a,b,c] = self.planes;
+        let i = y*a.w+x;
+        match key {
+            Key::Luma(lo,hi) => {
+                let weighted = if self.layout==Layout::Rgb {
+                    2126*u32::from(a.p[i])+7152*u32::from(b.p[i])+722*u32::from(c.p[i])
+                } else { 10000*u32::from(a.p[i]) };
+                (lo..=hi).contains(&(f64::from(weighted)/(10000.*f64::from(a.peak))))
+            }
+            Key::Hsv{hue,radius,min_s,min_v} => {
+                let [h,s,v] = hsv(self.rgb(x,y));
+                let d = (h-hue).abs();
+                d.min(360.-d)<=radius && s>=min_s && v>=min_v
+            }
+        }
+    }
+
+    /// Return a full-size mask. Luma uses the original Y plane or BT.709 RGB weights. Hue is in degrees, saturation and value in [0,1].
     pub fn key(self,key:Key) -> R<Vec<u16>> {
         let a = self.planes[0];
         key.check()?;
-        a.map(|x,y,_| if key.hit(self.rgb(x,y)) { a.peak as f64 } else { 0. })
+        a.map(|x,y,_| if self.matches(key,x,y) { a.peak as f64 } else { 0. })
     }
 
     /// Transform RGB triples, then box-average chroma in partial edge cells.
@@ -58,6 +76,34 @@ impl<'a> Frame<'a> {
         }
         let (sx,sy) = sampling(self.layout);
         let max = a.peak as f64;
+        if matches!(op,Color::Vibrance(0.)) {
+            return Ok(self.planes.map(|p| p.p.to_vec()));
+        }
+        // Desaturation leaves Y intact. Average original or neutral chroma
+        // over the actual cell without clipping through the RGB gamut.
+        if self.layout!=Layout::Rgb && matches!(op,Color::Mono|Color::Keep(_)) {
+            let mid = (a.peak/2)+1;
+            let mut out = [a.p.to_vec(),vec![mid;b.p.len()],vec![mid;b.p.len()]];
+            if let Color::Keep(k) = op {
+                for cy in 0..b.h {
+                    for cx in 0..b.w {
+                        let (mut kept,mut n) = (0u32,0u32);
+                        for y in cy*sy..((cy+1)*sy).min(a.h) {
+                            for x in cx*sx..((cx+1)*sx).min(a.w) {
+                                kept += u32::from(self.matches(k,x,y));
+                                n += 1;
+                            }
+                        }
+                        let i = cy*b.w+cx;
+                        for (dst,p) in out[1..].iter_mut().zip(&self.planes[1..]) {
+                            let sum = kept*u32::from(p.p[i])+(n-kept)*u32::from(mid);
+                            dst[i] = ((sum+n/2)/n) as u16;
+                        }
+                    }
+                }
+            }
+            return Ok(out);
+        }
         let mut out = [vec![0;a.p.len()],vec![0;b.p.len()],vec![0;b.p.len()]];
         for cy in 0..b.h {
             for cx in 0..b.w {
@@ -67,7 +113,7 @@ impl<'a> Frame<'a> {
                         let rgb = self.rgb(x,y);
                         let l = luma(rgb);
                         let [r,g,blue] = match op {
-                            Color::Keep(k) if k.hit(rgb) => rgb,
+                            Color::Keep(k) if self.matches(k,x,y) => rgb,
                             Color::Keep(_) | Color::Mono => [l;3],
                             Color::Vibrance(amount) => {
                                 let factor = 1.+amount*(1.-hsv(rgb)[1]);
@@ -131,16 +177,7 @@ impl Key {
         if valid { Ok(()) } else { Err(bad("invalid color key interval")) }
     }
 
-    fn hit(self,p:[f64;3]) -> bool {
-        match self {
-            Self::Luma(a,b) => (a..=b).contains(&luma(p)),
-            Self::Hsv{hue,radius,min_s,min_v} => {
-                let [h,s,v] = hsv(p);
-                let d = (h-hue).abs();
-                d.min(360.-d)<=radius && s>=min_s && v>=min_v
-            }
-        }
-    }
+
 }
 
 pub enum Color<'a> { Mono,Keep(Key),Pseudo,Vibrance(f64),Palette(&'a [[u16;3]]) }
@@ -268,5 +305,46 @@ impl Frame<'_> {
         Ok(bins.iter().take(limit).map(|b| {
             std::array::from_fn(|i| ((b[i]+b[3]/2)/b[3]) as u16)
         }).collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn full_range_chroma_does_not_change_native_luma() {
+        let frame = Frame::join(Layout::Yuv420,3,1,8,[&[0,128,255],&[255,0],&[255,0]]).unwrap();
+        assert_eq!(frame.key(Key::Luma(0.,0.)).unwrap(),[255,0,0]);
+        assert_eq!(frame.key(Key::Luma(1.,1.)).unwrap(),[0,0,255]);
+        let keep = frame.color(Color::Keep(Key::Luma(0.,0.))).unwrap();
+        assert_eq!(keep,[vec![0,128,255],vec![192,128],vec![192,128]]);
+        let mono = frame.color(Color::Mono).unwrap();
+        assert_eq!(mono,[vec![0,128,255],vec![128;2],vec![128;2]]);
+    }
+
+    #[test]
+    fn identity_preserves_codes_outside_rgb_gamut() {
+        for bits in 8..=16 {
+            let peak = ((1u32<<bits)-1) as u16;
+            let y = [0,peak,0,peak,peak,0,peak,0,peak];
+            for (layout,n) in [(Layout::Yuv420,4),(Layout::Yuv422,6),(Layout::Yuv444,9)] {
+                let data = [&y[..],&y[..n],&y[..n]];
+                let f = Frame::join(layout,3,3,bits,data).unwrap();
+                for op in [Color::Vibrance(0.),Color::Keep(Key::Luma(0.,1.))] {
+                    assert_eq!(f.color(op).unwrap(),data.map(|p| p.to_vec()));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn grey_key_includes_both_endpoints() {
+        for value in 0..=255 {
+            let sample = [value];
+            let f = Frame::join(Layout::Rgb,1,1,8,[&sample;3]).unwrap();
+            let y = f64::from(value)/255.;
+            assert_eq!(f.key(Key::Luma(y,y)).unwrap(),[255]);
+        }
     }
 }
