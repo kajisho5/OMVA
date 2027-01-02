@@ -85,6 +85,7 @@ pub mod movie;
 pub mod mpeg_audio;
 pub mod mpeg2;
 pub mod mux;
+pub mod opus;
 pub mod output;
 mod parallel;
 pub mod picture;
