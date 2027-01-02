@@ -32,3 +32,10 @@ frames on Linux. macOS and Windows have not been run.
 The unmodified control passed. Eight mutations failed the picture check:
 scan order, coefficient sign, inverse Walsh rounding, motion sign, short
 vector tree order, partition choice, filter limit and predictor clamping.
+
+Linux verification complete. CARGO_PROFILE_DEV_DEBUG=0 cargo test
+passed 773 tests with no failures or ignores. cargo clippy passed.
+CARGO_PROFILE_DEV_DEBUG=0 python3 .claude/skills/verify/check.py
+full-vp8-encoder vp8-encoder passed both components. Additional
+15-frame diagonal pans with a fixed noise field gave matched ratios
+of 1.052 and 0.977 at 720p and 1080p respectively.
