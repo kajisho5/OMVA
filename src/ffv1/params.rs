@@ -5,7 +5,7 @@ use crate::{unsupported, R};
 #[derive(Clone)]
 pub(super) struct Params {
     pub(super) version: u8,
-    pub(super) micro: u8,
+    pub(super) micro: u32,
     pub(super) coder: u8,
     pub(super) table: [u8; 256],
     pub(super) rgb: bool,
@@ -84,7 +84,7 @@ pub(super) fn parse(bits: &mut Reader<'_>, configuration: bool) -> R<Params> {
         let v = bits.symbol(&mut state, false)?;
         if v < 4 { return Err(unsupported("unsupported_profile", "FFV1 experimental version 3")); }
         // Future micro-versions remain compatible with the stable syntax.
-        v.min(255) as u8
+        v as u32
     } else { 0 };
     let coder = bits.symbol(&mut state, false)?;
     if coder > 2 { return Err(unsupported("unsupported_element", "FFV1 reserved entropy coder")); }
@@ -204,7 +204,29 @@ mod tests {
     }
 
     #[test]
+    fn future_micro_version_is_reported_exactly() {
+        let mut bits = Writer::new();
+        let mut state = [128;32];
+        // Version 3, range coding, one monochrome slice and one table set.
+        for n in [3,300,1,0,8] { bits.symbol(&mut state,false,n); }
+        bits.bit(&mut state[0],false);
+        for _ in 0..2 { bits.symbol(&mut state,false,0); }
+        bits.bit(&mut state[0],false);
+        for n in [0,0,1] { bits.symbol(&mut state,false,n); }
+        for _ in 0..5 { bits.symbol(&mut [128;32],false,127); }
+        bits.bit(&mut state[0],false);
+        for _ in 0..2 { bits.symbol(&mut state,false,1); }
+        let mut data = bits.finish(false);
+        data.extend_from_slice(&crc(&data).to_be_bytes());
+        let decoder = crate::ffv1::Decoder::new(1,1,&data).unwrap();
+        assert_eq!(decoder.version().unwrap().1,300);
+    }
+
+    #[test]
     fn configuration_crc_and_quantization() {
+        let (_,record) = create(&Format { vsub: 0, ..format() },1,1,1).unwrap();
+        let parsed = configuration(&record).unwrap();
+        assert_eq!((parsed.hsub,parsed.vsub),(1,0));
         assert_eq!(crc(b"123456789"), 0x89a1897f);
         for coder in [0,1] {
             let (p,mut bytes) = create(&format(), 3, 2, coder).unwrap();
