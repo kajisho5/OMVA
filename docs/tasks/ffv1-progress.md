@@ -43,6 +43,10 @@ Two Rust runs with overflow checks and a 600,000 KiB process address-space limit
 
 Edits included bit flips, fills, deletions, truncation, duplication, byte swaps, reversal, overwrite and insertion. All 1,062 decoded results passed format, plane length and sample bounds checks. The other 26,938 attempts returned errors. Accepted damaged streams have no independent pixel oracle. Another 6,000 encoder cases per run changed plane counts, samples, precision, sampling shifts and dimensions. All 2,033 successful encodes decoded to the input samples, with 3,967 errors. Neither run panicked or exceeded ten seconds per case. Maximum measured decode and encode times were 89.21 ms and 3.16 ms respectively. Peak child RSS was 44,532 KiB. The accepted output logs matched byte for byte across both runs.
 
+## Stage 3 — Repository checks
+
+On Linux, cargo test passed 718 tests. Both example test targets and cargo clippy (default and both examples) passed. python3 .claude/skills/verify/check.py ffv1 passed with the pinned FFmpeg 9.1 build in 8.9 s for the comparison script.
+
 ## Next
 
-Finish the repository-wide checks and pinned comparison.
+Review the draft and the documented coverage limits.
