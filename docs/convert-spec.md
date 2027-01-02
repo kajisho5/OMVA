@@ -1,8 +1,8 @@
-# OMVA convert Component Specification v0.14 Draft
+# OMVA convert Component Specification v0.15 Draft
 
-Created 2026-12-25. The first component of Stage 4. It changes what the other components only copy: this version sets the volume of the sound, gives the pictures another size, part, direction, rate or quality, and adds subtitles, as a track or drawn into the pictures. Reading and writing are stated in movie-model-spec.md, decoding in audio-decode-spec.md and video-decode-backend-spec.md, encoding in encode-spec.md, measuring in loudness-spec.md. Error codes are those of the OMVA Error Taxonomy Registry 0.10.
+Created 2026-12-25. The first component of Stage 4. It changes what the other components only copy: this version sets the volume of the sound, gives the pictures another size, part, direction, rate or quality, and adds subtitles, as a track or drawn into the pictures. Reading and writing are stated in movie-model-spec.md, decoding in audio-decode-spec.md and video-decode-backend-spec.md, encoding in encode-spec.md, measuring in loudness-spec.md. Error codes are those of the OMVA Error Taxonomy Registry 0.13.
 
-Status: Draft. Reference implementation: `src/convert.rs`, `src/convert_pictures.rs`, `src/presented.rs`, `src/scale.rs`, `src/reshape.rs`, `src/mux/compose.rs`, `src/subtitles.rs`, `src/convert_drawn.rs`, `src/lettering.rs`, `src/font.rs`, `src/raster.rs`.
+Status: Draft. Reference implementation: `src/convert.rs`, `src/convert_pictures.rs`, `src/presented.rs`, `src/scale.rs`, `src/reshape.rs`, `src/filters/recipe.rs`, `src/filters_sound/recipe.rs`, `src/mux/compose.rs`, `src/subtitles.rs`, `src/convert_drawn.rs`, `src/lettering.rs`, `src/font.rs`, `src/raster.rs`.
 
 ## 1. Role and Responsibility
 
@@ -21,6 +21,8 @@ convert [--format json|xml|csv] [--faststart | --no-faststart] [--overwrite] <in
         [--crop <W>x<H>+<X>+<Y>] [--turn 90|180|270] [--mirror] [--upright]
         [--size <W>x<H> | --size <W>x | --size x<H> | --fit <W>x<H> | --fill <W>x<H>]
         [--rate <N>[/<D>] | --rate <decimal>] [--qp <0-51>]
+        [--filter '<name> [<argument>=<value> ...]' ...] [--sound-filter '<name> [<argument>=<value> ...]' ...]
+convert --list-filters
 ```
 
 - `--loudness` is the integrated loudness that the sound is to have, `--gain` the change of its volume
@@ -32,13 +34,14 @@ convert [--format json|xml|csv] [--faststart | --no-faststart] [--overwrite] <in
 - `--draw-subtitles` is a file of the same kinds. Its text becomes a part of the pictures (§6.5 to §6.8), so every player shows it and nobody can switch it off. `--font` is the font file for it, `--font-number` the font in a file with several, counted from 1 (default 1)
 - `--size` is the size of the pictures as they are shown, `--qp` how finely they are encoded (§5)
 - `--crop` is the part of the pictures that remains, `--fit` and `--fill` are sizes of another shape, `--turn`, `--mirror` and `--upright` are about the direction (§5.7), `--rate` is the number of pictures in a second (§5.8)
-- A request without `--loudness`, `--gain`, `--subtitles`, `--draw-subtitles` and any of those about the pictures changes nothing and is a usage error, like an unknown or missing argument, `--loudness` together with `--gain`, two of `--size`, `--fit` and `--fill`, an option without the one to which it belongs, and a value that is not a number, with exit code 2. A processing failure has exit code 1. Both are one line of JSON on stderr. The report goes to stdout with exit code 0
+- `--filter` and `--sound-filter` change the samples: fades, a picture over the movie, colours, blurs, equalizers, a second sound and more. They can be given several times (filters-spec.md). `--list-filters` writes all of them with their arguments as JSON
+- A request without `--loudness`, `--gain`, `--subtitles`, `--draw-subtitles`, `--filter`, `--sound-filter` and any of those about the pictures changes nothing and is a usage error, like an unknown or missing argument, `--loudness` together with `--gain`, two of `--size`, `--fit` and `--fill`, an option without the one to which it belongs, and a value that is not a number, with exit code 2. A processing failure has exit code 1. Both are one line of JSON on stderr. The report goes to stdout with exit code 0
 
 ## 3. Checks Before the Work
 
 In this order. The first one that fails ends the run. Encoding begins only when all of them hold, so a request that cannot be fulfilled fails before the long work.
 
-1. The output is neither the input nor a subtitle file nor the font: io_error / output_is_input
+1. The output is neither the input nor a subtitle file nor the font nor a file that a filter reads: io_error / output_is_input
 2. The output does not exist, or `--overwrite` is given: io_error / output_exists
 3. A number is outside of its range (`--true-peak` above 0, `--limiter` below 0, `--qp` above 51, `--rate` outside of §5.8, a value that is not finite): invalid_argument / invalid_range
 4. The input is read by movie-model-spec.md §3, and its tracks can be copied (cut-extract-join-spec.md §3, 6 to 8)
@@ -47,7 +50,8 @@ In this order. The first one that fails ends the run. Encoding begins only when 
 7. (pictures) The input has a video track that shows pictures (unsupported_format / no_video_track, no_samples), and they can be decoded (video-decode-backend-spec.md §4, and frame-extract-spec.md §3.3 for Dolby Vision), unless only the file turns them (§5.7). The size and the part are possible (§5.1, §5.7), and the encoder can write it: invalid_argument / invalid_request, unsupported_format / dimensions_exceeded. That a picture is damaged is found when its turn comes
 8. (drawn subtitles) The font can be used and has every character of the text (§6.5), the text fits into the picture (§6.6), and each subtitle appears while the movie shows a picture (§6.7)
 9. (subtitles) The file can be read (§6.1), the input has a video track (unsupported_format / no_video_track), and no subtitle begins behind the end of the movie (§6.3)
-10. (sound) The sound is measured, and the target can be reached (§4.2)
+10. (filters) Names, arguments, times and files are right (filters-spec.md §6): invalid_argument / invalid_filter
+11. (sound) The sound is measured, and the target can be reached (§4.2)
 
 ## 4. The Volume
 
@@ -325,8 +329,8 @@ As in movie-model-spec.md §7, with `action` for each stream and up to four more
 
 | Section | Fields |
 |---|---|
-| `sound` | `track`, `action`, `reason` (if it was copied), `input_lufs`, `input_true_peak_dbtp`, `gain_db`, `limiter_db` (the largest reduction), `limited_seconds` (for how long the sound was lowered by more than 0.1 dB), `output_lufs`, `output_true_peak_dbtp`, `samples`, `bit_rate` (requested or chosen), `average_bit_rate` |
-| `pictures` | `track`, `action`, `reason` (if they were not encoded), `input_size`, `size` (both as shown), `qp`, `pictures`, `key_frames`, `psnr_db` and `lowest_psnr_db` (how far the brightness is from what was encoded, over all pictures and in the worst one), `input_bytes`, `bytes`, `average_bit_rate`, `used_part` (of the input) and `filled_part` (of the output, as `<W>x<H>+<X>+<Y>` and as they are shown), `orientation` (how the file turns the pictures now), `rate`, `repeated`, `dropped` |
+| `sound` | `track`, `action`, `reason` (if it was copied), `input_lufs`, `input_true_peak_dbtp`, `gain_db`, `limiter_db` (the largest reduction), `limited_seconds` (for how long the sound was lowered by more than 0.1 dB), `output_lufs`, `output_true_peak_dbtp`, `samples`, `bit_rate` (requested or chosen), `average_bit_rate`, `filters` |
+| `pictures` | `track`, `action`, `reason` (if they were not encoded), `input_size`, `size` (both as shown), `qp`, `pictures`, `key_frames`, `psnr_db` and `lowest_psnr_db` (how far the brightness is from what was encoded, over all pictures and in the worst one), `input_bytes`, `bytes`, `average_bit_rate`, `used_part` (of the input) and `filled_part` (of the output, as `<W>x<H>+<X>+<Y>` and as they are shown), `orientation` (how the file turns the pictures now), `rate`, `repeated`, `dropped`, `filters` |
 | `drawn_subtitles` | `path`, `syntax`, `cues`, `left_out`, `shortened`, `markup_removed`, `font` (its full name, from `name`), `fonts` (how many the file has), `font_size` (in samples of the picture as it is shown), `most_lines`, `pictures` (with text), `divided` (pictures, §6.7), `largest_shift_ms` |
 | `subtitles` | `path`, `syntax` (`subrip` or `webvtt`), `language`, `enabled`, `cues`, `left_out`, `shortened`, `markup_removed` |
 
@@ -366,6 +370,7 @@ Compared with ffmpeg 9.1, which does the same with `-af loudnorm` or `-af volume
 
 ## Change History
 
+- v0.15 (2027-01-02): Filters for pictures and sound (filters-spec.md)
 - v0.14 (2027-01-02): Animations in GIF and WebP, and movies in FFV1, can be changed. The codec of a track is checked only if the track is copied
 - v0.13 (2027-01-02): Movies in Motion JPEG and PNG can be changed
 - v0.12 (2027-01-02): Pictures with more chroma samples than 4:2:0, and pictures in G, B and R, can be changed (§5.3)

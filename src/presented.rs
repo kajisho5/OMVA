@@ -166,7 +166,7 @@ impl<'a> Pictures<'a> {
     }
 
     /// Decode the pictures on all processors. Each of them is handed to `change` where
-    /// it was decoded. This thread hands the results to `take`, in the order in which the
+    /// it was decoded, with its number in the order of the movie as its time. This thread hands the results to `take`, in the order in which the
     /// movie shows the pictures.
     pub fn each<T: Send>(
         &self,
@@ -174,7 +174,13 @@ impl<'a> Pictures<'a> {
         mut take: impl FnMut(T) -> R<()>,
     ) -> R<()> {
         let helpers = Helpers::new(processors() - 1);
-        self.parts.iter().try_for_each(|part| self.each_of(part, &helpers, &change, &mut take))
+        let mut before = 0;
+        self.parts.iter().try_for_each(|part| {
+            let change = |frame: DecodedFrame| change(DecodedFrame { pts: frame.pts + before, ..frame });
+            self.each_of(part, &helpers, &change, &mut take)?;
+            before += part.pictures.len() as i64;
+            Ok(())
+        })
     }
 
     fn each_of<T: Send>(

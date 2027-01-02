@@ -6,6 +6,7 @@ pub mod sound;
 pub mod stretch;
 mod catalog;
 mod chain;
+pub mod recipe;
 pub use catalog::{Config,Arg,Kind,Spec,catalog,catalog_json};
 pub use chain::{Chain,Format};
 use catalog::Group;

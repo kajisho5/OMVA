@@ -5,6 +5,8 @@
 
 use omva::aac::encode::{Encoded, Encoder, Request as Wish, Settings, PRIMING};
 use omva::digest::Digest;
+use omva::filters::recipe::Recipe;
+use omva::filters_sound::recipe::Recipe as SoundRecipe;
 use omva::input::{read_file, Input};
 use omva::limiter::{Limited, Limiter};
 use omva::math::from_decibels;
@@ -51,6 +53,9 @@ const FAINT: f64 = -60.0;
 const FRAME: usize = omva::aac::FRAME;
 
 fn main() {
+    if std::env::args_os().skip(1).eq(["--list-filters"]) {
+        return writer::tell("convert", &["--list-filters"], omva::filters::recipe::listed);
+    }
     writer::main(writer::Component {
         name: "convert",
         options: &[
@@ -79,13 +84,17 @@ fn main() {
             "--fill",
             "--rate",
             "--qp",
+            "--filter",
+            "--sound-filter",
         ],
         arguments: "[--format json|xml|csv] [--faststart | --no-faststart] [--overwrite] <input> --output <path> \
                     [--loudness <LUFS> | --gain <dB>] [--true-peak <dBTP> [--limiter <dB>]] [--track <n>] \
                     [--sound-bit-rate <bits/s>] [--subtitles <path> [--language <code>]] \
                     [--draw-subtitles <path> --font <path> [--font-number <n>]] [--crop <W>x<H>+<X>+<Y>] \
                     [--turn 90|180|270] [--mirror] [--upright] [--size <W>x<H> | --fit <W>x<H> | --fill <W>x<H>] \
-                    [--rate <N>[/<D>]|<decimal>] [--qp <0-51>]",
+                    [--rate <N>[/<D>]|<decimal>] [--qp <0-51>] \
+                    [--filter '<name> [<argument>=<value> ...]' ...] \
+                    [--sound-filter '<name> [<argument>=<value> ...]' ...] | --list-filters",
         several_inputs: false,
         request: Request::read,
         run,
@@ -116,6 +125,10 @@ struct Request {
     subtitles: Option<(String, [u8; 3])>,
     drawn: Option<Drawn>,
     pictures: Option<pictures::Wanted>,
+    /// What `--filter` says, in this order.
+    filters: Vec<String>,
+    /// What `--sound-filter` says.
+    sound_filters: Vec<String>,
 }
 
 /// Subtitles that are to be drawn into the pictures: the paths of their file and of a
@@ -169,7 +182,11 @@ impl Request {
             (None, None) if number.is_none() => None,
             _ => return None,
         };
-        let is_about_pictures = is_upright || turn != Orientation::UPRIGHT || frame.is_some() || crop.is_some() || rate.is_some();
+        let sound_filters: Vec<String> = options.all("--sound-filter").map(str::to_string).collect();
+        // Filters alone leave the volume as it is behind them.
+        let volume = volume.or((!sound_filters.is_empty()).then_some(Volume::Gain(0.0)));
+        let filters: Vec<String> = options.all("--filter").map(str::to_string).collect();
+        let is_about_pictures = !filters.is_empty() || is_upright || turn != Orientation::UPRIGHT || frame.is_some() || crop.is_some() || rate.is_some();
         let wanted = pictures::Wanted { crop, turn, is_upright, frame, rate, qp };
         let pictures = (is_about_pictures || qp.is_some() || drawn.is_some()).then_some(wanted);
         if volume.is_none() && is_about_sound || subtitles.is_none() && language.is_some() {
@@ -186,6 +203,8 @@ impl Request {
             subtitles: subtitles.map(|path| (path, language.unwrap_or(*b"und"))),
             drawn,
             pictures,
+            filters,
+            sound_filters,
         })
     }
 
@@ -249,6 +268,40 @@ fn borrowed(samples: &[Vec<f32>]) -> Vec<&[f32]> {
     samples.iter().map(Vec::as_slice).collect()
 }
 
+/// The sound of the input with the filters of the request.
+struct Filtered {
+    sound: Sound,
+    recipe: Option<SoundRecipe>,
+    /// The levels in front of the filters, if there are any.
+    input: Option<Measurement>,
+}
+
+impl std::ops::Deref for Filtered {
+    type Target = Sound;
+    fn deref(&self) -> &Sound {
+        &self.sound
+    }
+}
+
+impl Filtered {
+    fn decode(&self, mut sink: impl FnMut(&[Vec<f32>]) -> R<()>) -> R<()> {
+        match &self.recipe {
+            Some(recipe) => recipe.decode(&self.sound, self.sound.start_time, sink),
+            None => self.sound.decode(&mut sink).map(|_| ()),
+        }
+    }
+
+    fn with(mut self, texts: &[String]) -> R<Filtered> {
+        if !texts.is_empty() {
+            let recipe = SoundRecipe::read(&texts.iter().map(String::as_str).collect::<Vec<_>>())?;
+            recipe.check(&self.sound, self.sound.start_time)?;
+            self.input = Some(measure(&self, Shape { gain: 0.0, ceiling: None })?);
+            self.recipe = Some(recipe);
+        }
+        Ok(self)
+    }
+}
+
 /// What becomes of the samples: a gain, and a limiter if there is a ceiling. Both
 /// in decibels.
 #[derive(Clone, Copy)]
@@ -258,7 +311,7 @@ struct Shape {
 }
 
 /// Hands on the samples in their new shape, part by part.
-fn shaped(sound: &Sound, shape: Shape, mut take: impl FnMut(&[Vec<f32>]) -> R<()>) -> R<Limited> {
+fn shaped(sound: &Filtered, shape: Shape, mut take: impl FnMut(&[Vec<f32>]) -> R<()>) -> R<Limited> {
     let factor = from_decibels(shape.gain);
     let limiter = |ceiling| Limiter::new(sound.channels, sound.sample_rate, shape.gain, ceiling);
     let mut limiter = shape.ceiling.map(limiter);
@@ -281,7 +334,7 @@ fn shaped(sound: &Sound, shape: Shape, mut take: impl FnMut(&[Vec<f32>]) -> R<()
     Ok(limited)
 }
 
-fn measure(sound: &Sound, shape: Shape) -> R<Measurement> {
+fn measure(sound: &Filtered, shape: Shape) -> R<Measurement> {
     let mut level = Level::new(sound);
     shaped(sound, shape, |samples| {
         level.push(&borrowed(samples));
@@ -292,7 +345,7 @@ fn measure(sound: &Sound, shape: Shape) -> R<Measurement> {
 
 /// The sound of the input, and what is to become of it.
 struct Change {
-    sound: Sound,
+    sound: Filtered,
     level: Measurement,
     shape: Shape,
     /// The loudness that it has in this shape before it is encoded, and the one
@@ -321,11 +374,11 @@ fn choose_gain(wanted: &Wanted, level: &Measurement) -> R<f64> {
 /// The shape with this gain in which no peak is above the limit. `room` is how far
 /// below the limit the peaks have to be, which is known only after the sound was
 /// encoded. Refused if that takes a limiter, and it is not allowed to do as much.
-fn choose_shape(wanted: &Wanted, sound: &Sound, level: &Measurement, gain: f64, room: Option<f64>) -> R<Shape> {
+fn choose_shape(wanted: &Wanted, sound: &Filtered, level: &Measurement, gain: f64, room: Option<f64>) -> R<Shape> {
     let (name, unit, peak, limit) = match wanted.true_peak {
         Some(limit) => ("true peak", "dBTP", level.true_peak_dbtp, limit),
         // What is beyond full scale already can stay there.
-        None => ("sample peak", "dBFS", level.sample_peak_dbfs, level.sample_peak_dbfs.map_or(0.0, |peak| peak.max(0.0))),
+        None => ("sample peak", "dBFS", level.sample_peak_dbfs, sound.input.as_ref().unwrap_or(level).sample_peak_dbfs.map_or(0.0, |peak| peak.max(0.0))),
     };
     let ceiling = limit - room.unwrap_or(0.0);
     let Some(peak) = peak.filter(|peak| peak.is_finite() && peak + gain > ceiling) else {
@@ -355,16 +408,17 @@ fn choose_shape(wanted: &Wanted, sound: &Sound, level: &Measurement, gain: f64, 
         let greatest = rounded(ceiling - peak);
         let result = stated(level.loudness_with(greatest));
         format!(
-            "a gain of {gain:.2} dB would raise the {name} from {peak:.2} to {:.2} {unit}, above {limit:.2}; the greatest \
+            "a gain of {gain:.2} dB would raise the {name} from {peak:.2}{behind} to {:.2} {unit}, above {limit:.2}; the greatest \
              possible gain is {greatest:.2} dB{result}; for more, --true-peak and --limiter together lower only the peaks",
-            peak + gain
+            peak + gain,
+            behind = if sound.recipe.is_some() { " behind the filters" } else { "" }
         )
     }))
 }
 
 /// The shape in which the sound has the loudness `target` before it is encoded, and
 /// the loudness that it really has. The search begins with `gain`.
-fn search(wanted: &Wanted, sound: &Sound, level: &Measurement, target: f64, gain: f64, room: Option<f64>) -> R<(Shape, Option<f64>)> {
+fn search(wanted: &Wanted, sound: &Filtered, level: &Measurement, target: f64, gain: f64, room: Option<f64>) -> R<(Shape, Option<f64>)> {
     // Without a limiter, the first gain is right or refused.
     let greatest = match (wanted.limiter, wanted.true_peak, level.true_peak_dbtp) {
         (Some(most), Some(limit), Some(peak)) => limit - room.unwrap_or(0.0) + most - peak - 1e-9,
@@ -429,7 +483,7 @@ fn solve(target: f64, first: f64, greatest: f64, mut loudness_at: impl FnMut(f64
 }
 
 /// The loudness of the sound in this shape before it is encoded.
-fn loudness_in(sound: &Sound, level: &Measurement, shape: Shape) -> R<Option<f64>> {
+fn loudness_in(sound: &Filtered, level: &Measurement, shape: Shape) -> R<Option<f64>> {
     Ok(match shape.ceiling {
         Some(_) => measure(sound, shape)?.integrated_lufs,
         None => level.loudness_with(shape.gain),
@@ -549,7 +603,7 @@ fn rates(samples: &Samples, sound: &Sound) -> Rates {
 }
 
 /// Encode the sound in this shape.
-fn encode(sound: &Sound, settings: &Settings, shape: Shape, data: &mut Data) -> R<(SoundTrack, Limited)> {
+fn encode(sound: &Filtered, settings: &Settings, shape: Shape, data: &mut Data) -> R<(SoundTrack, Limited)> {
     let mut encoder = Encoder::new(settings);
     let mut frames = Frames { data, made: Making::new(), level: Level::new(sound), priming: PRIMING, left: sound.samples };
     let mut count = 0;
@@ -753,7 +807,11 @@ fn default_rate(movie: &Movie, sound: &Sound) -> u32 {
 fn run(options: &Options, request: &Request) -> R<Report> {
     let path = request.subtitles.as_ref().map(|(path, _)| path);
     let read = path.into_iter().chain(request.drawn.iter().flat_map(|drawn| [&drawn.path, &drawn.font]));
-    differs_from(&options.output, &read.collect::<Vec<_>>())?;
+    let mut read: Vec<String> = read.cloned().collect();
+    for text in request.filters.iter().chain(&request.sound_filters) {
+        read.extend(omva::filters::recipe::files(text)?);
+    }
+    differs_from(&options.output, &read.iter().collect::<Vec<_>>())?;
     options.check_output()?;
     request.check_numbers()?;
     // Pictures that are encoded again can have a codec that the output has no place for.
@@ -762,7 +820,7 @@ fn run(options: &Options, request: &Request) -> R<Report> {
 
     let sound = match &request.sound {
         Some(wanted) => {
-            let sound = sound_of(movie, wanted.track)?;
+            let sound = Filtered { sound: sound_of(movie, wanted.track)?, recipe: None, input: None }.with(&request.sound_filters)?;
             let bit_rate = wanted.bit_rate.unwrap_or_else(|| default_rate(movie, &sound));
             let settings = Wish { sample_rate: sound.sample_rate, channels: sound.channels, bit_rate };
             Some((wanted, sound, bit_rate, Settings::new(settings)?))
@@ -770,7 +828,9 @@ fn run(options: &Options, request: &Request) -> R<Report> {
         None => None,
     };
     let texts = request.drawn.as_ref().map(|Drawn { path, font, number }| drawn::Texts::read(path, font, *number)).transpose()?;
-    let pictures = request.pictures.map(|wanted| pictures::Change::new(movie, wanted, texts.as_ref())).transpose()?;
+    let filters: Vec<&str> = request.filters.iter().map(String::as_str).collect();
+    let recipe = (!filters.is_empty()).then(|| Recipe::read(&filters)).transpose()?;
+    let pictures = request.pictures.map(|wanted| pictures::Change::new(movie, wanted, texts.as_ref(), recipe.as_ref())).transpose()?;
     let encoded = pictures.as_ref().and_then(|pictures| pictures.encoded_track());
     options.check_tracks(movie, false, |_, index| encoded != Some(index))?;
     let resize = pictures.as_ref().and_then(|pictures| pictures.resize);
@@ -794,7 +854,7 @@ fn run(options: &Options, request: &Request) -> R<Report> {
                 }
             };
             let is_below = wanted.true_peak.is_none_or(|limit| level.true_peak_dbtp.is_none_or(|peak| peak <= limit));
-            let is_good = shape.gain.abs() <= TOLERANCE && is_below && wanted.bit_rate.is_none();
+            let is_good = shape.gain.abs() <= TOLERANCE && is_below && wanted.bit_rate.is_none() && sound.recipe.is_none();
             let encoder = (!is_good).then_some((bit_rate, settings));
             Some(Change { sound, level, shape, shaped, loudness, limited: Limited::default(), encoder })
         }
@@ -826,7 +886,7 @@ fn run(options: &Options, request: &Request) -> R<Report> {
         }
     };
     let movie = plain.first().unwrap_or(movie);
-    let pictures = request.pictures.map(|wanted| pictures::Change::new(movie, wanted, texts.as_ref())).transpose()?;
+    let pictures = request.pictures.map(|wanted| pictures::Change::new(movie, wanted, texts.as_ref(), recipe.as_ref())).transpose()?;
 
     let mut checks = Vec::new();
     let file = Temporary::create(&options.output)?;
@@ -967,6 +1027,7 @@ fn sound_section(change: &Change, new: Option<(&Measurement, u32)>) -> Section {
         None => Value::Nothing,
     };
     let output = new.map_or(&change.level, |new| new.0);
+    let input = change.sound.input.as_ref().unwrap_or(&change.level);
     let is_encoded = change.encoder.is_some();
     let seconds = change.limited.samples as f64 / change.sound.sample_rate as f64;
     let reason = "the volume is as requested already, so encoding would only cost quality";
@@ -977,8 +1038,8 @@ fn sound_section(change: &Change, new: Option<(&Measurement, u32)>) -> Section {
             ("track", change.sound.track.into()),
             ("action", if is_encoded { "encoded" } else { "copied" }.into()),
             ("reason", if is_encoded { Value::Nothing } else { reason.into() }),
-            ("input_lufs", decibels(change.level.integrated_lufs)),
-            ("input_true_peak_dbtp", decibels(change.level.true_peak_dbtp)),
+            ("input_lufs", decibels(input.integrated_lufs)),
+            ("input_true_peak_dbtp", decibels(input.true_peak_dbtp)),
             ("gain_db", decibels(Some(if is_encoded { change.shape.gain } else { 0.0 }))),
             ("limiter_db", decibels(change.shape.ceiling.map(|_| change.limited.reduction))),
             ("limited_seconds", change.shape.ceiling.map_or(Value::Nothing, |_| Value::Plain(format!("{seconds:.3}")))),
@@ -987,6 +1048,7 @@ fn sound_section(change: &Change, new: Option<(&Measurement, u32)>) -> Section {
             ("samples", change.sound.samples.into()),
             ("bit_rate", change.encoder.as_ref().map_or(Value::Nothing, |(rate, _)| Value::from(*rate as u64))),
             ("average_bit_rate", new.map_or(Value::Nothing, |new| Value::from(new.1 as u64))),
+            ("filters", change.sound.recipe.as_ref().map_or(Value::Nothing, |recipe| recipe.names().join(", ").into())),
         ],
         row_per_field: false,
     }

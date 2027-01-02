@@ -5,6 +5,7 @@ use super::drawn::{Contrasts, Drawing, Shot, Texts};
 use super::{read_back, Data, Made, Making};
 use omva::chroma::{self, Coarser};
 use omva::digest::Digest;
+use omva::filters::recipe::{Prepared, Recipe};
 use omva::h264::encode::{digest, Encoder, NewPicture, Planes, Request, Settings, LONGEST_GROUP};
 use omva::h264::{Config, DecodedFrame, Stated};
 use omva::lettering::View;
@@ -149,6 +150,8 @@ pub struct Change<'a> {
     /// How many pictures are shown again, and how many are left out, for it.
     repeated: Option<(usize, usize)>,
     pub drawing: Option<Drawing<'a>>,
+    /// The names of the filters, the filters, and when the movie begins to show each picture.
+    filters: Option<(Vec<String>, Prepared, Vec<f64>)>,
     /// `None` if the pictures are copied.
     encoder: Option<(u8, Settings)>,
 }
@@ -478,6 +481,7 @@ impl<'a> Change<'a> {
             wanted_rate: None,
             repeated: None,
             drawing: None,
+            filters: None,
             encoder: None,
         })
     }
@@ -495,7 +499,10 @@ impl<'a> Change<'a> {
     }
 
     /// `texts` are to be drawn into the pictures.
-    pub fn new(movie: &'a Movie, wanted: Wanted, texts: Option<&'a Texts>) -> R<Change<'a>> {
+    /// So are the results of the filters of `recipe`.
+    pub fn new(movie: &'a Movie, wanted: Wanted, texts: Option<&'a Texts>, recipe: Option<&Recipe>) -> R<Change<'a>> {
+        // A filter has to know where the top of the picture is, and that a pixel is square.
+        let wanted = Wanted { is_upright: wanted.is_upright || recipe.is_some(), ..wanted };
         let track = movie.tracks.iter().position(|track| track.kind == "video");
         let track = track.ok_or_else(|| unsupported("no_video_track", "the file has no pictures that could be changed"))?;
         let placed = Placed::of(movie, track);
@@ -510,7 +517,7 @@ impl<'a> Change<'a> {
         let from = (width, height);
         let is_turned_anew = orientation != placed.orientation;
         let bakes = wanted.is_upright && orientation != Orientation::UPRIGHT;
-        let is_reshaped = wanted.frame.is_some() || wanted.crop.is_some() || bakes;
+        let is_reshaped = wanted.frame.is_some() || wanted.crop.is_some() || bakes || recipe.is_some();
         let (mut layout, mut resize) = (Layout::same(from), None);
         let (mut orientations, mut used) = ([placed.orientation, orientation], [None, None]);
         let mut shape = 1.0;
@@ -601,7 +608,15 @@ impl<'a> Change<'a> {
             let (made, divided) = Drawing::new(texts, view, shots, timescale)?;
             (drawing, shots) = (Some(made), divided);
         }
-        let is_changed = resize.is_some_and(|resize| resize.size.is_some()) || repeated.is_some() || wanted.qp.is_some() || texts.is_some();
+        let is_changed = resize.is_some_and(|resize| resize.size.is_some()) || repeated.is_some() || wanted.qp.is_some() || texts.is_some() || recipe.is_some();
+        let starts: Vec<f64> = recipe.into_iter().flat_map(|_| pictures.times()).map(|(start, _)| start).collect();
+        let filters = match recipe {
+            Some(recipe) => {
+                let end = pictures.times().map(|(_, end)| end).fold(0.0, f64::max);
+                Some((recipe.names(), recipe.prepared(to, &color, is_guessed_709(from), end)?, starts))
+            }
+            None => None,
+        };
         let encoder = match is_changed {
             false => None,
             true => {
@@ -618,7 +633,7 @@ impl<'a> Change<'a> {
                 Some((qp, Settings::new(request)?))
             }
         };
-        Ok(Change { movie, track, pictures: Some(pictures), layout, to, orientations, used, resize, timescale, shots, edits, wanted_rate: wanted.rate, repeated, drawing, encoder })
+        Ok(Change { movie, track, pictures: Some(pictures), layout, to, orientations, used, resize, timescale, shots, edits, wanted_rate: wanted.rate, repeated, drawing, filters, encoder })
     }
 
     /// The track whose pictures are encoded again.
@@ -648,7 +663,12 @@ impl<'a> Change<'a> {
                 let message = "the pictures are interlaced, and the encoder writes whole ones only";
                 return Err(unsupported("interlaced_not_supported", message));
             }
-            Ok(reshaper.apply(coarser.apply(frame)?))
+            let number = frame.pts as usize;
+            let planes = reshaper.apply(coarser.apply(frame)?);
+            match &self.filters {
+                Some((_, filters, starts)) => filters.apply(planes, number, starts[number]),
+                None => Ok(planes),
+            }
         };
         let mut encoder = Encoder::new(settings, 0)?;
         let (made, config) = (Made::default(), settings.config());
@@ -877,6 +897,7 @@ impl<'a> Change<'a> {
                 ("rate", self.wanted_rate.map_or(Value::Nothing, |(number, parts)| text(format!("{number}/{parts}")))),
                 ("repeated", count(|repeated| repeated.0)),
                 ("dropped", count(|repeated| repeated.1)),
+                ("filters", self.filters.as_ref().map_or(Value::Nothing, |filters| text(filters.0.join(", ")))),
             ],
             row_per_field: false,
         }

@@ -235,6 +235,16 @@ impl Config {
         Ok(config)
     }
 
+    /// The same filter with another value, which has to be right. Nothing changes if it does
+    /// not have the argument.
+    pub(super) fn with(&self, key: &str, value: &str) -> std::borrow::Cow<'_, Config> {
+        let mut config = std::borrow::Cow::Borrowed(self);
+        if let Some(place) = self.values.iter().position(|(name, _)| *name == key) {
+            config.to_mut().values[place].1 = value.to_string();
+        }
+        config
+    }
+
     // Only the filter implementation chooses these keys and types.
     pub(super) fn s(&self, key: &str) -> &str {
         self.values.iter().find(|(name, _)| *name == key).expect("registered argument").1.as_str()

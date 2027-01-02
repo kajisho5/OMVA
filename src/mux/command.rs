@@ -81,6 +81,11 @@ impl Options {
         given.try_fold(None, |_, v| read(&v.1).map(Some))
     }
 
+    /// All values of an option that can be given more than once.
+    pub fn all<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> {
+        self.values.iter().filter(move |value| value.0 == name).map(|value| value.1.as_str())
+    }
+
     /// Whether an option that has no value is given.
     pub fn is_given(&self, name: &str) -> bool {
         self.values.iter().any(|value| value.0 == name)

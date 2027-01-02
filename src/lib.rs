@@ -97,6 +97,7 @@ pub mod process;
 mod raster;
 pub mod sample_entry;
 pub mod reshape;
+pub mod rgb;
 pub mod scale;
 pub mod sections;
 pub mod raw_sound;

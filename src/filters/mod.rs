@@ -166,6 +166,7 @@ mod planes;
 mod time;
 mod spool;
 mod chain;
+pub mod recipe;
 pub use catalog::{catalog,catalog_json,Arg,Config,Kind,Spec};
 pub use chain::{Chain,Timed};
 use catalog::Group;

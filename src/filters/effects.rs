@@ -341,6 +341,15 @@ fn mask(format:Format,alpha:Vec<u16>) -> Frame {
     Frame { format,planes }
 }
 
+pub(super) fn mode(name:&str) -> R<compose::Blend> {
+    use compose::Blend;
+    Ok(match name {
+        "normal"=>Blend::Normal,"multiply"=>Blend::Multiply,"screen"=>Blend::Screen,
+        "difference"=>Blend::Difference,"darken"=>Blend::Darken,"lighten"=>Blend::Lighten,
+        _=>return Err(bad("unknown blend mode, choose a listed mode")),
+    })
+}
+
 pub(super) fn apply(c:&Config,frames:&[Frame],format:Format) -> R<Frame> {
     use compose::{Blend,Paint,Transition};
     use scopes::Video;
@@ -350,11 +359,7 @@ pub(super) fn apply(c:&Config,frames:&[Frame],format:Format) -> R<Frame> {
     match name {
         "overlay"|"overlay_mask"|"blend"=>{
             let origin = if name=="blend" { (0,0) } else { (c.signed("x") as i32,c.signed("y") as i32) };
-            let mode = match c.s("mode") {
-                "normal"=>Blend::Normal,"multiply"=>Blend::Multiply,"screen"=>Blend::Screen,
-                "difference"=>Blend::Difference,"darken"=>Blend::Darken,"lighten"=>Blend::Lighten,
-                _=>return Err(bad("unknown blend mode, choose a listed mode")),
-            };
+            let mode = mode(c.s("mode"))?;
             let alpha = frames.get(2).map(|f| f.planes[0].as_slice());
             compose::overlay(a,&frames[1],origin,alpha,c.f("opacity"),mode)
         }
