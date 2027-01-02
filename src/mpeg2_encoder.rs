@@ -176,6 +176,14 @@ const WEIGHT: [usize;64] = [8, 16, 19, 22, 26, 27, 29, 34, 16, 16, 22, 24, 27, 2
 
 fn transform(samples:&[u8],stride:usize,basis:&[[f64;8];8]) -> [f64;64] {
     let mut tile = std::array::from_fn(|i| samples[i/8*stride+i%8] as f64);
+    // The DC basis product is exactly 1/8. Multiplying two rounded
+    // factors can move a half-integer average below the rounding threshold.
+    let dc = tile.iter().sum::<f64>()/8.;
+    if tile.iter().all(|&v| v==tile[0]) {
+        let mut flat = [0.;64];
+        flat[0] = dc;
+        return flat;
+    }
     for _ in 0..2 {
         let mut next = [0.;64];
         for i in 0..8 {
@@ -185,6 +193,7 @@ fn transform(samples:&[u8],stride:usize,basis:&[[f64;8];8]) -> [f64;64] {
         }
         tile = next;
     }
+    tile[0] = dc;
     tile
 }
 
@@ -318,5 +327,59 @@ impl Encoder {
         }
         b.start(0xb7);
         Ok(b.data)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dc_rounding_is_independent_of_sample_order() {
+        // DC divided by eight equals sum(samples)/64. At a half step
+        // the encoder's round-to-nearest, ties-away rule rounds up.
+        let basis = std::array::from_fn(|k| std::array::from_fn(|x| {
+            if k==0 { 0.5*std::f64::consts::FRAC_1_SQRT_2 }
+            else { 0.5*math::cos_pi((2*x+1) as f64*k as f64/16.) }
+        }));
+        let mut tile = [214,177,131,139,110,209,32,0].repeat(8);
+        for _ in 0..8 {
+            let coeff = transform(&tile,8,&basis);
+            assert_eq!((coeff[0]/8.).round(),127.);
+            tile.rotate_left(1);
+        }
+    }
+
+    #[test]
+    fn picture_boundaries_and_headers() {
+        let mut enc = Encoder{width:16,height:16,rate:Rate::Constant(400_000),
+            interlaced:false,quantizer:1,b_frames:true};
+        let p = Picture{y:&[0;256],cb:&[128;128],cr:&[255;128]};
+        let data = enc.encode(&[p;4]).unwrap();
+        assert_eq!(&data[..8], &[0,0,1,179,1,0,16,19]);
+        assert_eq!(&data[16..18], &[0x18,0x5c]);
+        assert_eq!(&data[8022..], &[0,0,1,183]);
+        for (i,(index,kind)) in [(0,1),(3,2),(1,3),(2,3)].into_iter().enumerate() {
+            let pic = &data[22+i*2000..];
+            assert_eq!(&pic[..4], &[0,0,1,0]);
+            let word = u32::from_be_bytes(pic[4..8].try_into().unwrap());
+            assert_eq!((word>>22,(word>>19)&7,(word>>3)&65535),(index,kind,3600));
+        }
+        assert!(enc.encode(&[]).is_err());
+        assert!(enc.encode(&[p;513]).is_err());
+        assert!(enc.encode(&[Picture{cr:&[],..p}]).is_err());
+        enc.interlaced = true;
+        assert!(enc.encode(&[p]).is_err());
+        enc.interlaced = false;
+        enc.quantizer = 32;
+        assert!(enc.encode(&[p]).is_err());
+        enc.quantizer = 31;
+        enc.rate = Rate::Variable(400_001);
+        assert!(enc.encode(&[p]).is_err());
+        enc.rate = Rate::Variable(50_000_000);
+        assert!(enc.encode(&[p;512]).is_ok());
+        enc.width = 1;
+        enc.height = 1;
+        assert!(enc.encode(&[p]).is_err());
     }
 }
