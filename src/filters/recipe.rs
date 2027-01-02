@@ -730,15 +730,16 @@ mod tests {
         for full_range in [false, true] {
             for matrix in [1, 6, 9] {
                 let color = ColorInfo { matrix_coefficients: Some(matrix), full_range, ..Default::default() };
-                let samples = prepared(&["brightness"], (2, 2), &color).samples;
+                // With an odd edge on both sides.
+                let samples = prepared(&["brightness"], (3, 3), &color).samples;
                 for code in 0..4096u32 {
                     // Colours near gray, which are within R, G and B.
                     let [y, b, r] = [60 + (code & 15) * 8, 110 + (code >> 4 & 15) * 2, 110 + (code >> 8) * 2].map(|value| value as u8);
-                    let planes = [vec![y; 4], vec![b], vec![r]];
+                    let planes = [vec![y; 9], vec![b; 4], vec![r; 4]];
                     let rgb = samples.to_rgb(&planes);
                     let mut nothing = rgb.clone();
                     nothing.planes.iter_mut().for_each(|plane| plane.iter_mut().for_each(|value| *value ^= 0x8000));
-                    let mut back = [vec![0; 4], vec![0], vec![0]];
+                    let mut back = [vec![0; 9], vec![0; 4], vec![0; 4]];
                     samples.from_rgb(&rgb, &nothing, &mut back);
                     assert_eq!(back, planes, "{matrix} {full_range}");
                 }
@@ -756,6 +757,15 @@ mod tests {
         assert_eq!(all("fade_in length=2 from=0.5"), [16, 16, 71, 126, 180, 235, 235, 235]);
         assert_eq!(all("fade_out length=2 to=2"), [235, 180, 126, 71, 16, 16, 16, 16]);
         assert_eq!(all("fade_out length=1"), [235, 235, 235, 235, 235, 235, 235, 126]);
+    }
+
+    #[test]
+    fn a_matrix_that_is_not_stated_is_the_one_that_players_take() {
+        let recipe = Recipe::read(&["brightness"]).unwrap_or_else(|e| panic!("{}", e.message));
+        let matrix = |stated, is_709| recipe.prepared((2, 2), &ColorInfo { matrix_coefficients: stated, ..Default::default() }, is_709, 1.0).map(|prepared| prepared.samples.matrix).ok();
+        assert_eq!([None, Some(2), Some(1)].map(|stated| matrix(stated, true)), [Some("bt709"); 3]);
+        assert_eq!([None, Some(2), Some(6)].map(|stated| matrix(stated, false)), [Some("bt601"); 3]);
+        assert_eq!([matrix(Some(0), true), matrix(Some(10), true)], [None; 2]);
     }
 
     #[test]

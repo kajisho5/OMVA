@@ -108,6 +108,10 @@ def check_colors(folder):
             for picture in planes(folder / "o.mp4")[::12]:
                 found = [plane[len(plane) // 2] for plane in picture]
                 near(found, expected, 1.2, (matrix, is_full, rgb, text))
+        # Saturation keeps the luma, which each matrix forms in its own way.
+        convert(source, folder / "o.mp4", "saturation factor=0.5")
+        found = [plane[len(plane) // 2] for plane in planes(folder / "o.mp4")[3]]
+        near(found, (code[0], 64 + code[1] / 2, 64 + code[2] / 2), 1.2, (matrix, is_full, rgb, "saturation"))
     # Gray has the luma of the picture, and hue turns the colours without changing black and white.
     code = flat(folder / "flat.mp4", colors[0])
     convert(folder / "flat.mp4", folder / "o.mp4", "saturation factor=0")
