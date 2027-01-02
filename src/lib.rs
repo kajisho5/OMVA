@@ -419,3 +419,4 @@ mod tests {
 }
 pub mod filter_sound;
 pub mod filter_resample;
+pub mod filter_stretch;
