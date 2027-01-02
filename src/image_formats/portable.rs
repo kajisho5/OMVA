@@ -11,7 +11,7 @@ fn token<'a>(r:&mut Reader<'a>) -> R<&'a str> {
     }
     let n = r.0.iter().position(u8::is_ascii_whitespace).unwrap_or(r.0.len());
     let bytes = r.take(n)?;
-    if !r.0.is_empty() { r.take(1)?; }
+    if r.0.starts_with(b"\r\n") { r.take(2)?; } else if !r.0.is_empty() { r.take(1)?; }
     std::str::from_utf8(bytes).map_err(|_| bad("invalid portable raster token"))
 }
 
@@ -87,37 +87,17 @@ pub(super) fn read(f:Format,b:&[u8]) -> R<Image> {
     Ok(Image {width,height,pixels})
 }
 
-fn hdr(r:&mut Reader<'_>) -> R<Image> {
-    let end = r.0.windows(2).position(|p| p==b"\n\n").ok_or_else(|| bad("missing Radiance header terminator"))?;
-    let head = r.take(end+2)?;
-    if !head.starts_with(b"#?RADIANCE\n") || !head.split(|&v| v==10).any(|line| line==b"FORMAT=32-bit_rle_rgbe") {
-        return Err(limit("expected Radiance RGBE"));
-    }
-    if token(r)?!="-Y" { return Err(limit("expected Radiance -Y +X")); }
-    let height = number(r)?;
-    if token(r)?!="+X" { return Err(limit("expected Radiance +X")); }
-    let width = number(r)?;
-    let n = count(width,height)?;
-    let mut pixels = vec![];
-    for i in 0..n {
-        let [a,b,c,e] = r.word()?;
-        if [a,b,c]==[1,1,1] || (i%width==0 && a==2 && b==2 && c<128 && (8..=32767).contains(&width)) {
-            return Err(limit("compressed Radiance scanlines are unsupported"));
-        }
-        let scale = if e==0 { 0.0 } else { crate::math::exp2(f64::from(e)-136.0) as f32 };
-        pixels.push([f32::from(a)*scale,f32::from(b)*scale,f32::from(c)*scale,1.0]);
-    }
-    if !r.0.is_empty() { return Err(bad("trailing Radiance raster data")); }
-    Ok(Image {width,height,pixels})
-}
-
-pub(super) fn write(f:Format,image:&Image) -> R<Vec<u8>> {
+pub(super) fn write(f:Format,image:&Image,o:Options) -> R<Vec<u8>> {
     let (w,h) = (image.width,image.height);
+    let max = if matches!(f,Pgm|Ppm|Pam) {
+        if !(1..=16).contains(&o.bits) { return Err(limit("Netpbm needs 1 to 16 bits")); }
+        (1u32<<o.bits)-1
+    } else { 1 };
     let mut out = match f {
         Pbm=>format!("P4\n{w} {h}\n"),
-        Pgm=>format!("P5\n{w} {h}\n65535\n"),
-        Ppm=>format!("P6\n{w} {h}\n65535\n"),
-        Pam=>format!("P7\nWIDTH {w}\nHEIGHT {h}\nDEPTH 4\nMAXVAL 65535\nTUPLTYPE RGB_ALPHA\nENDHDR\n"),
+        Pgm=>format!("P5\n{w} {h}\n{max}\n"),
+        Ppm=>format!("P6\n{w} {h}\n{max}\n"),
+        Pam=>format!("P7\nWIDTH {w}\nHEIGHT {h}\nDEPTH 4\nMAXVAL {max}\nTUPLTYPE RGB_ALPHA\nENDHDR\n"),
         Pfm=>format!("PF\n{w} {h}\n-1.0\n"),
         Hdr=>format!("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y {h} +X {w}\n"),
         _=>return Err(limit("unknown portable raster")),
@@ -131,6 +111,7 @@ pub(super) fn write(f:Format,image:&Image) -> R<Vec<u8>> {
             }
             continue;
         }
+        let start = out.len();
         for p in line {
             if f==Hdr {
                 let m = p[0].max(p[1]).max(p[2]);
@@ -145,9 +126,92 @@ pub(super) fn write(f:Format,image:&Image) -> R<Vec<u8>> {
             let depth = match f { Pgm=>1,Pam=>4,_=>3 };
             for &v in &p[..depth] {
                 if f==Pfm { out.extend(v.to_le_bytes()); }
-                else { out.extend(((v*65535.0).round() as u16).to_be_bytes()); }
+                else if max<256 { out.push((v*max as f32).round() as u8); }
+                else { out.extend(((v*max as f32).round() as u16).to_be_bytes()); }
+            }
+        }
+        if f==Hdr && o.compression==Compression::Rle && (8..32768).contains(&w) {
+            let raw = out.split_off(start);
+            out.extend([2,2]);
+            out.extend((w as u16).to_be_bytes());
+            for i in 0..4 {
+                let plane:Vec<_> = raw.chunks_exact(4).map(|p| p[i]).collect();
+                let mut x = 0;
+                while x<w {
+                    let n = plane[x..].iter().take(127).take_while(|&&v| v==plane[x]).count();
+                    if n>1 { out.extend([128+n as u8,plane[x]]); }
+                    else { out.extend([1,plane[x]]); }
+                    x += n;
+                }
             }
         }
     }
     Ok(out)
+}
+
+// Radiance File Formats, pp. 31–33. Repeat markers in old records are
+// little-endian digits, while new records are four independent streams.
+fn scan(r:&mut Reader<'_>,len:usize) -> R<Vec<[u8;4]>> {
+    let mut row = Vec::new();
+    if (8..32768).contains(&len) && r.0.starts_with(&[2,2]) && r.0.get(2).is_some_and(|&v| v<128) {
+        r.take(2)?;
+        if u16::from_be_bytes(r.word()?) as usize!=len { return Err(bad("Radiance scan length mismatch")); }
+        row.resize(len,[0;4]);
+        for i in 0..4 {
+            let mut x = 0;
+            while x<len {
+                let tag = usize::from(r.take(1)?[0]);
+                let n = if tag>128 { tag-128 } else { tag };
+                if n==0 || n>len-x { return Err(bad("invalid RGBE run")); }
+                let values = r.take(if tag>128 {1} else {n})?;
+                for j in 0..n { row[x+j][i] = values[j%values.len()]; }
+                x += n;
+            }
+        }
+    } else {
+        let mut shift = 0;
+        while row.len()<len {
+            let p = r.word()?;
+            if p[..3]==[1;3] {
+                if row.is_empty() || shift>24 { return Err(bad("invalid Radiance repeat")); }
+                let n = usize::from(p[3])<<shift;
+                if n>len-row.len() { return Err(bad("Radiance repeat overrun")); }
+                row.resize(row.len()+n,row[row.len()-1]);
+                shift += 8;
+            } else {
+                row.push(p);
+                shift = 0;
+            }
+        }
+    }
+    Ok(row)
+}
+
+fn hdr(r:&mut Reader<'_>) -> R<Image> {
+    let end = r.0.windows(2).position(|p| p==b"\n\n").ok_or_else(|| bad("missing Radiance header terminator"))?;
+    let head = r.take(end+2)?;
+    if !(head.starts_with(b"#?RADIANCE\n") || head.starts_with(b"#?RGBE\n"))
+        || !head.split(|&v| v==10).any(|line| line==b"FORMAT=32-bit_rle_rgbe") {
+        return Err(limit("expected Radiance RGBE"));
+    }
+    let (a,m,b,n) = (token(r)?,number(r)?,token(r)?,number(r)?);
+    let axis = |s:&str| matches!(s,"+X"|"-X"|"+Y"|"-Y");
+    if !axis(a) || !axis(b) || a[1..]==b[1..] { return Err(bad("invalid Radiance axes")); }
+    let columns = a.ends_with('X');
+    let (width,height) = if columns {(m,n)} else {(n,m)};
+    let size = count(width,height)?;
+    let mut pixels = Vec::new();
+    let pos = |s:&str,i:usize,len:usize| if matches!(s,"-X"|"+Y") { len-1-i } else { i };
+    for y in 0..m {
+        let row = scan(r,n)?;
+        for (x,[u,v,w,e]) in row.into_iter().enumerate() {
+            let scale = if e==0 { 0.0 } else { crate::math::exp2(f64::from(e)-136.0) as f32 };
+            let (i,j) = (pos(a,y,m),pos(b,x,n));
+            let index = if columns { j*width+i } else { i*width+j };
+            if pixels.len()<size { pixels.resize(size,[0.0;4]); }
+            pixels[index] = [f32::from(u)*scale,f32::from(v)*scale,f32::from(w)*scale,1.0];
+        }
+    }
+    if !r.0.is_empty() { return Err(bad("trailing Radiance raster data")); }
+    Ok(Image {width,height,pixels})
 }
