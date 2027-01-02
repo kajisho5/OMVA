@@ -416,3 +416,4 @@ mod tests {
 }
 pub mod filter_color;
 pub mod filter_compose;
+pub mod filter_spatial;
