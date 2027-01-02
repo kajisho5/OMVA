@@ -31,7 +31,7 @@ pub(super) fn codecs(movie:&Movie,program:bool) -> R<Vec<Codec>> {
 
 // H.222.0 §§2.14 and 2.17 require a delimiter before the parameter sets.
 // The broadest picture type allows I, P and B slices.
-fn video(movie:&Movie,p:Packet,hevc:bool) -> R<Vec<u8>> {
+pub(super) fn video(movie:&Movie,p:Packet,hevc:bool) -> R<Vec<u8>> {
     let data = annex_b(movie,p)?;
     let mut out = Vec::with_capacity(data.len()+7);
     if hevc { out.extend([0,0,0,1,70,1,0x50]); }
@@ -113,7 +113,9 @@ pub(super) fn plan(movie:&Movie,codecs:&[Codec],program:bool) -> R<Plan> {
     let mut iter = packets(movie)?;
     let first = iter.next().ok_or_else(|| bad("no MPEG samples"))?;
     let start = scale(first.dts,movie.tracks[first.track].timescale,CLOCK)?;
-    let origin = (start.rem_euclid(TURN as i64) as u64+TURN-LEAD)%TURN;
+    // A clock that begins shortly before 0 would turn round right behind the start, which
+    // players take for a break.
+    let origin = (start.max(LEAD as i64) as u64-LEAD)%TURN;
     let mut result = Plan {origin,start,bitrate:0,end:0};
     let mut total = 0u128;
     let (mut window,mut used,mut peak) = (0,0u64,0u64);
@@ -133,7 +135,7 @@ pub(super) fn plan(movie:&Movie,codecs:&[Codec],program:bool) -> R<Plan> {
             _=>u64::from(p.sample.size),
         };
         if program {
-            n = n.div_ceil(if codec==Codec::Aes3 { 1024 } else { 1700 })*2048;
+            n += n.div_ceil(if codec==Codec::Aes3 { 1024 } else { 1700 })*80;
         } else { n = (n+19).div_ceil(184)*188; }
         total += u128::from(n);
         used = used.checked_add(n).ok_or_else(|| limit("MPEG bandwidth overflow"))?;
@@ -144,12 +146,34 @@ pub(super) fn plan(movie:&Movie,codecs:&[Codec],program:bool) -> R<Plan> {
     // A forged duration must not turn a small elementary stream into
     // hours of null packets. Permit sparse starts and highly variable
     // payloads, with a finite stuffing budget tied to framed media size.
-    let padding = if program { u128::from(result.end)*2048/54000 }
-        else { u128::from(result.end)*u128::from(result.bitrate)/(8*90000) };
+    // A pack in each 0.6 s, or the clock and the tables of a transport stream.
+    let padding = if program { u128::from(result.end)*14/54000 }
+        else { u128::from(result.end)*36*188/90000 };
     if padding>(8<<20)+64*total {
         return Err(limit("excessive MPEG padding for sample data size, check timestamps and durations"));
     }
     Ok(result)
+}
+
+// 16 packets, and much less than the lead of the decoder.
+const GROUP:usize = 16*184-14;
+const GROUP_TIME:u64 = 9000;
+
+/// Frames of sound that wait for others.
+#[derive(Default)]
+struct Group {
+    data:Vec<u8>,
+    start:u64,
+    next:u64,
+}
+
+impl Group {
+    fn send<W:Write>(&mut self,mux:&mut Mux<W>,codec:Codec,track:usize) -> R<()> {
+        if self.data.is_empty() { return Ok(()); }
+        mux.send(codec,&Unit {track,send_at:self.start-LEAD,pts:self.start,dts:None,data:&self.data})?;
+        self.data.clear();
+        Ok(())
+    }
 }
 
 pub fn write<W:Write+Seek>(movie:&Movie,out:&mut W) -> R<()> {
@@ -157,13 +181,33 @@ pub fn write<W:Write+Seek>(movie:&Movie,out:&mut W) -> R<()> {
     let plan = plan(movie,&codecs,false)?;
     let mut mux = Mux::new(out,&codecs,plan.bitrate,plan.origin)?;
     let mut phases = [0;16];
+    let mut groups:[Group;16] = Default::default();
     for p in packets(movie)? {
         let track = p.track;
         let codec = codecs[track];
         let (pts,dts) = plan.times(movie,p)?;
         let mut data = payload(movie,p,codec)?;
+        // The clock does not run backwards: what waits must not fall behind it, for example
+        // because this was the last frame of its track.
+        for (i,group) in groups.iter_mut().enumerate() {
+            if group.start+GROUP_TIME<dts { if let Some(&codec) = codecs.get(i) { group.send(&mut mux,codec,i)?; } }
+        }
         if codec==Codec::Aes3 { data = aes3(&movie.tracks[track],&data,&mut phases[track])?; }
-        mux.send(codec,&Unit {track,send_at:dts-LEAD,pts,dts:(dts!=pts).then_some(dts),data:&data})?;
+        if !matches!(codec,Codec::Aac|Codec::Ac3|Codec::Audio1|Codec::Audio2) {
+            mux.send(codec,&Unit {track,send_at:dts-LEAD,pts,dts:(dts!=pts).then_some(dts),data:&data})?;
+            continue;
+        }
+        // Several frames of sound share a packet, which states the time of the first one.
+        let length = scale(i64::from(p.sample.duration),movie.tracks[track].timescale,CLOCK)? as u64;
+        let group = &mut groups[track];
+        let fits = group.data.len()+data.len()<=GROUP && pts.saturating_sub(group.start)<=GROUP_TIME && pts.abs_diff(group.next)<=1;
+        if !fits { group.send(&mut mux,codec,track)?; }
+        if group.data.is_empty() { group.start = pts; }
+        group.data.append(&mut data);
+        group.next = pts+length;
+    }
+    for (track,group) in groups.iter_mut().enumerate() {
+        if let Some(&codec) = codecs.get(track) { group.send(&mut mux,codec,track)?; }
     }
     mux.wait(plan.end)
 }

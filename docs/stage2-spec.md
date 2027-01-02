@@ -1,6 +1,6 @@
-# Phase 2, First Component "remux" Specification Draft (v0.8)
+# Phase 2, First Component "remux" Specification Draft (v0.9)
 
-Created 2026-12-05, revised 2026-12-07 (v0.2), 2026-12-23 (v0.3), 2026-12-24 (v0.4), 2026-12-25 (v0.5) and 2027-01-01 (v0.8). The subject is **remux (stream-copy remultiplexing)**, selected as the top candidate for Phase 2 in the inventory ("Video Editing Engine: Inventory and Prioritization of Operations"). This document is a design-level specification and does not include implementation.
+Created 2026-12-05, revised 2026-12-07 (v0.2), 2026-12-23 (v0.3), 2026-12-24 (v0.4), 2026-12-25 (v0.5), 2027-01-01 (v0.8) and 2027-01-02 (v0.9). The subject is **remux (stream-copy remultiplexing)**, selected as the top candidate for Phase 2 in the inventory ("Video Editing Engine: Inventory and Prioritization of Operations"). This document is a design-level specification and does not include implementation.
 ## 1. Purpose and Positioning of the Component
 
 - Role: Copies all streams of the input media sample by sample, without decoding or encoding, and re-wraps them correctly into an MP4 container for output
@@ -11,7 +11,7 @@ Created 2026-12-05, revised 2026-12-07 (v0.2), 2026-12-23 (v0.3), 2026-12-24 (v0
 
 ### In Scope (v1)
 
-- Input containers: MP4 / MOV, Matroska and WebM (movie-model-spec.md §3.6), with the samples described in the sample tables or in movie fragments
+- Input containers: MP4 / MOV, Matroska and WebM (movie-model-spec.md §3.6), MPEG transport streams (mpegts-spec.md) and those of containers-spec.md, with the samples described in the sample tables or in movie fragments
 - Output container: MP4 only. The output of a QuickTime file (MOV) keeps the brand and the sample entries of QuickTime (movie-model-spec.md §12-5)
 - Streams: all tracks are copied: video, audio, subtitles, chapters, timecodes and timed metadata ("no silent dropping" is the contract. If a track is to be dropped, an error must always be raised)
 - Support for faststart (placing moov before mdat)
@@ -20,7 +20,7 @@ Created 2026-12-05, revised 2026-12-07 (v0.2), 2026-12-23 (v0.3), 2026-12-24 (v0
 ### Out of Scope (v1)
 
 - Any conversion involving re-encoding (the domain of stage 4)
-- Input formats other than MP4, MOV, Matroska, WebM and MPEG transport streams, and output formats other than MP4, Matroska and WebM
+- Input and output formats other than MP4, MOV, Matroska, WebM, MPEG transport streams and those of containers-spec.md
 - Extraction of a time range (the domain of cut; this component only copies the entire range)
 - Processing that requires decoding (WAV extraction, frame extraction, etc.)
 ---
@@ -35,8 +35,8 @@ remux [--format json|xml|csv] [--faststart | --no-faststart] [--overwrite] [--wi
 
 | Argument | Required | Description |
 |---|---|---|
-| `<input>` | ○ | Input file path (MP4, MOV, MKV, WebM or MPEG-TS) |
-| `--output <path>` | ○ | Output file path. A name that ends with .mkv, .mka, .mks, .mk3d or .webm leads to a Matroska or WebM file (matroska-spec.md §8), any other to an MP4 file. A path identical to the input is always rejected |
+| `<input>` | ○ | Input file path (MP4, MOV, MKV, WebM, MPEG-TS, or a format of containers-spec.md §3) |
+| `--output <path>` | ○ | Output file path. A name that ends with .mkv, .mka, .mks, .mk3d or .webm leads to a Matroska or WebM file (matroska-spec.md §8), one of containers-spec.md §8, such as .ts or .avi, to a file of that format, and any other to an MP4 file. A path identical to the input is always rejected |
 | `--format json\|xml\|csv` | | Format of the execution report. Defaults to json (same as probe) |
 | `--faststart` | | Places moov at the beginning. The default is faststart, so moov is placed at the beginning even if this is not specified (confirmed in Branch 3 of §9) |
 | `--no-faststart` | | Places moov at the end |
@@ -210,6 +210,7 @@ Measured with ffmpeg 9.1 (`-map 0 -c copy -movflags +faststart`) on 2026-12-23. 
 
 ## Change History
 
+- v0.9 (2027-01-02): 12 further formats are written (containers-spec.md §8)
 - v0.8 (2027-01-01): MPEG transport streams are read (mpegts-spec.md)
 - v0.7 (2027-01-01): the name of the output decides whether an MP4, a Matroska or a WebM file is written
 - v0.6 (2027-01-01): Matroska and WebM files are read (movie-model-spec.md v0.8). `--without` leaves out tracks on request

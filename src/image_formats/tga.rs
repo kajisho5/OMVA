@@ -4,6 +4,7 @@ fn color(r:&mut Reader<'_>,bits:u8,gray:bool,alpha:bool) -> R<[f32;4]> {
     Ok(match (gray,bits) {
         (true,8|16)=>{
             let y = r.take(1)?[0];
+            if bits==16 && !alpha { return Err(limit("the header of the TGA picture does not say what its second byte is")); }
             rgba([y,y,y,if bits==16 { r.take(1)?[0] } else { 255 }])
         }
         (false,15|16)=>{
@@ -13,7 +14,8 @@ fn color(r:&mut Reader<'_>,bits:u8,gray:bool,alpha:bool) -> R<[f32;4]> {
         }
         (false,24|32)=>{
             let [b,g,a] = r.word()?;
-            rgba([a,g,b,if bits==32 {r.take(1)?[0]} else {255}])
+            let opacity = if bits==32 {r.take(1)?[0]} else {255};
+            rgba([a,g,b,if alpha {opacity} else {255}])
         }
         _=>return Err(limit("invalid TGA sample depth")),
     })

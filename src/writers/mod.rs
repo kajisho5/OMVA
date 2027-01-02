@@ -16,7 +16,7 @@ fn scale(t:i64,from:u32,to:u32) -> R<i64> {
 
 // These formats have no general MP4 edit programs. Preserve encoded
 // preroll and translate a leading empty edit into an initial timestamp.
-fn offset(movie:&Movie,i:usize) -> R<i64> {
+pub(crate) fn offset(movie:&Movie,i:usize) -> R<i64> {
     let t = movie.tracks.get(i).ok_or_else(|| bad("unknown track"))?;
     if t.timescale==0 || movie.timescale==0 || t.samples.count()==0 { return Err(bad("empty track or zero clock")); }
     if t.entries.len()!=1 || t.samples.chunks().iter().any(|c| c.entry!=0) {
@@ -71,7 +71,7 @@ fn packets(movie:&Movie) -> R<impl Iterator<Item=Packet> + '_> {
         let (track,_,_) = earliest?;
         let lane = &mut lanes[track];
         let mut sample = lane.next.next()?;
-        if lane.track.codec.starts_with("pcm_") && sample.duration==1 && sample.shift==0 {
+        if (lane.track.codec.starts_with("pcm_") || matches!(lane.track.codec.as_str(),"alaw"|"mulaw")) && sample.duration==1 && sample.shift==0 {
             while sample.duration<1024 {
                 let Some(s) = lane.next.peek() else { break };
                 if s.duration!=1 || s.shift!=0 || sample.offset.checked_add(sample.size.into())!=Some(s.offset) { break; }
@@ -129,30 +129,51 @@ fn nal(out:&mut Vec<u8>,d:&mut &[u8],width:usize,hevc:bool) -> R<()> {
     Ok(())
 }
 
-// ISO/IEC 14496-15 records (docs/frame-extract-spec.md section 3.3).
+/// How many bytes state the length of a NAL unit, and the units of the configuration
+/// record of H.264 or HEVC.
+pub(crate) fn parameter_sets(movie:&Movie,i:usize) -> R<(usize,Vec<Vec<u8>>)> {
+    let cfg = config(movie,i)?;
+    let hevc = movie.tracks[i].codec=="hevc";
+    let (width,data) = record(&cfg,hevc)?;
+    // None of them contains a start code: the decoder would end it there.
+    let mut units:Vec<Vec<u8>> = vec![];
+    let mut rest = &data[..];
+    while let Some(unit) = rest.strip_prefix(&[0,0,0,1]) {
+        let end = unit.windows(4).position(|w| w==[0,0,0,1]).unwrap_or(unit.len());
+        units.push(unit[..end].to_vec());
+        rest = &unit[end..];
+    }
+    Ok((width,units))
+}
+
+// ISO/IEC 14496-15 records (docs/frame-extract-spec.md section 3.3). The
+// width of NAL unit lengths, and the parameter sets behind start codes.
+fn record(cfg:&[u8],hevc:bool) -> R<(usize,Vec<u8>)> {
+    let pos = if hevc {21} else {4};
+    if cfg.len()<pos+2 || cfg[0]!=1 || cfg[pos]&3==2 { return Err(bad("invalid NAL configuration record")); }
+    let mut out = vec![];
+    let mut rest = &cfg[pos+2..];
+    if hevc {
+        for _ in 0..cfg[22] {
+            let kind = number(&mut rest,1)?&63;
+            for _ in 0..number(&mut rest,2)? {
+                let first = out.len();
+                nal(&mut out,&mut rest,2,hevc)?;
+                if usize::from(out[first+4]>>1&63)!=kind { return Err(bad("wrong HEVC array type")); }
+            }
+        }
+    } else {
+        for _ in 0..cfg[5]&31 { nal(&mut out,&mut rest,2,hevc)?; }
+        for _ in 0..number(&mut rest,1)? { nal(&mut out,&mut rest,2,hevc)?; }
+    }
+    Ok((usize::from(cfg[pos]&3)+1,out))
+}
+
 fn annex_b(movie:&Movie,p:Packet) -> R<Vec<u8>> {
     let cfg = config(movie,p.track)?;
     let hevc = movie.tracks[p.track].codec=="hevc";
-    let pos = if hevc {21} else {4};
-    if cfg.len()<pos+2 || cfg[0]!=1 || cfg[pos]&3==2 { return Err(bad("invalid NAL configuration record")); }
-    let width = usize::from(cfg[pos]&3)+1;
-    let mut out = vec![];
-    if p.sample.sync {
-        let mut rest = &cfg[pos+2..];
-        if hevc {
-            for _ in 0..cfg[22] {
-                let kind = number(&mut rest,1)?&63;
-                for _ in 0..number(&mut rest,2)? {
-                    let first = out.len();
-                    nal(&mut out,&mut rest,2,hevc)?;
-                    if usize::from(out[first+4]>>1&63)!=kind { return Err(bad("wrong HEVC array type")); }
-                }
-            }
-        } else {
-            for _ in 0..cfg[5]&31 { nal(&mut out,&mut rest,2,hevc)?; }
-            for _ in 0..number(&mut rest,1)? { nal(&mut out,&mut rest,2,hevc)?; }
-        }
-    }
+    let (width,sets) = record(&cfg,hevc)?;
+    let mut out = if p.sample.sync { sets } else { vec![] };
     let data = bytes(movie,p.sample)?;
     let mut rest = &data[..];
     if rest.is_empty() { return Err(bad("empty video packet")); }

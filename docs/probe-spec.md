@@ -3,7 +3,7 @@
 | Item | Content |
 |---|---|
 | Document name | OMVA probe Contract Specification |
-| Version | 0.12-draft (2027-01-02) |
+| Version | 0.13-draft (2027-01-02) |
 | Status | **Draft, unpublished.** The first publication candidate for "OMVA as a standard" in §8 of the overall design v0.3 |
 | Reference implementation | `omva::probe` in kajisho5/OMVA (Rust, zero external crates), used by the component probe and by the info section of analyze. What version 0.2 and its implementation got wrong, and the evidence for the changes, is recorded in §11 |
 | Related specifications | The OMVA Movie Model and Stream-Copy Writer Specification (movie-model-spec.md, below "the movie model") defines how an MP4/MOV file is read. The OMVA Error Taxonomy Registry (error-taxonomy.md) defines the error codes |
@@ -68,7 +68,7 @@ The format is decided by the content of the file alone, never by its name. The s
 4. **MPEG transport streams**: 47 stands at five positions with a distance of 188, 192 or 204 bytes, the first of them at offset 0 (188, 204) or 4 (192). The file is read by mpegts-spec.md, and §5 applies to the movie that results
 5. **FLAC**: the file begins with `fLaC`, possibly behind tags (§6.1). It is read by flac-spec.md, and §5 applies to the movie that results
 6. **Files of frames**: three frames of AC-3, E-AC-3 or AAC with ADTS headers follow each other from the start of the file, possibly behind tags (§6.1). It is read by ac3-spec.md §3, and §5 applies to the movie that results
-7. **Pictures**: the file begins with FF D8 FF (JPEG), 89 50 4E 47 0D 0A 1A 0A (PNG), "GIF8" (GIF), "RIFF" with "WEBP" at offset 8 (WebP), the signature of JP2 followed by `ftyp` with the brand `jp2 `, or FF 4F FF 51 (JPEG 2000). It is read by image-spec.md §3, and §5 applies to the movie that results
+7. **Pictures**: the file begins with FF D8 FF (JPEG), 89 50 4E 47 0D 0A 1A 0A (PNG), "GIF8" (GIF), "RIFF" with "WEBP" at offset 8 (WebP), the signature of JP2 followed by `ftyp` with the brand `jp2 `, or FF 4F FF 51 (JPEG 2000), or it is one of the 20 formats of image-spec.md §3.2. It is read by image-spec.md §3, and §5 applies to the movie that results
 8. **Other containers**: the file begins like an AVI, FLV, Ogg, MPEG-PS, MXF, AIFF, CAF or AU file. It is read by containers-spec.md §3, and §5 applies to the movie that results
 9. **Other formats**: the file has one of the signatures below. The result is unsupported_format, and the error **must** name the format (`details.format`, §9). If tags (§6.1) are at the start of the file, the signature is looked for behind them, because AAC files can have such tags as well
 10. **MPEG audio**: the search of §6.6 finds a stream. It is read by §6. If this stream consists of a tag frame (§6.4) and nothing else, the result is no_audio_frames
@@ -424,7 +424,7 @@ The output consists of two parts: `streams` (an array) and `format` (an object).
 | streams[].rotation | Number (0 or greater, below 360) | degrees | Video only, and by §5.7 | The angle by which the picture has to be turned clockwise (§5.7) |
 | streams[].mirrored | `true` or `false` | - | As for rotation | Whether the picture has to be mirrored left to right before it is turned (§5.7) |
 | streams[].sample_entries | Integer (0 or greater) | - | MP4/MOV only | How many sample entries the samples use. If there is more than one, codec_name, the sizes, sample_rate and channels are those of the first (§5.4) |
-| format.format_name | String | - | Always | One of `mov,mp4,m4a,3gp,3g2,mj2` / `matroska,webm` / `mpegts` / `flac` / `aac` / `ac3` / `eac3` / `jpeg` / `png` / `gif` / `webp` / `jpeg2000` / `avi` / `flv` / `ogg` / `mpeg` / `mxf` / `aiff` / `caf` / `au` / `mp3` / `wav` |
+| format.format_name | String | - | Always | One of `mov,mp4,m4a,3gp,3g2,mj2` / `matroska,webm` / `mpegts` / `flac` / `aac` / `ac3` / `eac3` / `jpeg` / `png` / `gif` / `webp` / `jpeg2000` / `bmp` / `tiff` / `targa` / `pbm` / `pgm` / `ppm` / `pam` / `pfm` / `qoi` / `dpx` / `exr` / `hdr` / `dds` / `pcx` / `sgi` / `psd` / `jpegls` / `ico` / `xbm` / `xpm` / `avi` / `flv` / `ogg` / `mpeg` / `mxf` / `aiff` / `caf` / `au` / `mp3` / `wav` |
 | format.duration | Number (0 or greater) | seconds | By §5.5 / §7.3; always for MPEG audio | When the last stream stops to play. The notation is §8.4 |
 | format.size | Integer (0 or greater) | bytes | Always | The number of bytes of the input file |
 | format.bit_rate | Integer (0 or greater) | bit/s | If duration is present and greater than 0 | File size × 8 / duration, a rounded integer (§8.4) |
@@ -673,6 +673,7 @@ Previously, the byte-identity requirement of section 2.4 was not well-defined ac
 
 ## Change history
 
+- 0.13-draft (2027-01-02): files in 20 further picture formats are read (§3). Until now they were unsupported_format. **Correction:** the width and height of a PNG whose header fails its checksum were reported, and so were those of a JPEG whose list of components contradicts its length
 - 0.12-draft (2027-01-02): files in AVI, FLV, Ogg, MPEG-PS, MXF, AIFF, CAF and AU are read (§3). Until now they were unsupported_format, and a tag in front of such a file still makes them so
 - 0.11-draft (2027-01-02): files in GIF, WebP and JPEG 2000 are read (§3). Until now they were unsupported_format. The codec_name of FFV1 is `ffv1`
 - 0.10-draft (2027-01-02): files with a single picture in JPEG or PNG are read (§3). Until now they were unsupported_format. They have no duration. PNG pictures in Matroska have the codec_name `png`, and no longer that of the private entry

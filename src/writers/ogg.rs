@@ -1,5 +1,6 @@
 //! RFC 3533 pages in decode order. Emit identification packets for all
-//! serials before the other headers. Finish each packet on its own page.
+//! serials before the other headers. A header ends its page, and packets share
+//! one until it has 4 KiB or a second (RFC 7845 §6 advises not to take longer).
 use super::{bad,bytes,config,io,limit,packets,pcm,scale};
 use crate::movie::Movie;
 use crate::pcm_files::Kind;
@@ -16,31 +17,63 @@ struct Lane {
     modes:Vec<u32>,
     previous:u32,
     position:i64,
+    /// The page that is being filled.
+    lacing:Vec<u8>,
+    body:Vec<u8>,
+    /// Where the last packet on it ends, and where the page in front of it did.
+    granule:u64,
+    before:u64,
 }
 
 impl Lane {
-    fn put(&mut self,out:&mut impl Write,data:&[u8],end:u64,eos:bool) -> R<()> {
+    fn page(&mut self,out:&mut impl Write,flags:u8,end:u64,lacing:&[u8],body:&[u8]) -> R<()> {
+        let mut page = Vec::with_capacity(body.len()+282);
+        page.extend(b"OggS");
+        page.extend([0,flags | (u8::from(self.sequence==0)<<1)]);
+        page.extend(end.to_le_bytes());
+        page.extend(self.serial.to_le_bytes());
+        page.extend(self.sequence.to_le_bytes());
+        page.extend([0;4]);
+        page.push(lacing.len() as u8);
+        page.extend(lacing);
+        page.extend(body);
+        let crc = crate::ogg::crc(&page);
+        page[22..26].copy_from_slice(&crc.to_le_bytes());
+        out.write_all(&page).map_err(io)?;
+        self.sequence = self.sequence.wrapping_add(1);
+        Ok(())
+    }
+
+    fn finish(&mut self,out:&mut impl Write,eos:bool) -> R<()> {
+        if self.lacing.is_empty() { return Ok(()); }
+        let (lacing,body) = (std::mem::take(&mut self.lacing),std::mem::take(&mut self.body));
+        self.page(out,u8::from(eos)<<2,self.granule,&lacing,&body)?;
+        self.before = self.granule;
+        Ok(())
+    }
+
+    fn put(&mut self,out:&mut impl Write,data:&[u8],end:u64,eos:bool,alone:bool) -> R<()> {
+        let segments = data.len()/255+1;
+        if self.lacing.len()+segments>255 { self.finish(out,false)?; }
+        if segments<=255 {
+            self.lacing.extend(std::iter::repeat_n(255,segments-1));
+            self.lacing.push((data.len()%255) as u8);
+            self.body.extend(data);
+            self.granule = end;
+            if alone || eos || self.body.len()>=4096 || end.saturating_sub(self.before)>=u64::from(self.rate) { self.finish(out,eos)?; }
+            return Ok(());
+        }
         let mut at = 0;
         loop {
             let n = (data.len()-at).min(255*255);
             let last = n<255*255;
-            let mut page = Vec::with_capacity(n+282);
-            page.extend(b"OggS");
-            let flags = u8::from(at!=0) | (u8::from(self.sequence==0)<<1) | (u8::from(last && eos)<<2);
-            page.extend([0,flags]);
-            page.extend(if last {end} else {u64::MAX}.to_le_bytes());
-            page.extend(self.serial.to_le_bytes());
-            page.extend(self.sequence.to_le_bytes());
-            page.extend([0;4]);
-            page.push((n/255+usize::from(last)) as u8);
-            page.extend(std::iter::repeat_n(255,n/255));
-            if last { page.push((n%255) as u8); }
-            page.extend(&data[at..at+n]);
-            let crc = crate::ogg::crc(&page);
-            page[22..26].copy_from_slice(&crc.to_le_bytes());
-            out.write_all(&page).map_err(io)?;
-            self.sequence = self.sequence.wrapping_add(1);
-            if last { return Ok(()); }
+            let mut lacing = vec![255;n/255];
+            if last { lacing.push((n%255) as u8); }
+            self.page(out,u8::from(at!=0) | (u8::from(last && eos)<<2),if last {end} else {u64::MAX},&lacing,&data[at..at+n])?;
+            if last {
+                self.before = end;
+                return Ok(());
+            }
             at += n;
         }
     }
@@ -110,7 +143,7 @@ impl Lane {
         };
         let end = t.samples.time(t.samples.count());
         let serial = u32::try_from(i+1).map_err(|_| limit("too many Ogg streams"))?;
-        Ok(Self {serial,sequence:0,headers,rate,skip,end,modes,previous:0,position:0})
+        Ok(Self {serial,sequence:0,headers,rate,skip,end,modes,previous:0,position:0,lacing:Vec::new(),body:Vec::new(),granule:0,before:0})
     }
 }
 
@@ -120,11 +153,11 @@ pub fn write<W:Write+Seek>(movie:&Movie,out:&mut W) -> R<()> {
     for i in 0..movie.tracks.len() {
         let mut s = Lane::new(movie,i)?;
         let first = s.headers.remove(0);
-        s.put(out,&first,0,false)?;
+        s.put(out,&first,0,false,true)?;
         streams.push(s);
     }
     for s in &mut streams {
-        for h in std::mem::take(&mut s.headers) { s.put(out,&h,0,false)?; }
+        for h in std::mem::take(&mut s.headers) { s.put(out,&h,0,false,true)?; }
     }
     for p in input {
         let s = &mut streams[p.track];
@@ -146,11 +179,13 @@ pub fn write<W:Write+Seek>(movie:&Movie,out:&mut W) -> R<()> {
         if !s.modes.is_empty() {
             // The first Vorbis block primes the overlap. In a source with a
             // coarse clock, adding rounded packet durations would cause drift.
+            // Matroska rounds them to milliseconds, and so do movies made from it.
+            let coarse = movie.foreign.is_some() || !t.timescale.is_multiple_of(s.rate);
             let first = s.previous==0;
             let coded = super::vorbis::duration(data[0],&s.modes,&mut s.previous)?;
-            if first { s.position = if movie.foreign.is_some() && end.abs_diff(0)<=u64::from(s.rate.div_ceil(500)) {0} else {end.max(0)}; }
+            if first { s.position = if coarse && end.abs_diff(0)<=u64::from(s.rate.div_ceil(500)) {0} else {end.max(0)}; }
             else { s.position = s.position.checked_add(coded.into()).ok_or_else(|| limit("Vorbis clock overflow"))?; }
-            let tolerance = if movie.foreign.is_some() { i64::from(s.rate.div_ceil(500)) }
+            let tolerance = if coarse { i64::from(s.rate.div_ceil(500)) }
                 else { i64::from(s.rate.div_ceil(t.timescale)) };
             if end.abs_diff(s.position)>tolerance as u64 && !(eos && end<s.position && s.position-end<i64::from(coded)) {
                 return Err(limit("Ogg Vorbis cannot store discontinuous sample times"));
@@ -161,8 +196,9 @@ pub fn write<W:Write+Seek>(movie:&Movie,out:&mut W) -> R<()> {
             let stride = pcm::format(t)?.align()?;
             if data.len()>65536*stride || !data.len().is_multiple_of(stride) { return Err(bad("invalid OggPCM packet")); }
         }
-        s.put(out,&data,end.try_into().map_err(|_| bad("negative Ogg granule"))?,eos)?;
+        s.put(out,&data,end.try_into().map_err(|_| bad("negative Ogg granule"))?,eos,false)?;
     }
+    for s in &mut streams { s.finish(out,false)?; }
     Ok(())
 }
 

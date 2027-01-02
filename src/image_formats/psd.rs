@@ -104,7 +104,10 @@ pub(super) fn read(data:&[u8]) -> R<Image> {
     } else if !palette.is_empty() { return Err(bad("unexpected PSD color table")); }
     let transparent = resources(section(&mut r)?)?;
     let layers = section(&mut r)?;
-    if !layers.is_empty() { section(&mut Reader(layers))?; }
+    // Only a negative number of layers makes the channel behind the colours the opacity of
+    // the picture. It is a saved selection otherwise.
+    let info = if layers.is_empty() { layers } else { section(&mut Reader(layers))? };
+    let is_opacity = info.first().is_some_and(|byte| byte>>7==1);
     let raw = unpack(r,height,channels,width*(bits/8))?;
     if raw.len()!=n*channels*(bits/8) { return Err(bad("short PSD image data")); }
     let mut pixels = vec![[0.,0.,0.,1.];n];
@@ -116,6 +119,7 @@ pub(super) fn read(data:&[u8]) -> R<Image> {
                 _=>f32::from_be_bytes([d[0],d[1],d[2],d[3]]),
             };
             if !f.is_finite() { return Err(bad("non-finite PSD sample")); }
+            if c==colors && !is_opacity { continue; }
             if c==colors {
                 if !(0.0..=1.0).contains(&f) { return Err(bad("invalid PSD opacity")); }
                 p[3] = f;

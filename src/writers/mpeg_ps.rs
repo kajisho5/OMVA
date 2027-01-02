@@ -59,16 +59,6 @@ fn headers(codecs:&[Codec],streams:&[Stream],rate:u32) -> Vec<u8> {
     sys
 }
 
-fn finish(buf:&mut Vec<u8>,end:bool) {
-    let remaining = 2048-buf.len()-if end {4} else {0};
-    if remaining>=6 {
-        buf.extend([0,0,1,0xbe]);
-        buf.extend(((remaining-6) as u16).to_be_bytes());
-        buf.extend(std::iter::repeat_n(255,remaining-6));
-    }
-    if end { buf.extend([0,0,1,0xb9]); }
-}
-
 pub fn write<W:Write+Seek>(movie:&Movie,out:&mut W) -> R<()> {
     let codecs = ts::codecs(movie,true)?;
     let mut streams = streams(&codecs)?;
@@ -101,7 +91,6 @@ pub fn write<W:Write+Seek>(movie:&Movie,out:&mut W) -> R<()> {
             elapsed += 16_200_000;
             buf.clear();
             pack(&mut buf,scr(elapsed),rate,0);
-            finish(&mut buf,false);
             out.write_all(&buf).map_err(io)?;
         }
         elapsed = elapsed.max(at);
@@ -139,9 +128,8 @@ pub fn write<W:Write+Seek>(movie:&Movie,out:&mut W) -> R<()> {
                 pes.extend((if pos==0 {1} else {n as u16+1}).to_be_bytes());
             }
             let end = last && pos+n==data.len();
-            let spare = available-n-if end {4} else {0};
             buf.clear();
-            pack(&mut buf,scr(elapsed),rate,if spare<6 {spare} else {0});
+            pack(&mut buf,scr(elapsed),rate,0);
             buf.append(&mut sys);
             buf.extend([0,0,1,id]);
             buf.extend(((pes.len()+n) as u16).to_be_bytes());
@@ -149,9 +137,9 @@ pub fn write<W:Write+Seek>(movie:&Movie,out:&mut W) -> R<()> {
             if pcm && track.codec.ends_with("le") {
                 for pair in data[pos..pos+n].chunks_exact(2) { buf.extend([pair[1],pair[0]]); }
             } else { buf.extend_from_slice(&data[pos..pos+n]); }
-            finish(&mut buf,end);
+            if end { buf.extend([0,0,1,0xb9]); }
             out.write_all(&buf).map_err(io)?;
-            elapsed += (2048*540000u64).div_ceil(u64::from(rate));
+            elapsed += (buf.len() as u64*540000).div_ceil(u64::from(rate));
             pos += n;
         }
     }

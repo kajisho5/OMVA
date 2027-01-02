@@ -127,7 +127,7 @@ def check(fmt,src,dst):
             hz = 44100 if fmt=='flv' else 48000
             for pts,dts,data in qs:
                 assert pts is not None
-                offset = max(0,-start) if fmt in ('avi','flv') else 0
+                offset = Fraction(1,2)-start if fmt in ('ts','ps') else max(0,-start) if fmt=='flv' else 0
                 assert abs(pts-Fraction(at,hz)-offset)<=tick/2, (ctx,at,pts,offset,tick)
                 if actual=='s302m':
                     at += (len(data)-4)//5
@@ -152,7 +152,7 @@ def check(fmt,src,dst):
             continue
         assert actual==codec and len(ps)==len(qs), (ctx,actual,len(ps),len(qs))
         for i,((pts,dts,p),(shown,decoded,q)) in enumerate(zip(ps,qs)):
-            if kind=='video' and fmt in ('ts','ps','op1a','opatom'):
+            if kind=='video' and (fmt in ('ts','ps','op1a','opatom') or fmt=='avi' and codec=='h264'):
                 before,after = nal_units(p,codec,False),nal_units(q,codec,True)
                 # HEVC prefix SEI carried out of hvcC at a sync point.
                 if i==0 and codec=='hevc' and len(after)>len(before):
@@ -163,7 +163,9 @@ def check(fmt,src,dst):
                 if codec=='aac' and q[:1]==b'\xff' and len(q)==len(p)+7:
                     q = q[7:]
                 assert p==q, (ctx,i,len(p),len(q))
-            offset = max(0,-start) if fmt in ('avi','flv') else 0
+            # The clock of an MPEG stream begins at 0, and the first data is decoded half a second later.
+            # The time of the sound in AVI counts from the picture that is shown first.
+            offset = Fraction(1,2)-start if fmt in ('ts','ps') else max(0,-start) if fmt=='flv' or fmt=='avi' and kind=='video' else 0
             if indexed:
                 # ffprobe timestamps from the edit unit, omitting PosTable.
                 # The sample-accurate time is checked in sound_index.

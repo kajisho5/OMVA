@@ -1,29 +1,37 @@
 //! AVI stores fixed stream clocks and physical decode order. A video
 //! packet's separate presentation time has no field in this container.
-use super::{bad,config,io,limit,packets,scale};
+use super::{bad,config,io,limit,packets,scale,ts,Packet};
 use crate::avi::{self,Payload,Stream,Version};
-use crate::movie::{Movie,Sample,Track};
+use crate::movie::{Movie,Track};
 use crate::R;
 use std::io::{Write,Seek};
 
 struct Chunk<'a> {
     source:&'a Movie,
     stream:usize,
-    sample:Sample,
+    packet:Packet,
+    /// H.264 has start codes in this format, and is longer then.
+    size:usize,
+    coded:bool,
+    /// Bytes of a PCM value whose order is turned round: this format has the lowest one first.
+    turned:usize,
 }
 
 impl Payload for Chunk<'_> {
     fn info(&self) -> (usize,bool,usize) {
-        (self.stream,self.sample.sync,self.sample.size as usize)
+        (self.stream,self.packet.sample.sync,self.size)
     }
 
     fn send<T:Write>(&self,out:&mut T) -> R<()> {
-        let mut at = self.sample.offset;
-        let mut left = self.sample.size as usize;
-        let mut buf = [0;16384];
+        if self.coded { return out.write_all(&ts::video(self.source,self.packet,false)?).map_err(io); }
+        let mut at = self.packet.sample.offset;
+        let mut left = self.size;
+        // As many bytes as hold whole values of 2, 3, 4 and 8 bytes.
+        let mut buf = [0;16368];
         while left>0 {
             let n = left.min(buf.len());
             self.source.read(at,&mut buf[..n])?;
+            if self.turned>1 { buf[..n].chunks_exact_mut(self.turned).for_each(<[u8]>::reverse); }
             out.write_all(&buf[..n]).map_err(io)?;
             at = at.checked_add(n as u64).ok_or_else(|| bad("AVI sample position overflow"))?;
             left -= n;
@@ -35,6 +43,7 @@ impl Payload for Chunk<'_> {
 #[derive(Default)]
 struct Info {
     first:Option<i64>,
+    shown:i64,
     duration:u32,
     largest:u32,
     bytes:u64,
@@ -51,7 +60,7 @@ fn video(movie:&Movie,index:usize,info:&Info) -> R<Stream> {
     let t = &movie.tracks[index];
     let (w,h) = dimensions(t)?;
     let (handler,extra) = match t.codec.as_str() {
-        "h264" => (b"AVC1",config(movie,index)?),
+        "h264" => (b"H264",Vec::new()),
         "hevc" => (b"HEVC",config(movie,index)?),
         "av1" => (b"AV01",config(movie,index)?),
         "vp9" => (b"VP90",Vec::new()),
@@ -83,8 +92,8 @@ fn audio(movie:&Movie,index:usize,info:&Info) -> R<Stream> {
     let channels = t.channels.and_then(|c| u16::try_from(c).ok()).filter(|&c| c!=0)
         .ok_or_else(|| bad("invalid AVI channel count"))?;
     let (tag,bits):(u16,u16) = match t.codec.as_str() {
-        "pcm_u8"=>(1,8), "pcm_s16le"=>(1,16), "pcm_s24le"=>(1,24), "pcm_s32le"=>(1,32),
-        "pcm_f32le"=>(3,32), "pcm_f64le"=>(3,64), "alaw"=>(6,8), "mulaw"=>(7,8),
+        "pcm_u8"=>(1,8), "pcm_s16le"|"pcm_s16be"=>(1,16), "pcm_s24le"|"pcm_s24be"=>(1,24), "pcm_s32le"|"pcm_s32be"=>(1,32),
+        "pcm_f32le"|"pcm_f32be"=>(3,32), "pcm_f64le"|"pcm_f64be"=>(3,64), "alaw"=>(6,8), "mulaw"=>(7,8),
         "mp2"=>(0x50,0), "mp3"=>(0x55,0), "aac"=>(0xff,0),
         "ac3"=>(0x2000,0), "dts"=>(0x2001,0),
         _=>return Err(limit(&format!("unsupported AVI audio codec {}",t.codec))),
@@ -143,29 +152,36 @@ pub fn write<W:Write+Seek>(movie:&Movie,out:&mut W) -> R<()> {
     for (stream,&i) in order.iter().enumerate() { mapping[i] = stream; }
     let mut info:Vec<_> = (0..n).map(|_| Info::default()).collect();
     let mut chunks = Vec::new();
-    let mut origin = None;
     for p in packets(movie)? {
         if chunks.len()>=2_000_000 { return Err(limit("over two million AVI packets")); }
         let t = &movie.tracks[p.track];
         let q = &mut info[p.track];
-        origin.get_or_insert((p.dts.min(0),t.timescale));
         if q.first.is_none() {
             q.first = Some(p.dts);
+            q.shown = p.pts;
             q.duration = p.sample.duration;
         }
+        q.shown = q.shown.min(p.pts);
         if p.sample.size==0 || p.sample.duration==0 { return Err(bad("empty or untimed AVI packet")); }
+        let coded = t.codec=="h264";
+        let turned = if t.codec.starts_with("pcm_") && t.codec.ends_with("be") { usize::from(super::pcm::format(t)?.bits/8) } else { 0 };
+        let size = if coded { ts::video(movie,p,false)?.len() } else { p.sample.size as usize };
         q.bytes += u64::from(p.sample.size);
         q.count += 1;
         q.largest = q.largest.max(p.sample.size);
-        chunks.push(Chunk { source:movie,stream:mapping[p.track],sample:p.sample });
+        chunks.push(Chunk { source:movie,stream:mapping[p.track],packet:p,size,coded,turned });
     }
-    let (zero,clock) = origin.ok_or_else(|| bad("no AVI samples"))?;
+    // The first packet of a stream is for what is shown first, whatever the order in which
+    // pictures are decoded: there is no other time in the file.
+    let earlier = |a:&(i64,u32),b:&(i64,u32)| (i128::from(a.0)*i128::from(b.1)).cmp(&(i128::from(b.0)*i128::from(a.1)));
+    let (zero,clock) = info.iter().zip(&movie.tracks).filter(|(q,_)| q.first.is_some()).map(|(q,t)| (q.shown.min(0),t.timescale))
+        .min_by(earlier).ok_or_else(|| bad("no AVI samples"))?;
     let mut streams = Vec::new();
     let mut starts = Vec::new();
     for &i in &order {
         let q = &info[i];
         let t = &movie.tracks[i];
-        let first = q.first.ok_or_else(|| bad("empty AVI stream"))?;
+        let first = q.first.map(|_| q.shown).ok_or_else(|| bad("empty AVI stream"))?;
         let s = match t.kind {
             "video"=>video(movie,i,q)?,
             "audio"=>audio(movie,i,q)?,
@@ -180,10 +196,10 @@ pub fn write<W:Write+Seek>(movie:&Movie,out:&mut W) -> R<()> {
     for c in &chunks {
         let s = &streams[c.stream];
         let t = &movie.tracks[order[c.stream]];
-        let elapsed = c.sample.time.checked_sub(t.samples.start).ok_or_else(|| bad("AVI elapsed time overflow"))?;
+        let elapsed = c.packet.sample.time.checked_sub(t.samples.start).ok_or_else(|| bad("AVI elapsed time overflow"))?;
         let expected = scale(ticks[c.stream],s.rate,t.timescale)?;
         if elapsed.abs_diff(expected)>1 { return Err(limit("AVI needs a constant packet cadence")); }
-        let units = if s.sample_size==0 { 1 } else { c.sample.size/s.sample_size };
+        let units = if s.sample_size==0 { 1 } else { c.packet.sample.size/s.sample_size };
         let duration = i64::from(units).checked_mul(i64::from(s.scale)).ok_or_else(|| limit("AVI duration overflow"))?;
         ticks[c.stream] = ticks[c.stream].checked_add(duration).ok_or_else(|| limit("AVI clock overflow"))?;
     }

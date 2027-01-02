@@ -79,6 +79,8 @@ impl<'a> Tag<'a> {
                     1 if d.len()>if hevc {8} else {5}=>Ok(1),
                     2 if d.len()==5=>Ok(1),
                     3 if hevc && d.len()>5=>Ok(1),
+                    // What the light of HDR pictures means, in AMF.
+                    4 if d.len()>5=>Ok(1),
                     _=>Err(bad("invalid enhanced FLV video packet")),
                 }
             }

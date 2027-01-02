@@ -173,11 +173,14 @@ def programs(d):
             whole = samples_of(raw, '-drc_scale', '0')
             for suffix in ('mp4', 'mov', 'mkv', 'ts'):
                 copy, part = d/('copy.'+suffix), d/('part.'+suffix)
-                if suffix == 'ts':
-                    program('remux', raw, '--output', copy, '--overwrite', fails='unsupported_output')
+                if (codec, suffix) == ('eac3', 'ts'):
+                    program('remux', raw, '--output', copy, '--overwrite', fails='unsupported_codec')
                     continue
                 program('remux', raw, '--output', copy, '--overwrite')
                 assert samples_of(copy, '-drc_scale', '0')[:len(whole)] == whole, (layout, suffix)
+                if suffix == 'ts':
+                    # A part of it has whole frames (containers-spec.md §8).
+                    continue
                 # 48 samples behind the start of a frame, which need the frame in front of it.
                 program('cut', copy, '--start', '0.257', '--end', '1', '--output', part, '--overwrite')
                 program('decode', part, '--output', out, '--overwrite')

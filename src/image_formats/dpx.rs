@@ -27,7 +27,7 @@ pub(super) fn read(b:&[u8]) -> R<Image> {
     if orient>7 || half(b,770)!=1 || get(780)!=0 || half(b,806)!=0 || packing>2
         || !matches!(bits,8|10|12|16|32) { return Err(limit("expected a single unsigned DPX element")); }
     let channels = match b[800] { 6=>1,50=>3,51|52=>4,_=>return Err(limit("unknown DPX descriptor")) };
-    let magick = b[160..].starts_with(b"https://imagemagick.org\0");
+    let magick = is_magick(b);
     if !magick && ![0,0xffffffff,b.len()].contains(&get(16)) { return Err(bad("DPX length mismatch")); }
     if offset<1664 || offset!=get(4) || offset>b.len() {
         return Err(bad("invalid DPX offset or size"));
@@ -44,6 +44,10 @@ pub(super) fn read(b:&[u8]) -> R<Image> {
     let contiguous = magick && b[800]==51
         && bits==12 && packing==1 && stride==8*w;
     let (width,height) = if orient<4 { (w,h) } else { (h,w) };
+    // The codes of black and white, if they are not the least and the largest one.
+    let most = ((1u64<<bits)-1) as u32;
+    let (low,high) = match (word(b,784),word(b,792)) { (low,high) if low<high && high<=most=>(low,high),_=>(0,most) };
+    let real = bits==32 && !magick;
     let mut pixels = vec![[1.0;4];n];
     for y in 0..h {
         let row = &b[offset+y*stride..][..bytes];
@@ -72,13 +76,21 @@ pub(super) fn read(b:&[u8]) -> R<Image> {
                         ((a>>(pos%32))&((1<<bits)-1)) as u32
                     }
                 };
-                *v = raw as f32/((1u64<<bits)-1) as f32;
+                *v = if real { f32::from_bits(raw) }
+                    else if k==3 || channels==4 && b[800]==52 && k==0 { raw as f32/most as f32 }
+                    else { ((f64::from(raw)-f64::from(low))/f64::from(high-low)) as f32 };
+                if !v.is_finite() { return Err(bad("a DPX sample that is no number")); }
             }
             if channels==1 { p[1] = p[0]; p[2] = p[0]; }
             if b[800]==52 { p.reverse(); }
         }
     }
     Ok(Image {width,height,pixels})
+}
+
+/// ImageMagick writes whole numbers with 32 bits, where SMPTE 268M has real ones.
+pub(super) fn is_magick(b:&[u8]) -> bool {
+    [b"https://imagemagick.org\0" as &[u8],b"https://legacy.imagemagick.org\0"].iter().any(|name| b.get(160..).is_some_and(|b| b.starts_with(name)))
 }
 
 pub(super) fn write(image:&Image,o:Options) -> R<Vec<u8>> {
@@ -92,12 +104,12 @@ pub(super) fn write(image:&Image,o:Options) -> R<Vec<u8>> {
     b[8..12].copy_from_slice(b"V2.0");
     let max = ((1u64<<bits)-1) as u32;
     for (i,n) in [(4,2048),(16,b.len()),(24,1664),(28,384),(660,u32::MAX as usize),
-        (768,1),(772,w),(776,h),(792,max as usize),(800,((47+channels)<<24)|bits),(804,packing<<16),(808,2048)] {
+        (768,1),(772,w),(776,h),(792,if bits==32 {0} else {max as usize}),(800,((47+channels)<<24)|bits),(804,packing<<16),(808,2048)] {
         b[i..i+4].copy_from_slice(&(n as u32).to_be_bytes());
     }
     for (line,row) in image.pixels.chunks_exact(w).zip(b[2048..].chunks_exact_mut(stride)) {
         for (s,&v) in line.iter().flat_map(|p| &p[..channels]).enumerate() {
-            let raw = (f64::from(v)*f64::from(max)).round() as u32;
+            let raw = if bits==32 { v.to_bits() } else { (f64::from(v)*f64::from(max)).round() as u32 };
             match bits {
                 8=>row[s] = raw as u8,
                 10=>{

@@ -1,4 +1,6 @@
-"""Intentionally red on e7df6cc. No installed media or persistent files."""
+"""Damaged headers of pictures that an audit found to be reported as sound (docs/tasks): a PNG
+whose width does not belong to its checksum, and a JPEG that lists fewer components than it
+states."""
 import json
 from pathlib import Path
 import struct

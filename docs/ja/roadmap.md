@@ -97,7 +97,8 @@ ffmpeg 9.1 の一覧には 1,930 個の機能がある。デマルチプレク�
 - **終わるとできること**：画像と動画を互いに変換でき、放送やディスクの字幕を使える
 - [x] JPEG と PNG の読み取りと、圧縮しての書き出し（[仕様書](image-spec.md)）
 - [x] GIF・WebP・JPEG 2000 の読み取り（アニメーションを含む）。WebP と JPEG 2000 は可逆で書き出せる（[仕様書](image-spec.md)）
-- [ ] アニメーションの PNG・TIFF・BMP などの画像、アニメーションの書き出し、連番の画像
+- [x] TIFF・BMP・TGA・PNM・QOI・DPX・OpenEXR・DDS・PCX・SGI・PSD・JPEG-LS・ICO・XBM・XPM の読み書きと、PFM・Radiance の読み取り（[仕様書](image-spec.md)）
+- [ ] アニメーションの PNG、アニメーションの書き出し、連番の画像
 - [ ] 色や位置のついた ASS 字幕
 - [ ] 放送・DVD・Blu-ray の字幕
 
@@ -116,7 +117,7 @@ ffmpeg 9.1 の一覧には 1,930 個の機能がある。デマルチプレク�
 - [ ] 編集用の ProRes と DNxHD
 - [ ] 小さいファイルのための HEVC・VP9・AV1
 - [ ] MP3・Opus・FLAC・AC-3
-- [ ] AVI・MXF・FLV・Ogg
+- [x] AVI・MXF・FLV・Ogg・AIFF・CAF・AU・RF64 と、MPEG のトランスポートストリーム・プログラムストリーム（[仕様書](containers-spec.md)）
 - H.264・AAC・HEVC などは、国によって特許の対象になる。OMVA を販売する前に、弁護士に確認する
 
 ### 段階8：配信と機器につなぐ

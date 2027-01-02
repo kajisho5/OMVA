@@ -34,6 +34,11 @@ mod zlib;
 mod tga;
 mod qoi;
 mod tiff;
+mod facts;
+mod light;
+
+pub use facts::{open, recognize, Facts};
+pub use light::{light_of, value_of};
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum Format { Bmp,Tiff,Tga,Pbm,Pgm,Ppm,Pam,Pfm,Qoi,Hdr,Dpx,Exr,Dds,Pcx,Sgi,Psd,JpegLs,Ico,Xbm,Xpm }

@@ -83,7 +83,10 @@ pub(crate) struct Mux<W> {
     cc:[u8;18],
     sink:W,
     sent:u64,
+    /// Ticks in which nothing was sent.
+    idle:u64,
     origin:u64,
+    /// Whether it is a small stream with a constant rate, which packets without content fill.
     bounded:bool,
     next_pcr:u64,
     next_psi:u64,
@@ -95,13 +98,13 @@ const TURN:u64 = 1<<33;
 impl<W:Write> Mux<W> {
     pub(crate) fn new(sink:W,codecs:&[Codec],bitrate:u32,origin:u64) -> R<Self> {
         if bitrate<500000 { return Err(limit("transport rate below 500 kbit/s")); }
-        Ok(Self {bits:bitrate.into(),cc:[0;18],sink,sent:0,origin:origin%TURN,bounded:false,
+        Ok(Self {bits:bitrate.into(),cc:[0;18],sink,sent:0,idle:0,origin:origin%TURN,bounded:false,
             next_pcr:0,next_psi:0,psi:tables(codecs)?})
     }
 
     // PCR corresponds to arrival of the byte containing the final base bit.
     fn ticks(&self,offset:usize) -> u64 {
-        ((u128::from(self.sent)+offset as u128)*8*27000000/u128::from(self.bits)) as u64
+        ((u128::from(self.sent)+offset as u128)*8*27000000/u128::from(self.bits)) as u64+self.idle
     }
 
     fn push(&mut self,packet:[u8;SIZE]) -> R<()> {
@@ -137,7 +140,8 @@ impl<W:Write> Mux<W> {
         }
         if self.ticks(0)>=self.next_pcr {
             let t = self.ticks(10);
-            self.next_pcr = self.ticks(0)+810000;
+            // At most 100 ms may lie between two (H.222.0 §2.7.2).
+            self.next_pcr = self.ticks(0)+if self.bounded { 810_000 } else { 2_160_000 };
             let mut p = [255;SIZE];
             p[..6].copy_from_slice(&[0x47,1,1,0x20|self.cc[2].wrapping_sub(1)&15,183,0x10]);
             let clock = (((self.origin+t/300)%TURN)<<15)|0x7e00|(t%300);
@@ -154,6 +158,11 @@ impl<W:Write> Mux<W> {
         while self.ticks(0)<time*300 {
             self.schedule()?;
             if self.ticks(0)>=time*300 { break; }
+            if !self.bounded {
+                // A file needs no constant rate. The clock goes on without any bytes.
+                self.idle += self.next_pcr.min(self.next_psi).min(time*300).saturating_sub(self.ticks(0));
+                continue;
+            }
             let mut packet = [255;SIZE];
             packet[..4].copy_from_slice(&[0x47,0x1f,0xff,0x10]);
             self.push(packet)?;

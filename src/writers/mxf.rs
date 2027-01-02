@@ -336,7 +336,7 @@ impl Program {
             // rates. A compressed stream must end on a packet boundary.
             let (end,fraction) = a.boundary(clock,count)?;
             if end!=a.wave.samples/u64::from(a.packet) || fraction!=rate(0) {
-                return Err(limit("MXF sound and pictures must have equal durations in complete sample frames"));
+                return Err(limit(&format!("the sound has {} samples and the pictures last {end}, and in MXF both have to end together",a.wave.samples)));
             }
             containers.push(a.container);
         }

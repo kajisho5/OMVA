@@ -6,7 +6,7 @@ use crate::pcm_files::{self,Audio,Container,Format,Kind};
 use crate::R;
 use std::io::{Seek,Write};
 
-pub(super) fn format(t:&Track) -> R<Format> {
+pub(crate) fn format(t:&Track) -> R<Format> {
     let name = t.codec.strip_prefix("pcm_").ok_or_else(|| limit("expected linear PCM"))?;
     let (kind,bits) = match name.as_bytes().first() {
         Some(b's')=>(Kind::Signed,&name[1..]),Some(b'u')=>(Kind::Unsigned,&name[1..]),

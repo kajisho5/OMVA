@@ -192,6 +192,14 @@ pub(super) fn write(image:&Image,o:Options) -> R<Vec<u8>> {
         put(&mut bmp,22,h*2);
         out[12] = bmp[28];
         out[8] = bmp[46];
+        // Programs expect the oldest kind of header in an icon, in which 32 bits are
+        // blue, green, red and alpha without saying so.
+        let start = bmp.len()-w*h*usize::from(bmp[28])/8;
+        if bmp[14]>40 && bmp[28]==32 {
+            put(&mut bmp,14,40);
+            put(&mut bmp,30,0);
+            bmp.drain(54..start);
+        }
         out.extend(&bmp[14..]);
         for row in image.pixels.chunks_exact(w).rev() {
             let start = out.len();

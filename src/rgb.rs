@@ -43,7 +43,7 @@ pub fn picture_at(movie: &Movie, index: usize, line: &Timeline, time: &Dec) -> R
         return Err(PErr::new("verification_failed", "mismatch", message));
     }
 
-    let colors = Colors::of(&frame.color)?;
+    let colors = Colors::of(&picture::shown_colors(movie, index, frame.color)?)?;
     if colors.is_rgb && frame.places != (1, 1) {
         return Err(unsupported("unsupported_color_matrix", "the pictures are R, G and B, but have not all of them for each pixel"));
     }

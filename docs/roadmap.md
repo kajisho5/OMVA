@@ -97,7 +97,8 @@ From top to bottom, what is used most comes first. "Functions" is the number of 
 - **Possible then**: images and movies turn into each other, and subtitles of broadcasts and discs are usable
 - [x] JPEG and PNG, read and written with compression ([specification](image-spec.md))
 - [x] GIF, WebP and JPEG 2000, read with their animations. WebP and JPEG 2000 are written without loss ([specification](image-spec.md))
-- [ ] Animated PNG, TIFF, BMP and others, writing animations, and numbered series of images
+- [x] TIFF, BMP, TGA, PNM, QOI, DPX, OpenEXR, DDS, PCX, SGI, PSD, JPEG-LS, ICO, XBM and XPM, read and written; PFM and Radiance, read ([specification](image-spec.md))
+- [ ] Animated PNG, writing animations, and numbered series of images
 - [ ] ASS with colours and places
 - [ ] Subtitles of broadcasts, DVD and Blu-ray
 
@@ -116,7 +117,7 @@ From top to bottom, what is used most comes first. "Functions" is the number of 
 - [ ] ProRes and DNxHD for editing
 - [ ] HEVC, VP9, AV1 for small files
 - [ ] MP3, Opus, FLAC, AC-3
-- [ ] AVI, MXF, FLV, Ogg
+- [x] AVI, MXF, FLV, Ogg, AIFF, CAF, AU, RF64, and MPEG transport and program streams ([specification](containers-spec.md))
 - Patents cover H.264, AAC, HEVC and others in some countries. Before OMVA is sold, this has to be settled with a lawyer
 
 ### Step 8: Streaming and Devices

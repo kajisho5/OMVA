@@ -4,7 +4,7 @@ Tests only. Two separate malformed image cases made **both probe and analyze rep
 
 ## Reproduce the four red subtests
 
-Run cargo build --release --bins and put FFmpeg 9.1 and ffprobe on PATH. Then run python3 tests/audit-main/regressions.py. It generates controls and damaged copies, tries both commands on both pairs and expects failure with an error object on each damaged copy.
+Run cargo build --release --bins and put FFmpeg 9.1 and ffprobe on PATH. Then run python3 tests/audit-main/run_tests.py. It generates controls and damaged copies, tries both commands on both pairs and expects failure with an error object on each damaged copy.
 
 - PNG. A 4 × 2 RGB image has four pixels per row. Flip byte 19 from 4 to 5, leaving IHDR CRC and compressed data alone. Both programs report width 5. See docs/image-spec.md §4 and W3C PNG Third Edition §5.5. Separate correction in #261.
 - JPEG. Encode a 33 × 21 test pattern, then change Nf at SOF0 + 9 from three to four without changing Lf or the three component records. Both programs still accept the frame. T.81 B.2.2 requires Lf = 8 + 3 Nf. Separate correction in #259.

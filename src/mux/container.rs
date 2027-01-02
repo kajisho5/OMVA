@@ -8,9 +8,11 @@ use super::matroska::{chapter_tracks, language, leave_out, track_name};
 use super::verify::{passed, readable, Check};
 use super::{compose, read_samples, Stream, Written};
 use crate::digest::Digest;
+use crate::input::Source;
 use crate::movie::{Clock, Movie, Track};
 use crate::output::{write_failed, Temporary};
 use crate::pcm_files::{Audio, Container, Kind};
+use crate::reshape::Orientation;
 use crate::{mxf, unsupported, writers, PErr, R};
 use std::io::{BufWriter, Write};
 
@@ -69,8 +71,20 @@ impl Format {
     /// Whether files of this format contain this codec, as far as it is written and can be
     /// read again.
     fn has(self, codec: &str) -> bool {
-        let _ = codec;
-        true
+        match self {
+            Format::Avi => matches!(
+                codec,
+                "h264" | "mpeg4" | "mpeg1video" | "mpeg2video" | "mjpeg" | "vp8" | "vp9" | "av1" | "png" | "aac" | "ac3" | "mp2" | "mp3"
+                    | "pcm_u8" | "alaw" | "mulaw"
+            ) || codec.starts_with("pcm_") && codec != "pcm_s8",
+            Format::Flv => matches!(codec, "h264" | "hevc" | "av1" | "vp9" | "aac" | "mp3" | "ac3" | "eac3" | "flac" | "opus" | "pcm_u8" | "pcm_s16le"),
+            Format::Ogg => matches!(codec, "opus" | "flac" | "vorbis"),
+            Format::Program => matches!(codec, "mpeg1video" | "mpeg2video" | "mp2" | "mp3" | "ac3"),
+            Format::Transport => matches!(codec, "h264" | "hevc" | "mpeg1video" | "mpeg2video" | "aac" | "ac3" | "mp2" | "mp3"),
+            Format::Mxf => matches!(codec, "h264" | "hevc" | "aac" | "ac3") || codec.starts_with("pcm_s") && codec != "pcm_s8",
+            Format::Sound(Container::Caf) => codec.starts_with("pcm_") && codec != "pcm_u8",
+            Format::Sound(_) => codec.starts_with("pcm_"),
+        }
     }
 
     /// How far a time can be from the one that was asked for, in nanoseconds.
@@ -159,7 +173,8 @@ fn hidden(movie: &Movie, index: usize, format: Format, clock: Clock) -> R<[i128;
     } else {
         (from, to) = (first, first + track.samples.length());
     }
-    let offset = writers::offset(movie, index)?;
+    let pieces = "is put together from several pieces, and something between them is not to be played. That cannot be stated in";
+    let offset = writers::offset(movie, index).map_err(|_| refused(format, track, "unsupported_edit_list", pieces))?;
     let ticks = |time: i64| clock.ticks(time + offset, track.timescale);
     let start = line.runs().next().map_or(0, |run| run.first.start);
     Ok([start - ticks(from), ticks(to) - line.end()])
@@ -270,11 +285,15 @@ pub fn write(mut movie: Movie, format: Format, temporary: &Temporary, mut not_ca
     if leave_out(movie, 0..count, left_out).is_some() {
         left_out.push("moov/udta/meta/ilst/\u{a9}nam".to_string());
     }
+    left_out.extend(super::matroska::other_boxes(movie));
+    if super::boxes::marks(movie).is_none_or(|marks| !marks.is_empty()) {
+        left_out.push("moov/udta/chpl (chapters)".to_string());
+    }
     let output = readable(Movie::open(&temporary.path))?;
     let both = Clock::new(movie.timescales().chain(output.timescales()).chain([SECOND]));
     let mut checks = vec![check("stream_count".to_string(), count, output.tracks.len())];
     let mut streams = Vec::new();
-    let mut by = None;
+    let (mut by, mut first_length) = (None, None);
     // AVI and MPEG streams have their own order of tracks: pictures first.
     let mut free: Vec<usize> = (0..output.tracks.len()).collect();
     for (index, source) in movie.tracks.iter().enumerate() {
@@ -299,16 +318,19 @@ pub fn write(mut movie: Movie, format: Format, temporary: &Temporary, mut not_ca
         let (Some(first), Some(begins)) = (a.first(), b.first()) else { continue };
         // The file may count from another moment, but from the same one for all tracks.
         let by = *by.get_or_insert(begins - first);
-        let near = both.ticks(format.step(), SECOND) * 2 + both.ticks(1, track.timescale) + both.ticks(1, source.timescale);
+        // Ogg counts the samples of Vorbis, whose times are rounded to milliseconds in MKV.
+        let step = if source.codec == "vorbis" { 1_000_000 } else { format.step() };
+        let near = both.ticks(step, SECOND) * 2 + both.ticks(1, track.timescale) + both.ticks(1, source.timescale);
         let late = begins - first - by;
         let length = both.ticks(i64::from(source.samples.durations().from(0).next().unwrap_or(0)), source.timescale);
-        // AVI counts the frames of sound from the first one on, and not the time.
-        let allowed = if format == Format::Avi && source.kind == "audio" { near + length / 2 } else { near };
+        // AVI counts pictures and frames of sound, and cannot begin within one.
+        let both_lengths = length + *first_length.get_or_insert(length);
+        let allowed = if format == Format::Avi { near + both_lengths / 2 } else { near };
         let alike = a.iter().zip(&b).take_while(|(a, b)| (**b - **a - by - late).abs() <= near).count();
         let start = if late.abs() <= allowed { "right".to_string() } else { format!("{:+.6} s", both.seconds(late)) };
         checks.push(check(name("presentation"), format!("{} times alike, start right", a.len()), format!("{alike} times alike, start {start}")));
         if late.abs() > near {
-            left_out.push(format!("moov/trak[{}]/edts (the track begins {:+.3} s later)", source.number, both.seconds(late)));
+            left_out.push(format!("moov/trak[{}]/edts (the track begins {:.3} s too {})", source.number, both.seconds(late.abs()), if late > 0 { "late" } else { "early" }));
         }
 
         // What the edit list hides, and this file does not.
@@ -346,7 +368,7 @@ fn facts(movie: &Movie, index: usize) -> R<Vec<(&'static str, String)>> {
         let pixel = movie.describe(index, entry)?.pixel.filter(|(x, y)| x != y);
         let matrix = movie.display(index).map(|(matrix, ..)| matrix);
         let turned = matrix.map(|matrix| match compose::orientation_of(&matrix) {
-            Some(orientation) if orientation == Default::default() => String::new(),
+            Some(orientation) if orientation == Orientation::UPRIGHT => String::new(),
             Some(orientation) => format!("turned: {}, mirrored: {:?}", orientation.is_turned, orientation.is_mirrored),
             None => "turned by another angle".to_string(),
         });
