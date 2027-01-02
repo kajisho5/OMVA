@@ -20,6 +20,7 @@ fn next<'a>(data: &mut &'a [u8]) -> R<(&'a [u8], &'a [u8])> {
 
 pub(super) struct Header {
     dimensions: [usize; 3],
+    precision: u8,
     palette: Vec<Column>,
     channels: Vec<Channel>,
 }
@@ -196,12 +197,14 @@ fn header(mut data: &[u8]) -> R<Header> {
     }
     let colours = colour.ok_or_else(|| bad("missing JP2 colour specification"))?;
     let nc = dimensions[2];
-    // Use SIZ to decode samples. Some encoders put the actual depth
-    // rather than depth minus one in the redundant IHDR field.
     if (d[10] == 255) != bpcc.is_some()
         || bpcc.is_some_and(|p| p.len() != nc || p.iter().any(|v| v & 127 > 37))
     {
         return Err(bad("invalid JP2 bits per component box"));
+    }
+    // The supported SIZ subset is unsigned with uniform precision.
+    if d[10] & 128 != 0 {
+        return Err(feature("signed or mixed JP2 component precision"));
     }
     let (palette, mut channels) = match (pclr, cmap) {
         (Some(p), Some(m)) => {
@@ -209,6 +212,7 @@ fn header(mut data: &[u8]) -> R<Header> {
             let channels = mapping(m, nc, columns.len())?;
             (columns, channels)
         }
+        (None, None) if nc < colours => return Err(bad("too few direct JP2 colour channels")),
         (None, None) if cdef.is_none() => (Vec::new(), Vec::new()),
         (None, None) => {
             if cdef.is_none_or(|d| d.len() < 2 + 6 * nc) {
@@ -224,14 +228,26 @@ fn header(mut data: &[u8]) -> R<Header> {
     } else if !channels.is_empty() && channels.len() < colours {
         return Err(bad("too few JP2 palette channels"));
     }
-    Ok(Header { dimensions, palette, channels })
+    Ok(Header { dimensions, precision: d[10], palette, channels })
+}
+
+impl Header {
+    pub(super) fn check(&self, dimensions: [usize;3], depth: u8) -> R<()> {
+        if self.dimensions != dimensions {
+            return Err(bad("JP2 image header disagrees with codestream dimensions"));
+        }
+        // Keep the existing compatibility case for writers that store
+        // depth instead of depth minus one. SIZ still determines precision.
+        if self.precision + 1 != depth && self.precision != depth {
+            return Err(bad("JP2 component precision disagrees with SIZ"));
+        }
+        Ok(())
+    }
 }
 
 pub(super) fn finish(header: Option<Header>, mut image: Image) -> R<Image> {
     let Some(header) = header else { return Ok(image); };
-    if header.dimensions != [image.width, image.height, image.planes.len()] {
-        return Err(bad("JP2 image header disagrees with codestream dimensions"));
-    }
+    header.check([image.width,image.height,image.planes.len()],image.depth)?;
     if header.channels.is_empty() { return Ok(image); }
     super::size(image.width, image.height, header.channels.len())?;
     let mut planes = Vec::with_capacity(header.channels.len());
@@ -309,6 +325,46 @@ mod tests {
         let mut h = Vec::new();
         append(&mut h,b"ihdr",&[0,0,0,1, 0,0,0,2, 0,n, 7,7,0,0]);
         h
+    }
+
+    #[test]
+    fn writer_declares_native_colour() {
+        for (count,colour) in [(1,17),(3,16)] {
+            let image = Image { width:1,height:1,depth:8,planes:vec![vec![0];count] };
+            let jp2 = wrap(&[],&image);
+            let i = jp2.windows(4).position(|w| w==b"colr").unwrap();
+            assert_eq!(&jp2[i+4..i+11],&[1,0,0,0,0,0,colour]);
+        }
+    }
+
+    #[test]
+    fn direct_colour_needs_all_channels() {
+        for colour in [16,18] {
+            for n in 1..=3 {
+                let mut h = ihdr(n);
+                append(&mut h,b"colr",&[1,0,0,0,0,0,colour]);
+                assert_eq!(header(&h).is_ok(),n==3);
+            }
+        }
+    }
+
+    #[test]
+    fn direct_precision_must_be_unsigned() {
+        let mut h = ihdr(1);
+        h[18] |= 128;
+        append(&mut h,b"colr",&[1,0,0,0,0,0,17]);
+        assert!(header(&h).is_err());
+        let image = Image { width:2,height:1,depth:8,planes:vec![vec![0,255]] };
+        assert!(header(&h).and_then(|v| finish(Some(v),image)).is_err());
+    }
+
+    #[test]
+    fn check_direct_precision_before_decoding_tiles() {
+        let mut h = ihdr(1);
+        append(&mut h,b"colr",&[1,0,0,0,0,0,17]);
+        let info = header(&h).unwrap();
+        assert!(info.check([2,1,1],8).is_ok());
+        assert!(info.check([2,1,1],12).is_err());
     }
 
     #[test]

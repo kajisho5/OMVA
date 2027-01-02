@@ -285,9 +285,10 @@ fn reconstruct(g: Grid, params: &[Parameters], cod: &[u8], parts: &[Tile<'_>]) -
 
 /// Component extents on the reference grid, before any JP2 palette mapping.
 pub fn component_sizes(input: &[u8]) -> R<Vec<(usize,usize)>> {
-    let (mut data,_) = boxes::unwrap(input)?;
+    let (mut data,header) = boxes::unwrap(input)?;
     if take(&mut data,4)? != [255,79,255,81] { return Err(bad("missing SOC or SIZ")); }
     let g = grid(segment(&mut data)?)?;
+    if let Some(h) = &header { h.check([g.w,g.h,g.n],g.depth)?; }
     Ok(g.sampling[..g.n].iter().map(|&(x,y)| (g.w.div_ceil(x),g.h.div_ceil(y))).collect())
 }
 
@@ -295,6 +296,7 @@ pub fn decode(input: &[u8]) -> R<Image> {
     let (mut data,header) = boxes::unwrap(input)?;
     if take(&mut data,4)? != [255,79,255,81] { return Err(bad("missing SOC or SIZ")); }
     let g = grid(segment(&mut data)?)?;
+    if let Some(h) = &header { h.check([g.w,g.h,g.n],g.depth)?; }
     let (mut cod, mut qcd) = (None,None);
     let mut ppm = Vec::new();
     let mut ppm_index = 0;
