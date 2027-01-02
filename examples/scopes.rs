@@ -1,4 +1,5 @@
-use omva::scopes::{audio,video,Audio,Video,Layout,Image};
+use omva::filters::Layout;
+use omva::filters::scopes::{audio,video,Audio,Video,Image};
 use std::io::{self,Write};
 
 fn lit(img: &Image, x: usize, y: usize) -> bool { img[(255-y)*256+x] != [0;3] }

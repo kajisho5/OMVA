@@ -1,4 +1,5 @@
-use omva::filter_motion::{self as video,Format,Frame,Layout};
+use omva::filters::{Format,Frame,Layout};
+use omva::filters::motion as video;
 
 fn main() -> Result<(),String> {
     let args:Vec<_> = std::env::args().collect();

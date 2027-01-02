@@ -1,4 +1,5 @@
-use omva::filter_restore::{Layout,planes,Plane,temporal,Temporal,Smooth,Transform};
+use omva::filters::Layout;
+use omva::filters::restore::{planes,Plane,temporal,Temporal,Smooth,Transform};
 
 fn main() -> omva::R<()> {
     let flat = [100;25];

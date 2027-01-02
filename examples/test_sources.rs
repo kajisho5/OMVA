@@ -1,4 +1,5 @@
-use omva::test_sources::{image,Layout,Pattern,sound,fir};
+use omva::filters::Layout;
+use omva::filters::test_sources::{image,Pattern,sound,fir};
 
 fn main() -> omva::R<()> {
     for depth in 8..=16 {

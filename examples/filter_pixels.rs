@@ -1,4 +1,5 @@
-use omva::filter_pixels::{Frame,Plane,Key,Layout,Color,Spatial};
+use omva::filters::Layout;
+use omva::filters::pixels::{View,Plane,Key,Color,Spatial};
 
 fn main() -> omva::R<()> {
     for bits in 8..=16 {
@@ -6,7 +7,7 @@ fn main() -> omva::R<()> {
         let mid = 1u16<<(bits-1);
         for (layout,n) in [(Layout::Rgb,9),(Layout::Yuv444,9),(Layout::Yuv422,6),(Layout::Yuv420,4)] {
             let p = [mid;9];
-            let f = Frame::join(layout,3,3,bits,[&p,&p[..n],&p[..n]])?;
+            let f = View::join(layout,3,3,bits,[&p,&p[..n],&p[..n]])?;
             let mono = f.color(Color::Mono)?;
             assert_eq!(mono[1],p[..n]);
             assert_eq!(mono[0],p);
@@ -15,7 +16,7 @@ fn main() -> omva::R<()> {
             assert_eq!(f.key(Key::Luma(0.49,0.51))?,[peak;9]);
         }
     }
-    let rgb = Frame::join(Layout::Rgb,3,1,8,[&[255,0,255],&[0,255,0],&[0;3]])?;
+    let rgb = View::join(Layout::Rgb,3,1,8,[&[255,0,255],&[0,255,0],&[0;3]])?;
     let red = Key::Hsv{hue:359.,radius:2.,min_s:0.9,min_v:0.5};
     assert_eq!(rgb.key(red)?,[255,0,255]);
     assert_eq!(rgb.color(Color::Keep(red))?[0],[255,182,255]);

@@ -3,20 +3,19 @@ use crate::{corrupt,math,unsupported,PErr,R};
 
 fn bad(s: &str) -> PErr { corrupt("invalid_bitstream",s) }
 
-#[derive(Clone,Copy,PartialEq,Eq)]
-pub enum Layout { Rgb,Yuv444,Yuv422,Yuv420 }
+use super::Layout;
 
 #[derive(Clone,Copy)]
 pub struct Plane<'a> { w:usize,h:usize,peak:u16,p:&'a [u16] }
 
 #[derive(Clone,Copy)]
-pub struct Frame<'a> { layout:Layout,planes:[Plane<'a>;3] }
+pub struct View<'a> { layout:Layout,planes:[Plane<'a>;3] }
 
 fn sampling(layout:Layout) -> (usize,usize) {
     match layout { Layout::Yuv420 => (2,2),Layout::Yuv422 => (2,1),_ => (1,1) }
 }
 
-impl<'a> Frame<'a> {
+impl<'a> View<'a> {
     pub fn join(layout:Layout,w:usize,h:usize,bits:u8,data:[&'a [u16];3]) -> R<Self> {
         let (sx,sy) = sampling(layout);
         let (cw,ch) = (w.div_ceil(sx),h.div_ceil(sy));
@@ -286,7 +285,7 @@ impl<'a> Plane<'a> {
     }
 }
 
-impl Frame<'_> {
+impl View<'_> {
     /// Mean RGB of the most populated 5-bit cells. Break ties by cell index.
     pub fn palette(self,limit:usize) -> R<Vec<[u16;3]>> {
         if !(1..=256).contains(&limit) { return Err(bad("palette size outside 1 to 256")); }
@@ -314,7 +313,7 @@ mod tests {
 
     #[test]
     fn full_range_chroma_does_not_change_native_luma() {
-        let frame = Frame::join(Layout::Yuv420,3,1,8,[&[0,128,255],&[255,0],&[255,0]]).unwrap();
+        let frame = View::join(Layout::Yuv420,3,1,8,[&[0,128,255],&[255,0],&[255,0]]).unwrap();
         assert_eq!(frame.key(Key::Luma(0.,0.)).unwrap(),[255,0,0]);
         assert_eq!(frame.key(Key::Luma(1.,1.)).unwrap(),[0,0,255]);
         let keep = frame.color(Color::Keep(Key::Luma(0.,0.))).unwrap();
@@ -330,7 +329,7 @@ mod tests {
             let y = [0,peak,0,peak,peak,0,peak,0,peak];
             for (layout,n) in [(Layout::Yuv420,4),(Layout::Yuv422,6),(Layout::Yuv444,9)] {
                 let data = [&y[..],&y[..n],&y[..n]];
-                let f = Frame::join(layout,3,3,bits,data).unwrap();
+                let f = View::join(layout,3,3,bits,data).unwrap();
                 for op in [Color::Vibrance(0.),Color::Keep(Key::Luma(0.,1.))] {
                     assert_eq!(f.color(op).unwrap(),data.map(|p| p.to_vec()));
                 }
@@ -342,7 +341,7 @@ mod tests {
     fn grey_key_includes_both_endpoints() {
         for value in 0..=255 {
             let sample = [value];
-            let f = Frame::join(Layout::Rgb,1,1,8,[&sample;3]).unwrap();
+            let f = View::join(Layout::Rgb,1,1,8,[&sample;3]).unwrap();
             let y = f64::from(value)/255.;
             assert_eq!(f.key(Key::Luma(y,y)).unwrap(),[255]);
         }

@@ -2,8 +2,7 @@
 use crate::{math, corrupt, unsupported, R};
 
 pub type Image = Vec<[u8;3]>;
-#[derive(Clone, Copy)]
-pub enum Layout { Rgb, Yuv444, Yuv422, Yuv420 }
+use super::Layout;
 #[derive(Clone, Copy)]
 pub enum Video { Waveform, Vectorscope, Histogram, Chromaticity }
 

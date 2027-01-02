@@ -3,8 +3,7 @@ use crate::{corrupt,math,unsupported,PErr,R};
 
 fn bad(s:&str) -> PErr { corrupt("invalid_bitstream",s) }
 
-#[derive(Clone,Copy)]
-pub enum Layout { Rgb,Yuv444,Yuv422,Yuv420 }
+use super::Layout;
 
 #[derive(Clone,Copy)]
 pub enum Pattern {
