@@ -50,7 +50,7 @@ Status: Draft. The reference implementation silence v0.1 has been implemented; i
   - Assumed main path: the output WAV of the base decode (decode: AAC-LC / MP3 → WAV output), and the same input range as loudness. The accepted PCM formats are the same as in loudness §3 (pcm_s16le / pcm_s24le / pcm_s32le / pcm_u8. float WAV is not accepted)
   - Channels: mono / stereo are the scope of v0.1. 3 channels or more are rejected with `unsupported_format` (the same restriction as loudness v0.1. Open question §9-3)
   - Sample rate: arbitrary
-- If MP4/MOV, MP3 or FLAC is passed directly, it is not processed silently; it is rejected with `unsupported_format / decode_required`, and the message includes that decode must be run first (following the precedent of loudness and extract). All other formats, which decode does not read either, are `unsupported_format / unsupported_format`; `details.format` names the format if it is one of the table in §3 of the probe specification
+- If a movie, MP3, FLAC, AC-3, E-AC-3 or a file of AAC frames is passed directly, it is not processed silently; it is rejected with `unsupported_format / decode_required`, and the message includes that decode must be run first (following the precedent of loudness and extract). All other formats, which decode does not read either, are `unsupported_format / unsupported_format`; `details.format` names the format if it is one of the table in §3 of the probe specification
 
 ## 4. CLI
 
@@ -119,7 +119,7 @@ Categories and codes are defined by the OMVA Error Taxonomy Registry 0.5. This s
 | io_error | file_not_found | §4.1 | The input file does not exist |
 | io_error | io_error | §4.1 | Other read failures (the path does not name a regular file, there is no permission, etc.) |
 | unsupported_format | unsupported_format | §4.3 | None of WAV, MP4/MOV and MP3 (`details.format` names the format if it is one of the table in §3 of the probe specification), outside the range of supported PCM formats, 3 channels or more, float WAV |
-| unsupported_format | decode_required | §4.3 | An MP4/MOV file, MP3 or FLAC was passed directly. Run it through decode first |
+| unsupported_format | decode_required | §4.3 | A movie or a file of coded sound that decode reads was passed directly. Run it through decode first |
 | corrupt_file | invalid_header | §4.4 | A value in the WAV header is invalid, or there are two fmt chunks or two data chunks |
 | corrupt_file | missing_required_box | §4.4 | There is no fmt chunk or no data chunk |
 | corrupt_file | truncated | §4.4 | The fmt chunk or the data chunk extends beyond the end of the file (`details` states `chunk`, `stated_bytes` and `present_bytes`), or the fmt chunk is less than 16 bytes |

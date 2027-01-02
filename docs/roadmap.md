@@ -14,7 +14,7 @@ The final form (design.md §9):
 
 ## 2. Where OMVA Stands
 
-ffmpeg 9.1 lists 1,930 functions: 378 demuxers, 193 muxers, 561 decoders, 231 encoders and 567 filters. **OMVA does the work of 54 of them, 2.8 percent.** The list is `COUNTERPARTS` in `tests/versus/run_tests.py`.
+ffmpeg 9.1 lists 1,930 functions: 378 demuxers, 193 muxers, 561 decoders, 231 encoders and 567 filters. **OMVA does the work of 59 of them, 3.1 percent.** The list is `COUNTERPARTS` in `tests/versus/run_tests.py`.
 
 The number counts a format that everybody uses like one that hardly anybody does. So it says how far it is to the goal, and not how much of the daily work is possible. What OMVA does better and worse than ffmpeg is measured in [comparison-with-ffmpeg.md](comparison-with-ffmpeg.md).
 
@@ -38,7 +38,7 @@ From top to bottom, what is used most comes first. "Functions" is the number of 
 |---|---|---|---|
 | 1. The foundation | 43 | 43 | Done |
 | 2. Transport streams (TS) | 3 | 1 | **In progress** |
-| 3. Read the formats in use today | 160 | 5 | **In progress** |
+| 3. Read the formats in use today | 160 | 12 | **In progress** |
 | 4. Common ways to change pictures and sound | 123 | 0 | |
 | 5. Images and subtitles | 154 | 0 | |
 | 6. Turn a wish into a plan | none in ffmpeg | | The division of subtitles among agents is done |

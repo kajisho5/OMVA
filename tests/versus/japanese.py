@@ -58,6 +58,8 @@ JAPANESE = {
     "a picture in 20 s of VP9 in 1080p": "VP9 の 1080p の動画20秒から画像1枚",
     "a picture in 20 s of VP8 in 1080p": "VP8 の 1080p の動画20秒から画像1枚",
     "a picture in 20 s of MPEG-2 in 1080p": "MPEG-2 の 1080p の動画20秒から画像1枚",
+    "a picture in 20 s of interlaced 1080p": "インターレースの 1080p の動画20秒から画像1枚",
+    "20 s of interlaced 1080p": "インターレースの 1080p の動画20秒",
     "20 s of VP8 in 1080p": "VP8 の 1080p の動画20秒",
     "20 s of MPEG-2 in 1080p": "MPEG-2 の 1080p の動画20秒",
     "20 s of HEVC in 1080p": "HEVC の 1080p の動画20秒",

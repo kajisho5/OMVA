@@ -936,11 +936,11 @@ def run_mbaff(work, name):
 
 
 def run_fields(work, name):
-    """Both fields of a frame in one access unit, as MP4 has them. Apart from a bundle,
-    they come out of an MP4 that ffmpeg writes."""
+    """Both fields of a frame in one access unit, as a movie should have them."""
     for seed in range(12):
         tag = "%s-%d" % (name, seed)
-        s = fields.Fields(seed, bottom_first=seed % 2 == 1, frame_pictures=(0, 0.3, 0.6)[seed % 3], slices=1 + seed % 4)
+        s = fields.Fields(seed, bottom_first=seed % 2 == 1, frame_pictures=(0, 0.3, 0.6)[seed % 3], slices=1 + seed % 4,
+                          crop=(1, 2, 3, 1) if seed % 4 > 1 else (0, 0, 0, 0))
         sps, pps, aus, times, annexb = s.build()
         h264, ref = os.path.join(work, tag + ".h264"), os.path.join(work, tag + ".ref.yuv")
         with open(h264, "wb") as f:
@@ -952,15 +952,19 @@ def run_fields(work, name):
             raise SetupError("%s: ffmpeg does not accept the hand-built stream cleanly:\n%s" % (tag, said[-1500:]))
         bundle = os.path.join(work, tag + ".bundle")
         write_bundle(bundle, [sps], [pps], aus, times, 12800)
-        problem = decode_and_compare(work, tag, bundle, ref, (s.mb_w * 16, s.mb_h * 16), len(aus))
+        problem = decode_and_compare(work, tag, bundle, ref, s.size(), len(aus))
         if problem:
             return "%s: %s" % (tag, problem), []
-        # One field alone is no picture, and two of the same kind are none either.
-        for broken in [aus[0][:s.slices], aus[0][:s.slices] * 2]:
+        # One field alone is no picture, and two of the same kind, or of two pictures, are none either.
+        pairs = [unit for unit in aus[:s.group] if len(unit) == 2 * s.slices]
+        for broken, code in [(aus[0][:s.slices], "interlaced_not_supported"), (aus[0][:s.slices] * 2, ""),
+                             *((aus[0][:s.slices] + pair[s.slices:], "invalid_bitstream") for pair in pairs[1:])]:
+            if len(aus[0]) == s.slices:
+                continue
             write_bundle(bundle, [sps], [pps], [broken], times[:1], 12800)
             r = harness(bundle, os.path.join(work, "broken.yuv"), "1")
-            if r.returncode == 0:
-                return tag + ": a picture without its second field was accepted", []
+            if r.returncode == 0 or code not in (r.stdout + r.stderr).decode():
+                return tag + ": a picture without its second field: " + (r.stdout + r.stderr).decode()[:200], []
     return None, []
 
 

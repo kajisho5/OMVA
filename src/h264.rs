@@ -3053,6 +3053,59 @@ mod tests {
         assert_eq!(split(&fields, &[&pps, &sei]), 2);
     }
 
+    /// One macroblock in each field. The samples need no reference, so nothing but the
+    /// numbers can tell that two fields are not of the same frame.
+    #[test]
+    fn both_fields_are_of_one_frame() {
+        let mut sps = Bits::new();
+        sps.put(77, 8); // profile_idc
+        sps.put(0, 8);
+        sps.put(21, 8); // level_idc
+        (0..2).for_each(|_| sps.ue(0)); // seq_parameter_set_id, log2_max_frame_num_minus4
+        sps.ue(2); // pic_order_cnt_type
+        sps.ue(1); // max_num_ref_frames
+        sps.put(0, 1); // gaps_in_frame_num_value_allowed_flag
+        (0..2).for_each(|_| sps.ue(0)); // one macroblock wide, one pair of them high
+        sps.put(0b0010, 4); // frame_mbs_only_flag, mb_adaptive_frame_field_flag, direct_8x8_inference_flag, frame_cropping_flag
+        sps.put(0, 1); // vui_parameters_present_flag
+        sps.trailing();
+        let config = Config { sps: vec![nal(0x67, &sps.bytes)], pps: vec![tiny_pps()], nal_length_size: 4 };
+        let field = |is_idr: bool, frame_num: u32, bottom: u32, samples: usize| {
+            let mut b = Bits::new();
+            b.ue(0); // first_mb_in_slice
+            b.ue(7); // slice_type: I
+            b.ue(0); // pic_parameter_set_id
+            b.put(frame_num, 4);
+            b.put(2 | bottom, 2); // field_pic_flag, bottom_field_flag
+            if is_idr {
+                b.ue(0); // idr_pic_id
+                b.put(0, 2); // no_output_of_prior_pics_flag, long_term_reference_flag
+            } else {
+                b.put(0, 1); // adaptive_ref_pic_marking_mode_flag
+            }
+            b.ue(0); // slice_qp_delta (se: 0)
+            b.ue(25); // mb_type: I_PCM
+            b.align();
+            (0..384).for_each(|i| b.put(pcm_sample(samples, i) as u32, 8));
+            b.trailing();
+            nal(if is_idr { 0x65 } else { 0x61 }, &b.bytes)
+        };
+        let pair = |frame_num: u32, bottoms: [u32; 2]| {
+            let [first, second] = bottoms;
+            answer(&config, &[access_unit(&[field(true, 0, first, 1), field(false, frame_num, second, 2)], 0)], 1)
+        };
+        for (bottoms, samples) in [([0, 1], [1, 2]), ([1, 0], [2, 1])] {
+            let frames = pair(0, bottoms).unwrap();
+            let (width, height, (luma, stride)) = (frames[0].3, frames[0].4, &frames[0].5[0]);
+            assert_eq!((frames.len(), width, height), (1, 16, 32));
+            for y in 0..32 {
+                assert_eq!(luma[y * *stride as usize], pcm_sample(samples[y % 2], y / 2 * 16), "row {y}");
+            }
+        }
+        let error = pair(1, [0, 1]).unwrap_err();
+        assert!(error.1 == "invalid_bitstream" && error.2.contains("complementary"), "{error:?}");
+    }
+
     /// The flags of the lists for 8x8 blocks are there only if the picture can have such blocks.
     #[test]
     fn a_picture_without_the_8x8_transform_has_six_scaling_lists() {

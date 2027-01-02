@@ -39,18 +39,19 @@ OMVA is ahead and where it is behind.
 `loudness` is the first component of Stage 3 (measure and adjust);
 `silence` is the second and `black` is the third. `frame` is the first
 consuming component of the in-house video decode backends for H.264,
-HEVC, AV1, VP9, VP8 and MPEG-2. The one for H.264 decodes I, P and B slices (4:2:0, 8 bit; a request must start at an IDR picture), the one for HEVC the
-version 1 and range extension profiles, those for AV1, VP9 and VP8 all
-profiles. Those for H.264 and MPEG-2 also decode interlaced pictures. `frame` hands it the pictures that one
-picture depends on, and `black` all pictures one after the other. The
-inter-frame paths are exercised by `tests/h264/run_tests.py`,
-`tests/frame/run_tests.py` and `tests/black/run_tests.py`, and what is
-and is not verified is recorded in §12 of
-`docs/video-decode-backend-spec.md`. `analyze` is a cross-cutting
-component that bundles probe, silence, loudness, and keyframe/chapter
-data into a single report. `faults` looks for what quality control would
-find, and `share` is the first part of the planning
-layer.
+HEVC, AV1, VP9, VP8 and MPEG-2. The one for H.264 decodes I, P and B
+slices (4:2:0, 8 bit; a request must start at an IDR picture), the one
+for HEVC the version 1 and range extension profiles, those for AV1, VP9
+and VP8 all profiles. Those for H.264 and MPEG-2 also decode interlaced
+pictures. `frame` hands it the pictures that one picture depends on, and
+`black` all pictures one after the other. The inter-frame paths are
+exercised by `tests/h264/run_tests.py`, `tests/frame/run_tests.py` and
+`tests/black/run_tests.py`, and what is and is not verified is recorded
+in §12 of `docs/video-decode-backend-spec.md`. `analyze` is a
+cross-cutting component that bundles probe, silence, loudness, and
+keyframe/chapter data into a single report. `faults` looks for what
+quality control would find, and `share` is the first part of the
+planning layer.
 Stage 4 (encode and conversion) has begun: the library has encoders of
 its own for H.264 and AAC, and `convert` uses both. With it, cutting,
 joining, setting the volume, changing the size, and adding or drawing
@@ -66,14 +67,14 @@ request.
 
 | | OMVA | ffmpeg 9.1 |
 |---|---|---|
-| Functions (formats, codecs and filters) | 54 | 1,930 |
-| Right answers to 107 questions about the jobs that both can do | 105 | 68 |
-| Wrong answers reported as success | 1 | 39 |
-| Jobs whose result is JSON, of 37 | 37 | 2 |
+| Functions (formats, codecs and filters) | 59 | 1,930 |
+| Right answers to 110 questions about the jobs that both can do | 108 | 70 |
+| Wrong answers reported as success | 1 | 40 |
+| Jobs whose result is JSON, of 40 | 40 | 2 |
 | Result | Verified before it is returned | The caller has to check it |
 | Failure | One line of JSON with a registered code, no output left behind | Text in the log, often with exit code 0 |
-| Faster, of 37 jobs (4 are level) | 18 | 15 |
-| Less memory, of 37 jobs (2 are level) | 30 | 5 |
+| Faster, of 40 jobs (7 are level) | 19 | 14 |
+| Less memory, of 40 jobs (2 are level) | 33 | 5 |
 | Dependencies | The standard library of Rust | Optional libraries, dozens of them in the usual builds |
 | License of the code (patents on codecs are a separate matter for both) | MIT | LGPL or GPL, depending on the build |
 

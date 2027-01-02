@@ -12,12 +12,18 @@ import bits
 
 
 class Fields:
-    def __init__(self, seed, mb_w=5, mb_h=4, bottom_first=False, frames=12, frame_pictures=0.3, slices=2, group=8):
+    def __init__(self, seed, mb_w=5, mb_h=4, bottom_first=False, frames=12, frame_pictures=0.3, slices=2, group=8,
+                 crop=(0, 0, 0, 0)):
+        self.crop = crop             # left, right, top and bottom, in units of 2x4 samples
         self.rng = random.Random(seed)
         self.mb_w, self.mb_h = mb_w, mb_h    # of a frame; mb_h is even
         self.bottom_first, self.frames, self.slices, self.group = bottom_first, frames, slices, group
         self.frame_pictures = frame_pictures
         self.aus = [self.unit(i) for i in range(frames)]
+
+    def size(self):
+        left, right, top, bottom = self.crop
+        return self.mb_w * 16 - 2 * (left + right), self.mb_h * 16 - 4 * (top + bottom)
 
     def sps(self):
         w = bits.BitWriter()
@@ -35,7 +41,9 @@ class Fields:
         w.u(1, 0)                 # frame_mbs_only_flag
         w.u(1, 0)                 # mb_adaptive_frame_field_flag
         w.u(1, 1)                 # direct_8x8_inference_flag
-        w.u(1, 0)
+        w.u(1, int(any(self.crop)))
+        for distance in self.crop if any(self.crop) else ():
+            w.ue(distance)
         w.u(1, 1)                 # vui_parameters_present_flag
         for _ in range(8):
             w.u(1, 0)

@@ -27,7 +27,7 @@ faults <file> [--threshold <dB>] [--min-duration <seconds>] [--still-difference 
 
 数値でない値と、範囲の外の値は invalid_argument / invalid_range とする。範囲は、`--threshold` が -200〜0、`--still-difference` が 0〜1、ほかが 0〜1,000,000 である。
 
-入力: MP4、MOV、MKV、WebM、MPEG-TS、FLAC、MP3、8〜32ビットの PCM WAV。終了コードと使い方のエラーは、ほかの部品と同じである（エラー分類レジストリ §2）。**検出はエラーではない**。終了コードは 0 であり、件数は `summary.fault_count` に入る。壊れたファイルは、どの部品とも同じくエラーとする。書いてある時刻と違う時刻に音や画像を再生するファイルも、エラーとする。
+入力: MP4、MOV、MKV、WebM、MPEG-TS、FLAC、MP3、AC-3、E-AC-3、AAC のフレームだけのファイル、8〜32ビットの PCM WAV。終了コードと使い方のエラーは、ほかの部品と同じである（エラー分類レジストリ §2）。**検出はエラーではない**。終了コードは 0 であり、件数は `summary.fault_count` に入る。壊れたファイルは、どの部品とも同じくエラーとする。書いてある時刻と違う時刻に音や画像を再生するファイルも、エラーとする。
 
 ## 3. 音
 

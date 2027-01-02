@@ -16,7 +16,7 @@ import zipfile
 from fractions import Fraction
 
 import media
-from media import AV1, MPEG2, RATE, VP9, X264, X265, ffmpeg, number_of, played, read, samples, size_of, tone, wave, with_edits, write
+from media import AV1, INTERLACED, MPEG2, RATE, VP9, X264, X265, ffmpeg, number_of, played, read, samples, size_of, tone, wave, with_edits, write
 
 PROGRAMS = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "target", "release")
 MILLISECOND, PICTURE = Fraction(1, 1000), Fraction(1, 30)
@@ -596,6 +596,7 @@ def frame(score, folder):
     ask("a picture of VP8", 75, folder("vp8.webm", vp8), 2.5)
     # The B pictures in front of a later I picture refer to the group before it.
     ask("a picture of MPEG-2", 75, folder("mpeg2.ts", lambda path: ffmpeg("-i", plain, "-an", *MPEG2, "-g", "15", path)), 2.5)
+    ask("a picture of interlaced H.264", 75, folder("interlaced.mp4", lambda path: ffmpeg("-i", plain, "-an", *INTERLACED, "-g", "60", path)), 2.5)
     # Each picture of this stream comes with its checksum.
     data = bytearray(read(hevc))
     first = data.index(b"mdat") + 4
