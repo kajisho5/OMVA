@@ -157,13 +157,18 @@ impl Image {
         }
         let (tag,p) = frame.ok_or_else(|| bad("WebP ANMF missing frame"))?;
         let (_,_,rgba) = pixels(tag,p,mask,Some((w,h)))?;
-        if canvas.is_empty() { *canvas = self.background.repeat(n); }
-        for (j,row) in rgba.chunks_exact(w*4).enumerate() {
-            let start = 4*((y+j)*self.width+x);
-            let dst = &mut canvas[start..start+4*w];
-            if b[15] & 2 != 0 { dst.copy_from_slice(row); }
-            else {
-                for (d,s) in dst.chunks_exact_mut(4).zip(row.chunks_exact(4)) { over(d,s); }
+        // A full replacement needs neither the background nor a row copy.
+        if (w,h) == (self.width,self.height) && b[15] & 2 != 0 {
+            *canvas = rgba;
+        } else {
+            if canvas.is_empty() { *canvas = self.background.repeat(n); }
+            for (j,row) in rgba.chunks_exact(w*4).enumerate() {
+                let start = 4*((y+j)*self.width+x);
+                let dst = &mut canvas[start..start+4*w];
+                if b[15] & 2 != 0 { dst.copy_from_slice(row); }
+                else {
+                    for (d,s) in dst.chunks_exact_mut(4).zip(row.chunks_exact(4)) { over(d,s); }
+                }
             }
         }
         self.frames.push(Frame { rgba: canvas.clone(), duration_ms: u24(&b[12..]) as u32 });
@@ -185,6 +190,7 @@ pub fn decode(data: &[u8]) -> R<Image> {
     let mut img = Image { width:0, height:0, background:[0;4], loops:None, frames:Vec::new() };
     let mut dims = None;
     let mut animated = false;
+    let mut needs_profile = false;
     let mut mask = None;
     let mut canvas = Vec::new();
     let mut first = true;
@@ -192,6 +198,7 @@ pub fn decode(data: &[u8]) -> R<Image> {
         let (tag,b) = chunk(&mut input)?;
         match tag {
             b"VP8X" if first && b.len() >= 10 => {
+                needs_profile = b[0] & 0x20 != 0;
                 animated = b[0] & 2 != 0;
                 img.width = 1+u24(&b[4..]);
                 img.height = 1+u24(&b[7..]);
@@ -200,6 +207,10 @@ pub fn decode(data: &[u8]) -> R<Image> {
             }
             b"ICCP" => return Err(limit("WebP embedded ICC color conversion")),
             b"ANIM" | b"ANMF" if !animated => (),
+            // RFC 9649 §2.7 requires ICCP before reconstruction chunks.
+            // A present profile already returns unsupported above.
+            b"ANIM" | b"ALPH" | b"VP8 " | b"VP8L" if needs_profile =>
+                return Err(bad("WebP missing declared ICC profile before image data")),
             b"ANIM" if img.loops.is_none() && b.len() == 6 => {
                 img.background = [b[2],b[1],b[0],b[3]];
                 img.loops = Some(u16::from_le_bytes([b[4],b[5]]));
@@ -275,7 +286,7 @@ mod tests {
     use super::*;
 
     fn sample() -> Image {
-        Image { width:3, height:1, background:[30,40,50,255], loops:Some(257),
+        Image { width:3, height:1, background:[30,40,50,255], loops:Some(258),
             frames:vec![Frame { rgba:vec![1,2,3,0,4,5,6,255,7,8,9,128], duration_ms:0x123456 }] }
     }
 
@@ -285,6 +296,20 @@ mod tests {
         let bytes = encode(&img).unwrap();
         assert_eq!(decode(&bytes).unwrap(),img);
         for i in 0..bytes.len() { assert!(decode(&bytes[..i]).is_err()); }
+    }
+
+    #[test]
+    fn missing_declared_profile_is_not_srgb() {
+        let mut data = encode(&sample()).unwrap();
+        data[20] |= 0x20;
+        assert_eq!(decode(&data).unwrap_err().code,"invalid_bitstream");
+        // An actual profile remains unsupported.
+        let mut profile = Vec::new();
+        append(&mut profile,b"ICCP",&[1,2]);
+        data.splice(30..30,profile);
+        let size = (data.len()-8) as u32;
+        data[4..8].copy_from_slice(&size.to_le_bytes());
+        assert_eq!(decode(&data).unwrap_err().code,"unsupported_format");
     }
 
     #[test]
@@ -298,6 +323,12 @@ mod tests {
 
     #[test]
     fn compositing_and_rectangle_disposal() {
+        let mut dark = [0,0,0,255];
+        over(&mut dark,&[10,10,10,128]);
+        assert_eq!(dark,[5,5,5,255]);
+        let mut faint = [0,0,0,2];
+        over(&mut faint,&[0,0,0,127]);
+        assert_eq!(faint[3],128);
         let mut img = sample();
         let mut canvas = [0,0,0,255].repeat(3);
         let mut b = vec![0;16];
