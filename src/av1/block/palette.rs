@@ -2,7 +2,7 @@
 
 use super::*;
 
-impl Tile<'_> {
+impl<T: Sample> Tile<'_, T> {
     fn cached(&self, x: usize, y: usize, p: usize) -> &[u16] {
         let id = self.frame.info(x,y).palette;
         if id == 0 { &[] } else { &self.frame.colors[id as usize-1][p] }

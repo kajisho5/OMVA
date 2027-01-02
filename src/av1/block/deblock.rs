@@ -23,15 +23,15 @@ struct Edge {
 }
 
 impl Edge {
-    fn filter(&self, data: &mut [u16], at: usize) {
+    fn filter<T: Sample>(&self, data: &mut [T], at: usize) {
         let step = self.step;
         let mut p = [0i32;7];
         let mut q = [0i32;7];
         let mut flat = true;
         let mut outer = true;
         for i in 0..self.span {
-            p[i] = data[at-(i+1)*step] as i32;
-            q[i] = data[at+i*step] as i32;
+            p[i] = data[at-(i+1)*step].word() as i32;
+            q[i] = data[at+i*step].word() as i32;
             if i == 0 { continue; }
             let level = (p[i]-p[0]).abs().max((q[i]-q[0]).abs());
             if i < 4 {
@@ -43,7 +43,7 @@ impl Edge {
         if self.span == 2 || !flat {
             let high = (p[1]-p[0]).abs().max((q[1]-q[0]).abs()) > self.threshold;
             let clamp = |v: i32| v.clamp(-128*self.scale,128*self.scale-1);
-            let clip = |v: i32| v.clamp(0,256*self.scale-1) as u16;
+            let clip = |v: i32| T::clipped(v.clamp(0,256*self.scale-1) as u16);
             let d = if high { clamp(p[1]-q[1]) } else { 0 };
             let delta = clamp(d+3*(q[0]-p[0]));
             let f = clamp(delta+4) >> 3;
@@ -57,20 +57,24 @@ impl Edge {
         } else {
             let n = if self.span == 7 && !outer { 3 } else { self.span as i32-1 };
             let bits = if n == 6 { 4 } else { 3 };
+            // Each successive window loses one value and gains one. The
+            // centre contribution is doubled over one or three samples.
+            let sample = |k: i32| {
+                let k = k.clamp(-n-1,n);
+                if k < 0 { p[(-k-1) as usize] } else { q[k as usize] }
+            };
+            let mut sum = (1 << (bits-1)) + (-2*n..=0).map(sample).sum::<i32>();
             for i in -n..n {
-                let mut sum = 1 << (bits-1);
-                for j in -n..=n {
-                    let k = (i+j).clamp(-n-1,n);
-                    let v = if k < 0 { p[(-k-1) as usize] } else { q[k as usize] };
-                    sum += if j.abs() <= (n != 3) as i32 { 2*v } else { v };
-                }
-                data[at.wrapping_add_signed(i as isize*step as isize)] = (sum >> bits) as u16;
+                let mut v = sum + sample(i);
+                if n != 3 { v += sample(i-1) + sample(i+1); }
+                data[at.wrapping_add_signed(i as isize*step as isize)] = T::clipped((v >> bits) as u16);
+                sum += sample(i+n+1) - sample(i-n);
             }
         }
     }
 }
 
-impl Data {
+impl<T: Sample> Data<T> {
     pub(super) fn deblock(&mut self, h: &Header) {
         let param = &h.params;
         if param.level[..2] == [0,0] { return; }
@@ -118,10 +122,35 @@ impl Data {
 #[test]
 fn flat_step_and_high_variance() {
     let edge = Edge { span:4,step:1,scale:1,limit:12,boundary:56,threshold:2 };
-    let mut row = [32,32,32,32,40,40,40,40];
+    let mut row = [32u8,32,32,32,40,40,40,40];
     edge.filter(&mut row,4);
     assert_eq!(row,[32,33,34,35,37,38,39,40]);
-    let mut row = [32,32,32,35,40,40,40,40];
+    let mut row = [32u8,32,32,35,40,40,40,40];
     edge.filter(&mut row,4);
     assert_eq!(row,[32,32,32,36,39,40,40,40]);
+}
+
+#[test]
+fn sliding_sum_matches_the_flat_kernel() {
+    for span in [3,4,7] {
+        let n = span-1;
+        let edge = Edge { span,step:1,scale:1,limit:12,boundary:56,threshold:2 };
+        for mask in 0..1usize << (2*span) {
+            let input: [u8;14] = std::array::from_fn(|i| {
+                (if i < span { 32 } else { 40 }) + ((mask >> i)&1) as u8
+            });
+            let mut actual = input;
+            edge.filter(&mut actual,span);
+            for i in 1..2*span-1 {
+                let bits = if span == 7 { 4 } else { 3 };
+                let mut expected = 1 << (bits-1);
+                for j in 0..=2*n {
+                    let k = (i+j).saturating_sub(n).min(2*span-1);
+                    let weight = 1+u32::from(j.abs_diff(n) <= usize::from(span != 4));
+                    expected += weight*u32::from(input[k]);
+                }
+                assert_eq!(u32::from(actual[i]),expected >> bits);
+            }
+        }
+    }
 }

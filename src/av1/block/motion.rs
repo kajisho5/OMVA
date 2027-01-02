@@ -4,7 +4,7 @@ use super::*;
 // Row, column in eighths of a luma sample.
 pub(super) type Mv = [i32;2];
 
-impl Tile<'_> {
+impl<T: Sample> Tile<'_, T> {
     pub(super) fn vector(&mut self, mut pred: Mv, copy: bool) -> R<Mv> {
         let k = copy as usize;
         let c = &mut self.c;
@@ -113,9 +113,9 @@ impl Tile<'_> {
                     let v = (j as i32+(dy >> p.sy)) as usize;
                     let k = p.index(u,v);
                     let l = k+fy*p.stride;
-                    let sum = p.data[k]+p.data[k+fx]+p.data[l]+p.data[l+fx];
+                    let sum = p.data[k].word()+p.data[k+fx].word()+p.data[l].word()+p.data[l+fx].word();
                     let dst = p.index(i,j);
-                    p.data[dst] = (sum+2)/4;
+                    p.data[dst] = T::clipped((sum+2)/4);
                 }
             }
         }
@@ -156,7 +156,7 @@ impl Stack {
     }
 }
 
-impl Tile<'_> {
+impl<T: Sample> Tile<'_, T> {
     fn lower(&self, mv: Mv) -> Mv {
         if self.h.high_precision { return mv; }
         if self.h.integer { mv.map(|v| v.signum()*((v.abs()+3)/8)*8) }

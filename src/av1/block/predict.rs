@@ -31,7 +31,7 @@ fn filter_row<T: Copy + Into<i32>>(dst: &mut [i32], src: &[T], step: usize, taps
     for d in dst { *d >>= shift; }
 }
 
-fn subpel(hdr: &Header, pic: &Frame, area: Region, mv: Mv, filters: [u8;2], pair: bool) -> Vec<i32> {
+fn subpel<T: Sample>(hdr: &Header, pic: &Frame<T>, area: Region, mv: Mv, filters: [u8;2], pair: bool) -> Vec<i32> {
     let Region { p,x,y,w,h,sx,sy } = area;
     let (x,dx) = axis(x,mv[1],sx,pic.width,hdr.width);
     let (y,dy) = axis(y,mv[0],sy,pic.height,hdr.height);
@@ -57,7 +57,7 @@ fn subpel(hdr: &Header, pic: &Frame, area: Region, mv: Mv, filters: [u8;2], pair
                 if u == 0 {
                     let shift = if v == 0 { 14-a-b } else { 7-a };
                     for (d,&s) in row.iter_mut().zip(&src[start..start+w]) {
-                        *d = (s as i32) << shift;
+                        *d = (s.word() as i32) << shift;
                     }
                 } else {
                     filter_row(row,&src[start..start+w+7],1,&fx[u],a);
@@ -83,7 +83,7 @@ fn subpel(hdr: &Header, pic: &Frame, area: Region, mv: Mv, filters: [u8;2], pair
         for i in 0..rows {
             let row = ((y >> 10)+i as i32-3).clamp(0,height as i32-1) as usize;
             let mut v = 1 << (a-1);
-            for k in 0..8 { v += filter[k]*src[row*width+col[k]] as i32; }
+            for k in 0..8 { v += filter[k]*src[row*width+col[k]].word() as i32; }
             tmp[i*w+j] = v >> a;
         }
     }
@@ -151,12 +151,12 @@ fn overlap(n: usize) -> &'static [i32] {
     }
 }
 
-impl Tile<'_> {
-    fn source(&self, r: u8) -> R<&Frame> {
+impl<'a, T: Sample> Tile<'a, T> {
+    fn source(&self, r: u8) -> R<&'a Frame<T>> {
         require((1..=7).contains(&r),"invalid AV1 prediction reference")?;
         let saved = self.slots.get(self.h.refs[r as usize-1])?;
         require(self.s.format == saved.h.format,"incompatible AV1 prediction format")?;
-        Ok(&saved.picture)
+        T::get(&saved.picture).ok_or_else(|| invalid("incompatible AV1 reference depth"))
     }
 
     fn obmc(&mut self, b: &Block, area: Region) -> R<()> {
@@ -191,7 +191,7 @@ impl Tile<'_> {
                         let v = pred[j*w+k].clamp(0,(1 << self.s.format.depth)-1);
                         let at = plane.index(x+k,y+j);
                         let dst = &mut plane.data[at];
-                        *dst = ((m*(*dst as i32)+(64-m)*v+32) >> 6) as u16;
+                        *dst = T::clipped(((m*(dst.word() as i32)+(64-m)*v+32) >> 6) as u16);
                     }
                 }
             }
@@ -205,6 +205,27 @@ impl Tile<'_> {
         let max = (1 << depth)-1;
         let pair = info.refs[1] != 0;
         let post = if !pair { 0 } else if depth == 12 { 2 } else { 4 };
+        // For an unscaled integer translation the two identity filters
+        // together have zero net shift in single-reference prediction.
+        if !pair && b.ii.is_none() && b.motion == 0 && !matches!(b.mode[0],16|24) {
+            let src = self.source(info.refs[0])?;
+            let [dy,dx] = info.mv[0];
+            let (ux,uy) = (8 << area.sx,8 << area.sy);
+            if src.width == self.h.width && src.height == self.h.height && dx%ux == 0 && dy%uy == 0 {
+                let (u,v) = (x as i32+dx/ux,y as i32+dy/uy);
+                let stride = src.width.div_ceil(1 << area.sx) as usize;
+                let height = src.height.div_ceil(1 << area.sy) as usize;
+                if u >= 0 && v >= 0 && u as usize+w <= stride && v as usize+h <= height {
+                    let plane = &mut self.frame.planes[p];
+                    for j in 0..h {
+                        let first = (v as usize+j)*stride+u as usize;
+                        let at = plane.index(x,y+j);
+                        plane.data[at..at+w].copy_from_slice(&src.planes[p][first..first+w]);
+                    }
+                    return Ok(());
+                }
+            }
+        }
         let prediction = |list: usize| -> R<Vec<i32>> {
             let r = info.refs[list];
             let src = self.source(r)?;
@@ -247,7 +268,7 @@ impl Tile<'_> {
                     let m = if b.wedge.is_some() { mask_at(mask,area,i,j) }
                         else if mode == 0 { 32 }
                         else { II_WEIGHTS_1D[[0,j,i,i.min(j)][mode]*step] };
-                    (m*(*dst as i32)+(64-m)*a.clamp(0,max)+32) >> 6
+                    (m*(dst.word() as i32)+(64-m)*a.clamp(0,max)+32) >> 6
                 } else if !pair { a }
                 else if b.mix <= 1 {
                     (weight*a+(16-weight)*second[idx]+(8 << post)) >> (4+post)
@@ -255,7 +276,7 @@ impl Tile<'_> {
                     let m = mask_at(mask,area,i,j);
                     (m*a+(64-m)*second[idx]+(32 << post)) >> (6+post)
                 };
-                *dst = v.clamp(0,max) as u16;
+                *dst = T::clipped(v.clamp(0,max) as u16);
             }
         }
         if b.motion == 1 { self.obmc(b,area)?; }

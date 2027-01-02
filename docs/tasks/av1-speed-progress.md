@@ -1,0 +1,55 @@
+# av1-speed: share native-depth display and reference planes
+
+## Implementation
+
+Keep byte samples for eight-bit streams from block reconstruction through filtering, motion compensation, grain and display. Share immutable finished frames with the reference slots and copy before adding grain. Preserve the word-returning decode API. The IVF example uses decode_native. Reduce per-block metadata, use sliding sums in flat deblocking and guided restoration, recycle output buffers, release dead contexts and split directional enhancement into disjoint row bands. Copy single-reference whole-sample translations directly when neither warp nor blending applies.
+
+## Verification
+
+cargo test --lib av1:: passed 30 tests. The sliding flat kernel was checked against direct weighted sums for all binary perturbations of three edge spans. The component script passed 8, 10 and 12 bits, lossless 130×118 ramps, 384×216 moving tiled sequences, display-order hashes and truncated IVF. Two temporary faults dropped the first byte of each byte plane or swapped the word endianness. Both were detected on the lossless ramps. The initial 127×115 lossless fixture differed from the original data in ffmpeg at byte 14668. Used the even size for the known ramp and separately verified 127×115 video against main and ffmpeg at all three depths.
+
+The timing inputs are 16 frames of testsrc2 at 1920×1080, 30 Hz, yuv420p and yuv420p10le, libsvtav1 preset 10, CRF 32, lp=4, tile-columns=1, tile-rows=1, GOP 8, IVF. Each full frame sequence matched main and ffmpeg 9.1. Linux with a four-CPU quota.
+
+Original is main. Batch groups output conversion. Native adds byte planes and shared display buffers, windows adds sliding sums and smaller block records, bands adds buffer reuse and parallel enhancement. Final adds integer translation copies. Old and new use the original and final IVF parsing and scheduling without output. The intermediate trials and no-output probes link the respective code with unchanged OMVA support using rustc, opt-level 3, fat LTO, one codegen unit and overflow checks.
+
+## Measurements
+
+"+(codec==="hevc"?"Three interleaved runs per build":"One run per build")+" during other builds and tests. These are provisional and noisy. A second measurement window is scheduled after the queued checks. Median elapsed ms / peak RSS KiB / process CPU ms. Each process reads the complete file. Raw output goes to tmpfs and is compared byte for byte outside the timed interval. The no-output builds pass every picture to black_box and check the frame count. The ffmpeg no-output run uses the null muxer. The ffmpeg raw run uses the same pixel format with the rawvideo muxer. Ratios use elapsed time, including process startup.
+
+### All frames to raw output
+
+| Build | 8-bit | 10-bit |
+|---|---:|---:|
+| original | 4109 / 179420 / 3490.52 | 2444.74 / 183632 / 2310.17 |
+| batch | 2529.22 / 184808 / 2353 | 2560.29 / 155816 / 2373.17 |
+| native | 1549.63 / 110776 / 1866.13 | 1873.85 / 192864 / 2390.58 |
+| windows | 2068.31 / 106140 / 1811.93 | 2259.27 / 177924 / 2701.16 |
+| bands | 2077.39 / 97988 / 1908.99 | 2133.19 / 165292 / 2091.61 |
+| final | 1462.93 / 102644 / 1382.75 | 1845.78 / 170704 / 1886.18 |
+| ff | 604.02 / 118996 / 366.1 | 619.28 / 199152 / 427.48 |
+
+Elapsed relative to ffmpeg 9.1 is 2.42× and 2.98× for 8 and 10 bits respectively.
+
+### Decode without writing pictures
+
+| Build | 8-bit | 10-bit |
+|---|---:|---:|
+| old | 2505.71 / 187092 / 1910.87 | 3360.11 / 182572 / 2213.59 |
+| new | 2013.92 / 98412 / 1430.15 | 2233.94 / 158604 / 2000.18 |
+| ff | 247.24 / 82908 / 150.17 | 408.45 / 125008 / 206.96 |
+
+Elapsed relative to ffmpeg 9.1 is 8.15× and 5.47× for 8 and 10 bits respectively.
+
+Linux only. The timing builds use the repository release profile. The full repository checks use debug symbols off for dev/test, incremental off, release LTO off and 16 release codegen units. Overflow checks remain enabled.
+
+## Scope and remaining checks
+
+The three-times goal is not established across the tested modes. No exhaustive bitstream equivalence proof or new official-vector run. The word API still widens eight-bit frames. Timing on long streams and other machines remains unverified. macOS and Windows byte identity has not been tested. No program integration.
+
+## Sources
+
+- https://aomediacodec.github.io/av1-spec/av1-spec.pdf (AV1 sections 7.11 to 7.18)
+
+## Repository checks
+
+The full repository checks are running. Next, check cargo test, cargo clippy, the example and the component verifier. Record their results in the draft.

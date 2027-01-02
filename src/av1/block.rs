@@ -21,18 +21,18 @@ use motion::Mv;
 mod palette;
 use coeff::Context;
 
-struct Plane {
+struct Plane<T> {
     top: usize,
     w: usize,
     h: usize,
     sx: usize,
     sy: usize,
     stride: usize,
-    data: Vec<u16>,
+    data: Vec<T>,
     cells: Vec<Context>,
 }
 
-impl Plane {
+impl<T> Plane<T> {
     fn index(&self, x: usize, y: usize) -> usize { (y-self.top)*self.stride+x }
 
     fn cell(&self, x: usize, y: usize) -> Context {
@@ -60,7 +60,7 @@ struct Info {
     predicted: bool,
     skip_mode: bool,
     mix: u8,
-    ii: Option<usize>,
+    inter_intra: bool,
     delta: [i8;4],
     palette: u32,
 }
@@ -100,14 +100,14 @@ impl Block {
     fn w(&self) -> usize { NUM_4X4_BLOCKS_WIDE[self.size]*4 }
     fn h(&self) -> usize { NUM_4X4_BLOCKS_HIGH[self.size]*4 }
 
-    fn dimensions(&self, plane: &Plane) -> (usize,usize) {
+    fn dimensions<T>(&self, plane: &Plane<T>) -> (usize,usize) {
         ((self.w() >> plane.sx).max(4),(self.h() >> plane.sy).max(4))
     }
 }
 
-struct Data {
+struct Data<T> {
     top: usize,
-    planes: Vec<Plane>,
+    planes: Vec<Plane<T>>,
     stride: usize,
     blocks: Vec<Info>,
     cdef: Vec<Option<u8>>,
@@ -123,7 +123,7 @@ fn grow<T: Copy>(v: &mut Vec<T>, n: usize, value: T) -> R<()> {
     Ok(())
 }
 
-impl Data {
+impl<T: Sample> Data<T> {
     fn new(h: &Header, top: usize) -> Self {
         let w = (h.width as usize).next_multiple_of(8);
         let height = (h.height as usize).next_multiple_of(8);
@@ -159,7 +159,7 @@ impl Data {
         let end = end-self.top;
         for p in &mut self.planes {
             let n = (end >> p.sy)*p.stride;
-            grow(&mut p.data,n,0)?;
+            grow(&mut p.data,n,T::default())?;
             grow(&mut p.cells,n/16,Context::default())?;
         }
         grow(&mut self.blocks,end*self.stride/16,Info::default())?;
@@ -169,12 +169,12 @@ impl Data {
     fn info(&self, x: usize, y: usize) -> Info { self.blocks[(y-self.top)/4*(self.stride/4)+x/4] }
 }
 
-struct Tile<'a> {
+struct Tile<'a, T> {
     h: &'a Header,
     s: &'a Sequence,
     r: Symbols<'a>,
     c: Cdfs,
-    frame: &'a mut Data,
+    frame: &'a mut Data<T>,
     slots: &'a Slots,
     field: &'a Field,
     left: usize,
@@ -188,7 +188,7 @@ struct Tile<'a> {
     max_luma: (usize,usize),
 }
 
-impl Tile<'_> {
+impl<T: Sample> Tile<'_, T> {
     fn partition(&mut self, x: usize, y: usize, size: usize) -> R<()> {
         if x >= self.right || y >= self.bottom { return Ok(()); }
         let n = NUM_4X4_BLOCKS_WIDE[size]*4;
@@ -250,7 +250,7 @@ impl Tile<'_> {
         };
         let info = Info { size:size as u8, segment:b.segment as u8, mode:b.mode.map(|x| x as u8),
             inter:b.inter, mv:b.mv, refs:b.refs, filters:b.filters, predicted:b.predicted,
-            skip_mode:b.skip_mode, mix:b.mix, ii:b.ii, skip:b.skip, delta:self.lf.map(|x| x as i8), palette };
+            skip_mode:b.skip_mode, mix:b.mix, inter_intra:b.ii.is_some(), skip:b.skip, delta:self.lf.map(|x| x as i8), palette };
         for j in y/4..(y+h)/4 {
             let start = (j-self.frame.top/4)*(self.frame.stride/4)+x/4;
             self.frame.blocks[start..start+w/4].fill(info);
@@ -298,7 +298,7 @@ impl Tile<'_> {
 
 struct Saved {
     h: Arc<Header>,
-    picture: Frame,
+    picture: NativeFrame,
     cdf: Cdfs,
     field: Field,
     segments: Vec<u8>,
@@ -320,11 +320,17 @@ impl Slots {
     }
 }
 
-pub(super) fn decode(index: u32, s: &Sequence, pic: Picture, grain: bool, slots: &mut Slots) -> R<Frame> {
+pub(super) fn decode(index: u32, s: &Sequence, pic: Picture, grain: bool, slots: &mut Slots) -> R<NativeFrame> {
     pic.validate(s)?;
+    if s.format.depth == 8 { reconstruct::<u8>(index,s,pic,grain,slots) }
+    else { reconstruct::<u16>(index,s,pic,grain,slots) }
+}
+
+fn reconstruct<T: Sample>(index: u32, s: &Sequence, pic: Picture, grain: bool, slots: &mut Slots) -> R<NativeFrame> {
     let h = &pic.h;
     if let Some(i) = h.existing {
-        let mut output = slots.get(i)?.picture.clone();
+        let mut output = T::get(&slots.get(i)?.picture)
+            .ok_or_else(|| invalid("incompatible AV1 display depth"))?.clone();
         output.source_index = index;
         output.random_access = false;
         if h.key() {
@@ -332,7 +338,7 @@ pub(super) fn decode(index: u32, s: &Sequence, pic: Picture, grain: bool, slots:
             slots.save(255,saved);
         }
         if let Some(g) = h.params.grain.as_ref().filter(|_| grain) { g.apply(&mut output); }
-        return Ok(output);
+        return Ok(T::native(Arc::new(output)));
     }
     let size = s.sb as usize;
     let cols = h.layout.x.len()-1;
@@ -341,7 +347,7 @@ pub(super) fn decode(index: u32, s: &Sequence, pic: Picture, grain: bool, slots:
         None => Cdfs::new(h.params.q),
     };
     let field = Field::estimate(s,h,slots)?;
-    let band = |first: usize, end: usize| -> R<(Data,Option<Cdfs>)> {
+    let band = |first: usize, end: usize| -> R<(Data<T>,Option<Cdfs>)> {
         let mut frame = Data::new(h,h.layout.y[first/cols] as usize*size);
         let mut saved = None;
         for i in first..end {
@@ -398,12 +404,12 @@ pub(super) fn decode(index: u32, s: &Sequence, pic: Picture, grain: bool, slots:
             .map_or_else(Vec::new,|r| r.segments.clone())
     } else { Vec::new() };
     let planes = frame.finish(h)?;
-    let mut output = Frame { source_index:index,random_access:h.key() && h.show,width:h.up,height:h.height,
-        render_size:h.render,depth:s.format.depth,subsampling:s.format.sub,planes,color:s.format.color };
+    let mut output = Arc::new(Frame { source_index:index,random_access:h.key() && h.show,width:h.up,height:h.height,
+        render_size:h.render,depth:s.format.depth,subsampling:s.format.sub,planes,color:s.format.color });
     if h.refresh != 0 {
-        slots.save(h.refresh,Arc::new(Saved { h:h.clone(),picture:output.clone(),cdf:saved,
+        slots.save(h.refresh,Arc::new(Saved { h:h.clone(),picture:T::native(output.clone()),cdf:saved,
             field,segments,stride:frame.stride/4 }));
     }
-    if let Some(g) = h.params.grain.as_ref().filter(|_| grain && h.show) { g.apply(&mut output); }
-    Ok(output)
+    if let Some(g) = h.params.grain.as_ref().filter(|_| grain && h.show) { g.apply(Arc::make_mut(&mut output)); }
+    Ok(T::native(output))
 }

@@ -19,7 +19,7 @@ fn deinterleave(code: usize, pred: usize, last: usize) -> R<usize> {
     Ok(if code & 1 == 1 { pred+code.div_ceil(2) } else { pred-code/2 })
 }
 
-impl Tile<'_> {
+impl<T: Sample> Tile<'_, T> {
     fn segment(&mut self, b: &mut Block, a: Option<Info>, l: Option<Info>) -> R<usize> {
         let p = &self.h.params;
         if !self.h.intra() {

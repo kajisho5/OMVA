@@ -76,7 +76,7 @@ pub(super) struct Context {
     pub ready: bool,
 }
 
-impl Tile<'_> {
+impl<T: Sample> Tile<'_, T> {
     fn contexts(&self, block: &Block, p: usize, x: usize, y: usize, tx: usize) -> (usize,usize) {
         let plane = &self.frame.planes[p];
         let (w,h) = (TX_WIDTH[tx],TX_HEIGHT[tx]);
@@ -211,7 +211,7 @@ impl Tile<'_> {
             for (i,&v) in row.iter().enumerate() {
                 let at = plane.index(x+i,y+j);
                 let dst = &mut plane.data[at];
-                *dst = (*dst as i32+v).clamp(0,(1 << self.s.format.depth)-1) as u16;
+                *dst = T::clipped((dst.word() as i32+v).clamp(0,(1 << self.s.format.depth)-1) as u16);
             }
         }
         Ok(cell)

@@ -1,11 +1,11 @@
 //! Constrained directional enhancement and horizontal upscaling (§§7.15–16).
 use super::*;
 
-fn orientation(p: &Plane, x: usize, y: usize, shift: u32) -> (usize,i32) {
+fn orientation<T: Sample>(p: &Plane<T>, x: usize, y: usize, shift: u32) -> (usize,i32) {
     let mut lines = [[0i32;15];8];
     for i in 0..8 {
         for j in 0..8 {
-            let v = (p.data[(y+i)*p.stride+x+j] >> shift) as i32-128;
+            let v = (p.data[(y+i)*p.stride+x+j].word() >> shift) as i32-128;
             let ids = [i+j,i+j/2,i,3+i-j/2,7+i-j,3+j-i/2,j,j+i/2];
             for (line,k) in lines.iter_mut().zip(ids) { line[k] += v; }
         }
@@ -37,7 +37,7 @@ fn constrain(d: i16, strength: i16, shift: u32) -> i16 {
     if d < 0 { -v } else { v }
 }
 
-fn filter<const W: usize>(p: &Plane, out: &mut [u16], x: usize, y: usize,
+fn filter<const W: usize, T: Sample>(p: &Plane<T>, out: &mut [T], start_row: usize, x: usize, y: usize,
     taps: [(usize,i32,[i16;2]);3], damping: u32) {
     let taps = taps.map(|(dir,strength,weights)| {
         let shift = damping.saturating_sub(strength.max(1).ilog2());
@@ -45,7 +45,7 @@ fn filter<const W: usize>(p: &Plane, out: &mut [u16], x: usize, y: usize,
     });
     for j in y..y+(8 >> p.sy) {
         let at = j*p.stride+x;
-        let center: [i16;W] = std::array::from_fn(|i| p.data[at+i] as i16);
+        let center: [i16;W] = std::array::from_fn(|i| p.data[at+i].word() as i16);
         let (mut lo,mut hi,mut sums) = (center,center,[0i16;W]);
         for (offsets,strength,weights,shift) in taps {
             for ((dx,dy),weight) in offsets.into_iter().zip(weights) {
@@ -58,9 +58,9 @@ fn filter<const W: usize>(p: &Plane, out: &mut [u16], x: usize, y: usize,
                     // not extend the clipping interval.
                     let values: [i16;W] = if start >= 0 && start as usize+W <= p.w {
                         let src = &data[start as usize..start as usize+W];
-                        std::array::from_fn(|i| src[i] as i16)
+                        std::array::from_fn(|i| src[i].word() as i16)
                     } else {
-                        std::array::from_fn(|i| data.get((start+i as i32) as usize).map_or(center[i],|&v| v as i16))
+                        std::array::from_fn(|i| data.get((start+i as i32) as usize).map_or(center[i],|&v| v.word() as i16))
                     };
                     for i in 0..W {
                         lo[i] = lo[i].min(values[i]);
@@ -73,23 +73,51 @@ fn filter<const W: usize>(p: &Plane, out: &mut [u16], x: usize, y: usize,
         }
         for i in 0..W {
             let v = center[i]+((8+sums[i]-(sums[i] < 0) as i16) >> 4);
-            out[at+i] = v.clamp(lo[i],hi[i]) as u16;
+            out[at-start_row*p.stride+i] = T::clipped(v.clamp(lo[i],hi[i]) as u16);
         }
     }
 }
 
-impl Data {
-    pub(super) fn enhance(&self, h: &Header) -> Vec<Vec<u16>> {
+impl<T: Sample> Data<T> {
+    pub(super) fn enhance(&self, h: &Header) -> R<Vec<Vec<T>>> {
         let mut out: Vec<_> = self.planes.iter().map(|p| p.data.clone()).collect();
+        let end = self.planes[0].h;
+        // Each tap reads the deblocked source, including across the split.
+        // Only the destination is divided into disjoint bands.
+        if h.width*h.height >= 512*512 && std::thread::available_parallelism().is_ok_and(|n| n.get() > 1) {
+            let middle = end/16*8;
+            let (mut top,mut bottom): (Vec<_>,Vec<_>) = self.planes.iter().zip(&mut out)
+                .map(|(p,v)| v.split_at_mut((middle >> p.sy)*p.stride)).unzip();
+            let done = std::thread::scope(|scope| -> R<bool> {
+                let work = || self.band(h,middle,end,&mut bottom);
+                if let Ok(worker) = std::thread::Builder::new().spawn_scoped(scope,work) {
+                    self.band(h,0,middle,&mut top);
+                    worker.join().map_err(|_| invalid("AV1 enhancement worker failed"))?;
+                    Ok(true)
+                } else { Ok(false) }
+            })?;
+            if !done {
+                self.band(h,0,middle,&mut top);
+                self.band(h,middle,end,&mut bottom);
+            }
+        } else {
+            let mut rows: Vec<_> = out.iter_mut().map(Vec::as_mut_slice).collect();
+            self.band(h,0,end,&mut rows);
+        }
+        Ok(out)
+    }
+
+    fn band(&self, h: &Header, start: usize, end: usize, out: &mut [&mut [T]]) {
         let shift = h.format.depth-8;
-        for y in (0..self.planes[0].h).step_by(8) {
+        for y in (start..end).step_by(8) {
             for x in (0..self.planes[0].w).step_by(8) {
                 let Some(index) = self.cdef[y/64*(self.stride/64)+x/64] else { continue; };
                 let strengths = h.params.strengths[index as usize];
                 if strengths == [0,0] || [(0,0),(4,0),(0,4),(4,4)].iter().all(|&(i,j)| self.info(x+i,y+j).skip) {
                     continue;
                 }
-                let (dir,var) = orientation(&self.planes[0],x,y,shift);
+                let (dir,var) = if strengths.iter().all(|v| *v < 4) { (0,0) }
+                    else { orientation(&self.planes[0],x,y,shift) };
                 for (k,p) in self.planes.iter().enumerate() {
                     let uv = (k > 0) as usize;
                     let v = strengths[uv] as i32;
@@ -102,18 +130,18 @@ impl Data {
                         let scale = (var >> 6).max(1).ilog2().min(12) as i32;
                         pri = if var == 0 { 0 } else { (pri*(4+scale)+8) >> 4 };
                     }
+                    if pri == 0 && sec == 0 { continue; }
                     let weights = [[4,2],[3,3]][((pri >> shift)&1) as usize];
                     let taps = [(dir,pri,weights),((dir+2)%8,sec,[2,1]),((dir+6)%8,sec,[2,1])];
-                    if p.sx == 0 { filter::<8>(p,&mut out[k],x,y >> p.sy,taps,damping); }
-                    else { filter::<4>(p,&mut out[k],x >> 1,y >> p.sy,taps,damping); }
+                    if p.sx == 0 { filter::<8,T>(p,out[k],start >> p.sy,x,y >> p.sy,taps,damping); }
+                    else { filter::<4,T>(p,out[k],start >> p.sy,x >> 1,y >> p.sy,taps,damping); }
                 }
             }
         }
-        out
     }
 }
 
-pub(super) fn upscale(h: &Header, p: &Plane, data: &[u16]) -> Vec<u16> {
+pub(super) fn upscale<T: Sample>(h: &Header, p: &Plane<T>, data: &[T]) -> Vec<T> {
     let w = h.up.div_ceil(1 << p.sx) as usize;
     let n = h.width.div_ceil(1 << p.sx) as i32;
     let height = h.height.div_ceil(1 << p.sy) as usize;
@@ -133,9 +161,9 @@ pub(super) fn upscale(h: &Header, p: &Plane, data: &[u16]) -> Vec<u16> {
             let mut sum = 64;
             for (k,&t) in taps.iter().enumerate() {
                 let i = ((pos >> 14)+k as i32-3).clamp(0,p.w as i32-1);
-                sum += row[i as usize] as i32*t;
+                sum += row[i as usize].word() as i32*t;
             }
-            out.push((sum >> 7).clamp(0,(1 << h.format.depth)-1) as u16);
+            out.push(T::clipped((sum >> 7).clamp(0,(1 << h.format.depth)-1) as u16));
         }
     }
     out
@@ -143,7 +171,7 @@ pub(super) fn upscale(h: &Header, p: &Plane, data: &[u16]) -> Vec<u16> {
 
 #[test]
 fn direction_and_contrast() {
-    let mut p = Plane { top:0,w:8,h:8,sx:0,sy:0,stride:8,data:vec![127;64],cells:Vec::new() };
+    let mut p = Plane { top:0,w:8,h:8,sx:0,sy:0,stride:8,data:vec![127u8;64],cells:Vec::new() };
     assert_eq!(orientation(&p,0,0,0),(0,0));
     for i in 0..64 { p.data[i] = if i%8 < 4 { 0 } else { 255 }; }
     assert_eq!(orientation(&p,0,0,0).0,6);
