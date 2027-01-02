@@ -88,20 +88,50 @@ impl<'a> Plane<'a> {
     pub fn guided(self,guide:Self,epsilon:f64) -> R<Vec<u16>> {
         self.check(guide)?;
         if !(1e-8..=1e12).contains(&epsilon) { return Err(bad("invalid guided filter epsilon")); }
-        let mut out = Vec::with_capacity(self.p.len());
-        for i in 0..self.p.len() {
-            let (mut sum,mut count) = (0.,0.);
-            self.window(i,|k,_| {
-                let (mut n,mut x,mut y,mut xx,mut xy) = (0.,0.,0.,0.,0.);
-                self.window(k,|j,_| {
-                    let (a,b) = (guide.p[j] as f64,self.p[j] as f64);
-                    n += 1.; x += a; y += b; xx += a*a; xy += a*b;
-                });
-                let slope = (xy-x*y/n)/((xx-x*x/n).max(0.)+n*epsilon);
-                sum += y/n+slope*(guide.p[i] as f64-x/n);
-                count += 1.;
+        // Each clipped 3x3 window has 1, 2, 3, 4, 6 or 9 samples.
+        // Scale predictions by their common denominator to keep exact
+        // half-code ties when a constant guide reduces the fit to a mean.
+        let fit = |k| {
+            let (mut n,mut x,mut y,mut xx,mut xy) = (0.,0.,0.,0.,0.);
+            self.window(k,|j,_| {
+                let (a,b) = (guide.p[j] as f64,self.p[j] as f64);
+                n += 1.; x += a; y += b; xx += a*a; xy += a*b;
             });
-            out.push(self.round(sum/count));
+            // Both integer products are exact for nine 16-bit samples.
+            let slope = (n*xy-x*y)/(n*xx-x*x+n*n*epsilon);
+            (slope,x,y,36./n)
+        };
+        // Cache three rows of fits. Bound scratch space even for a
+        // single very wide plane by overlapping strips by one column.
+        const STRIP:usize = 512;
+        let mut rows = vec![(0.,0.,0.,0.);3*(STRIP+2)];
+        let mut out = vec![0;self.p.len()];
+        for start in (0..self.w).step_by(STRIP) {
+            let left = start.saturating_sub(1);
+            let end = (start+STRIP).min(self.w);
+            let slot = |x:usize,y:usize| (y%3)*(STRIP+2)+x-left;
+            let mut next = 0;
+            for row in 0..self.h {
+                while next <= (row+1).min(self.h-1) {
+                    for x in left..(end+1).min(self.w) {
+                        rows[slot(x,next)] = fit(next*self.w+x);
+                    }
+                    next += 1;
+                }
+                for x in start..end {
+                    let i = row*self.w+x;
+                    let mut sum = 0.;
+                    let mut count = 0.;
+                    for j in row.saturating_sub(1)..=(row+1).min(self.h-1) {
+                        for col in x.saturating_sub(1)..=(x+1).min(self.w-1) {
+                            let (slope,sx,sy,scale) = rows[slot(col,j)];
+                            sum += sy*scale+slope*(36.*f64::from(guide.p[i])-sx*scale);
+                            count += 36.;
+                        }
+                    }
+                    out[i] = self.round(sum/count);
+                }
+            }
         }
         Ok(out)
     }
@@ -294,4 +324,43 @@ fn cube(mut a:[f64;8]) -> [f64;8] {
         }
     }
     a
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn constant_guide_preserves_half_code_ties() {
+        let values = [20,202,154,172,100,210,164,234,244];
+        let p = Plane::new(3,3,8,&values).unwrap();
+        let guide = Plane::new(3,3,8,&[255;9]).unwrap();
+        // At the top centre the six overlapping means average to 313/2.
+        assert_eq!(p.guided(guide,1.).unwrap()[1],157);
+        assert_eq!(p.guided(guide,1e-8).unwrap()[1],157);
+    }
+
+    #[test]
+    fn guided_moments_and_limits() {
+        let p = Plane::new(2,1,16,&[0,60000]).unwrap();
+        let guide = Plane::new(2,1,16,&[65535,65533]).unwrap();
+        // Guide variance 1, covariance -30000, regularization 3.
+        assert_eq!(p.guided(guide,3.).unwrap(),[22500,37500]);
+        assert_eq!(p.guided(guide,1.).unwrap(),[15000,45000]);
+        assert!(p.guided(guide,0.).is_err());
+        assert!(p.guided(guide,f64::NAN).is_err());
+        let one = Plane::new(1,1,16,&[65535]).unwrap();
+        assert_eq!(one.guided(one,1e12).unwrap(),[65535]);
+        assert!(one.guided(p,1.).is_err());
+    }
+
+    #[test]
+    fn strip_edges_share_the_neighbouring_fits() {
+        let pulse = Plane::new(1,4,8,&[60,0,0,0]).unwrap();
+        let flat = Plane::new(1,4,8,&[0;4]).unwrap();
+        assert_eq!(pulse.guided(flat,1.).unwrap(),[25,17,7,0]);
+        let data:Vec<_> = (0..1027*5).map(|i| (i%251) as u16).collect();
+        let p = Plane::new(1027,5,8,&data).unwrap();
+        assert_eq!(p.guided(p,1e-8).unwrap(),data);
+    }
 }
