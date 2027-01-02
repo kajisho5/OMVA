@@ -418,3 +418,4 @@ mod tests {
     }
 }
 pub mod image_formats;
+pub mod image_formats_2;
