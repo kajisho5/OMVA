@@ -307,13 +307,13 @@ mod tests {
         let mut d=Decoder::new();
         let empty=e.encode(&[0;1536]).unwrap();
         assert_eq!(empty.len(),2786);
-        assert_eq!(d.decode(&empty).unwrap().planes[0],[0;1536]);
+        assert_eq!(d.decode(&empty).unwrap().planes[0],[0.0;1536]);
         let mut impulse=[0;1536];
         impulse[33]=24000;
         let x=e.encode(&impulse).unwrap();
         let pcm=d.decode(&x).unwrap();
         let y=&pcm.planes[0];
-        assert_eq!(y.iter().enumerate().max_by_key(|(_,v)| v.unsigned_abs()).unwrap().0,289);
-        assert!(y[289]>22500);
+        assert_eq!(y.iter().enumerate().max_by(|a,b| a.1.abs().total_cmp(&b.1.abs())).unwrap().0,289);
+        assert!(y[289]>22500.0/32768.0);
     }
 }

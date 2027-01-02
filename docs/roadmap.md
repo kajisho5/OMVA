@@ -74,8 +74,9 @@ From top to bottom, what is used most comes first. "Functions" is the number of 
 - [x] AV1 and VP9 ([specification](video-decode-backend-spec.md), §7.9)
 - [x] VP8 and MPEG-2, also interlaced ([specification](video-decode-backend-spec.md), §7.10 and §7.11)
 - [x] FLAC ([specification](flac-spec.md))
-- [ ] Opus, AC-3, E-AC-3, Vorbis, ALAC, HE-AAC
-- [ ] Sound with more than two channels, and samples with decimals
+- [x] AC-3 and E-AC-3 up to 5.1 channels ([specification](ac3-spec.md))
+- [ ] Opus, Vorbis, ALAC, HE-AAC
+- [ ] AAC with more than two channels, and samples with decimals
 - [ ] AVI, MXF, FLV, Ogg, MPEG program streams
 
 ### Step 4: Common Ways to Change Pictures and Sound

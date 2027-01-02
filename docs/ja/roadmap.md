@@ -74,8 +74,9 @@ ffmpeg 9.1 の一覧には 1,930 個の機能がある。デマルチプレク�
 - [x] AV1・VP9（[仕様書](video-decode-backend-spec.md) §7.9）
 - [x] VP8 と、インターレースを含む MPEG-2（[仕様書](video-decode-backend-spec.md) §7.10、§7.11）
 - [x] FLAC（[仕様](flac-spec.md)）
-- [ ] Opus・AC-3・E-AC-3・Vorbis・ALAC・HE-AAC
-- [ ] 3チャンネル以上の音声と、浮動小数点の音声
+- [x] 5.1 チャンネルまでの AC-3・E-AC-3（[仕様](ac3-spec.md)）
+- [ ] Opus・Vorbis・ALAC・HE-AAC
+- [ ] 3チャンネル以上の AAC と、浮動小数点の音声
 - [ ] AVI・MXF・FLV・Ogg・MPEG プログラムストリーム
 
 ### 段階4：よく使う加工をそろえる

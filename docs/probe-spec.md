@@ -3,7 +3,7 @@
 | Item | Content |
 |---|---|
 | Document name | OMVA probe Contract Specification |
-| Version | 0.8-draft (2027-01-01) |
+| Version | 0.9-draft (2027-01-02) |
 | Status | **Draft, unpublished.** The first publication candidate for "OMVA as a standard" in §8 of the overall design v0.3 |
 | Reference implementation | `omva::probe` in kajisho5/OMVA (Rust, zero external crates), used by the component probe and by the info section of analyze. What version 0.2 and its implementation got wrong, and the evidence for the changes, is recorded in §11 |
 | Related specifications | The OMVA Movie Model and Stream-Copy Writer Specification (movie-model-spec.md, below "the movie model") defines how an MP4/MOV file is read. The OMVA Error Taxonomy Registry (error-taxonomy.md) defines the error codes |
@@ -67,9 +67,10 @@ The format is decided by the content of the file alone, never by its name. The s
 3. **Matroska and WebM**: the file begins with an EBML header that states one of these two types. It is read by the Matroska specification (matroska-spec.md), and §5 applies to the movie that results
 4. **MPEG transport streams**: 47 stands at five positions with a distance of 188, 192 or 204 bytes, the first of them at offset 0 (188, 204) or 4 (192). The file is read by mpegts-spec.md, and §5 applies to the movie that results
 5. **FLAC**: the file begins with `fLaC`, possibly behind tags (§6.1). It is read by flac-spec.md, and §5 applies to the movie that results
-6. **Other formats**: the file has one of the signatures below. The result is unsupported_format, and the error **must** name the format (`details.format`, §9). If tags (§6.1) are at the start of the file, the signature is looked for behind them, because AAC files can have such tags as well
-7. **MPEG audio**: the search of §6.6 finds a stream. It is read by §6. If this stream consists of a tag frame (§6.4) and nothing else, the result is no_audio_frames
-8. **Otherwise** the result is no_audio_frames if the file starts with `ID3`, and unsupported_format if it does not
+6. **Files of frames**: three frames of AC-3, E-AC-3 or AAC with ADTS headers follow each other from the start of the file, possibly behind tags (§6.1). It is read by ac3-spec.md §3, and §5 applies to the movie that results
+7. **Other formats**: the file has one of the signatures below. The result is unsupported_format, and the error **must** name the format (`details.format`, §9). If tags (§6.1) are at the start of the file, the signature is looked for behind them, because AAC files can have such tags as well
+8. **MPEG audio**: the search of §6.6 finds a stream. It is read by §6. If this stream consists of a tag frame (§6.4) and nothing else, the result is no_audio_frames
+9. **Otherwise** the result is no_audio_frames if the file starts with `ID3`, and unsupported_format if it does not
 
 | `details.format` | Signature (hexadecimal unless in quotes; at offset 0 unless stated) |
 |---|---|
@@ -430,7 +431,7 @@ The output consists of two parts: `streams` (an array) and `format` (an object).
 | format.start_time | Number (0 or greater) | seconds | Always | The time at which the recording starts (§5.5). The times of the streams count from there |
 | format.unrecognized_bytes | Integer (0 or greater) | bytes | Always | Bytes at places where the format has no use for any. 0 states that there are none |
 | format.missing_frames | Integer (0 or greater) | - | MPEG audio only, and if the file states a number of frames | How many of the stated frames the file does not have (§6.5) |
-| format.left_out | Array of strings | - | MPEG transport streams and FLAC, and only if something was left out | What of the file is not in the result: streams with their PID (mpegts-spec.md), metadata blocks (flac-spec.md §3-4) |
+| format.left_out | Array of strings | - | MPEG transport streams, FLAC and files of frames, and only if something was left out | What of the file is not in the result: streams with their PID (mpegts-spec.md), metadata blocks (flac-spec.md §3-4), tags and an incomplete frame (ac3-spec.md §3) |
 
 ### 8.3 Representations by format
 
@@ -512,7 +513,7 @@ Conformance is judged by each provision being testable with the following corres
 | §2.4 determinism | The same input is run twice, and the outputs agree byte for byte | Fixture comparison |
 | §2.4 input reading | A FIFO and a directory given as input are rejected with io_error at once (no hang), by probe and by every other component | Reproduction |
 | §3 decision procedure | Every signature gives unsupported_format with its name, also with ID3v2 and APE tags in front of it, and also if long runs of MPEG audio frames follow. A known box type in the eighth box makes the file MP4/MOV, one in the ninth does not | Definition-based |
-| §3 other formats | Files of at least the formats Matroska, WebM, AVI, MPEG-PS, FLV, ASF, MXF, FLAC, ADTS, AC-3, Ogg, AIFF, CAF, Wave64, GIF, PNG and JPEG, written by a third party, are named | Reproduction |
+| §3 other formats | Files of at least the formats Matroska, WebM, AVI, MPEG-PS, FLV, ASF, MXF, Ogg, AIFF, CAF, Wave64, GIF, PNG and JPEG, written by a third party, are named | Reproduction |
 | §3 boundaries | 0 bytes → unsupported_format. 3 bytes of `ID3` → no_audio_frames. A nonexistent path → file_not_found. A directory → io_error. A text file and random bytes → unsupported_format | Reproduction |
 | §5.1 / §5.2 reading | The conformance tests of the movie model (§10 there). One movie, once with sample tables and once in fragments, gives the same times | Definition-based, Known signal |
 | §5.3 track selection | Subtitle tracks and tracks of other handlers are reported. A `moov` without `trak` is a success with empty streams | Definition-based |
@@ -672,6 +673,7 @@ Previously, the byte-identity requirement of section 2.4 was not well-defined ac
 
 ## Change history
 
+- 0.9-draft (2027-01-02): files of frames of AC-3, E-AC-3 and AAC are read (§3). Until now they were unsupported_format
 - 0.8-draft (2027-01-01): FLAC files are read (§3). Until now they were unsupported_format
 - 0.7-draft (2027-01-01): The report is checked before it is returned, and has `verified` and `checks` (§8.5). It has the head of the error taxonomy registry §2.5. Usage errors are returned as JSON (§2.2)
 - 0.6-draft (2027-01-01): MPEG transport streams are read (§3). Until now they were unsupported_format. New field `format.left_out` (§8.2), which says what of a file the result does not contain

@@ -1,6 +1,6 @@
 //! Audio blocks (§4.3.3 and E.1.2.4). Index 0 is the shared coupling spectrum.
 use super::extension::Extension;
-use super::{allocation::{Allocation,Bandwidth},feature,header,invalid,split,syntax::{information,Syntax},
+use super::{allocation::{Allocation,Bandwidth},feature,header,invalid,syntax::{information,Syntax},
     transform::synthesize,Bits,Header,R,CHANNELS,RATES};
 
 pub(super) const WIDTH: [usize;16] = [0,5,7,3,7,4,5,6,7,8,9,10,11,12,14,16];
@@ -234,9 +234,6 @@ impl Frame {
         }
         self.exponents(b,index)?;
         self.parameters(b,index,!prior && self.coup.active)?;
-        if !enhanced && index==5 && b.pos<8*split(self.h.bytes) {
-            return Err(invalid("last mantissas begin before crc1 boundary"));
-        }
         let start = usize::from(!self.coup.active);
         let mut bap = [[0;256];7];
         if self.alloc.coarse!=0 || self.channels[start..=n].iter().any(|c| c.fine!=0) {
@@ -291,10 +288,7 @@ impl Frame {
                 self.extension.apply(ch,&mut x[ch],self.syntax.attenuation[ch],|| decoder.noise()*6.0f64.sqrt());
             }
             let samples = synthesize(&x[ch],short[ch],&mut decoder.delay[ch-1]);
-            audio.planes[ch-1].extend(samples.map(|v| (v*32768.0).round() as i16));
-        }
-        if !enhanced && index==1 && b.pos>8*split(self.h.bytes) {
-            return Err(invalid("block 1 extends beyond crc1 boundary"));
+            audio.planes[ch-1].extend(samples.map(|v| v as f32));
         }
         Ok(())
     }
@@ -304,7 +298,7 @@ pub struct Audio {
     pub header: Header,
     /// Unmixed, without player gain or dynamic range compression, in coding order.
     /// LFE is last. For dual mono the second value belongs to the second programme.
-    pub planes: Vec<Vec<i16>>,
+    pub planes: Vec<Vec<f32>>,
     pub dialnorm: [usize;2],
 }
 
@@ -331,7 +325,9 @@ impl Decoder {
         f64::from(self.seed as i32)*(std::f64::consts::FRAC_1_SQRT_2/2147483648.0)
     }
 
-    /// Decode exactly one complete syncframe. Failed calls leave overlap and dither intact.
+    /// Decode exactly one complete syncframe. A failed call leaves the overlap intact. The
+    /// samples depend on this frame and on the one before it, and on no others, so that parts
+    /// of a stream can be decoded apart from each other: the noise begins anew in each frame.
     pub fn decode(&mut self, data: &[u8]) -> R<Audio> {
         let (h,mut b)=header(data)?;
         if data.len()!=h.bytes { return Err(invalid("extra data after syncframe")); }
@@ -346,6 +342,7 @@ impl Decoder {
         };
         let mut next=self.clone();
         next.layout=Some(layout);
+        next.seed=data[data.len()-4..].iter().fold(1,|seed: u32,&byte| (seed^u32::from(byte)).wrapping_mul(0x0100_0193)).max(1);
         let mut audio=Audio { header:h,planes:(0..h.channels()).map(|_| Vec::with_capacity(h.blocks*256)).collect(),dialnorm };
         for i in 0..h.blocks { frame.block(&mut b,i,&mut next,&mut audio)?; }
         let end = b.data.len()*8-2;

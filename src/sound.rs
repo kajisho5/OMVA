@@ -2,14 +2,14 @@
 //! place, and how far that is from the times that the file states. The rules
 //! are those of the decode specification, §3 to §6.
 
-use crate::input::Input;
+use crate::input::{Input, Source};
 use crate::movie::{Clock, Movie, Samples};
 use crate::mpeg_audio::{self, Damage};
 use crate::parallel::{self, Helpers};
 use crate::probe::{self, Kind};
 use crate::md5::Md5;
 use crate::sample_entry::{entry_content, read_esds};
-use crate::{aac, corrupt, flac, flac_file, mp3, unsupported, PErr, R};
+use crate::{aac, ac3, corrupt, flac, flac_file, mp3, unsupported, PErr, R};
 use std::collections::{BTreeSet, VecDeque};
 use std::ops::Range;
 use std::sync::mpsc::{channel, sync_channel, Receiver, SyncSender};
@@ -52,6 +52,10 @@ pub struct Sound {
     /// The loudspeakers of the channels, like in a WAV file, if that is stated
     /// and not the usual way.
     pub mask: Option<u32>,
+    /// The level of speech that the stream states, in dB of full scale. Players bring it to
+    /// -31 dB, and apply the changes of the dynamic range that the stream suggests. Neither is
+    /// done here.
+    pub dialogue_level: Option<i32>,
     /// The frames of the track, and how many have to be decoded.
     pub frames: u64,
     pub needed: u64,
@@ -87,6 +91,77 @@ enum Config {
     Aac(aac::Config),
     /// Also the loudspeakers of the channels, if they are stated.
     Flac(flac::StreamInfo, Option<u32>),
+    /// What the first frame states.
+    Ac3(Ac3),
+}
+
+/// The sound of all frames of AC-3 or E-AC-3.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Ac3 {
+    is_enhanced: bool,
+    rate: u32,
+    /// `acmod`, and whether there is a channel for low frequencies.
+    mode: usize,
+    has_lfe: bool,
+    /// How many dB speech lies below full scale.
+    dialogue: usize,
+}
+
+/// The loudspeakers of AC-3 in the order in which it has them (ETSI TS 102 366, table
+/// 4.3), by their bits in the mask of a WAV file. The low frequencies come last.
+const SPEAKERS: [&[u32]; 8] = [
+    &[0x1, 0x2], &[0x4], &[0x1, 0x2], &[0x1, 0x4, 0x2], &[0x1, 0x2, 0x100], &[0x1, 0x4, 0x2, 0x100],
+    &[0x1, 0x2, 0x200, 0x400], &[0x1, 0x4, 0x2, 0x200, 0x400],
+];
+
+impl Ac3 {
+    fn of(frame: &[u8]) -> R<Ac3> {
+        let header = ac3::inspect(frame)?;
+        let dialogue = ac3::dialogue_level(frame)?;
+        Ok(Ac3 { is_enhanced: header.enhanced(), rate: header.rate as u32, mode: header.mode, has_lfe: header.lfe, dialogue })
+    }
+
+    fn speakers(&self) -> Vec<u32> {
+        SPEAKERS[self.mode].iter().copied().chain(self.has_lfe.then_some(0x8)).collect()
+    }
+
+    /// The mask of a WAV file. `None` for one or two channels that have the usual one.
+    fn mask(&self) -> Option<u32> {
+        let mask = self.speakers().iter().sum();
+        (!matches!(mask, 0x3 | 0x4)).then_some(mask)
+    }
+
+    /// For each channel of a WAV file, which one of AC-3 it is.
+    fn order(&self) -> Vec<usize> {
+        let speakers = self.speakers();
+        let mut order: Vec<usize> = (0..speakers.len()).collect();
+        order.sort_by_key(|&channel| speakers[channel]);
+        order
+    }
+
+    /// Decode a sample of a movie, which can consist of several frames of E-AC-3.
+    fn decode(&self, order: &[usize], decoder: &mut ac3::Decoder, mut data: &[u8], out: &mut [Vec<f32>]) -> R<()> {
+        while !data.is_empty() {
+            let header = ac3::outline(data)?;
+            let (frame, rest) = data.split_at_checked(header.bytes).ok_or_else(|| {
+                corrupt("invalid_bitstream", &format!("a frame of AC-3 has {} bytes, and {} are there", header.bytes, data.len()))
+            })?;
+            let form = (header.enhanced(), header.rate as u32, header.mode, header.lfe);
+            if form != (self.is_enhanced, self.rate, self.mode, self.has_lfe) {
+                return Err(unsupported("unsupported_format", "the rate or the channels of AC-3 change within the track"));
+            }
+            let audio = decoder.decode(frame)?;
+            for (out, &channel) in out.iter_mut().zip(order) {
+                out.extend_from_slice(&audio.planes[channel]);
+            }
+            if !self.is_enhanced && !rest.is_empty() {
+                let message = format!("{} bytes behind the frame of AC-3 in its sample", rest.len());
+                return Err(corrupt("invalid_bitstream", &message));
+            }
+            data = rest;
+        }
+        Ok(())
+    }
 }
 
 impl Config {
@@ -94,6 +169,7 @@ impl Config {
         match self {
             Config::Aac(config) => config.sample_rate,
             Config::Flac(info, _) => info.sample_rate,
+            Config::Ac3(config) => config.rate,
         }
     }
 
@@ -101,6 +177,7 @@ impl Config {
         match self {
             Config::Aac(config) => config.channels,
             Config::Flac(info, _) => info.channels,
+            Config::Ac3(config) => config.speakers().len(),
         }
     }
 
@@ -124,6 +201,8 @@ impl Config {
                 };
                 is_alike.then_some(Config::Flac(both, mask))
             }
+            // Speech can have another level in each recording.
+            (Config::Ac3(one), Config::Ac3(other)) => (one == Ac3 { dialogue: one.dialogue, ..other }).then_some(Config::Ac3(one)),
             _ => None,
         }
     }
@@ -208,7 +287,13 @@ impl Sound {
                 let new = || aac::Decoder::new(*config);
                 self.decode_track([workers, piece], sizes, new, aac::Decoder::decode, |_, _| (), &mut blocks)?
             }
-            Coded::Track { .. } => unreachable!("sound without loss states its bits"),
+            Coded::Track { config: Config::Ac3(config), layout, .. } => {
+                let sizes = [self.channels, layout.largest as usize, 1];
+                let order = config.order();
+                let decode = |decoder: &mut ac3::Decoder, data: &[u8], out: &mut [Vec<f32>]| config.decode(&order, decoder, data, out);
+                self.decode_track([workers, piece], sizes, ac3::Decoder::new, decode, |_, _| (), &mut blocks)?
+            }
+            Coded::Track { config: Config::Flac(..), .. } => unreachable!("sound without loss states its bits"),
             Coded::Mp3 { input, header, parts } => {
                 decode_mpeg_audio(input, header, parts, [workers, piece], &mut blocks)?
             }
@@ -874,10 +959,26 @@ fn config_of(movie: &Movie, index: usize, entry: usize) -> R<Config> {
         return Ok(Config::Flac(info, mask));
     }
     let esds = read_esds(&movie.moov, track.stsd_version, place.start, place.end);
+    // Some writers put AC-3 into the entry of AAC.
+    let is_other = typ == b"mp4a" && matches!(esds.object_type_indication, Some(0xA5 | 0xA6));
+    if typ == b"ac-3" || typ == b"ec-3" || is_other {
+        // What the entry states is a copy. The first frame that uses it counts.
+        let (samples, mut first) = (&track.samples, 0);
+        for &(count, of) in samples.entries().runs() {
+            if of as usize == entry {
+                break;
+            }
+            first += count as usize;
+        }
+        let sample = samples.range(first..samples.count()).next();
+        let sample = sample.ok_or_else(|| unsupported("no_samples", "the file plays no sound of the track"))?;
+        let frame = movie.input().bytes(sample.offset, sample.size as usize)?;
+        return Ac3::of(&frame).map(Config::Ac3).map_err(|e| in_frame(e, first as u64, 0.0, sample.offset));
+    }
     let is_aac = typ == b"mp4a" && esds.object_type_indication.unwrap_or(0x40) == 0x40;
     if !is_aac {
         let codec = movie.describe(index, entry)?.codec;
-        return Err(unsupported("unsupported_codec", &format!("track {index} is neither MPEG-4 AAC nor FLAC, but {codec}")));
+        return Err(unsupported("unsupported_codec", &format!("track {index} is neither MPEG-4 AAC nor AC-3 nor FLAC, but {codec}")));
     }
     if esds.asc.is_empty() {
         let message = format!("track {index} has no AudioSpecificConfig in an esds box");
@@ -888,15 +989,37 @@ fn config_of(movie: &Movie, index: usize, entry: usize) -> R<Config> {
 
 /// The rows of frames with the same number of samples, as in [`Layout`].
 fn sizes_of(movie: &Movie, samples: &Samples, config: &Config) -> R<Vec<(usize, i64, i64)>> {
-    let Config::Flac(info, _) = config else { return Ok(vec![(0, 0, FRAME)]) };
+    match config {
+        Config::Aac(_) => return Ok(vec![(0, 0, FRAME)]),
+        Config::Ac3(Ac3 { is_enhanced: false, .. }) => return Ok(vec![(0, 0, ac3::SAMPLES as i64)]),
+        _ => {}
+    }
     let (mut rows, mut position): (Vec<(usize, i64, i64)>, _) = (Vec::new(), 0);
     for (frame, sample) in samples.range(0..samples.count()).enumerate() {
-        let mut d = [0; flac::LONGEST_HEADER];
-        let d = &mut d[..sample.size.min(flac::LONGEST_HEADER as u32) as usize];
-        movie.read(sample.offset, d)?;
-        let seconds = position as f64 / info.sample_rate as f64;
-        let header = flac::Header::read(d, info).map_err(|e| in_frame(e, frame as u64, seconds, sample.offset))?;
-        let size = header.count as i64;
+        let start = |offset: u64, left: u32| {
+            let mut d = [0; flac::LONGEST_HEADER];
+            let count = left.min(flac::LONGEST_HEADER as u32) as usize;
+            movie.read(offset, &mut d[..count]).map(|_| (d, count))
+        };
+        let size = || match config {
+            Config::Flac(info, _) => {
+                let (d, count) = start(sample.offset, sample.size)?;
+                Ok(flac::Header::read(&d[..count], info)?.count as i64)
+            }
+            // All frames of the sample follow each other.
+            _ => {
+                let (mut at, mut size) = (0, 0);
+                while at < sample.size {
+                    let (d, count) = start(sample.offset + at as u64, sample.size - at)?;
+                    let header = ac3::outline(&d[..count])?;
+                    at = at.saturating_add(header.bytes as u32);
+                    size += header.blocks as i64 * 256;
+                }
+                Ok(size)
+            }
+        };
+        let seconds = position as f64 / config.rate() as f64;
+        let size = size().map_err(|e| in_frame(e, frame as u64, seconds, sample.offset))?;
         if rows.last().is_none_or(|row| row.2 != size) {
             rows.push((frame, position, size));
         }
@@ -939,27 +1062,37 @@ impl Sound {
             return Err(unsupported("unsupported_edit_list", message));
         }
 
-        let run_up = if matches!(config, Config::Aac(_)) { aac::RUN_UP } else { 0 };
+        let (run_up, codec, profile) = match &config {
+            Config::Aac(_) => (aac::RUN_UP, "aac", "LC"),
+            Config::Flac(..) => (0, "flac", "lossless"),
+            Config::Ac3(Ac3 { is_enhanced: false, .. }) => (1, "ac3", "AC-3"),
+            Config::Ac3(_) => (1, "eac3", "E-AC-3"),
+        };
         let sizes = sizes_of(&movie, &selected.samples, &config)?;
         let layout = Layout::new(&selected.samples, selected.timescale, config.rate(), sizes, run_up);
         let Placed { parts, start_time, drift, duration, tolerance } = place(&movie, index, &layout)?;
         let (first, last) = (&parts[0].samples, &parts[parts.len() - 1].samples);
         let sum = |of: &dyn Fn(&Part) -> i64| parts.iter().map(of).sum::<i64>() as u64;
         Ok(Sound {
-            codec: if matches!(config, Config::Aac(_)) { "aac" } else { "flac" },
-            profile: if matches!(config, Config::Aac(_)) { "LC" } else { "lossless" },
+            codec,
+            profile,
             audio_tracks: audio.len(),
             track,
             stream_index: index,
             sample_rate: config.rate(),
             channels: config.channels(),
             bits: match &config {
-                Config::Aac(_) => None,
+                Config::Aac(_) | Config::Ac3(_) => None,
                 Config::Flac(info, _) => Some(info.bits_per_sample),
             },
-            mask: match config {
+            mask: match &config {
                 Config::Aac(_) => None,
-                Config::Flac(_, mask) => mask,
+                Config::Flac(_, mask) => *mask,
+                Config::Ac3(config) => config.mask(),
+            },
+            dialogue_level: match &config {
+                Config::Ac3(config) => Some(-(config.dialogue as i32)),
+                _ => None,
             },
             frames: layout.count as u64,
             needed: sum(&|part| part.frames.len() as i64),
@@ -1124,6 +1257,7 @@ impl Sound {
             channels: header.channels as usize,
             bits: None,
             mask: None,
+            dialogue_level: None,
             frames: stream.frames,
             needed: stream.frames,
             samples,

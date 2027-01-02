@@ -1,6 +1,7 @@
 """Cross-decode generated AC-3 and E-AC-3 elementary streams."""
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import json
 import math
 import struct
 import subprocess
@@ -96,15 +97,6 @@ def external(d, rate, count, codec):
     stream = d/('test.'+codec)
     run(*FF, '-f', 'lavfi', '-i', f'aevalsrc={src}:s={rate}:d=0.32',
         '-b:a', '448k', '-c:a', codec, stream)
-    if count == 6 and codec == 'ac3':
-        # In these three streams ffmpeg 9.1 places the end of block 1
-        # past the first CRC region in frame 0, contrary to §4.5(1).
-        out = d/'bad.pcm'
-        out.unlink(missing_ok=True)
-        r = subprocess.run([BIN/'ac3_decode', stream, out], capture_output=True, timeout=10)
-        assert r.returncode and b'frame 0: AC-3: block 1 extends beyond crc1 boundary' in r.stderr
-        run(*FF, '-f', 'lavfi', '-i', f'sine=frequency=600:sample_rate={rate}',
-            '-ac', '6', '-frames:a', '6', '-b:a', '192k', '-c:a', codec, stream)
     verify(d, stream, False)
 
 
@@ -123,8 +115,107 @@ def internal(d, rate, count):
         assert sum((a-b)**2 for a,b in pairs) < 250**2*(6*1536-256)
 
 
+def program(name, *args, fails=None):
+    r = subprocess.run([ROOT/'target'/'release'/name, *args], capture_output=True, text=True, timeout=60)
+    if fails:
+        code = json.loads(r.stderr)['error']['code']
+        assert (r.returncode, code) == (1, fails), (name, args, r.stderr)
+        return None
+    assert r.returncode == 0, (name, args, r.stderr)
+    return json.loads(r.stdout)
+
+
+def samples_of(path, *options):
+    # In the order of a WAV file. ffmpeg applies the suggested changes of the dynamic range otherwise.
+    r = subprocess.run([*FF[:-1], *options, '-i', path, '-map', '0:a:0', '-f', 's16le', '-'], capture_output=True, check=True, timeout=60)
+    return [x for x, in struct.iter_unpack('<h', r.stdout)]
+
+
+def alike(a, b, channels):
+    # Each channel has a tone of its own, so that exchanged channels would differ by far more. What is left is
+    # the noise of both decoders, whose level is free (§6.3.4).
+    assert a and len(a) == len(b), (len(a), len(b))
+    for c in range(channels):
+        pairs = list(zip(a[c::channels], b[c::channels]))
+        rest = math.sqrt(sum((x-y)**2 for x, y in pairs)/len(pairs))
+        level = math.sqrt(sum(x*x for x, _ in pairs)/len(pairs))
+        assert rest < 8 and level > 500, (c, rest, level)
+
+
+def programs(d):
+    wav, out = d/'in.wav', d/'out.wav'
+    masks = {'mono': (1, None), 'stereo': (2, None), '3.0': (3, 0x7), '3.0(back)': (3, 0x103), '4.0': (4, 0x107),
+             'quad(side)': (4, 0x603), '5.0(side)': (5, 0x607), '5.1(side)': (6, 0x60F), '2.1': (3, 0xB)}
+    for layout, (count, mask) in masks.items():
+        low = {'5.1(side)': 3, '2.1': 2}.get(layout)
+        tones = '|'.join(f'0.2*sin(2*PI*{50 if i == low else 300*(i+1)}*t)' for i in range(count))
+        run(*FF, '-f', 'lavfi', '-i', f"aevalsrc='{tones}':c={layout}:s=48000:d=1.5", wav)
+        for codec in ('ac3', 'eac3'):
+            files = [codec, 'mp4', 'mkv', 'ts'] if count in (2, 6) else [codec]
+            for suffix in files:
+                src = d/('a.'+suffix)
+                run(*FF, '-i', wav, '-c:a', codec, '-b:a', '448k', src)
+                report = program('decode', src, '--output', out, '--overwrite')
+                found = report['decode']
+                assert (found['codec_name'], found['channels'], found['dialogue_level']) == (codec, count, -31), found
+                head = out.read_bytes()[:48]
+                stated = struct.unpack('<I', head[40:44])[0] if head[20:22] == b'\xfe\xff' else None
+                assert stated == mask, (layout, suffix, stated)
+                alike(samples_of(out), samples_of(src, '-drc_scale', '0'), count)
+                if count == 2:
+                    program('faults', src)
+                    if suffix == codec:
+                        # convert encodes the sound again as AAC.
+                        program('convert', src, '--gain', '-3', '--output', d/'b.mp4', '--overwrite')
+                        assert program('probe', d/'b.mp4')['streams'][0]['codec_name'] == 'aac'
+            # The frames are copied, and a part of them sounds like that part of the whole.
+            raw = d/('a.'+codec)
+            whole = samples_of(raw, '-drc_scale', '0')
+            for suffix in ('mp4', 'mov', 'mkv', 'ts'):
+                copy, part = d/('copy.'+suffix), d/('part.'+suffix)
+                if suffix == 'ts':
+                    program('remux', raw, '--output', copy, '--overwrite', fails='unsupported_output')
+                    continue
+                program('remux', raw, '--output', copy, '--overwrite')
+                assert samples_of(copy, '-drc_scale', '0')[:len(whole)] == whole, (layout, suffix)
+                # 48 samples behind the start of a frame, which need the frame in front of it.
+                program('cut', copy, '--start', '0.257', '--end', '1', '--output', part, '--overwrite')
+                program('decode', part, '--output', out, '--overwrite')
+                alike(samples_of(out), whole[12336*count:48000*count], count)
+
+    # At these rates, a frame has three, two or one of the six blocks.
+    for rate in ('1500k', '2500k', '5000k'):
+        for suffix in ('eac3', 'mkv', 'mp4'):
+            src = d/('b.'+suffix)
+            run(*FF, '-i', wav, '-t', '1', '-c:a', 'eac3', '-b:a', rate, src)
+            program('decode', src, '--output', out, '--overwrite')
+            alike(samples_of(out), samples_of(src, '-drc_scale', '0'), 3)
+
+    # A decoder of AAC needs the frame in front of the first one, and an MP4 says so.
+    adts = d/'a.aac'
+    run(*FF, '-i', wav, '-ac', '2', '-c:a', 'aac', adts)
+    program('remux', adts, '--output', d/'copy.mp4', '--overwrite')
+    assert b'sgpd' in (d/'copy.mp4').read_bytes()
+    program('decode', adts, '--output', out, '--overwrite')
+    alike(samples_of(out), samples_of(adts), 2)
+
+    raw = d/'a.ac3'
+    run(*FF, '-i', wav, '-c:a', 'ac3', '-b:a', '192k', raw)
+    data, size, bad = raw.read_bytes(), 768, d/'bad.ac3'
+    for what, content, code in [('a changed byte', data[:5*size+99]+bytes([data[5*size+99] ^ 4])+data[5*size+100:], 'invalid_bitstream'),
+                                ('a lost byte', data[:5*size+99]+data[5*size+100:], 'invalid_bitstream'),
+                                ('less than a frame', data[:size-9], 'truncated')]:
+        bad.write_bytes(content)
+        (d/'bad.wav').unlink(missing_ok=True)
+        program('decode', bad, '--output', d/'bad.wav', fails=code)
+        assert not (d/'bad.wav').exists(), what
+    bad.write_bytes(data[:5*size+99])
+    report = program('decode', bad, '--output', out, '--overwrite')
+    assert report['input']['left_out'] == ['an incomplete frame at the end (99 bytes)'], report['input']
+
+
 if __name__ == '__main__':
-    run('cargo','build','--release','--example','ac3_decode','--example','ac3_encode')
+    run('cargo','build','--release','--bins','--example','ac3_decode','--example','ac3_encode')
     with TemporaryDirectory() as tmp:
         for first,last in [(2,5),(4,7),(5,9)]:
             for code in [None,10]:
@@ -134,4 +225,5 @@ if __name__ == '__main__':
                 for codec in ('ac3','eac3'):
                     external(Path(tmp), rate, count, codec)
                 internal(Path(tmp), rate, count)
-    print('18 external, 6 spectral extension and 9 OMVA streams compared, 3 invalid boundaries rejected')
+        programs(Path(tmp))
+    print('18 external, 6 spectral extension and 9 OMVA streams compared, and the programs with 9 layouts')

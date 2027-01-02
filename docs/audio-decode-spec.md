@@ -3,9 +3,9 @@
 | Item | Content |
 |---|---|
 | Document name | OMVA decode Contract Specification |
-| Version | 0.7-draft (2027-01-01) |
+| Version | 0.8-draft (2027-01-02) |
 | Status | **Draft, unpublished**. Up to version 0.3 this specification recorded the behavior of an implementation that was older than it. It was drafted in response to Fable review (2026-12-07) finding #2, "Three specifications normatively reference the audio decode component's contract specification even though it does not exist". Since version 0.4 the specification comes first, and the implementation follows it |
-| Reference implementation | The decode in kajisho5/OMVA (packaged version 0.1.0, Rust, zero external crates). The decoders (AAC-LC, MP3 and FLAC) and the placement of the sound in time are part of the library crate `omva`. analyze uses the same code |
+| Reference implementation | The decode in kajisho5/OMVA (packaged version 0.1.0, Rust, zero external crates). The decoders (AAC-LC, MP3, FLAC, AC-3 and E-AC-3) and the placement of the sound in time are part of the library crate `omva`. analyze uses the same code |
 | Primary Standard References | ISO/IEC 14496-12 (ISO BMFF, the structure of MP4/MOV), ISO/IEC 14496-3 (MPEG-4 Audio, the AAC bitstream and AudioSpecificConfig), ISO/IEC 11172-3 / 13818-3 (MPEG Audio, the frame structure of Layer III), RIFF/WAVE format (Microsoft, the WAVE Format specification; referenced as the output format), EBU Tech 3306 (RF64, for WAV files above 4 GiB) |
 | Referenced specifications | probe contract specification 0.3 (the format of a file, the frames of MPEG audio, WAV), movie model specification 0.3 (reading MP4/MOV, and when a movie plays what) |
 
@@ -83,10 +83,11 @@ The format follows from the content of the input alone, by the procedure of the 
 |---|---|
 | MP4 / MOV (`mov,mp4,m4a,3gp,3g2,mj2`) | §4 and §5 |
 | FLAC (`flac`) | §4 and flac-spec.md |
+| Files of frames (`ac3`, `eac3`, `adts`) | §4 and ac3-spec.md |
 | MPEG audio whose first frame is Layer III | §6 |
 | MPEG audio whose first frame is Layer I or II | unsupported_format / unsupported_format |
 | WAV | unsupported_format / unsupported_format. decode does not accept PCM as input |
-| An error | The same error with the same `details`. For a format that probe knows by name, such as Matroska or AAC in ADTS, that is unsupported_format / unsupported_format, and `details` names it |
+| An error | The same error with the same `details`. For a format that probe knows by name, such as Ogg or AVI, that is unsupported_format / unsupported_format, and `details` names it |
 
 ## 4. ISO BMFF Path (MP4 / MOV / M4A)
 
@@ -101,7 +102,7 @@ The implementation **must** perform the following determinations **in this order
 
 1. If there is not even one audio track, it becomes unsupported_format / no_audio_track
 2. If the value of `--track` (default 1) is outside the range of 1 to the number of audio tracks, it becomes invalid_argument / track_out_of_range (the message includes the valid range)
-3. If the samples of the track use entries of the type `fLaC`, the track is FLAC, and flac-spec.md §4 and §6 apply instead of §5.1 and §5.2. Its configuration is the box `dfLa`. Steps 4 and 5 apply to it accordingly. Otherwise, if a sample entry that samples of the track use is not `mp4a`, or its `esds` states an objectTypeIndication other than 0x40, it becomes unsupported_format / unsupported_codec. MP3 in MP4 (0x6B, 0x69) and encrypted sound (`enca`) are among these. A track without samples is judged by its first entry. `esds` is looked up by the rules of the probe specification §5.4, which also cover the entries of QuickTime (MOV)
+3. If the samples of the track use entries of the type `fLaC`, the track is FLAC, and flac-spec.md §4 and §6 apply instead of §5.1 and §5.2. Its configuration is the box `dfLa`. Steps 4 and 5 apply to it accordingly. If they use `ac-3`, `ec-3`, or `mp4a` with the objectTypeIndication 0xA5 or 0xA6, the track is AC-3 or E-AC-3, and ac3-spec.md §4 applies instead. Otherwise, if a sample entry that samples of the track use is not `mp4a`, or its `esds` states an objectTypeIndication other than 0x40, it becomes unsupported_format / unsupported_codec. MP3 in MP4 (0x6B, 0x69) and encrypted sound (`enca`) are among these. A track without samples is judged by its first entry. `esds` is looked up by the rules of the probe specification §5.4, which also cover the entries of QuickTime (MOV)
 4. If there is no `esds`, or no AudioSpecificConfig (ASC) in it, it becomes corrupt_file / missing_required_box
 5. The ASC is read (§5.1). The sample rate and the number of channels come from it, not from the sample entry. If samples use entries whose ASCs state different sample rates or channels, it becomes unsupported_format / unsupported_format
 6. If the composition offsets of the samples differ from each other, it becomes unsupported_format / unsupported_format. Frames of sound are presented in the order in which they are decoded
@@ -340,8 +341,8 @@ The report consists of six parts: `input` / `output` / `decode` / `streams` / `v
 | decode.audio_tracks | Integer | - | Always | MP4 path: total number of audio tracks. MP3 path: always 1 |
 | decode.selected_audio_track | Integer (1 or greater) | - | Always | Order of the selected audio track (1-based) |
 | decode.selected_stream_index | Integer (0 or greater) | - | Always | MP4 path: index among all traks (0-based; non-audio tracks are also counted). MP3 path: always 0 |
-| decode.codec_name | String | - | Always | MP4 path: codec name of the selected track (`aac` or `flac` on success). MP3 path: `mp3` |
-| decode.profile | String | - | Always | AAC path: `LC`. FLAC: `lossless`. MP3 path: one of `MPEG-1 Layer III` / `MPEG-2 Layer III` / `MPEG-2.5 Layer III` |
+| decode.codec_name | String | - | Always | MP4 path: codec name of the selected track (`aac`, `flac`, `ac3` or `eac3` on success). MP3 path: `mp3` |
+| decode.profile | String | - | Always | AAC path: `LC`. FLAC: `lossless`. AC-3: `AC-3` or `E-AC-3`. MP3 path: one of `MPEG-1 Layer III` / `MPEG-2 Layer III` / `MPEG-2.5 Layer III` |
 | decode.frames | Integer | - | Always | Number of frames of the selected track. A tag frame of MP3 is not counted |
 | decode.samples_per_channel | Integer | samples | Always | Number of samples per channel in the output (§5.3 / §6.4) |
 | decode.priming_samples | Integer | samples | Always | Number of samples in front of the output (§5.3 / §6.4) |
@@ -427,7 +428,7 @@ On failure, a single line of JSON (terminated by a trailing newline) of the foll
 | unsupported_format | unsupported_output | Check 3 of §2.4 (the output path does not end in .wav) |
 | unsupported_format | no_audio_track | On the MP4 path, there is not even one audio track (§4.2-1) |
 | unsupported_format | no_samples | The track has no samples, or the movie plays none of them (§4.2-8). The tag of an MP3 file leaves none (§6.4) |
-| unsupported_format | unsupported_codec | The codec of the selected track is neither AAC nor FLAC (§4.2-3) |
+| unsupported_format | unsupported_codec | The codec of the selected track is neither AAC nor FLAC nor AC-3 nor E-AC-3 (§4.2-3) |
 | unsupported_format | unsupported_profile | The ASC's audioObjectType is not 2 (§5.1) |
 | unsupported_format | unsupported_sample_rate | The ASC's sample rate index is 12–14, or the explicit rate is not in the standard table (§5.1) |
 | unsupported_format | unsupported_channel_config | The ASC's channelConfiguration is not 1 or 2 (§5.1) |
@@ -479,12 +480,12 @@ decode is compared with the equivalent operation of ffmpeg 9.1 (`ffmpeg -i input
 
 The axes in which decode is inferior are as follows, and are declared without concealment.
 
-- **Scope of Support**: Only AAC-LC, MP3 and FLAC are supported. AAC and MP3 may have 1–2 channels and the sample rates of the standard table. ffmpeg supports virtually any codec or format
+- **Scope of Support**: Only AAC-LC, MP3, FLAC, AC-3 and E-AC-3 are supported. AAC and MP3 may have 1–2 channels and the sample rates of the standard table. ffmpeg supports virtually any codec or format
 - **Speed on One Core (Measured)**: If both may use only one processor core, decode takes 1.4 times as long as ffmpeg for ten minutes of AAC (1.45 and 1.05 s), and 1.6 times as long for MP3 (2.36 and 1.45 s). It reads its output back and compares it, and its decoders have few vector instructions
 - **Damaged Files**: One damaged frame, or a last frame that is cut off, makes decode refuse the whole file. ffmpeg outputs the rest, with a message (§14-6)
 - **Samples of the Encoder That No File States (Measured)**: They stay in the output (§5.3). For the encoder FAAC, ffmpeg removes 1,024 samples. For others it does the same as decode, but does not say so
 - **Waveform Agreement for PNS**: PNS is deterministic but does not match other decoders at the sample level (it matches only in energy; §12)
-- **Input Containers**: AAC and FLAC are supported in movies, FLAC also as a file of its own, and MP3 only as a standalone file. AAC in ADTS, MP3 in MP4, and the like are not supported
+- **Input Containers**: AAC, FLAC and AC-3 are supported in movies and as files of their own, and MP3 only as a standalone file. MP3 in MP4, AAC in LATM, and the like are not supported
 
 ## 12. Conformance Testing
 
@@ -568,6 +569,7 @@ The other eight departures that this section listed up to 0.3 no longer exist: t
 
 | Version | Date | Content |
 |---|---|---|
+| 0.8-draft | 2027-01-02 | **AC-3, E-AC-3, and files of frames (§3, §4.2, ac3-spec.md).** Up to 6 channels of 16 bits with the loudspeakers in the header. New field `decode.dialogue_level`, and one more column at the end of the row `decode` in CSV. `.aac` files with ADTS headers are read. Until now all of these were unsupported_format |
 | 0.7-draft | 2027-01-01 | **FLAC (§4.2, §7.4, flac-spec.md).** Its samples are written with their bits, up to 32 and with up to 8 channels, and compared with the MD5 of the source (check `source_md5`). New field `streams[].bits_per_sample`. The outputs for AAC and MP3 are the same as before |
 | 0.6-draft correction | 2027-01-01 | **MPEG transport streams (§9.2).** They are read like MP4/MOV files (movie model specification 0.9). New field `input.left_out`, and one more column in CSV |
 | 0.6-draft | 2026-12-25 | **Several threads (§2.5, §12-18).** Frames may be decoded side by side. The rules say what a thread has to decode in front of its own frames, and that nothing may depend on the number of threads. The samples are those of 0.5. **Speed measured again (§11):** decode was up to 3.3 times slower than ffmpeg for long sound, and is now ahead at every length |

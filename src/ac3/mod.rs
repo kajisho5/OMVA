@@ -47,6 +47,9 @@ const RATES: [usize;3] = [48000,44100,32000];
 const KBPS: [usize;19] = [32,40,48,56,64,80,96,112,128,160,192,224,256,320,384,448,512,576,640];
 const CHANNELS: [usize;8] = [2,1,2,3,3,4,4,5];
 
+/// A frame of AC-3 has six blocks of 256 samples.
+pub const SAMPLES: usize = 1536;
+
 #[derive(Debug,Clone,Copy)]
 pub struct Header {
     pub bytes: usize,
@@ -82,7 +85,17 @@ fn crc(data: &[u8]) -> u16 {
 
 fn split(bytes: usize) -> usize { 2*(bytes/4+bytes/16) }
 
-fn header(data: &[u8]) -> R<(Header,Bits<'_>)> {
+/// What the beginning of a syncframe states. Neither its end nor its checksums are looked at.
+pub fn outline(data: &[u8]) -> R<Header> { Ok(read(data)?.0) }
+
+/// The level of speech below full scale in dB that the syncframe states (dialnorm), for the
+/// first programme of two.
+pub fn dialogue_level(data: &[u8]) -> R<usize> {
+    let (h,mut b) = header(data)?;
+    Ok(syntax::information(&mut b,h)?[0])
+}
+
+fn read(data: &[u8]) -> R<(Header,Bits<'_>)> {
     if !data.starts_with(&[0x0b,0x77]) { return Err(invalid("missing sync word at bit 0")); }
     let bsid = usize::from(*data.get(5).ok_or_else(|| invalid("missing bsid at bit 40"))?>>3);
     if matches!(bsid,9|10|17..) { return Err(feature(&format!("bsid {bsid} at bit 40"))); }
@@ -96,7 +109,10 @@ fn header(data: &[u8]) -> R<(Header,Bits<'_>)> {
         b.skip(16)?;
         (0,0,0)
     };
-    let rate = *RATES.get(b.get(2)?).ok_or_else(|| invalid("reserved sample rate at bit 32"))?;
+    let rate = *RATES.get(b.get(2)?).ok_or_else(|| match enhanced {
+        true => feature("half the usual sample rate at bit 32"),
+        false => invalid("reserved sample rate at bit 32"),
+    })?;
     let (words,blocks) = if enhanced {
         (size,[1,2,3,6][b.get(2)?])
     } else {
@@ -105,16 +121,7 @@ fn header(data: &[u8]) -> R<(Header,Bits<'_>)> {
         (words,6)
     };
     let bytes = words*2;
-    let frame = data.get(..bytes).ok_or_else(|| invalid(&format!("expected {bytes} bytes, got {}",data.len())))?;
     if bytes<10 { return Err(invalid("frame too short for bitstream information and CRC")); }
-    // §6.10.1 excludes the sync word from both remainders.
-    let mut start = 2;
-    if !enhanced {
-        start = split(bytes);
-        if crc(&frame[2..start])!=0 { return Err(invalid("crc1 mismatch at byte 2")); }
-    }
-    if crc(&frame[start..])!=0 { return Err(invalid(&format!("crc2 mismatch at byte {}",bytes-2))); }
-    b.data = &frame[..bytes-2];
     let mode = b.get(3)?;
     if !enhanced {
         if mode>1 && mode&1!=0 { b.skip(2)?; }
@@ -124,6 +131,21 @@ fn header(data: &[u8]) -> R<(Header,Bits<'_>)> {
     let lfe = b.bit()?;
     if enhanced { b.skip(5)?; }
     Ok((Header { bytes,rate,blocks,mode,lfe,bsid,stream_type,substream },b))
+}
+
+fn header(data: &[u8]) -> R<(Header,Bits<'_>)> {
+    let (h,mut b) = read(data)?;
+    let bytes = h.bytes;
+    let frame = data.get(..bytes).ok_or_else(|| invalid(&format!("expected {bytes} bytes, got {}",data.len())))?;
+    // §6.10.1 excludes the sync word from both remainders.
+    let mut start = 2;
+    if !h.enhanced() {
+        start = split(bytes);
+        if crc(&frame[2..start])!=0 { return Err(invalid("crc1 mismatch at byte 2")); }
+    }
+    if crc(&frame[start..])!=0 { return Err(invalid(&format!("crc2 mismatch at byte {}",bytes-2))); }
+    b.data = &frame[..bytes-2];
+    Ok((h,b))
 }
 
 /// Check one syncframe at the beginning of the supplied slice, including CRC.

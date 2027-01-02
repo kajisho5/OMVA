@@ -460,7 +460,7 @@ fn the_sample_entries_state_the_coding() {
     without[at + 24] = 6;
     assert_eq!(coded(vec![without], usize::MAX), "missing_required_box");
     let mut other = entry();
-    other[4..8].copy_from_slice(b"ac-3");
+    other[4..8].copy_from_slice(b"Opus");
     assert_eq!(coded(vec![other], usize::MAX), "unsupported_codec");
 }
 
@@ -840,4 +840,169 @@ fn a_thread_of_its_own_finds_the_same_checksum() {
         assert_eq!(found, [expected; 2], "{sizes:?}");
     }
     assert_eq!(std::thread::scope(|scope| Checksum::new(scope, 1, 2, true).finish()), Md5::default().finish());
+}
+
+/// Frames of AC-3 in which each channel, in the order of a WAV file, has a tone of
+/// its own: so many periods in a frame.
+fn ac3_frames(count: usize, channels: usize) -> Vec<Vec<u8>> {
+    let mut encoder = ac3::Encoder::new(48000, channels, [192, 192, 0, 0, 0, 448][channels - 1]).unwrap();
+    let value = |n: usize, channel: usize| {
+        let periods = if channels == 6 && channel == 3 { 2 } else { 16 * (channel + 1) };
+        (8000.0 * crate::math::sin_pi((n * periods % 1536) as f64 / 768.0)) as i16
+    };
+    let frame = |_| (0..1536).flat_map(|n| (0..channels).map(move |channel| value(n, channel))).collect::<Vec<i16>>();
+    (0..count).map(frame).map(|pcm| encoder.encode(&pcm).unwrap()).collect()
+}
+
+fn ac3_track(units: Vec<Vec<u8>>, channels: u16) -> TestTrack {
+    let config = crate::mux::new_entries::ac3(&units[0]).unwrap().unwrap();
+    let entry = crate::mux::new_entries::sound(b"ac-3", &config, 48000, channels, 16).unwrap();
+    let samples = units.iter().map(|unit| Stated { size: unit.len() as u32, duration: 1536, shift: 0, sync: true });
+    TestTrack { entries: vec![entry], timescale: 48000, samples: samples.collect(), units, ..sound(0) }
+}
+
+/// The samples of all channels.
+fn every(file: &[u8]) -> R<(Sound, Vec<Vec<f32>>)> {
+    let file = TestFile::new(file);
+    let sound = Sound::open(file.path(), 1)?;
+    let mut all = vec![Vec::new(); sound.channels];
+    sound.decode(|block| Ok(all.iter_mut().zip(block).for_each(|(all, block)| all.extend(block))))?;
+    Ok((sound, all))
+}
+
+#[test]
+fn ac3_has_its_channels_in_the_order_of_a_wav_file() {
+    for channels in [1, 2, 6] {
+        let units = ac3_frames(4, channels);
+        let raw = every(&units.concat()).unwrap();
+        for file in [progressive(&[ac3_track(units.clone(), channels as u16)]), units.concat()] {
+            let (sound, all) = every(&file).unwrap();
+            assert_eq!((sound.codec, sound.channels, sound.samples, sound.bits), ("ac3", channels, 4 * 1536, None));
+            assert_eq!(sound.mask, (channels == 6).then_some(0x60F));
+            assert_eq!(sound.dialogue_level, Some(-31));
+            assert!(all == raw.1);
+            for (channel, samples) in all.iter().enumerate() {
+                // What the encoder gets is delayed by a block. A whole frame is compared with each tone.
+                let samples = &samples[1536..3072];
+                let level = |periods: usize| {
+                    let sum = |shift: usize| samples.iter().enumerate().map(|(n, &x)| {
+                        x as f64 * crate::math::sin_pi(((n * periods + shift) % 1536) as f64 / 768.0)
+                    }).sum::<f64>() / 768.0;
+                    (sum(0) * sum(0) + sum(384) * sum(384)).sqrt()
+                };
+                for other in 0..channels {
+                    let periods = if channels == 6 && other == 3 { 2 } else { 16 * (other + 1) };
+                    let (found, expected) = (level(periods), if other == channel { 8000.0 / 32768.0 } else { 0.0 });
+                    assert!((found - expected).abs() < 0.005, "{channels} channels, {channel}, tone {other}: {found}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn ac3_is_the_same_however_it_is_divided() {
+    let file = TestFile::new(&movie(48000, &edited(ac3_track(ac3_frames(150, 2), 2), &[(70000, 5000), (4410, -1), (90000, 100000)])));
+    let sound = Sound::open(file.path(), 1).unwrap();
+    let expected = divided(&sound, 1, usize::MAX, usize::MAX);
+    assert!(expected.0.len() > 1 && expected.1.starts_with("Ok"), "{}", expected.1);
+    for (workers, piece) in [(1, 1), (2, 3), (4, 64), (8, 7)] {
+        assert!(divided(&sound, workers, piece, usize::MAX) == expected, "{workers} threads, {piece} frames each");
+    }
+}
+
+#[test]
+fn the_entry_of_ac3_can_be_that_of_aac() {
+    let units = ac3_frames(3, 2);
+    let mut entry = aac(MONO_44, 0);
+    let at = inside(&entry, b"esds");
+    entry[at + 11] = 0xA5;
+    let track = TestTrack { entries: vec![entry], ..ac3_track(units.clone(), 2) };
+    assert!(every(&progressive(&[track])).unwrap().1 == every(&units.concat()).unwrap().1);
+}
+
+#[test]
+fn ac3_of_two_recordings_has_one_decoder() {
+    let first = ac3_track(ac3_frames(6, 2), 2);
+    let twice = |second: Vec<u8>, from| progressive(&[TestTrack { entries: vec![first.entries[0].clone(), second], second_from: from, ..first.clone() }]);
+    let same = every(&twice(first.entries[0].clone(), 3)).unwrap();
+    assert_eq!((same.0.samples, same.0.dialogue_level), (6 * 1536, Some(-31)));
+    // Another codec for the second part.
+    assert_eq!(code(&twice(aac(MONO_44, 0), 3)), "unsupported_format");
+}
+
+#[test]
+fn a_part_of_ac3_sounds_like_the_whole() {
+    let units = ac3_frames(20, 2);
+    let whole = every(&units.concat()).unwrap().1;
+    // The first 256 samples of a frame need the frame in front of it.
+    let (sound, part) = every(&movie(48000, &edited(ac3_track(units, 2), &[(10000, 5 * 1536 + 20)]))).unwrap();
+    assert_eq!(sound.samples, 10000);
+    assert!((0..2).all(|channel| part[channel] == whole[channel][7700..17700]));
+}
+
+#[test]
+fn ac3_that_changes_or_is_damaged_is_refused() {
+    let units = ac3_frames(4, 2);
+    let with = |at: usize, unit: Vec<u8>| {
+        let mut units = units.clone();
+        units[at] = unit;
+        code(&progressive(&[ac3_track(units, 2)]))
+    };
+    assert_eq!(with(2, units[2].clone()), "");
+    assert_eq!(with(2, ac3_frames(1, 1).remove(0)), "unsupported_format");
+    let mut damaged = units[2].clone();
+    damaged[300] ^= 1;
+    assert_eq!(with(2, damaged), "invalid_bitstream");
+    assert_eq!(with(2, units[2][..500].to_vec()), "invalid_bitstream");
+    // Two frames in a sample of AC-3 are more than its 1,536 samples.
+    assert_eq!(with(2, units[2].repeat(2)), "invalid_bitstream");
+}
+
+#[test]
+fn files_of_ac3_are_read_to_their_end() {
+    let units = ac3_frames(5, 2);
+    let (whole, size) = (units.concat(), units[0].len());
+    let read = |file: &[u8]| {
+        let file = TestFile::new(file);
+        let sound = Sound::open(file.path(), 1)?;
+        let movie = crate::movie::Movie::open(file.path())?;
+        let foreign = movie.foreign.as_ref().unwrap();
+        Ok::<_, PErr>((sound.frames, foreign.format, foreign.unrecognized, foreign.left_out.len()))
+    };
+    assert_eq!(read(&whole).unwrap(), (5, "ac3", 0, 0));
+    assert_eq!(read(&units[0]).unwrap(), (1, "ac3", 0, 0));
+    // The last frame is not whole, or so short that its header is not.
+    assert_eq!(read(&whole[..4 * size + 100]).unwrap(), (4, "ac3", 100, 1));
+    assert_eq!(read(&whole[..4 * size + 5]).unwrap(), (4, "ac3", 5, 1));
+    assert_eq!(read(&whole[..size - 1]).unwrap_err().code, "truncated");
+    // Tags of MP3 files.
+    let id3 = [&b"ID3\x04\0\0\0\0\0\x05"[..], b"title"].concat();
+    assert_eq!(read(&[&id3[..], &whole].concat()).unwrap(), (5, "ac3", 0, 1));
+    let tag = [&b"TAG"[..], &[0; 125]].concat();
+    assert_eq!(read(&[&whole[..], &tag].concat()).unwrap(), (5, "ac3", 128, 0));
+    // Something between two frames, and another number of channels.
+    assert_eq!(read(&[&whole[..4 * size], &[7; 20], &whole].concat()).unwrap_err().code, "invalid_bitstream");
+    assert_eq!(read(&[&whole[..4 * size], &ac3_frames(2, 1).concat()[..]].concat()).unwrap_err().code, "unsupported_format");
+}
+
+#[test]
+fn files_of_aac_are_read_like_their_frames_in_a_movie() {
+    let units: Vec<Vec<u8>> = (0..9).map(frame).collect();
+    let header = |size: usize| {
+        let length = size + 7;
+        // AAC LC, 44.1 kHz, one channel.
+        [0xFF, 0xF1, 0x50, 0x40 | (length >> 11) as u8, (length >> 3) as u8, (length << 5) as u8 | 0x1F, 0xFC]
+    };
+    let file = units.iter().flat_map(|unit| [&header(unit.len())[..], unit].concat()).collect::<Vec<u8>>();
+    let (sound, samples) = heard(&file).unwrap();
+    assert_eq!((sound.codec, sound.sample_rate, sound.channels, sound.samples), ("aac", 44100, 1, 9 * 1024));
+    assert!(samples == all(&track(9)));
+    // Frames of several blocks, and frames that do not state their channels.
+    for (at, value) in [(6, 0xFD), (3, 0)] {
+        let mut other = [0xFF, 0xF1, 0x50, 0x80, 0x01, 0x40, 0xFC, 0, 0, 0];
+        other[at] = value;
+        let error = heard(&other.repeat(3)).err().unwrap();
+        assert!(error.code == "unsupported_format" && error.message.contains("AAC"), "{}", error.message);
+    }
 }

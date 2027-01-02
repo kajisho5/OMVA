@@ -99,7 +99,7 @@ A file is **fragmented** if it has a `moof`, or an `mvex` in its `moov`. The sam
 
 ### 3.6 Files of Other Formats
 
-A Matroska or WebM file (matroska-spec.md), an MPEG transport stream (mpegts-spec.md) and a FLAC file (flac-spec.md) are read as the movie that is equivalent to them: the reader describes the file with the boxes of §3, and every rule of this document applies to them. **Where the specification of a component says MP4/MOV for an input, these formats are included.** Only the following differ:
+A Matroska or WebM file (matroska-spec.md), an MPEG transport stream (mpegts-spec.md), a FLAC file (flac-spec.md) and a file of frames of AC-3, E-AC-3 or AAC (ac3-spec.md §3) are read as the movie that is equivalent to them: the reader describes the file with the boxes of §3, and every rule of this document applies to them. **Where the specification of a component says MP4/MOV for an input, these formats are included.** Only the following differ:
 
 - The reports state the format and the size of the file itself, and `unrecognized_bytes` is what lies behind the end of the recording. Programs that write a file state these bytes in `not_carried_over`
 - A transport stream is not one run of bytes. The places in the movie are those in its streams
@@ -321,6 +321,7 @@ A change of a rule in §3 or §4 changes what the components return for the same
 
 ## Change History
 
+- v0.11 (2027-01-02): files of frames of AC-3, E-AC-3 and AAC are read (§3.6)
 - v0.10 (2027-01-01): FLAC files are read (§3.6)
 - v0.9 (2027-01-01): MPEG transport streams are read (§3.6)
 - v0.8 (2027-01-01): Matroska and WebM files are read (§3.6)

@@ -4,6 +4,7 @@ The expected answers follow from how the material is made (media.py). "refused"
 means that the exit code says so. It is the right answer where a job cannot be
 done as asked, and a wrong one everywhere else.
 """
+import cmath
 import hashlib
 import json
 import math
@@ -417,6 +418,21 @@ def decode(score, folder):
     data[len(data) // 2] ^= 0x55
     score.ask_of_files("FLAC with a changed byte", "refused", lambda path: "success", "changed.wav",
                        [write(folder("changed.flac"), data)], ["-i", folder("changed.flac"), "-c:a", "pcm_s24le"])
+    # A tone of its own in each channel, in the order of a WAV file.
+    tones = [300, 500, 700, 50, 900, 1100]
+    sine = "|".join(f"0.2*sin(2*PI*{tone}*t)" for tone in tones)
+    ac3 = folder("sound.ac3", lambda path: ffmpeg("-f", "lavfi", "-i", f"aevalsrc='{sine}':c=5.1(side):s={RATE}:d=5", "-c:a", "ac3", "-b:a", "448k", path))
+
+    def tones_of(path):
+        # 20 periods of 50 Hz, as all tones are multiples of it.
+        whole = [channel[RATE:RATE + RATE * 2 // 5] for channel in samples(path)]
+        strength = lambda channel, tone: abs(sum(x * cmath.exp(-2j * math.pi * tone * n / RATE) for n, x in enumerate(channel)))
+        return [max(tones, key=lambda tone: strength(channel, tone)) for channel in whole]
+    score.ask_of_files("which channel of AC-3 in 5.1 is which", tones, tones_of, "channels.wav", [ac3], ["-i", ac3])
+    data = bytearray(read(ac3))
+    data[len(data) // 2] ^= 0x55
+    score.ask_of_files("AC-3 with a changed byte", "refused", lambda path: "success", "changed-ac3.wav",
+                       [write(folder("changed.ac3"), data)], ["-i", folder("changed.ac3")])
     half = half_a_file(folder)
     score.ask_of_files("half a file", "refused", lambda path: f"success with {len(samples(path)[0])} of 480000 samples", "half.wav",
                        [half], ["-i", half, "-map", "0:a:0", "-c:a", "pcm_s16le"])

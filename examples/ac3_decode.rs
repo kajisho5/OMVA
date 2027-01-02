@@ -29,7 +29,7 @@ fn main() -> Result<(),String> {
             order[first..=end].rotate_right(1);
         }
         for i in 0..h.blocks*256 {
-            for &ch in &order { dst.write_all(&a.planes[ch][i].to_le_bytes()).map_err(io)?; }
+            for &ch in &order { dst.write_all(&((f64::from(a.planes[ch][i])*32768.0).round() as i16).to_le_bytes()).map_err(io)?; }
         }
         data.copy_within(h.bytes..len,0);
         len-=h.bytes;

@@ -25,6 +25,21 @@ const RUN: u64 = 1 << 20;
 /// them together.
 const PART: usize = 512;
 
+/// Call a function that is made for a fixed number of channels.
+macro_rules! with_channels {
+    ($channels:expr, $function:ident($($argument:expr),*)) => {
+        match $channels {
+            1 => $function::<1>($($argument),*),
+            2 => $function::<2>($($argument),*),
+            3 => $function::<3>($($argument),*),
+            4 => $function::<4>($($argument),*),
+            5 => $function::<5>($($argument),*),
+            6 => $function::<6>($($argument),*),
+            other => unreachable!("decoded sound has one to six channels, not {other}"),
+        }
+    };
+}
+
 /// Hand the samples of a block, which has C channels, and their bytes in the
 /// file to `each`, part by part. Behind the end of the block are zeros.
 fn parts<const C: usize>(
@@ -203,11 +218,7 @@ impl Output {
 
     fn write(&mut self, block: &[Vec<f32>]) -> R<()> {
         self.bytes.resize(2 * self.channels * block[0].len(), 0);
-        match self.channels {
-            1 => store::<1>(block, &mut self.bytes),
-            2 => store::<2>(block, &mut self.bytes),
-            other => unreachable!("decoded sound has one or two channels, not {other}"),
-        }
+        with_channels!(self.channels, store(block, &mut self.bytes));
         self.temporary.file.write_all(&self.bytes).map_err(write_failed)?;
         for (peak, squares) in block.iter().map(|samples| level(samples)) {
             self.peak = self.peak.max(peak);
@@ -223,10 +234,7 @@ impl Output {
         self.bytes.resize(2 * self.channels * block[0].len(), 0);
         self.reader.read_exact(&mut self.bytes).map_err(write_failed)?;
         self.digest.update(&self.bytes);
-        self.mismatched += match self.channels {
-            1 => mismatched::<1>(block, &mut self.bytes),
-            _ => mismatched::<2>(block, &mut self.bytes),
-        };
+        self.mismatched += with_channels!(self.channels, mismatched(block, &mut self.bytes));
         self.samples += block[0].len() as u64;
         Ok(())
     }
@@ -536,6 +544,7 @@ fn run(args: &Args) -> R<String> {
             ("drift", seconds(sound.drift)),
             ("silent_frames", plain(decoded.silent_frames)),
             ("trim_source", text(sound.trim_source)),
+            ("dialogue_level", sound.dialogue_level.and_then(plain)),
         ],
         stream: vec![
             ("index", plain(0)),

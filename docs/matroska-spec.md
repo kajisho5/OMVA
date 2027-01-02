@@ -103,7 +103,7 @@ Files state times in whole milliseconds as a rule, so pictures at 29.97 per seco
 
 ## 8. Writing
 
-**If the name of the output ends with `.mkv`, `.mka`, `.mks`, `.mk3d` or `.webm`, remux, cut, extract, join and convert write this format** (`src/mux/matroska.rs`). Otherwise they write MP4. The movie that the component plans is put together in memory first, and passes the verification that an MP4 file would have to pass. The file is then written from this movie, so every rule about times and samples exists once.
+**If the name of the output ends with `.mkv`, `.mka`, `.mks`, `.mk3d` or `.webm`, remux, cut, extract, join and convert write this format** (`src/mux/matroska.rs`). Otherwise they write MP4, or QuickTime if the input is QuickTime. **A name with the ending of another format, such as `.ts`, `.avi`, `.flac` or `.wav`, is unsupported_format / unsupported_output**: an MP4 under this name would be a wrong result. The movie that the component plans is put together in memory first, and passes the verification that an MP4 file would have to pass. The file is then written from this movie, so every rule about times and samples exists once.
 
 ### 8.1 The File
 

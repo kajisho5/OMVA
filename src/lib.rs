@@ -90,6 +90,7 @@ pub mod sample_entry;
 pub mod reshape;
 pub mod scale;
 pub mod sections;
+pub mod raw_sound;
 pub mod sound;
 pub mod subtitles;
 pub mod transport;

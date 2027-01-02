@@ -48,6 +48,7 @@ JAPANESE = {
     "5 min of AAC": "AAC 5分",
     "5 min of MP3": "MP3 5分",
     "5 min of FLAC": "FLAC 5分",
+    "5 min of AC-3 in 5.1": "5.1chのAC-3 5分",
     "measure 10 min of WAV": "WAV 10分を測る",
     "make 1 min of WAV louder": "WAV 1分の音量を上げる",
     "10 min of WAV": "WAV 10分",
