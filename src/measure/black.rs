@@ -252,7 +252,7 @@ struct Beginning<'a> {
 /// What the first picture of a request shows, and the decoder that goes on
 /// behind it until somebody takes it.
 struct Begun<'a> {
-    first: Seen,
+    first: Option<Seen>,
     decoder: Option<LumaSequence<'a>>,
 }
 
@@ -459,17 +459,21 @@ impl<'a> Examiner<'a> {
     }
 
     /// Decodes the first picture of a request, and examines it if the movie
-    /// shows it.
-    fn start(&self, request: &Request) -> R<(Seen, LumaSequence<'a>)> {
+    /// shows it. There is none if neither the movie nor the stream shows it.
+    fn start(&self, request: &Request) -> R<(Option<Seen>, LumaSequence<'a>)> {
         let first = request.samples.clone().next().ok_or_else(|| mismatch("a request without a sample"))?;
         let mut decoder = self.decoder()?;
         let picture = decoder.prepare(&picture::access_unit(self.movie, &first)?, true, false)?;
-        Ok((self.see(picture, self.presentation.shown[request.first])?, decoder))
+        let is_shown = self.presentation.shown[request.first];
+        if picture.is_missing() && !is_shown {
+            return Ok((None, decoder));
+        }
+        Ok((Some(self.see(picture, is_shown)?), decoder))
     }
 
     /// The first picture of a group, and the decoder behind it for the one who
     /// asks for it first with `take`.
-    fn begin(&self, beginning: &Beginning<'a>, take: bool) -> R<(Seen, Option<LumaSequence<'a>>)> {
+    fn begin(&self, beginning: &Beginning<'a>, take: bool) -> R<(Option<Seen>, Option<LumaSequence<'a>>)> {
         // The value is complete or missing, also if another thread has panicked.
         let mut begun = beginning.begun.lock().unwrap_or_else(PoisonError::into_inner);
         let start = || self.start(&beginning.request).map(|(first, d)| Begun { first, decoder: Some(d) });
@@ -517,14 +521,14 @@ impl<'a> Look<'a, '_> {
     }
 
     /// Whether a segment could contain the picture of a sample that has not been
-    /// examined.
+    /// examined. Each group examines at least one, which says what its pictures are like.
     fn is_open(&self, sample: usize) -> bool {
         let Examiner { presentation, params, .. } = self.examiner;
         let is_settled = |list: &List| {
             let mut positions = list.positions(sample);
             positions.all(|p| list.is_settled(p, &self.others, &params.min_dur, presentation.timescale))
         };
-        presentation.shown[sample] && !presentation.list.as_ref().is_some_and(is_settled)
+        presentation.shown[sample] && (self.format.is_none() || !presentation.list.as_ref().is_some_and(is_settled))
     }
 
     fn last_open(&self, samples: Range<usize>) -> Option<usize> {
@@ -534,7 +538,7 @@ impl<'a> Look<'a, '_> {
     fn group(&mut self, group: &Group<'a>) -> R<()> {
         let requests: Vec<&Request> = std::iter::once(&group.begin.request).chain(&group.rest).collect();
         let (first, mut decoder) = self.examiner.begin(&group.begin, true)?;
-        self.record(requests[0].first, first)?;
+        first.map_or(Ok(()), |first| self.record(requests[0].first, first))?;
         let last = requests[requests.len() - 1];
         if self.last_open(requests[0].first + 1..last.first + last.count).is_none() {
             return Ok(());
@@ -542,7 +546,7 @@ impl<'a> Look<'a, '_> {
         if let Some(next) = group.next.as_ref().filter(|next| self.is_open(next.request.first)) {
             // An error is reported by the group to which the picture belongs.
             let first = self.examiner.begin(next, false).map(|(first, _)| first);
-            if let Some(first) = first.ok().filter(|first| self.format == Some(first.format)) {
+            if let Some(first) = first.ok().flatten().filter(|first| self.format == Some(first.format)) {
                 self.note(next.request.first, first)?;
             }
         }
@@ -559,7 +563,7 @@ impl<'a> Look<'a, '_> {
                 let begun = self.examiner.start(next);
                 ahead = begun.and_then(|(first, behind)| {
                     decoder = Some(behind);
-                    self.record(next.first, first)
+                    first.map_or(Ok(()), |first| self.record(next.first, first))
                 });
             }
             self.request(request, samples, this)?;
@@ -2056,8 +2060,28 @@ mod tests {
         let two = TestTrack { entries, second_from: 1, edits: vec![edit(1, 0)], ..good.clone() };
         assert_eq!(error_of(&two, &[]), pair("unsupported_format", "unsupported_format"));
         let mut other = good.clone();
-        other.entries[0][4..8].copy_from_slice(b"av01");
+        other.entries[0][4..8].copy_from_slice(b"mp4v");
         assert_eq!(error_of(&other, &[]), pair("unsupported_format", "unsupported_codec"));
+    }
+
+    /// The stream hides its key pictures, and the movie their samples.
+    #[test]
+    fn a_request_can_begin_with_a_picture_that_nobody_shows() {
+        let [key, next, _] = crate::video::tests::VP9;
+        let hidden = [&[key[0] & !2], &key[1..]].concat();
+        let units: Vec<Vec<u8>> = [&hidden, next, &hidden, next].map(<[u8]>::to_vec).into();
+        let fields = &avc1(&[0; 4], &[0; 4])[8..86];
+        let entry = boxed(b"vp09", &[fields, &boxed(b"vpcC", &[1, 0, 0, 0, 0, 10, 0x82, 2, 2, 2, 0, 0])].concat());
+        let movie = |edits| TestTrack { entries: vec![entry.clone()], edits, ..clip(Vec::new(), units.clone()) };
+        for edits in [vec![edit(1, 1)], vec![edit(1, 1), edit(1, 3)]] {
+            for changes in [&[][..], &[("pixel", "0.9"), ("min_dur", "0")]] {
+                let count = edits.len() as i64;
+                let r = report_of(&movie(edits.clone()), changes);
+                assert_eq!(spans(&r).len() as i64, if changes.is_empty() { 0 } else { 1 }, "{count} {changes:?}");
+            }
+        }
+        // It is an error where the movie does show one.
+        assert_eq!(error_of(&movie(vec![edit(2, 2)]), &[("min_dur", "0")]), pair("unsupported_format", "unsupported_format"));
     }
 
     #[test]

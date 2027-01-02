@@ -76,6 +76,7 @@ pub mod mp3;
 mod mp3_tables;
 pub mod movie;
 pub mod mpeg_audio;
+pub mod mpeg2;
 pub mod mux;
 pub mod output;
 mod parallel;
@@ -93,8 +94,10 @@ pub mod subtitles;
 pub mod transport;
 // The decoders behind one interface.
 pub mod video;
+pub mod vp8;
 #[cfg(test)]
 mod test_files;
+pub mod vp9;
 pub mod wav;
 
 /// Structured, serializable error shared by all migrated binaries.

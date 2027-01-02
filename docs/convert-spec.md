@@ -1,4 +1,4 @@
-# OMVA convert Component Specification v0.9 Draft
+# OMVA convert Component Specification v0.10 Draft
 
 Created 2026-12-25. The first component of Stage 4. It changes what the other components only copy: this version sets the volume of the sound, gives the pictures another size, part, direction, rate or quality, and adds subtitles, as a track or drawn into the pictures. Reading and writing are stated in movie-model-spec.md, decoding in audio-decode-spec.md and video-decode-backend-spec.md, encoding in encode-spec.md, measuring in loudness-spec.md. Error codes are those of the OMVA Error Taxonomy Registry 0.10.
 
@@ -9,7 +9,7 @@ Status: Draft. Reference implementation: `src/convert.rs`, `src/convert_pictures
 - Input: an MP4 or MOV file, and a list of changes. Output: one file with all changes
 - **Everything that the request does not mention is copied**, bit by bit, as remux does. The report states for each track whether it was `copied`, `encoded` or `added`
 - All changes are stated in one request because each encoding costs quality. Someone who changes the volume and later something else about the same sound would encode it twice
-- Not in this version: pictures that are neither H.264 nor HEVC as the decoders accept them (video-decode-backend-spec.md §7.8 and §12), sound that is not AAC-LC. An input that needs them is refused with a reason
+- Not in this version: pictures that are not H.264, HEVC, AV1, VP9, VP8 or MPEG-2 as the decoders accept them (video-decode-backend-spec.md §7.8 to §7.11 and §12), interlaced pictures, sound that is not AAC-LC. An input that needs them is refused with a reason
 
 ## 2. Interface
 
@@ -357,6 +357,8 @@ Compared with ffmpeg 9.1, which does the same with `-af loudnorm` or `-af volume
 
 ## Change History
 
+- v0.11 (2027-01-02): Pictures in VP8 and MPEG-2 can be changed. Interlaced ones are refused
+- v0.10 (2027-01-01): Pictures in AV1 and VP9 can be changed. The result is H.264 with 8 bits, in which the film grain of AV1 is part of the pictures
 - v0.9 (2027-01-01): Pictures in HEVC can be changed. The result is H.264 with 8 bits. Colour boxes stay, also those of high dynamic range, and what the output does not have any more, such as a second layer, is in `not_carried_over`
 - v0.8 (2027-01-01): the name of the output can lead to a Matroska or WebM file (matroska-spec.md §8)
 - v0.7 (2027-01-01): Parts, frames, directions and rates (§5.7, §5.8)

@@ -46,7 +46,7 @@ FOLDER = MEMORY if os.path.isdir(MEMORY) and shutil.disk_usage(MEMORY).free > 4e
 COUNTERPARTS = {
     "demuxers": ("formats to read", ["flac", "matroska,webm", "mov,mp4,m4a,3gp,3g2,mj2", "mp3", "mpegts", "srt", "wav", "webvtt"]),
     "muxers": ("formats to write", ["ipod", "matroska", "mov", "mp4", "wav", "webm"]),
-    "decoders": ("decoders", ["aac", "flac", "h264", "hevc", "mp3", "pcm_s16le", "pcm_s24le", "pcm_s32le", "pcm_u8", "subrip", "webvtt"]),
+    "decoders": ("decoders", ["aac", "av1", "flac", "h264", "hevc", "mp3", "mpeg2video", "pcm_s16le", "pcm_s24le", "pcm_s32le", "pcm_u8", "subrip", "vp8", "vp9", "webvtt"]),
     "encoders": ("encoders", ["aac", "libx264", "mov_text", "pcm_s16le", "pcm_s24le", "pcm_s32le", "pcm_u8", "png"]),
     "filters": ("filters", ["alimiter", "aphasemeter", "blackdetect", "crop", "ebur128", "fps", "freezedetect", "hflip", "loudnorm", "pad", "scale",
                             "silencedetect", "subtitles", "transpose", "vflip", "vfrdet", "volume"]),
@@ -62,9 +62,10 @@ UNANSWERED = {
 # comparison, so the limits come from the computers of the CI.
 SLOW_PICTURES = "ffmpeg's H.264 decoder uses instructions that were written by hand for each kind of processor"
 SLOW_HEVC = "ffmpeg's HEVC decoder uses instructions that were written by hand for each kind of processor, and divides a picture among threads"
+SLOW_AV1 = "the decoders for AV1, VP9, VP8 and MPEG-2 decode one picture after the other and have few vector instructions. ffmpeg's use instructions that were written by hand for each kind of processor, and work on several pictures at once"
 SLOW_ENCODING = "x264 has vector instructions written by hand, and OMVA encodes at a finer quality by default"
 SLOWER = {
-    ("remux", "1 min of 1080p to MKV"): (2.0, "the movie is verified in memory before it is written, and the file again afterwards"),
+    ("remux", "1 min of 1080p to MKV"): (2.4, "the movie is verified in memory before it is written, and the file again afterwards. The ratio depends on the processor: 1.3 and 2.0 were measured"),
     ("decode", "5 min of FLAC"): (2.2, "the MD5 checksum of the samples is compared, and the output is read back and compared. Each of them is the work of one thread, whose share depends on the processor"),
     ("black", "1 min of 1080p"): (1.7, SLOW_PICTURES),
     ("black", "20 s of 1080p with one key frame"): (2.6, SLOW_PICTURES),
@@ -72,14 +73,25 @@ SLOWER = {
     ("faults", "1 min of 1080p"): (3.0, SLOW_PICTURES + ". Every picture has to be decoded"),
     ("frame", "a picture 10 s behind the only key frame"): (2.4, SLOW_PICTURES),
     ("frame", "a picture in 20 s of HEVC in 1080p"): (3.0, SLOW_HEVC),
+    ("black", "20 s of AV1 in 1080p"): (16, SLOW_AV1),
+    ("frame", "a picture in 20 s of AV1 in 1080p"): (14, SLOW_AV1),
+    ("black", "20 s of VP9 in 1080p"): (12, SLOW_AV1),
+    ("frame", "a picture in 20 s of VP9 in 1080p"): (6, SLOW_AV1),
+    ("black", "20 s of VP8 in 1080p"): (6, SLOW_AV1),
+    ("frame", "a picture in 20 s of VP8 in 1080p"): (3.5, SLOW_AV1),
+    ("black", "20 s of MPEG-2 in 1080p"): (11, SLOW_AV1),
     ("convert", "5 s of 1080p as 720p"): (2.4, SLOW_ENCODING),
     ("convert", "subtitles drawn into 5 s of 1080p"): (2.4, SLOW_ENCODING),
 }
+LARGE_AV1 = "the pictures between two key frames are decoded one after the other, and so black decodes the parts behind several key frames at once. Each of them keeps its own references, those of AV1 and VP9 with every sample in 16 bits"
 LARGE_HEVC = "the HEVC decoder keeps every sample in 16 bits, also those of a stream with 8 bits"
 LARGER = {
     ("black", "1 min of 1080p"): (1.4, "each thread has a decoder of its own, with the pictures that it refers to"),
     ("black", "20 s of HEVC in 1080p"): (3.2, LARGE_HEVC),
     ("frame", "a picture in 20 s of HEVC in 1080p"): (1.6, LARGE_HEVC),
+    ("black", "20 s of AV1 in 1080p"): (7, LARGE_AV1),
+    ("black", "20 s of VP9 in 1080p"): (6.5, LARGE_AV1),
+    ("black", "20 s of VP8 in 1080p"): (2.4, LARGE_AV1),
 }
 
 # How many times as large as those of ffmpeg OMVA's movies may be at the same quality, by

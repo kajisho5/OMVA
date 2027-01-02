@@ -8,4 +8,4 @@ Tasks can be worked on at the same time. A long task has stages and a file with 
 |---|---|
 | [FLAC decoder](flac-decoder.md) | Done |
 | [HEVC decoder](hevc-decoder.md) | [Done](hevc-progress.md), and connected to the programs |
-| [AV1 decoder](av1-decoder.md) | Open. Long |
+| [AV1 decoder](av1-decoder.md) | Done, and connected to the programs |

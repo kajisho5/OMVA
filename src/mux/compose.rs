@@ -578,7 +578,7 @@ pub fn avc_entry(
         }
         // That pictures are not interlaced says nothing new.
         let is_progressive = |b: &([u8; 4], &[u8])| &b.0 == b"fiel" && b.1.ends_with(&[1, 0]);
-        for (typ, _) in boxes.iter().filter(|b| !is_kept(&b.0) && ![b"avcC", b"hvcC"].contains(&&b.0) && !is_progressive(b)) {
+        for (typ, _) in boxes.iter().filter(|b| !is_kept(&b.0) && ![b"avcC", b"hvcC", b"av1C", b"vpcC", b"esds"].contains(&&b.0) && !is_progressive(b)) {
             let old = movie.tracks[track].entries.get(entry).map_or(*b"avc1", |entry| entry.0);
             let [old, typ] = [&old, typ].map(|typ| String::from_utf8_lossy(typ));
             let path = format!("moov/trak[{track}]/mdia/minf/stbl/stsd/{old}/{typ}");

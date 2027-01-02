@@ -20,6 +20,10 @@ RATE = 48000
 SOUND = ("aevalsrc='0.25*sin(2*PI*(440+20*T)*T)+0.2*sin(2*PI*3001*T)"
          "|0.25*sin(2*PI*(554+15*T)*T)+0.2*sin(2*PI*2500*T)':s=48000")
 X265 = ["-c:v", "libx265", "-preset", "fast", "-x265-params", "log-level=error:hash=1", "-tag:v", "hvc1"]
+AV1 = ["-c:v", "libsvtav1", "-preset", "10", "-crf", "35", "-loglevel", "quiet"]
+VP9 = ["-c:v", "libvpx-vp9", "-deadline", "realtime", "-cpu-used", "8", "-row-mt", "1", "-b:v", "0", "-crf", "35"]
+VP8 = ["-c:v", "libvpx", "-deadline", "realtime", "-cpu-used", "8", "-b:v", "8M"]
+MPEG2 = ["-c:v", "mpeg2video", "-b:v", "20M", "-maxrate", "30M", "-bufsize", "9M", "-bf", "2"]
 X264 = ["-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p"]
 # A number has this many digits of one block each, in the upper left corner.
 DIGITS = 12
