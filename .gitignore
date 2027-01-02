@@ -12,3 +12,6 @@ tests/**/*.mp3
 tests/**/*.wav
 tests/analyze/work/
 tests/join/concat-list.txt
+
+# Compiled by Python when a test is run
+__pycache__/
