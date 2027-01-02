@@ -874,7 +874,12 @@ fn parse_pps(data: &[u8], sps_map: &HashMap<u32, Sps>) -> R<Pps> {
         pic_scaling_matrix_present = br.bit()? == 1;
         if pic_scaling_matrix_present {
             let chroma_format_idc = sps_map.get(&sps_id).map(|s| s.chroma_format_idc).unwrap_or(1);
-            let n_8x8 = if chroma_format_idc != 3 { 2 } else { 6 };
+            // Without the 8x8 transform its lists are not there (§7.3.2.2).
+            let n_8x8 = match (transform_8x8_mode_flag, chroma_format_idc) {
+                (false, _) => 0,
+                (true, 3) => 6,
+                (true, _) => 2,
+            };
             let n_lists = 6 + n_8x8;
             for i in 0..n_lists {
                 let present = br.bit()? == 1;
@@ -2994,6 +2999,29 @@ mod tests {
         let (category, code, message) = with_levels([8, 7, 7, 6]).unwrap_err();
         assert_eq!((&category[..], &code[..]), ("corrupt_file", "invalid_bitstream"));
         assert!(message.contains("16 bits"), "{message}");
+    }
+
+    /// The flags of the lists for 8x8 blocks are there only if the picture can have such blocks.
+    #[test]
+    fn a_picture_without_the_8x8_transform_has_six_scaling_lists() {
+        let sps = parse_sps(&rbsp_of_nal(&tiny_sps()).unwrap()).unwrap();
+        for (has_8x8, format, lists) in [(0, 1, 6), (0, 3, 6), (1, 1, 8), (1, 3, 12)] {
+            let maps = HashMap::from([(0, Sps { chroma_format_idc: format, ..sps.clone() })]);
+            let mut b = Bits::new();
+            (0..2).for_each(|_| b.ue(0)); // both numbers
+            b.put(0, 2); // entropy_coding_mode_flag, bottom_field_pic_order_in_frame_present_flag
+            (0..3).for_each(|_| b.ue(0)); // one slice group, one reference in each list
+            b.put(0, 3); // no weights
+            (0..3).for_each(|_| b.ue(0)); // pic_init_qp, pic_init_qs, chroma_qp_index_offset
+            b.put(0, 3); // deblocking control, constrained_intra_pred, redundant_pic_cnt
+            b.put(has_8x8, 1); // transform_8x8_mode_flag
+            b.put(1, 1); // pic_scaling_matrix_present_flag
+            b.put(0, lists); // pic_scaling_list_present_flag
+            b.ue(6); // second_chroma_qp_index_offset (se: -3)
+            b.trailing();
+            let pps = parse_pps(&b.bytes, &maps).unwrap();
+            assert_eq!((pps.pic_scaling_matrix_present, pps.second_chroma_qp_index_offset), (true, -3), "{has_8x8} {format}");
+        }
     }
 
     /// A redundant coded picture behind the one it belongs to is not shown and
