@@ -138,6 +138,7 @@ impl Chain {
     pub fn push_with(&mut self,mut x:&[f64],side:&mut Side<'_>,emit:&mut Sink<'_>) -> R<()> {
         if self.closed { return Err(bad("audio chain already finished or failed")); }
         self.closed = true;
+        let mut stages = std::mem::take(&mut self.stages);
         finite(x)?;
         let size = 1024*self.input.channels;
         if !self.partial.is_empty() {
@@ -145,13 +146,14 @@ impl Chain {
             self.partial.extend_from_slice(&x[..n]);
             x = &x[n..];
             if self.partial.len()==size {
-                route(&mut self.stages,&self.partial,self.out,side,emit)?;
+                route(&mut stages,&self.partial,self.out,side,emit)?;
                 self.partial.clear();
             }
         }
         let full = x.len()/size*size;
-        route(&mut self.stages,&x[..full],self.out,side,emit)?;
+        route(&mut stages,&x[..full],self.out,side,emit)?;
         self.partial.extend_from_slice(&x[full..]);
+        self.stages = stages;
         self.closed = false;
         Ok(())
     }
@@ -163,22 +165,57 @@ impl Chain {
     pub fn finish_with(&mut self,side:&mut Side<'_>,emit:&mut Sink<'_>) -> R<()> {
         if self.closed { return Err(bad("audio chain already finished or failed")); }
         self.closed = true;
+        let mut stages = std::mem::take(&mut self.stages);
+        let mut readings = vec![];
         if !self.partial.len().is_multiple_of(self.input.channels) {
             return Err(bad("provide all channels of the final audio frame"));
         }
-        route(&mut self.stages,&self.partial,self.out,side,emit)?;
-        let mut stages = self.stages.as_mut_slice();
+        route(&mut stages,&self.partial,self.out,side,emit)?;
+        let mut stages = stages.as_mut_slice();
         while let Some((stage,rest)) = stages.split_first_mut() {
             if stage.position!=0 {
                 let tail = stage.process(&[],true,side)?;
                 route(rest,&tail,self.out,side,emit)?;
                 if let Operation::Measure(m) = &mut stage.op {
-                    if let Some(meter) = m.take() { self.readings.push((stage.index,meter.finish()?)); }
+                    if let Some(meter) = m.take() { readings.push((stage.index,meter.finish()?)); }
                 }
             }
             stages = rest;
         }
-        self.stages.clear();
+        self.readings = readings;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn measured() -> Chain {
+        let stages = ["levels","delay","levels"].map(|s| Config::new(s,&[]).unwrap());
+        Chain::new(48000,1,stages.into()).unwrap()
+    }
+
+    #[test]
+    fn failed_push_releases_stages() {
+        let mut chain = measured();
+        assert!(chain.push(&[f64::NAN],&mut |_| Ok(())).is_err());
+        assert!(chain.stages.is_empty());
+        assert!(chain.push(&[],&mut |_| Ok(())).is_err());
+    }
+
+    #[test]
+    fn failed_tail_discards_partial_readings() {
+        let mut chain = measured();
+        chain.push(&[1.],&mut |_| Ok(())).unwrap();
+        let mut calls = 0;
+        assert!(chain.finish(&mut |_| {
+            calls += 1;
+            if calls==1 { Ok(()) } else { Err(bad("tail rejected")) }
+        }).is_err());
+        assert_eq!(calls,2);
+        assert!(chain.readings().is_empty());
+        assert!(chain.stages.is_empty());
+        assert!(chain.finish(&mut |_| Ok(())).is_err());
     }
 }
