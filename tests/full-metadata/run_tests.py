@@ -153,7 +153,91 @@ def manifests(tmp, alg, key, cert):
     assert "assertions=true" in invoke("manifest", path)
 
 
+def sync(n, count=4):
+    return bytes((n >> (7*i)) & 127 for i in reversed(range(count)))
+
+
+def unsync(b):
+    out = bytearray()
+    for i, x in enumerate(b):
+        out.append(x)
+        if x == 255 and (i+1 == len(b) or b[i+1] == 0 or b[i+1] >= 224):
+            out.append(0)
+    return bytes(out)
+
+
+def id3files(tmp):
+    import zlib
+    for version in [2, 3, 4]:
+        for case, (marker, charset, bom) in enumerate([(0, "latin1", b""), (1, "utf-16-le", b"\xff\xfe"),
+                    (1, "utf-16-be", b"\xfe\xff"), (2, "utf-16-be", b""), (3, "utf8", b"")]):
+            if version < 4 and marker > 1:
+                continue
+            sample = "éÿ" if marker == 0 else "試験📷"
+            title = bytes([marker])+bom+sample.encode(charset)
+            picture = (b"\x00PNG" if version == 2 else b"\x00image/png\0")+b"\x03desc\0\xff\xe0\xff\0\x00"
+            def frame(name, data, flag=0):
+                if version == 2:
+                    return name+len(data).to_bytes(3, "big")+data
+                size = len(data).to_bytes(4, "big") if version == 3 else sync(len(data))
+                return name+size+bytes([0, flag])+data
+            first = frame(b"PIC" if version == 2 else b"APIC", unsync(picture) if version == 4 else picture,
+                          2 if version == 4 else 0)
+            last = frame(b"XXX" if version == 2 else b"PRIV", b"unnamed\0"+bytes(range(225)))
+            if version == 2:
+                mid = frame(b"TT2", title)
+            elif version == 3:
+                mid = frame(b"TIT2", len(title).to_bytes(4, "big")+b"\x07"+zlib.compress(title), 160)
+            else:
+                mid = frame(b"TIT2", b"\x07"+sync(len(title))+zlib.compress(title), 73)
+            prefix = b"audio" if version == 4 else b""
+            suffix = b"TAG"+bytes(125) if version == 4 else b"\xff\xfb"+bytes(range(256))
+            def assemble(content):
+                if version == 4:
+                    data = sync(12)+b"\1\x20\5"+sync(zlib.crc32(content), 5)+content
+                    flags = 80
+                elif version == 3:
+                    crc = zlib.crc32(content).to_bytes(4, "big")
+                    data = unsync(bytes.fromhex("0000000a800000000005")+crc+content+bytes(5))
+                    flags = 192
+                else:
+                    data = unsync(content)
+                    flags = 128
+                h = bytes([version, 0, flags])+sync(len(data))
+                return prefix+b"ID3"+h+data+(b"3DI"+h if version == 4 else b"")+suffix
+            src = tmp/"id3"
+            dst = tmp/f"changed{version}.{case}"
+            end = tmp/f"deleted{version}.{case}"
+            src.write_bytes(assemble(first+mid+last))
+            assert sample in invoke("id3", src)
+            invoke("id3", src, "1", dst, "new-"+sample)
+            assert "new-"+sample in invoke("id3", dst)
+            invoke("id3", dst, "1", end)
+            assert end.read_bytes() == assemble(first+last)
+    for v in [3, 4]:
+        src, dst, end = [tmp/(str(v)+name+".mp3") for name in ["src", "dst", "end"]]
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=640:duration=1",
+                        "-id3v2_version", str(v), "-metadata", "title=Original 例", "-metadata", "artist=Synth",
+                        "-metadata", "album=Collection", src], check=True)
+        fields = invoke("id3", src).splitlines()
+        index = next(row.split()[0] for row in fields if " TIT2 " in row)
+        invoke("id3", src, index, dst, "changed 日本語")
+        invoke("id3", dst, index, end)
+        for path, expected in [(src, "Original 例"), (dst, "changed 日本語"), (end, "")]:
+            title = subprocess.check_output(["ffprobe", "-v", "error", "-show_entries", "format_tags=title",
+                                             "-of", "default=nw=1:nk=1", path]).decode().strip()
+            assert title == expected, title
+        def stream(path):
+            b = path.read_bytes()
+            n = sum(x << (7*i) for i, x in enumerate(reversed(b[6:10])))
+            return b[10+n:]
+        assert stream(src) == stream(dst) == stream(end)
+        assert "Synth" in invoke("id3", end)
+    print("ID3 version, encoding, CRC, compression, padding, picture and audio checks passed", flush=True)
+
+
 def test(tmp):
+    id3files(tmp)
     signatures(tmp)
 
 

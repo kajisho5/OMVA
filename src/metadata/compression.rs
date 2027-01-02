@@ -355,3 +355,102 @@ pub(super) fn brotli(data:&[u8],limit:usize) -> R<Vec<u8>> {
     if b.at/8!=data.len() { return Err(bad("trailing bytes in Brotli stream")); }
     Ok(out)
 }
+
+// RFC 1950 and RFC 1951. ID3v2 and PNG wrap DEFLATE in zlib.
+fn adler(p:&[u8]) -> u32 {
+    let (mut a,mut b) = (1,0);
+    for &x in p { a = (a+u32::from(x))%65521; b = (a+b)%65521; }
+    (b<<16)|a
+}
+pub(super) fn zlib_store(p:&[u8]) -> Vec<u8> {
+    let mut out = vec![0x78,1];
+    if p.is_empty() { out.extend([1,0,0,255,255]); }
+    for (i,b) in p.chunks(65535).enumerate() {
+        let n = b.len() as u16;
+        out.push(u8::from((i+1)*65535>=p.len()));
+        out.extend(n.to_le_bytes());
+        out.extend((!n).to_le_bytes());
+        out.extend(b);
+    }
+    out.extend(adler(p).to_be_bytes());
+    out
+}
+
+fn deflate_codes(b:&mut Bits<'_>,fixed:bool) -> R<(Code,Option<Code>)> {
+    if fixed {
+        let mut lens = [8;288];
+        lens[144..256].fill(9);
+        lens[256..280].fill(7);
+        return Ok((Code::build(&lens,false)?,Some(Code::build(&[5;32],false)?)));
+    }
+    let n = b.get(5)?+257;
+    let d = b.get(5)?+1;
+    let k = b.get(4)?+4;
+    if n>286 { return Err(bad("invalid DEFLATE literal alphabet size")); }
+    let mut code = [0;19];
+    for &i in &[16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15][..k] { code[i] = b.get(3)?; }
+    let tree = Code::build(&code,false)?;
+    let mut lens = Vec::new();
+    while lens.len()<n+d {
+        let (len,run) = match tree.read(b)? {
+            16 => (*lens.last().ok_or_else(|| bad("missing DEFLATE previous length"))?,3+b.get(2)?),
+            17 => (0,3+b.get(3)?),
+            18 => (0,11+b.get(7)?),
+            v => (v,1),
+        };
+        if run>n+d-lens.len() { return Err(bad("DEFLATE repeat exceeds alphabet")); }
+        lens.resize(lens.len()+run,len);
+    }
+    if lens[256]==0 { return Err(bad("missing DEFLATE end code")); }
+    let distance = if lens[n..]==[0] { None } else { Some(Code::build(&lens[n..],false)?) };
+    Ok((Code::build(&lens[..n],false)?,distance))
+}
+
+pub(super) fn inflate(data:&[u8],limit:usize) -> R<Vec<u8>> {
+    if data.len()<6 || data[0]&15!=8 || data[0]>>4>7 || data[1]&32!=0 ||
+        u16::from_be_bytes([data[0],data[1]])%31!=0 { return Err(bad("invalid zlib header")); }
+    let window = 1usize<<(8+(data[0]>>4));
+    let mut b = Bits { bytes:&data[2..data.len()-4],at:0,work:1<<26 };
+    let mut out = Vec::new();
+    loop {
+        b.charge(256)?;
+        let last = b.get(1)?;
+        let kind = b.get(2)?;
+        match kind {
+            0 => {
+                let h = b.bytes(4)?;
+                let n = u16::from_le_bytes([h[0],h[1]]);
+                if n!=!u16::from_le_bytes([h[2],h[3]]) || usize::from(n)>limit-out.len() {
+                    return Err(bad("invalid DEFLATE stored length"));
+                }
+                out.extend(b.bytes(usize::from(n))?);
+            },
+            1|2 => {
+                let (tree,dist) = deflate_codes(&mut b,kind==1)?;
+                loop {
+                    match tree.read(&mut b)? {
+                        256 => break,
+                        v @ 0..=255 if out.len()<limit => out.push(v as u8),
+                        v @ 257..=285 => {
+                            let len = if v==285 { 258 } else {
+                                extra(&mut b,3,v-257,&[0,0,0,0,0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5])?
+                            };
+                            let code = dist.as_ref().ok_or_else(|| bad("missing DEFLATE distance"))?.read(&mut b)?;
+                            if code>=30 { return Err(bad("invalid DEFLATE distance code")); }
+                            let d = extra(&mut b,1,code,&[0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7,8,8,9,9,10,10,11,11,12,12,13,13])?;
+                            if d>window || d>out.len() || len>limit-out.len() { return Err(bad("DEFLATE copy exceeds limits")); }
+                            for _ in 0..len { out.push(out[out.len()-d]); }
+                        },
+                        _ => return Err(bad("invalid or oversized DEFLATE output")),
+                    }
+                }
+            },
+            _ => return Err(bad("reserved DEFLATE block")),
+        }
+        if last!=0 { break; }
+    }
+    if b.at.div_ceil(8)!=b.bytes.len() || adler(&out) as usize!=super::word(&data[data.len()-4..]) {
+        return Err(bad("zlib trailer mismatch"));
+    }
+    Ok(out)
+}

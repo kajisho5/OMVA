@@ -36,6 +36,33 @@ fn main() -> Result<()> {
             }
             println!("signer trust and exclusion policy unchecked");
         },
+        "id3" => {
+            let tag = checked(md::Id3Tag::read(&input))?;
+            if args.len()==2 {
+                for (i,f) in tag.frames().iter().enumerate() {
+                    print!("{i} {} ",f.id);
+                    match checked(tag.value(i))? {
+                        md::Id3Value::Text { encoding,values,.. } => println!("{encoding:?} {values:?}"),
+                        md::Id3Value::Picture { mime,kind,data,.. } => println!("{mime} type {kind} {} bytes",data.len()),
+                        md::Id3Value::Object { mime,data,.. } => println!("{mime} {} bytes",data.len()),
+                        md::Id3Value::Binary(b) => println!("{} opaque bytes",b.len()),
+                        other => println!("{other:?}"),
+                    }
+                }
+            } else {
+                let index = arg(2)?.parse()?;
+                let replacement = if let Some(text) = args.get(4) {
+                    let mut value = checked(tag.value(index))?;
+                    match &mut value {
+                        md::Id3Value::Text { values,.. } => *values = vec![text.clone()],
+                        md::Id3Value::Picture { data,.. } => *data = fs::read(text)?,
+                        _ => return Err("select a text or image frame".into()),
+                    }
+                    Some(value)
+                } else { None };
+                save(arg(3)?,&checked(tag.edit(index,replacement.as_ref()))?)?;
+            }
+        },
         "signature" => {
             let envelope = checked(md::ClaimSignature::read(&fs::read(arg(2)?)?))?;
             if !checked(envelope.verify(&input))? { return Err("claim signature mismatch".into()); }

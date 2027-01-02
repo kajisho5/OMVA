@@ -288,3 +288,14 @@ fn atom<'a>(input:&mut &'a [u8]) -> R<Atom<'a>> {
 }
 mod compression;
 mod tables;
+
+fn crc32(data:&[u8]) -> u32 {
+    let mut value = u32::MAX;
+    for &x in data {
+        value^=u32::from(x);
+        for _ in 0..8 { value = (value>>1)^(0xedb88320&0u32.wrapping_sub(value&1)); }
+    }
+    !value
+}
+mod id3;
+pub use id3::{Id3Tag,Id3Frame,Id3Value,Encoding};

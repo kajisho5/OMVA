@@ -30,3 +30,20 @@ transformations and context tables from the RFC and checked all five
 published CRC-32 values. A separate Node zlib executable probe produced
 96 samples spanning quality 0–11, with 96 byte-exact expansions.
 Next implement ID3 file edits, image metadata and container fields.
+
+## ID3
+
+Id3Tag indexes leading and appended v2 tags. Edit a specific frame by
+index, remove it or append one. Decoded fields include arbitrary text,
+comments, lyrics, links, pictures, encapsulated objects, popularity and
+counters. Raw frames stay accessible. Preserve groups, compressed frame
+semantics, unsynchronisation, padding and v2.4 footers. Recompute size and
+extended CRC fields. The v2.2 whole-tag compression bit has no compression
+scheme assigned by the standard. Private encrypted frames stay opaque.
+
+Eleven version and encoding pairs passed with extended headers, grouped
+compressed text, unsynchronisation and embedded pictures. Removing the
+edited frame restored the independently constructed remaining tag and
+media byte for byte. Real MP3 tags from FFmpeg 9.1 (v2.3 and v2.4) passed
+the FFprobe title check before and after a length change and removal.
+The audio tails compared equal.
