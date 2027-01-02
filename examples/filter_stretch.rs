@@ -14,6 +14,7 @@ fn main() -> Result<(),String> {
             f64::from_le_bytes(word)
         }).collect(),
     };
+    drop(data);
     let value = a.get(6).ok_or("missing factor")?.parse().map_err(|_| "invalid factor")?;
     let output = match a[5].as_str() {
         "tempo"=>dsp::tempo(&input,value),
@@ -21,6 +22,7 @@ fn main() -> Result<(),String> {
         "gain"=>dsp::auto_gain(&input,value,16.0,100.0),
         _=>return Err("expected tempo, pitch or gain".into()),
     }.map_err(|e| e.message)?;
+    drop(input);
     let bytes:Vec<_> = output.samples.into_iter().flat_map(f64::to_le_bytes).collect();
     std::fs::write(&a[2],bytes).map_err(|e| e.to_string())
 }
