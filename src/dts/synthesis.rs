@@ -18,22 +18,28 @@ static MODULATION: LazyLock<[[f64;32];32]> = LazyLock::new(|| {
 #[derive(Default,Clone)]
 pub(super) struct Bank {
     history: [[f64;32];16],
+    first: usize,
     delayed: [f64;32],
 }
 
 impl Bank {
     pub(super) fn push(&mut self, bands: &[f64;32], perfect: bool) -> [f64;32] {
         let taps = if perfect { &fir::PERFECT } else { &fir::NONPERFECT };
-        self.history.copy_within(..15,1);
-        for (x,weights) in self.history[0].iter_mut().zip(MODULATION.iter()) {
-            *x = weights.iter().zip(bands).map(|(w,b)| w*b).sum();
+        // The modulation matrix is symmetric. Accumulating a row per
+        // band preserves the addition order and keeps 32 lanes independent.
+        let mut current = [-0.0;32];
+        for (&sample,weights) in bands.iter().zip(MODULATION.iter()) {
+            for (x,w) in current.iter_mut().zip(weights) { *x += sample*w; }
         }
+        self.first = (self.first + 15) & 15;
+        self.history[self.first] = current;
 
         // Each 64-tap group contributes differences now and negative
         // sums one push later. Keep the latter across frame boundaries.
         let mut out = self.delayed;
         self.delayed = [0.0;32];
-        for (row,coeff) in self.history.iter().step_by(2).zip(taps.as_chunks::<64>().0) {
+        for (group,coeff) in taps.as_chunks::<64>().0.iter().enumerate() {
+            let row = &self.history[(self.first+group*2) & 15];
             for i in 0..32 {
                 let mirror = row[31-i];
                 out[i] += coeff[i]*(row[i]-mirror);

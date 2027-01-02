@@ -26,17 +26,15 @@ impl<'a> Bits<'a> {
     fn new(data: &'a [u8]) -> Self { Self { data,pos:0 } }
 
     fn read(&mut self, n: usize) -> R<usize> {
-        let mut value = 0;
-        let mut left = n;
-        while left > 0 {
-            let byte = *self.data.get(self.pos/8).ok_or_else(|| bad("DTS truncated field in core frame"))?;
-            let available = 8-(self.pos&7);
-            let used = left.min(available);
-            value = value<<used | ((byte as usize >> (available-used)) & ((1<<used)-1));
-            self.pos += used;
-            left -= used;
-        }
-        Ok(value)
+        if self.pos+n > self.data.len()*8 { return Err(bad("DTS truncated field in core frame")); }
+        let byte = self.pos/8;
+        let offset = self.pos&7;
+        self.pos += n;
+        if n == 1 { return Ok(usize::from((self.data[byte] >> (7-offset)) & 1)); }
+        let end = self.pos.div_ceil(8);
+        let mut value = 0u64;
+        for &v in &self.data[byte..end] { value = value<<8 | u64::from(v); }
+        Ok(((value >> (8*end-self.pos)) & ((1u64<<n)-1)) as usize)
     }
 
     fn flag(&mut self) -> R<bool> { Ok(self.read(1)? != 0) }
