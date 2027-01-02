@@ -3,7 +3,7 @@
 | Item | Content |
 |---|---|
 | Document name | OMVA Error Taxonomy Registry |
-| Version | 0.12-draft (2027-01-01) |
+| Version | 0.13-draft (2027-01-02) |
 | Status | **Draft, unpublished**. Drafted as the single source of truth for the error taxonomy of the OMVA family, in response to Fable review (2026-12-07) finding #1 |
 | Reference implementation | None. This document defines the taxonomy and does not follow the actual behavior of any specific implementation; each component's implementation must conform to both its own component specification and this document. As of this writing, the component implementations already return the categories and codes registered here as structured errors |
 | Referenced documents | Overall Design v0.3 (§2.1 Principle 4 "Failures are classified and returned"), probe contract specification 0.4, movie model specification v0.6, Stage 2 specification (remux) v0.4, cut / extract / join component specification v0.2, decode contract specification 0.5, loudness component specification v0.5, silence component specification v0.2, video decode backend contract specification 0.5, frame contract specification 0.3, analyze contract specification 0.5, black contract specification 0.3 |
@@ -212,6 +212,7 @@ Categories are limited to the following 7. The establishment of new categories i
 | too_few_inputs | The number of inputs does not satisfy the minimum required for processing | Only one target for concatenation, etc. | Possible (fix the argument) | join | Family (reference note in probe specification §9) |
 | not_unicode | An argument is not Unicode text | An argument, usually a file name, contains bytes that are not UTF-8 (on Windows: surrogates without their counterpart). Such a name cannot be stated in a report | Possible (fix the argument) | All | This document |
 | invalid_request | The structure of the request is invalid (missing value, 0, value outside the enumeration, etc.) | `access_units` is empty, `timescale` is 0, `sps` / `pps` in `config` is empty, `nal_length_size` is outside the enumeration. Does not include undefined values of `codec` (§5 Decision D5). Encoder: settings that it cannot carry out | Possible (fix the argument) | video decoding backend / encode backend / convert / share | backend contract specification |
+| invalid_filter | A filter of the request is wrong | The name, an argument, its value or the times of a filter are not possible, or not for this movie (filters specification §6). The message states what would be | Possible (fix the argument) | convert | filters specification |
 | unknown_claim | The claim of the request does not exist | Nobody has made the claim to a section that the request names, or the text is not the name of a claim | Possible (fix the argument) | share | share specification |
 | job_not_finished | The job has sections without a result | The results are to be put together, but a section is free, in work or set aside. The message and `details` list them | Possible (after the work) | share | share specification |
 | missing_characters | The font of the request does not have all characters of the text | A character has no glyph, or one without an outline although it is not blank. The message lists the characters and their lines | Possible (another font) | convert | convert specification |
@@ -317,7 +318,7 @@ Main migration work for each specification:
 
 ## 8. Versioning Policy
 
-- The version of this document is expressed as `major.minor` (this document is 0.12-draft)
+- The version of this document is expressed as `major.minor` (this document is 0.13-draft)
 - **Changes that raise the minor version**: changes that do not break existing users, such as adding codes, clarifying the gist of occurrence conditions (within a range that does not change the meaning), or adding components used by components
 - **Changes that raise the major version**: establishment of a new category, changes to the definition/meaning of an existing code, changes to category membership, changes to retryability, deprecation of a code, changes to exit codes
 - Rather than changing the meaning of an existing code, priority is given to cutting a new code (so as not to silently break the error handling of users)
@@ -333,6 +334,7 @@ Main migration work for each specification:
 
 ## Change History
 
+- 0.13-draft (2027-01-02): Registered `invalid_filter` (invalid_argument) for the filters of convert (filters specification 0.1)
 - 0.12-draft correction (2027-01-02): AVI, FLV, Ogg, MPEG program streams, MXF, AIFF, CAF, AU, RF64, GIF, WebP and JPEG 2000 are read (containers-spec.md, image-spec.md), and are no longer `unsupported_format`. No code, category or exit code changes
 - 0.12-draft correction (2027-01-02): JPEG and PNG are read (image-spec.md). `frame` returns `unsupported_output` for a name of a picture format it does not write. Until now it wrote a PNG with that name. Components that need a time return `unsupported_format` for a file with a single picture. No code, category or exit code changes
 - 0.12-draft correction (2027-01-02): `frame` and `convert` take every chroma format that a backend decodes, and no longer return `unsupported_chroma_format` themselves. `unsupported_color_matrix` has the condition that comes with it. No code, category or exit code changes

@@ -1,6 +1,7 @@
 """One or two long jobs for each component, and what they need in time and memory."""
 import json
 import os
+import shlex
 import subprocess
 import sys
 import time
@@ -82,7 +83,13 @@ JOBS = {
               ("a PNG of 12 megapixels as JPEG", "photo.png", "{in} --output {out}.jpg", ["ffmpeg -i {in} -q:v 3 {out}.jpg"])],
     "analyze": [("1 min of 1080p", "movie.mp4", "{in}",
                  [REPORT, KEYS, "ffmpeg -i {in} -vn -af silencedetect=n=-60dB:d=2,ebur128=peak=true:framelog=quiet -f null -"])],
-    "convert": [("the sound of 1 min of 1080p at another loudness", "movie.mp4", "{in} --output {out} --loudness -20 --true-peak -1",
+    "convert": [("5 s of 1080p with a fade and stronger colours", "short.mp4",
+                 "{in} --output {out} --filter 'fade_in length=1' --filter 'saturation factor=1.2'",
+                 ["ffmpeg -i {in} -c:a copy -vf fade=in:st=0:d=1,eq=saturation=1.2 {out}"]),
+                ("the sound of 1 min of 1080p through an equalizer and a compressor", "movie.mp4",
+                 "{in} --output {out} --sound-filter 'highpass hz=80' --sound-filter 'compressor threshold=0.1 ratio=3'",
+                 ["ffmpeg -i {in} -c:v copy -af highpass=f=80,acompressor=threshold=0.1:ratio=3 -b:a 192k {out}"]),
+                ("the sound of 1 min of 1080p at another loudness", "movie.mp4", "{in} --output {out} --loudness -20 --true-peak -1",
                  [f"ffmpeg -i {{in}} -vn -af {LOUDNORM} -f null -",
                   f"ffmpeg -i {{in}} -map 0 -c:v copy -af {LOUDNORM}:{KNOWN} -ar 48000 -c:a aac -b:a 192k -movflags +faststart {{out}}"]),
                 ("subtitles added to 1 min of 1080p", "movie.mp4", "{in} --output {out} --subtitles {lines}",
@@ -188,7 +195,7 @@ class Stopwatch:
         write(files["{few}"], *("1\n00:00:0{},200 --> 00:00:0{},900\n{}\n\n".format(i, i, "字字字 字字 字字字字" * (1 + i % 2)).encode() for i in range(5)))
 
         def filled(line):
-            words = line.split()
+            words = shlex.split(line)
             for mark, path in files.items():
                 words = [word.replace(mark, path) for word in words]
             return words[:1] + ["-y", "-nostdin"] + words[1:] if words[0] == "ffmpeg" else words

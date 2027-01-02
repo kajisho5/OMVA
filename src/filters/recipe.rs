@@ -547,6 +547,7 @@ pub fn listed() -> String {
             "fade_out" => "Go into a colour within the given length, which ends at the time `to` or with the pictures",
             "overlay" => "Lay a picture from a file over the movie, with its transparency. x and y are the place of its upper left corner",
             "chroma_key" => "Put a picture from a file behind the movie, where the movie has the given colour",
+            "lut" => "Change the colours by a table from a file. Three dimensions are interpolated in tetrahedra",
             _ => spec.description,
         };
         let own = spec.args.iter().filter(|arg| is_open(arg) && !matches!((like, arg.name), ("fade", "amount") if like != name) && arg.name != "cube");

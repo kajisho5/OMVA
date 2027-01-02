@@ -49,8 +49,13 @@ COUNTERPARTS = {
     "decoders": ("decoders", ["aac", "ac3", "av1", "eac3", "ffv1", "flac", "gif", "h264", "hevc", "jpeg2000", "mjpeg", "mp3", "mpeg2video", "pcm_alaw", "pcm_f32be", "pcm_f32le", "pcm_f64be", "pcm_f64le", "pcm_mulaw",
                               "pcm_s16be", "pcm_s16le", "pcm_s24be", "pcm_s24le", "pcm_s32be", "pcm_s32le", "pcm_s8", "pcm_u8", "png", "subrip", "vp8", "vp9", "webp", "webp_anim", "webvtt"]),
     "encoders": ("encoders", ["aac", "jpeg2000", "libwebp", "libx264", "mjpeg", "mov_text", "pcm_s16le", "pcm_s24le", "pcm_s32le", "pcm_u8", "png"]),
-    "filters": ("filters", ["alimiter", "aphasemeter", "blackdetect", "crop", "ebur128", "fps", "freezedetect", "hflip", "loudnorm", "pad", "scale",
-                            "silencedetect", "subtitles", "transpose", "vflip", "vfrdet", "volume"]),
+    "filters": ("filters", ["acompressor", "afade", "agate", "alimiter", "amix", "aphasemeter", "aphaser", "asoftclip", "avgblur", "bass", "bilateral",
+                            "biquad", "blackdetect", "boxblur", "chorus", "chromakey", "colorchannelmixer", "colorkey", "colorlevels", "colortemperature",
+                            "convolution", "crop", "crossfeed", "curves", "deblock", "deesser", "delogo", "despill", "dilation", "drawgrid", "ebur128",
+                            "eq", "equalizer", "erosion", "exposure", "extrastereo", "fade", "flanger", "fps", "freezedetect", "gblur", "hflip", "highpass",
+                            "highshelf", "hsvhold", "hue", "lenscorrection", "loudnorm", "lowpass", "lowshelf", "lut1d", "lut3d", "median", "nlmeans",
+                            "noise", "overlay", "pad", "perspective", "pixelize", "rotate", "scale", "scroll", "shear", "silencedetect", "sobel",
+                            "subtitles", "transpose", "treble", "tremolo", "unsharp", "vflip", "vfrdet", "vibrance", "vibrato", "vignette", "volume"]),
 }
 
 # Questions that OMVA does not answer rightly, and why.
@@ -64,6 +69,7 @@ SLOW_PICTURES = "ffmpeg's H.264 decoder uses instructions that were written by h
 SLOW_HEVC = "ffmpeg's HEVC decoder uses instructions that were written by hand for each kind of processor, and divides a picture among threads"
 SLOW_AV1 = "the decoders for AV1, VP9, VP8 and MPEG-2 decode one picture after the other and have few vector instructions. ffmpeg's use instructions that were written by hand for each kind of processor, and work on several pictures at once"
 SLOW_PHOTOS = "the pictures are decoded and written on one thread and without vector instructions written by hand, and what was written is read back and compared"
+SLOW_FILTERS = "each picture goes through 16 bits of R, G and B and back on one thread, and OMVA encodes at a finer quality by default"
 SLOW_ENCODING = "x264 has vector instructions written by hand, and OMVA encodes at a finer quality by default"
 SLOWER = {
     ("remux", "1 min of 1080p to MKV"): (2.4, "the movie is verified in memory before it is written, and the file again afterwards. The ratio depends on the processor: 1.3 and 2.0 were measured"),
@@ -86,6 +92,7 @@ SLOWER = {
     ("frame", "a photo of 12 megapixels as PNG"): (2.8, SLOW_PHOTOS),
     ("frame", "a PNG of 12 megapixels as JPEG"): (4.5, SLOW_PHOTOS),
     ("convert", "5 s of 1080p as 720p"): (2.4, SLOW_ENCODING),
+    ("convert", "5 s of 1080p with a fade and stronger colours"): (9, SLOW_FILTERS),
     ("convert", "subtitles drawn into 5 s of 1080p"): (2.4, SLOW_ENCODING),
 }
 LARGE_AV1 = "the pictures between two key frames are decoded one after the other, and so black decodes the parts behind several key frames at once. Each of them keeps its own references, those of AV1 and VP9 with every sample in 16 bits"

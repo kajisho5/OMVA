@@ -1,8 +1,8 @@
-# OMVA convert 部品仕様 v0.14 ドラフト
+# OMVA convert 部品仕様 v0.15 ドラフト
 
 2026-12-25 作成。第4段の最初の部品。ほかの部品がコピーするだけの内容を変更する。このバージョンでは、音量を変えること、画像の大きさ、使う範囲、向き、コマ数、画質を変えること、字幕をトラックとして加えること、または画像に描き込むことができる。読み取りと書き出しは movie-model-spec.md、デコードは audio-decode-spec.md と video-decode-backend-spec.md、エンコードは encode-spec.md、測定は loudness-spec.md に定める。エラーコードは OMVA Error Taxonomy Registry 0.10 のものを使う。
 
-状態: ドラフト。参照実装: `src/convert.rs`、`src/convert_pictures.rs`、`src/presented.rs`、`src/scale.rs`、`src/reshape.rs`、`src/mux/compose.rs`、`src/subtitles.rs`、`src/convert_drawn.rs`、`src/lettering.rs`、`src/font.rs`、`src/raster.rs`。
+状態: ドラフト。参照実装: `src/convert.rs`、`src/convert_pictures.rs`、`src/presented.rs`、`src/scale.rs`、`src/reshape.rs`、`src/filters/recipe.rs`、`src/filters_sound/recipe.rs`、`src/mux/compose.rs`、`src/subtitles.rs`、`src/convert_drawn.rs`、`src/lettering.rs`、`src/font.rs`、`src/raster.rs`。
 
 ## 1. 役割と責任
 
@@ -41,7 +41,7 @@ convert --list-filters
 
 次の順に確かめ、最初に外れたところで終わる。エンコードは、すべて満たしたときだけ始める。だから、実行できない要求は、長い作業の前に失敗する。
 
-1. 出力が、入力でも字幕ファイルでもフォントでもない: io_error / output_is_input
+1. 出力が、入力でも字幕ファイルでもフォントでも、フィルタが読むファイルでもない: io_error / output_is_input
 2. 出力が存在しないか、`--overwrite` がある: io_error / output_exists
 3. 数が範囲内にある（`--true-peak` が 0 を超えない、`--limiter` が 0 以上である、`--qp` が 51 を超えない、`--rate` が §5.8 の範囲にある、値が有限である）: invalid_argument / invalid_range
 4. 入力を movie-model-spec.md §3 のとおりに読め、そのトラックをコピーできる（cut-extract-join-spec.md §3 の 6 から 8）
@@ -50,7 +50,8 @@ convert --list-filters
 7. （画像）入力に、画像を表示する映像トラックがあり（unsupported_format / no_video_track、no_samples）、デコードできる（video-decode-backend-spec.md §4。Dolby Vision は frame-extract-spec.md §3.3）。ファイルに回転を書くだけなら（§5.7）、デコードできなくてもよい。要求された大きさと範囲にでき（§5.1、§5.7）、エンコーダが書ける: invalid_argument / invalid_request、unsupported_format / dimensions_exceeded。画像が壊れていることは、その画像の番が来たときに分かる
 8. （描き込む字幕）フォントを使え、テキストのすべての文字がある（§6.5）。テキストが画像に収まる（§6.6）。どの字幕も、ムービーが画像を表示している間に現れる（§6.7）
 9. （字幕）ファイルを読め（§6.1）、入力に映像トラックがあり（unsupported_format / no_video_track）、ムービーの終わりより後に始まる字幕が無い（§6.3）
-10. （音）音を測定し、目標に到達できる（§4.2）
+10. （フィルタ）名前・引数・時刻・ファイルが正しい（filters-spec.md §6）: invalid_argument / invalid_filter
+11. （音）音を測定し、目標に到達できる（§4.2）
 
 ## 4. 音量
 
