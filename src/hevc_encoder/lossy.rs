@@ -371,10 +371,16 @@ impl LossyEncoder {
     /// Target elementary stream bits per second at a constant integer
     /// frame rate. No filler or guaranteed peak rate.
     pub fn with_bitrate(format:Format,bps:u32,fps:u32) -> R<Self> {
-        if fps==0 || fps>1000 || bps<fps {
-            return Err(bad("HEVC rate control requires 1..1000 fps and at least one bit per picture"));
+        if fps==0 || fps>300 || bps<fps {
+            return Err(bad("HEVC rate control requires 1..300 fps and at least one bit per picture"));
         }
         let mut encoder=Self::new(format,26)?;
+        // H.265 A.4.2 and Table A.9. Level 6.2 limits output frequency
+        // to 300 Hz and counts coded luma samples before cropping.
+        let (w,h)=format.coded();
+        if u64::from(w)*u64::from(h)*u64::from(fps)>4_278_190_080 {
+            return Err(bad("HEVC coded luma sample rate exceeds level 6.2"));
+        }
         let samples=u64::from(format.width)*u64::from(format.height)*u64::from(fps);
         let ratio=(samples*16/u64::from(bps)).max(1);
         encoder.qp=(8+3*ratio.ilog2()).min(48);
@@ -522,4 +528,19 @@ fn feedback() {
     assert!(r.feedback(30,2,30)<30);
     assert_eq!(r.feedback(2000,1,51),51);
     assert_eq!(r.balance,240000);
+}
+
+#[test]
+fn constant_rate_must_fit_signalled_level() {
+    let small = Format {width:32,height:32,depth:8,chroma_format:1};
+    let full = Format {width:8192,height:4352,..small};
+    let cropped = Format {height:4290,..full};
+    let rate = |f,fps| LossyEncoder::with_bitrate(f,1_000_000,fps);
+    assert!(rate(small,300).is_ok());
+    assert!(rate(small,301).is_err());
+    assert!(rate(full,120).is_ok());
+    assert!(rate(full,121).is_err());
+    // Cropping hides 30 coded rows. They count towards MaxLumaSr.
+    assert!(rate(cropped,121).is_err());
+    assert!(rate(Format {height:4288,..full},121).is_ok());
 }
