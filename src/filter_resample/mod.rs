@@ -85,6 +85,10 @@ pub fn resample(a:&Audio,rate:u32) -> R<Audio> {
     if a.rate==rate { return Ok(a.clone()); }
     let frames = (a.frames() as u64*u64::from(rate)).div_ceil(u64::from(a.rate));
     if frames>MAX as u64/a.channels as u64 { return Err(limit("resampled block too long")); }
+    // Constant extension of a single frame is exact at every phase.
+    if a.frames()==1 {
+        return Ok(Audio { rate,channels:a.channels,samples:a.samples.repeat(frames as usize) });
+    }
     let ratio = (f64::from(rate)/f64::from(a.rate)).min(1.0);
     let radius = (128.0/ratio).ceil() as isize;
     let mut samples = vec![0.0;frames as usize*a.channels];
@@ -132,7 +136,9 @@ pub fn quantize(a:&Audio,bits:u8,seed:Option<u64>) -> R<Vec<i32>> {
     };
     Ok(a.samples.iter().map(|&v| {
         let noise = if seed.is_some() { uniform()-uniform() } else { 0.0 };
-        (v.clamp(-1.0,1.0)*full+noise).round().clamp(-full,full-1.0) as i32
+        // Keep one step of headroom below the negative rail before
+        // adding noise. Larger excursions saturate for every draw.
+        (v.clamp(-1.0-1.0/full,1.0)*full+noise).round().clamp(-full,full-1.0) as i32
     }).collect())
 }
 
@@ -156,6 +162,23 @@ mod tests {
         assert!((x.samples[160]-0.94).abs()<0.00001);
         assert!((x.samples[159]-x.samples[161]).abs()<1e-12);
         assert!(resample(&a,0).is_err());
+    }
+
+    #[test]
+    fn dither_precedes_saturation() {
+        let mut a = Audio {rate:48000,channels:1,samples:[-2.0,2.0].repeat(128)};
+        let out = quantize(&a,8,Some(7)).unwrap();
+        assert_eq!(out,[-128,127].repeat(128));
+        a.samples.fill(0.0);
+        let reference = quantize(&a,8,Some(7)).unwrap();
+        a.samples[0] = -f64::MAX;
+        assert_eq!(quantize(&a,8,Some(7)).unwrap()[1..],reference[1..]);
+    }
+
+    #[test]
+    fn one_frame_extends_exactly() {
+        let a = Audio {rate:8000,channels:2,samples:vec![0.3,-0.7]};
+        assert_eq!(resample(&a,192000).unwrap().samples,a.samples.repeat(24));
     }
 
     #[test]
