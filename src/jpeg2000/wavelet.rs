@@ -119,7 +119,7 @@ fn dequantize(sample: i32, step: f64) -> f64 {
     (f64::from(sample) + f64::from(sample.signum()) * 0.5) * step
 }
 
-fn round_sample(value: f64) -> R<i32> {
+pub(super) fn round_sample(value: f64) -> R<i32> {
     // Round once, with exact halves towards the higher integer.
     if !(-2_147_483_648.5..2_147_483_647.5).contains(&value) {
         return Err(corrupt("invalid_bitstream", "JPEG 2000 irreversible wavelet value exceeds i32"));
@@ -131,8 +131,13 @@ fn round_sample(value: f64) -> R<i32> {
 
 pub(super) fn inverse(samples: &mut [i32], w: usize, h: usize, levels: usize,
                       steps: Option<&[f64]>) -> R<()> {
-    let (mut low, plan) = layout(samples.len(), w, h, levels)?;
+    synthesis(samples,w,h,levels,steps,false)
+}
+
+pub(super) fn synthesis(samples:&mut [i32], w:usize,h:usize,levels:usize,
+                        steps:Option<&[f64]>, fractional:bool) -> R<()> {
     let Some(steps) = steps else {
+        let (_, plan) = layout(samples.len(), w, h, levels)?;
         let mut scratch = vec![0; w.max(h)];
         for level in plan.into_iter().rev() {
             level.transform(samples, &mut scratch, false, |line| {
@@ -143,15 +148,27 @@ pub(super) fn inverse(samples: &mut [i32], w: usize, h: usize, levels: usize,
         return Ok(());
     };
 
+    let values = irreversible(samples,w,h,levels,steps,fractional)?;
+    for (sample, value) in samples.iter_mut().zip(values) {
+        *sample = round_sample(value)?;
+    }
+    Ok(())
+}
+
+// G.3.2 takes the unrounded wavelet outputs as its inputs.
+pub(super) fn irreversible(samples:&[i32], w:usize, h:usize, levels:usize,
+                           steps:&[f64], fractional:bool) -> R<Vec<f64>> {
+    let (mut low,plan) = layout(samples.len(),w,h,levels)?;
     if levels.checked_mul(3).and_then(|n| n.checked_add(1)) != Some(steps.len())
         || steps.iter().any(|&s| !s.is_finite() || s <= 0.0) {
         return Err(corrupt("invalid_bitstream", "invalid JPEG 2000 subband quantization steps"));
     }
+    let restore = |v,step| if fractional { f64::from(v)*0.5*step } else { dequantize(v,step) };
     let mut values = vec![0.0; samples.len()];
     let mut scratch = vec![0.0; w.max(h)];
     for y in 0..low.height {
         for i in y * w..y * w + low.width {
-            values[i] = dequantize(samples[i], steps[0]);
+            values[i] = restore(samples[i], steps[0]);
         }
     }
     for (depth, level) in plan.into_iter().enumerate().rev() {
@@ -163,16 +180,13 @@ pub(super) fn inverse(samples: &mut [i32], w: usize, h: usize, levels: usize,
             for x in start..level.width {
                 let band = if y < low.height { 0 } else if x < low.width { 1 } else { 2 };
                 let i = y * w + x;
-                values[i] = dequantize(samples[i], steps[offset + band]);
+                values[i] = restore(samples[i], steps[offset + band]);
             }
         }
         level.transform(&mut values, &mut scratch, false, inverse97)?;
         low = level;
     }
-    for (sample, value) in samples.iter_mut().zip(values) {
-        *sample = round_sample(value)?;
-    }
-    Ok(())
+    Ok(values)
 }
 
 #[cfg(test)]

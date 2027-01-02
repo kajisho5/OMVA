@@ -172,7 +172,10 @@ fn order(mut d: &[u8], channels: &[Channel], colours: usize) -> R<Vec<Channel>> 
     Ok(mapped)
 }
 
-fn header(mut data: &[u8]) -> R<Header> {
+#[cfg(test)]
+fn header(data:&[u8]) -> R<Header> { parse_header(data,false) }
+
+fn parse_header(mut data: &[u8], jph:bool) -> R<Header> {
     let (kind,d) = next(&mut data)?;
     if kind != b"ihdr" || d.len() != 14 || d[11] != 7 || d[12] > 1 || d[13] > 1 {
         return Err(bad("invalid JP2 image header"));
@@ -203,6 +206,9 @@ fn header(mut data: &[u8]) -> R<Header> {
             }
             _ => note(&mut notes, kind),
         }
+    }
+    if jph && colour.is_none() && d[12]==1 {
+        return Err(feature("JPH with application-defined colour"));
     }
     let (colours,space) = colour.ok_or_else(|| bad("missing JP2 colour specification"))?;
     let nc = dimensions[2];
@@ -314,8 +320,12 @@ pub(super) fn unwrap(input: &[u8]) -> R<(&[u8], Option<Header>)> {
     if input.starts_with(&[255,79]) { return Ok((input,None)); }
     let mut data = input.strip_prefix(SIGNATURE).ok_or_else(|| bad("missing SOC or JP2 signature"))?;
     let (kind,d) = next(&mut data)?;
+    if kind == b"ftyp" && d.len()>=12 && d.len().is_multiple_of(4) && !d[8..].as_chunks::<4>().0.contains(b"jp2 ") {
+        if d.starts_with(b"jpx ") { return Err(feature("JPX without JP2 compatibility")); }
+    }
+    let jph = d.starts_with(b"jph ");
     if kind != b"ftyp" || d.len() < 12 || !d.len().is_multiple_of(4)
-        || !d[8..].as_chunks::<4>().0.iter().any(|b| b == b"jp2 ")
+        || (jph && d[4..8]!=[0;4]) || !d[8..].as_chunks::<4>().0.contains(if jph {b"jph "} else {b"jp2 "})
     { return Err(bad("missing JP2 file type or compatibility")); }
     let mut dimensions: Option<Header> = None;
     let mut stream = None;
@@ -323,7 +333,7 @@ pub(super) fn unwrap(input: &[u8]) -> R<(&[u8], Option<Header>)> {
     while !data.is_empty() {
         let (kind,d) = next(&mut data)?;
         match kind {
-            b"jp2h" if dimensions.is_none() => dimensions = Some(header(d)?),
+            b"jp2h" if dimensions.is_none() => dimensions = Some(parse_header(d,jph)?),
             b"jp2h" | b"ftyp" | b"jP  " => return Err(bad("duplicate JP2 header")),
             b"jp2c" if dimensions.is_none() => return Err(bad("codestream before JP2 header")),
             b"jp2c" if stream.is_some() => return Err(feature("multiple JP2 codestreams")),
