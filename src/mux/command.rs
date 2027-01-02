@@ -7,6 +7,14 @@ use crate::movie::{Movie, Track};
 use crate::output::{differs_from, is_free};
 use crate::{json_escape, unsupported, PErr, R};
 
+/// Endings of other formats. A file with an unknown ending, or none, is an MP4, but under
+/// one of these names it would be taken for something else.
+const OTHER_FORMATS: [&str; 46] = [
+    "ts", "m2ts", "mts", "m2t", "mpg", "mpeg", "vob", "m2v", "m1v", "avi", "flv", "wmv", "asf", "wma", "mxf", "ogg", "ogv", "oga",
+    "opus", "spx", "mp3", "mp2", "aac", "ac3", "eac3", "ec3", "dts", "flac", "wav", "w64", "aif", "aiff", "caf", "au", "ivf", "h264", "264",
+    "h265", "265", "hevc", "gif", "png", "jpg", "jpeg", "srt", "vtt",
+];
+
 /// The options that have no value. All others have one.
 const SWITCHES: [&str; 5] = ["--faststart", "--no-faststart", "--overwrite", "--mirror", "--upright"];
 
@@ -83,9 +91,15 @@ impl Options {
         self.inputs.iter().chain([&self.output]).map(String::as_str).collect()
     }
 
-    /// Refuse an output that is an input, and one that exists unless it can be
-    /// replaced.
+    /// Refuse an output that is an input, one that exists unless it can be replaced,
+    /// and one whose name belongs to another format than those that are written.
     pub fn check_output(&self) -> R<()> {
+        let name = self.output.rsplit(['/', '\\']).next().unwrap_or_default();
+        let ending = name.rsplit_once('.').map(|(_, ending)| ending.to_ascii_lowercase()).unwrap_or_default();
+        if OTHER_FORMATS.contains(&&*ending) {
+            let message = format!("files of the kind .{ending} are not written; what is written is MP4 and MOV (.mp4, .m4a, .mov), Matroska (.mkv, .mka) and WebM (.webm)");
+            return Err(PErr::new("unsupported_format", "unsupported_output", message));
+        }
         differs_from(&self.output, &self.inputs)?;
         if !self.overwrite {
             is_free(&self.output)?;
