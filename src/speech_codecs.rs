@@ -53,9 +53,14 @@ impl Syntax {
         Ok(out)
     }
     pub fn read(self,src:&[u8]) -> R<Vec<u16>> {
-        let (mut pos,_,widths) = self.layout()?;
+        let (mut pos,tag,widths) = self.layout()?;
         if src.len()!=(pos+widths.iter().sum::<usize>()).div_ceil(8) { return Err(bad("speech frame size mismatch")); }
-        let mut values = Vec::new();
+        // RFC 4867 sections 5.3 and 4.4.3 require zero padding on
+        // transmission but ignore it on receipt. FT and Q still matter.
+        if matches!(self,Self::Amr{..}) && usize::from(src[0]&0x7c)!=tag {
+            return Err(bad("AMR mode or quality mismatch"));
+        }
+        let mut values = Vec::with_capacity(widths.len());
         for n in widths {
             let mut v = 0;
             for _ in 0..n {
@@ -64,7 +69,7 @@ impl Syntax {
             }
             values.push(v);
         }
-        if self.write(&values)?!=src { return Err(bad("speech signature, mode or canonical padding mismatch")); }
+        if !matches!(self,Self::Amr{..}) && self.write(&values)?!=src { return Err(bad("speech signature, mode or canonical padding mismatch")); }
         Ok(values)
     }
 }
@@ -94,7 +99,9 @@ fn crc(b:&[u8]) -> u8 {
 /// each band its maximum 16 bits regardless of the scale factors.
 pub fn sbc_encode(pcm:&[i16]) -> R<Vec<u8>> {
     if pcm.is_empty() || pcm.len()>1<<20 || pcm.len()%64!=0 { return Err(bad("need 64-sample SBC frames up to 1 Mi samples")); }
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(pcm.len()/64*134);
+    let basis:[[f64;8];4] = std::array::from_fn(|m| std::array::from_fn(|j|
+        math::cos_pi((m as f64+0.5)*(j as f64-2.)/4.)));
     let mut hist = [0.;40];
     for frame in pcm.chunks_exact(64) {
         let mut bands = [[0.;4];16];
@@ -103,7 +110,7 @@ pub fn sbc_encode(pcm:&[i16]) -> R<Vec<u8>> {
             hist.copy_within(..36,4);
             for j in 0..4 { hist[j] = p[3-j] as f64; }
             for (m,v) in row.iter_mut().enumerate() {
-                *v = (0..40).map(|j| hist[j]*H[j]*math::cos_pi((m as f64+0.5)*((j%8) as f64-2.)/4.)).sum::<f64>();
+                *v = (0..40).map(|j| hist[j]*H[j]*basis[m][j%8]).sum::<f64>();
                 while v.abs()>=(2u32<<sf[m]) as f64 {
                     if sf[m]==15 { return Err(no("SBC scale factor overflow")); }
                     sf[m]+=1;
@@ -125,7 +132,9 @@ pub fn sbc_encode(pcm:&[i16]) -> R<Vec<u8>> {
 
 pub fn sbc_decode(bytes:&[u8]) -> R<Vec<i16>> {
     if bytes.is_empty() || bytes.len()%134!=0 || bytes.len()>134*16384 { return Err(bad("invalid fixed profile SBC length")); }
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(bytes.len()/134*64);
+    let basis:[[f64;4];8] = std::array::from_fn(|j| std::array::from_fn(|m|
+        math::cos_pi((m as f64+0.5)*((j+2) as f64/4.))));
     let mut delay = [[0.;4];10];
     for b in bytes.chunks_exact(134) {
         if b[..3]!=[156,50,64] { return Err(no("need mono 16 kHz SNR SBC, 16 blocks, four bands, pool 64")); }
@@ -140,8 +149,8 @@ pub fn sbc_decode(bytes:&[u8]) -> R<Vec<i16>> {
             for j in 0..4 {
                 let mut y = 0.;
                 for (age,row) in delay.iter().enumerate() {
-                    let phase = (j+4*(age%2)+2) as f64/4.;
-                    let sample:f64 = row.iter().enumerate().map(|(m,v)| v*math::cos_pi((m as f64+0.5)*phase)).sum();
+                    let phase = j+4*(age%2);
+                    let sample:f64 = row.iter().enumerate().map(|(m,v)| v*basis[phase][m]).sum();
                     y-=4.*sample*H[4*age+j];
                 }
                 out.push(y.round() as i16);
@@ -149,4 +158,50 @@ pub fn sbc_decode(bytes:&[u8]) -> R<Vec<i16>> {
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn amr_padding_is_ignored_on_read_and_cleared_on_write() {
+        for (wide,mode,n) in [(false,0,95),(false,8,39),(true,0,132),(true,8,477)] {
+            let fmt = Syntax::Amr{wide,mode,good:true};
+            let bits = vec![1;n];
+            let clean = fmt.write(&bits).unwrap();
+            assert_eq!(clean[0],mode*8+4);
+            let mut padded = clean.clone();
+            padded[0] |= 0x83;
+            *padded.last_mut().unwrap() |= (1<<(8-n%8))-1;
+            let decoded = fmt.read(&padded).unwrap();
+            assert_eq!(decoded,bits);
+            assert_eq!(fmt.write(&decoded).unwrap(),clean);
+            for bit in 2..=6 {
+                padded[0] ^= 1<<bit;
+                assert!(fmt.read(&padded).is_err());
+                padded[0] ^= 1<<bit;
+            }
+            assert!(fmt.read(&padded[1..]).is_err());
+        }
+    }
+
+    #[test]
+    fn sbc_frame_checks() {
+        for n in [0,1,63,65] { assert!(sbc_encode(&vec![0;n]).is_err()); }
+        let mut p = [0;128];
+        let silence = sbc_encode(&p).unwrap();
+        assert_eq!(&silence[..3],&[156,50,64]);
+        assert_eq!(&silence[6..10],&[127,255,127,255]);
+        assert_eq!(sbc_decode(&silence).unwrap(),p);
+        p[40]=16000;
+        let data = sbc_encode(&p).unwrap();
+        assert!(sbc_decode(&data).unwrap()[77].abs_diff(16000)<100);
+        for j in 0..6 {
+            let mut bad = data.clone();
+            bad[134+j] ^= 1;
+            assert!(sbc_decode(&bad).is_err());
+        }
+        assert!(sbc_decode(&data[1..]).is_err());
+    }
 }
