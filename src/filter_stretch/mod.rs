@@ -75,7 +75,7 @@ pub fn tempo(a:&Audio,speed:f64) -> R<Audio> {
     let n = a.frames();
     let ch = a.channels;
     let hop = a.rate as usize/100;
-    if n<4*hop { return Err(limit("tempo needs at least 40 ms of audio")); }
+    if n<(a.rate as usize).div_ceil(25) { return Err(limit("tempo needs at least 40 ms of audio")); }
     let size = (n as f64/speed).round() as usize;
     if size>MAX/ch { return Err(limit("tempo result exceeds block limit")); }
     let mut out = vec![0.0;size*ch];
@@ -150,6 +150,7 @@ pub fn denoise(a:&Audio,noise:&Audio,strength:f64) -> R<Audio> {
     const N:usize = 64;
     const H:usize = N/2;
     if noise.frames()<N { return Err(bad("noise profile needs at least 64 frames")); }
+    if strength==0.0 { return Ok(a.clone()); }
     let mut basis = [[0.0;N];N];
     for (k,row) in basis.iter_mut().enumerate() {
         let scale = if k==0 { 0.125 } else { 0.25*FRAC_1_SQRT_2 };
@@ -205,6 +206,35 @@ mod tests {
     fn signal() -> Audio {
         Audio { rate:8000,channels:1,samples:(0..1600).map(|i| sin_pi(i as f64/10.0)).collect() }
     }
+    #[test]
+    fn duration_is_checked_before_hop_rounding() {
+        for rate in [8001u32,11025,22050,44101] {
+            let n = rate.div_ceil(25) as usize;
+            let mut a = Audio { rate,channels:1,samples:vec![0.0;n-1] };
+            assert!(tempo(&a,2.0).is_err());
+            assert!(pitch(&a,0.5).is_err());
+            a.samples.push(0.0);
+            assert!(tempo(&a,2.0).is_ok());
+        }
+    }
+
+    #[test]
+    fn zero_suppression_is_exact() {
+        let a = signal();
+        assert_eq!(denoise(&a,&a,0.0).unwrap().samples[0],0.0);
+        assert_eq!(denoise(&a,&a,0.0).unwrap(),a);
+    }
+
+    #[test]
+    fn search_tracks_input_time() {
+        let mut a = signal();
+        for (i,x) in a.samples.iter_mut().enumerate() { *x = i as f64; }
+        let b = tempo(&a,2.0).unwrap();
+        // Output frame 400 overlaps windows starting at 320 and 400.
+        // Their source centres are 640 and 800 with a 40-frame search.
+        assert!((680.0..=840.0).contains(&b.samples[400]));
+    }
+
     #[test]
     fn cycles() {
         let a = signal();
