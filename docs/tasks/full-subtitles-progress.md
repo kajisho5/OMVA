@@ -21,4 +21,8 @@ Linux CARGO_PROFILE_DEV_DEBUG=0 cargo clippy passed. SUBTITLE_ROBOTO=/tmp/var.tt
 
 6144 damaged inputs completed. 2048 invalid UTF-8 inputs, 1210 of 2048 ASCII edits and 1652 of 2048 truncated or bit-flipped fonts rejected. Some mutations affect unused fields or leave a valid input. No panic. python3 -B tests/full-subtitles/mutations.py passed a clean control then detected seven individual changes to end time, motion time, karaoke units, rotation sign, opacity, clipping and shadow offset.
 
-Full cargo test and check.py are running. No macOS or Windows run yet.
+## Acceptance
+
+cargo test passed all 703 tests without skips. cargo clippy passed. With the pinned executable, python3 .claude/skills/verify/check.py full-subtitles text-shaping subtitle-render passed all three components. Debug and optimized builds generated identical RGBA bytes for all 39 samples and three extra fonts on Linux. In a separate optimized harness 2048 mutations of Roboto glyf, gvar, loca, fvar, avar and hmtx completed, 737 were rejected. The two damage runs total 8192 inputs.
+
+The measured target is placement. This is not certification of every optional script, font table, language or Unicode conformance test. Windows and macOS remain untested. Inputs are UTF-8 and fonts are supplied separately. The color paths use COLR v0 and CBLC/CBDT, and variation uses TrueType outlines. Complex isolate controls and script-specific Indic reordering are unverified. No program integration.
