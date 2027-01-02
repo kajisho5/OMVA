@@ -149,8 +149,10 @@ fn coded(movie: &Movie, index: usize, entry: usize) -> R<Option<Coded>> {
                 Some(0x60..=0x65) => plain("V_MPEG2", Some(config())),
                 Some(0x6A) => plain("V_MPEG1", Some(config())),
                 Some(0x6C) => plain("V_MJPEG", Some(Vec::new())),
+                Some(0x6D) => plain("V_MS/VFW/FOURCC", windows_header(d, b"MPNG")),
                 _ => None,
             },
+            b"png " => plain("V_MS/VFW/FOURCC", windows_header(d, b"MPNG")),
             b"jpeg" => plain("V_MJPEG", Some(Vec::new())),
             b"ap4x" | b"ap4h" | b"apch" | b"apcn" | b"apcs" | b"apco" => {
                 plain("V_PRORES", Some(typ.to_vec())).map(|coded| Coded { header: 8, ..coded })
@@ -191,6 +193,17 @@ fn coded(movie: &Movie, index: usize, entry: usize) -> R<Option<Coded>> {
             }
         }
     })
+}
+
+/// The BITMAPINFOHEADER of Windows, for a codec that Matroska has no name for. `d` is the
+/// sample entry.
+fn windows_header(d: &[u8], code: &[u8; 4]) -> Option<Vec<u8>> {
+    let side = |at: usize| d.get(at..at + 2).map(|d| u32::from(u16::from_be_bytes([d[0], d[1]])));
+    let (width, height) = (side(32)?, side(34)?);
+    let sizes = [40, width, height].map(u32::to_le_bytes).concat();
+    // One plane, and 24 bits for each pixel.
+    let size = (width as u64 * height as u64 * 3).min(u32::MAX as u64) as u32;
+    Some([&sizes[..], &[1, 0, 24, 0], code, &size.to_le_bytes(), &[0; 16]].concat())
 }
 
 /// The codec of a whole track, and the number of a sample entry in use.

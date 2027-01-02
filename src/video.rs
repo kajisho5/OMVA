@@ -4,7 +4,7 @@
 
 use crate::h264::{self, AccessUnitIn, ColorInfo, DecodedFrame, Plane, Stated};
 use crate::parallel::{self, Helpers};
-use crate::{av1, corrupt, hevc, io_err, mpeg2, unsupported, vp8, vp9, PErr, R};
+use crate::{av1, corrupt, hevc, images, io_err, mpeg2, unsupported, vp8, vp9, PErr, R};
 use std::borrow::Cow;
 use std::sync::Arc;
 
@@ -22,6 +22,8 @@ pub enum Config {
     /// The sequence header of MPEG-2, if the sample entry has it, and the colours that it
     /// states.
     Mpeg2(Vec<u8>, ColorInfo),
+    /// Pictures that are coded one by one.
+    Single(images::Coding),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -40,6 +42,8 @@ impl Config {
             Config::Vp9(_) => "vp9",
             Config::Vp8(_) => "vp8",
             Config::Mpeg2(..) => "mpeg2video",
+            Config::Single(images::Coding::Jpeg(_)) => "mjpeg",
+            Config::Single(images::Coding::Png(_)) => "png",
         }
     }
 
@@ -51,6 +55,8 @@ impl Config {
             Config::Vp9(_) => "omva-cpu-vp9",
             Config::Vp8(_) => "omva-cpu-vp8",
             Config::Mpeg2(..) => "omva-cpu-mpeg2",
+            Config::Single(images::Coding::Jpeg(_)) => "omva-cpu-jpeg",
+            Config::Single(images::Coding::Png(_)) => "omva-cpu-png",
         }
     }
 
@@ -62,7 +68,7 @@ impl Config {
             Config::H264(config) => return h264::stated(config),
             Config::Hevc(config) => config,
             Config::Av1(units) => return Ok(av1::stated(units)?.map(|(stated, _)| stated)),
-            Config::Vp9(_) | Config::Vp8(_) => return Ok(None),
+            Config::Vp9(_) | Config::Vp8(_) | Config::Single(_) => return Ok(None),
             Config::Mpeg2(headers, color) => return mpeg2_stated(headers, color),
         };
         let mut stated = Vec::new();
@@ -83,6 +89,7 @@ impl Config {
                 Stated { width, height, color: completed(VP8_COLOR, color), sample_aspect: None }
             })),
             Config::Mpeg2(_, color) => mpeg2_stated(sample, color),
+            Config::Single(coding) => coding.stated(sample).map(Some),
             _ => self.stated(),
         }
     }
@@ -248,6 +255,7 @@ fn frame(frame: &Picture, number: u32, pts: i64) -> DecodedFrame {
         width: frame.width,
         height: frame.height,
         planes,
+        alpha: frame.planes.get(3).map(|samples| samples.iter().map(|&value| in_eight_bits(value, frame.depths[0])).collect()),
         places,
         color: frame.color,
         sample_aspect: frame.sample_aspect,
@@ -275,6 +283,7 @@ enum SerialDecoder {
     Vp9(vp9::Decoder, ColorInfo),
     Vp8(vp8::Decoder, ColorInfo),
     Mpeg2(mpeg2::Decoder, ColorInfo),
+    Single(images::Coding),
 }
 
 /// How many times a picture has fewer places with colours: the number of H.264 and HEVC.
@@ -309,6 +318,7 @@ impl Serial {
                 }
                 SerialDecoder::Mpeg2(decoder, *color)
             }
+            Config::Single(coding) => SerialDecoder::Single(*coding),
             Config::H264(_) | Config::Hevc(_) => return Ok(None),
         };
         Ok(Some(Serial { decoder, next: 0, last: None }))
@@ -368,6 +378,7 @@ impl Serial {
                 sample_aspect: frame.sample_aspect,
                 is_interlaced: !frame.progressive,
             }),
+            SerialDecoder::Single(coding) => Some(coding.decode(number, &unit.data)?),
         };
         let picture = picture.map(Arc::new);
         if matches!(self.decoder, SerialDecoder::Vp8(..)) {
@@ -459,6 +470,19 @@ pub(crate) fn decode_each<T: Send>(
     finish: impl Fn(DecodedFrame) -> R<T> + Sync,
     mut sink: impl FnMut(T) -> R<()>,
 ) -> R<()> {
+    if let Config::Single(coding) = config {
+        let job = |(number, unit): (u32, AccessUnitIn)| finish(frame(&coding.decode(number, &unit.data)?, number, unit.pts));
+        return parallel::in_order(helpers, job, |result| sink(result?), |push, _| {
+            for (number, unit) in (0..).zip(units) {
+                let unit = unit?;
+                if unit.pts >= 0 {
+                    let size = unit.data.len();
+                    push((number, unit), size)?;
+                }
+            }
+            Ok(())
+        });
+    }
     if let Some(mut stream) = Serial::new(config)? {
         let job = |(number, pts, picture): (u32, i64, Arc<Picture>)| finish(frame(&picture, number, pts));
         return parallel::in_order(helpers, job, |result| sink(result?), |push, _| {
@@ -543,10 +567,14 @@ enum Sequence<'a> {
     H264(h264::LumaSequence<'a>),
     Hevc(Hevc),
     Serial(Serial),
+    Single(images::Coding, u32),
 }
 
 impl<'a> LumaSequence<'a> {
     pub fn new(config: &'a Config, timescale: u32) -> R<Self> {
+        if let Config::Single(coding) = config {
+            return Ok(LumaSequence(Sequence::Single(*coding, 0)));
+        }
         if let Some(stream) = Serial::new(config)? {
             return Ok(LumaSequence(Sequence::Serial(stream)));
         }
@@ -558,7 +586,7 @@ impl<'a> LumaSequence<'a> {
     }
 
     /// Reads the headers of the next access unit. The picture can then be decoded on any thread,
-    /// while this one goes on to the next. Codecs other than H.264 and HEVC are decoded here already. `is_needed` says
+    /// while this one goes on to the next. Streams of codecs other than H.264 and HEVC are decoded here already. `is_needed` says
     /// whether others refer to it, and `is_shared` whether other threads decode pictures at the
     /// same time.
     pub fn prepare(&mut self, unit: &AccessUnitIn, is_needed: bool, is_shared: bool) -> R<LumaTask> {
@@ -572,6 +600,10 @@ impl<'a> LumaSequence<'a> {
                 (_, Some(picture)) => Task::Decoded(picture),
                 (number, None) => Task::Missing(number),
             },
+            Sequence::Single(coding, next) => {
+                *next += 1;
+                Task::Single(*coding, *next - 1, unit.data.clone())
+            }
         }))
     }
 }
@@ -584,6 +616,7 @@ enum Task {
     H264(h264::LumaTask),
     Hevc(u32, Box<hevc::Task>),
     Decoded(Arc<Picture>),
+    Single(images::Coding, u32, Vec<u8>),
     /// It refers to pictures in front of the first key picture.
     Missing(u32),
 }
@@ -597,7 +630,7 @@ impl LumaTask {
     /// The error if the movie shows the picture, although the stream does not.
     pub fn refusal(&self) -> Option<PErr> {
         match &self.0 {
-            Task::H264(_) | Task::Decoded(_) => None,
+            Task::H264(_) | Task::Decoded(_) | Task::Single(..) => None,
             Task::Hevc(number, task) => (!task.is_shown()).then(|| not_shown(*number)),
             Task::Missing(number) => Some(not_shown(*number)),
         }
@@ -612,6 +645,13 @@ impl LumaTask {
                 look(&Luma { samples: Samples::Eight(data), stride, width, height, full_range })
             }),
             Task::Missing(number) => Err(not_shown(number)),
+            Task::Single(coding, number, data) => {
+                let picture = coding.decode(number, &data)?;
+                if picture.planes.len() > 3 {
+                    return Err(images::transparent());
+                }
+                LumaTask(Task::Decoded(Arc::new(picture))).look(is_examined, helpers, look)
+            }
             Task::Decoded(picture) => {
                 let Picture { width, height, depths: [depth, _], ref planes, color, .. } = *picture;
                 let mixed = luma_of_rgb(&picture)?;

@@ -1,4 +1,5 @@
 //! T.81 Annex B marker syntax, Annex E control procedures.
+use super::encode::tables::{Huffman, AC, DC};
 use super::{entropy::{Reader, Table}, transform, Image, Plane, SCAN};
 use crate::{corrupt, unsupported, PErr, R};
 
@@ -35,6 +36,15 @@ pub struct Decoder {
 }
 
 impl Decoder {
+    /// With the Huffman tables of T.81 K.3. Cameras that send Motion JPEG leave them out.
+    pub fn with_usual_tables() -> Decoder {
+        let tables = |class: &[Huffman; 2]| {
+            let [luma, color] = [0, 1].map(|i| Table::new(&class[i].counts, class[i].symbols).ok());
+            [luma, color, None, None]
+        };
+        Decoder { dc: tables(&DC), ac: tables(&AC), ..Decoder::default() }
+    }
+
     /// Read up to and including EOI. Return the image and byte count.
     pub fn next_frame(&mut self, data: &[u8]) -> R<(Image, usize)> {
         let mut tables = self.clone();

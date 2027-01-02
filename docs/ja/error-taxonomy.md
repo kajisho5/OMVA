@@ -175,7 +175,7 @@
 | no_samples | ファイルにトラックの記述はあるが、処理するサンプルが無い | メディアセグメントのない初期化セグメントのように、どのトラックにもサンプルが無い。extract / decode / frame / black: 選択したトラックにサンプルが無い。decode / frame / black: ファイルがどのサンプルも再生しない | 不可 | remux / cut / extract / join / convert / decode / share / frame / black / faults / analyze（節内） | ムービーモデル仕様 |
 | external_media_data | トラックのメディアが、入力の参照する別のファイルにある | 使用中のデータ参照が自己完結でなく、別のファイルを指している | 不可 | probe / remux / cut / extract / join / convert / decode / share / frame / black / faults / analyze | ムービーモデル仕様 |
 | unsupported_edit_list | トラックの編集リストが、部品の再現できない方法でメディアを再生する | 1.0 以外の速度で再生する部分がある。decode: 休止と繰り返しの部分によって、メディアより 24 時間を超えて長くなる場合も含む。remux / cut / extract / join / black / analyze: 繰り返しの部分によって、表示されるサンプルの数がトラックのサンプル数より数百万多くなる場合も含む | 不可 | remux / cut / extract / join / convert / decode / share / frame / black / faults / analyze（節内） | decode 仕様 |
-| unsupported_output | 要求された種類のファイルを、その部品は書けない | decode: 出力パスが `.wav` で終わらない。share: `.srt` でも `.vtt` でも終わらないか、そのファイル形式では書き表せないテキストがある。remux / cut / extract / join / convert: 出力パスが、書き出せない形式の拡張子（`.ts`、`.avi`、`.flac`、`.wav` など）で終わる | 可（引数を直す） | decode / share / remux / cut / extract / join / convert | decode 仕様、matroska-spec.md §8 |
+| unsupported_output | 要求された種類のファイルを、その部品は書けない | decode: 出力パスが `.wav` で終わらない。share: `.srt` でも `.vtt` でも終わらないか、そのファイル形式では書き表せないテキストがある。remux / cut / extract / join / convert: 出力パスが、書き出せない形式の拡張子（`.ts`、`.avi`、`.flac`、`.wav` など）で終わる。frame: 出力パスが、書き出せない画像形式の拡張子で終わるか、透明な画素のある画像を JPEG にしようとした | 可（引数を直す） | decode / share / remux / cut / extract / join / convert / frame | decode 仕様、matroska-spec.md §8、frame 仕様 §7 |
 | unsupported_sample_rate | サンプルレートが、その部品の対応範囲に無い | AudioSpecificConfig の指標が予約値であるか、標準の表に無いサンプルレートである | 不可 | decode / share / convert / analyze（節内）/ エンコードバックエンド | decode 仕様、エンコードバックエンド仕様 |
 | unsupported_channel_config | チャンネルの構成が、その部品の対応範囲に無い | AAC の channelConfiguration が 1 でも 2 でもない。3 チャンネル以上の音をエンコードする（convert）、または測定する（analyze） | 不可 | decode / share / convert / analyze（節内）/ エンコードバックエンド | decode 仕様、エンコードバックエンド仕様 |
 | unsupported_frame_length | 1フレームのサンプル数が、その部品の対応範囲に無い | 1フレームが 960 サンプルの AAC | 不可 | decode / share / convert / analyze（節内） | decode 仕様 |
@@ -333,6 +333,7 @@
 
 ## 変更履歴
 
+- 0.12-draft 訂正（2027-01-02）: JPEG と PNG を読む（image-spec.md）。`frame` は、書き出せない画像形式の名前に `unsupported_output` を返す。これまでは、その名前で PNG を書いていた。時間を必要とする部品は、画像1枚だけのファイルに `unsupported_format` を返す。コード、カテゴリ、終了コードは変わらない
 - 0.12-draft 訂正（2027-01-02）: `frame` と `convert` は、バックエンドがデコードする色差形式をすべて受け付け、自分では `unsupported_chroma_format` を返さなくなった。`unsupported_color_matrix` に、それに伴う条件を加えた。コード、カテゴリ、終了コードは変えていない
 - 0.12-draft 訂正（2027-01-02）: AC-3、E-AC-3、フレームだけのファイルを読むようになった（ac3-spec.md）。remux、cut、extract、join、convert は、書き出せない形式の名前を指定されたとき `unsupported_output` を返す。これまでは、その名前で MP4 を書いていた。コード、カテゴリ、終了コードは変えていない
 - 0.12-draft 訂正（2027-01-01）: FLAC を読むようになった（flac-spec.md）。上の各コードに、それに伴う条件を加えた。コード、カテゴリ、終了コードは変えていない

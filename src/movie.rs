@@ -7,7 +7,7 @@ use crate::decimal::Dec;
 use crate::edit_list::{read_edit_list, Edit, NORMAL_RATE};
 use crate::gapless;
 use crate::input::{Input, Source};
-use crate::{flac_file, matroska, raw_sound, transport};
+use crate::{flac_file, images, matroska, raw_sound, transport};
 use crate::mpeg_audio;
 use crate::mux::foreign::Foreign;
 use crate::sample_entry::{self, Description};
@@ -859,7 +859,7 @@ fn box_header<S: Source + ?Sized>(source: &S, at: u64) -> R<([u8; 4], Result<(u6
 
 /// Whether one of the first eight boxes has a type of this format.
 pub fn is_recognized<S: Source + ?Sized>(source: &S) -> R<bool> {
-    Ok(has_boxes(source)? || matroska::is_matroska(source)? || flac_file::is_flac(source)? || transport::is_transport(source)? || raw_sound::is_raw_sound(source)?)
+    Ok(has_boxes(source)? || matroska::is_matroska(source)? || flac_file::is_flac(source)? || transport::is_transport(source)? || raw_sound::is_raw_sound(source)? || images::is_image(source)?)
 }
 
 fn has_boxes<S: Source + ?Sized>(source: &S) -> R<bool> {
@@ -934,13 +934,26 @@ impl Movie {
         Movie::read_input(Input::open(path)?)
     }
 
+    /// Refuses a file with a single picture, because nearly everybody needs times.
     pub fn read_input(input: Input) -> R<Movie> {
+        let movie = Movie::read_any(input)?;
+        if movie.is_still() { Err(images::refused()) } else { Ok(movie) }
+    }
+
+    /// Whether it is a single picture. Its duration then means nothing.
+    pub fn is_still(&self) -> bool {
+        self.foreign.as_ref().is_some_and(|foreign| matches!(foreign.format, "jpeg" | "png"))
+    }
+
+    /// The same, also for a file with a single picture.
+    pub fn read_any(input: Input) -> R<Movie> {
         let (input, foreign) = match () {
             _ if has_boxes(&input)? => return Movie::read_boxes(input),
             _ if matroska::is_matroska(&input)? => matroska::read(input)?,
             _ if flac_file::is_flac(&input)? => flac_file::read(input)?,
             _ if transport::is_transport(&input)? => transport::read(input)?,
             _ if raw_sound::is_raw_sound(&input)? => raw_sound::read(input)?,
+            _ if images::is_image(&input)? => images::read(input)?,
             _ => return Movie::read_boxes(input),
         };
         Ok(Movie { foreign: Some(foreign), ..Movie::read_boxes(input)? })

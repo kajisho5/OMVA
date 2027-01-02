@@ -1,7 +1,7 @@
 use super::{crc, deflate, rows, size, Image, SIGNATURE};
 use crate::{PErr, R};
 
-fn chunk(out: &mut Vec<u8>, name: &[u8; 4], data: &[u8]) {
+pub(super) fn chunk(out: &mut Vec<u8>, name: &[u8; 4], data: &[u8]) {
     out.extend_from_slice(&(data.len() as u32).to_be_bytes());
     let start = out.len();
     out.extend_from_slice(name);
@@ -16,6 +16,18 @@ fn sequence(data: &mut Vec<u8>, seq: &mut u32) {
 
 fn compress(pixels: &[u8], w: usize, h: usize, bpp: usize) -> Vec<u8> {
     deflate::compress(&rows::encode(w, h, bpp, pixels))
+}
+
+/// A PNG picture of 8 bits. `pixels` are its rows without gaps, with 3 values for each pixel,
+/// or 4 if it is transparent in parts.
+pub fn encode_pixels(width: usize, height: usize, channels: usize, pixels: &[u8]) -> Vec<u8> {
+    assert!(matches!(channels, 3 | 4) && width > 0 && pixels.len() == width * height * channels);
+    let mut out = SIGNATURE.to_vec();
+    let size = [width, height].map(|side| (side as u32).to_be_bytes()).concat();
+    chunk(&mut out, b"IHDR", &[&size[..], &[8, if channels == 4 { 6 } else { 2 }, 0, 0, 0]].concat());
+    chunk(&mut out, b"IDAT", &compress(pixels, width, height, channels));
+    chunk(&mut out, b"IEND", &[]);
+    out
 }
 
 /// Write a lossless PNG or APNG. Each frame replaces its rectangle,

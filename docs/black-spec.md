@@ -11,7 +11,7 @@
 
 ## 1. Positioning of this Specification
 
-- black **detects the intervals in which the video is (almost) black** in a video track of an MP4/MOV file in H.264, HEVC, AV1, VP9, VP8 or MPEG-2, and reports them. Its responsibility is limited to "detecting black intervals and reporting their measured boundaries". Cutting the intervals out is the responsibility of cut; black does not do it
+- black **detects the intervals in which the video is (almost) black** in a video track of an MP4/MOV file in H.264, HEVC, AV1, VP9, VP8, MPEG-2, Motion JPEG or PNG, and reports them. Its responsibility is limited to "detecting black intervals and reporting their measured boundaries". Cutting the intervals out is the responsibility of cut; black does not do it
 - black **creates no output file**. The deliverable is the report only, and the input file is never rewritten
 - black reports on **every picture that the movie shows** of the track, at the time at which it is shown. Pictures that an edit list hides, as in a file that was cut without re-encoding, are not on the screen and do not count. A picture is examined unless those already examined show that no segment can contain it (§4.4)
 - It follows the flow common to all components: **entry probe (actual measurement) → execution with measured values → exit verification**. Because there is no output file, the target of the exit verification is the detection result itself (§7)
@@ -307,7 +307,7 @@ Measured with `blackdetect` of ffmpeg 9.1, the latest stable release on 2026-12-
    | the first sample only | 0 | 1.49 s | 0.89 s |
 
    The more of the movie is black, the more pictures are examined. With a single IDR access unit, everything that other pictures refer to has to be decoded. Version 0.4 needed 2.93 s for the last row. The rest is the speed of the decoder. Measured on one machine and two inputs only
-5. **Other codecs and formats**: the acceptance range is that of the backends (H.264 in 4:2:0 with 8 bits, HEVC with any chroma format and up to 16 bits, AV1 and VP9 with up to 12 bits, VP8, and MPEG-2. H.264 and MPEG-2 can be interlaced. A picture with two fields is examined as one)
+5. **Other codecs and formats**: the acceptance range is that of the backends (H.264 in 4:2:0 with 8 bits, HEVC with any chroma format and up to 16 bits, AV1 and VP9 with up to 12 bits, VP8, MPEG-2, Motion JPEG, and PNG without transparent pixels. H.264 and MPEG-2 can be interlaced. A picture with two fields is examined as one)
 6. **Declared sample counts (resolved in 0.3-draft)**: the movie model refuses a track with more samples than the file has bytes (movie-model-spec.md §3.5), and an edit list that repeats the media too often (§3.2)
 7. **Parameter sets in front of a request**: a request has the parameter sets of the configuration record and those in its own samples. If an IDR access unit relies on parameter sets that stand only in the samples of an earlier request, black decodes with the wrong ones (frame specification §13 states the same limit and why such a file is damaged)
 

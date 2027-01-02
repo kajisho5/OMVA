@@ -55,7 +55,7 @@ From top to bottom, what is used most comes first. "Functions" is the number of 
 - Reads MP4, MOV, MKV, WebM, MP3 and WAV. Decodes H.264 (progressive, 4:2:0, 8 bits), AAC-LC, MP3 and PCM
 - `probe`, `remux`, `cut`, `extract`, `join`, `decode`, `loudness`, `silence`, `black`, `frame`, `analyze`, `faults`, and `convert` for size, part, direction, rate, volume and subtitles
 - `share` divides the work on subtitles among several agents
-- Still open in these parts: `frame` returns pictures of phones sideways (step 4); `analyze` does not read all kinds of chapters; statements about the origin of a file (C2PA) stay in it although the file was changed; `frame`, `black` and `convert` cannot start at a key frame of H.264 that is not an IDR picture (step 3)
+- Still open in these parts: `analyze` does not read all kinds of chapters; statements about the origin of a file (C2PA) stay in it although the file was changed; `frame`, `black` and `convert` cannot start at a key frame of H.264 that is not an IDR picture (step 3)
 
 ### Step 2: Transport Streams — In Progress
 
@@ -71,7 +71,8 @@ From top to bottom, what is used most comes first. "Functions" is the number of 
 - [x] HEVC ([specification](video-decode-backend-spec.md), §7.8)
 - [x] Interlaced H.264 ([specification](video-decode-backend-spec.md), §7.2 and §7.6)
 - [ ] H.264 with 10 bits and 4:2:2, and starts at any key frame
-- [ ] ProRes, DNxHD, MJPEG, DV
+- [ ] ProRes, DNxHD, DV
+- [x] Motion JPEG and PNG in movies ([specification](image-spec.md))
 - [x] AV1 and VP9 ([specification](video-decode-backend-spec.md), §7.9)
 - [x] VP8 and MPEG-2, also interlaced ([specification](video-decode-backend-spec.md), §7.10 and §7.11)
 - [x] FLAC ([specification](flac-spec.md))
@@ -88,13 +89,13 @@ From top to bottom, what is used most comes first. "Functions" is the number of 
 - [ ] Another speed, backwards, pictures between two others
 - [ ] Mix sounds, equalizer, compressor, removal of noise
 - [ ] Text, blur, keying out a colour, deinterlacing
-- [ ] `frame` returns pictures the way they are shown
+- [x] `frame` returns pictures the way they are shown ([specification](frame-extract-spec.md), §6.4)
 
 ### Step 5: Images and Subtitles
 
 - **Possible then**: images and movies turn into each other, and subtitles of broadcasts and discs are usable
-- [ ] JPEG, WebP, GIF, TIFF and others, and numbered series of images
-- [ ] PNG with compression
+- [x] JPEG and PNG, read and written with compression ([specification](image-spec.md))
+- [ ] WebP, GIF, TIFF and others, and numbered series of images
 - [ ] ASS with colours and places
 - [ ] Subtitles of broadcasts, DVD and Blu-ray
 

@@ -2,7 +2,7 @@
 //! those of the probe specification.
 
 mod formats;
-mod picture;
+pub mod picture;
 
 use crate::input::{Input, Source};
 use crate::movie::{is_recognized, Movie, Samples};
@@ -246,7 +246,7 @@ pub fn open(input: Input) -> R<(Report, Option<Movie>)> {
     match kind(&input)? {
         Kind::Wav => Ok((of_wav(&wav::read(&input)?, size), None)),
         Kind::Movie => {
-            let movie = Movie::read_input(input)?;
+            let movie = Movie::read_any(input)?;
             Ok((of_movie(&movie)?, Some(movie)))
         }
         Kind::MpegAudio(audio) => Ok((of_mpeg_audio(&audio, size), None)),
@@ -297,6 +297,8 @@ fn of_mpeg_audio(audio: &mpeg_audio::Stream, size: u64) -> Report {
 
 fn of_movie(movie: &Movie) -> R<Report> {
     let clock = movie.clock;
+    // A picture is there, but has no length in time.
+    let has_times = !movie.is_still();
     let (mut streams, mut end) = (Vec::new(), None);
     for (index, track) in movie.tracks.iter().enumerate() {
         let line = movie.timeline(index, clock);
@@ -316,11 +318,11 @@ fn of_movie(movie: &Movie) -> R<Report> {
             codec_type: track.kind,
             width: entry.width,
             height: entry.height,
-            avg_frame_rate: (is_video && media > 0).then(|| per_second(samples.count() as u64)),
+            avg_frame_rate: (is_video && has_times && media > 0).then(|| per_second(samples.count() as u64)),
             sample_rate: entry.sample_rate,
             channels: entry.channels,
-            bit_rate: (media > 0).then(|| per_second(samples.bytes(0..samples.count()) * 8).round() as u64),
-            duration: line.pieces.first().map(|_| clock.seconds(line.played())),
+            bit_rate: (has_times && media > 0).then(|| per_second(samples.bytes(0..samples.count()) * 8).round() as u64),
+            duration: line.pieces.first().filter(|_| has_times).map(|_| clock.seconds(line.played())),
             start_time: line.pieces.iter().map(|p| p.start).min().map(|start| clock.seconds(start)),
             display: shown.map(|s| s.0),
             turn: shown.and_then(|s| s.1),
@@ -330,7 +332,7 @@ fn of_movie(movie: &Movie) -> R<Report> {
     let last = movie.boxes.last().map_or(0, |b| b.end);
     let format = Format {
         format_name: movie.format_name(),
-        duration: end.map(|end| clock.seconds(end)),
+        duration: end.filter(|_| has_times).map(|end| clock.seconds(end)),
         size: movie.file_size(),
         start_time: clock.seconds(movie.start),
         unrecognized_bytes: movie.foreign.as_ref().map_or(movie.len - last, |foreign| foreign.unrecognized),
@@ -452,7 +454,7 @@ mod tests {
             let ape = [&b"APETAGEX"[..], &[208, 7, 0, 0, 32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xA0], &[0; 8], &[0; 32]].concat();
             for tag in [&b""[..], b"ID3\x04\0\0\0\0\0\x05abcde", &ape] {
                 // Without a tag, it is read.
-                if name == "mpegts" && tag.is_empty() {
+                if matches!(name, "mpegts" | "png" | "jpeg") && tag.is_empty() {
                     continue;
                 }
                 assert_eq!(refusal(&[tag, start, &mp3(20)].concat()), named);

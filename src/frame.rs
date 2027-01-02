@@ -1,7 +1,10 @@
 use omva::decimal::{fixed6, parse_dec, Dec};
 use omva::input::Input;
+use omva::movie::Movie;
 use omva::output::{differs_from, is_free, Temporary};
-use omva::{csv_escape, h264, json_escape, picture, unsupported, video, xml_escape, PErr, R};
+use omva::probe::picture::{shown as shown_as, Turn};
+use omva::reshape::Orientation;
+use omva::{csv_escape, h264, jpeg, json_escape, picture, png, unsupported, video, xml_escape, PErr, R};
 
 #[path = "component.rs"]
 mod component;
@@ -15,6 +18,7 @@ struct Args {
     time: Dec,
     track: u64,
     overwrite: bool,
+    quality: Option<u8>,
     input: String,
     output: String,
 }
@@ -24,6 +28,7 @@ fn parse_args(args: &[String]) -> Result<Args, ()> {
     let mut time = Dec::whole(0);
     let mut track: u64 = 1;
     let mut overwrite = false;
+    let mut quality = None;
     let mut output: Option<String> = None;
     let mut positional: Vec<String> = Vec::new();
 
@@ -68,6 +73,10 @@ fn parse_args(args: &[String]) -> Result<Args, ()> {
                     if v == 0 { return Err(()); }
                     track = v;
                 }
+                "--quality" => {
+                    if value.is_empty() || !value.bytes().all(|c| c.is_ascii_digit()) { return Err(()); }
+                    quality = Some(value.parse().ok().filter(|q| (1..=100).contains(q)).ok_or(())?);
+                }
                 "--output" => {
                     output = Some(value);
                 }
@@ -88,6 +97,7 @@ fn parse_args(args: &[String]) -> Result<Args, ()> {
         time,
         track,
         overwrite,
+        quality,
         input: positional[0].clone(),
         output,
     })
@@ -99,12 +109,16 @@ fn run(args: &Args) -> R<String> {
     }
     let input = Input::open(&args.input)?;
     differs_from(&args.output, &[&args.input])?;
+    let is_jpeg = is_jpeg(&args.output)?;
+    if args.quality.is_some() && !is_jpeg {
+        return Err(PErr::new("invalid_argument", "invalid_range", "a PNG picture loses nothing, and has no quality to choose"));
+    }
     if !args.overwrite {
         is_free(&args.output)?;
     }
 
     // The picture that the movie shows at the requested time (spec §3, §4).
-    let (movie, index) = picture::open(input, args.track)?;
+    let (movie, index) = picture::open_any(input, args.track)?;
     let track = &movie.tracks[index];
     let line = picture::timeline(&movie, index)?;
     let shown = line.picture_at(&args.time).ok_or_else(picture::nothing_shown)?;
@@ -124,14 +138,25 @@ fn run(args: &Args) -> R<String> {
     if colors.is_rgb && frame.places != (1, 1) {
         return Err(unsupported("unsupported_color_matrix", "the pictures are R, G and B, but have not all of them for each pixel"));
     }
-    let image_data = rows_of(&frame, &colors);
-    let png_bytes = write_png(w as u32, h as u32, &image_data);
+    let stated = movie.describe(index, track.samples.range(shown.sample..shown.sample + 1).next().map_or(0, |sample| sample.entry as usize))?;
+    let (display, turn) = shown_as((frame.width, frame.height), stated.pixel, movie.display(index));
+    let orientation = orientation(&movie, index, turn)?;
+    let (pixels, channels) = pixels_of(&frame, &colors);
+    let ((w, h), pixels) = upright(pixels, channels, (w, h), orientation);
+    let content = match is_jpeg {
+        true if channels > 3 => return Err(unsupported("unsupported_output", "the picture is transparent in parts, which JPEG has no place for; write a PNG")),
+        true => {
+            let places = orientation.size(frame.places);
+            Content::Jpeg { planes: jpeg_planes(&pixels, (w, h), (places.0 as usize, places.1 as usize)), quality: args.quality.unwrap_or(90) }
+        }
+        false => Content::Png { size: (w, h), channels, pixels },
+    };
+    let bytes = content.encoded()?;
 
     // The output path is not touched until the file has been checked (spec 0.2
     // §2.4 / §9).
-    let temporary = Temporary::containing(&args.output, &png_bytes)?;
-    let (size, rows) = verify_png(&temporary.path, w as u32, h as u32, &image_data)
-        .map_err(|()| mismatch("output verification failed"))?;
+    let temporary = Temporary::containing(&args.output, &bytes)?;
+    let (size, rows) = content.verify(&temporary.path, &bytes).ok_or_else(|| mismatch("output verification failed"))?;
     temporary.put_in_place(&args.output, args.overwrite)?;
 
     let rate = line.clock().rate;
@@ -144,13 +169,18 @@ fn run(args: &Args) -> R<String> {
         sample_index: shown.sample,
         width: w,
         height: h,
-        output_size: png_bytes.len(),
-        end_time: fixed6(shown.end, rate),
+        output_size: bytes.len(),
+        // A file with a single picture shows it without an end.
+        end_time: (!movie.is_still()).then(|| fixed6(shown.end, rate)),
         is_interlaced: frame.is_interlaced,
+        output_format: if is_jpeg { "jpeg" } else { "png" },
+        turn: turn.unwrap_or(Turn { rotation: 0.0, mirrored: false }),
+        display,
+        is_transparent: channels > 3,
         // Each of them failed above if it is not right.
         checks: [
             ("picture_composition_time", wanted, frame.pts),
-            ("output_size", png_bytes.len() as i64, size as i64),
+            ("output_size", bytes.len() as i64, size as i64),
             ("output_rows", h as i64, rows as i64),
         ],
     };
@@ -172,8 +202,14 @@ struct Report {
     width: usize,
     height: usize,
     output_size: usize,
-    end_time: String,
+    end_time: Option<String>,
     is_interlaced: bool,
+    output_format: &'static str,
+    /// What was done with the stored picture.
+    turn: Turn,
+    /// The size in square pixels.
+    display: (u32, u32),
+    is_transparent: bool,
     /// The name, what was expected, and what was found.
     checks: [(&'static str, i64, i64); 3],
 }
@@ -181,25 +217,31 @@ struct Report {
 impl Report {
     /// The fields in the order of every format (spec §8). Texts pass through
     /// `text`; numbers are written as they are.
-    fn fields(&self, text: fn(&str) -> String) -> [(&'static str, String); 11] {
+    fn fields(&self, text: fn(&str) -> String) -> [(&'static str, Option<String>); 17] {
         [
-            ("track_index", self.track_index.to_string()),
-            ("codec_name", text(&self.codec_name)),
-            ("backend_id", text(&self.backend_id)),
-            ("requested_time", self.requested_time.clone()),
-            ("actual_time", self.actual_time.clone()),
-            ("sample_index", self.sample_index.to_string()),
-            ("width", self.width.to_string()),
-            ("height", self.height.to_string()),
-            ("output_size", self.output_size.to_string()),
+            ("track_index", Some(self.track_index.to_string())),
+            ("codec_name", Some(text(&self.codec_name))),
+            ("backend_id", Some(text(&self.backend_id))),
+            ("requested_time", Some(self.requested_time.clone())),
+            ("actual_time", Some(self.actual_time.clone())),
+            ("sample_index", Some(self.sample_index.to_string())),
+            ("width", Some(self.width.to_string())),
+            ("height", Some(self.height.to_string())),
+            ("output_size", Some(self.output_size.to_string())),
             ("end_time", self.end_time.clone()),
-            ("is_interlaced", self.is_interlaced.to_string()),
+            ("is_interlaced", Some(self.is_interlaced.to_string())),
+            ("output_format", Some(text(self.output_format))),
+            ("rotation", Some(self.turn.rotation.to_string())),
+            ("mirrored", Some(self.turn.mirrored.to_string())),
+            ("display_width", Some(self.display.0.to_string())),
+            ("display_height", Some(self.display.1.to_string())),
+            ("is_transparent", Some(self.is_transparent.to_string())),
         ]
     }
 
     fn to_json(&self) -> String {
         let fields = self.fields(|s| format!("\"{}\"", json_escape(s)));
-        let lines = fields.map(|(name, value)| format!("    \"{name}\": {value}"));
+        let lines: Vec<String> = fields.into_iter().filter_map(|(name, value)| Some(format!("    \"{name}\": {}", value?))).collect();
         let checks = self.checks.map(|(name, expected, actual)| {
             format!("    {{ \"name\": \"{name}\", \"expected\": \"{expected}\", \"actual\": \"{actual}\", \"ok\": true }}")
         });
@@ -208,7 +250,7 @@ impl Report {
     }
 
     fn to_xml(&self) -> String {
-        let attributes = self.fields(xml_escape).map(|(name, value)| format!("{name}=\"{value}\""));
+        let attributes: Vec<String> = self.fields(xml_escape).into_iter().filter_map(|(name, value)| Some(format!("{name}=\"{}\"", value?))).collect();
         let head = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n";
         let checks = self.checks.map(|(name, expected, actual)| {
             format!("<check name=\"{name}\" expected=\"{expected}\" actual=\"{actual}\" ok=\"true\"/>")
@@ -218,7 +260,7 @@ impl Report {
 
     fn to_csv(&self) -> String {
         let checks = self.checks.map(|(name, expected, actual)| format!("check,{name},{expected},{actual},true\n"));
-        format!("frame,{}\n{}verified,true\n", self.fields(csv_escape).map(|(_, value)| value).join(","), checks.concat())
+        format!("frame,{}\n{}verified,true\n", self.fields(csv_escape).map(|(_, value)| value.unwrap_or_default()).join(","), checks.concat())
     }
 }
 
@@ -234,6 +276,11 @@ struct Colors {
 
 impl Colors {
     fn of(color: &h264::ColorInfo) -> R<Colors> {
+        // PQ and HLG of Rec. ITU-R BT.2100. Nothing in the written file would say so, and it
+        // would be shown with wrong colours.
+        if matches!(color.transfer_characteristics, Some(16 | 18)) {
+            return Err(unsupported("unsupported_format", "the picture has a high dynamic range (PQ or HLG), which is not converted yet"));
+        }
         let is_709 = match color.matrix_coefficients {
             Some(0 | 1) => true,
             None | Some(2) | Some(5) | Some(6) => false,
@@ -280,8 +327,16 @@ impl Colors {
     }
 }
 
-/// The rows of the picture as a PNG holds them: a filter type (0: none), then
-/// R, G and B of each pixel.
+/// R, G and B of each pixel, and how opaque it is if the picture is transparent in parts. With
+/// the number of values for a pixel.
+fn pixels_of(frame: &h264::DecodedFrame, colors: &Colors) -> (Vec<u8>, usize) {
+    let rgb = rows_of(frame, colors);
+    let Some(alpha) = &frame.alpha else { return (rgb, 3) };
+    let pixels = rgb.as_chunks::<3>().0.iter().zip(alpha).flat_map(|(&[r, g, b], &a)| [r, g, b, a]);
+    (pixels.collect(), 4)
+}
+
+/// R, G and B of each pixel, row by row.
 fn rows_of(frame: &h264::DecodedFrame, colors: &Colors) -> Vec<u8> {
     /// The samples from `at` on. Behind the end, zeros follow.
     fn some<const N: usize>(row: &[u8], at: usize) -> [u8; N] {
@@ -299,8 +354,8 @@ fn rows_of(frame: &h264::DecodedFrame, colors: &Colors) -> Vec<u8> {
         let begin = y * plane.stride as usize;
         &plane.data[begin..begin + width]
     };
-    let mut rows = vec![0u8; height * (1 + width * 3)];
-    for (y, row) in rows.chunks_exact_mut(1 + width * 3).enumerate() {
+    let mut rows = vec![0u8; height * width * 3];
+    for (y, row) in rows.chunks_exact_mut(width * 3).enumerate() {
         let luma = row_of(0, y, width);
         // The rows of colour belong to the two fields in turn, like those of luma.
         let of_field = 2 * (y / 4) + y % 2;
@@ -313,12 +368,12 @@ fn rows_of(frame: &h264::DecodedFrame, colors: &Colors) -> Vec<u8> {
         let (cb, cr) = (row_of(1, at, width.div_ceil(across)), row_of(2, at, width.div_ceil(across)));
         if colors.is_rgb {
             let value = |sample: u8| ((colors.luma * (sample as i32 - colors.black) + 128) >> 8).clamp(0, 255) as u8;
-            for (x, pixel) in row[1..].as_chunks_mut::<3>().0.iter_mut().enumerate() {
+            for (x, pixel) in row.as_chunks_mut::<3>().0.iter_mut().enumerate() {
                 *pixel = [value(cr[x / across]), value(luma[x]), value(cb[x / across])];
             }
             continue;
         }
-        for (i, pixels) in row[1..].chunks_mut(48).enumerate() {
+        for (i, pixels) in row.chunks_mut(48).enumerate() {
             let rgb = match across {
                 1 => colors.pixels::<16>(&some(luma, 16 * i), &some(cb, 16 * i), &some(cr, 16 * i)),
                 _ => colors.pixels::<8>(&some(luma, 16 * i), &some(cb, 8 * i), &some(cr, 8 * i)),
@@ -329,176 +384,135 @@ fn rows_of(frame: &h264::DecodedFrame, colors: &Colors) -> Vec<u8> {
     rows
 }
 
-/// `CRC[0]` is the table of the PNG specification (annex D). `CRC[n]` states
-/// what a byte contributes when `n` more bytes follow it.
-static CRC: [[u32; 256]; 16] = crc_tables();
-
-const fn crc_tables() -> [[u32; 256]; 16] {
-    let mut tables = [[0u32; 256]; 16];
-    let mut n = 0;
-    while n < 256 {
-        let mut c = n as u32;
-        let mut bit = 0;
-        while bit < 8 {
-            c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
-            bit += 1;
-        }
-        tables[0][n] = c;
-        n += 1;
+/// The size and the pixels as they are shown.
+fn upright(pixels: Vec<u8>, channels: usize, size: (usize, usize), orientation: Orientation) -> ((usize, usize), Vec<u8>) {
+    fn turned<const N: usize>(pixels: &[u8], width: usize, orientation: Orientation) -> Vec<u8> {
+        orientation.apply(pixels.as_chunks::<N>().0.to_vec(), width).into_flattened()
     }
-    let mut table = 1;
-    while table < 16 {
-        let mut n = 0;
-        while n < 256 {
-            let c = tables[table - 1][n];
-            tables[table][n] = tables[0][(c & 0xFF) as usize] ^ (c >> 8);
-            n += 1;
-        }
-        table += 1;
-    }
-    tables
-}
-
-/// The CRC of a PNG chunk, 16 bytes at a time.
-fn crc32(data: &[u8]) -> u32 {
-    let mut c = u32::MAX;
-    let (blocks, rest) = data.as_chunks::<16>();
-    for block in blocks {
-        let mut block = *block;
-        for (byte, before) in block.iter_mut().zip(c.to_le_bytes()) {
-            *byte ^= before;
-        }
-        c = 0;
-        for (i, &byte) in block.iter().enumerate() {
-            c ^= CRC[15 - i][byte as usize];
-        }
-    }
-    for &byte in rest {
-        c = CRC[0][((c ^ byte as u32) & 0xFF) as usize] ^ (c >> 8);
-    }
-    !c
-}
-
-/// The Adler-32 checksum (RFC 1950 §8.2), continued from `(a, b)`.
-///
-/// Within 5552 bytes the sums stay below 2^32, so that one division for all of
-/// them is enough.
-fn adler32((mut a, mut b): (u32, u32), data: &[u8]) -> (u32, u32) {
-    const MODULUS: u32 = 65521;
-    for part in data.chunks(5552) {
-        let (blocks, rest) = part.as_chunks::<16>();
-        for block in blocks {
-            let (mut sum, mut weighted) = (0u32, 0u32);
-            for i in 0..16 {
-                sum = sum.wrapping_add(block[i] as u32);
-                weighted = weighted.wrapping_add((16 - i as u32).wrapping_mul(block[i] as u32));
-            }
-            b += 16 * a + weighted;
-            a += sum;
-        }
-        for &byte in rest {
-            a += byte as u32;
-            b += a;
-        }
-        (a, b) = (a % MODULUS, b % MODULUS);
-    }
-    (a, b)
-}
-
-const SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
-/// The largest block of data that is not compressed (RFC 1951 §3.2.4).
-const STORED: usize = 65535;
-
-/// Appends a chunk whose data `write` appends.
-fn write_chunk(out: &mut Vec<u8>, kind: &[u8; 4], length: usize, write: impl FnOnce(&mut Vec<u8>)) {
-    out.extend_from_slice(&(length as u32).to_be_bytes());
-    let begin = out.len();
-    out.extend_from_slice(kind);
-    write(out);
-    debug_assert_eq!(out.len(), begin + 4 + length);
-    let crc = crc32(&out[begin..]);
-    out.extend_from_slice(&crc.to_be_bytes());
-}
-
-fn header_of(w: u32, h: u32) -> [u8; 13] {
-    let mut header = [0; 13];
-    header[..4].copy_from_slice(&w.to_be_bytes());
-    header[4..8].copy_from_slice(&h.to_be_bytes());
-    // 8 bits a sample, RGB, no interlacing.
-    header[8..].copy_from_slice(&[8, 2, 0, 0, 0]);
-    header
-}
-
-fn write_png(w: u32, h: u32, image_data: &[u8]) -> Vec<u8> {
-    let length = 2 + image_data.len() + 5 * image_data.len().div_ceil(STORED) + 4;
-    let mut out = Vec::with_capacity(length + 100);
-    out.extend_from_slice(&SIGNATURE);
-    write_chunk(&mut out, b"IHDR", 13, |out| out.extend_from_slice(&header_of(w, h)));
-    write_chunk(&mut out, b"IDAT", length, |out| {
-        out.extend_from_slice(&[0x78, 0x01]);
-        let count = image_data.len().div_ceil(STORED);
-        for (i, block) in image_data.chunks(STORED).enumerate() {
-            out.push((i + 1 == count) as u8);
-            out.extend_from_slice(&(block.len() as u16).to_le_bytes());
-            out.extend_from_slice(&(!(block.len() as u16)).to_le_bytes());
-            out.extend_from_slice(block);
-        }
-        let (a, b) = adler32((1, 0), image_data);
-        out.extend_from_slice(&(b << 16 | a).to_be_bytes());
-    });
-    write_chunk(&mut out, b"IEND", 0, |_| ());
-    out
-}
-
-/// Reads the file at `path` again and checks that it is a PNG whose rows are
-/// `expected`. Returns its size and the number of rows.
-fn verify_png(path: &str, w: u32, h: u32, expected: &[u8]) -> Result<(usize, usize), ()> {
-    fn take<'a>(data: &mut &'a [u8], count: usize) -> Result<&'a [u8], ()> {
-        let (front, rest) = data.split_at_checked(count).ok_or(())?;
-        *data = rest;
-        Ok(front)
-    }
-    fn number(data: &mut &[u8]) -> Result<u32, ()> {
-        Ok(u32::from_be_bytes(take(data, 4)?.try_into().map_err(|_| ())?))
-    }
-    let holds = |is_right: bool| if is_right { Ok(()) } else { Err(()) };
-
-    let file = std::fs::read(path).map_err(|_| ())?;
-    let mut data = &file[..];
-    holds(take(&mut data, 8)? == SIGNATURE)?;
-    let mut chunk = |kind: &[u8; 4]| {
-        let length = number(&mut data)? as usize;
-        let content = take(&mut data, 4usize.checked_add(length).ok_or(())?)?;
-        holds(content[..4] == *kind && crc32(content) == number(&mut data)?)?;
-        Ok(&content[4..])
+    let pixels = match channels {
+        _ if orientation == Orientation::UPRIGHT => pixels,
+        3 => turned::<3>(&pixels, size.0, orientation),
+        _ => turned::<4>(&pixels, size.0, orientation),
     };
-    holds(chunk(b"IHDR")? == header_of(w, h))?;
-    let mut stream = chunk(b"IDAT")?;
-    holds(chunk(b"IEND")?.is_empty() && data.is_empty())?;
+    (orientation.size(size), pixels)
+}
 
-    holds(take(&mut stream, 2)? == [0x78, 0x01])?;
-    let (mut expected, mut sums, mut unpacked) = (expected, (1, 0), 0);
-    loop {
-        let &[is_last, a, b, c, d] = take(&mut stream, 5)? else { return Err(()) };
-        let length = u16::from_le_bytes([a, b]);
-        holds(is_last <= 1 && u16::from_le_bytes([c, d]) == !length)?;
-        let block = take(&mut stream, length as usize)?;
-        holds(block == take(&mut expected, block.len())?)?;
-        sums = adler32(sums, block);
-        unpacked += block.len();
-        if is_last == 1 {
-            break;
+/// The planes of a JPEG picture from R, G and B (ITU-T T.871, §7), with one sample of each
+/// colour for `places` pixels, which is their mean.
+fn jpeg_planes(rgb: &[u8], (width, height): (usize, usize), (across, down): (usize, usize)) -> jpeg::Image {
+    let (rows, size) = (rgb.as_chunks::<3>().0, (width.div_ceil(across), height.div_ceil(down)));
+    let weighed = |weights: [i64; 3], [r, g, b]: [i64; 3]| weights[0] * r + weights[1] * g + weights[2] * b;
+    // In 65536ths.
+    let luma = rows.iter().map(|pixel| ((weighed([19595, 38470, 7471], pixel.map(i64::from)) + (1 << 15)) >> 16) as u8).collect();
+    let mut blue = Vec::with_capacity(size.0 * size.1);
+    let mut red = Vec::with_capacity(size.0 * size.1);
+    for y in 0..size.1 {
+        for x in 0..size.0 {
+            let (mut sums, mut count) = ([0; 3], 0);
+            for row in rows[y * down * width..].chunks(width).take(down) {
+                for pixel in row[x * across..].iter().take(across) {
+                    for (sum, &value) in sums.iter_mut().zip(pixel) {
+                        *sum += value as i64;
+                    }
+                    count += 1;
+                }
+            }
+            let value = |weights| ((weighed(weights, sums) + count * ((128 << 16) + (1 << 15))).div_euclid(count << 16)).clamp(0, 255) as u8;
+            blue.push(value([-11059, -21709, 32768]));
+            red.push(value([32768, -27439, -5329]));
         }
     }
-    holds(expected.is_empty() && number(&mut stream)? == sums.1 << 16 | sums.0 && stream.is_empty())?;
-    Ok((file.len(), unpacked / (1 + w as usize * 3)))
+    let plane = |h, v, data| jpeg::Plane { h, v, data };
+    jpeg::Image { width, height, planes: vec![plane(across, down, luma), plane(1, 1, blue), plane(1, 1, red)] }
+}
+
+/// Whether the samples of `found` are as close to those of `wanted` as this quality promises.
+fn is_close(found: &jpeg::Image, wanted: &jpeg::Image, quality: u8) -> bool {
+    let (width, height, places) = (wanted.width, wanted.height, (wanted.planes[0].h, wanted.planes[0].v));
+    let limits = jpeg::largest_error(quality);
+    (found.width, found.height, found.planes.len()) == (width, height, 3)
+        && found.planes.iter().zip(&wanted.planes).enumerate().all(|(i, (found, wanted))| {
+            let (across, down) = if i == 0 { (1, 1) } else { places };
+            // The promise is one about whole blocks.
+            let samples = width.div_ceil(across).next_multiple_of(8) * height.div_ceil(down).next_multiple_of(8);
+            let error: u64 = found.data.iter().zip(&wanted.data).map(|(&a, &b)| (a.abs_diff(b) as u64).pow(2)).sum();
+            found.data.len() == wanted.data.len() && error as f64 <= limits[i.min(1)] * samples as f64
+        })
+}
+
+/// What a file is made of.
+enum Content {
+    Png { size: (usize, usize), channels: usize, pixels: Vec<u8> },
+    Jpeg { planes: jpeg::Image, quality: u8 },
+}
+
+impl Content {
+    fn encoded(&self) -> R<Vec<u8>> {
+        match self {
+            Content::Png { size, channels, pixels } => Ok(png::encode_pixels(size.0, size.1, *channels, pixels)),
+            Content::Jpeg { planes, quality } => jpeg::encode(planes, *quality, false),
+        }
+    }
+
+    /// Reads the file at `path` again, decodes it, and checks that it has these pixels.
+    /// `bytes` is what was written. Returns its size and the number of rows.
+    fn verify(&self, path: &str, bytes: &[u8]) -> Option<(usize, usize)> {
+        let file = std::fs::read(path).ok().filter(|file| file == bytes)?;
+        let rows = match self {
+            Content::Png { size, channels, pixels } => {
+                let found = png::decode(&file).ok()?;
+                let [frame] = &found.frames[..] else { return None };
+                let has_pixels = match channels {
+                    3 => frame.pixels.as_chunks::<4>().0.iter().eq(pixels.as_chunks::<3>().0.iter().map(|&[r, g, b]| [r, g, b, 255]).collect::<Vec<_>>().iter()),
+                    _ => frame.pixels == *pixels,
+                };
+                ((found.width, found.height, found.depth) == (size.0, size.1, 8) && has_pixels).then_some(found.height)?
+            }
+            Content::Jpeg { planes, quality } => {
+                let found = jpeg::decode(&file).ok()?;
+                is_close(&found, planes, *quality).then_some(found.height)?
+            }
+        };
+        Some((file.len(), rows))
+    }
+}
+
+/// Pictures of other formats. A file with an unknown ending, or none, is a PNG, but under one
+/// of these names it would be taken for something else.
+const OTHER_FORMATS: [&str; 30] = [
+    "webp", "gif", "bmp", "tif", "tiff", "avif", "heic", "heif", "jxl", "jp2", "j2k", "tga", "ppm", "pgm", "pnm", "pam", "exr", "dpx", "qoi",
+    "apng", "ico", "svg", "pdf", "psd", "mp4", "mov", "mkv", "webm", "yuv", "rgb",
+];
+
+/// Whether the name `output` is that of a JPEG picture.
+fn is_jpeg(output: &str) -> R<bool> {
+    let name = output.rsplit(['/', '\\']).next().unwrap_or_default();
+    let ending = name.rsplit_once('.').map(|(_, ending)| ending.to_ascii_lowercase()).unwrap_or_default();
+    if OTHER_FORMATS.contains(&&*ending) {
+        let message = format!("files of the kind .{ending} are not written; what is written is PNG (.png) and JPEG (.jpg, .jpeg)");
+        return Err(PErr::new("unsupported_format", "unsupported_output", message));
+    }
+    Ok(matches!(&*ending, "jpg" | "jpeg"))
+}
+
+/// How the pictures of the track `index` have to be turned to be seen as they are meant.
+fn orientation(movie: &Movie, index: usize, turn: Option<Turn>) -> R<Orientation> {
+    if movie.display(index).is_none() {
+        return Ok(Orientation::UPRIGHT);
+    }
+    let quarters = turn.map(|turn| (turn, (turn.rotation / 90.0).round())).filter(|(turn, quarters)| (turn.rotation - 90.0 * quarters).abs() < 1e-3);
+    let Some((turn, quarters)) = quarters else {
+        return Err(unsupported("unsupported_format", "the file turns the pictures by another angle than 90, 180 or 270 degrees"));
+    };
+    let mirrored = if turn.mirrored { Orientation::MIRRORED } else { Orientation::UPRIGHT };
+    Ok(mirrored.then(Orientation::quarters(quarters as u32)))
 }
 
 fn main() {
     let component = component::Component {
         name: "frame",
-        options: &["--format", "--time", "--track", "--overwrite", "--output"],
-        arguments: "[--format json|xml|csv] [--time <seconds>] [--track <n>] [--overwrite] <input> --output <path>",
+        options: &["--format", "--time", "--track", "--quality", "--overwrite", "--output"],
+        arguments: "[--format json|xml|csv] [--time <seconds>] [--track <n>] [--quality 1-100] [--overwrite] <input> --output <path>",
     };
     component::main(component, |args| parse_args(args).ok(), |args| vec![&args.input, &args.output], run)
 }
@@ -520,26 +534,32 @@ mod tests {
             width: 128,
             height: 96,
             output_size: 37_000,
-            end_time: "0.200000".to_string(),
+            end_time: Some("0.200000".to_string()),
             is_interlaced: false,
+            output_format: "png",
+            turn: Turn { rotation: 90.0, mirrored: false },
+            display: (128, 96),
+            is_transparent: false,
             checks: [("picture_composition_time", 3, 3), ("output_size", 37_000, 37_000), ("output_rows", 96, 96)],
         };
         let json = "{\n  \"frame\": {\n    \"track_index\": 1,\n    \"codec_name\": \"h264\",\n    \
                     \"backend_id\": \"a,b\",\n    \"requested_time\": 0.140000,\n    \"actual_time\": 0.100000,\n    \
                     \"sample_index\": 3,\n    \"width\": 128,\n    \"height\": 96,\n    \"output_size\": 37000,\n    \
-                    \"end_time\": 0.200000,\n    \"is_interlaced\": false\n  },\n  \"verified\": true,\n  \"checks\": [\n    \
+                    \"end_time\": 0.200000,\n    \"is_interlaced\": false,\n    \"output_format\": \"png\",\n    \"rotation\": 90,\n    \
+                    \"mirrored\": false,\n    \"display_width\": 128,\n    \"display_height\": 96,\n    \"is_transparent\": false\n  },\n  \"verified\": true,\n  \"checks\": [\n    \
                     { \"name\": \"picture_composition_time\", \"expected\": \"3\", \"actual\": \"3\", \"ok\": true },\n    \
                     { \"name\": \"output_size\", \"expected\": \"37000\", \"actual\": \"37000\", \"ok\": true },\n    \
                     { \"name\": \"output_rows\", \"expected\": \"96\", \"actual\": \"96\", \"ok\": true }\n  ]\n}\n";
         assert_eq!(report.to_json(), json);
         let xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<omva verified=\"true\"><frame track_index=\"1\" codec_name=\"h264\" \
                    backend_id=\"a,b\" requested_time=\"0.140000\" actual_time=\"0.100000\" sample_index=\"3\" \
-                   width=\"128\" height=\"96\" output_size=\"37000\" end_time=\"0.200000\" is_interlaced=\"false\" /><checks>\
+                   width=\"128\" height=\"96\" output_size=\"37000\" end_time=\"0.200000\" is_interlaced=\"false\" output_format=\"png\" rotation=\"90\" mirrored=\"false\" \
+                   display_width=\"128\" display_height=\"96\" is_transparent=\"false\" /><checks>\
                    <check name=\"picture_composition_time\" expected=\"3\" actual=\"3\" ok=\"true\"/>\
                    <check name=\"output_size\" expected=\"37000\" actual=\"37000\" ok=\"true\"/>\
                    <check name=\"output_rows\" expected=\"96\" actual=\"96\" ok=\"true\"/></checks></omva>\n";
         assert_eq!(report.to_xml(), xml);
-        let csv = "frame,1,h264,\"a,b\",0.140000,0.100000,3,128,96,37000,0.200000,false\ncheck,picture_composition_time,3,3,true\n\
+        let csv = "frame,1,h264,\"a,b\",0.140000,0.100000,3,128,96,37000,0.200000,false,png,90,false,128,96,false\ncheck,picture_composition_time,3,3,true\n\
                    check,output_size,37000,37000,true\ncheck,output_rows,96,96,true\nverified,true\n";
         assert_eq!(report.to_csv(), csv);
     }
@@ -558,6 +578,7 @@ mod tests {
             width,
             height,
             planes: [plane(0, width, height), plane(1, width / 2, height / 2), plane(2, width / 2, height / 2)],
+            alpha: None,
             places: (2, 2),
             color: h264::ColorInfo { matrix_coefficients: Some(1), ..Default::default() },
             sample_aspect: None,
@@ -608,7 +629,6 @@ mod tests {
             };
             let mut expected = Vec::new();
             for y in 0..6 {
-                expected.push(0);
                 for x in 0..width as usize {
                     let (cb, cr) = (sample(1, x / 2, y / 2), sample(2, x / 2, y / 2));
                     expected.extend(pixel(sample(0, x, y), cb, cr, true, false));
@@ -619,72 +639,66 @@ mod tests {
     }
 
     #[test]
-    fn the_checksums_follow_their_definitions() {
-        fn crc(data: &[u8]) -> u32 {
-            !data.iter().fold(u32::MAX, |c, &byte| {
-                (0..8).fold(c ^ byte as u32, |c, _| if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 })
-            })
+    fn a_file_with_a_wrong_byte_is_refused() {
+        let path = std::env::temp_dir().join(format!("omva-frame-{}.png", std::process::id()));
+        let path = path.to_str().expect("a name in UTF-8");
+        let pixels: Vec<u8> = (0..3 * 4 * 3).map(|i| (i * 91) as u8).collect();
+        let png = |size, channels, pixels: &[u8]| Content::Png { size, channels, pixels: pixels.to_vec() };
+        let jpeg = |pixels: &[u8], quality| Content::Jpeg { planes: jpeg_planes(pixels, (4, 3), (1, 1)), quality };
+        for content in [png((4, 3), 3, &pixels), png((3, 3), 4, &pixels), jpeg(&pixels, 90)] {
+            let file = content.encoded().expect("encoded");
+            let check = |found: &[u8]| {
+                std::fs::write(path, found).expect("written");
+                content.verify(path, &file)
+            };
+            assert_eq!(check(&file), Some((file.len(), 3)));
+            for at in 0..file.len() {
+                let mut damaged = file.clone();
+                damaged[at] ^= 1;
+                assert_eq!(check(&damaged), None, "byte {at}");
+                assert_eq!(check(&file[..at]), None, "{at} bytes");
+            }
+            assert_eq!(check(&[&file[..], &[0]].concat()), None);
         }
-        fn adler(data: &[u8]) -> (u32, u32) {
-            data.iter().fold((1, 0), |(a, b), &byte| {
-                let a = (a + byte as u32) % 65521;
-                (a, (b + a) % 65521)
-            })
-        }
-        // The check values of both, for the digits 1 to 9.
-        assert_eq!((crc32(b"123456789"), adler32((1, 0), b"123456789")), (0xCBF4_3926, (0x01DE, 0x091E)));
-        let data: Vec<u8> = (0..20_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
-        for length in (0..100).chain([5551, 5552, 5553, 11_104, 20_000]) {
-            // The largest sums come from bytes of 255.
-            for data in [&data[..length], &vec![255; length][..]] {
-                assert_eq!((crc32(data), adler32((1, 0), data)), (crc(data), adler(data)), "{length}");
-                let (front, back) = data.split_at(length / 3);
-                assert_eq!(adler32(adler32((1, 0), front), back), adler(data), "{length}");
+        // Right files with other pictures in them.
+        let mut other = pixels.clone();
+        other[7] ^= 1;
+        let all = [png((4, 3), 3, &pixels), png((3, 4), 3, &pixels), png((4, 3), 3, &other), png((3, 3), 4, &pixels), jpeg(&pixels, 100), jpeg(&[200; 36], 100)];
+        for (i, one) in all.iter().enumerate() {
+            let file = one.encoded().expect("encoded");
+            std::fs::write(path, &file).expect("written");
+            for (j, two) in all.iter().enumerate() {
+                assert_eq!(two.verify(path, &file).is_some(), i == j, "{i} {j}");
             }
         }
+        std::fs::remove_file(path).expect("removed");
     }
 
     #[test]
-    fn a_png_with_a_wrong_byte_is_refused() {
-        let path = std::env::temp_dir().join(format!("omva-frame-{}.png", std::process::id()));
-        let path = path.to_str().expect("a name in UTF-8");
-        let check = |file: &[u8], width: u32, height: u32, rows: &[u8]| {
-            std::fs::write(path, file).expect("written");
-            verify_png(path, width, height, rows).is_ok()
-        };
-        let rows: Vec<u8> = (0..3 * (1 + 3 * 4)).map(|i| i as u8).collect();
-        let file = write_png(4, 3, &rows);
-        assert!(check(&file, 4, 3, &rows));
-        for at in 0..file.len() {
-            for bit in 0..8 {
-                let mut damaged = file.clone();
-                damaged[at] ^= 1 << bit;
-                assert!(!check(&damaged, 4, 3, &rows), "byte {at}, bit {bit}");
+    fn jpeg_gets_the_colours_of_its_standard() {
+        // ITU-T T.871 for R, G, B, white, and a gray of 64.
+        let known = [([255, 0, 0], [76, 85, 255]), ([0, 255, 0], [150, 44, 21]), ([0, 0, 255], [29, 255, 107]), ([255; 3], [255, 128, 128]), ([64; 3], [64, 128, 128])];
+        for (rgb, wanted) in known {
+            for places in [(1, 1), (2, 1), (1, 2), (2, 2)] {
+                // An odd size, so that the last samples of colour stand for fewer pixels.
+                let image = jpeg_planes(&rgb.repeat(15), (5, 3), places);
+                assert_eq!((image.planes[0].h, image.planes[0].v, image.planes[1].data.len()), (places.0, places.1, 5usize.div_ceil(places.0) * 3usize.div_ceil(places.1)));
+                for (plane, value) in image.planes.iter().zip(wanted) {
+                    assert!(plane.data.iter().all(|&found| found == value), "{rgb:?} {places:?} {:?}", plane.data);
+                }
             }
-            assert!(!check(&file[..at], 4, 3, &rows), "{at} bytes");
         }
-        assert!(!check(&[&file[..], &[0]].concat(), 4, 3, &rows));
-        assert!(!check(&file, 3, 4, &rows));
-        assert!(!check(&file, 4, 3, &rows[1..]));
-        // A right file with a row too few, and with other content.
-        assert!(!check(&write_png(4, 3, &rows[..26]), 4, 3, &rows));
-        assert!(!check(&write_png(4, 3, &[1; 39]), 4, 3, &rows));
+        // The mean of four pixels: 128 - 0.168736 * 63.75 + 191.25 / 2.
+        let image = jpeg_planes(&[[255, 0, 0], [0, 0, 255], [0, 0, 255], [0, 0, 255]].concat(), (2, 2), (2, 2));
+        assert_eq!(image.planes[1].data, [213]);
+    }
 
-        // A wrong Adler-32 whose chunk has the right CRC.
-        let mut wrong = file.clone();
-        let end = wrong.len() - 12 - 4;
-        wrong[end - 1] ^= 1;
-        let begin = 8 + 25 + 4;
-        let crc = crc32(&wrong[begin..end]);
-        wrong[end..end + 4].copy_from_slice(&crc.to_be_bytes());
-        assert!(!check(&wrong, 4, 3, &rows));
-
-        // Exactly one, and a little more than one of the largest blocks.
-        for length in [STORED - 1, STORED, STORED + 1, 3 * STORED] {
-            let rows = vec![7; length];
-            assert!(check(&write_png(9, 9, &rows), 9, 9, &rows), "{length}");
+    #[test]
+    fn the_name_says_what_is_written() {
+        for (name, wanted) in [("a.png", false), ("a.JPG", true), ("b.c/a.jpeg", true), ("a", false), ("b.jpg/a", false), ("a.picture", false)] {
+            assert_eq!(is_jpeg(name).ok(), Some(wanted), "{name}");
         }
-        std::fs::remove_file(path).expect("removed");
+        assert_eq!(is_jpeg("x/a.WebP").unwrap_err().code, "unsupported_output");
     }
 
     #[test]

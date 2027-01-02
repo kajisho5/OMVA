@@ -76,7 +76,9 @@ JOBS = {
               ("a picture in 20 s of interlaced 1080p", "interlaced.mp4", "{in} --output {out}.png --time 10.5",
                ["ffmpeg -ss 10.5 -i {in} -frames:v 1 {out}.png"]),
               ("a picture 10 s behind the only key frame", "one-key.mp4", "{in} --output {out}.png --time 10",
-               ["ffmpeg -ss 10 -i {in} -frames:v 1 {out}.png"])],
+               ["ffmpeg -ss 10 -i {in} -frames:v 1 {out}.png"]),
+              ("a photo of 12 megapixels as PNG", "photo.jpg", "{in} --output {out}.png", ["ffmpeg -i {in} {out}.png"]),
+              ("a PNG of 12 megapixels as JPEG", "photo.png", "{in} --output {out}.jpg", ["ffmpeg -i {in} -q:v 3 {out}.jpg"])],
     "analyze": [("1 min of 1080p", "movie.mp4", "{in}",
                  [REPORT, KEYS, "ffmpeg -i {in} -vn -af silencedetect=n=-60dB:d=2,ebur128=peak=true:framelog=quiet -f null -"])],
     "convert": [("the sound of 1 min of 1080p at another loudness", "movie.mp4", "{in} --output {out} --loudness -20 --true-peak -1",
@@ -113,6 +115,10 @@ def make(name, path):
         media.movie(path + ".mp4", 600, size=(1920, 1080))
         ffmpeg("-i", path + ".mp4", "-c", "copy", *encoders[name], path)
         os.remove(path + ".mp4")
+        return
+    if name in ("photo.jpg", "photo.png"):
+        ffmpeg("-f", "lavfi", "-i", "gradients=size=4000x3000:seed=7:c0=0x204060:c1=0xE0B070:nb_colors=4,format=rgb24,noise=alls=8:allf=u:all_seed=3",
+               "-frames:v", "1", *(["-q:v", "3", "-pix_fmt", "yuvj420p"] if name == "photo.jpg" else []), path)
         return
     if name == "one-key.mp4":
         media.movie(path, 600, size=(1920, 1080), keys=600)

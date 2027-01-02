@@ -1,4 +1,4 @@
-# OMVA ムービーモデルとストリームコピー書き出し 仕様 v0.10 ドラフト
+# OMVA ムービーモデルとストリームコピー書き出し 仕様 v0.12 ドラフト
 
 2026-12-23 作成。MP4/MOV を読むときに各部品が共有する内容（ムービーモデル。§3・§4）と、remux・cut・extract・join が再エンコードなしで MP4/MOV を書くときに共有する内容（§5〜§8）を定める。各部品がこのモデルを使って何をするかは、それぞれの仕様に書く。remux は stage2-spec.md、cut・extract・join は cut-extract-join-spec.md、probe は probe-spec.md、decode は audio-decode-spec.md、frame は frame-extract-spec.md、black は black-spec.md、analyze は analyze-spec.md である。エラーコードは OMVA エラー分類レジストリ 0.8 に従う。
 
@@ -99,9 +99,10 @@
 
 ### 3.6 ほかの形式のファイル
 
-Matroska と WebM のファイル（matroska-spec.md）、MPEG トランスポートストリーム（mpegts-spec.md）、FLAC のファイル（flac-spec.md）、AC-3・E-AC-3・AAC のフレームだけのファイル（ac3-spec.md §3）は、それと同じ内容のムービーとして読む。リーダーは §3 のボックスでファイルの内容を記述し、本書のすべての規則をそれに適用する。**部品の仕様で、入力について MP4/MOV と書いてある所は、これらの形式を含む。** 違いは次の点だけである。
+Matroska と WebM のファイル（matroska-spec.md）、MPEG トランスポートストリーム（mpegts-spec.md）、FLAC のファイル（flac-spec.md）、AC-3・E-AC-3・AAC のフレームだけのファイル（ac3-spec.md §3）、JPEG か PNG の画像1枚だけのファイル（image-spec.md §3）は、それと同じ内容のムービーとして読む。リーダーは §3 のボックスでファイルの内容を記述し、本書のすべての規則をそれに適用する。**部品の仕様で、入力について MP4/MOV と書いてある所は、これらの形式を含む。** 違いは次の点だけである。
 
 - レポートには、ファイルそのものの形式とサイズを載せる。`unrecognized_bytes` は、録画の終わりより後ろにあるバイト数である。ファイルを書き出す部品は、このバイト数を `not_carried_over` に載せる
+- 画像1枚だけのファイルには長さが無い。受け付けるのは、長さを必要としない probe、analyze、frame だけである
 - トランスポートストリームは、ひと続きのバイト列ではない。ムービーの中の位置は、ストリームの中の位置である
 - その形式が示していて、ムービーで表せないものは、`not_carried_over` に載せる
 - MP4 にサンプルエントリの無いコーデックのトラックは、独自の種別 `mkv ` のエントリを持つ。情報を示すことはできるが、MP4 には書き出さない。MP4 へコピーする必要がある場合、remux、cut、join、convert は unsupported_format / unsupported_codec を返す。Matroska のファイルには書ける（matroska-spec.md §8）
@@ -321,6 +322,7 @@ OMVA エラー分類レジストリ 0.8 から参照するコード: `file_not_f
 
 ## 変更履歴
 
+- v0.12（2027-01-02）: JPEG か PNG の画像1枚だけのファイルを読むようにした（§3.6）
 - v0.11（2027-01-02）: AC-3・E-AC-3・AAC のフレームだけのファイルを読むようにした（§3.6）
 - v0.10（2027-01-01）: FLAC のファイルを読むようにした（§3.6）
 - v0.9（2027-01-01）: MPEG トランスポートストリームを読むようにした（§3.6）

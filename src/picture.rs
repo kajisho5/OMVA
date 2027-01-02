@@ -1,23 +1,30 @@
-//! The pictures of an H.264, HEVC, AV1, VP9, VP8 or MPEG-2 track in an MP4 or MOV file: which track is meant,
+//! The pictures of a track in an MP4 or MOV file: which track is meant,
 //! which samples a decoder needs for a picture, and in which form it takes
 //! them. The rules are those of the frame specification, §3 and §4.4.
 
 use crate::h264::{self, AccessUnitIn, ColorInfo, Stated};
+use crate::images::Coding;
 use crate::input::Input;
 use crate::movie::{u16_at, Movie, Sample, Timeline, Track};
 use crate::probe::{kind, Kind};
 use crate::video::{self, Config, HevcConfig};
 use crate::sample_entry::picture_esds;
-use crate::{av1, corrupt, mpeg2, parse_boxes_full, unsupported, vp8, vp9, PErr, R};
+use crate::{av1, corrupt, images, mpeg2, parse_boxes_full, unsupported, vp8, vp9, PErr, R};
 use std::ops::Range;
 
 /// Read the movie `input` and find its video track `number`, counted from 1.
 /// Returns the index of the track among all tracks.
 pub fn open(input: Input, number: u64) -> R<(Movie, usize)> {
+    let (movie, index) = open_any(input, number)?;
+    if movie.is_still() { Err(images::refused()) } else { Ok((movie, index)) }
+}
+
+/// The same, also for a file with a single picture.
+pub fn open_any(input: Input, number: u64) -> R<(Movie, usize)> {
     if !matches!(kind(&input)?, Kind::Movie) {
         return Err(unsupported("unsupported_format", "the file is not an MP4 or MOV file"));
     }
-    let movie = Movie::read_input(input)?;
+    let movie = Movie::read_any(input)?;
     let videos: Vec<usize> = (0..movie.tracks.len()).filter(|&i| movie.tracks[i].kind == "video").collect();
     if videos.is_empty() {
         return Err(unsupported("no_video_track", "the file has no video track"));
@@ -58,6 +65,16 @@ pub fn configuration(movie: &Movie, track: &Track, sample: usize) -> R<Config> {
         b"vp09" | b"vp08" => b"vpcC",
         // QuickTime has nothing but the stream.
         b"m2v1" => return Ok(Config::Mpeg2(Vec::new(), colours_of(&movie.moov[place.clone()])?)),
+        // The names of QuickTime. Its formats with two fields in a sample have others.
+        b"jpeg" => return Ok(Config::Single(Coding::Jpeg(colours_of(&movie.moov[place.clone()])?))),
+        b"png " => return Ok(Config::Single(Coding::Png(colours_of(&movie.moov[place.clone()])?))),
+        b"mp4v" if picture_esds(&movie.moov[place.clone()]).object_type_indication == Some(0x6C) => {
+            return Ok(Config::Single(Coding::Jpeg(colours_of(&movie.moov[place.clone()])?)));
+        }
+        // mp4ra.org has this number for PNG.
+        b"mp4v" if picture_esds(&movie.moov[place.clone()]).object_type_indication == Some(0x6D) => {
+            return Ok(Config::Single(Coding::Png(colours_of(&movie.moov[place.clone()])?)));
+        }
         // ISO/IEC 14496-1: the profiles of MPEG-2 have these numbers.
         b"mp4v" if matches!(picture_esds(&movie.moov[place.clone()]).object_type_indication, Some(0x60..=0x65)) => {
             let entry = &movie.moov[place.clone()];
@@ -67,7 +84,7 @@ pub fn configuration(movie: &Movie, track: &Track, sample: usize) -> R<Config> {
         b"mkv " if crate::sample_entry::foreign_codec(&movie.moov[place.clone()], track.stsd_version, track.kind) == b"V_VP9" => {
             return Err(unsupported("unsupported_codec", "the first picture of the VP9 track has 4:4:0 colours, or is damaged"));
         }
-        _ => return Err(unsupported("unsupported_codec", "the pictures are neither H.264 (avc1), HEVC (hvc1, hev1), AV1 (av01), VP9 (vp09), VP8 (vp08) nor MPEG-2 (m2v1, mp4v)")),
+        _ => return Err(unsupported("unsupported_codec", "the pictures are neither H.264 (avc1), HEVC (hvc1, hev1), AV1 (av01), VP9 (vp09), VP8 (vp08), MPEG-2 (m2v1, mp4v), JPEG (jpeg, mp4v) nor PNG (png, mp4v)")),
     };
     let entry = &movie.moov[place.clone()];
     // The fields of a sample entry for video end there.
@@ -257,6 +274,8 @@ pub enum Units {
     Vp9,
     Vp8,
     Mpeg2,
+    /// Each picture stands for itself.
+    Single,
 }
 
 impl Units {
@@ -268,6 +287,7 @@ impl Units {
             Config::Vp9(_) => Units::Vp9,
             Config::Vp8(_) => Units::Vp8,
             Config::Mpeg2(..) => Units::Mpeg2,
+            Config::Single(_) => Units::Single,
         })
     }
 }
@@ -335,6 +355,7 @@ pub fn content(movie: &Movie, sample: &Sample, units: Units) -> R<Content> {
             return Ok(Content { idr, is_needed: true, ..Content::default() });
         }
         Units::Mpeg2 => return mpeg2_content(movie, sample),
+        Units::Single => return Ok(Content { idr: true, ..Content::default() }),
     };
     let mut content = Content::default();
     let is_whole = first_bytes(movie, sample, length_size, |[first, second]| match temporal_layers {

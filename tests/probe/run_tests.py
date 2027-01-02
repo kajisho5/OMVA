@@ -428,6 +428,22 @@ def test_frames_of_sound(tmp):
               and abs(stream["duration"] - frames * frame / 48000) < 1e-6 and report["checks"][0]["actual"] == str(frames), out + err)
 
 
+def test_pictures(tmp):
+    """A file with a single picture has neither a duration nor a rate."""
+    for name, form, codec in (("a.png", "png", "png"), ("a.jpg", "jpeg", "mjpeg")):
+        path = os.path.join(tmp, name)
+        ffmpeg("-f", "lavfi", "-i", "testsrc=size=160x90", "-frames:v", "1", path)
+        size = os.path.getsize(path)
+        with open(path, "ab") as f:
+            f.write(b"more")
+        code, out, err = run_probe(path)
+        report = json.loads(out) if code == 0 else {"streams": [{}], "format": {}}
+        stream, whole = report["streams"][0], report["format"]
+        check(f"pictures: {name}", (stream.get("codec_name"), stream.get("width"), stream.get("height")) == (codec, 160, 90)
+              and (whole.get("format_name"), whole.get("size"), whole.get("unrecognized_bytes")) == (form, size + 4, 4), out + err)
+        check(f"pictures: {name} states no time", not {"duration", "bit_rate", "avg_frame_rate"} & (set(stream) | set(whole)), out)
+
+
 def test_other_formats(tmp):
     video = ["-f", "lavfi", "-i", "testsrc=size=160x90:rate=25:duration=0.4"]
     sound = ["-f", "lavfi", "-i", SOUND]
@@ -438,8 +454,7 @@ def test_other_formats(tmp):
         ("a.flv", video + ["-c:v", "flv"], "flv"), ("a.wmv", video + ["-c:v", "msmpeg4"], "asf"),
         ("a.mxf", video + ["-c:v", "mpeg2video"], "mxf"), 
         ("a.opus", sound, "ogg"), ("a.aiff", sound, "aiff"), ("a.caf", sound, "caf"),
-        ("a.w64", sound, "wave64"), ("a.gif", video, "gif"), ("a.png", video + ["-frames:v", "1"], "png"),
-        ("a.jpg", video + ["-frames:v", "1"], "jpeg"),
+        ("a.w64", sound, "wave64"), ("a.gif", video, "gif"),
     ]
 
     def one(case):
@@ -456,7 +471,7 @@ def test_other_formats(tmp):
 def main():
     groups = [test_golden, test_names, test_picture, test_times, test_channels, test_sample_rates, test_qt_v2,
               test_object_type, test_subtitle_track, test_mpeg_audio, test_wav, test_frames_of_sound,
-              test_other_formats]
+              test_pictures, test_other_formats]
     for group in groups:
         with tempfile.TemporaryDirectory() as tmp:
             try:

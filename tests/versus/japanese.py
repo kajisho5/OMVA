@@ -66,6 +66,8 @@ JAPANESE = {
     "20 s of AV1 in 1080p": "AV1 の 1080p の動画20秒",
     "20 s of VP9 in 1080p": "VP9 の 1080p の動画20秒",
     "20 s of 1080p with one key frame": "キーフレームが1枚だけの 1080p の動画20秒",
+    "a photo of 12 megapixels as PNG": "1200万画素の写真を PNG にする",
+    "a PNG of 12 megapixels as JPEG": "1200万画素の PNG を JPEG にする",
     "a picture 10 s behind the only key frame": "1枚だけのキーフレームから10秒後の画像",
     "the sound of 1 min of 1080p at another loudness": "1080p の動画1分の音量を変える",
     "subtitles added to 1 min of 1080p": "1080p の動画1分に字幕を付ける",

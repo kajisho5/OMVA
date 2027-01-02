@@ -73,7 +73,7 @@ impl Orientation {
     }
 
     /// The samples as they are shown, from stored ones with so many in a row.
-    fn apply(self, plane: Vec<u8>, width: usize) -> Vec<u8> {
+    pub fn apply<T: Copy>(self, plane: Vec<T>, width: usize) -> Vec<T> {
         if self == Orientation::UPRIGHT {
             return plane;
         }

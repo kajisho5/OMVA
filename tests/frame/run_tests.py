@@ -8,7 +8,9 @@ with the `frame` binary, and verifies:
     the section-6 integer conversion, implemented here in Python, of
     ffmpeg's own decode of the same sample) -- the pixel pass criterion
     is exact equality, per spec section 11;
-  * PNG byte structure (signature, IHDR/IDAT/IEND only, stored DEFLATE);
+  * PNG byte structure (signature, IHDR/IDAT/IEND only), unpacked here;
+  * single pictures, movies of JPEG and PNG pictures, JPEG output, and
+    pictures that are shown turned (images.py);
   * report fields in JSON / XML / CSV forms;
   * which picture belongs to a time, for movies whose pictures appear at
     times that follow from how the file was made (spec section 4);
@@ -25,10 +27,12 @@ import tempfile
 import zlib
 from fractions import Fraction
 
+import images
+
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 BIN = os.path.join(ROOT, "target/release/frame")
 USAGE = ("frame [--format json|xml|csv] [--time <seconds>] "
-         "[--track <n>] [--overwrite] <input> --output <path>")
+         "[--track <n>] [--quality 1-100] [--overwrite] <input> --output <path>")
 FAILURES = []
 
 
@@ -54,12 +58,12 @@ def check(name, cond, detail=""):
 # ----------------------------------------------------------------------
 # PNG reading (independent of the implementation under test)
 # ----------------------------------------------------------------------
-def read_png_rgb(path):
+def read_png(path):
+    """The size, the number of channels, the pixels and the whole file. The
+    structure is checked against section 7 of the specification."""
     data = open(path, "rb").read()
-    assert data[:8] == b"\x89PNG\r\n\x1a\n", "bad signature"
-    pos = 8
-    chunks = []
-    idat = b""
+    assert data[:8] == bytes([137, 80, 78, 71, 13, 10, 26, 10]), "signature"
+    pos, chunks, idat = 8, [], b""
     while pos < len(data):
         (ln,) = struct.unpack(">I", data[pos:pos + 4])
         typ = data[pos + 4:pos + 8]
@@ -70,19 +74,41 @@ def read_png_rgb(path):
         if typ == b"IDAT":
             idat += body
         pos += 12 + ln
-    assert chunks == [b"IHDR", b"IDAT", b"IEND"], chunks
-    w, h, bd, ct, comp, filt, inter = struct.unpack(">IIBBBBB", chunks and open(path, "rb").read()[16:29])
-    assert (bd, ct, comp, filt, inter) == (8, 2, 0, 0, 0), "IHDR fields"
-    assert idat[:2] == b"\x78\x01", "zlib header must be 78 01"
-    raw = zlib.decompress(idat)
-    stride = 1 + w * 3
-    assert len(raw) == stride * h, "raw size"
-    rgb = bytearray()
+    assert chunks[0] == b"IHDR" and chunks[-1] == b"IEND" and set(chunks[1:-1]) == {b"IDAT"}, chunks
+    w, h, bd, ct, comp, filt, inter = struct.unpack(">IIBBBBB", data[16:29])
+    assert (bd, comp, filt, inter) == (8, 0, 0, 0) and ct in (2, 6), "IHDR fields"
+    n = 3 if ct == 2 else 4
+    raw, stride = zlib.decompress(idat), w * n
+    assert len(raw) == (stride + 1) * h, "raw size"
+    out, above = bytearray(), bytes(stride)
     for y in range(h):
-        row = raw[y * stride:(y + 1) * stride]
-        assert row[0] == 0, "filter byte must be 0"
-        rgb += row[1:]
-    return w, h, bytes(rgb), data
+        kind, row = raw[y * (stride + 1)], bytearray(raw[y * (stride + 1) + 1:(y + 1) * (stride + 1)])
+        if kind == 1:
+            for i in range(n, stride):
+                row[i] = (row[i] + row[i - n]) & 255
+        elif kind == 2:
+            row = bytearray((v + u) & 255 for v, u in zip(row, above))
+        elif kind == 3:
+            for i in range(stride):
+                row[i] = (row[i] + ((row[i - n] if i >= n else 0) + above[i]) // 2) & 255
+        elif kind == 4:
+            for i in range(stride):
+                left, corner = (row[i - n], above[i - n]) if i >= n else (0, 0)
+                up = above[i]
+                by_left, by_up, by_corner = abs(up - corner), abs(left - corner), abs(left + up - 2 * corner)
+                best = left if by_left <= by_up and by_left <= by_corner else up if by_up <= by_corner else corner
+                row[i] = (row[i] + best) & 255
+        else:
+            assert kind == 0, "filter type"
+        out += row
+        above = row
+    return w, h, n, bytes(out), data
+
+
+def read_png_rgb(path):
+    w, h, n, pixels, data = read_png(path)
+    assert n == 3, "a picture without transparency must be RGB"
+    return w, h, pixels, data
 
 
 # ----------------------------------------------------------------------
@@ -503,6 +529,9 @@ def main():
     # ---- what a movie shows when -------------------------------------
     test_what_the_movie_shows(tmp)
 
+    # ---- single pictures, JPEG and PNG, turned pictures -----------------
+    images.test(sys.modules[__name__], tmp)
+
     # ---- determinism --------------------------------------------------
     d1 = os.path.join(tmp, "o_det1.png")
     d2 = os.path.join(tmp, "o_det2.png")
@@ -522,7 +551,7 @@ def main():
     size = os.path.getsize(xout)
     rows = r.stdout.split("\n")
     check("csv report", r.returncode == 0 and rows[0].startswith("omva,frame,") and rows[1:] ==
-          [f"frame,0,h264,omva-cpu-h264,0.000000,0.000000,0,320,180,{size},0.100000,false", "check,picture_composition_time,0,0,true",
+          [f"frame,0,h264,omva-cpu-h264,0.000000,0.000000,0,320,180,{size},0.100000,false,png,0,false,320,180,false", "check,picture_composition_time,0,0,true",
            f"check,output_size,{size},{size},true", "check,output_rows,180,180,true", "verified,true", ""],
           r.stdout[:400])
     r = extract("json", base, xout, ("--overwrite",))

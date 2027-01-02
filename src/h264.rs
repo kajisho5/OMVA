@@ -108,6 +108,8 @@ pub struct DecodedFrame {
     pub width: u32,
     pub height: u32,
     pub planes: [Plane; 3],
+    /// How opaque each pixel is, if the picture is transparent in parts.
+    pub alpha: Option<Vec<u8>>,
     /// For how many samples of luma there is one of each colour: across and down. 2 and 2
     /// is 4:2:0.
     pub places: (u32, u32),
@@ -2475,7 +2477,7 @@ impl Task {
         let planes = [(); 3].map(|_| Plane { data: Vec::new(), stride: 0 });
         let sample_aspect = sps.sample_aspect;
         let frame =
-            DecodedFrame { source_index, pts, random_access, width, height, planes, places: (2, 2), color, sample_aspect, is_interlaced };
+            DecodedFrame { source_index, pts, random_access, width, height, planes, alpha: None, places: (2, 2), color, sample_aspect, is_interlaced };
         Ok(Decoded { frame, crop, samples })
     }
 }

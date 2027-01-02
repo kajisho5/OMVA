@@ -597,6 +597,8 @@ def frame(score, folder):
     # The B pictures in front of a later I picture refer to the group before it.
     ask("a picture of MPEG-2", 75, folder("mpeg2.ts", lambda path: ffmpeg("-i", plain, "-an", *MPEG2, "-g", "15", path)), 2.5)
     ask("a picture of interlaced H.264", 75, folder("interlaced.mp4", lambda path: ffmpeg("-i", plain, "-an", *INTERLACED, "-g", "60", path)), 2.5)
+    ask("a picture of Motion JPEG", 75, folder("mjpeg.mov", lambda path: ffmpeg("-i", plain, "-an", "-c:v", "mjpeg", "-q:v", "3", path)), 2.5)
+    ask("a picture of PNG in MKV", 75, folder("png.mkv", lambda path: ffmpeg("-i", plain, "-an", "-c:v", "png", path)), 2.5)
     # Each picture of this stream comes with its checksum.
     data = bytearray(read(hevc))
     first = data.index(b"mdat") + 4
@@ -608,6 +610,12 @@ def frame(score, folder):
                        [write(folder("changed.mp4"), data), "--time", "0"], ["-i", folder("changed.mp4"), "-frames:v", "1"])
     turned = folder("turned.mp4", lambda path: ffmpeg("-display_rotation:v:0", "90", "-i", plain, "-an", "-c", "copy", path))
     ask("size of a picture from a phone that was held upright", [180, 320], turned, 1, size_of)
+    photo = folder("photo.jpg", lambda path: ffmpeg("-i", plain, "-frames:v", "1", path))
+    # Exif data that state nothing but the orientation 6: turn it clockwise by 90 degrees.
+    exif = b"Exif\0\0MM\0*" + struct.pack(">IHHHIHHI", 8, 1, 0x112, 3, 1, 6, 0, 0)
+    data = read(photo)
+    upright = write(folder("upright.jpg"), data[:2] + b"\xff\xe1" + struct.pack(">H", len(exif) + 2) + exif + data[2:])
+    score.ask_of_files("size of a photo from a phone that was held upright", [180, 320], size_of, "picture.png", [upright], ["-i", upright])
 
 
 def analyze(score, folder):

@@ -1,4 +1,4 @@
-# OMVA Specification for Matroska and WebM v0.2 Draft
+# OMVA Specification for Matroska and WebM v0.3 Draft
 
 Created 2027-01-01. This document states how the components read and write Matroska files (`.mkv`, `.mka`) and WebM files. Error codes are those of the OMVA Error Taxonomy Registry.
 
@@ -74,6 +74,7 @@ Files state times in whole milliseconds as a rule, so pictures at 29.97 per seco
 | V_VP9, V_VP8 | `vp09`, `vp08`; `vpcC` from `CodecPrivate` and from the first frame | |
 | V_PRORES | the type in `CodecPrivate`. Each frame gets back its length and `icpf` | |
 | V_MPEG4/ISO/SP, ASP, AP; V_MPEG2; V_MPEG1; V_MJPEG | `mp4v` with the object types 0x20, 0x61, 0x6A, 0x6C | |
+| V_MS/VFW/FOURCC with the code `MPNG` or `MJPG` in the BITMAPINFOHEADER of Windows that is its `CodecPrivate` | `png `, `jpeg`. Matroska has no name of its own for PNG, and PNG is written in this way, too | |
 | A_AAC, A_AAC/… | `mp4a`, 0x40. The older names state the configuration | 1024 or 960, 512 or 480 for LD |
 | A_MPEG/L1, L2, L3 | `mp4a`, 0x6B or 0x69 | frame header |
 | A_OPUS | `Opus`, `dOps` from `OpusHead` | first byte of the packet |
@@ -170,5 +171,6 @@ Where the results differ on purpose: ffmpeg copies the rounded times, so its MP4
 
 ## Change History
 
+- v0.3 (2027-01-02): PNG and Motion JPEG with the codes of Windows (§5)
 - v0.2 (2027-01-01): writing (§8). The reader hides as much of the start as `CodecDelay` states wherever the sound begins, keeps the order of the fields, and reads the padding of every block
 - v0.1 (2027-01-01): first version

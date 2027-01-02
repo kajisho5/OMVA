@@ -44,10 +44,10 @@ FOLDER = MEMORY if os.path.isdir(MEMORY) and shutil.disk_usage(MEMORY).free > 4e
 # What of the things that ffmpeg lists OMVA can do too, within the limits that its
 # specifications state. The names are those of ffmpeg.
 COUNTERPARTS = {
-    "demuxers": ("formats to read", ["aac", "ac3", "eac3", "flac", "matroska,webm", "mov,mp4,m4a,3gp,3g2,mj2", "mp3", "mpegts", "srt", "wav", "webvtt"]),
+    "demuxers": ("formats to read", ["aac", "ac3", "eac3", "flac", "jpeg_pipe", "matroska,webm", "mov,mp4,m4a,3gp,3g2,mj2", "mp3", "mpegts", "png_pipe", "srt", "wav", "webvtt"]),
     "muxers": ("formats to write", ["ipod", "matroska", "mov", "mp4", "wav", "webm"]),
-    "decoders": ("decoders", ["aac", "ac3", "av1", "eac3", "flac", "h264", "hevc", "mp3", "mpeg2video", "pcm_s16le", "pcm_s24le", "pcm_s32le", "pcm_u8", "subrip", "vp8", "vp9", "webvtt"]),
-    "encoders": ("encoders", ["aac", "libx264", "mov_text", "pcm_s16le", "pcm_s24le", "pcm_s32le", "pcm_u8", "png"]),
+    "decoders": ("decoders", ["aac", "ac3", "av1", "eac3", "flac", "h264", "hevc", "mjpeg", "mp3", "mpeg2video", "pcm_s16le", "pcm_s24le", "pcm_s32le", "pcm_u8", "png", "subrip", "vp8", "vp9", "webvtt"]),
+    "encoders": ("encoders", ["aac", "libx264", "mjpeg", "mov_text", "pcm_s16le", "pcm_s24le", "pcm_s32le", "pcm_u8", "png"]),
     "filters": ("filters", ["alimiter", "aphasemeter", "blackdetect", "crop", "ebur128", "fps", "freezedetect", "hflip", "loudnorm", "pad", "scale",
                             "silencedetect", "subtitles", "transpose", "vflip", "vfrdet", "volume"]),
 }
@@ -55,7 +55,6 @@ COUNTERPARTS = {
 # Questions that OMVA does not answer rightly, and why.
 UNANSWERED = {
     ("loudness", "six channels"): "more than two channels are refused (loudness-spec.md §3.1)",
-    ("frame", "size of a picture from a phone that was held upright"): "frame writes a picture as it is stored and does not say that it has to be turned",
 }
 # Jobs in which it needs more time or memory: how many times that of ffmpeg is
 # accepted, and why it is more. The newer the processor, the faster is ffmpeg in
@@ -63,6 +62,7 @@ UNANSWERED = {
 SLOW_PICTURES = "ffmpeg's H.264 decoder uses instructions that were written by hand for each kind of processor"
 SLOW_HEVC = "ffmpeg's HEVC decoder uses instructions that were written by hand for each kind of processor, and divides a picture among threads"
 SLOW_AV1 = "the decoders for AV1, VP9, VP8 and MPEG-2 decode one picture after the other and have few vector instructions. ffmpeg's use instructions that were written by hand for each kind of processor, and work on several pictures at once"
+SLOW_PHOTOS = "the pictures are decoded and written on one thread and without vector instructions written by hand, and what was written is read back and compared"
 SLOW_ENCODING = "x264 has vector instructions written by hand, and OMVA encodes at a finer quality by default"
 SLOWER = {
     ("remux", "1 min of 1080p to MKV"): (2.4, "the movie is verified in memory before it is written, and the file again afterwards. The ratio depends on the processor: 1.3 and 2.0 were measured"),
@@ -80,6 +80,8 @@ SLOWER = {
     ("black", "20 s of VP8 in 1080p"): (6, SLOW_AV1),
     ("frame", "a picture in 20 s of VP8 in 1080p"): (3.5, SLOW_AV1),
     ("black", "20 s of MPEG-2 in 1080p"): (11, SLOW_AV1),
+    ("frame", "a photo of 12 megapixels as PNG"): (2.8, SLOW_PHOTOS),
+    ("frame", "a PNG of 12 megapixels as JPEG"): (4.5, SLOW_PHOTOS),
     ("convert", "5 s of 1080p as 720p"): (2.4, SLOW_ENCODING),
     ("convert", "subtitles drawn into 5 s of 1080p"): (2.4, SLOW_ENCODING),
 }
@@ -89,6 +91,7 @@ LARGER = {
     ("black", "1 min of 1080p"): (1.4, "each thread has a decoder of its own, with the pictures that it refers to"),
     ("black", "20 s of HEVC in 1080p"): (3.2, LARGE_HEVC),
     ("frame", "a picture in 20 s of HEVC in 1080p"): (1.6, LARGE_HEVC),
+    ("frame", "a photo of 12 megapixels as PNG"): (2.6, "the pixels before and after the writing are in memory for the comparison"),
     ("black", "20 s of AV1 in 1080p"): (7, LARGE_AV1),
     ("black", "20 s of VP9 in 1080p"): (6.5, LARGE_AV1),
     ("black", "20 s of VP8 in 1080p"): (2.4, LARGE_AV1),

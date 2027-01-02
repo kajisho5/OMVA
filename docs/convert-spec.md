@@ -9,7 +9,7 @@ Status: Draft. Reference implementation: `src/convert.rs`, `src/convert_pictures
 - Input: an MP4 or MOV file, and a list of changes. Output: one file with all changes
 - **Everything that the request does not mention is copied**, bit by bit, as remux does. The report states for each track whether it was `copied`, `encoded` or `added`
 - All changes are stated in one request because each encoding costs quality. Someone who changes the volume and later something else about the same sound would encode it twice
-- Not in this version: pictures that are not H.264, HEVC, AV1, VP9, VP8 or MPEG-2 as the decoders accept them (video-decode-backend-spec.md §7.8 to §7.11 and §12), interlaced pictures, sound that is not AAC-LC. An input that needs them is refused with a reason
+- Not in this version: pictures that are not H.264, HEVC, AV1, VP9, VP8, MPEG-2, Motion JPEG or PNG as the decoders accept them (video-decode-backend-spec.md §7.8 to §7.12 and §12), interlaced pictures, pictures with transparent pixels, files with a single picture, sound that is not AAC-LC. An input that needs them is refused with a reason
 
 ## 2. Interface
 
@@ -366,6 +366,7 @@ Compared with ffmpeg 9.1, which does the same with `-af loudnorm` or `-af volume
 
 ## Change History
 
+- v0.13 (2027-01-02): Movies in Motion JPEG and PNG can be changed
 - v0.12 (2027-01-02): Pictures with more chroma samples than 4:2:0, and pictures in G, B and R, can be changed (§5.3)
 - v0.11 (2027-01-02): Pictures in VP8 and MPEG-2 can be changed. Interlaced ones are refused
 - v0.10 (2027-01-01): Pictures in AV1 and VP9 can be changed. The result is H.264 with 8 bits, in which the film grain of AV1 is part of the pictures

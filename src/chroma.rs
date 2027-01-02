@@ -2,7 +2,7 @@
 
 use crate::h264::{ColorInfo, DecodedFrame, Plane};
 use crate::scale::{self, color_place};
-use crate::{unsupported, R};
+use crate::{images, unsupported, R};
 use std::sync::OnceLock;
 
 /// Makes pictures of one size into 4:2:0. Convert specification §5.3.
@@ -63,6 +63,9 @@ impl Coarser {
         if (width, height) != self.size {
             return Err(unsupported("unsupported_format", "a picture has another size than the track states"));
         }
+        if frame.alpha.is_some() {
+            return Err(images::transparent());
+        }
         let places = frame.places;
         let [luma, blue, red] = frame.planes;
         let across = width.div_ceil(places.0) as usize;
@@ -107,6 +110,7 @@ mod tests {
             width: size.0,
             height: size.1,
             planes: [plane(0, 1, 1), plane(1, places.0, places.1), plane(2, places.0, places.1)],
+            alpha: None,
             places,
             color: ColorInfo::default(),
             sample_aspect: None,

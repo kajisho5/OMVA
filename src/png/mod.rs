@@ -2,13 +2,17 @@
 //! Values are unassociated RGBA in the image's own colour space.
 
 mod deflate;
+mod head;
 mod inflate;
 mod rows;
 mod read;
 mod write;
 
 pub use read::decode;
-pub use write::encode;
+pub use head::Head;
+pub use write::{encode, encode_pixels};
+#[cfg(test)]
+use write::chunk;
 use crate::{corrupt, unsupported, PErr, R};
 
 #[derive(Debug, PartialEq, Eq, Clone)]

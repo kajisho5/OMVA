@@ -66,6 +66,7 @@ pub mod hevc;
 mod imdct;
 pub mod h265;
 pub mod head;
+pub mod images;
 pub mod input;
 pub mod job;
 pub mod jpeg;

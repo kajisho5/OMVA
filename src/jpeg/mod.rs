@@ -4,11 +4,13 @@
 mod decode;
 mod encode;
 mod entropy;
+mod head;
 mod transform;
 
 use crate::{PErr, R};
 pub use decode::{decode, Decoder};
-pub use encode::encode;
+pub use encode::{encode, largest_error};
+pub use head::Head;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Image {
