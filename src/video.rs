@@ -4,7 +4,9 @@
 
 use crate::h264::{self, AccessUnitIn, ColorInfo, DecodedFrame, Plane, Stated};
 use crate::parallel::{self, Helpers};
-use crate::{av1, corrupt, ffv1, gif, hevc, images, io_err, mpeg2, unsupported, vp8, vp9, webp, PErr, R};
+use crate::plain_pictures;
+use crate::theora_dirac_h261::h261;
+use crate::{av1, corrupt, ffv1, gif, hevc, images, io_err, mpeg2, png, theora_full, unsupported, vp8, vp9, webp, PErr, R};
 use std::borrow::Cow;
 use std::sync::Arc;
 
@@ -26,9 +28,17 @@ pub enum Config {
     Single(images::Coding),
     /// The start of the file, up to the first picture.
     Gif(Vec<u8>),
+    /// The signature of an animation in PNG, and the chunks that count for all of its pictures.
+    Apng(Vec<u8>),
     /// The size of an animation in WebP.
     Webp(usize, usize),
     Ffv1(Ffv1Config),
+    /// Pictures without compression, and those whose blocks stand for themselves.
+    Plain(plain_pictures::Coding),
+    /// What the file states about the colours. H.261 knows one matrix and two sizes.
+    H261(ColorInfo),
+    /// The three headers of Theora, and what the file states about the colours.
+    Theora([Vec<u8>; 3], ColorInfo),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -64,7 +74,11 @@ impl Config {
             Config::Single(images::Coding::Jpeg2000(_)) => "jpeg2000",
             Config::Single(images::Coding::Other(format, ..)) => format.names().0,
             Config::Gif(_) => "gif",
+            Config::Apng(_) => "apng",
             Config::Ffv1(_) => "ffv1",
+            Config::Plain(coding) => coding.codec_name(),
+            Config::H261(_) => "h261",
+            Config::Theora(..) => "theora",
         }
     }
 
@@ -82,7 +96,11 @@ impl Config {
             Config::Single(images::Coding::Jpeg2000(_)) => "omva-cpu-jpeg2000",
             Config::Single(images::Coding::Other(..)) => "omva-cpu-image",
             Config::Gif(_) => "omva-cpu-gif",
+            Config::Apng(_) => "omva-cpu-apng",
             Config::Ffv1(_) => "omva-cpu-ffv1",
+            Config::Plain(_) => "omva-cpu-plain",
+            Config::H261(_) => "omva-cpu-h261",
+            Config::Theora(..) => "omva-cpu-theora",
         }
     }
 
@@ -97,9 +115,14 @@ impl Config {
             Config::Vp9(_) | Config::Vp8(_) | Config::Single(_) => return Ok(None),
             Config::Mpeg2(headers, color) => return mpeg2_stated(headers, color),
             Config::Gif(header) => return Ok(Some(rgb(gif::Decoder::new(header)?.size()))),
+            Config::Apng(header) => return Ok(Some(rgb(png::animated::Decoder::new(header)?.size()))),
             Config::Webp(width, height) => return Ok(Some(rgb((*width, *height)))),
             Config::Ffv1(config) if config.record.is_empty() => return Ok(None),
             Config::Ffv1(config) => return config.stated(&[]).map(Some),
+            Config::Plain(coding) => return Ok(Some(coding.stated())),
+            // Only the pictures say which size they have.
+            Config::H261(_) => return Ok(None),
+            Config::Theora(headers, color) => return theora_stated(&theora(headers)?.1, color).map(Some),
         };
         let mut stated = Vec::new();
         for set in config.sets()? {
@@ -120,6 +143,11 @@ impl Config {
             })),
             Config::Mpeg2(_, color) => mpeg2_stated(sample, color),
             Config::Single(coding) => coding.stated(sample).map(Some),
+            Config::H261(color) => {
+                let is_large = sample.get(3).is_some_and(|byte| byte >> 3 & 1 == 1);
+                let (width, height) = if is_large { (352, 288) } else { (176, 144) };
+                Ok(Some(Stated { width, height, color: completed(VP8_COLOR, color), sample_aspect: H261_PIXEL }))
+            }
             // The shape of the pixels lies in front of each part of a picture.
             Config::Ffv1(config) => {
                 let frame = ffv1::Decoder::new(config.width, config.height, &config.record)?.decode(sample)?;
@@ -149,6 +177,38 @@ impl Ffv1Config {
         let says_nothing = self.color == ColorInfo::default();
         ColorInfo { full_range: self.color.full_range || says_nothing && !format.chroma, ..self.color }
     }
+}
+
+/// The picture is 4:3 (Rec. ITU-T H.261 §3.1).
+const H261_PIXEL: Option<(u16, u16)> = Some((12, 11));
+
+/// A decoder of Theora, and what its first header says.
+fn theora([id, comments, setup]: &[Vec<u8>; 3]) -> R<(theora_full::Decoder, theora_full::Info)> {
+    let decoder = theora_full::Decoder::new(id, comments, setup)?;
+    let info = *decoder.info();
+    // Between two samples of colour there is no place for the edge of a picture.
+    let (x, y) = (info.pic_x, info.pic_y + info.pic_height);
+    if x % 2 > 0 && info.pf != 3 || y % 2 > 0 && info.pf == 0 {
+        return Err(unsupported("unsupported_format", "the visible part of the Theora pictures begins between two samples of colour"));
+    }
+    Ok((decoder, info))
+}
+
+fn theora_stated(info: &theora_full::Info, file: &ColorInfo) -> R<Stated> {
+    let side = |size: usize| u32::try_from(size).map_err(|_| unsupported("unsupported_format", "a size of Theora that does not fit into its field"));
+    Ok(Stated { width: side(info.pic_width)?, height: side(info.pic_height)?, color: theora_color(info, file), sample_aspect: shape(info.aspect) })
+}
+
+/// Its two colour spaces differ in the primaries alone, and the matrix of both is that of
+/// BT.601. 4 and 5 are the numbers of H.273 for them.
+fn theora_color(info: &theora_full::Info, file: &ColorInfo) -> ColorInfo {
+    let space = match info.color_space {
+        1 => Some(4),
+        2 => Some(5),
+        _ => None,
+    };
+    let stream = ColorInfo { colour_primaries: space, transfer_characteristics: space.map(|_| 6), matrix_coefficients: space.map(|_| 6), ..ColorInfo::default() };
+    completed(stream, file)
 }
 
 /// Its only colour space is that of BT.601 (RFC 6386 §9.2).
@@ -468,8 +528,12 @@ enum SerialDecoder {
     Mpeg2(mpeg2::Decoder, ColorInfo),
     Single(images::Coding),
     Gif(gif::Decoder),
+    Apng(png::animated::Decoder),
     Webp(webp::Decoder),
     Ffv1(ffv1::Decoder, Ffv1Config),
+    Plain(plain_pictures::Coding),
+    H261(h261::Decoder, ColorInfo),
+    Theora(Box<theora_full::Decoder>, theora_full::Info, ColorInfo),
 }
 
 /// How many times a picture has fewer places with colours: the number of H.264 and HEVC.
@@ -506,11 +570,18 @@ impl Serial {
             }
             Config::Single(coding) => SerialDecoder::Single(*coding),
             Config::Gif(header) => SerialDecoder::Gif(gif::Decoder::new(header)?),
+            Config::Apng(header) => SerialDecoder::Apng(png::animated::Decoder::new(header)?),
             // The colour behind an animation is a hint that browsers don't take (RFC 9649
             // §2.7.1.1). What no picture covers is transparent.
             Config::Webp(width, height) => SerialDecoder::Webp(webp::Decoder::new(*width, *height, [0; 4])?),
             Config::Ffv1(config) => {
                 SerialDecoder::Ffv1(ffv1::Decoder::new(config.width, config.height, &config.record)?, config.clone())
+            }
+            Config::Plain(coding) => SerialDecoder::Plain(coding.clone()),
+            Config::H261(color) => SerialDecoder::H261(h261::Decoder::default(), *color),
+            Config::Theora(headers, color) => {
+                let (decoder, info) = theora(headers)?;
+                SerialDecoder::Theora(Box::new(decoder), info, *color)
             }
             Config::H264(_) | Config::Hevc(_) => return Ok(None),
         };
@@ -558,13 +629,20 @@ impl Serial {
             SerialDecoder::Single(coding) => Some(Picture::Words(coding.decode(number, &unit.data)?)),
             SerialDecoder::Gif(decoder) => {
                 let size = decoder.size();
-                Some(of_rgba(number, size, decoder.decode(&unit.data)?))
+                Some(of_rgba(number, size, 8, images::planes_of(decoder.decode(&unit.data)?)))
+            }
+            SerialDecoder::Apng(decoder) => {
+                let (size, depth) = (decoder.size(), decoder.depth());
+                Some(of_rgba(number, size, depth as u32, images::planes_of_png(&decoder.decode(&unit.data)?.pixels, depth)))
             }
             SerialDecoder::Webp(decoder) => {
                 let size = decoder.size();
-                Some(of_rgba(number, size, decoder.decode(&unit.data)?))
+                Some(of_rgba(number, size, 8, images::planes_of(decoder.decode(&unit.data)?)))
             }
             SerialDecoder::Ffv1(decoder, config) => Some(of_ffv1(number, decoder.decode(&unit.data)?, config)?),
+            SerialDecoder::Plain(coding) => Some(coding.decode(number, &unit.data)?),
+            SerialDecoder::H261(decoder, color) => Some(of_h261(number, decoder.decode(&unit.data)?, color)?),
+            SerialDecoder::Theora(decoder, info, color) => Some(of_theora(number, &decoder.decode(&unit.data)?, info, color)?),
         };
         let picture = picture.map(Arc::new);
         if matches!(self.decoder, SerialDecoder::Vp8(..)) {
@@ -575,15 +653,53 @@ impl Serial {
     }
 }
 
-fn of_rgba(number: u32, size: (usize, usize), rgba: &[u8]) -> Picture {
+fn of_h261(number: u32, picture: h261::Picture, color: &ColorInfo) -> R<Picture> {
+    if picture.still {
+        return Err(unsupported("unsupported_element", "still images of H.261 (Annex D), whose four parts make one picture"));
+    }
+    let (width, height) = if picture.cif { (352, 288) } else { (176, 144) };
+    let (luma, chroma) = picture.pixels.split_at(width * height);
+    let (blue, red) = chroma.split_at(chroma.len() / 2);
+    Ok(Picture::Bytes(hevc::Frame {
+        source_index: number,
+        random_access: number == 0,
+        width: width as u32,
+        height: height as u32,
+        depths: [8; 2],
+        chroma_format: 1,
+        planes: vec![luma.to_vec(), blue.to_vec(), red.to_vec()],
+        color: completed(VP8_COLOR, color),
+        sample_aspect: H261_PIXEL,
+        is_interlaced: false,
+    }))
+}
+
+fn of_theora(number: u32, picture: &theora_full::Picture, info: &theora_full::Info, color: &ColorInfo) -> R<Picture> {
+    let plane = |index: usize| R::Ok(picture.rows(index, true)?.flatten().copied().collect::<Vec<u8>>());
+    let stated = theora_stated(info, color)?;
+    Ok(Picture::Bytes(hevc::Frame {
+        source_index: number,
+        random_access: picture.key,
+        width: stated.width,
+        height: stated.height,
+        depths: [8; 2],
+        chroma_format: [1, 0, 2, 3][info.pf as usize & 3],
+        planes: vec![plane(0)?, plane(1)?, plane(2)?],
+        color: stated.color,
+        sample_aspect: stated.sample_aspect,
+        is_interlaced: false,
+    }))
+}
+
+fn of_rgba(number: u32, size: (usize, usize), depth: u32, planes: Vec<Vec<u16>>) -> Picture {
     Picture::Words(hevc::Frame {
         source_index: number,
         random_access: number == 0,
         width: size.0 as u32,
         height: size.1 as u32,
-        depths: [8; 2],
+        depths: [depth; 2],
         chroma_format: 3,
-        planes: images::planes_of(rgba),
+        planes,
         color: images::RGB,
         sample_aspect: None,
         is_interlaced: false,

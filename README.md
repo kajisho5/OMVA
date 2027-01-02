@@ -21,25 +21,25 @@ OMVA is ahead and where it is behind.
 
 | Component | What it does |
 |---|---|
-| `probe` | Read: inspect MP4/MOV/MKV/WebM/MPEG-TS/AVI/FLV/Ogg/MPEG-PS/MXF/MP3/FLAC/AC-3/AAC/WAV/AIFF/CAF/AU and pictures in JPEG/PNG/GIF/WebP/JPEG 2000 and [20 further formats](docs/image-spec.md), report measured values as JSON / XML / CSV |
-| `remux` | Stream-copy remux of MP4/MOV/MKV/WebM/MPEG-TS/AVI/FLV/Ogg/MPEG-PS/MXF/AIFF/CAF/AU to MP4, MKV, WebM (faststart by default) or one of [12 further formats](docs/containers-spec.md) such as MPEG-TS, AVI, FLV and MXF, with built-in verification |
+| `probe` | Read: inspect MP4/MOV/MKV/WebM/MPEG-TS/AVI/FLV/Ogg/MPEG-PS/MXF/MP3/FLAC/AC-3/AAC/WAV/AIFF/CAF/AU, [streams without a container](docs/containers-spec.md) such as H.264, IVF and YUV4MPEG2, and pictures in JPEG/PNG/GIF/WebP/JPEG 2000 and [20 further formats](docs/image-spec.md), report measured values as JSON / XML / CSV |
+| `remux` | Stream-copy remux of MP4/MOV/MKV/WebM/MPEG-TS/AVI/FLV/Ogg/MPEG-PS/MXF/AIFF/CAF/AU and streams without a container to MP4, MKV, WebM (faststart by default), one of [12 further formats](docs/containers-spec.md) such as MPEG-TS, AVI, FLV and MXF, or a stream without a container, with built-in verification |
 | `cut` | Stream-copy cutting that starts with the picture on the screen at the requested time; reports the actual start, and how much is still in the file but not played |
 | `extract` | Extract one audio track to M4A; the chosen track is stated in the report |
 | `join` | Stream-copy concatenation; refuses inputs whose stream parameters do not match |
-| `convert` | Change the volume of the sound to a loudness or by a gain (encoded as AAC-LC, measured again on what a decoder plays), give the pictures another size, part, frame, direction or rate (encoded as H.264, every picture decoded again; a turn copies them), add subtitles from SubRip or WebVTT as a track or draw them into the pictures with a font of yours, apply 86 filters for pictures and sound (fades, a logo, colours, blurs, equalizers, a second sound and more), and copy everything else, in one run |
-| `decode` | Decode AAC-LC audio (in MP4/M4A), MPEG audio (MP3, and MP1/MP2 from 16 kHz on), FLAC (every bit, compared with the checksum in the file), AC-3 and E-AC-3 (up to 5.1 channels), and uncompressed sound in movies and in AIFF, CAF and AU to WAV or FLAC, and WAV to FLAC, with self-contained codecs; the report includes measured peak/RMS statistics of the decoded audio |
+| `convert` | Change the volume of the sound to a loudness or by a gain (encoded as AAC-LC, measured again on what a decoder plays), give the pictures another size, part, frame, direction or rate (encoded as H.264, every picture decoded again; a turn copies them), add subtitles from SubRip or WebVTT as a track or draw them into the pictures with a font of yours, apply 86 filters for pictures and sound (fades, a logo, colours, blurs, equalizers, a second sound and more), and copy everything else, in one run. Or make an animation of the pictures in GIF, APNG or WebP |
+| `decode` | Decode AAC-LC audio (in MP4/M4A), MPEG audio (MP3, and MP1/MP2 from 16 kHz on), FLAC (every bit, compared with the checksum in the file), AC-3 and E-AC-3 (up to 5.1 channels), ADPCM, and uncompressed sound in movies and in AIFF, CAF and AU to WAV or FLAC, and WAV to FLAC, with self-contained codecs; the report includes measured peak/RMS statistics of the decoded audio |
 | `loudness` | Measure loudness (ITU-R BS.1770 / EBU R128) and normalize by gain adjustment; the normalized output is re-measured and verified against the target |
 | `silence` | Detect silent segments in PCM WAV audio; reports sample-exact segment boundaries with measured peaks, and verifies the detection with an independent second scan before reporting |
-| `black` | Detect black segments in the video track (H.264, HEVC, AV1, VP9, VP8, MPEG-2, FFV1, Motion JPEG or PNG) of a movie, or an animation in GIF or WebP; every picture that the movie shows is decoded by an in-house backend and examined; reports picture-exact boundaries (positions, ticks, seconds) with the luma threshold it used, and verifies the detection with independent second counts and a second scan before reporting. Slower than ffmpeg's `blackdetect` |
+| `black` | Detect black segments in the video track (H.264, HEVC, AV1, VP9, VP8, MPEG-2, FFV1, Motion JPEG, PNG, Hap, H.261, Theora or uncompressed) of a movie, or an animation in GIF, PNG or WebP; every picture that the movie shows is decoded by an in-house backend and examined; reports picture-exact boundaries (positions, ticks, seconds) with the luma threshold it used, and verifies the detection with independent second counts and a second scan before reporting. Slower than ffmpeg's `blackdetect` |
 | `faults` | Find what makes somebody send a finished movie back: a silent or clipped channel, channels with opposite phase or the same sound, a picture that stands still, uneven times of the pictures, and sound that is not as long as the pictures. States for each finding where it is, what was measured and the limit, and names everything that it could not examine |
-| `frame` | Extract the picture that is on the screen at a specified time from a movie in H.264, HEVC, AV1, VP9, VP8, MPEG-2, FFV1, Motion JPEG or PNG, or from an animation in GIF or WebP, or convert a file with a single picture in JPEG, PNG, GIF, WebP, JPEG 2000 or [20 further formats](docs/image-spec.md) such as TIFF, OpenEXR, DPX and PSD (decoded by an in-house backend), and write it as PNG, JPEG, WebP, JPEG 2000 or one of 18 of those formats the way it is shown: upright, with the colours the file states, and with its transparency where the format has one; the report states when this picture appears and disappears, and whether it is interlaced |
+| `frame` | Extract the picture that is on the screen at a specified time from a movie in H.264, HEVC, AV1, VP9, VP8, MPEG-2, FFV1, Motion JPEG, PNG, Hap, H.261, Theora or without compression, or from an animation in GIF, PNG or WebP, or convert a file with a single picture in JPEG, PNG, GIF, WebP, JPEG 2000 or [20 further formats](docs/image-spec.md) such as TIFF, OpenEXR, DPX and PSD (decoded by an in-house backend), and write it as PNG, JPEG, WebP, JPEG 2000 or one of 18 of those formats the way it is shown: upright, with the colours the file states, and with its transparency where the format has one; the report states when this picture appears and disappears, and whether it is interlaced |
 | `share` | Divide the subtitling of one file among several agents (AIs, programs or people) that work at the same time: cuts the sound at pauses, gives each section to one agent at a time, takes sections back from agents that stopped, and puts the results together, stating where there is sound but no subtitle. It does not recognize speech itself |
 | `analyze` | Cross-cutting "material map": in a single invocation, return a structured report bundling basic information (probe), silence intervals, loudness values, keyframe times, and chapters; produces no output media |
 
 `loudness` is the first component of Stage 3 (measure and adjust);
 `silence` is the second and `black` is the third. `frame` is the first
 consuming component of the in-house video decode backends for H.264,
-HEVC, AV1, VP9, VP8, MPEG-2, FFV1, JPEG, PNG, GIF, WebP and JPEG 2000. The one for H.264 decodes I, P and B
+HEVC, AV1, VP9, VP8, MPEG-2, FFV1, JPEG, PNG, GIF, WebP, JPEG 2000, Hap, H.261 and Theora. The one for H.264 decodes I, P and B
 slices (any chroma format, 8 to 14 bit; a request must start at an IDR picture), the one
 for HEVC the version 1 and range extension profiles, those for AV1, VP9
 and VP8 all profiles. Those for H.264 and MPEG-2 also decode interlaced
@@ -67,14 +67,14 @@ request.
 
 | | OMVA | ffmpeg 9.1 |
 |---|---|---|
-| Functions (formats, codecs and filters) | 219 | 1,930 |
-| Right answers to 134 questions about the jobs that both can do | 133 | 86 |
-| Wrong answers reported as success | 0 | 48 |
-| Jobs whose result is JSON, of 50 | 50 | 2 |
+| Functions (formats, codecs and filters) | 255 | 1,930 |
+| Right answers to 146 questions about the jobs that both can do | 145 | 94 |
+| Wrong answers reported as success | 0 | 52 |
+| Jobs whose result is JSON, of 57 | 57 | 2 |
 | Result | Verified before it is returned | The caller has to check it |
 | Failure | One line of JSON with a registered code, no output left behind | Text in the log, often with exit code 0 |
-| Faster, of 50 jobs (11 are level) | 18 | 21 |
-| Less memory, of 50 jobs (1 is level) | 41 | 8 |
+| Faster, of 57 jobs (10 are level) | 19 | 28 |
+| Less memory, of 57 jobs (1 is level) | 45 | 11 |
 | Dependencies | The standard library of Rust | Optional libraries, dozens of them in the usual builds |
 | License of the code (patents on codecs are a separate matter for both) | MIT | LGPL or GPL, depending on the build |
 

@@ -182,7 +182,7 @@ pub enum Kind {
 
 /// Decide the format of `source`. A format that cannot be read is an error.
 pub fn kind<S: Source + ?Sized>(source: &S) -> R<Kind> {
-    if wav::is_wav(&source.bytes(0, 12)?) {
+    if wav::is_wav(&source.bytes(0, 12)?) && !crate::adpcm_file::is_adpcm(source)? {
         return Ok(Kind::Wav);
     }
     if is_recognized(source)? {

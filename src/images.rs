@@ -157,19 +157,25 @@ fn png_planes(data: &[u8]) -> R<Planes> {
     if image.plays.is_some() {
         return Err(animated());
     }
+    Ok((image.depth as u32, 3, planes_of_png(&frame.pixels, image.depth)))
+}
+
+/// The planes G, B and R of the pixels of a PNG picture with 8 or 16 bits, and the last one if
+/// it is transparent somewhere.
+pub(crate) fn planes_of_png(pixels: &[u8], depth: u8) -> Vec<Vec<u16>> {
     let plane = |channel: usize| -> Vec<u16> {
-        match image.depth {
-            8 => frame.pixels.as_chunks::<4>().0.iter().map(|pixel| pixel[channel] as u16).collect(),
-            _ => frame.pixels.as_chunks::<8>().0.iter().map(|pixel| u16::from_be_bytes([pixel[2 * channel], pixel[2 * channel + 1]])).collect(),
+        match depth {
+            8 => pixels.as_chunks::<4>().0.iter().map(|pixel| pixel[channel] as u16).collect(),
+            _ => pixels.as_chunks::<8>().0.iter().map(|pixel| u16::from_be_bytes([pixel[2 * channel], pixel[2 * channel + 1]])).collect(),
         }
     };
     let mut planes = vec![plane(1), plane(2), plane(0)];
-    let opaque = if image.depth == 8 { 255 } else { u16::MAX };
+    let opaque = if depth == 8 { 255 } else { u16::MAX };
     let alpha = plane(3);
     if alpha.iter().any(|&value| value != opaque) {
         planes.push(alpha);
     }
-    Ok((image.depth as u32, 3, planes))
+    planes
 }
 
 /// The planes G, B and R of pixels with the channels R, G, B and A, and the last one if it says
@@ -360,7 +366,7 @@ pub fn read(input: Input) -> R<(Input, Foreign)> {
     } else if is_png(&data) {
         let head = png::Head::read(&data)?;
         if head.is_animated {
-            return Err(animated());
+            return animation(input, &data);
         }
         ("png", b"png ", (head.width, head.height), head.end, turned(head.orientation, head.width, head.height), head.pixel, head.left_out)
     } else {
@@ -412,6 +418,7 @@ fn track(typ: &[u8; 4], config: &[u8], size: (usize, usize), pixel: Option<(u32,
 /// The names of the codecs of animations, and the box with what their decoders begin with. No
 /// format of movies has such tracks, so there is no sample entry of their own.
 pub const GIF: &[u8] = b"GIF";
+pub const APNG: &[u8] = b"APNG";
 pub const WEBP: &[u8] = b"WEBP";
 pub const HEADER: &[u8; 4] = b"omvh";
 
@@ -419,21 +426,35 @@ pub const HEADER: &[u8; 4] = b"omvh";
 /// begin with it.
 type Part = (Range<usize>, u32, bool);
 
-/// A GIF or WebP file with one or more pictures.
+/// A GIF, APNG or WebP file with one or more pictures.
 fn animation(input: Input, data: &[u8]) -> R<(Input, Foreign)> {
     let length = input.length();
     let (format, timescale, size, end, loops);
     let (typ, config, parts, pixel, mut orientation, mut left_out): (_, _, Vec<Part>, _, _, Vec<String>);
     if is_gif(data) {
         let file = gif::layout(data)?;
-        (format, timescale, size, end, loops) = ("gif", 100, (file.width, file.height), file.end, file.loops);
+        (format, timescale, size, end, loops) = ("gif", 100, (file.width, file.height), file.end, file.loops.map(u32::from));
         (typ, config) = (b"mkv ", header(GIF, &data[..file.header])?);
         parts = file.parts.iter().map(|part| (part.start..part.end, part.delay_cs as u32, part.is_whole)).collect();
         pixel = if file.aspect == 0 { None } else { self::pixel(64, file.aspect as u32 + 15) };
         (orientation, left_out) = (1, file.notes.iter().map(|note| note.to_string()).collect());
+    } else if is_png(data) {
+        let head = png::Head::read(data)?;
+        let file = png::animated::layout(&data[..head.end])?;
+        if matches!(head.color, Some((_, 16 | 18))) {
+            return Err(unsupported("unsupported_format", "the animation has a high dynamic range (PQ or HLG), which is not converted yet"));
+        }
+        let units = units(file.parts.iter().map(|part| part.delay.1));
+        (format, timescale, size, end, loops) = ("apng", units, (head.width, head.height), head.end, Some(file.plays));
+        (typ, config) = (b"mkv ", header(APNG, &file.header)?);
+        let ticks = |(above, below): (u32, u32)| ((2 * above as u64 * units as u64 + below as u64) / (2 * below as u64)) as u32;
+        parts = file.parts.into_iter().map(|part| (part.place, ticks(part.delay), part.is_whole)).collect();
+        (pixel, orientation, left_out) = (head.pixel, head.orientation, head.left_out);
+        left_out.extend(file.has_poster.then(|| "the picture for programs without animations".to_string()));
+        left_out.extend(head.color.filter(|color| !matches!(color, (1, 1 | 6 | 13 | 14 | 15))).map(|_| "cICP".to_string()));
     } else {
         let file = webp::layout(data)?;
-        (format, timescale, size, end, loops) = ("webp", 1000, (file.width, file.height), file.end, file.loops);
+        (format, timescale, size, end, loops) = ("webp", 1000, (file.width, file.height), file.end, file.loops.map(u32::from));
         (typ, config) = match loops {
             None => (b"webp", Vec::new()),
             Some(_) => (b"mkv ", header(WEBP, &[file.width as u32, file.height as u32].map(u32::to_be_bytes).concat())?),
@@ -456,8 +477,9 @@ fn animation(input: Input, data: &[u8]) -> R<(Input, Foreign)> {
     if !is_still {
         left_out.extend(match loops {
             Some(0) => Some("repetition without end".to_string()),
-            // GIF counts what comes after the first time, and WebP (RFC 9649 §2.7.1.1) every time.
-            Some(times) => match times - (format == "webp") as u16 {
+            // GIF counts what comes after the first time, WebP (RFC 9649 §2.7.1.1) and APNG
+            // (§11.3.6.1) every time.
+            Some(times) => match times - (format != "gif") as u32 {
                 0 => None,
                 1 => Some("repetition (once)".to_string()),
                 times => Some(format!("repetition ({times} times)")),
@@ -477,6 +499,25 @@ fn animation(input: Input, data: &[u8]) -> R<(Input, Foreign)> {
     let track = track(typ, &config, size, pixel, turned(orientation, size.0, size.1), timescale, samples)?;
     let (movie, _) = foreign::movie(input.part(0..end as u64), vec![track], Facts::default())?;
     Ok((movie, Foreign { format, size: length, unrecognized: length - end as u64, left_out }))
+}
+
+/// A timescale for durations that are fractions with these numbers below. Hundredths of a
+/// second are whole as well. If none of up to 60000 fits all of them, they are rounded to
+/// that, which is less than a hundredth of a millisecond. The longest one, 65535 s, still fits
+/// into 32 bits.
+fn units(below: impl Iterator<Item = u32>) -> u32 {
+    let mut units = 100u64;
+    for number in below.map(|number| number.max(1) as u64) {
+        let (mut a, mut b) = (units, number);
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        units *= number / a;
+        if units > 60_000 {
+            return 60_000;
+        }
+    }
+    units as u32
 }
 
 fn header(codec: &[u8], content: &[u8]) -> R<Vec<u8>> {

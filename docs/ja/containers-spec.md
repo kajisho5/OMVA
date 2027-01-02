@@ -1,8 +1,8 @@
-# OMVA AVI・FLV・Ogg・MPEG-PS・MXF・AIFF・CAF・AU 仕様 v0.3 ドラフト
+# OMVA AVI・FLV・Ogg・MPEG-PS・MXF・AIFF・CAF・AU とコンテナの無いストリームの仕様 v0.4 ドラフト
 
-2027-01-02 作成。これらの形式のファイルを各部品がどう読み書きするかと、その多くに入っている2種類の音声、つまりムービーの中の MPEG 音声と、圧縮していない音声を、どう復号するかを定める。エラーコードは OMVA エラー分類レジストリのものを使う。
+2027-01-02 作成。これらの形式のファイルを各部品がどう読み書きするかと、その多くに入っている2種類の音声、つまりムービーの中の MPEG 音声と、圧縮していない音声を、どう復号するかを定める。コンテナの無いストリーム、非圧縮の画像、H.261、Theora、ADPCM は §9 から §11 で扱う。エラーコードは OMVA エラー分類レジストリのものを使う。
 
-状態: ドラフト。参照実装は `src/avi_file.rs`、`src/flv_file.rs`、`src/ogg_file.rs`、`src/mpeg_ps_file.rs`、`src/mxf_file.rs`、`src/pcm_files_file.rs`（AIFF、AIFF-C、CAF、AU、RF64、BW64）、`src/byte_stream.rs`（スタートコードのある画像）、`src/sound.rs`（復号）、`src/writers/` と `src/mux/container.rs`（書き出し）である。
+状態: ドラフト。参照実装は `src/avi_file.rs`、`src/flv_file.rs`、`src/ogg_file.rs`、`src/mpeg_ps_file.rs`、`src/mxf_file.rs`、`src/pcm_files_file.rs`（AIFF、AIFF-C、CAF、AU、RF64、BW64）、`src/byte_stream.rs`（スタートコードのある画像）、`src/sound.rs`（復号）、`src/writers/` と `src/mux/container.rs`（書き出し）、`src/elementary/`（§9）、`src/plain_pictures.rs`、`src/theora_dirac_h261/h261/`、`src/theora_full/`（§10）、`src/adpcm_file.rs`（§11）である。
 
 ## 1. 設計
 
@@ -23,6 +23,12 @@
 | CAF | Apple の [Core Audio Format Specification 1.0](https://developer.apple.com/library/archive/documentation/MusicAudio/Reference/CAFSpec/CAF_spec/CAF_spec.html) |
 | AU | マギル大学による形式の説明（https://www.mmsp.ece.mcgill.ca/Documents/AudioFormats/AU/AU.html） |
 | RF64、BW64 | EBU Tech 3306、ITU-R BS.2088 |
+| IVF | https://wiki.multimedia.cx/index.php/Duck_IVF の説明。規格は存在しない |
+| H.261 | ITU-T H.261 |
+| WAV にある ADPCM の方式の番号 | RFC 2361 の appendix A |
+| 非圧縮の画像 | Apple の [TN2162](https://developer.apple.com/library/archive/technotes/tn2162/_index.html) と QuickTime File Format、Microsoft の [BITMAPINFOHEADER](https://learn.microsoft.com/windows/win32/api/wingdi/ns-wingdi-bitmapinfoheader) と [8ビットの YUV 形式](https://learn.microsoft.com/windows/win32/medfound/recommended-8-bit-yuv-formats-for-video-rendering) |
+| ADPCM | Microsoft の "New Multimedia Data Types and Data Techniques"、Apple の QuickTime File Format と Core Audio Format |
+| Theora | 仕様書は開けなかった（この環境ではホストが遮断されている）。libtheora のファイルと、ffmpeg 9.1 の復号結果で確かめた |
 | H.264 の画像の順序 | ITU-T H.264 §8.2.1 |
 | MPEG-4 Visual の画像の順序と、スタートコード | ISO/IEC 14496-2 を説明した資料。規格の本文は開いていない |
 | A-law と µ-law | ITU-T G.711 |
@@ -77,6 +83,8 @@ probe は `format_name` に `avi`、`flv`、`ogg`、`mpeg`、`mxf`、`aiff`、`c
 
 `tests/written-containers/run_tests.py` は、16本のムービーを12の形式それぞれに書き出す。できた51ファイルを ffmpeg 9.1 で復号し、画像とサンプルが元と同じで、どのパケットも正しい時刻にあることを確かめる。バイト数は ffmpeg のファイルの 1.25 倍以内でなければならない。残りの141通りは、ファイルを残さずに断らなければならない。20種類のコーデック全部を含む23本のムービーから作った74ファイルも、同じ方法で1回比べ、全部一致した。
 
+`tests/more-formats/run_tests.py` は §9 から §11 を確かめる。ファイルは ffmpeg 9.1 で作る。ストリームは前後でパケットが同じで、コピーは時刻も同じでなければならない。非圧縮の画像は1ビットも違わず、H.261 は規格が許す範囲で、Theora は完全に一致し、ADPCM のサンプルも完全に一致しなければならない。
+
 `tests/readers/run_tests.py` は、200 ファイルの全パケットを SHA-256 で ffprobe と比べ、壊した 2,400 ファイルを読む。
 
 ## 8. これらの形式の書き出し
@@ -103,16 +111,60 @@ probe は `format_name` に `avi`、`flv`、`ogg`、`mpeg`、`mxf`、`aiff`、`c
 9. AIFF の8ビットのサンプルは符号つきにする。AIFF にはそれしか無いためで、音は変わらない
 10. バイト数は ffmpeg 9.1 のファイルの 0.8 倍から 1.08 倍である。音声だけのトランスポートストリームは 1.15 倍から 1.23 倍になる。時計と表に専用のパケットを使うためである
 
-## 9. していないこと
+## 9. コンテナの無いストリーム
+
+1. ストリームだけのファイルがある。スタートコードのある H.264、H.265、H.266、MPEG-1、MPEG-2、OBU を並べた AV1、H.261 と、ac3-spec.md §3 の音声である。IVF と YUV4MPEG2 には、画像のための独自のヘッダーがある。どれもムービーとして読む。H.266 は `probe` で読めるが、書き出す部品はない。MP4 のファイルに必要なレコードを作らないためである
+2. **時刻が示されていなければならない。** MPEG-1、MPEG-2、H.261、IVF、YUV4MPEG2 は示している。H.264、H.265、H.266、AV1 は、画像が等間隔だと約束している場合に限り示せる。示していないストリームは unsupported_format / missing_frame_rate とする。フレームレートを仮定することはしない。ffmpeg は毎秒25枚とみなすので、30枚の映像が、何も知らされないまま遅く再生される
+3. エンコーダーは、時計だけを書いて約束を省くことが多い。ffmpeg から呼んだ x264 と x265 がそうである。この場合、エラーの `details.likely_rate` に、時計から計算した値を載せる。**`remux --input-rate <rate>` でフレームレートを指定する。** 整数、小数、分数のどれでもよい。時刻を示しているファイルに指定すると、invalid_argument / invalid_request とする
+4. H.261 は、画像を 30000/1001 分の1秒の単位で数える。エンコーダーが省いた画像はこの番号に現れ、その前の画像が表示され続ける。大きさが2倍の静止画（Annex D）は断る
+5. 書き出しは、出力の名前の末尾で決まる。
+
+| 名前の末尾 | 書き出すもの |
+|---|---|
+| `.h264`、`.264`、`.avc` | スタートコードのある H.264。キーフレームの前に毎回パラメータセットを置く |
+| `.h265`、`.265`、`.hevc` | 同じ方法の H.265 |
+| `.m1v`、`.m2v` | MPEG-1、MPEG-2 |
+| `.obu` | テンポラルデリミタのある AV1 |
+| `.ivf` | 時刻のある AV1、VP8、VP9 |
+| `.ac3`、`.eac3`、`.ec3`、`.aac`、`.adts`、`.mp3` | 音声のフレームを順に並べたもの |
+
+6. **1トラックだけを書き出す。** 2本目があるムービーは断る。`--without` か `extract` で選ぶ。時刻を持てるのは IVF だけである。そのため画像は等間隔でなければならない。失われるものは `not_carried_over` に載せる。ストリームが示していないフレームレート、開始位置、色、§8-5 のほかの項目である
+7. 出力は読み返し、§8-2 と同じ方法でムービーと比べる。区切りと詰め物の単位は中身が無いので、比較から除く。ストリームがフレームレートを示していない場合は、ムービーの値を使って読み返す
+8. 1つのストリームの中で、画像の大きさ、フレームレート、標本の形式が変わってはならない。組にならない H.264 のフィールド、フィールドで符号化した H.265、VP8 の隠れた画像、VP9 の 4:4:0、1フレームに複数のブロックがある ADTS は unsupported_format とする。ADTS のチェックサムは計算しない
+
+## 10. 非圧縮の画像、Hap、H.261、Theora
+
+1. **非圧縮の画像** は、1サンプルが1枚の画像で、バイトの並びはサンプルエントリが示す。次のものを復号する
+   - QuickTime: `2vuy`、`yuvs`、`yuv2`、`v210`、`v216`、`v308`、`v408`、`v410`、`r210`、`R10k`、`b16g`、`b48r`、`b64a`、`24BG`、`BGRA`、`RGBA`、`L555` と、16・24・32ビットの `raw `
+   - Windows（AVI と、Matroska の `V_MS/VFW/FOURCC` か `V_UNCOMPRESSED`）: 15・24・32ビットの RGB、`I420`、`IYUV`、`YV12`、`NV12`、`P010`、`Y42B`、`Y800`、`GREY` と、上のコード
+   - YUV4MPEG2: 4:2:0、4:2:2、4:4:4、不透明度つき、色なし。16ビットまで
+2. サンプルのバイト数は、画像に必要な数とちょうど一致しなければならない。`v210`、`r210`、`R10k` の行は、Apple のソフトが書くように長くてもよい。0 でなければならないビットが 0 でない場合は corrupt_file / invalid_bitstream とする
+3. Windows の RGB は、高さが負でない限り、最後の行から始まる。32ビットの4番目のバイトには意味が無いので、無視する。`v408` の不透明度は、TN2162 に従って 16 から 235 までとする。`r210` と `R10k` はフルレンジとして扱う
+4. 色の表がある形式、実数の Hap、不透明度だけの Hap、4:1:1 は、名前を示して断る
+5. **Hap** は MOV、AVI、Matroska から復号する。**H.261** の画素の形は 12:11 である。**Theora** は Ogg と Matroska から復号する。大きさは表示する部分の大きさとし、画像の数は、ファイルにある位置の情報と一致しなければならない
+6. frame、black、faults、convert がこの全部を使える。コピーできるのは、コーデックに名前がある形式の間だけである。非圧縮の画像、Hap、H.261 は MOV と MP4 の間、Theora は Matroska へコピーできる。これらの形式への変換は、このバージョンには含まない
+
+## 11. ADPCM
+
+1. 復号するのは、Microsoft の方式（WAV、AVI、MOV、Matroska）、IMA の方式（Windows のブロックと、MOV と CAF の `ima4` である QuickTime のパケット）、Yamaha と Oki の方式である。結果は16ビットで、誤差は無い。計算方法を、形式そのものが整数で定めているためである
+2. **サンプルの数は、ファイルに書かれた値に従う。** 最後のブロックには詰め物があり、どこまでが音かは、WAV の `fact` チャンク、CAF の `pakt` チャンク、MOV の表が示す。ffmpeg 9.1 は、WAV と MOV の詰め物も再生する。ブロックに入りきらない数が書かれていれば corrupt_file / invalid_header とする
+3. 1ブロックをムービーの1サンプルとする。Yamaha と Oki には、先頭に状態を持つブロックが無い。1,024 フレームごとに区切り、先頭から順に復号する。そのため、途中から始まる部分は作れない
+4. ADPCM の WAV ファイルは、PCM の WAV と違い、ムービーとして読む。loudness と silence は、先に復号したファイルを求める
+5. ADPCM は MP4、MOV、Matroska へコピーできる。`ima4` は MOV と MP4 の間だけである。AVI、WAV、CAF には書き出さない
+
+## 12. していないこと
 
 - §8 に無い組み合わせの書き出し。MPEG のストリームの PCM・E-AC-3・Opus・DTS、Ogg の画像、MXF の複数トラック、音声だけの形式の A-law と µ-law、編集リスト無しで AAC をつなぐこと
 - AVI の1パケットに入った複数の MPEG-4 画像（古い DivX と Xvid のファイルにある）と、大きさを示していない FLV の H.263、VP6、Screen Video
+- §10 と §11 の形式への変換と、コンテナの無い H.266 の書き出し
+- Theora の公式のテストファイルと、カメラが記録した非圧縮画像のファイルでの確認
 - Wave64、暗号化された FLV、データが別ファイルにある MXF、1トラックに複数の区間がある MXF
 - Vorbis と Opus はコピーできるが、復号はできない
 - カメラ、キャプチャーカード、レコーダーのファイルは手元になかった
 
-## 10. 変更履歴
+## 13. 変更履歴
 
+- v0.4（2027-01-02）: コンテナの無いストリーム（§9）、非圧縮の画像・Hap・H.261・Theora（§10）、ADPCM（§11）
 - v0.3（2027-01-02）: MPEG 音声のレイヤーI と II を復号する（§5）
 - v0.2（2027-01-02）: これらの形式を書き出す（§8）
 - v0.1（2027-01-02）: 最初のバージョン

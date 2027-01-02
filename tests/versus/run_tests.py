@@ -28,7 +28,7 @@ from dataclasses import dataclass
 import media
 import sizes
 from japanese import JAPANESE
-from questions import COMPONENTS, PROGRAMS, Score
+from questions import COMPONENTS, MORE, PROGRAMS, Score
 from speed import JOBS, Stopwatch
 
 # Less than this is no difference. Times vary, above all on the shared computers of
@@ -44,18 +44,23 @@ FOLDER = MEMORY if os.path.isdir(MEMORY) and shutil.disk_usage(MEMORY).free > 4e
 # What of the things that ffmpeg lists OMVA can do too, within the limits that its
 # specifications state. The names are those of ffmpeg.
 COUNTERPARTS = {
-    "demuxers": ("formats to read", ["aac", "ac3", "aiff", "au", "avi", "bmp_pipe", "caf", "dpx_pipe", "eac3", "exr_pipe", "flac", "flv", "gif", "gif_pipe",
-                                     "hdr_pipe", "ico", "j2k_pipe", "jpeg_pipe", "jpegls_pipe", "matroska,webm", "mov,mp4,m4a,3gp,3g2,mj2", "mp3", "mpeg",
-                                     "mpegts", "mxf", "ogg", "pam_pipe", "pbm_pipe", "pcx_pipe", "pfm_pipe", "pgm_pipe", "png_pipe", "ppm_pipe", "psd_pipe",
-                                     "qoi_pipe", "sgi_pipe", "srt", "tiff_pipe", "wav", "webp_anim", "webp_pipe", "webvtt", "xbm_pipe", "xpm_pipe"]),
-    "muxers": ("formats to write", ["aiff", "au", "avi", "caf", "flac", "flv", "ico", "ipod", "matroska", "mov", "mp4", "mpeg", "mpegts", "mxf", "oga", "opus", "wav",
-                                    "webm", "webp"]),
-    "decoders": ("decoders", ["aac", "ac3", "av1", "bmp", "dpx", "eac3", "exr", "ffv1", "flac", "gif", "h264", "hdr", "hevc", "jpeg2000", "jpegls", "mjpeg",
-                              "mp1", "mp2", "mp3", "mpeg2video", "pam", "pbm", "pcm_alaw", "pcm_f32be", "pcm_f32le", "pcm_f64be", "pcm_f64le", "pcm_mulaw", "pcm_s16be",
+    "demuxers": ("formats to read", ["aac", "ac3", "aiff", "apng", "au", "avi", "bmp_pipe", "caf", "dpx_pipe", "eac3", "exr_pipe", "flac", "flv", "gif",
+                                     "gif_pipe", "h261", "h264", "hdr_pipe", "hevc", "ico", "ivf", "j2k_pipe", "jpeg_pipe", "jpegls_pipe", "matroska,webm",
+                                     "mov,mp4,m4a,3gp,3g2,mj2", "mp3", "mpeg", "mpegts", "mpegvideo", "mxf", "obu", "ogg", "pam_pipe", "pbm_pipe", "pcx_pipe",
+                                     "pfm_pipe", "pgm_pipe", "png_pipe", "ppm_pipe", "psd_pipe", "qoi_pipe", "sgi_pipe", "srt", "tiff_pipe", "wav",
+                                     "webp_anim", "webp_pipe", "webvtt", "xbm_pipe", "xpm_pipe", "yuv4mpegpipe"]),
+    "muxers": ("formats to write", ["ac3", "adts", "aiff", "apng", "au", "avi", "caf", "eac3", "flac", "flv", "gif", "h264", "hevc", "ico", "ipod", "ivf",
+                                    "matroska", "mov", "mp3", "mp4", "mpeg", "mpeg1video", "mpeg2video", "mpegts", "mxf", "obu", "oga", "opus", "wav", "webm",
+                                    "webp"]),
+    "decoders": ("decoders", ["aac", "ac3", "adpcm_ima_oki", "adpcm_ima_qt", "adpcm_ima_wav", "adpcm_ms", "adpcm_yamaha", "apng", "av1", "bmp", "dpx", "eac3",
+                              "exr", "ffv1", "flac", "gif", "h261", "h264", "hap", "hdr", "hevc", "jpeg2000", "jpegls", "mjpeg", "mp1", "mp2", "mp3",
+                              "mpeg2video", "pam", "pbm", "pcm_alaw", "pcm_f32be", "pcm_f32le", "pcm_f64be", "pcm_f64le", "pcm_mulaw", "pcm_s16be",
                               "pcm_s16le", "pcm_s24be", "pcm_s24le", "pcm_s32be", "pcm_s32le", "pcm_s8", "pcm_u8", "pcx", "pfm", "pgm", "png", "ppm", "psd",
-                              "qoi", "sgi", "subrip", "targa", "tiff", "vp8", "vp9", "webp", "webp_anim", "webvtt", "xbm", "xpm"]),
-    "encoders": ("encoders", ["aac", "bmp", "dpx", "exr", "flac", "jpeg2000", "jpegls", "libwebp", "libx264", "mjpeg", "mov_text", "pam", "pbm", "pcm_s16le",
-                              "pcm_s24le", "pcm_s32le", "pcm_u8", "pcx", "pgm", "png", "ppm", "qoi", "sgi", "targa", "tiff", "xbm"]),
+                              "qoi", "r10k", "r210", "rawvideo", "sgi", "subrip", "targa", "theora", "tiff", "v210", "vp8", "vp9", "webp", "webp_anim",
+                              "webvtt", "xbm", "xpm"]),
+    "encoders": ("encoders", ["aac", "apng", "bmp", "dpx", "exr", "flac", "gif", "jpeg2000", "jpegls", "libwebp", "libwebp_anim", "libx264", "mjpeg",
+                              "mov_text", "pam", "pbm", "pcm_s16le", "pcm_s24le", "pcm_s32le", "pcm_u8", "pcx", "pgm", "png", "ppm", "qoi", "sgi", "targa",
+                              "tiff", "xbm"]),
     "filters": ("filters", ["acompressor", "afade", "agate", "alimiter", "amix", "aphasemeter", "aphaser", "asoftclip", "avgblur", "bass", "bilateral",
                             "biquad", "blackdetect", "boxblur", "chorus", "chromakey", "colorchannelmixer", "colorkey", "colorlevels", "colortemperature",
                             "convolution", "crop", "crossfeed", "curves", "deblock", "deesser", "delogo", "despill", "dilation", "drawgrid", "ebur128",
@@ -81,6 +86,8 @@ SLOW_ENCODING = "x264 has vector instructions written by hand, and OMVA encodes 
 SLOWER = {
     ("remux", "1 min of 1080p to MKV"): (2.4, "the movie is verified in memory before it is written, and the file again afterwards. The ratio depends on the processor: 1.3 and 2.0 were measured"),
     ("remux", "1 min of 1080p to a transport stream"): (2.8, "the finished file is read back and compared with the movie, packet by packet. The ratio depends on the processor: 1.8 was measured"),
+    ("remux", "the pictures of 1 min of 1080p without a container"): (9, "the finished stream is read, divided into pictures again and compared with the movie. ffmpeg only copies. The ratio depends on the processor: 5.0 was measured"),
+    ("decode", "5 min of ADPCM"): (2.6, "the blocks are decoded one after the other, and the output is read back and compared. The ratio depends on the processor: 1.4 was measured"),
     ("decode", "5 min of FLAC"): (2.2, "the MD5 checksum of the samples is compared, and the output is read back and compared. Each of them is the work of one thread, whose share depends on the processor"),
     ("decode", "10 min of WAV as FLAC"): (9, "each frame is coded with several predictors for left, right, middle and side, of which the shortest are kept, and the finished file is decoded again and compared"),
     ("decode", "5 min of AC-3 in 5.1"): (1.8, "the output is read back and compared, and the decoder has no vector instructions written by hand. The ratio depends on the processor: 1.1 and 1.4 were measured"),
@@ -88,6 +95,10 @@ SLOWER = {
     ("black", "20 s of interlaced 1080p"): (1.9, SLOW_PICTURES + ". The ratio depends on the processor: 1.0 and 1.5 were measured"),
     ("black", "20 s of 1080p in 4:2:2 with 10 bits"): (3.6, SLOW_PICTURES + ". The ratio depends on the processor: 1.6 and 2.8 were measured"),
     ("black", "20 s of 1080p with one key frame"): (2.6, SLOW_PICTURES),
+    ("black", "20 s of Theora in 1080p"): (7.5, "the pictures are decoded one after the other, and ffmpeg's decoder has instructions that were written by hand for each kind of processor. The ratio depends on the processor: 4.1 was measured"),
+    ("black", "2 s of uncompressed 1080p with 10 bits"): (2.6, "the samples are taken out of their words one by one, without instructions written by hand. The ratio depends on the processor: 1.3 was measured"),
+    ("convert", "5 s of 1080p as a GIF of 480x270"): (2.2, "the finished animation is decoded and compared with the pictures. The ratio depends on the processor: 1.1 was measured"),
+    ("convert", "5 s of 1080p as an animated PNG of 480x270"): (3.2, "the finished animation is decoded and compared with the pictures, and the pictures are compressed one after the other. The ratio depends on the processor: 1.8 was measured"),
     ("black", "20 s of HEVC in 1080p"): (11, SLOW_HEVC + ". OMVA also compares the checksum of each picture"),
     ("faults", "1 min of 1080p"): (3.9, SLOW_PICTURES + ". Every picture has to be decoded. The ratio depends on the processor: 2.0 to 3.1 were measured"),
     ("frame", "a picture 10 s behind the only key frame"): (2.4, SLOW_PICTURES),
@@ -114,6 +125,9 @@ LARGER = {
     ("frame", "a photo of 12 megapixels as PNG"): (2.6, "the pixels before and after the writing are in memory for the comparison"),
     ("frame", "a photo of 12 megapixels as TIFF"): (2.8, "the samples are real numbers in memory, before the writing and after it"),
     ("frame", "a PNG of 12 megapixels as JPEG"): (1.6, "the same, and the pixels are read with 16 bits each"),
+    ("black", "20 s of Theora in 1080p"): (1.5, LARGE_AV1),
+    ("convert", "5 s of 1080p as a GIF of 480x270"): (2.0, "all pictures of the animation are in memory until they have been compared"),
+    ("convert", "5 s of 1080p as an animated PNG of 480x270"): (2.1, "all pictures of the animation are in memory until they have been compared"),
     ("black", "20 s of AV1 in 1080p"): (3.4, LARGE_AV1),
     ("black", "20 s of VP9 in 1080p"): (2.7, LARGE_AV1),
     ("black", "20 s of VP8 in 1080p"): (1.7, LARGE_AV1),
@@ -152,7 +166,8 @@ def main():
         for name in chosen:
             print(name, flush=True)
             scores.append(Score(name, folder))
-            COMPONENTS[name](scores[-1], folder)
+            for ask in [COMPONENTS[name], *MORE.get(name, [])]:
+                ask(scores[-1], folder)
             for what, *job in JOBS[name]:
                 jobs.append((name, what, stopwatch.job(name, folder, *job)))
                 sides = ["{time:.2f} s, {memory:.0f} MB".format(**side) for side in jobs[-1][2]]

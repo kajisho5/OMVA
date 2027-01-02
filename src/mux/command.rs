@@ -3,15 +3,15 @@
 use super::matroska::Format;
 use super::text::obstacle;
 use super::{check_input, Report};
+use crate::input::Input;
 use crate::movie::{Movie, Track};
 use crate::output::{differs_from, is_free};
 use crate::{json_escape, unsupported, PErr, R};
 
 /// Endings of other formats. A file with an unknown ending, or none, is an MP4, but under
 /// one of these names it would be taken for something else.
-const OTHER_FORMATS: [&str; 32] = [
-    "m2ts", "mts", "vob", "m2v", "m1v", "wmv", "asf", "wma", "ogv", "spx", "mp3", "mp2", "aac", "ac3", "eac3", "ec3", "dts", "flac", "wav", "w64", "ivf", "h264", "264",
-    "h265", "265", "hevc", "gif", "png", "jpg", "jpeg", "srt", "vtt",
+const OTHER_FORMATS: [&str; 24] = [
+    "m2ts", "mts", "vob", "wmv", "asf", "wma", "ogv", "spx", "mp2", "dts", "flac", "wav", "w64", "h266", "266", "vvc", "gif", "png", "apng", "webp", "jpg", "jpeg", "srt", "vtt",
 ];
 
 /// The options that have no value. All others have one.
@@ -101,9 +101,18 @@ impl Options {
         let name = self.output.rsplit(['/', '\\']).next().unwrap_or_default();
         let ending = name.rsplit_once('.').map(|(_, ending)| ending.to_ascii_lowercase()).unwrap_or_default();
         if OTHER_FORMATS.contains(&&*ending) {
-            let message = format!("files of the kind .{ending} are not written; what is written is MP4 and MOV (.mp4, .m4a, .mov), Matroska (.mkv, .mka), WebM (.webm), AVI (.avi), FLV (.flv), Ogg (.ogg, .oga, .opus), MPEG streams (.ts, .mpg), MXF (.mxf), and for uncompressed sound AIFF (.aiff, .aifc), CAF (.caf), AU (.au), RF64 (.rf64) and BW64 (.bw64)");
+            if matches!(&*ending, "gif" | "apng" | "webp") {
+                let message = format!("files of the kind .{ending} have pictures of their own and no copies; convert writes them");
+                return Err(PErr::new("unsupported_format", "unsupported_output", message));
+            }
+            let message = format!("files of the kind .{ending} are not written; what is written is MP4 and MOV (.mp4, .m4a, .mov), Matroska (.mkv, .mka), WebM (.webm), AVI (.avi), FLV (.flv), Ogg (.ogg, .oga, .opus), MPEG streams (.ts, .mpg), MXF (.mxf), and for uncompressed sound AIFF (.aiff, .aifc), CAF (.caf), AU (.au), RF64 (.rf64) and BW64 (.bw64), and for a single stream without a container .h264, .h265, .m1v, .m2v, .obu, .ivf, .aac, .ac3, .eac3 and .mp3");
             return Err(PErr::new("unsupported_format", "unsupported_output", message));
         }
+        self.check_place()
+    }
+
+    /// Whether a file may be written there, whatever its format is.
+    pub fn check_place(&self) -> R<()> {
         differs_from(&self.output, &self.inputs)?;
         if !self.overwrite {
             is_free(&self.output)?;
@@ -116,7 +125,11 @@ impl Options {
     /// whether the output plays them at other times.
     pub fn open(&self, moves: bool, is_copied: impl Fn(&Movie, usize) -> bool) -> R<Vec<Movie>> {
         let open = |path: &String| {
-            let movie = Movie::open(path)?;
+            let rate = self.value("--input-rate", rate).flatten();
+            let movie = match rate {
+                Some(rate) => Movie::open_with_rate(path, rate)?,
+                None => Movie::open(path).or_else(|e| if e.code == "unsupported_format" && is_mpeg_audio(path)? { Movie::open_mpeg_audio(Input::open(path)?) } else { Err(e) })?,
+            };
             self.check_tracks(&movie, moves, &is_copied)?;
             Ok(movie)
         };
@@ -138,6 +151,36 @@ impl Options {
         }
         check_input(movie, Format::of(&self.output), is_copied)
     }
+}
+
+fn is_mpeg_audio(path: &str) -> R<bool> {
+    Ok(matches!(crate::probe::kind(&Input::open(path)?)?, crate::probe::Kind::MpegAudio(_)))
+}
+
+/// The rates of television are written with two or three digits, but mean these fractions.
+const TELEVISION: [(&str, u32); 8] = [
+    ("23.976", 24),
+    ("23.98", 24),
+    ("29.97", 30),
+    ("47.95", 48),
+    ("47.952", 48),
+    ("59.94", 60),
+    ("119.88", 120),
+    ("239.76", 240),
+];
+
+/// Pictures per second: `<N>`, `<N>/<D>` or a decimal number.
+pub fn rate(text: &str) -> Option<(u32, u32)> {
+    if let Some((_, whole)) = TELEVISION.iter().find(|rate| rate.0 == text) {
+        return Some((whole * 1000, 1001));
+    }
+    let read = |text: &str| text.bytes().all(|b| b.is_ascii_digit()).then(|| text.parse::<u32>().ok())?;
+    if let Some((whole, digits)) = text.split_once('.') {
+        let parts = 10u32.checked_pow(digits.len() as u32)?;
+        return Some((read(whole)?.checked_mul(parts)?.checked_add(read(digits)?)?, parts));
+    }
+    let (number, parts) = text.split_once('/').unwrap_or((text, "1"));
+    Some((read(number)?, read(parts)?))
 }
 
 /// The tracks of a movie, for the details of an error.

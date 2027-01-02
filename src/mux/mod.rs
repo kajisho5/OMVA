@@ -27,8 +27,9 @@ use parameters::ParameterSets;
 use std::io::{BufWriter, Write};
 use std::ops::Range;
 
-pub use command::{describe_tracks, Options};
+pub use command::{describe_tracks, rate, Options};
 pub use entries::differences;
+pub use matroska::other_boxes;
 pub use report::{Report, Section, Value};
 pub use verify::{passed, Check};
 
@@ -145,6 +146,11 @@ pub fn check_input(movie: &Movie, format: Option<Format>, is_copied: impl Fn(&Mo
                 Some(_) => format!("track {index} has the codec {codec}, which cannot be written to an MP4 or MOV file yet; an output whose name ends with .mkv can contain it, and `remux --without {index}` leaves the track out"),
                 None => format!("track {index} has the codec {codec}, which cannot be written to an MP4 or MOV file; `convert --qp 20` makes H.264 of pictures that are not transparent"),
             };
+            return Err(PErr { details: Some(describe_tracks(movie)), ..unsupported("unsupported_codec", &message) });
+        }
+        if track.entries.iter().any(|(typ, _)| typ == b"VVC ") && is_copied(movie, index) {
+            // Its entry is known to nobody else: the reader does not form the record `vvcC`.
+            let message = format!("track {index} is H.266 without a container, which can be read, but not written to other files yet");
             return Err(PErr { details: Some(describe_tracks(movie)), ..unsupported("unsupported_codec", &message) });
         }
         if track.counts_frames {

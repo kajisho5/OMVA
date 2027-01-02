@@ -9,6 +9,7 @@ use crate::movie::{u16_at, u32_at, Movie, Sample, Timeline, Track};
 use crate::probe::{kind, Kind};
 use crate::video::{self, Config, Ffv1Config, HevcConfig};
 use crate::sample_entry::{entry_content, foreign_codec, picture_esds};
+use crate::plain_pictures;
 use crate::{av1, corrupt, ffv1, images, mpeg2, parse_boxes_full, unsupported, vp8, vp9, PErr, R};
 use std::ops::Range;
 
@@ -90,8 +91,9 @@ pub fn configuration(movie: &Movie, track: &Track, sample: usize) -> R<Config> {
         b"mkv " if foreign_codec(&movie.moov[place.clone()], track.stsd_version, track.kind) == b"V_VP9" => {
             return Err(unsupported("unsupported_codec", "the first picture of the VP9 track has 4:4:0 colours, or is damaged"));
         }
+        _ if let Some(config) = plain_configuration(typ, &movie.moov[place.clone()], track)? => return Ok(config),
         b"mkv " if let Some(config) = animation_configuration(&movie.moov[place.clone()], track) => return Ok(config),
-        _ => return Err(unsupported("unsupported_codec", "the pictures are neither H.264 (avc1), HEVC (hvc1, hev1), AV1 (av01), VP9 (vp09), VP8 (vp08), MPEG-2 (m2v1, mp4v), JPEG (jpeg, mp4v), PNG (png, mp4v) nor FFV1 (FFV1)")),
+        _ => return Err(unsupported("unsupported_codec", "the pictures are neither H.264 (avc1), HEVC (hvc1, hev1), AV1 (av01), VP9 (vp09), VP8 (vp08), MPEG-2 (m2v1, mp4v), JPEG (jpeg, mp4v), PNG (png, mp4v), FFV1 (FFV1), Hap (Hap1 and others) nor without compression (v210, 2vuy and others)")),
     };
     let entry = &movie.moov[place.clone()];
     // The fields of a sample entry for video end there.
@@ -127,10 +129,54 @@ fn ffv1_configuration(entry: &[u8], stsd_version: u8) -> R<Config> {
     }))
 }
 
+/// The pictures that are not compressed, and what only other files than MP4 and MOV have: H.261
+/// and Theora.
+fn plain_configuration(typ: &[u8; 4], entry: &[u8], track: &Track) -> R<Option<Config>> {
+    let (Some(width), Some(height)) = (u16_at(entry, 32), u16_at(entry, 34)) else {
+        return Err(corrupt("truncated", "the sample entry of the pictures ends inside a field"));
+    };
+    let size = (width as usize, height as usize);
+    let color = ColorInfo { full_range: is_full_range(entry)?, ..colours_of(entry)? };
+    let content = |name: &[u8; 4]| entry_content(entry, track.stsd_version, false, name);
+    if typ != b"mkv " {
+        let bits = content(b"sgbt").and_then(|d| d.first().copied());
+        if matches!(typ, b"h261" | b"H261") {
+            return Ok(Some(Config::H261(color)));
+        }
+        let depth = u16_at(entry, 82).unwrap_or(0);
+        return Ok(plain_pictures::Coding::of_entry(typ, size, depth, bits, color)?.map(Config::Plain));
+    }
+    let windows = content(b"strf").or_else(|| content(b"mkvp"));
+    Ok(match foreign_codec(entry, track.stsd_version, track.kind) {
+        b"Y4M" => Some(Config::Plain(plain_pictures::Coding::of_y4m(content(images::HEADER).unwrap_or_default())?)),
+        b"H261" => Some(Config::H261(color)),
+        b"V_THEORA" => {
+            let headers = crate::theora_full::unlaced(content(b"mkvp").unwrap_or_default());
+            let headers = headers.ok_or_else(|| corrupt("invalid_header", "the three headers of Theora are not complete"))?;
+            Some(Config::Theora(headers, color))
+        }
+        b"V_UNCOMPRESSED" if let Some(code) = content(b"mkvf") => {
+            let code = code.try_into().map_err(|_| corrupt("invalid_header", "UncompressedFourCC does not have four bytes"))?;
+            plain_pictures::Coding::of_matroska(code, size, color)?.map(Config::Plain)
+        }
+        // The entry of a MOV file, with its size in front of its type.
+        b"V_QUICKTIME" if let Some(inner) = content(b"mkvp") => {
+            let code = inner.get(4..8).and_then(|code| code.try_into().ok()).ok_or_else(|| corrupt("truncated", "the entry of V_QUICKTIME ends inside a field"))?;
+            plain_pictures::Coding::of_entry(code, size, u16_at(inner, 82).unwrap_or(0), None, color)?.map(Config::Plain)
+        }
+        b"V_MS/VFW/FOURCC" | b"V_UNCOMPRESSED" if let Some(header) = windows => match header.get(16..20) {
+            Some(b"H261" | b"h261") => Some(Config::H261(color)),
+            _ => plain_pictures::Coding::of_windows(header, color)?.map(Config::Plain),
+        },
+        _ => None,
+    })
+}
+
 fn animation_configuration(entry: &[u8], track: &Track) -> Option<Config> {
     let content = entry_content(entry, track.stsd_version, false, images::HEADER)?;
     match foreign_codec(entry, track.stsd_version, track.kind) {
         images::GIF => Some(Config::Gif(content.to_vec())),
+        images::APNG => Some(Config::Apng(content.to_vec())),
         images::WEBP => Some(Config::Webp(u32_at(content, 0)? as usize, u32_at(content, 4)? as usize)),
         name => {
             let format = crate::image_formats::Format::named(std::str::from_utf8(name).ok()?)?;
@@ -349,9 +395,9 @@ impl Units {
             Config::Vp9(_) => Units::Vp9,
             Config::Vp8(_) => Units::Vp8,
             Config::Mpeg2(..) => Units::Mpeg2,
-            Config::Single(_) => Units::Single,
+            Config::Single(_) | Config::Plain(_) => Units::Single,
             Config::Ffv1(_) => Units::Ffv1,
-            Config::Gif(_) | Config::Webp(..) => Units::Stated,
+            Config::Gif(_) | Config::Apng(_) | Config::Webp(..) | Config::H261(_) | Config::Theora(..) => Units::Stated,
         })
     }
 }

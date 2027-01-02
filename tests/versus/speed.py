@@ -27,7 +27,8 @@ JOBS = {
               ("1 min of 1080p from a transport stream", "movie.ts", "{in} --output {out}.mp4", ["ffmpeg -i {in} -map 0 " + COPY + ".mp4"]),
               ("1 min of 1080p from FLV", "movie.flv", "{in} --output {out}.mp4", ["ffmpeg -i {in} -map 0 " + COPY + ".mp4"]),
               ("1 min of 1080p to MKV", "movie.mp4", "{in} --output {out}.mkv", ["ffmpeg -i {in} -map 0 -c copy {out}.mkv"]),
-              ("1 min of 1080p to a transport stream", "movie.mp4", "{in} --output {out}.ts", ["ffmpeg -i {in} -map 0 -c copy {out}.ts"])],
+              ("1 min of 1080p to a transport stream", "movie.mp4", "{in} --output {out}.ts", ["ffmpeg -i {in} -map 0 -c copy {out}.ts"]),
+              ("the pictures of 1 min of 1080p without a container", "movie.mp4", "{in} --without 1 --output {out}.h264", ["ffmpeg -i {in} -map 0:v -c copy {out}.h264"])],
     "cut": [("30 s out of 1 min of 1080p", "movie.mp4", "{in} --output {out} --start 20 --duration 30",
              ["ffmpeg -ss 20 -i {in} -t 30 -map 0 " + COPY]),
             ("8 min out of 10 min of uncompressed sound", "pcm.mov", "{in} --output {out} --start 60 --duration 480",
@@ -40,6 +41,7 @@ JOBS = {
                ("5 min of FLAC", "sound.flac", "{in} --output {out}.wav", ["ffmpeg -i {in} -c:a pcm_s24le {out}.wav"]),
                ("5 min of AC-3 in 5.1", "sound.ac3", "{in} --output {out}.wav", ["ffmpeg -i {in} {out}.wav"]),
                ("5 min of MP2", "sound.mp2", "{in} --output {out}.wav", ["ffmpeg -i {in} {out}.wav"]),
+               ("5 min of ADPCM", "adpcm.wav", "{in} --output {out}.wav", ["ffmpeg -i {in} -c:a pcm_s16le {out}.wav"]),
                ("10 min of WAV as FLAC", "sound.wav", "{in} --output {out}.flac", ["ffmpeg -i {in} {out}.flac"])],
     "loudness": [("measure 10 min of WAV", "sound.wav", "{in}", ["ffmpeg -i {in} -af ebur128=peak=true:framelog=quiet -f null -"]),
                  ("make 1 min of WAV louder", "short.wav", "{in} --output {out} --target -20 --true-peak -1",
@@ -63,6 +65,12 @@ JOBS = {
               ("20 s of 1080p in 4:2:2 with 10 bits", "deep.mp4", "{in} --min-duration 0.1",
                ["ffmpeg -i {in} -an -vf blackdetect=d=0.1:pic_th=0.98:pix_th=0.10 -f null -"]),
               ("20 s of interlaced 1080p", "interlaced.mp4", "{in} --min-duration 0.1",
+               ["ffmpeg -i {in} -an -vf blackdetect=d=0.1:pic_th=0.98:pix_th=0.10 -f null -"]),
+              ("20 s of Theora in 1080p", "theora.mkv", "{in} --min-duration 0.1",
+               ["ffmpeg -i {in} -an -vf blackdetect=d=0.1:pic_th=0.98:pix_th=0.10 -f null -"]),
+              ("20 s of Hap in 1080p", "hap.mov", "{in} --min-duration 0.1",
+               ["ffmpeg -i {in} -an -vf blackdetect=d=0.1:pic_th=0.98:pix_th=0.10 -f null -"]),
+              ("2 s of uncompressed 1080p with 10 bits", "v210.mov", "{in} --min-duration 0.1",
                ["ffmpeg -i {in} -an -vf blackdetect=d=0.1:pic_th=0.98:pix_th=0.10 -f null -"]),
               ("20 s of 1080p with one key frame", "one-key.mp4", "{in} --min-duration 0.1",
                ["ffmpeg -i {in} -an -vf blackdetect=d=0.1:pic_th=0.98:pix_th=0.10 -f null -"])],
@@ -103,10 +111,15 @@ JOBS = {
                 ("5 s of 1080p as 720p", "short.mp4", "{in} --output {out} --size 1280x720",
                  ["ffmpeg -i {in} -map 0 -c copy -c:v libx264 -vf scale=1280:720:flags=lanczos -movflags +faststart {out}"]),
                 ("subtitles drawn into 5 s of 1080p", "short.mp4", "{in} --output {out} --draw-subtitles {few} --font {fonts}/blocks.ttf",
-                 ["ffmpeg -i {in} -map 0 -c copy -c:v libx264 -vf subtitles={few}:fontsdir={fonts}:force_style=FontName=Blocks -movflags +faststart {out}"])],
+                 ["ffmpeg -i {in} -map 0 -c copy -c:v libx264 -vf subtitles={few}:fontsdir={fonts}:force_style=FontName=Blocks -movflags +faststart {out}"]),
+                # Both choose the colours for each picture.
+                ("5 s of 1080p as a GIF of 480x270", "short.mp4", "{in} --output {out}.gif --size 480x270",
+                 ["ffmpeg -i {in} -an -lavfi scale=480:270:flags=lanczos,split[a][b];[a]palettegen=stats_mode=single[p];[b][p]paletteuse=new=1 {out}.gif"]),
+                ("5 s of 1080p as an animated PNG of 480x270", "short.mp4", "{in} --output {out}.apng --size 480x270",
+                 ["ffmpeg -i {in} -an -vf scale=480:270:flags=lanczos {out}.apng"])],
 }
 NOISE = "anoisesrc=color=pink:amplitude=0.3:sample_rate=48000:duration={},aformat=channel_layouts=stereo"
-SECONDS = {"plain.mp3": 300, "pcm.mov": 600, "sound.m4a": 300, "sound.mp3": 300, "sound.flac": 300, "sound.ac3": 300, "sound.mp2": 300, "sound.wav": 600, "short.wav": 60}
+SECONDS = {"plain.mp3": 300, "pcm.mov": 600, "sound.m4a": 300, "sound.mp3": 300, "sound.flac": 300, "sound.ac3": 300, "sound.mp2": 300, "adpcm.wav": 300, "sound.wav": 600, "short.wav": 60}
 
 
 def make(name, path):
@@ -124,7 +137,9 @@ def make(name, path):
         return
     encoders = {"hevc.mp4": [*media.X265, "-g", "30"], "av1.mp4": [*media.AV1, "-g", "60"], "vp9.mp4": [*media.VP9, "-g", "60"],
                 "vp8.mkv": [*media.VP8, "-g", "60"], "mpeg2.mp4": [*media.MPEG2, "-g", "15"],
-                "interlaced.mp4": [*media.INTERLACED, "-g", "30"], "deep.mp4": [*media.DEEP, "-g", "30"]}
+                "interlaced.mp4": [*media.INTERLACED, "-g", "30"], "deep.mp4": [*media.DEEP, "-g", "30"],
+                "theora.mkv": ["-an", "-c:v", "libtheora", "-q:v", "7", "-g", "60"], "hap.mov": ["-an", "-c:v", "hap"],
+                "v210.mov": ["-an", "-t", "2", "-c:v", "v210"]}
     if name in encoders:
         media.movie(path + ".mp4", 600, size=(1920, 1080))
         ffmpeg("-i", path + ".mp4", "-c", "copy", *encoders[name], path)
@@ -140,7 +155,7 @@ def make(name, path):
     noise = ["-f", "lavfi", "-i", NOISE.format(SECONDS[name])]
     kind = {"plain.mp3": ["-c:a", "libmp3lame", "-q:a", "2", "-write_xing", "0", "-id3v2_version", "0"],
             "sound.mp3": ["-c:a", "libmp3lame", "-b:a", "192k"], "sound.m4a": ["-c:a", "aac", "-b:a", "192k"], "sound.flac": ["-c:a", "flac"],
-            "sound.ac3": ["-ac", "6", "-c:a", "ac3", "-b:a", "448k"], "sound.mp2": ["-c:a", "mp2", "-b:a", "256k"]}
+            "sound.ac3": ["-ac", "6", "-c:a", "ac3", "-b:a", "448k"], "sound.mp2": ["-c:a", "mp2", "-b:a", "256k"], "adpcm.wav": ["-c:a", "adpcm_ms"]}
     ffmpeg(*noise, *kind.get(name, ["-c:a", "pcm_s16le"]), path)
 
 

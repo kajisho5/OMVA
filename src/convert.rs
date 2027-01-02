@@ -1,6 +1,6 @@
-//! convert: writes an MP4 or MOV file with changes, of which this version knows
-//! four: another volume, subtitles as a track, subtitles drawn into the pictures, and
-//! another size or quality of the pictures. Everything else is copied.
+//! convert: writes a file with changes: another volume, subtitles as a track or drawn into
+//! the pictures, another size or quality of the pictures, and filters. Everything else is
+//! copied. Into GIF, APNG and WebP it writes the pictures alone.
 //! Specification: docs/convert-spec.md.
 
 use omva::aac::encode::{Encoded, Encoder, Request as Wish, Settings, PRIMING};
@@ -22,6 +22,8 @@ use omva::{unsupported, PErr, R};
 use std::fs::File;
 use std::io::{BufWriter, Write};
 
+#[path = "convert_animation.rs"]
+mod animation;
 #[path = "convert_drawn.rs"]
 mod drawn;
 #[path = "convert_pictures.rs"]
@@ -86,6 +88,7 @@ fn main() {
             "--qp",
             "--filter",
             "--sound-filter",
+            "--plays",
         ],
         arguments: "[--format json|xml|csv] [--faststart | --no-faststart] [--overwrite] <input> --output <path> \
                     [--loudness <LUFS> | --gain <dB>] [--true-peak <dBTP> [--limiter <dB>]] [--track <n>] \
@@ -94,7 +97,8 @@ fn main() {
                     [--turn 90|180|270] [--mirror] [--upright] [--size <W>x<H> | --fit <W>x<H> | --fill <W>x<H>] \
                     [--rate <N>[/<D>]|<decimal>] [--qp <0-51>] \
                     [--filter '<name> [<argument>=<value> ...]' ...] \
-                    [--sound-filter '<name> [<argument>=<value> ...]' ...] | --list-filters",
+                    [--sound-filter '<name> [<argument>=<value> ...]' ...] \
+                    [--plays <n>] | --list-filters",
         several_inputs: false,
         request: Request::read,
         run,
@@ -129,6 +133,8 @@ struct Request {
     filters: Vec<String>,
     /// What `--sound-filter` says.
     sound_filters: Vec<String>,
+    /// How often an animation is played. 0 is without end.
+    plays: Option<u32>,
 }
 
 /// Subtitles that are to be drawn into the pictures: the paths of their file and of a
@@ -173,7 +179,7 @@ impl Request {
         let turned = options.value("--turn", quarters)?.map_or(Orientation::UPRIGHT, |count| Orientation::quarters(count as u32));
         let turn = if options.is_given("--mirror") { turned.then(Orientation::MIRRORED) } else { turned };
         let is_upright = options.is_given("--upright");
-        let rate = options.value("--rate", pictures::fraction)?;
+        let rate = options.value("--rate", omva::mux::rate)?;
         let qp = options.value("--qp", |value| value.parse().ok())?;
         let path = |name| options.value(name, |path| Some(path.to_string()));
         let number = options.value("--font-number", |value| value.parse().ok())?;
@@ -187,8 +193,10 @@ impl Request {
         let volume = volume.or((!sound_filters.is_empty()).then_some(Volume::Gain(0.0)));
         let filters: Vec<String> = options.all("--filter").map(str::to_string).collect();
         let is_about_pictures = !filters.is_empty() || is_upright || turn != Orientation::UPRIGHT || frame.is_some() || crop.is_some() || rate.is_some();
-        let wanted = pictures::Wanted { crop, turn, is_upright, frame, rate, qp };
-        let pictures = (is_about_pictures || qp.is_some() || drawn.is_some()).then_some(wanted);
+        let is_for_screens = animation::format_of(&options.output).is_some();
+        let plays = options.value("--plays", |value| value.parse().ok())?;
+        let wanted = pictures::Wanted { crop, turn, is_upright, frame, rate, qp, is_for_screens };
+        let pictures = (is_for_screens || is_about_pictures || qp.is_some() || drawn.is_some()).then_some(wanted);
         if volume.is_none() && is_about_sound || subtitles.is_none() && language.is_some() {
             return None;
         }
@@ -205,6 +213,7 @@ impl Request {
             pictures,
             filters,
             sound_filters,
+            plays,
         })
     }
 
@@ -812,10 +821,28 @@ fn run(options: &Options, request: &Request) -> R<Report> {
         read.extend(omva::filters::recipe::files(text)?);
     }
     differs_from(&options.output, &read.iter().collect::<Vec<_>>())?;
-    options.check_output()?;
+    let animation = animation::format_of(&options.output);
+    match animation {
+        Some(_) => options.check_place()?,
+        None => options.check_output()?,
+    }
     request.check_numbers()?;
+    if animation.is_some() {
+        let others = [(request.sound.is_some(), "an option about the sound"), (request.subtitles.is_some(), "--subtitles")];
+        if let Some((_, what)) = others.iter().find(|other| other.0) {
+            return Err(animation::refuse(what));
+        }
+        if request.pictures.is_some_and(|wanted| wanted.qp.is_some()) {
+            return Err(PErr::new("invalid_argument", "invalid_request", "--qp is about H.264, and GIF, APNG and WebP have no such number"));
+        }
+    } else if request.plays.is_some() {
+        return Err(PErr::new("invalid_argument", "invalid_request", "--plays is about animations, whose names end in .gif, .apng or .webp"));
+    }
+    if request.plays.is_some_and(|plays| plays > 65535) {
+        return Err(PErr::new("invalid_argument", "invalid_range", "--plays must be a number from 0, for without end, to 65535"));
+    }
     // Pictures that are encoded again can have a codec that the output has no place for.
-    let inputs = options.open(false, |movie, index| request.pictures.is_none() || movie.tracks[index].kind != "video")?;
+    let inputs = options.open(false, |movie, index| animation.is_none() && (request.pictures.is_none() || movie.tracks[index].kind != "video"))?;
     let movie = &inputs[0];
 
     let sound = match &request.sound {
@@ -831,6 +858,9 @@ fn run(options: &Options, request: &Request) -> R<Report> {
     let filters: Vec<&str> = request.filters.iter().map(String::as_str).collect();
     let recipe = (!filters.is_empty()).then(|| Recipe::read(&filters)).transpose()?;
     let pictures = request.pictures.map(|wanted| pictures::Change::new(movie, wanted, texts.as_ref(), recipe.as_ref())).transpose()?;
+    if let Some((format, pictures)) = animation.zip(pictures.as_ref()) {
+        return animation::run(options, &inputs, pictures, format, request.plays.unwrap_or(0));
+    }
     let encoded = pictures.as_ref().and_then(|pictures| pictures.encoded_track());
     options.check_tracks(movie, false, |_, index| encoded != Some(index))?;
     let resize = pictures.as_ref().and_then(|pictures| pictures.resize);

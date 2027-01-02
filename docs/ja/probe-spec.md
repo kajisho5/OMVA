@@ -3,7 +3,7 @@
 | 項目 | 内容 |
 |---|---|
 | 文書名 | OMVA probe 契約仕様 |
-| バージョン | 0.13-draft（2027-01-02） |
+| バージョン | 0.14-draft（2027-01-02） |
 | 状態 | **ドラフト・未公開。** 全体設計 v0.3 §8 の「規格としての OMVA」の最初の公開候補 |
 | 参照実装 | kajisho5/OMVA の `omva::probe`（Rust、外部クレートゼロ）。部品 probe と、analyze の info セクションが使う。バージョン 0.2 とその実装の誤り、および変更の根拠は §11 に記録した |
 | 関連する仕様 | MP4/MOV ファイルの読み方は、OMVA ムービーモデルとストリームコピー書き出し 仕様（movie-model-spec.md。以下「ムービーモデル」）が定める。エラーコードは、OMVA エラー分類レジストリ（error-taxonomy.md）が定める |
@@ -62,14 +62,14 @@ probe [--format=<形式>] <ファイル>
 
 形式はファイルの内容だけで判定し、ファイル名は使わない。次の手順を**この順序で**適用し、最初に該当した段で確定する。
 
-1. **WAV**: ファイル長が12バイト以上で、バイト 0〜3 が `RIFF`、`RF64`、`BW64` のいずれか、バイト 8〜11 が `WAVE` である。§7 に従って読む
+1. **WAV**: ファイル長が12バイト以上で、バイト 0〜3 が `RIFF`、`RF64`、`BW64` のいずれか、バイト 8〜11 が `WAVE` である。ADPCM の場合（手順8）を除き、§7 に従って読む
 2. **ISO BMFF**: 先頭の8個のボックスのどれかが既知の種別である（ムービーモデルの規則。同 §3.1-2）。§5 に従って読む
 3. **Matroska と WebM**: ファイルが、この2つの種別のどちらかを示す EBML ヘッダーで始まる。Matroska の仕様（matroska-spec.md）に従って読み、得られたムービーに §5 を適用する
 4. **MPEG トランスポートストリーム**: 188、192、204 バイトのいずれかの間隔で並ぶ5か所に 47 がある。最初の位置はオフセット 0（188、204）または 4（192）である。mpegts-spec.md に従って読み、得られたムービーに §5 を適用する
 5. **FLAC**: ファイルが `fLaC` で始まる。その前にタグ（§6.1）があってもよい。flac-spec.md に従って読み、得られたムービーに §5 を適用する
 6. **フレームだけのファイル**: AC-3、E-AC-3、ADTS ヘッダ付きの AAC のいずれかのフレームが、ファイルの先頭から3つ続く。その前にタグ（§6.1）があってもよい。ac3-spec.md §3 に従って読み、得られたムービーに §5 を適用する
-7. **画像**: ファイルが次のどれかで始まる。FF D8 FF（JPEG）、89 50 4E 47 0D 0A 1A 0A（PNG）、"GIF8"（GIF）、"RIFF" とオフセット 8 の "WEBP"（WebP）、JP2 のシグネチャとブランド `jp2 ` の `ftyp`、FF 4F FF 51（JPEG 2000）。または、image-spec.md §3.2 の20形式のどれかである。image-spec.md §3 に従って読み、得られたムービーに §5 を適用する
-8. **ほかのコンテナ**: ファイルが AVI、FLV、Ogg、MPEG-PS、MXF、AIFF、CAF、AU のどれかとして始まる。containers-spec.md §3 に従って読み、得られたムービーに §5 を適用する
+7. **画像**: ファイルが次のどれかで始まる。FF D8 FF（JPEG）、89 50 4E 47 0D 0A 1A 0A（PNG。アニメーションも含む）、"GIF8"（GIF）、"RIFF" とオフセット 8 の "WEBP"（WebP）、JP2 のシグネチャとブランド `jp2 ` の `ftyp`、FF 4F FF 51（JPEG 2000）。または、image-spec.md §3.2 の20形式のどれかである。image-spec.md §3 に従って読み、得られたムービーに §5 を適用する
+8. **ほかのコンテナと、コンテナの無いストリーム**: ファイルが AVI、FLV、Ogg、MPEG-PS、MXF、AIFF、CAF、AU のどれかとして始まる（containers-spec.md §3）。または、ADPCM の WAV か CAF（同 §11）、IVF、YUV4MPEG2、H.264・H.265・H.266・MPEG-1・MPEG-2・AV1・H.261 のストリームである（同 §9）。得られたムービーに §5 を適用する。1秒あたりの画像の数を示していないストリームは unsupported_format / missing_frame_rate とする
 9. **ほかの形式**: ファイルに下の表のシグネチャがある。結果は unsupported_format であり、エラーは形式の名前を示さ**なければならない**（`details.format`、§9）。ファイルの先頭にタグ（§6.1）がある場合は、その後ろでシグネチャを探す。AAC のファイルにも、このようなタグが付くことがあるためである
 10. **MPEG オーディオ**: §6.6 の探索でストリームが見つかる。§6 に従って読む。このストリームがタグフレーム（§6.4）だけでできている場合、結果は no_audio_frames になる
 11. **それ以外**: ファイルが `ID3` で始まる場合は no_audio_frames、始まらない場合は unsupported_format になる
@@ -198,6 +198,9 @@ codec_name、width、height、display_width、display_height、sample_rate、cha
 | `jpeg`、`mjpa` | `mjpeg` |
 | `png ` | `png` |
 | `FFV1` | `ffv1` |
+| `2vuy`、`yuvs`、`yuv2`、`raw ` など、非圧縮の画像のエントリ（containers-spec.md §10） | `rawvideo`。`v210`、`v308`、`v408`、`v410`、`r210`、`R10k` は独自の名前を持ち、最後のものは小文字の `r10k` とする |
+| `Hap1`、`Hap5`、`HapY`、`HapM` など Hap のエントリ | `hap` |
+| `h261` | `h261` |
 | `mjp2` | `jpeg2000` |
 | `mp4v` | objectTypeIndication で決まる。0x20 は `mpeg4`、0x21 は `h264`、0x23 は `hevc`、0x60〜0x65 は `mpeg2video`、0x6A は `mpeg1video`、0x6C は `mjpeg`、0x6D は `png`、0x6E は `jpeg2000`、0xA3 は `vc1`、0xA4 は `dirac`、0xB1 は `vp9`。それ以外の値 xx は `mp4v.xx`（16進、小文字）。`esds` が無ければ `mpeg4` |
 
@@ -673,6 +676,7 @@ OMVA Error Taxonomy Registry 0.1-draft は、OMVA 家族全体のエラーカテ
 
 ## 変更履歴
 
+- 0.14-draft（2027-01-02）: コンテナの無いストリーム、YUV4MPEG2、IVF、アニメーションの PNG、ADPCM の WAV と CAF をムービーとして読む（§3）。**ADPCM の WAV** は、これまで §7 に従って報告していた
 - 0.13-draft（2027-01-02）: さらに20の画像形式のファイルを読む（§3）。これまでは unsupported_format だった。**訂正:** ヘッダーのチェックサムが合わない PNG や、成分の一覧と長さが矛盾する JPEG の、幅と高さを報告していた
 - 0.12-draft（2027-01-02）: AVI、FLV、Ogg、MPEG-PS、MXF、AIFF、CAF、AU のファイルを読む（§3）。これまでは unsupported_format だった。このようなファイルの前にタグがある場合は、今もそうなる
 - 0.11-draft（2027-01-02）: GIF、WebP、JPEG 2000 のファイルを読むようにした（§3）。これまでは unsupported_format だった。FFV1 の codec_name は `ffv1` とする

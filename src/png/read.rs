@@ -1,11 +1,14 @@
 use super::{bad, crc, rows::Format, size, Frame, Image, SIGNATURE};
 use crate::{unsupported, R};
 
-fn word(d: &[u8]) -> u32 {
+/// What is shown before the next picture is drawn. Empty before the first one.
+pub(super) type Canvas = Vec<u8>;
+
+pub(super) fn word(d: &[u8]) -> u32 {
     u32::from_be_bytes([d[0], d[1], d[2], d[3]])
 }
 
-fn chunk<'a>(data: &mut &'a [u8]) -> R<(&'a [u8], &'a [u8])> {
+pub(super) fn chunk<'a>(data: &mut &'a [u8]) -> R<(&'a [u8], &'a [u8])> {
     if data.len() < 12 { return Err(bad("truncated chunk or missing IEND")); }
     let n = word(data) as usize;
     if n > 0x7fff_ffff || n > data.len() - 12 { return Err(bad("invalid chunk length")); }
@@ -21,18 +24,23 @@ fn chunk<'a>(data: &mut &'a [u8]) -> R<(&'a [u8], &'a [u8])> {
     Ok((kind, part))
 }
 
-struct Control {
+pub(super) struct Control {
     x: usize,
     y: usize,
     w: usize,
     h: usize,
-    delay: [u16; 2],
+    pub(super) delay: [u16; 2],
     dispose: u8,
     blend: u8,
 }
 
 impl Control {
-    fn parse(d: &[u8], image: &Image, default: bool) -> R<Self> {
+    /// Whether nothing that was there before can be seen during or after this picture.
+    pub(super) fn replaces_all(&self, image: &Image) -> bool {
+        (self.w, self.h) == (image.width, image.height) && self.blend == 0 && self.dispose != 2
+    }
+
+    pub(super) fn parse(d: &[u8], image: &Image, default: bool) -> R<Self> {
         let w = word(&d[4..]) as usize;
         let h = word(&d[8..]) as usize;
         let x = word(&d[12..]) as usize;
@@ -74,7 +82,7 @@ fn over(dst: &mut [u8], src: &[u8]) {
     }
 }
 
-fn render(image: &mut Image, canvas: &mut Vec<u8>, control: Option<Control>,
+pub(super) fn render(image: &mut Image, canvas: &mut Canvas, control: Option<Control>,
           format: &Format<'_>, compressed: &[u8]) -> R<()> {
     if compressed.is_empty() { return Err(bad("missing IDAT or fdAT data")); }
     let Some(c) = control else {
@@ -110,7 +118,7 @@ fn render(image: &mut Image, canvas: &mut Vec<u8>, control: Option<Control>,
     Ok(())
 }
 
-fn sequence(d: &[u8], next: &mut u32) -> R<()> {
+pub(super) fn sequence(d: &[u8], next: &mut u32) -> R<()> {
     if d.len() < 4 || word(d) != *next || *next > 0x7fff_ffff {
         return Err(bad("APNG sequence number missing or out of order"));
     }
@@ -118,10 +126,9 @@ fn sequence(d: &[u8], next: &mut u32) -> R<()> {
     Ok(())
 }
 
-/// Read a complete PNG datastream, including any separate static image.
-pub fn decode(input: &[u8]) -> R<Image> {
-    let mut data = input.strip_prefix(SIGNATURE).ok_or_else(|| bad("invalid signature"))?;
-    let (kind, header) = chunk(&mut data)?;
+/// Read the chunk IHDR.
+pub(super) fn start<'a>(data: &mut &'a [u8]) -> R<(Image, Format<'a>)> {
+    let (kind, header) = chunk(data)?;
     if kind != b"IHDR" || header.len() != 13 { return Err(bad("missing or malformed IHDR")); }
     let width = word(header) as usize;
     let height = word(&header[4..]) as usize;
@@ -133,9 +140,39 @@ pub fn decode(input: &[u8]) -> R<Image> {
         return Err(bad("invalid IHDR size, colour type, depth or coding method"));
     }
     size(width, height, depth, 1)?;
-    let mut format = Format { depth, color, adam: header[12] == 1, palette: &[], trns: &[] };
-    let mut image = Image { width, height, depth: depth.max(8),
-        plays: None, poster: None, frames: Vec::new() };
+    let format = Format { depth, color, adam: header[12] == 1, palette: &[], trns: &[] };
+    Ok((Image { width, height, depth: depth.max(8), plays: None, poster: None, frames: Vec::new() }, format))
+}
+
+/// Read the chunk PLTE. `seen` says whether samples were before it.
+pub(super) fn palette<'a>(format: &mut Format<'a>, d: &'a [u8], seen: bool) -> R<()> {
+    if seen || !format.palette.is_empty() || !format.trns.is_empty() || matches!(format.color,0|4)
+        || d.is_empty() || !d.len().is_multiple_of(3) || d.len() > 768
+        || format.color == 3 && d.len()/3 > 1 << format.depth
+    {
+        return Err(bad("invalid PLTE length, colour type or order"));
+    }
+    format.palette = d;
+    Ok(())
+}
+
+/// The same for the chunk tRNS.
+pub(super) fn transparency<'a>(format: &mut Format<'a>, d: &'a [u8], seen: bool) -> R<()> {
+    if seen || !format.trns.is_empty() || !match format.color {
+        0 => d.len() == 2,
+        2 => d.len() == 6,
+        3 => !d.is_empty() && d.len() <= format.palette.len()/3,
+        _ => false,
+    } { return Err(bad("invalid tRNS length, colour type or order")); }
+    format.trns = d;
+    Ok(())
+}
+
+/// Read a complete PNG datastream, including any separate static image.
+pub fn decode(input: &[u8]) -> R<Image> {
+    let mut data = input.strip_prefix(SIGNATURE).ok_or_else(|| bad("invalid signature"))?;
+    let (mut image, mut format) = start(&mut data)?;
+    let (width, height, depth, color) = (image.width, image.height, format.depth, format.color);
     let mut canvas = Vec::new();
     let mut count = 0;
     let mut seq = 0;
@@ -147,24 +184,8 @@ pub fn decode(input: &[u8]) -> R<Image> {
         if seen && kind != b"IDAT" { ended = true; }
         match kind {
             b"IHDR" => return Err(bad("multiple IHDR chunks")),
-            b"PLTE" => {
-                if seen || !format.palette.is_empty() || !format.trns.is_empty() || matches!(color,0|4)
-                    || d.is_empty() || !d.len().is_multiple_of(3) || d.len() > 768
-                    || color == 3 && d.len()/3 > 1 << depth
-                {
-                    return Err(bad("invalid PLTE length, colour type or order"));
-                }
-                format.palette = d;
-            }
-            b"tRNS" => {
-                if seen || !format.trns.is_empty() || !match color {
-                    0 => d.len() == 2,
-                    2 => d.len() == 6,
-                    3 => !d.is_empty() && d.len() <= format.palette.len()/3,
-                    _ => false,
-                } { return Err(bad("invalid tRNS length, colour type or order")); }
-                format.trns = d;
-            }
+            b"PLTE" => palette(&mut format, d, seen)?,
+            b"tRNS" => transparency(&mut format, d, seen)?,
             b"acTL" => {
                 if seen || image.plays.is_some() || d.len() != 8 || word(d) == 0
                     || word(d) > 0x7fff_ffff || word(&d[4..]) > 0x7fff_ffff

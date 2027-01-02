@@ -8,7 +8,7 @@ use crate::mux::foreign::{self, Facts, Foreign, ForeignTrack, Played};
 use crate::mux::new_entries::{self, PictureFacts};
 use crate::sample_entry::{aac_frames, bits, AAC_RATES};
 use crate::subtitles::{self, Changes, Look};
-use crate::{chapters, corrupt, mpeg_audio, unsupported, R};
+use crate::{adpcm_file, chapters, corrupt, mpeg_audio, unsupported, R};
 use std::collections::BTreeMap;
 use std::ops::Range;
 
@@ -184,6 +184,9 @@ enum Length {
     Eac3,
     /// As many as this, unless the frame states another number.
     Alac(u32),
+    /// As many as in all blocks of so many bytes, of which the header has the second number of
+    /// bytes and the third one of samples, and the rest 4 bits for each of the channels.
+    Blocks([u32; 4]),
     /// Only the times of the frames tell.
     Unknown,
 }
@@ -362,6 +365,7 @@ fn read_picture(d: &[u8], entry: &mut Entry) -> R<()> {
             0x7670 => projection = Some(d),
             0x9A => fields.0 = unsigned(d)?,
             0x9D => fields.1 = unsigned(d)?,
+            0x2E_B524 => picture.boxes.extend(boxed(b"mkvf", d)),
             // Older ways to state what is stated above.
             0x53C0 | 0x54B3 | 0x53B9 | 0x2F_B523 | 0x23_83E3 | 0xBF | 0xEC => {}
             other => entry.left_out.push(format!("Video/{other:X}")),
@@ -428,7 +432,7 @@ fn read_picture(d: &[u8], entry: &mut Entry) -> R<()> {
     Ok(())
 }
 
-fn greatest_common(mut a: u128, mut b: u128) -> u128 {
+pub(crate) fn greatest_common(mut a: u128, mut b: u128) -> u128 {
     while b != 0 {
         (a, b) = (b, a % b);
     }
@@ -485,6 +489,9 @@ pub fn codec_name(codec: &[u8]) -> String {
         "S_TEXT/UTF8" | "S_TEXT/ASCII" => "subrip",
         "V_THEORA" => "theora",
         "GIF" => "gif",
+        "Y4M" => "rawvideo",
+        "H261" => "h261",
+        "APNG" => "apng",
         "WEBP" => "webp",
         "V_UNCOMPRESSED" => "rawvideo",
         "A_TTA1" => "tta",
@@ -656,6 +663,10 @@ fn describe(entry: &Entry, first: &[u8]) -> R<Described> {
             let length = Length::Bytes(channels as u32 * entry.depth as u32 / 8);
             sound(if is_float { b"fpcm" } else { b"ipcm" }, &config, rate, channels, entry.depth as u16, length)
         }
+        "A_MS/ACM" if let Some(config) = adpcm_file::Config::of_windows(private)? => {
+            let length = config.blocks().map_or(Length::Unknown, Length::Blocks);
+            sound(&[b'm', b's', private[1], private[0]], &boxed(b"strf", private), config.rate, config.channels as u16, 4, length)
+        }
         "A_VORBIS" => sound(b"mp4a", &new_entries::esds(0xDD, true, private)?, rate, channels, 16, Length::Unknown),
         _ => other(),
     }
@@ -807,6 +818,10 @@ pub(crate) fn frame_length(codec: &str, private: &[u8], rate: u32, d: &[u8], siz
         "A_AC3" => (Length::Fixed(1536), rate),
         "A_EAC3" => (Length::Eac3, rate),
         "A_ALAC" => (Length::Alac(u32::from_be_bytes(*private.first_chunk()?)), rate),
+        "A_MS/ACM" => {
+            let config = adpcm_file::Config::of_windows(private).ok()??;
+            (Length::Blocks(config.blocks()?), config.rate)
+        }
         _ => return None,
     };
     length.of(d, size).filter(|&length| length > 0).map(|length| (length, rate))
@@ -830,6 +845,12 @@ impl Length {
     fn of(self, d: &[u8], size: u32) -> Option<u32> {
         match self {
             Length::Fixed(length) => Some(length),
+            Length::Blocks([block, header, first, channels]) => {
+                let samples = |bytes: u32| bytes.checked_sub(header).map(|rest| first + rest * 2 / channels);
+                let (whole, last) = (size / block, size % block);
+                let last = if last == 0 { 0 } else { samples(last)? };
+                whole.checked_mul(samples(block)?)?.checked_add(last)
+            }
             Length::Bytes(bytes) => (size % bytes == 0).then(|| size / bytes),
             Length::Opus => opus_samples(d),
             Length::Flac => flac_samples(d),

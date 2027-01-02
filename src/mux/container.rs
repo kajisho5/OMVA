@@ -1,5 +1,6 @@
 //! Output in the formats without edit lists: AVI, FLV, Ogg, MPEG program and transport
-//! streams, MXF, and the files of uncompressed sound. Specification: docs/containers-spec.md.
+//! streams, MXF, the files of uncompressed sound, and single streams without a container.
+//! Specification: docs/containers-spec.md.
 //!
 //! `crate::writers` puts the bytes together. What is here decides what these formats can
 //! say about a movie, and reads the written file again.
@@ -8,13 +9,15 @@ use super::matroska::{chapter_tracks, language, leave_out, track_name};
 use super::verify::{passed, readable, Check};
 use super::{compose, read_samples, Stream, Written};
 use crate::digest::Digest;
-use crate::input::Source;
+use crate::elementary::{self, Format as Bare};
+use crate::input::{Input, Source};
 use crate::movie::{Clock, Movie, Track};
 use crate::output::{write_failed, Temporary};
 use crate::parallel::{processors, Helpers};
 use crate::pcm_files::{Audio, Container, Kind};
 use crate::reshape::Orientation;
-use crate::{mxf, unsupported, writers, PErr, R};
+use crate::video::Config;
+use crate::{av1, mxf, picture, unsupported, writers, PErr, R};
 use std::io::{BufWriter, Write};
 
 /// The format that the name of a file asks for.
@@ -27,6 +30,10 @@ pub enum Format {
     Transport,
     Mxf,
     Sound(Container),
+    /// One stream without a container.
+    Bare(Bare),
+    /// The same with a header for each picture, whose codec is that of the track.
+    Ivf,
 }
 
 const SECOND: u32 = 1_000_000_000;
@@ -47,6 +54,16 @@ impl Format {
             "au" => Format::Sound(Container::Au),
             "rf64" => Format::Sound(Container::Rf64),
             "bw64" => Format::Sound(Container::Bw64),
+            "h264" | "264" | "avc" => Format::Bare(Bare::Avc),
+            "h265" | "265" | "hevc" => Format::Bare(Bare::Hevc),
+            "m1v" => Format::Bare(Bare::Mpeg1),
+            "m2v" => Format::Bare(Bare::Mpeg2),
+            "obu" => Format::Bare(Bare::Av1),
+            "ac3" => Format::Bare(Bare::Ac3),
+            "eac3" | "ec3" => Format::Bare(Bare::Eac3),
+            "aac" | "adts" => Format::Bare(Bare::Adts),
+            "mp3" => Format::Bare(Bare::Mp3),
+            "ivf" => Format::Ivf,
             _ => return None,
         })
     }
@@ -66,6 +83,10 @@ impl Format {
             Format::Sound(Container::Rf64) => "RF64",
             Format::Sound(Container::Bw64) => "BW64",
             Format::Sound(Container::Wave64) => "Wave64",
+            Format::Bare(Bare::Adts) => "AAC with ADTS headers",
+            Format::Bare(Bare::Ac3 | Bare::Eac3 | Bare::Mp3) => "a file of bare sound",
+            Format::Bare(_) => "a bare stream of pictures",
+            Format::Ivf => "IVF",
         }
     }
 
@@ -85,7 +106,26 @@ impl Format {
             Format::Mxf => matches!(codec, "h264" | "hevc" | "aac" | "ac3") || codec.starts_with("pcm_s") && codec != "pcm_s8",
             Format::Sound(Container::Caf) => codec.starts_with("pcm_") && codec != "pcm_u8",
             Format::Sound(_) => codec.starts_with("pcm_"),
+            Format::Bare(bare) => codec == match bare {
+                Bare::Mpeg1 => "mpeg1video",
+                Bare::Mpeg2 => "mpeg2video",
+                Bare::Av1 => "av1",
+                Bare::Adts => "aac",
+                _ => bare.name(),
+            },
+            Format::Ivf => matches!(codec, "av1" | "vp8" | "vp9"),
         }
+    }
+
+    /// Whether the file can contain one track only.
+    fn is_single(self) -> bool {
+        matches!(self, Format::Bare(_) | Format::Ivf)
+    }
+
+    /// Whether it says nothing about the times of pictures but how many there are per
+    /// second, and maybe not even that.
+    fn has_no_times(self) -> bool {
+        matches!(self, Format::Bare(Bare::Avc | Bare::Hevc | Bare::Mpeg1 | Bare::Mpeg2 | Bare::Av1))
     }
 
     /// How far a time can be from the one that was asked for, in nanoseconds.
@@ -93,6 +133,8 @@ impl Format {
         match self {
             Format::Flv => 1_000_000,
             Format::Program | Format::Transport => 11_112,
+            // Times out of a file that counts milliseconds are even only by half of one.
+            _ if self.has_no_times() => 500_000,
             _ => 1,
         }
     }
@@ -107,6 +149,12 @@ impl Format {
             Format::Transport => writers::ts::write(movie, &mut out),
             Format::Mxf => writers::mxf::write(movie, &mut out, mxf::Pattern::Op1a),
             Format::Sound(container) => writers::pcm::write(movie, &mut out, container),
+            Format::Bare(bare) => elementary::write(movie, 0, bare, &mut out),
+            Format::Ivf => elementary::write(movie, 0, match movie.tracks[0].codec.as_str() {
+                "av1" => Bare::IvfAv1,
+                "vp8" => Bare::IvfVp8,
+                _ => Bare::IvfVp9,
+            }, &mut out),
         }?;
         out.flush().map_err(write_failed)
     }
@@ -146,8 +194,43 @@ fn prepare(movie: &mut Movie, format: Format, left_out: &mut Vec<String>) -> R<(
     if kept.is_empty() {
         return Err(unsupported("unsupported_combination", "no track of the movie can be written to this format"));
     }
+    if format.is_single() && kept.len() > 1 {
+        let numbers: Vec<String> = kept.iter().map(|track| track.number.to_string()).collect();
+        let message = format!(
+            "the movie has the tracks {}, and {} can only contain one; `remux --without` leaves tracks out, and `extract` takes one of sound",
+            numbers.join(", "), format.name()
+        );
+        return Err(unsupported("unsupported_combination", &message));
+    }
     movie.tracks = kept;
     Ok(())
+}
+
+/// How many pictures per second the track has on average, as a fraction.
+fn average_rate(movie: &Movie, index: usize) -> Option<(u32, u32)> {
+    let track = &movie.tracks[index];
+    let (mut above, mut below) = (track.samples.count() as u128 * u128::from(track.timescale), u128::try_from(track.samples.length()).ok()?);
+    let divisor = crate::matroska::greatest_common(above, below);
+    (above, below) = (above.checked_div(divisor)?, below.checked_div(divisor)?);
+    while above > u128::from(u32::MAX) || below > u128::from(u32::MAX) {
+        (above, below) = (above / 2, below / 2);
+    }
+    Some((above as u32, below as u32)).filter(|rate| rate.0 > 0 && rate.1 > 0)
+}
+
+/// Read the file that was written. What a stream does not state about its times is added
+/// from the movie and named in `left_out`.
+fn read_again(path: &str, movie: &Movie, format: Format, left_out: &mut Vec<String>) -> R<Movie> {
+    if format == Format::Bare(Bare::Mp3) {
+        return Movie::open_mpeg_audio(Input::open(path)?);
+    }
+    match (Movie::open(path), average_rate(movie, 0)) {
+        (Err(e), Some(rate)) if e.code == "missing_frame_rate" && format.has_no_times() => {
+            left_out.push(format!("moov/trak[{}]/mdia/minf/stbl/stts (the stream does not state its {:.3} pictures per second)", movie.tracks[0].number, f64::from(rate.0) / f64::from(rate.1)));
+            Movie::open_with_rate(path, rate)
+        }
+        (output, _) => output,
+    }
 }
 
 /// What is not played of the first and of the last samples of a track, in ticks, although
@@ -181,34 +264,64 @@ fn hidden(movie: &Movie, index: usize, format: Format, clock: Clock) -> R<[i128;
     Ok([start - ticks(from), ticks(to) - line.end()])
 }
 
-/// The samples as they are compared. H.264 and H.265 with start codes have units in
-/// addition, which say again what the sample entry says.
+/// The samples as they are compared. Streams of H.264, H.265 and AV1 without a container
+/// have units in addition, which say again what the sample entry says or where a picture
+/// begins, and do without those that only fill up.
 struct Units {
+    codec: &'static str,
     width: usize,
-    is_hevc: bool,
     sets: Vec<Vec<u8>>,
 }
 
 impl Units {
     fn of(movie: &Movie, index: usize) -> R<Option<Units>> {
-        let is_hevc = match movie.tracks[index].codec.as_str() {
-            "h264" => false,
-            "hevc" => true,
+        let track = &movie.tracks[index];
+        let codec = match track.codec.as_str() {
+            "h264" => "h264",
+            "hevc" => "hevc",
+            "av1" => {
+                let Config::Av1(record) = picture::configuration(movie, track, 0)? else { return Ok(None) };
+                let sets = Self::obus(&record)?.into_iter().map(|(_, unit)| unit).collect();
+                return Ok(Some(Units { codec: "av1", width: 0, sets }));
+            }
             _ => return Ok(None),
         };
         let (width, sets) = writers::parameter_sets(movie, index)?;
-        Ok(Some(Units { width, is_hevc, sets }))
+        Ok(Some(Units { codec, width, sets }))
+    }
+
+    /// The OBUs of AV1 with their types, each as its first bytes without the flag for the
+    /// size, and its payload: the last one of a sample may do without its size.
+    fn obus(mut data: &[u8]) -> R<Vec<(u8, Vec<u8>)>> {
+        let mut units = Vec::new();
+        while !data.is_empty() {
+            let head = av1::Head::read(data, data.len())?;
+            let (unit, rest) = data.split_at(head.payload + head.size);
+            let mut bytes = vec![unit[0] & !2];
+            bytes.extend_from_slice(&unit[1..1 + usize::from(unit[0] >> 2 & 1)]);
+            bytes.extend_from_slice(&unit[head.payload..]);
+            units.push((head.kind, bytes));
+            data = rest;
+        }
+        Ok(units)
     }
 
     fn digest(&self, data: &[u8], sets: &[Vec<u8>], digest: &mut Digest) -> R<()> {
-        for unit in crate::h264::split_nals(data, self.width)? {
-            let is_delimiter = match self.is_hevc {
-                true => unit.first().is_some_and(|byte| byte >> 1 & 63 == 35),
-                false => unit.first().is_some_and(|byte| byte & 31 == 9),
-            };
-            if !is_delimiter && !sets.iter().any(|set| set == unit) {
+        let mut add = |unit: &[u8]| {
+            if !sets.iter().any(|set| set == unit) {
                 digest.update(&(unit.len() as u32).to_be_bytes());
                 digest.update(unit);
+            }
+        };
+        if self.codec == "av1" {
+            Self::obus(data)?.iter().filter(|(kind, _)| *kind != 2).for_each(|(_, unit)| add(unit));
+            return Ok(());
+        }
+        for unit in crate::h264::split_nals(data, self.width)? {
+            let &first = unit.first().unwrap_or(&0);
+            let is_idle = if self.codec == "hevc" { matches!(first >> 1 & 63, 35 | 38) } else { matches!(first & 31, 9 | 12) };
+            if !is_idle {
+                add(unit);
             }
         }
         Ok(())
@@ -290,7 +403,7 @@ pub fn write(mut movie: Movie, format: Format, temporary: &Temporary, mut not_ca
     if super::boxes::marks(movie).is_none_or(|marks| !marks.is_empty()) {
         left_out.push("moov/udta/chpl (chapters)".to_string());
     }
-    let output = readable(Movie::open(&temporary.path))?;
+    let output = readable(read_again(&temporary.path, movie, format, left_out))?;
     let both = Clock::new(movie.timescales().chain(output.timescales()).chain([SECOND]));
     let mut checks = vec![check("stream_count".to_string(), count, output.tracks.len())];
     let mut streams = Vec::new();
@@ -336,6 +449,10 @@ pub fn write(mut movie: Movie, format: Format, temporary: &Temporary, mut not_ca
         let both_lengths = length + *first_length.get_or_insert(length);
         let allowed = if format == Format::Avi { near + both_lengths / 2 } else { near };
         let alike = a.iter().zip(&b).take_while(|(a, b)| (**b - **a - by - late).abs() <= near).count();
+        if alike < a.len() && a.len() == b.len() && format.has_no_times() {
+            let message = "does not show its pictures as evenly as its stream says. The times cannot be stated in";
+            return Err(refused(format, source, "unsupported_combination", message));
+        }
         let start = if late.abs() <= allowed { "right".to_string() } else { format!("{:+.6} s", both.seconds(late)) };
         checks.push(check(name("presentation"), format!("{} times alike, start right", a.len()), format!("{alike} times alike, start {start}")));
         if late.abs() > near {

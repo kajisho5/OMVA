@@ -3,7 +3,7 @@
 | Item | Content |
 |---|---|
 | Document name | OMVA decode Contract Specification |
-| Version | 0.10-draft (2027-01-02) |
+| Version | 0.11-draft (2027-01-02) |
 | Status | **Draft, unpublished**. Up to version 0.3 this specification recorded the behavior of an implementation that was older than it. It was drafted in response to Fable review (2026-12-07) finding #2, "Three specifications normatively reference the audio decode component's contract specification even though it does not exist". Since version 0.4 the specification comes first, and the implementation follows it |
 | Reference implementation | The decode in kajisho5/OMVA (packaged version 0.1.0, Rust, zero external crates). The decoders (AAC-LC, MPEG audio, FLAC, AC-3 and E-AC-3) and the placement of the sound in time are part of the library crate `omva`. analyze uses the same code |
 | Primary Standard References | ISO/IEC 14496-12 (ISO BMFF, the structure of MP4/MOV), ISO/IEC 14496-3 (MPEG-4 Audio, the AAC bitstream and AudioSpecificConfig), ISO/IEC 11172-3 / 13818-3 (MPEG Audio, the frame structure of the three layers), RIFF/WAVE format (Microsoft, the WAVE Format specification; referenced as the output format), EBU Tech 3306 (RF64, for WAV files above 4 GiB) |
@@ -85,9 +85,10 @@ The format follows from the content of the input alone, by the procedure of the 
 | FLAC (`flac`) | §4 and flac-spec.md |
 | Files of frames (`ac3`, `eac3`, `adts`) | §4 and ac3-spec.md |
 | AVI, FLV, Ogg, MPEG-PS, MXF, AIFF, CAF, AU | §4 and containers-spec.md |
+| WAV with ADPCM | §4 and containers-spec.md §11 |
 | MPEG audio whose first frame is Layer III | §6 |
 | MPEG audio whose first frame is Layer I or II | §6.5 |
-| WAV | If the output is FLAC: the samples are written by §7.5. Otherwise unsupported_format / unsupported_format, because from WAV to WAV there is nothing to do |
+| Any other WAV | If the output is FLAC: the samples are written by §7.5. Otherwise unsupported_format / unsupported_format, because from WAV to WAV there is nothing to do |
 | An error | The same error with the same `details`. For a format that probe knows by name, such as WavPack or ASF, that is unsupported_format / unsupported_format, and `details` names it |
 
 ## 4. ISO BMFF Path (MP4 / MOV / M4A)
@@ -594,6 +595,7 @@ The other eight departures that this section listed up to 0.3 no longer exist: t
 
 | Version | Date | Content |
 |---|---|---|
+| 0.11-draft | 2027-01-02 | **ADPCM** of Microsoft, IMA, Yamaha and Oki in WAV, AVI, MOV, CAF and Matroska (containers-spec.md §11). Its output is that of §7.4. Until now it was refused |
 | 0.10-draft | 2027-01-02 | **MPEG audio of Layers I and II (§6.5), and FLAC as the output (§7.5).** WAV is read for it. Until now all of these were refused. The WAV files for other inputs are the same as before |
 | 0.9-draft | 2027-01-02 | **MP3 within movies, sound that is not compressed, and eight more containers (§3, §4.2, containers-spec.md).** Until now all of these were refused. The outputs for other inputs are the same as before |
 | 0.8-draft | 2027-01-02 | **AC-3, E-AC-3, and files of frames (§3, §4.2, ac3-spec.md).** Up to 6 channels of 16 bits with the loudspeakers in the header. New field `decode.dialogue_level`, and one more column at the end of the row `decode` in CSV. `.aac` files with ADTS headers are read. Until now all of these were unsupported_format |

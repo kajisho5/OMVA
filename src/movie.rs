@@ -4,10 +4,11 @@
 //! are described in the sample tables or in movie fragments.
 
 use crate::decimal::Dec;
+use crate::elementary;
 use crate::edit_list::{read_edit_list, Edit, NORMAL_RATE};
 use crate::gapless;
 use crate::input::{Input, Source};
-use crate::{avi_file, flac_file, flv_file, images, matroska, mpeg_ps_file, mxf_file, ogg_file, pcm_files_file, raw_sound, transport};
+use crate::{adpcm_file, avi_file, flac_file, flv_file, images, matroska, mpeg_ps_file, mxf_file, ogg_file, pcm_files_file, raw_sound, transport};
 use crate::mp3;
 use crate::mpeg_audio;
 use crate::mux::foreign::Foreign;
@@ -870,11 +871,13 @@ fn reader_of<S: Source + ?Sized>(source: &S) -> R<Option<Reader>> {
         _ if flv_file::is_flv(source)? => flv_file::read,
         _ if ogg_file::is_ogg(source)? => ogg_file::read,
         _ if mxf_file::is_mxf(source)? => mxf_file::read,
+        _ if adpcm_file::is_adpcm(source)? => adpcm_file::read,
         _ if pcm_files_file::is_pcm_files(source)? => pcm_files_file::read,
         _ if mpeg_ps_file::is_mpeg_ps(source)? => mpeg_ps_file::read,
         _ if transport::is_transport(source)? => transport::read,
         _ if raw_sound::is_raw_sound(source)? => raw_sound::read,
         _ if images::is_image(source)? => images::read,
+        _ if elementary::pictures_of(source)?.is_some() => elementary::read_pictures,
         _ => return Ok(None),
     }))
 }
@@ -975,9 +978,43 @@ impl Movie {
     /// The same, also for a file with a single picture.
     pub fn read_any(input: Input) -> R<Movie> {
         let reader = if has_boxes(&input)? { None } else { reader_of(&input)? };
-        let Some(reader) = reader else { return Movie::read_boxes(input) };
-        let (input, foreign) = reader(input)?;
+        match reader {
+            Some(reader) => Movie::of_foreign(reader(input)?),
+            None => Movie::read_boxes(input),
+        }
+    }
+
+    fn of_foreign((input, foreign): (Input, Foreign)) -> R<Movie> {
         Ok(Movie { foreign: Some(foreign), ..Movie::read_boxes(input)? })
+    }
+
+    /// Read a bare stream of pictures, for which the caller states how many there are per
+    /// second, as a fraction.
+    pub fn open_with_rate(path: &str, rate: (u32, u32)) -> R<Movie> {
+        let input = Input::open(path)?;
+        let Some(format) = elementary::pictures_of(&input)? else {
+            let message = format!("--input-rate is for bare streams of pictures, which have no times; {path} is none");
+            return Err(PErr::new("invalid_argument", "invalid_request", message));
+        };
+        let (above, below) = rate;
+        if below == 0 || above as u64 * 1000 < below as u64 || above as u64 > below as u64 * 1000 {
+            return Err(PErr::new("invalid_argument", "invalid_range", "--input-rate can be 1/1000 to 1000 pictures per second"));
+        }
+        // What the stream says itself is not overruled.
+        match elementary::read(input.clone(), format, None) {
+            Ok(_) => {
+                let message = format!("--input-rate is for streams that do not state their times, but {path} states them");
+                Err(PErr::new("invalid_argument", "invalid_request", message))
+            }
+            Err(e) if e.category == "unsupported_format" => Movie::of_foreign(elementary::read(input, format, Some(rate))?),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Read a file that is nothing but frames of MPEG audio. `read_any` does not do that,
+    /// because the components have a reader of their own for it.
+    pub fn open_mpeg_audio(input: Input) -> R<Movie> {
+        Movie::of_foreign(elementary::read(input, elementary::Format::Mp3, None)?)
     }
 
     fn read_boxes(input: Input) -> R<Movie> {
@@ -1275,18 +1312,22 @@ fn read_track(
         return Err(invalid("the edit list states an impossible time".to_string()));
     }
 
-    let mut samples = read_samples(d, &stbl, entries.len(), file_len)?;
     let mut counts_frames = false;
-    if kind == "audio" && stsd_version == 0 && matches!(samples.size.runs(), [(_, 1)]) {
+    let has_packets = kind == "audio" && stsd_version == 0 && matches!(read_sizes(d, &stbl)?.runs(), [(_, 1)]);
+    let samples = if has_packets {
         let mut packets = entries.iter().map(|(typ, at)| packet(typ, &d[at.clone()]));
         let first = packets.next().unwrap_or((1, 1));
         if packets.any(|other| other != first) {
             let message = "the sample entries of the track have different frame sizes";
             return Err(unsupported("unsupported_format", message));
         }
-        samples = in_packets(samples, first, file_len)?;
         counts_frames = first.0 > 1;
-    }
+        // A frame can have less than one byte.
+        let most = file_len.saturating_mul(first.0.div_ceil(first.1) as u64);
+        in_packets(read_samples(d, &stbl, entries.len(), most)?, first, file_len)?
+    } else {
+        check_extents(read_samples(d, &stbl, entries.len(), file_len)?, file_len)?
+    };
     let mut unused = Vec::new();
     let groups = read_groups(d, &stbl, samples.count, &mut unused)?;
     ignored.extend(unused.iter().map(|typ| format!("sbgp({})", text(typ))));
@@ -1363,8 +1404,8 @@ fn check_data_references(d: &[u8], minf: &[BoxFull], entries: &[([u8; 4], Range<
 
 // ===================== Sample tables =====================
 
-/// Read the tables of `stbl` that describe samples.
-fn read_samples(d: &[u8], stbl: &[BoxFull], entries: usize, file_len: u64) -> R<Samples> {
+/// Read the tables of `stbl` that describe samples, which are not more than `most`.
+fn read_samples(d: &[u8], stbl: &[BoxFull], entries: usize, most: u64) -> R<Samples> {
     let size = read_sizes(d, stbl)?;
     let count = size.count();
     let same = |what: &[u8; 4], stated: u64| {
@@ -1373,7 +1414,7 @@ fn read_samples(d: &[u8], stbl: &[BoxFull], entries: usize, file_len: u64) -> R<
         }
         Err(invalid(format!("{} describes {stated} samples, but there are {count}", text(what))))
     };
-    if count > file_len || count > u32::MAX as u64 {
+    if count > most || count > u32::MAX as u64 {
         return Err(invalid(format!("the track states {count} samples, more than the file can contain")));
     }
 
@@ -1430,7 +1471,7 @@ fn read_samples(d: &[u8], stbl: &[BoxFull], entries: usize, file_len: u64) -> R<
 
     let length = duration.0.iter().map(|&(n, value)| n as i128 * value as i128).sum::<i128>();
     let length = i64::try_from(length).map_err(|_| invalid("stts states an impossible length".to_string()))?;
-    let samples = Samples {
+    Ok(Samples {
         count: count as usize,
         start: 0,
         length,
@@ -1441,8 +1482,7 @@ fn read_samples(d: &[u8], stbl: &[BoxFull], entries: usize, file_len: u64) -> R<
         depends,
         chunks,
         end: 0,
-    };
-    check_extents(samples, file_len)
+    })
 }
 
 /// Refuse samples that do not lie in the file.
