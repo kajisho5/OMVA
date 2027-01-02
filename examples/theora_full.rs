@@ -1,6 +1,5 @@
 //! Decode Ogg Theora to top-down planar Y, Cb, Cr in packet order.
-#[path="../src/theora_full/mod.rs"]
-mod theora;
+use omva::theora_full as theora;
 use omva::{PErr,R,input::{Input,Source},output::{Temporary,differs_from,write_failed}};
 use std::io::{BufWriter,Write};
 use theora::{ogg,Picture};

@@ -251,6 +251,13 @@ fn video(s: &Stream, first: &[u8]) -> R<(Vec<u8>, (f64,f64), bool)> {
         b"MPG1"|b"mpg1"|b"PIM1" => (new_entries::pictures(b"mp4v", &new_entries::esds(0x6A, false, &d[40..])?, &facts)?, false),
         b"MPG2"|b"mpg2"|b"MPEG" => (new_entries::pictures(b"mp4v", &new_entries::esds(0x61, false, &d[40..])?, &facts)?, false),
         _ => {
+            // Of these every picture stands for itself, so Matroska can have them with the
+            // same header.
+            let code: [u8; 4] = d[16..20].try_into().map_err(|_| bad("short AVI bitmap header"))?;
+            if code == *b"H261" || crate::plain_pictures::Coding::of_windows(d, Default::default()).is_ok_and(|coding| coding.is_some()) {
+                let config = [boxed(b"mkvc",b"V_MS/VFW/FOURCC")?, boxed(b"mkvp",d)?].concat();
+                return Ok((new_entries::pictures(b"mkv ", &config, &facts)?, (f64::from(width), f64::from(height)), code != *b"H261"));
+            }
             // A bitmap can be bottom-up with padded rows. Keep its original
             // format instead of attributing a different layout to these bytes.
             let name: &[u8] = match &d[16..20] {

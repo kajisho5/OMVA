@@ -8,8 +8,8 @@ use crate::mpeg_audio::{self, Damage};
 use crate::parallel::{self, Helpers};
 use crate::probe::{self, Kind};
 use crate::md5::Md5;
-use crate::sample_entry::{entry_content, read_esds};
-use crate::{aac, ac3, corrupt, flac, flac_file, g7xx, mp3, mpeg_audio_codec, unsupported, wav, PErr, R};
+use crate::sample_entry::{entry_content, read_esds, windows_sound};
+use crate::{aac, ac3, adpcm_file, corrupt, flac, flac_file, g7xx, mp3, mpeg_audio_codec, unsupported, wav, PErr, R};
 use std::collections::{BTreeSet, VecDeque};
 use std::ops::Range;
 use std::sync::mpsc::{channel, sync_channel, Receiver, SyncSender};
@@ -101,6 +101,7 @@ enum Config {
     /// The layers I and II.
     Mp2(mpeg_audio::Header),
     Pcm(Pcm),
+    Adpcm(adpcm_file::Config),
 }
 
 /// Sound that is not compressed, or only by the laws of ITU-T G.711.
@@ -272,6 +273,7 @@ impl Config {
             Config::Ac3(config) => config.rate,
             Config::Mp3(header) | Config::Mp2(header) => header.sample_rate,
             Config::Pcm(pcm) => pcm.rate,
+            Config::Adpcm(config) => config.rate,
         }
     }
 
@@ -282,6 +284,7 @@ impl Config {
             Config::Ac3(config) => config.speakers().len(),
             Config::Mp3(header) | Config::Mp2(header) => header.channels as usize,
             Config::Pcm(pcm) => pcm.channels,
+            Config::Adpcm(config) => config.channels,
         }
     }
 
@@ -425,7 +428,7 @@ impl Sound {
                 self.decode_track([workers, piece], sizes, mpeg_audio_codec::Decoder::default, decode, |_, _| (), &mut blocks)?
             }
             Coded::Track { config: Config::Pcm(pcm), .. } => self.decode_pcm(pcm, |sample| pcm.float(sample), &mut blocks)?,
-            Coded::Track { config: Config::Flac(..), .. } => unreachable!("sound without loss states its bits"),
+            Coded::Track { config: Config::Flac(..) | Config::Adpcm(_), .. } => unreachable!("sound without loss states its bits"),
             Coded::Wav { input, pcm, data } => decode_wav(input, pcm, data, |sample| pcm.float(sample), &mut blocks)?,
             Coded::MpegAudio { input, header, parts } => {
                 decode_mpeg_audio(input, header, parts, [workers, piece], &mut blocks)?
@@ -447,6 +450,12 @@ impl Sound {
             let law = pcm.law()?;
             let mut blocks = Blocks { samples: vec![Vec::new(); self.channels], sink: &mut sink };
             let decoded = decode_wav(input, pcm, data, |sample| pcm.integer(&law, sample), &mut blocks)?;
+            blocks.hand_on(1)?;
+            return Ok(decoded);
+        }
+        if let Coded::Track { config: Config::Adpcm(config), .. } = &self.coded {
+            let mut blocks = Blocks { samples: vec![Vec::new(); self.channels], sink: &mut sink };
+            let decoded = self.decode_adpcm(config, [workers, piece], &mut blocks)?;
             blocks.hand_on(1)?;
             return Ok(decoded);
         }
@@ -520,6 +529,33 @@ impl Sound {
             }
             blocks.pause(part.samples.end - at)?;
         }
+        Ok(Decoded { frames: parts.iter().map(|part| part.frames.len() as u64).sum(), ..Decoded::default() })
+    }
+
+    /// Decode the blocks of ADPCM of a track, each with what the ones in front of it have left.
+    fn decode_adpcm(&self, config: &adpcm_file::Config, threads: [usize; 2], blocks: &mut Blocks<i32>) -> R<Decoded> {
+        let Coded::Track { movie, layout, parts, .. } = &self.coded else { unreachable!("only tracks have a layout") };
+        let samples = &movie.tracks[self.stream_index].samples;
+        let mut playing = Playing { layout, parts: parts.iter(), now: None, blocks };
+        let mut stream = config.stream()?;
+        let take = |samples: &[Vec<i32>], range: Range<usize>| playing.frame(samples, range);
+        let spread = |_: &mut (), samples: &Vec<i16>, out: &mut [Vec<i32>]| {
+            for (channel, out) in out.iter_mut().enumerate() {
+                out.extend(samples.iter().skip(channel).step_by(self.channels).map(|&sample| sample as i32));
+            }
+            Ok(())
+        };
+        decode_frames(threads, [self.channels, layout.largest as usize, 0], || (), spread, take, |push| {
+            read_frames(movie, samples, layout, parts, &mut |coming| {
+                if coming.is_first {
+                    stream = config.stream()?;
+                }
+                let Coming { unit: InRow { row, place }, size, number, time, position, is_first } = coming;
+                let unit = stream.decode(&row[place]).map_err(|e| in_frame(e, number, time, position))?;
+                push(Coming { unit, size, number, time, position, is_first })
+            })
+        })?;
+        playing.begin_part()?;
         Ok(Decoded { frames: parts.iter().map(|part| part.frames.len() as u64).sum(), ..Decoded::default() })
     }
 
@@ -1242,6 +1278,13 @@ fn config_of(movie: &Movie, index: usize, entry: usize) -> R<Config> {
             return Ok(Config::Pcm(pcm));
         }
     }
+    if let Some(config) = windows_sound(&movie.moov[place.clone()], track.stsd_version, typ).map(adpcm_file::Config::of_windows).transpose()?.flatten() {
+        return Ok(Config::Adpcm(config));
+    }
+    if typ == b"ima4" {
+        let (rate, channels) = (stated.sample_rate.unwrap_or(0), stated.channels.unwrap_or(0));
+        return adpcm_file::Config::of_quicktime(rate, channels as usize).map(Config::Adpcm);
+    }
     let layer = ["mp1", "mp2", "mp3"].iter().position(|name| *name == stated.codec).map(|index| index as u8 + 1);
     if typ == b"ac-3" || typ == b"ec-3" || is_other || layer.is_some() {
         // What the entry states is a copy. The first frame that uses it counts.
@@ -1298,6 +1341,23 @@ fn pcm_sizes(samples: &Samples, pcm: &Pcm) -> R<Vec<(usize, i64, i64)>> {
     Ok(rows)
 }
 
+/// What [`sizes_of`] is for ADPCM.
+fn adpcm_sizes(samples: &Samples, config: &adpcm_file::Config) -> R<Vec<(usize, i64, i64)>> {
+    let (mut rows, mut frame, mut position): (Vec<(usize, i64, i64)>, _, _) = (Vec::new(), 0, 0);
+    for &(count, bytes) in samples.sizes().runs() {
+        let size = config.frames(bytes as usize).map_err(|e| in_frame(e, frame as u64, position as f64 / config.rate as f64, 0))? as i64;
+        if rows.last().is_none_or(|row| row.2 != size) {
+            rows.push((frame, position, size));
+        }
+        frame += count as usize;
+        position += count as i64 * size;
+    }
+    if rows.is_empty() {
+        rows.push((0, 0, 1));
+    }
+    Ok(rows)
+}
+
 /// The rows of frames with the same number of samples, as in [`Layout`].
 fn sizes_of(movie: &Movie, samples: &Samples, config: &Config) -> R<Vec<(usize, i64, i64)>> {
     match config {
@@ -1305,6 +1365,7 @@ fn sizes_of(movie: &Movie, samples: &Samples, config: &Config) -> R<Vec<(usize, 
         Config::Ac3(Ac3 { is_enhanced: false, .. }) => return Ok(vec![(0, 0, ac3::SAMPLES as i64)]),
         Config::Mp3(header) | Config::Mp2(header) => return Ok(vec![(0, 0, header.samples() as i64)]),
         Config::Pcm(pcm) => return pcm_sizes(samples, pcm),
+        Config::Adpcm(config) => return adpcm_sizes(samples, config),
         _ => {}
     }
     let (mut rows, mut position): (Vec<(usize, i64, i64)>, _) = (Vec::new(), 0);
@@ -1386,6 +1447,7 @@ impl Sound {
             }
             Config::Mp2(header) => (MP2_RUN_UP, header.codec(), profile_of(header)),
             Config::Pcm(pcm) => (0, pcm.codec, "uncompressed"),
+            Config::Adpcm(config) => (if config.is_continuous() { selected.samples.count() } else { 0 }, config.name(), "ADPCM"),
         };
         let sizes = sizes_of(&movie, &selected.samples, &config)?;
         let layout = Layout::new(&selected.samples, selected.timescale, config.rate(), sizes, run_up);
@@ -1403,10 +1465,11 @@ impl Sound {
             bits: match &config {
                 Config::Aac(_) | Config::Ac3(_) | Config::Mp3(_) | Config::Mp2(_) => None,
                 Config::Pcm(pcm) => pcm.bits(),
+                Config::Adpcm(_) => Some(16),
                 Config::Flac(info, _) => Some(info.bits_per_sample),
             },
             mask: match &config {
-                Config::Aac(_) | Config::Mp3(_) | Config::Mp2(_) => None,
+                Config::Aac(_) | Config::Mp3(_) | Config::Mp2(_) | Config::Adpcm(_) => None,
                 // Nothing says which loudspeakers more than two channels are for.
                 Config::Pcm(pcm) => (pcm.channels > 2).then_some(0),
                 Config::Flac(_, mask) => *mask,

@@ -142,6 +142,14 @@ fn pixels_of(frame: &DecodedFrame, colors: &Colors) -> (Vec<u8>, usize) {
     (pixels.collect(), 4)
 }
 
+/// R, G, B and how opaque it is, of each pixel.
+pub fn rgba_of(frame: &DecodedFrame, colors: &Colors) -> Vec<u8> {
+    match pixels_of(frame, colors) {
+        (pixels, 4) => pixels,
+        (pixels, _) => pixels.as_chunks::<3>().0.iter().flat_map(|&[r, g, b]| [r, g, b, 255]).collect(),
+    }
+}
+
 /// R, G and B of each pixel, row by row.
 pub fn rows_of(frame: &DecodedFrame, colors: &Colors) -> Vec<u8> {
     /// The samples from `at` on. Behind the end, zeros follow.

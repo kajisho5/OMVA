@@ -1,7 +1,7 @@
 //! GIF89a §§18–23, 26 and Appendix F:
 //! https://www.w3.org/Graphics/GIF/spec-gif89a.txt
 use super::*;
-use omva::gif::{Frame,Image};
+use crate::gif::{Frame,Image};
 mod palette;
 
 #[derive(Clone,Copy,Default,Debug,PartialEq,Eq)]
@@ -130,7 +130,7 @@ fn word(out:&mut Vec<u8>,n:usize) { out.extend_from_slice(&(n as u16).to_le_byte
 // layout before using its image data.
 fn append(out:&mut Vec<u8>,global:&mut Vec<u8>,img:&Image,patch:&Image,rect:Rect,
           clear:bool,alpha:bool) -> R<()> {
-    let coded=omva::gif::encode(patch)?;
+    let coded=crate::gif::encode(patch)?;
     let unexpected=||invalid("unexpected static GIF layout");
     let packed=*coded.get(10).filter(|&&v|v&128!=0).ok_or_else(unexpected)?;
     let n=6usize<<(packed&7);
@@ -211,7 +211,7 @@ mod tests {
     fn frame(rgba:Vec<u8>,delay_cs:u16) -> Frame { Frame { rgba,delay_cs } }
 
     fn patch(data:&[u8],i:usize) -> [u16;4] {
-        let part=omva::gif::layout(data).unwrap().parts[i].start;
+        let part=crate::gif::layout(data).unwrap().parts[i].start;
         // The application block appears only before the first frame.
         assert!(i>0);
         assert_eq!(data[part+8],0x2c);
@@ -238,7 +238,7 @@ mod tests {
             assert_eq!(patch(&bytes,1),[3,3,1,1]);
             assert_eq!(patch(&bytes,2),[9,5,1,1]);
             assert_eq!(patch(&bytes,3),[9,5,1,1]);
-            assert_eq!(omva::gif::decode(&bytes).unwrap(),img);
+            assert_eq!(crate::gif::decode(&bytes).unwrap(),img);
         }
     }
 
@@ -253,7 +253,7 @@ mod tests {
             frame(opaque,12),frame(empty,13),
         ]};
         let bytes=encode(&img,true).unwrap();
-        assert_eq!(omva::gif::decode(&bytes).unwrap(),img);
+        assert_eq!(crate::gif::decode(&bytes).unwrap(),img);
         assert_eq!(encode(&img,false).unwrap(),bytes);
     }
 
@@ -272,7 +272,7 @@ mod tests {
         assert_eq!(dithered,encode(&img,true).unwrap());
         for bytes in [plain,dithered] {
             assert_eq!(patch(&bytes,1),[2,4,1,1]);
-            let result=omva::gif::decode(&bytes).unwrap();
+            let result=crate::gif::decode(&bytes).unwrap();
             let mut expected=result.frames[0].rgba.clone();
             let squared:u64=expected.iter().zip(&img.frames[0].rgba)
                 .map(|(&a,&b)|u64::from(a.abs_diff(b)).pow(2)).sum();

@@ -1,7 +1,7 @@
 //! Theora Appendix A and RFC 3533 §6. Dispatch complete video packets
 //! in physical order. A logical bitstream keeps its own reference state.
 use super::{invalid,unsupported,Decoder,Picture,R};
-use omva::input::Source;
+use crate::input::Source;
 use std::collections::BTreeMap;
 
 const CRC:[u32;256]={

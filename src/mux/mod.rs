@@ -27,8 +27,9 @@ use parameters::ParameterSets;
 use std::io::{BufWriter, Write};
 use std::ops::Range;
 
-pub use command::{describe_tracks, Options};
+pub use command::{describe_tracks, rate, Options};
 pub use entries::differences;
+pub use matroska::other_boxes;
 pub use report::{Report, Section, Value};
 pub use verify::{passed, Check};
 

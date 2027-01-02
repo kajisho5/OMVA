@@ -1,10 +1,10 @@
 //! RFC 3533 pages, RFC 7845, RFC 9639 section 10 and Vorbis I.
 //! The links of a chain follow each other on the same tracks, as they are played.
 mod vorbis;
-use crate::{corrupt,unsupported,flac,ogg,PErr,R};
+use crate::{corrupt,unsupported,flac,ogg,theora_full,PErr,R};
 use crate::input::{Input,Source};
 use crate::movie::{Sample,Samples};
-use crate::mux::{compose::full,new_entries,foreign::{self,Facts,Foreign,ForeignTrack,Played}};
+use crate::mux::{boxes::boxed,compose::full,new_entries,foreign::{self,Facts,Foreign,ForeignTrack,Played}};
 use std::collections::BTreeMap;
 
 fn bad(s:&str) -> PErr { corrupt("invalid_bitstream",&format!("Ogg: {s}")) }
@@ -44,6 +44,9 @@ enum Clock {
     Opus,
     Vorbis(Vec<u32>,u32),
     Flac(flac::StreamInfo),
+    /// The bits of a position behind the key frame, what the version counts from, and how long
+    /// a picture is shown.
+    Theora(u8,i64,u32),
     Other,
 }
 
@@ -57,6 +60,8 @@ struct Logical {
     rate:u32,
     skip:i64,
     entry:Vec<u8>,
+    /// That of the pictures.
+    size:(f64,f64),
     name:String,
     language:String,
     omitted:usize,
@@ -71,7 +76,7 @@ struct Logical {
 impl Logical {
     fn header(&mut self,p:Vec<u8>) -> R<()> {
         if self.headers.is_empty() {
-            if ![&b"OpusHead"[..],b"\x01vorbis",b"\x7fFLAC"].iter().any(|s| p.starts_with(s)) {
+            if ![&b"OpusHead"[..],b"\x01vorbis",b"\x7fFLAC",b"\x80theora"].iter().any(|s| p.starts_with(s)) {
                 self.clock = Some(Clock::Other);
             } else { self.headers.push(p); }
             return Ok(());
@@ -109,6 +114,24 @@ impl Logical {
             for h in &self.headers { packed.extend(h); }
             packed.extend(p);
             self.entry = new_entries::sound(b"mp4a",&new_entries::esds(0xdd,true,&packed)?,self.rate,head[11].into(),16)?;
+        } else if head.starts_with(b"\x80theora") {
+            if self.headers.len()==1 {
+                comments(p.strip_prefix(b"\x81theora").ok_or_else(|| bad("missing Theora comments"))?,self)?;
+                self.headers.push(p);
+                return Ok(());
+            }
+            let info = *theora_full::Decoder::new(head,&self.headers[1],&p)?.info();
+            let side = |n:usize| u16::try_from(n).map_err(|_| unsupported("unsupported_format","Ogg: the size of the Theora pictures does not fit into its field"));
+            let facts = new_entries::PictureFacts {
+                width:side(info.pic_width)?,height:side(info.pic_height)?,
+                pixel:Some((info.aspect[0],info.aspect[1])).filter(|(a,b)| *a>0 && *b>0 && a!=b),..Default::default()
+            };
+            let config = [boxed(b"mkvc",b"V_THEORA")?,boxed(b"mkvp",&theora_full::laced([head,&self.headers[1],&p]))?].concat();
+            self.entry = new_entries::pictures(b"mkv ",&config,&facts)?;
+            self.size = (f64::from(facts.width),f64::from(facts.height));
+            self.rate = info.fps[0];
+            // Since 3.2.1 a position counts the pictures up to its end (Theora I, §A.2.3).
+            self.clock = Some(Clock::Theora(info.shift,i64::from(info.version[2]==0),info.fps[1]));
         } else {
             if head.len()!=51 || head[5..7]!=[1,0] || &head[9..17]!=b"fLaC\0\0\0\x22" || p.len()<4 ||
                 p.len()-4!=u32::from_be_bytes([0,p[1],p[2],p[3]]) as usize {
@@ -143,7 +166,9 @@ impl Logical {
         let size = std::mem::take(&mut self.partial);
         let Some(clock) = &mut self.clock else { let p = std::mem::take(&mut self.prefix); return self.header(p); };
         if matches!(clock,Clock::Other) { self.prefix.clear(); return Ok(()); }
-        let first = *self.prefix.first().ok_or_else(|| bad("empty audio packet"))?;
+        // An empty packet of Theora shows the picture in front once more.
+        let is_theora = matches!(clock,Clock::Theora(..));
+        let first = *self.prefix.first().or(is_theora.then_some(&0x40)).ok_or_else(|| bad("empty audio packet"))?;
         let duration = match clock {
             Clock::Opus=>{
                 let c = first>>3;
@@ -165,11 +190,15 @@ impl Logical {
                 n
             }
             Clock::Flac(info)=>flac::Header::read(&self.prefix,info)?.count as u32,
+            Clock::Theora(_,_,duration)=>{
+                if first&0x80!=0 { return Err(bad("Theora header behind pictures")); }
+                *duration
+            }
             Clock::Other=>return Err(bad("unknown audio mapping")),
         };
         self.prefix.clear();
         if self.samples.count()>=u32::MAX as usize { return Err(bad("sample count exceeds movie field")); }
-        self.samples.push(1,&Sample {offset:self.offset,size,time:self.samples.length(),duration,shift:0,sync:true,depends:0,entry:0});
+        self.samples.push(1,&Sample {offset:self.offset,size,time:self.samples.length(),duration,shift:0,sync:!is_theora || first&0x40==0,depends:0,entry:0});
         self.offset += u64::from(size);
         Ok(())
     }
@@ -184,11 +213,22 @@ impl Logical {
             if g!= -1 { return Err(bad("granule without packet")); }
             return Ok(());
         }
+        // Some old files do not state the position although a picture ends here.
+        let g = match self.clock {
+            Some(Clock::Theora(..)) if g== -1 => return Ok(()),
+            Some(Clock::Theora(shift,from,duration)) => {
+                let pictures = (g>>shift)+(g&((1<<shift)-1))+from;
+                if g<0 || pictures>1<<40 { return Err(bad("invalid granule of Theora")); }
+                pictures*i64::from(duration)
+            }
+            _ => g,
+        };
+        let is_exact = !self.ended || matches!(self.clock,Some(Clock::Theora(..)));
         let nominal = self.samples.length()-if matches!(self.clock,Some(Clock::Vorbis(..))) { self.skip } else {0};
         if g<self.last || g>i64::MAX/1_000_000 { return Err(bad("invalid granule sequence")); }
         let base = *self.base.get_or_insert_with(|| if self.ended { (g-nominal).max(0) } else { g-nominal });
         if base<0 && !matches!(self.clock,Some(Clock::Vorbis(..))) ||
-            g>base+nominal || (!self.ended && g!=base+nominal) {
+            g>base+nominal || (is_exact && g!=base+nominal) {
             return Err(bad("granule disagrees with packet durations"));
         }
         self.last = g;
@@ -196,14 +236,15 @@ impl Logical {
     }
 
     fn finish(self,start:i64) -> R<ForeignTrack> {
-        let base = self.base.ok_or_else(|| bad("missing audio or final granule"))?;
+        let base = self.base.ok_or_else(|| bad("no samples, or no final granule"))?;
         let end = self.last-if matches!(self.clock,Some(Clock::Opus)) {self.skip} else {0};
         if end<base.max(0) { return Err(bad("pre-skip exceeds stream")); }
         let played = vec![Played { start:start+base.max(0),media:self.skip-base.min(0),length:end-base.max(0) }];
         let language = crate::matroska::language_code(&self.language);
         let language_tag = (!self.language.is_empty() && self.language.as_bytes()!=language).then_some(self.language);
-        Ok(ForeignTrack {handler:*b"soun",entry:self.entry,timescale:self.rate,samples:self.samples,played,
-            size:(0.,0.),matrix:[1.,0.,0.,1.,0.,0.],language,language_tag,name:self.name,is_enabled:true,groups:vec![]})
+        let handler = if matches!(self.clock,Some(Clock::Theora(..))) { *b"vide" } else { *b"soun" };
+        Ok(ForeignTrack {handler,entry:self.entry,timescale:self.rate,samples:self.samples,played,
+            size:self.size,matrix:[1.,0.,0.,1.,0.,0.],language,language_tag,name:self.name,is_enabled:true,groups:vec![]})
     }
 }
 
@@ -361,7 +402,7 @@ pub fn read(input:Input) -> R<(Input,Foreign)> {
         if number<known { return Err(unsupported("unsupported_format","Ogg: a later part of a chained file has fewer streams")); }
         link_ns = end;
     }
-    if tracks.is_empty() { return Err(bad("no Ogg audio tracks")); }
+    if tracks.is_empty() { return Err(bad("no stream whose format is known")); }
     for track in &mut tracks { track.groups = groups(track)?; }
     let (movie,_) = foreign::movie(Input::joined(data),tracks,facts)?;
     Ok((movie,Foreign {format:"ogg",size:input.length(),unrecognized:0,left_out}))

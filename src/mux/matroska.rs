@@ -13,7 +13,7 @@ use crate::input::{Input, Source};
 use crate::movie::{body, find, name, u32_at, Clock, Movie, Preroll, Shown, Timeline, Track};
 use crate::output::{write_failed, Temporary};
 use crate::reshape::Orientation;
-use crate::sample_entry::{entry_content, foreign_codec, foreign_private, picture_esds, read_esds};
+use crate::sample_entry::{entry_content, foreign_codec, foreign_private, picture_esds, read_esds, windows_sound};
 use crate::subtitles::{self, BOLD, ITALIC, UNDERLINED};
 use crate::{corrupt, parse_boxes_full, unsupported, BoxFull, PErr, R};
 use std::io::{BufWriter, Write};
@@ -88,6 +88,10 @@ fn unsigned(id: u32, value: u64) -> Vec<u8> {
 fn signed(id: u32, value: i64) -> Vec<u8> {
     let same = if value < 0 { value.leading_ones() } else { value.leading_zeros() };
     element(id, &value.to_be_bytes()[((same.max(1) - 1) / 8) as usize..])
+}
+
+fn binary(id: u32, value: &[u8]) -> Vec<u8> {
+    element(id, value)
 }
 
 fn float(id: u32, value: f64) -> Vec<u8> {
@@ -180,6 +184,7 @@ fn coded(movie: &Movie, index: usize, entry: usize) -> R<Option<Coded>> {
         "ac3" => plain("A_AC3", Some(Vec::new())),
         "eac3" => plain("A_EAC3", Some(Vec::new())),
         "dts" => plain("A_DTS", Some(Vec::new())),
+        "adpcm_ms" | "adpcm_ima_wav" | "adpcm_ima_oki" | "adpcm_yamaha" => plain("A_MS/ACM", windows_sound(d, version, typ).map(<[u8]>::to_vec)),
         "vorbis" => plain("A_VORBIS", Some(config()).filter(|config| !config.is_empty())),
         "flac" => plain("A_FLAC", inner(b"dfLa").map(|blocks| [b"fLaC", &blocks[..]].concat())),
         "alac" => plain("A_ALAC", inner(b"alac").filter(|config| config.len() >= 24)),
@@ -295,6 +300,7 @@ fn pictures(movie: &Movie, index: usize, entry: usize, format: Format, is_read: 
         _ => {}
     }
     fields.extend([unsigned(0xB0, width as u64), unsigned(0xBA, height as u64)]);
+    fields.extend(content(b"mkvf").map(|code| binary(0x2E_B524, code)));
     let hidden = content(b"clap").and_then(|clap| cropped(clap, width, height));
     if content(b"clap").is_some() && hidden.is_none() {
         leave_out("clap");
@@ -933,7 +939,7 @@ fn read_text(d: &[u8], look: TextLook) -> Option<Text> {
 }
 
 /// The names of the boxes outside of the movie that say something.
-pub(super) fn other_boxes(movie: &Movie) -> impl Iterator<Item = String> + '_ {
+pub fn other_boxes(movie: &Movie) -> impl Iterator<Item = String> + '_ {
     movie.boxes.iter().filter(|b| !matches!(&b.typ, b"ftyp" | b"moov" | b"mdat" | b"free" | b"skip" | b"wide")).map(|b| crate::movie::text(&b.typ))
 }
 

@@ -1,7 +1,7 @@
 //! Audio packet boundaries and track descriptions. The input remains the backing
 //! store. For example, an AAC sample points just beyond its ADTS header.
 use super::*;
-use omva::{ac3,mp3,mpeg_audio,mux::new_entries,sample_entry};
+use crate::{ac3,mp3,mpeg_audio,mux::new_entries,sample_entry};
 
 mod aac;
 mod dolby;

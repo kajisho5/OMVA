@@ -430,10 +430,24 @@ fn foreign_box<'a>(d: &'a [u8], stsd_version: u8, kind: &str, name: &[u8; 4]) ->
     boxes.iter().find(|b| &b.0 == name).map(|b| &d[b.1..b.2])
 }
 
+/// The WAVEFORMATEX of a sample entry for a codec of Windows: as AVI and WAV have it, or in
+/// the box of QuickTime that is named like the entry.
+pub fn windows_sound<'a>(d: &'a [u8], stsd_version: u8, typ: &[u8; 4]) -> Option<&'a [u8]> {
+    let entry = Entry::new(d, stsd_version, true);
+    entry.content(b"strf").or_else(|| entry.content(typ))
+}
+
 /// Read the sample entry `d` of a track of the type `kind`.
 pub fn describe(d: &[u8], stsd_version: u8, kind: &str) -> Description {
     let typ: [u8; 4] = d.get(4..8).and_then(|t| t.try_into().ok()).unwrap_or_default();
     let own = || match &typ {
+        // The codes of Windows have a name of their own each.
+        b"mkv " if matches!(foreign_codec(d, stsd_version, kind), b"V_MS/VFW/FOURCC") => {
+            let header = foreign_box(d, stsd_version, kind, b"strf").or_else(|| foreign_private(d, stsd_version, kind));
+            let code = header.and_then(|d| d.get(16..20)).and_then(|code| code.try_into().ok()).unwrap_or(b"vfw ");
+            let plain = matches!(code, [0, 0, 0, 0] | b"I420" | b"IYUV" | b"YV12" | b"NV12" | b"P010" | b"Y42B" | b"Y800" | b"GREY");
+            picture_codec(code, None).unwrap_or_else(|| if plain { "rawvideo".to_string() } else { text(code).trim().to_lowercase() })
+        }
         b"mkv " => matroska::codec_name(foreign_codec(d, stsd_version, kind)),
         typ => text(typ).trim().to_lowercase(),
     };
@@ -485,6 +499,9 @@ fn picture_codec(typ: &[u8; 4], object_type: Option<u8>) -> Option<String> {
         b"m1v " => "mpeg1video",
         b"m2v1" => "mpeg2video",
         b"s263" | b"h263" | b"H263" => "h263",
+        b"h261" | b"H261" => "h261",
+        b"Hap1" | b"Hap5" | b"HapY" | b"HapM" | b"HapA" | b"Hap7" | b"HapH" => "hap",
+        b"2vuy" | b"2Vuy" | b"UYVY" | b"yuvs" | b"YUY2" | b"yuv2" | b"v216" | b"b16g" | b"b48r" | b"b64a" | b"raw " | b"24BG" | b"BGRA" | b"RGBA" | b"L555" => "rawvideo",
         b"mp4v" => match object_type {
             None | Some(0x20) => "mpeg4",
             Some(0x21) => "h264",
@@ -778,7 +795,7 @@ mod tests {
         for (codec, name) in [
             (b"avc1", "h264"), (b"avc3", "h264"), (b"dvh1", "hevc"), (b"vvi1", "vvc"), (b"av01", "av1"),
             (b"vp08", "vp8"), (b"vp09", "vp9"), (b"apco", "prores"), (b"AVdh", "dnxhd"), (b"jpeg", "mjpeg"),
-            (b"png ", "png"), (b"m2v1", "mpeg2video"), (b"s263", "h263"), (b"mp4v", "mpeg4"), (b"encv", "encv"), (b"2vuy", "2vuy"),
+            (b"png ", "png"), (b"m2v1", "mpeg2video"), (b"s263", "h263"), (b"mp4v", "mpeg4"), (b"encv", "encv"), (b"2vuy", "rawvideo"), (b"HapM", "hap"), (b"v210", "v210"), (b"R10k", "r10k"),
         ] {
             assert_eq!(picture(codec, &[]), name);
         }

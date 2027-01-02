@@ -4,7 +4,7 @@
 //! The image API uses complete, unassociated RGBA display canvases. Encode
 //! only the changed rectangle, including changes to RGB under zero alpha.
 use super::*;
-use omva::png::{self,Frame,Image};
+use crate::png::{self,Frame,Image};
 
 const SIGNATURE:&[u8]=b"\x89PNG\r\n\x1a\n";
 const PIXEL_LIMIT:usize=256<<20; // Same aggregate canvas budget as png::decode.

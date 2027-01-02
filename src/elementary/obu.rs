@@ -3,7 +3,7 @@
 //! Sample bindings: https://aomediacodec.github.io/av1-isobmff/ and
 //! https://www.webmproject.org/vp9/mp4/.
 use super::*;
-use omva::{av1,vp8,vp9,mux::new_entries::{pictures,PictureFacts}};
+use crate::{av1,vp8,vp9,mux::new_entries::{pictures,PictureFacts}};
 
 fn bad(at:u64,why:&str) -> PErr { invalid(&format!("video at byte {at}: {why}")) }
 fn overflow() -> PErr { unsupported("video time or size exceeds movie limits") }
@@ -296,7 +296,7 @@ fn raw(data:Input,rate:Option<(u32,u32)>) -> R<Stream> {
         } else if let Some((scale,tick))=rate {
             Clock { scale,tick,presentation:0 }
         } else {
-            return Err(unsupported("AV1 has no complete display clock, supply a frame rate"));
+            return Err(super::missing_rate(None));
         };
         scale=clock.scale;
         let position=if clock.presentation==0 {
@@ -651,7 +651,7 @@ pub(super) fn write(movie:&Movie,track:&Track,format:Format,out:&mut dyn Write) 
     let desc=entry(movie,track)?;
     let mut config=match (format,&desc[4..8]) {
         (Format::IvfAv1|Format::Av1,b"av01") => {
-            let omva::video::Config::Av1(bytes)=omva::picture::configuration(movie,track,0)? else {
+            let crate::video::Config::Av1(bytes)=crate::picture::configuration(movie,track,0)? else {
                 return Err(invalid("missing av1C record"));
             };
             bytes

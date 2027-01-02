@@ -103,11 +103,8 @@ impl Bits<'_> {
 
     // Raw bitstreams can run directly into a non-aligned PSC. Packet
     // writers may instead append up to seven zero bits at end of picture.
-    fn boundary(&mut self,stuffed:bool) -> bool {
+    fn boundary(&mut self) -> bool {
         if self.left()==0 || self.peek(20)==16 && self.left()>=20 { return true; }
-        // A partial final stuffing word must not be mistaken for
-        // packet alignment after a series of complete stuffing words.
-        if stuffed { return false; }
         let pad = (8-self.pos%8)%8;
         if pad==0 || self.left()<pad || self.peek(pad)!=0 { return false; }
         self.pos+=pad;
@@ -138,19 +135,16 @@ fn picture(bits:&mut Bits<'_>,previous:&[u8]) -> R<Picture> {
         let mut q = bits.quant()?;
         if g==0 { stats.quantizer = q as u8; }
         bits.spare()?;
-        let mut stuffed = false;
         let mut next = 0;
         let mut last = (0,0);
         loop {
             if bits.peek(11)==15 {
                 bits.get(11)?;
                 stats.stuffing+=1;
-                stuffed = true;
                 continue;
             }
-            if g+1==grid.groups() && bits.boundary(stuffed) { break; }
+            if g+1==grid.groups() && bits.boundary() { break; }
             if bits.peek(16)==1 { break; }
-            stuffed = false;
             let delta = bits.symbol(&MBA,11)?;
             let mb = next+delta-1;
             if mb>=33 { return Err(bad("macroblock outside H.261 group")); }

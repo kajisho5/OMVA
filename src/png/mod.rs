@@ -7,6 +7,7 @@ mod inflate;
 mod rows;
 mod read;
 mod write;
+pub mod animated;
 
 pub use read::decode;
 pub use head::Head;

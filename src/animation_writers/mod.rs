@@ -1,6 +1,6 @@
 //! Displayed canvases in unassociated RGBA8. Each frame starts at a
 //! tick on one clock. end is the instant just after the last display.
-use omva::{R,PErr};
+use crate::{R,PErr};
 
 pub mod apng;
 mod gif;
@@ -11,7 +11,7 @@ fn invalid(message:&str) -> PErr {
 }
 
 fn unsupported(message:&str) -> PErr {
-    omva::unsupported("unsupported_format",message)
+    crate::unsupported("unsupported_format",message)
 }
 
 #[derive(Clone,Copy,PartialEq,Eq)]
@@ -87,23 +87,23 @@ impl Animation {
                     1=>None,
                     n=>Some(u16::try_from(n-1).map_err(|_|unsupported("GIF repeat count exceeds 65535"))?),
                 };
-                let frames=timed.map(|(f,n)|Ok(omva::gif::Frame {
+                let frames=timed.map(|(f,n)|Ok(crate::gif::Frame {
                     rgba:f.rgba,delay_cs:ticks(n,timescale,100,65535)? as u16,
                 })).collect::<R<_>>()?;
-                gif::encode(&omva::gif::Image {width,height,loops,frames},dither)
+                gif::encode(&crate::gif::Image {width,height,loops,frames},dither)
             }
             Format::Apng => {
-                let frames=timed.map(|(f,n)|Ok(omva::png::Frame {
+                let frames=timed.map(|(f,n)|Ok(crate::png::Frame {
                     pixels:f.rgba,delay:fraction(n,u64::from(timescale))?,
                 })).collect::<R<_>>()?;
-                apng::encode(&omva::png::Image {width,height,depth:8,plays:Some(plays),poster:None,frames})
+                apng::encode(&crate::png::Image {width,height,depth:8,plays:Some(plays),poster:None,frames})
             }
             Format::Webp => {
                 let loops=Some(u16::try_from(plays).map_err(|_|unsupported("WebP play count exceeds 65535"))?);
-                let frames=timed.map(|(f,n)|Ok(omva::webp::Frame {
+                let frames=timed.map(|(f,n)|Ok(crate::webp::Frame {
                     rgba:f.rgba,duration_ms:ticks(n,timescale,1000,0xffffff)?,
                 })).collect::<R<_>>()?;
-                webp::encode(&omva::webp::Image {width,height,background:[0;4],loops,frames})
+                webp::encode(&crate::webp::Image {width,height,background:[0;4],loops,frames})
             }
         }
     }

@@ -81,6 +81,45 @@ fn identification(packet:&[u8]) -> R<Info> {
         color_space,bitrate,quality,shift,pf,superblocks,blocks,macroblocks})
 }
 
+/// The three headers in the way in which Matroska keeps them (RFC 9559 and its codec
+/// specification, V_THEORA): how many there are without the last one, the sizes of these in
+/// bytes that are summed up until one is below 255, and the headers.
+pub fn laced(headers:[&[u8];3]) -> Vec<u8> {
+    let mut all=vec![2];
+    for header in &headers[..2] {
+        all.extend(std::iter::repeat_n(255,header.len()/255));
+        all.push((header.len()%255) as u8);
+    }
+    for header in headers { all.extend(header); }
+    all
+}
+
+pub fn unlaced(private:&[u8]) -> Option<[Vec<u8>;3]> {
+    let mut rest=private.strip_prefix(&[2])?;
+    let mut sizes=[0usize;2];
+    for size in &mut sizes {
+        loop {
+            let (&byte,behind)=rest.split_first()?;
+            rest=behind;
+            *size+=usize::from(byte);
+            if byte<255 { break; }
+        }
+    }
+    let (first,rest)=rest.split_at_checked(sizes[0])?;
+    let (second,third)=rest.split_at_checked(sizes[1])?;
+    (!third.is_empty()).then(|| [first,second,third].map(<[u8]>::to_vec))
+}
+
+#[test]
+fn headers_come_back_from_matroska() {
+    for sizes in [[42,254,3],[42,255,1],[510,0,900]] {
+        let headers=sizes.map(|size| vec![size as u8;size]);
+        let all=laced([&headers[0],&headers[1],&headers[2]]);
+        assert_eq!(unlaced(&all).as_ref(),Some(&headers));
+        assert_eq!(unlaced(&all[..all.len()-sizes[2]]),None);
+    }
+}
+
 // §6.3.1 stores these lengths little-endian, unlike the packet bit fields.
 fn length(data:&mut &[u8]) -> Option<usize> {
     let (field,rest)=data.split_at_checked(4)?;

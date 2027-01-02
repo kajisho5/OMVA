@@ -1,11 +1,11 @@
 //! Xiph.Org Theora specification, 2017-06-03.
 //! https://www.theora.org/doc/Theora.pdf
-use omva::{PErr,R};
+use crate::{PErr,R};
 
 mod headers;
 mod frame;
 mod recon;
-pub use headers::{Info,Comments};
+pub use headers::{laced,unlaced,Comments,Info};
 use headers::Setup;
 
 fn invalid(message:&str) -> PErr {
@@ -13,7 +13,7 @@ fn invalid(message:&str) -> PErr {
 }
 
 fn unsupported(message:&str) -> PErr {
-    omva::unsupported("unsupported_format",message)
+    crate::unsupported("unsupported_format",message)
 }
 
 struct Bits<'a> {
@@ -137,6 +137,9 @@ impl Decoder {
         }
         Ok(decoder)
     }
+
+    /// What the first header says.
+    pub fn info(&self) -> &Info { &self.info }
 
     fn samples(&self) -> u64 {
         (0..3).map(|p|{

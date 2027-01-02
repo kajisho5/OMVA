@@ -245,6 +245,8 @@ pub(super) struct Type1 {
     separated:bool,
     other:bool,
     order:Order,
+    /// The pictures per second that the clock suggests, whether or not the stream keeps to them.
+    pub likely:Option<(u32,u32)>,
 }
 
 impl Type1 {

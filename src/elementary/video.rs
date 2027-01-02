@@ -1,7 +1,7 @@
 use super::*;
-use omva::byte_stream::{self,Codec,Marks,Units,Video};
-use omva::h264::{rbsp,BitReader};
-use omva::sample_entry::{entry_content,picture_esds};
+use crate::byte_stream::{self,Codec,Marks,Units,Video};
+use crate::h264::{rbsp,BitReader};
+use crate::sample_entry::{entry_content,picture_esds};
 use std::sync::Arc;
 
 mod timing;
@@ -47,11 +47,11 @@ fn same(a:Rate,b:Rate) -> bool {
     u64::from(a.0)*u64::from(b.1)==u64::from(a.1)*u64::from(b.0)
 }
 
-fn resolve(stated:Option<Rate>,given:Option<Rate>) -> R<Rate> {
+fn resolve(stated:Option<Rate>,given:Option<Rate>,likely:Option<Rate>) -> R<Rate> {
     match (stated,given) {
         (Some(a),Some(b)) if !same(a,b) => Err(invalid("requested rate conflicts with stream timing")),
         (Some(a),_)|(_,Some(a)) => Ok(a),
-        _ => Err(unsupported("no fixed picture interval in the stream, supply frames per second")),
+        _ => Err(super::missing_rate(likely)),
     }
 }
 
@@ -143,7 +143,7 @@ pub(super) fn read(data:Input,format:Format,rate:Option<Rate>) -> R<Stream> {
         let mut m=Mpeg::default();
         scan(&data,|_,u| m.unit(u,format))?;
         if !m.sliced { return Err(invalid("no final MPEG slice")); }
-        let clock=resolve(m.previous,rate)?;
+        let clock=resolve(m.previous,rate,None)?;
         marks.add(0,Some(0));
         let v=byte_stream::pictures(&data,None,marks)?;
         let start=v.pictures.iter().map(|p| p.time).min().ok_or_else(||invalid("no MPEG picture"))?;
@@ -187,7 +187,7 @@ pub(super) fn read(data:Input,format:Format,rate:Option<Rate>) -> R<Stream> {
         _ => Units::new(Codec::Hevc),
     };
     let v=byte_stream::pictures(&data,Some(units),marks)?;
-    let (scale,duration)=resolve(if avc {avc_rate.flatten()} else {h.rate.flatten()},rate)?;
+    let (scale,duration)=resolve(if avc {avc_rate.flatten()} else {h.rate.flatten()},rate,if avc {cycles.likely} else {h.likely})?;
     let n=v.pictures.len();
     let mut order:Vec<_>=(0..n).collect();
     if type_one {

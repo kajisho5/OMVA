@@ -1,6 +1,5 @@
 //! Use the elementary reader and writer without connecting any programs.
-#[path="../src/elementary/mod.rs"]
-mod elementary;
+use omva::elementary;
 use elementary::{Format,read,write};
 use omva::input::{Input,Source};
 use omva::movie::Movie;

@@ -1,13 +1,13 @@
 //! The part of convert that encodes pictures again, in another size or with
 //! another quality. Specification: docs/convert-spec.md, §5.
 
-use super::drawn::{Contrasts, Drawing, Shot, Texts};
+use super::drawn::{Contrasts, Drawing, Shot, Texts, Witness};
 use super::{read_back, Data, Made, Making};
 use omva::chroma::{self, Coarser};
 use omva::digest::Digest;
 use omva::filters::recipe::{Prepared, Recipe};
 use omva::h264::encode::{digest, Encoder, NewPicture, Planes, Request, Settings, LONGEST_GROUP};
-use omva::h264::{Config, DecodedFrame, Stated};
+use omva::h264::{ColorInfo, Config, DecodedFrame, Plane, Stated};
 use omva::lettering::View;
 use omva::math::log10;
 use omva::movie::Movie;
@@ -15,6 +15,7 @@ use omva::mux::compose::{self, Area, NewTrack, Place, Resize};
 use omva::mux::{Section, Value};
 use omva::presented::Pictures;
 use omva::reshape::{Layout, Orientation, Rect, Reshaper};
+use omva::rgb::{rgba_of, Colors};
 use omva::video::Config as Codec;
 use omva::{picture, unsupported, PErr, R};
 use std::collections::BTreeMap;
@@ -74,12 +75,15 @@ pub struct Wanted {
     /// The number of pictures in a second, as a fraction.
     pub rate: Option<(u32, u32)>,
     pub qp: Option<u8>,
+    /// The pictures go into a format that is made for screens: upright, with square pixels and
+    /// without anything that says how to show them.
+    pub is_for_screens: bool,
 }
 
 impl Wanted {
     /// Whether the samples have to be read, and not only the header.
     fn is_about_samples(&self) -> bool {
-        self.is_upright || self.frame.is_some() || self.crop.is_some() || self.rate.is_some() || self.qp.is_some()
+        self.is_for_screens || self.is_upright || self.frame.is_some() || self.crop.is_some() || self.rate.is_some() || self.qp.is_some()
     }
 }
 
@@ -151,8 +155,9 @@ pub struct Change<'a> {
     repeated: Option<(usize, usize)>,
     pub drawing: Option<Drawing<'a>>,
     filters: Option<Filters>,
-    /// `None` if the pictures are copied.
+    /// `None` if the pictures are copied, or go into another format than H.264.
     encoder: Option<(u8, Settings)>,
+    is_for_screens: bool,
 }
 
 /// The filters for the pictures.
@@ -295,6 +300,10 @@ impl Placed {
         let orientation = compose::orientation_of(&matrix);
         Placed { size, wider: wide / high, orientation: orientation.unwrap_or(Orientation::UPRIGHT), is_straight: orientation.is_some() }
     }
+}
+
+fn interlaced() -> PErr {
+    unsupported("interlaced_not_supported", "the pictures are interlaced, and only whole ones are written")
 }
 
 fn oblique() -> PErr {
@@ -510,6 +519,7 @@ impl<'a> Change<'a> {
             drawing: None,
             filters: None,
             encoder: None,
+            is_for_screens: false,
         })
     }
 
@@ -529,7 +539,7 @@ impl<'a> Change<'a> {
     /// So are the results of the filters of `recipe`.
     pub fn new(movie: &'a Movie, wanted: Wanted, texts: Option<&'a Texts>, recipe: Option<&Recipe>) -> R<Change<'a>> {
         // A filter has to know where the top of the picture is, and that a pixel is square.
-        let wanted = Wanted { is_upright: wanted.is_upright || recipe.is_some(), ..wanted };
+        let wanted = Wanted { is_upright: wanted.is_upright || recipe.is_some() || wanted.is_for_screens, ..wanted };
         let track = movie.tracks.iter().position(|track| track.kind == "video");
         let track = track.ok_or_else(|| unsupported("no_video_track", "the file has no pictures that could be changed"))?;
         let placed = Placed::of(movie, track);
@@ -544,7 +554,7 @@ impl<'a> Change<'a> {
         let from = (width, height);
         let is_turned_anew = orientation != placed.orientation;
         let bakes = wanted.is_upright && orientation != Orientation::UPRIGHT;
-        let is_reshaped = wanted.frame.is_some() || wanted.crop.is_some() || bakes || recipe.is_some();
+        let is_reshaped = wanted.frame.is_some() || wanted.crop.is_some() || bakes || recipe.is_some() || wanted.is_for_screens;
         let (mut layout, mut resize) = (Layout::same(from), None);
         let (mut orientations, mut used) = ([placed.orientation, orientation], [None, None]);
         let mut shape = 1.0;
@@ -648,7 +658,7 @@ impl<'a> Change<'a> {
             }
             None => None,
         };
-        let encoder = match is_changed {
+        let encoder = match is_changed && !wanted.is_for_screens {
             false => None,
             true => {
                 let is_open = matches!(color.matrix_coefficients, None | Some(2)) && !compose::states_colors(movie, track, pictures.entries[0])?;
@@ -664,7 +674,89 @@ impl<'a> Change<'a> {
                 Some((qp, Settings::new(request)?))
             }
         };
-        Ok(Change { movie, track, pictures: Some(pictures), layout, to, orientations, used, resize, timescale, shots, edits, wanted_rate: wanted.rate, repeated, drawing, filters, encoder })
+        Ok(Change { movie, track, pictures: Some(pictures), layout, to, orientations, used, resize, timescale, shots, edits, wanted_rate: wanted.rate, repeated, drawing, filters, encoder, is_for_screens: wanted.is_for_screens })
+    }
+
+    /// The size of the new pictures as they are stored.
+    pub fn size(&self) -> (u32, u32) {
+        self.to
+    }
+
+    pub fn shots(&self) -> &[Shot] {
+        &self.shots
+    }
+
+    /// The units of the durations of the shots.
+    pub fn timescale(&self) -> u32 {
+        self.timescale
+    }
+
+    pub fn drawn_section(&self) -> Option<Section> {
+        self.drawing.as_ref().map(|drawing| drawing.section())
+    }
+
+    /// What the samples of the pictures mean. If nothing says it, the size of the pictures
+    /// decides, as it does for the filters and in players.
+    fn meaning(&self, color: ColorInfo) -> R<Colors> {
+        let mut color = picture::shown_colors(self.movie, self.track, color)?;
+        if matches!(color.matrix_coefficients, None | Some(2)) {
+            color.matrix_coefficients = Some(if is_guessed_709(self.layout.from) { 1 } else { 6 });
+        }
+        Colors::of(&color)
+    }
+
+    /// Hand over the picture of each shot as R, G, B and how opaque each pixel is, with the
+    /// number of the shot.
+    pub fn shown(&self, mut take: impl FnMut(Vec<u8>, usize) -> R<()>) -> R<()> {
+        let stated = self.pictures()?.stated;
+        if self.layout != Layout::same(self.layout.from) || self.drawing.is_some() || self.filters.is_some() {
+            let (width, height) = self.to;
+            if width % 2 != 0 || height % 2 != 0 {
+                let message = format!("pictures with {width}x{height} pixels cannot be turned or filtered, because these numbers are not even; --size gives them another size");
+                return Err(unsupported("unsupported_format", &message));
+            }
+            let color = chroma::converted(stated.color);
+            let colors = self.meaning(color)?;
+            self.finished(|planes, number, _| {
+                let strides = [width, width / 2, width / 2];
+                let mut planes = planes.into_iter().zip(strides).map(|(data, stride)| Plane { data, stride });
+                let planes = std::array::from_fn(|_| planes.next().unwrap_or(Plane { data: Vec::new(), stride: 0 }));
+                let frame = DecodedFrame {
+                    source_index: 0,
+                    pts: 0,
+                    random_access: false,
+                    width,
+                    height,
+                    planes,
+                    alpha: None,
+                    places: (2, 2),
+                    color,
+                    sample_aspect: None,
+                    is_interlaced: false,
+                };
+                take(rgba_of(&frame, &colors), number)
+            })?;
+            return Ok(());
+        }
+        // Nothing changes the pictures, so each of them keeps all of its colours.
+        let colors = self.meaning(stated.color)?;
+        let change = |frame: DecodedFrame| {
+            if frame.is_interlaced {
+                return Err(interlaced());
+            }
+            if colors.is_rgb && frame.places != (1, 1) {
+                return Err(unsupported("unsupported_color_matrix", "the pictures are R, G and B, but have not all of them for each pixel"));
+            }
+            Ok(rgba_of(&frame, &colors))
+        };
+        let (mut picture, mut shots) = (0, self.shots.iter().enumerate().peekable());
+        self.pictures()?.each(change, |rgba| {
+            while let Some((number, _)) = shots.next_if(|(_, shot)| shot.picture == picture) {
+                take(rgba.clone(), number)?;
+            }
+            picture += 1;
+            Ok(())
+        })
     }
 
     /// The track whose pictures are encoded again.
@@ -682,17 +774,16 @@ impl<'a> Change<'a> {
         self.resize.is_some_and(|resize| resize.size.is_some())
     }
 
-    /// Encode the pictures. Nothing if they are copied.
-    pub fn encode(&self, data: &mut Data) -> R<Option<Encoded>> {
-        let Some((qp, settings)) = &self.encoder else { return Ok(None) };
+    /// Hand over each picture as it is to be written, in the order in which they are shown,
+    /// with the number of its shot. Returns the contrasts of the texts that were drawn.
+    fn finished(&self, mut take: impl FnMut([Vec<u8>; 3], usize, Option<Witness>) -> R<()>) -> R<Contrasts> {
         let stated = self.pictures()?.stated;
         let coarser = Coarser::new((stated.width, stated.height), stated.color);
         let color = &chroma::converted(stated.color);
         let reshaper = Reshaper::new(self.layout, color)?;
         let reshaped = |frame: DecodedFrame| {
             if frame.is_interlaced {
-                let message = "the pictures are interlaced, and the encoder writes whole ones only";
-                return Err(unsupported("interlaced_not_supported", message));
+                return Err(interlaced());
             }
             let number = frame.pts as usize;
             let planes = reshaper.apply(coarser.apply(frame)?);
@@ -701,13 +792,41 @@ impl<'a> Change<'a> {
                 None => Ok((planes, None)),
             }
         };
+        let mut pen = self.drawing.as_ref().map(|drawing| drawing.pen(self.to.0, *color));
+        let mut shots = self.shots.iter().enumerate().peekable();
+        let mut picture = 0;
+        self.pictures()?.each(reshaped, |(mut planes, before)| {
+            let mut is_first = true;
+            // More than one shot if a text appears or disappears in between, and any
+            // number with another rate.
+            while let Some((number, _)) = shots.next_if(|(_, shot)| shot.picture == picture) {
+                if let Some(before) = before.as_ref().filter(|_| !std::mem::take(&mut is_first)) {
+                    if let Some(filters) = &self.filters {
+                        planes = filters.again(before, number, &self.shots)?.unwrap_or(planes);
+                    }
+                }
+                let is_needed = shots.peek().is_some_and(|(_, next)| next.picture == picture);
+                let clean = is_needed.then(|| planes.clone());
+                let witness = pen.as_mut().map(|pen| pen.draw(number, &mut planes)).transpose()?.flatten();
+                take(planes, number, witness)?;
+                match clean {
+                    Some(clean) => planes = clean,
+                    None => break,
+                }
+            }
+            picture += 1;
+            Ok(())
+        })?;
+        Ok(pen.map(|pen| pen.contrasts).unwrap_or_default())
+    }
+
+    /// Encode the pictures. Nothing if they are copied.
+    pub fn encode(&self, data: &mut Data) -> R<Option<Encoded>> {
+        let Some((qp, settings)) = &self.encoder else { return Ok(None) };
         let mut encoder = Encoder::new(settings, 0)?;
         let (made, config) = (Made::default(), settings.config());
         let mut encoded = Encoded { made, config, key_frames: 0, digest: String::new(), errors: 0, greatest: 0, delay: 0, contrasts: BTreeMap::new() };
         let mut made = Making::new();
-        let mut pen = self.drawing.as_ref().map(|drawing| drawing.pen(self.to.0, *color));
-        let mut shots = self.shots.iter().enumerate().peekable();
-        let mut picture = 0;
         // A decoder shows the last picture for as long as the file states for it. All others
         // it shows until the next one, whatever durations their samples have.
         let last = self.shots.len() - 1;
@@ -718,32 +837,16 @@ impl<'a> Change<'a> {
         let mut durations = self.shots.iter().map(|shot| shot.duration);
         // The digests of pictures that are not shown next, by their number.
         let (mut digests, mut waiting, mut next) = (Digest::new(), BTreeMap::new(), 0);
+        let mut contrasts = Contrasts::default();
         encoder.side_by_side(
             |push| {
-                self.pictures()?.each(reshaped, |(mut planes, before)| {
-                    let mut is_first = true;
-                    // More than one shot if a text appears or disappears in between, and any
-                    // number with another rate.
-                    while let Some((number, shot)) = shots.next_if(|(_, shot)| shot.picture == picture) {
-                        if let Some(before) = before.as_ref().filter(|_| !std::mem::take(&mut is_first)) {
-                            if let Some(filters) = &self.filters {
-                                planes = filters.again(before, number, &self.shots)?.unwrap_or(planes);
-                            }
-                        }
-                        let is_needed = shots.peek().is_some_and(|(_, next)| next.picture == picture);
-                        let clean = is_needed.then(|| planes.clone());
-                        let witness = pen.as_mut().map(|pen| pen.draw(number, &mut planes)).transpose()?.flatten();
-                        let is_apart = number == last && !ends_evenly;
-                        push(NewPicture { planes, duration: shot.duration, is_apart }, (shown, witness))?;
-                        shown += shot.duration as i64;
-                        match clean {
-                            Some(clean) => planes = clean,
-                            None => break,
-                        }
-                    }
-                    picture += 1;
+                contrasts = self.finished(|planes, number, witness| {
+                    let duration = self.shots[number].duration;
+                    push(NewPicture { planes, duration, is_apart: number == last && !ends_evenly }, (shown, witness))?;
+                    shown += duration as i64;
                     Ok(())
-                })
+                })?;
+                Ok(())
             },
             |mut picture, (start, witness)| {
                 witness.map_or(Ok(()), |witness| witness.judge(&picture.luma, *qp, picture.qp))?;
@@ -771,7 +874,7 @@ impl<'a> Change<'a> {
         )?;
         // Everything is shown later, so that this does not happen.
         made.samples.delay(encoded.delay).ok_or_else(too_far)?;
-        encoded.contrasts = pen.map(|pen| pen.contrasts).unwrap_or_default();
+        encoded.contrasts = contrasts;
         encoded.made = made.finish();
         encoded.digest = digests.finish();
         Ok(Some(encoded))
@@ -888,6 +991,7 @@ impl<'a> Change<'a> {
         let part = |part: Option<Rect>| part.map_or(Value::Nothing, |Rect { x, y, width, height }| text(format!("{width}x{height}+{x}+{y}")));
         let count = |value: fn((usize, usize)) -> usize| self.repeated.map_or(Value::Nothing, |repeated| value(repeated).into());
         let action = match (encoded, self.resize) {
+            _ if self.is_for_screens => "encoded",
             (Some(_), _) => "encoded",
             (None, Some(_)) => "turned",
             (None, None) => "copied",

@@ -12,11 +12,14 @@ mod writer;
 fn main() {
     writer::main(writer::Component {
         name: "remux",
-        options: &["--format", "--faststart", "--no-faststart", "--output", "--overwrite", "--without"],
-        arguments: "[--format json|xml|csv] [--faststart | --no-faststart] [--overwrite] [--without <track>[,<track>...]] \
+        options: &["--format", "--input-rate", "--faststart", "--no-faststart", "--output", "--overwrite", "--without"],
+        arguments: "[--format json|xml|csv] [--faststart | --no-faststart] [--overwrite] [--without <track>[,<track>...]] [--input-rate <number>[/<number>]] \
                     <input> --output <path>",
         several_inputs: false,
-        request: |options| Some(options.value("--without", tracks)?.unwrap_or_default()),
+        request: |options| {
+            options.value("--input-rate", omva::mux::rate)?;
+            Some(options.value("--without", tracks)?.unwrap_or_default())
+        },
         run: |options, without| run(options, without),
     })
 }

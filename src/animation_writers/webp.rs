@@ -1,7 +1,7 @@
 //! Lossless WebP animation. RFC 9649 §§2.3–2.4, 2.7 and 3.4.
 //! https://www.rfc-editor.org/rfc/rfc9649.html
 use super::{invalid,unsupported,R};
-use omva::webp::{Frame,Image};
+use crate::webp::{Frame,Image};
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 struct Rect {
@@ -63,7 +63,7 @@ fn validate(img:&Image) -> R<()> {
 /// Write complete straight RGBA canvases as an initial frame and lossless
 /// replacement rectangles. A still image has no loop count or duration.
 pub fn encode(img:&Image) -> R<Vec<u8>> {
-    let Some(loops)=img.loops else { return omva::webp::encode(img); };
+    let Some(loops)=img.loops else { return crate::webp::encode(img); };
     validate(img)?;
     let (w,h)=(img.width,img.height);
     let mut out=b"RIFF\0\0\0\0WEBPVP8X\x0a\0\0\0".to_vec();
@@ -100,7 +100,7 @@ pub fn encode(img:&Image) -> R<Vec<u8>> {
 
         // The simple lossless writer supplies precisely the VP8L subchunk,
         // including its RIFF padding, after the 12-byte file header.
-        let still=omva::webp::encode(&tile)?;
+        let still=crate::webp::encode(&tile)?;
         let image=still.get(12..).filter(|s|s.starts_with(b"VP8L") && s.len()%2==0)
             .ok_or_else(||invalid("WebP still writer did not supply a padded VP8L chunk"))?;
         let added=24usize.checked_add(image.len()).ok_or_else(limit)?;
@@ -165,9 +165,9 @@ mod tests {
             let mut compressed=&body[16..];
             chunk(&mut compressed,b"VP8L");
             assert!(compressed.is_empty());
-            let (cw,ch,picture)=omva::webp::still(&body[16..]).unwrap();
+            let (cw,ch,picture)=crate::webp::still(&body[16..]).unwrap();
             assert_eq!((cw,ch),(w,h));
-            let omva::webp::Coded::Lossless(rgba)=picture else { panic!("expected VP8L"); };
+            let crate::webp::Coded::Lossless(rgba)=picture else { panic!("expected VP8L"); };
             for (index,pixel) in rgba.chunks_exact(4).enumerate() {
                 let dst=4*((y+index/w)*img.width+x+index%w);
                 canvas[dst..dst+4].copy_from_slice(pixel);
@@ -176,7 +176,7 @@ mod tests {
             rects.push([x,y,w,h]);
         }
         assert!(rest.is_empty());
-        assert_eq!(&omva::webp::decode(&file).unwrap(),img);
+        assert_eq!(&crate::webp::decode(&file).unwrap(),img);
         rects
     }
 

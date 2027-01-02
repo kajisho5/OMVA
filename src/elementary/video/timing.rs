@@ -87,6 +87,7 @@ pub(super) fn avc(unit:&[u8],tracker:&mut type1::Type1) -> R<Option<Rate>> {
     vui_start(b)?;
     if b.bit()?==0 { return Ok(None); }
     let rate=clock(b)?;
+    tracker.likely=Some(multiply(rate,2)?);
     if b.bit()?==0 { return Ok(None); }
     let mut hrd=false;
     for _ in 0..2 {
@@ -109,6 +110,7 @@ struct Sequence {
     width:u32,
     rate:Option<Rate>,
     proportional:bool,
+    likely:Option<Rate>,
 }
 
 fn profile(b:&mut BitReader,higher:u32) -> R<()> {
@@ -168,17 +170,19 @@ fn hrd(b:&mut BitReader,higher:u32) -> R<Option<u32>> {
     Ok(None)
 }
 
-fn timing(b:&mut BitReader,higher:u32) -> R<(Option<Rate>,bool)> {
-    if b.bit()?==0 { return Ok((None,false)); }
+// The rate, whether the order of the pictures counts its ticks, and the rate of one tick for
+// each picture where the stream does not say how many there are.
+fn timing(b:&mut BitReader,higher:u32) -> R<(Option<Rate>,bool,Option<Rate>)> {
+    if b.bit()?==0 { return Ok((None,false,None)); }
     let base=clock(b)?;
     if b.bit()?==1 {
         let ticks=bounded(b,u32::MAX-1)?+1;
-        return Ok((Some(multiply(base,ticks)?),true));
+        return Ok((Some(multiply(base,ticks)?),true,None));
     }
     if b.bit()?!=0 {
-        if let Some(n)=hrd(b,higher)? { return Ok((Some(multiply(base,n)?),false)); }
+        if let Some(n)=hrd(b,higher)? { return Ok((Some(multiply(base,n)?),false,None)); }
     }
-    Ok((None,false))
+    Ok((None,false,Some(multiply(base,1)?)))
 }
 
 // H.265 §7.3.2.1. A VPS may supply the clock omitted by the SPS.
@@ -234,15 +238,15 @@ fn sequence(b:&mut BitReader) -> R<(u32,Sequence)> {
     reference_sets(b)?;
     if b.bit()?!=0 { for _ in 0..bounded(b,32)? { b.bits(width+1)?; } }
     b.bits(2)?;
-    let (rate,proportional)=if b.bit()?!=0 {
+    let (rate,proportional,likely)=if b.bit()?!=0 {
         vui_start(b)?;
         b.bit()?;
         if b.bit()?!=0 { return Err(unsupported("HEVC field sequence needs per-field timing")); }
         b.bit()?;
         if b.bit()?!=0 { for _ in 0..4 { b.ue()?; } }
         timing(b,higher)?
-    } else { (None,false) };
-    Ok((id,Sequence { vps,separate,width,rate,proportional }))
+    } else { (None,false,None) };
+    Ok((id,Sequence { vps,separate,width,rate,proportional,likely }))
 }
 
 #[derive(Default)]
@@ -254,6 +258,8 @@ pub(super) struct Hevc {
     previous:Option<(i64,i64)>,
     pub keys:Vec<(usize,i64)>,
     pub rate:Option<Option<Rate>>,
+    /// What the clock suggests if there is no rate.
+    pub likely:Option<Rate>,
     pub proportional:bool,
 }
 
@@ -319,6 +325,7 @@ impl Hevc {
                     return Err(unsupported("HEVC timing changes within the stream"));
                 }
                 self.rate=Some(rate);
+                self.likely=s.likely;
                 self.proportional=proportional;
                 self.keys.push((self.group,high+lsb));
             }

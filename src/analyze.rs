@@ -861,7 +861,7 @@ fn audio_sections(path: &str, info: &Report) -> R<AudioSections> {
     let stream_index = stream.index;
 
     let listener = match info.format.format_name {
-        "wav" => {
+        "wav" if !stream.codec_name.starts_with("adpcm_") => {
             let codec_name = stream.codec_name.as_str();
             if !matches!(codec_name, "pcm_s16le" | "pcm_s24le" | "pcm_s32le" | "pcm_u8") {
                 return unavailable("unsupported_format", format!("unsupported wav codec for measurement: {}", codec_name));

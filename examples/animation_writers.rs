@@ -1,7 +1,6 @@
 //! Round-trip complete RGBA canvases. A duration list uses units of the
 //! supplied time base. Play counts include the first pass, zero means forever.
-#[path="../src/animation_writers/mod.rs"]
-mod writers;
+use omva::animation_writers as writers;
 use writers::{Animation,Format,Frame,apng};
 use omva::input::{Input,Source};
 use omva::output::{differs_from,Temporary,write_failed};
