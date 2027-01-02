@@ -8,7 +8,7 @@ fn main() -> Result<(),String> {
         let (_,audio) = read(&data).map_err(|e| e.message)?;
         let f = audio.format;
         println!("{} {} {} {:?} {}",f.rate,f.channels,f.bits,f.kind,f.little);
-        audio.data.to_vec()
+        return std::fs::write(&a[2],audio.data).map_err(|e| e.to_string());
     } else {
         if a.len()!=7 { return Err("missing audio parameters".into()); }
         let kind = match a[4].as_bytes().first() {
