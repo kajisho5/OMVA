@@ -21,5 +21,6 @@ fn main() {
     assert_eq!((p[0],p[28]),(28672,-32768));
     assert!(Ima.decode(&[0,0,89,0]).is_err());
     assert!(Microsoft.decode(&[0;7]).is_err());
-    assert!(Yamaha.decode(&[0]).is_err());
+    assert_eq!(Yamaha.decode(&[0]).unwrap(),[15,30]);
+    assert!(Yamaha.decode(&[]).is_err());
 }
