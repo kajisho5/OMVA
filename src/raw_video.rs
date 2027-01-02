@@ -279,3 +279,6 @@ mod rows;
 pub use rows::{Rows,Layout};
 mod stream;
 pub use stream::{Y4mHeader,Y4mReader,Y4mFrame,Interlace,Presentation,FieldOrder,PlaneView};
+mod snappy;
+mod hap;
+pub use hap::{HapFormat,HapFrame,HapCompression};

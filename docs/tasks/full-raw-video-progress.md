@@ -19,3 +19,14 @@ iterates frames without allocating from a frame count. Y4mHeader retains
 chroma siting, depth, aspect, rate, dominance and X extensions. All seven
 mixed presentation symbols round-tripped with field row checks. Malformed
 mixed flags and missing mixed-frame tags failed as expected.
+
+## Hap packets
+
+Implemented raw Snappy literal lengths and all three copy widths, an
+independent history per chunk and a four-byte match finder. The new
+HapFrame handles short and extended headers, raw, Snappy, chunk tables,
+explicit offsets, reordered chunks and multi-image Q plus alpha. All
+eight texture variants round-tripped in four packet layouts. Checked
+the compressor table against FFmpeg 9.1 four-chunk Hap1, Hap5 and HapY
+samples. Replacing blocks with known RGB565 and alpha endpoints established
+the integer channel expansion and selector rounding for pixel tests.
