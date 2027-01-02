@@ -116,10 +116,13 @@ fn number(d:&mut &[u8],width:usize) -> R<usize> {
     Ok(b.iter().fold(0,|n,&v| n*256+usize::from(v)))
 }
 
-fn nal(out:&mut Vec<u8>,d:&mut &[u8],width:usize) -> R<()> {
+fn nal(out:&mut Vec<u8>,d:&mut &[u8],width:usize,hevc:bool) -> R<()> {
     let n = number(d,width)?;
     let (unit,rest) = d.split_at_checked(n).ok_or_else(|| bad("NAL length exceeds packet"))?;
     if n==0 || unit[0]&128!=0 { return Err(bad("invalid NAL header")); }
+    // H.265 §7.4.2.2. The second header byte carries
+    // nuh_temporal_id_plus1, including on parameter sets.
+    if hevc && (n<2 || unit[1]&7==0) { return Err(bad("invalid HEVC NAL temporal id")); }
     out.extend([0,0,0,1]);
     out.extend(unit);
     *d = rest;
@@ -141,19 +144,19 @@ fn annex_b(movie:&Movie,p:Packet) -> R<Vec<u8>> {
                 let kind = number(&mut rest,1)?&63;
                 for _ in 0..number(&mut rest,2)? {
                     let first = out.len();
-                    nal(&mut out,&mut rest,2)?;
+                    nal(&mut out,&mut rest,2,hevc)?;
                     if usize::from(out[first+4]>>1&63)!=kind { return Err(bad("wrong HEVC array type")); }
                 }
             }
         } else {
-            for _ in 0..cfg[5]&31 { nal(&mut out,&mut rest,2)?; }
-            for _ in 0..number(&mut rest,1)? { nal(&mut out,&mut rest,2)?; }
+            for _ in 0..cfg[5]&31 { nal(&mut out,&mut rest,2,hevc)?; }
+            for _ in 0..number(&mut rest,1)? { nal(&mut out,&mut rest,2,hevc)?; }
         }
     }
     let data = bytes(movie,p.sample)?;
     let mut rest = &data[..];
     if rest.is_empty() { return Err(bad("empty video packet")); }
-    while !rest.is_empty() { nal(&mut out,&mut rest,width)?; }
+    while !rest.is_empty() { nal(&mut out,&mut rest,width,hevc)?; }
     Ok(out)
 }
 
@@ -181,3 +184,15 @@ pub mod ts;
 pub mod mpeg_ps;
 mod vorbis;
 pub mod mxf;
+
+#[test]
+fn check_both_bytes_of_hevc_nal_headers() {
+    let mut out = Vec::new();
+    for bytes in [&[1,2][..],&[2,2,0],&[2,2,248],&[2,130,1],&[0]] {
+        assert!(nal(&mut out,&mut &bytes[..],1,true).is_err());
+        assert!(out.is_empty());
+    }
+    nal(&mut out,&mut &[2,2,1][..],1,true).unwrap();
+    nal(&mut out,&mut &[1,9][..],1,false).unwrap();
+    assert_eq!(out,[0,0,0,1,2,1,0,0,0,1,9]);
+}

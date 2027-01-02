@@ -65,7 +65,7 @@ impl Lane {
             }
             "flac"=>{
                 let d = config(movie,i)?;
-                if d.len()<42 || d[4]&127!=0 || d[5..8]!=[0,0,34] { return Err(bad("missing FLAC STREAMINFO")); }
+                flac_info(&d,rate)?;
                 let first = [&b"\x7fFLAC\x01\0\0\x01fLaC\0\0\0\x22"[..],&d[8..42]].concat();
                 vec![first,[&[0x84,0,0,12][..],comment].concat()]
             }
@@ -164,4 +164,34 @@ pub fn write<W:Write+Seek>(movie:&Movie,out:&mut W) -> R<()> {
         s.put(out,&data,end.try_into().map_err(|_| bad("negative Ogg granule"))?,eos)?;
     }
     Ok(())
+}
+
+fn flac_info(d:&[u8],rate:u32) -> R<()> {
+    if d.len()<42 || d[4]&127!=0 || d[5..8]!=[0,0,34] { return Err(bad("missing FLAC STREAMINFO")); }
+    // RFC 9639 §8.2. The granule clock must describe the
+    // same audio as the STREAMINFO passed to the reader.
+    let min = u16::from_be_bytes([d[8],d[9]]);
+    let max = u16::from_be_bytes([d[10],d[11]]);
+    let fields = u32::from_be_bytes([d[18],d[19],d[20],d[21]]);
+    if min<16 || max<min || (fields>>4)&31<3 || rate==0 || fields>>12!=rate {
+        return Err(bad("invalid FLAC block sizes, depth or sample clock"));
+    }
+    Ok(())
+}
+
+#[test]
+fn flac_audio_streaminfo_bounds() {
+    let mut d = [0;42];
+    d[7] = 34;
+    d[8..12].copy_from_slice(&[0,16,0,32]);
+    d[18..22].copy_from_slice(&(48000u32<<12 | 3<<4).to_be_bytes());
+    flac_info(&d,48000).unwrap();
+    for (i,v) in [(9,15),(9,33),(11,15),(18,0),(21,32),(7,33)] {
+        let mut changed = d;
+        changed[i] = v;
+        assert!(flac_info(&changed,48000).is_err(),"{i} {v}");
+    }
+    assert!(flac_info(&d,44100).is_err());
+    d[18..21].fill(0);
+    assert!(flac_info(&d,0).is_err());
 }
