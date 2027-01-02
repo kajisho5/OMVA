@@ -136,13 +136,18 @@ pub fn dynamics(audio:&Audio,mode:Dynamics,threshold_db:f64,attack_ms:f64,releas
         &filtered
     } else { audio };
     let gate = matches!(mode,Dynamics::Gate {..});
-    let mut gain = if gate { 0.0 } else { 1.0 };
+    // The closed gate attenuates by the requested range, even at startup.
+    let floor = match mode {
+        Dynamics::Gate {reduction_db}=>from_decibels(-reduction_db),
+        _=>1.0,
+    };
+    let mut gain = floor;
     let mut out = audio.samples.clone();
     for (dst,src) in out.chunks_exact_mut(audio.channels).zip(detector.samples.chunks_exact(audio.channels)) {
         let peak = src.iter().fold(0.0_f64,|m,v| m.max(v.abs()));
         let excess = 20.0*log10(peak)-threshold_db;
         let target = match mode {
-            Dynamics::Gate {reduction_db}=>if excess<0.0 { from_decibels(-reduction_db) } else { 1.0 },
+            Dynamics::Gate {..}=>if excess<0.0 { floor } else { 1.0 },
             Dynamics::Compressor {ratio} | Dynamics::DeEsser {ratio,..}=>from_decibels(excess.max(0.0)*(1.0/ratio-1.0)),
         };
         let factor = if (target>gain)==gate { attack } else { release };
@@ -166,7 +171,15 @@ pub fn fade(a:&Audio,from:f64,to:f64) -> R<Audio> {
     a.validate()?;
     if !from.is_finite() || !to.is_finite() { return Err(bad("non-finite gain")); }
     let span = (a.frames()-1).max(1) as f64;
-    a.output(a.samples.iter().enumerate().map(|(i,x)| x*(from+(to-from)*((i/a.channels) as f64/span))).collect(),a.channels)
+    let mut data = a.samples.clone();
+    for (i,frame) in data.chunks_exact_mut(a.channels).enumerate() {
+        let t = i as f64/span;
+        let gain = if t==1.0 { to } else if from.is_sign_negative()!=to.is_sign_negative() {
+            (1.0-t)*from+t*to
+        } else { from+(to-from)*t };
+        for x in frame { *x *= gain; }
+    }
+    a.output(data,a.channels)
 }
 
 pub fn mix(a:&Audio,b:&Audio,left:f64,right:f64) -> R<Audio> {
@@ -181,7 +194,8 @@ pub fn crossfade(a:&Audio,b:&Audio,frames:usize) -> R<Audio> {
     let n = frames*a.channels;
     let k = a.samples.len()-n;
     if k+b.samples.len()>MAX { return Err(limit("crossfade result too long")); }
-    let mut data = a.samples[..k].to_vec();
+    let mut data = Vec::with_capacity(k+b.samples.len());
+    data.extend_from_slice(&a.samples[..k]);
     for (i,(&x,&y)) in a.samples[k..].iter().zip(&b.samples).enumerate() {
         let t = (i/a.channels) as f64/(frames-1) as f64;
         data.push((1.0-t)*x+t*y);
@@ -255,6 +269,23 @@ mod tests {
         }
         close(eq(&mid,Filter::Peak(db),12000.0,1.0).unwrap().samples[508],2.0);
         assert!(eq(&mid,Filter::LowPass,24000.0,1.0).is_err());
+        assert!(eq(&mid,Filter::LowPass,24500.0,1.0).unwrap_err().message.contains("frequency"));
+    }
+
+    #[test]
+    fn gate_starts_at_its_configured_floor() {
+        let a = audio(vec![0.01,1.0]);
+        assert_eq!(dynamics(&a,Dynamics::Gate {reduction_db:0.0},-20.0,50.0,10.0).unwrap(),a);
+        let g = dynamics(&a,Dynamics::Gate {reduction_db:20.0},-20.0,50.0,10.0).unwrap();
+        close(g.samples[0],0.001);
+        assert!(g.samples[1]>0.1 && g.samples[1]<1.0);
+    }
+
+    #[test]
+    fn fade_reaches_the_requested_gain() {
+        let a = audio(vec![1.0;3]);
+        assert_eq!(fade(&a,1e20,1.0).unwrap().samples[2],1.0);
+        assert_eq!(fade(&a,-f64::MAX,f64::MAX).unwrap().samples,[-f64::MAX,0.0,f64::MAX]);
     }
 
     #[test]
