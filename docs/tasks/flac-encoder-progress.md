@@ -46,6 +46,10 @@ An independent input check tested sign extension, interleave alignment and param
 
 The final build measured 30.63 ms maximum encoder time and 9,984 KiB peak RSS.
 
+## Stage 3 — Repository checks
+
+On Linux, cargo test passed 711 tests. The example test targets and cargo clippy (default and examples) passed. python3 .claude/skills/verify/check.py flac_encoder passed with the pinned FFmpeg 9.1 build in 13.5 s for the comparison script. The final optimized subframe code also passed a targeted rerun of 12 library tests and Clippy.
+
 ## Next
 
-Finish the repository-wide checks and pinned comparison.
+Review the draft and the documented coverage limits.
