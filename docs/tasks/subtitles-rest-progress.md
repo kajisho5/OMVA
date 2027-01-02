@@ -23,3 +23,5 @@ Five isolated Rust test groups passed. Ran 2,048 pseudo-random buffers across 11
 * https://subtitleproc.sourceforge.net/help/formats.htm
 * https://www.mplayerhq.hu/DOCS/HTML/en/subosd.html
 * https://fate-suite.ffmpeg.org/sub/ public capability examples for the legacy text formats, including the MPSub time description. No implementation source or media in the patch.
+
+Linux repository checks passed. cargo test ran 999 tests. python3 .claude/skills/verify/check.py subtitles-rest passed with the release example.
