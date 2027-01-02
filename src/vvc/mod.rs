@@ -81,6 +81,14 @@ struct Access {
     suffix: Vec<Nal>,
 }
 
+// H.266 §7.4.2.4.3. Check retained units before parameter sets or
+// other layers can be consumed without leaving a trace in Access.
+fn access_order(previous: Option<u8>, kind: u8) -> R<()> {
+    check(previous != Some(22),"VVC NAL after end of bitstream")?;
+    check(kind != 20 || previous.is_none(),"VVC AUD must be first in access unit")?;
+    check(kind != 12 || matches!(previous,None|Some(20)),"misplaced VVC OPI")
+}
+
 impl Decoder {
     pub fn new() -> Self { Self::default() }
 
@@ -189,8 +197,14 @@ impl Decoder {
     /// sets may also arrive separately, before the first access unit.
     pub fn decode(&mut self, units: &[&[u8]]) -> R<Vec<Frame>> {
         let mut a = Access::default();
+        let mut previous = None;
         for (i,&unit) in units.iter().enumerate() {
-            Nal::read(unit).and_then(|n| if let Some(n) = n { self.unit(&mut a,n) } else { Ok(()) })
+            Nal::read(unit).and_then(|n| {
+                let Some(n) = n else { return Ok(()); };
+                access_order(previous,n.kind)?;
+                previous = Some(n.kind);
+                self.unit(&mut a,n)
+            })
                 .map_err(|mut e| {
                     e.message = format!("VVC access unit {}, NAL {i}: {}",self.index,e.message);
                     e
@@ -291,5 +305,44 @@ fn orphan_suffix_does_not_apply_to_the_next_picture() {
     match d.decode(&[&[0,193,132,4,1,128,7,9,128]]) {
         Err(e) => assert!(e.message.contains("suffix before first slice")),
         Ok(_) => panic!("accepted an orphan decoded picture hash"),
+    }
+}
+
+#[test]
+fn delimiter_must_start_the_access_unit() {
+    let aud = [0,161,8];
+    let mut d = Decoder::new();
+    assert!(d.decode(&[&aud]).is_ok());
+    assert!(d.decode(&[&aud,&aud]).is_err());
+    // Reserved aud_pic_type values are ignored under §7.4.3.10.
+    assert!(d.decode(&[&[0,161,120]]).is_ok());
+}
+
+#[test]
+fn operating_point_and_end_order() {
+    let aud = [0,161,8];
+    let opi = [0,97,16];
+    let eob = [0,177];
+    let mut d = Decoder::new();
+    assert!(d.decode(&[&opi]).is_ok());
+    assert!(d.decode(&[&aud,&opi,&eob]).is_ok());
+    assert!(d.decode(&[&opi,&aud]).is_err());
+    assert!(d.decode(&[&opi,&opi]).is_err());
+    assert!(d.decode(&[&eob,&eob]).is_err());
+    assert!(d.decode(&[&eob,&[0,169]]).is_err());
+}
+
+#[test]
+fn access_unit_boundary_pairs() {
+    for previous in [None,Some(12),Some(15),Some(20),Some(21),Some(22)] {
+        for kind in [0,12,15,20,21,22] {
+            let allowed = match previous {
+                None => true,
+                Some(22) => false,
+                Some(20) => kind != 20,
+                _ => kind != 12 && kind != 20,
+            };
+            assert_eq!(access_order(previous,kind).is_ok(),allowed,"{previous:?} then {kind}");
+        }
     }
 }
