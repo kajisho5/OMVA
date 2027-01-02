@@ -95,7 +95,7 @@ impl Decoder {
     }
 
     /// Available after reading the configuration record or first keyframe.
-    pub fn version(&self) -> Option<(u8,u8)> {
+    pub fn version(&self) -> Option<(u8,u32)> {
         self.params.as_ref().map(|p| (p.version,p.micro))
     }
 
