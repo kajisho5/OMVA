@@ -106,6 +106,8 @@ fn header(b: &mut Bits,last: Option<Format>) -> R<Picture> {
             (code,clock)
         } else { (0,false) };
         let kind = b.read(3)?;
+        // H.263 §5.1.4.1 requires a full update on every extended I picture.
+        if kind == 0 && update == 0 { return Err(bad("H.263 INTRA requires UFEP 001")); }
         if kind > 1 || b.read(2)? != 0 { return Err(limit("H.263 extended picture type or resampling")); }
         let rounding = b.read(1)? as i32;
         if kind == 0 && rounding != 0 { return Err(bad("H.263 I picture with RTYPE")); }
@@ -316,6 +318,19 @@ mod tests {
 #[cfg(test)]
 mod extended {
     use super::*;
+
+    #[test]
+    fn intra_cannot_reuse_an_earlier_extended_format() {
+        for kind in [0,1] {
+            // PSC, TR, extended PTYPE, UFEP=000, MPPTYPE, CPM, QUANT, PEI.
+            let binary = format!("{:022b}{:08b}10000111000{kind:03b}00000100010100000000",32,0);
+            let bytes:Vec<_> = binary.as_bytes().chunks_exact(8).map(|b|
+                b.iter().fold(0u8,|x,c| (x<<1)|(c-b'0'))).collect();
+            let picture = header(&mut Bits::new(&bytes),Some(standard(2).unwrap()));
+            assert_eq!(picture.is_ok(),kind == 1);
+            assert!(header(&mut Bits::new(&bytes),None).is_err());
+        }
+    }
 
     #[test]
     fn custom_header_checks_rounding_and_pixel_aspect() {
