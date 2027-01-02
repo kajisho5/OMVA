@@ -108,6 +108,7 @@ pub struct Encoded {
     pub range: u32,
 }
 
+#[derive(Clone)]
 pub struct Encoder {
     band: usize,
     last_gain: i32,
@@ -134,7 +135,21 @@ impl Encoder {
         if pcm.len()!=4*n {
             return Err(invalid(&format!("expected {} mono samples, got {}",4*n,pcm.len())));
         }
+        let mut w = Writer::new();
         let active = pcm.iter().any(|&x| x.unsigned_abs()>16);
+        w.put(&[128,128],usize::from(active));
+        w.put(&[128,128],0);
+        self.channel(&mut w,pcm,active,12.0);
+        let range = w.width;
+        let mut packet = vec![((4*self.band+1)<<3) as u8];
+        packet.extend(w.finish());
+        if packet.len()>1276 { return Err(invalid("encoded SILK frame exceeds 1275 bytes")); }
+        Ok(Encoded { packet,range })
+    }
+
+    fn channel(&mut self,w:&mut Writer,pcm:&[i16],active:bool,level:f64) {
+        let n = super::silk::rate(self.band)*5;
+        let count = pcm.len()/n;
         let ty = if active { 2 } else { 0 };
         let wide = self.band==2;
         let d = if wide { 16 } else { 10 };
@@ -162,20 +177,17 @@ impl Encoder {
             }
             if score<best { best=score; first=i; a=trial; }
         }
-        let mut w = Writer::new();
-        w.put(&[128,128],usize::from(active));
-        w.put(&[128,128],0);
         w.put(TYPE[usize::from(active)],ty);
         let mut seed = 0;
         let mut raw = Vec::with_capacity(4*n);
         let mut synth = self.history.to_vec();
-        for s in 0..4 {
+        for s in 0..count {
             let start = 16+s*n;
             let mut peak: f64 = 0.0;
             for j in start..start+n {
                 peak = peak.max((signal[j]-predict(&a[..d],&signal[..j])).abs());
             }
-            let desired = (0..63).find(|&i| gain(i)*12.0>=peak).unwrap_or(63);
+            let desired = (0..63).find(|&i| gain(i)*level>=peak).unwrap_or(63);
             let log = if s==0 {
                 let log = desired.max(self.last_gain-16);
                 w.put(GAIN[ty/2],log as usize/8);
@@ -202,17 +214,16 @@ impl Encoder {
         for &i in (if wide { INDEX16 } else { INDEX10 })[first] {
             w.put(if wide { LARGE[i-8] } else { SMALL[i] },4);
         }
-        w.put(INTERPOLATE[0],4);
+        if count==4 { w.put(INTERPOLATE[0],4); }
+        raw.resize(raw.len().next_multiple_of(16),0);
         w.put(SEED[0],0);
         w.pulses(&raw,ty);
-        let range = w.width;
-        let mut packet = vec![((4*self.band+1)<<3) as u8];
-        packet.extend(w.finish());
-        if packet.len()>1276 { return Err(invalid("encoded SILK frame exceeds 1275 bytes")); }
         self.history.copy_from_slice(&synth[synth.len()-16..]);
-        Ok(Encoded { packet,range })
     }
 }
+
+mod packet;
+pub use packet::{PacketEncoder,RateControl,Coding};
 
 #[cfg(test)]
 mod tests {

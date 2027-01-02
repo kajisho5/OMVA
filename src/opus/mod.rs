@@ -6,7 +6,7 @@ mod tables;
 mod lpc;
 mod silk;
 mod encode;
-pub use encode::{Encoder, Encoded};
+pub use encode::{Encoder, Encoded, PacketEncoder, RateControl, Coding};
 mod synthesis;
 mod narrow;
 mod loss;
