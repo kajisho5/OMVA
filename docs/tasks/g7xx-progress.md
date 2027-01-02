@@ -94,6 +94,10 @@ FFmpeg 9.1 and the standalone examples were run on generated mono PCM and raw co
 - G.722 matched the 4,096 encoded octets derived from an 8,192-sample full-scale and pseudorandom sequence in each mode, masking FFmpeg's unused low bits for the embedded rates. All 7,680 decoded samples per mode from 3,840 arbitrary input bytes matched.
 - G.726 linear PCM and encoded bytes differed at all four rates. In ascending width order, 409 of 2,048, 656 of 3,072, 1,248 of 4,096 and 2,507 of 5,120 encoded octets differed. On 3,840 arbitrary packed bytes, 5,021 of 15,360, 2,737 of 10,240, 3,220 of 7,680 and 6,116 of 6,144 decoded samples differed. The first mismatches were at zero-based samples 9, 17, 59 and 14. The 4-bit case returned −32,768 versus 28,656 from FFmpeg. These comparisons establish no general bit-exact agreement with FFmpeg for G.726.
 
+## Stage 3 — Repository checks
+
+On Linux, cargo test passed 712 tests. The example test targets and cargo clippy (default and examples) passed. python3 .claude/skills/verify/check.py g7xx passed with the pinned FFmpeg 9.1 build in 7.1 s for the comparison script. The comparisons exercise both decoding paths while explicitly recording the 40 kbit/s tone discrepancy. They do not establish general G.726 interoperability with FFmpeg.
+
 ## Next
 
-Finish the repository-wide checks and pinned comparison.
+Review the draft and the documented coverage limits.
