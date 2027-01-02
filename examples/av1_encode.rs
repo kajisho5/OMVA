@@ -30,7 +30,11 @@ fn main() -> Result<(), String> {
     let len = input.get_ref().metadata().map_err(io)?.len();
     if len == 0 || len % bytes as u64 != 0 { return Err(format!("incomplete AV1 input at byte {len}")); }
     let count = u32::try_from(len / bytes as u64).map_err(|_| "too many frames for IVF")?;
-    let mut out = BufWriter::new(File::options().create_new(true).write(true).open(&args[6]).map_err(io)?);
+    // A later batch can still fail the sample-depth check. Publish the
+    // declared IVF frame count only with all of its temporal units.
+    omva::output::is_free(&args[6]).map_err(|e| e.message)?;
+    let mut temp = omva::output::Temporary::create(&args[6]).map_err(|e| e.message)?;
+    let mut out = BufWriter::new(&mut temp.file);
     out.write_all(b"DKIF\0\0\x20\0AV01").map_err(io)?;
     for v in [w,h] { out.write_all(&(v as u16).to_le_bytes()).map_err(io)?; }
     for v in [fps,1,count,0] { out.write_all(&v.to_le_bytes()).map_err(io)?; }
@@ -53,5 +57,25 @@ fn main() -> Result<(), String> {
         }
         start+=units.len() as u32;
     }
-    out.flush().map_err(io)
+    out.flush().map_err(io)?;
+    drop(out);
+    publish(temp, &args[6])
+}
+
+fn publish(temp: omva::output::Temporary, path: &str) -> Result<(), String> {
+    temp.put_in_place(path, false).map_err(|e| e.message)
+}
+
+#[test]
+fn another_writer_claimed_the_name_during_encoding() {
+    let dir = std::env::temp_dir().join(format!("omva-av1-publish-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let dst = dir.join("movie.ivf");
+    let name = dst.to_str().unwrap();
+    let temp = omva::output::Temporary::containing(name, b"ours").unwrap();
+    std::fs::write(&dst, b"theirs").unwrap();
+    assert!(publish(temp, name).is_err());
+    assert_eq!(std::fs::read(&dst).unwrap(), b"theirs");
+    std::fs::remove_file(dst).unwrap();
+    std::fs::remove_dir(dir).unwrap();
 }

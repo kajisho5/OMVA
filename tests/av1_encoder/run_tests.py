@@ -1,5 +1,6 @@
 """Compare source samples with both independent decodes of each IVF file."""
 import random
+import struct
 import subprocess
 import tempfile
 from pathlib import Path
@@ -31,6 +32,15 @@ def check(folder, w, h, depth, sampling):
     src.write_bytes(raw)
     ivf.unlink(missing_ok=True)
     run(BIN/'av1_encode', str(w), str(h), str(depth), str(sampling), src, ivf)
+    data = ivf.read_bytes()
+    assert data[:12] == b'DKIF\x00\x00\x20\x00AV01'
+    assert struct.unpack_from('<HHIIII', data, 12) == (w, h, 24, 1, 6, 0)
+    offset = 32
+    for frame in range(6):
+        length, timestamp = struct.unpack_from('<IQ', data, offset)
+        assert length > 0 and timestamp == frame
+        offset += 12 + length
+    assert offset == len(data)
     for command in ([BIN/'av1_decode', ivf, dst],
                     ['ffmpeg', '-v', 'error', '-xerror', '-i', ivf, '-f', 'rawvideo', dst]):
         run(*command)
@@ -60,9 +70,27 @@ def lossy(folder, depth):
         raise AssertionError((depth, sizes))
 
 
+def invalid_last_batch(folder):
+    raw, out = folder/'late.yuv', folder/'late.ivf'
+    # Four valid monochrome pictures and an out-of-range fifth sample.
+    raw.write_bytes(bytes(8) + (1024).to_bytes(2, 'little'))
+    cmd = [BIN/'av1_encode', '1', '1', '10', '0', raw, out]
+    result = subprocess.run(cmd, capture_output=True, timeout=10)
+    assert result.returncode == 1 and b'exceeds 10 bits' in result.stderr
+    assert not out.exists() and not list(folder.glob('late.ivf.*.part'))
+    raw.write_bytes(b'')
+    assert subprocess.run(cmd, capture_output=True, timeout=10).returncode == 1
+    assert not out.exists()
+    out.write_bytes(b'keep')
+    raw.write_bytes(bytes(10))
+    assert subprocess.run(cmd, capture_output=True, timeout=10).returncode == 1
+    assert out.read_bytes() == b'keep'
+
+
 if __name__ == '__main__':
     run('cargo', 'build', '--release', '--example', 'av1_encode', '--example', 'av1_decode')
     with tempfile.TemporaryDirectory() as tmp:
+        invalid_last_batch(Path(tmp))
         for bits in (8, 10, 12):
             for fmt in range(4):
                 for width, height in [(1, 1), (63, 75), (135, 67)]:
