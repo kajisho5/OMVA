@@ -75,6 +75,21 @@ impl Format {
     pub fn unpack(self,w:usize,h:usize,src:&[u8]) -> R<Planes> {
         let (n,c,len) = self.sizes(w,h)?;
         if src.len()!=len { return Err(bad("raw frame size mismatch")); }
+        // Check reserved bits in place before allocating any output planes.
+        let invalid = match self {
+            R210 => src.chunks_exact(4).any(|q| q[0]&0xc0!=0),
+            R10k => src.chunks_exact(4).any(|q| q[3]&3!=0),
+            P010 => src.chunks_exact(2).any(|q| q[0]&63!=0),
+            V210 => src.chunks_exact(len/h).any(|line| {
+                // Each row contains 2*w ten-bit samples, three per word.
+                line.chunks_exact(4).enumerate().any(|(i,q)| {
+                    let used = (2*w).saturating_sub(3*i).min(3);
+                    u32::from_le_bytes([q[0],q[1],q[2],q[3]])>>(10*used)!=0
+                })
+            }),
+            _ => false,
+        };
+        if invalid { return Err(bad("nonzero raw padding or reserved bits")); }
         let (mut a,mut b,mut d) = (vec![0;n],vec![0;c],vec![0;c]);
         match self {
             R210|R10k => for (i,q) in src.chunks_exact(4).enumerate() {
@@ -105,12 +120,7 @@ impl Format {
                 }
             },
         }
-        let result = [a,b,d];
-        if matches!(self,V210|R210|R10k|P010) &&
-            self.pack(w,h,[&result[0],&result[1],&result[2]])?!=src {
-            return Err(bad("nonzero raw padding or reserved bits"));
-        }
-        Ok(result)
+        Ok([a,b,d])
     }
 }
 
@@ -137,8 +147,9 @@ impl Y4m {
         }
         let suffix = if self.chroma==420 { "jpeg" } else { "" };
         let mut out = format!("YUV4MPEG2 W{} H{} F{}:{} Ip C{}{suffix}\n",self.width,self.height,self.fps.0,self.fps.1,self.chroma).into_bytes();
+        if frames.iter().any(|p| p.len()!=n) { return Err(bad("wrong Y4M payload size")); }
+        out.reserve_exact(frames.len()*(n+6));
         for p in frames {
-            if p.len()!=n { return Err(bad("wrong Y4M payload size")); }
             out.extend(b"FRAME\n"); out.extend(*p);
         }
         Ok(out)
@@ -147,11 +158,17 @@ impl Y4m {
     pub fn read(src:&[u8]) -> R<(Self,Vec<&[u8]>)> {
         let end = src.iter().take(512).position(|&x| x==10).ok_or_else(|| bad("missing short Y4M header"))?;
         let header = std::str::from_utf8(&src[..end]).map_err(|_| bad("invalid Y4M header text"))?;
-        let mut tokens = header.split_whitespace();
-        if tokens.next()!=Some("YUV4MPEG2") { return Err(bad("wrong Y4M signature")); }
+        if !header.starts_with("YUV4MPEG2 ") || !header.bytes().all(|b| (32..=126).contains(&b)) {
+            return Err(bad("expected Y4M signature and ASCII space separators"));
+        }
+        let mut tokens = header.split_ascii_whitespace();
+        tokens.next();
         let mut info = Self{width:0,height:0,fps:(0,0),chroma:0};
         let mut progressive = false;
-        let parse = |s:&str| s.parse::<u32>().map_err(|_| bad("invalid Y4M number"));
+        let parse = |s:&str| {
+            if !s.bytes().all(|b| b.is_ascii_digit()) { return Err(bad("invalid Y4M number")); }
+            s.parse::<u32>().map_err(|_| bad("invalid Y4M number"))
+        };
         let mut seen = [false;256];
         for tag in tokens {
             if std::mem::replace(&mut seen[tag.as_bytes()[0] as usize],true) { return Err(bad("duplicate Y4M tag")); }
@@ -217,5 +234,43 @@ impl<'a> Hap<'a> {
         else { out.extend(n.to_le_bytes()); }
         out.extend(self.texture);
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn y4m_requires_the_ten_byte_signature_and_ascii_separators() {
+        let y = Y4m{width:1,height:1,fps:(24,1),chroma:444};
+        let bytes = y.write(&[&[1,2,3]]).unwrap();
+        assert_eq!(bytes,b"YUV4MPEG2 W1 H1 F24:1 Ip C444\nFRAME\n\x01\x02\x03");
+        assert_eq!(Y4m::read(&bytes).unwrap().0,y);
+        for (from,to) in [("2 ","2\t"),("YUV"," YUV"),(" H","\u{a0}H"),(" W1"," W+1"),
+                          (" Ip","\rIp"),(" F"," F1:1 F"),("Ip","It"),("C444","C444p10")] {
+            let bad = std::str::from_utf8(&bytes).unwrap().replace(from,to);
+            assert!(Y4m::read(bad.as_bytes()).is_err(),"{from:?} to {to:?}");
+        }
+        assert!(y.write(&[]).is_err());
+        assert!(y.write(&[&[0;3],&[]]).is_err());
+    }
+
+    #[test]
+    fn padding_is_checked_in_every_row() {
+        for (fmt,w,h,n,c) in [(V210,2,2,4,2),(V210,4,2,8,4),(V210,48,2,96,48),
+                              (P010,2,2,4,1),(R210,1,1,1,1),(R10k,1,1,1,1)] {
+            let planes = [vec![1023;n],vec![1023;c],vec![1023;c]];
+            let packed = fmt.pack(w,h,planes.each_ref().map(Vec::as_slice)).unwrap();
+            assert_eq!(fmt.unpack(w,h,&packed).unwrap(),planes);
+            for (i,&v) in packed.iter().enumerate() {
+                for k in 0..8 {
+                    if v&(1<<k)!=0 { continue; }
+                    let mut changed = packed.clone();
+                    changed[i] |= 1<<k;
+                    assert!(fmt.unpack(w,h,&changed).is_err(),"{fmt:?} {i} {k}");
+                }
+            }
+        }
     }
 }
