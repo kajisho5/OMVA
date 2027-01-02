@@ -95,6 +95,7 @@ pub mod transport;
 pub mod video;
 #[cfg(test)]
 mod test_files;
+pub mod vp9;
 pub mod wav;
 
 /// Structured, serializable error shared by all migrated binaries.
