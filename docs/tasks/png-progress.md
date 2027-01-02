@@ -59,6 +59,10 @@ Process CPU time fell by 12% to 49%.
 
 One contended 1080p8 encode was slower by wall time. Compression is limited by the bounded match search and heuristic row selection. Animated frames are encoded at full canvas size.
 
+## Stage 3 — repository checks
+
+cargo test passed 718 tests. The optimized build passed cargo test --lib png:: (19 tests), cargo clippy for the library and both examples, and python3 .claude/skills/verify/check.py png (4.9 s for the component with ffmpeg 9.1). The example test harnesses also passed.
+
 ## Next
 
-Record the repository and pinned ffmpeg checks.
+Review the lossless comparison, tRNS discrepancy and size and timing measurements in the PR.
