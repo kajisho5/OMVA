@@ -47,3 +47,18 @@ edited frame restored the independently constructed remaining tag and
 media byte for byte. Real MP3 tags from FFmpeg 9.1 (v2.3 and v2.4) passed
 the FFprobe title check before and after a length change and removal.
 The audio tails compared equal.
+
+## Exif, XMP and ICC
+
+Exif reads little- and big-endian TIFF IFDs, Exif, GPS, page, SubIFD
+and interoperability directories. Set coordinates as integer microdegrees
+or edit raw typed components. Removal clears unshared GPS payloads.
+Both byte orders preserved fractions across unrelated description edits.
+
+Icc exposes original element bytes, ASCII, localized Unicode and XYZ.
+Shared data survives individual tag replacement. Checked regenerated v4
+profile IDs against hashlib and read a modified sRGB description back
+through LittleCMS. Xmp tracks namespace-qualified attributes, structured
+properties, URI values and language alternatives. Selected changes and
+deletions preserved all other bytes including comments, entity spellings,
+BOM, padding and wrappers in UTF-8 and both byte orders of UTF-16 and UTF-32.

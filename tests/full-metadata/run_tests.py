@@ -236,7 +236,77 @@ def id3files(tmp):
     print("ID3 version, encoding, CRC, compression, padding, picture and audio checks passed", flush=True)
 
 
+def profiles(tmp):
+    def be(n):
+        return n.to_bytes(4, "big")
+    def identify(data):
+        p = bytearray(data)
+        for k, n in [(44, 4), (64, 4), (84, 16)]:
+            p[k:k+n] = bytes(n)
+        return hashlib.md5(p).digest()
+    header = bytearray(128)
+    header[8] = 4
+    header[36:40] = b"acsp"
+    header[47], header[67] = 1, 2
+    value = "Synthetic".encode("utf-16-be")
+    mluc = b"mluc"+bytes(4)+be(2)+be(12)+b"enUS"+be(len(value))+be(40)+b"frFR"+be(len(value))+be(40)+value
+    text = b"text"+bytes(4)+b"unchanged\0"
+    tags = be(3)+b"desc"+be(168)+be(len(mluc))+b"dmnd"+be(168)+be(len(mluc))+b"cprt"+be(228)+be(len(text))
+    data = header+tags+mluc+bytes(2)+text+bytes(2)
+    data[:4] = be(len(data))
+    data[84:100] = identify(data)
+    src, dst, end = [tmp/(n+".icc") for n in ["profile", "changed", "deleted"]]
+    src.write_bytes(data)
+    assert "Some(true)" in invoke("icc", src)
+    invoke("icc", src, "desc", dst, "enUS", "Example 例")
+    assert "Example 例" in invoke("icc", dst)
+    invoke("icc", dst, "desc", end)
+    for p in [dst, end]:
+        b = p.read_bytes()
+        assert b[84:100] == identify(b)
+        fields = {}
+        for i in range(int.from_bytes(b[128:132], "big")):
+            j = 132+12*i
+            at = int.from_bytes(b[j+4:j+8], "big")
+            n = int.from_bytes(b[j+8:j+12], "big")
+            fields[b[j:j+4]] = b[at:at+n]
+        assert fields[b"dmnd"] == mluc and fields[b"cprt"] == text
+        if p == dst:
+            assert value in fields[b"desc"]
+        else:
+            assert b"desc" not in fields
+    print("ICC shared elements, localized strings and profile IDs passed", flush=True)
+
+
+def packets(tmp):
+    xml = """\ufeff<?xpacket begin="\ufeff"?>
+<x:xmpmeta xmlns:x="adobe:ns:meta/"><r:RDF xmlns:r="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+<r:Description xmlns:d='http://purl.org/dc/elements/1.1/' xmlns:m="http://ns.adobe.com/xap/1.0/" m:Rating='3'>
+<!-- leave untouched --><d:title><r:Alt><r:li xml:lang='x-default'>A &#x26; B</r:li>
+<r:li xml:lang="ja"><![CDATA[字幕 <>]]></r:li></r:Alt></d:title>
+<d:source r:resource="urn:original" /><d:format/></r:Description>
+</r:RDF></x:xmpmeta>   <?xpacket end="w"?>"""
+    for enc in ["utf8", "utf-16le", "utf-16be", "utf-32le", "utf-32be"]:
+        src = tmp/"meta.xmp"
+        src.write_bytes(xml.encode(enc))
+        lines = invoke("xmp", src)
+        assert "A & B" in lines and "字幕 <>" in lines
+        for i, old, new, val in [(0, "m:Rating='3'", "m:Rating='5'", "5"),
+                                 (3, "<![CDATA[字幕 <>]]>", "変更 &amp; &lt;", "変更 & <"),
+                                 (4, "urn:original", "urn:updated", "urn:updated"),
+                                 (5, "<d:format/>", "<d:format>image/png</d:format>", "image/png")]:
+            dst = tmp/f"x{i}-{enc}"
+            invoke("xmp", src, str(i), dst, val)
+            assert dst.read_bytes() == xml.replace(old, new).encode(enc)
+        remove = tmp/("delete-"+enc)
+        invoke("xmp", src, "3", remove)
+        assert remove.read_bytes() == xml.replace('<r:li xml:lang="ja"><![CDATA[字幕 <>]]></r:li>', '').encode(enc)
+    print("XMP lexical preservation in five byte encodings passed", flush=True)
+
+
 def test(tmp):
+    packets(tmp)
+    profiles(tmp)
     id3files(tmp)
     signatures(tmp)
 

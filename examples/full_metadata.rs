@@ -63,6 +63,54 @@ fn main() -> Result<()> {
                 save(arg(3)?,&checked(tag.edit(index,replacement.as_ref()))?)?;
             }
         },
+        "exif"|"gps" => {
+            let set = checked(md::Exif::read(&input))?;
+            if args.len()==2 {
+                println!("{:?}",checked(set.gps())?);
+                for (i,d) in set.directories().iter().enumerate() {
+                    for field in &d.fields {
+                        print!("{i} {:?} 0x{:04x} {} x {}",d.kind,field.tag,field.format,field.count());
+                        if field.format==2 { print!(" {:?}",checked(field.ascii())?); }
+                        println!();
+                    }
+                }
+            } else if op=="gps" {
+                let data = if args.len()==3 { checked(set.remove_gps())? }
+                    else { checked(set.set_coordinates(arg(3)?.parse()?,arg(4)?.parse()?))? };
+                save(arg(2)?,&data)?;
+            } else {
+                let value = args.get(5).map(|s| { let mut b = s.as_bytes().to_vec(); b.push(0); b });
+                let data = checked(set.edit(arg(2)?.parse()?,u16::from_str_radix(arg(3)?,16)?,value.as_deref().map(|b| (2,b))))?;
+                save(arg(4)?,&data)?;
+            }
+        },
+        "icc" => {
+            let profile = checked(md::Icc::read(&input))?;
+            if args.len()==2 {
+                println!("id {:?}",profile.id_matches());
+                for tag in profile.tags() {
+                    print!("{} {} bytes",String::from_utf8_lossy(&tag.signature),tag.bytes.len());
+                    if matches!(&tag.kind(),b"mluc"|b"desc"|b"text") { print!(" {:?}",checked(tag.text())?); }
+                    println!();
+                }
+            } else {
+                let name = arg(2)?.as_bytes().try_into()?;
+                let data = if args.len()==4 { checked(profile.edit(name,None))? }
+                    else { checked(profile.localize(name,arg(4)?.as_bytes().try_into()?,args.get(5).map(String::as_str)))? };
+                save(arg(3)?,&data)?;
+            }
+        },
+        "xmp" => {
+            let set = checked(md::Xmp::read(&input))?;
+            if args.len()==2 {
+                for (i,f) in set.fields().iter().enumerate() {
+                    println!("{i} {} {:?} {:?}",f.name,f.language,f.value);
+                }
+            } else {
+                let data = checked(set.edit(arg(2)?.parse()?,args.get(4).map(String::as_str)))?;
+                save(arg(3)?,&data)?;
+            }
+        },
         "signature" => {
             let envelope = checked(md::ClaimSignature::read(&fs::read(arg(2)?)?))?;
             if !checked(envelope.verify(&input))? { return Err("claim signature mismatch".into()); }

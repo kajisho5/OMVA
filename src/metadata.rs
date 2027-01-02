@@ -299,3 +299,9 @@ fn crc32(data:&[u8]) -> u32 {
 }
 mod id3;
 pub use id3::{Id3Tag,Id3Frame,Id3Value,Encoding};
+mod tiff;
+pub use tiff::{Exif,Ifd,IfdKind,ExifField,Scalar,Gps};
+mod profile;
+pub use profile::{Icc,IccTag,Localized};
+mod xmp_packet;
+pub use xmp_packet::{Xmp,XmpField};
