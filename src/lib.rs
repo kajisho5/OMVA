@@ -70,6 +70,7 @@ pub mod images;
 pub mod input;
 pub mod job;
 pub mod jpeg;
+pub mod jpeg2000;
 pub mod lettering;
 pub mod limiter;
 pub mod math;
