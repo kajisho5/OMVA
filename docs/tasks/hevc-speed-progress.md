@@ -14,7 +14,39 @@ Original is main before edits. Batch groups writes. Packed additionally uses nat
 
 ## Measurements
 
-Three interleaved runs per build during other builds and tests. These are provisional and noisy. A second measurement window is scheduled after the queued checks. Median elapsed ms / peak RSS KiB / process CPU ms. Each process reads the complete file. Raw output goes to tmpfs and is compared byte for byte outside the timed interval. The no-output builds pass every picture to black_box and check the frame count. The ffmpeg no-output run uses the null muxer. The ffmpeg raw run uses the same pixel format with the rawvideo muxer. Ratios use elapsed time, including process startup.
+Five interleaved runs per build. Other repository test and build jobs were excluded from the measurement window. Median elapsed ms / peak RSS KiB / process CPU ms. Each process reads the complete file. Raw output goes to tmpfs and is compared byte for byte outside the timed interval. The no-output builds pass every picture to black_box and check the frame count. The ffmpeg no-output run uses the null muxer. The ffmpeg raw run uses the same pixel format with the rawvideo muxer. Ratios use elapsed time, including process startup.
+
+### All frames to raw output
+
+| Build | 8-bit | 10-bit |
+|---|---:|---:|
+| original | 414.85 / 173528 / 772.11 | 392.3 / 172992 / 773.84 |
+| batch | 457.39 / 177480 / 801.79 | 383.95 / 178136 / 662.85 |
+| packed | 330.24 / 108148 / 550.56 | 349.31 / 173784 / 633.56 |
+| direct | 321.74 / 122616 / 540.77 | 360.58 / 168788 / 621.14 |
+| grid | 298.33 / 96724 / 493.69 | 382.64 / 140320 / 610.55 |
+| dct | 343.55 / 101024 / 610.83 | 337.21 / 147556 / 579.16 |
+| serial | 331.69 / 91612 / 469.83 | 431.53 / 137892 / 652.54 |
+| final | 381.5 / 98528 / 602.31 | 369.05 / 152420 / 613.97 |
+| ff | 111.36 / 116636 / 177.16 | 135.2 / 174344 / 243.17 |
+
+Elapsed relative to ffmpeg 9.1 is 3.43× and 2.73× for 8 and 10 bits respectively.
+
+### Decode without writing pictures
+
+| Build | 8-bit | 10-bit |
+|---|---:|---:|
+| old | 364.98 / 175964 / 559.54 | 368.38 / 168544 / 673.67 |
+| new | 256.4 / 94744 / 420.31 | 414.38 / 153580 / 644.41 |
+| ff | 88 / 91512 / 123.28 | 124.77 / 121040 / 180.24 |
+
+Elapsed relative to ffmpeg 9.1 is 2.91× and 3.32× for 8 and 10 bits respectively.
+
+Eight-bit decode without output met 3× on this clip. Ten-bit decode without output regressed from 368.38 to 414.38 ms despite lower CPU time. Raw output improved at both depths, with 8-bit peak RSS down 43%. Batching alone lost time at 8 bits. The grid trial was fastest at 8 bits, while the DCT trial was fastest at 10 bits. Neither disabling wavefronts nor combining readiness updates gave a repeatable gain across formats and runs. The 8-bit final raw runs spanned 265.55 to 550.49 ms. These short clips do not establish a general speed ratio.
+
+## Earlier runs with background tests
+
+Three interleaved runs per build during other builds and tests. These are provisional and noisy. The isolated table above supersedes these preliminary measurements. Median elapsed ms / peak RSS KiB / process CPU ms. Each process reads the complete file. Raw output goes to tmpfs and is compared byte for byte outside the timed interval. The no-output builds pass every picture to black_box and check the frame count. The ffmpeg no-output run uses the null muxer. The ffmpeg raw run uses the same pixel format with the rawvideo muxer. Ratios use elapsed time, including process startup.
 
 ### Initial raw output trials
 
