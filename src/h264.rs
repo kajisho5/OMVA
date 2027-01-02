@@ -455,6 +455,9 @@ pub struct Sps {
     pub chroma_loc_top: Option<u32>,
     pub chroma_loc_bottom: Option<u32>,
     pub sample_aspect: Option<(u16, u16)>,
+    /// How many bits precede pic_struct in the picture timing message (D.1.3). None if
+    /// the stream does not have it.
+    pub pic_struct_at: Option<u32>,
 }
 
 /// Table E-1, by `aspect_ratio_idc`.
@@ -634,6 +637,9 @@ pub(crate) fn parse_sps(data: &[u8]) -> R<Sps> {
         mb_adaptive_frame_field_flag = br.bit()? == 1;
     }
     let direct_8x8_inference_flag = br.bit()? == 1;
+    if !frame_mbs_only_flag && !direct_8x8_inference_flag {
+        return Err(invalid_bitstream("direct_8x8_inference_flag is 0 in a stream that can have fields (7.4.2.1.1)"));
+    }
     let frame_cropping_flag = br.bit()? == 1;
     let mut crop_left = 0u32;
     let mut crop_right = 0u32;
@@ -654,6 +660,7 @@ pub(crate) fn parse_sps(data: &[u8]) -> R<Sps> {
     let mut chroma_loc_bottom = None;
     let mut tick = None;
     let mut sample_aspect = (0, 0);
+    let mut pic_struct_at = None;
 
     let vui_present = br.bit()? == 1;
     if vui_present {
@@ -691,18 +698,20 @@ pub(crate) fn parse_sps(data: &[u8]) -> R<Sps> {
             tick = Some((br.bits(32)?, br.bits(32)?));
             let _fixed_frame_rate_flag = br.bit()?;
         }
+        let mut delays = 0;
         let nal_hrd_present = br.bit()? == 1;
         if nal_hrd_present {
-            parse_hrd_parameters(&mut br)?;
+            delays = parse_hrd_parameters(&mut br)?;
         }
         let vcl_hrd_present = br.bit()? == 1;
         if vcl_hrd_present {
-            parse_hrd_parameters(&mut br)?;
+            // The lengths are those of the other one, if there are two (E.2.2).
+            delays = parse_hrd_parameters(&mut br)?;
         }
         if nal_hrd_present || vcl_hrd_present {
             let _low_delay_hrd_flag = br.bit()?;
         }
-        let _pic_struct_present_flag = br.bit()?;
+        pic_struct_at = (br.bit()? == 1).then_some(delays);
         let bitstream_restriction_present = br.bit()? == 1;
         if bitstream_restriction_present {
             let _motion_vectors_over_pic_boundaries_flag = br.bit()?;
@@ -759,6 +768,7 @@ pub(crate) fn parse_sps(data: &[u8]) -> R<Sps> {
         chroma_loc_bottom,
         // A 0 in either field means that the shape is not known.
         sample_aspect: Some(sample_aspect).filter(|shape| shape.0 > 0 && shape.1 > 0),
+        pic_struct_at,
     };
     let (width, height) = sps.display_size();
     if width == 0 || height == 0 {
@@ -767,7 +777,8 @@ pub(crate) fn parse_sps(data: &[u8]) -> R<Sps> {
     Ok(sps)
 }
 
-fn parse_hrd_parameters(br: &mut BitReader) -> R<()> {
+/// How many bits the two delays of a picture timing message have together.
+fn parse_hrd_parameters(br: &mut BitReader) -> R<u32> {
     let cpb_cnt_minus1 = br.ue()?;
     let _bit_rate_scale = br.bits(4)?;
     let _cpb_size_scale = br.bits(4)?;
@@ -777,10 +788,41 @@ fn parse_hrd_parameters(br: &mut BitReader) -> R<()> {
         let _cbr_flag = br.bit()?;
     }
     let _initial_cpb_removal_delay_length_minus1 = br.bits(5)?;
-    let _cpb_removal_delay_length_minus1 = br.bits(5)?;
-    let _dpb_output_delay_length_minus1 = br.bits(5)?;
+    let cpb_removal_delay_length_minus1 = br.bits(5)?;
+    let dpb_output_delay_length_minus1 = br.bits(5)?;
     let _time_offset_length = br.bits(5)?;
-    Ok(())
+    Ok(cpb_removal_delay_length_minus1 + dpb_output_delay_length_minus1 + 2)
+}
+
+/// pic_struct of the picture timing message among `nals` (table D-1). None if there is no
+/// such message, or if it cannot be read: no sample depends on it.
+fn pic_struct(nals: &[&[u8]], at: u32) -> Option<u32> {
+    nals.iter().filter(|nal| nal[0] & 31 == 6).find_map(|nal| {
+        let data = rbsp_of_nal(nal).ok()?;
+        let mut rest = &data[..];
+        loop {
+            let mut numbers = [0usize; 2]; // payloadType, payloadSize (7.3.2.3.1)
+            for number in &mut numbers {
+                loop {
+                    let (&byte, behind) = rest.split_first()?;
+                    rest = behind;
+                    *number += byte as usize;
+                    if byte != 255 {
+                        break;
+                    }
+                }
+            }
+            let payload = rest.get(..numbers[1])?;
+            if numbers[0] == 1 {
+                let mut br = BitReader::new(payload);
+                for _ in 0..at {
+                    br.bit().ok()?;
+                }
+                return br.bits(4).ok();
+            }
+            rest = &rest[numbers[1]..];
+        }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -2103,6 +2145,7 @@ impl<'a> Sequence<'a> {
             check_first_picture(nals, &mut self.sps_map, &mut self.pps_map, &self.caps)?;
         }
         check_deadline(self.start, self.deadline_ms)?;
+        let all = nals;
         let nals = slices_of(nals, number == 0, &mut self.sps_map, &mut self.pps_map)?;
         let (sps_map, pps_map, refstate) = (&self.sps_map, &self.pps_map, &mut self.refstate);
         let parameters = |slice: &[u8]| {
@@ -2173,6 +2216,10 @@ impl<'a> Sequence<'a> {
         let (start, sps) = (start.ok_or_else(missing)?, picture_sps.ok_or_else(missing)?.clone());
         let field = slices.first().ok_or_else(missing)?.header.field_pic;
         let mbaff = !field && sps.mb_adaptive_frame_field_flag;
+        // A frame that is coded as a whole can have lines of two moments as well. Either the
+        // order of its fields says so, or the timing message (D.2.3, table D-1 and note 6).
+        let has_field_order = || start.top != start.bottom || sps.pic_struct_at.and_then(|at| pic_struct(all, at)).is_some_and(|s| matches!(s, 3..=6));
+        let is_interlaced = field || mbaff || !sps.frame_mbs_only_flag && has_field_order();
         let size = (sps.frame_width() as usize, (sps.frame_height() as usize) >> field as usize);
         // Each slice ends where the next one begins.
         let mut end_mb = size.0 / 16 * (size.1 / 16) / (1 + mbaff as usize);
@@ -2200,7 +2247,7 @@ impl<'a> Sequence<'a> {
         self.next += 1;
         let deadline = (self.start, self.deadline_ms);
         let field_pocs = start.field_pocs();
-        Ok(Task { source_index: number, pts, sps, poc: start.poc(), field_pocs, slices, second: None, publisher, pool, deadline })
+        Ok(Task { source_index: number, pts, sps, poc: start.poc(), field_pocs, is_interlaced, slices, second: None, publisher, pool, deadline })
     }
 }
 
@@ -2357,6 +2404,7 @@ struct Task {
     sps: Sps,
     poc: i32,
     field_pocs: [i32;2],
+    is_interlaced: bool,
     slices: Vec<Slice>,
     /// The other field, if this is one.
     second: Option<Box<Task>>,
@@ -2381,7 +2429,7 @@ impl Task {
     }
 
     fn run_picture(self) -> R<Decoded> {
-        let Task { source_index, pts, sps, poc, field_pocs, slices, publisher, pool, deadline, .. } = self;
+        let Task { source_index, pts, sps, poc, field_pocs, is_interlaced, slices, publisher, pool, deadline, .. } = self;
         // Its headers may have been read long before.
         check_deadline(deadline.0, deadline.1)?;
         let Some(Slice { pps, header: SliceHeader { is_idr, .. }, .. }) = slices.first() else {
@@ -2424,7 +2472,7 @@ impl Task {
         let planes = [(); 3].map(|_| Plane { data: Vec::new(), stride: 0 });
         let sample_aspect = sps.sample_aspect;
         let frame =
-            DecodedFrame { source_index, pts, random_access, width, height, planes, color, sample_aspect, is_interlaced: field || mbaff };
+            DecodedFrame { source_index, pts, random_access, width, height, planes, color, sample_aspect, is_interlaced };
         Ok(Decoded { frame, crop, samples })
     }
 }
@@ -3104,6 +3152,72 @@ mod tests {
         }
         let error = pair(1, [0, 1]).unwrap_err();
         assert!(error.1 == "invalid_bitstream" && error.2.contains("complementary"), "{error:?}");
+    }
+
+    /// A stream that can have fields, and one frame of it that is coded as a whole.
+    #[test]
+    fn a_whole_frame_can_be_interlaced() {
+        let decoded = |later: u32, inference: u32, shown: Option<u32>| {
+            let mut sps = Bits::new();
+            sps.put(77, 8); // profile_idc
+            sps.put(0, 8);
+            sps.put(21, 8); // level_idc
+            (0..2).for_each(|_| sps.ue(0)); // seq_parameter_set_id, log2_max_frame_num_minus4
+            sps.ue(1); // pic_order_cnt_type
+            sps.put(1, 1); // delta_pic_order_always_zero_flag
+            sps.ue(0); // offset_for_non_ref_pic (se: 0)
+            sps.ue(later); // offset_for_top_to_bottom_field (se)
+            sps.ue(0); // num_ref_frames_in_pic_order_cnt_cycle
+            sps.ue(1); // max_num_ref_frames
+            sps.put(0, 1); // gaps_in_frame_num_value_allowed_flag
+            (0..2).for_each(|_| sps.ue(0)); // one macroblock wide, one pair of them high
+            sps.put(inference << 1, 4); // frame_mbs_only_flag, mb_adaptive_frame_field_flag, direct_8x8_inference_flag, frame_cropping_flag
+            sps.put(1, 1); // vui_parameters_present_flag
+            sps.put(0, 5); // no aspect ratio, overscan, signal type, chroma location or timing
+            sps.put(1, 1); // nal_hrd_parameters_present_flag
+            sps.ue(0); // cpb_cnt_minus1
+            sps.put(0, 8); // bit_rate_scale, cpb_size_scale
+            (0..2).for_each(|_| sps.ue(0)); // bit_rate_value_minus1, cpb_size_value_minus1
+            sps.put(0, 6); // cbr_flag, initial_cpb_removal_delay_length_minus1
+            sps.put(4, 5); // cpb_removal_delay_length_minus1
+            sps.put(6, 5); // dpb_output_delay_length_minus1
+            sps.put(0, 7); // time_offset_length, vcl_hrd_parameters_present_flag, low_delay_hrd_flag
+            sps.put(2, 2); // pic_struct_present_flag, bitstream_restriction_flag
+            sps.trailing();
+            let config = Config { sps: vec![nal(0x67, &sps.bytes)], pps: vec![tiny_pps()], nal_length_size: 4 };
+            // A message of another kind, and the picture timing behind it.
+            let mut timing = Bits::new();
+            [5, 2, 0xAB, 0xCD, 1, 3].iter().for_each(|&byte| timing.put(byte, 8));
+            timing.put(0xFFF, 12); // cpb_removal_delay, dpb_output_delay
+            timing.put(shown.unwrap_or(0), 4); // pic_struct
+            timing.put(0, 8);
+            timing.trailing();
+            let mut b = Bits::new();
+            b.ue(0); // first_mb_in_slice
+            b.ue(7); // slice_type: I
+            b.ue(0); // pic_parameter_set_id
+            b.put(0, 4); // frame_num
+            b.put(0, 1); // field_pic_flag
+            b.ue(0); // idr_pic_id
+            b.put(0, 2); // no_output_of_prior_pics_flag, long_term_reference_flag
+            b.ue(0); // slice_qp_delta (se: 0)
+            for _ in 0..2 {
+                b.ue(25); // mb_type: I_PCM
+                b.align();
+                (0..384).for_each(|i| b.put(pcm_sample(1, i) as u32, 8));
+            }
+            b.trailing();
+            let mut nals = vec![nal(0x65, &b.bytes)];
+            if shown.is_some() {
+                nals.insert(0, nal(6, &timing.bytes));
+            }
+            decode("h264", &config, &[access_unit(&nals, 0)], 25, None).map(|(_, frames)| frames[0].is_interlaced)
+        };
+        assert_eq!([0, 1, 2].map(|later| decoded(later, 1, None).unwrap()), [false, true, true]);
+        for shown in 0..=8 {
+            assert_eq!(decoded(0, 1, Some(shown)).unwrap(), (3..=6).contains(&shown), "{shown}");
+        }
+        assert_eq!(decoded(0, 0, None).unwrap_err().code, "invalid_bitstream");
     }
 
     /// The flags of the lists for 8x8 blocks are there only if the picture can have such blocks.

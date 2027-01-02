@@ -21,7 +21,7 @@ A file of frames is read as the movie that it is equivalent to, as in matroska-s
 ## 3. Files of Frames
 
 1. The file begins with a frame, possibly behind the tags of an MP3 file. Three frames in a row with the same format, or all frames of a shorter file, show what it is. AC-3 and E-AC-3 begin with 0x0B77, ADTS with twelve bits 1 and the layer 0
-2. Each frame states its length, and the next one **must** begin where it ends. Otherwise the result is corrupt_file / invalid_bitstream with the place. Only the tags of an MP3 file may stand behind the last frame, and they count as `unrecognized_bytes`
+2. Each frame states its length, and the next one **must** begin where it ends. Otherwise the result is corrupt_file / invalid_bitstream with the place. Only the tags of an MP3 file may stand between the frames, as in two files that were put together, and behind the last one. `left_out` names those between frames, and those at the end count as `unrecognized_bytes`
 3. A frame that the end of the file cuts off is left out. `left_out` names it with the number of its bytes, and they count as `unrecognized_bytes`. A file that ends within its first frame is corrupt_file / truncated
 4. Another sample rate, number of channels or codec within the file is unsupported_format / unsupported_format
 5. Frames of ADTS lose their headers, as MP4 has no place for them. Frames of several blocks, and those whose channels are only stated inside the sound, are unsupported_format / unsupported_format. The track states that a decoder needs the frame in front of the first one that it plays (`roll`)
@@ -34,7 +34,7 @@ A file of frames is read as the movie that it is equivalent to, as in matroska-s
 3. **All checksums of every frame are compared**, both of AC-3 and the one of E-AC-3. A frame that is damaged or breaks the syntax is corrupt_file / invalid_bitstream
 4. The level of speech (`dialnorm`) is `decode.dialogue_level` in the report of decode, in dB of full scale, from -31 to -1. With two programmes in one stream it is that of the first. The changes of the dynamic range (`dynrng`, `compr`) and the coefficients for mixing down are not applied. §6.7.2 of the standard leaves it to the decoder whether it applies `dynrng`
 5. The channels are written in the order of a WAV file, and its header states the loudspeakers: 0x60F for 5.1, with the two surround channels at the side. A single surround channel is the one behind the centre (0x100). Two programmes of one channel each are written as left and right
-6. The output has 16 bits (audio-decode-spec.md §7.2), and up to 6 channels. convert encodes one or two, and refuses more with unsupported_format / unsupported_channel_config. analyze then has `unavailable` in the sections on silence and loudness. loudness and silence read WAV files only
+6. The output has 16 bits (audio-decode-spec.md §7.2), and up to 6 channels. Samples beyond full scale are cut off there and nowhere else, so that convert can make a sound quieter without damage. convert encodes one channel, or two that are left and right. It refuses more, and also a centre with a channel of low frequencies, with unsupported_format / unsupported_channel_config. analyze then has `unavailable` in the sections on silence and loudness. loudness and silence read WAV files only
 7. Where an encoder wants noise in place of coefficients that it did not store, the decoder chooses the values (§6.3.4 of the standard). OMVA derives them from the last bytes of the frame, so that they do not depend on where decoding begins. Two decoders differ by this noise, and it is not an error
 8. A frame is finished by the one behind it, so a part of a track is decoded from one frame earlier on
 
@@ -68,6 +68,7 @@ Neither case was seen in a file that an encoder wrote.
 2. Copies and cuts of them, frames with one, two and three blocks, and ADTS
 3. Streams of OMVA's own encoder, decoded by OMVA and ffmpeg, which differ by at most one step
 4. Damaged files: a changed byte, a lost byte, and a file that is cut off
+5. A centre with a channel of low frequencies, a wave beyond full scale that is made quieter, and files that were put together with their tags
 
 Outside the repository, 300 random streams that use all features of AC-3 were compared with ffmpeg 9.1. They contain no noise. All samples differ by at most one step, apart from §4.2 and the first block (§5). No official test streams could be obtained.
 

@@ -72,9 +72,10 @@ pub(super) fn synthesize(x: &[f64;256], short: bool, delay: &mut [f64;256]) -> [
         }
     }
     std::array::from_fn(|i| {
+        // It can go beyond full scale. Who makes it quieter afterwards needs the whole wave.
         let v = 2.0*(t[i]*WINDOW[i]+delay[i]);
         delay[i] = t[i+256]*WINDOW[255-i];
-        v.clamp(-1.0,1.0)
+        v
     })
 }
 

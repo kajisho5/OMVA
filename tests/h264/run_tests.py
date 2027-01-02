@@ -987,24 +987,28 @@ def run_interlaced_movies(work, name):
     begins = [sum(len(unit) // s.slices for unit in s.aus[:number]) / 60 for number in range(12)]
     for path in (folder / "fields.ts", folder / "fields.mp4"):
         plain[path] = [begin + 0.005 for begin in begins]
+    kinds = set()
     for path, times in plain.items():
         pictures = movies.decoded(folder / "fields.h264" if path.stem == "fields" else path, "yuv420p", "-threads", "1")
         if len(pictures) != len(times) * size:
             raise SetupError("%s: ffmpeg shows %d bytes" % (path.name, len(pictures)))
         for number, time in enumerate(times):
             report = movies.program("frame", path, "--time", "%.6f" % time, "--output", png, "--overwrite")["frame"]
-            # A frame that is coded as a whole has the colours of one.
+            # A frame that is coded as a whole has the colours of one, unless it says that its fields have an order.
             wanted = movies.shown(pictures[number * size:][:size], 8, movies.BT601, report["is_interlaced"])
             if movies.decoded(png, "rgb24") != wanted:
                 return "%s: picture %d differs" % (path.name, number), []
             whole = path.stem == "fields" and len(s.aus[number]) == s.slices
-            if report["is_interlaced"] == whole:
+            kinds.add((whole, whole and s.is_one_moment(number)))
+            if report["is_interlaced"] == (whole and s.is_one_moment(number)):
                 return "%s: picture %d: is_interlaced is %s" % (path.name, number, report["is_interlaced"]), []
         if movies.program("black", path, "--min-duration", "0.1")["summary"]["examined_frames"] == 0:
             return path.name + ": black examined nothing", []
         if movies.program("faults", path, "--min-duration", "0.1")["not_examined"]:
             return path.name + ": faults did not examine it", []
         movies.check_refused(path, "interlaced_not_supported", folder, "convert")
+    if len(kinds) != 3:
+        raise SetupError("the stream has not every kind of picture: %s" % kinds)
     # ffmpeg writes each field as a sample of its own.
     must(["ffmpeg", "-v", "error", "-y", "-r", "60", "-i", folder / "fields.h264", "-c", "copy", folder / "apart.mp4"], "writing single fields")
     movies.check_refused(folder / "apart.mp4", "interlaced_not_supported", folder, "frame", "convert")

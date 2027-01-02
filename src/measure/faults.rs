@@ -351,8 +351,11 @@ impl Listener {
                 let message = "both channels have the same samples".to_string();
                 report.faults.push(fault("identical_channels", None, None, Some(1.0), "correlation", None, message));
             }
-        } else if self.channels > 2 {
-            let reason = format!("the sound has {} channels; only two are compared with each other", self.channels);
+        } else if self.channels > 1 {
+            let reason = match self.channels {
+                2 => "the two channels are not left and right".to_string(),
+                channels => format!("the sound has {channels} channels; only two are compared with each other"),
+            };
             report.skip("opposite_phase", track, reason.clone());
             report.skip("identical_channels", track, reason);
         }
@@ -364,6 +367,9 @@ fn listen(sound: &Sound, params: &Params) -> R<Listener> {
     // Sound that was coded with losses is examined as decode writes it.
     let bits = sound.bits.map_or(16, |bits| bits as u16);
     let mut listener = Listener::new(sound.channels, sound.sample_rate, [bits; 2], params);
+    if !sound.has_usual_speakers() {
+        listener.phase = None;
+    }
     let mut frames = Vec::new();
     if sound.bits.is_some() {
         sound.decode_exact(|block| {

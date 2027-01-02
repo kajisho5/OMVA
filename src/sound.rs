@@ -245,13 +245,20 @@ impl Sound {
         Err(PErr::new("verification_failed", "mismatch", message))
     }
 
-    /// Refuse more than two channels, which `component` cannot handle.
+    /// Refuse what `component` cannot handle: more than two channels, and two that are not
+    /// left and right, such as one with the voice and one with the low frequencies.
     pub fn is_mono_or_stereo(&self, component: &str) -> R<()> {
-        if self.channels > 2 {
-            let message = format!("the sound has {} channels; more than 2 are not supported in {component}", self.channels);
-            return Err(unsupported("unsupported_channel_config", &message));
-        }
-        Ok(())
+        let message = match self.channels {
+            1 | 2 if self.has_usual_speakers() => return Ok(()),
+            1 | 2 => format!("the sound is not for the usual loudspeakers (mask 0x{:X}), which is not supported in {component}", self.mask.unwrap_or(0)),
+            channels => format!("the sound has {channels} channels; more than 2 are not supported in {component}"),
+        };
+        Err(unsupported("unsupported_channel_config", &message))
+    }
+
+    /// Whether one channel is in the middle, or two are left and right.
+    pub fn has_usual_speakers(&self) -> bool {
+        matches!((self.channels, self.mask), (1 | 2, None) | (1, Some(0x4)) | (2, Some(0x3)))
     }
 
     /// Decode the sound. `sink` gets the samples of the output in blocks, with
