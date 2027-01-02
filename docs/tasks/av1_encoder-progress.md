@@ -101,6 +101,35 @@ An initial harness assertion used the HEVC minimum of one bit per picture. AV1 s
 
 The unmodified encoder passed all 31 standalone tests. The tests detected 34 of 34 planted faults. Each fault was compiled separately from a clean copy.
 
+## AV1 matched quality
+
+10 clips at 256×144, 16 frames each. SVT-AV1 defaults were CRF 35 and preset 8. Both decoders agreed on every sample in 124 Rust and 10 reference streams.
+The optimized build reproduced all 34 matched endpoints byte for byte on 3 runs each.
+
+| Metric | SVT bytes | Rust bytes | Size ratio | SVT s | Baseline s | Optimized s | Time ratio |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| PSNR | 141,970 | 276,655 | 1.95× | 1.7691 | 14.3666 | 7.4592 | 4.22× |
+| SSIM | 141,970 | 305,229 | 2.15× | 1.7691 | 12.9879 | 7.7558 | 4.38× |
+
+| Clip | PSNR qindex | Size | Time | SSIM qindex | Size | Time |
+|---|---:|---:|---:|---:|---:|---:|
+| motion-8 | 61–62 | 1.99× | 4.49× | 49–50 | 2.30× | 4.39× |
+| quiet-8 | 24–25 | 1.99× | 4.05× | 24–25 | 1.99× | 4.03× |
+| grain-8 | 90–91 | 2.01× | 5.99× | 90–91 | 2.16× | 5.91× |
+| cuts-8 | 86–87 | 1.64× | 5.74× | 82–83 | 1.72× | 5.63× |
+| screen-8 | 42–43 | 1.89× | 3.05× | 22–23 | 2.33× | 3.05× |
+| motion-10 | 66–67 | 1.98× | 3.70× | 54–55 | 2.29× | 3.86× |
+| quiet-10 | 33–34 | 1.76× | 4.96× | 32–33 | 1.85× | 5.39× |
+| grain-10 | 92–93 | 2.04× | 7.10× | 91–92 | 2.22× | 6.93× |
+| cuts-10 | 87–88 | 1.65× | 4.17× | 83–84 | 1.75× | 6.14× |
+| screen-10 | 47–48 | 1.87× | 1.70× | 29–30 | 2.32× | 1.49× |
+
+Ratios divide Rust by SVT. Estimates interpolate between adjacent qindices separately for PSNR average and SSIM All. Timings include startup and I/O on a shared machine. SVT and optimized settings use medians of 3 runs. Baseline times use one run per setting. Timing comparisons are approximate because the load varied during compilation and concurrent encoder runs.
+
+None of the ten clips reached 1.3× under either metric. Motion has a short search range and the bidirectional candidate cannot translate. Static areas repeatedly signal small blocks, and hard cuts do not trigger an early key frame. Grain challenges the scalar quantizer and our estimated coefficient costs. Text has only three intra predictors and no palette. The encoder tries several reconstructions serially. These are likely contributors, not isolated causal measurements.
+
+cargo test passed 667 tests, cargo test --example av1_encode completed with no separate tests. cargo clippy and cargo clippy --example av1_encode were clean. python3 .claude/skills/verify/check.py av1_encoder passed in 14.4 s, including the 216 lossless and 48 quantized picture comparisons.
+
 ## Next
 
-Record the five matched-quality comparisons at each depth and repository checks.
+Keep this draft open. The measured compression gap and tool limitations remain.
