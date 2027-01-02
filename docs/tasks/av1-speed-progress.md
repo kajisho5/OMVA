@@ -14,7 +14,38 @@ Original is main. Batch groups output conversion. Native adds byte planes and sh
 
 ## Measurements
 
-One run per build during other builds and tests. These are provisional and noisy. A second measurement window is scheduled after the queued checks. Median elapsed ms / peak RSS KiB / process CPU ms. Each process reads the complete file. Raw output goes to tmpfs and is compared byte for byte outside the timed interval. The no-output builds pass every picture to black_box and check the frame count. The ffmpeg no-output run uses the null muxer. The ffmpeg raw run uses the same pixel format with the rawvideo muxer. Ratios use elapsed time, including process startup.
+Five interleaved runs per build. The end of the HEVC regression script overlapped the start of the 8-bit raw runs. The repository build and test queue was paused throughout. The labels final and new in these trial tables denote the integer-translation version before sparse DCT. Ratios below these tables refer to that intermediate version. Median elapsed ms / peak RSS KiB / process CPU ms. Each process reads the complete file. Raw output goes to tmpfs and is compared byte for byte outside the timed interval. The no-output builds pass every picture to black_box and check the frame count. The ffmpeg no-output run uses the null muxer. The ffmpeg raw run uses the same pixel format with the rawvideo muxer. Ratios use elapsed time, including process startup.
+
+### All frames to raw output
+
+| Build | 8-bit | 10-bit |
+|---|---:|---:|
+| original | 850.36 / 179444 / 1701.95 | 924.98 / 190140 / 1873.24 |
+| batch | 849.09 / 180992 / 1904.06 | 758.86 / 184540 / 1743.05 |
+| native | 624.3 / 107424 / 1377.91 | 702.81 / 193048 / 1602.75 |
+| windows | 617 / 100604 / 1341.83 | 666.61 / 177956 / 1561.1 |
+| bands | 528.33 / 98392 / 1309.09 | 567.45 / 160888 / 1554 |
+| final | 507.99 / 98688 / 1251.72 | 589.96 / 159740 / 1510.25 |
+| sparse | 490.57 / 98792 / 1162.42 | 513.98 / 161028 / 1312.98 |
+| ff | 90 / 119708 / 173.63 | 108.52 / 193012 / 259.06 |
+
+Elapsed relative to ffmpeg 9.1 is 5.64× and 5.44× for 8 and 10 bits respectively.
+
+### Decode without writing pictures
+
+| Build | 8-bit | 10-bit |
+|---|---:|---:|
+| old | 667.17 / 178528 / 1592.62 | 725.15 / 184560 / 1723.32 |
+| new | 565.27 / 96484 / 1422.02 | 644.96 / 150484 / 1550.19 |
+| ff | 67.28 / 82664 / 137.1 | 78.03 / 125664 / 179.6 |
+
+Elapsed relative to ffmpeg 9.1 is 8.40× and 8.27× for 8 and 10 bits respectively.
+
+Sparse is the accepted follow-up to the integer-translation version. Skip zero pairs in an inverse rotation and fill DC-only DCT lines with the single rounded cosine product. The sparse raw trial matched every byte. It reduced median wall time at both depths, especially 10 bits. Grouped writes alone barely changed 8-bit timing. Native storage and parallel enhancement gave larger savings. The integer translation shortcut alone increased 10-bit wall time. The final cargo build and its no-output measurement are pending.
+
+## Earlier runs with background tests
+
+One run per build during other builds and tests. These are provisional and noisy. The five-run table above supersedes these preliminary measurements. Median elapsed ms / peak RSS KiB / process CPU ms. Each process reads the complete file. Raw output goes to tmpfs and is compared byte for byte outside the timed interval. The no-output builds pass every picture to black_box and check the frame count. The ffmpeg no-output run uses the null muxer. The ffmpeg raw run uses the same pixel format with the rawvideo muxer. Ratios use elapsed time, including process startup.
 
 ### All frames to raw output
 

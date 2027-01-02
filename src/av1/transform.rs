@@ -14,6 +14,7 @@ fn round(v: i64) -> i32 { ((v+2048) >> 12) as i32 }
 
 fn rotate(t: &mut [i32], a: usize, b: usize, angle: usize, flip: bool, limit: i32) -> R<()> {
     let (x,y) = (t[a] as i64,t[b] as i64);
+    if x == 0 && y == 0 { return Ok(()); }
     let (c,s) = (cosine(angle),cosine(angle+192));
     let u = round(x*c-y*s);
     let v = round(x*s+y*c);
@@ -33,6 +34,14 @@ fn reverse(i: usize, n: usize) -> usize {
 }
 
 fn dct(t: &mut [i32], limit: i32) -> R<()> {
+    // Bit reversal keeps DC in slot zero. With no AC terms the first
+    // butterfly gives two equal values. All later stages just copy them.
+    if t[1..].iter().all(|v| *v == 0) {
+        let dc = round(t[0] as i64*cosine(32));
+        require((-limit..limit).contains(&dc), "AV1 butterfly exceeds precision")?;
+        t.fill(dc);
+        return Ok(());
+    }
     let n = t.len();
     for i in 0..n {
         let j = reverse(i,n);
