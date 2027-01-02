@@ -97,7 +97,7 @@ impl Format {
             Format::Avi => matches!(
                 codec,
                 "h264" | "mpeg4" | "mpeg1video" | "mpeg2video" | "mjpeg" | "vp8" | "vp9" | "av1" | "png" | "aac" | "ac3" | "mp2" | "mp3"
-                    | "pcm_u8" | "alaw" | "mulaw"
+                    | "pcm_u8" | "alaw" | "mulaw" | "adpcm_ms" | "adpcm_ima_wav" | "adpcm_yamaha"
             ) || codec.starts_with("pcm_") && codec != "pcm_s8",
             Format::Flv => matches!(codec, "h264" | "hevc" | "av1" | "vp9" | "aac" | "mp3" | "ac3" | "eac3" | "flac" | "opus" | "pcm_u8" | "pcm_s16le"),
             Format::Ogg => matches!(codec, "opus" | "flac" | "vorbis"),
@@ -158,6 +158,29 @@ impl Format {
         }?;
         out.flush().map_err(write_failed)
     }
+}
+
+/// Refuse a codec that is to be written to a file with this name, if the format has no place
+/// for it. `needs_quicktime` tells whether MP4 files have no name for it, and MOV files do.
+pub fn check_codec(output: &str, codec: &str, needs_quicktime: bool) -> R<()> {
+    let fits = |path: &str| match (super::Format::of(path), Format::of(path)) {
+        (Some(format), _) => format.holds(codec),
+        (None, Some(format)) => format.has(codec),
+        (None, None) => !needs_quicktime || is_named_mov(path),
+    };
+    if fits(output) {
+        return Ok(());
+    }
+    let name = output.rsplit(['/', '\\']).next().unwrap_or_default();
+    let ending = name.rsplit_once('.').map_or("without an ending".to_string(), |(_, ending)| format!("ending with .{}", ending.to_ascii_lowercase()));
+    let others: Vec<&str> = [".mp4", ".mov", ".mkv", ".webm", ".avi", ".flv", ".ogg", ".mpg", ".ts", ".mxf", ".aiff", ".aifc", ".caf", ".au", ".rf64"].into_iter().filter(|other| fits(other)).collect();
+    let message = format!("{codec} cannot be written to a file with a name {ending}; the possible endings are {}", others.join(", "));
+    Err(unsupported("unsupported_codec", &message))
+}
+
+/// Whether the name of a file is that of a QuickTime file.
+pub fn is_named_mov(path: &str) -> bool {
+    path.rsplit_once('.').is_some_and(|(_, ending)| ending.eq_ignore_ascii_case("mov") || ending.eq_ignore_ascii_case("qt"))
 }
 
 fn refused(format: Format, track: &Track, code: &str, what: &str) -> PErr {

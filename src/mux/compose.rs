@@ -152,12 +152,14 @@ pub fn is_plain(movie: &Movie) -> R<bool> {
 }
 
 /// The movie `movie`, which `is_plain`, with the new tracks. `data` contains
-/// their samples.
-pub fn compose(movie: &Movie, data: Input, tracks: &[NewTrack], resize: Option<&Resize>) -> R<Composed> {
+/// their samples. `to_quicktime` makes a QuickTime file of an MP4 file, which has no names
+/// for some codecs.
+pub fn compose(movie: &Movie, data: Input, tracks: &[NewTrack], resize: Option<&Resize>, to_quicktime: bool) -> R<Composed> {
     let end = movie.boxes.last().map_or(0, |b| b.end);
     // The size of `mdat` has 64 bits.
     let origin = end + 16;
-    let quicktime = is_quicktime(movie)?;
+    let is_renamed = to_quicktime && !is_quicktime(movie)?;
+    let quicktime = is_renamed || is_quicktime(movie)?;
     let (mut d, mut left_out) = (movie.moov.clone(), Vec::new());
     let place = |index| tracks.iter().find(|new| matches!(new.place, Place::Of(place) if place == index));
     if (0..movie.tracks.len()).any(|index| place(index).is_some()) {
@@ -165,6 +167,14 @@ pub fn compose(movie: &Movie, data: Input, tracks: &[NewTrack], resize: Option<&
             // Boxes of this type mean nothing, and the writer leaves them out.
             d[at + 4..at + 8].copy_from_slice(b"free");
             left_out.push(path);
+        }
+    }
+
+    // Version 1 of a description of sound is another structure in QuickTime.
+    if let Some(index) = movie.tracks.iter().position(|track| is_renamed && track.kind == "audio" && track.stsd_version > 0) {
+        if place(index).is_none() {
+            let message = format!("the sound of track {index} is described in a way that only MP4 files have, and the new codec needs a QuickTime file");
+            return Err(unsupported("unsupported_combination", &message));
         }
     }
 
@@ -216,11 +226,15 @@ pub fn compose(movie: &Movie, data: Input, tracks: &[NewTrack], resize: Option<&
     let header = [&1u32.to_be_bytes(), &b"mdat"[..], &(data.length() + 16).to_be_bytes()].concat();
     let mut pieces = Vec::new();
     let mut at = 0;
-    for b in movie.boxes.iter().filter(|b| &b.typ == b"moov") {
+    for b in movie.boxes.iter().filter(|b| &b.typ == b"moov" || is_renamed && &b.typ == b"ftyp") {
         pieces.extend([movie.input().part(at..b.start + 4), b"free".to_vec().into()]);
         at = b.start + 8;
     }
-    pieces.extend([movie.input().part(at..end), header.into(), data, boxed(b"moov", &content)?.into()]);
+    pieces.extend([movie.input().part(at..end), header.into(), data]);
+    if is_renamed {
+        pieces.push(boxed(b"ftyp", b"qt  \0\0\x02\0qt  ")?.into());
+    }
+    pieces.push(boxed(b"moov", &content)?.into());
     let mut composed = Movie::read_input(Input::joined(pieces))?;
     composed.foreign = movie.foreign.clone();
     Ok(Composed { movie: composed, left_out })
@@ -487,6 +501,11 @@ fn subtitle_track(
 }
 
 /// Whether the header of a track says that players show it by default.
+/// Whether the structures in the file are those of QuickTime.
+pub fn is_for_quicktime(movie: &Movie) -> R<bool> {
+    is_quicktime(movie)
+}
+
 pub fn is_enabled(movie: &Movie, track: usize) -> bool {
     layer_and_group(movie, &movie.tracks[track]).is_some_and(|fields| fields.0 & 1 == 1)
 }

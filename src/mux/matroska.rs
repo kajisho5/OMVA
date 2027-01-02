@@ -52,6 +52,14 @@ impl Format {
         if self == Format::WebM { "WebM" } else { "Matroska" }
     }
 
+    /// Whether the codec with this name of ours can be written to files of this format.
+    pub(super) fn holds(self, codec: &str) -> bool {
+        match self {
+            Format::WebM => matches!(codec, "vp8" | "vp9" | "av1" | "opus" | "vorbis"),
+            _ => !matches!(codec, "adpcm_ima_qt" | "pcm_f32be" | "pcm_f64be"),
+        }
+    }
+
     /// Whether files of this format contain this codec.
     fn has(self, codec: &str) -> bool {
         self == Format::Matroska || matches!(codec, "V_VP8" | "V_VP9" | "V_AV1" | "A_VORBIS" | "A_OPUS" | "D_WEBVTT/SUBTITLES")
@@ -185,6 +193,7 @@ fn coded(movie: &Movie, index: usize, entry: usize) -> R<Option<Coded>> {
         "eac3" => plain("A_EAC3", Some(Vec::new())),
         "dts" => plain("A_DTS", Some(Vec::new())),
         "adpcm_ms" | "adpcm_ima_wav" | "adpcm_ima_oki" | "adpcm_yamaha" => plain("A_MS/ACM", windows_sound(d, version, typ).map(<[u8]>::to_vec)),
+        codec @ ("alaw" | "mulaw") => plain("A_MS/ACM", law_header(codec == "alaw", stated.sample_rate, stated.channels)),
         "vorbis" => plain("A_VORBIS", Some(config()).filter(|config| !config.is_empty())),
         "flac" => plain("A_FLAC", inner(b"dfLa").map(|blocks| [b"fLaC", &blocks[..]].concat())),
         "alac" => plain("A_ALAC", inner(b"alac").filter(|config| config.len() >= 24)),
@@ -209,6 +218,14 @@ fn coded(movie: &Movie, index: usize, entry: usize) -> R<Option<Coded>> {
             }
         }
     })
+}
+
+/// The WAVEFORMATEX of Windows for A-law or µ-law, for which Matroska has no name.
+fn law_header(is_a: bool, rate: Option<u32>, channels: Option<u32>) -> Option<Vec<u8>> {
+    let (rate, channels) = (rate?, u16::try_from(channels?).ok()?);
+    let each_second = rate.checked_mul(channels.into())?;
+    let tag: u16 = if is_a { 6 } else { 7 };
+    Some([&tag.to_le_bytes()[..], &channels.to_le_bytes(), &rate.to_le_bytes(), &each_second.to_le_bytes(), &channels.to_le_bytes(), &[8, 0, 0, 0]].concat())
 }
 
 /// The BITMAPINFOHEADER of Windows, for a codec that Matroska has no name for. `d` is the
@@ -702,7 +719,8 @@ impl Lane {
     }
 
     fn is_uncompressed(&self, track: &Track) -> bool {
-        self.coded.codec.starts_with("A_PCM/") && track.samples.durations().runs().iter().all(|run| run.1 == 1)
+        let is_law = self.coded.codec == "A_MS/ACM" && matches!(self.coded.private[..], [6 | 7, 0, ..]);
+        (self.coded.codec.starts_with("A_PCM/") || is_law) && track.samples.durations().runs().iter().all(|run| run.1 == 1)
     }
 
     /// The blocks of a track with texts. What is not written is added to `left_out`.
