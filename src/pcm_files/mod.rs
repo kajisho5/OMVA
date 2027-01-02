@@ -99,7 +99,7 @@ fn read_aiff(mut r:Reader<'_>,compressed:bool) -> R<Audio<'_>> {
         let id = r.take(4)?;
         let n = r.be32()? as usize;
         let mut p = Reader(r.take(n)?);
-        r.take(n%2)?;
+        if n%2==1 && r.take(1)?[0]!=0 { return Err(bad("nonzero AIFF chunk pad byte")); }
         match id {
             b"FVER" if compressed=>{
                 if version || n!=4 || p.be32()?!=0xa2805140 { return Err(bad("invalid AIFC version")); }
@@ -142,7 +142,10 @@ fn read_aiff(mut r:Reader<'_>,compressed:bool) -> R<Audio<'_>> {
     }
     if compressed && !version { return Err(bad("missing AIFC version")); }
     let (format,n) = info.ok_or_else(|| bad("missing COMM"))?;
-    let audio = Audio {format,data:data.ok_or_else(|| bad("missing SSND"))?};
+    let data = match data {
+        Some(bytes)=>bytes,None if n==0=>&[],None=>return Err(bad("missing SSND")),
+    };
+    let audio = Audio {format,data};
     if audio.frames()?!=n { return Err(bad("COMM frame count disagrees with SSND")); }
     Ok(audio)
 }
@@ -164,6 +167,7 @@ fn read_caf(mut r:Reader<'_>) -> R<Audio<'_>> {
     let mut data = None;
     while !r.0.is_empty() {
         let id = r.take(4)?;
+        if id==b"desc" { return Err(bad("duplicate CAF audio description")); }
         let len = r.be64()?;
         let n = if len==u64::MAX && id==b"data" { r.0.len() } else { size(len)? };
         let mut p = Reader(r.take(n)?);
@@ -199,7 +203,7 @@ fn read_wave(mut r:Reader<'_>,rf:bool) -> R<Audio<'_>> {
     let data_len = size(ds.le64()?)?;
     let frames = ds.le64()?;
     if ds.le32()?!=0 || n!=28 { return Err(limit("extended ds64 chunk table")); }
-    let (mut format,mut data) = (None,None);
+    let (mut format,mut data,mut fact) = (None,None,None);
     while !r.0.is_empty() {
         let id = r.take(4)?;
         let len = r.le32()?;
@@ -215,6 +219,10 @@ fn read_wave(mut r:Reader<'_>,rf:bool) -> R<Audio<'_>> {
                 let bytes = p.le32()?;
                 let align = p.le16()?;
                 let bits = p.le16()?;
+                if tag==3 || !p.0.is_empty() {
+                    let extra = usize::from(p.le16()?);
+                    if extra!=p.0.len() { return Err(bad("WAVE fmt extension length mismatch")); }
+                }
                 let kind = match tag {
                     1 if bits==8=>Kind::Unsigned,1=>Kind::Signed,3=>Kind::Float,
                     _=>return Err(limit("unsupported WAVE format tag")),
@@ -225,7 +233,12 @@ fn read_wave(mut r:Reader<'_>,rf:bool) -> R<Audio<'_>> {
                 }
                 format = Some(f);
             }
+            b"fact"=>{
+                if fact.is_some() { return Err(bad("duplicate WAVE fact chunk")); }
+                fact = Some(p.le32()?);
+            }
             b"data"=>{
+                if format.is_none() { return Err(bad("WAVE data precedes fmt")); }
                 if data.is_some() || count!=data_len { return Err(bad("duplicate or inconsistent data chunk")); }
                 data = Some(p.0);
             }
@@ -233,7 +246,15 @@ fn read_wave(mut r:Reader<'_>,rf:bool) -> R<Audio<'_>> {
         }
     }
     let audio = Audio {format:format.ok_or_else(|| bad("missing fmt"))?,data:data.ok_or_else(|| bad("missing data"))?};
-    if rf && frames!=0 && frames!=audio.frames()? as u64 { return Err(bad("RF64 sample count mismatch")); }
+    let actual = audio.frames()? as u64;
+    if let Some(count) = fact {
+        if count!=u32::MAX && u64::from(count)!=actual {
+            return Err(bad("WAVE fact sample count mismatch"));
+        }
+    } else if audio.format.kind==Kind::Float {
+        return Err(bad("missing fact for floating-point WAVE"));
+    }
+    if rf && frames!=0 && frames!=actual { return Err(bad("RF64 sample count mismatch")); }
     Ok(audio)
 }
 
@@ -353,7 +374,9 @@ pub fn write(container:Container,a:Audio<'_>) -> R<Vec<u8>> {
                 out.extend([0;2]);
                 out.extend(b"fact");
                 out.extend(4u32.to_le_bytes());
-                out.extend(u32::try_from(frames).unwrap_or(u32::MAX).to_le_bytes());
+                // RF64 stores the real count in ds64 (EBU Tech 3306 §3).
+                let count = if rf { u32::MAX } else { u32::try_from(frames).unwrap_or(u32::MAX) };
+                out.extend(count.to_le_bytes());
             }
             out.extend(b"data");
             out.extend(u32::MAX.to_le_bytes());
@@ -369,6 +392,47 @@ pub fn write(container:Container,a:Audio<'_>) -> R<Vec<u8>> {
 mod tests {
     use super::*;
     const F:Format = Format { rate:44100,channels:1,bits:16,kind:Kind::Signed,little:false };
+
+    #[test]
+    fn wave_chunk_order_and_counts() {
+        for container in [Container::Rf64,Container::Bw64] {
+            let format = Format { little:true,kind:Kind::Float,bits:32,..F };
+            let bytes = write(container,Audio { format,data:&[0;8] }).unwrap();
+            let mut wrong = bytes.clone();
+            wrong[82..86].copy_from_slice(&3u32.to_le_bytes());
+            assert!(read(&wrong).is_err());
+            let mut missing = bytes.clone();
+            missing[74..78].copy_from_slice(b"JUNK");
+            assert!(read(&missing).is_err());
+            let mut short = bytes.clone();
+            short[72..74].copy_from_slice(&2u16.to_le_bytes());
+            assert!(read(&short).is_err());
+            let mut late = bytes;
+            late[48..].rotate_left(38);
+            assert!(read(&late).is_err());
+        }
+    }
+
+    #[test]
+    fn conflicting_caf_descriptions() {
+        let mut bytes = write(Container::Caf,Audio { format:F,data:&[0;4] }).unwrap();
+        let mut desc = bytes[8..52].to_vec();
+        desc[12..20].copy_from_slice(&48000f64.to_be_bytes());
+        bytes.extend(desc);
+        assert!(read(&bytes).is_err());
+    }
+
+    #[test]
+    fn aifc_empty_and_padding() {
+        let mut bytes = write(Container::Aifc,Audio { format:F,data:&[] }).unwrap();
+        bytes.truncate(bytes.len()-16);
+        let size = (bytes.len()-8) as u32;
+        bytes[4..8].copy_from_slice(&size.to_be_bytes());
+        assert_eq!(read(&bytes).unwrap().1.data.len(),0);
+        let mut odd = write(Container::Aiff,Audio { format:Format {bits:8,..F},data:&[1] }).unwrap();
+        *odd.last_mut().unwrap() = 1;
+        assert!(read(&odd).is_err());
+    }
 
     #[test]
     fn chunks() {
