@@ -116,3 +116,14 @@ updates, live sizes and nested parsing. Added one allocation budget for
 CBOR nodes across all claims and signature headers in a manifest store.
 Nine separate changes to temporary copies were detected by the tests.
 The full build and component checks are running.
+
+## Additional file tests
+
+Large JPEG XMP packets (70, 140 and 210 kB of added text) round-tripped
+through multiple APP1 segments with independently checked GUIDs. Two
+PNG attachments remained separately addressable in MKV. Growing a
+cover moved Cues past 131072 bytes and every SeekHead pointer still
+matched its target ID. An additional LZW TIFF retained its decoded pixels
+and artist/software fields after editing the description and setting
+and removing GPS. Linux debug and optimized runs matched all 290
+example results, including the 101 output files byte for byte.

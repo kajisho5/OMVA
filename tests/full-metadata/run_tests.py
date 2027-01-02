@@ -368,7 +368,50 @@ def pictures(tmp):
         invoke("image", dst, ids["Exif"], end)
         assert end.read_bytes() == build(None)
         assert pixels(src) == pixels(dst) == pixels(end)
+        if ext == "jpg":
+            current = end
+            for i in range(1, 4):
+                path, record, extracted = [tmp/(n+str(i)) for n in ("stage", "large", "extracted")]
+                packet = xml.replace(b"urn:original", b"urn:"+bytes([96+i])*(70000*i))
+                record.write_bytes(packet)
+                fields = {r.split()[1]: r.split()[0] for r in invoke("image", current).splitlines()}
+                index = fields["Xmp" if i == 1 else "ExtendedXmp"]
+                invoke("image", current, index, path, record)
+                fields = {r.split()[1]: r.split()[0] for r in invoke("image", path).splitlines()}
+                invoke("extract", path, fields["ExtendedXmp"], extracted)
+                assert extracted.read_bytes() == packet
+                guid = hashlib.md5(packet).hexdigest().upper().encode()
+                assert path.read_bytes().count(guid) == 1+(len(packet)+65457)//65458
+                assert pixels(path) == pixels(src)
+                current = path
+            invoke("image", current, fields["Xmp"], tmp/"without.jpg")
+            assert (tmp/"without.jpg").read_bytes() == build(None).replace(x, b"")
     print("JPEG, PNG and WebP exact metadata and pixel tests passed", flush=True)
+
+
+def seek_targets(data):
+    # Inspect every FFmpeg SeekHead entry independently, including Cues.
+    def extent(at):
+        width = 9-data[at].bit_length()
+        n = int.from_bytes(data[at:at+width], "big")-(1 << (7*width))
+        return at+width, at+width+n
+
+    origin, _ = extent(data.index(bytes.fromhex("18538067"))+4)
+    pos, end = extent(data.index(bytes.fromhex("114d9b74"), origin)+4)
+    targets = {}
+    while pos < end:
+        if data[pos] == 191:
+            _, pos = extent(pos+1)
+            continue
+        assert data[pos:pos+2] == bytes.fromhex("4dbb")
+        at, pos = extent(pos+2)
+        first, last = extent(at+2)
+        key = data[first:last]
+        start, stop = extent(last+2)
+        address = origin+int.from_bytes(data[start:stop], "big")
+        assert data[address:address+len(key)] == key
+        targets[key.hex()] = address
+    return targets
 
 
 def movies(tmp):
@@ -423,6 +466,24 @@ def movies(tmp):
             invoke("movie", pic, "0", last)
             assert invoke("movie", last) == "" and back.read_bytes() not in last.read_bytes()
             checks += [(pic, None), (last, None)]
+        if name == "test.mkv":
+            big, expanded = tmp/"large.png", tmp/"large.mkv"
+            ff("-f", "lavfi", "-i", "testsrc2=s=320x240", "-frames:v", "1", "-compression_level", "0", big)
+            invoke("movie", src, "1", expanded, big)
+            assert seek_targets(src.read_bytes())["1c53bb6b"] < 65536
+            assert seek_targets(expanded.read_bytes())["1c53bb6b"] > 131072
+            assert "1941a469" not in seek_targets(last.read_bytes())
+            checks.append((expanded, title))
+            multiple, single = tmp/"two.mkv", tmp/"one.mkv"
+            ff("-i", base, "-c", "copy", "-metadata", "title="+title, "-metadata", "artist=Synthetic",
+               "-attach", front, "-attach", back,
+               "-metadata:s:t:0", "mimetype=image/png", "-metadata:s:t:0", "filename=cover.png",
+               "-metadata:s:t:1", "mimetype=image/png", "-metadata:s:t:1", "filename=cover_small.png", multiple)
+            assert invoke("movie", multiple).count("image/png") == 2
+            invoke("movie", multiple, "1", single)
+            assert invoke("movie", single).count("image/png") == 1
+            assert front.read_bytes() not in single.read_bytes() and back.read_bytes() in single.read_bytes()
+            assert probe(multiple, title) == probe(single, title)
         for seek in [False, True]:
             expected = probe(src, title, seek)
             for f, wanted in checks:
