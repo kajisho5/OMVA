@@ -254,21 +254,41 @@ pub(super) fn finish(dec:&mut Decoder)->R<()> {
     filter_row(dec,dec.pic.height_mbs as usize/2-1)
 }
 
-impl Sequence<'_> {
-    pub(super) fn complement<A: Borrow<AccessUnitIn>>(&mut self, first:&Task,
-        units:&mut Peekable<impl Iterator<Item=R<A>>>, division:dpb::Division) -> R<Option<Box<Task>>> {
-        if !first.is_field() {return Ok(None);}
-        let au=units.next().ok_or_else(|| invalid_bitstream("missing complementary field"))??;
-        let next=self.prepare(au.borrow(),division)?;
-        let a=&first.slices[0].header;
-        let b=&next.slices[0].header;
-        if !b.field_pic || a.bottom_field==b.bottom_field || a.frame_num!=b.frame_num ||
-            first.sps.id!=next.sps.id || first.pool.size!=next.pool.size ||
-            first.sps.display_size()!=next.sps.display_size() || b.is_idr {
-            return Err(invalid_bitstream("expected a complementary field with matching frame number and dimensions"));
-        }
-        Ok(Some(Box::new(next)))
+/// Where the second field of a picture begins among the NAL units of an access unit, or
+/// their number. What stands between the slices of both fields belongs to the second one.
+///
+/// A slice that begins at macroblock 0 is not enough to tell: one of a redundant picture
+/// does so too. What cannot be read here is left to the decoding of the picture, which
+/// says what is wrong with it.
+pub(super) fn second_field(nals:&[&[u8]],sps_map:&mut HashMap<u32,Sps>,pps_map:&mut HashMap<u32,Pps>)->R<usize> {
+    let Some(at)=nals.iter().position(|nal| matches!(nal[0]&31,1|5)) else {return Ok(nals.len());};
+    for nal in &nals[..at] {add_inband_params(nal,sps_map,pps_map)?;}
+    let pps=peek_pps_id(head(nals[at])).ok().and_then(|id| pps_map.get(&id));
+    let Some(sps)=pps.and_then(|pps| sps_map.get(&pps.sps_id)) else {return Ok(nals.len());};
+    let Some(first)=parity(nals[at],sps) else {return Ok(nals.len());};
+    let mut behind=at+1;
+    for (i,nal) in nals.iter().enumerate().skip(at+1) {
+        if !matches!(nal[0]&31,1|5) {continue;}
+        if parity(nal,sps).is_some_and(|other| other!=first) {return Ok(behind);}
+        behind=i+1;
     }
+    Ok(nals.len())
+}
+
+/// More than enough of a slice for the fields in front of its parity.
+fn head(nal:&[u8])->&[u8] {&nal[..nal.len().min(64)]}
+
+/// Whether the slice belongs to a bottom field. None if it belongs to a frame.
+fn parity(nal:&[u8],sps:&Sps)->Option<bool> {
+    if sps.frame_mbs_only_flag {return None;}
+    let data=rbsp_of_nal(head(nal)).ok()?;
+    let mut br=BitReader::new(&data);
+    for _ in 0..3 {br.ue().ok()?;} // first_mb_in_slice, slice_type, pic_parameter_set_id
+    if sps.separate_colour_plane_flag {br.bits(2).ok()?;}
+    br.bits(sps.log2_max_frame_num_minus4+4).ok()?;
+    let is_field=br.bit().ok()?==1;
+    let is_bottom=br.bit().ok()?==1;
+    is_field.then_some(is_bottom)
 }
 
 impl Task {
@@ -276,11 +296,21 @@ impl Task {
         !self.sps.frame_mbs_only_flag && self.slices[0].header.field_pic
     }
 
-    pub(super) fn with_field(self,second:Option<Box<Self>>)->R<Decoded> {
-        let Some(second)=second else {return self.run();};
+    pub(super) fn check_field(&self,next:&Self)->R<()> {
+        let a=&self.slices[0].header;
+        let b=&next.slices[0].header;
+        if !b.field_pic || a.bottom_field==b.bottom_field || a.frame_num!=b.frame_num ||
+            self.sps.id!=next.sps.id || self.pool.size!=next.pool.size ||
+            self.sps.display_size()!=next.sps.display_size() || b.is_idr {
+            return Err(invalid_bitstream("expected a complementary field with matching frame number and dimensions"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn run_fields(self,second:Self)->R<Decoded> {
         let bottom=self.slices[0].header.bottom_field;
-        let mut a=self.run()?;
-        let b=second.run()?;
+        let mut a=self.run_picture()?;
+        let b=second.run_picture()?;
         let mut planes=[a.samples.planes()?,b.samples.planes()?];
         if bottom {planes.swap(0,1);}
         let w=a.crop.src_w;
@@ -347,7 +377,7 @@ fn access_units(data:&[u8])->R<(Config,Vec<AccessUnitIn>)> {
 pub fn decode_annex_b(data:&[u8],mut sink:impl FnMut(DecodedFrame)->R<()>)->R<()> {
     let (config,units)=access_units(data)?;
     let mut sequence=Sequence::new("h264",&config,false,1,None)?;
-    let mut units=units.into_iter().map(Ok).peekable();
+    let mut units=units.into_iter();
     let mut waiting:Vec<(i32,DecodedFrame)>=Vec::new();
     let mut output=|q:&mut Vec<(i32,DecodedFrame)>| {
         let i=q.iter().enumerate().min_by_key(|(_,p)| (p.0,p.1.source_index)).unwrap().0;
@@ -355,9 +385,14 @@ pub fn decode_annex_b(data:&[u8],mut sink:impl FnMut(DecodedFrame)->R<()>)->R<()
     };
     let mut last=None;
     while let Some(unit)=units.next() {
-        let task=sequence.prepare(&unit?,dpb::WHOLE)?;
-        let second=sequence.complement(&task,&mut units,dpb::WHOLE)?;
-        let poc=second.as_ref().map_or(task.poc,|other| task.poc.min(other.poc));
+        let mut task=sequence.prepare_picture(&split_nals(&unit.data,4)?,0,dpb::WHOLE)?;
+        if task.is_field() {
+            let unit=units.next().ok_or_else(|| invalid_bitstream("missing complementary field"))?;
+            let second=sequence.prepare_picture(&split_nals(&unit.data,4)?,0,dpb::WHOLE)?;
+            task.check_field(&second)?;
+            task.second=Some(Box::new(second));
+        }
+        let poc=task.second.as_ref().map_or(task.poc,|other| task.poc.min(other.poc));
         if task.slices[0].header.is_idr {
             while !waiting.is_empty() {output(&mut waiting)?;}
             last=None;
@@ -365,7 +400,7 @@ pub fn decode_annex_b(data:&[u8],mut sink:impl FnMut(DecodedFrame)->R<()>)->R<()
         if last.is_some_and(|prev| poc<prev) {
             return Err(invalid_bitstream("H.264 picture exceeds the reorder window"));
         }
-        let mut frame=task.with_field(second)?.into_frame()?;
+        let mut frame=task.run()?.into_frame()?;
         frame.pts=i64::from(poc);
         waiting.push((poc,frame));
         if waiting.len()>16 {

@@ -69,7 +69,8 @@ From top to bottom, what is used most comes first. "Functions" is the number of 
 
 - **Possible then**: movies from iPhones, cameras, editing programs and the web open as they are
 - [x] HEVC ([specification](video-decode-backend-spec.md), §7.8)
-- [ ] H.264 with 10 bits, 4:2:2 and interlaced pictures, and starts at any key frame
+- [x] Interlaced H.264 ([specification](video-decode-backend-spec.md), §7.2 and §7.6)
+- [ ] H.264 with 10 bits and 4:2:2, and starts at any key frame
 - [ ] ProRes, DNxHD, MJPEG, DV
 - [x] AV1 and VP9 ([specification](video-decode-backend-spec.md), §7.9)
 - [x] VP8 and MPEG-2, also interlaced ([specification](video-decode-backend-spec.md), §7.10 and §7.11)

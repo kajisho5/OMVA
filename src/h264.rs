@@ -1951,11 +1951,7 @@ impl<I: Iterator<Item = R<AccessUnitIn>>> Iterator for Frames<'_, I> {
             return None;
         }
         let access_unit = self.access_units.next()?;
-        let frame = access_unit.and_then(|au| {
-            let first = self.sequence.prepare(&au, dpb::WHOLE)?;
-            let second = self.sequence.complement(&first, &mut self.access_units, dpb::WHOLE)?;
-            first.with_field(second)?.into_frame()
-        });
+        let frame = access_unit.and_then(|au| self.sequence.prepare(&au, dpb::WHOLE)?.run()?.into_frame());
         self.has_failed = frame.is_err();
         Some(frame)
     }
@@ -1975,6 +1971,8 @@ struct Sequence<'a> {
     /// Memory for pictures of the size that the last one had.
     pool: Option<Arc<dpb::Pool>>,
     /// The number of the next access unit.
+    next_unit: u32,
+    /// That of the next coded picture. Two fields are two of them.
     next: u32,
 }
 
@@ -2016,11 +2014,7 @@ impl<'a> LumaSequence<'a> {
         if !is_needed {
             self.0.refstate.set_numbers(numbers);
         }
-        let task = task?;
-        if task.is_field() {
-            return Err(crate::unsupported("interlaced_not_supported", "single-unit luma access cannot combine complementary fields"));
-        }
-        Ok(LumaTask(task))
+        task.map(LumaTask)
     }
 }
 
@@ -2050,7 +2044,7 @@ impl<'a> Sequence<'a> {
         check_request(codec, config, false, timescale, deadline_ms)?;
         let (sps_map, pps_map) = parameter_sets(config)?;
         let (caps, refstate) = (capabilities(), dpb::RefState::new());
-        Ok(Sequence { config, deadline_ms, start, caps, sps_map, pps_map, refstate, only_luma, pool: None, next: 0 })
+        Ok(Sequence { config, deadline_ms, start, caps, sps_map, pps_map, refstate, only_luma, pool: None, next_unit: 0, next: 0 })
     }
 
     /// Decodes access units on this thread and on those that are free among
@@ -2069,17 +2063,13 @@ impl<'a> Sequence<'a> {
         finish: impl Fn(Decoded, bool) -> R<T> + Sync,
         mut sink: impl FnMut(T) -> R<()>,
     ) -> R<()> {
-        let job = |(task, second, is_last): (Task, Option<Box<Task>>, bool)| {
-            finish(task.with_field(second)?, is_last)
-        };
+        let job = |(task, is_last): (Task, bool)| finish(task.run()?, is_last);
         parallel::in_order(helpers, job, |result| result.and_then(&mut sink), |push, is_shared| {
             while let Some(access_unit) = access_units.next() {
                 // No picture refers to the last one.
                 let is_last = access_units.peek().is_none();
                 let division = if is_shared() && !is_last { dpb::PARTS } else { dpb::WHOLE };
-                let task = self.prepare(access_unit?.borrow(), division)?;
-                let second = self.complement(&task, &mut access_units, division)?;
-                push((task, second, access_units.peek().is_none()), 0)?;
+                push((self.prepare(access_unit?.borrow(), division)?, is_last), 0)?;
             }
             Ok(())
         })
@@ -2089,12 +2079,31 @@ impl<'a> Sequence<'a> {
     /// state. The task can be run at any time and on any thread, but later
     /// pictures may wait for it.
     fn prepare(&mut self, au: &AccessUnitIn, division: dpb::Division) -> R<Task> {
+        let nals = split_nals(&au.data, self.config.nal_length_size)?;
+        let (first, second) = nals.split_at(fields::second_field(&nals, &mut self.sps_map, &mut self.pps_map)?);
+        let mut task = self.prepare_picture(first, au.pts, division)?;
+        task.source_index = self.next_unit;
+        self.next_unit += 1;
+        if task.is_field() {
+            if second.is_empty() {
+                let message = "the access unit has one field of a picture, and the other one is missing";
+                return Err(crate::unsupported("interlaced_not_supported", message));
+            }
+            let second = self.prepare_picture(second, au.pts, division)?;
+            task.check_field(&second)?;
+            task.second = Some(Box::new(second));
+        }
+        Ok(task)
+    }
+
+    /// The same for the NAL units of a single frame or field.
+    fn prepare_picture(&mut self, nals: &[&[u8]], pts: i64, division: dpb::Division) -> R<Task> {
         let number = self.next;
         if number == 0 {
-            check_first_picture(self.config, au, &mut self.sps_map, &mut self.pps_map, &self.caps)?;
+            check_first_picture(nals, &mut self.sps_map, &mut self.pps_map, &self.caps)?;
         }
         check_deadline(self.start, self.deadline_ms)?;
-        let nals = slices_of(au, number == 0, self.config, &mut self.sps_map, &mut self.pps_map)?;
+        let nals = slices_of(nals, number == 0, &mut self.sps_map, &mut self.pps_map)?;
         let (sps_map, pps_map, refstate) = (&self.sps_map, &self.pps_map, &mut self.refstate);
         let parameters = |slice: &[u8]| {
             let mut br = BitReader::new(slice);
@@ -2190,7 +2199,8 @@ impl<'a> Sequence<'a> {
         refstate.end_picture(&sps, header, &start, stored)?;
         self.next += 1;
         let deadline = (self.start, self.deadline_ms);
-        Ok(Task { source_index: number, pts: au.pts, sps, poc: start.poc(), field_pocs:start.field_pocs(), slices, publisher, pool, deadline })
+        let field_pocs = start.field_pocs();
+        Ok(Task { source_index: number, pts, sps, poc: start.poc(), field_pocs, slices, second: None, publisher, pool, deadline })
     }
 }
 
@@ -2245,15 +2255,13 @@ fn parameter_sets(config: &Config) -> R<(HashMap<u32, Sps>, HashMap<u32, Pps>)> 
 /// Check that the backend can decode the first picture of a request. The
 /// parameter sets in front of it are added to the maps.
 fn check_first_picture(
-    config: &Config,
-    first_au: &AccessUnitIn,
+    nals: &[&[u8]],
     sps_map: &mut HashMap<u32, Sps>,
     pps_map: &mut HashMap<u32, Pps>,
     caps: &Capabilities,
 ) -> R<()> {
-    let nals = split_nals(&first_au.data, config.nal_length_size)?;
     let mut found: Option<u32> = None; // pps_id
-    for nal in &nals {
+    for nal in nals {
         let nt = nal_type_of(nal)?;
         if nt == 7 || nt == 8 {
             add_inband_params(nal, sps_map, pps_map)?;
@@ -2278,19 +2286,16 @@ fn check_deadline(start: Instant, deadline_ms: Option<u64>) -> R<()> {
     }
 }
 
-/// The slices of an access unit, after its parameter sets have been added to
-/// the maps.
+/// The slices of a picture, after the parameter sets in front of them have been
+/// added to the maps.
 fn slices_of<'a>(
-    au: &'a AccessUnitIn,
+    nals: &[&'a [u8]],
     is_first: bool,
-    config: &Config,
     sps_map: &mut HashMap<u32, Sps>,
     pps_map: &mut HashMap<u32, Pps>,
 ) -> R<Vec<&'a [u8]>> {
-    let nals = split_nals(&au.data, config.nal_length_size)?;
-
     // register in-band parameter sets first
-    for nal in &nals {
+    for nal in nals {
         let nt = nal_type_of(nal)?;
         if nt == 7 || nt == 8 {
             add_inband_params(nal, sps_map, pps_map)?;
@@ -2301,7 +2306,7 @@ fn slices_of<'a>(
     let mut slice_nals: Vec<&'a [u8]> = Vec::new();
     let mut any_idr = false;
     let mut any_non_idr = false;
-    for nal in &nals {
+    for nal in nals {
         let nt = nal_type_of(nal)?;
         if nt == 1 || nt == 5 {
             if nt == 5 {
@@ -2353,6 +2358,8 @@ struct Task {
     poc: i32,
     field_pocs: [i32;2],
     slices: Vec<Slice>,
+    /// The other field, if this is one.
+    second: Option<Box<Task>>,
     /// None if no picture can refer to this one.
     publisher: Option<dpb::Publisher>,
     pool: Arc<dpb::Pool>,
@@ -2366,8 +2373,15 @@ impl Task {
     ///
     /// The samples stay where they are. The caller copies the display area,
     /// looks at it, or does without it.
-    fn run(self) -> R<Decoded> {
-        let Task { source_index, pts, sps, poc, field_pocs, slices, publisher, pool, deadline } = self;
+    fn run(mut self) -> R<Decoded> {
+        match self.second.take() {
+            Some(second) => self.run_fields(*second),
+            None => self.run_picture(),
+        }
+    }
+
+    fn run_picture(self) -> R<Decoded> {
+        let Task { source_index, pts, sps, poc, field_pocs, slices, publisher, pool, deadline, .. } = self;
         // Its headers may have been read long before.
         check_deadline(deadline.0, deadline.1)?;
         let Some(Slice { pps, header: SliceHeader { is_idr, .. }, .. }) = slices.first() else {
@@ -2410,7 +2424,7 @@ impl Task {
         let planes = [(); 3].map(|_| Plane { data: Vec::new(), stride: 0 });
         let sample_aspect = sps.sample_aspect;
         let frame =
-            DecodedFrame { source_index, pts, random_access, width, height, planes, color, sample_aspect, is_interlaced: false };
+            DecodedFrame { source_index, pts, random_access, width, height, planes, color, sample_aspect, is_interlaced: field || mbaff };
         Ok(Decoded { frame, crop, samples })
     }
 }
@@ -2999,6 +3013,44 @@ mod tests {
         let (category, code, message) = with_levels([8, 7, 7, 6]).unwrap_err();
         assert_eq!((&category[..], &code[..]), ("corrupt_file", "invalid_bitstream"));
         assert!(message.contains("16 bits"), "{message}");
+    }
+
+    /// Only the type, the numbers in front and the parity are looked at, so the slices have nothing else.
+    #[test]
+    fn the_second_field_begins_with_the_other_parity() {
+        let sps = parse_sps(&rbsp_of_nal(&tiny_sps()).unwrap()).unwrap();
+        let fields = Sps { frame_mbs_only_flag: false, ..sps.clone() };
+        let slice = |first_mb: u32, pps: u32, parity: Option<u32>| {
+            let mut b = Bits::new();
+            b.ue(first_mb);
+            b.ue(7); // slice_type
+            b.ue(pps);
+            b.put(3, 4); // frame_num
+            match parity {
+                Some(parity) => b.put(2 | parity, 2),
+                None => b.put(0, 1),
+            }
+            b.trailing();
+            nal(0x41, &b.bytes)
+        };
+        let (top, bottom, frame) = (slice(0, 0, Some(0)), slice(0, 0, Some(1)), slice(0, 0, None));
+        let (next, redundant) = (slice(1, 0, Some(0)), slice(0, 0, Some(0)));
+        // The second field can have parameters of its own, which are not known before.
+        let own = slice(0, 7, Some(1));
+        let (pps, sei) = (tiny_pps(), vec![6, 5, 1, 9]);
+        let split = |sps: &Sps, nals: &[&[u8]]| {
+            let (mut sps_map, mut pps_map) = (HashMap::from([(0, sps.clone())]), HashMap::new());
+            fields::second_field(nals, &mut sps_map, &mut pps_map).unwrap()
+        };
+        assert_eq!(split(&fields, &[&pps, &top, &bottom]), 2);
+        assert_eq!(split(&fields, &[&pps, &bottom, &top, &next]), 2);
+        assert_eq!(split(&fields, &[&pps, &top, &next, &redundant, &sei, &pps, &own]), 4);
+        // Nothing to divide: one field, a frame, a stream without fields, an unknown PPS.
+        assert_eq!(split(&fields, &[&pps, &top, &next, &redundant]), 4);
+        assert_eq!(split(&fields, &[&pps, &frame, &frame]), 3);
+        assert_eq!(split(&sps, &[&pps, &top, &bottom]), 3);
+        assert_eq!(split(&fields, &[&top, &bottom]), 2);
+        assert_eq!(split(&fields, &[&pps, &sei]), 2);
     }
 
     /// The flags of the lists for 8x8 blocks are there only if the picture can have such blocks.

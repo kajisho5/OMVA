@@ -167,7 +167,7 @@
 | unsupported_chroma_format | 対象のクロマ形式を覆うバックエンドが存在しない | chroma_format_idc を宣言するバックエンドが存在しない（第3段） | 不可 | 映像デコードバックエンド（frame / black / convert へ伝播する。frame と convert は、デコードした 4:2:2、4:4:0、4:4:4 にも返す） | バックエンド契約仕様 |
 | unsupported_bit_depth | 対象のビット深度を覆うバックエンドが存在しない | luma / chroma のビット深度を宣言するバックエンドが存在しない（第4段） | 不可 | 映像デコードバックエンド（frame / black / convert へ伝播する） | バックエンド契約仕様 |
 | dimensions_exceeded | 符号化フレーム寸法が全バックエンドの宣言上限を超える | 寸法が全バックエンドの max_width / max_height を超える（第5段） | 不可 | 映像デコードバックエンド | バックエンド契約仕様 |
-| interlaced_not_supported | インターレース形式に対応していない | frame_mbs_only_flag = 0 のストリームを宣言するバックエンドが存在しない。または、convert がインターレースの画像をエンコードすることになる | 不可 | 映像デコードバックエンド（frame / black / convert へ伝播する） | バックエンド契約仕様 |
+| interlaced_not_supported | インターレース形式に対応していない | frame_mbs_only_flag = 0 のストリームを宣言するバックエンドが存在しない。サンプルに片方のフィールドしか無い。または、convert がインターレースの画像をエンコードすることになる | 不可 | 映像デコードバックエンド（frame / black / convert へ伝播する） | バックエンド契約仕様 |
 | inter_frame_not_supported | ランダムアクセス専用のバックエンドに対する要求に、IDR でない AU が含まれている | random_access_only のバックエンドへの要求に非 IDR の AU が含まれる | 不可 | 映像デコードバックエンド（frame へ伝播する） | バックエンド契約仕様 |
 | non_idr_start_not_supported | 要求の最初の AU が IDR AU でなく、復号の開始点がない | random_access_only でないバックエンドへの要求で、（復号順で）最初の AU が IDR AU でない。要求より前の参照ピクチャはバックエンドから参照できない | 不可 | 映像デコードバックエンド（frame / black / convert へ伝播する） | バックエンド契約仕様 |
 | unsupported_color_matrix | 色変換で対応できない色行列が指定されている | matrix_coefficients が色変換の対応範囲に無い | 不可 | frame | frame 仕様 |
@@ -337,6 +337,7 @@
 - 0.12-draft（2027-01-01）: すべてのレポートとエラーの先頭に、部品、バージョン、出力形式のバージョンを書く（§2.5）。usage エラーを JSON で返す。新しいコード `usage` を登録した（§3.1、§4.7）。新しいコード `input_changed`（§4.1）は、probe が返す。probe は `mismatch` も返すようになった。終了コードは 2 のままである
 - 0.12-draft 訂正（2027-01-01）: 新しい部品 faults（faults 仕様 0.1）を「使用する部品」に加えた。調べられないものがあっても実行のエラーにはせず、unsupported_format のコードを `not_examined` の理由の前に書く。コード、カテゴリ、終了コードは変えていない
 - 0.12-draft 訂正（2027-01-01）: `frame`、`black`、`convert` が HEVC をデコードする（映像デコードバックエンド契約仕様 0.13）。`unsupported_extension` と `unsupported_element` に、それに伴う条件を加え、バックエンドのコードを返す部品の名前を書いた。コード、カテゴリ、終了コードは変えていない
+- 0.12-draft 訂正（2027-01-02）: `frame`、`black`、`faults` がインターレースの H.264 をデコードする（映像デコードバックエンド契約仕様 0.16）。`interlaced_not_supported` に、それに伴う条件を加えた。H.264 のスライスグループは、`backend_failure` ではなく `unsupported_element` になる。コード、カテゴリ、終了コードは変えていない
 - 0.12-draft 訂正（2027-01-02）: `frame`、`black`、`convert` が VP8 と MPEG-2 をデコードする（映像デコードバックエンド契約仕様 0.15）。`interlaced_not_supported` に、それに伴う条件を加えた。コード、カテゴリ、終了コードは変えていない
 - 0.12-draft 訂正（2027-01-01）: `frame`、`black`、`convert` が AV1 と VP9 をデコードする（映像デコードバックエンド契約仕様 0.14）。`unsupported_element` と `unsupported_chroma_format` に、それに伴う条件を加えた。コード、カテゴリ、終了コードは変えていない
 - 0.11-draft 訂正（2027-01-01）: MP4/MOV を読む部品では、MPEG トランスポートストリームが `unsupported_format` ではなくなった（ムービーモデル仕様 0.9）。上の各コードに、それに伴う条件を加えた。コード、カテゴリ、終了コードは変えていない
