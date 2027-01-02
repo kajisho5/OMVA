@@ -53,6 +53,10 @@ FFmpeg decoded all candidates for a common comparison to the source using `psnr`
 
 The encoder uses the example quantizers and fixed Huffman tables, with no per-image symbol optimization. The 128-bit intermediate arithmetic also has a speed cost.
 
+## Stage 3 — repository checks
+
+cargo test passed 717 tests on the initial build. After the transform changes cargo test --lib jpeg:: passed all 19 JPEG tests including the new regression. cargo clippy and both example checks (cargo test and cargo clippy with --example jpeg_decode --example jpeg_encode) passed. python3 .claude/skills/verify/check.py jpeg passed with pinned ffmpeg 9.1 in 5.5 s for the component.
+
 ## Next
 
-Record the repository-wide tests and pinned ffmpeg verification.
+Review the implementation, T.83 access limitation, rounding and compression measurements in the PR.
