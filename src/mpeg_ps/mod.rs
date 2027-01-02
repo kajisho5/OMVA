@@ -55,6 +55,36 @@ fn parse(id:u8,body:&[u8]) -> R<Packet<'_>> {
         3=>(Some(clock(&mut h,3)?),Some(clock(&mut h,1)?)),
         _=>return Err(bad("DTS without PTS")),
     };
+    // H.222.0 Table 2-21. Optional fields cannot borrow payload bytes.
+    let flags = control[1];
+    if flags&32!=0 {
+        let v = h.take(6)?;
+        let ext = (u16::from(v[4]&3)<<7)|u16::from(v[5]>>1);
+        if v[0]&v[2]&v[4]&4==0 || v[5]&1==0 || ext>=300 { return Err(bad("invalid ESCR")); }
+    }
+    if flags&16!=0 {
+        let v = h.take(3)?;
+        if v[0]&128==0 || v[2]&1==0 || v==[128,0,1] { return Err(bad("invalid ES rate")); }
+    }
+    if flags&8!=0 { h.take(1)?; }
+    if flags&4!=0 && h.take(1)?[0]&128==0 { return Err(bad("invalid copy info marker")); }
+    if flags&2!=0 { h.take(2)?; }
+    if flags&1!=0 {
+        let ext = h.take(1)?[0];
+        if ext&128!=0 { h.take(16)?; }
+        if ext&64!=0 { return Err(bad("embedded pack header in program stream")); }
+        if ext&32!=0 {
+            let v = h.take(2)?;
+            if v[0]&v[1]&128==0 { return Err(bad("invalid sequence counter markers")); }
+        }
+        if ext&16!=0 && h.be16()?>>14!=1 { return Err(bad("invalid P-STD prefix")); }
+        if ext&1!=0 {
+            let n = h.take(1)?[0];
+            if n<=128 { return Err(bad("invalid second PES extension length")); }
+            h.take(usize::from(n&127))?;
+        }
+    }
+    if h.0.len()>32 || h.0.iter().any(|&v| v!=255) { return Err(bad("invalid PES stuffing")); }
     Ok(Packet {id,pts,dts,data:r.0})
 }
 
@@ -91,8 +121,18 @@ pub fn read(bytes:&[u8]) -> R<Program<'_>> {
                 let n = usize::from(r.be16()?);
                 let body = r.take(n)?;
                 match id {
-                    0xbb if n<6=>return Err(bad("short system header")),
-                    0xbb|0xbe=>(),
+                    0xbb=>{
+                        let mut sys = Reader(body);
+                        let h = sys.take(6)?;
+                        if h[0]&128==0 || h[2]&1==0 || h[4]&32==0 { return Err(bad("invalid system header markers")); }
+                        while !sys.0.is_empty() {
+                            let id = sys.take(1)?[0];
+                            if id==0xb7 { return Err(limit("extended system stream ID")); }
+                            if id<128 || sys.be16()?>>14!=3 { return Err(bad("invalid system stream bound")); }
+                        }
+                    }
+                    0xbe if body.iter().all(|&v| v==255)=>(),
+                    0xbe=>return Err(bad("invalid padding byte")),
                     0xbc|0xff=>return Err(limit("program stream map or directory")),
                     _=>result.packets.push(parse(id,body)?),
                 }
@@ -203,6 +243,35 @@ mod tests {
             assert_eq!(a.packets[0].dts,p.dts);
             assert_eq!(a.packets.iter().flat_map(|p| p.data.iter().copied()).collect::<Vec<_>>(),data);
             for (i,&time) in a.clocks.iter().enumerate() { assert_eq!(time,i as u64*2048*27000000/1260000); }
+        }
+    }
+
+    #[test]
+    fn optional_fields_must_fit() {
+        for flag in [32,16,8,4,2,1] {
+            assert!(parse(0xe0,&[128,flag,0,42]).is_err());
+        }
+        for flag in [128,64,32,16,1] {
+            assert!(parse(0xe0,&[128,1,1,flag|14,42]).is_err());
+        }
+        assert!(parse(0xe0,&[128,0,1,0,42]).is_err());
+        assert_eq!(parse(0xe0,&[128,1,4,30,64,1,255,42]).unwrap().data,[42]);
+        for count in [32,33] {
+            let mut body = vec![128,0,count];
+            body.extend(vec![255;count as usize]);
+            assert_eq!(parse(0xe0,&body).is_ok(),count==32);
+        }
+    }
+
+    #[test]
+    fn reject_invalid_padding_and_system_markers() {
+        let p = Packet {id:0xe0,pts:None,dts:None,data:&[1]};
+        let mut bytes = write(&[p],25200).unwrap();
+        for i in [20,22,24,27,2043] {
+            let mask = match i { 20|27=>128,24=>32,_=>1 };
+            bytes[i] ^= mask;
+            assert!(read(&bytes).is_err());
+            bytes[i] ^= mask;
         }
     }
 
