@@ -68,6 +68,123 @@ Reordered the transform so that the inner loop updates independent coefficients,
 
 28 isolated tests passed, including direct matrix comparisons in both directions and a 10-bit corner impulse. 12,000 differential plane predictions and 4,000 motion searches matched the original. Standalone comparisons with both decoders passed the 19 lossless and six lossy cases. The 1080p 8-bit three-frame test at QP 28 decreased from 11.5705 s to 1.7754 s (median of three), with identical bitstream bytes. Other processes shared the machine.
 
+## Lossy extension 6 — checks and comparisons
+
+Three-frame testsrc2 4:2:0, QP 28, median elapsed seconds of three runs including I/O. Same stream bytes for baseline and optimized in all four cases. The interrupted 2160p8 timing resumed with the two missing runs. Baseline and optimized were measured during different levels of concurrent test activity. The measured reduction across the four medians was 79.2%. The ffmpeg columns are libx265 defaults with and without thread restrictions, not quality matched.
+
+|Picture|Before|After|ffmpeg single|ffmpeg default|
+|---|---:|---:|---:|---:|
+|1080p8|11.5705|1.7754|1.8620|3.3449|
+|1080p10|11.8905|3.1398|2.1696|3.8280|
+|2160p8|35.8368|9.6646|6.9586|6.8987|
+|2160p10|79.9046|14.3601|3.3568|1.0942|
+
+Additional 260-frame 82×66 cases across the POC reset matched both decoders at QP 26 and target 70 kb/s, 25 fps. Actual rates: 70.14 and 70.42 kb/s at 8 and 10 bits. cargo test passed 613 tests before the last corner test, then cargo test --lib hevc_encoder:: passed all 28 component tests. Both clippy runs and the example build were clean. python3 .claude/skills/verify/check.py hevc_encoder passed in 14.4 s.
+
+Motion and screen missed 1.3× at both depths and both quality metrics. Likely costs include the local ±32-pixel search, few intra directions, minimum 16×16 coding unit, fixed two-picture reordering and no screen-specific prediction. The measurements do not isolate their individual effects.
+
+## HEVC matched quality on synthetic clips
+
+Each clip has 16 256×144 4:2:0 pictures at 25 fps. The same synthetic scenes were quantized independently at 8 and 10 bits. Motion combines a panning textured background with a striped moving disk. Quiet has a slow exposure shift and a faint moving highlight. Grain adds independent noise each frame. Cuts switch texture and color every four frames. Screen scrolls antialiased text, updates a frame counter and moves a pointer.
+
+FFmpeg n9.1-7-gb19b76de55-20261130 used libx265 defaults (CRF 28 confirmed in every log). All 10 reference and 47 Rust search streams decoded to identical raw samples via FFmpeg and OMVA, with exactly 16 frames each. FFmpeg measured PSNR average and SSIM All across Y, U and V against the original samples.
+All 28 selected Rust QP outputs from the optimized encoder were byte-identical to their baseline streams on every timed run.
+
+Matched bytes and wall seconds are linear estimates between consecutive Rust QPs bracketing each reference score separately. Timings include process startup and file I/O, excluding decoding and metrics. Reference and optimized times are medians of 3 runs per setting on a shared machine. Baseline times use one run per setting. Timing comparisons are approximate. Complete stream sizes include headers. Short synthetic clips can favor small headers or be dominated by process startup.
+
+| Clip and bits | libx265 bytes | s | PSNR dB | SSIM |
+|---|---:|---:|---:|---:|
+| motion-8 | 8703 | 0.1708 | 40.302177 | 0.965877 |
+| quiet-8 | 5115 | 0.0964 | 42.251129 | 0.970020 |
+| grain-8 | 34559 | 0.1566 | 29.363665 | 0.719559 |
+| cuts-8 | 9041 | 0.1006 | 39.945677 | 0.951895 |
+| screen-8 | 10667 | 0.1024 | 37.924321 | 0.980168 |
+| motion-10 | 8560 | 0.1083 | 40.322814 | 0.967636 |
+| quiet-10 | 5358 | 0.0868 | 43.113393 | 0.974925 |
+| grain-10 | 34987 | 0.1932 | 29.397091 | 0.722631 |
+| cuts-10 | 9120 | 0.1694 | 40.044980 | 0.953675 |
+| screen-10 | 10405 | 0.1265 | 37.382512 | 0.979693 |
+
+### Matched PSNR
+
+| Clip and bits | QP | Rust bytes | Size ratio | Baseline s | Optimized s | Time ratio |
+|---|---:|---:|---:|---:|---:|---:|
+| motion-8 | 27–28 | 11975 | 1.38× | 2.6940 | 1.5538 | 9.10× |
+| quiet-8 | 24–25 | 3115 | 0.61× | 3.9183 | 1.3855 | 14.38× |
+| grain-8 | 34–35 | 31812 | 0.92× | 9.2412 | 2.2329 | 14.26× |
+| cuts-8 | 29–30 | 6287 | 0.70× | 7.9098 | 1.8145 | 18.03× |
+| screen-8 | 29–30 | 24426 | 2.29× | 5.7441 | 1.4691 | 14.35× |
+| motion-10 | 27–28 | 11598 | 1.35× | 3.6681 | 1.1789 | 10.89× |
+| quiet-10 | 23–24 | 3400 | 0.63× | 3.6739 | 1.3148 | 15.15× |
+| grain-10 | 34–35 | 31718 | 0.91× | 4.7710 | 2.0114 | 10.41× |
+| cuts-10 | 29–30 | 6198 | 0.68× | 5.2440 | 1.2372 | 7.30× |
+| screen-10 | 29–30 | 24825 | 2.39× | 4.3476 | 1.2175 | 9.62× |
+| Total | | 155353 | 1.14× | 51.2120 | 15.4157 | 11.76× |
+
+Across 10 bracketed clips, libx265 totaled 136515 bytes and 1.3110 s. Rust was within 1.3× the reference size on 6/10 and within 1.3× the reference time on 0/10.
+
+### Matched SSIM
+
+| Clip and bits | QP | Rust bytes | Size ratio | Baseline s | Optimized s | Time ratio |
+|---|---:|---:|---:|---:|---:|---:|
+| motion-8 | 25–26 | 14105 | 1.62× | 2.8552 | 1.3973 | 8.18× |
+| quiet-8 | 24–25 | 3215 | 0.63× | 3.7928 | 1.3440 | 13.95× |
+| grain-8 | 34–35 | 31966 | 0.92× | 9.2447 | 2.2379 | 14.29× |
+| cuts-8 | 29–30 | 6469 | 0.72× | 7.6273 | 1.7532 | 17.42× |
+| screen-8 | 22–23 | 36419 | 3.41× | 6.8198 | 1.6499 | 16.11× |
+| motion-10 | 25–26 | 14139 | 1.65× | 7.0381 | 1.5944 | 14.73× |
+| quiet-10 | 23–24 | 3455 | 0.64× | 3.8820 | 1.3239 | 15.26× |
+| grain-10 | 34–35 | 32080 | 0.92× | 4.7507 | 2.0276 | 10.49× |
+| cuts-10 | 29–30 | 6418 | 0.70× | 4.9107 | 1.3025 | 7.69× |
+| screen-10 | 23–24 | 35782 | 3.44× | 4.8819 | 1.3219 | 10.45× |
+| Total | | 184049 | 1.35× | 55.8033 | 15.9526 | 12.17× |
+
+Across 10 bracketed clips, libx265 totaled 136515 bytes and 1.3110 s. Rust was within 1.3× the reference size on 6/10 and within 1.3× the reference time on 0/10.
+## Lossy hostile inputs and fault injection
+
+Standalone Rust 2021 scratch builds used overflow checks. The hostile driver used optimization level 3, a fixed seed of `0x5783014a9a` and 20,000 cases. Each case constructed a fresh lossy encoder and submitted a three-picture batch when the format and rate settings allowed it. The middle picture carried sample changes, swaps, truncations, insertions, absent or extra planes, or out-of-range values. Other cases varied width, height, depth, chroma, QP, bitrate and frame rate. Extreme sizes included 8192×4352 with undersized planes, 8192×4354, and u32::MAX dimensions. No large frame allocation was required. The driver checked each expected success or rejection, output count and nonempty access units, or error code and message.
+
+- 4,000 encoded (2,005 QP, 1,995 bitrate), 16,000 rejected. The maximum was 132.786295 ms in case 12,503. Timing covers encoder construction and the attempted batch, excluding test data generation. The per-case threshold was 10 s.
+- Child peak RSS 8,448 KiB (Linux RUSAGE_CHILDREN). No panic, timeout or unexpected result.
+- In a separate run the first 100 accepted cases (43 at 8 bits and 57 at 10 bits, 49 QP and 51 bitrate) were decoded with OMVA and ffmpeg 9.1. All 300 pictures matched the encoder's reconstructed visible samples in display order in both decoders. For the remaining 3,900 accepted batches only the output count and nonempty access units were checked.
+
+The optimized snapshot passed all 27 unit tests available before corner_impulse was added. All 32 temporary faults were detected. Each fault was compiled separately from a clean copy. The first 24 checks used the in-module unit tests. The last eight used dual_decode_96x64_qp26, a scratch comparison of six 8-bit 4:2:0 testsrc2 pictures at 25 fps with the encoder's reconstructed samples. The unmodified stream matched in both decoders.
+
+|Planted fault|Failing test|
+|---|---|
+|Invert mirror sign of transform basis|normalization|
+|Delay chroma curve by one QP|chroma_curve|
+|Raise chroma QP above the table by one|chroma_curve|
+|Underestimate depth adjustment|chroma_curve|
+|Double second forward shift divisor|normalization|
+|Halve final inverse shift divisor|normalization|
+|Allow QP 52|quality_bounds|
+|Admit 9-bit lossy samples|quality_bounds|
+|Accept 4:2:2 in 4:2:0 mode|quality_bounds|
+|Choose preceding angular candidate one step too far|mode_prediction|
+|Choose planar twice in candidate list|mode_prediction, quality_changes_rate_and_error|
+|Reduce DC border weight|mode_prediction|
+|Halve vertical boundary correction|mode_prediction|
+|Discard previous anchor too soon|reordered_access_units|
+|Advance picture order count by two|reordered_access_units|
+|Allow zero frame rate|feedback|
+|Lower reservoir cap|feedback|
+|Reverse feedback correction|feedback|
+|Shift SAO lookup by one band|wrap_and_clip|
+|Invert SAO offset signs when applying|wrap_and_clip|
+|Reduce a quarter-luma tap by one|filters|
+|Reduce an eighth-chroma tap by one|filters|
+|Remove quarter-sample refinement|quarter_motion|
+|Ignore temporal direction in vector scaling|quarter_motion|
+|Clear slice SAO flag|dual_decode_96x64_qp26 (OMVA rejected, ffmpeg differed)|
+|Swap P and B slice types|dual_decode_96x64_qp26 (OMVA rejected, ffmpeg differed)|
+|Signal one QP too low|dual_decode_96x64_qp26 (OMVA rejected, ffmpeg differed)|
+|Reverse sign bits of SAO offsets|dual_decode_96x64_qp26 (OMVA differed, ffmpeg differed)|
+|Reverse motion difference sign bits|dual_decode_96x64_qp26 (OMVA differed, ffmpeg differed)|
+|Reverse split decision bit|dual_decode_96x64_qp26 (OMVA rejected, ffmpeg differed)|
+|Signal explicit chroma mode without its bins|dual_decode_96x64_qp26 (OMVA rejected, ffmpeg differed)|
+|Omit P access unit before B picture|dual_decode_96x64_qp26 (OMVA rejected, ffmpeg differed)|
+
 ## Next
 
-Complete the matched-quality, timing and robustness checks.
+No merge requested. Review the motion and screen size gaps and the speed results above.
