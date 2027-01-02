@@ -66,3 +66,9 @@ and at least 850 frames without an error on stderr.
 The final local build caught nine isolated planted mistakes, covering
 sequence wrap, jitter, fraction lost, AAC timestamps, nonce count
 replay, pause state, NTP conversion, AU length and CSRC size.
+
+The final Linux cargo test run passed 820 tests. Cargo clippy and
+cargo clippy --example full_rtp_rtsp passed. The release command
+`python3 .claude/skills/verify/check.py full-rtp-rtsp rtp-rtsp`
+passed both components, including another five loopback round trips.
+No other OS, remote peer or multicast validation. See draft PR 243.
