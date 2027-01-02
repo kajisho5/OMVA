@@ -36,7 +36,7 @@ fn sequence_loss_and_reports() {
 
 #[test]
 fn extensions_and_aggregation() {
-    let mut p = H.write(&[24,0,2,103,5,0,1,104]).unwrap();
+    let mut p = H.write(&[120,0,2,103,5,0,1,104]).unwrap();
     p[0] = 0xb1;
     p.splice(12..12,[1,2,3,4,0xbe,0xde,0,1,0,0,0,0]);
     p.extend([0,2]);
@@ -208,4 +208,31 @@ fn sampling_clock_is_independent_of_packet_order() {
         }
     }
     panic!("missing sender report");
+}
+
+#[test]
+fn aggregate_header_must_describe_its_contents() {
+    let receive = |media,data:&[u8]| {
+        let mut rx = Receiver::new(media,96,90000,None,8,500).unwrap();
+        let units = rx.push(&H.write(data).unwrap(),0).unwrap();
+        (units.len(),rx.stats().discarded)
+    };
+    // Layer 33 with TID 1 and layer 2 with TID 5. The two minima
+    // come from different NALs, in either order.
+    let mut ap = [96,17,0,2,65,9,0,2,66,21];
+    for _ in 0..2 {
+        assert_eq!(receive(Hevc,&ap),(2,0));
+        ap[2..].rotate_left(4);
+    }
+    assert_eq!(receive(Hevc,&[96,1,0,2,64,1]),(0,1));
+    for b in [1,16,18,21] {
+        ap[1] = b;
+        assert_eq!(receive(Hevc,&ap),(0,1));
+    }
+    assert_eq!(receive(Hevc,&[97,9,0,2,65,9,0,2,67,17]),(2,0));
+    assert_eq!(receive(Hevc,&[96,9,0,2,65,9,0,2,67,17]),(0,1));
+    for b in [24,56,88,248] {
+        assert_eq!(receive(Avc,&[b,0,1,39,0,1,104]),(0,1));
+    }
+    assert_eq!(receive(Avc,&[120,0,1,39,0,1,104]),(2,0));
 }
