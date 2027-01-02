@@ -140,6 +140,26 @@ fn main() -> Result<()> {
             }
             println!("signer trust and asset binding unchecked");
         },
+        "movie" => {
+            let m = checked(md::MovieMetadata::read(&input))?;
+            if args.len()==2 {
+                for (i,it) in m.items().iter().enumerate() {
+                    match &it.value {
+                        md::MovieValue::Title(s) => println!("{i} title {s}"),
+                        md::MovieValue::Picture { mime,name,bytes } =>
+                            println!("{i} {mime} {} bytes {}",bytes.len(),name.unwrap_or("")),
+                    }
+                }
+            } else {
+                let i:usize = arg(2)?.parse()?;
+                let value = args.get(4);
+                let out = match &m.items().get(i).ok_or("bad item index")?.value {
+                    md::MovieValue::Title(_) => checked(m.edit_title(i,value.map(String::as_str)))?,
+                    md::MovieValue::Picture { .. } => checked(m.edit_picture(i,value.map(fs::read).transpose()?.as_deref()))?,
+                };
+                save(arg(3)?,&out)?;
+            }
+        },
         "signature" => {
             let envelope = checked(md::ClaimSignature::read(&fs::read(arg(2)?)?))?;
             if !checked(envelope.verify(&input))? { return Err("claim signature mismatch".into()); }

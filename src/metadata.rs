@@ -307,3 +307,6 @@ mod xmp_packet;
 pub use xmp_packet::{Xmp,XmpField};
 mod image;
 pub use image::{ImageMetadata,Record,RecordKind,manifest_stores};
+mod movie;
+mod ebml;
+pub use movie::{MovieMetadata,MovieItem,MovieValue};

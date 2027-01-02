@@ -71,3 +71,14 @@ and deletion. Synthetic FFmpeg 9.1 files retained identical decoded RGB
 and matched independently assembled bytes after changing descriptions,
 GPS coordinates and removing Exif. Signed manifest stores also passed
 extraction and signature checks from fragmented APP11, PNG and BMFF.
+
+## Movie fields
+
+MovieMetadata lists localized Apple titles, classic user data, indexed
+QuickTime keys, covers, Matroska Segment titles, TITLE tags and attached
+images. Edits update the affected ancestor sizes, chunk and fragment
+addresses or EBML CRCs, seeks and cue positions. With FFmpeg 9.1,
+seven synthetic movies (fast start, two fragmented addressing modes,
+classic and indexed MOV, MP4 and MKV with PNG covers) passed read,
+length change and deletion. Every video and audio packet hash, PTS,
+DTS and duration matched both from the start and after a one-second seek.

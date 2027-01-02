@@ -371,7 +371,67 @@ def pictures(tmp):
     print("JPEG, PNG and WebP exact metadata and pixel tests passed", flush=True)
 
 
+def movies(tmp):
+    import json
+
+    def ff(*args):
+        subprocess.run(["ffmpeg", "-v", "error", "-nostdin", *args], check=True, timeout=40)
+
+    def probe(path, title, seek=False):
+        args = ["-read_intervals", "1%"] if seek else []
+        out = subprocess.check_output(["ffprobe", "-v", "error", *args, "-show_data_hash", "sha256",
+            "-show_packets", "-show_entries", "format_tags=title,artist:packet=stream_index,pts,dts,duration,data_hash",
+            "-of", "json", path], timeout=30)
+        obj = json.loads(out)
+        tags = {k.lower(): v for k, v in obj["format"]["tags"].items()}
+        assert tags.get("title") == title and tags["artist"] == "Synthetic", (path, tags)
+        packets = [(p["stream_index"], p.get("pts"), p.get("dts"), p.get("duration"), p["data_hash"])
+                   for p in obj["packets"] if p["stream_index"] < 2]
+        assert len(packets) > 10
+        return packets
+
+    base, front, back = [tmp/f for f in ("av.mp4", "front.png", "back.png")]
+    ff("-f", "lavfi", "-i", "testsrc2=s=96x64:r=12:d=2", "-f", "lavfi", "-i", "sine=d=2",
+       "-c:v", "libx264", "-bf", "2", "-g", "6", "-c:a", "aac", base)
+    for f, size in [(front, "30x18"), (back, "128x94")]:
+        ff("-f", "lavfi", "-i", "testsrc2=s="+size, "-frames:v", "1", f)
+    for name, options in [
+        ("fast.mp4", ["-movflags", "+faststart"]), ("classic.mov", []),
+        ("indexed.mov", ["-movflags", "+use_metadata_tags"]),
+        ("frag.mp4", ["-movflags", "+empty_moov+frag_keyframe+default_base_moof"]),
+        ("base.mp4", ["-movflags", "+empty_moov+frag_keyframe"]),
+        ("picture.mp4", ["-disposition:v:1", "attached_pic"]),
+        ("test.mkv", ["-attach", front, "-metadata:s:t", "mimetype=image/png", "-metadata:s:t", "filename=cover.png"]),
+    ]:
+        src, dst, end, pic, last = [tmp/(s+name) for s in ["source", "changed", "removed", "new", "last"]]
+        extra = ["-i", front, "-map", "0", "-map", "1"] if name == "picture.mp4" else []
+        title, replacement = "Movie 例", "Longer 字幕"*42
+        ff("-i", base, *extra, "-c", "copy", "-metadata", "title="+title, "-metadata", "artist=Synthetic",
+           *options, src)
+        entries = invoke("movie", src)
+        assert "0 title "+title in entries, entries
+        invoke("movie", src, "0", dst, replacement)
+        assert replacement in invoke("movie", dst)
+        invoke("movie", dst, "0", end)
+        assert " title " not in invoke("movie", end)
+        checks = [(dst, replacement), (end, None)]
+        if name in ["picture.mp4", "test.mkv"]:
+            for f in [src, dst, end]:
+                assert "image/png" in invoke("movie", f) and front.read_bytes() in f.read_bytes()
+            invoke("movie", end, "0", pic, back)
+            assert back.read_bytes() in pic.read_bytes() and front.read_bytes() not in pic.read_bytes()
+            invoke("movie", pic, "0", last)
+            assert invoke("movie", last) == "" and back.read_bytes() not in last.read_bytes()
+            checks += [(pic, None), (last, None)]
+        for seek in [False, True]:
+            expected = probe(src, title, seek)
+            for f, wanted in checks:
+                assert probe(f, wanted, seek) == expected, (name, f, seek)
+        print(name, "title, artwork, packet hashes, timestamps and seek passed", flush=True)
+
+
 def test(tmp):
+    movies(tmp)
     packets(tmp)
     profiles(tmp)
     pictures(tmp)
