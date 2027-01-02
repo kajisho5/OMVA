@@ -135,8 +135,9 @@ impl Encoder {
 
     /// Copy the visible reference samples to a packed planar 4:2:0 frame.
     pub fn reconstruction(&self) -> Option<Vec<u8>> {
-        let mut out = Vec::new();
-        for (i,p) in self.last.as_ref()?.iter().enumerate() {
+        let picture = self.last.as_ref()?;
+        let mut out = Vec::with_capacity(self.w*self.h+2*self.w.div_ceil(2)*self.h.div_ceil(2));
+        for (i,p) in picture.iter().enumerate() {
             let d = if i==0 { 1 } else { 2 };
             for row in p.data.chunks_exact(p.stride).take(self.h.div_ceil(d)) {
                 out.extend_from_slice(&row[..self.w.div_ceil(d)]);
