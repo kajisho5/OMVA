@@ -418,3 +418,4 @@ mod tests {
     }
 }
 pub mod avi;
+pub mod flv;
