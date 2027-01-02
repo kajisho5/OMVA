@@ -32,17 +32,18 @@ pub(super) fn register(out:&mut Vec<Spec>) {
     out.push(Spec::new("stereo","Pack left and right eyes, averaging chroma across each output cell.",2,vec![
         Arg::choice("layout","side_by_side|top_bottom|alternating_rows","side_by_side")]));
 
-    let luma = || vec![unit("low",0.5),unit("high",1.)];
+    let matrix = || Arg::choice("matrix","bt601|bt709|bt2020","bt709");
+    let luma = || vec![unit("low",0.5),unit("high",1.),matrix()];
     let hsv = || vec![Arg::real("hue",0.,360.,0.,"degrees"),Arg::real("radius",0.,180.,30.,"degrees"),
-        unit("min_s",0.2),unit("min_v",0.)];
+        unit("min_s",0.2),unit("min_v",0.),matrix()];
     out.push(Spec::new("luma_key","Mask the inclusive luma interval in white.",1,luma()));
     out.push(Spec::new("hsv_key","Mask a hue range above saturation and value minima in white.",1,hsv()));
     out.push(Spec::new("keep_luma","Desaturate pixels outside an inclusive luma interval.",1,luma()));
     out.push(Spec::new("keep_hsv","Desaturate pixels outside a hue, saturation and value selection.",1,hsv()));
     out.push(Spec::new("monochrome","Remove chroma while preserving luma.",1,vec![]));
-    out.push(Spec::new("pseudocolor","Map luma to a blue through green to red gradient.",1,vec![]));
+    out.push(Spec::new("pseudocolor","Map luma to a blue through green to red gradient.",1,vec![matrix()]));
     out.push(Spec::new("vibrance","Adjust saturation most strongly in muted colours.",1,vec![
-        Arg::real("amount",-1.,1.,0.,"ratio")]));
+        Arg::real("amount",-1.,1.,0.,"ratio"),matrix()]));
     out.push(Spec::new("palette","Quantize to the mean colours of the most populated 5-bit RGB cells.",1,vec![
         Arg::int("limit",1,256,16,"colours")]));
     out.push(Spec::new("palette_use","Replace each colour with the nearest supplied RGB triple.",1,vec![
@@ -286,6 +287,14 @@ fn pixel_filter(c:&Config,frames:&[Frame]) -> R<Frame> {
     let frame = &frames[0];
     let f = frame.format;
     let view = pixels::View::join(f.layout,f.width,f.height,f.depth,frame.planes.each_ref().map(Vec::as_slice))?;
+    let view = match c.name.as_str() {
+        "luma_key"|"keep_luma"|"hsv_key"|"keep_hsv"|"pseudocolor"|"vibrance" => view.with_weights(match c.s("matrix") {
+            "bt601" => [2990,5870,1140],
+            "bt2020" => [2627,6780,593],
+            _ => [2126,7152,722],
+        }),
+        _ => view,
+    };
     let color = |op| Ok(Frame {format:f,planes:view.color(op)?});
     let planes = view.split();
     let peak = f64::from(f.peak());

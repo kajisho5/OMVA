@@ -48,7 +48,7 @@ convert --list-filters
 | `sharpen`, `convolve`, `sobel`, `dilate`, `erode`, `median` | `radius`、`sigma`、`gain`、`kernel`（9つの数） | 輪郭の強調と抽出、9つのサンプルの最大・最小・中央値 | `unsharp`, `convolution`, `sobel`, `dilation`, `erosion`, `median` |
 | `denoise`, `bilateral`, `non_local_means`, `bm3d`, `haar`, `dct`, `deband`, `deblock` | 一覧を参照 | ノイズを減らす、色の段差をなめらかにする、ブロックの境目を目立たなくする。`bm3d`・`haar`・`dct` はとても小さいブロックで計算し、細かいノイズだけを取り除く | `bilateral`, `nlmeans`, `deblock` |
 | `remove_logo` | `x`、`y`、`width`、`height` | 長方形の中を、周りのサンプルから計算して埋める | `delogo` |
-| `noise` | `amplitude`（255段階）、`seed` | 画像ごとに違うノイズを加える。同じ `seed` なら同じ動画になる | `noise` |
+| `noise` | `amplitude` (0 to 255)、`seed` | 画像ごとに違うノイズを加える。同じ `seed` なら同じ動画になる | `noise` |
 | **形** | | | |
 | `rotate`, `zoom`, `shear`, `scroll`, `lens`, `perspective` | 一覧を参照 | 中心を基準に変形する。`rotate` と `perspective` は空いた所を色（既定は黒）で埋め、`scroll` は反対側から現れ、ほかは端のサンプルを繰り返す | `rotate`, `shear`, `scroll`, `lenscorrection`, `perspective` |
 | `vignette`, `mosaic` | `amount`、`red`、`green`、`blue`、`size` | 周辺を暗くする、正方形ごとに1色にする | `vignette`, `pixelize` |
@@ -57,12 +57,13 @@ convert --list-filters
 
 ## 4. 画像のサンプル
 
-- 色と形のフィルタは、16ビットの R・G・B で計算する。0 が黒、最大値が動画の白になる。行列と範囲は動画に書いてあるものを使い、書いていなければ convert の仮定に従う（convert-spec.md §5.3）。BT.709・BT.601・BT.2020 以外の行列は unsupported_format / unsupported_color_matrix とする
+- 色と形のフィルタは、16ビットの R・G・B で計算する。0 が黒、最大値が動画の白になる。行列と範囲は動画に書いてあるものを使う。ファイル（`colr`）とストリームで違うときは、再生ソフトと同じくファイルのほうを使う。どちらにも書いていなければ convert の仮定に従う（convert-spec.md §5.3）。BT.709・BT.601・BT.2020 以外の行列は unsupported_format / unsupported_color_matrix とする
 - ノイズとブロックのフィルタ、`median`、`monochrome`、`remove_logo` は、Y・Cb・Cr のサンプルをそのまま計算する
 - **フィルタが変えないサンプルは、1ビットも変わらない**。R・G・B に変換して戻すだけでは何も変わらない。Y は1画素、Cb と Cr は4画素に対応し、そのどれかが変わったときだけ計算し直す
 - 各画素は、いちばん近い Cb と Cr を使う。フィルタで画像を拡大すると、色の境目に2画素の段が見えることがある
 - フィルタが画素を変えるとき、白より明るい値と黒より暗い値は切り捨てる
 - ハイダイナミックレンジ（PQ・HLG）の動画は受け付けない。同じ数値でも意味が違うため
+- `--rate` で同じ画像を何度も表示するときは、表示する時刻ごとにフィルタをかける。フェードが途中で止まらないようにするため
 
 ## 5. 音声のフィルタ
 
@@ -78,12 +79,14 @@ convert --list-filters
 
 - **フィルタは、音声を画像に対してずらさず、長さもチャンネル数も変えない。** 変えてしまうフィルタは一覧に入れない
 - 途中から始まる、または途中で終わるフィルタは、5ミリ秒かけて切り替わる。切り替えの雑音を出さないため。`mix` とフェードは、指定した時刻ちょうどに始まり、終わる
+- 動画の音声が `mix` より後に始まるときは、2つ目の音声のうちそれより前の部分を入れず、残りを正しい時刻で鳴らす。2つ目の音声の途中にある休みもそのまま残す。`vibrato` は音を最大で 6ミリ秒 × `depth` 遅らせる
+- `declip` が直せない音割れを断るのは、指定した時刻の中だけ
 - フィルタの後の音は、最大値を超えることがある。`--gain`、`--loudness`、または `--true-peak` と `--limiter` で余裕を作らない限り、verification_failed / target_unreachable とする。何も言わずに波形を切ることはない
 - `mix` は、loudness と decode が読めるものを読む。WAV・MP3・FLAC・AAC と動画の音声で、1または2チャンネル
 
 ## 6. 処理の前の確認
 
-- 指定した時刻の中に画像や音声が1つもないフィルタは invalid_filter とする。動画より長いフェード、動画の外に完全にはみ出す画像、大きさの違う背景も同じ
+- 指定した時刻の中に画像や音声が1つもないフィルタは invalid_filter とする。動画より長いフェード、動画の外に完全にはみ出す画像、大きさの違う背景も同じ。`remove_logo` の位置、`perspective` の変形、`bm3d` の画像の大きさ（4 Mi 画素まで）が、この大きさの画像では成り立たないときも同じ。どれも、最初の画像を圧縮する前に分かる
 - `input` と `file` のファイルは、処理の前に読む。出力をそのどれかと同じにはできない：io_error / output_is_input
 
 ## 7. レポート

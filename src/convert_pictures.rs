@@ -150,10 +150,37 @@ pub struct Change<'a> {
     /// How many pictures are shown again, and how many are left out, for it.
     repeated: Option<(usize, usize)>,
     pub drawing: Option<Drawing<'a>>,
-    /// The names of the filters, the filters, and when the movie begins to show each picture.
-    filters: Option<(Vec<String>, Prepared, Vec<f64>)>,
+    filters: Option<Filters>,
     /// `None` if the pictures are copied.
     encoder: Option<(u8, Settings)>,
+}
+
+/// The filters for the pictures.
+struct Filters {
+    names: Vec<String>,
+    prepared: Prepared,
+    /// The number of the first shot of each picture, if the movie shows it.
+    firsts: Vec<Option<usize>>,
+}
+
+/// What the pictures are after the filters in the first shot, and what they were before if
+/// the filters do something else in a later one.
+type Filtered = ([Vec<u8>; 3], Option<[Vec<u8>; 3]>);
+
+impl Filters {
+    fn apply(&self, planes: [Vec<u8>; 3], picture: usize, shots: &[Shot]) -> R<Filtered> {
+        let Some(first) = self.firsts[picture] else { return Ok((planes, None)) };
+        let is_same = |number: usize| self.prepared.is_same((first, shots[first].start), (number, shots[number].start));
+        let goes_on = (first + 1..shots.len()).take_while(|&number| shots[number].picture == picture).any(|number| !is_same(number));
+        let before = goes_on.then(|| planes.clone());
+        Ok((self.prepared.apply(planes, first, shots[first].start)?, before))
+    }
+
+    /// The same for the shot `number`, unless it looks like the one in front of it.
+    fn again(&self, before: &[Vec<u8>; 3], number: usize, shots: &[Shot]) -> R<Option<[Vec<u8>; 3]>> {
+        let is_same = self.prepared.is_same((number - 1, shots[number - 1].start), (number, shots[number].start));
+        if is_same { Ok(None) } else { self.prepared.apply(before.clone(), number, shots[number].start).map(Some) }
+    }
 }
 
 fn invalid(message: String) -> PErr {
@@ -609,11 +636,15 @@ impl<'a> Change<'a> {
             (drawing, shots) = (Some(made), divided);
         }
         let is_changed = resize.is_some_and(|resize| resize.size.is_some()) || repeated.is_some() || wanted.qp.is_some() || texts.is_some() || recipe.is_some();
-        let starts: Vec<f64> = recipe.into_iter().flat_map(|_| pictures.times()).map(|(start, _)| start).collect();
         let filters = match recipe {
             Some(recipe) => {
-                let end = pictures.times().map(|(_, end)| end).fold(0.0, f64::max);
-                Some((recipe.names(), recipe.prepared(to, &color, is_guessed_709(from), end)?, starts))
+                let mut firsts = vec![None; pictures.durations().count()];
+                for (number, shot) in shots.iter().enumerate().rev() {
+                    firsts[shot.picture] = Some(number);
+                }
+                let color = picture::shown_colors(movie, track, color)?;
+                let times = shots.iter().map(|shot| (shot.start, shot.end));
+                Some(Filters { names: recipe.names(), prepared: recipe.prepared(to, &color, is_guessed_709(from), times)?, firsts })
             }
             None => None,
         };
@@ -666,8 +697,8 @@ impl<'a> Change<'a> {
             let number = frame.pts as usize;
             let planes = reshaper.apply(coarser.apply(frame)?);
             match &self.filters {
-                Some((_, filters, starts)) => filters.apply(planes, number, starts[number]),
-                None => Ok(planes),
+                Some(filters) => filters.apply(planes, number, &self.shots),
+                None => Ok((planes, None)),
             }
         };
         let mut encoder = Encoder::new(settings, 0)?;
@@ -689,10 +720,16 @@ impl<'a> Change<'a> {
         let (mut digests, mut waiting, mut next) = (Digest::new(), BTreeMap::new(), 0);
         encoder.side_by_side(
             |push| {
-                self.pictures()?.each(reshaped, |mut planes| {
+                self.pictures()?.each(reshaped, |(mut planes, before)| {
+                    let mut is_first = true;
                     // More than one shot if a text appears or disappears in between, and any
                     // number with another rate.
                     while let Some((number, shot)) = shots.next_if(|(_, shot)| shot.picture == picture) {
+                        if let Some(before) = before.as_ref().filter(|_| !std::mem::take(&mut is_first)) {
+                            if let Some(filters) = &self.filters {
+                                planes = filters.again(before, number, &self.shots)?.unwrap_or(planes);
+                            }
+                        }
                         let is_needed = shots.peek().is_some_and(|(_, next)| next.picture == picture);
                         let clean = is_needed.then(|| planes.clone());
                         let witness = pen.as_mut().map(|pen| pen.draw(number, &mut planes)).transpose()?.flatten();
@@ -897,7 +934,7 @@ impl<'a> Change<'a> {
                 ("rate", self.wanted_rate.map_or(Value::Nothing, |(number, parts)| text(format!("{number}/{parts}")))),
                 ("repeated", count(|repeated| repeated.0)),
                 ("dropped", count(|repeated| repeated.1)),
-                ("filters", self.filters.as_ref().map_or(Value::Nothing, |filters| text(filters.0.join(", ")))),
+                ("filters", self.filters.as_ref().map_or(Value::Nothing, |filters| text(filters.names.join(", ")))),
             ],
             row_per_field: false,
         }

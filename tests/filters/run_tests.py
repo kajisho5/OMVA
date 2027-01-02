@@ -112,6 +112,19 @@ def check_colors(folder):
         convert(source, folder / "o.mp4", "saturation factor=0.5")
         found = [plane[len(plane) // 2] for plane in planes(folder / "o.mp4")[3]]
         near(found, (code[0], 64 + code[1] / 2, 64 + code[2] / 2), 1.2, (matrix, is_full, rgb, "saturation"))
+        # None of the colours is green, and gray has the same luma.
+        convert(source, folder / "o.mp4", "keep_hsv hue=120 radius=10")
+        found = [plane[len(plane) // 2] for plane in planes(folder / "o.mp4")[3]]
+        near(found, (code[0], 128, 128), 1.2, (matrix, is_full, rgb, "keep_hsv"))
+    # What only the file states counts, and not what a picture of this size usually has.
+    code = flat(source, colors[0], "bt709")
+    strip = "h264_metadata=colour_primaries=2:transfer_characteristics=2:matrix_coefficients=2"
+    run(*FF, "-i", source, "-c", "copy", "-bsf:v", strip, folder / "box.mp4")
+    convert(folder / "box.mp4", folder / "o.mp4", "saturation factor=0.5")
+    near([plane[0] for plane in planes(folder / "o.mp4")[3]], (code[0], 64 + code[1] / 2, 64 + code[2] / 2), 1.2, "the colours of the file")
+    run(*FF, "-i", source, *X264, "-vf", "setparams=color_trc=smpte2084:color_primaries=bt2020:colorspace=bt2020nc", folder / "pq.mp4")
+    run(*FF, "-i", folder / "pq.mp4", "-c", "copy", "-bsf:v", strip, folder / "box.mp4")
+    refused(folder / "box.mp4", folder / "o.mp4", "gamma", code="unsupported_format")
     # Gray has the luma of the picture, and hue turns the colours without changing black and white.
     code = flat(folder / "flat.mp4", colors[0])
     convert(folder / "flat.mp4", folder / "o.mp4", "saturation factor=0")
@@ -143,6 +156,16 @@ def check_times(folder):
     white = flat(folder / "white.mp4", (1, 1, 1), seconds=3)
     for number, (ours, theirs) in enumerate(zip(planes(output), planes(folder / "ff.mp4"), strict=True)):
         near([sum(plane) / len(plane) for plane in ours], [sum(plane) / len(plane) for plane in theirs], 1, ("fade", number))
+    convert(folder / "white.mp4", output, "fade_in length=1 from=0.4", "fade_out length=1 blue=1")
+    for text in ("fade_in length=3.1", "fade_in length=2 from=1.5", f"brightness offset=0.1 from={12.1 / RATE} to={12.9 / RATE}"):
+        refused(source, output, text)
+    # A picture that is shown again at another rate is filtered for each of its times.
+    run(*FF, "-i", folder / "white.mp4", "-vf", "fps=1", *X264, folder / "slides.mp4")
+    convert(folder / "slides.mp4", output, "fade_in length=2", "noise amplitude=3", options=("--rate", str(RATE), "--qp", "4"))
+    slides = planes(output)
+    near([sum(picture[0]) / len(picture[0]) for picture in slides], [16 + 219 * min(number / RATE / 2, 1) for number in range(len(slides))], 2, "slides")
+    if len(slides) != 3 * RATE or slides[1][0] == slides[2][0]:
+        raise AssertionError(len(slides))
     convert(folder / "white.mp4", output, "fade_in length=1 from=0.4", "fade_out length=1 blue=1")
     blue = code_of((0, 0, 1))
     for number, picture in enumerate(planes(output)):
@@ -276,10 +299,10 @@ def check_refused(folder):
     for text in ("", "nothing", "brightness amount=1", "brightness offset=a", "brightness offset=2e9", "brightness offset", "brightness offset=0 offset=0",
                  'brightness offset="0', "brightness from=1", "brightness from=0.5 to=0.5", "brightness from=-1", "brightness from=nan", "fade_in", "fade_in length=0",
                  "fade_in length=1 to=2", "fade_out length=1 from=0", "fade_out length=1.5", "fade_in length=1 amount=1", "overlay", "lut", "lut file", "noise matrix=bt709",
-                 "rotate fill0=1", "convert_color", "levels black=1 white=0", "perspective m22=0"):
+                 "rotate fill0=1", "noise amplitude=256", "convert_color", "levels black=1 white=0", "perspective m22=0"):
         refused(source, output, text)
     for text in ("", "nothing", "brightness", "highpass hz=a", "highpass hz=30000", "echo", "echo milliseconds=0", "echo frames=3 milliseconds=3", "mix", "mix gain=3",
-                 "fade_in", "fade_in length=1 gain=1", "fade_out length=2", "tremolo from=1.5", "width width=2", "resample rate=8000", "quantize bits=8"):
+                 "fade_in", "fade_in length=1.5", "lowpass from=0.500001 to=0.500002", "fade_in length=1 gain=1", "fade_out length=2", "tremolo from=1.5", "width width=2", "resample rate=8000", "quantize bits=8"):
         refused(source, output, sound=[text])
     for text in (f"overlay input={folder / 'none.png'}", f"lut file={folder / 'none'}"):
         refused(source, output, text, code="file_not_found")
@@ -350,6 +373,25 @@ def check_sound(folder):
     # Filters follow each other.
     convert(source, output, sound=["highpass hz=1000", "fade_out length=0.5 to=2", "fade_in length=0.5"])
     near([level(heard(output, 2)[0], 5000, 48000, *time) / 0.1 for time in ((0.2, 0.3), (1, 1.5), (1.7, 1.8), (2.1, 2.5))], [0.5, 1, 0.5, 0], 0.03, "three filters")
+    # A vibrato changes the pitch and keeps the level, because nothing of the dry sound is left.
+    tones(folder / "one.m4a", "0.1*sin(1000*2*PI*t)")
+    convert(folder / "one.m4a", output, sound=["vibrato hz=5 depth=0.5"])
+    (single,) = heard(output, 1)
+    loud = [max(single[at:at + 480]) for at in range(24000, 96000, 480)]
+    near([min(loud), max(loud)], [0.1, 0.1], 0.004, "the level of a vibrato")
+    periods = [at for at in range(24000, 96000) if single[at - 1] < 0 <= single[at]]
+    pitch = [48000 * 20 / (periods[i + 20] - periods[i]) for i in range(len(periods) - 20)]
+    # The delay swings by 3 ms, 5 times in a second.
+    swing = 1000 * 0.0015 * 2 * math.pi * 5
+    near([min(pitch), max(pitch)], [1000 / (1 + swing / 1000), 1000 * (1 + swing / 1000)], 6, "the pitch of a vibrato")
+    # Overloads are repaired where the filter works, and harmless elsewhere.
+    tones(folder / "over.wav", "if(between(n\\,48000\\,48100)+between(n\\,96000\\,96002)\\,1\\,0.1)", codec=("-c:a", "pcm_f32le"))
+    run(*FF, "-i", folder / "over.wav", "-c:a", "flac", "-sample_fmt", "s32", folder / "over.flac")
+    refused(folder / "over.flac", output, sound=["declip limit=0.9"], code="unsupported_format")
+    convert(folder / "over.flac", output, sound=["declip limit=0.9 from=1.5"])
+    (single,) = heard(output, 1)
+    if max(single[48000:48100]) < 0.8 or max(single[95000:97000]) > 0.15:
+        raise AssertionError((max(single[48000:48100]), max(single[95000:97000])))
     # A frequency that a filter of ffmpeg has as well.
     convert(source, output, sound=["peak_eq hz=3000 q=1 gain=-9"])
     run(*FF, "-i", source, "-af", "equalizer=f=3000:t=q:w=1:g=-9", "-b:a", "256k", folder / "ff.m4a")
@@ -394,6 +436,15 @@ def check_mix(folder):
     (single,) = heard(output, 1)
     place = max(range(50000, len(single)), key=lambda at: abs(single[at]))
     near([place, abs(single[place] / single[48000])], [60000, 0.5], 1, "the delay")
+    # What lies behind a pause of the second sound is not heard earlier. Times that contradict
+    # the rate everywhere are refused.
+    tones(folder / "click.wav", "if(eq(n\\,120000)\\,0.5\\,0)", codec=("-c:a", "pcm_s16le"))
+    run(*FF, "-i", folder / "click.wav", "-af", "aselect=not(between(t\\,1\\,2))", "-c:a", "pcm_s16le", folder / "gap.mkv")
+    convert(folder / "silent.m4a", output, sound=[f"mix input={folder / 'gap.mkv'}"])
+    (single,) = heard(output, 1)
+    near([max(range(len(single)), key=lambda at: abs(single[at]))], [120000], 48, "behind a pause")
+    run(*FF, "-i", folder / "silent.m4a", "-c", "copy", "-bsf:a", "setts=ts=TS*3/2", folder / "slow.m4a")
+    refused(folder / "silent.m4a", output, sound=[f"mix input={folder / 'slow.m4a'}"], code="mismatch")
 
 
 def check_late(folder):
@@ -411,6 +462,12 @@ def check_late(folder):
     places = [(time - 0.05 - start, time + 0.05 - start) for time in (1.9, 2.5, 3.2, end - 0.25)]
     near([level(samples, 1000, 48000, *place) / 0.1 for place in places], [0, 0.5, 1, 0.5], 0.02, "late")
     refused(source, output, sound=["lowpass to=0.9"])
+    # What a second sound has before the sound of the movie begins is not heard later.
+    tones(folder / "click.wav", "if(eq(n\\,72000)\\,0.5\\,0)", codec=("-c:a", "pcm_s16le"))
+    convert(source, output, sound=["lowpass hz=100", f"mix input={folder / 'click.wav'}"])
+    (samples,) = heard(output, 1)
+    place = max(range(len(samples)), key=lambda at: abs(samples[at]))
+    near([start + place / 48000], [1.5], 0.0015, "the click behind the beginning")
 
 
 def check_peaks(folder):

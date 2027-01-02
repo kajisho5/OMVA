@@ -222,6 +222,9 @@ fn configured(name: &str, like: &str, arguments: &[(String, String)]) -> R<Confi
             let known: Vec<&str> = spec.args.iter().filter(|arg| is_open(arg)).map(outer_name).chain(extra(name).iter().copied()).collect();
             return Err(wrong(format!("the filter {name} has no argument {argument:?}, but: {}", known.join(", "))));
         };
+        if let Some(most) = most_of(name, inner).filter(|&most| value.parse::<i64>().is_ok_and(|value| value > most)) {
+            return Err(wrong(format!("{name}.{argument} = {value} must not be more than {most}")));
+        }
         given.push((inner.name, value.as_str()));
     }
     for arg in spec_of(like).args.iter().filter(|arg| RENAMED.iter().any(|name| name.0 == arg.name)) {
@@ -235,6 +238,11 @@ fn configured(name: &str, like: &str, arguments: &[(String, String)]) -> R<Confi
 
 fn spec_of(name: &str) -> &'static super::Spec {
     super::catalog().iter().find(|spec| spec.name == name).expect("a filter of the catalogue")
+}
+
+/// The greatest value of an argument that means codes of 8 bits here, and not of 16.
+fn most_of(filter: &str, arg: &Arg) -> Option<i64> {
+    (filter == "noise" && arg.name == "amplitude").then_some(255)
 }
 
 fn is_open(arg: &Arg) -> bool {
@@ -325,6 +333,22 @@ impl Step {
         }
     }
 
+    /// How far a fade has gone into its colour.
+    fn amount(&self, time: f64, length: f64, is_out: bool) -> f64 {
+        let amount = if is_out { (time - (self.to - length)) / length } else { 1.0 - (time - self.from) / length };
+        amount.clamp(0.0, 1.0)
+    }
+
+    /// A number that is the same for two pictures if the filter does the same with both.
+    fn state(&self, number: usize, time: f64) -> f64 {
+        match self.work {
+            _ if !self.is_at_work(time) => -1.0,
+            Work::Fade { length, is_out, .. } => self.amount(time, length, is_out),
+            _ if self.name == "noise" => number as f64,
+            _ => 1.0,
+        }
+    }
+
     fn form(&self) -> Form {
         match self.work {
             Work::Alone(_, form) => form,
@@ -345,7 +369,7 @@ impl Step {
                 let config = match self.name.as_str() {
                     // An amplitude in codes of 8 bits, and other noise in each picture.
                     "noise" => {
-                        let amplitude = (config.i("amplitude").min(255) * 257).to_string();
+                        let amplitude = (config.i("amplitude") * 257).to_string();
                         let seed = (config.i("seed") as u32).wrapping_add((number as u32).wrapping_mul(0x9E37_79B9)).to_string();
                         Cow::Owned(config.with("amplitude", &amplitude).with("seed", &seed).into_owned())
                     }
@@ -354,8 +378,7 @@ impl Step {
                 alone(&config, frame)
             }
             &Work::Fade { color, length, is_out } => {
-                let amount = if is_out { (time - (self.to - length)) / length } else { 1.0 - (time - self.from) / length };
-                compose::paint(&frame, color, Paint::Fade(amount.clamp(0.0, 1.0)))
+                compose::paint(&frame, color, Paint::Fade(self.amount(time, length, is_out)))
             }
             Work::Overlay { still, mode, opacity, place } => compose::overlay(&frame, &still.frame, *place, still.alpha.as_deref(), *opacity, *mode),
             Work::ChromaKey { still, color, inner, outer, spill } => {
@@ -507,8 +530,12 @@ impl Recipe {
         self.steps.iter().map(|step| step.name.clone()).collect()
     }
 
-    /// For pictures of this size in 4:2:0 with 8 bits, in a movie that ends at `end`.
-    pub fn prepared(&self, size: (u32, u32), color: &ColorInfo, is_709_if_unstated: bool, end: f64) -> R<Prepared> {
+    /// For pictures of this size in 4:2:0 with 8 bits. `times` says when the movie begins and
+    /// ends to show each of them, in seconds.
+    pub fn prepared(&self, size: (u32, u32), color: &ColorInfo, is_709_if_unstated: bool, times: impl Iterator<Item = (f64, f64)> + Clone) -> R<Prepared> {
+        let end = times.clone().map(|(_, end)| end).fold(0.0, f64::max);
+        let format = Format { width: size.0 as usize, height: size.1 as usize, depth: 8, layout: Layout::Yuv420 };
+        format.check()?;
         let mut steps = self.steps.clone();
         for step in &mut steps {
             if step.from >= end {
@@ -519,6 +546,14 @@ impl Recipe {
                 if length > step.to {
                     return Err(wrong(format!("the filter {} lasts {length} s, but ends {:.3} s behind the beginning", step.name, step.to)));
                 }
+            }
+            if let Work::Fade { length, is_out: false, .. } = step.work {
+                if step.from + length > end {
+                    return Err(wrong(format!("the filter {} would last until {} s, but the pictures end at {end:.3} s", step.name, step.from + length)));
+                }
+            }
+            if !times.clone().any(|(start, _)| step.is_at_work(start)) {
+                return Err(wrong(format!("the filter {} would change nothing, because no picture begins while it works", step.name)));
             }
             if let Work::Overlay { still, place: (x, y), .. } = &step.work {
                 let is_within = |at: i32, length: usize, size: u32| (at as i64) < size as i64 && at as i64 + length as i64 > 0;
@@ -535,6 +570,23 @@ impl Recipe {
             }
         }
         for step in &mut steps {
+            // What the size makes impossible is found before the long work.
+            if let Work::Alone(config, form) = &step.work {
+                match step.name.as_str() {
+                    "perspective" | "remove_logo" => {
+                        let format = if *form == Form::Rgb { Format { depth: 16, layout: Layout::Rgb, ..format } } else { format };
+                        let blank = std::array::from_fn(|plane| {
+                            let (width, height) = format.shape(plane);
+                            vec![0; width * height]
+                        });
+                        alone(config, Frame { format, planes: blank }).map_err(of_filter)?;
+                    }
+                    "bm3d" if size.0 < 4 || size.1 < 4 || size.0 as u64 * size.1 as u64 > 4 << 20 => {
+                        return Err(wrong(format!("the filter bm3d is for pictures with 4x4 to 4 Mi pixels, and not for {}x{}", size.0, size.1)));
+                    }
+                    _ => {}
+                }
+            }
             if let Work::Alone(config, Form::Rgb) = &step.work {
                 if let Some(table) = by_table(config).map_err(of_filter)? {
                     step.work = Work::Table(table);
@@ -572,6 +624,12 @@ pub struct Prepared {
 
 impl Prepared {
     /// Filter the picture with this number, which is shown from `time` on, in seconds.
+    /// Whether two pictures with the same samples, with these numbers and times, become the
+    /// same.
+    pub fn is_same(&self, a: (usize, f64), b: (usize, f64)) -> bool {
+        self.steps.iter().all(|step| step.state(a.0, a.1) == step.state(b.0, b.1))
+    }
+
     pub fn apply(&self, mut planes: [Vec<u8>; 3], number: usize, time: f64) -> R<[Vec<u8>; 3]> {
         let Samples { width, height, matrix, .. } = self.samples;
         let mut steps = self.steps.iter().filter(|step| step.is_at_work(time)).peekable();
@@ -619,7 +677,11 @@ pub fn listed() -> String {
             _ => spec.description,
         };
         let own = spec.args.iter().filter(|arg| is_open(arg) && !matches!((like, arg.name), ("fade", "amount") if like != name) && arg.name != "cube");
-        let mut arguments: Vec<String> = own.map(|arg| listed_argument(outer_name(arg), arg)).collect();
+        let own = own.map(|arg| match (arg.kind, most_of(name, arg)) {
+            (Kind::Integer { min, default, .. }, Some(max)) => Arg { kind: Kind::Integer { min, max, default }, ..*arg },
+            _ => *arg,
+        });
+        let mut arguments: Vec<String> = own.map(|arg| listed_argument(outer_name(&arg), &arg)).collect();
         arguments.extend(listed_extra(name));
         format!("    {{ \"name\": \"{name}\", \"description\": \"{}\", \"arguments\": [\n      {}\n    ] }}", json_escape(description), arguments.join(",\n      "))
     });
@@ -661,7 +723,12 @@ mod tests {
 
     fn prepared(texts: &[&str], size: (u32, u32), color: &ColorInfo) -> Prepared {
         let recipe = Recipe::read(texts).unwrap_or_else(|e| panic!("{}", e.message));
-        recipe.prepared(size, color, true, 10.0).unwrap_or_else(|e| panic!("{}", e.message))
+        recipe.prepared(size, color, true, times()).unwrap_or_else(|e| panic!("{}", e.message))
+    }
+
+    /// 25 pictures in each of 10 seconds.
+    fn times() -> impl Iterator<Item = (f64, f64)> + Clone {
+        (0..250).map(|number| (number as f64 / 25.0, (number + 1) as f64 / 25.0))
     }
 
     fn message(result: R<impl Sized>) -> String {
@@ -762,10 +829,26 @@ mod tests {
     #[test]
     fn a_matrix_that_is_not_stated_is_the_one_that_players_take() {
         let recipe = Recipe::read(&["brightness"]).unwrap_or_else(|e| panic!("{}", e.message));
-        let matrix = |stated, is_709| recipe.prepared((2, 2), &ColorInfo { matrix_coefficients: stated, ..Default::default() }, is_709, 1.0).map(|prepared| prepared.samples.matrix).ok();
+        let matrix = |stated, is_709| recipe.prepared((2, 2), &ColorInfo { matrix_coefficients: stated, ..Default::default() }, is_709, times()).map(|prepared| prepared.samples.matrix).ok();
         assert_eq!([None, Some(2), Some(1)].map(|stated| matrix(stated, true)), [Some("bt709"); 3]);
         assert_eq!([None, Some(2), Some(6)].map(|stated| matrix(stated, false)), [Some("bt601"); 3]);
         assert_eq!([matrix(Some(0), true), matrix(Some(10), true)], [None; 2]);
+    }
+
+    #[test]
+    fn pictures_that_are_shown_again_are_the_same_unless_a_filter_goes_on() {
+        let filters = |text: &str| prepared(&[text], (2, 2), &ColorInfo::default());
+        let same = |text: &str| filters(text).is_same((3, 0.5), (4, 0.6));
+        assert_eq!(["gamma", "fade_in length=2", "fade_in length=0.5", "fade_out length=1", "noise", "noise to=0.5", "gamma from=0.55", "fade amount=0.5"].map(same), [true, false, true, true, false, true, false, true]);
+    }
+
+    #[test]
+    fn what_the_size_makes_impossible_is_found_before_the_work() {
+        let error = |text: &str, size| Recipe::read(&[text]).and_then(|recipe| recipe.prepared(size, &ColorInfo::default(), true, times())).err().map(|e| e.code);
+        for (text, size) in [("remove_logo x=10 y=0 width=8 height=8 from=9", (16, 16)), ("perspective m20=-0.1 from=9", (16, 16)), ("bm3d from=9", (4096, 2160)), ("bm3d from=9", (2, 2))] {
+            assert_eq!(error(text, size).as_deref(), Some("invalid_filter"), "{text}");
+        }
+        assert_eq!([error("remove_logo x=8 y=0 width=8 height=8", (16, 16)), error("bm3d", (1920, 1080))], [None, None]);
     }
 
     #[test]
@@ -788,15 +871,15 @@ mod tests {
     fn what_cannot_be_meant_is_refused() {
         let color = ColorInfo::default();
         for text in ["brightness from=10", "fade_out length=11", "fade_out length=3 to=2"] {
-            let error = message(Recipe::read(&[text]).and_then(|recipe| recipe.prepared((2, 2), &color, true, 10.0)));
+            let error = message(Recipe::read(&[text]).and_then(|recipe| recipe.prepared((2, 2), &color, true, times())));
             assert!(error.starts_with("invalid_filter: "), "{text}: {error}");
         }
         for transfer in [16, 18] {
             let color = ColorInfo { transfer_characteristics: Some(transfer), ..Default::default() };
-            assert!(message(Recipe::read(&["gamma"]).and_then(|recipe| recipe.prepared((2, 2), &color, true, 10.0))).starts_with("unsupported_format"));
+            assert!(message(Recipe::read(&["gamma"]).and_then(|recipe| recipe.prepared((2, 2), &color, true, times()))).starts_with("unsupported_format"));
         }
         let color = ColorInfo { matrix_coefficients: Some(8), ..Default::default() };
-        assert!(message(Recipe::read(&["gamma"]).and_then(|recipe| recipe.prepared((2, 2), &color, true, 10.0))).starts_with("unsupported_color_matrix"));
+        assert!(message(Recipe::read(&["gamma"]).and_then(|recipe| recipe.prepared((2, 2), &color, true, times()))).starts_with("unsupported_color_matrix"));
         assert!(Recipe::read(&["gamma"; 65]).is_err());
     }
 

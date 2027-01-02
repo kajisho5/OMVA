@@ -136,6 +136,33 @@ fn animation_configuration(entry: &[u8], track: &Track) -> Option<Config> {
     }
 }
 
+/// What players take for the colours of the pictures whose stream states `color`. If the
+/// sample entry states others in a `colr` box, those count. R, G and B, and pictures that
+/// say themselves what their samples are, stay as they are.
+pub fn shown_colors(movie: &Movie, track: usize, color: ColorInfo) -> R<ColorInfo> {
+    let track = &movie.tracks[track];
+    let Some((_, place)) = track.entries.first() else { return Ok(color) };
+    if color.matrix_coefficients == Some(0) || matches!(configuration(movie, track, 0)?, Config::Single(_)) {
+        return Ok(color);
+    }
+    let entry = &movie.moov[place.clone()];
+    let stated = colours_of(entry)?;
+    Ok(ColorInfo {
+        colour_primaries: stated.colour_primaries.or(color.colour_primaries),
+        transfer_characteristics: stated.transfer_characteristics.or(color.transfer_characteristics),
+        matrix_coefficients: stated.matrix_coefficients.or(color.matrix_coefficients),
+        full_range: color.full_range || is_full_range(entry)?,
+        ..color
+    })
+}
+
+/// Whether a `colr` box of the kind `nclx` says that the samples use the full range.
+fn is_full_range(entry: &[u8]) -> R<bool> {
+    let boxes = if entry.len() > 86 { parse_boxes_full(entry, 86, entry.len())? } else { Vec::new() };
+    let content = boxes.iter().filter(|b| &b.typ == b"colr").map(|b| &entry[b.body_start..b.end]);
+    Ok(content.filter(|d| d.starts_with(b"nclx")).next().is_some_and(|d| d.get(10).is_some_and(|flag| flag >> 7 == 1)))
+}
+
 /// The colours that a sample entry states in a `colr` box (ISO/IEC 14496-12 §12.1.5, and
 /// `nclc` of QuickTime). 2 says that they are not known.
 fn colours_of(entry: &[u8]) -> R<ColorInfo> {

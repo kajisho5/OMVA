@@ -9,7 +9,7 @@ use super::Layout;
 pub struct Plane<'a> { w:usize,h:usize,peak:u16,p:&'a [u16] }
 
 #[derive(Clone,Copy)]
-pub struct View<'a> { layout:Layout,planes:[Plane<'a>;3] }
+pub struct View<'a> { layout:Layout,planes:[Plane<'a>;3],weights:[u32;3] }
 
 fn sampling(layout:Layout) -> (usize,usize) {
     match layout { Layout::Yuv420 => (2,2),Layout::Yuv422 => (2,1),_ => (1,1) }
@@ -19,8 +19,21 @@ impl<'a> View<'a> {
     pub fn join(layout:Layout,w:usize,h:usize,bits:u8,data:[&'a [u16];3]) -> R<Self> {
         let (sx,sy) = sampling(layout);
         let (cw,ch) = (w.div_ceil(sx),h.div_ceil(sy));
-        Ok(Self { layout, planes:[Plane::new(w,h,bits,data[0])?,
+        Ok(Self { layout, weights:BT709, planes:[Plane::new(w,h,bits,data[0])?,
             Plane::new(cw,ch,bits,data[1])?, Plane::new(cw,ch,bits,data[2])?] })
+    }
+
+    /// The shares of R, G and B in Y, in ten-thousandths.
+    pub fn with_weights(self,weights:[u32;3]) -> Self { Self { weights,..self } }
+
+    // Cr and Cb reach half of this distance from grey.
+    fn spans(self) -> (f64,f64) {
+        let [r,_,b] = self.weights.map(|w| f64::from(w)/10000.);
+        (2.*(1.-r),2.*(1.-b))
+    }
+
+    fn luma(self,rgb:[f64;3]) -> f64 {
+        rgb.iter().zip(self.weights).map(|(v,w)| v*(f64::from(w)/10000.)).sum()
     }
 
     pub fn split(self) -> [Plane<'a>;3] { self.planes }
@@ -35,7 +48,9 @@ impl<'a> View<'a> {
         if self.layout==Layout::Rgb { return [l,u/max,v/max]; }
         let mid = (max+1.)/2.;
         let (u,v) = ((u-mid)/max,(v-mid)/max);
-        [l+1.5748*v,l-0.1873*u-0.4681*v,l+1.8556*u].map(|s| s.clamp(0.,1.))
+        let (red,blue) = self.spans();
+        let [wr,wg,wb] = self.weights.map(f64::from);
+        [l+red*v,l-(wb*blue*u+wr*red*v)/wg,l+blue*u].map(|s| s.clamp(0.,1.))
     }
 
     fn matches(self,key:Key,x:usize,y:usize) -> bool {
@@ -44,7 +59,8 @@ impl<'a> View<'a> {
         match key {
             Key::Luma(lo,hi) => {
                 let weighted = if self.layout==Layout::Rgb {
-                    2126*u32::from(a.p[i])+7152*u32::from(b.p[i])+722*u32::from(c.p[i])
+                    let [wr,wg,wb] = self.weights;
+                    wr*u32::from(a.p[i])+wg*u32::from(b.p[i])+wb*u32::from(c.p[i])
                 } else { 10000*u32::from(a.p[i]) };
                 (lo..=hi).contains(&(f64::from(weighted)/(10000.*f64::from(a.peak))))
             }
@@ -56,7 +72,7 @@ impl<'a> View<'a> {
         }
     }
 
-    /// Return a full-size mask. Luma uses the original Y plane or BT.709 RGB weights. Hue is in degrees, saturation and value in [0,1].
+    /// Return a full-size mask. Luma uses the original Y plane or the weights for RGB. Hue is in degrees, saturation and value in [0,1].
     pub fn key(self,key:Key) -> R<Vec<u16>> {
         let a = self.planes[0];
         key.check()?;
@@ -110,7 +126,7 @@ impl<'a> View<'a> {
                 for y in cy*sy..((cy+1)*sy).min(a.h) {
                     for x in cx*sx..((cx+1)*sx).min(a.w) {
                         let rgb = self.rgb(x,y);
-                        let l = luma(rgb);
+                        let l = self.luma(rgb);
                         let [r,g,blue] = match op {
                             Color::Keep(k) if self.matches(k,x,y) => rgb,
                             Color::Keep(_) | Color::Mono => [l;3],
@@ -132,9 +148,10 @@ impl<'a> View<'a> {
                         let z = if self.layout==Layout::Rgb {
                             u += g*max; v += blue*max; r
                         } else {
-                            let y = luma([r,g,blue]);
-                            u += (blue-y)*max/1.8556+(max+1.)/2.;
-                            v += (r-y)*max/1.5748+(max+1.)/2.;
+                            let y = self.luma([r,g,blue]);
+                            let spans = self.spans();
+                            u += (blue-y)*max/spans.1+(max+1.)/2.;
+                            v += (r-y)*max/spans.0+(max+1.)/2.;
                             y
                         };
                         out[0][y*a.w+x] = (z*max).round() as u16;
@@ -149,7 +166,7 @@ impl<'a> View<'a> {
     }
 }
 
-fn luma([r,g,b]:[f64;3]) -> f64 { 0.2126*r+0.7152*g+0.0722*b }
+const BT709:[u32;3] = [2126,7152,722];
 
 fn hsv([r,g,b]:[f64;3]) -> [f64;3] {
     let m = r.max(g).max(b);

@@ -52,6 +52,12 @@ fn section(x:f64,state:&mut [f64;2],(b,a):([f64;3],[f64;2])) -> f64 {
     y
 }
 
+// How far the delay swings, and how much of the result is heard. A vibrato
+// with a part of the dry sound would be a flanger.
+fn shares(kind:Modulation,lfo:f64,depth:f64) -> (f64,f64) {
+    if matches!(kind,Modulation::Vibrato) { (lfo*depth,1.) } else { (lfo,depth) }
+}
+
 fn modulated(kind:Modulation,x:f64,phase:f64,lfo:f64,state:&mut [[f64;2];4],
              delayed:impl Fn(f64)->f64) -> f64 {
     match kind {
@@ -67,7 +73,7 @@ fn modulated(kind:Modulation,x:f64,phase:f64,lfo:f64,state:&mut [[f64;2];4],
         }
         Modulation::Tremolo => x*lfo,
         Modulation::Flanger => 0.5*(x+delayed(0.5+4.*lfo)),
-        Modulation::Vibrato => delayed(2.+6.*lfo),
+        Modulation::Vibrato => delayed(6.*lfo),
         Modulation::Chorus => (x+delayed(15.+6.*lfo)+delayed(24.+3.*math::sin_pi(phase*1.3)))/3.,
     }
 }
@@ -107,10 +113,10 @@ impl<'a> View<'a> {
         let mut out = Vec::with_capacity(self.p.len());
         for (i,&x) in self.p.iter().enumerate() {
             let phase = 2.*hz*(i/self.ch) as f64/self.rate as f64;
-            let lfo = 0.5+0.5*math::sin_pi(phase);
+            let (lfo,mix) = shares(kind,0.5+0.5*math::sin_pi(phase),depth);
             let delayed = |ms| self.delayed(i,ms*self.rate as f64/1000.);
             let wet = modulated(kind,x,phase,lfo,&mut states[i%self.ch],delayed);
-            out.push(blend(x,wet,depth));
+            out.push(blend(x,wet,mix));
         }
         Ok(out)
     }
@@ -349,7 +355,7 @@ mod tests {
         pcm[40] = 1.;
         let input = View::new(8000,1,&pcm).unwrap();
         let wet = input.modulate(Modulation::Vibrato,0.,1.).unwrap();
-        assert_eq!(wet[40],pcm[0]);
+        assert_eq!(wet[24],pcm[0]);
         assert_eq!(wet[0],0.);
         assert_eq!(input.modulate(Modulation::Vibrato,1.,0.).unwrap(),pcm);
         assert!(input.modulate(Modulation::Vibrato,101.,0.).is_err());
@@ -577,7 +583,7 @@ impl Processor {
                 let window = (27*rate as usize/1000+2)*ch;
                 for (i,frame) in input.chunks_exact(ch).enumerate() {
                     let phase = 2. * *hz*(start+i as u64) as f64/rate as f64;
-                    let lfo = 0.5+0.5*math::sin_pi(phase);
+                    let (lfo,mix) = shares(*kind,0.5+0.5*math::sin_pi(phase),*depth);
                     if matches!(kind,Modulation::Chorus|Modulation::Vibrato|Modulation::Flanger) {
                         if q.len()==window { q.drain(..ch); }
                         q.extend(frame);
@@ -591,7 +597,7 @@ impl Processor {
                             (1.-f)*read(n)+f*read(n+1)
                         };
                         let wet = modulated(*kind,x,phase,lfo,&mut states[k],delayed);
-                        out.push(blend(x,wet,*depth));
+                        out.push(blend(x,wet,mix));
                     }
                 }
             }

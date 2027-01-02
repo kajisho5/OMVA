@@ -87,6 +87,7 @@ impl Other {
         }
         let sound = Sound::of_input(input, 1)?;
         sound.is_mono_or_stereo("convert")?;
+        sound.check_times()?;
         Ok(Other::Coded(Box::new(sound)))
     }
 
@@ -239,6 +240,15 @@ impl Recipe {
                 let message = format!("the filter {} would work from {} s to {} s, but the sound goes from {start:.3} s to {end:.3} s", step.name, step.from, step.to);
                 return Err(wrong(message));
             }
+            let frame = |time: f64| ((time.clamp(start, end) - start) * sound.sample_rate as f64).ceil();
+            if frame(step.from) >= frame(step.to) {
+                return Err(wrong(format!("the filter {} would change nothing, because no sample lies between {} s and {} s", step.name, step.from, step.to)));
+            }
+            if let Work::Fade { length, is_out: false } = step.work {
+                if step.from + length > end {
+                    return Err(wrong(format!("the filter {} would last until {} s, but the sound ends at {end:.3} s", step.name, step.from + length)));
+                }
+            }
             if let Work::Fade { length, is_out: true } = step.work {
                 if length > step.to.min(end) {
                     return Err(wrong(format!("the filter {} lasts {length} s, but ends {:.3} s behind the beginning", step.name, step.to.min(end))));
@@ -291,7 +301,9 @@ enum Engine {
     Chain(Box<Chain>),
     /// The gain at a time: 0 at the first place and 1 at the second.
     Ramp(f64, f64),
-    Mix { blocks: Receiver<R<Vec<f64>>>, block: std::vec::IntoIter<f64>, gain: f64, is_over: bool },
+    /// `skipped` samples of the second sound would be heard before the sound of the movie
+    /// begins.
+    Mix { blocks: Receiver<R<Vec<f64>>>, block: std::vec::IntoIter<f64>, gain: f64, is_over: bool, skipped: usize },
 }
 
 /// A filter at work.
@@ -304,6 +316,9 @@ struct Running<'a> {
     position: u64,
     /// The samples whose filtered ones have not come yet.
     waiting: Vec<f64>,
+    /// For a filter that refuses samples from a certain value on: the greatest one that it
+    /// takes. It gets nothing else where it does not work.
+    most: Option<f64>,
 }
 
 impl<'a> Running<'a> {
@@ -323,10 +338,12 @@ impl<'a> Running<'a> {
                 let (sender, blocks) = sync_channel(WAITING);
                 let started = std::thread::Builder::new().spawn_scoped(scope, move || send(other, format, &sender));
                 started.map_err(|e| PErr::new("io_error", "backend_failure", format!("no thread for the second sound: {e}")))?;
-                Engine::Mix { blocks, block: Vec::new().into_iter(), gain: *gain, is_over: false }
+                let skipped = ((start - step.from).max(0.0) * format.rate as f64).round() as usize * format.channels;
+                Engine::Mix { blocks, block: Vec::new().into_iter(), gain: *gain, is_over: false, skipped }
             }
         };
-        Ok(Running { step, engine, format, start, position: 0, waiting: Vec::new() })
+        let most = step.config(format.rate)?.filter(|config| config.name == "declip").map(|config| config.f("limit") * (1.0 - 1e-9));
+        Ok(Running { step, engine, format, start, position: 0, waiting: Vec::new(), most })
     }
 
     fn time(&self, frame: usize) -> f64 {
@@ -344,9 +361,20 @@ impl<'a> Running<'a> {
     fn push(&mut self, mut samples: Vec<f64>) -> R<Vec<f64>> {
         let channels = self.format.channels;
         let count = samples.len() / channels;
+        let ahead = self.waiting.len() / channels;
+        if let Some(most) = self.most {
+            self.waiting.extend_from_slice(&samples);
+            for frame in 0..count {
+                if !(self.step.from..self.step.to).contains(&self.time(ahead + frame)) {
+                    samples[frame * channels..][..channels].iter_mut().for_each(|sample| *sample = sample.clamp(-most, most));
+                }
+            }
+        }
         match &mut self.engine {
             Engine::Chain(chain) => {
-                self.waiting.extend_from_slice(&samples);
+                if self.most.is_none() {
+                    self.waiting.extend_from_slice(&samples);
+                }
                 let mut filtered = Vec::with_capacity(samples.len());
                 chain.push(&samples, &mut |part| {
                     filtered.extend_from_slice(part);
@@ -414,8 +442,13 @@ impl<'a> Running<'a> {
 impl Engine {
     /// The next sample of the second sound, and silence behind its end.
     fn next(&mut self) -> R<f64> {
-        let Engine::Mix { blocks, block, gain, is_over } = self else { return Ok(0.0) };
+        let Engine::Mix { blocks, block, gain, is_over, skipped } = self else { return Ok(0.0) };
         loop {
+            if *skipped > 0 && block.len() > 0 {
+                let count = (*skipped).min(block.len());
+                block.nth(count - 1);
+                *skipped -= count;
+            }
             if let Some(sample) = block.next() {
                 return Ok(sample * *gain);
             }

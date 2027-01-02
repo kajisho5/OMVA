@@ -196,7 +196,7 @@ fn a_request_that_is_fulfilled_copies_the_sound() {
     // Someone who states a rate wants that rate.
     let (report, _) = succeed(&once, &["--gain", "0", "--sound-bit-rate", "128000"]);
     assert!(report.contains("\"encoded\"") && report.contains("\"bit_rate\":128000"), "{report}");
-    let average = report.split("\"average_bit_rate\":").nth(1).unwrap().split(' ').next().unwrap().parse::<f64>().unwrap();
+    let average = report.split("\"average_bit_rate\":").nth(1).unwrap().split([',', ' ']).next().unwrap().parse::<f64>().unwrap();
     assert!((100_000.0..=140_000.0).contains(&average), "{average}");
 }
 

@@ -48,7 +48,7 @@ The sound is decoded, filtered, and then gets its volume. `--loudness` is about 
 | `sharpen`, `convolve`, `sobel`, `dilate`, `erode`, `median` | `radius`, `sigma`, `gain`; `kernel` of nine numbers | Edges, and the greatest, smallest and middle of nine samples | `unsharp`, `convolution`, `sobel`, `dilation`, `erosion`, `median` |
 | `denoise`, `bilateral`, `non_local_means`, `bm3d`, `haar`, `dct`, `deband`, `deblock` | see the list | Less noise, smoother gradients, smaller block edges. `bm3d`, `haar` and `dct` work with very small blocks and remove only fine noise | `bilateral`, `nlmeans`, `deblock` |
 | `remove_logo` | `x`, `y`, `width`, `height` | A rectangle is calculated from what surrounds it | `delogo` |
-| `noise` | `amplitude` in steps of 255, `seed` | Other noise in each picture. The same `seed` gives the same movie | `noise` |
+| `noise` | `amplitude` (0 to 255), `seed` | Other noise in each picture. The same `seed` gives the same movie | `noise` |
 | **Shape** | | | |
 | `rotate`, `zoom`, `shear`, `scroll`, `lens`, `perspective` | see the list | About the centre. `rotate` fills with a colour (default black), `perspective` as well, `scroll` comes in at the other side, the others repeat the edge | `rotate`, `shear`, `scroll`, `lenscorrection`, `perspective` |
 | `vignette`, `mosaic` | `amount`, `red`, `green`, `blue`; `size` | Darker edges; squares of one colour | `vignette`, `pixelize` |
@@ -57,12 +57,13 @@ The last column names the filters of ffmpeg with the same purpose. Their argumen
 
 ## 4. The Samples of the Pictures
 
-- Filters for colours and shapes work on R, G and B with 16 bits. 0 is black and the greatest value is the white of the movie. The matrix and the range are those that the movie states. If it states none, they are what convert assumes (convert-spec.md §5.3). Matrices other than those of BT.709, BT.601 and BT.2020 are unsupported_format / unsupported_color_matrix
+- Filters for colours and shapes work on R, G and B with 16 bits. 0 is black and the greatest value is the white of the movie. The matrix and the range are those that the movie states. Where the file (`colr`) and the stream disagree, the file counts, as in players. If neither states them, they are what convert assumes (convert-spec.md §5.3). Matrices other than those of BT.709, BT.601 and BT.2020 are unsupported_format / unsupported_color_matrix
 - Filters against noise and for blocks, `median`, `monochrome` and `remove_logo` work on the samples of Y, Cb and Cr themselves
 - **A sample that no filter changes stays as it was**, bit by bit. The way through R, G and B changes nothing by itself. Y belongs to its pixel, Cb and Cr to their four pixels: they are calculated again only if one of these changed
 - Each pixel takes the Cb and Cr that lie nearest to it. When a filter makes the picture larger, edges of colour can show steps of two pixels
 - Values above white and below black are cut off where a filter changes a pixel
 - Movies with high dynamic range (PQ, HLG) are refused: the same numbers would mean something else there
+- With `--rate`, a picture that is shown several times is filtered for each of these times, so that a fade goes on evenly
 
 ## 5. Filters for Sound
 
@@ -78,12 +79,14 @@ The last column names the filters of ffmpeg with the same purpose. Their argumen
 
 - **A filter never moves the sound against the pictures, and never changes its length or its channels.** A filter that would do so is not in the list
 - A filter that does not work from the beginning to the end comes in and goes out within 5 ms, so that nothing clicks. `mix` and the fades begin and end exactly
+- If the sound of the movie begins later than `mix`, the part of the second sound in front of it is left out, and the rest is heard at its time. Pauses in the second sound stay. `vibrato` delays the sound by up to 6 ms × `depth`
+- `declip` refuses overloads that it cannot repair only within its times
 - The sound behind the filters can be louder than full scale. That is refused with verification_failed / target_unreachable, unless `--gain`, `--loudness` or `--true-peak` with `--limiter` make room. Nothing is cut off without a word
 - `mix` reads what loudness and decode read: WAV, MP3, FLAC, AAC and the sound of movies, with one or two channels
 
 ## 6. Checks Before the Work
 
-- A filter whose times contain no picture or no sound is invalid_filter, and so is a fade that is longer than the movie, a picture that would lie completely beside the movie, and a background of another size
+- A filter whose times contain no picture or no sound is invalid_filter, and so is a fade that is longer than the movie, a picture that would lie completely beside the movie, a background of another size, and a place of `remove_logo`, a distortion of `perspective` or a picture for `bm3d` (more than 4 Mi pixels) that is impossible for this size. All of this is found before the first picture is encoded
 - The files of `input` and `file` are read before the work. The output may not be one of them: io_error / output_is_input
 
 ## 7. Report
