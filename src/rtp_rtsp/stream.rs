@@ -187,8 +187,8 @@ impl Receiver {
     fn unpack(&mut self,h:Rtp,p:&[u8],packet:&[u8],out:&mut Vec<Unit>) -> R<()> {
         let timestamp = h.timestamp;
         let (start,end) = match self.media {
-            Avc if p[0]&31==24 => return self.aggregate(h,&p[1..],out),
-            Hevc if p[0]>>1==48 && p.len()>=2 => return self.aggregate(h,&p[2..],out),
+            Avc if p[0]&31==24 => return self.aggregate(h,p,out),
+            Hevc if p[0]>>1==48 && p.len()>=2 => return self.aggregate(h,p,out),
             Avc if p[0]&31==28 && p.len()>=2 => (p[1]&128!=0,p[1]&64!=0),
             Hevc if p[0]>>1==49 && p.len()>=3 => (p[2]&128!=0,p[2]&64!=0),
             Aac => {
@@ -221,7 +221,11 @@ impl Receiver {
         }
         Ok(())
     }
-    fn aggregate(&mut self,h:Rtp,mut p:&[u8],out:&mut Vec<Unit>) -> R<()> {
+    fn aggregate(&mut self,h:Rtp,payload:&[u8],out:&mut Vec<Unit>) -> R<()> {
+        // RFC 6184 §5.7 and RFC 7798 §4.4.2. Validate the
+        // complete aggregate before publishing even the first unit.
+        let mut p = &payload[if self.media==Hevc {2} else {1}..];
+        let (mut layer,mut tid,mut nri) = (63,7,0);
         self.abandon();
         let mut units = Vec::new();
         while !p.is_empty() {
@@ -229,10 +233,24 @@ impl Receiver {
             let n = usize::from(u16::from_be_bytes([p[0],p[1]]));
             let data = p.get(2..2+n).ok_or_else(|| bad("short aggregated NAL"))?;
             self.media.check(data)?;
+            if self.media==Hevc {
+                layer = layer.min((data[0]&1)<<5 | data[1]>>3);
+                tid = tid.min(data[1]&7);
+            } else {
+                nri = nri.max(data[0]&96);
+            }
             p = &p[2+n..];
             units.push(Unit { timestamp:h.timestamp,marker:p.is_empty() && h.marker,data:data.to_vec() });
         }
         if units.is_empty() { return Err(bad("empty aggregation packet")); }
+        if self.media==Hevc {
+            let outer = (payload[0]&1)<<5 | payload[1]>>3;
+            if units.len()<2 || layer!=outer || tid!=payload[1]&7 {
+                return Err(bad("inconsistent HEVC aggregation count, layer or temporal id"));
+            }
+        } else if payload[0]!=24|nri {
+            return Err(bad("inconsistent AVC aggregation priority or forbidden bit"));
+        }
         out.extend(units);
         Ok(())
     }
