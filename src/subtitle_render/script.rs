@@ -35,7 +35,7 @@ pub struct Script {
 
 pub(super) struct Line {
     pub align:u8,pub margin:[f64;3],pub pos:Option<[f64;2]>,pub origin:Option<[f64;2]>,
-    pub fade:f64,pub clip:Option<(String,bool)>,pub wrap:u8,
+    pub fade:f64,has_fade:bool,pub clip:Option<(String,bool)>,pub wrap:u8,
     pub runs:Vec<(Paint,String)>,pub time:f64,pub duration:f64,k:f64,
 }
 
@@ -197,7 +197,7 @@ impl Script {
             let style=self.styles.get(&ev.style).unwrap_or(&self.styles["default"]);
             let mut margin=style.margin;
             for (x,y) in margin.iter_mut().zip(ev.margin) { if y!=0. { *x=y; } }
-            let mut line=Line{align:style.align,margin,pos:None,origin:None,fade:1.,clip:None,wrap:self.wrap,
+            let mut line=Line{align:style.align,margin,pos:None,origin:None,fade:1.,has_fade:false,clip:None,wrap:self.wrap,
                 runs:Vec::new(),time:(ms-ev.start) as f64,duration:(ev.end-ev.start) as f64,k:0.};
             line.read(&ev.text,style,&self.styles)?;
             renderer.draw(&line,&mut image,ev.layer)?;
@@ -263,11 +263,16 @@ impl Line {
             let dur=self.duration;
             match name {
                 "pos"|"org"|"move"=>{
+                    if nested || (if name=="org" { self.origin.is_some() } else { self.pos.is_some() }) {
+                        return Err(bad("repeated or animated line position or origin"));
+                    }
                     let a=values(v)?;
                     let xy=match (name,a.as_slice()) {
                         ("pos"|"org",[x,y])=>[*x,*y],
                         ("move",[x,y,u,w,..]) if a.len()==4 || a.len()==6=>{
-                            let r=if a.len()==4 {t/dur} else {ramp(t,a[4],a[5])?};
+                            // ASS treats the explicit (0,0) time pair as the
+                            // four-argument form, not an instantaneous jump.
+                            let r=if a.len()==4 || (a[4]==0. && a[5]==0.) {t/dur} else {ramp(t,a[4],a[5])?};
                             [x+(u-x)*r,y+(w-y)*r]
                         }
                         _=>return Err(bad("invalid subtitle coordinates")),
@@ -316,13 +321,20 @@ impl Line {
                         }
                     }
                 }
-                "fad"|"fade"=>self.fade=match values(v)?.as_slice() {
-                    [a,b] if *a>=0. && *b>=0.=>ramp(t,0.,*a)?*(1.-ramp(t,dur-b,dur)?),
-                    [a,b,c,t1,t2,t3,t4] if t2<=t3 && [*a,*b,*c].iter().all(|x| (0.0..=255.).contains(x))=>
-                        1.-(a+(b-a)*ramp(t,*t1,*t2)?+(c-b)*ramp(t,*t3,*t4)?)/255.,
-                    _=>return Err(bad("invalid fade parameters")),
-                },
+                "fad"|"fade"=>{
+                    if nested || self.has_fade { return Err(bad("repeated or animated line fade")); }
+                    self.has_fade=true;
+                    self.fade=match values(v)?.as_slice() {
+                        [a,b] if name=="fad" && *a>=0. && *b>=0.=>ramp(t,0.,*a)?*(1.-ramp(t,dur-b,dur)?),
+                        [a,b,c,t1,t2,t3,t4] if name=="fade" && t2<=t3 && [*a,*b,*c].iter().all(|x| (0.0..=255.).contains(x))=>
+                            1.-(a+(b-a)*ramp(t,*t1,*t2)?+(c-b)*ramp(t,*t3,*t4)?)/255.,
+                        _=>return Err(bad("invalid fade parameters")),
+                    };
+                }
                 "clip"|"iclip"=>{
+                    if let Some((_,inverse))=&self.clip {
+                        if !nested || *inverse!=(name=="iclip") { return Err(bad("conflicting line clips")); }
+                    }
                     let mut shape=args(v)?.to_owned();
                     if nested {
                         let dest=values(v)?;
@@ -361,5 +373,39 @@ impl Line {
             if p.font.len()>256 || !(0.0..=16384.).contains(&p.size) { return Err(bad("invalid override font or size")); }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn draw(tags:&str,ms:u64) -> R<Vec<[u8;4]>> {
+        let text=format!("[Script Info]\nPlayResX: 64\nPlayResY: 48\n[Events]\nFormat: Start, End, Text\nDialogue: 0:00:01.00,0:00:03.00,{{\\an7\\bord0\\shad0{tags}\\p1}}m 0 0 l 8 0 8 6 0 6\n");
+        Script::parse(text.as_bytes())?.frame(&[],64,48,ms)
+    }
+
+    #[test]
+    fn zero_move_times_span_the_whole_event() {
+        for (ms,x,y) in [(1000,4,8),(1500,12,12),(2000,20,16),(2500,28,20)] {
+            let expected = draw(&format!("\\pos({x},{y})"),ms).unwrap();
+            assert_eq!(expected.iter().filter(|p| p[3]!=0).count(),48);
+            assert!(expected[y*64+x][3]>0);
+            for tag in [r"\move(4,8,36,24)",r"\move(4,8,36,24,0,0)"] {
+                assert!(draw(tag,ms).unwrap()==expected,"{tag} at {ms}");
+            }
+        }
+        assert!(draw(r"\move(4,8,36,24,0,0)",3000).unwrap().iter().all(|v| v[3]==0));
+    }
+
+    #[test]
+    fn conflicting_line_tags_do_not_silently_override() {
+        for tag in [r"\pos(0,0)\move(1,1,2,2)",r"\org(1,1)\org(2,2)",
+            r"\clip(0,0,8,8)\iclip(1,1,2,2)",r"\fad(0,0)\fade(0,0,0,0,0,1,1)",
+            r"\fade(1,2)",r"\fad(1,2,3,4,5,6,7)"] {
+            assert!(draw(tag,1500).is_err(),"{tag}");
+        }
+        let v = draw(r"\pos(0,0)\clip(0,0,2,6)\t(\clip(0,0,6,6))",2000).unwrap();
+        assert_eq!(v.iter().filter(|p| p[3]!=0).count(),24);
     }
 }
