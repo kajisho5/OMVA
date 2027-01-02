@@ -34,6 +34,8 @@ pub enum Kind { Signed, Unsigned, Float }
 pub struct Format {
     pub rate:u32,
     pub channels:u16,
+    /// Significant bits. Integer samples occupy the smallest whole number
+    /// of bytes, with zero padding at the least significant end.
     pub bits:u16,
     pub kind:Kind,
     pub little:bool,
@@ -48,11 +50,11 @@ pub struct Audio<'a> {
 impl Format {
     fn align(self) -> R<usize> {
         if self.rate==0 || self.channels==0 { return Err(bad("zero sample rate or channels")); }
-        if !matches!(self.bits,8|16|24|32|40|48|56|64) ||
+        if !(1..=64).contains(&self.bits) ||
             (self.kind==Kind::Float && !matches!(self.bits,32|64)) {
-            return Err(limit("expected byte-aligned PCM through 64 bits or binary32/64"));
+            return Err(limit("expected integer PCM through 64 bits or binary32/64"));
         }
-        Ok(usize::from(self.channels)*usize::from(self.bits/8))
+        Ok(usize::from(self.channels)*usize::from(self.bits.div_ceil(8)))
     }
 }
 
@@ -60,6 +62,15 @@ impl Audio<'_> {
     fn frames(self) -> R<usize> {
         let n = self.format.align()?;
         if !self.data.len().is_multiple_of(n) { return Err(bad("incomplete PCM frame")); }
+        let unused = (8-self.format.bits%8)%8;
+        if unused!=0 {
+            let width = usize::from(self.format.bits.div_ceil(8));
+            let low = if self.format.little { 0 } else { width-1 };
+            let mask = (1u8<<unused)-1;
+            if self.data.chunks_exact(width).any(|sample| sample[low]&mask!=0) {
+                return Err(bad("PCM sample has nonzero low padding bits"));
+            }
+        }
         Ok(self.data.len()/n)
     }
 
@@ -70,7 +81,7 @@ impl Audio<'_> {
         let f = self.format;
         if (kind==Kind::Float)!=(f.kind==Kind::Float) { return Err(limit("cannot change integer to float by repacking")); }
         let mut data = self.data.to_vec();
-        for p in data.chunks_exact_mut(usize::from(f.bits/8)) {
+        for p in data.chunks_exact_mut(usize::from(f.bits.div_ceil(8))) {
             if f.little!=little { p.reverse(); }
             if kind!=f.kind {
                 let i = if little { p.len()-1 } else { 0 };
@@ -128,6 +139,9 @@ fn read_aiff(mut r:Reader<'_>,compressed:bool) -> R<Audio<'_>> {
                     b"fl64"|b"FL64" if bits==64=>(Kind::Float,false),
                     _=>return Err(limit("unsupported AIFC compression or sample width")),
                 };
+                if kind==Kind::Signed && (bits>32 || (little && !bits.is_multiple_of(8))) {
+                    return Err(limit("unsupported AIFF integer sample precision"));
+                }
                 info = Some((Format {channels,rate,bits,kind,little},frames));
             }
             b"SSND"=>{
@@ -159,6 +173,7 @@ fn read_caf(mut r:Reader<'_>) -> R<Audio<'_>> {
     let channels = small(r.be32()?)?;
     let bits = small(r.be32()?)?;
     let kind = if flags&1!=0 { Kind::Float } else { Kind::Signed };
+    if kind==Kind::Signed && !matches!(bits,16|24|32) { return Err(limit("unsupported CAF integer precision")); }
     let format = Format {rate,channels,bits,kind,little:flags&2!=0};
     if format.align()?!=align as usize { return Err(bad("CAF packet size mismatch")); }
     let mut data = None;
@@ -190,6 +205,45 @@ fn read_au(mut r:Reader<'_>) -> R<Audio<'_>> {
     Ok(Audio {format,data:r.0})
 }
 
+// The first two bytes of the WAVEFORMATEXTENSIBLE subtype carry the tag.
+// EBU Tech 3306 Annex A.2 and the WAVE extensible format specification.
+const GUID_SUFFIX:[u8;14] = [0,0,0,0,16,0,128,0,0,170,0,56,155,113];
+
+fn wave_format(mut p:Reader<'_>) -> R<Format> {
+    let mut tag = p.le16()?;
+    let channels = p.le16()?;
+    let rate = p.le32()?;
+    let bytes = p.le32()?;
+    let align = p.le16()?;
+    let storage = p.le16()?;
+    let mut bits = storage;
+    if tag==0xfffe {
+        if p.le16()?!=22 || p.0.len()!=22 || !storage.is_multiple_of(8) {
+            return Err(bad("invalid WAVE extensible format length or container width"));
+        }
+        bits = p.le16()?;
+        if bits==0 || bits>storage { return Err(bad("invalid WAVE valid bits")); }
+        if bits.div_ceil(8)!=storage/8 { return Err(limit("WAVE samples with extra whole padding bytes")); }
+        let mask = p.le32()?;
+        if mask!=0 && mask.count_ones()!=u32::from(channels) {
+            return Err(bad("WAVE speaker mask disagrees with channel count"));
+        }
+        tag = p.le16()?;
+        if p.take(14)?!=GUID_SUFFIX { return Err(limit("unknown WAVE subtype GUID")); }
+    } else if !p.0.is_empty() && (p.le16()?!=0 || !p.0.is_empty()) {
+        return Err(limit("unexpected extra WAVE format data"));
+    }
+    let kind = match tag {
+        1 if bits<=8=>Kind::Unsigned,1=>Kind::Signed,3 if bits==storage=>Kind::Float,
+        _=>return Err(limit("unsupported WAVE format tag or precision")),
+    };
+    let f = Format {rate,channels,bits,kind,little:true};
+    if f.align()?!=usize::from(align) || rate.checked_mul(u32::from(align))!=Some(bytes) {
+        return Err(bad("WAVE byte rate or alignment mismatch"));
+    }
+    Ok(f)
+}
+
 fn read_wave(mut r:Reader<'_>,rf:bool) -> R<Audio<'_>> {
     let total = r.0.len();
     if r.le32()?!=u32::MAX || r.take(8)?!=b"WAVEds64" { return Err(bad("missing WAVE or ds64")); }
@@ -198,32 +252,33 @@ fn read_wave(mut r:Reader<'_>,rf:bool) -> R<Audio<'_>> {
     if size(ds.le64()?)?!=total-4 { return Err(bad("ds64 file length mismatch")); }
     let data_len = size(ds.le64()?)?;
     let frames = ds.le64()?;
-    if ds.le32()?!=0 || n!=28 { return Err(limit("extended ds64 chunk table")); }
+    let entries = ds.le32()? as usize;
+    if entries>ds.0.len()/12 || entries>r.0.len()/8 { return Err(bad("truncated ds64 size table")); }
+    if entries>65536 { return Err(limit("too many extended chunk sizes")); }
+    let mut sizes = std::collections::BTreeMap::new();
+    for _ in 0..entries {
+        let id = ds.word::<4>()?;
+        if &id==b"data" || &id==b"ds64" { return Err(bad("invalid ds64 size table entry")); }
+        if sizes.insert(id,size(ds.le64()?)?).is_some() {
+            return Err(limit("ambiguous repeated ds64 size identifier"));
+        }
+    }
+    // A placeholder can leave unused space after the valid entries.
+    r.take(n%2)?;
     let (mut format,mut data) = (None,None);
     while !r.0.is_empty() {
         let id = r.take(4)?;
         let len = r.le32()?;
-        let count = if id==b"data" && len==u32::MAX { data_len } else { len as usize };
-        let mut p = Reader(r.take(count)?);
+        if id==b"ds64" { return Err(bad("duplicate ds64 chunk")); }
+        let count = if len!=u32::MAX { len as usize }
+            else if id==b"data" { data_len }
+            else { sizes.remove(id).ok_or_else(|| bad("missing ds64 entry for large chunk"))? };
+        let p = Reader(r.take(count)?);
         r.take(count%2)?;
         match id {
             b"fmt "=>{
                 if format.is_some() { return Err(bad("duplicate fmt chunk")); }
-                let tag = p.le16()?;
-                let channels = p.le16()?;
-                let rate = p.le32()?;
-                let bytes = p.le32()?;
-                let align = p.le16()?;
-                let bits = p.le16()?;
-                let kind = match tag {
-                    1 if bits==8=>Kind::Unsigned,1=>Kind::Signed,3=>Kind::Float,
-                    _=>return Err(limit("unsupported WAVE format tag")),
-                };
-                let f = Format {rate,channels,bits,kind,little:true};
-                if f.align()?!=usize::from(align) || rate.checked_mul(u32::from(align))!=Some(bytes) {
-                    return Err(bad("WAVE byte rate or alignment mismatch"));
-                }
-                format = Some(f);
+                format = Some(wave_format(p)?);
             }
             b"data"=>{
                 if data.is_some() || count!=data_len { return Err(bad("duplicate or inconsistent data chunk")); }
@@ -232,6 +287,7 @@ fn read_wave(mut r:Reader<'_>,rf:bool) -> R<Audio<'_>> {
             _=>(),
         }
     }
+    if !sizes.is_empty() { return Err(bad("unused ds64 chunk size")); }
     let audio = Audio {format:format.ok_or_else(|| bad("missing fmt"))?,data:data.ok_or_else(|| bad("missing data"))?};
     if rf && frames!=0 && frames!=audio.frames()? as u64 { return Err(bad("RF64 sample count mismatch")); }
     Ok(audio)
@@ -273,7 +329,7 @@ pub fn write(container:Container,a:Audio<'_>) -> R<Vec<u8>> {
         Container::Wave64=>return Err(limit("Wave64 size and alignment rules unavailable")),
         Container::Aiff | Container::Aifc=>{
             let compressed = container==Container::Aifc;
-            if f.channels>32767 || f.kind==Kind::Unsigned || (f.little && float) ||
+            if f.channels>32767 || f.kind==Kind::Unsigned || (f.little && (float || !f.bits.is_multiple_of(8))) ||
                 (!compressed && (f.little || float)) || (!float && f.bits>32) {
                 return Err(limit("unsupported AIFF PCM representation"));
             }
@@ -320,14 +376,14 @@ pub fn write(container:Container,a:Audio<'_>) -> R<Vec<u8>> {
             out.extend([0;4]);
         }
         Container::Au=>{
-            if f.little || f.kind==Kind::Unsigned || (!float && f.bits>32) { return Err(limit("AU requires big-endian signed PCM or float")); }
+            if f.little || f.kind==Kind::Unsigned || (!float && !matches!(f.bits,8|16|24|32)) { return Err(limit("AU requires big-endian signed PCM or float")); }
             let code = if float { if f.bits==32 { 6 } else { 7 } } else { u32::from(f.bits/8)+1 };
             out.extend(b".snd");
             for v in [32,length(n)?,code,f.rate,u32::from(f.channels),0,0] { out.extend(v.to_be_bytes()); }
         }
         Container::Rf64 | Container::Bw64=>{
-            if !f.little || (f.bits==8)!=(f.kind==Kind::Unsigned) || (!float && f.bits>32) {
-                return Err(limit("WAVE requires little-endian unsigned 8, signed 16/24/32 or float"));
+            if !f.little || (f.bits<=8)!=(f.kind==Kind::Unsigned) {
+                return Err(limit("WAVE requires little-endian unsigned through 8 bits, signed above 8 or float"));
             }
             let rf = container==Container::Rf64;
             pad = n%2==1;
@@ -335,22 +391,36 @@ pub fn write(container:Container,a:Audio<'_>) -> R<Vec<u8>> {
             out.extend(u32::MAX.to_le_bytes());
             out.extend(b"WAVEds64");
             out.extend(28u32.to_le_bytes());
-            let total = 72+n as u64+u64::from(pad)+if float { 14 } else { 0 };
+            // RF64 uses the extended header for multichannel and high
+            // precision samples. BS.2088-2 §2.6.2 discourages it for BW64.
+            let extended = rf && (f.channels>2 || !f.bits.is_multiple_of(8) || (!float && f.bits>16));
+            let fmt_len = if extended { 40u32 } else if float { 18 } else { 16 };
+            let total = 56+u64::from(fmt_len)+n as u64+u64::from(pad)+if float { 12 } else { 0 };
             out.extend(total.to_le_bytes());
             out.extend((n as u64).to_le_bytes());
             out.extend((if rf { frames as u64 } else { 0 }).to_le_bytes());
             out.extend([0;4]);
             out.extend(b"fmt ");
-            out.extend((if float { 18u32 } else { 16 }).to_le_bytes());
-            out.extend((if float { 3u16 } else { 1 }).to_le_bytes());
+            let tag = if float { 3u16 } else { 1 };
+            out.extend(fmt_len.to_le_bytes());
+            out.extend((if extended { 0xfffe } else { tag }).to_le_bytes());
             out.extend(f.channels.to_le_bytes());
             out.extend(f.rate.to_le_bytes());
             let bytes = f.rate.checked_mul(align as u32).ok_or_else(|| limit("WAVE byte rate overflow"))?;
             out.extend(bytes.to_le_bytes());
             out.extend(small(align as u32)?.to_le_bytes());
-            out.extend(f.bits.to_le_bytes());
+            if extended {
+                out.extend((8*f.bits.div_ceil(8)).to_le_bytes());
+                out.extend(22u16.to_le_bytes());
+                out.extend(f.bits.to_le_bytes());
+                out.extend(0u32.to_le_bytes()); // No speaker positions supplied.
+                out.extend(tag.to_le_bytes());
+                out.extend(GUID_SUFFIX);
+            } else {
+                out.extend(f.bits.to_le_bytes());
+                if float { out.extend([0;2]); }
+            }
             if float {
-                out.extend([0;2]);
                 out.extend(b"fact");
                 out.extend(4u32.to_le_bytes());
                 out.extend(u32::try_from(frames).unwrap_or(u32::MAX).to_le_bytes());
@@ -382,6 +452,69 @@ mod tests {
                 let bytes = write(container,a).unwrap();
                 assert_eq!(read(&bytes).unwrap(),(container,a));
                 for n in 0..bytes.len() { assert!(read(&bytes[..n]).is_err()); }
+            }
+        }
+    }
+
+    #[test]
+    fn left_justified() {
+        // AIFF-C Sound Data, p. 12. A 12-bit 101000010111 sample is A1 70.
+        let a = Audio {format:Format {bits:12,..F},data:&[0xa1,0x70]};
+        assert_eq!(a.convert(Kind::Unsigned,true).unwrap(),[0x70,0x21]);
+        for bits in 1u16..=64 {
+            let width = usize::from(bits.div_ceil(8));
+            for container in [Container::Aiff,Container::Aifc,Container::Rf64,Container::Bw64] {
+                let little = matches!(container,Container::Rf64|Container::Bw64);
+                if !little && bits>32 { continue; }
+                let mut data = vec![0;3*width];
+                data[if little {width-1} else {0}] = 128;
+                let kind = if little && bits<=8 { Kind::Unsigned } else { Kind::Signed };
+                let format = Format {bits,kind,little,..F};
+                let a = Audio {format,data:&data};
+                let mut bytes = write(container,a).unwrap();
+                assert_eq!(read(&bytes).unwrap(),(container,a));
+                if !bits.is_multiple_of(8) {
+                    let pos = bytes.len()-data.len()-data.len()%2;
+                    bytes[pos+if little {0} else {width-1}] |= 1;
+                    assert!(read(&bytes).is_err());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn extensible() {
+        let f = Format {bits:20,channels:6,little:true,..F};
+        let a = Audio {format:f,data:&[0;18]};
+        let mut raw = write(Container::Rf64,a).unwrap();
+        assert_eq!(&raw[56..60],&[254,255,6,0]);
+        assert_eq!(&raw[70..76],&[24,0,22,0,20,0]);
+        assert_eq!(&raw[80..96],&[1,0,0,0,0,0,16,0,128,0,0,170,0,56,155,113]);
+        raw[76] = 63;
+        assert_eq!(read(&raw).unwrap().1,a);
+        for (at,value) in [(72,21),(74,25),(74,0),(76,3),(80,2),(95,0)] {
+            let mut bad = raw.clone();
+            bad[at] = value;
+            assert!(read(&bad).is_err());
+        }
+        for n in 0..raw.len() { assert!(read(&raw[..n]).is_err()); }
+    }
+
+    #[test]
+    fn extended_chunk_lengths() {
+        for container in [Container::Rf64,Container::Bw64] {
+            let a = Audio {format:Format {little:true,..F},data:&[1,2]};
+            let mut bytes = write(container,a).unwrap();
+            bytes[16..20].copy_from_slice(&40u32.to_le_bytes());
+            bytes[44..48].copy_from_slice(&1u32.to_le_bytes());
+            bytes.splice(48..48,*b"JUNK\x03\0\0\0\0\0\0\0JUNK\xff\xff\xff\xffabc\0");
+            let length = (bytes.len()-8) as u64;
+            bytes[20..28].copy_from_slice(&length.to_le_bytes());
+            assert_eq!(read(&bytes).unwrap(),(container,a));
+            for i in [44,48,59,64] {
+                let mut broken = bytes.clone();
+                broken[i] ^= 128;
+                assert!(read(&broken).is_err());
             }
         }
     }

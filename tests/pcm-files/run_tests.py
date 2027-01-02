@@ -44,6 +44,32 @@ def verify(folder):
             media.write_bytes(media.read_bytes()[:-1])
             run(BIN,media,back,"read",ok=False)
     run(BIN,raw,media,"au","u8be",44100,1,ok=False)
+    for container in ("aiff","aifc","rf64","bw64"):
+        wave = container.endswith("64")
+        order = "little" if wave else "big"
+        for bits in (1,4,8,12,16,20,24,28,32,64):
+            if bits==64 and not wave:
+                continue
+            width = (bits+7)//8
+            prefix = "u" if wave and bits<=8 else "s"
+            endian = "le" if wave else "be"
+            vector = [0,-1,1,4,2**(bits-1),-2]
+            samples = b"".join(((v%(1<<bits))<<(width*8-bits)).to_bytes(width,order) for v in vector)
+            raw.write_bytes(samples*100)
+            fmt = f"{prefix}{bits}{endian}"
+            run(BIN,raw,media,container,fmt,44100,6)
+            assert run(BIN,media,back,"read").split()[:3]==[b"44100",b"6",str(bits).encode()]
+            assert back.read_bytes()==raw.read_bytes()
+            # There is no s64le raw muxer in the pinned build.
+            codec = f"{prefix}{width*8}"+(endian if width>1 else "")
+            output = ["-c:a","copy","-f","data"] if bits==64 else ["-f",codec]
+            decoded = run("ffmpeg","-v","error","-xerror","-i",media,"-map","0:a:0",*output,"pipe:1")
+            assert decoded==raw.read_bytes(),(container,fmt,len(decoded))
+            if bits%8:
+                broken = bytearray(samples)
+                broken[0 if wave else width-1] |= 1
+                raw.write_bytes(broken)
+                run(BIN,raw,media,container,fmt,44100,6,ok=False)
 
 
 if __name__ == "__main__":
