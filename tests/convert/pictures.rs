@@ -127,10 +127,10 @@ fn check_pictures(input: &TestFile, output: &TestFile, size: (u32, u32)) {
 fn a_new_size_keeps_the_pictures_their_times_and_everything_else() {
     let input = TestFile::new(&progressive(&[grey_track(SIZE, 80, Stream::default()), sound(50)]));
     for (request, size, stated) in [
-        (&["--size", "128x72"][..], (128, 72), "\"size\":\"128x72\", \"qp\":22"),
+        (&["--size", "128x72"][..], (128, 72), "\"size\":\"128x72\", \"codec\":\"h264\", \"chroma\":\"4:2:0\", \"bits\":8, \"lossless\":false, \"qp\":22"),
         (&["--size", "32x"], (32, 18), "\"input_size\":\"64x36\", \"size\":\"32x18\""),
-        (&["--size", "x20", "--qp", "10"], (36, 20), "\"size\":\"36x20\", \"qp\":10"),
-        (&["--qp", "18"], SIZE, "\"size\":\"64x36\", \"qp\":18, \"pictures\":80, \"key_frames\":2"),
+        (&["--size", "x20", "--qp", "10"], (36, 20), "\"size\":\"36x20\", \"codec\":\"h264\", \"chroma\":\"4:2:0\", \"bits\":8, \"lossless\":false, \"qp\":10"),
+        (&["--qp", "18"], SIZE, "\"size\":\"64x36\", \"codec\":\"h264\", \"chroma\":\"4:2:0\", \"bits\":8, \"lossless\":false, \"qp\":18, \"quality\":null, \"pictures\":80, \"key_frames\":2"),
     ] {
         let (report, output) = succeed(&input, request);
         assert!(report.contains(stated), "{report}");

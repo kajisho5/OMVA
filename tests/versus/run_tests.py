@@ -119,12 +119,12 @@ SLOWER = {
     ("convert", "5 s of 1080p as 720p"): (2.4, SLOW_ENCODING),
     ("convert", "5 s of 1080p with a fade and stronger colours"): (6, SLOW_FILTERS),
     ("convert", "subtitles drawn into 5 s of 1080p"): (2.4, SLOW_ENCODING),
-    ("convert", "the sound of 1 min of 1080p as AC-3"): (14, "the sound is decoded on one thread, encoded on one thread, and decoded again twice. The ratio depends on the processor: 7.6 was measured"),
-    ("convert", "5 s of 1080p as VP8"): (9.5, SLOW_CODECS + ". libvpx has vector instructions written by hand. The ratio depends on the processor: 5.0 was measured"),
-    ("convert", "5 s of 1080p as FFV1"): (14, SLOW_CODECS + ". The ratio depends on the processor: 7.6 was measured"),
-    ("convert", "5 s of 1080p as Motion JPEG"): (30, SLOW_CODECS + ". The ratio depends on the processor: 16.7 was measured"),
-    ("convert", "5 s of 1080p as Hap"): (30, SLOW_CODECS + ". The ratio depends on the processor: 16.2 was measured"),
-    ("convert", "5 s of 1080p as uncompressed pictures with 10 bits"): (20, SLOW_CODECS + ". The ratio depends on the processor: 11.2 was measured"),
+    ("convert", "the sound of 1 min of 1080p as AC-3"): (10, "the sound is decoded on one thread, encoded on one thread, and decoded again twice. The ratio depends on the processor: 5.4 was measured"),
+    ("convert", "5 s of 1080p as VP8"): (9.5, SLOW_CODECS + ". libvpx has vector instructions written by hand. The ratio depends on the processor: 4.9 was measured"),
+    ("convert", "5 s of 1080p as FFV1"): (15, SLOW_CODECS + ". The ratio depends on the processor: 8.1 was measured"),
+    ("convert", "5 s of 1080p as Motion JPEG"): (22, SLOW_CODECS + ". The ratio depends on the processor: 11.9 was measured"),
+    ("convert", "5 s of 1080p as Hap"): (25, SLOW_CODECS + ". The ratio depends on the processor: 13.6 was measured"),
+    ("convert", "5 s of 1080p as uncompressed pictures with 10 bits"): (14, SLOW_CODECS + ". The ratio depends on the processor: 7.3 was measured"),
 }
 LARGE_CODECS = "several pictures are encoded at once, each with 16 bits for a sample, and with what a decoder makes of it"
 LARGE_AV1 = "black decodes the parts behind several key frames at once, and each of them keeps its own references"

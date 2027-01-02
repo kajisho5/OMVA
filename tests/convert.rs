@@ -188,7 +188,7 @@ fn a_request_that_is_fulfilled_copies_the_sound() {
     let input = TestFile::new(&progressive(&[video(24), aac_track(&tone(48_000, |_| -30.0), 0)]));
     let (_, once) = succeed(&input, &["--loudness", "-20", "--true-peak", "-1"]);
     let (report, twice) = succeed(&once, &["--loudness", "-20", "--true-peak", "-1"]);
-    assert!(report.contains("\"action\":\"copied\", \"reason\":\"the volume is as requested"), "{report}");
+    assert!(report.contains("\"action\":\"copied\", \"reason\":\"the sound is as requested already"), "{report}");
     assert!(!report.contains("\"action\":\"encoded\"") && report.contains("\"gain_db\":0.00"), "{report}");
     let [old, new] = [&once, &twice].map(|file| Movie::open(file.path()).unwrap());
     assert_eq!(samples(&old, 1), samples(&new, 1));

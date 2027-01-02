@@ -596,8 +596,9 @@ mod tests {
         let mut planes = [vec![90; 320 * 180], vec![128; 160 * 90], vec![128; 160 * 90]];
         let witness = pen.draw(0, &mut planes).unwrap().unwrap();
         let washed = |part: i32| -> Vec<u8> { planes[0].iter().map(|&sample| (90 + (sample as i32 - 90) * part / 100) as u8).collect() };
-        assert!(witness.judge(&washed(100), 22, 28).is_ok() && witness.judge(&washed(55), 45, 46).is_ok());
-        let error = witness.judge(&washed(40), 51, 51).unwrap_err();
-        assert!(error.code == "target_unreachable" && error.message.starts_with("the subtitle in line 2 cannot be read with --qp 51, which "), "{}", error.message);
+        let how = || ["with --qp 51".to_string(), "a smaller --qp keeps more".to_string()];
+        assert!(witness.judge(&washed(100), how).is_ok() && witness.judge(&washed(55), how).is_ok());
+        let error = witness.judge(&washed(40), how).unwrap_err();
+        assert!(error.code == "target_unreachable" && error.message.starts_with("the subtitle in line 2 cannot be read with --qp 51: ") && error.message.ends_with("keeps more"), "{}", error.message);
     }
 }

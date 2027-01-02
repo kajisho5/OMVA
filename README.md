@@ -26,7 +26,7 @@ OMVA is ahead and where it is behind.
 | `cut` | Stream-copy cutting that starts with the picture on the screen at the requested time; reports the actual start, and how much is still in the file but not played |
 | `extract` | Extract one audio track to M4A; the chosen track is stated in the report |
 | `join` | Stream-copy concatenation; refuses inputs whose stream parameters do not match |
-| `convert` | Change the volume of the sound to a loudness or by a gain (encoded as AAC-LC, measured again on what a decoder plays), give the pictures another size, part, frame, direction or rate (encoded as H.264, every picture decoded again; a turn copies them), add subtitles from SubRip or WebVTT as a track or draw them into the pictures with a font of yours, apply 86 filters for pictures and sound (fades, a logo, colours, blurs, equalizers, a second sound and more), and copy everything else, in one run. Or make an animation of the pictures in GIF, APNG or WebP |
+| `convert` | Change the volume of the sound to a loudness or by a gain (encoded as AAC-LC, measured again on what a decoder plays), give the pictures another size, part, frame, direction or rate (encoded as H.264, every picture decoded again; a turn copies them), add subtitles from SubRip or WebVTT as a track or draw them into the pictures with a font of yours, apply 86 filters for pictures and sound (fades, a logo, colours, blurs, equalizers, a second sound and more), and copy everything else, in one run. Pictures are also encoded as VP8, FFV1, Motion JPEG, PNG, Hap or without compression, and sound as MP2, AC-3, FLAC, PCM, A-law, µ-law or ADPCM. Or make an animation of the pictures in GIF, APNG or WebP |
 | `decode` | Decode AAC-LC audio (in MP4/M4A), MPEG audio (MP3, and MP1/MP2 from 16 kHz on), FLAC (every bit, compared with the checksum in the file), AC-3 and E-AC-3 (up to 5.1 channels), ADPCM, and uncompressed sound in movies and in AIFF, CAF and AU to WAV or FLAC, and WAV to FLAC, with self-contained codecs; the report includes measured peak/RMS statistics of the decoded audio |
 | `loudness` | Measure loudness (ITU-R BS.1770 / EBU R128) and normalize by gain adjustment; the normalized output is re-measured and verified against the target |
 | `silence` | Detect silent segments in PCM WAV audio; reports sample-exact segment boundaries with measured peaks, and verifies the detection with an independent second scan before reporting |
@@ -67,14 +67,14 @@ request.
 
 | | OMVA | ffmpeg 9.1 |
 |---|---|---|
-| Functions (formats, codecs and filters) | 255 | 1,930 |
-| Right answers to 146 questions about the jobs that both can do | 145 | 94 |
-| Wrong answers reported as success | 0 | 52 |
-| Jobs whose result is JSON, of 57 | 57 | 2 |
+| Functions (formats, codecs and filters) | 277 | 1,930 |
+| Right answers to 151 questions about the jobs that both can do | 150 | 96 |
+| Wrong answers reported as success | 0 | 55 |
+| Jobs whose result is JSON, of 63 | 63 | 2 |
 | Result | Verified before it is returned | The caller has to check it |
 | Failure | One line of JSON with a registered code, no output left behind | Text in the log, often with exit code 0 |
-| Faster, of 57 jobs (10 are level) | 19 | 28 |
-| Less memory, of 57 jobs (1 is level) | 45 | 11 |
+| Faster, of 63 jobs (11 are level) | 20 | 32 |
+| Less memory, of 63 jobs (2 are level) | 47 | 14 |
 | Dependencies | The standard library of Rust | Optional libraries, dozens of them in the usual builds |
 | License of the code (patents on codecs are a separate matter for both) | MIT | LGPL or GPL, depending on the build |
 
