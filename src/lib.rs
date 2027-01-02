@@ -418,3 +418,4 @@ mod tests {
     }
 }
 pub mod filter_sound;
+pub mod filter_resample;
