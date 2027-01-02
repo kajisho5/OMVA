@@ -97,3 +97,13 @@ The Annex D API accepts a four-phase still at twice the width and
 height, and can reassemble the selected versions of its sub-images.
 This is an elementary video codec. No physical channel framing is
 required for these files.
+
+## Final checks
+
+Both sizes and all 31 requested quantizers decoded in FFmpeg n9.1.
+The seeded eight-picture noise runs peaked at 63616 and 254000 bits
+under the two picture caps. All 1101 cargo tests passed. cargo clippy,
+cargo clippy --example full_h261 and cargo build --release passed.
+python3 .claude/skills/verify/check.py full-h261 theora-dirac-h261
+passed 2/2. No other operating system or link-layer testing. Draft
+PR #276 contains the fault injection list and measurements.
