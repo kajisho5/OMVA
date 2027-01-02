@@ -69,6 +69,7 @@ pub mod job;
 pub mod lettering;
 pub mod limiter;
 pub mod math;
+pub mod theora_dirac_h261;
 pub mod matroska;
 pub mod md5;
 pub mod measure;
