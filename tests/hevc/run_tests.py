@@ -15,7 +15,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests"))
-from movies import RATE, SIZE, check, check_black, check_gray, check_refused, decoded, difference, program
+from movies import RATE, SIZE, check, check_black, check_colors, check_gray, check_refused, decoded, difference, program
 
 DEC = ROOT / "target/release/examples/hevc_decode"
 
@@ -192,11 +192,13 @@ def programs(work):
 
     check_black(lambda source: make("dark.mp4", source, "yuv420p10le", "lossless=1:keyint=30"))
 
-    # What cannot be shown as it is meant is refused.
+    # Other kinds of colours than 4:2:0.
     for fmt in ("yuv422p10le", "yuv444p"):
-        rich = make("rich.mp4", moving, fmt, "keyint=20")
-        check_refused(rich, "unsupported_chroma_format", work, "frame", "convert")
-        program("black", rich)
+        check_colors(make("rich.mp4", moving, fmt, "keyint=20"), work)
+    check_colors(make("rich.mp4", moving, "gbrp", "keyint=20:lossless=1"), work)
+    magenta = make("rich.mp4", "color=magenta:size=128x96:rate=30:duration=1", "gbrp", "lossless=1")
+    if program("black", magenta, "--min-duration", "0")["segments"]:
+        raise AssertionError("a magenta picture is not black")
     fields = make("fields.mp4", moving, "yuv420p", "interlace=tff")
     check_refused(fields, "interlaced_not_supported", work, "frame", "convert", "black")
 

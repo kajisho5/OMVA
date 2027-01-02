@@ -61,14 +61,13 @@ impl Config {
         let config = match self {
             Config::H264(config) => return h264::stated(config),
             Config::Hevc(config) => config,
-            Config::Av1(units) => return self.accept_stated(av1::stated(units)?),
+            Config::Av1(units) => return Ok(av1::stated(units)?.map(|(stated, _)| stated)),
             Config::Vp9(_) | Config::Vp8(_) => return Ok(None),
-            Config::Mpeg2(headers, color) => return self.accept_stated(mpeg2_stated(headers, color)?),
+            Config::Mpeg2(headers, color) => return mpeg2_stated(headers, color),
         };
         let mut stated = Vec::new();
         for set in config.sets()? {
             accept(set.is_fields)?;
-            accept_chroma(set.chroma_format, "HEVC")?;
             stated.push(Stated { width: set.width, height: set.height, color: set.color, sample_aspect: set.sample_aspect });
         }
         // Without a set here, the samples have them.
@@ -78,34 +77,13 @@ impl Config {
     /// The same for a key picture of another codec than H.264 and HEVC.
     pub fn stated_by(&self, sample: &[u8]) -> R<Option<Stated>> {
         match self {
-            Config::Av1(_) => self.accept_stated(av1::stated(&sized(sample)?)?),
-            Config::Vp9(color) => self.accept_stated(vp9::stated(sample)?.map(|(mut stated, format)| {
-                stated.color = completed(stated.color, color);
-                (stated, format)
+            Config::Av1(_) => Ok(av1::stated(&sized(sample)?)?.map(|(stated, _)| stated)),
+            Config::Vp9(color) => Ok(vp9::stated(sample)?.map(|(stated, _)| Stated { color: completed(stated.color, color), ..stated })),
+            Config::Vp8(color) => Ok(vp8::key_size(sample).map(|(width, height)| {
+                Stated { width, height, color: completed(VP8_COLOR, color), sample_aspect: None }
             })),
-            Config::Vp8(color) => self.accept_stated(vp8::key_size(sample).map(|(width, height)| {
-                (Stated { width, height, color: completed(VP8_COLOR, color), sample_aspect: None }, 1)
-            })),
-            Config::Mpeg2(_, color) => self.accept_stated(mpeg2_stated(sample, color)?),
+            Config::Mpeg2(_, color) => mpeg2_stated(sample, color),
             _ => self.stated(),
-        }
-    }
-
-    fn accept_stated(&self, stated: Option<(Stated, u32)>) -> R<Option<Stated>> {
-        let Some((stated, chroma_format)) = stated else { return Ok(None) };
-        accept_chroma(chroma_format, self.title())?;
-        Ok(Some(stated))
-    }
-
-    /// The name of the codec for a message.
-    fn title(&self) -> &'static str {
-        match self {
-            Config::H264(_) => "H.264",
-            Config::Hevc(_) => "HEVC",
-            Config::Av1(_) => "AV1",
-            Config::Vp9(_) => "VP9",
-            Config::Vp8(_) => "VP8",
-            Config::Mpeg2(..) => "MPEG-2",
         }
     }
 }
@@ -141,8 +119,8 @@ fn mpeg2_color(stream: ColorInfo, file: &ColorInfo) -> ColorInfo {
     }
 }
 
-fn mpeg2_stated(data: &[u8], file: &ColorInfo) -> R<Option<(Stated, u32)>> {
-    Ok(mpeg2::stated(data)?.map(|(stated, format)| (Stated { color: mpeg2_color(stated.color, file), ..stated }, format)))
+fn mpeg2_stated(data: &[u8], file: &ColorInfo) -> R<Option<Stated>> {
+    Ok(mpeg2::stated(data)?.map(|(stated, _)| Stated { color: mpeg2_color(stated.color, file), ..stated }))
 }
 
 /// The OBUs of a sample of AV1, each with its size. The last one may do without it
@@ -209,14 +187,32 @@ fn accept(is_fields: bool) -> R<()> {
     }
 }
 
-fn accept_chroma(format: u32, codec: &str) -> R<()> {
+/// For how many samples of luma there is one of each colour, across and down.
+fn places_of(format: u32) -> (u32, u32) {
     match format {
-        0 | 1 => Ok(()),
-        _ => {
-            let message = format!("the {codec} stream has colours at more places than 4:2:0, only that and pictures without colours can be used");
-            Err(unsupported("unsupported_chroma_format", &message))
-        }
+        2 => (2, 1),
+        3 => (1, 1),
+        4 => (1, 2),
+        // Those without colours get neutral ones.
+        _ => (2, 2),
     }
+}
+
+/// The luma of a picture whose planes are G, B and R, with the same bits and range. `None` if
+/// the first plane is the luma.
+fn luma_of_rgb(picture: &Picture) -> R<Option<Vec<u16>>> {
+    if picture.chroma_format != 3 || picture.color.matrix_coefficients != Some(0) {
+        return Ok(None);
+    }
+    let [green, blue, red] = &picture.planes[..] else {
+        return Err(io_err("backend_failure", "a picture without all of its samples"));
+    };
+    if picture.depths[0] != picture.depths[1] {
+        return Err(unsupported("unsupported_bit_depth", "G has another number of bits than B and R"));
+    }
+    // BT.709 (Rec. ITU-R BT.709-6, 3.2) in 65536ths. Their sum is 1, so white stays white.
+    let luma = |((&g, &b), &r): ((&u16, &u16), &u16)| ((13933 * r as u32 + 46871 * g as u32 + 4732 * b as u32 + (1 << 15)) >> 16) as u16;
+    Ok(Some(green.iter().zip(blue).zip(red).map(luma).collect()))
 }
 
 fn not_shown(number: u32) -> PErr {
@@ -232,12 +228,12 @@ fn in_eight_bits(value: u16, depth: u32) -> u8 {
     }
 }
 
-/// The form that the other programs work with: 8 bits and 4:2:0. Pictures without
-/// colours get neutral ones.
-fn frame(frame: &Picture, codec: &str, number: u32, pts: i64) -> R<DecodedFrame> {
-    accept_chroma(frame.chroma_format, codec)?;
-    let width = frame.width.div_ceil(2);
-    let gray = || Plane { data: vec![128; width as usize * frame.height.div_ceil(2) as usize], stride: width };
+/// The form that the other programs work with: 8 bits. Pictures without colours get
+/// neutral ones.
+fn frame(frame: &Picture, number: u32, pts: i64) -> DecodedFrame {
+    let places = places_of(frame.chroma_format);
+    let width = frame.width.div_ceil(places.0);
+    let gray = || Plane { data: vec![128; width as usize * frame.height.div_ceil(places.1) as usize], stride: width };
     let plane = |index: usize| {
         let depth = frame.depths[(index > 0) as usize];
         let stride = if index > 0 { width } else { frame.width };
@@ -245,17 +241,18 @@ fn frame(frame: &Picture, codec: &str, number: u32, pts: i64) -> R<DecodedFrame>
         Some(Plane { data: samples.iter().map(|&value| in_eight_bits(value, depth)).collect(), stride })
     };
     let planes = [0, 1, 2].map(|index| plane(index).unwrap_or_else(gray));
-    Ok(DecodedFrame {
+    DecodedFrame {
         source_index: number,
         pts,
         random_access: frame.random_access,
         width: frame.width,
         height: frame.height,
         planes,
+        places,
         color: frame.color,
         sample_aspect: frame.sample_aspect,
         is_interlaced: frame.is_interlaced,
-    })
+    }
 }
 
 /// A picture with its samples as the stream has them.
@@ -422,9 +419,9 @@ pub fn decode_last(config: &Config, units: impl IntoIterator<Item = R<AccessUnit
     let (mut stream, mut units, mut last) = (Hevc::new(config)?, units.into_iter().peekable(), None);
     let job = |(number, pts, is_last, task): (u32, i64, bool, hevc::Task)| {
         let decoded = task.run(&helpers)?;
-        if is_last { frame(&decoded.frame()?, "HEVC", number, pts).map(Some) } else { Ok(None) }
+        Ok(if is_last { Some(frame(&decoded.frame()?, number, pts)) } else { None })
     };
-    parallel::in_order(&helpers, job, |frame| frame.map(|frame| last = frame), |push, _| {
+    parallel::in_order(&helpers, job, |frame| R::map(frame, |frame| last = frame), |push, _| {
         while let Some(unit) = units.next() {
             let (unit, is_last) = (unit?, units.peek().is_none());
             match stream.prepare(&unit)? {
@@ -448,7 +445,7 @@ fn decode_last_serial(config: &Config, units: impl IntoIterator<Item = R<AccessU
     }
     let ((number, picture), pts) = last.ok_or_else(|| io_err("backend_failure", "the request has no last access unit"))?;
     let picture = picture.ok_or_else(|| not_shown(number))?;
-    Ok((config.backend_id().to_string(), frame(&picture, config.title(), number, pts)?))
+    Ok((config.backend_id().to_string(), frame(&picture, number, pts)))
 }
 
 /// The frames of all access units. Any thread hands a frame to `finish`, and this one
@@ -463,7 +460,7 @@ pub(crate) fn decode_each<T: Send>(
     mut sink: impl FnMut(T) -> R<()>,
 ) -> R<()> {
     if let Some(mut stream) = Serial::new(config)? {
-        let job = |(number, pts, picture): (u32, i64, Arc<Picture>)| finish(frame(&picture, config.title(), number, pts)?);
+        let job = |(number, pts, picture): (u32, i64, Arc<Picture>)| finish(frame(&picture, number, pts));
         return parallel::in_order(helpers, job, |result| sink(result?), |push, _| {
             for unit in units {
                 let unit = unit?;
@@ -484,7 +481,7 @@ pub(crate) fn decode_each<T: Send>(
     let mut stream = Hevc::new(config)?;
     let job = |(number, pts, task): (u32, i64, hevc::Task)| {
         let decoded = task.run(helpers)?;
-        if pts < 0 { Ok(None) } else { finish(frame(&decoded.frame()?, "HEVC", number, pts)?).map(Some) }
+        if pts < 0 { Ok(None) } else { finish(frame(&decoded.frame()?, number, pts)).map(Some) }
     };
     parallel::in_order(helpers, job, |result| result?.map_or(Ok(()), &mut sink), |push, _| {
         for unit in units {
@@ -617,14 +614,19 @@ impl LumaTask {
             Task::Missing(number) => Err(not_shown(number)),
             Task::Decoded(picture) => {
                 let Picture { width, height, depths: [depth, _], ref planes, color, .. } = *picture;
-                let data = planes.first().ok_or_else(|| io_err("backend_failure", "a picture without samples"))?;
+                let mixed = luma_of_rgb(&picture)?;
+                let data = mixed.as_ref().or(planes.first()).ok_or_else(|| io_err("backend_failure", "a picture without samples"))?;
                 Ok(look(&Luma { samples: Samples::More(data, depth), stride: width as usize, width, height, full_range: color.full_range }))
             }
             Task::Hevc(number, task) => {
                 if is_examined && !task.is_shown() {
                     return Err(not_shown(number));
                 }
+                let is_rgb = task.is_rgb();
                 let decoded = task.run(helpers)?;
+                if is_rgb {
+                    return LumaTask(Task::Decoded(Arc::new(decoded.frame()?))).look(is_examined, helpers, look);
+                }
                 let hevc::Luma { data, stride, width, height, depth, full_range } = decoded.luma()?;
                 Ok(look(&Luma { samples: Samples::More(data, depth), stride, width, height, full_range }))
             }
@@ -643,6 +645,23 @@ pub(crate) mod tests {
         assert_eq!([7, 8, 4095].map(|value| in_eight_bits(value, 12)), [0, 1, 255]);
         assert_eq!([127, 128, 65535].map(|value| in_eight_bits(value, 16)), [0, 1, 255]);
         assert_eq!([1, 511].map(|value| in_eight_bits(value, 9)), [1, 255]);
+    }
+
+    #[test]
+    fn luma_is_made_of_r_g_and_b() {
+        let color = ColorInfo { matrix_coefficients: Some(0), full_range: true, ..ColorInfo::default() };
+        // Black, white, magenta, green, blue and red.
+        let planes = vec![vec![0, 1023, 0, 1023, 0, 0], vec![0, 1023, 1023, 0, 1023, 0], vec![0, 1023, 1023, 0, 0, 1023]];
+        let picture = Picture {
+            source_index: 0, random_access: true, width: 6, height: 1, depths: [10; 2], chroma_format: 3, planes, color, sample_aspect: None,
+            is_interlaced: false,
+        };
+        assert_eq!(luma_of_rgb(&picture).unwrap().unwrap(), [0, 1023, 291, 732, 74, 217]);
+        let deep = Picture { depths: [16; 2], planes: vec![vec![65535]; 3], ..picture };
+        assert_eq!(luma_of_rgb(&deep).unwrap().unwrap(), [65535]);
+        let other = Picture { depths: [16, 8], ..deep };
+        assert_eq!(luma_of_rgb(&other).unwrap_err().code, "unsupported_bit_depth");
+        assert!(luma_of_rgb(&Picture { chroma_format: 1, ..other }).unwrap().is_none());
     }
 
     #[test]
@@ -758,8 +777,8 @@ pub(crate) mod tests {
     fn places_with_colours_have_the_numbers_of_h264() {
         assert_eq!([(1, 1), (1, 0), (0, 0), (0, 1)].map(|places| chroma_format(true, places)), [1, 2, 3, 4]);
         assert_eq!(chroma_format(false, (1, 1)), 0);
-        for (format, is_accepted) in [(0, true), (1, true), (2, false), (3, false), (4, false)] {
-            assert_eq!(accept_chroma(format, "VP9").is_ok(), is_accepted);
+        for places in [(1, 1), (1, 0), (0, 0), (0, 1)] {
+            assert_eq!(places_of(chroma_format(true, places)), (1 << places.0, 1 << places.1));
         }
     }
 }

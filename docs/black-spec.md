@@ -3,7 +3,7 @@
 | Item | Content |
 |---|---|
 | Document name | OMVA black Contract Specification |
-| Version | 0.8-draft (2027-01-02) |
+| Version | 0.9-draft (2027-01-02) |
 | Status | **Draft, unpublished**. The third component of Stage 3 (Measure and Adjust) of the Overall Design, and the first component that consumes multi-frame decoding. It stands on the backend contract specification (video-decode-backend-spec) 0.9 |
 | Reference implementation | `src/measure/black.rs` (the measurement, a module of the `omva` library) and `src/black.rs` (the command line and the output formats), with `src/movie.rs` (what the movie shows), `src/picture.rs` (what black shares with frame) and `src/video.rs` (both decoders). Rust, no external crates |
 | Primary standard references | ISO/IEC 14496-12 (ISO BMFF), ISO/IEC 14496-15 (avcC, hvcC and the NAL length format), ITU-T H.264 and H.265, H.262, RFC 6386 (VP8), the specifications of AV1 and VP9 (decoding is delegated to the backend contract specification) |
@@ -140,7 +140,7 @@ To examine a picture is to decode it and to count its black pixels. The report c
 
 ### 5.1 Black Pixel and Black Picture
 
-- Only the Y (luma) plane of the display region (W × H samples) is examined. Chroma is not examined
+- Only the Y (luma) plane of the display region (W × H samples) is examined. Chroma is not examined. If the planes are G, B and R (matrix_coefficients 0 with 4:4:4), the luma of BT.709 is formed from them, in the same range and with the same bits (§6.3 of the backend contract specification). G alone would make a magenta picture black
 - **Luma threshold T**: for limited range (full_range = false), T = 16 + floor(p × 219). For full range (full_range = true), T = floor(p × 255). If the samples have b bits, more than 8, they are examined with all of them: T = 16 × 2^(b−8) + floor(p × 219 × 2^(b−8)), or T = floor(p × (2^b − 1))
 - **Black pixel**: a pixel whose luma value Y satisfies Y <= T
 - **Black picture**: with B the number of black pixels of the picture, the picture is black if and only if B / (W × H) >= r
@@ -334,3 +334,4 @@ Measured with `blackdetect` of ffmpeg 9.1, the latest stable release on 2026-12-
 - 0.6-draft (2027-01-01): HEVC (§3.3, §4.1, §5.1, and §7.8 of the backend contract specification). Samples with more than 8 bits are examined with all their bits. `input.codec_name` is the codec of the track
 - 0.7-draft (2027-01-01): AV1 and VP9 (§3.3, §4.1, §5.1, and §7.9 of the backend contract specification)
 - 0.8-draft (2027-01-02): VP8 and MPEG-2 (§4.1, and §7.10 and §7.11 of the backend contract specification)
+- 0.9-draft (2027-01-02): **The luma of pictures in G, B and R is formed from all three planes** (§5.1). Until now their first plane, G, was taken for it, so that a magenta picture was reported as black

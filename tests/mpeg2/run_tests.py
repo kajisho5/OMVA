@@ -6,7 +6,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT/'tests'))
-from movies import BT601, BT709, RATE, SIZE, check, check_refused, check_sizes, decoded, program, shown
+from movies import BT601, BT709, RATE, SIZE, check, check_colors, check_refused, check_sizes, decoded, program, shown
 BIN = ROOT/'target'/'release'/'examples'
 FF = ['ffmpeg', '-v', 'error', '-xerror', '-y']
 
@@ -136,8 +136,7 @@ def programs(d):
     check_refused(fields, 'interlaced_not_supported', d, 'convert')
     changed(d, make, check_picture)
     rich = make('rich.mov', pix='yuv422p')
-    program('black', rich)
-    check_refused(rich, 'unsupported_chroma_format', d, 'frame', 'convert')
+    check_colors(rich, d, BT709)
     old = d/'old.mkv'
     run(*FF, '-f', 'lavfi', '-i', moving, '-c:v', 'mpeg1video', old)
     check_refused(old, 'unsupported_codec', d, 'frame', 'black', 'convert')

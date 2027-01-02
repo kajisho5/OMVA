@@ -1,7 +1,7 @@
 use omva::decimal::{fixed6, parse_dec, Dec};
 use omva::input::Input;
 use omva::output::{differs_from, is_free, Temporary};
-use omva::{csv_escape, h264, json_escape, picture, video, xml_escape, PErr, R};
+use omva::{csv_escape, h264, json_escape, picture, unsupported, video, xml_escape, PErr, R};
 
 #[path = "component.rs"]
 mod component;
@@ -121,6 +121,9 @@ fn run(args: &Args) -> R<String> {
     let h = frame.height as usize;
 
     let colors = Colors::of(&frame.color)?;
+    if colors.is_rgb && frame.places != (1, 1) {
+        return Err(unsupported("unsupported_color_matrix", "the pictures are R, G and B, but have not all of them for each pixel"));
+    }
     let image_data = rows_of(&frame, &colors);
     let png_bytes = write_png(w as u32, h as u32, &image_data);
 
@@ -225,12 +228,14 @@ struct Colors {
     luma: i32,
     /// Cr in R, Cb and Cr in G, and Cb in B.
     chroma: [i32; 4],
+    /// The planes are G, B and R (matrix 0 of Rec. ITU-T H.273).
+    is_rgb: bool,
 }
 
 impl Colors {
     fn of(color: &h264::ColorInfo) -> R<Colors> {
         let is_709 = match color.matrix_coefficients {
-            Some(1) => true,
+            Some(0 | 1) => true,
             None | Some(2) | Some(5) | Some(6) => false,
             _ => return Err(PErr::new("unsupported_format", "unsupported_color_matrix", "unsupported matrix")),
         };
@@ -241,25 +246,24 @@ impl Colors {
             (true, false) => [359, -88, -183, 454],
             (true, true) => [403, -48, -120, 475],
         };
-        Ok(Colors { black, luma, chroma })
+        Ok(Colors { black, luma, chroma, is_rgb: color.matrix_coefficients == Some(0) })
     }
 
     /// 16 pixels next to each other. No product exceeds 541 * 255, so that
     /// nothing wraps around; written this way, the compiler works on several
-    /// pixels at once.
+    /// pixels at once. There are 8 or 16 samples of each colour for them.
     #[inline(always)]
-    fn pixels(&self, y: &[u8; 16], cb: &[u8; 8], cr: &[u8; 8]) -> [u8; 48] {
+    fn pixels<const N: usize>(&self, y: &[u8; 16], cb: &[u8; N], cr: &[u8; N]) -> [u8; 48] {
         let [cr_in_r, cb_in_g, cr_in_g, cb_in_b] = self.chroma;
         let mut rgb = [[0u8; 16]; 3];
         let mut added = [[0i32; 16]; 3];
-        for i in 0..8 {
+        for i in 0..N {
             let (cb, cr) = ((cb[i] as i32).wrapping_sub(128), (cr[i] as i32).wrapping_sub(128));
             let r = cr_in_r.wrapping_mul(cr).wrapping_add(128);
             let g = cb_in_g.wrapping_mul(cb).wrapping_add(cr_in_g.wrapping_mul(cr)).wrapping_add(128);
             let b = cb_in_b.wrapping_mul(cb).wrapping_add(128);
             for (row, value) in added.iter_mut().zip([r, g, b]) {
-                row[2 * i] = value;
-                row[2 * i + 1] = value;
+                row[16 / N * i..][..16 / N].fill(value);
             }
         }
         for (row, added) in rgb.iter_mut().zip(&added) {
@@ -289,6 +293,7 @@ fn rows_of(frame: &h264::DecodedFrame, colors: &Colors) -> Vec<u8> {
         })
     }
     let (width, height) = (frame.width as usize, frame.height as usize);
+    let (across, down) = (frame.places.0 as usize, frame.places.1 as usize);
     let row_of = |plane: usize, y: usize, width: usize| {
         let plane = &frame.planes[plane];
         let begin = y * plane.stride as usize;
@@ -300,13 +305,24 @@ fn rows_of(frame: &h264::DecodedFrame, colors: &Colors) -> Vec<u8> {
         // The rows of colour belong to the two fields in turn, like those of luma.
         let of_field = 2 * (y / 4) + y % 2;
         let at = match frame.is_interlaced {
+            _ if down == 1 => y,
             true if of_field < height.div_ceil(2) => of_field,
             true => of_field.saturating_sub(2).min(height.div_ceil(2) - 1),
             false => y / 2,
         };
-        let (cb, cr) = (row_of(1, at, width.div_ceil(2)), row_of(2, at, width.div_ceil(2)));
+        let (cb, cr) = (row_of(1, at, width.div_ceil(across)), row_of(2, at, width.div_ceil(across)));
+        if colors.is_rgb {
+            let value = |sample: u8| ((colors.luma * (sample as i32 - colors.black) + 128) >> 8).clamp(0, 255) as u8;
+            for (x, pixel) in row[1..].as_chunks_mut::<3>().0.iter_mut().enumerate() {
+                *pixel = [value(cr[x / across]), value(luma[x]), value(cb[x / across])];
+            }
+            continue;
+        }
         for (i, pixels) in row[1..].chunks_mut(48).enumerate() {
-            let rgb = colors.pixels(&some(luma, 16 * i), &some(cb, 8 * i), &some(cr, 8 * i));
+            let rgb = match across {
+                1 => colors.pixels::<16>(&some(luma, 16 * i), &some(cb, 16 * i), &some(cr, 16 * i)),
+                _ => colors.pixels::<8>(&some(luma, 16 * i), &some(cb, 8 * i), &some(cr, 8 * i)),
+            };
             pixels.copy_from_slice(&rgb[..pixels.len()]);
         }
     }
@@ -542,6 +558,7 @@ mod tests {
             width,
             height,
             planes: [plane(0, width, height), plane(1, width / 2, height / 2), plane(2, width / 2, height / 2)],
+            places: (2, 2),
             color: h264::ColorInfo { matrix_coefficients: Some(1), ..Default::default() },
             sample_aspect: None,
             is_interlaced: false,

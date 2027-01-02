@@ -3,7 +3,7 @@
 | Item | Content |
 |---|---|
 | Document name | OMVA Video Decode Backend Contract Specification |
-| Version | 0.16-draft (2027-01-02) |
+| Version | 0.17-draft (2027-01-02) |
 | Status | **Draft, unpublished**. The first contract specification for the decode infrastructure, based on Overall Design v0.3 §5 (Codec and Backend Policy) and §8 (OMVA as a Standard) |
 | Reference implementation | `src/h264.rs` with the modules it names (backend_id `omva-cpu-h264`): a pure Rust, CPU backend conforming to the v1 conformance profile in §12, `src/hevc/` (`omva-cpu-hevc`, §12.1), `src/av1/` (`omva-cpu-av1`, §12.2), `src/vp9/` (`omva-cpu-vp9`, §12.3), `src/vp8/` (`omva-cpu-vp8`, §12.4) and `src/mpeg2/` (`omva-cpu-mpeg2`, §12.5). `src/video.rs` is the interface that the components call |
 | Primary standard references | ITU-T H.264 / ISO/IEC 14496-10 (H.264 encoding/decoding process), ISO/IEC 14496-15 (avcC / AVCDecoderConfigurationRecord and NAL length format), ISO/IEC 14496-12 (ISO BMFF; container-side reading is specified by the probe contract specification §5) |
@@ -45,7 +45,7 @@ A backend must declare the following items for each codec. The declaration must 
 | kind | Enumeration | One of `cpu` (in-house CPU decoding implementation) / `os` (delegation to an OS platform) / `hw` (hardware decoding) |
 | codec | String | Name of the supported codec. Uses the same vocabulary as the codec_name mapping in probe contract specification §5.6. `h264`, `hevc`, `av1`, `vp9`, `vp8` and `mpeg2video` are defined in this version. §7 is about H.264. §7.8 says what is different for HEVC, §7.9 for AV1 and VP9, §7.10 for VP8 and §7.11 for MPEG-2 |
 | profiles | Sequence of integers | Sequence of supported H.264 profile_idc values (e.g., 66 = Baseline, 77 = Main, 100 = High) |
-| chroma_formats | Sequence of integers | Sequence of supported chroma_format_idc values (0 = monochrome, 1 = 4:2:0, 2 = 4:2:2, 3 = 4:4:4) |
+| chroma_formats | Sequence of integers | Sequence of supported chroma_format_idc values (0 = monochrome, 1 = 4:2:0, 2 = 4:2:2, 3 = 4:4:4). 4:4:0 of VP9 has no number there |
 | bit_depths | Sequence of integers | Sequence of supported bit depths. Applies to both luma and chroma (§7.3) |
 | max_width / max_height | Integer | Upper bound (px) of decodable encoded frame dimensions (before cropping, per the formula in §7.3) |
 | interlaced | Boolean | Whether streams with frame_mbs_only_flag = 0 (including field pictures and MBAFF) are supported |
@@ -53,7 +53,7 @@ A backend must declare the following items for each codec. The declaration must 
 
 - A backend declaring H.264 must support CAVLC decoding. A backend whose profiles includes 77 (Main) or 100 (High) must also support CABAC decoding. This is not a declaration item but a conformance condition for declaring H.264
 - A backend must not implicitly support an item not present in its capability declaration. For input outside the declaration, it is correct behavior for the rules of §5 to produce an error; a backend must not silently fall back to a lower-precision path or otherwise degrade behavior
-- In this version, a capability declaration must not declare a chroma_format or bit_depth that the response model of §6.2 cannot represent: chroma_formats must contain only 1 (4:2:0), and bit_depths must contain only 8. A declaration containing other values is a conformance violation by the declaring backend; it is not an input error, and no §9 code applies
+- In this version, a capability declaration must not declare a chroma_format or bit_depth that the response model of §6.2 cannot represent: chroma_formats must contain only values from 0 to 3, and bit_depths must contain only 8 unless the backend rounds to 8 bits (§7.8). A declaration containing other values is a conformance violation by the declaring backend; it is not an input error, and no §9 code applies
 ## 5. Backend Selection Rules
 
 ### 5.1 Derivation of Requesting-Side Requirements
@@ -133,8 +133,8 @@ The response is { backend_id: string, frames: array of frames }. Each frame has 
 | pts | i64 | The pts of that AU, returned unchanged (not converted) |
 | random_access | boolean | Whether that picture is an IDR picture |
 | width / height | u32 | The display dimensions (after frame cropping is applied, by the formula in §7.3) (px) |
-| pixel_format | string | In this version, only `yuv420p8` (YUV 4:2:0, 8-bit, planar format) |
-| planes | Array of 3 elements | In the order Y / U / V. Each element is { data: byte string, stride: u32 }. The dimensions of Y are width × height, and the dimensions of U / V are ceil(width/2) × ceil(height/2). The length of data must be stride × plane height, and stride must be greater than or equal to the plane width |
+| pixel_format | string | `yuv420p8`, `yuv422p8`, `yuv444p8` or `yuv440p8`: three planes with 8 bits, and one sample of each colour for 2 × 2, 2 × 1, 1 × 1 or 1 × 2 samples of luma (across × down) |
+| planes | Array of 3 elements | In the order Y / U / V, or G / B / R if matrix_coefficients is 0. Each element is { data: byte string, stride: u32 }. The dimensions of Y are width × height, and the dimensions of U / V are ceil(width/a) × ceil(height/d), with a × d samples of luma for one of colour (pixel_format). The length of data must be stride × plane height, and stride must be greater than or equal to the plane width |
 | color | Object | Color information obtained from the SPS VUI. { colour_primaries: u8 (optional), transfer_characteristics: u8 (optional), matrix_coefficients: u8 (optional), full_range: boolean, chroma_location: u8 (optional; chroma_sample_loc_type of the first field) }. If there is no VUI, or the corresponding parameter is absent, that field is omitted, and full_range is false |
 | sample_aspect | Two u16, optional | The width and the height of a sample, from the VUI (aspect_ratio_idc, or sar_width and sar_height). Omitted if the VUI does not state it, or states 0 for one of them |
 | is_interlaced | boolean | Whether the odd lines can be from another moment than the even ones. Always false for backends with interlaced = false |
@@ -151,7 +151,7 @@ The sequential form is for a component that examines the frames one after the ot
 - The backend must return the frames in **decoding order**: the n-th frame is that of the n-th AU, so that source_index counts up from 0. Sorting into display order is the component's job in this form
 - Each frame must be, in all its fields, the frame that the response of the batch form contains for the same AU
 - The backend must take an AU only when the component asks for its frame. The first one is an exception: it may be taken when the request is made. The component can therefore read the AUs from a file as they are needed, can choose the next one by what it has found in the frames so far (which ones may be left out: §7.7), and can stop at any point without having decoded the rest
-- A component that needs only the luma plane may ask for that alone. The backend then lends it the plane of the decoded picture for as long as the component examines it, instead of handing over a copy. The samples, width, height and full_range must be those of the frame. The last row may end behind its last sample, so that the plane has at least stride × (height − 1) + width bytes. The backend need not produce the chroma samples of such a request, but its errors must be those of a request for whole frames: damage that only concerns chroma is reported as well
+- A component that needs only the luma plane may ask for that alone. The backend then lends it the plane of the decoded picture for as long as the component examines it, instead of handing over a copy. The samples, width, height and full_range must be those of the frame. The last row may end behind its last sample, so that the plane has at least stride × (height − 1) + width bytes. The backend need not produce the chroma samples of such a request, but its errors must be those of a request for whole frames: damage that only concerns chroma is reported as well. If the planes are G, B and R (matrix_coefficients 0, 4:4:4), the first one is not the luma. The backend then forms it: Y = (13933 R + 46871 G + 4732 B + 2^15) >> 16, which is that of BT.709 with the bits and the range of the stream
 - The memory in use must not grow with the number of AUs: a backend holds no more than the reference pictures of its reference state (§7.7) and the frame that it returns
 - If an error occurs, it must take the place of the frame of its AU, and it must be the last element that the backend returns. It is the error that the batch form returns for the same request. The frames in front of it have already been handed over; the component must not report anything derived from them as a success. This is how a request stays all-or-nothing (§3)
 - If the component's own sequence of AUs fails (for example because the file cannot be read), the backend must pass that error on unaltered in the place of the frame, and end there
@@ -238,7 +238,7 @@ For `hevc`, ITU-T H.265 (01/2026) takes the place of H.264 in this contract. The
 - **Which samples a component passes on.** For a picture that is decoded behind a CRA picture and refers to pictures in front of it, the request begins at an earlier IRAP picture. If an edit list begins with such a picture, this applies to it as well
 - **AUs that a request may leave out**: those whose slices all have a sub-layer non-reference type (the even nal_unit_type values up to 14) in the highest layer in time that the sequence parameter set states, and which have no parameter set. Nothing refers to them (H.265 §7.4.2.2)
 - **Samples with more than 8 bits**: the decoded samples are those of H.265 (§8 of this specification). The frame of §6.2 has 8 bits, each sample rounded to the nearest: min(255, (v + 2^(b−9)) >> (b − 8)) for b bits. A component that asks for the luma plane alone gets the samples with all their bits
-- **Pictures without colours** (4:0:0) give a frame whose chroma samples are all 128. 4:2:2 and 4:4:4 are decoded, but are unsupported_format / unsupported_chroma_format for a component that asks for frames. The luma plane alone is available
+- **Pictures without colours** (4:0:0) give a frame whose chroma samples are all 128. Pictures in 4:2:2 and 4:4:4 keep all their chroma samples. What to do with them is the business of the component
 - **Interlaced**: HEVC has no coding of its own for fields. If field_seq_flag says that each picture is one field, it is unsupported_format / interlaced_not_supported
 - **Checksums in the stream**: many streams contain a checksum of each picture (the SEI message decoded picture hash). It is compared, and a difference is corrupt_file / invalid_bitstream
 
@@ -392,7 +392,7 @@ The first implementation (reference backend) is defined as having the following 
 | kind | `cpu` (pure Rust, no external crates, in-house implementation) |
 | codec | `hevc` |
 | profiles | Main, Main 10, Main Still Picture and the range extensions, without separate colour planes. Not: screen content coding, and the layers of the scalable, multiview and 3D extensions |
-| chroma_formats | 0, 1, 2, 3 for the luma plane alone, 0 and 1 for frames (§7.8) |
+| chroma_formats | 0, 1, 2, 3 |
 | bit_depths | 8 to 16, rounded to 8 in frames (§7.8) |
 | max_width / max_height | What the level in the stream allows (H.265 Table A.8). 142,606,336 samples if it is level 8.5, which has no limit of its own |
 | interlaced | false |
@@ -410,7 +410,7 @@ The first implementation (reference backend) is defined as having the following 
 | kind | `cpu` (pure Rust, no external crates, in-house implementation) |
 | codec | `av1` |
 | profiles | Main, High and Professional. Not: large scale tiles |
-| chroma_formats | 0, 1, 2, 3 for the luma plane alone, 0 and 1 for frames (§7.9) |
+| chroma_formats | 0, 1, 2, 3 |
 | bit_depths | 8, 10 and 12, rounded to 8 in frames (§7.8) |
 | max_width / max_height | What the level in the stream allows (AV1 Annex A). 35,651,584 samples if it is level 31, which has no limit of its own |
 | interlaced | false |
@@ -427,7 +427,7 @@ The first implementation (reference backend) is defined as having the following 
 | kind | `cpu` (pure Rust, no external crates, in-house implementation) |
 | codec | `vp9` |
 | profiles | 0, 1, 2 and 3 |
-| chroma_formats | 1, 2, 3 and 4:4:0 for the luma plane alone, 1 for frames (§7.9) |
+| chroma_formats | 1, 2, 3 and 4:4:0 |
 | bit_depths | 8, 10 and 12, rounded to 8 in frames (§7.8) |
 | max_width / max_height | 35,651,584 samples, the limit of the highest level (VP9 Annex A). The stream does not state its level |
 | interlaced | false |
@@ -460,7 +460,7 @@ The first implementation (reference backend) is defined as having the following 
 | kind | `cpu` (pure Rust, no external crates, in-house implementation) |
 | codec | `mpeg2video` |
 | profiles | Simple, Main and High without scalability, and 4:2:2 |
-| chroma_formats | 1 and 2 for the luma plane alone, 1 for frames |
+| chroma_formats | 1 and 2 |
 | bit_depths | 8 |
 | interlaced | true: frame pictures with fields, and pictures of one field |
 | random_access_only | false |
@@ -490,9 +490,10 @@ The backends for AV1, VP9, VP8 and MPEG-2 decode the pictures between two key fr
 - **Method Of Stating H.264 Patent / License Information**: Overall Design §5 stipulates that each component must state explicitly "on which rights it rests." Once the distribution form of the reference backend is settled, the wording and scope of this statement are to be examined in detail
 - **Passing Of chroma_sample_loc_type**: The chroma sample location information in the SPS VUI is not currently included in the color field. Once a requirement arises for use on the color conversion side (in conjunction with the open issue of the frame extraction specification), this is to be handled as a field addition (a minor change)
 - **More Than 8 Bits In Frames**: pictures of HEVC, AV1 and VP9 with more bits are rounded to 8 (§7.8, §7.9). To be resolved with the next item
-- **Response Model Extension**: Extending the §6.2 response model (a pixel_format enumeration and per-format plane rules, e.g. 2 planes for monochrome, other bit depths) is future work. Capability declarations (§4) are to broaden beyond chroma_formats = {1} / bit_depths = {8} only together with that extension
+- **Response Model Extension**: Frames with more than 8 bits are future work (§6.2). Until then they are rounded (§7.8)
 ## Change History
 
+- 0.17-draft (2027-01-02): Frames in 4:2:2, 4:4:4 and 4:4:0 with all their chroma samples (§6.2, §7.8, §12), which were refused before. The luma plane of a stream whose planes are G, B and R is formed from all three (§6.3). Before, G was passed on as luma, so that black reported a magenta picture as black
 - 0.16-draft (2027-01-02): Interlaced H.264 (§7.2, §7.6, §12). Slice groups are refused with unsupported_element instead of backend_failure, which reads like a failure of the program
 - 0.15-draft (2027-01-02): VP8 and MPEG-2 (§7.10, §7.11, §12.4, §12.5). Frames state whether they are interlaced (§6.2). Nothing changes for the other codecs
 - 0.14-draft (2027-01-01): AV1 and VP9 (§7.9, §12.2, §12.3). Nothing changes for H.264 and HEVC

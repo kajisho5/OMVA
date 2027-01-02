@@ -53,6 +53,7 @@ mod bits;
 mod cff;
 pub mod byte_stream;
 pub mod chapters;
+pub mod chroma;
 pub mod decimal;
 pub mod digest;
 pub mod edit_list;

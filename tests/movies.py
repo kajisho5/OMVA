@@ -102,6 +102,64 @@ def check_gray(path, folder):
         raise AssertionError("gray pictures changed")
 
 
+def check_colors(path, folder, matrix=BT601):
+    """More samples of colour than 4:2:0 has, or R, G and B: frame uses each of them, black
+    does not take one of them for luma, and convert gives those of 4:2:0."""
+    (w, h), fmt = SIZE, decoded_format(path)
+    is_rgb = fmt.startswith("gbrp")
+    across, down = (1, 1) if is_rgb else {"420": (2, 2), "422": (2, 1), "444": (1, 1), "440": (1, 2)}[fmt[3:6]]
+    depth = next((d for d in (10, 12) if fmt.endswith(f"{d}le")), 8)
+    size, wide = w * h + 2 * (w // across) * (h // down), 1 if depth == 8 else 2
+    data, png, out = decoded(path, fmt)[13 * size * wide:14 * size * wide], folder / "frame.png", folder / "changed.mp4"
+    values = [int.from_bytes(data[i:i + wide], "little") for i in range(0, len(data), wide)]
+    if depth > 8:
+        values = [min(255, (v + (1 << (depth - 9))) >> (depth - 8)) for v in values]
+    first, second, third = values[:w * h], values[w * h:(w * h + size) // 2], values[(w * h + size) // 2:]
+    at = lambda plane, x, y: plane[y // down * (w // across) + x // across]
+    a, b, c, d = matrix
+    is_full = is_rgb and run("ffprobe", "-v", "error", "-show_entries", "stream=color_range", "-of", "csv=p=0", path).decode().strip() == "pc"
+    expected = bytearray()
+    for y in range(h):
+        for x in range(w):
+            one, two, three = first[y * w + x], at(second, x, y), at(third, x, y)
+            if is_full:
+                expected += bytes((three, one, two))
+                continue
+            luma, u, v = 298 * (one - 16) + 128, two - 128, three - 128
+            sums = (luma + a * v, luma - b * u - c * v, luma + d * u)
+            if is_rgb:
+                sums = [298 * (value - 16) + 128 for value in (three, one, two)]
+            expected += bytes(min(255, max(0, s >> 8)) for s in sums)
+    program("frame", path, "--time", f"{13.5 / RATE:.6f}", "--output", png, "--overwrite")
+    if decoded(png, "rgb24") != expected:
+        raise AssertionError((path, fmt, "the picture of frame"))
+
+    if is_rgb:
+        # The definition of BT.709 in real numbers. The input has the range of computers.
+        pixels = list(zip(third, first, second)) if is_full else None
+        if pixels is None:
+            raise AssertionError("R, G and B with the range of television are not expected here")
+        luma = [0.2126 * r + 0.7152 * g + 0.0722 * b for r, g, b in pixels]
+        first = [16 + 219 / 255 * y for y in luma]
+        second = [128 + 224 / 255 * (p[2] - y) / 1.8556 for p, y in zip(pixels, luma)]
+        third = [128 + 224 / 255 * (p[0] - y) / 1.5748 for p, y in zip(pixels, luma)]
+    # The samples of colour lie in the middle of two lines, and at the first of two columns.
+    def coarse(plane):
+        weights = ((-1, 1), (0, 2), (1, 1)) if across == 1 else ((0, 1),)
+        rows = (0, 1) if down == 1 else (0,)
+        value = lambda x, y: sum(k * at(plane, min(w - 1, max(0, x + i)), y + j) for i, k in weights for j in rows)
+        whole = sum(k for _, k in weights) * len(rows)
+        return [value(x, y) / whole for y in range(0, h, 2) for x in range(0, w, 2)]
+    program("convert", path, "--qp", "6", "--output", out, "--overwrite")
+    picture = decoded(out, "yuv420p")[13 * (w * h * 3 // 2):][:w * h * 3 // 2]
+    found = picture[:w * h], picture[w * h:w * h * 5 // 4], picture[w * h * 5 // 4:]
+    errors = [difference(a, b) for a, b in zip(found, (first, coarse(second), coarse(third)))]
+    if errors[0] > 1.5 or max(errors) > 12:
+        raise AssertionError((path, fmt, "the picture of convert", errors))
+    if program("black", path, "--min-duration", "0")["segments"]:
+        raise AssertionError((path, fmt, "is not black"))
+
+
 def decoded_format(path):
     return run("ffprobe", "-v", "error", "-show_entries", "stream=pix_fmt", "-of", "csv=p=0", path).decode().strip()
 

@@ -1,4 +1,4 @@
-# OMVA convert Component Specification v0.10 Draft
+# OMVA convert Component Specification v0.12 Draft
 
 Created 2026-12-25. The first component of Stage 4. It changes what the other components only copy: this version sets the volume of the sound, gives the pictures another size, part, direction, rate or quality, and adds subtitles, as a track or drawn into the pictures. Reading and writing are stated in movie-model-spec.md, decoding in audio-decode-spec.md and video-decode-backend-spec.md, encoding in encode-spec.md, measuring in loudness-spec.md. Error codes are those of the OMVA Error Taxonomy Registry 0.10.
 
@@ -141,6 +141,15 @@ Each plane is scaled on its own, first down the columns and then along the rows.
 ### 5.3 Meaning of the Samples
 
 The stream states the colours, the range and the place of the colour samples as the input did, and `colr` and the boxes about brightness (`mdcv`, `clli`, `amve`, `gama`) are copied.
+
+The encoder writes 4:2:0. Pictures with more chroma samples (4:2:2, 4:4:4, 4:4:0) lose them before everything else: each chroma plane is scaled to half the width, the height or both by the filter of §5.2. The new samples lie where the stream says that those of 4:2:0 lie (`chroma_sample_loc_type`, §5.2). Pictures whose planes are G, B and R (matrix 0) become Y, Cb and Cr of BT.709 with the limited range first:
+
+- Values of the limited range are widened: v' = clip((298 (v − 16) + 128) >> 8)
+- Y = 16 + ((11966 R + 40254 G + 4064 B + 2^15) >> 16)
+- Cb = 128 + ((−6596 R − 22189 G + 28785 B + 2^15) >> 16)
+- Cr = 128 + ((28784 R − 26145 G − 2639 B + 2^15) >> 16)
+
+The stream then states the matrix 1 and the limited range, and so does a `colr` of the kind `nclx` or `nclc` that stated the matrix 0. Primaries and transfer stay.
 
 If the input does not state its matrix, players guess it from the size: BT.709 from 1280 samples across or more than 576 down, else BT.601. A new size would change the guess and with it the colours. In this case the new stream states what the old size meant.
 
@@ -357,6 +366,7 @@ Compared with ffmpeg 9.1, which does the same with `-af loudnorm` or `-af volume
 
 ## Change History
 
+- v0.12 (2027-01-02): Pictures with more chroma samples than 4:2:0, and pictures in G, B and R, can be changed (§5.3)
 - v0.11 (2027-01-02): Pictures in VP8 and MPEG-2 can be changed. Interlaced ones are refused
 - v0.10 (2027-01-01): Pictures in AV1 and VP9 can be changed. The result is H.264 with 8 bits, in which the film grain of AV1 is part of the pictures
 - v0.9 (2027-01-01): Pictures in HEVC can be changed. The result is H.264 with 8 bits. Colour boxes stay, also those of high dynamic range, and what the output does not have any more, such as a second layer, is in `not_carried_over`

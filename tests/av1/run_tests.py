@@ -9,7 +9,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests"))
-from movies import RATE, SIZE, check, check_black, check_gray, check_refused, check_sizes, program
+from movies import RATE, SIZE, check, check_black, check_colors, check_gray, check_refused, check_sizes, program
 
 PROGRAM = ROOT / "target/release/examples" / ("av1_decode.exe" if os.name == "nt" else "av1_decode")
 FF = ["ffmpeg", "-nostdin", "-loglevel", "error", "-y"]
@@ -189,9 +189,14 @@ def programs(directory):
     check_gray(make("gray.mp4", moving, "gray"), directory)
     check_black(lambda source: make("dark.mp4", source, "yuv420p10le", "-crf", "0", "-b:v", "0", "-g", "30"))
     for pix in ("yuv422p10le", "yuv444p"):
-        rich = make("rich.mp4", moving, pix)
-        check_refused(rich, "unsupported_chroma_format", directory, "frame", "convert")
-        program("black", rich)
+        check_colors(make("rich.mp4", moving, pix), directory)
+    magenta = f"color=magenta:size=128x96:rate=30:duration=1"
+    for source, count in ((moving, 1), (magenta, 0)):
+        rich = make("rich.mp4", source, "gbrp", "-aom-params", "lossless=1")
+        if count:
+            check_colors(rich, directory)
+        elif program("black", rich, "--min-duration", "0")["segments"]:
+            raise AssertionError("a magenta picture is not black")
     check_sizes(plain, make("large.mkv", "testsrc2=size=192x112:rate=30:duration=1", "yuv420p"), directory)
 
 

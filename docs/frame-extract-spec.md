@@ -3,7 +3,7 @@
 | Item | Content |
 |---|---|
 | Document name | OMVA frame Contract Specification |
-| Version | 0.7-draft (2027-01-02) |
+| Version | 0.8-draft (2027-01-02) |
 | Status | **Draft, unpublished**. The first consuming component of the video decoding foundation. It is established on top of the backend contract specification (omva-video-decode-backend-spec) |
 | Reference implementation | `src/frame.rs`, with `src/movie.rs` (what the movie shows), `src/picture.rs` (track, configuration record and samples to be decoded) and `src/video.rs` (the backends) of the `omva` library. Rust, no external crates |
 | Primary standard references | ISO/IEC 14496-12 (ISO BMFF), ISO/IEC 14496-15 (avcC, hvcC), the AV1 and the VP Codec ISO Media File Format Binding (av1C, vpcC), ITU-T H.264 and H.265, H.262, RFC 6386 (VP8), the specifications of AV1 and VP9 (decoding is delegated to the backend contract specification), PNG specification (W3C / ISO/IEC 15948), RFC 1950 (zlib), RFC 1951 (DEFLATE; this version uses only stored blocks) |
@@ -162,7 +162,7 @@ A picture can refer to pictures in front of it. The samples to be decoded are th
 - If there is no IDR picture at or in front of the selected one (§4.4-3), the v1 backend returns unsupported_format / non_idr_start_not_supported (backend contract specification §7.7; a backend that is random_access_only returns inter_frame_not_supported instead, for every request with a picture that is not an IDR picture). This component returns this error as-is. It must not return another picture in place of the selected one
 - An error (category / code) returned by the backend is returned as-is as this component's error
 - The response must contain exactly one frame, and its source_index must be that of the last AU. Otherwise the backend violates its contract, and this component must fail as verification_failed / mismatch
-- The frame's pixels (YUV 4:2:0, 8bit) and color are received in the form specified by backend contract specification §6.2
+- The frame's pixels (three planes, 8bit) and color are received in the form specified by backend contract specification §6.2
 
 ## 6. Color Conversion (YUV → RGB)
 
@@ -170,13 +170,15 @@ Based on the color information (matrix_coefficients, full_range) received from t
 
 ### 6.1 Determining the Matrix and Range
 
-- If matrix_coefficients is **1**, BT.709 is used; if **5** or **6**, BT.601 is used. If the field is absent (VUI not present) or the value is **2** (unspecified), **BT.601** is used. For any other value (0, 4, 7, 8, etc.), this is treated as unsupported_format / unsupported_color_matrix
+- If matrix_coefficients is **1**, BT.709 is used; if **5** or **6**, BT.601 is used. If the field is absent (VUI not present) or the value is **2** (unspecified), **BT.601** is used. For any other value (4, 7, 8, etc.), this is treated as unsupported_format / unsupported_color_matrix
+- If matrix_coefficients is **0**, the planes are G, B and R (Rec. ITU-T H.273), and §6.3 has a formula for them. That only makes sense for 4:4:4. With any other chroma format it is unsupported_format / unsupported_color_matrix as well
 - If full_range is true, the full-range formulas are used; if false (including when VUI is absent), the limited-range formulas are used
 
 ### 6.2 Chroma Correspondence
 
 - The chroma corresponding to pixel (x, y) (0-indexed) is U[(y >> 1)][(x >> 1)] and V[(y >> 1)][(x >> 1)] (no interpolation is performed. Chroma sample location information (chroma_sample_loc_type) is not used in this version; see §13)
-- If the picture is interlaced (is_interlaced), the rows of chroma belong to the two fields in turn, like those of luma. The row is then 2 × (y >> 2) + (y & 1) instead of y >> 1, and the last one of the same field where the picture has no such row
+- That is 4:2:0. In 4:2:2 the sample is U[y][(x >> 1)], in 4:4:0 U[(y >> 1)][x], and in 4:4:4 U[y][x], and the same for V
+- If a picture in 4:2:0 or 4:4:0 is interlaced (is_interlaced), the rows of chroma belong to the two fields in turn, like those of luma. The row is then 2 × (y >> 2) + (y & 1) instead of y >> 1, and the last one of the same field where the picture has no such row
 
 ### 6.3 Conversion Formulas
 
@@ -186,6 +188,7 @@ Notation: Y is the luma of the pixel in question; U / V are the chroma from §6.
 - **BT.709, Limited Range**: R = clip((298×Y16 + 459×Vc + 128) >> 8), G = clip((298×Y16 − 55×Uc − 136×Vc + 128) >> 8), B = clip((298×Y16 + 541×Uc + 128) >> 8)
 - **BT.601, Full Range**: R = clip((256×Y + 359×Vc + 128) >> 8), G = clip((256×Y − 88×Uc − 183×Vc + 128) >> 8), B = clip((256×Y + 454×Uc + 128) >> 8)
 - **BT.709, Full Range**: R = clip((256×Y + 403×Vc + 128) >> 8), G = clip((256×Y − 48×Uc − 120×Vc + 128) >> 8), B = clip((256×Y + 475×Uc + 128) >> 8)
+- **Planes G, B and R, Limited Range**: each of them as clip((298×(v − 16) + 128) >> 8). **Full Range**: the values as they are
 
 - The stride of each plane is as defined in the backend contract specification §6.2, and the conversion must read data respecting the stride (no assumption of row packing may be made)
 - Relationship to difference verification (§11): the target of cross-checking against ffmpeg is **exact agreement of the decoded pixels (YUV planes)**; the RGB values of the PNG are governed by the conversion formulas in this section, which are authoritative. Pixel-level agreement with ffmpeg's PNG output is not made a conformance condition (because ffmpeg's chroma upsampling method is not fixed as a specification)
@@ -326,6 +329,7 @@ Conformance is judged by whether each provision can be tested according to the f
 - **Finalization of the Component Name `frame`**: The component name will be finalized together with the finalization of the official OMVA name (an open question in Overall Design §10)
 ## Change History
 
+- 0.8-draft (2027-01-02): Every chroma format, and pictures in G, B and R (§6.1 to §6.3)
 - 0.7-draft correction (2027-01-02): Interlaced H.264 (§7.6 of the backend contract specification)
 - 0.7-draft (2027-01-02): VP8 and MPEG-2 (§3.3, and §7.10 and §7.11 of the backend contract specification). New field is_interlaced, as the last one in every format (§8)
 - 0.6-draft (2027-01-01): AV1 and VP9 (§3.3, and §7.9 of the backend contract specification)

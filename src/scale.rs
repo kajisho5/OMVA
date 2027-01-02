@@ -137,14 +137,26 @@ fn across<const N: usize>(axis: &Axis, values: &[i16], scaled: &mut Vec<u8>) {
 }
 
 /// A plane of another size.
-struct Plane {
+pub(crate) struct Plane {
     down: Axis,
     across: Axis,
 }
 
 impl Plane {
+    /// The samples of one colour at every `places` of luma become those of 4:2:0, for a
+    /// picture of this even size. The new ones lie at `place`, and so do the old ones where
+    /// there are no more of them.
+    pub(crate) fn of_color((width, height): (u32, u32), places: (u32, u32), place: (f64, f64)) -> R<Plane> {
+        let axis = |size: u32, every: u32, place: f64, together: usize| match every {
+            2 => Axis::new(size as usize / 2, size as usize / 2, 2.0, (place, place), together),
+            // The new sample i lies at 2 i + place, which `Axis::new` states as 2 (i + p + 1/2) - 1/2.
+            _ => Axis::new(size as usize, size as usize / 2, 1.0, (0.0, (place - 0.5) / 2.0), together),
+        };
+        Ok(Plane { down: axis(height, places.1, place.1, 1)?, across: axis(width, places.0, place.0, TOGETHER)? })
+    }
+
     /// `samples` has the rows one after the other, without gaps.
-    fn scale(&self, samples: &[u8]) -> Vec<u8> {
+    pub(crate) fn scale(&self, samples: &[u8]) -> Vec<u8> {
         let width = self.across.from;
         let mut scaled = Vec::with_capacity(self.down.first.len() * self.across.first.len());
         // Zeros follow the values, for the sums that go beyond them.

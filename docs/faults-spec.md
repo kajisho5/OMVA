@@ -57,7 +57,7 @@ The first track of pictures is examined, with the pictures and times that the mo
 
 ### 4.1 `still_picture`
 
-The difference of two pictures is the mean of |a − b| / 255 over all samples of luma. More than 8 bits are rounded to 8 first. A still part begins with a picture and goes on as long as the difference to **this first one** is at most the limit. The next part begins with the picture that ends it. A pause in which the movie shows nothing ends a part, too. Parts of at least the minimum duration are reported, with the largest difference in them (`difference`).
+The difference of two pictures is the mean of |a − b| / 255 over all samples of luma. For pictures in G, B and R it is formed as `black` does (black-spec.md §5.1). More than 8 bits are rounded to 8 first. A still part begins with a picture and goes on as long as the difference to **this first one** is at most the limit. The next part begins with the picture that ends it. A pause in which the movie shows nothing ends a part, too. Parts of at least the minimum duration are reported, with the largest difference in them (`difference`).
 
 The first picture is the reference, not the one before, so that a slow movement is not taken for a still picture however slow it is.
 

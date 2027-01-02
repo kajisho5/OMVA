@@ -92,6 +92,11 @@ impl Task {
         self.s.is_fields
     }
 
+    /// Whether the planes are G, B and R (E.3.1, matrix_coeffs 0).
+    pub fn is_rgb(&self) -> bool {
+        self.s.format == 3 && self.s.color.matrix_coefficients == Some(0)
+    }
+
     pub fn run(self, helpers: &Helpers) -> R<Decoded> {
         let saved = reconstruct::picture(&self.s, &self.p, &self.pic, self.index, self.slot.poc, &self.references, helpers)
             .map_err(|mut e| {

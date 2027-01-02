@@ -3,6 +3,7 @@
 
 use super::drawn::{Contrasts, Drawing, Shot, Texts};
 use super::{read_back, Data, Made, Making};
+use omva::chroma::{self, Coarser};
 use omva::digest::Digest;
 use omva::h264::encode::{digest, Encoder, NewPicture, Planes, Request, Settings, LONGEST_GROUP};
 use omva::h264::{Config, DecodedFrame, Stated};
@@ -497,7 +498,9 @@ impl<'a> Change<'a> {
             return Change::by_header(movie, track, wanted, placed);
         }
         let pictures = Pictures::new(movie, track)?;
-        let Stated { width, height, mut color, mut sample_aspect } = pictures.stated;
+        let Stated { width, height, color, mut sample_aspect } = pictures.stated;
+        // The encoder writes 4:2:0 and nothing else.
+        let mut color = chroma::converted(color);
         let from = (width, height);
         let is_turned_anew = orientation != placed.orientation;
         let bakes = wanted.is_upright && orientation != Orientation::UPRIGHT;
@@ -625,14 +628,16 @@ impl<'a> Change<'a> {
     /// Encode the pictures. Nothing if they are copied.
     pub fn encode(&self, data: &mut Data) -> R<Option<Encoded>> {
         let Some((qp, settings)) = &self.encoder else { return Ok(None) };
-        let color = &self.pictures()?.stated.color;
+        let stated = self.pictures()?.stated;
+        let coarser = Coarser::new((stated.width, stated.height), stated.color);
+        let color = &chroma::converted(stated.color);
         let reshaper = Reshaper::new(self.layout, color)?;
         let reshaped = |frame: DecodedFrame| {
             if frame.is_interlaced {
                 let message = "the pictures are interlaced, and the encoder writes whole ones only";
                 return Err(unsupported("interlaced_not_supported", message));
             }
-            Ok(reshaper.apply(frame.planes.map(|plane| plane.data)))
+            Ok(reshaper.apply(coarser.apply(frame)?))
         };
         let mut encoder = Encoder::new(settings, 0)?;
         let (made, config) = (Made::default(), settings.config());
@@ -748,7 +753,7 @@ impl<'a> Change<'a> {
             let [luma, ..] = frame.planes;
             Ok((digest, self.drawing.is_some().then_some(luma.data)))
         };
-        let color = self.pictures()?.stated.color;
+        let color = chroma::converted(self.pictures()?.stated.color);
         let mut drawing = self.drawing.as_ref().map(|drawing| (drawing, drawing.pen(self.to.0, color)));
         let (mut number, mut seen) = (0, BTreeMap::new());
         again.each(read, |(digest, luma)| {
