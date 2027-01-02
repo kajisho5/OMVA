@@ -230,3 +230,7 @@ pub fn render(canvas:(usize,usize),source:(usize,usize),mask:&[u8],tags:&str,
     }
     Ok(out)
 }
+
+mod script;
+mod canvas;
+pub use script::Script;
