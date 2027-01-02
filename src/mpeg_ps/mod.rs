@@ -41,7 +41,7 @@ fn clock(r:&mut Reader<'_>,prefix:u8) -> R<u64> {
         (u64::from(p[3])<<7)|u64::from(p[4]>>1))
 }
 
-fn parse(id:u8,body:&[u8]) -> R<Packet<'_>> {
+pub(crate) fn parse(id:u8,body:&[u8]) -> R<Packet<'_>> {
     if id==0xbf { return Ok(Packet { id,pts:None,dts:None,data:body }); }
     if !matches!(id,0xbd|0xc0..=0xef) { return Err(limit("unsupported program stream packet ID")); }
     let mut r = Reader(body);
@@ -88,6 +88,59 @@ fn parse(id:u8,body:&[u8]) -> R<Packet<'_>> {
     Ok(Packet {id,pts,dts,data:r.0})
 }
 
+pub(crate) fn pack_header(body:&[u8]) -> R<(u64,usize)> {
+    let mut r = Reader(body);
+    let p = r.take(10)?;
+    if p[0]>>6!=1 { return Err(limit("expected MPEG-2 pack syntax")); }
+    if p[0]&p[2]&p[4]&4==0 || p[5]&1==0 || p[8]&3!=3 || (p[6]|p[7]|(p[8]>>2))==0 {
+        return Err(bad("invalid pack markers or mux rate"));
+    }
+    let ext = (u64::from(p[4]&3)<<7)|u64::from(p[5]>>1);
+    if ext>=300 { return Err(bad("invalid SCR extension")); }
+    let mut base = u64::from((p[0]>>3)&7);
+    for v in [0,2] {
+        base = (base<<15)|(u64::from(p[v]&3)<<13)|(u64::from(p[v+1])<<5)|u64::from(p[v+2]>>3);
+    }
+    let scr = base*300+ext;
+    if r.take(usize::from(p[9]&7))?.iter().any(|&v| v!=255) { return Err(bad("invalid pack stuffing")); }
+    Ok((scr,body.len()-r.0.len()))
+}
+
+pub(crate) fn system_header(body:&[u8]) -> R<()> {
+    let mut sys = Reader(body);
+    let h = sys.take(6)?;
+    if h[0]&128==0 || h[2]&1==0 || h[4]&32==0 { return Err(bad("invalid system header markers")); }
+    while !sys.0.is_empty() {
+        let id = sys.take(1)?[0];
+        if id==0xb7 { return Err(limit("extended system stream ID")); }
+        if id<128 || sys.be16()?>>14!=3 { return Err(bad("invalid system stream bound")); }
+    }
+    Ok(())
+}
+
+// ISO/IEC 11172-1 uses the five-byte timestamp form for SCR, followed by
+// a marker, 22 bits of mux rate and another marker.
+pub(crate) fn pack_header_1(body:&[u8]) -> R<u64> {
+    let mut r = Reader(body);
+    let scr = clock(&mut r,2)?;
+    let [a,b,c] = r.word()?;
+    if a&128==0 || c&1==0 || (a&127|b|c>>1)==0 { return Err(bad("invalid MPEG-1 pack rate")); }
+    Ok(scr)
+}
+
+pub(crate) fn packet_1(id:u8,body:&[u8]) -> R<Packet<'_>> {
+    let mut r = Reader(body);
+    while r.0.first()==Some(&255) { r.take(1)?; }
+    if r.0.first().is_some_and(|&v| v>>6==1) { r.take(2)?; }
+    let (pts,dts) = match r.0.first() {
+        Some(0x0f)=>{ r.take(1)?; (None,None) }
+        Some(0x20..=0x2f)=>(Some(clock(&mut r,2)?),None),
+        Some(0x30..=0x3f)=>(Some(clock(&mut r,3)?),Some(clock(&mut r,1)?)),
+        _=>return Err(bad("invalid MPEG-1 packet timestamp prefix")),
+    };
+    Ok(Packet {id,pts,dts,data:r.0})
+}
+
 pub fn read(bytes:&[u8]) -> R<Program<'_>> {
     let mut r = Reader(bytes);
     let mut result = Program {packets:vec![],clocks:vec![],ended:false};
@@ -99,19 +152,9 @@ pub fn read(bytes:&[u8]) -> R<Program<'_>> {
         if result.clocks.len()+result.packets.len()>=1_000_000 { return Err(limit("too many program stream packets")); }
         match id {
             0xba=>{
-                let p = r.take(10)?;
-                if p[0]>>6!=1 { return Err(limit("expected MPEG-2 pack syntax")); }
-                if p[0]&p[2]&p[4]&4==0 || p[5]&1==0 || p[8]&3!=3 || (p[6]|p[7]|(p[8]>>2))==0 {
-                    return Err(bad("invalid pack markers or mux rate"));
-                }
-                let ext = (u64::from(p[4]&3)<<7)|u64::from(p[5]>>1);
-                if ext>=300 { return Err(bad("invalid SCR extension")); }
-                let mut base = u64::from((p[0]>>3)&7);
-                for v in [0,2] {
-                    base = (base<<15)|(u64::from(p[v]&3)<<13)|(u64::from(p[v+1])<<5)|u64::from(p[v+2]>>3);
-                }
-                result.clocks.push(base*300+ext);
-                if r.take(usize::from(p[9]&7))?.iter().any(|&v| v!=255) { return Err(bad("invalid pack stuffing")); }
+                let (scr,length) = pack_header(r.0)?;
+                r.take(length)?;
+                result.clocks.push(scr);
             }
             0xb9=>{
                 if !r.0.is_empty() { return Err(limit("bytes after program end code")); }
@@ -121,16 +164,7 @@ pub fn read(bytes:&[u8]) -> R<Program<'_>> {
                 let n = usize::from(r.be16()?);
                 let body = r.take(n)?;
                 match id {
-                    0xbb=>{
-                        let mut sys = Reader(body);
-                        let h = sys.take(6)?;
-                        if h[0]&128==0 || h[2]&1==0 || h[4]&32==0 { return Err(bad("invalid system header markers")); }
-                        while !sys.0.is_empty() {
-                            let id = sys.take(1)?[0];
-                            if id==0xb7 { return Err(limit("extended system stream ID")); }
-                            if id<128 || sys.be16()?>>14!=3 { return Err(bad("invalid system stream bound")); }
-                        }
-                    }
+                    0xbb=>system_header(body)?,
                     0xbe if body.iter().all(|&v| v==255)=>(),
                     0xbe=>return Err(bad("invalid padding byte")),
                     0xbc|0xff=>return Err(limit("program stream map or directory")),

@@ -46,7 +46,7 @@ pub struct Audio<'a> {
 }
 
 impl Format {
-    fn align(self) -> R<usize> {
+    pub(crate) fn align(self) -> R<usize> {
         if self.rate==0 || self.channels==0 { return Err(bad("zero sample rate or channels")); }
         if !matches!(self.bits,8|16|24|32|40|48|56|64) ||
             (self.kind==Kind::Float && !matches!(self.bits,32|64)) {
@@ -93,6 +93,49 @@ fn extended(rate:u32) -> [u8;10] {
     bytes
 }
 
+pub(crate) fn common(bytes:&[u8],compressed:bool) -> R<(Format,usize)> {
+    let mut p = Reader(bytes);
+    let channels = p.be16()?;
+    let frames = p.be32()? as usize;
+    let bits = p.be16()?;
+    let exponent = p.be16()?;
+    let mantissa = p.be64()?;
+    if !(16383..=16414).contains(&exponent) || mantissa>>63==0 { return Err(limit("invalid AIFF rate")); }
+    let shift = 16446-exponent;
+    let rate = (mantissa>>shift) as u32;
+    if (u64::from(rate)<<shift)!=mantissa { return Err(limit("fractional AIFF rate")); }
+    let code = if compressed {
+        let code = p.take(4)?;
+        let len = p.take(1)?[0] as usize;
+        p.take(len)?;
+        code
+    } else { b"NONE" };
+    let (kind,little) = match code {
+        b"NONE"=>(Kind::Signed,false),b"sowt"=>(Kind::Signed,true),
+        b"fl32"|b"FL32" if bits==32=>(Kind::Float,false),
+        b"fl64"|b"FL64" if bits==64=>(Kind::Float,false),
+        _=>return Err(limit("unsupported AIFC compression or sample width")),
+    };
+    Ok((Format {channels,rate,bits,kind,little},frames))
+}
+
+pub(crate) fn description(bytes:&[u8]) -> R<Format> {
+    let mut r = Reader(bytes);
+    let hz = f64::from_bits(r.be64()?);
+    let rate = hz as u32;
+    if hz!=f64::from(rate) || r.take(4)?!=b"lpcm" { return Err(limit("expected CAF integer rate and linear PCM")); }
+    let flags = r.be32()?;
+    if flags>3 { return Err(limit("unknown CAF PCM flags")); }
+    let align = r.be32()?;
+    if r.be32()?!=1 { return Err(limit("expected one PCM frame per CAF packet")); }
+    let channels = small(r.be32()?)?;
+    let bits = small(r.be32()?)?;
+    let kind = if flags&1!=0 { Kind::Float } else { Kind::Signed };
+    let format = Format {rate,channels,bits,kind,little:flags&2!=0};
+    if format.align()?!=align as usize { return Err(bad("CAF packet size mismatch")); }
+    Ok(format)
+}
+
 fn read_aiff(mut r:Reader<'_>,compressed:bool) -> R<Audio<'_>> {
     let (mut info,mut data,mut version) = (None,None,false);
     while !r.0.is_empty() {
@@ -107,28 +150,7 @@ fn read_aiff(mut r:Reader<'_>,compressed:bool) -> R<Audio<'_>> {
             }
             b"COMM"=>{
                 if info.is_some() { return Err(bad("duplicate COMM")); }
-                let channels = p.be16()?;
-                let frames = p.be32()? as usize;
-                let bits = p.be16()?;
-                let exponent = p.be16()?;
-                let mantissa = p.be64()?;
-                if !(16383..=16414).contains(&exponent) || mantissa>>63==0 { return Err(limit("invalid AIFF rate")); }
-                let shift = 16446-exponent;
-                let rate = (mantissa>>shift) as u32;
-                if (u64::from(rate)<<shift)!=mantissa { return Err(limit("fractional AIFF rate")); }
-                let code = if compressed {
-                    let code = p.take(4)?;
-                    let len = p.take(1)?[0] as usize;
-                    p.take(len)?;
-                    code
-                } else { b"NONE" };
-                let (kind,little) = match code {
-                    b"NONE"=>(Kind::Signed,false),b"sowt"=>(Kind::Signed,true),
-                    b"fl32"|b"FL32" if bits==32=>(Kind::Float,false),
-                    b"fl64"|b"FL64" if bits==64=>(Kind::Float,false),
-                    _=>return Err(limit("unsupported AIFC compression or sample width")),
-                };
-                info = Some((Format {channels,rate,bits,kind,little},frames));
+                info = Some(common(p.0,compressed)?);
             }
             b"SSND"=>{
                 if data.is_some() { return Err(bad("duplicate SSND")); }
@@ -152,18 +174,7 @@ fn read_aiff(mut r:Reader<'_>,compressed:bool) -> R<Audio<'_>> {
 
 fn read_caf(mut r:Reader<'_>) -> R<Audio<'_>> {
     if r.be32()?!=65536 || r.take(4)?!=b"desc" || r.be64()?!=32 { return Err(bad("invalid CAF version or description")); }
-    let hz = f64::from_bits(r.be64()?);
-    let rate = hz as u32;
-    if hz!=f64::from(rate) || r.take(4)?!=b"lpcm" { return Err(limit("expected CAF integer rate and linear PCM")); }
-    let flags = r.be32()?;
-    if flags>3 { return Err(limit("unknown CAF PCM flags")); }
-    let align = r.be32()?;
-    if r.be32()?!=1 { return Err(limit("expected one PCM frame per CAF packet")); }
-    let channels = small(r.be32()?)?;
-    let bits = small(r.be32()?)?;
-    let kind = if flags&1!=0 { Kind::Float } else { Kind::Signed };
-    let format = Format {rate,channels,bits,kind,little:flags&2!=0};
-    if format.align()?!=align as usize { return Err(bad("CAF packet size mismatch")); }
+    let format = description(r.take(32)?)?;
     let mut data = None;
     while !r.0.is_empty() {
         let id = r.take(4)?;

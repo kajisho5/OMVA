@@ -24,7 +24,7 @@ const MAX_PACKETS:usize = 1_000_000;
 
 // RFC 7845 §§5.1–5.2. Check lengths against remaining bytes before
 // walking any variable-size table. OpusTags can end with padding.
-fn mapping(head:&[u8],tags:&[u8]) -> R<()> {
+pub(crate) fn mapping(head:&[u8],tags:&[u8]) -> R<()> {
     let channels = usize::from(head[9]);
     match head[18] {
         0 if channels>2=>return Err(bad("mapping family zero requires mono or stereo")),
@@ -102,7 +102,7 @@ impl Stream {
     }
 }
 
-fn crc(page:&[u8]) -> u32 {
+pub(crate) fn crc(page:&[u8]) -> u32 {
     let mut value = 0u32;
     for (i,&v) in page.iter().enumerate() {
         if !(22..26).contains(&i) { value ^= u32::from(v)<<24; }
