@@ -4,6 +4,7 @@ use super::*;
 use quant::*;
 use tables::*;
 
+#[inline(always)]
 fn cosine(a: usize) -> i64 {
     let a = a & 255;
     let i = a.min(256-a);
@@ -12,6 +13,7 @@ fn cosine(a: usize) -> i64 {
 
 fn round(v: i64) -> i32 { ((v+2048) >> 12) as i32 }
 
+#[inline(always)]
 fn rotate(t: &mut [i32], a: usize, b: usize, angle: usize, flip: bool, limit: i32) -> R<()> {
     let (x,y) = (t[a] as i64,t[b] as i64);
     if x == 0 && y == 0 { return Ok(()); }
@@ -23,12 +25,14 @@ fn rotate(t: &mut [i32], a: usize, b: usize, angle: usize, flip: bool, limit: i3
     Ok(())
 }
 
+#[inline(always)]
 fn add(t: &mut [i32], a: usize, b: usize, limit: i32) {
     let (x,y) = (t[a],t[b]);
     t[a] = (x+y).clamp(-limit,limit-1);
     t[b] = (x-y).clamp(-limit,limit-1);
 }
 
+#[inline(always)]
 fn reverse(i: usize, n: usize) -> usize {
     (i.reverse_bits() >> (usize::BITS-1-n.ilog2())) >> 1
 }
@@ -42,7 +46,19 @@ fn dct(t: &mut [i32], limit: i32) -> R<()> {
         t.fill(dc);
         return Ok(());
     }
-    let n = t.len();
+    match t.len() {
+        4 => stages::<4>(t,limit), 8 => stages::<8>(t,limit),
+        16 => stages::<16>(t,limit), 32 => stages::<32>(t,limit),
+        64 => stages::<64>(t,limit),
+        _ => Err(invalid("invalid AV1 DCT length")),
+    }
+}
+
+// Fixed lengths let the compiler fold the permutation, angles and
+// butterfly indices without keeping a second transform implementation.
+fn stages<const N: usize>(t: &mut [i32], limit: i32) -> R<()> {
+    let t = &mut t[..N];
+    let n = N;
     for i in 0..n {
         let j = reverse(i,n);
         if i < j { t.swap(i,j); }
@@ -54,34 +70,40 @@ fn dct(t: &mut [i32], limit: i32) -> R<()> {
     // After bit reversal, the first half is a complete smaller DCT.
     // Its butterflies and those of the second half are independent
     // until the final sums and differences at each length.
-    let mut m = 4;
-    while m < n {
-        for i in 0..m/2 {
-            let angle = 64-(32/m)*(1+4*reverse(i,m/2));
-            rotate(t,m+i,2*m-1-i,angle,false,limit)?;
-        }
-        let mut k = 2;
-        while k < m {
-            for g in 0..m/k {
-                for j in 0..k/2 {
-                    let a = m+g*k+j;
-                    let b = m+g*k+k-1-j;
-                    if g & 1 == 0 { add(t,a,b,limit); } else { add(t,b,a,limit); }
-                }
-            }
-            let groups = (m/(4*k)).max(1);
-            for g in 0..groups {
-                let base = 64-(64*k/m)*(1+4*reverse(g,groups));
-                for j in 0..k.min(m/4) {
-                    let a = m+k/2+2*k*g+j;
-                    rotate(t,3*m-1-a,a,base+64*(j/(k/2)),true,limit)?;
-                }
-            }
-            k *= 2;
-        }
-        for i in 0..m { add(t,i,2*m-1-i,limit); }
-        m *= 2;
+    if N >= 8 { stage::<4>(t,limit)?; }
+    if N >= 16 { stage::<8>(t,limit)?; }
+    if N >= 32 { stage::<16>(t,limit)?; }
+    if N >= 64 { stage::<32>(t,limit)?; }
+    Ok(())
+}
+
+fn stage<const M: usize>(t: &mut [i32], limit: i32) -> R<()> {
+    let m = M;
+    let t = &mut t[..2*m];
+    for i in 0..m/2 {
+        let angle = 64-(32/m)*(1+4*reverse(i,m/2));
+        rotate(t,m+i,2*m-1-i,angle,false,limit)?;
     }
+    let mut k = 2;
+    while k < m {
+        for g in 0..m/k {
+            for j in 0..k/2 {
+                let a = m+g*k+j;
+                let b = m+g*k+k-1-j;
+                if g & 1 == 0 { add(t,a,b,limit); } else { add(t,b,a,limit); }
+            }
+        }
+        let groups = (m/(4*k)).max(1);
+        for g in 0..groups {
+            let base = 64-(64*k/m)*(1+4*reverse(g,groups));
+            for j in 0..k.min(m/4) {
+                let a = m+k/2+2*k*g+j;
+                rotate(t,3*m-1-a,a,base+64*(j/(k/2)),true,limit)?;
+            }
+        }
+        k *= 2;
+    }
+    for i in 0..m { add(t,i,2*m-1-i,limit); }
     Ok(())
 }
 
@@ -164,11 +186,18 @@ fn line(t: &mut [i32], kind: usize, vertical: bool, limit: i32, lossless: bool) 
     Ok(())
 }
 
-pub(super) fn inverse(coeff: &[i32], tx: usize, kind: usize, depth: u32, q: i32,
-                      offsets: [i32;2], qm: u32, chroma: bool, lossless: bool) -> R<Vec<i32>> {
+#[cfg(test)]
+fn inverse(coeff: &[i32], tx: usize, kind: usize, depth: u32, q: i32,
+           offsets: [i32;2], qm: u32, chroma: bool, lossless: bool) -> R<Vec<i32>> {
+    let mut out = vec![0;TX_WIDTH[tx]*TX_HEIGHT[tx]];
+    inverse_into(&mut out,coeff,tx,kind,depth,q,offsets,qm,chroma,lossless)?;
+    Ok(out)
+}
+
+pub(super) fn inverse_into(out: &mut [i32], coeff: &[i32], tx: usize, kind: usize, depth: u32, q: i32,
+                      offsets: [i32;2], qm: u32, chroma: bool, lossless: bool) -> R<()> {
     let (w,h) = (TX_WIDTH[tx],TX_HEIGHT[tx]);
     require(!lossless || tx == 0, "AV1 lossless transform larger than 4x4")?;
-    let mut out = vec![0;w*h];
     let divisor = match w*h { 512 | 1024 => 2, 2048 | 4096 => 4, _ => 1 };
     let d = (depth as usize-8)/2;
     let dc = DC_QLOOKUP[d][(q+offsets[0]).clamp(0,255) as usize];
@@ -177,6 +206,25 @@ pub(super) fn inverse(coeff: &[i32], tx: usize, kind: usize, depth: u32, q: i32,
     let col_limit = 1 << (depth+5).max(15);
     let row_shift = if lossless { 0 } else { TRANSFORM_ROW_SHIFT[tx] };
     let rect = w == 2*h || h == 2*w;
+    // §7.13.3. A DC-only 2D cosine transform has one nonzero
+    // row and identical columns. Preserve both rounding points and
+    // the intervening clip even for rectangular transforms.
+    if !lossless && kind==0 && coeff.len()==1 {
+        let scale = if qm<15 {
+            let matrix = &QUANTIZER_MATRIX[qm as usize][chroma as usize];
+            (dc*matrix[QM_OFFSET[tx]] as i32+16) >> 5
+        } else { dc };
+        let v = coeff[0];
+        let mag = ((v as i64*scale as i64).abs() & 0xffffff) as i32 / divisor;
+        let val = (mag*v.signum()).clamp(-row_limit,row_limit-1);
+        let horizontal = if rect { round(val as i64*2896) } else { val };
+        let row = round(horizontal as i64*cosine(32));
+        let col = ((row+((1 << row_shift) >> 1)) >> row_shift).clamp(-col_limit,col_limit-1);
+        out.fill((round(col as i64*cosine(32))+8) >> 4);
+        return Ok(());
+    }
+    out.fill(0);
+    let mut rows = 0;
     for (i,&v) in coeff.iter().enumerate() {
         if v == 0 { continue; }
         let mut scale = if i == 0 { dc } else { ac };
@@ -186,13 +234,21 @@ pub(super) fn inverse(coeff: &[i32], tx: usize, kind: usize, depth: u32, q: i32,
         }
         let mag = ((v as i64*scale as i64).abs() & 0xffffff) as i32 / divisor;
         let val = (mag*v.signum()).clamp(-row_limit,row_limit-1);
-        out[i/w.min(32)*w+i%w.min(32)] = if rect { round(val as i64*2896) } else { val };
+        rows = i/w.min(32)+1;
+        out[(rows-1)*w+i%w.min(32)] = if rect { round(val as i64*2896) } else { val };
     }
-    for row in out.chunks_exact_mut(w).take(h.min(32)) {
+    // A zero row stays zero under every basis. For vertical DCT a
+    // single populated row is the DC input of every column.
+    for row in out.chunks_exact_mut(w).take(rows) {
         line(row,kind,false,row_limit,lossless)?;
         for v in row {
             *v = ((*v+((1 << row_shift) >> 1)) >> row_shift).clamp(-col_limit,col_limit-1);
         }
+    }
+    if rows<=1 && matches!(kind,0|2|5|10) && !lossless {
+        for v in &mut out[..w] { *v = (round(*v as i64*cosine(32))+8) >> 4; }
+        for y in 1..h { out.copy_within(..w,y*w); }
+        return Ok(());
     }
     let mut col = [0;64];
     for x in 0..w {
@@ -203,7 +259,7 @@ pub(super) fn inverse(coeff: &[i32], tx: usize, kind: usize, depth: u32, q: i32,
             out[y*w+x] = if lossless { col[y] } else { (col[y]+8) >> 4 };
         }
     }
-    Ok(out)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -246,6 +302,22 @@ mod tests {
             let residual = inverse(&[64],tx,0,8,0,[0,0],15,false,false).unwrap();
             assert_eq!(residual.len(),TX_WIDTH[tx]*TX_HEIGHT[tx]);
             assert!(residual.iter().all(|&x| x == residual[0] && x > 0));
+        }
+    }
+
+    #[test]
+    fn one_coefficient_matches_the_padded_rectangle() {
+        for depth in [8,10,12] {
+            for tx in 0..19 {
+                for qm in [2,15] {
+                    for dc in [-65535,-67,-1,1,27,8192] {
+                        let mut full = vec![0;TX_WIDTH[tx].min(32)*TX_HEIGHT[tx].min(32)];
+                        full[0] = dc;
+                        let apply = |c: &[i32]| inverse(c,tx,0,depth,121,[-4,7],qm,true,false).unwrap();
+                        assert_eq!(apply(&[dc]),apply(&full));
+                    }
+                }
+            }
         }
     }
 }

@@ -109,7 +109,10 @@ struct Data<T> {
     top: usize,
     planes: Vec<Plane<T>>,
     stride: usize,
-    blocks: Vec<Info>,
+    // The syntax provides one set of motion vectors, modes and filters
+    // per coded block. The 4x4 grid only needs to identify its owner.
+    blocks: Vec<u32>,
+    records: Vec<Info>,
     cdef: Vec<Option<u8>>,
     restoration: [Vec<restore::Unit>;3],
     colors: Vec<[Vec<u16>;2]>,
@@ -133,26 +136,47 @@ impl<T: Sample> Data<T> {
             Plane { top:top >> sy,w:w >> sx,h:height >> sy,sx:sx as usize,sy:sy as usize,stride:stride >> sx,
                 data:Vec::new(),cells:Vec::new() }
         }).collect();
-        Self { top,planes,stride,blocks:Vec::new(),cdef:Vec::new(),restoration:Default::default(),colors:Vec::new() }
+        Self { top,planes,stride,blocks:Vec::new(),records:vec![Info::default()],cdef:Vec::new(),restoration:Default::default(),colors:Vec::new() }
     }
 
     // Bands are whole rows of tiles. Coordinates in the syntax and
     // motion fields are global, but each worker owns only its rows.
-    fn append(&mut self, other: Self) -> R<()> {
-        for (p,q) in self.planes.iter_mut().zip(other.planes) {
-            p.data.extend(q.data);
-            p.cells.extend(q.cells);
+    fn append(&mut self, other: &Self, deblock: bool) -> R<()> {
+        for (p,q) in self.planes.iter_mut().zip(&other.planes) {
+            p.data.extend_from_slice(&q.data);
+            if deblock { p.cells.extend_from_slice(&q.cells); }
         }
-        self.blocks.extend(other.blocks);
-        self.cdef.extend(other.cdef);
-        for (a,b) in self.restoration.iter_mut().zip(other.restoration) {
+        let base = self.records.len() as u32;
+        self.records.extend_from_slice(&other.records);
+        self.blocks.extend(other.blocks.iter().map(|&id| id.wrapping_add(base)));
+        self.cdef.extend_from_slice(&other.cdef);
+        for (a,b) in self.restoration.iter_mut().zip(&other.restoration) {
             // A restoration unit belongs to the band containing its origin.
             grow(a,b.len(),restore::Unit::None)?;
-            for (dst,src) in a.iter_mut().zip(b) {
+            for (dst,&src) in a.iter_mut().zip(b) {
                 if !matches!(src,restore::Unit::None) { *dst = src; }
             }
         }
         Ok(())
+    }
+
+    fn reuse(&mut self, previous: Option<Self>) {
+        if let Some(old) = previous {
+            // Reset lengths so that row() initializes every newly visible
+            // cell, including padding. No reference pixels live here.
+            for (p,q) in self.planes.iter_mut().zip(old.planes) {
+                p.data = q.data;
+                p.data.clear();
+                p.cells = q.cells;
+                p.cells.clear();
+            }
+            self.records = old.records;
+            self.records.truncate(1);
+            self.blocks = old.blocks;
+            self.blocks.clear();
+            self.cdef = old.cdef;
+            self.cdef.clear();
+        }
     }
 
     fn row(&mut self, end: usize) -> R<()> {
@@ -162,11 +186,11 @@ impl<T: Sample> Data<T> {
             grow(&mut p.data,n,T::default())?;
             grow(&mut p.cells,n/16,Context::default())?;
         }
-        grow(&mut self.blocks,end*self.stride/16,Info::default())?;
+        grow(&mut self.blocks,end*self.stride/16,0)?;
         grow(&mut self.cdef,end*self.stride/4096,None)
     }
 
-    fn info(&self, x: usize, y: usize) -> Info { self.blocks[(y-self.top)/4*(self.stride/4)+x/4] }
+    fn info(&self, x: usize, y: usize) -> Info { self.records[self.blocks[(y-self.top)/4*(self.stride/4)+x/4] as usize] }
 }
 
 struct Tile<'a, T> {
@@ -186,6 +210,8 @@ struct Tile<'a, T> {
     deltas: bool,
     previous: restore::Previous,
     max_luma: (usize,usize),
+    residuals: Box<[i32;4096]>,
+    coeffs: Box<[i32;1024]>,
 }
 
 impl<T: Sample> Tile<'_, T> {
@@ -251,9 +277,11 @@ impl<T: Sample> Tile<'_, T> {
         let info = Info { size:size as u8, segment:b.segment as u8, mode:b.mode.map(|x| x as u8),
             inter:b.inter, mv:b.mv, refs:b.refs, filters:b.filters, predicted:b.predicted,
             skip_mode:b.skip_mode, mix:b.mix, inter_intra:b.ii.is_some(), skip:b.skip, delta:self.lf.map(|x| x as i8), palette };
+        let id = self.frame.records.len() as u32;
+        self.frame.records.push(info);
         for j in y/4..(y+h)/4 {
             let start = (j-self.frame.top/4)*(self.frame.stride/4)+x/4;
-            self.frame.blocks[start..start+w/4].fill(info);
+            self.frame.blocks[start..start+w/4].fill(id);
         }
         Ok(())
     }
@@ -320,13 +348,22 @@ impl Slots {
     }
 }
 
-pub(super) fn decode(index: u32, s: &Sequence, pic: Picture, grain: bool, slots: &mut Slots) -> R<NativeFrame> {
-    pic.validate(s)?;
-    if s.format.depth == 8 { reconstruct::<u8>(index,s,pic,grain,slots) }
-    else { reconstruct::<u16>(index,s,pic,grain,slots) }
+// Reuse allocations between frames without copying them into the
+// transactional reference slots. On an error, local storage is dropped.
+#[derive(Default)]
+pub(super) struct Scratch {
+    bytes: [Option<Data<u8>>;2],
+    words: [Option<Data<u16>>;2],
 }
 
-fn reconstruct<T: Sample>(index: u32, s: &Sequence, pic: Picture, grain: bool, slots: &mut Slots) -> R<NativeFrame> {
+pub(super) fn decode(index: u32, s: &Sequence, pic: Picture, grain: bool, slots: &mut Slots, scratch: &mut Scratch) -> R<NativeFrame> {
+    pic.validate(s)?;
+    if s.format.depth == 8 { reconstruct(index,s,pic,grain,slots,&mut scratch.bytes) }
+    else { reconstruct(index,s,pic,grain,slots,&mut scratch.words) }
+}
+
+fn reconstruct<T: Sample>(index: u32, s: &Sequence, pic: Picture, grain: bool, slots: &mut Slots,
+    scratch: &mut [Option<Data<T>>;2]) -> R<NativeFrame> {
     let h = &pic.h;
     if let Some(i) = h.existing {
         let mut output = T::get(&slots.get(i)?.picture)
@@ -347,8 +384,9 @@ fn reconstruct<T: Sample>(index: u32, s: &Sequence, pic: Picture, grain: bool, s
         None => Cdfs::new(h.params.q),
     };
     let field = Field::estimate(s,h,slots)?;
-    let band = |first: usize, end: usize| -> R<(Data<T>,Option<Cdfs>)> {
+    let band = |first: usize, end: usize, old: Option<Data<T>>| -> R<(Data<T>,Option<Cdfs>)> {
         let mut frame = Data::new(h,h.layout.y[first/cols] as usize*size);
+        frame.reuse(old);
         let mut saved = None;
         for i in first..end {
             let bytes = pic.tiles[i];
@@ -358,7 +396,8 @@ fn reconstruct<T: Sample>(index: u32, s: &Sequence, pic: Picture, grain: bool, s
             let right = (h.layout.x[cx+1] as usize*size).min(frame.planes[0].w);
             let bottom = (h.layout.y[cy+1] as usize*size).min(frame.planes[0].h);
             let mut tile = Tile { h,s,r:Symbols::new(bytes,h.adapt)?,c:defaults.clone(),slots,field:&field,frame:&mut frame,
-                left,top,right,bottom,q:h.params.q,lf:[0;4],deltas:false,previous:Default::default(),max_luma:(0,0) };
+                left,top,right,bottom,q:h.params.q,lf:[0;4],deltas:false,previous:Default::default(),max_luma:(0,0),
+                residuals:Box::new([0;4096]),coeffs:Box::new([0;1024]) };
             for y in (top..bottom).step_by(size) {
                 tile.frame.row(y+size)?;
                 for x in (left..right).step_by(size) {
@@ -376,25 +415,28 @@ fn reconstruct<T: Sample>(index: u32, s: &Sequence, pic: Picture, grain: bool, s
     };
     let n = pic.tiles.len();
     let split = (n/cols/2)*cols;
+    let [a_store,b_store] = scratch;
     let (mut frame,saved) = if split != 0 && h.width*h.height >= 512*512 &&
         std::thread::available_parallelism().is_ok_and(|v| v.get() > 1) {
         std::thread::scope(|scope| -> R<_> {
-            let Ok(worker) = std::thread::Builder::new().spawn_scoped(scope,|| band(split,n)) else {
-                return band(0,n);
+            let previous = b_store.take();
+            let Ok(worker) = std::thread::Builder::new().spawn_scoped(scope,|| band(split,n,previous)) else {
+                return band(0,n,a_store.take());
             };
-            let upper = band(0,split);
+            let upper = band(0,split,a_store.take());
             let lower = worker.join().map_err(|_| invalid("AV1 tile worker failed"))?;
             let (mut frame,a) = upper?;
             let (bottom,b) = lower?;
-            frame.append(bottom)?;
+            frame.append(&bottom,h.params.level[..2] != [0,0])?;
+            *b_store = Some(bottom);
             Ok((frame,a.or(b)))
         })?
-    } else { band(0,n)? };
+    } else { band(0,n,a_store.take())? };
     let saved = saved.unwrap_or(defaults);
     frame.deblock(h);
     let field = Field::store(s,h,&frame);
     let segments = if h.params.enabled && h.refresh != 0 && h.params.update_map {
-        frame.blocks.iter().map(|v| v.segment).collect()
+        frame.blocks.iter().map(|&id| frame.records[id as usize].segment).collect()
     } else if h.params.enabled && h.refresh != 0 {
         // A block uses the minimum segment ID under its footprint,
         // but the unmodified map survives for subsequent pictures.
@@ -410,6 +452,7 @@ fn reconstruct<T: Sample>(index: u32, s: &Sequence, pic: Picture, grain: bool, s
         slots.save(h.refresh,Arc::new(Saved { h:h.clone(),picture:T::native(output.clone()),cdf:saved,
             field,segments,stride:frame.stride/4 }));
     }
+    *a_store = Some(frame);
     if let Some(g) = h.params.grain.as_ref().filter(|_| grain && h.show) { g.apply(Arc::make_mut(&mut output)); }
     Ok(T::native(output))
 }

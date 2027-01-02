@@ -212,10 +212,10 @@ impl<T: Sample> Data<T> {
     pub(super) fn finish(&mut self, h: &Header) -> R<Vec<Vec<T>>> {
         // The coefficient contexts and palettes are no longer needed. The block
         // grid is still needed for skip flags during directional enhancement.
-        for p in &mut self.planes { p.cells = Vec::new(); }
+        for p in &mut self.planes { p.cells.clear(); }
         self.colors = Vec::new();
         let mut enhanced = (h.params.strengths != [[0;2];8]).then(|| self.enhance(h)).transpose()?;
-        self.blocks = Vec::new();
+        self.blocks.clear();
         let mut result = Vec::new();
         for (i,p) in self.planes.iter_mut().enumerate() {
             let restore = h.params.restoration[i] != 0;

@@ -49,6 +49,37 @@ def check(work, depth, lossless, moving=(384, 216, 16)):
     print("OK", fmt, size, count, flush=True)
 
 
+def damage(work):
+    # Keep IVF lengths valid to exercise the decoder, including late errors
+    # after an earlier reference picture has already been decoded.
+    source, out = work / "damaged.ivf", work / "damaged.yuv"
+    run(*FF, "-f", "lavfi", "-i", "testsrc2=size=96x80:rate=30", "-frames:v", "3",
+        "-c:v", "libaom-av1", "-cpu-used", "6", "-threads", "1", "-lag-in-frames", "0", source)
+    original = source.read_bytes()
+    offsets = []
+    at = 32
+    while at < len(original):
+        size = int.from_bytes(original[at:at+4], "little")
+        offsets.extend(range(at+12, at+12+size))
+        at += size+12
+    assert at == len(original) and len(offsets) >= 256
+    rejected = 0
+    for i in range(2048):
+        packet = bytearray(original)
+        bit = i*len(offsets)*8//2048
+        packet[offsets[bit//8]] ^= 1 << (bit%8)
+        source.write_bytes(packet)
+        out.unlink(missing_ok=True)
+        result = subprocess.run([DEC, source, out], capture_output=True, timeout=10)
+        assert result.returncode in (0,1), (i, result.stderr)
+        if result.returncode == 1:
+            assert not out.exists() and result.stderr, i
+            rejected += 1
+        else:
+            assert out.stat().st_size > 0, i
+    print("Damaged 2048, rejected", rejected, flush=True)
+
+
 if __name__ == "__main__":
     subprocess.run(["cargo", "build", "--release", "--example", "av1_decode"], cwd=ROOT, check=True)
     with tempfile.TemporaryDirectory() as folder:
@@ -56,3 +87,4 @@ if __name__ == "__main__":
             for exact in (True, False):
                 check(Path(folder), bits, exact)
         check(Path(folder), 8, False, (646, 418, 4))
+        damage(Path(folder))

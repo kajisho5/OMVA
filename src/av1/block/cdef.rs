@@ -2,12 +2,30 @@
 use super::*;
 
 fn orientation<T: Sample>(p: &Plane<T>, x: usize, y: usize, shift: u32) -> (usize,i32) {
-    let mut lines = [[0i32;15];8];
+    // Accumulate contiguous groups of eight diagonals. For the four
+    // half-slope directions, adjacent columns or rows share a line.
+    // Each partial sum has at most eight terms in [-128,127].
+    fn add<const N: usize>(line: &mut [i16;15], offset: usize, values: [i16;N]) {
+        let dst = &mut line[offset..offset+N];
+        for j in 0..N { dst[j] = dst[j].wrapping_add(values[j]); }
+    }
+    let mut lines = [[0i16;15];8];
+    let mut prev = [0i16;8];
     for i in 0..8 {
-        for j in 0..8 {
-            let v = (p.data[(y+i)*p.stride+x+j].word() >> shift) as i32-128;
-            let ids = [i+j,i+j/2,i,3+i-j/2,7+i-j,3+j-i/2,j,j+i/2];
-            for (line,k) in lines.iter_mut().zip(ids) { line[k] += v; }
+        let at = (y+i)*p.stride+x;
+        let row = &p.data[at..at+8];
+        let v: [i16;8] = std::array::from_fn(|j| (row[j].word().wrapping_shr(shift) as i16).wrapping_sub(128));
+        let pairs: [i16;4] = std::array::from_fn(|j| v[2*j].wrapping_add(v[2*j+1]));
+        add(&mut lines[0],i,v);
+        add(&mut lines[4],i,std::array::from_fn::<_,8,_>(|j| v[7-j]));
+        add(&mut lines[1],i,pairs);
+        add(&mut lines[3],i,std::array::from_fn::<_,4,_>(|j| pairs[3-j]));
+        lines[2][i] = pairs.into_iter().fold(0i16,i16::wrapping_add);
+        if i%2 == 0 { prev = v; } else {
+            let cols: [i16;8] = std::array::from_fn(|j| v[j].wrapping_add(prev[j]));
+            add(&mut lines[5],3-i/2,cols);
+            add(&mut lines[6],0,cols);
+            add(&mut lines[7],i/2,cols);
         }
     }
     // 840 divided by the number of samples on each line. A line of
@@ -22,6 +40,7 @@ fn orientation<T: Sample>(p: &Plane<T>, x: usize, y: usize, shift: u32) -> (usiz
     let mut best = 0;
     for i in 0..8 {
         for (v,w) in lines[i].into_iter().zip(WEIGHT[i%4]) {
+            let v = i32::from(v);
             cost[i] = cost[i].wrapping_add(v.wrapping_mul(v).wrapping_mul(w));
         }
         if cost[i] > cost[best] { best = i; }
@@ -37,9 +56,12 @@ const DIRECTIONS: [[(i32,i32);2];8] = [
 // At most 12-bit samples and a primary strength of 15 << 4.
 // The weighted sum fits i16 (24 * 240). Keep the lanes independent.
 fn constrain(d: i16, strength: i16, shift: u32) -> i16 {
-    let mag = d.wrapping_abs();
-    let v = strength.wrapping_sub(mag >> shift).max(0).min(mag);
-    if d < 0 { -v } else { v }
+    // A sign mask applies the same conditional negation before and
+    // after constraining the magnitude. The shift is at most 6+4.
+    let sign = d >> 15;
+    let mag = (d ^ sign).wrapping_sub(sign);
+    let v = strength.wrapping_sub(mag.wrapping_shr(shift)).max(0).min(mag);
+    (v ^ sign).wrapping_sub(sign)
 }
 
 fn filter<const W: usize, T: Sample>(p: &Plane<T>, out: &mut [T], start_row: usize, x: usize, y: usize,
@@ -52,24 +74,44 @@ fn filter<const W: usize, T: Sample>(p: &Plane<T>, out: &mut [T], start_row: usi
     // Convert the six pairs of coordinates to strides once per block.
     let height = 8 >> p.sy;
     if x >= 2 && y >= 2 && x+W+2 <= p.w && y+height+2 <= p.h {
+        // Include both rows and columns of the halo. A constant centre
+        // alone says nothing about the samples just across its edges.
+        // The destination starts as a copy of the source.
+        let base = (y-2)*p.stride+x-2;
+        let first = p.data[base].word();
+        if (0..height+4).all(|j| {
+            let at = base+j*p.stride;
+            let row = &p.data[at..at+W+4];
+            (0..W+4).fold(0,|diff,i| diff | (row[i].word()^first)) == 0
+        }) { return; }
         let pairs = taps.map(|(offsets,strength,weights,shift)| {
             let steps = offsets.map(|(dx,dy)| dy as isize*p.stride as isize+dx as isize);
             (steps,strength,weights,shift)
         });
-        for j in y..y+height {
+        // Each iteration processes eight samples. Join two chroma rows
+        // for subsampled planes to keep exactly the same lane arithmetic.
+        let load = |at: usize| -> [i16;8] {
+            let top = &p.data[at..at+W];
+            if W == 8 { return std::array::from_fn(|i| top[i].word() as i16); }
+            let next = at+p.stride;
+            let bottom = &p.data[next..next+W];
+            std::array::from_fn(|i| if i < W { top[i].word() as i16 } else { bottom[i-W].word() as i16 })
+        };
+        for j in (y..y+height).step_by(8/W) {
             let at = j*p.stride+x;
-            let row = &p.data[at..at+W];
-            let center: [i16;W] = std::array::from_fn(|i| row[i].word() as i16);
-            let (mut lo,mut hi,mut sums) = (center,center,[0i16;W]);
+            let center = load(at);
+            let (mut lo,mut hi,mut sums) = (center,center,[0i16;8]);
             for (steps,strength,weights,shift) in pairs {
+                // Primary and secondary weights each sum to 12. When
+                // only one is present, the adjustment divided by 16
+                // stays inside the active neighbours' range already.
+                if strength == 0 { continue; }
                 for (step,weight) in steps.into_iter().zip(weights) {
-                    let a = at.wrapping_add_signed(step);
-                    let b = at.wrapping_add_signed(-step);
-                    let plus = &p.data[a..a+W];
-                    let minus = &p.data[b..b+W];
-                    for i in 0..W {
-                        let u = plus[i].word() as i16;
-                        let v = minus[i].word() as i16;
+                    let plus = load(at.wrapping_add_signed(step));
+                    let minus = load(at.wrapping_sub_signed(step));
+                    for i in 0..8 {
+                        let u = plus[i];
+                        let v = minus[i];
                         lo[i] = lo[i].min(u.min(v));
                         hi[i] = hi[i].max(u.max(v));
                         let left = constrain(u.wrapping_sub(center[i]),strength,shift);
@@ -79,10 +121,14 @@ fn filter<const W: usize, T: Sample>(p: &Plane<T>, out: &mut [T], start_row: usi
                 }
             }
             let off = at-start_row*p.stride;
-            let dst = &mut out[off..off+W];
-            for i in 0..W {
-                let adjust = (sums[i]+8+(sums[i] >> 15)) >> 4;
-                dst[i] = T::clipped((center[i]+adjust).clamp(lo[i],hi[i]) as u16);
+            let dst: [T;8] = std::array::from_fn(|i| {
+                let adjust = sums[i].wrapping_add(8).wrapping_add(sums[i] >> 15) >> 4;
+                T::clipped(center[i].wrapping_add(adjust).max(lo[i]).min(hi[i]) as u16)
+            });
+            out[off..off+W].copy_from_slice(&dst[..W]);
+            if W == 4 {
+                let next = off+p.stride;
+                out[next..next+4].copy_from_slice(&dst[4..]);
             }
         }
         return;
@@ -123,8 +169,8 @@ fn border<const W: usize, T: Sample>(p: &Plane<T>, out: &mut [T], start_row: usi
             }
         }
         for i in 0..W {
-            let v = center[i]+((8+sums[i]-(sums[i] < 0) as i16) >> 4);
-            out[at-start_row*p.stride+i] = T::clipped(v.clamp(lo[i],hi[i]) as u16);
+            let v = center[i].wrapping_add(sums[i].wrapping_add(8).wrapping_add(sums[i] >> 15) >> 4);
+            out[at-start_row*p.stride+i] = T::clipped(v.max(lo[i]).min(hi[i]) as u16);
         }
     }
 }
@@ -236,6 +282,17 @@ fn direction_and_contrast() {
     assert_eq!(orientation(&p,0,0,0),(0,0));
     for i in 0..64 { p.data[i] = if i%8 < 4 { 0 } else { 255 }; }
     assert_eq!(orientation(&p,0,0,0).0,6);
+    // Give each line in the selected direction its own constant value.
+    // Only that direction then has zero residual within all its lines.
+    for d in 0..8 {
+        for i in 0..8 {
+            for j in 0..8 {
+                let line = [i+j,i+j/2,i,3+i-j/2,7+i-j,3+j-i/2,j,j+i/2][d];
+                p.data[i*8+j] = (61*line) as u8;
+            }
+        }
+        assert_eq!(orientation(&p,0,0,0).0,d);
+    }
     assert_eq!(constrain(40,8,0),0);
     assert_eq!(constrain(-2,8,0),-2);
     for taps in &filters::UPSCALE_FILTER { assert_eq!(taps.iter().sum::<i32>(),128); }

@@ -3,46 +3,83 @@
 use super::*;
 
 pub(super) struct Symbols<'a> {
-    bits: Bits<'a>,
+    bytes: &'a [u8],
+    consumed: usize,
+    queued: u32,
     range: u32,
-    value: u32,
+    value: u64,
     adapt: bool,
 }
 
 impl<'a> Symbols<'a> {
     pub fn new(bytes: &'a [u8], adapt: bool) -> R<Self> {
         require(!bytes.is_empty(), "empty AV1 tile")?;
-        let bits = Bits::new(bytes);
-        let value = 32767 ^ bits.peek(15);
-        Ok(Self { bits, range: 32768, value, adapt })
+        let mut head = [0;8];
+        let n = bytes.len().min(7);
+        head[..n].copy_from_slice(&bytes[..n]);
+        let value = (!u64::from_be_bytes(head) >> 1) & !127;
+        Ok(Self {bytes,consumed:0,queued:41,range:32768,value,adapt})
     }
 
-    // The cursor follows the normalized interval. Its next fifteen
-    // bits are already in value, padded on the right if necessary.
-    pub fn position(&self) -> usize { self.bits.position() }
+    pub fn position(&self) -> usize { self.consumed }
 
-    pub fn finish(mut self) -> R<()> { trailing(&mut self.bits) }
+    pub fn finish(self) -> R<()> {
+        let mut bits = Bits::new(self.bytes);
+        bits.skip(self.consumed)?;
+        trailing(&mut bits)
+    }
 
+    // §8.2.6 appends the complement of the next bits, padding the
+    // original stream with zeroes. Keep the interval in the upper 16
+    // bits and shift in those complements directly. Initialization
+    // consumes 15 of 56 bits. Refills always start on byte boundaries.
+    fn refill(&mut self) {
+        let at = (self.consumed+15+self.queued as usize)/8;
+        let mut buf = [0;4];
+        if let Some(data) = self.bytes.get(at..) {
+            let n = data.len().min(4);
+            buf[..n].copy_from_slice(&data[..n]);
+        }
+        self.value |= u64::from(!u32::from_be_bytes(buf)) << (16-self.queued);
+        self.queued += 32;
+    }
+
+    #[inline]
+    fn narrow(&mut self, lower: u32, upper: u32) -> R<()> {
+        let range = upper-lower;
+        let shift = 15-range.ilog2();
+        self.consumed += shift as usize;
+        require(self.consumed < self.bytes.len()*8,"end of AV1 tile before final symbol")?;
+        self.value = (self.value-(u64::from(lower)<<48)) << shift;
+        self.range = range << shift;
+        self.queued -= shift;
+        if self.queued < 15 { self.refill(); }
+        Ok(())
+    }
+
+    #[inline]
     pub fn read(&mut self, cdf: &mut [u16]) -> R<usize> {
         let symbol = self.fixed(cdf)?;
         if self.adapt { adapt(cdf,symbol); }
         Ok(symbol)
     }
 
+    #[inline]
     pub fn fixed(&mut self, cdf: &[u16]) -> R<usize> {
+        if cdf.len()==3 {
+            let split = ((self.range >> 8)*((32768-u32::from(cdf[0])) >> 6) >> 1)+4;
+            let second = (self.value>>48) < u64::from(split);
+            let (lo,hi) = if second {(0,split)} else {(split,self.range)};
+            self.narrow(lo,hi)?;
+            return Ok(usize::from(second));
+        }
         let n = cdf.len()-1;
         let mut upper = self.range;
         for (i,&p) in cdf[..n].iter().enumerate() {
             let f = (32768-p as u32) >> 6;
             let lower = ((self.range >> 8)*f >> 1) + 4*(n-i-1) as u32;
-            if self.value >= lower {
-                let range = upper-lower;
-                let shift = 15-range.ilog2();
-                require(self.bits.remaining() > shift as usize, "end of AV1 tile before final symbol")?;
-                let data = self.bits.peek(15+shift) & ((1 << shift)-1);
-                self.bits.skip(shift as usize)?;
-                self.value = (((self.value-lower+1) << shift)-1) ^ data;
-                self.range = range << shift;
+            if (self.value>>48) as u32 >= lower {
+                self.narrow(lower,upper)?;
                 return Ok(i);
             }
             upper = lower;
@@ -61,6 +98,7 @@ impl<'a> Symbols<'a> {
     }
 }
 
+#[inline]
 fn adapt(cdf: &mut [u16], symbol: usize) {
     let n = cdf.len()-1;
     let count = cdf[n];
@@ -148,5 +186,30 @@ mod tests {
             assert!(s.finish().is_err());
         }
         assert!(Symbols::new(&[0],false).unwrap().literal(8).is_err());
+    }
+
+    #[test]
+    fn refills_match_bitwise_renormalization() {
+        let bytes: [u8;173] = std::array::from_fn(|i| (i*97+i*i*13) as u8);
+        let mut decoder = Symbols::new(&bytes,false).unwrap();
+        let mut bits = Bits::new(&bytes);
+        let mut value = 32767 ^ bits.peek(15);
+        let mut range = 32768u32;
+        for i in 0..600 {
+            let prob = [16384,512,30976,14017][i%4];
+            let boundary = ((range>>8)*((32768-prob)>>6)>>1)+4;
+            let second = value < boundary;
+            assert_eq!(decoder.fixed(&[prob as u16,32768,0]).unwrap(),second as usize);
+            if second { range = boundary; }
+            else { range -= boundary; value -= boundary; }
+            while range < 32768 {
+                range *= 2;
+                value = value*2 + 1-(bits.peek(16)&1);
+                bits.skip(1).unwrap();
+            }
+            assert_eq!(decoder.position(),bits.position());
+            assert_eq!(decoder.range,range);
+            assert_eq!(decoder.value>>48,u64::from(value));
+        }
     }
 }

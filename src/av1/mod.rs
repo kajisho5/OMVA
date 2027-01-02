@@ -362,12 +362,13 @@ impl Stream {
 pub struct Decoder {
     stream: Stream,
     pictures: block::Slots,
+    scratch: block::Scratch,
     grain: bool,
 }
 
 impl Decoder {
     pub fn new(has_grain: bool) -> Self {
-        Self { stream: Stream::default(), pictures:block::Slots::default(), grain: has_grain }
+        Self { stream: Stream::default(), pictures:block::Slots::default(), scratch:Default::default(), grain: has_grain }
     }
 
     pub fn decode(&mut self, unit: &[u8]) -> R<Vec<Frame>> {
@@ -380,7 +381,7 @@ impl Decoder {
         // publish a partial refresh or advance the temporal unit index.
         let mut stream = self.stream.clone();
         let mut pictures = self.pictures.clone();
-        let output = stream.unit(unit, |i,s,p| block::decode(i,s,p,self.grain,&mut pictures))?;
+        let output = stream.unit(unit, |i,s,p| block::decode(i,s,p,self.grain,&mut pictures,&mut self.scratch))?;
         self.stream = stream;
         self.pictures = pictures;
         Ok(output)

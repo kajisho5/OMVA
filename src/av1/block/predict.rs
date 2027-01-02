@@ -20,19 +20,77 @@ fn axis(x: usize, delta: i32, sub: usize, src: u32, dst: u32) -> (i32,i32) {
 // Explicit wrapping operations let LLVM vectorize with overflow checks on.
 fn filter_row<T: Copy + Into<i32>>(dst: &mut [i32], src: &[T], step: usize, taps: &[i32;8], shift: u32) {
     let w = dst.len();
-    dst.fill(1 << (shift-1));
-    for (k,&tap) in taps.iter().enumerate() {
-        if tap == 0 { continue; }
-        let start = k*step;
-        for (d,&s) in dst.iter_mut().zip(&src[start..start+w]) {
-            *d = d.wrapping_add(tap.wrapping_mul(s.into()));
+    if std::mem::size_of::<T>() == 1 {
+        // All subpel taps are even. Halving them keeps an 8-bit
+        // horizontal or vertical pass within signed 16-bit lanes.
+        let mut sum = [0i16;128];
+        let sum = &mut sum[..w];
+        sum.fill(1 << (shift-2));
+        for (k,&tap) in taps.iter().enumerate() {
+            if tap == 0 { continue; }
+            let factor = (tap>>1) as i16;
+            for (v,&s) in sum.iter_mut().zip(&src[k*step..k*step+w]) {
+                *v = v.wrapping_add(factor.wrapping_mul(s.into() as i16));
+            }
+        }
+        for (d,&v) in dst.iter_mut().zip(sum.iter()) { *d = i32::from(v >> (shift-1)); }
+        return;
+    }
+    // Slice all rows before entering the loop so no indexing checks
+    // split the dot product. The filters have four, six or eight taps.
+    let row = |k: usize| &src[k*step..k*step+w];
+    let [a,b,c,d,e,f,g,h] = taps;
+    let half = 1 << (shift-1);
+    let mul = |x: T, t: &i32| t.wrapping_mul(x.into());
+    let (r2,r3,r4,r5) = (row(2),row(3),row(4),row(5));
+    if *a == 0 && *h == 0 {
+        if *b == 0 && *g == 0 {
+            for j in 0..w {
+                dst[j] = mul(r2[j],c).wrapping_add(mul(r3[j],d))
+                    .wrapping_add(mul(r4[j],e)).wrapping_add(mul(r5[j],f)).wrapping_add(half) >> shift;
+            }
+        } else {
+            let (r1,r6) = (row(1),row(6));
+            for j in 0..w {
+                dst[j] = mul(r1[j],b).wrapping_add(mul(r2[j],c))
+                    .wrapping_add(mul(r3[j],d)).wrapping_add(mul(r4[j],e))
+                    .wrapping_add(mul(r5[j],f)).wrapping_add(mul(r6[j],g)).wrapping_add(half) >> shift;
+            }
+        }
+    } else {
+        let (r0,r1,r6,r7) = (row(0),row(1),row(6),row(7));
+        for j in 0..w {
+            dst[j] = mul(r0[j],a).wrapping_add(mul(r1[j],b))
+                .wrapping_add(mul(r2[j],c)).wrapping_add(mul(r3[j],d))
+                .wrapping_add(mul(r4[j],e)).wrapping_add(mul(r5[j],f))
+                .wrapping_add(mul(r6[j],g)).wrapping_add(mul(r7[j],h)).wrapping_add(half) >> shift;
         }
     }
-    for d in dst { *d >>= shift; }
 }
 
-fn subpel<T: Sample>(hdr: &Header, pic: &Frame<T>, area: Region, mv: Mv, filters: [u8;2], pair: bool) -> Vec<i32> {
+// Reuse the same block storage across both reference lists, planes and
+// successive predictions. Each thread runs its own tile decoder.
+struct Work {
+    first: Vec<i32>,
+    second: Vec<i32>,
+    horizontal: Vec<i32>,
+}
+
+thread_local! {
+    static WORK: std::cell::RefCell<Work> = const { std::cell::RefCell::new(Work {
+        first: Vec::new(),second: Vec::new(),horizontal: Vec::new(),
+    }) };
+}
+
+fn buffer(v: &mut Vec<i32>, n: usize) -> &mut [i32] {
+    if v.len() < n { v.resize(n,0); }
+    &mut v[..n]
+}
+
+fn subpel<T: Sample>(hdr: &Header, pic: &Frame<T>, area: Region, mv: Mv, filters: [u8;2], pair: bool, work: (&mut Vec<i32>,&mut Vec<i32>)) {
     let Region { p,x,y,w,h,sx,sy } = area;
+    let (prediction,storage) = work;
+    let out = buffer(prediction,w*h);
     let (x,dx) = axis(x,mv[1],sx,pic.width,hdr.width);
     let (y,dy) = axis(y,mv[0],sy,pic.height,hdr.height);
     let width = pic.width.div_ceil(1 << sx) as usize;
@@ -48,34 +106,56 @@ fn subpel<T: Sample>(hdr: &Header, pic: &Frame<T>, area: Region, mv: Mv, filters
         let (u,v) = (((x >> 6)&15) as usize,((y >> 6)&15) as usize);
         let (x,y) = (x >> 10,y >> 10);
         let margin = if u == 0 { 0 } else { 3 };
-        if x >= margin && x as usize+w+if u == 0 { 0 } else { 4 } <= width {
-            let rows = if v == 0 { h } else { h+7 };
-            let mut tmp = vec![0;rows*w];
-            for (i,row) in tmp.chunks_exact_mut(w).enumerate() {
-                let sy = y+i as i32-if v == 0 { 0 } else { 3 };
-                let start = sy.clamp(0,height as i32-1) as usize*width+(x-margin) as usize;
-                if u == 0 {
-                    let shift = if v == 0 { 14-a-b } else { 7-a };
-                    for (d,&s) in row.iter_mut().zip(&src[start..start+w]) {
-                        *d = (s.word() as i32) << shift;
-                    }
-                } else {
-                    filter_row(row,&src[start..start+w+7],1,&fx[u],a);
-                    if v == 0 && b > 7 {
-                        for d in row { *d = (*d+(1 << (b-8))) >> (b-7); }
-                    }
+        let span = w+if u == 0 { 0 } else { 7 };
+        let inside = x >= margin && (x-margin) as usize+span <= width;
+        // Identity in x makes the first rounding exact. Fold its
+        // remaining factor of 2^(7-a) into the vertical shift.
+        if u == 0 && v != 0 && inside && y >= 3 && y as usize+h+4 <= height {
+            let start = (y-3) as usize*width+x as usize;
+            for (i,row) in out.chunks_exact_mut(w).enumerate() {
+                filter_row(row,&src[start+i*width..],width,&fy[v],b+a-7);
+            }
+            return;
+        }
+        // If y is integral the horizontal pass writes the result. Only
+        // fractional y needs seven halo rows of intermediate values.
+        let rows = if v == 0 { h } else { h+7 };
+        let tmp = if v == 0 { &mut *out } else { buffer(storage,rows*w) };
+        // The widest block is 128 samples, with seven extra taps.
+        let mut edge = [T::default();135];
+        for (i,row) in tmp.chunks_exact_mut(w).enumerate() {
+            let sy = y+i as i32-if v == 0 { 0 } else { 3 };
+            let start = sy.clamp(0,height as i32-1) as usize*width;
+            let window = if inside {
+                let left = start+(x-margin) as usize;
+                &src[left..left+span]
+            } else {
+                // AV1 extends the first and last sample of a scanline.
+                // Clamp once per source sample, not once for each tap.
+                for (k,dst) in edge[..span].iter_mut().enumerate() {
+                    *dst = src[start+(x-margin+k as i32).clamp(0,width as i32-1) as usize];
+                }
+                &edge[..span]
+            };
+            if u == 0 {
+                let shift = if v == 0 { 14-a-b } else { 7-a };
+                for (d,&s) in row.iter_mut().zip(window) { *d = (s.word() as i32) << shift; }
+            } else {
+                filter_row(row,window,1,&fx[u],a);
+                if v == 0 && b > 7 {
+                    for d in row { *d = d.wrapping_add(1 << (b-8)) >> (b-7); }
                 }
             }
-            if v == 0 { return tmp; }
-            let mut out = vec![0;w*h];
-            for (i,row) in out.chunks_exact_mut(w).enumerate() {
-                filter_row(row,&tmp[i*w..],w,&fy[v],b);
-            }
-            return out;
         }
+        if v != 0 {
+            for (i,row) in out.chunks_exact_mut(w).enumerate() {
+                filter_row(row,&storage[i*w..],w,&fy[v],b);
+            }
+        }
+        return;
     }
     let rows = ((h-1)*dy as usize).div_ceil(1024)+8;
-    let mut tmp = vec![0;w*rows];
+    let tmp = buffer(storage,w*rows);
     for j in 0..w {
         let pos = x+j as i32*dx;
         let filter = &fx[((pos >> 6)&15) as usize];
@@ -87,7 +167,6 @@ fn subpel<T: Sample>(hdr: &Header, pic: &Frame<T>, area: Region, mv: Mv, filters
             tmp[i*w+j] = v >> a;
         }
     }
-    let mut out = vec![0;w*h];
     for i in 0..h {
         let pos = (y&1023)+i as i32*dy;
         let filter = &fy[((pos >> 6)&15) as usize];
@@ -98,7 +177,6 @@ fn subpel<T: Sample>(hdr: &Header, pic: &Frame<T>, area: Region, mv: Mv, filters
             out[i*w+j] = v >> b;
         }
     }
-    out
 }
 
 fn wedge(w: usize, h: usize, index: usize, sign: bool) -> Vec<i32> {
@@ -159,7 +237,7 @@ impl<'a, T: Sample> Tile<'a, T> {
         T::get(&saved.picture).ok_or_else(|| invalid("incompatible AV1 reference depth"))
     }
 
-    fn obmc(&mut self, b: &Block, area: Region) -> R<()> {
+    fn obmc(&mut self, b: &Block, area: Region, work: &mut Work) -> R<()> {
         let Region { p,w,h,sx,sy,.. } = area;
         for col in [false,true] {
             let (limit,n,end) = if col {
@@ -183,7 +261,9 @@ impl<'a, T: Sample> Tile<'a, T> {
                     else { (w.min(step >> sx),(h/2).min(32 >> sy)) };
                 let mask = overlap(if col { w } else { h });
                 let pic = self.source(info.refs[0])?;
-                let pred = subpel(self.h,pic,Region { x,y,w,h,..area },info.mv[0],info.filters,false);
+                subpel(self.h,pic,Region { x,y,w,h,..area },info.mv[0],info.filters,false,
+                    (&mut work.first,&mut work.horizontal));
+                let pred = &work.first;
                 let plane = &mut self.frame.planes[p];
                 for j in 0..h {
                     for k in 0..w {
@@ -199,52 +279,66 @@ impl<'a, T: Sample> Tile<'a, T> {
         Ok(())
     }
 
-    fn region(&mut self, b: &Block, area: Region, info: Info, mask: &mut Vec<i32>) -> R<()> {
+    fn region(&mut self, b: &Block, area: Region, info: Info, mask: &mut Vec<i32>, work: &mut Work) -> R<()> {
         let Region { p,x,y,w,h,.. } = area;
         let depth = self.s.format.depth;
         let max = (1 << depth)-1;
         let pair = info.refs[1] != 0;
         let post = if !pair { 0 } else if depth == 12 { 2 } else { 4 };
+        let primary = self.source(info.refs[0])?;
         // For an unscaled integer translation the two identity filters
         // together have zero net shift in single-reference prediction.
         if !pair && b.ii.is_none() && b.motion == 0 && !matches!(b.mode[0],16|24) {
-            let src = self.source(info.refs[0])?;
+            let src = primary;
             let [dy,dx] = info.mv[0];
-            let (ux,uy) = (8 << area.sx,8 << area.sy);
-            if src.width == self.h.width && src.height == self.h.height && dx%ux == 0 && dy%uy == 0 {
-                let (u,v) = (x as i32+dx/ux,y as i32+dy/uy);
+            let (ux,uy) = (3+area.sx,3+area.sy);
+            if src.width == self.h.width && src.height == self.h.height && dx&((1 << ux)-1) == 0 && dy&((1 << uy)-1) == 0 {
+                let (u,v) = (x as i32+(dx >> ux),y as i32+(dy >> uy));
                 let stride = src.width.div_ceil(1 << area.sx) as usize;
                 let height = src.height.div_ceil(1 << area.sy) as usize;
+                let plane = &mut self.frame.planes[p];
+                let at = plane.index(x,y);
+                let input = &src.planes[p];
                 if u >= 0 && v >= 0 && u as usize+w <= stride && v as usize+h <= height {
-                    let plane = &mut self.frame.planes[p];
-                    for j in 0..h {
-                        let first = (v as usize+j)*stride+u as usize;
-                        let at = plane.index(x,y+j);
-                        plane.data[at..at+w].copy_from_slice(&src.planes[p][first..first+w]);
+                    let from = v as usize*stride+u as usize;
+                    for (dst,row) in plane.data[at..].chunks_mut(plane.stride)
+                        .zip(input[from..].chunks(stride)).take(h) {
+                        dst[..w].copy_from_slice(&row[..w]);
                     }
-                    return Ok(());
+                } else {
+                    for j in 0..h {
+                        let start = (v+j as i32).clamp(0,height as i32-1) as usize*stride;
+                        let left = at+j*plane.stride;
+                        for (i,dst) in plane.data[left..left+w].iter_mut().enumerate() {
+                            *dst = input[start+(u+i as i32).clamp(0,stride as i32-1) as usize];
+                        }
+                    }
                 }
+                return Ok(());
             }
         }
-        let prediction = |list: usize| -> R<Vec<i32>> {
+        let mut prediction = |list: usize, dst: &mut Vec<i32>| -> R<()> {
             let r = info.refs[list];
-            let src = self.source(r)?;
+            let src = if list == 0 { primary } else { self.source(r)? };
             if w.min(h) >= 8 && !self.h.integer && (b.motion == 2 ||
                 (matches!(b.mode[0],16|24) && self.h.params.types[r as usize-1] > 1 &&
                  src.width == self.h.width && src.height == self.h.height)) {
                 let params = if b.motion == 2 { warp::local(b) } else { Some(self.h.params.motion[r as usize-1]) };
-                if let Some(v) = params.and_then(|g| warp::warp(src,area,g,pair)) { return Ok(v); }
+                if let Some(v) = params.and_then(|g| warp::warp(src,area,g,pair)) { *dst = v; return Ok(()); }
             }
-            Ok(subpel(self.h,src,area,info.mv[list],info.filters,pair))
+            subpel(self.h,src,area,info.mv[list],info.filters,pair,(dst,&mut work.horizontal));
+            Ok(())
         };
-        let first = prediction(0)?;
-        let second = if pair { prediction(1)? } else { Vec::new() };
+        prediction(0,&mut work.first)?;
+        if pair { prediction(1,&mut work.second)?; }
+        let first = &work.first[..w*h];
+        let second = if pair { &work.second[..w*h] } else { &[] };
         let weight = if pair && b.mix == 0 {
             distance(info.refs.map(|r| self.s.distance(self.h.hints[r as usize-1],self.h.hint).abs().min(31)))
         } else { 8 };
         if p == 0 && b.mix == 3 {
             let shift = depth-8+post;
-            mask.extend(first.iter().zip(&second).map(|(v,u)| {
+            mask.extend(first.iter().zip(second).map(|(v,u)| {
                 let diff = ((v-u).abs()+(1 << (shift-1))) >> shift;
                 let m = (38+diff/16).min(64);
                 if b.invert { 64-m } else { m }
@@ -257,33 +351,49 @@ impl<'a, T: Sample> Tile<'a, T> {
             self.predict(&intra,p,x,y,tx)?;
         }
         let plane = &mut self.frame.planes[p];
-        for j in 0..h {
-            for i in 0..w {
-                let idx = j*w+i;
-                let at = plane.index(x+i,y+j);
-                let dst = &mut plane.data[at];
-                let a = first[idx];
-                let v = if let Some(mode) = b.ii {
+        for (j,row) in first.chunks_exact(w).enumerate() {
+            let at = plane.index(x,y+j);
+            let dest = &mut plane.data[at..at+w];
+            if let Some(mode) = b.ii {
+                for (i,(dst,&a)) in dest.iter_mut().zip(row).enumerate() {
                     let step = 128/w.max(h);
                     let m = if b.wedge.is_some() { mask_at(mask,area,i,j) }
                         else if mode == 0 { 32 }
                         else { II_WEIGHTS_1D[[0,j,i,i.min(j)][mode]*step] };
-                    (m*(dst.word() as i32)+(64-m)*a.clamp(0,max)+32) >> 6
-                } else if !pair { a }
-                else if b.mix <= 1 {
-                    (weight*a+(16-weight)*second[idx]+(8 << post)) >> (4+post)
+                    let v = (m*(dst.word() as i32)+(64-m)*a.clamp(0,max)+32) >> 6;
+                    *dst = T::clipped(v as u16);
+                }
+            } else if !pair {
+                for (dst,&a) in dest.iter_mut().zip(row) {
+                    *dst = T::clipped(a.clamp(0,max) as u16);
+                }
+            } else {
+                let other = &second[j*w..j*w+w];
+                if b.mix <= 1 {
+                    let round = 8 << post;
+                    for ((dst,&a),&c) in dest.iter_mut().zip(row).zip(other) {
+                        let v = a.wrapping_mul(weight).wrapping_add(c.wrapping_mul(16-weight))
+                            .wrapping_add(round) >> (4+post);
+                        *dst = T::clipped(v.clamp(0,max) as u16);
+                    }
                 } else {
-                    let m = mask_at(mask,area,i,j);
-                    (m*a+(64-m)*second[idx]+(32 << post)) >> (6+post)
-                };
-                *dst = T::clipped(v.clamp(0,max) as u16);
+                    for (i,((dst,&a),&c)) in dest.iter_mut().zip(row).zip(other).enumerate() {
+                        let m = mask_at(mask,area,i,j);
+                        let v = (m*a+(64-m)*c+(32 << post)) >> (6+post);
+                        *dst = T::clipped(v.clamp(0,max) as u16);
+                    }
+                }
             }
         }
-        if b.motion == 1 { self.obmc(b,area)?; }
+        if b.motion == 1 { self.obmc(b,area,work)?; }
         Ok(())
     }
 
     pub(super) fn compensate(&mut self, b: &Block) -> R<()> {
+        WORK.with_borrow_mut(|work| self.compensate_with(b,work))
+    }
+
+    fn compensate_with(&mut self, b: &Block, work: &mut Work) -> R<()> {
         let mut mask = b.wedge.map_or_else(Vec::new,|i| wedge(b.w(),b.h(),i,b.invert));
         let current = Info { mv:b.mv, refs:b.refs, filters:b.filters,..Info::default() };
         for p in 0..if b.chroma { 3 } else { 1 } {
@@ -294,7 +404,7 @@ impl<'a, T: Sample> Tile<'a, T> {
             let area = Region { p,x,y,w,h,sx,sy };
             let (pw,ph) = (b.w() >> sx,b.h() >> sy);
             if pw == w && ph == h {
-                self.region(b,area,current,&mut mask)?;
+                self.region(b,area,current,&mut mask,work)?;
                 continue;
             }
             // A shared chroma block uses the last vector for the whole
@@ -308,9 +418,9 @@ impl<'a, T: Sample> Tile<'a, T> {
                 }
             }
             if pieces.iter().any(|(_,i)| i.refs[0] == 0) {
-                self.region(b,area,current,&mut mask)?;
+                self.region(b,area,current,&mut mask,work)?;
             } else {
-                for (part,info) in pieces { self.region(b,part,info,&mut mask)?; }
+                for (part,info) in pieces { self.region(b,part,info,&mut mask,work)?; }
             }
         }
         Ok(())
@@ -328,6 +438,31 @@ mod tests {
         assert_eq!(axis(0,0,0,64,128),(-256+32,512));
         for taps in SUBPEL_FILTERS.iter().flatten().chain(&WARPED_FILTERS) {
             assert_eq!(taps.iter().sum::<i32>(),128);
+        }
+    }
+
+    #[test]
+    fn fractional_rows_match_scalar_sums() {
+        fn check<T: Copy + Into<i32>>(src: &[T], step: usize, taps: &[i32;8], shift: u32) {
+            let mut out = [0;128];
+            filter_row(&mut out,src,step,taps,shift);
+            for (i,&actual) in out.iter().enumerate() {
+                let mut sum = 1 << (shift-1);
+                for k in 0..8 { sum += taps[k]*src[i+step*k].into(); }
+                assert_eq!(actual,sum >> shift);
+            }
+        }
+        let bytes: [u8;1024] = std::array::from_fn(|i| ((i*109)^(i/3)) as u8);
+        let words = bytes.map(|b| u16::from(b)*16);
+        let signed = bytes.map(|b| i32::from(b)*128-4096);
+        for taps in SUBPEL_FILTERS.iter().flatten() {
+            assert!(taps.iter().all(|&t| t%2 == 0));
+            assert!(taps.iter().map(|t| t.abs()).sum::<i32>() <= 256);
+            for step in [1,128] {
+                for shift in [3,7] { check(&bytes,step,taps,shift); }
+                check(&words,step,taps,5);
+                check(&signed,step,taps,11);
+            }
         }
     }
 
