@@ -137,4 +137,15 @@ mod tests {
         image.planes[0].data.pop();
         assert!(encode(&image, 100, false).is_err());
     }
+
+    #[test]
+    fn isolated_ac_after_two_zero_runs() {
+        // The (4,4) basis function has 38 zero AC coefficients before it.
+        let row = [1,-1,-1,1,1,-1,-1,1];
+        let data = (0..64).map(|i| (128 + row[i/8]*row[i%8]) as u8).collect();
+        let image = Image { width: 8, height: 8, planes: vec![Plane { h: 1, v: 1, data }] };
+        for progressive in [false, true] {
+            assert_eq!(decode(&encode(&image, 100, progressive).unwrap()).unwrap(), image);
+        }
+    }
 }

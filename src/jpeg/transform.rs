@@ -7,83 +7,116 @@
 const A: i64 = 390417008158803;
 const B: i64 = 367764780109584;
 const C: i64 = 330979557805618;
-const D: i64 = 1 << 48;
+// k = 4 is exactly one. Use a left shift for this product.
 const E: i64 = 221153470113689;
 const F: i64 = 152333159684549;
 const G: i64 = 77658771358151;
-const BASIS: [[i64; 8]; 8] = [
-    [ D, D, D, D, D, D, D, D],
-    [ A, C, E, G,-G,-E,-C,-A],
-    [ B, F,-F,-B,-B,-F, F, B],
-    [ C,-G,-A,-E, E, A, G,-C],
-    [ D,-D,-D, D, D,-D,-D, D],
-    [ E,-A, G, C,-C,-G, A,-E],
-    [ F,-B, B,-F,-F, B,-B, F],
-    [ G,-E, C,-A, A,-C, E,-G],
+// First four taps of the odd frequency rows. The other four are
+// their negatives in reverse order.
+const ODD: [[i64; 4]; 4] = [
+    [ A, C, E, G],
+    [ C,-G,-A,-E],
+    [ E,-A, G, C],
+    [ G,-E, C,-A],
 ];
 
-// The encoder supplies nonzero divisors. Quantize just once after the
-// second pass, rounding exact halves away from zero.
-fn quantize(value: i128, divisor: i128) -> i32 {
-    let magnitude = ((value.abs() + divisor / 2) / divisor) as i32;
-    if value < 0 { -magnitude } else { magnitude }
-}
-
-/// The progressive DC scan only needs the level-shifted sum.
+/// The progressive DC scan only needs the level-shifted sum. As with
+/// the AC coefficients, the encoder supplies a nonzero quantizer.
 pub(super) fn forward_dc(samples: &[u8; 64], quant: u16) -> i32 {
     let sum: i32 = samples.iter().map(|&s| i32::from(s) - 128).sum();
-    quantize(i128::from(sum), i128::from(quant) * 8)
+    let divisor = i32::from(quant) * 8;
+    let magnitude = (sum.abs() + divisor / 2) / divisor;
+    if sum < 0 { -magnitude } else { magnitude }
+}
+
+// Symmetric samples have equal weights at even frequencies and
+// opposite weights at odd frequencies. Transform one pair at a time.
+#[inline]
+fn project(samples: [i64; 8]) -> [i128; 8] {
+    let even: [i64; 4] = std::array::from_fn(|i| samples[i] + samples[7 - i]);
+    let odd: [i64; 4] = std::array::from_fn(|i| samples[i] - samples[7 - i]);
+    let dc = even[0] + even[3];
+    let mid = even[1] + even[2];
+    let p = i128::from(even[0] - even[3]);
+    let q = i128::from(even[1] - even[2]);
+    let mut result = [0; 8];
+    result[0] = i128::from(dc + mid) << 48;
+    result[4] = i128::from(dc - mid) << 48;
+    result[2] = p * i128::from(B) + q * i128::from(F);
+    result[6] = p * i128::from(F) - q * i128::from(B);
+    for (i, basis) in ODD.iter().enumerate() {
+        for (x, &value) in odd.iter().enumerate() {
+            result[2 * i + 1] += i128::from(value) * i128::from(basis[x]);
+        }
+    }
+    result
 }
 
 pub(super) fn forward(samples: &[u8; 64], quant: &[u16; 64]) -> [i32; 64] {
     // Eight products of a level-shifted sample and a basis value fit
-    // in 59 bits. The second pass has 96 fractional bits.
-    let mut rows = [[0i64; 8]; 8];
+    // in 59 magnitude bits, so eight first-pass sums still fit in
+    // i64. The second pass has 96 fractional bits.
+    let mut columns = [[0i64; 8]; 8];
     for (y, row) in samples.as_chunks::<8>().0.iter().enumerate() {
-        for (u, basis) in BASIS.iter().enumerate() {
-            for x in 0..8 {
-                rows[y][u] += (i64::from(row[x]) - 128) * basis[x];
-            }
+        let values = project(row.map(|s| i64::from(s) - 128));
+        for u in 0..8 {
+            columns[u][y] = values[u] as i64;
         }
     }
     let mut output = [0; 64];
-    for (v, basis) in BASIS.iter().enumerate() {
-        for (u, out) in output[v * 8..v * 8 + 8].iter_mut().enumerate() {
-            let mut sum = 0i128;
-            for y in 0..8 {
-                sum += i128::from(rows[y][u]) * i128::from(basis[y]);
-            }
-            let index = v * 8 + u;
-            *out = quantize(sum, i128::from(quant[index]) << 99);
+    for (u, col) in columns.into_iter().enumerate() {
+        for (v, value) in project(col).into_iter().enumerate() {
+            // Divide by 8 and remove the 96 fractional bits except
+            // the half bit. The remainder cannot affect rounding.
+            let i = v * 8 + u;
+            let twice = (value.abs() >> 98) as i32;
+            let q = i32::from(quant[i]);
+            let magnitude = (twice + q) / (2 * q);
+            output[i] = if value < 0 { -magnitude } else { magnitude };
         }
     }
     output
 }
 
+#[inline]
+fn expand(freq: [i128; 8]) -> [i128; 8] {
+    let dc = (freq[0] + freq[4]) << 48;
+    let mid = (freq[0] - freq[4]) << 48;
+    let p = freq[2] * i128::from(B) + freq[6] * i128::from(F);
+    let q = freq[2] * i128::from(F) - freq[6] * i128::from(B);
+    let even = [dc + p, mid + q, mid - q, dc - p];
+    let mut result = [0; 8];
+    for x in 0..4 {
+        let mut odd = 0;
+        for (i, basis) in ODD.iter().enumerate() {
+            odd += freq[2 * i + 1] * i128::from(basis[x]);
+        }
+        result[x] = even[x] + odd;
+        result[7 - x] = even[x] - odd;
+    }
+    result
+}
+
 pub(super) fn inverse(coeff: &[i32; 64], quant: &[u16; 64]) -> [u8; 64] {
+    if coeff[1..] == [0; 63] {
+        let dc = i64::from(coeff[0]) * i64::from(quant[0]);
+        return [(((dc + 4) >> 3) + 128).clamp(0, 255) as u8; 64];
+    }
     // Dequantization fits in 47 magnitude bits even for an arbitrary
     // i32 coefficient. Keep 24 fractional bits between passes so that
     // the final sum is below 2^(47+24+48+6+2) in magnitude.
-    let mut rows = [[0i128; 8]; 8];
-    for (v, row) in rows.iter_mut().enumerate() {
-        for (u, basis) in BASIS.iter().enumerate() {
-            let i = v * 8 + u;
-            let value = i128::from(coeff[i]) * i128::from(quant[i]);
-            for x in 0..8 {
-                row[x] += value * i128::from(basis[x]);
-            }
-        }
-        for value in row {
-            *value = (*value + (1 << 23)) >> 24;
+    let mut columns = [[0i128; 8]; 8];
+    for (v, row) in coeff.as_chunks::<8>().0.iter().enumerate() {
+        if row == &[0; 8] { continue; }
+        let freq = std::array::from_fn(|u| i128::from(row[u]) * i128::from(quant[v * 8 + u]));
+        let values = expand(freq);
+        for x in 0..8 {
+            columns[x][v] = (values[x] + (1 << 23)) >> 24;
         }
     }
     let mut samples = [0; 64];
-    for y in 0..8 {
-        for x in 0..8 {
-            let mut sum = 0i128;
-            for v in 0..8 {
-                sum += rows[v][x] * i128::from(BASIS[v][y]);
-            }
+    for (x, col) in columns.into_iter().enumerate() {
+        for (y, sum) in expand(col).into_iter().enumerate() {
             // Include the factor of eight and round the restored sample
             // to nearest, with half values going to the higher integer.
             let sample = ((sum + (1 << 74)) >> 75) + 128;
