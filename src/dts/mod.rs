@@ -67,7 +67,11 @@ impl Header {
         if mode > 9 { return Err(limit("DTS core speaker arrangement above 5.1")); }
         let rate = [0,8000,16000,32000,0,0,11025,22050,44100,0,0,12000,24000,48000,0,0][b.read(4)?];
         if rate == 0 { return Err(bad("DTS reserved SFREQ")); }
-        let lossless = b.read(5)? == 31;
+        let transmission = b.read(5)?;
+        // Table 5-7 lists 29 as open. The audio data syntax also
+        // explicitly selects the lossless step table for 0x1f.
+        if matches!(transmission,25..=28|30) { return Err(bad("DTS invalid RATE")); }
+        let lossless = transmission == 31;
         if b.flag()? { return Err(bad("DTS nonzero fixed bit")); }
         if b.flag()? { return Err(limit("DTS dynamic range control")); }
         let timestamp = b.flag()?;
@@ -331,6 +335,22 @@ mod tests {
         assert_eq!(b.read(12).unwrap(),2053);
         assert_eq!(b.read(23).unwrap(),0x23ffff);
         assert!(b.flag().is_err());
+    }
+
+    #[test]
+    fn transmission_rate_codes() {
+        // Big-endian 512-sample stereo header at 48 kHz.
+        for code in 0u8..32 {
+            let bytes = [0x7f,0xfe,0x80,1,0xfc,0x3c,0x3f,0xf0,
+                         0xb4 | (code>>3), code<<5, 1,0x38,0];
+            let parsed = Header::parse(&mut Bits::new(&bytes));
+            if matches!(code,25..=28|30) {
+                assert!(parsed.is_err(),"RATE {code}");
+            } else {
+                let h = parsed.unwrap();
+                assert_eq!((h.blocks,h.mode,h.rate,h.lossless),(16,2,48000,code==31));
+            }
+        }
     }
 
     #[test]
