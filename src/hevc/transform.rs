@@ -54,7 +54,14 @@ const DEFAULT: [[u8; 64]; 2] = [
     ],
 ];
 
-pub fn scan(n: usize, mode: u8) -> Vec<usize> {
+// Residual coding repeatedly asks for the same scans (1, 2, 4 or 8 per side).
+pub fn scan(n: usize, mode: u8) -> &'static [usize] {
+    use std::sync::OnceLock;
+    static ORDERS: [[OnceLock<Vec<usize>>; 3]; 4] = [const { [const { OnceLock::new() }; 3] }; 4];
+    ORDERS[n.ilog2() as usize][mode as usize].get_or_init(|| make_scan(n, mode))
+}
+
+fn make_scan(n: usize, mode: u8) -> Vec<usize> {
     match mode {
         1 => (0..n * n).collect(),
         2 => (0..n * n).map(|i| i % n * n + i / n).collect(),
@@ -88,7 +95,7 @@ impl Scaling {
                         next += b.se(-7, 247)?;
                         result.dc[size][m] = next as u8;
                     }
-                    for &at in &order {
+                    for &at in order {
                         next = (next + b.se(-128, 127)?) & 255;
                         require(next != 0, "zero scaling factor")?;
                         result.values[size][m][at] = next as u8;
@@ -121,19 +128,37 @@ impl Scaling {
 fn pass(input: &[i32], n: usize, sine: bool, shift: u32, clip: i64) -> Vec<i32> {
     // Write transposed rows so the next pass also reads columns.
     let mut out = vec![0; n * n];
-    for x in 0..n {
-        let mut sum = [0i64; 32];
-        for k in 0..n {
-            let v = input[k * n + x] as i64;
+    for (x, dest) in out.chunks_exact_mut(n).enumerate() {
+        let round = 1 << (shift - 1);
+        let scale = |v: i64| ((v + round) >> shift).clamp(-clip, clip-1) as i32;
+        if sine {
+            let mut sum = [0i64; 4];
+            for (k, row) in DST.iter().enumerate() {
+                let v = input[k*n + x] as i64;
+                for (acc, &factor) in sum.iter_mut().zip(row) { *acc += v * factor as i64; }
+            }
+            for (d, value) in dest.iter_mut().zip(sum) { *d = scale(value); }
+            continue;
+        }
+        // Even frequencies have equal factors at mirrored positions. Odd ones
+        // have opposite factors. Round only after combining the two sums.
+        let dc = 64 * input[x] as i64;
+        let mut even = [dc; 16];
+        let mut odd = [0i64; 16];
+        let mut ac = false;
+        for k in 1..n {
+            let v = input[k*n+x] as i64;
             if v == 0 { continue; }
-            let row: &[i32] = if sine { &DST[k] } else { &DCT[k * 32 / n][..n] };
-            for (acc, &factor) in sum.iter_mut().zip(row) {
+            ac = true;
+            let target = if k & 1 == 0 { &mut even } else { &mut odd };
+            for (acc, &factor) in target.iter_mut().zip(&DCT[k*32/n][..n/2]) {
                 *acc += v * factor as i64;
             }
         }
-        for y in 0..n {
-            let v = (sum[y] + (1 << (shift - 1))) >> shift;
-            out[x * n + y] = v.clamp(-clip, clip - 1) as i32;
+        if !ac { dest.fill(scale(dc)); continue; }
+        for y in 0..n/2 {
+            dest[y] = scale(even[y]+odd[y]);
+            dest[n-1-y] = scale(even[y]-odd[y]);
         }
     }
     out
@@ -193,6 +218,30 @@ mod tests {
                     for i in 0..n {
                         assert_eq!(row[i], if k % 2 == 0 { row[n-1-i] } else { -row[n-1-i] });
                     }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn mixed_frequencies_round_after_summing_both_halves() {
+    // §8.6. Exercise the DC shortcut and both signs of the odd
+    // frequencies, including clipping in a non-sparse column.
+    for n in [4,8,16,32] {
+        let mut input = vec![0;n*n];
+        for (i,v) in input.iter_mut().enumerate() {
+            *v = if i%n==0 { i32::from(i==0) }
+                else { ((i*4973+17)%65536) as i32 - 32768 };
+        }
+        for shift in [7,10,12] {
+            let output = pass(&input,n,false,shift,32768);
+            for x in 0..n {
+                for y in 0..n {
+                    let sum:i64 = (0..n).map(|k|
+                        i64::from(input[k*n+x])*i64::from(DCT[k*32/n][y])).sum();
+                    let rounded = (sum+(1<<(shift-1)))>>shift;
+                    assert_eq!(output[x*n+y],rounded.clamp(-32768,32767) as i32);
                 }
             }
         }

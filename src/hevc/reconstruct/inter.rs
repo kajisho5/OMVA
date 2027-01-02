@@ -16,28 +16,30 @@ pub(super) struct Prediction {
 pub(super) type Motion = [Option<Prediction>; 2];
 
 #[derive(Clone, Copy)]
-struct Reference<'a> {
+struct Reference<'a, T> {
     pic: &'a Saved,
+    planes: &'a [Vec<T>],
     long: bool,
 }
 
 #[derive(Clone)]
-pub(super) struct Lists<'a> {
-    refs: [Vec<Reference<'a>>; 2],
+pub(super) struct Lists<'a, T> {
+    refs: [Vec<Reference<'a, T>>; 2],
     poc: i32,
     forward: bool,
 }
 
-impl<'a> Lists<'a> {
+impl<'a, T: Sample> Lists<'a, T> {
     pub(super) fn new(s: &Sps, slice: &Slice, poc: i32, references: &'a [Arc<Slot>],
                       helpers: &Helpers) -> R<Self> {
-        let mut groups: [Vec<Reference>; 3] = Default::default();
-        let find = |target: i64, mask: i64, long| -> R<Reference<'a>> {
+        let mut groups: [Vec<Reference<'a, T>>; 3] = Default::default();
+        let find = |target: i64, mask: i64, long| -> R<Reference<'a, T>> {
             let pic = references.iter().find(|p| p.poc as i64 & mask == target)
                 .ok_or_else(|| invalid("missing HEVC reference picture"))?.get(helpers)?;
             require(pic.width == s.width as usize && pic.height == s.height as usize &&
                 pic.format == s.format && pic.depths == s.depths, "incompatible HEVC reference format")?;
-            Ok(Reference { pic, long })
+            let planes = T::unpack(&pic.planes).ok_or_else(|| invalid("incompatible HEVC reference depth"))?;
+            Ok(Reference { pic, planes, long })
         };
         for &(delta, used) in &slice.short {
             if used { groups[(delta > 0) as usize].push(find(poc as i64 + delta as i64, -1, false)?); }
@@ -50,7 +52,7 @@ impl<'a> Lists<'a> {
             };
             groups[2].push(find(msb + r.lsb as i64, mask, true)?);
         }
-        let mut refs: [Vec<Reference>; 2] = Default::default();
+        let mut refs: [Vec<Reference<'a, T>>; 2] = Default::default();
         for (l, list) in refs.iter_mut().enumerate() {
             let order = groups[l].iter().chain(&groups[1-l]).chain(&groups[2]);
             for &i in &slice.lists[l] {
@@ -117,7 +119,7 @@ fn difference(c: &mut Cabac) -> R<Vector> {
     Ok(diff.map(|v| v as i16))
 }
 
-impl Tree<'_> {
+impl<T: Sample> Tree<'_, T> {
     fn neighbour(&self, x: usize, y: usize) -> Option<Motion> {
         if !self.available(x,y) || y >= self.data.blocks.len() / (self.data.width/4) * 4 { return None; }
         let m = self.data.block(x,y).motion;
@@ -219,7 +221,7 @@ impl Tree<'_> {
     fn explicit_motion(&mut self, pu: Pu) -> R<Motion> {
         let depth = self.data.block(pu.x,pu.y).depth;
         let direction = if self.slice.kind == 1 { 0 }
-            else if pu.w + pu.h != 12 && self.c.bin(DIRECTION + depth)? { 2 }
+            else if pu.w + pu.h != 12 && self.c.bin(DIRECTION + depth as usize)? { 2 }
             else { self.c.bin(DIRECTION + 4)? as usize };
         let mut motion = [None; 2];
         for (l, entry) in motion.iter_mut().enumerate() {
@@ -282,7 +284,13 @@ impl Tree<'_> {
             if pu.w + pu.h == 12 && motion[0].is_some() { motion[1] = None; }
             self.data.edges(pu.x, pu.y, pu.w, pu.h, false);
             self.predict(pu, motion);
-            self.data.update(pu.x, pu.y, pu.w, pu.h, |b| { b.skip = skip; b.motion = motion; });
+            // Inter prediction never reads the current picture. Publish all
+            // reconstructed planes together before any neighbouring PU runs.
+            self.data.update(pu.x, pu.y, pu.w, pu.h, |b| {
+                b.skip = skip;
+                b.motion = motion;
+                b.ready = [true; 3];
+            });
         }
         if !skip && ((count == 1 && merge) || self.c.bin(ROOT)?) {
             self.transform_tree(x, y, n, 0, 0, [false; 4], Cu { split: count != 1, lossless, inter: true })?;
@@ -302,10 +310,11 @@ const CHROMA_FILTER: [[i32; 4]; 8] = [
     [-4,36,36,-4], [-4,28,46,-6], [-2,16,54,-4], [-2,10,58,-2],
 ];
 
-fn interpolate(pic: &Saved, plane: usize, pu: Pu, mv: Vector, sx: usize, sy: usize, shift: u32) -> Vec<i32> {
+fn interpolate<T: Sample>(reference: Reference<'_, T>, plane: usize, pu: Pu, mv: Vector, sx: usize, sy: usize, shift: u32) -> Vec<i32> {
+    let pic = reference.pic;
     let width = pic.width/sx;
     let height = pic.height/sy;
-    let samples = &pic.planes[plane];
+    let samples = &reference.planes[plane];
     let phase = |v: i16, sub: usize| -> (i32, &[i32]) {
         if plane == 0 { ((v >> 2) as i32, &LUMA[(v & 3) as usize]) }
         else {
@@ -333,23 +342,31 @@ fn interpolate(pic: &Saved, plane: usize, pu: Pu, mv: Vector, sx: usize, sy: usi
             &extended
         };
         if fx[centre] == 64 {
-            rows.extend(row[centre..][..pu.w].iter().map(|&v| (v as i32) << shift));
+            rows.extend(row[centre..][..pu.w].iter().map(|&v| (v.word() as i32) << shift));
         } else {
-            let mut sums = [0; 64];
+            let mut sums = [0i32; 64];
             let sums = &mut sums[..pu.w];
-            // One tap after the other, so that the compiler can use vector instructions.
+            // The largest absolute tap sum is 112. Even before the shifts,
+            // 65535*112*112 fits i32. Avoid a per-lane overflow branch.
             for (k, &c) in fx.iter().enumerate() {
-                for (sum, &v) in sums.iter_mut().zip(&row[k..]) { *sum += c * v as i32; }
+                if c == 0 { continue; }
+                for (sum, &v) in sums.iter_mut().zip(&row[k..k+pu.w]) {
+                    *sum = sum.wrapping_add(c.wrapping_mul(v.word() as i32));
+                }
             }
             rows.extend(sums.iter().map(|sum| sum >> (6-shift)));
         }
     }
     if extra > 0 {
         for j in 0..pu.h {
-            let mut sums = [0; 64];
+            let mut sums = [0i32; 64];
             let sums = &mut sums[..pu.w];
             for (k, &c) in fy.iter().enumerate() {
-                for (sum, &v) in sums.iter_mut().zip(&rows[(j+k)*pu.w..]) { *sum += c * v; }
+                if c == 0 { continue; }
+                let start = (j+k)*pu.w;
+                for (sum, &v) in sums.iter_mut().zip(&rows[start..start+pu.w]) {
+                    *sum = sum.wrapping_add(c.wrapping_mul(v));
+                }
             }
             for (out, sum) in rows[j*pu.w..].iter_mut().zip(sums) { *out = *sum >> 6; }
         }
@@ -358,7 +375,7 @@ fn interpolate(pic: &Saved, plane: usize, pu: Pu, mv: Vector, sx: usize, sy: usi
     rows
 }
 
-impl Tree<'_> {
+impl<T: Sample> Tree<'_, T> {
     // Whole-sample predictions in the picture interior need no border
     // extension. Separate the rows so that the two-list average is a
     // straight loop over contiguous slices.
@@ -378,7 +395,7 @@ impl Tree<'_> {
             let x = (part.x + self.origin.0/sx) as i32 + dx/(4*sx as i32);
             let y = (part.y + self.origin.1/sy) as i32 + dy/(4*sy as i32);
             if x < 0 || y < 0 || x as usize + part.w > stride || y as usize + part.h > height { return false; }
-            let src = &self.lists.refs[l][i].pic.planes[plane];
+            let src = &self.lists.refs[l][i].planes[plane];
             inputs[l] = Some(&src[y as usize*stride + x as usize..]);
         }
         let Some(first) = inputs[0].or(inputs[1]) else { return false; };
@@ -389,7 +406,7 @@ impl Tree<'_> {
                 let left = &a[at..at+part.w];
                 let right = &b[at..at+part.w];
                 for ((d, &x), &y) in dest[at..at+part.w].iter_mut().zip(left).zip(right) {
-                    *d = ((x as u32 + y as u32 + 1) >> 1) as u16;
+                    *d = T::clipped(((x.word() as u32 + y.word() as u32 + 1) >> 1) as u16);
                 }
             }
         } else {
@@ -398,7 +415,6 @@ impl Tree<'_> {
                 dest[at..at+part.w].copy_from_slice(&first[at..at+part.w]);
             }
         }
-        self.data.update(part.x*sx,part.y*sy,part.w*sx,part.h*sy, |b| b.ready[plane] = true);
         true
     }
 
@@ -415,13 +431,13 @@ impl Tree<'_> {
             for (l, p) in motion.into_iter().enumerate() {
                 let Some(p) = p else { continue; };
                 let index = p.index as usize;
-                let pic = self.lists.refs[l][index].pic;
+                let reference = self.lists.refs[l][index];
                 let w = self.slice.weights[l].get(index).map(|v| v[plane])
                     .unwrap_or(Weight { factor: 1, offset: 0, denom: 0 });
                 log = shift + w.denom;
                 offset += w.offset;
                 let source = Pu { x: part.x+self.origin.0/sx, y: part.y+self.origin.1/sy, ..part };
-                let samples = interpolate(pic, plane, source, p.mv, sx, sy, shift);
+                let samples = interpolate(reference, plane, source, p.mv, sx, sy, shift);
                 for (total, v) in sum.iter_mut().zip(samples) { *total += w.factor * v; }
             }
             let bi = motion.iter().all(Option::is_some);
@@ -443,6 +459,7 @@ mod tests {
         fn check<const N: usize>(table: &[[i32; N]]) {
             for (i,row) in table.iter().enumerate() {
                 assert_eq!(row.iter().sum::<i32>(), 64);
+                assert!(row.iter().map(|x| x.abs()).sum::<i32>() <= 112);
                 if i != 0 { assert!(row.iter().eq(table[table.len()-i].iter().rev())); }
             }
         }

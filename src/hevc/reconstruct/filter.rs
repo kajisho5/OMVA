@@ -26,7 +26,7 @@ impl Ctu {
     }
 }
 
-impl Tree<'_> {
+impl<T: Sample> Tree<'_, T> {
     pub(super) fn read_filters(&mut self, addr: usize, slice: usize, tile: usize) -> R<()> {
         let mut ctu = Ctu { slice, tile, across: self.slice.across, filter: self.slice.filter, ..Ctu::default() };
         if self.slice.sao.contains(&true) {
@@ -74,7 +74,6 @@ impl Tree<'_> {
 }
 
 fn strength(a: &Block, b: &Block, direction: usize) -> i32 {
-    if !b.transform[direction] && !b.prediction[direction] { return 0; }
     if a.motion == [None; 2] || b.motion == [None; 2] { return 2; }
     if b.transform[direction] && (a.nonzero || b.nonzero) { return 1; }
     // Reference identity is independent of list order and index.
@@ -104,12 +103,12 @@ struct Edge {
 }
 
 impl Edge {
-    fn luma(&self, plane: &mut [u16], beta: i32) {
+    fn luma<T: Sample>(&self, plane: &mut [T], beta: i32) {
         let (s,t) = (self.step, self.tc);
         let mut lines = [[0i32; 8]; 4];
         for (k, line) in lines.iter_mut().enumerate() {
             let at = self.start + self.along*k - 4*s;
-            for (i, v) in line.iter_mut().enumerate() { *v = plane[at+i*s] as i32; }
+            for (i, v) in line.iter_mut().enumerate() { *v = plane[at+i*s].word() as i32; }
         }
         let mut dp = 0;
         let mut dq = 0;
@@ -128,7 +127,7 @@ impl Edge {
         for (k, [p3,p2,p1,p0,q0,q1,q2,q3]) in lines.into_iter().enumerate() {
             let at = self.start + self.along*k;
             let mut set = |i: usize, v: i32| {
-                if !self.protect[(i >= 4) as usize] { plane[at+i*s-4*s] = v.clamp(0,self.max) as u16; }
+                if !self.protect[(i >= 4) as usize] { plane[at+i*s-4*s] = T::clipped(v.clamp(0,self.max) as u16); }
             };
             if strong {
                 let limit = |v: i32, old| v.clamp(old-2*t,old+2*t);
@@ -154,19 +153,19 @@ impl Edge {
         }
     }
 
-    fn chroma(&self, plane: &mut [u16]) {
+    fn chroma<T: Sample>(&self, plane: &mut [T]) {
         let s = self.step;
         for k in 0..4 {
             let at = self.start + self.along*k;
-            let [p1,p0,q0,q1] = [at-2*s,at-s,at,at+s].map(|i| plane[i] as i32);
+            let [p1,p0,q0,q1] = [at-2*s,at-s,at,at+s].map(|i| plane[i].word() as i32);
             let d = ((4*(q0-p0) + p1 - q1 + 4) >> 3).clamp(-self.tc,self.tc);
-            if !self.protect[0] { plane[at-s] = (p0+d).clamp(0,self.max) as u16; }
-            if !self.protect[1] { plane[at] = (q0-d).clamp(0,self.max) as u16; }
+            if !self.protect[0] { plane[at-s] = T::clipped((p0+d).clamp(0,self.max) as u16); }
+            if !self.protect[1] { plane[at] = T::clipped((q0-d).clamp(0,self.max) as u16); }
         }
     }
 }
 
-impl PictureData {
+impl<T: Sample> PictureData<T> {
     fn deblock(&mut self, s: &Sps, p: &Pps, direction: usize) {
         let vertical = direction == 0;
         let ctb = s.ctb as usize;
@@ -175,22 +174,30 @@ impl PictureData {
             let (sx,sy) = s.subsampling(plane);
             let stride = self.width/sx;
             let depth = s.depths[(plane != 0) as usize];
-            let (step,along,cols,rows) = if vertical { (1,stride,stride,self.height/sy) }
-                else { (stride,1,self.height/sy,stride) };
-            for j in (0..rows).step_by(4) {
-                for i in (8..cols).step_by(8) {
-                    let (x,y) = if vertical { (i*sx,j*sy) } else { (j*sx,i*sy) };
+            let (step,along) = if vertical { (1,stride) } else { (stride,1) };
+            // Edges in one direction are eight samples apart. Their four-sample
+            // neighbourhoods never overlap, so visit both grids in row order.
+            let (x0, dx, y0, dy) = if vertical { (8,8,0,4) } else { (0,4,8,8) };
+            for row in (y0..self.height/sy).step_by(dy) {
+                let base = row*sy/4 * (self.width/4);
+                for col in (x0..stride).step_by(dx) {
+                    let pos = base + col*sx/4;
+                    let b = &self.blocks[pos];
+                    if !b.transform[direction] && !b.prediction[direction] { continue; }
+                    let a = &self.blocks[pos - if vertical { 1 } else { self.width/4 }];
+                    let bs = if plane == 0 { strength(a,b,direction) }
+                        else if a.motion == [None; 2] || b.motion == [None; 2] { 2 }
+                        else { continue; };
+                    if bs == 0 { continue; }
+                    let (x,y) = (col*sx,row*sy);
                     let (u,v) = if vertical { (x-1,y) } else { (x,y-1) };
-                    let [a,b] = [(u,v),(x,y)].map(|(x,y)| &self.blocks[y/4 * (self.width/4) + x/4]);
-                    let bs = strength(a,b,direction);
-                    if bs == 0 || (plane != 0 && bs != 2) { continue; }
                     let q = &self.ctus[ctu(x,y)];
                     if q.filter.off || !q.across(&self.ctus[ctu(u,v)],p) { continue; }
-                    let mut qp = (a.qp + b.qp + 1) >> 1;
+                    let mut qp = (a.qp as i32 + b.qp as i32 + 1) >> 1;
                     if plane != 0 { qp = chroma_qp(qp + p.offsets[plane-1],s.format); }
                     let tc = TC[(qp + 2*(bs-1) + q.filter.tc).clamp(0,53) as usize] << (depth-8);
                     if tc == 0 { continue; }
-                    let edge = Edge { start: i*step + j*along, step, along, tc, max: (1 << depth)-1,
+                    let edge = Edge { start: row*stride + col, step, along, tc, max: (1 << depth)-1,
                         protect: [a.unfiltered,b.unfiltered] };
                     if plane == 0 {
                         let beta = BETA[(qp + q.filter.beta).clamp(0,51) as usize] << (depth-8);
@@ -217,7 +224,7 @@ impl PictureData {
 
     /// Adds the sample adaptive offsets of one CTU to a plane. `input` is the plane
     /// before any of them (§8.7.3).
-    fn offset(&mut self, s: &Sps, p: &Pps, plane: usize, index: usize, input: &[u16]) {
+    fn offset(&mut self, s: &Sps, p: &Pps, plane: usize, index: usize, input: &[T]) {
         let (sx,sy) = s.subsampling(plane);
         let (width,height) = (self.width/sx,self.height/sy);
         let (columns,rows) = (s.grid().0 as usize,s.grid().1 as usize);
@@ -235,7 +242,7 @@ impl PictureData {
             for (k, offset) in sao.offset.into_iter().enumerate() { bands[(sao.class as usize + k) & 31] = offset; }
             for y in top..bottom {
                 for (out, &v) in output[y*width+left..y*width+right].iter_mut().zip(&input[y*width+left..]) {
-                    *out = (v as i32 + bands[(v >> (depth-5)) as usize & 31]).clamp(0,max) as u16;
+                    *out = T::clipped((v.word() as i32 + bands[(v.word() >> (depth-5)) as usize & 31]).clamp(0,max) as u16);
                 }
             }
         } else {
@@ -274,13 +281,13 @@ impl PictureData {
 }
 
 /// Each sample gets the offset for its relation to the two neighbours `a` and `b` (Table 8-13).
-fn edge_offsets(output: &mut [u16], input: &[u16], a: &[u16], b: &[u16], offsets: [i32; 4], max: i32) {
-    let sign = |v: u16,other: u16| (v > other) as i32 - (v < other) as i32;
+fn edge_offsets<T: Sample>(output: &mut [T], input: &[T], a: &[T], b: &[T], offsets: [i32; 4], max: i32) {
+    let sign = |v: T,other: T| (v > other) as i32 - (v < other) as i32;
     for (((out, &v), &a), &b) in output.iter_mut().zip(input).zip(a).zip(b) {
         let relation = sign(v,a) + sign(v,b);
         let mut offset = 0;
         for (k, value) in [-2,-1,1,2].into_iter().zip(offsets) { offset |= if relation == k { value } else { 0 }; }
-        *out = (v as i32 + offset).clamp(0,max) as u16;
+        *out = T::clipped((v.word() as i32 + offset).clamp(0,max) as u16);
     }
 }
 
