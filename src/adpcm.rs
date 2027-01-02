@@ -43,6 +43,18 @@ impl State {
         for c in 0..16 {
             let mut next = *self;
             if let Ok(y) = next.apply(c) {
+                // Keep generated MS blocks interoperable with readers that
+                // store the adaptive delta in a signed 16-bit word. At least
+                // code zero is always available. Do not narrow the decoder.
+                if matches!(next,State::Linear(_,_,_,delta) if delta>32767) { continue; }
+                // Among equal clipped reconstructions prefer the smaller
+                // signed magnitude, as for positive codes.
+                if let Some((_,old,State::Linear(prev,_,_,_))) = best {
+                    if prev==i64::from(y) && signed(c).abs()<signed(old).abs() {
+                        best = Some((x.abs_diff(y),c,next));
+                        continue;
+                    }
+                }
                 let cost = x.abs_diff(y);
                 if best.is_none_or(|(err,_,_)| cost<err) { best = Some((cost,c,next)); }
             }
@@ -86,6 +98,7 @@ impl Codec {
             return Ok(pcm);
         }
         let (mut state,n,mut pcm) = self.header(b)?;
+        pcm.reserve_exact(2*(b.len()-n));
         for &x in &b[n..] {
             let pair = if matches!(self,Oki|Microsoft) { [x>>4,x&15] } else { [x&15,x>>4] };
             for c in pair { pcm.push(state.apply(c)?); }
@@ -134,11 +147,55 @@ impl Codec {
         };
         let (mut state,offset,initial) = self.header(&out)?;
         out.truncate(offset);
+        out.reserve_exact((n-initial.len())/2);
         for p in pcm[initial.len()..].chunks_exact(2) {
             let a = state.best(p[0])?;
             let b = state.best(p[1])?;
             out.push(if matches!(self,Oki|Microsoft) { a<<4|b } else { b<<4|a });
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encoder_keeps_adaptation_in_signed_word_range() {
+        // Several codes clip to the same negative rail. Choosing -8
+        // makes the next delta 60000 and breaks signed-word readers.
+        let bytes = Microsoft.encode(&[-20000,0,-32768,-14800]).unwrap();
+        let (mut state,_,_) = Microsoft.header(&bytes).unwrap();
+        state.apply(bytes[7]>>4).unwrap();
+        assert!(matches!(state,State::Linear(-32768,_,_,16..=32767)));
+        assert_eq!(Microsoft.decode(&bytes).unwrap(),[-20000,0,-32768,-14800]);
+
+        // Decoding existing wide-delta streams still follows the recurrence.
+        assert_eq!(Microsoft.decode(&[0,32,78,0,0,0,0,0x81]).unwrap(),[0,0,-32768,27232]);
+    }
+
+    #[test]
+    fn boundaries_and_nibble_order() {
+        assert_eq!(Ima.encode(&[i16::MIN]).unwrap(),[0,128,0,0]);
+        assert_eq!(Ima.decode(&[0,0,0,0,0xf7]).unwrap(),[0,11,-19]);
+        assert!(Ima.decode(&[0,0,89,0]).is_err());
+        assert!(Ima.decode(&[0,0,0,1]).is_err());
+        assert!(Microsoft.decode(&[7,16,0,0,0,0,0]).is_err());
+        assert!(Microsoft.decode(&[0,15,0,0,0,0,0]).is_err());
+        assert_eq!(Oki.decode(&[0x18]).unwrap(),[6,4]);
+        assert!(Oki.encode(&[2048,0]).is_err());
+        assert!(QuickTime.decode(&[0;33]).is_err());
+        assert_eq!(QuickTime.encode(&[i16::MAX;64]).unwrap()[..2],[127,128]);
+        for codec in [Ima,QuickTime,Oki,Microsoft,Xa] {
+            assert!(codec.decode(&[]).is_err());
+            assert!(codec.encode(&[]).is_err());
+        }
+        let mut block = [0;128];
+        block[16]=0x87;
+        let p = Xa.decode(&block).unwrap();
+        assert_eq!((p[0],p[28]),(28672,-32768));
+        block[12]=1;
+        assert!(Xa.decode(&block).is_err());
     }
 }
