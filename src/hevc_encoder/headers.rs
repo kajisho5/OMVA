@@ -55,7 +55,7 @@ fn sequence(f: Format, reorder: bool) -> Bits {
     if reorder {
         // Minimum CU 16, CTU 32, one transform per coding block.
         for v in [1,1,0,3,0,0] { b.ue(v); }
-        b.put(4,0); // No scaling lists, AMP, SAO or PCM.
+        b.put(4,2); // SAO, no scaling lists, AMP or PCM.
         b.ue(0);
         b.put(5,0);
         b.end();
@@ -149,6 +149,9 @@ pub(super) fn lossy(out:&mut Vec<u8>,f:Format,qp:u32,poc:u8,dist:[i32;2]) -> Bit
             b.ue(if bidir {(-dist[1]-1) as u32} else {(dist[1]-dist[0]-1) as u32});
             b.flag(true);
         }
+    }
+    b.put(2,2); // Luma SAO only.
+    if poc!=0 {
         b.flag(dist[1]>0);
         if dist[1]>0 { b.ue(1); }
         if bidir { b.flag(false); }

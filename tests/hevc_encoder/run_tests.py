@@ -32,10 +32,33 @@ def check(tmp, fmt, depth, size, frames):
     print(case, frames, raw.stat().st_size, bit.stat().st_size, "exact")
 
 
+def lossy(tmp, depth):
+    pix = 'yuv420p' if depth == 8 else 'yuv420p10le'
+    w, h, frames = 130, 98, 8
+    raw = tmp / f'lossy-{depth}.yuv'
+    run('ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', f'testsrc2=s={w}x{h}:r=25,format={pix}',
+        '-frames:v', str(frames), '-f', 'rawvideo', raw)
+    lengths = []
+    for args in [('--qp','12'), ('--qp','39'), ('--bitrate','150000','25')]:
+        bit = tmp / f'lossy-{depth}-{args[1]}.bit'
+        own, other = tmp/'own.yuv', tmp/'other.yuv'
+        run(ENCODE, str(w), str(h), str(depth), '1', raw, bit, *args)
+        run(DECODE, bit, own)
+        run('ffmpeg', '-v', 'error', '-xerror', '-y', '-c:v', 'hevc', '-i', bit,
+            '-pix_fmt', pix, '-f', 'rawvideo', other)
+        assert own.stat().st_size == raw.stat().st_size
+        assert own.read_bytes() == other.read_bytes() != raw.read_bytes()
+        lengths.append(bit.stat().st_size)
+    assert lengths[0] > lengths[1]
+    print(pix, 'lossy QP and rate control', lengths)
+
+
 def main():
     run("cargo", "build", "--release", "--example", "hevc_encode", "--example", "hevc_decode")
     with tempfile.TemporaryDirectory() as directory:
         tmp = Path(directory)
+        for depth in (8, 10):
+            lossy(tmp, depth)
         for depth in [8, 9, 10, 12]:
             for fmt in range(4):
                 check(tmp, fmt, depth, (130, 98), 3)

@@ -3,6 +3,7 @@
 use super::{bad,headers,quant,residual::Contexts,stuff,Cabac,Format,State,R,unsupported};
 
 mod motion;
+mod filter;
 use motion::{Motion,Vector,References};
 
 #[derive(Clone,Copy,Debug)]
@@ -282,7 +283,7 @@ impl Search<'_> {
         best.1
     }
 
-    fn tree(&mut self,a:Area,c:&mut Cabac,m:&mut Model) {
+    fn tree(&mut self,a:Area,c:&mut Cabac,m:&mut Model) -> (usize,Vec<Block>) {
         let (x,y)=(a.x as isize,a.y as isize);
         let idx=[(x-1,y),(x,y-1)].iter().filter(|&&(x,y)| self.canvas.neighbour(x,y).is_some_and(|v| v.split)).count();
         let old=m.clone();
@@ -295,6 +296,7 @@ impl Search<'_> {
         *m=old.clone();
         let mark=c.mark();
         c.decision(&mut m.split[idx],true);
+        let mut parts=Vec::with_capacity(4);
         let mut split=0;
         for i in 0..4 {
             let part=Area { x:a.x+16*(i%2),y:a.y+16*(i/2),n:16 };
@@ -302,6 +304,7 @@ impl Search<'_> {
             b.write(c,m);
             split+=b.distortion();
             self.canvas.commit(&b);
+            parts.push(b);
         }
         if cost<=split+self.lambda*c.position() as u64 {
             c.rewind(mark);
@@ -309,13 +312,31 @@ impl Search<'_> {
             c.decision(&mut m.split[idx],false);
             whole.write(c,m);
             self.canvas.commit(&whole);
+            return (idx,vec![whole]);
         }
+        (idx,parts)
     }
 }
 
-/// 4:2:0 encoder with an explicit luma quantization parameter.
+struct Rate {
+    bits:i64, fps:i64, balance:i64,
+}
+
+impl Rate {
+    // Track the budget in bits times frames/second to keep fractional
+    // frame budgets exact. Bound the effect of a cut or a long still.
+    fn feedback(&mut self, bytes:usize, count:usize, qp:u32) -> u32 {
+        let budget=count as i64*self.bits;
+        let error=bytes as i64*8*self.fps-budget;
+        self.balance=(self.balance+error).clamp(-12*self.bits,12*self.bits);
+        let change=(4*error/budget).clamp(-3,5)+self.balance/(4*self.bits);
+        (i64::from(qp)+change).clamp(0,51) as u32
+    }
+}
+
+/// 4:2:0 encoder with an explicit luma QP or average bitrate target.
 pub struct LossyEncoder {
-    format:Format, qp:u32, next:u8, anchors:Vec<(u8,Picture)>,
+    format:Format, qp:u32, next:u8, rate:Option<Rate>, anchors:Vec<(u8,Picture)>,
 }
 
 impl LossyEncoder {
@@ -325,7 +346,21 @@ impl LossyEncoder {
             return Err(unsupported("unsupported_codec","lossy HEVC requires 4:2:0 at 8 or 10 bits"));
         }
         if qp>51 { return Err(bad("HEVC QP outside 0..51")); }
-        Ok(Self { format,qp,next:0,anchors:Vec::new() })
+        Ok(Self { format,qp,next:0,rate:None,anchors:Vec::new() })
+    }
+
+    /// Target elementary stream bits per second at a constant integer
+    /// frame rate. No filler or guaranteed peak rate.
+    pub fn with_bitrate(format:Format,bps:u32,fps:u32) -> R<Self> {
+        if fps==0 || fps>1000 || bps<fps {
+            return Err(bad("HEVC rate control requires 1..1000 fps and at least one bit per picture"));
+        }
+        let mut encoder=Self::new(format,26)?;
+        let samples=u64::from(format.width)*u64::from(format.height)*u64::from(fps);
+        let ratio=(samples*16/u64::from(bps)).max(1);
+        encoder.qp=(8+3*ratio.ilog2()).min(48);
+        encoder.rate=Some(Rate {bits:i64::from(bps),fps:i64::from(fps),balance:0});
+        Ok(encoder)
     }
 
     pub fn encode(&mut self,planes:&[&[u16]]) -> R<Vec<u8>> {
@@ -352,6 +387,10 @@ impl LossyEncoder {
                 let b=Picture::read(self.format,frames[i]);
                 out.push(self.picture(&b,poc-1,refs).0);
             }
+            if let Some(rate)=&mut self.rate {
+                let bytes=out[i..].iter().map(Vec::len).sum();
+                self.qp=rate.feedback(bytes,1+usize::from(pair),self.qp);
+            }
             self.anchors.truncate(1);
             self.anchors.insert(0,(poc,anchor));
             self.next=poc.wrapping_add(1);
@@ -370,15 +409,28 @@ impl LossyEncoder {
             kind,two:refs.distance[1]>0,inter:motion::Syntax::new(kind,qp) };
         let lambda=(([16u64,20,25][self.qp as usize%3]<<(self.qp/3+2*(src.depth-8)))>>9).max(1);
         let mut search=Search { source:src,refs,canvas:Canvas::new(self.format),qp:self.qp,lambda };
+        let mut sao=[153,[200,185,160][kind]].map(|v| State::new(v,qp));
+        let mut filters=Vec::new();
         for y in (0..src.height).step_by(32) {
             for x in (0..src.width).step_by(32) {
-                search.tree(Area { x,y,n:32 },&mut c,&mut m);
+                let a=Area { x,y,n:32 };
+                // SAO syntax precedes the tree, but depends on the winning reconstruction.
+                let mark=c.mark();
+                let (idx,parts)=search.tree(a,&mut c,&mut m.clone());
+                c.rewind(mark);
+                let bands=filter::Bands::fit(src,&search.canvas.rec,a,lambda);
+                bands.write(&mut c,&mut sao,a,src.depth);
+                filters.push((a,bands));
+                c.decision(&mut m.split[idx],parts.len()>1);
+                for b in parts { b.write(&mut c,&mut m); }
                 c.terminate(x+32==src.width && y+32==src.height);
             }
         }
         let start=out.len()+4;
         c.stream.nal(&mut out,if poc==0 {20} else {1});
         stuff(&mut out,start,c.bins,(src.width*src.height*3/2) as u64*u64::from(src.depth));
+        // Same-picture predictors see samples before loop filtering.
+        for (a,bands) in filters { bands.apply(&mut search.canvas.rec,a); }
         (out,search.canvas.rec)
     }
 }
@@ -438,4 +490,17 @@ fn reordered_access_units() {
     assert_eq!(units.len(),5);
     assert_eq!(e.anchors.iter().map(|p| p.0).collect::<Vec<_>>(),[4,2]);
     assert_eq!(e.next,5);
+}
+
+#[test]
+fn feedback() {
+    let f=Format {width:32,height:32,depth:10,chroma_format:1};
+    assert!(LossyEncoder::with_bitrate(f,100,0).is_err());
+    assert!(LossyEncoder::with_bitrate(f,0,30).is_err());
+    let mut r=Rate { bits:20000,fps:25,balance:0 };
+    assert_eq!(r.feedback(200,2,30),30);
+    assert!(r.feedback(400,2,30)>30);
+    assert!(r.feedback(30,2,30)<30);
+    assert_eq!(r.feedback(2000,1,51),51);
+    assert_eq!(r.balance,240000);
 }

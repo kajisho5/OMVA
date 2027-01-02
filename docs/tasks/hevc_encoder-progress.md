@@ -56,6 +56,12 @@ Implemented §8.5.3 spatial MVP and skip, scaled predictors, prediction from up 
 
 24 standalone tests passed, including reference order, clipping and filter impulses. Repeated the 24 testsrc2 combinations from extension 2 with six pictures each. Every one of the 144 displayed reconstructions from the scratch driver matched both OMVA and ffmpeg 9.1 byte for byte.
 
+## Lossy extension 4 — filtering and rate control
+
+Added per-CTU rate-distortion selection of luma SAO band offsets (§8.7.3). Delayed filtering until the picture is complete, before retaining its samples for inter prediction. Chroma SAO and deblocking are disabled. Added average bitrate feedback on coded P/B pairs with a bounded reservoir. The CLI accepts optional `--qp 0..51` or `--bitrate bits_per_second fps`. The latter uses integer input fps for budgeting. There is no HRD, filler or guarantee on peak or short-window rate. Without options the CLI retains lossless operation.
+
+26 standalone tests passed. The 144 reconstructions still match after SAO. The updated standalone integration run passed 19 lossless and six lossy cases. At 130×98, 8 frames, QP 12 / QP 39 / target 150 kb/s at 25 fps, output lengths were 32,184 / 3,843 / 10,156 bytes for 8 bits and 32,198 / 3,804 / 10,025 for 10 bits. Actual rates on the short target tests were 254 and 251 kb/s, overshooting due to the initial intra picture and gradual feedback.
+
 ## Next
 
-Implement loop filtering and bitrate targeting, then measure the combined encoder.
+Measure speed and quality, optimize and stress the new path.
