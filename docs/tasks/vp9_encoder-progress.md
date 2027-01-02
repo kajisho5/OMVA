@@ -49,6 +49,34 @@ From VP9 v0.7 §§6–10, support qindices 1–255 for 8/10-bit 4:2:0. Estimate 
 
 29 module tests passed. Checked 65,280 transform cases, 29,376 sample predictions and 2,000 searches. Reconstructed samples agreed with OMVA and ffmpeg 9.1 for all 784 pictures in 56 six-frame testsrc and 56 eight-frame testsrc2 streams, qindices 1/70/140/230 and sizes 8×8 to 320×180 including odd dimensions. Initially the first bidirectional picture at 32×32 disagreed with ffmpeg at x=16, y=0. Past independence clears the sign biases (§7.2), so use frame-parallel context reads without reset for this picture. The corrected stream matched both decoders and libvpx. Included this size in integration tests.
 
+## Lossy extension 2 — rate, safety and speed
+
+At 25 fps on 260 testsrc2 pictures of 130×98, the 70/140 kbit/s targets yielded 70.700/140.747 at 8 bits and 70.800/140.856 at 10 bits, excluding IVF framing. Both decoders agreed over all 1,040 pictures.
+
+Bypass identity filtering, remove clipping of in-bounds tap addresses and stop trials at zero distortion or the minimum cost of signaling a residual. Repeated the 784-picture reconstruction check. Each large Rust stream stayed byte-identical and both decoders agreed on every sample.
+
+Three testsrc2 frames, qindex 130, alternating Rust builds pinned to one core. Median wall seconds of three runs with CPU seconds in parentheses. Compared separately with ffmpeg 9.1 libvpx-vp9 defaults and -threads 1, at different quality. Shared host load varied.
+
+|Size and depth|Before|After|ffmpeg default|ffmpeg single|
+|---|---:|---:|---:|---:|
+|1080p 8|2.7040 (1.7962)|1.0827 (0.7334)|0.7065|1.3915|
+|1080p 10|3.8854 (1.7141)|1.1797 (0.8721)|1.2613|1.6345|
+|2160p 8|11.3994 (6.0535)|4.0988 (2.7076)|2.5459|4.2201|
+|2160p 10|10.0826 (7.3755)|4.2492 (3.3565)|5.7699|14.6278|
+
+Sum of wall medians fell 62.2%, CPU medians 54.7%.
+
+## VP9 lossy hostile inputs and fault injection
+
+Standalone Rust 2021 scratch builds used overflow checks. The hostile driver used optimization level 3, a fixed seed of `0x735189ada3` and 20,000 cases. Each case attempted to construct a fresh lossy encoder and encode a batch from three 4:2:0 pictures. The source buffers used dimensions from 1 to 65 before mutation. Changes included byte flips, sample swaps, insertions, duplication, deletions, truncation, missing chroma, empty input, out-of-range 10-bit values, and invalid or extreme widths, heights, depths, quantizers, bitrates and frame rates. One set paired a 4096×2304 claim with a small buffer. The driver checked each expected success or rejection, output count and nonempty IVF frame payloads, or error code and message.
+
+- 4,000 encoded (2,009 QP, 1,991 bitrate), 16,000 rejected. The maximum was 52.440577 ms in case 8,403. Timing covers encoder construction and the attempted batch, excluding test data generation. The per-case threshold was 10 s.
+- Child peak RSS 8,448 KiB (Linux RUSAGE_CHILDREN). No panic, timeout or unexpected result.
+- In a separate run the first 100 accepted cases (46 at 8 bits and 54 at 10 bits, 49 QP and 51 bitrate) were decoded with OMVA and ffmpeg 9.1. All 300 pictures matched the encoder's reconstructed visible samples in display order in both decoders. The remaining 3,900 accepted batches were checked for byte equality without decoding.
+- In a separate run the driver saved lengths and contents for all 12,000 nonempty IVF frame payloads from 4,000 accepted batches. All were byte-identical before and after optimization.
+
+The unmodified encoder passed all 29 standalone tests. The tests detected 34 of 34 planted faults. Each fault was compiled separately from a clean copy.
+
 ## Next
 
-Verify hostile inputs, speed, rate targeting, matched quality and repository tests.
+Record matched-quality sizes and times and repository results.

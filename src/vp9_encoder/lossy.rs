@@ -118,6 +118,12 @@ impl Search<'_> {
                     }
                     let diff=&diff[..tx*tx];
                     let skip=diff.iter().map(|x| (x*x) as u64).sum::<u64>();
+                    // A nonzero token costs at least three units.
+                    if skip<=3*self.lambda {
+                        cost+=skip;
+                        levels.resize(levels.len()+tx*tx,0);
+                        continue;
+                    }
                     let q=transform::encode(diff,tx,self.src.depth,self.q,m);
                     let rate=q.iter().filter(|&&v|v!=0).map(|v| 3+u64::from(v.unsigned_abs().ilog2())).sum::<u64>();
                     if rate!=0 && self.lambda*rate<skip {
@@ -151,6 +157,21 @@ impl Search<'_> {
         let target=std::array::from_fn(|k| self.src.patch(a,k));
         let intra=Entry {n:a.n,..Entry::default()};
         let paired=self.refs[2].is_some();
+        // The zero vector on LAST costs three units. No other trial
+        // has a lower rate and none can improve on zero distortion.
+        if let Some(r)=self.refs[0] {
+            let exact=target.iter().enumerate().all(|(k,t)| {
+                let Area{x,y,n}=a.plane(k);
+                t.chunks_exact(n).enumerate().all(|(j,row)| {
+                    let start=(y+j)*r.stride(k)+x;
+                    row==&r.planes[k][start..start+n]
+                })
+            });
+            if exact {
+                let planes=target.map(|samples| Plane {levels:vec![0;samples.len()],samples});
+                return Block {a,mode:0,planes,cost:3*self.lambda,entry:Entry {refs:[1,0],..intra}};
+            }
+        }
         let mut best=self.trial(a,0,&target,intra,if self.refs[0].is_none() {3} else {6});
         let mut vectors=[Mv::default();3];
         for (i,&pic) in self.refs.iter().enumerate() {

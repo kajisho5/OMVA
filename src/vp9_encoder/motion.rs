@@ -41,9 +41,24 @@ fn sample(pic:&Picture,mv:Mv,a:Area,k:usize,out:&mut [i32]) {
     // Every horizontal result must be rounded and clipped before the
     // vertical pass, even when a second reference will be blended.
     let mut tmp=[0;16*23];
-    for r in 0..n+7 {
+    let rows=if y&15==0 {3..n+3} else {0..n+7};
+    for r in rows {
         let sy=(top+r as i32-3).clamp(0,h as i32-1) as usize;
         let row=&plane[sy*w..(sy+1)*w];
+        let dst=&mut tmp[r*n..][..n];
+        if x&15==0 && left>=0 && left as usize+n<=w {
+            dst.copy_from_slice(&row[left as usize..][..n]);
+            continue;
+        }
+        if left>=3 && left as usize+n+4<=w {
+            let slice=&row[left as usize-3..];
+            for (v,window) in dst.iter_mut().zip(slice.windows(8)) {
+                let mut sum=0;
+                for i in 0..8 {sum+=fx[i]*window[i];}
+                *v=((sum+64)>>7).clamp(0,max);
+            }
+            continue;
+        }
         for c in 0..n {
             let mut sum=0;
             for (t,weight) in fx.iter().enumerate() {
@@ -52,6 +67,10 @@ fn sample(pic:&Picture,mv:Mv,a:Area,k:usize,out:&mut [i32]) {
             }
             tmp[r*n+c]=((sum+64)>>7).clamp(0,max);
         }
+    }
+    if y&15==0 {
+        out.copy_from_slice(&tmp[3*n..][..n*n]);
+        return;
     }
     for (i,v) in out.iter_mut().enumerate() {
         let mut sum=0;
