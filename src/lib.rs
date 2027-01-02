@@ -61,6 +61,7 @@ pub mod ffv1;
 pub mod filters;
 pub mod filters_sound;
 pub mod flac;
+pub mod flac_encoder;
 pub mod flac_file;
 pub mod font;
 pub mod g7xx;
