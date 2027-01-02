@@ -398,7 +398,13 @@ impl Stream<'_> {
         }
         let v = if prefix==cutoff { self.field(8,value-1)?+1 }
             else { ((prefix as i32)<<k)+self.field(k,value)? };
-        if v>255 { return Err(bad("JPEG-LS error out of range")); }
+        // A.7, steps 6–8: RItype=map=0 and Errval=-128 can map to
+        // 256. Its escape payload is 255. Regular mode is limited to 255.
+        if v>256 || (limit==32 && v==256) { return Err(bad("JPEG-LS error out of range")); }
+        // T.87 A.5 and A.7. A short quotient must use its unary code.
+        if prefix==cutoff && (v>>k)<cutoff as i32 {
+            return Err(bad("unnecessary JPEG-LS Golomb escape"));
+        }
         Ok(v)
     }
 }
@@ -503,4 +509,50 @@ fn jls(w:usize,h:usize,source:Option<&[[u8;3]]>,input:&[u8]) -> R<Scan> {
         if p!=out { return Err(bad("JPEG-LS reconstruction mismatch")); }
     } else if stream.index!=input.len() { return Err(bad("trailing JPEG-LS data")); }
     Ok((stream.output,out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_mapped_error_cannot_use_escape() {
+        // One interrupted run, k=2, mapped error 1. T.87 A.5 requires
+        // the unary form. The long form uses 22 zeros, a one and 8 bits.
+        let mut data = header(JpegLs,1,1).unwrap();
+        data.extend([0,0,1,0,255,217]);
+        assert!(decode(JpegLs,&data).is_err());
+        let pixel = Image{width:1,height:1,rgb:vec![[1;3]]};
+        assert_eq!(decode(JpegLs,&pixel.encode(JpegLs).unwrap()).unwrap(),pixel);
+    }
+
+    #[test]
+    fn run_interruption_can_map_minus_128_to_256() {
+        // Three zero errors in run context 365 reduce k to zero.
+        let mut image = Image{width:5,height:5,rgb:vec![[0;3];25]};
+        for row in image.rgb.chunks_exact_mut(5) { row[4] = [20;3]; }
+        image.rgb[24] = [148;3];
+        let mut bytes = header(JpegLs,5,5).unwrap();
+        bytes.extend([240,1,246,101,150,0,0,3,254,255,217]);
+        assert_eq!(decode(JpegLs,&bytes).unwrap(),image);
+        assert_eq!(image.encode(JpegLs).unwrap(),bytes);
+
+        // Context 366 starts with k=2 and cannot map 256.
+        let mut invalid = header(JpegLs,1,1).unwrap();
+        invalid.extend([0,0,1,255,0,255,217]);
+        assert!(decode(JpegLs,&invalid).is_err());
+    }
+
+    #[test]
+    fn annex_h() {
+        for (d,q) in [(0,0),(1,1),(2,1),(3,2),(6,2),(7,3),(20,3),(21,4)] {
+            assert_eq!((quant(d),quant(-d)),(q,-q));
+        }
+        let samples = [0,0,90,74,68,50,43,205,64,145,145,145,100,145,145,145];
+        let image = Image{width:4,height:4,rgb:samples.map(|v| [v;3]).to_vec()};
+        let data = image.encode(JpegLs).unwrap();
+        assert_eq!(&data[25..], &[192,0,0,108,128,32,142,1,192,0,0,87,64,0,0,110,230,0,0,1,188,24,0,0,5,216,0,0,145,96,255,217]);
+        assert_eq!(decode(JpegLs,&data).unwrap(),image);
+        for i in 0..data.len() { assert!(decode(JpegLs,&data[..i]).is_err()); }
+    }
 }
