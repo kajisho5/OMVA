@@ -86,6 +86,20 @@ def compare(w, h):
     raise AssertionError("unbracketed PSNR")
 
 
+def complete_input():
+    # A 3 by 1 frame contains three Y and two samples per chroma plane.
+    frame = bytes(range(7))
+    saved = pathlib.Path("prior.yuv")
+    saved.write_bytes(b"keep")
+    for count, data in [(2, frame*2+b"!"), (2, frame*2+frame), (2, frame+frame[:-1]), (0, b"")]:
+        result = subprocess.run([PROGRAM, "3", "1", str(count), "q40", "auto", saved],
+                                input=data, capture_output=True, timeout=10)
+        assert result.returncode == 1 and not result.stdout
+        assert saved.read_bytes() == b"keep"
+    result = run([PROGRAM, "3", "1", "2", "q40", "auto", saved], input=frame*2)
+    assert result.stdout[:4] == b"DKIF" and len(saved.read_bytes()) == 14
+
+
 def edge_cases():
     rng = random.Random(78)
     for _ in range(64):
@@ -113,6 +127,7 @@ if __name__ == "__main__":
     subprocess.run(["cargo", "build", "--release", "--example", "full_vp8_encoder"], cwd=ROOT, check=True)
     with tempfile.TemporaryDirectory() as tmp:
         os.chdir(tmp)
+        complete_input()
         edge_cases()
         compare(1280, 720)
         compare(1920, 1080)
