@@ -109,10 +109,15 @@ fn sample(b: &[u8]) -> i64 {
     i64::from(i32::from_le_bytes(bytes))
 }
 
+fn planes_for(n: usize, channels: u8) -> Vec<Vec<i64>> {
+    // Cloning an empty Vec discards its reservation.
+    (0..channels).map(|_| Vec::with_capacity(n)).collect()
+}
+
 fn frame(pcm: &[u8], rate: u32, channels: u8, depth: u8, index: u32) -> Vec<u8> {
     let bytes = usize::from(depth.div_ceil(8));
     let n = pcm.len()/bytes/usize::from(channels);
-    let mut planes = vec![Vec::with_capacity(n);usize::from(channels)];
+    let mut planes = planes_for(n,channels);
     for row in pcm.chunks_exact(usize::from(channels)*bytes) {
         for (p,b) in planes.iter_mut().zip(row.chunks_exact(bytes)) { p.push(sample(b)); }
     }
@@ -201,6 +206,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn reserve_every_channel_before_deinterleaving() {
+        let planes = planes_for(4096,8);
+        assert_eq!(planes.len(),8);
+        assert!(planes.iter().all(|p| p.is_empty() && p.capacity() >= 4096));
+    }
+
+    #[test]
+    fn one_sample_streaminfo() {
+        let file = encode(&[0x80;8],48000,8,8).unwrap();
+        assert_eq!(&file[8..12],&[0,16,0,16]);
+        let length = ((file.len()-42) as u32).to_be_bytes();
+        assert_eq!(&file[12..15],&length[1..]);
+        assert_eq!(&file[15..18],&length[1..]);
+        let info = u64::from_be_bytes(file[18..26].try_into().unwrap());
+        assert_eq!(info >> 44,48000);
+        assert_eq!((info >> 41) & 7,7);
+        assert_eq!((info >> 36) & 31,7);
+        assert_eq!(info & ((1<<36)-1),1);
+        assert_eq!(crc16(&file[42..]),0);
+    }
+
+    #[test]
     fn coded_number_boundaries() {
         for (n,bytes) in [(127,vec![127]),(128,vec![194,128]),(2047,vec![223,191]),
             (2048,vec![224,160,128]),(65536,vec![240,144,128,128]),
@@ -233,6 +260,8 @@ mod tests {
 
     #[test]
     fn refuse_invalid_pcm() {
+        assert!(encode(&[0;9],48000,9,8).is_err());
+        assert!(encode(&[0;5],48000,1,33).is_err());
         for (data,rate,ch,bits) in [(&[1u8][..],0,1,8),(&[1],1,9,8),(&[1],1,0,16),
             (&[128],1,1,4),(&[1],1,1,16),(&[],1,1,16),(&[0,0],1,1,33)] {
             assert!(encode(data,rate,ch,bits).is_err());
