@@ -14,7 +14,16 @@ struct Bits<'a> {
 }
 
 impl Bits<'_> {
+    #[inline]
     fn get(&mut self, mut n: usize) -> R<usize> {
+        if n==0 { return Ok(0); }
+        if n<=24 {
+            if let Some(bytes)=self.data[self.pos/8..].first_chunk::<4>() {
+                let word=u32::from_be_bytes(*bytes)<<(self.pos%8);
+                self.pos+=n;
+                return Ok((word>>(32-n)) as usize);
+            }
+        }
         let mut v = 0;
         while n!=0 {
             let x=*self.data.get(self.pos/8).ok_or_else(|| invalid(&format!("unexpected end at bit {}",self.pos)))?;
@@ -27,7 +36,13 @@ impl Bits<'_> {
         Ok(v)
     }
 
-    fn bit(&mut self) -> R<bool> { Ok(self.get(1)?!=0) }
+    #[inline]
+    fn bit(&mut self) -> R<bool> {
+        let byte=self.data.get(self.pos/8).ok_or_else(|| invalid(&format!("unexpected end at bit {}",self.pos)))?;
+        let value=byte&(128>>(self.pos%8))!=0;
+        self.pos+=1;
+        Ok(value)
+    }
 
     fn expect(&mut self, n: usize, value: usize) -> R<()> {
         let actual=self.get(n)?;
@@ -52,13 +67,33 @@ impl Bits<'_> {
     }
 }
 
+// H.262 §6.2.1. Look for the final byte of the prefix in groups of
+// eight. The subtraction may borrow from the next byte, so check
+// each candidate against all three bytes, including across a group.
+fn prefix_at(data: &[u8]) -> Option<usize> {
+    let ones=0x0101_0101_0101_0101;
+    let mut groups=data.get(2..)?.chunks_exact(8);
+    for (i,group) in groups.by_ref().enumerate() {
+        let v=u64::from_le_bytes(group.try_into().ok()?)^ones;
+        let mut hits=v.wrapping_sub(ones)&!v&0x8080_8080_8080_8080;
+        while hits!=0 {
+            let at=8*i+hits.trailing_zeros() as usize/8;
+            if data[at..at+3]==[0,0,1] { return Some(at); }
+            hits&=hits-1;
+        }
+    }
+    let start=data.len()-groups.remainder().len()-2;
+    data[start..].windows(3).position(|w| w==[0,0,1]).map(|i| start+i)
+}
+
 /// Read one start code and its payload, leaving the next prefix intact.
 pub fn unit<'a>(data: &mut &'a [u8]) -> R<(u8,&'a [u8])> {
     let prefix=data.iter().position(|&x| x!=0).ok_or_else(|| invalid("missing start code"))?;
     if prefix<2 || data[prefix]!=1 || prefix+1>=data.len() { return Err(invalid("invalid start code prefix")); }
     let code=data[prefix+1];
     let buf=&data[prefix+2..];
-    let n=buf.windows(3).position(|w| w==[0,0,1]).unwrap_or(buf.len());
+    let n=prefix_at(buf).unwrap_or(buf.len());
+    if n>usize::MAX/8 { return Err(invalid("unit bit length exceeds address space")); }
     let (payload,tail)=buf.split_at(n);
     *data=tail;
     Ok((code,payload))
@@ -67,6 +102,30 @@ pub fn unit<'a>(data: &mut &'a [u8]) -> R<(u8,&'a [u8])> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefix_alignment_and_tail_bits() {
+        for len in 0..64 {
+            for where_ in 0..=len {
+                let mut data=vec![1;len];
+                if where_+3<=len { data[where_..where_+2].fill(0); }
+                assert_eq!(prefix_at(&data),data.windows(3).position(|x| x==[0,0,1]));
+                data.fill(0);
+                if where_<len { data[where_]=1; }
+                assert_eq!(prefix_at(&data),data.windows(3).position(|x| x==[0,0,1]));
+            }
+        }
+        for pos in 0..40 {
+            for n in 0..=24 {
+                let data=&[0x4b,0xe1,0x82,0x36,0xa3];
+                let mut b=Bits { data,pos };
+                let mut serial=Bits { data,pos };
+                let expected=(0..n).try_fold(0,|x,_| serial.bit().map(|v| 2*x+usize::from(v)));
+                assert_eq!(b.get(n).ok(),expected.ok());
+                assert_eq!(b.pos,serial.pos);
+            }
+        }
+    }
 
     #[test]
     fn boundaries() {
