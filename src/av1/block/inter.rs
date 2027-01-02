@@ -36,7 +36,7 @@ fn type_context(a: Option<Info>, l: Option<Info>) -> usize {
     }
 }
 
-impl Tile<'_> {
+impl<T: Sample> Tile<'_, T> {
     fn references(&mut self, b: &Block, a: Option<Info>, l: Option<Info>) -> R<[u8;2]> {
         let p = &self.h.params;
         if let Some(pair) = p.skip.filter(|_| b.skip_mode) { return Ok(pair.map(|i| (i+1) as u8)); }
@@ -137,7 +137,7 @@ impl Tile<'_> {
     }
 }
 
-impl Tile<'_> {
+impl<T: Sample> Tile<'_, T> {
     fn warp_samples(&self, b: &mut Block) {
         let (w,h) = (b.w(),b.h());
         let mut corner = true;
@@ -147,7 +147,7 @@ impl Tile<'_> {
         let mut sample = |x: usize,y: usize| {
             if count == 8 { return; }
             let v = self.frame.info(x,y);
-            if v.refs != b.refs || v.ii.is_some() { return; }
+            if v.refs != b.refs || v.inter_intra { return; }
             let (cw,ch) = (4*NUM_4X4_BLOCKS_WIDE[v.size as usize],4*NUM_4X4_BLOCKS_HIGH[v.size as usize]);
             let u = 8*((x & !(cw-1))+cw/2-1) as i32;
             let t = 8*((y & !(ch-1))+ch/2-1) as i32;

@@ -29,7 +29,7 @@ impl Field {
         self.grid.get(y/8*self.width+x/8).copied().filter(|s| s.distance > 0)
     }
 
-    pub(super) fn store(s: &Sequence, h: &Header, data: &Data) -> Self {
+    pub(super) fn store<T: super::Sample>(s: &Sequence, h: &Header, data: &Data<T>) -> Self {
         if !s.ref_mvs || h.intra() || h.refresh == 0 { return Self::default(); }
         let (width,height) = (data.planes[0].w/8,data.planes[0].h/8);
         let mut grid = Vec::with_capacity(width*height);

@@ -1,5 +1,5 @@
 // Decode AV1 temporal units from IVF in display order.
-use omva::av1::{Decoder, Frame};
+use omva::av1::{Decoder, NativeFrame};
 use omva::output::{differs_from, write_failed, Temporary};
 use omva::{PErr, R};
 use std::io::Write;
@@ -35,36 +35,44 @@ fn md5(mut bytes: Vec<u8>) -> String {
     state.iter().map(|s| format!("{:08x}",s.swap_bytes())).collect()
 }
 
-fn samples(frame: Frame, checksum: bool) -> Vec<u8> {
+fn samples(frame: NativeFrame, checksum: bool) -> Vec<u8> {
     // av1-1-b8-01-size-16x16 hashes each 384-byte Y,U,V picture
     // separately, with no headers or padding. High depths use LE words.
     // The two 24-monochrome checksums include neutral 4:2:0 chroma
     // planes. Raw monochrome output contains only the decoded luma.
-    let bytes = frame.depth.div_ceil(8) as usize;
-    let mut raw = Vec::with_capacity(frame.planes.iter().map(Vec::len).sum::<usize>()*bytes);
-    let mono = frame.planes.len() == 1;
-    for plane in frame.planes {
-        for sample in plane { raw.extend_from_slice(&sample.to_le_bytes()[..bytes]); }
+    let (w,h,depth,mono) = match &frame {
+        NativeFrame::Bytes(f) => (f.width,f.height,f.depth,f.planes.len() == 1),
+        NativeFrame::Words(f) => (f.width,f.height,f.depth,f.planes.len() == 1),
+    };
+    let bytes = depth.div_ceil(8) as usize;
+    let mut raw = Vec::with_capacity(frame.sample_count()*bytes);
+    match frame {
+        NativeFrame::Bytes(f) => {
+            for plane in &f.planes { raw.extend_from_slice(plane); }
+        }
+        NativeFrame::Words(f) => {
+            for plane in &f.planes { raw.extend(plane.iter().flat_map(|v| v.to_le_bytes())); }
+        }
     }
     if mono && checksum {
-        let neutral = (1u16 << (frame.depth-1)).to_le_bytes();
-        for _ in 0..2*frame.width.div_ceil(2)*frame.height.div_ceil(2) {
+        let neutral = (1u16 << (depth-1)).to_le_bytes();
+        for _ in 0..2*w.div_ceil(2)*h.div_ceil(2) {
             raw.extend_from_slice(&neutral[..bytes]);
         }
     }
     raw
 }
 
-fn segment(decoder: &mut Decoder, packets: &[&[u8]], emit: &mut impl FnMut(Frame) -> R<()>) -> R<()> {
+fn segment(decoder: &mut Decoder, packets: &[&[u8]], emit: &mut impl FnMut(NativeFrame) -> R<()>) -> R<()> {
     for packet in packets {
-        for frame in decoder.decode(packet)? { emit(frame)?; }
+        for frame in decoder.decode_native(packet)? { emit(frame)?; }
     }
     Ok(())
 }
 
 // A sequence header is only a candidate for random access. Accept the
 // second decoder's state only if it actually started on a shown key.
-fn batch(decoder: &mut Decoder, packets: &[&[u8]], emit: &mut impl FnMut(Frame) -> R<()>) -> R<()> {
+fn batch(decoder: &mut Decoder, packets: &[&[u8]], emit: &mut impl FnMut(NativeFrame) -> R<()>) -> R<()> {
     let split = (1..packets.len()).filter(|&i| {
         let data = packets[i];
         data.strip_prefix(&[0x12,0]).unwrap_or(data).first() == Some(&0x0a)
@@ -80,10 +88,10 @@ fn batch(decoder: &mut Decoder, packets: &[&[u8]], emit: &mut impl FnMut(Frame) 
             let mut buffered = 0;
             let mut used = 0;
             for unit in b {
-                let decoded = next.decode(unit)?;
-                if used == 0 && !decoded.first().is_some_and(|f| f.random_access) { break; }
+                let decoded = next.decode_native(unit)?;
+                if used == 0 && !decoded.first().is_some_and(|f| f.random_access()) { break; }
                 for frame in decoded {
-                    buffered += frame.planes.iter().map(Vec::len).sum::<usize>();
+                    buffered += frame.sample_count();
                     frames.push(frame);
                 }
                 used += 1;
@@ -109,7 +117,7 @@ fn batch(decoder: &mut Decoder, packets: &[&[u8]], emit: &mut impl FnMut(Frame) 
     })
 }
 
-fn decode(data: &[u8], mut emit: impl FnMut(usize,Frame) -> R<()>) -> R<()> {
+fn decode(data: &[u8], mut emit: impl FnMut(usize,NativeFrame) -> R<()>) -> R<()> {
     let bad = |offset,why| PErr::new("corrupt_file","invalid_bitstream",&format!("IVF at byte {offset}: {why}"));
     if data.len() < 32 || &data[..8] != b"DKIF\0\0 \0" || &data[8..12] != b"AV01" {
         return Err(bad(0,"expected AV1 IVF header"));
@@ -160,7 +168,7 @@ fn run() -> R<()> {
         let data = omva::input::read_file(second)?;
         let mut out = std::io::stdout().lock();
         return decode(&data,|i,f| {
-            let (w,h) = (f.width,f.height);
+            let (w,h) = f.dimensions();
             let digest = md5(samples(f,true));
             writeln!(out,"{digest}  {name}-{w}x{h}-{i:04}.i420").map_err(write_failed)
         });
@@ -168,7 +176,12 @@ fn run() -> R<()> {
     differs_from(second,&[first])?;
     let data = omva::input::read_file(first)?;
     let mut temp = Temporary::create(second)?;
-    decode(&data,|_,frame| temp.file.write_all(&samples(frame,false)).map_err(write_failed))?;
+    decode(&data,|_,frame| {
+        if let NativeFrame::Bytes(f) = frame {
+            for plane in &f.planes { temp.file.write_all(plane).map_err(write_failed)?; }
+            Ok(())
+        } else { temp.file.write_all(&samples(frame,false)).map_err(write_failed) }
+    })?;
     temp.put_in_place(second,true)
 }
 

@@ -41,16 +41,16 @@ fn scan(tx: usize, class: usize) -> R<&'static [usize]> {
     Ok(order)
 }
 
-fn base_context(coeff: &[i32], pos: usize, tx: usize, class: usize, large: bool) -> usize {
-    let adjusted = ADJUSTED_TX_SIZE[tx];
-    let (w,h) = (1usize << TX_WIDTH_LOG2[adjusted],1usize << TX_HEIGHT_LOG2[adjusted]);
-    let (x,y) = (pos%w,pos/w);
-    let mut mag = 0;
+// Each referenced level is at most four places below or to the
+// right. A zero border represents all positions outside the transform.
+const STRIDE: usize = 36;
+fn base_context(levels: &[u8], x: usize, y: usize, tx: usize, class: usize, large: bool) -> usize {
+    let base = y*STRIDE+x;
+    let pos = x|y;
     let count = if large { 3 } else { 5 };
+    let mut mag = 0usize;
     for &[dy,dx] in &SIG_REF_DIFF_OFFSET[class][..count] {
-        if y+dy < h && x+dx < w {
-            mag += coeff[(y+dy)*w+x+dx].min(if large { 15 } else { 3 }) as usize;
-        }
+        mag += levels[base+dy*STRIDE+dx].min(if large {15} else {3}) as usize;
     }
     if large {
         let near = match class { 0 => x < 2 && y < 2, 1 => x == 0, _ => y == 0 };
@@ -76,7 +76,7 @@ pub(super) struct Context {
     pub ready: bool,
 }
 
-impl Tile<'_> {
+impl<T: Sample> Tile<'_, T> {
     fn contexts(&self, block: &Block, p: usize, x: usize, y: usize, tx: usize) -> (usize,usize) {
         let plane = &self.frame.planes[p];
         let (w,h) = (TX_WIDTH[tx],TX_HEIGHT[tx]);
@@ -166,24 +166,31 @@ impl Tile<'_> {
         let pt = (p != 0) as usize;
         let n = order.len();
         let eob = self.eob(n,ctx,pt,class)?;
-        let mut coeff = vec![0;n];
+        let shift = TX_WIDTH_LOG2[ADJUSTED_TX_SIZE[tx]];
+        debug_assert_eq!(n,1 << (shift+TX_HEIGHT_LOG2[ADJUSTED_TX_SIZE[tx]]));
+        let col = (1<<shift)-1;
+        let mut levels = [0u8;STRIDE*STRIDE];
+        let coeff = &mut self.coeffs[..if eob==1 {1} else {n}];
+        coeff.fill(0);
         for i in (0..eob).rev() {
             let pos = order[i];
+            let (cx,cy) = (pos&col,pos>>shift);
             let mut level = if i == eob-1 {
                 let k = if i == 0 { 0 } else if i <= n/8 { 1 } else if i <= n/4 { 2 } else { 3 };
                 1+self.r.read(&mut self.c.coeff_base_eob[ctx][pt][k])?
             } else {
-                let k = base_context(&coeff,pos,tx,class,false);
+                let k = base_context(&levels,cx,cy,tx,class,false);
                 self.r.read(&mut self.c.coeff_base[ctx][pt][k])?
             };
             if level > 2 {
-                let k = base_context(&coeff,pos,tx,class,true);
+                let k = base_context(&levels,cx,cy,tx,class,true);
                 for _ in 0..4 {
                     let extra = self.r.read(&mut self.c.coeff_br[ctx.min(3)][pt][k])?;
                     level += extra;
                     if extra != 3 { break; }
                 }
             }
+            levels[cy*STRIDE+cx] = level as u8;
             coeff[pos] = level as i32;
         }
         for &pos in &order[..eob] {
@@ -204,14 +211,18 @@ impl Tile<'_> {
             if negative { *v = -*v; }
         }
         let a = &self.h.params;
-        let residual = transform::inverse(&coeff,tx,kind,self.s.format.depth,a.index(block.segment,self.q),
+        let (w,h) = (TX_WIDTH[tx],TX_HEIGHT[tx]);
+        let residual = &mut self.residuals[..w*h];
+        transform::inverse_into(residual,coeff,tx,kind,self.s.format.depth,a.index(block.segment,self.q),
             a.offsets[p],a.qm[p],p != 0,block.lossless)?;
         let plane = &mut self.frame.planes[p];
-        for (j,row) in residual.chunks_exact(TX_WIDTH[tx]).enumerate() {
-            for (i,&v) in row.iter().enumerate() {
-                let at = plane.index(x+i,y+j);
-                let dst = &mut plane.data[at];
-                *dst = (*dst as i32+v).clamp(0,(1 << self.s.format.depth)-1) as u16;
+        let max = (1 << self.s.format.depth)-1;
+        for (j,row) in residual.chunks_exact(w).enumerate() {
+            let at = plane.index(x,y+j);
+            for (dst,&v) in plane.data[at..at+w].iter_mut().zip(row) {
+                // Both the sample and the rounded residual are bounded by
+                // the transform precision (§7.13.3), well within i32.
+                *dst = T::clipped((dst.word() as i32).wrapping_add(v).clamp(0,max) as u16);
             }
         }
         Ok(cell)
