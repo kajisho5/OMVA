@@ -25,24 +25,24 @@ fn crc(crc: u16, bytes: &[u8]) -> u16 {
 }
 
 /// The sum of the samples of the row `y`, each byte combined with its position.
-fn sum(y: usize, row: &[u16], is_wide: bool) -> u32 {
+fn sum<T: super::reconstruct::Sample>(y: usize, row: &[T], is_wide: bool) -> u32 {
     let row_mask = (y as u32 & 255) ^ (y as u32 >> 8);
     row.iter().enumerate().fold(0u32, |sum, (x, &v)| {
         let mask = row_mask ^ (x as u32 & 255) ^ (x as u32 >> 8);
-        let upper = if is_wide { (v as u32 >> 8) ^ mask } else { 0 };
-        sum.wrapping_add((v as u32 & 255) ^ mask).wrapping_add(upper)
+        let upper = if is_wide { (v.word() as u32 >> 8) ^ mask } else { 0 };
+        sum.wrapping_add((v.word() as u32 & 255) ^ mask).wrapping_add(upper)
     })
 }
 
-pub fn check(index: u32, hash: &[u8], planes: &[Vec<u16>], s: &Sps) -> R<()> {
+pub(super) fn check<T: super::reconstruct::Sample>(index: u32, hash: &[u8], planes: &[Vec<T>], s: &Sps) -> R<()> {
     let mut bytes = Vec::new();
     for (i, plane) in planes.iter().enumerate() {
         let rows = plane.chunks(s.width as usize / s.subsampling(i).0);
         let is_wide = s.depths[(i != 0) as usize] > 8;
         // The samples of a row with the lower byte first.
-        let mut in_bytes = |row: &[u16], take: &mut dyn FnMut(&[u8])| {
+        let mut in_bytes = |row: &[T], take: &mut dyn FnMut(&[u8])| {
             bytes.clear();
-            if is_wide { bytes.extend(row.iter().flat_map(|v| v.to_le_bytes())); } else { bytes.extend(row.iter().map(|&v| v as u8)); }
+            if is_wide { bytes.extend(row.iter().flat_map(|v| v.word().to_le_bytes())); } else { bytes.extend(row.iter().map(|&v| v.word() as u8)); }
             take(&bytes);
         };
         let result = match hash[0] {

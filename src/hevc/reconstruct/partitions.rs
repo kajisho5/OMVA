@@ -49,8 +49,8 @@ fn trailing(bytes: &[u8], position: usize, last: bool) -> R<()> {
         "data after HEVC CABAC termination")
 }
 
-pub(super) fn decode(s: &Sps, p: &Pps, pic: &Picture, poc: i32, references: &[Arc<Slot>],
-                     data: &mut PictureData, helpers: &Helpers) -> R<()> {
+pub(super) fn decode<T: Sample>(s: &Sps, p: &Pps, pic: &Picture, poc: i32, references: &[Arc<Slot>],
+                     data: &mut PictureData<T>, helpers: &Helpers) -> R<()> {
     let (w,h) = s.grid();
     let width = w as usize;
     let side = s.ctb as usize;
