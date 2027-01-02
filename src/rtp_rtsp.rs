@@ -1,4 +1,4 @@
-//! Bounded RTP batches and single-track loopback signaling.
+//! RTP payloads, reception reports and RTSP/1.0 loopback sessions.
 use crate::{corrupt,unsupported,PErr,R};
 fn bad(s:&str) -> PErr { corrupt("invalid_bitstream",s) }
 fn no(s:&str) -> PErr { unsupported("unsupported_format",s) }
@@ -15,9 +15,21 @@ pub struct Rtp {
 impl Rtp {
     pub fn read(b:&[u8]) -> R<(Self,&[u8])> {
         if b.len()<=12 || b.len()>65535 { return Err(bad("wrong RTP datagram size")); }
-        if b[0]!=128 { return Err(no("need RTP v2 without extensions, CSRC or padding")); }
+        if b[0]>>6!=2 { return Err(bad("expected RTP version 2")); }
+        let mut start = 12+4*usize::from(b[0]&15);
+        if b[0]&16!=0 {
+            let ext = b.get(start..start+4).ok_or_else(|| bad("short RTP extension"))?;
+            start+=4+4*usize::from(u16::from_be_bytes([ext[2],ext[3]]));
+        }
+        let mut end = b.len();
+        if b[0]&32!=0 {
+            let padding = usize::from(b[end-1]);
+            if padding==0 || padding>=end { return Err(bad("invalid RTP padding")); }
+            end-=padding;
+        }
+        if start>=end { return Err(bad("empty payload or truncated RTP header")); }
         Ok((Self{pt:b[1]&127,marker:b[1]>=128,seq:u16::from_be_bytes([b[2],b[3]]),
-            timestamp:word(&b[4..]),source:word(&b[8..])},&b[12..]))
+            timestamp:word(&b[4..]),source:word(&b[8..])},&b[start..end]))
     }
     pub fn write(self,p:&[u8]) -> R<Vec<u8>> {
         if self.pt>127 || p.is_empty() || p.len()>65523 { return Err(bad("invalid RTP type or payload size")); }
@@ -49,13 +61,23 @@ impl Media {
         if !(17..=65535).contains(&mtu) { return Err(bad("invalid RTP packet limit")); }
         let cap = mtu-12;
         if self==Aac {
-            // RFC 3640 section 3.1. This profile sends one complete AU.
             if !h.marker { return Err(bad("complete AAC access unit requires marker")); }
-            if p.len()+4>cap { return Err(no("fragmented AAC not supported")); }
-            let mut a = vec![0,16];
-            a.extend(((p.len() as u16)<<3).to_be_bytes());
-            a.extend(p);
-            return Ok(vec![h.write(&a)?]);
+            // The AU size denotes the entire access unit in each fragment.
+            let n = p.len().div_ceil(cap-4);
+            if n>4096 { return Err(no("over 4096 AAC fragments")); }
+            return p.chunks(cap-4).enumerate().map(|(i,part)| {
+                let mut a = vec![0,16];
+                a.extend(((p.len() as u16)<<3).to_be_bytes());
+                a.extend(part);
+                Rtp { seq:h.seq.wrapping_add(i as u16),marker:i+1==n,..h }.write(&a)
+            }).collect();
+        }
+        if self==Ts && p.len()>cap {
+            let group = cap/188*188;
+            if group==0 || p.len().div_ceil(group)>4096 { return Err(no("invalid TS group count or packet limit")); }
+            return p.chunks(group).enumerate().map(|(i,part)| {
+                Rtp { seq:h.seq.wrapping_add(i as u16),marker:i==0 && h.marker,..h }.write(part)
+            }).collect();
         }
         if p.len()<=cap { return Ok(vec![h.write(p)?]); }
         let (skip,mut prefix,kind) = match self {
@@ -87,14 +109,25 @@ impl Media {
         for (i,(h,p)) in order.iter().copied().enumerate() {
             if h.seq!=start.wrapping_add(i as u16) || h.pt!=first.pt || h.source!=first.source ||
                 h.timestamp!=first.timestamp { return Err(bad("missing, duplicate or mixed RTP packets")); }
-            if order.len()==1 {
-                if self==Aac {
-                    if !h.marker || p.len()<5 || p.len()>8195 || p[..2]!=[0,16] ||
-                        u16::from_be_bytes([p[2],p[3]]) as usize!=(p.len()-4)*8 { return Err(bad("invalid AAC AU header")); }
-                    data.extend(&p[4..]);
-                } else { data.extend(p); }
-                break;
+            if self==Aac {
+                if p.len()<5 || p[..2]!=[0,16] || h.marker!=(i+1==order.len()) ||
+                    p[2..4]!=order[0].1[2..4] || data.len()+p.len()-4>8191 {
+                    return Err(bad("invalid AAC fragment header"));
+                }
+                data.extend(&p[4..]);
+                if h.marker && u16::from_be_bytes([p[2],p[3]]) as usize!=data.len()*8 {
+                    return Err(bad("inconsistent AAC size"));
+                }
+                first.marker = h.marker;
+                continue;
             }
+            if self==Ts {
+                self.check(p)?;
+                if data.len()+p.len()>1<<23 { return Err(bad("oversized TS group")); }
+                data.extend(p);
+                continue;
+            }
+            if order.len()==1 { data.extend(p); break; }
             let n = match self {Avc=>1,Hevc=>2,_=>return Err(no("fragmented audio or TS"))};
             // RFC 6184 section 5.8 permits empty AVC FU payloads and
             // ignores R on receipt. RFC 7798 section 4.4.3 forbids empty HEVC FUs.
@@ -237,3 +270,12 @@ mod tests {
         }
     }
 }
+
+mod stream;
+pub use stream::{Receiver,Stats,Unit,Feedback,sender_report,parse_rtcp};
+mod signaling;
+pub use signaling::{Auth,Scheme,parse_frame,Message,Frame,Track,describe,tracks};
+mod session;
+pub use session::{Session,State,Transport};
+#[cfg(test)]
+mod session_tests;
