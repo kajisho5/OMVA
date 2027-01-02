@@ -117,6 +117,23 @@ Four 25 fps testsrc2 frames, 4:2:0, x264 with no B frames. Top-field-first MBAFF
 
 All supported 8-bit outputs match FFmpeg SHA-256. All OMVA builds reject every High 10 sample with unsupported_profile (profile_idc 110) before writing any output. Baseline rejects 8-bit MBAFF with interlaced_not_supported.
 
+## Stage 3 — regression and malformed inputs
+
+cargo test passed 713 tests. cargo clippy, cargo clippy --example h264_interlace_decode, cargo test --example h264_interlace_decode and python3 .claude/skills/verify/check.py h264 passed (109.2 s for the component with ffmpeg 9.1). The 27 temporary faults in the PR all failed their checks.
+
+I generated 10 CAVLC samples with complementary fields in both orders, PAFF, and frame-coded, field-coded or mixed MBAFF pairs. They contain PCM macroblocks and some include skipped predictions. I generated 10 additional CABAC streams with the ffmpeg 9.1 libx264 encoder and synthetic planar ramps, top- and bottom-first coding, and zero to two B frames. Each original seed decoded to the same raw bytes as ffmpeg 9.1. The samples ranged from 16×32 to 64×64 and 296 to 4,668 bytes.
+
+The harness invoked `h264::decode_annex_b` on 20,000 distinct mutations per group. Each group used seeds for a deterministic xorshift generator, 0x55142644 for CAVLC and 0x55142645 for CABAC. Groups each included 2,000 cases of truncation, bit flips, SPS/PPS changes, slice header changes, byte deletion, byte insertion, zero or 255 runs, inserted NAL units, duplicated NAL fragments, and start code corruption. Unchanged cases and repetitions within each group were discarded before counting. Each run used one thread, `rustc -C opt-level=2 -C overflow-checks=yes` and a 600,000 KiB address-space limit.
+
+|Group|Cases|Accepted|Returned errors|Worst individual decode over both runs|
+|---|---:|---:|---:|---:|
+|CAVLC|20,000|3,827|16,173|10.088 ms|
+|CABAC|20,000|1,823|18,177|13.506 ms|
+
+Both complete runs passed with zero panics, hangs, memory failures or cases exceeding 10 seconds. The highest process RSS was 48,616 KiB, including the input deduplication set. Repeating both groups gave the same accepted cases and byte-identical output, 14,266,368 bytes for CAVLC and 15,576,576 bytes for CABAC. Mutated inputs were checked for stability, valid output structure or a descriptive error. Their output was not independently verified for conformance.
+
+The earlier run returned `backend_failure` for 9 CAVLC and 13 CABAC cases containing unsupported slice groups. All 22 now return `unsupported_element`. The final runs recorded no `backend_failure`. The successful output digests and case IDs did not change after the fix.
+
 ## Next
 
-Record the robustness and repository results.
+Review the 8-bit interlace work and the exclusions in the PR.
