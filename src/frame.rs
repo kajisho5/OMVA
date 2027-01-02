@@ -351,7 +351,7 @@ impl Content {
                 }
                 let value = |(channel, &value): (usize, &f32)| match is_light && channel < 3 {
                     true => (u32::from(image_formats::value_of(value)) + 128) / 257,
-                    false => (value * 255.0).round() as u32,
+                    false => (f64::from(value) * 255.0 + 0.5) as u32,
                 };
                 let alike = found.pixels.iter().flat_map(|pixel| pixel.iter().enumerate().map(value)).eq(expected.into_iter().map(u32::from));
                 ((found.width, found.height) == *size && alike).then_some(found.height)?

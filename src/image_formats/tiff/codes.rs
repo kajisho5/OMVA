@@ -11,6 +11,11 @@ impl<'a> Bits<'a> {
     pub fn new(data:&'a [u8]) -> Self { Self { data,used:0 } }
 
     pub fn take(&mut self,mut n:usize) -> R<u32> {
+        if self.used==0 && n==8 {
+            let (&byte,rest) = self.data.split_first().ok_or_else(|| bad("truncated TIFF bit stream"))?;
+            self.data = rest;
+            return Ok(u32::from(byte));
+        }
         let mut value = 0;
         while n>0 {
             let &byte = self.data.first().ok_or_else(|| bad("truncated TIFF bit stream"))?;
@@ -52,25 +57,78 @@ impl Packed {
     pub fn align(&mut self) { self.used = 0; }
 }
 
+/// The codes of the strings, found by the code of all bytes but the last one, and that
+/// byte. An entry has both of them in its upper 20 bits. There are at most 3,837 entries
+/// in the 8,192 places.
+struct Strings([u32;8192]);
+
+impl Strings {
+    const FREE:u32 = u32::MAX;
+
+    /// The code of the string, or the place where it belongs.
+    fn find(&self,prefix:u32,byte:u8) -> Result<u32,usize> {
+        let key = prefix<<8 | u32::from(byte);
+        let mut place = (key.wrapping_mul(0x9E37_79B1)>>19) as usize;
+        loop {
+            match self.0[place] {
+                Self::FREE=>return Err(place),
+                entry if entry>>12==key=>return Ok(entry & 4095),
+                _=>place = (place+1)%self.0.len(),
+            }
+        }
+    }
+
+    fn insert(&mut self,place:usize,prefix:u32,byte:u8,code:u32) {
+        self.0[place] = prefix<<20 | u32::from(byte)<<12 | code;
+    }
+}
+
+/// Codes of up to 12 bits, from the highest bit on.
+#[derive(Default)]
+struct Codes {
+    data:Vec<u8>,
+    bits:u32,
+    count:usize,
+}
+
+impl Codes {
+    fn put(&mut self,code:u32,width:usize) {
+        self.bits = self.bits<<width | code;
+        self.count += width;
+        while self.count>=8 {
+            self.count -= 8;
+            self.data.push((self.bits>>self.count) as u8);
+        }
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        if self.count>0 { self.put(0,8-self.count); }
+        self.data
+    }
+}
+
 pub(super) fn lzw_encode(input:&[u8]) -> Vec<u8> {
-    let mut table = std::collections::BTreeMap::new();
-    let mut output = Packed::default();
+    let mut table = Strings([Strings::FREE;8192]);
+    let mut output = Codes::default();
     let (mut width,mut next) = (9,258u32);
     output.put(256,width);
     if let Some((&first,rest)) = input.split_first() {
         let mut prefix = u32::from(first);
         for &byte in rest {
-            if let Some(&code) = table.get(&(prefix,byte)) {
-                prefix = code;
-                continue;
-            }
+            let place = match table.find(prefix,byte) {
+                Ok(code)=>{
+                    prefix = code;
+                    continue;
+                }
+                Err(place)=>place,
+            };
             output.put(prefix,width);
-            table.insert((prefix,byte),next);
+            table.insert(place,prefix,byte,next);
             next += 1;
             if next==1<<width { width+=1; }
             if next==4095 {
                 output.put(256,width);
-                table.clear();
+                table.0.fill(Strings::FREE);
                 (width,next) = (9,258);
             }
             prefix = u32::from(byte);
@@ -80,7 +138,7 @@ pub(super) fn lzw_encode(input:&[u8]) -> Vec<u8> {
         if next+1==1<<width { width+=1; }
     }
     output.put(257,width);
-    output.data
+    output.finish()
 }
 
 pub(super) fn lzw_decode(data:&[u8],expected:usize) -> R<Vec<u8>> {

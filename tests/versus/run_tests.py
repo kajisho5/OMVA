@@ -80,6 +80,7 @@ SLOW_FILTERS = "each pixel goes through real numbers one after the other, and OM
 SLOW_ENCODING = "x264 has vector instructions written by hand, and OMVA encodes at a finer quality by default"
 SLOWER = {
     ("remux", "1 min of 1080p to MKV"): (2.4, "the movie is verified in memory before it is written, and the file again afterwards. The ratio depends on the processor: 1.3 and 2.0 were measured"),
+    ("remux", "1 min of 1080p to a transport stream"): (2.8, "the finished file is read back and compared with the movie, packet by packet. The ratio depends on the processor: 1.8 was measured"),
     ("decode", "5 min of FLAC"): (2.2, "the MD5 checksum of the samples is compared, and the output is read back and compared. Each of them is the work of one thread, whose share depends on the processor"),
     ("decode", "5 min of AC-3 in 5.1"): (1.8, "the output is read back and compared, and the decoder has no vector instructions written by hand. The ratio depends on the processor: 1.1 and 1.4 were measured"),
     ("black", "1 min of 1080p"): (1.7, SLOW_PICTURES),
@@ -98,7 +99,7 @@ SLOWER = {
     ("black", "20 s of MPEG-2 in 1080p"): (11, SLOW_AV1),
     ("frame", "a photo of 12 megapixels as PNG"): (2.8, SLOW_PHOTOS),
     ("frame", "a PNG of 12 megapixels as JPEG"): (4.5, SLOW_PHOTOS),
-    ("frame", "a photo of 12 megapixels as TIFF"): (3.5, SLOW_PHOTOS),
+    ("frame", "a photo of 12 megapixels as TIFF"): (18, "each sample passes through a real number, on one thread, and the file is read back and compared. ffmpeg packs the bytes by a simpler method, which finds only equal neighbours"),
     ("convert", "5 s of 1080p as 720p"): (2.4, SLOW_ENCODING),
     ("convert", "5 s of 1080p with a fade and stronger colours"): (6, SLOW_FILTERS),
     ("convert", "subtitles drawn into 5 s of 1080p"): (2.4, SLOW_ENCODING),
@@ -110,6 +111,7 @@ LARGER = {
     ("black", "20 s of HEVC in 1080p"): (3.2, LARGE_HEVC),
     ("frame", "a picture in 20 s of HEVC in 1080p"): (1.6, LARGE_HEVC),
     ("frame", "a photo of 12 megapixels as PNG"): (2.6, "the pixels before and after the writing are in memory for the comparison"),
+    ("frame", "a photo of 12 megapixels as TIFF"): (2.8, "the samples are real numbers in memory, before the writing and after it"),
     ("frame", "a PNG of 12 megapixels as JPEG"): (1.6, "the same, and the pixels are read with 16 bits each"),
     ("black", "20 s of AV1 in 1080p"): (7, LARGE_AV1),
     ("black", "20 s of VP9 in 1080p"): (6.5, LARGE_AV1),

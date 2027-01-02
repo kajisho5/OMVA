@@ -416,6 +416,8 @@ pub(super) fn write(image:&Image,options:Options) -> R<Vec<u8>> {
                     let f = if c==colors {pixel[3]} else if photo==0 {1.0-pixel[0]} else {pixel[c]};
                     let v = if floating { f.to_bits() }
                         else if photo==3 { palette.get(&key(pixel)).copied().unwrap_or(0) }
+                        // The same as the next line, and without a call of a function.
+                        else if bits<=16 { (f64::from(f)*f64::from(max_code(bits))+0.5) as u32 }
                         else { (f64::from(f)*f64::from(max_code(bits))).round() as u32 };
                     match bits {
                         32=>raw.data.extend(v.to_le_bytes()),
