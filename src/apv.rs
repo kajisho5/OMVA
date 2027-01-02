@@ -228,11 +228,17 @@ pub fn decode(stream:&[u8]) -> R<(Frame,&[u8])> {
     let tw = bits.get(20)? as usize;
     let th = bits.get(20)? as usize;
     if tw<16 || th<8 { return Err(bad("APV tile below minimum dimensions")); }
-    if tw<width.div_ceil(16) || th<height.div_ceil(16) || bits.get(1)?!=0 {
-        return Err(no("requires one APV tile without repeated sizes"));
+    if tw<width.div_ceil(16) || th<height.div_ceil(16) {
+        return Err(no("requires one APV tile"));
     }
+    // RFC 9924 section 5.3.8. Never use the optional copy as an
+    // independent payload length or allocate based on it.
+    let repeated = if bits.get(1)?!=0 { Some(bits.get(32)?) } else { None };
     bits.zero(13)?;
     let size = bits.get(32)? as usize;
+    if repeated.is_some_and(|n| n as usize!=size) {
+        return Err(bad("APV frame and tile sizes disagree"));
+    }
     let mut tile = Reader::new(bits.take(size)?);
     if unit[bits.pos/8..].iter().any(|&b| b!=255) { return Err(bad("invalid APV frame filler")); }
     if tile.get(16)?!=20 || tile.get(16)?!=0 { return Err(bad("incorrect APV tile header size or index")); }
@@ -249,4 +255,49 @@ pub fn decode(stream:&[u8]) -> R<(Frame,&[u8])> {
         blocks[i] = decode_component(tile.take(sizes[i])?,m*if i==0 { 4 } else { 2 })?;
     }
     Ok((Frame { width,height,distance_ms,qp,blocks },&stream[4+length..]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeated_tile_size_must_agree() {
+        let f = Frame::neutral(256,128,0).unwrap();
+        let mut bytes = f.encode().unwrap();
+        let size = u32::from_be_bytes(bytes[36..40].try_into().unwrap());
+        // Figure 15. The size follows the flag at bit 42 of this header.
+        let packed = ((1u64<<32)|u64::from(size))<<13;
+        bytes.splice(34..36,packed.to_be_bytes()[2..].iter().copied());
+        for pos in [0,8] {
+            let n = (bytes.len()-pos-4) as u32;
+            bytes[pos..pos+4].copy_from_slice(&n.to_be_bytes());
+        }
+        let (decoded,tail) = decode(&bytes).unwrap();
+        assert!(tail.is_empty());
+        assert_eq!(decoded.blocks,f.blocks);
+        for pos in [34,35,36,37,38,39,43,45,47,63] {
+            let mut bad = bytes.clone();
+            bad[pos] ^= 1;
+            assert!(decode(&bad).is_err(),"byte {pos}");
+        }
+    }
+
+    #[test]
+    fn geometry_and_neutral_planes() {
+        for (w,h) in [(2,1),(18,17),(256,128)] {
+            let f = Frame::neutral(w,h,7).unwrap();
+            let bytes = f.encode().unwrap();
+            let (g,tail) = decode(&bytes).unwrap();
+            assert!(tail.is_empty());
+            assert_eq!((g.width,g.height,g.distance_ms),(w,h,7));
+            assert_eq!(g.pixels().unwrap(),[vec![512;w*h],vec![512;w*h/2],vec![512;w*h/2]]);
+            for pos in [4,12,15,16,18,25,28,42,59] {
+                let mut bad = bytes.clone();
+                bad[pos] ^= 1;
+                assert!(decode(&bad).is_err());
+            }
+        }
+        assert!(Frame::neutral(1,1,0).is_err());
+    }
 }
