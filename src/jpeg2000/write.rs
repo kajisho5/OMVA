@@ -63,19 +63,20 @@ pub fn encode(image: &Image, jp2: bool) -> R<Vec<u8>> {
     marker(&mut out,0x5c,&qcd);
     let coding = Coding { levels, block_w: 64, block_h: 64, style: 0, order: 0,
         layers: 1, sop: false, eph: false, mb };
-    for tile in 0..rows*cols {
+    super::read::tile_jobs(rows*cols, TILE*TILE*n, |tile| {
         let (x,y) = (tile%cols*TILE,tile/cols*TILE);
         let (tw,th) = (TILE.min(w-x),TILE.min(h-y));
         let mut planes = component_tile(image,x,y,tw,th);
         for p in &mut planes { wavelet::forward(p,tw,th,levels)?; }
-        let body = packet::encode(&planes,tw,th,&coding)?;
+        packet::encode(&planes,tw,th,&coding)
+    }, |tile, body| {
         let mut sot = (tile as u16).to_be_bytes().to_vec();
         sot.extend_from_slice(&((14+body.len()) as u32).to_be_bytes());
         sot.extend_from_slice(&[0,1]);
         marker(&mut out,0x90,&sot);
         out.extend_from_slice(&[255,147]);
         out.extend_from_slice(&body);
-    }
+    })?;
     out.extend_from_slice(&[255,217]);
     Ok(if jp2 { boxes::wrap(&out,image) } else { out })
 }

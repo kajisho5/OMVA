@@ -316,28 +316,65 @@ fn order(p: usize, components: usize, c: &Coding) -> (usize,usize) {
     }
 }
 
-pub(super) fn decode(mut body: &[u8], w: usize, h: usize, components: usize, c: &Coding) -> R<Vec<Vec<i32>>> {
+#[cfg(test)]
+fn decode(body: &[u8], w: usize, h: usize, components: usize, c: &Coding) -> R<Vec<Vec<i32>>> {
     geometry(w,h,components,c)?;
-    let groups = (c.levels+1)*components;
-    if groups > body.len()/c.layers { return Err(bad("fewer bytes than packets")); }
-    let mut precincts: Vec<Vec<Band>> = (0..groups).map(|_| Vec::new()).collect();
+    decode_tile(body, None, &vec![(w,h,c);components])
+}
+
+pub(super) fn decode_tile<'a>(mut body: &'a [u8], mut headers: Option<&'a [u8]>,
+                              layout: &[(usize,usize,&Coding)]) -> R<Vec<Vec<i32>>> {
+    let components = layout.len();
+    let c = layout[0].2;
+    let mut slots = Vec::new();
+    let mut levels = c.levels;
+    for &(w,h,style) in layout {
+        geometry(w,h,1,style)?;
+        levels = levels.max(style.levels);
+    }
+    let mixed = layout.iter().any(|v| v.2.levels != levels);
+    if mixed {
+        for (i,entry) in layout.iter().enumerate() {
+            for r in 0..=entry.2.levels { slots.push(r*components+i); }
+        }
+        if c.order <= 2 { slots.sort_unstable(); }
+    }
+    let groups = if mixed { slots.len() } else { (c.levels+1)*components };
+    if groups > headers.unwrap_or(body).len()/c.layers { return Err(bad("fewer bytes than packets")); }
+    let mut precincts: Vec<Vec<Band>> = (0..(levels+1)*components).map(|_| Vec::new()).collect();
     for p in 0..groups*c.layers {
-        let (index,layer) = order(p,components,c);
+        let (index,layer) = if !mixed { order(p,components,c) }
+        else if c.order == 0 { (slots[p%groups],p/groups) }
+        else if c.order == 1 {
+            let mut offset = p;
+            let mut found = None;
+            for r in 0..=levels {
+                let group: Vec<_> = slots.iter().filter(|&&v| v/components == r).collect();
+                if offset < group.len()*c.layers {
+                    found = Some((*group[offset%group.len()],offset/group.len()));
+                    break;
+                }
+                offset -= group.len()*c.layers;
+            }
+            found.ok_or_else(|| bad("missing layer or resolution"))?
+        } else { (slots[p/c.layers], p%c.layers) };
         if c.sop && body.starts_with(&[255,145]) {
             let marker = take(&mut body, 6)?;
             if marker[2..4] != [0,4] || marker[4..] != (p as u16).to_be_bytes() {
                 return Err(bad("wrong SOP length or sequence number"));
             }
         }
-        let mut bits = Reader::new(body);
+        let mut bits = Reader::new(headers.unwrap_or(body));
+        let (w,h,c) = layout[index%components];
         let group = &mut precincts[index];
-        if !bits.bit()? {
-            body = bits.finish(c.eph)?;
-            continue;
+        let present = bits.bit()?;
+        if present {
+            if group.is_empty() { *group = bands(w,h,index/components,c); }
+            for band in group.iter_mut() { band.header(&mut bits, layer as u16, c.style)?; }
         }
-        if group.is_empty() { *group = bands(w,h,index/components,c); }
-        for band in group.iter_mut() { band.header(&mut bits, layer as u16, c.style)?; }
-        body = bits.finish(c.eph)?;
+        let more = bits.finish(c.eph)?;
+        if headers.is_some() { headers = Some(more); } else { body = more; }
+        if !present { continue; }
         for band in group {
             for b in &mut band.blocks {
                 let n = std::mem::take(&mut b.length);
@@ -345,11 +382,12 @@ pub(super) fn decode(mut body: &[u8], w: usize, h: usize, components: usize, c: 
             }
         }
     }
-    if !body.is_empty() { return Err(bad("bytes after last packet")); }
+    if !body.is_empty() || headers.is_some_and(|d| !d.is_empty()) { return Err(bad("bytes after last packet")); }
     // Validate packet boundaries before allocating the coefficient planes.
-    let mut out = vec![vec![0; w*h]; components];
+    let mut out: Vec<_> = layout.iter().map(|&(w,h,_)| vec![0; w*h]).collect();
     for (index,group) in precincts.into_iter().enumerate() {
         let plane = &mut out[index%components];
+        let (w,_,c) = layout[index%components];
         for band in group {
             for (i,b) in band.blocks.iter().enumerate() {
                 if b.passes == 0 { continue; }
@@ -469,7 +507,7 @@ mod tests {
     #[test]
     fn bypass_groups_continue_across_layers() -> R<()> {
         let mut b = Block { planes: 6, ..Block::default() };
-        for (passes,lengths) in [(8, &[(9,6)][..]), (3,&[(2,4),(3,3)]), (3,&[(4,3),(5,3),(6,3)])] {
+        for (passes,lengths) in [(9, &[(9,6)][..]), (2,&[(2,3),(3,3)]), (3,&[(4,3),(5,3),(6,3)])] {
             let mut bits = Writer::default();
             bits.passes(passes)?;
             bits.put(0,1);

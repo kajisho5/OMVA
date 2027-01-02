@@ -6,7 +6,7 @@ mod tier1;
 mod wavelet;
 mod read;
 mod write;
-pub use read::decode;
+pub use read::{component_sizes, decode};
 pub use write::encode;
 use crate::{corrupt, unsupported, PErr, R};
 
@@ -64,4 +64,48 @@ fn take<'a>(data: &mut &'a [u8], n: usize) -> R<&'a [u8]> {
 // Sub-band gain, table E.1. Index zero is the final LL band.
 fn gain(i: usize) -> usize {
     if i == 0 { 0 } else if i.is_multiple_of(3) { 2 } else { 1 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn table_d6_two_layers() {
+        // Table D.6, one code-block with two packet contributions.
+        let mut data = vec![255,79,255,81,0,41,0,0];
+        for x in [1u32,4,0,0,1,4,0,0] { data.extend_from_slice(&x.to_be_bytes()); }
+        data.extend_from_slice(&[0,1,4,1,1,255,82,0,12,0,0,0,2,0,0,4,4,0,1,255,92,0,4,32,32]);
+        data.extend_from_slice(&[255,144,0,10,0,0,0,0,0,23,0,1,255,147]);
+        data.extend_from_slice(&[0xf8,0x10,0x15,0xfc,0x21,0x80,0,0x14,0x1f,255,217]);
+        assert_eq!(decode(&data).unwrap().planes,[vec![26,17,19,9]]);
+    }
+
+    #[test]
+    fn reversible_raw_and_jp2() {
+        for depth in [1,8,10,12,16] {
+            let planes = (0..3).map(|c| (0..515*9)
+                .map(|i| ((i*257+c*3997) & ((1u32<<depth)-1)) as u16).collect()).collect();
+            let image = Image { width:515, height:9, depth, planes };
+            for jp2 in [false,true] {
+                let data = encode(&image,jp2).unwrap();
+                assert_eq!(decode(&data).unwrap(), image);
+                assert_eq!(component_sizes(&data).unwrap(),[(515,9);3]);
+            }
+        }
+    }
+
+    #[test]
+    fn jp2_boxes_and_boundaries() {
+        let image = Image { width:2, height:1, depth:8, planes: vec![vec![0,255]] };
+        let data = encode(&image,true).unwrap();
+        for i in 0..data.len() { assert!(decode(&data[..i]).is_err()); }
+        for (name,offset,value) in [(b"ihdr",15,8),(b"ihdr",7,255),(b"colr",4,7),
+                                     (b"jp2c",4,0),(b"ftyp",12,0)] {
+            let mut b = data.clone();
+            let k = b.windows(4).position(|w| w == name).unwrap();
+            b[k+offset] = value;
+            assert!(decode(&b).is_err());
+        }
+    }
 }
