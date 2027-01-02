@@ -110,6 +110,14 @@ fn field(data:&[u8],depth:usize,width:usize,height:usize,table:&[Option<Pixel>;2
     Ok(out)
 }
 
+// EN 300 743 section 7.2.3, without a display definition segment.
+fn sd_region(x:u16,y:u16,w:u16,h:u16) -> R<()> {
+    if u32::from(x)+u32::from(w)>720 || u32::from(y)+u32::from(h)>576 {
+        return Err(bad("DVB region outside 720 by 576 display"));
+    }
+    Ok(())
+}
+
 /// One self-contained display set with one region and one full-size
 /// interlaced bitmap object, beginning at the segment sync byte.
 pub fn dvb(data:&[u8]) -> R<Picture> {
@@ -140,6 +148,7 @@ pub fn dvb(data:&[u8]) -> R<Picture> {
     let pair = |a:&[u8],i:usize| u16::from_be_bytes([a[i],a[i+1]]);
     let (x,y,width,height) = (pair(page,4),pair(page,6),pair(region,2),pair(region,4));
     area(width,height)?;
+    sd_region(x,y,width,height)?;
     let depth = match (region[6]>>2)&7 { 1=>2,2=>4,3=>8,_=>return Err(limit("unknown DVB region depth")) };
     let mut cl = Reader(clut);
     let mut obj = Reader(object);
@@ -149,12 +158,15 @@ pub fn dvb(data:&[u8]) -> R<Picture> {
     while !cl.0.is_empty() {
         let index = cl.byte()?;
         let flags = cl.byte()?;
-        let p = if flags&1!=0 {
-            colour(cl.byte()?,cl.byte()?,cl.byte()?,cl.byte()?)
+        if (flags>>5).count_ones()!=1 { return Err(bad("expected one DVB CLUT depth")); }
+        let [y,cr,cb,t] = if flags&1!=0 {
+            cl.word()?
         } else {
             let [a,b] = cl.word()?;
-            colour(a&252,((a&3)<<6)|((b>>2)&48),(b<<2)&240,(b&3)<<6)
+            [a&252,((a&3)<<6)|((b>>2)&48),(b<<2)&240,(b&3)<<6]
         };
+        if y==0 && [cr,cb,t]!=[0;3] { return Err(bad("nonzero transparent DVB CLUT components")); }
+        let p = colour(y,cr,cb,t);
         if flags & match depth {2=>128,4=>64,_=>32}!=0 { table[usize::from(index)] = Some(p); }
     }
     if obj.byte()?&14!=0 { return Err(limit("DVB object is not a replacing bitmap")); }
@@ -162,8 +174,8 @@ pub fn dvb(data:&[u8]) -> R<Picture> {
     let (w,h) = (usize::from(width),usize::from(height));
     let top = field(obj.take(a)?,depth,w,h.div_ceil(2),&table)?;
     let bottom = if b==0 { None } else { Some(field(obj.take(b)?,depth,w,h/2,&table)?) };
-    if obj.0.len()>1 { return Err(bad("trailing DVB object bytes")); }
-    let mut pixels = Vec::new();
+    if !matches!(obj.0,[]|[0]) { return Err(bad("trailing DVB object bytes")); }
+    let mut pixels = Vec::with_capacity(w*h);
     for i in 0..h {
         let src = if i%2==0 { &top } else { bottom.as_ref().unwrap_or(&top) };
         let start = i/2*w;
@@ -261,6 +273,7 @@ impl Indexed<'_> {
     pub fn write_dvb(&self,palette:&[[u8;4]]) -> R<Vec<u8>> {
         if palette.len()>256 { return Err(limit("DVB palette exceeds 256 entries")); }
         self.check(palette.len())?;
+        sd_region(self.x,self.y,self.width,self.height)?;
         let mut out = vec![];
         let mut segment = |kind:u8,body:&[u8]| -> R<()> {
             out.extend([15,kind,0,1]);
@@ -277,7 +290,7 @@ impl Indexed<'_> {
         let mut colours = vec![1,15];
         for (i,p) in palette.iter().enumerate() {
             colours.extend([i as u8,63]);
-            colours.extend(p);
+            colours.extend(if p[0]==0 { [0;4] } else { *p });
         }
         segment(18,&colours)?;
         let mut object = vec![0,1,1,0,0,0,0];
@@ -365,5 +378,22 @@ mod tests {
             assert_eq!(field(data,depth,n,1,&table).unwrap(),vec![[255;4];n]);
             assert!(field(data,depth,n+1,1,&table).is_err());
         }
+    }
+}
+
+#[test]
+fn standard_definition_bounds_and_clut() {
+    let palette = [[0,1,2,255],[235,128,128,0]];
+    let src = Indexed {x:719,y:575,width:1,height:1,codes:&[0]};
+    let b = src.write_dvb(&palette).unwrap();
+    assert_eq!(dvb(&b).unwrap().pixels,[[0;4]]);
+    assert_eq!(&b[46..50],&[0;4]);
+    for (index,value) in [(11,208),(13,64),(45,127),(45,31),(51,31),(47,1),(48,1),(49,1),(b.len()-7,1)] {
+        let mut changed = b.clone();
+        changed[index] = value;
+        assert!(dvb(&changed).is_err(),"byte {index}");
+    }
+    for (x,y) in [(720,0),(0,576),(u16::MAX,0)] {
+        assert!(Indexed {x,y,..src}.write_dvb(&palette).is_err());
     }
 }
