@@ -16,6 +16,7 @@ fn real_duration() {
         assert_eq!(file.decode(true).unwrap()[..input.len()],decoded);
         assert_eq!(decoded.len(),input.len());
         if name==Oki {
+            assert_eq!(file.oki_pole(),Some(0));
             let raw = codec.write_vox(&input).unwrap();
             assert_eq!(raw,file.payload());
             assert_eq!(AudioFile::vox(&raw,22050,2).unwrap().decode(false).unwrap(),decoded);
@@ -107,4 +108,27 @@ fn damaged_audio() {
             let _ = stream.decode(&data[..n]);
         }
     }
+}
+
+#[test]
+fn continuous_wave_formats() {
+    let input = signal();
+    let oki = Adpcm::new(Oki,1).unwrap();
+    for rate in [6000,8000] {
+        let wave = oki.write_dialogic(&input,rate).unwrap();
+        let f = AudioFile::read(&wave).unwrap();
+        assert_eq!(&wave[20..22],&[3,2]);
+        assert_eq!(f.payload(),oki.write_vox(&input).unwrap());
+        assert_eq!(f.oki_pole(),None);
+    }
+    let mut wave = oki.write_wave(&input,11025,1).unwrap();
+    wave[38..40].copy_from_slice(&[9,1]);
+    assert_eq!(AudioFile::read(&wave).unwrap().oki_pole(),Some(265));
+    let yamaha = Adpcm::new(Yamaha,2).unwrap();
+    for r in [5125,7350,9600,11025,22050,44100] {
+        let wave = yamaha.write_wave(&input,r,1).unwrap();
+        assert_eq!(AudioFile::read(&wave).unwrap().rate(),r);
+    }
+    assert!(yamaha.write_wave(&input,48000,1).is_err());
+    assert!(yamaha.write_wave(&input,44100,2).is_err());
 }

@@ -60,6 +60,38 @@ def files(tmp, ch):
         assert ff("-i", file, "-f", "s16le", "-") == pcm.read_bytes(), key
 
 
+def custom(tmp):
+    # Exercise all 256 predictor IDs in each channel, including a sum of
+    # products equal to 2**31 before the division by 256.
+    table = [(256, 0), (512, -256), (0, 0), (192, 64), (240, 0), (460, -208), (392, -232)]
+    table.extend((i-93, 129-i) for i in range(7, 255))
+    table.append((-32768, -32768))
+    extra = struct.pack("<HH", 3, 256)+b"".join(struct.pack("<hh", *pair) for pair in table)
+    fmt = struct.pack("<HHIIHHH", 2, 2, 22050, 110250, 15, 4, len(extra))+extra
+    blocks = bytearray()
+    samples = bytearray()
+    for i in range(256):
+        row = []
+        for k, residual in [(i, 16), (255-i, -17)]:
+            a, b = table[k]
+            x, y = (-32768, -32768) if k == 255 else (127, -367)
+            prediction = int((a*y+b*x)/256)
+            row.append((x, y, max(-32768, min(32767, prediction+residual))))
+        l, r = row
+        blocks.extend(struct.pack("<BB6hB", i, 255-i, 16, 17, l[1], r[1], l[0], r[0], 0x1f))
+        for pair in zip(l, r):
+            samples.extend(struct.pack("<hh", *pair))
+
+    def chunk(name, payload):
+        return name+struct.pack("<I", len(payload))+payload
+
+    wave = b"WAVE"+chunk(b"fmt ", fmt)+chunk(b"fact", struct.pack("<I", 768))+chunk(b"data", blocks)
+    f, raw = tmp/"table.wav", tmp/"table.raw"
+    f.write_bytes(chunk(b"RIFF", wave))
+    run(EXE, "read", f, raw)
+    assert raw.read_bytes() == samples
+
+
 def eight_bit(data, ch):
     # Each column is one signed sound unit with its own filter and shift.
     samples = [[0, 0] for _ in range(ch)]
@@ -100,6 +132,7 @@ def sectors(tmp, ch):
 
 
 def test(tmp):
+    custom(tmp)
     for ch in (1, 2):
         files(tmp, ch)
         print(f"{ch} channel WAVE and CAF passed including every MS pair", flush=True)

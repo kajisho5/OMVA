@@ -11,7 +11,7 @@ fn long(b:&[u8]) -> R<usize> {
 }
 
 pub struct AudioFile<'a> {
-    rate:u32,stream:Adpcm,data:&'a [u8],size:usize,skip:usize,frames:usize,total:usize,
+    rate:u32,stream:Adpcm,data:&'a [u8],pole:Option<u16>,size:usize,skip:usize,frames:usize,total:usize,
 }
 
 impl<'a> AudioFile<'a> {
@@ -31,10 +31,13 @@ impl<'a> AudioFile<'a> {
         let last = if tail==0 { 0 } else { stream.block_frames(tail)? };
         let total = (data.len()/size).checked_mul(full).and_then(|n| n.checked_add(last))
             .ok_or_else(|| bad("audio duration exceeds address space"))?;
-        Ok(Self { rate,stream,data,size,skip:0,frames:total,total })
+        Ok(Self { rate,stream,data,pole:None,size,skip:0,frames:total,total })
     }
 
     pub fn rate(&self) -> u32 { self.rate }
+    /// The WAVE high frequency emphasis value, when present. The decoded
+    /// samples precede any playback equalization.
+    pub fn oki_pole(&self) -> Option<u16> { self.pole }
     pub fn channels(&self) -> usize { self.stream.channels() }
     pub fn frames(&self) -> usize { self.frames }
     pub fn padded_frames(&self) -> usize { self.total }
@@ -63,7 +66,7 @@ impl<'a> AudioFile<'a> {
         if src.len()<12 || &src[..4]!=b"RIFF" || &src[8..12]!=b"WAVE" { return Err(bad("expected RIFF WAVE or caff")); }
         let size = le(&src[4..]);
         let mut rest = if size==u32::MAX as usize { &src[12..] }
-            else { src.get(12..8+size).ok_or_else(|| bad("invalid RIFF size"))? };
+            else { src[8..].get(4..size).ok_or_else(|| bad("invalid RIFF size"))? };
         let (mut format,mut fact,mut payload) = (None,None,None);
         while !rest.is_empty() {
             if rest.len()<8 { return Err(bad("short WAVE chunk header")); }
@@ -85,7 +88,7 @@ impl<'a> AudioFile<'a> {
         let fmt = format.filter(|p| p.len()>=16 && p.len()!=17).ok_or_else(|| bad("missing or short WAVE format"))?;
         let data = payload.ok_or_else(|| bad("missing WAVE data"))?;
         let codec = match short(fmt) {
-            2=>Microsoft,16=>Oki,17=>Ima,32=>Yamaha,_=>return Err(no("unknown WAVE ADPCM codec")),
+            2=>Microsoft,16|0x0203=>Oki,17=>Ima,32=>Yamaha,_=>return Err(no("unknown WAVE ADPCM codec")),
         };
         let channels = short(&fmt[2..]);
         let rate = le(&fmt[4..]) as u32;
@@ -111,8 +114,15 @@ impl<'a> AudioFile<'a> {
                 (i16::from_le_bytes([p[0],p[1]]),i16::from_le_bytes([p[2],p[3]]))).collect();
             stream = stream.with_coefficients(&pairs)?;
         }
-        let block = align;
-        let mut file = Self::raw(stream,rate,data,block)?;
+        let mut file = Self::raw(stream,rate,data,align)?;
+        if short(fmt)==0x0203 {
+            if channels!=1 || align!=1 || !matches!(rate,6000|8000) || !extra.is_empty() {
+                return Err(bad("invalid Dialogic WAVE header"));
+            }
+        } else if codec==Oki && !extra.is_empty() {
+            if extra.len()!=2 { return Err(bad("expected one OKI emphasis word")); }
+            file.pole = Some(short(extra) as u16);
+        }
         if let Some(n) = fact.filter(|&n| n!=0 && n!=u32::MAX as usize) {
             if n>file.total { return Err(bad("WAVE fact exceeds coded duration")); }
             file.frames = n;
@@ -234,9 +244,27 @@ impl Adpcm {
         Ok((pcm.len()/ch,data))
     }
 
+    /// Write a standard WAVE file. For Yamaha and OKI use byte alignment
+    /// 1. The raw block API is independent of the WAVE sample rates.
     pub fn write_wave(&self,pcm:&[i16],rate:u32,align:usize) -> R<Vec<u8>> {
+        self.wave(pcm,rate,align,false)
+    }
+
+    pub fn write_dialogic(&self,pcm:&[i16],rate:u32) -> R<Vec<u8>> {
+        if self.codec()!=Oki || self.channels()!=1 || !matches!(rate,6000|8000) {
+            return Err(bad("Dialogic WAVE requires mono OKI at 6000 or 8000 Hz"));
+        }
+        self.wave(pcm,rate,1,true)
+    }
+
+    fn wave(&self,pcm:&[i16],rate:u32,align:usize,dialogic:bool) -> R<Vec<u8>> {
         let tag:u16 = match self.codec() {
-            Microsoft=>2,Ima=>17,Yamaha=>32,Oki=>16,_=>return Err(no("expected a WAVE ADPCM codec")),
+            Microsoft=>2,Ima=>17,
+            Yamaha if align==1 && matches!(rate,5125|7350|9600|11025|22050|44100)=>32,
+            Oki if dialogic=>0x0203,
+            Oki if align==1 && matches!(rate,8000|11025|22050|44100)=>16,
+            Oki|Yamaha=>return Err(bad("invalid WAVE rate or alignment for OKI or Yamaha")),
+            _=>return Err(no("expected a WAVE ADPCM codec")),
         };
         if rate==0 || !(1..=65535).contains(&align) { return Err(bad("invalid WAVE rate or alignment")); }
         let ch = self.channels();
@@ -245,6 +273,7 @@ impl Adpcm {
         let avg = u32::try_from((u64::from(rate)*align as u64).div_ceil(per as u64)).map_err(|_| bad("WAVE byte rate overflow"))?;
         let continuous = matches!(self.codec(),Oki|Yamaha);
         let mut extra = Vec::new();
+        if tag==16 { extra.extend(0u16.to_le_bytes()); }
         if !continuous {
             extra.extend(u16::try_from(per).map_err(|_| no("too many frames per WAVE block"))?.to_le_bytes());
         }

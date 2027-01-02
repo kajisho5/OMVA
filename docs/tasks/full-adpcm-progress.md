@@ -47,3 +47,48 @@ starting at -32768 both with and without the eight-bit flag when
 the first coded byte was 0x78. The eight-bit case should produce
 2016 samples starting at 30720. Cross-check this format separately.
 Nine Rust tests passed including 16384 damaged inputs.
+
+## Interoperability
+
+The full comparison covers mono and stereo WAVE, CAF, raw sectors
+and RIFF CDXA. It forces all seven MS pairs in each channel and reads
+a synthetic WAVE using every predictor index from 0 through 255 in
+both channels. The last case reaches a positive 2147483648 intermediate
+before dividing by 256. The MS header calls the delta an int on page
+23 and reads a word on page 24. FFmpeg 9.1 output for predictor 0,
+two zero samples and code 1 was 32767, -32768 and -1 for 7fff,
+8000 and ffff. Treat the field as signed, reject values below 16.
+
+The 11025-frame external CAF has 47 trailing frames. Reading the file
+from disk with FFmpeg 9.1 removes them. Its entire output matches the
+default iterator. WAVE comparisons use the full padded blocks and
+check fact independently. The eight-bit XA comparison unpacks each
+signed column, expands its shift and computes the filtered recurrence
+independently. All four explicit filters and automatic mode pass in
+both envelopes and at both rates and depths.
+
+Checked the format-specific rules in the Multimedia Standards Update.
+Write the OKI emphasis word and report it on input. Use one-byte
+alignment for continuous WAVE output and require the published rates.
+Read and write the separate Dialogic 0203 tag for mono 6 or 8 kHz.
+Ten focused tests passed including rate and alignment errors.
+
+## Using the example
+
+Input and output PCM are interleaved signed 16-bit little endian. Use
+fresh paths. Run cargo build --release --example full_adpcm first.
+
+```sh
+target/release/examples/full_adpcm write in.pcm ms.wav ms 2 4 44100 1024
+target/release/examples/full_adpcm write in.pcm y.wav yamaha 2 4 44100 1
+target/release/examples/full_adpcm write in.pcm q.caf ima4 2 4 44100 68
+target/release/examples/full_adpcm read ms.wav ms.pcm
+target/release/examples/full_adpcm write xa.pcm disc.str xa 2 8 37800 raw
+target/release/examples/full_adpcm disc disc.str recovered.pcm 0
+```
+
+Append two predictor IDs to a write command for forced MS or XA
+selection. Raw pack and unpack take codec, channels, bits and bytes
+per block after the two paths. Keep the stream instance for successive
+blocks. XA fills the last sector with silence and reports emphasis.
+The decoded PCM is at the original rate before playback processing.
