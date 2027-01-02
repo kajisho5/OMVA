@@ -39,6 +39,11 @@ impl Band {
     }
 }
 
+// At full wet gain, dry + (wet - dry) can erase a quiet wet sample.
+fn blend(dry:f64,wet:f64,mix:f64) -> f64 {
+    if mix==1. { wet } else { dry+mix*(wet-dry) }
+}
+
 fn section(x:f64,state:&mut [f64;2],(b,a):([f64;3],[f64;2])) -> f64 {
     let y = b[0]*x+state[0];
     *state = [b[1]*x-a[0]*y+state[1],b[2]*x-a[1]*y];
@@ -65,6 +70,7 @@ impl<'a> Audio<'a> {
 
     pub fn modulate(self,kind:Modulation,hz:f64,depth:f64) -> R<Vec<f64>> {
         if !(0.0..=100.).contains(&hz) || !unit(depth) { return Err(bad("invalid modulation rate or depth")); }
+        if depth==0. { return Ok(self.p.to_vec()); }
         let mut states = [[[0.;2];4];8];
         let mut out = Vec::with_capacity(self.p.len());
         for (i,&x) in self.p.iter().enumerate() {
@@ -87,7 +93,7 @@ impl<'a> Audio<'a> {
                 Modulation::Vibrato => delayed(2.+6.*lfo),
                 Modulation::Chorus => (x+delayed(15.+6.*lfo)+delayed(24.+3.*math::sin_pi(phase*1.3)))/3.,
             };
-            out.push(x+depth*(wet-x));
+            out.push(blend(x,wet,depth));
         }
         Ok(out)
     }
@@ -165,7 +171,7 @@ impl<'a> Audio<'a> {
         for (x,y) in self.p.chunks_exact(self.ch).zip(wet.chunks_exact_mut(self.ch)) {
             envelope = x.iter().fold(envelope*release,|m,v| m.max(v.abs()));
             let mix = ((envelope-threshold)*4.).clamp(0.,1.);
-            for (v,&dry) in y.iter_mut().zip(x) { *v = dry+mix*(*v-dry); }
+            for (v,&dry) in y.iter_mut().zip(x) { *v = blend(dry,*v,mix); }
         }
         Ok(wet)
     }
@@ -187,6 +193,7 @@ impl<'a> Audio<'a> {
         if !(1.0..self.rate as f64/2.).contains(&crossover) || !low.valid() || !high.valid() {
             return Err(bad("invalid multiband crossover or curve"));
         }
+        if low.ratio==1. && high.ratio==1. { return Ok(self.p.to_vec()); }
         let a = 1.-math::exp2(-std::f64::consts::TAU*std::f64::consts::LOG2_E*crossover/self.rate as f64);
         let mut history = [0.;8];
         let mut out = self.p.to_vec();
@@ -210,7 +217,16 @@ pub enum Stereo {
 impl Audio<'_> {
     pub fn stereo(self,op:Stereo) -> R<Vec<f64>> {
         if self.ch!=2 { return Err(unsupported("unsupported_format","stereo processing needs two channels")); }
-        let mut out = Vec::new();
+        if matches!(op,Stereo::Width(1.)|Stereo::Headphones(0.)) {
+            return Ok(self.p.to_vec());
+        }
+        let factor = match op {
+            Stereo::Surround => 3,
+            Stereo::Width(w) if (0.0..=4.).contains(&w) => 1,
+            Stereo::Headphones(mix) if unit(mix) => 1,
+            _ => return Err(bad("invalid stereo width or crossfeed")),
+        };
+        let mut out = Vec::with_capacity(factor*self.p.len());
         let (mut left,mut right) = (0.,0.);
         let mut bass = 0.;
         let pole = |hz| 1.-math::exp2(-std::f64::consts::TAU*std::f64::consts::LOG2_E*hz/self.rate as f64);
@@ -219,8 +235,8 @@ impl Audio<'_> {
             let (l,r) = (pair[0],pair[1]);
             let (mid,side) = ((l+r)/2.,(l-r)/2.);
             match op {
-                Stereo::Width(w) if (0.0..=4.).contains(&w) => out.extend([mid+w*side,mid-w*side]),
-                Stereo::Headphones(mix) if unit(mix) => {
+                Stereo::Width(w) => out.extend([mid+w*side,mid-w*side]),
+                Stereo::Headphones(mix) => {
                     left += a*(l-left);
                     right += a*(r-right);
                     out.extend([(l+mix*right)/(1.+mix),(r+mix*left)/(1.+mix)]);
@@ -229,7 +245,6 @@ impl Audio<'_> {
                     bass += b*(mid-bass);
                     out.extend([l,r,mid,bass,side,-side]);
                 }
-                _ => return Err(bad("invalid stereo width or crossfeed")),
             }
         }
         Ok(out)
@@ -287,5 +302,42 @@ impl Audio<'_> {
             if (a-b).abs()<limit && (*v-mid).abs()>=limit { *v = mid; }
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unity_width_and_unity_curves_keep_quiet_samples() {
+        let tiny = 1e-20;
+        let pcm = [1.,tiny,tiny,1.];
+        let a = Audio::new(48000,2,&pcm).unwrap();
+        assert_eq!(a.stereo(Stereo::Width(1.)).unwrap(),pcm);
+        let flat = Compressor {threshold_db:-20.,ratio:1.};
+        assert_eq!(a.multiband(1200.,flat,flat).unwrap(),pcm);
+        assert!(a.multiband(24000.,flat,flat).is_err());
+        assert!(Audio::new(48000,1,&pcm).unwrap().stereo(Stereo::Width(1.)).is_err());
+        assert_eq!(a.stereo(Stereo::Width(0.)).unwrap(),[0.5;4]);
+        assert!(a.stereo(Stereo::Width(4.1)).is_err());
+        assert!(a.stereo(Stereo::Headphones(f64::NAN)).is_err());
+        let compress = Compressor {threshold_db:-20.,ratio:4.};
+        assert_ne!(a.multiband(1200.,flat,compress).unwrap(),pcm);
+        assert_ne!(a.multiband(1200.,compress,flat).unwrap(),pcm);
+    }
+
+    #[test]
+    fn wet_delay_preserves_a_quiet_impulse() {
+        let mut pcm = [0.;41];
+        pcm[0] = 1e-20;
+        pcm[40] = 1.;
+        let input = Audio::new(8000,1,&pcm).unwrap();
+        let wet = input.modulate(Modulation::Vibrato,0.,1.).unwrap();
+        assert_eq!(wet[40],pcm[0]);
+        assert_eq!(wet[0],0.);
+        assert_eq!(input.modulate(Modulation::Vibrato,1.,0.).unwrap(),pcm);
+        assert!(input.modulate(Modulation::Vibrato,101.,0.).is_err());
+        assert_eq!(input.modulate(Modulation::Tremolo,0.,0.5).unwrap()[40],0.75);
     }
 }
