@@ -223,3 +223,27 @@ mod tests {
         }
     }
 }
+
+#[test]
+fn mixed_frequencies_round_after_summing_both_halves() {
+    // §8.6. Exercise the DC shortcut and both signs of the odd
+    // frequencies, including clipping in a non-sparse column.
+    for n in [4,8,16,32] {
+        let mut input = vec![0;n*n];
+        for (i,v) in input.iter_mut().enumerate() {
+            *v = if i%n==0 { i32::from(i==0) }
+                else { ((i*4973+17)%65536) as i32 - 32768 };
+        }
+        for shift in [7,10,12] {
+            let output = pass(&input,n,false,shift,32768);
+            for x in 0..n {
+                for y in 0..n {
+                    let sum:i64 = (0..n).map(|k|
+                        i64::from(input[k*n+x])*i64::from(DCT[k*32/n][y])).sum();
+                    let rounded = (sum+(1<<(shift-1)))>>shift;
+                    assert_eq!(output[x*n+y],rounded.clamp(-32768,32767) as i32);
+                }
+            }
+        }
+    }
+}
