@@ -118,7 +118,11 @@ impl Config {
             })),
             Config::Mpeg2(_, color) => mpeg2_stated(sample, color),
             Config::Single(coding) => coding.stated(sample).map(Some),
-            Config::Ffv1(config) => config.stated(sample).map(Some),
+            // The shape of the pixels lies in front of each part of a picture.
+            Config::Ffv1(config) => {
+                let frame = ffv1::Decoder::new(config.width, config.height, &config.record)?.decode(sample)?;
+                Ok(Some(Stated { sample_aspect: shape(frame.sar), ..config.stated(sample)? }))
+            }
             _ => self.stated(),
         }
     }
@@ -131,11 +135,17 @@ fn rgb((width, height): (usize, usize)) -> Stated {
 impl Ffv1Config {
     fn stated(&self, packet: &[u8]) -> R<Stated> {
         let format = ffv1::format_of(self.width, self.height, &self.record, packet)?;
-        Ok(Stated { color: self.color(format.rgb), ..rgb((self.width, self.height)) })
+        Ok(Stated { color: self.color(&format), ..rgb((self.width, self.height)) })
     }
 
-    fn color(&self, is_rgb: bool) -> ColorInfo {
-        if is_rgb { completed(images::RGB, &self.color) } else { self.color }
+    fn color(&self, format: &ffv1::Format) -> ColorInfo {
+        if format.rgb {
+            return completed(images::RGB, &self.color);
+        }
+        // A file has no way to say that nobody knows the range. Gray pictures without any
+        // statement have all values: ffmpeg, which writes nearly all FFV1, makes them so.
+        let says_nothing = self.color == ColorInfo::default();
+        ColorInfo { full_range: self.color.full_range || says_nothing && !format.chroma, ..self.color }
     }
 }
 
@@ -487,6 +497,10 @@ fn of_rgba(number: u32, size: (usize, usize), rgba: &[u8]) -> Picture {
     }
 }
 
+fn shape([across, down]: [u32; 2]) -> Option<(u16, u16)> {
+    u16::try_from(across).ok().zip(u16::try_from(down).ok()).filter(|shape| shape.0 > 0 && shape.1 > 0)
+}
+
 fn of_ffv1(number: u32, frame: ffv1::Frame, config: &Ffv1Config) -> R<Picture> {
     let format = frame.format;
     if format.chroma && format.hsub.max(format.vsub) > 1 {
@@ -510,7 +524,6 @@ fn of_ffv1(number: u32, frame: ffv1::Frame, config: &Ffv1Config) -> R<Picture> {
     if format.alpha && planes[3].iter().all(|&value| value == most) {
         planes.pop();
     }
-    let [across, down] = frame.sar;
     Ok(Picture {
         source_index: number,
         random_access: frame.keyframe,
@@ -519,8 +532,8 @@ fn of_ffv1(number: u32, frame: ffv1::Frame, config: &Ffv1Config) -> R<Picture> {
         depths: [format.depth.max(8) as u32; 2],
         chroma_format,
         planes,
-        color: config.color(format.rgb),
-        sample_aspect: u16::try_from(across).ok().zip(u16::try_from(down).ok()).filter(|shape| shape.0 > 0 && shape.1 > 0),
+        color: config.color(&format),
+        sample_aspect: shape(frame.sar),
         is_interlaced: matches!(frame.picture_structure, 1 | 2),
     })
 }

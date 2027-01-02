@@ -2,12 +2,15 @@
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 BIN = ROOT / "target/release/examples"
-FF = ["ffmpeg", "-v", "error", "-nostdin", "-xerror"]
+sys.path.insert(0, str(ROOT / "tests"))
+import movies  # noqa: E402
+FF = ["ffmpeg", "-v", "error", "-nostdin", "-xerror", "-y"]
 
 
 def run(*args):
@@ -124,10 +127,43 @@ def cases():
             yield fmt,layout,depth,3,coder,4 if coder else 1,int(coder == 2),int(coder != -2)
 
 
+def programs(d):
+    """Movies with FFV1."""
+    w, h = movies.SIZE
+    def make(name, fmt, *more):
+        run(*FF, "-f", "lavfi", "-i", f"testsrc2=size={w}x{h}:rate={movies.RATE}:duration=1", "-pix_fmt", fmt, "-c:v", "ffv1", *more, d / name)
+        return d / name
+    # Without a statement about the colours, BT.709 or BT.601 is an assumption, and it is that of BT.601.
+    movies.check({make("old.mkv", "yuv420p", "-level", "1", "-g", "8"): 8, make("new.mkv", "yuv420p", "-level", "3", "-g", "8"): 8,
+                  make("a.mp4", "yuv420p"): 8, make("a.mov", "yuv420p"): 8, make("ten.mkv", "yuv420p10le", "-level", "3"): 10}, "ffv1", d)
+    for fmt in ("yuv422p", "yuv444p", "yuv440p", "yuv422p10le", "yuv444p12le", "gbrp10le"):
+        movies.check_colors(make("colors.mkv", fmt, "-level", "3"), d)
+    times = [i / movies.RATE for i in range(movies.RATE + 1)]
+    for fmt in ("bgr0", "bgra", "gbrp16le", "gray", "gray10le"):
+        path = make("pixels.mkv", fmt, "-level", "3")
+        wanted = run(*FF, "-i", path, "-vf", "scale=sws_dither=none", "-pix_fmt", "rgba", "-fps_mode", "passthrough", "-f", "rawvideo", "-")
+        if fmt == "gbrp16le":
+            # Rounded like all samples with more than 8 bits (specification of frame, section 6).
+            data = run(*FF, "-i", path, "-pix_fmt", "rgba64le", "-fps_mode", "passthrough", "-f", "rawvideo", "-")
+            wanted = bytes(min(255, (int.from_bytes(data[i:i + 2], "little") + 128) >> 8) for i in range(0, len(data), 2))
+        # The times of Matroska are whole milliseconds.
+        stream = movies.program("probe", path)["streams"][0]
+        movies.check_pixels(path, "ffv1", d, (w, h), [*times[:-1], stream["duration"]], wanted)
+    # The configuration goes along with the packets.
+    for source in ("old.mkv", "new.mkv", "a.mp4"):
+        for target in ("copy.mkv", "copy.mp4", "copy.mov"):
+            movies.program("remux", d / source, "--output", d / target, "--overwrite")
+            assert movies.decoded(d / target, "yuv420p") == movies.decoded(d / source, "yuv420p"), (source, target)
+    movies.program("frame", make("coarse.mkv", "yuv410p"), "--output", d / "x.png", fails="unsupported_chroma_format")
+    print("[OK] programs: FFV1 in MKV, MP4 and MOV, chroma formats, R, G and B, gray, and copies")
+
+
 if __name__ == "__main__":
-    subprocess.run(["cargo","build","--release","--example","ffv1_encode",
+    subprocess.run(["cargo","build","--release","--bins","--example","ffv1_encode",
                     "--example","ffv1_decode"], cwd=ROOT, check=True)
     for i, args in enumerate(cases()):
         with tempfile.TemporaryDirectory() as tmp:
             check(Path(tmp), *args)
     print(f"FFV1: {i+1} streams of four frames verified")
+    with tempfile.TemporaryDirectory() as tmp:
+        programs(Path(tmp))

@@ -102,6 +102,25 @@ def check_gray(path, folder):
         raise AssertionError("gray pictures changed")
 
 
+def bt709(pixels):
+    """The planes Y, Cb and Cr by the definition of BT.709 in real numbers, from pixels R, G
+    and B with the range of computers."""
+    pixels = list(pixels)
+    luma = [0.2126 * r + 0.7152 * g + 0.0722 * b for r, g, b in pixels]
+    return ([16 + 219 / 255 * y for y in luma], [128 + 224 / 255 * (p[2] - y) / 1.8556 for p, y in zip(pixels, luma)],
+            [128 + 224 / 255 * (p[0] - y) / 1.5748 for p, y in zip(pixels, luma)])
+
+
+def coarse(plane, w, h, across, down):
+    """A plane of colour as 4:2:0 has it. Its samples lie in the middle of two lines, and at
+    the first of two columns."""
+    weights = ((-1, 1), (0, 2), (1, 1)) if across == 1 else ((0, 1),)
+    rows = (0, 1) if down == 1 else (0,)
+    value = lambda x, y: sum(k * plane[(y + j) // down * (w // across) + min(w - 1, max(0, x + i)) // across] for i, k in weights for j in rows)
+    whole = sum(k for _, k in weights) * len(rows)
+    return [value(x, y) / whole for y in range(0, h, 2) for x in range(0, w, 2)]
+
+
 def check_colors(path, folder, matrix=BT601):
     """More samples of colour than 4:2:0 has, or R, G and B: frame uses each of them, black
     does not take one of them for luma, and convert gives those of 4:2:0."""
@@ -135,25 +154,14 @@ def check_colors(path, folder, matrix=BT601):
         raise AssertionError((path, fmt, "the picture of frame"))
 
     if is_rgb:
-        # The definition of BT.709 in real numbers. The input has the range of computers.
-        pixels = list(zip(third, first, second)) if is_full else None
-        if pixels is None:
+        if not is_full:
             raise AssertionError("R, G and B with the range of television are not expected here")
-        luma = [0.2126 * r + 0.7152 * g + 0.0722 * b for r, g, b in pixels]
-        first = [16 + 219 / 255 * y for y in luma]
-        second = [128 + 224 / 255 * (p[2] - y) / 1.8556 for p, y in zip(pixels, luma)]
-        third = [128 + 224 / 255 * (p[0] - y) / 1.5748 for p, y in zip(pixels, luma)]
-    # The samples of colour lie in the middle of two lines, and at the first of two columns.
-    def coarse(plane):
-        weights = ((-1, 1), (0, 2), (1, 1)) if across == 1 else ((0, 1),)
-        rows = (0, 1) if down == 1 else (0,)
-        value = lambda x, y: sum(k * at(plane, min(w - 1, max(0, x + i)), y + j) for i, k in weights for j in rows)
-        whole = sum(k for _, k in weights) * len(rows)
-        return [value(x, y) / whole for y in range(0, h, 2) for x in range(0, w, 2)]
+        first, second, third = bt709(zip(third, first, second))
+    second, third = (coarse(plane, w, h, across, down) for plane in (second, third))
     program("convert", path, "--qp", "6", "--output", out, "--overwrite")
     picture = decoded(out, "yuv420p")[13 * (w * h * 3 // 2):][:w * h * 3 // 2]
     found = picture[:w * h], picture[w * h:w * h * 5 // 4], picture[w * h * 5 // 4:]
-    errors = [difference(a, b) for a, b in zip(found, (first, coarse(second), coarse(third)))]
+    errors = [difference(a, b) for a, b in zip(found, (first, second, third))]
     if errors[0] > 1.5 or max(errors) > 12:
         raise AssertionError((path, fmt, "the picture of convert", errors))
     if program("black", path, "--min-duration", "0")["segments"]:
@@ -200,3 +208,50 @@ def check_sizes(first, second, folder):
             raise AssertionError((time, size, report))
     check_refused(both, "unsupported_format", folder, "black", "convert")
     print("[OK] programs: the size changes within the track")
+
+
+def same_pixels(a, b):
+    """Whether two pictures in RGBA look the same: what cannot be seen has no colour."""
+    clear = lambda data: [data[i:i + 4] if data[i + 3] else bytes(4) for i in range(0, len(data), 4)]
+    return len(a) == len(b) and clear(a) == clear(b)
+
+
+def check_pixels(path, codec, folder, size, times, pictures=None):
+    """Each picture of a movie whose pixels are kept without loss. `times` has the moment at
+    which each picture begins and the end of the last one, or is None for a single picture."""
+    png, n = folder / "frame.png", 4 * size[0] * size[1]
+    pictures = pictures or decoded(path, "rgba")
+    report = program("probe", path)
+    stream = report["streams"][0]
+    found = stream["codec_name"], stream["width"], stream["height"], stream.get("duration")
+    if found != (codec, *size, times and times[-1]) or len(pictures) != n * (len(times) - 1 if times else 1):
+        raise AssertionError((path, found, times, len(pictures) / n))
+    for number in range(len(pictures) // n):
+        middle = [] if times is None else ["--time", f"{(times[number] + times[number + 1]) / 2:.6f}"]
+        shown = program("frame", path, *middle, "--output", png, "--overwrite")["frame"]
+        if (shown["codec_name"], shown["backend_id"]) != (codec, f"omva-cpu-{codec}"):
+            raise AssertionError((path, shown))
+        if not same_pixels(decoded(png, "rgba"), pictures[n * number:n * (number + 1)]):
+            raise AssertionError((path, "picture", number, "differs"))
+    return report
+
+
+def check_converted(path, folder, size, most=12):
+    """The first picture of convert, from pixels without loss."""
+    (w, h), out = size, folder / "changed.mp4"
+    report = program("convert", path, "--qp", "6", "--output", out, "--overwrite")
+    data, pixels = decoded(out, "yuv420p"), decoded(path, "rgba")[:4 * w * h]
+    found = data[:w * h], data[w * h:w * h * 5 // 4], data[w * h * 5 // 4:w * h * 3 // 2]
+    first, *colors = bt709(pixels[i:i + 3] for i in range(0, len(pixels), 4))
+    errors = [difference(a, b) for a, b in zip(found, (first, *(coarse(plane, w, h, 1, 1) for plane in colors)))]
+    if errors[0] > 1.5 or max(errors) > most:
+        raise AssertionError((path, "the picture of convert", errors))
+    return report
+
+
+def check_no_copy(path, folder):
+    """An animation is no track of a movie, but convert makes one of it."""
+    for name in ("copy.mp4", "copy.mkv"):
+        program("remux", path, "--output", folder / name, fails="unsupported_codec")
+        if (folder / name).exists():
+            raise AssertionError((path, "left an output"))

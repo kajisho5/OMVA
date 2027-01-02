@@ -48,7 +48,7 @@ fn word(b: &[u8]) -> usize { usize::from(u16::from_le_bytes([b[0],b[1]])) }
 
 impl<'a> Reader<'a> {
     fn take(&mut self, n: usize) -> R<&'a [u8]> {
-        let (data,rest) = self.0.split_at_checked(n).ok_or_else(|| bad("GIF truncated block"))?;
+        let (data,rest) = self.0.split_at_checked(n).ok_or_else(|| corrupt("truncated","the GIF file ends before its trailer"))?;
         self.0 = rest;
         Ok(data)
     }

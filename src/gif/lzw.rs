@@ -84,7 +84,7 @@ impl Input<'_> {
     fn code(&mut self, width: u8) -> R<usize> {
         while self.pending < width {
             let (&b, rest) = self.bytes.split_first().ok_or_else(||
-                corrupt("invalid_bitstream", "GIF LZW stream ended before End of Information"))?;
+                corrupt("invalid_bitstream", "GIF LZW stream ended before the last pixel"))?;
             self.bytes = rest;
             self.bits |= u32::from(b) << self.pending;
             self.pending += 8;
@@ -110,7 +110,9 @@ pub(super) fn decode(data: &[u8], min_bits: u8, n: usize) -> R<Vec<u8>> {
     // the following one. Both are contiguous in the decoded raster.
     let mut phrases = [(0u32, 0u16); LIMIT];
     let mut previous = None;
-    loop {
+    // What follows the last pixel cannot change the picture. Some encoders write no End of
+    // Information, or write it with another number of bits than the decoder expects.
+    while out.len() < n {
         let code = input.code(width)?;
         if code == clear {
             next = first;
@@ -119,13 +121,7 @@ pub(super) fn decode(data: &[u8], min_bits: u8, n: usize) -> R<Vec<u8>> {
             continue;
         }
         if code == clear + 1 {
-            // FFmpeg 9.1 sometimes adds one zero pad byte when EOI
-            // ends exactly at a byte boundary. Permit just that case.
-            let aligned_pad = input.pending == 0 && input.bytes == [0];
-            if out.len() != n || (!input.bytes.is_empty() && !aligned_pad) {
-                return Err(corrupt("invalid_bitstream", "GIF LZW wrong pixel count or data after End of Information"));
-            }
-            return Ok(out);
+            return Err(corrupt("invalid_bitstream", "GIF LZW End of Information before the last pixel"));
         }
         if code > next || (code == next && previous.is_none()) {
             return Err(corrupt("invalid_bitstream", "undefined GIF LZW phrase"));
@@ -165,6 +161,7 @@ pub(super) fn decode(data: &[u8], min_bits: u8, n: usize) -> R<Vec<u8>> {
         }
         previous = Some(start);
     }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -227,9 +224,12 @@ mod tests {
         assert!(decode(&[0x34],2,1).is_err()); // clear then undefined 6
         assert!(decode(&[0x44],2,3).is_err());
         assert_eq!(decode(&[0x44,0x54,0],2,3).unwrap(), [0,1,2]);
-        assert!(decode(&[0x44,0x54,1],2,3).is_err());
-        assert!(decode(&[0x44,0x54,0,0],2,3).is_err());
-        assert!(decode(&[0x2a,0],2,1).is_err()); // unaligned EOI
+        // All pixels are there, whatever follows them.
+        for rest in [&[1][..], &[0,0], &[0xff; 9]] {
+            assert_eq!(decode(&[&[0x44,0x54],rest].concat(),2,3).unwrap(), [0,1,2]);
+        }
+        assert_eq!(decode(&[0x44],2,1).unwrap(), [0]);
+        assert!(decode(&[0x2a],2,2).is_err()); // End of Information too early
         assert!(decode(&[0x44,0x54],2,4).is_err());
         assert!(decode(&[0x8c,0x5f],2,5).is_err());
         assert!(decode(&[],1,0).is_err());

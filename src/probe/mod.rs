@@ -454,7 +454,7 @@ mod tests {
             let ape = [&b"APETAGEX"[..], &[208, 7, 0, 0, 32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xA0], &[0; 8], &[0; 32]].concat();
             for tag in [&b""[..], b"ID3\x04\0\0\0\0\0\x05abcde", &ape] {
                 // Without a tag, it is read.
-                if matches!(name, "mpegts" | "png" | "jpeg") && tag.is_empty() {
+                if matches!(name, "mpegts" | "png" | "jpeg" | "gif" | "webp") && tag.is_empty() {
                     continue;
                 }
                 assert_eq!(refusal(&[tag, start, &mp3(20)].concat()), named);

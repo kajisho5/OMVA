@@ -756,7 +756,8 @@ fn run(options: &Options, request: &Request) -> R<Report> {
     differs_from(&options.output, &read.collect::<Vec<_>>())?;
     options.check_output()?;
     request.check_numbers()?;
-    let inputs = options.open(false, |_, _| true)?;
+    // Pictures that are encoded again can have a codec that the output has no place for.
+    let inputs = options.open(false, |movie, index| request.pictures.is_none() || movie.tracks[index].kind != "video")?;
     let movie = &inputs[0];
 
     let sound = match &request.sound {
@@ -770,6 +771,8 @@ fn run(options: &Options, request: &Request) -> R<Report> {
     };
     let texts = request.drawn.as_ref().map(|Drawn { path, font, number }| drawn::Texts::read(path, font, *number)).transpose()?;
     let pictures = request.pictures.map(|wanted| pictures::Change::new(movie, wanted, texts.as_ref())).transpose()?;
+    let encoded = pictures.as_ref().and_then(|pictures| pictures.encoded_track());
+    options.check_tracks(movie, false, |_, index| encoded != Some(index))?;
     let resize = pictures.as_ref().and_then(|pictures| pictures.resize);
     let text = path.map(|path| read_subtitles(path, movie, resize.as_ref())).transpose()?;
     let mut change = match sound {

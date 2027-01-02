@@ -6,7 +6,7 @@ use omva::output::{differs_from, is_free, Temporary};
 use omva::probe::picture::{shown as shown_as, Turn};
 use omva::probe::Value;
 use omva::reshape::Orientation;
-use omva::{csv_escape, h264, jpeg, json_escape, picture, png, unsupported, video, xml_escape, PErr, R};
+use omva::{csv_escape, h264, jpeg, jpeg2000, json_escape, picture, png, unsupported, video, webp, xml_escape, PErr, R};
 
 #[path = "component.rs"]
 mod component;
@@ -111,9 +111,10 @@ fn run(args: &Args) -> R<String> {
     }
     let input = Input::open(&args.input)?;
     differs_from(&args.output, &[&args.input])?;
-    let is_jpeg = is_jpeg(&args.output)?;
-    if args.quality.is_some() && !is_jpeg {
-        return Err(PErr::new("invalid_argument", "invalid_range", "a PNG picture loses nothing, and has no quality to choose"));
+    let format = Format::of(&args.output)?;
+    if args.quality.is_some() && format != Format::Jpeg {
+        let message = format!("a {} picture that is written here loses nothing, and has no quality to choose", format.names().1);
+        return Err(PErr::new("invalid_argument", "invalid_range", message));
     }
     if !args.overwrite {
         is_free(&args.output)?;
@@ -145,13 +146,16 @@ fn run(args: &Args) -> R<String> {
     let orientation = orientation(&movie, index, turn)?;
     let (pixels, channels) = pixels_of(&frame, &colors);
     let ((w, h), pixels) = upright(pixels, channels, (w, h), orientation);
-    let content = match is_jpeg {
-        true if channels > 3 => return Err(unsupported("unsupported_output", "the picture is transparent in parts, which JPEG has no place for; write a PNG")),
-        true => {
+    let content = match format {
+        Format::Jpeg | Format::Jp2 if channels > 3 => {
+            let message = format!("the picture is transparent in parts, which {} has no place for here; write a PNG or a WebP", format.names().1);
+            return Err(unsupported("unsupported_output", &message));
+        }
+        Format::Jpeg => {
             let places = orientation.size(frame.places);
             Content::Jpeg { planes: jpeg_planes(&pixels, (w, h), (places.0 as usize, places.1 as usize)), quality: args.quality.unwrap_or(90) }
         }
-        false => Content::Png { size: (w, h), channels, pixels },
+        _ => Content::Lossless { format, size: (w, h), channels, pixels },
     };
     let bytes = content.encoded()?;
 
@@ -175,7 +179,7 @@ fn run(args: &Args) -> R<String> {
         // A file with a single picture shows it without an end.
         end_time: (!movie.is_still()).then(|| fixed6(shown.end, rate)),
         is_interlaced: frame.is_interlaced,
-        output_format: if is_jpeg { "jpeg" } else { "png" },
+        output_format: format.names().0,
         turn: turn.unwrap_or(Turn { rotation: 0.0, mirrored: false }),
         display,
         is_transparent: channels > 3,
@@ -446,16 +450,33 @@ fn is_close(found: &jpeg::Image, wanted: &jpeg::Image, quality: u8) -> bool {
         })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Format {
+    Png,
+    Jpeg,
+    Webp,
+    Jp2,
+}
+
 /// What a file is made of.
 enum Content {
-    Png { size: (usize, usize), channels: usize, pixels: Vec<u8> },
+    /// Pixels with the channels R, G and B, or R, G, B and A.
+    Lossless { format: Format, size: (usize, usize), channels: usize, pixels: Vec<u8> },
     Jpeg { planes: jpeg::Image, quality: u8 },
 }
 
 impl Content {
     fn encoded(&self) -> R<Vec<u8>> {
         match self {
-            Content::Png { size, channels, pixels } => Ok(png::encode_pixels(size.0, size.1, *channels, pixels)),
+            Content::Lossless { format: Format::Webp, size, channels, pixels } => {
+                let frames = vec![webp::Frame { rgba: with_alpha(pixels, *channels), duration_ms: 0 }];
+                webp::encode(&webp::Image { width: size.0, height: size.1, frames, background: [0; 4], loops: None })
+            }
+            Content::Lossless { format: Format::Jp2, size, pixels, .. } => {
+                let plane = |channel: usize| pixels.iter().skip(channel).step_by(3).map(|&value| value as u16).collect();
+                jpeg2000::encode(&jpeg2000::Image { width: size.0, height: size.1, depth: 8, planes: vec![plane(0), plane(1), plane(2)] }, true)
+            }
+            Content::Lossless { size, channels, pixels, .. } => Ok(png::encode_pixels(size.0, size.1, *channels, pixels)),
             Content::Jpeg { planes, quality } => jpeg::encode(planes, *quality, false),
         }
     }
@@ -465,14 +486,22 @@ impl Content {
     fn verify(&self, path: &str, bytes: &[u8]) -> Option<(usize, usize)> {
         let file = std::fs::read(path).ok().filter(|file| file == bytes)?;
         let rows = match self {
-            Content::Png { size, channels, pixels } => {
+            Content::Lossless { format: Format::Webp, size, channels, pixels } => {
+                let found = webp::decode(&file).ok()?;
+                let [frame] = &found.frames[..] else { return None };
+                ((found.width, found.height) == *size && frame.rgba == with_alpha(pixels, *channels)).then_some(found.height)?
+            }
+            Content::Lossless { format: Format::Jp2, size, pixels, .. } => {
+                let found = jpeg2000::decode(&file).ok()?;
+                let [red, green, blue] = &found.planes[..] else { return None };
+                let has_pixels = red.len() * 3 == pixels.len()
+                    && pixels.as_chunks::<3>().0.iter().enumerate().all(|(i, pixel)| pixel.map(u16::from) == [red[i], green[i], blue[i]]);
+                ((found.width, found.height, found.depth) == (size.0, size.1, 8) && has_pixels).then_some(found.height)?
+            }
+            Content::Lossless { size, channels, pixels, .. } => {
                 let found = png::decode(&file).ok()?;
                 let [frame] = &found.frames[..] else { return None };
-                let has_pixels = match channels {
-                    3 => frame.pixels.as_chunks::<4>().0.iter().eq(pixels.as_chunks::<3>().0.iter().map(|&[r, g, b]| [r, g, b, 255]).collect::<Vec<_>>().iter()),
-                    _ => frame.pixels == *pixels,
-                };
-                ((found.width, found.height, found.depth) == (size.0, size.1, 8) && has_pixels).then_some(found.height)?
+                ((found.width, found.height, found.depth) == (size.0, size.1, 8) && frame.pixels == with_alpha(pixels, *channels)).then_some(found.height)?
             }
             Content::Jpeg { planes, quality } => {
                 let found = jpeg::decode(&file).ok()?;
@@ -483,22 +512,46 @@ impl Content {
     }
 }
 
+fn with_alpha(pixels: &[u8], channels: usize) -> Vec<u8> {
+    match channels {
+        3 => pixels.as_chunks::<3>().0.iter().flat_map(|&[r, g, b]| [r, g, b, 255]).collect(),
+        _ => pixels.to_vec(),
+    }
+}
+
 /// Pictures of other formats. A file with an unknown ending, or none, is a PNG, but under one
 /// of these names it would be taken for something else.
-const OTHER_FORMATS: [&str; 30] = [
-    "webp", "gif", "bmp", "tif", "tiff", "avif", "heic", "heif", "jxl", "jp2", "j2k", "tga", "ppm", "pgm", "pnm", "pam", "exr", "dpx", "qoi",
+const OTHER_FORMATS: [&str; 28] = [
+    "gif", "bmp", "tif", "tiff", "avif", "heic", "heif", "jxl", "j2k", "tga", "ppm", "pgm", "pnm", "pam", "exr", "dpx", "qoi",
     "apng", "ico", "svg", "pdf", "psd", "mp4", "mov", "mkv", "webm", "yuv", "rgb",
 ];
 
-/// Whether the name `output` is that of a JPEG picture.
-fn is_jpeg(output: &str) -> R<bool> {
-    let name = output.rsplit(['/', '\\']).next().unwrap_or_default();
-    let ending = name.rsplit_once('.').map(|(_, ending)| ending.to_ascii_lowercase()).unwrap_or_default();
-    if OTHER_FORMATS.contains(&&*ending) {
-        let message = format!("files of the kind .{ending} are not written; what is written is PNG (.png) and JPEG (.jpg, .jpeg)");
-        return Err(PErr::new("unsupported_format", "unsupported_output", message));
+impl Format {
+    /// The name in the report, and the one for people.
+    fn names(self) -> (&'static str, &'static str) {
+        match self {
+            Format::Png => ("png", "PNG"),
+            Format::Jpeg => ("jpeg", "JPEG"),
+            Format::Webp => ("webp", "WebP"),
+            Format::Jp2 => ("jpeg2000", "JPEG 2000"),
+        }
     }
-    Ok(matches!(&*ending, "jpg" | "jpeg"))
+
+    /// The format that the name `output` asks for.
+    fn of(output: &str) -> R<Format> {
+        let name = output.rsplit(['/', '\\']).next().unwrap_or_default();
+        let ending = name.rsplit_once('.').map(|(_, ending)| ending.to_ascii_lowercase()).unwrap_or_default();
+        if OTHER_FORMATS.contains(&&*ending) {
+            let message = format!("files of the kind .{ending} are not written; what is written is PNG (.png), JPEG (.jpg, .jpeg), WebP (.webp) and JPEG 2000 (.jp2)");
+            return Err(PErr::new("unsupported_format", "unsupported_output", message));
+        }
+        Ok(match &*ending {
+            "jpg" | "jpeg" => Format::Jpeg,
+            "webp" => Format::Webp,
+            "jp2" => Format::Jp2,
+            _ => Format::Png,
+        })
+    }
 }
 
 /// How the pictures of the track `index` have to be turned to be seen as they are meant.
@@ -651,9 +704,12 @@ mod tests {
         let path = std::env::temp_dir().join(format!("omva-frame-{}.png", std::process::id()));
         let path = path.to_str().expect("a name in UTF-8");
         let pixels: Vec<u8> = (0..3 * 4 * 3).map(|i| (i * 91) as u8).collect();
-        let png = |size, channels, pixels: &[u8]| Content::Png { size, channels, pixels: pixels.to_vec() };
+        let lossless = |format, size, channels, pixels: &[u8]| Content::Lossless { format, size, channels, pixels: pixels.to_vec() };
+        let png = |size, channels, pixels: &[u8]| lossless(Format::Png, size, channels, pixels);
         let jpeg = |pixels: &[u8], quality| Content::Jpeg { planes: jpeg_planes(pixels, (4, 3), (1, 1)), quality };
-        for content in [png((4, 3), 3, &pixels), png((3, 3), 4, &pixels), jpeg(&pixels, 90)] {
+        let webp = [lossless(Format::Webp, (4, 3), 3, &pixels), lossless(Format::Webp, (3, 3), 4, &pixels)];
+        let jp2 = lossless(Format::Jp2, (4, 3), 3, &pixels);
+        for content in [png((4, 3), 3, &pixels), png((3, 3), 4, &pixels), jpeg(&pixels, 90), jp2].into_iter().chain(webp) {
             let file = content.encoded().expect("encoded");
             let check = |found: &[u8]| {
                 std::fs::write(path, found).expect("written");
@@ -672,6 +728,10 @@ mod tests {
         let mut other = pixels.clone();
         other[7] ^= 1;
         let all = [png((4, 3), 3, &pixels), png((3, 4), 3, &pixels), png((4, 3), 3, &other), png((3, 3), 4, &pixels), jpeg(&pixels, 100), jpeg(&[200; 36], 100)];
+        let others = [Format::Webp, Format::Jp2].into_iter().flat_map(|format| {
+            [((4, 3), &pixels), ((3, 4), &pixels), ((4, 3), &other)].map(|(size, pixels)| lossless(format, size, 3, pixels))
+        });
+        let all: Vec<Content> = all.into_iter().chain(others).collect();
         for (i, one) in all.iter().enumerate() {
             let file = one.encoded().expect("encoded");
             std::fs::write(path, &file).expect("written");
@@ -703,10 +763,10 @@ mod tests {
 
     #[test]
     fn the_name_says_what_is_written() {
-        for (name, wanted) in [("a.png", false), ("a.JPG", true), ("b.c/a.jpeg", true), ("a", false), ("b.jpg/a", false), ("a.picture", false)] {
-            assert_eq!(is_jpeg(name).ok(), Some(wanted), "{name}");
+        for (name, wanted) in [("a.png", Format::Png), ("a.JPG", Format::Jpeg), ("b.c/a.jpeg", Format::Jpeg), ("a", Format::Png), ("b.jpg/a", Format::Png), ("a.picture", Format::Png), ("x/a.WebP", Format::Webp), ("a.jp2", Format::Jp2)] {
+            assert_eq!(Format::of(name).ok(), Some(wanted), "{name}");
         }
-        assert_eq!(is_jpeg("x/a.WebP").unwrap_err().code, "unsupported_output");
+        assert_eq!(Format::of("x/a.Gif").unwrap_err().code, "unsupported_output");
     }
 
     #[test]

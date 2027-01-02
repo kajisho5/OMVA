@@ -41,9 +41,9 @@ fn u24(b: &[u8]) -> usize {
 
 fn chunk<'a>(input: &mut &'a [u8]) -> R<(&'a [u8], &'a [u8])> {
     let b = *input;
-    if b.len() < 8 { return Err(bad("WebP truncated chunk header")); }
+    if b.len() < 8 { return Err(corrupt("truncated","the WebP file ends within the header of a chunk")); }
     let n = u32::from_le_bytes([b[4], b[5], b[6], b[7]]) as usize;
-    if n > b.len() - 8 { return Err(bad("WebP truncated chunk payload")); }
+    if n > b.len() - 8 { return Err(corrupt("truncated","the WebP file ends within a chunk")); }
     *input = &b[8+n..];
     if n & 1 != 0 {
         *input = input.strip_prefix(&[0]).ok_or_else(|| bad("WebP missing zero padding"))?;
@@ -456,18 +456,22 @@ mod tests {
         let mut faint = [0,0,0,2];
         over(&mut faint,&[0,0,0,127]);
         assert_eq!(faint[3],128);
-        let mut img = sample();
-        let mut canvas = [0,0,0,255].repeat(3);
+        let background = sample().background;
+        let mut decoder = Decoder::new(3,1,background).unwrap();
+        decoder.shown = [0,0,0,255].repeat(3);
         let mut b = vec![0;16];
         b[0] = 1;
         b[15] = 1;
         append(&mut b,b"VP8L",&encode::lossless(1,1,&[255,255,255,128]).unwrap());
-        img.render(&b,&mut canvas).unwrap();
-        assert_eq!(&img.frames[1].rgba[8..], &[188,188,188,255]);
-        assert_eq!(&canvas[8..],&img.background);
-        assert_eq!(&canvas[..8],&[0,0,0,255,0,0,0,255]);
+        let seen = decoder.decode(&b).unwrap();
+        assert_eq!(seen[8..], [188,188,188,255]);
+        assert_eq!(seen[..8], [0,0,0,255,0,0,0,255]);
+        // It is taken away before the next one.
+        b[0] = 0;
+        let seen = decoder.decode(&b).unwrap();
+        assert_eq!((&seen[8..],&seen[4..8]),(&background[..],&[0,0,0,255][..]));
         b[0] = 2;
-        assert!(img.render(&b,&mut canvas).is_err());
+        assert!(decoder.decode(&b).is_err());
     }
 
     #[test]

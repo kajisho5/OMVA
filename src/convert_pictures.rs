@@ -621,6 +621,11 @@ impl<'a> Change<'a> {
         Ok(Change { movie, track, pictures: Some(pictures), layout, to, orientations, used, resize, timescale, shots, edits, wanted_rate: wanted.rate, repeated, drawing, encoder })
     }
 
+    /// The track whose pictures are encoded again.
+    pub fn encoded_track(&self) -> Option<usize> {
+        self.encoder.as_ref().map(|_| self.track)
+    }
+
     /// Whether the track stays as it is.
     pub fn is_copied(&self) -> bool {
         self.encoder.is_none() && self.resize.is_none()

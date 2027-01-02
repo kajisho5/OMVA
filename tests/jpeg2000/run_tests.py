@@ -1,12 +1,15 @@
 """T.800 cross-decoder tests on synthetic grayscale and RGB planes."""
 import random
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 BIN = ROOT / "target/release/examples"
-FF = ["ffmpeg", "-v", "error", "-xerror", "-nostdin"]
+sys.path.insert(0, str(ROOT / "tests"))
+import movies  # noqa: E402
+FF = ["ffmpeg", "-v", "error", "-xerror", "-nostdin", "-y"]
 
 
 def run(*args):
@@ -59,8 +62,41 @@ def verify(folder):
     print(f"JPEG 2000: {count} exact lossless, 9/7 max difference {worst}, missing EOC rejected")
 
 
+def programs(d):
+    """Files of JPEG 2000 as pictures of frame."""
+    source = ["-f", "lavfi", "-i", "testsrc=size=64x48", "-frames:v", "1"]
+    lossless = ["-c:v", "jpeg2000", "-pred", "1"]
+    for fmt in ("rgb24", "gray", "rgb48le"):
+        for name, more in (("a.jp2", []), ("a.j2k", ["-format", "j2k"])):
+            run(*FF, *source, "-pix_fmt", fmt, *lossless, *more, d / name)
+            wanted = run(*FF, "-i", d / name, "-pix_fmt", "rgba", "-vf", "scale=sws_dither=none", "-f", "rawvideo", "-")
+            report = movies.check_pixels(d / name, "jpeg2000", d, (64, 48), None, wanted)
+            assert report["format"]["format_name"] == "jpeg2000"
+    # sYCC has all values (IEC 61966-2-1, Amendment 1), which ffmpeg does not do. The planes
+    # come from ffmpeg, and the formula from ITU-T T.871.
+    for fmt, across, down in (("yuv444p", 1, 1), ("yuv422p", 2, 1), ("yuv420p", 2, 2)):
+        run(*FF, *source, "-pix_fmt", fmt, *lossless, d / "a.jp2")
+        planes = run(*FF, "-i", d / "a.jp2", "-f", "rawvideo", "-")
+        movies.program("frame", d / "a.jp2", "--output", d / "a.png", "--overwrite")
+        found, size = movies.decoded(d / "a.png", "rgb24"), 64 * 48 // across // down
+        for i, y in enumerate(planes[:64 * 48]):
+            at = 64 * 48 + i // 64 // down * (64 // across) + i % 64 // across
+            cb, cr = planes[at] - 128, planes[at + size] - 128
+            wanted = y + 1.402 * cr, y - 0.344136 * cb - 0.714136 * cr, y + 1.772 * cb
+            assert all(abs(min(255, max(0, a)) - b) <= 2 for a, b in zip(wanted, found[3 * i:3 * i + 3])), (fmt, i)
+    run(*FF, *source, d / "a.png")
+    report = movies.program("frame", d / "a.png", "--output", d / "b.jp2", "--overwrite")["frame"]
+    assert report["output_format"] == "jpeg2000" and movies.decoded(d / "b.jp2", "rgb24") == movies.decoded(d / "a.png", "rgb24")
+    (d / "b.jp2").unlink()
+    run(*FF, *source, "-vf", "format=rgba,colorchannelmixer=aa=0.5", d / "a.png", "-y")
+    movies.program("frame", d / "a.png", "--output", d / "b.jp2", fails="unsupported_output")
+    assert not (d / "b.jp2").exists()
+    print("[OK] programs: R, G and B, gray, sYCC, files and codestreams, and writing")
+
+
 if __name__ == "__main__":
-    subprocess.run(["cargo","build","--release","--example","jpeg2000_encode",
+    subprocess.run(["cargo","build","--release","--bins","--example","jpeg2000_encode",
                     "--example","jpeg2000_decode"], cwd=ROOT, check=True)
     with tempfile.TemporaryDirectory() as tmp:
         verify(Path(tmp))
+        programs(Path(tmp))

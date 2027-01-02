@@ -143,6 +143,31 @@ def test(t, tmp):
         t.check(f"jpeg with orientation {orientation} is upright", "error" not in report
                 and t.read_png_rgb(out)[:3] == turned(upright, 70, 50, orientation), str(report)[:300])
 
+    # Two samples of colour lie above each other after the turn, where they were side by side.
+    src = with_orientation(path("yuvj422p.jpg"), path("turned.jpg"), 6)
+    report = frame(src, jpg)
+    fmt = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=pix_fmt", "-of", "csv=p=0", jpg], capture_output=True, text=True).stdout.strip()
+    t.check("the subsampling of a turned jpeg is turned", (report.get("width"), report.get("height"), fmt) == (50, 70, "yuvj440p"), f"{fmt} {report}"[:300])
+
+    # Motion JPEG leaves out the tables that all its pictures have in common (ITU-T T.81, K.3).
+    usual = path("usual.mov")
+    ffmpeg(*source, "-c:v", "mjpeg", "-huffman", "default", "-pix_fmt", "yuvj420p", usual)
+    want = frame(usual, out) and t.read_png_rgb(out)[2]
+    data = open(usual, "rb").read()
+    # The marker of the tables becomes that of an application, which nobody reads.
+    without = data.replace(b"\xff\xc4", b"\xff\xe9")
+    open(usual, "wb").write(without)
+    report = frame(usual, out)
+    t.check("jpeg without tables", without != data and "error" not in report and t.read_png_rgb(out)[2] == want, str(report)[:300])
+
+    # A matrix of zeros leaves nothing of the pictures, and is taken for none.
+    data = bytearray(open(usual, "rb").read())
+    at = data.index(b"tkhd") + 44
+    data[at:at + 36] = bytes(36)
+    open(usual, "wb").write(data)
+    report = frame(usual, out)
+    t.check("a matrix of zeros", (report.get("width"), report.get("height")) == (70, 50) and t.read_png_rgb(out)[2] == want, str(report)[:300])
+
     # ---- movies of single pictures --------------------------------------
     for name, more, fmt in (("mjpeg.mov", ["-c:v", "mjpeg", "-q:v", "2"], "yuvj444p"), ("mjpeg.mp4", ["-c:v", "mjpeg", "-q:v", "2"], "yuvj444p"),
                             ("mjpeg.mkv", ["-c:v", "mjpeg", "-q:v", "2"], "yuvj444p"), ("png.mov", ["-c:v", "png"], "rgb24"),

@@ -413,8 +413,8 @@ fn animation(input: Input, data: &[u8]) -> R<(Input, Foreign)> {
     if !is_still {
         left_out.extend(match loops {
             Some(0) => Some("repetition without end".to_string()),
-            Some(times) => Some(format!("repetition, {times} times")),
-            None => None,
+            Some(1) | None => None,
+            Some(times) => Some(format!("repetition ({times} times)")),
         });
         left_out.extend(parts.iter().any(is_short).then(|| "durations of 0.01 s or less, for which 0.1 s count".to_string()));
     }
@@ -570,9 +570,112 @@ mod tests {
         assert_eq!([planes[0][5], planes[1][5], planes[2][5]], [105, 205, 5]);
     }
 
+    /// Pictures of one colour each, which change all pixels or only the left half.
+    fn animation_of(is_gif: bool, loops: Option<u16>, durations: &[u16]) -> (Vec<u8>, Vec<Vec<u8>>) {
+        let rows = |left: u8, right: u8| [[left, 0, 0, 255].repeat(3), [right, 0, 0, 255].repeat(3)].concat().repeat(4);
+        let pictures: Vec<Vec<u8>> = (0..durations.len()).map(|i| rows(10 * i as u8, if i == 1 { 0 } else { 10 * i as u8 })).collect();
+        let (width, height) = SIZE;
+        let pairs = || pictures.iter().cloned().zip(durations.iter().copied());
+        let file = match is_gif {
+            true => gif::encode(&gif::Image { width, height, loops, frames: pairs().map(|(rgba, delay_cs)| gif::Frame { rgba, delay_cs }).collect() }),
+            false => webp::encode(&webp::Image {
+                width, height, loops, background: [1, 2, 3, 4],
+                frames: pairs().map(|(rgba, duration)| webp::Frame { rgba, duration_ms: duration as u32 }).collect(),
+            }),
+        };
+        (file.unwrap(), pictures)
+    }
+
+    #[test]
+    fn an_animation_is_a_movie_with_the_times_of_its_file() {
+        for (is_gif, name, unit, short) in [(true, "gif", 100, 1), (false, "webp", 1000, 10)] {
+            for (loops, said) in [(Some(0), Some("repetition without end")), (Some(1), None), (Some(7), Some("repetition (7 times)"))] {
+                let (file, pictures) = animation_of(is_gif, loops, &[25, 0, short, short + 1, 40]);
+                let file = TestFile::new(&[&file[..], b"behind"].concat());
+                let report = probe::probe(file.path()).unwrap();
+                let stream = &report.streams[0];
+                assert_eq!((report.format.format_name, report.format.unrecognized_bytes), (name, 6));
+                assert_eq!((&*stream.codec_name, stream.width, stream.height), (name, Some(6), Some(4)));
+                let note = "durations of 0.01 s or less, for which 0.1 s count";
+                assert_eq!(report.format.left_out, said.into_iter().chain([note]).collect::<Vec<_>>());
+                let (movie, index) = picture::open(Input::open(file.path()).unwrap(), 1).unwrap();
+                let track = &movie.tracks[index];
+                let usual = unit as u32 / 10;
+                assert_eq!(track.timescale, unit as u32);
+                assert_eq!(track.samples.range(0..5).map(|sample| sample.duration).collect::<Vec<_>>(), [25, usual, usual, short as u32 + 1, 40]);
+                // Every picture, as frame gets it: from the last one that needs no other.
+                let config = picture::configuration(&movie, track, 0).unwrap();
+                for (number, rgba) in pictures.iter().enumerate() {
+                    let samples = picture::samples_for(&movie, track, number, picture::Units::of(&config).unwrap()).unwrap();
+                    let units = samples.iter().map(|(_, sample)| picture::access_unit(&movie, sample));
+                    let (_, frame) = video::decode_last(&config, units, track.timescale).unwrap();
+                    let [green, blue, red] = &frame.planes[..3] else { unreachable!() };
+                    for (i, pixel) in rgba.as_chunks::<4>().0.iter().enumerate() {
+                        let at = i / 6 * red.stride as usize + i % 6;
+                        assert_eq!([red.data[at], green.data[at], blue.data[at]], pixel[..3], "{name} {number} {i}");
+                    }
+                }
+                let error = crate::mux::check_input(&movie, None, |_, _| true).unwrap_err();
+                assert_eq!(error.code, "unsupported_codec");
+                assert!(error.message.contains("convert"), "{}", error.message);
+                assert!(crate::mux::check_input(&movie, None, |_, _| false).is_ok());
+            }
+            // One picture is no movie, whatever its duration.
+            let (file, _) = animation_of(is_gif, None, &[if is_gif { 25 } else { 0 }]);
+            let report = probe::probe(TestFile::new(&file).path()).unwrap();
+            assert_eq!((report.format.duration, report.format.left_out.len()), (None, 0), "{name}");
+            assert!(Movie::read_input(Input::from(file)).is_err());
+        }
+    }
+
+    #[test]
+    fn a_still_webp_keeps_its_pixels() {
+        let coding = Coding::Webp(ColorInfo::default());
+        let pixels: Vec<u8> = (0..24).flat_map(|i| [i, 100 + i, 200 + i, 255 - (i == 5) as u8]).collect();
+        let frames = vec![webp::Frame { rgba: pixels.clone(), duration_ms: 0 }];
+        let file = webp::encode(&webp::Image { width: 6, height: 4, frames, background: [0; 4], loops: None }).unwrap();
+        let movie = Movie::read_any(Input::from(file)).unwrap();
+        assert_eq!(movie.format_name(), "webp");
+        let sample = movie.tracks[0].samples.range(0..1).next().unwrap();
+        let data = picture::access_unit(&movie, &sample).unwrap().data;
+        let frame = coding.decode(0, &data).unwrap();
+        assert_eq!((frame.chroma_format, frame.color.matrix_coefficients, frame.color.full_range), (3, Some(0), true));
+        assert_eq!([0, 1, 2, 3].map(|plane| frame.planes[plane][5]), [105, 205, 5, 254]);
+    }
+
+    #[test]
+    fn the_planes_of_jpeg_2000_mean_what_the_file_says() {
+        let coding = Coding::Jpeg2000(ColorInfo::default());
+        let plane = |value: u16, samples: usize| vec![value; samples];
+        let picture = |depth, planes: Vec<Vec<u16>>, is_file| {
+            jpeg2000::encode(&jpeg2000::Image { width: 6, height: 4, depth, planes }, is_file).unwrap()
+        };
+        for is_file in [true, false] {
+            let file = picture(8, vec![plane(1, 24), plane(2, 24), plane(3, 24)], is_file);
+            let frame = coding.decode(0, &file).unwrap();
+            assert_eq!((frame.chroma_format, frame.color.matrix_coefficients), (3, Some(0)));
+            assert_eq!([0, 1, 2].map(|plane| frame.planes[plane][0]), [2, 3, 1]);
+            assert_eq!(read(Input::from(file)).unwrap().1.format, "jpeg2000");
+            // Three bits become eight, so that the greatest value stays the greatest.
+            let frame = coding.decode(0, &picture(3, vec![[0, 1, 4, 7].repeat(6)], is_file)).unwrap();
+            assert_eq!((frame.chroma_format, frame.depths, &frame.planes[0][..4]), (0, [8, 8], &[0, 36, 146, 255][..]));
+            let frame = coding.decode(0, &picture(12, vec![plane(4000, 24)], is_file)).unwrap();
+            assert_eq!((frame.depths, frame.planes[0][7], frame.color.full_range), ([12, 12], 4000, true));
+        }
+        // Instead of sRGB (16), sYCC (18), and gray (17), which leaves two channels without a meaning.
+        let file = picture(8, vec![plane(1, 24), plane(2, 24), plane(3, 24)], true);
+        let at = file.windows(4).position(|name| name == b"colr").unwrap() + 10;
+        let with = |space: u8| [&file[..at], &[space], &file[at + 1..]].concat();
+        let frame = coding.decode(0, &with(18)).unwrap();
+        assert_eq!((frame.color.matrix_coefficients, frame.color.full_range), (Some(6), true));
+        assert_eq!([0, 1, 2].map(|plane| frame.planes[plane][0]), [1, 2, 3]);
+        assert!(coding.decode(0, &with(17)).is_err());
+    }
+
     #[test]
     fn damaged_files_are_refused() {
-        for file in [jpeg_with([(2, 2), (1, 1), (1, 1)]), png_of(3, 9)] {
+        let others = [animation_of(true, None, &[9]).0, animation_of(false, Some(0), &[9, 9]).0];
+        for file in others.into_iter().chain([jpeg_with([(2, 2), (1, 1), (1, 1)]), png_of(3, 9)]) {
             for end in 3..file.len() {
                 assert!(read(Input::from(file[..end].to_vec())).is_err() || end < 8, "{end}");
             }
