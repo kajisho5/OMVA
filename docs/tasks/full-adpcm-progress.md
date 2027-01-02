@@ -31,3 +31,19 @@ term (280). Added the regression. FFmpeg 9.1 mono and stereo, 12288
 samples each, agreed exactly after correction. Initial differential
 tests matched all four XA filters, both IMA depths and all stereo file
 probes including consecutive ima4 packets with predictor continuity.
+
+## Files
+
+Added WAVE with fact, CAF ima4 with pakt, VOX and raw or RIFF-wrapped
+Mode 2 Form 2 XA. Decode incrementally or collect a bounded output.
+For ima4 the second preamble in a continuous stream can hold 19584,
+index 54 with a previous reconstructed value of 19590. The next code
+8 gave 19430 in FFmpeg 9.1, distinguishing continuous reconstruction
+from restarting at 19584. Use the header on a discontinuity.
+
+Initial runs matched decoded samples for 24 WAVE and CAF files and
+eight four-bit XA streams. FFmpeg 9.1 psxstr returned 4032 samples
+starting at -32768 both with and without the eight-bit flag when
+the first coded byte was 0x78. The eight-bit case should produce
+2016 samples starting at 30720. Cross-check this format separately.
+Nine Rust tests passed including 16384 damaged inputs.

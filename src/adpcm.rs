@@ -166,3 +166,9 @@ mod tests {
         assert!(Xa.decode(&block).is_err());
     }
 }
+
+mod files;
+pub use files::{AudioFile,Packets};
+pub use xa::{XaDisc,XaTrack};
+#[cfg(test)]
+mod file_tests;

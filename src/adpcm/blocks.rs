@@ -19,6 +19,7 @@ impl Adpcm {
     pub fn codec(&self) -> Codec { self.codec }
     pub fn channels(&self) -> usize { self.channels }
     pub fn bits(&self) -> u8 { self.bits }
+    pub(super) fn selection(&self) -> Option<[u8;2]> { self.choice }
     pub fn coefficients(&self) -> &[(i16,i16)] { &self.table }
 
     /// Set the DVI or XA sample width before the first block.
