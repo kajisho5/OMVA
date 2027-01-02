@@ -186,6 +186,9 @@ pub fn overlay(base:&Frame,src:&Frame,origin:(i32,i32),alpha:Option<&[u16]>,opac
     if alpha.is_some_and(|p| p.len()!=s.width*s.height || p.iter().any(|&x| x>s.peak())) {
         return Err(bad("invalid source alpha plane"));
     }
+    if matches!(mode,Blend::Normal) && origin==(0,0) && f==s && alpha.is_none() {
+        return Ok(crossfade(base,src,opacity));
+    }
     render(f,|x,y| {
         let a = base.pixel(x,y);
         let u = (x as i64-i64::from(origin.0)) as usize;
@@ -210,16 +213,28 @@ pub fn overlay(base:&Frame,src:&Frame,origin:(i32,i32),alpha:Option<&[u16]>,opac
 #[derive(Clone,Copy)]
 pub enum Transition { Crossfade, WipeRight, WipeDown, SlideLeft, SlideUp }
 
+// Matching planes share the same sampling grid. Interpolate once per
+// stored sample in code units so exact half steps round consistently.
+fn crossfade(a:&Frame,b:&Frame,t:f64) -> Frame {
+    let planes = std::array::from_fn(|i| {
+        a.planes[i].iter().zip(&b.planes[i]).map(|(&x,&y)| {
+            let x = f64::from(x);
+            (x+t*(f64::from(y)-x)).round() as u16
+        }).collect()
+    });
+    Frame { format:a.format,planes }
+}
+
 pub fn transition(a:&Frame,b:&Frame,t:f64,kind:Transition) -> R<Frame> {
     a.validate()?;
     b.validate()?;
     unit(t)?;
     let f = a.format;
     if f!=b.format { return Err(bad("transition formats differ")); }
+    if matches!(kind,Transition::Crossfade) { return Ok(crossfade(a,b,t)); }
     let dx = (t*f.width as f64).round() as usize;
     let dy = (t*f.height as f64).round() as usize;
     render(f,|x,y| match kind {
-        Transition::Crossfade=>mix(a.pixel(x,y),b.pixel(x,y),t),
         Transition::WipeRight if x<dx=>b.pixel(x,y),
         Transition::WipeDown if y<dy=>b.pixel(x,y),
         Transition::SlideLeft if x+dx>=f.width=>b.pixel(x+dx-f.width,y),
@@ -347,6 +362,24 @@ mod tests {
     }
 
     #[test]
+    fn midpoint_rounds_up_in_both_directions() {
+        for layout in [Layout::Rgb,Layout::Yuv444,Layout::Yuv422,Layout::Yuv420] {
+            for depth in 8..=16 {
+                let f = Format { layout,depth,..F };
+                let flat = |v| Frame { format:f,planes:std::array::from_fn(|c| {
+                    let (w,h) = f.shape(c);
+                    vec![v;w*h]
+                }) };
+                let (a,b) = (flat(1),flat(32));
+                for (x,y) in [(&a,&b),(&b,&a)] {
+                    assert_eq!(transition(x,y,0.5,Transition::Crossfade).unwrap(),flat(17));
+                    assert_eq!(overlay(x,y,(0,0),None,0.5,Blend::Normal).unwrap(),flat(17));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn moves_and_tiles() {
         let a = signal(F,Pattern::Ramp).unwrap();
         let b = grey(0.0);
@@ -388,6 +421,7 @@ mod tests {
         let v = dark(Paint::Vignette(1.0));
         assert_eq!(v[7],255);
         assert_eq!(v[0],v[14]);
+        assert!(v[2]<v[7]);
         assert!(v[0]<v[1]);
         assert!(paint(&a,[0.0;3],Paint::Grid { step:(0,0),thickness:1 }).is_err());
     }
