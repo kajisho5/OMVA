@@ -62,7 +62,7 @@ impl Config {
             if !self.codeblocks.is_empty() && self.codeblocks.len()!=t.depth+1 {
                 return Err(bad("expected a codeblock grid for each level"));
             }
-            for &grid in &self.codeblocks { cells(grid)?; }
+            partition_budget(&self.codeblocks)?;
         } else {
             let count = cells(self.slices)?;
             if !self.codeblocks.is_empty() || self.differential || self.fragment_slices>65535 ||
@@ -93,6 +93,15 @@ fn cells((x,y):(usize,usize)) -> R<usize> {
     Ok(x*y)
 }
 
+fn partition_budget(blocks:&[(usize,usize)]) -> R<()> {
+    let mut count = 0;
+    for (j,&g) in blocks.iter().enumerate() {
+        count+=cells(g)?*if j==0 {1} else {3};
+    }
+    if count>1<<20 { return Err(no("excessive VC-2 codeblock count")); }
+    Ok(())
+}
+
 struct Params {
     t:Transform,grid:(usize,usize),a:usize,b:usize,matrix:Vec<u8>,
     blocks:Vec<(usize,usize)>,differential:bool,quantizers:Vec<u8>,
@@ -101,7 +110,7 @@ impl Params {
     fn check(&self,h:Header) -> R<()> {
         self.t.check()?;
         if h.profile.core() {
-            for &g in &self.blocks { cells(g)?; }
+            partition_budget(&self.blocks)?;
         } else {
             let n = cells(self.grid)?;
             if self.matrix.len()!=1+self.t.horizontal_only+3*self.t.depth { return Err(bad("VC-2 matrix length")); }
@@ -168,3 +177,6 @@ impl Params {
         o
     }
 }
+
+#[cfg(test)]
+mod tests;

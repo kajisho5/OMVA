@@ -15,13 +15,21 @@ fn main() -> Result<()> {
         input.take((1<<28)+1).read_to_end(&mut bytes)?;
         if bytes.len()>1<<28 { return Err("example stream limit is 256 MiB".into()); }
         let mut dst = fs::File::create_new(name)?;
+        let mut first = None;
         for item in Decoder::new(&bytes) {
             let pic = check(item)?;
             println!("{} {:?} {:?} {:?}",pic.number,pic.header,pic.transform,pic.slices);
             let mut data = Vec::new();
-            let mut p = pic.samples.as_slice();
+            let mut f = pic.header.format;
+            let samples = if f.fields {
+                if pic.number%2==0 { first = Some(pic.samples); continue; }
+                let earlier = first.take().ok_or("VC-2 second field without first")?;
+                let frame = check(f.weave(&earlier,&pic.samples))?;
+                f.fields = false;
+                frame
+            } else { pic.samples };
+            let mut p = samples.as_slice();
             for c in 0..3 {
-                let f = pic.header.format;
                 let (w,h) = f.dimensions(c);
                 let (comp,rest) = p.split_at(w*h);
                 p = rest;
@@ -54,12 +62,14 @@ fn main() -> Result<()> {
         cfg.codeblocks = vec![grid;cfg.transform.depth+1];
     }
     let mut flat = false;
+    let mut rate = None;
     for option in args.iter().skip(13) {
         if option=="fields" || option=="bottom" {
             f.fields = true;
             f.interlaced = true;
             f.top_first = option=="fields";
         } else if option=="flat" { flat = true; }
+        else if let Some(v) = option.strip_prefix("bps=") { rate = Some(v.parse()?); }
         else if option=="differential" { cfg.differential = true; }
         else if let Some(v) = option.strip_prefix("fragment=") { cfg.fragment_slices = v.parse()?; }
         else if let Some(v) = option.strip_prefix("horizontal=") { cfg.transform.horizontal = v.parse()?; }
@@ -82,7 +92,8 @@ fn main() -> Result<()> {
     let count = check(f.samples())?;
     if count>cfg.max_samples { return Err("picture exceeds sample limit".into()); }
     let mut enc = check(Encoder::new(cfg,0))?;
-    let mut buffer = vec![0;count*if depth>8 {2} else {1}];
+    if let Some(bps) = rate { enc = check(enc.with_bitrate(bps))?; }
+    let mut buffer = vec![0;count*(1+usize::from(f.fields))*if depth>8 {2} else {1}];
     let length = input.metadata()?.len();
     if length==0 || length%buffer.len() as u64!=0 { return Err("partial or empty picture input".into()); }
     let mut dst = fs::File::create_new(name)?;
@@ -91,7 +102,9 @@ fn main() -> Result<()> {
         let samples:Vec<u16> = if depth>8 {
             buffer.chunks_exact(2).map(|p| u16::from_le_bytes([p[0],p[1]])).collect()
         } else { buffer.iter().copied().map(u16::from).collect() };
-        dst.write_all(&check(enc.encode(&samples))?)?;
+        if f.fields {
+            for field in check(f.split_fields(&samples))? { dst.write_all(&check(enc.encode(&field))?)?; }
+        } else { dst.write_all(&check(enc.encode(&samples))?)?; }
     }
     dst.write_all(&check(enc.finish())?)?;
     Ok(())

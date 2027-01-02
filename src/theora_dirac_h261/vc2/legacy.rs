@@ -199,7 +199,7 @@ pub(super) fn encode(cfg:&Config,p:&Params,planes:&mut [Plane;3]) -> R<Vec<u8>> 
                     // differential control is requested. Preserve Q0.
                     let activity = (top..bottom).any(|row| (left..right).any(|col|
                         plane.data[b.at(col,row)].unsigned_abs()>32));
-                    let next = if p.differential && activity { cfg.quantizer.saturating_sub(2) } else { cfg.quantizer };
+                    let next = if p.differential && j!=0 && activity { cfg.quantizer.saturating_sub(2) } else { cfg.quantizer };
                     let q = Quant::new(next);
                     let mut coded = false;
                     for row in top..bottom {

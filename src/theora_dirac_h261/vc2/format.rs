@@ -154,3 +154,37 @@ impl Header {
         Ok(b.data)
     }
 }
+
+impl Format {
+    /// Split a full planar frame into two planar pictures in temporal order.
+    pub fn split_fields(&self,frame:&[u16]) -> R<[Vec<u16>;2]> {
+        let n = self.samples()?;
+        if !self.fields || frame.len()!=2*n { return Err(bad("VC-2 field split dimensions")); }
+        let mut pair = [Vec::with_capacity(n),Vec::with_capacity(n)];
+        let mut rest = frame;
+        for c in 0..3 {
+            let (w,h) = self.dimensions(c);
+            for y in 0..2*h {
+                pair[(y%2)^usize::from(!self.top_first)].extend(&rest[..w]);
+                rest = &rest[w..];
+            }
+        }
+        Ok(pair)
+    }
+
+    pub fn weave(&self,first:&[u16],second:&[u16]) -> R<Vec<u16>> {
+        let n = self.samples()?;
+        if !self.fields || first.len()!=n || second.len()!=n { return Err(bad("VC-2 field pair dimensions")); }
+        let mut result = Vec::with_capacity(2*n);
+        let mut pair = [first,second];
+        for c in 0..3 {
+            let (w,h) = self.dimensions(c);
+            for y in 0..2*h {
+                let field = &mut pair[(y%2)^usize::from(!self.top_first)];
+                result.extend(&field[..w]);
+                *field = &field[w..];
+            }
+        }
+        Ok(result)
+    }
+}

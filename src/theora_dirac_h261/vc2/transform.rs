@@ -157,6 +157,41 @@ impl Plane {
         }
         Ok(())
     }
+    // Predict against the values the decoder will actually see.
+    // Retain just one reconstructed row and the top-left coefficient.
+    pub fn residuals(&mut self,cfg:&Config) -> R<()> {
+        if cfg.low_delay_bytes.is_some() {
+            // A fixed byte allocation can change the final quantizer
+            // independently in each slice after transform analysis.
+            return self.dc(false);
+        }
+        let b = self.bands[0];
+        let bias = if cfg.profile.core() { 0 } else {
+            let m = match &cfg.matrix { Some(m)=>m.as_slice(),None=>cfg.transform.default_matrix()? };
+            *m.first().ok_or_else(|| bad("missing VC-2 DC matrix entry"))?
+        };
+        let (cols,rows) = cfg.slices;
+        let mut above = vec![0i64;b.w];
+        for y in 0..b.h {
+            let mut diagonal = 0;
+            for x in 0..b.w {
+                let pred = match (x,y) {
+                    (0,0)=>0,(0,_)=>above[x],(_,0)=>above[x-1],
+                    _=>(above[x-1]+diagonal+above[x]+1).div_euclid(3),
+                };
+                let sx = ((x+1)*cols-1)/b.w;
+                let sy = ((y+1)*rows-1)/b.h;
+                let index = cfg.slice_quantizers.get(sy*cols+sx).copied().unwrap_or(cfg.quantizer);
+                let quant = Quant::new(index.saturating_sub(bias));
+                let value = &mut self.data[b.at(x,y)];
+                *value = fit(i64::from(*value)-pred)?;
+                diagonal = above[x];
+                above[x] = pred+i64::from(quant.decode(quant.encode(*value)?)?);
+            }
+        }
+        Ok(())
+    }
+
     pub fn dc(&mut self,inverse:bool) -> R<()> {
         let b = self.bands[0];
         // On analysis walk backwards so all three neighbours still
