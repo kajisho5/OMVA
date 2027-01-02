@@ -42,6 +42,27 @@ def check(folder, w, h, depth, sampling):
         dst.unlink()
 
 
+def lossy(folder, depth, w=130, h=98):
+    src, ivf, dst = (folder / name for name in ('in.yuv', 'stream.ivf', 'decoded.yuv'))
+    pix = 'yuv420p' if depth == 8 else 'yuv420p10le'
+    run('ffmpeg', '-v', 'error', '-y', '-f', 'lavfi', '-i',
+        f'testsrc2=size={w}x{h}:rate=25,format={pix}', '-frames:v', '8', '-f', 'rawvideo', src)
+    sizes = []
+    for options in [('--qp', '35'), ('--qp', '190'), ('--bitrate', '70000', '25')]:
+        ivf.unlink(missing_ok=True)
+        run(BIN/'vp9_encode', str(w), str(h), str(depth), '1', src, ivf, *options)
+        sizes.append(ivf.stat().st_size)
+        run(BIN/'vp9_decode', ivf, dst)
+        decoded = dst.read_bytes()
+        dst.unlink()
+        run('ffmpeg', '-v', 'error', '-xerror', '-i', ivf, '-f', 'rawvideo', dst)
+        if len(decoded) != src.stat().st_size or dst.read_bytes() != decoded:
+            raise AssertionError((depth, options))
+        dst.unlink()
+    if sizes[0] <= sizes[1]:
+        raise AssertionError((depth, sizes))
+
+
 if __name__ == '__main__':
     run('cargo', 'build', '--release', '--example', 'vp9_encode', '--example', 'vp9_decode')
     with tempfile.TemporaryDirectory() as tmp:
@@ -50,3 +71,7 @@ if __name__ == '__main__':
                 for width, height in [(1, 1), (63, 75), (135, 67)]:
                     check(Path(tmp), width, height, bits, fmt)
         print('VP9: both decoders matched 288 input pictures')
+        for bits in (8, 10):
+            lossy(Path(tmp), bits)
+            lossy(Path(tmp), bits, 32, 32)
+        print('VP9: both decoders agreed on 96 quantized pictures')

@@ -1,9 +1,16 @@
-//! Lossless VP9 video. Planar full-range BT.709, 8, 10 or 12 bits per sample.
+//! VP9 video. Planar full-range BT.709, 8, 10 or 12 bits per sample.
 use crate::{corrupt, unsupported, R};
 mod bool_writer;
 mod header;
 mod coeff;
 mod plane;
+mod lossy;
+mod lossy_tables;
+mod inter;
+mod transform;
+mod filter;
+mod motion;
+pub use lossy::LossyEncoder;
 mod tables;
 use bool_writer::Writer;
 

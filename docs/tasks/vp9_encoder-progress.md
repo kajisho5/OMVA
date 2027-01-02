@@ -43,6 +43,12 @@ All eight Rust tests and 288 dual-decoder comparisons passed again. The repeated
 
 cargo test passed 661 tests. cargo test --example vp9_encode completed without separate example unit cases. cargo clippy and cargo clippy --example vp9_encode were clean. python3 .claude/skills/verify/check.py vp9_encoder passed the pinned component in 21.4 seconds.
 
+## Lossy extension 1 — quantization, prediction and control
+
+From VP9 v0.7 §§6–10, support qindices 1–255 for 8/10-bit 4:2:0. Estimate syntax and level cost against reconstructed squared error, comparing 16×16 and 8×8 units, DC/vertical/horizontal intra, and zero or new motion. Use 4/8-point DCT and directional 8-point ADST, quarter-pixel search, regular interpolation, LAST and GOLDEN, hidden future ALTREF with single or compound prediction, and loop filtering on all planes. Reordered pairs use a superframe and redisplay. The optional example arguments are `--qp INDEX` or `--bitrate BPS FPS`. The latter uses bounded rate feedback after each displayed frame or pair.
+
+29 module tests passed. Checked 65,280 transform cases, 29,376 sample predictions and 2,000 searches. Reconstructed samples agreed with OMVA and ffmpeg 9.1 for all 784 pictures in 56 six-frame testsrc and 56 eight-frame testsrc2 streams, qindices 1/70/140/230 and sizes 8×8 to 320×180 including odd dimensions. Initially the first bidirectional picture at 32×32 disagreed with ffmpeg at x=16, y=0. Past independence clears the sign biases (§7.2), so use frame-parallel context reads without reset for this picture. The corrected stream matched both decoders and libvpx. Included this size in integration tests.
+
 ## Next
 
-No merge. Limitations remain as described above, including the size penalty from using key frames for all changed pictures.
+Verify hostile inputs, speed, rate targeting, matched quality and repository tests.

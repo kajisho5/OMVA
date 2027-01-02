@@ -59,6 +59,34 @@ pub(super) fn write(out: &mut Writer, q: &[i32;16], p: usize, depth: usize, dc: 
     (end != 0) as u8
 }
 
+pub(super) fn quantized(out:&mut Writer,q:&[i32],plane:usize,depth:usize,dc:usize,mode:usize,inter:bool)->u8 {
+    use super::lossy_tables as lt;
+    let (scan,band,n):(&[u8],&[u8],usize)=if q.len()==16 {
+        (&DEFAULT_SCAN_4X4,&COEFBAND_4X4,4)
+    } else {
+        ([&lt::SCAN,&lt::ROW,&lt::COL][mode],&lt::BAND,8)
+    };
+    let table=&lt::COEF[n/8][plane.min(1)][inter as usize];
+    let end=scan.iter().rposition(|&i| q[i as usize]!=0).map_or(0,|i| i+1);
+    let mut energy=[0u8;64];
+    let mut check_end=true;
+    for (c,&pos) in scan.iter().enumerate() {
+        let i=pos as usize;
+        let ctx=if i==0 {dc}
+            else if i<n || (mode==1 && !i.is_multiple_of(n)) {energy[i-1] as usize}
+            else if i.is_multiple_of(n) || mode==2 {energy[i-n] as usize}
+            else {(energy[i-n]+energy[i-1]).div_ceil(2) as usize};
+        let p=table[band[c] as usize][ctx];
+        if check_end {
+            out.bit(p[0],c<end);
+            if c==end {break;}
+        }
+        energy[i]=token(out,q[i],depth,p);
+        check_end=q[i]!=0;
+    }
+    (end!=0) as u8
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
