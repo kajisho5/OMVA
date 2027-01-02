@@ -4,7 +4,7 @@
 
 use crate::input::{Input, Source};
 use crate::movie::{Sample, Samples};
-use crate::mpeg_audio::behind_tags;
+use crate::mpeg_audio::{behind_tags, tags_end};
 use crate::mux::foreign::{self, Facts, Foreign, ForeignTrack, Played};
 use crate::transport::{adts_follows, read_frame, sound_entry, Heard, HEADER};
 use crate::{corrupt, unsupported, R};
@@ -93,12 +93,23 @@ pub fn read(input: Input) -> R<(Input, Foreign)> {
     let (mut samples, mut at) = (Samples::default(), start);
     // A frame can have others behind it that add to it. Together they are one sample.
     let mut held: Option<Sample> = None;
+    let mut has_tags_between = false;
     while at < length {
         let Some(frame) = window.frame(codec, at)? else {
             let d = window.header(at)?;
             let is_tag = d.starts_with(b"TAG") || d.starts_with(b"APETAGEX") || d.starts_with(b"ID3");
             if is_tag {
-                break;
+                // Files of which each has a tag can have been put together to one.
+                let end = tags_end(&input, at)?;
+                if end == at || end == length {
+                    break;
+                }
+                if window.frame(codec, end)?.is_some() {
+                    has_tags_between = true;
+                    at = end;
+                    continue;
+                }
+                return Err(corrupt("invalid_bitstream", &format!("byte {end}: neither a frame of {} nor the end follows the tags", first.codec)));
             }
             if d.len() < HEADER {
                 left_out.push(format!("an incomplete frame at the end ({} bytes)", length - at));
@@ -133,6 +144,9 @@ pub fn read(input: Input) -> R<(Input, Foreign)> {
     match held {
         Some(last) => samples.push(1, &last),
         None => return Err(corrupt("truncated", &format!("the file ends within its first frame of {}", first.codec))),
+    }
+    if has_tags_between {
+        left_out.push("tags between the frames of the sound".to_string());
     }
     let count = samples.count() as u32;
     let track = ForeignTrack {

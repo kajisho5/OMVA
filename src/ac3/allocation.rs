@@ -26,12 +26,16 @@ pub(super) struct Allocation {
     pub knee: i32,
     pub floor: i32,
     pub coarse: i32,
+    /// The fine offset that all channels have, also one that is used from a later block on.
+    pub shared: i32,
+    /// The last fine offset of the coupling channel, which outlasts blocks without coupling.
+    pub coupled: Option<i32>,
     pub leak: [i32;2],
 }
 
 impl Allocation {
     pub fn new(rate: usize) -> Self {
-        Self { rate, slow:19, fast:83, gain:0x4d8, knee:0x900, floor:-2048, coarse:0, leak:[768;2] }
+        Self { rate, slow:19, fast:83, gain:0x4d8, knee:0x900, floor:-2048, coarse:0, shared:0, coupled:None, leak:[768;2] }
     }
 
     pub fn read(&mut self, b: &mut Bits) -> R<()> {

@@ -735,6 +735,7 @@ impl Text {
 /// The sound of the track `track` of a movie that is open already.
 fn sound_of(movie: &Movie, track: usize) -> R<Sound> {
     let sound = Sound::of_movie(Movie::read_input(movie.input().clone())?, track)?;
+    sound.is_mono_or_stereo("convert")?;
     sound.check_times()?;
     Ok(sound)
 }

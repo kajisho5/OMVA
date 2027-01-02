@@ -321,7 +321,12 @@ fn read_ape(d: &[u8; 32]) -> Option<Ape> {
 
 /// Where the ID3v2 and APE tags at the start of `source` end.
 pub fn behind_tags<S: Source + ?Sized>(source: &S) -> R<u64> {
-    Reader { source, end: source.length(), at: 0, block: Vec::new() }.tags(0)
+    tags_end(source, 0)
+}
+
+/// Where the tags end that follow each other from `at` on. `at` if there are none.
+pub fn tags_end<S: Source + ?Sized>(source: &S, at: u64) -> R<u64> {
+    Reader { source, end: source.length(), at: 0, block: Vec::new() }.tags(at)
 }
 
 /// What a file holds at one position.

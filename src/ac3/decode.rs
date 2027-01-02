@@ -170,14 +170,20 @@ impl Frame {
             for c in &mut *channels { c.fine=s.fine; }
         } else if (enhanced && block==0) || b.bit()? {
             a.coarse=b.get(6)? as i32;
-            let shared = if s.snr==1 { b.get(4)? as i32 } else { 0 };
-            for c in &mut *channels {
-                c.fine=if s.snr==1 { shared } else { b.get(4)? as i32 };
-                if !enhanced { c.gain=b.get(3)? as i32; }
+            if s.snr==1 { a.shared=b.get(4)? as i32; }
+            else {
+                for c in &mut *channels {
+                    c.fine=b.get(4)? as i32;
+                    if !enhanced { c.gain=b.get(3)? as i32; }
+                }
+                if start==0 { a.coupled=Some(channels[0].fine); }
             }
         } else if block==0 || (!enhanced && new_coupling) {
             return Err(invalid(&format!("missing SNR offset at block {block}")));
+        } else if s.snr==2 && new_coupling {
+            channels[0].fine=a.coupled.ok_or_else(|| invalid(&format!("missing SNR offset of the coupling channel at block {block}")))?;
         }
+        if s.snr==1 { for c in &mut *channels { c.fine=a.shared; } }
         if enhanced {
             let present = s.fast && b.bit()?;
             for c in channels { c.gain=if present { b.get(3)? as i32 } else { 4 }; }
@@ -375,6 +381,33 @@ mod tests {
         let mut b=Bits { data:&[128,0,127,255],pos:0 };
         assert_eq!(g.read(&mut b,15).unwrap(),-1.0);
         assert_eq!(g.read(&mut b,15).unwrap(),32767.0/32768.0);
+    }
+
+    /// E.1.2.4: an offset for all channels holds for the coupling channel as well, if the
+    /// coupling begins in a later block that sends no offsets.
+    #[test]
+    fn offsets_of_a_later_coupling() {
+        let h=Header { bytes:128,rate:48000,blocks:6,mode:2,lfe:false,bsid:16,stream_type:1,substream:0 };
+        for (snr,ones) in [(1,0),(2,0),(2,1)] {
+            let mut syntax=Syntax::read(&mut Bits { data:&[0;32],pos:0 },Header { bsid:8,..h }).unwrap();
+            (syntax.params,syntax.fast,syntax.delta,syntax.skip,syntax.snr)=(false,false,false,false,snr);
+            let mut f=Frame { h,syntax,coup:Coupling::default(),extension:Extension::default(),remat:[false;4],
+                alloc:Allocation::new(48000),channels:Default::default() };
+            f.coup.active=ones==1;
+            // csnroffst 20, and then 9 for each offset; the rest is for the leak values.
+            let mut b=Bits { data:&[0b0101_0010,0b0110_0110,0b0110_0110,0b0110_0000,0],pos:0 };
+            f.parameters(&mut b,0,ones==1).unwrap();
+            if ones==1 {
+                f.coup.active=false;
+                f.channels[0]=Bandwidth::default();
+                f.parameters(&mut Bits { data:&[0],pos:0 },1,false).unwrap();
+            }
+            f.coup.active=true;
+            f.channels[0]=Bandwidth::default();
+            let later=f.parameters(&mut Bits { data:&[0;2],pos:0 },2,true);
+            assert_eq!(later.is_ok(),(snr,ones)!=(2,0));
+            if later.is_ok() { assert_eq!([0,1,2].map(|i| f.channels[i].fine),[9;3]); }
+        }
     }
 
     #[test]

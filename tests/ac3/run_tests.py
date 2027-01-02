@@ -183,6 +183,41 @@ def programs(d):
                 program('decode', part, '--output', out, '--overwrite')
                 alike(samples_of(out), whole[12336*count:48000*count], count)
 
+    # Two channels of which one has the low frequencies are not left and right.
+    for codec in ('ac3', 'eac3'):
+        src = d/('low.'+codec)
+        run(*FF, '-f', 'lavfi', '-i', 'aevalsrc=0.2*sin(2*PI*300*t)|-0.2*sin(2*PI*300*t):c=FC+LFE:s=48000:d=1', '-c:a', codec, src)
+        found = program('decode', src, '--output', out, '--overwrite')['decode']
+        assert found['channels'] == 2 and struct.unpack('<I', out.read_bytes()[40:44])[0] == 0xC, found
+        program('convert', src, '--gain', '-3', '--output', d/'low.mp4', '--overwrite', fails='unsupported_channel_config')
+        report = program('analyze', src)
+        assert [report[part]['status'] for part in ('silence', 'loudness')] == ['unavailable']*2, report
+        report = program('faults', src)
+        reasons = [s['reason'] for s in report['not_examined'] if s['kind'] == 'opposite_phase']
+        assert reasons == ['the two channels are not left and right'], report
+
+    # A wave beyond full scale is whole if it is made quieter.
+    src = d/'loud.ac3'
+    run(*FF, '-f', 'lavfi', '-i', 'aevalsrc=1.4*sin(2*PI*300*t)|1.4*sin(2*PI*300*t):s=48000:d=1', '-c:a', 'ac3', '-b:a', '448k', src)
+    program('convert', src, '--gain', '-9', '--output', d/'b.mp4', '--overwrite')
+    level = [x/32768 for x in samples_of(d/'b.mp4')[9600:86400]]
+    peak, mean = max(map(abs, level)), math.sqrt(sum(x*x for x in level)/len(level))
+    assert abs(peak/mean - math.sqrt(2)) < 0.02 and abs(peak - 1.4*10**(-9/20)) < 0.02, (peak, mean)
+
+    # Two files, each with a tag of its own, put together to one.
+    id3 = b'ID3\x04\0\0\0\0\0\x0a' + bytes(10)
+    for codec, suffix in (('ac3', 'ac3'), ('eac3', 'eac3'), ('aac', 'aac')):
+        src = d/('a.'+suffix)
+        run(*FF, '-i', wav, '-ac', '2', '-c:a', codec, *(['-f', 'adts', '-write_id3v2', '0'] if codec == 'aac' else []), src)
+        one, two = src.read_bytes(), d/('two.'+suffix)
+        count = program('probe', src)['streams'][0]['duration']
+        for between, behind, code in [(id3, b'', None), (id3*2, b'TAG'+bytes(125), None), (id3, b'', None), (id3+b'1234567890123456', b'', 'invalid_bitstream')]:
+            two.write_bytes(id3 + one + between + one + behind)
+            report = program('decode', two, '--output', out, '--overwrite', fails=code)
+            if not code:
+                assert len(samples_of(out)) == 2*round(2*count*48000), (suffix, len(samples_of(out)), count)
+                assert 'tags between the frames of the sound' in report['input']['left_out'], report['input']
+
     # At these rates, a frame has three, two or one of the six blocks.
     for rate in ('1500k', '2500k', '5000k'):
         for suffix in ('eac3', 'mkv', 'mp4'):
