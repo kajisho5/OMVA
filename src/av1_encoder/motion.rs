@@ -19,59 +19,83 @@ const REGULAR: [[i32;6];8] = [
     [0,-4,18,122,-10,2],
 ];
 
-fn filter(phase:i32,n:usize)->[i32;6] {
+fn filter(phase:i32,n:usize)->[i8;6] {
     let [a,b,c,d,e,f]=REGULAR[(phase as usize&15)>>1];
     // Subpel_Filters[4] folds each outer weight into its neighbour.
-    if n==4 { [0,a+b,c,d,e+f,0] } else { [a,b,c,d,e,f] }
+    let taps=if n==4 { [0,a+b,c,d,e+f,0] } else { [a,b,c,d,e,f] };
+    // All taps are even. Halve them and reduce both rounding shifts
+    // by one so each product fits in i32 for any i16 operand.
+    taps.map(|x| (x/2) as i8)
 }
 
 fn sample(pic:&Picture,mv:Mv,area:Area,k:usize,compound:bool,out:&mut [i32]) {
+    // Fixed row lengths let the compiler process adjacent samples together.
+    match area.n>>(k!=0) as usize {
+        4=>block::<4>(pic,mv,area,k,compound,out),
+        8=>block::<8>(pic,mv,area,k,compound,out),
+        16=>block::<16>(pic,mv,area,k,compound,out),
+        _=>unreachable!(),
+    }
+}
+
+fn block<const N:usize>(pic:&Picture,mv:Mv,area:Area,k:usize,compound:bool,out:&mut [i32]) {
     let sub=(k!=0) as usize;
-    let (n,w,h)=(area.n>>sub,pic.w>>sub,pic.h>>sub);
+    let (w,h)=(pic.w>>sub,pic.h>>sub);
     let plane=&pic.planes[k];
     let (dx,dy)=(mv.0<<(1-sub),mv.1<<(1-sub));
     let x=(area.x>>sub) as i32+(dx>>4);
     let y=(area.y>>sub) as i32+(dy>>4);
     let max=(1<<pic.depth)-1;
-    let inside=x>=0 && y>=0 && x+n as i32<=w as i32 && y+n as i32<=h as i32;
+    let inside=x>=0 && y>=0 && x+N as i32<=w as i32 && y+N as i32<=h as i32;
     if inside && (dx|dy)&15==0 {
-        for (i,row) in out.chunks_exact_mut(n).enumerate() {
+        for (i,row) in out.as_chunks_mut::<N>().0.iter_mut().enumerate() {
             let p=(y as usize+i)*w+x as usize;
-            row.copy_from_slice(&plane[p..p+n]);
+            row.copy_from_slice(&plane[p..p+N]);
         }
         if compound { for v in out { *v<<=4; } }
         return;
     }
 
-    // The intermediate retains four fractional bits. Clipping it would
-    // change the second pass near high contrast edges.
-    let fx=filter(dx,n);
-    let fy=filter(dy,n);
-    let mut tmp=[0;16*21];
+    // Filtered samples retain four fractional bits. The sum of positive
+    // taps is at most 156 before halving, so 10-bit input fits in i16
+    // after rounding. Do not clip before the second pass or blend.
+    let fx=filter(dx,N);
+    let fy=filter(dy,N);
+    let mut tmp=[[0i16;N];21];
+    let vertical=dy&15!=0;
+    let (first,rows)=if vertical { (y-2,N+5) } else { (y,N) };
     let mut columns=[0;21];
-    for (i,col) in columns[..n+5].iter_mut().enumerate() {
+    for (i,col) in columns[..N+5].iter_mut().enumerate() {
         *col=(x+i as i32-2).clamp(0,w as i32-1) as usize;
     }
-    for r in 0..n+5 {
-        let base=(y+r as i32-2).clamp(0,h as i32-1) as usize*w;
+    for (r,dst) in tmp[..rows].iter_mut().enumerate() {
+        let base=(first+r as i32).clamp(0,h as i32-1) as usize*w;
         let row=&plane[base..base+w];
-        let dst=&mut tmp[r*n..(r+1)*n];
         if dx&15==0 {
-            for j in 0..n { dst[j]=row[columns[j+2]]<<4; }
+            for j in 0..N { dst[j]=(row[columns[j+2]]<<4) as i16; }
         } else {
             let mut buf=[0;21];
-            for j in 0..n+5 { buf[j]=row[columns[j]]; }
-            for j in 0..n {
+            for j in 0..N+5 { buf[j]=row[columns[j]] as i16; }
+            for j in 0..N {
                 let mut sum=0;
-                for t in 0..6 { sum+=fx[t]*buf[j+t]; }
-                dst[j]=(sum+4)>>3;
+                for t in 0..6 { sum+=i32::from(fx[t])*i32::from(buf[j+t]); }
+                dst[j]=((sum+2)>>2) as i16;
             }
         }
     }
-    for (i,v) in out.iter_mut().enumerate() {
-        let mut sum=0;
-        for t in 0..6 { sum+=fy[t]*tmp[i+t*n]; }
-        *v=if compound { (sum+64)>>7 } else { ((sum+1024)>>11).clamp(0,max) };
+    for (i,row) in out.as_chunks_mut::<N>().0.iter_mut().enumerate() {
+        if !vertical {
+            for j in 0..N {
+                let v=i32::from(tmp[i][j]);
+                row[j]=if compound { v } else { ((v+8)>>4).clamp(0,max) };
+            }
+            continue;
+        }
+        for j in 0..N {
+            let mut sum=0;
+            for t in 0..6 { sum+=i32::from(fy[t])*i32::from(tmp[i+t][j]); }
+            row[j]=if compound { (sum+32)>>6 } else { ((sum+512)>>10).clamp(0,max) };
+        }
     }
 }
 
@@ -85,7 +109,7 @@ pub(super) fn predict(refs:[Option<(&Picture,Mv)>;2],area:Area,k:usize)->Vec<i32
     if let Some((second,offset))=other {
         let mut b=[0;16*16];
         sample(second,offset,area,k,true,&mut b[..n*n]);
-        for (a,v) in out.iter_mut().zip(b) {
+        for (a,&v) in out.iter_mut().zip(&b) {
             *a=((*a+v+16)>>5).clamp(0,(1<<pic.depth)-1);
         }
     }
@@ -93,8 +117,16 @@ pub(super) fn predict(refs:[Option<(&Picture,Mv)>;2],area:Area,k:usize)->Vec<i32
 }
 
 fn error(a:&[i32],b:&[i32])->u64 {
-    // At most 256 squared differences of 10-bit samples.
-    a.iter().zip(b).map(|(&x,&y)| ((x-y)*(x-y)) as u32).sum::<u32>() as u64
+    // Luma rows contain 8 or 16 samples. Each difference fits in 10
+    // bits, so the square fits in u32 and eight squares fit in u64.
+    a.as_chunks::<8>().0.iter().zip(b.as_chunks::<8>().0).map(|(x,y)| {
+        let mut sum=0;
+        for i in 0..8 {
+            let d=u32::from(x[i].abs_diff(y[i]) as u16);
+            sum+=u64::from(d*d);
+        }
+        sum
+    }).sum()
 }
 
 fn distortion(target:&[i32],pic:&Picture,area:Area,mv:Mv,limit:u64)->u64 {

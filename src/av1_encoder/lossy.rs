@@ -97,8 +97,14 @@ impl Search<'_> {
                 });
                 motion::predict(references,a,k)
             };
+            if target[k]==samples {return Plane {samples,levels:vec![0;n*n]};}
             let diff:Vec<_>=target[k].iter().zip(&samples).map(|(v,p)| v-p).collect();
             let skip=diff.iter().map(|x| (x*x) as u64).sum::<u64>();
+            // Even one nonzero coefficient costs at least three rate units.
+            if skip<=3*self.lambda {
+                cost+=skip;
+                return Plane {samples,levels:vec![0;n*n]};
+            }
             let mut levels=transform::encode(&diff,n,self.src.depth,self.q);
             let mut rate=0;
             for &v in &levels {
@@ -125,6 +131,21 @@ impl Search<'_> {
     fn choose(&self,a:Area,grid:&[Entry]) -> Block {
         let target=std::array::from_fn(|k| self.src.patch(a,k));
         let intra=Entry {n:a.n,..Entry::default()};
+        // The first reference at zero displacement has the lowest possible
+        // inter cost. Intra on inter frames costs at least twice as much.
+        if let Some(r)=self.refs[0] {
+            let exact=target.iter().enumerate().all(|(k,t)| {
+                let Area{x,y,n}=a.plane(k);
+                t.chunks_exact(n).enumerate().all(|(j,row)| {
+                    let start=(y+j)*r.stride(k)+x;
+                    row==&r.planes[k][start..start+n]
+                })
+            });
+            if exact {
+                let planes=target.map(|samples| Plane {levels:vec![0;samples.len()],samples});
+                return Block {a,mode:0,planes,cost:3*self.lambda,entry:Entry {refs:[1,0],..intra}};
+            }
+        }
         let mut best=self.trial(a,0,&target,intra,if self.refs[0].is_none() {3} else {6});
         for (i,&pic) in self.refs.iter().enumerate() {
             let Some(pic)=pic else {continue};
@@ -248,6 +269,13 @@ impl Syntax {
             self.write(b);
         } else if n==2 && x+1<self.cols && y+1<self.rows {
             let whole=s.choose(a,&self.inter.grid);
+            // Four children plus the split each cost at least three units.
+            if whole.cost<=15*s.lambda {
+                s.commit(&whole);
+                self.partition(x,y,n,false);
+                self.write(whole);
+                return;
+            }
             let mut parts=Vec::with_capacity(4);
             let mut cost=3*s.lambda;
             for i in 0..4 {

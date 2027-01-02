@@ -72,6 +72,35 @@ The example accepts an optional `--qp 1..255` or `--bitrate BPS FPS` for 8/10-bi
 
 31 module tests passed. On 260 frames of 130×98 testsrc2 at 25 fps, 70/140 kbit/s targets gave 70.932/140.886 at 8 bits and 70.759/140.803 at 10 bits. All 1,040 pictures agreed between OMVA and ffmpeg 9.1, including the key-frame restart. Added dual decoding at two fixed indices and one target to run_tests.py.
 
+## Lossy extension 4 — validation and speed
+
+Specialize interpolation by row width, avoid the identity pass, use bounded intermediates, test exact LAST matches before transforms and stop decisions at proven cost bounds. All four large streams agreed between decoders and were byte-identical before and after. The 784-picture reconstruction comparison also passed again.
+
+Three testsrc2 pictures, qindex 130, median of three wall times in seconds. The paired Rust measurements alternate builds on one CPU. CPU time in parentheses. Separate ffmpeg 9.1 libsvtav1 runs used defaults and -threads 1 with lp=1. Different quality settings, not a matched comparison.
+
+|Size and depth|Before|After|ffmpeg default|ffmpeg single|
+|---|---:|---:|---:|---:|
+|1080p 8|1.3545 (0.9354)|1.1908 (0.6685)|0.3965|0.4201|
+|1080p 10|1.7049 (0.9851)|1.1677 (0.6646)|0.4940|0.7355|
+|2160p 8|5.7759 (3.5475)|4.1018 (2.4914)|0.9391|1.3448|
+|2160p 10|5.0566 (3.6278)|3.7526 (2.8083)|1.2518|1.8747|
+
+Sum of paired medians fell 26.5% wall and 27.1% CPU. Shared machine load affected timing. In the initial unpaired measurements wall times went from 1.1810/1.1618/4.2401/3.8550 to 0.7056/0.8064/3.0428/5.2398 including a regression at 2160p 10-bit during concurrent compilation.
+
+## AV1 lossy hostile inputs and fault injection
+
+Standalone Rust 2021 scratch builds used overflow checks. The hostile driver used optimization level 3, a fixed seed of `0x18913571db` and 20,000 cases. Each case attempted to construct a fresh lossy encoder and encode a batch from three 4:2:0 pictures. The source buffers used dimensions from 1 to 65 before mutation. Changes included byte flips, sample swaps, insertions, duplication, deletions, truncation, missing chroma, empty input, out-of-range 10-bit values, and invalid or extreme widths, heights, depths, quantizers, bitrates and frame rates. One set paired a 4096×2304 claim with a small buffer. The driver checked each expected success or rejection, output count and nonempty temporal units, or error code and message.
+
+- 4,000 encoded (1,998 QP, 2,002 bitrate), 16,000 rejected. The maximum was 47.528701 ms in case 6,760. Timing covers encoder construction and the attempted batch, excluding test data generation. The per-case threshold was 10 s.
+- Child peak RSS 8,448 KiB (Linux RUSAGE_CHILDREN). No panic, timeout or unexpected result.
+- In a separate run the first 100 accepted cases (52 at 8 bits and 48 at 10 bits, 49 QP and 51 bitrate) were decoded with OMVA and ffmpeg 9.1. All 300 pictures matched the encoder's reconstructed visible samples in display order in both decoders. For the remaining 3,900 accepted batches the driver checked the output count and nonempty temporal units.
+
+- This used the optimized working tree, including updates to `lossy.rs` and `motion.rs` on top of `8ca668c`. All 4,000 accepted batches (12,000 temporal units, including lengths) were byte-identical before and after optimizing motion interpolation and lossy mode selection.
+
+An initial harness assertion used the HEVC minimum of one bit per picture. AV1 supports fractional budgets, so the final harness rejects only zero bitrate when fps is valid. It tests positive rates as low as one bit per second at 1,000 fps.
+
+The unmodified encoder passed all 31 standalone tests. The tests detected 34 of 34 planted faults. Each fault was compiled separately from a clean copy.
+
 ## Next
 
-Measure the search and reconstruction optimizations, hostile inputs, size and time at matched quality.
+Record the five matched-quality comparisons at each depth and repository checks.
