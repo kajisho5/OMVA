@@ -47,19 +47,29 @@ pub fn video(kind: Video, layout: Layout, w: usize, h: usize, bits: u8,
         let a = sample as f64/scale;
         let b = data[1][c] as f64/scale;
         let d = data[2][c] as f64/scale;
-        let (y,u,v,r,g,blue) = if matches!(layout,Layout::Rgb) {
-            let y = 0.2126*a+0.7152*b+0.0722*d;
-            (y,(d-y)/1.8556,(a-y)/1.5748,a,b,d)
-        } else {
-            let zero = (scale+1.)/(2.*scale);
-            let (u,v) = (b-zero,d-zero);
-            (a,u,v,a+1.5748*v,a-0.1873*u-0.4681*v,a+1.8556*u)
-        };
+        // BT.709 Table 3. Work in exact code units until raster rounding.
+        // A tiny negative error in B'-Y' would move neutral grey left.
+        let rgb = matches!(layout,Layout::Rgb);
+        let (red,green,blue) = (i64::from(sample),i64::from(data[1][c]),i64::from(data[2][c]));
+        let max = i64::from(peak);
+        let luma = if rgb { 2126*red+7152*green+722*blue } else { 10000*red };
+        let level = |n:i64,den:i64| ((255*n+den/2)/den).clamp(0,255) as usize;
         match kind {
-            Video::Waveform => plot(&mut out,unit(x as f64/(w-1).max(1) as f64),unit(y)),
-            Video::Vectorscope => plot(&mut out,unit(u+0.5),unit(v+0.5)),
-            Video::Histogram => bins[unit(y)] += 1,
+            Video::Waveform => plot(&mut out,unit(x as f64/(w-1).max(1) as f64),level(luma,10000*max)),
+            Video::Vectorscope => {
+                let axis = |code,weight| {
+                    if rgb { level(10000*code-luma+weight*max,2*weight*max) }
+                    else { level(2*code-1,2*max) }
+                };
+                plot(&mut out,axis(if rgb {blue} else {green},9278),axis(if rgb {red} else {blue},7874));
+            }
+            Video::Histogram => bins[level(luma,10000*max)] += 1,
             Video::Chromaticity => {
+                let (r,g,blue) = if rgb { (a,b,d) } else {
+                    let zero = (scale+1.)/(2.*scale);
+                    let (u,v) = (b-zero,d-zero);
+                    (a+1.5748*v,a-0.1873*u-0.4681*v,a+1.8556*u)
+                };
                 let (r,g,b) = (linear(r),linear(g),linear(blue));
                 let xx = 0.4124*r+0.3576*g+0.1805*b;
                 let yy = 0.2126*r+0.7152*g+0.0722*b;
@@ -116,8 +126,14 @@ pub fn audio(kind: Audio, channels: usize, rate: u32, samples: &[i16]) -> R<Imag
             if n<512 { return Err(unsupported("unsupported_format","spectrogram needs 512 samples per channel")); }
             // Rectangular windows. Row k above the bottom represents k*rate/512 Hz.
             let table: Vec<_> = (0..512).map(|i| math::turn(i as f64/256.)).collect();
+            let mut previous = None;
             for x in 0..256 {
                 let start = (x as u128*(n-512) as u128/255) as usize;
+                if previous==Some(start) {
+                    for row in out.chunks_exact_mut(256) { row[x] = row[x-1]; }
+                    continue;
+                }
+                previous = Some(start);
                 for k in 0..256 {
                     let (mut re,mut im) = (0.,0.);
                     for j in 0..512 {
@@ -134,4 +150,44 @@ pub fn audio(kind: Audio, channels: usize, rate: u32, samples: &[i16]) -> R<Imag
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn neutral_rgb_has_one_chroma_location() {
+        let ramp:Vec<_> = (0..=255).collect();
+        let image = video(Video::Vectorscope,Layout::Rgb,256,1,8,[&ramp;3]).unwrap();
+        assert_eq!(image[127*256+128],[255;3]);
+        assert_eq!(image.iter().filter(|&&v| v!=[0;3]).count(),1);
+        let red = video(Video::Vectorscope,Layout::Rgb,1,1,8,[&[255],&[0],&[0]]).unwrap();
+        assert_eq!(red[98],[20,80,45]);
+        let green = video(Video::Vectorscope,Layout::Rgb,1,1,8,[&[0],&[96],&[0]]).unwrap();
+        assert_eq!(green[171*256+90],[20,80,45]);
+        let white = video(Video::Histogram,Layout::Rgb,1,1,8,[&[255];3]).unwrap();
+        assert_eq!(white[255],[20,80,45]);
+        assert!(video(Video::Histogram,Layout::Rgb,1,1,8,[&[256];3]).is_err());
+    }
+
+    #[test]
+    fn audio_boundaries() {
+        let phase = audio(Audio::Phase,2,48000,&[i16::MIN,i16::MAX]).unwrap();
+        assert_eq!(phase[0],[20,80,45]);
+        let peak = audio(Audio::Peak,8,8000,&[0,0,0,0,0,0,0,i16::MIN]).unwrap();
+        assert_eq!(peak[224],[20,80,45]);
+        assert_eq!(peak[223],[0;3]);
+        assert!(audio(Audio::Spectrogram,1,48000,&[0;511]).is_err());
+        let silence = audio(Audio::Spectrogram,1,48000,&[0;512]).unwrap();
+        assert!(silence.iter().all(|p| p==&[0;3]));
+        let mut step = [0;513];
+        step[0] = i16::MIN;
+        let img = audio(Audio::Spectrogram,1,48000,&step).unwrap();
+        for row in img.chunks_exact(256) {
+            assert_ne!(row[0],[0;3]);
+            assert!(row[..255].iter().all(|p| p==&row[0]));
+            assert_eq!(row[255],[0;3]);
+        }
+    }
 }
