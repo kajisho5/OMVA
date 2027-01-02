@@ -156,7 +156,11 @@ impl<T: Clone> Dpb<T> {
         let leading = slices.iter().all(|v| matches!(v.nal,2|3));
         let rasl = leading && slices.iter().any(|v| v.nal == 3);
         check(!self.fresh || irap || gdr,"VVC sequence starts without random access or gradual refresh")?;
-        check((!h.access || irap || gdr) && h.gdr == gdr,"inconsistent VVC access point flags")?;
+        // §7.4.3.8 allows an IRAP picture when the access flag is zero.
+        if (h.access && !irap && !gdr) || h.gdr != gdr {
+            return Err(bad(&format!("inconsistent VVC access point flags at POC LSB {}: access {}, GDR {}, first NAL type {}",
+                h.lsb,h.access,h.gdr,first.nal)));
+        }
         let reset = self.fresh || irap && first.nal != 9;
         if reset {
             if first.discard { *self = Self::default(); }

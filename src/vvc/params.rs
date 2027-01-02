@@ -182,10 +182,12 @@ impl Video {
             if mode == 3 { return Err(missing("reserved VVC output layer set mode")); }
             if mode == 2 {
                 total = b.u(8)?+2;
-                for _ in 1..total {
+                for ols in 1..total {
                     let mut set = 0u64;
                     for &mask in &masks { if b.flag()? { set |= mask; } }
-                    check(set != 0,"empty VVC output layer set")?;
+                    if set == 0 {
+                        return Err(bad(&format!("empty VVC output layer set {ols} of {total} (zero-based)")));
+                    }
                     multi += (set.count_ones() > 1) as u32;
                 }
             } else { multi = n-1; }
@@ -254,4 +256,16 @@ fn level_and_dpb_limits() {
     assert!(Buffer::read(&mut Reader::new(&[0xa0]),0,false,8).is_err());
     let b = Buffer::read(&mut Reader::new(&[0xe0]),0,false,8).unwrap();
     assert_eq!((b.size,b.reorder,b.latency),(1,0,None));
+}
+
+#[test]
+fn explicit_ols_must_select_an_output_layer() {
+    // VPS id 1, two independent layers, explicit OLS flags 11 and 00.
+    let bits = concat!("0001","000001","000","1","000000","000001","0","00000001","11","00","000");
+    let data = bits.as_bytes().chunks(8).map(|s|
+        s.iter().fold(0u8,|acc,&v| (acc<<1)|(v-b'0'))).collect::<Vec<_>>();
+    match Video::read(&mut Reader::new(&data)) {
+        Err(e) => assert!(e.message.contains("empty VVC output layer set 2 of 3")),
+        Ok(_) => panic!("accepted an empty output layer set"),
+    }
 }

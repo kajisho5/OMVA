@@ -15,7 +15,8 @@ pub(super) fn verify(hash: &[u8], planes: &[Vec<u16>], width: usize, format: u32
         };
         if actual != hash[2+k*n..2+(k+1)*n] {
             let plane = ["Y","Cb","Cr"][k];
-            return Err(bad(&format!("VVC picture {index}, plane {plane}: decoded picture hash mismatch")));
+            let expected = &hash[2+k*n..2+(k+1)*n];
+            return Err(bad(&format!("VVC picture {index}, plane {plane}: decoded picture hash mismatch at {depth} bits, signalled {expected:02x?}, reconstructed {actual:02x?}")));
         }
     }
     Ok(())
@@ -102,4 +103,12 @@ fn component_byte_and_padding_order() {
     assert_eq!(md5(&[0x6161;28],16),0x3b0c8ac703f828b04c6c197006d17218u128.to_be_bytes());
     assert_eq!(checksum(&[0,1,256,257],2,10),4);
     assert_eq!(crc(&[0;0],8),0x1d0f);
+}
+
+#[test]
+fn high_depth_mismatch_identifies_samples_before_display() {
+    let hash = [1,128,0,0];
+    let error = verify(&hash,&[vec![0x1234]],1,0,16,48).unwrap_err();
+    assert!(error.message.contains("picture 48, plane Y"));
+    assert!(error.message.contains("16 bits, signalled [00, 00], reconstructed"));
 }
