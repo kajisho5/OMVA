@@ -164,7 +164,7 @@ pub(super) fn configuration(data: &[u8]) -> R<Params> {
 pub(super) fn create(format: &Format, cols: usize, rows: usize, coder: u8) -> R<(Params, Vec<u8>)> {
     format.check()?;
     if cols == 0 || rows == 0 || cols > format.width || rows > format.height || coder > 1
-        || coder == 0 && format.depth > 8
+        || coder == 0 && format.depth != 8
     {
         return Err(invalid("encoding slice raster, depth or coder"));
     }
@@ -215,7 +215,7 @@ mod tests {
             assert_eq!(q[0][..10], [0,1,2,2,3,3,3,3,3,4]);
             assert_eq!((q[1][128],q[1][127],q[2][255],q[3][1]), (-36,36,-81,0));
             assert_eq!(crc(&bytes), 0);
-            bytes[3] ^= 4;
+            *bytes.last_mut().unwrap() ^= 4;
             assert!(configuration(&bytes).is_err());
         }
         assert!(create(&format(), 0, 2, 1).is_err());
@@ -238,7 +238,8 @@ mod tests {
             bits.bit(&mut state[0], false);
             for _ in 0..5 { bits.symbol(&mut [128;32], false, 127); }
             let data = bits.finish(false);
-            assert!(parse(&mut Reader::new(&data).unwrap(), true).is_err());
+            let error = parse(&mut Reader::new(&data).unwrap(), true).err().unwrap();
+            assert!(error.message.contains("location"));
             let p = parse(&mut Reader::new(&data).unwrap(), false).unwrap();
             assert_eq!((p.version,p.coder,p.depth), (version as u8,2,8));
             assert!(p.rgb && p.chroma && !p.alpha && !p.intra && !p.ec);

@@ -56,9 +56,13 @@ impl Encoder {
         }
         let mut result = Vec::new();
         let p = &self.params;
-        for i in 0..p.cols*p.rows {
-            result.extend(self.part(planes,i)?);
-        }
+        let count = p.cols*p.rows;
+        crate::parallel::in_order(
+            &super::helpers(f,count),
+            |i| self.part(planes,i),
+            |part| { result.extend(part?); Ok(()) },
+            |push,_| (0..count).try_for_each(|i| push(i, std::mem::size_of::<usize>())),
+        )?;
         Ok(result)
     }
 

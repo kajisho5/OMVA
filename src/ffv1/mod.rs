@@ -137,6 +137,14 @@ fn transform(f: Format, planes: &mut [Plane], inverse: bool) -> R<()> {
     Ok(())
 }
 
+// Bound thread count both by independent work and by image size.
+// in_order keeps slice and error order even if a helper cannot start.
+fn helpers(f: Format, count: usize) -> crate::parallel::Helpers {
+    let workers = count.min(8).min(f.width*f.height / 65536);
+    let workers = if workers > 1 { workers.min(crate::parallel::processors()) } else { 1 };
+    crate::parallel::Helpers::new(workers - 1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

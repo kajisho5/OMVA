@@ -118,54 +118,50 @@ impl Decoder {
         let mut metadata = None;
         let mut result = Vec::new();
         let mut contexts = 0;
-        for (i,data) in parts.into_iter().enumerate() {
-            let mut bits = if let Some(first) = previous.take() { first } else { Reader::new(data)? };
-            if p.coder == 2 { bits.set_table(&p.table); }
-            let h = header(&mut bits,p)?;
-            let r = h.rect;
-            if p.version == 3 && f.width*f.height > 101376 && r.w*r.h > p.cols*p.rows/4 {
-                return Err(bad("slice exceeds one quarter of a large frame"));
-            }
-            for y in r.y..r.y+r.h {
-                for x in r.x..r.x+r.w {
-                    if std::mem::replace(&mut covered[y*p.cols+x],true) { return Err(bad("overlapping slices")); }
+        // Validate metadata, coverage and context limits in slice order
+        // before the workers allocate image planes and clone states.
+        crate::parallel::in_order(
+            &super::helpers(f,parts.len()),
+            |job| decode_part(f,p,job),
+            |part| {
+                let (area,planes,record) = part?;
+                result.push((area,planes));
+                history.push(record);
+                Ok(())
+            },
+            |push,_| {
+                for (i,data) in parts.into_iter().enumerate() {
+                    let mut bits = if let Some(first) = previous.take() { first } else { Reader::new(data)? };
+                    if p.coder == 2 { bits.set_table(&p.table); }
+                    let h = header(&mut bits,p)?;
+                    let r = h.rect;
+                    if p.version == 3 && f.width*f.height > 101376 && r.w*r.h > p.cols*p.rows/4 {
+                        return Err(bad("slice exceeds one quarter of a large frame"));
+                    }
+                    for y in r.y..r.y+r.h {
+                        for x in r.x..r.x+r.w {
+                            if std::mem::replace(&mut covered[y*p.cols+x],true) { return Err(bad("overlapping slices")); }
+                        }
+                    }
+                    let info = (h.structure,h.sar);
+                    if metadata.replace(info).is_some_and(|old| old != info) { return Err(bad("inconsistent slice metadata")); }
+                    let area = r.pixels(p,f)?;
+                    for &id in &h.ids { contexts += p.initial[id].len(); }
+                    if contexts > 1 << 22 { return Err(unsupported("unsupported_format","FFV1 frame exceeds context limit")); }
+                    let old = if keyframe { None } else {
+                        let old = self.history.iter().find(|old| old.rect == r)
+                            .ok_or_else(|| bad("slice layout changed without keyframe"))?;
+                        if old.ids != h.ids {
+                            return Err(unsupported("unsupported_element","FFV1 quantizer change without keyframe"));
+                        }
+                        Some(old.states.as_slice())
+                    };
+                    let job = Job { i,data,bits,area,header:h,old };
+                    push(job,std::mem::size_of::<Job<'_>>())?;
                 }
-            }
-            let info = (h.structure,h.sar);
-            if metadata.replace(info).is_some_and(|old| old != info) { return Err(bad("inconsistent slice metadata")); }
-            let area = r.pixels(p,f)?;
-            let mut planes = Vec::new();
-            for index in 0..f.plane_count() {
-                let s = area.component(f,index);
-                planes.push(Plane { w:s.w,h:s.h,data:vec![0;s.w*s.h] });
-            }
-            for &id in &h.ids { contexts += p.initial[id].len(); }
-            if contexts > 1 << 22 { return Err(unsupported("unsupported_format","FFV1 frame exceeds context limit")); }
-            let mut state = if keyframe { states(p,&h.ids) } else {
-                let old = self.history.iter().find(|old| old.rect == r)
-                    .ok_or_else(|| bad("slice layout changed without keyframe"))?;
-                if old.ids != h.ids {
-                    return Err(unsupported("unsupported_element","FFV1 quantizer change without keyframe"));
-                }
-                old.states.clone()
-            };
-            let mut tables = Vec::new();
-            let mut content = slice(f,p,&h.ids,&mut state,&mut tables);
-            if p.coder == 0 {
-                let start = if p.version == 3 { bits.sentinel()? } else { bits.offset()-1 };
-                let rice = data.get(start..).ok_or_else(|| bad("missing Rice data"))?;
-                let used = content.decode_rice(rice,&mut planes)?;
-                if p.version == 3 && used != rice.len() { return Err(bad("unused Rice bytes")); }
-            } else {
-                content.decode_range(&mut bits,&mut planes)?;
-                if p.version == 3 && bits.sentinel()? != data.len() {
-                    return Err(bad(&format!("range termination at slice {i}")));
-                }
-            }
-            transform(f,&mut planes,true)?;
-            result.push((area,planes));
-            history.push(History { rect:r, ids:h.ids, states:state });
-        }
+                Ok(())
+            },
+        )?;
         if !covered.iter().all(|&v| v) { return Err(bad("missing slice")); }
         let (picture_structure,sar) = metadata.ok_or_else(|| bad("empty frame"))?;
         let planes = assemble(f,result)?;
@@ -173,6 +169,40 @@ impl Decoder {
         if inline.is_some() { self.params = inline; }
         Ok(Frame { format:f,planes,keyframe,picture_structure,sar })
     }
+}
+
+struct Job<'a> {
+    i: usize,
+    data: &'a [u8],
+    bits: Reader<'a>,
+    area: Rect,
+    header: Header,
+    old: Option<&'a [State]>,
+}
+
+fn decode_part(f: Format, p: &Params, job: Job<'_>) -> R<(Rect,Vec<Plane>,History)> {
+    let Job { i,data,mut bits,area,header:h,old } = job;
+    let mut state = old.map_or_else(|| states(p,&h.ids), <[State]>::to_vec);
+    let mut planes = Vec::new();
+    for index in 0..f.plane_count() {
+        let s = area.component(f,index);
+        planes.push(Plane { w:s.w,h:s.h,data:vec![0;s.w*s.h] });
+    }
+    let mut tables = Vec::new();
+    let mut content = slice(f,p,&h.ids,&mut state,&mut tables);
+    if p.coder == 0 {
+        let start = if p.version == 3 { bits.sentinel()? } else { bits.offset()-1 };
+        let rice = data.get(start..).ok_or_else(|| bad("missing Rice data"))?;
+        let used = content.decode_rice(rice,&mut planes)?;
+        if p.version == 3 && used != rice.len() { return Err(bad("unused Rice bytes")); }
+    } else {
+        content.decode_range(&mut bits,&mut planes)?;
+        if p.version == 3 && bits.sentinel()? != data.len() {
+            return Err(bad(&format!("range termination at slice {i}")));
+        }
+    }
+    transform(f,&mut planes,true)?;
+    Ok((area,planes,History { rect:h.rect, ids:h.ids, states:state }))
 }
 
 fn assemble(f: Format, slices: Vec<(Rect,Vec<Plane>)>) -> R<Vec<Vec<u16>>> {
