@@ -1037,7 +1037,8 @@ impl<'a> Change<'a> {
                 self.finished(|planes, number, witness| push((planes, number, witness), bytes))
             })?;
         }
-        let is_lossless = is_same && self.is_untouched() && encoder.is_exact();
+        // A rate can leave pictures out.
+        let is_lossless = is_same && self.is_untouched() && encoder.is_exact() && self.repeated.is_none_or(|(_, dropped)| dropped == 0);
         let mut encoded = Encoded::new(Stream::Other { encoder: Box::new(encoder), is_lossless });
         (encoded.key_frames, encoded.errors, encoded.greatest) = (key_frames, errors, greatest);
         encoded.contrasts = contrasts;
@@ -1275,13 +1276,16 @@ impl<'a> Change<'a> {
 
 /// Whether the track has this codec already.
 fn is_already(movie: &Movie, track: usize, entries: &[usize], codec: picture_encode::Codec) -> R<bool> {
+    let own = &movie.tracks[track];
     for &entry in entries {
-        let is_kind = match codec {
-            picture_encode::Codec::Hap(format) => movie.tracks[track].entries.get(entry).is_some_and(|entry| entry.0 == format.fourcc()),
-            _ => true,
-        };
-        if !is_kind || movie.describe(track, entry)?.codec != codec.name() {
+        if movie.describe(track, entry)?.codec != codec.name() {
             return Ok(false);
+        }
+        let sample = own.samples.iter().position(|sample| sample.entry as usize == entry);
+        if let (picture_encode::Codec::Hap(format), Some(sample)) = (codec, sample) {
+            if !matches!(picture::configuration(movie, own, sample)?, Codec::Plain(coding) if coding.hap() == Some(format)) {
+                return Ok(false);
+            }
         }
     }
     Ok(true)

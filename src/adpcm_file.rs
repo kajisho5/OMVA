@@ -53,9 +53,6 @@ impl Config {
         }
         let (channels, block, bits) = (short(header, 2) as usize, short(header, 12) as usize, short(header, 14));
         let rate = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
-        if rate == 0 || block == 0 {
-            return Err(bad("ADPCM with a sample rate or blocks of 0"));
-        }
         let extra = match header.get(16..18) {
             Some(d) => header.get(18..18 + short(d, 0) as usize).ok_or_else(|| corrupt("truncated", "the description of ADPCM ends inside its extension"))?,
             None => &[],
@@ -78,6 +75,9 @@ impl Config {
     }
 
     fn checked(self) -> R<Config> {
+        if self.rate == 0 || self.block == 0 {
+            return Err(bad("ADPCM with a sample rate or blocks of 0"));
+        }
         let frames = self.decoder()?.block_frames(self.block)?;
         if self.stated.is_some_and(|stated| stated != frames) {
             let message = format!("a block of ADPCM with {} bytes has {frames} samples, and not as many as the file states", self.block);
@@ -335,6 +335,12 @@ mod tests {
             Ok(())
         })?;
         Ok((sound.sample_rate, all))
+    }
+
+    #[test]
+    fn a_rate_of_zero_is_an_error() {
+        assert_eq!(Config::of_quicktime(0, 2).map(|_| ()).unwrap_err().code, "invalid_header");
+        assert!(Config::of_quicktime(8000, 2).is_ok());
     }
 
     #[test]

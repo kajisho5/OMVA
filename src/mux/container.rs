@@ -117,6 +117,18 @@ impl Format {
         }
     }
 
+    /// Whether the numbers of PCM are in the file as the name of the codec says. What is
+    /// copied can have its bytes in the other order.
+    fn keeps_order(self, codec: &str) -> bool {
+        let (is_pcm, is_big) = (codec.starts_with("pcm_") && codec.len() > 6, codec.ends_with("be"));
+        !is_pcm || match self {
+            Format::Sound(Container::Caf) => true,
+            Format::Sound(Container::Aifc) => is_big || codec == "pcm_s16le",
+            Format::Sound(Container::Aiff | Container::Au) => is_big,
+            _ => !is_big,
+        }
+    }
+
     /// Whether the file can contain one track only.
     fn is_single(self) -> bool {
         matches!(self, Format::Bare(_) | Format::Ivf)
@@ -165,7 +177,7 @@ impl Format {
 pub fn check_codec(output: &str, codec: &str, needs_quicktime: bool) -> R<()> {
     let fits = |path: &str| match (super::Format::of(path), Format::of(path)) {
         (Some(format), _) => format.holds(codec),
-        (None, Some(format)) => format.has(codec),
+        (None, Some(format)) => format.has(codec) && format.keeps_order(codec),
         (None, None) => !needs_quicktime || is_named_mov(path),
     };
     if fits(output) {

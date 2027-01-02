@@ -1132,7 +1132,7 @@ fn run(options: &Options, request: &Request) -> R<Report> {
         let rates = Rates { buffer, greatest, average };
         let (entry, groups) = match &track.entry {
             Entry::Aac(config) => {
-                let entry = compose::aac_entry(movie, config, sound.sample_rate, sound.channels, rates)?;
+                let entry = compose::aac_entry(config, sound.sample_rate, sound.channels, rates, is_for_quicktime)?;
                 (entry, compose::aac_roll(track.made.samples.count() as u32)?)
             }
             Entry::Other(entry) => (entry.clone(), Vec::new()),

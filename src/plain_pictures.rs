@@ -186,6 +186,14 @@ impl Coding {
         Ok(coding)
     }
 
+    /// Which kind of Hap the pictures have.
+    pub fn hap(&self) -> Option<HapFormat> {
+        match self.layout {
+            Layout::Hap(format) => Some(format),
+            _ => None,
+        }
+    }
+
     pub fn codec_name(&self) -> &'static str {
         match self.layout {
             Layout::Hap(_) => "hap",

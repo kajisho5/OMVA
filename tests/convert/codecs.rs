@@ -1,6 +1,6 @@
 //! Sound and pictures that get another codec.
 
-use super::pictures::{grey_track, seen, shown, Stream};
+use super::pictures::{grey_track, seen, shown, with_box, Stream};
 use super::*;
 use omva::h264::ColorInfo;
 use omva::video::{self, Native};
@@ -92,6 +92,10 @@ fn a_codec_without_a_place_is_refused_with_the_endings_that_have_one() {
     let cases = [
         ("mp4", &["--sound-codec", "pcm_u8"][..], "unsupported_codec", ".mov"),
         ("mkv", &["--sound-codec", "adpcm_ima_qt"], "unsupported_codec", ".mov"),
+        // These formats have one order of bytes only.
+        ("avi", &["--sound-codec", "pcm_s16be"], "unsupported_codec", ".mov"),
+        ("mxf", &["--sound-codec", "pcm_s24be"], "unsupported_codec", ".mov"),
+        ("aiff", &["--sound-codec", "pcm_s16le"], "unsupported_codec", ".caf"),
         ("mp4", &["--picture-codec", "ffv1"], "unsupported_codec", ".mkv"),
         ("mp4", &["--picture-codec", "v210"], "unsupported_codec", ".mov"),
         ("mov", &["--sound-codec", "opus"], "invalid_request", "flac"),
@@ -169,6 +173,46 @@ fn key_pictures_and_kind_of_file() {
     assert_ne!(&output.read()[4..12], b"ftypqt  ");
     let (_, output) = into("mov", &input, &["--picture-codec", "v210"]).unwrap();
     assert_eq!(&output.read()[4..12], b"ftypqt  ");
+}
+
+/// What the report says about the pictures is true of all of them.
+#[test]
+fn nothing_gets_lost_without_a_word() {
+    let input = TestFile::new(&progressive(&[grey_track((64, 36), 8, Stream::default())]));
+    let (report, _) = into("mkv", &input, &["--picture-codec", "ffv1"]).unwrap();
+    assert!(report.contains("\"lossless\":true"), "{report}");
+    let (report, _) = into("mkv", &input, &["--picture-codec", "ffv1", "--rate", "10"]).unwrap();
+    assert!(number(&report, "dropped").unwrap() > 0.0 && report.contains("\"lossless\":false"), "{report}");
+
+    // A profile of the colours holds for the new pictures as well.
+    let profile = [&b"prof"[..], &[7; 200]].concat();
+    let input = TestFile::new(&progressive(&[with_box(grey_track((64, 36), 4, Stream::default()), b"colr", &profile)]));
+    let (_, output) = into("mov", &input, &["--picture-codec", "v210"]).unwrap();
+    assert!(output.read().windows(profile.len()).any(|part| part == profile));
+}
+
+#[test]
+fn hap_is_not_encoded_twice() {
+    let input = TestFile::new(&progressive(&[grey_track((64, 36), 4, Stream::default())]));
+    for ending in ["mov", "mkv", "avi"] {
+        let (_, hap) = into(ending, &input, &["--picture-codec", "hap"]).unwrap();
+        let (report, _) = into("mkv", &hap, &["--picture-codec", "hap"]).unwrap();
+        assert!(!report.contains("\"action\":\"encoded\""), "{ending}: {report}");
+        let (report, _) = into("mkv", &hap, &["--picture-codec", "hap_q"]).unwrap();
+        assert!(report.contains("\"action\":\"encoded\""), "{ending}: {report}");
+    }
+}
+
+/// A file that became one of QuickTime has AAC in the structure that belongs there.
+#[test]
+fn sound_has_the_structure_of_the_file() {
+    let input = TestFile::new(&progressive(&[grey_track((64, 36), 4, Stream::default()), aac_track(&tone(20_000, |_| -6.0), 0)]));
+    for (codec, is_quicktime) in [("hap", true), ("vp8", false)] {
+        let (_, output) = into("mov", &input, &["--picture-codec", codec, "--gain", "-3"]).unwrap();
+        let bytes = output.read();
+        assert_eq!(bytes.windows(8).any(|part| part == b"wave\0\0\0\x0c"), is_quicktime, "{codec}");
+        assert_eq!(played(&output, 1).0.codec, "aac");
+    }
 }
 
 /// A filter needs Y, Cb and Cr. A `colr` that speaks of R, G and B belongs to the old samples.

@@ -77,6 +77,21 @@ pub fn sound(typ: &[u8; 4], config: &[u8], rate: u32, channels: u16, bits: u16) 
     boxed(typ, &entry)
 }
 
+/// The same in version 2, which only QuickTime files have and which can state any rate.
+/// `plain` are the bits of a sample without compression and the flags of `lpcm`, and `unit`
+/// the bytes and the frames of a packet. All are 0 if they are not known or not constant
+/// (Apple's QuickTime File Format, Sound Sample Description version 2).
+pub fn quicktime_sound(typ: &[u8; 4], config: &[u8], rate: u32, channels: u16, plain: (u32, u32), unit: (u32, u32)) -> R<Vec<u8>> {
+    let mut entry = vec![0, 0, 0, 0, 0, 0, 0, 1, 0, 2, 0, 0, 0, 0, 0, 0];
+    entry.extend([3u16, 16, 0xFFFE, 0].map(u16::to_be_bytes).concat());
+    entry.extend(0x0001_0000u32.to_be_bytes());
+    entry.extend(72u32.to_be_bytes());
+    entry.extend((rate as f64).to_bits().to_be_bytes());
+    entry.extend([channels as u32, 0x7F00_0000, plain.0, plain.1, unit.0, unit.1].map(u32::to_be_bytes).concat());
+    entry.extend(config);
+    boxed(typ, &entry)
+}
+
 /// The box `esds` for a codec with this number. `is_sound` tells sound from
 /// pictures.
 pub fn esds(object_type: u8, is_sound: bool, config: &[u8]) -> R<Vec<u8>> {

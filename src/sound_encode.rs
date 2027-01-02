@@ -380,6 +380,12 @@ impl Encoder {
     pub fn entry(&self, is_quicktime: bool, first: &[u8]) -> R<Vec<u8>> {
         let Wish { codec, sample_rate: rate, channels, depth, .. } = self.wish;
         let count = channels as u16;
+        // For a codec that does not state its rate itself. Only version 2 has room for more
+        // than 65,535 Hz in QuickTime files.
+        let plain = |typ: &[u8; 4], config: &[u8], bits: u16, unit: (u32, u32)| match is_quicktime && rate > u16::MAX as u32 {
+            true => new_entries::quicktime_sound(typ, config, rate, count, (if typ == b"raw " { 8 } else { 0 }, 0), unit),
+            false => new_entries::sound(typ, config, rate, count, bits),
+        };
         match (&self.coder, codec) {
             (Coder::Flac(encoder), _) => {
                 let config = full(b"dfLa", &encoder.head()[4..])?;
@@ -394,7 +400,7 @@ impl Encoder {
                 let config = new_entries::ac3(first)?.ok_or_else(|| mismatch("AC-3"))?;
                 new_entries::sound(b"ac-3", &config, rate, count, 16)
             }
-            (Coder::Pcm(Pcm { bytes: 1, .. }), _) => new_entries::sound(b"raw ", &[], rate, count, 8),
+            (Coder::Pcm(Pcm { bytes: 1, .. }), _) => plain(b"raw ", &[], 8, (count.into(), 1)),
             (Coder::Pcm(pcm), _) if is_quicktime => pcm.quicktime_entry(rate, channels),
             (Coder::Pcm(pcm), _) => {
                 let config = full(b"pcmC", &[pcm.is_little as u8, 8 * pcm.bytes as u8])?;
@@ -402,9 +408,9 @@ impl Encoder {
             }
             (Coder::Law(law), _) => {
                 let typ = if *law == g7xx::Codec::Alaw { b"alaw" } else { b"ulaw" };
-                new_entries::sound(typ, &[], rate, count, 16)
+                plain(typ, &[], 16, (count.into(), 1))
             }
-            (Coder::Adpcm { .. }, Codec::Adpcm(Kind::QuickTime)) => new_entries::sound(b"ima4", &[], rate, count, 16),
+            (Coder::Adpcm { block, .. }, Codec::Adpcm(Kind::QuickTime)) => plain(b"ima4", &[], 16, (*block as u32, self.length as u32)),
             (Coder::Adpcm { block, .. }, Codec::Adpcm(kind)) => {
                 let (tag, extra) = match kind {
                     Kind::Microsoft => (2u16, [&(self.length as u16).to_le_bytes()[..], &7u16.to_le_bytes(), &MS_COEFFICIENTS.map(|(a, b)| [a, b].map(i16::to_le_bytes).concat()).concat()].concat()),
@@ -416,7 +422,7 @@ impl Encoder {
                     &tag.to_le_bytes()[..], &count.to_le_bytes(), &rate.to_le_bytes(), &each_second.to_le_bytes(),
                     &(*block as u16).to_le_bytes(), &4u16.to_le_bytes(), &(extra.len() as u16).to_le_bytes(), &extra,
                 ];
-                new_entries::sound(&[b'm', b's', 0, tag as u8], &boxed(b"strf", &header.concat())?, rate, count, 4)
+                plain(&[b'm', b's', 0, tag as u8], &boxed(b"strf", &header.concat())?, 4, (*block as u32, self.length as u32))
             }
             _ => Err(mismatch("a codec without a sample entry")),
         }
@@ -467,13 +473,7 @@ impl Pcm {
         let bits = 8 * self.bytes as u32;
         // Real numbers, the high byte in front, numbers with a sign, no bits without a use.
         let flags = self.is_float as u32 | (!self.is_little as u32) << 1 | (!self.is_float as u32) << 2 | 8;
-        let mut entry = vec![0, 0, 0, 0, 0, 0, 0, 1, 0, 2, 0, 0, 0, 0, 0, 0];
-        entry.extend([3u16, 16, 0xFFFE, 0].map(u16::to_be_bytes).concat());
-        entry.extend(0x0001_0000u32.to_be_bytes());
-        entry.extend(72u32.to_be_bytes());
-        entry.extend((rate as f64).to_bits().to_be_bytes());
-        entry.extend([channels as u32, 0x7F00_0000, bits, flags, self.bytes as u32 * channels as u32, 1].map(u32::to_be_bytes).concat());
-        boxed(b"lpcm", &entry)
+        new_entries::quicktime_sound(b"lpcm", &[], rate, channels as u16, (bits, flags), (self.bytes as u32 * channels as u32, 1))
     }
 }
 
@@ -485,6 +485,24 @@ mod tests {
     fn tone(count: usize, channels: usize, rate: u32) -> Vec<Vec<f32>> {
         let of = |channel: usize| move |at: usize| (sin_pi(2.0 * (440 + 220 * channel) as f64 * at as f64 / rate as f64) * 0.5) as f32;
         (0..channels).map(|channel| (0..count).map(of(channel)).collect()).collect()
+    }
+
+    #[test]
+    fn entries_of_quicktime_state_every_rate() {
+        for rate in [8000, 48_000, 96_000, 192_000] {
+            for (name, codec) in CODECS {
+                if !(codec.needs_quicktime() || matches!(codec, Codec::Pcm(_))) {
+                    continue;
+                }
+                let encoder = Encoder::new(Wish { codec, sample_rate: rate, channels: 2, samples: 0, bit_rate: 0, depth: 16 }).unwrap();
+                let entry = encoder.entry(true, &[]).unwrap();
+                let read = crate::sample_entry::describe(&entry, 0, "audio");
+                assert_eq!((&read.codec[..], read.sample_rate, read.channels), (name, Some(rate), Some(2)), "{rate}");
+                if name == "adpcm_ms" {
+                    assert!(crate::sample_entry::windows_sound(&entry, 0, b"ms\0\x02").is_some_and(|format| format[0] == 2));
+                }
+            }
+        }
     }
 
     fn encoded(wish: Wish, sound: &[Vec<f32>], step: usize) -> (Encoder, Vec<Frame>) {

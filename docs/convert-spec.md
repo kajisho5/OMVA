@@ -132,8 +132,8 @@ With `--limiter`, peaks above the limit are lowered, and nothing else. Every sam
 | `adpcm_ima_qt` | IMA ADPCM of QuickTime | MOV |
 | `adpcm_ima_wav`, `adpcm_ms`, `adpcm_yamaha` | ADPCM of Windows | MOV, MKV, AVI |
 
-1. The names are those that probe reports. An output that has no place for the codec is refused before the work, and the message names the endings that have one. An MP4 file has only codecs with a registered name; a `.mov` file becomes a QuickTime file if the codec has its name there
-2. The sample rate and the channels stay. Only one and two channels are encoded
+1. The names are those that probe reports. An output that has no place for the codec is refused before the work, and the message names the endings that have one. An MP4 file has only codecs with a registered name; a `.mov` file becomes a QuickTime file if the codec has its name there. PCM is refused where the format has only the other order of the bytes: AVI, MXF, FLV and RF64 have the lowest byte in front, AIFF and AU the highest
+2. The sample rate and the channels stay. Only one and two channels are encoded. Rates above 65,535 Hz are stated by version 2 of the sound description in QuickTime files
 3. **Whole numbers:** a sample is multiplied by 2^(bits − 1) and rounded, without dither. So sound that had no more bits keeps its samples. The steps of real numbers are finer than those of 24 bits, and FLAC gets 24 bits from them. It gets the bits of the input if that had whole numbers, and 16 if it came from a codec that loses something
 4. **What is beyond full scale** is cut off by the codecs with whole numbers and is counted in `clipped_samples`. §4.2 refuses a positive gain that leads there. If so much is cut off that the loudness changes by more than §4.5 allows, the request is refused with verification_failed / target_unreachable, and the message states the gain that is needed
 5. `lossless` states whether the output plays exactly the samples of the input: no gain, no limiter, no filter, and a codec that has enough bits. It is false for sound from a codec with losses, whose exact samples depend on the decoder
@@ -253,9 +253,9 @@ The steps come in this order, whatever the order of the options: the part, the t
 5. High dynamic range (PQ and HLG) is refused for `vp8`, `png`, `mjpeg` and Hap, whose players do not expect it
 6. 4:2:2 needs an even width. Rows of `r210` are filled up to a multiple of 64 pixels, as programs expect
 7. Each picture of all codecs but `h264` and `vp8` stands alone and is a key frame. VP8 has one every two seconds
-8. **What the file says about the pictures:** `colr` has the primaries, the transfer, the matrix and, as `nclx`, the range of the new samples; `pasp` the shape that was stated in the old stream alone. AVI has no place for both, so they are named in `not_carried_over`. FFV1 cannot say where the chroma samples lie; if it is not the usual place, this is named, too
+8. **What the file says about the pictures:** `colr` has the primaries, the transfer, the matrix and, as `nclx`, the range of the new samples; `pasp` the shape that was stated in the old stream alone. An ICC profile in the old entry stays. AVI has no place for both, so they are named in `not_carried_over`. FFV1 cannot say where the chroma samples lie; if it is not the usual place, this is named, too
 9. In Matroska, the formats of QuickTime are `V_QUICKTIME` with their whole sample entry
-10. `lossless` states whether every sample of the input is unchanged. Everything that is in the file is decoded again: `pictures.decoded` is the digest of all samples in their full depth, and `pictures.colors` compares what the file says about them with what they are
+10. `lossless` states whether every sample of the input is unchanged, and none was left out by `--rate`. Everything that is in the file is decoded again: `pictures.decoded` is the digest of all samples in their full depth, and `pictures.colors` compares what the file says about them with what they are
 
 ## 6. The Subtitles
 

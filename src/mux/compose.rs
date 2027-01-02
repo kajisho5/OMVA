@@ -633,7 +633,8 @@ pub fn other_entry(
     (color, shape): (&ColorInfo, Option<(u16, u16)>),
     is_quicktime: bool,
 ) -> R<(Vec<u8>, Vec<String>)> {
-    let is_colr = |b: &[u8]| b.get(4..8) == Some(b"colr");
+    // A profile says what R, G and B look like, and goes on doing so.
+    let is_colr = |b: &[u8]| b.get(4..8) == Some(b"colr") && !matches!(b.get(8..12), Some(b"prof" | b"rICC"));
     let (mut described, left_out) = described(movie, track, entries, is_resized, is_rearranged, |b| (!is_colr(b)).then(|| b.to_vec()))?;
     let numbers = [color.colour_primaries, color.transfer_characteristics, color.matrix_coefficients];
     // That samples are R, G and B is what their codec says.
@@ -720,8 +721,9 @@ pub struct Rates {
     pub average: u32,
 }
 
-/// The sample entry `mp4a` for AAC with this AudioSpecificConfig.
-pub fn aac_entry(movie: &Movie, config: &[u8], sample_rate: u32, channels: usize, rates: Rates) -> R<Vec<u8>> {
+/// The sample entry `mp4a` for AAC with this AudioSpecificConfig, in the structure of
+/// `quicktime` or in that of MP4.
+pub fn aac_entry(config: &[u8], sample_rate: u32, channels: usize, rates: Rates, quicktime: bool) -> R<Vec<u8>> {
     let descriptor = |tag: u8, content: &[u8]| [&[tag, content.len() as u8], content].concat();
     let [greatest, average] = [rates.greatest, rates.average].map(u32::to_be_bytes);
     // MPEG-4 sound (0x40) in a stream of sound (5 in the upper six bits).
@@ -729,7 +731,6 @@ pub fn aac_entry(movie: &Movie, config: &[u8], sample_rate: u32, channels: usize
     let stream = [&[0; 3][..], &descriptor(4, &decoder), &descriptor(6, &[2])].concat();
     let esds = full(b"esds", &descriptor(3, &stream))?;
 
-    let quicktime = is_quicktime(movie)?;
     // The field has 16 bits in front of the point. A higher rate is stated by
     // the configuration only.
     let rate = u16::try_from(sample_rate).unwrap_or(0).to_be_bytes();
