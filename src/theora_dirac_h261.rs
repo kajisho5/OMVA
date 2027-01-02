@@ -36,7 +36,7 @@ fn word(b:&[u8]) -> u32 { u32::from_be_bytes([b[0],b[1],b[2],b[3]]) }
 pub struct Vc2<'a> { pub code:u8,pub previous:u32,pub data:&'a [u8] }
 impl<'a> Vc2<'a> {
     fn next(&self) -> R<u32> {
-        if !matches!(self.code,0|16|32|48|200|232|236) || self.data.len()>1<<25 {
+        if !matches!(self.code,0|8|16|32|48|72|200|204|232|236) || self.data.len()>1<<25 {
             return Err(no("unrecognized VC-2 parse code or over 32 MiB"));
         }
         if self.previous>0 && self.previous<13 { return Err(bad("short previous parse offset")); }
@@ -169,3 +169,6 @@ mod tests {
         }
     }
 }
+
+/// Full elementary VC-2 streams.
+pub mod vc2;
