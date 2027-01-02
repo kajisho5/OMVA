@@ -420,3 +420,4 @@ pub mod filter_spatial;
 pub mod filter_deinterlace;
 pub mod filter_motion;
 pub mod filter_pixels;
+pub mod filter_geometry;
