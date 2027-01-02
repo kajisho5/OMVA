@@ -1,8 +1,8 @@
-# OMVA convert 部品仕様 v0.16 ドラフト
+# OMVA convert 部品仕様 v0.17 ドラフト
 
-2026-12-25 作成。第4段の最初の部品。ほかの部品がコピーするだけの内容を変更する。このバージョンでは、音量を変えること、画像の大きさ、使う範囲、向き、コマ数、画質を変えること、字幕をトラックとして加えること、または画像に描き込むことができる。読み取りと書き出しは movie-model-spec.md、デコードは audio-decode-spec.md と video-decode-backend-spec.md、エンコードは encode-spec.md、測定は loudness-spec.md に定める。エラーコードは OMVA Error Taxonomy Registry 0.10 のものを使う。
+2026-12-25 作成。第4段の最初の部品。ほかの部品がコピーするだけの内容を変更する。このバージョンでは、音量を変えること、画像の大きさ、使う範囲、向き、コマ数、画質、コーデックを変えること、字幕をトラックとして加えること、または画像に描き込むことができる。読み取りと書き出しは movie-model-spec.md、デコードは audio-decode-spec.md と video-decode-backend-spec.md、エンコードは encode-spec.md、測定は loudness-spec.md に定める。エラーコードは OMVA Error Taxonomy Registry 0.10 のものを使う。
 
-状態: ドラフト。参照実装: `src/convert.rs`、`src/convert_pictures.rs`、`src/presented.rs`、`src/scale.rs`、`src/reshape.rs`、`src/filters/recipe.rs`、`src/filters_sound/recipe.rs`、`src/mux/compose.rs`、`src/subtitles.rs`、`src/convert_drawn.rs`、`src/lettering.rs`、`src/font.rs`、`src/raster.rs`。
+状態: ドラフト。参照実装: `src/convert.rs`、`src/convert_pictures.rs`、`src/picture_encode.rs`、`src/sound_encode.rs`、`src/presented.rs`、`src/scale.rs`、`src/reshape.rs`、`src/filters/recipe.rs`、`src/filters_sound/recipe.rs`、`src/mux/compose.rs`、`src/subtitles.rs`、`src/convert_drawn.rs`、`src/lettering.rs`、`src/font.rs`、`src/raster.rs`。
 
 ## 1. 役割と責任
 
@@ -16,11 +16,11 @@
 ```
 convert [--format json|xml|csv] [--faststart | --no-faststart] [--overwrite] <input> --output <path>
         [--loudness <LUFS> | --gain <dB>] [--true-peak <dBTP> [--limiter <dB>]] [--track <n>]
-        [--sound-bit-rate <bits/s>] [--subtitles <path> [--language <code>]]
+        [--sound-codec <name>] [--sound-bit-rate <bits/s>] [--subtitles <path> [--language <code>]]
         [--draw-subtitles <path> --font <path> [--font-number <n>]]
         [--crop <W>x<H>+<X>+<Y>] [--turn 90|180|270] [--mirror] [--upright]
         [--size <W>x<H> | --size <W>x | --size x<H> | --fit <W>x<H> | --fill <W>x<H>]
-        [--rate <N>[/<D>] | --rate <decimal>] [--qp <0-51>] [--plays <n>]
+        [--rate <N>[/<D>] | --rate <decimal>] [--picture-codec <name>] [--qp <n>] [--quality <1-100>] [--plays <n>]
         [--filter '<name> [<argument>=<value> ...]' ...] [--sound-filter '<name> [<argument>=<value> ...]' ...]
 convert --list-filters
 ```
@@ -29,6 +29,7 @@ convert --list-filters
 - `--true-peak` は、結果に許す True Peak の上限。0 以下
 - `--limiter` は、`--true-peak` を超えるピークを、最大でこのデシベル数まで、リミッタで下げることを許す（§4.6）。指定が無ければ、ピークのために余裕の無い音量は拒否する
 - `--track` は、音声トラックを1から数えた番号（既定は1）。ほかの音声トラックはコピーする
+- `--sound-codec` は、新しい音のコーデック（既定は AAC、§4.7）。`--picture-codec` は、新しい画像のコーデック（既定は H.264、§5.9）。`--quality` は Motion JPEG のためのもの
 - `--sound-bit-rate` は、全チャンネルを合わせた平均ビットレート（既定は §4.4）
 - `--subtitles` は、SubRip（`.srt`）か WebVTT（`.vtt`）のファイル。形式は、名前ではなく内容で決める。`--language` はその言語で、ISO 639-2 の小文字3文字（既定は `und`、不明）
 - `--draw-subtitles` も、同じ種類のファイル。そのテキストは画像の一部になる（§6.5 から §6.8）。だから、どのプレーヤーでも表示され、消すことはできない。`--font` は、そのためのフォントファイル。`--font-number` は、複数のフォントが入ったファイルで使うフォントを、1から数えた番号（既定は1）
@@ -44,10 +45,10 @@ convert --list-filters
 
 1. 出力が、入力でも字幕ファイルでもフォントでも、フィルタが読むファイルでもない: io_error / output_is_input
 2. 出力が存在しないか、`--overwrite` がある: io_error / output_exists
-3. 数が範囲内にある（`--true-peak` が 0 を超えない、`--limiter` が 0 以上である、`--qp` が 51 を超えない、`--rate` が §5.8 の範囲にある、値が有限である）: invalid_argument / invalid_range
+3. 数が範囲内にある（`--true-peak` が 0 を超えない、`--limiter` が 0 以上である、`--qp` が 51（VP8 では 127）を超えない、`--quality` が 1 から 100 である、`--rate` が §5.8 の範囲にある、値が有限である）: invalid_argument / invalid_range
 4. 入力を movie-model-spec.md §3 のとおりに読め、そのトラックをコピーできる（cut-extract-join-spec.md §3 の 6 から 8）
 5. （音）トラックが存在する: unsupported_format / no_audio_track、invalid_argument / track_out_of_range。デコードでき、時刻が音と合っている（audio-decode-spec.md §3 から §6）
-6. （音）エンコーダが、要求されたビットレートでその音を書ける: invalid_argument / invalid_request。可能なビットレートを示す
+6. （音、画像）知っているコーデックである: invalid_argument / invalid_request。すべての名前を示す。出力の形式にそのコーデックの置き場所がある: unsupported_format / unsupported_codec。置き場所のある末尾を示す。エンコーダが、要求されたビットレートでその音を書ける: invalid_argument / invalid_request。可能なビットレートを示す。`--qp` と `--quality` は、その数を持つコーデックだけに使える
 7. （画像）入力に、画像を表示する映像トラックがあり（unsupported_format / no_video_track、no_samples）、デコードできる（video-decode-backend-spec.md §4。Dolby Vision は frame-extract-spec.md §3.3）。ファイルに回転を書くだけなら（§5.7）、デコードできなくてもよい。要求された大きさと範囲にでき（§5.1、§5.7）、エンコーダが書ける: invalid_argument / invalid_request、unsupported_format / dimensions_exceeded。画像が壊れていることは、その画像の番が来たときに分かる
 8. （描き込む字幕）フォントを使え、テキストのすべての文字がある（§6.5）。テキストが画像に収まる（§6.6）。どの字幕も、ムービーが画像を表示している間に現れる（§6.7）
 9. （字幕）ファイルを読め（§6.1）、入力に映像トラックがあり（unsupported_format / no_video_track）、ムービーの終わりより後に始まる字幕が無い（§6.3）
@@ -70,11 +71,11 @@ convert --list-filters
 
 ### 4.3 エンコード
 
-サンプルにゲインを掛け、入力と同じサンプルレートとチャンネル数で、AAC-LC としてエンコードする（encode-spec.md §11）。途中で整数に変換せず、ディザも加えない。
+サンプルにゲインを掛け、入力と同じサンプルレートとチャンネル数で、AAC-LC（encode-spec.md §11）か、§4.7 のコーデックでエンコードする。途中で整数に変換せず、ディザも加えない。
 
 ### 4.4 ビットレート
 
-要求が無ければ、入力トラックの平均ビットレートとする。ただし、1チャンネルあたり 96,000 ビット/秒を下限とし、そのサンプルレートで AAC が許す値を上限とする。1回目より低いビットレートで2回目のエンコードをすると、必要以上に音質が落ちる。
+要求が無ければ、入力トラックの平均ビットレートとする。ただし、1チャンネルあたり 96,000 ビット/秒を下限とし、そのサンプルレートで AAC が許す値を上限とする。1回目より低いビットレートで2回目のエンコードをすると、必要以上に音質が落ちる。非圧縮の音と、何も失わないコーデックの音には、このようなビットレートが無い。この場合は、1チャンネルあたり 128,000 とする。
 
 ### 4.5 結果が満たすべきこと
 
@@ -114,6 +115,31 @@ convert --list-filters
 | — ほかの音 | 0.00046 | 4.60 | 0.56 dB |
 
 `alimiter` が制限するのはサンプルの値で、その間の値ではない。結果を人が聴いて確かめたわけではない。
+
+### 4.7 音のほかのコーデック
+
+`--sound-codec <name>` を指定すると、トラックの音をそのコーデックでエンコードする。単独で指定した場合、音量は変えない。トラックがすでにそのコーデックで、ほかの要求も無ければ、コピーする。
+
+| 名前 | 書くもの | ファイル |
+|---|---|---|
+| `aac` | AAC-LC。既定 | MP4、MOV、MKV、AVI、FLV、TS、MXF |
+| `flac` | 16ビットか24ビットの FLAC | MP4、MOV、MKV、FLV、Ogg |
+| `mp2` | MPEG-1 と MPEG-2 の Audio Layer II | MP4、MOV、MKV、AVI、MPEG-PS、TS |
+| `ac3` | AC-3 | MP4、MOV、MKV、AVI、FLV、MPEG-PS、TS、MXF |
+| `pcm_u8`、`pcm_s16le`、`pcm_s16be`、`pcm_s24le`、`pcm_s24be`、`pcm_s32le`、`pcm_s32be` | 整数 | MOV、MKV、AVI、音声ファイル。MP4 と MXF は `pcm_u8` 以外 |
+| `pcm_f32le`、`pcm_f32be`、`pcm_f64le`、`pcm_f64be` | 実数 | MP4、MOV、AVI、音声ファイル。MKV は、下位のバイトが先のものだけ |
+| `alaw`、`mulaw` | ITU-T G.711 の曲線による8ビット | MOV、MKV、AVI |
+| `adpcm_ima_qt` | QuickTime の IMA ADPCM | MOV |
+| `adpcm_ima_wav`、`adpcm_ms`、`adpcm_yamaha` | Windows の ADPCM | MOV、MKV、AVI |
+
+1. 名前は、probe が報告するものと同じである。コーデックの置き場所が無い出力は作業の前に断り、置き場所のある末尾をメッセージに示す。MP4 に書くのは、登録された名前のあるコーデックだけである。`.mov` のファイルは、コーデックの名前が QuickTime にあれば QuickTime のファイルになる
+2. サンプルレートとチャンネルは変えない。エンコードできるのは1チャンネルと2チャンネルだけである
+3. **整数:** サンプルに 2^(ビット数 − 1) を掛けて丸める。ディザは加えない。だから、それ以下のビット数だった音は、サンプルが変わらない。実数の刻みは24ビットより細かいので、FLAC では24ビットにする。入力が整数なら、FLAC のビット数は入力に合わせる。何かを失うコーデックから来た音は16ビットにする
+4. 整数のコーデックでは、**フルスケールを超えたもの**を切り、その数を `clipped_samples` に載せる。超えることになる正のゲインは、§4.2 で断る。切った量が多く、ラウドネスが §4.5 の許容範囲を超えて変わる場合は、verification_failed / target_unreachable で断り、必要なゲインをメッセージに示す
+5. `lossless` は、出力が入力とまったく同じサンプルを再生するかどうかを示す。ゲイン、リミッタ、フィルタが無く、コーデックのビット数が足りている場合である。何かを失うコーデックの音は、正確なサンプルがデコーダによって変わるので、false とする
+6. `mp2` と `ac3` のビットレートは、決まった一覧から選ぶ。要求が無ければ、§4.4 の値と、1チャンネルあたり 128,000 の、どちらも下回らない最初の値とする。`aac`、`mp2`、`ac3` 以外のコーデックでは、`--sound-bit-rate` を断る
+7. AAC、MPEG の音、AC-3 は、エンコーダのサンプルで始まる。その数は 1024、481、256 である。編集リストで除き、Matroska では `CodecDelay` で除く。AVI、FLV、MPEG の形式では、これを示せない。そのファイルでは聞こえるので、`not_carried_over` に載せる
+8. すべてを、出力の記述どおりにデコードし直す。チャンネルごとの全サンプルのダイジェストが、エンコーダのものと一致しなければならない（`sound.played_digest`）
 
 ## 5. 画像
 
@@ -198,6 +224,38 @@ convert --list-filters
 - 休止で区切られた区間ごとに、その始まりから分ける。休止、始まり、終わりの時刻は変わらず、音もずれない。区間の最後の画像は、区間の終わりまで続く。長さは、間隔の半分から1.5倍になる
 - 最後の1枚まで、すでにこのコマ数になっている画像は、ほかの要求が無ければコピーする
 - `repeated` は、繰り返して表示する画像の数。`dropped` は、入力の画像のうち、一度も表示しないものの数
+
+### 5.9 画像のほかのコーデック
+
+`--picture-codec <name>` を指定すると、画像をそのコーデックでエンコードする。画像がすでにそのコーデックで、ほかの要求も無ければ、コピーする。画像についてのほかの要求は、すべて組み合わせられる。
+
+| 名前 | サンプル | 失うもの | ファイル |
+|---|---|---|---|
+| `h264` | 4:2:0、8ビット | `--qp` による。0 から 51（22） | MP4、MOV、MKV、AVI、FLV、TS、MXF |
+| `vp8` | 4:2:0、8ビット、BT.601 | `--qp` による。0 から 127（22） | MP4、MOV、MKV、WebM、AVI、IVF |
+| `ffv1` | 入力のまま。8〜16ビット。不透明度も可 | 無い | MOV、MKV、AVI |
+| `png` | R、G、B。8か16ビット。不透明度も可 | 変換によるものだけ | MP4、MOV、MKV、AVI |
+| `mjpeg` | 色差サンプルの数は入力のまま。8ビット、フルレンジの BT.601 | `--quality` による。1 から 100（90） | MP4、MOV、MKV、AVI |
+| `hap`、`hap_alpha`、`hap_q` | R、G、B、8ビット。`hap_alpha` は不透明度も持つ | ブロックによる | MOV、MKV、AVI |
+| `rawvideo` | `2vuy`（4:2:2、8ビット）。R、G、B の画像では `raw `（不透明度も可） | 変換によるものだけ | MOV、MKV、AVI（`2vuy` だけ） |
+| `v210` | 4:2:2、10ビット | 変換によるものだけ | MOV、MKV、AVI |
+| `v308`、`v408`、`v410` | 4:4:4。8ビット、8ビットと不透明度、10ビット | 変換によるものだけ | MOV、MKV、AVI |
+| `r210`、`r10k` | R、G、B、10ビット | 変換によるものだけ | MOV、MKV、AVI |
+
+1. **ほかに画像を変える要求が無ければ、デコーダから、すべてのビットと色差サンプルを受け取る。** 大きさ、範囲、枠、フィルタ、描き込む字幕の要求があれば、エンコードする前に8ビットの 4:2:0 になる（§5.3）
+2. **変換**は、コーデックに必要なときだけ行う。
+   - 色差サンプルの数を変えるとき: 新しいサンプルは、その位置の周りにある元のサンプルの平均とする。重みは 1 − d / r で、r は元のサンプルの間隔か、新しいサンプルの間隔の、大きいほうである。だから、一様な傾きは変わらない。元のサンプルの位置は、ストリームが示すとおりとする（示されていなければ §5.2 と同じ）。新しいサンプルは、横は左端、縦は行の中央に置く。JPEG では、どちらも中央に置く（ITU-T T.871）
+   - R、G、B と Y、Cb、Cr の間: BT.601、BT.709、BT.2020 の行列（ITU-T H.273 の 1、5、6、9）を使う。R、G、B だった画像は BT.709 になる。示されていなければ、大きさで決める（§5.3）。ほかの行列は断る
+   - レンジやビット数を変えるとき: 黒、白、色差の中央は、あるべき値になる。丸めるのは1回だけである
+   - [Apple の TN2162](https://developer.apple.com/library/archive/technotes/tn2162/_index.html) の形式は、リミテッドレンジである。0〜3 と 1020〜1023（8ビットでは 0 と 255）は使えない
+3. **VP8 の色は BT.601 だけ**なので（RFC 6386 §9.2）、画像をその色に変換する。**FFV1 の白黒画像**はフルレンジにする。ファイルに何と書いてあっても、プログラムがそう読むからである
+4. 一部が透明な画像には、不透明度を持つコーデックが要る。それ以外では断る。インターレースの画像も断る
+5. ハイダイナミックレンジ（PQ と HLG）は、`vp8`、`png`、`mjpeg`、Hap では断る。プレーヤーが想定していないからである
+6. 4:2:2 では、幅が偶数でなければならない。`r210` の行は、プログラムが求めるとおり、64画素の倍数まで埋める
+7. `h264` と `vp8` 以外では、どの画像も単独で成り立つキーフレームである。VP8 のキーフレームは2秒ごとに置く
+8. **画像についてファイルに書くこと:** `colr` に、新しいサンプルの原色、伝達特性、行列を書く。`nclx` ならレンジも書く。元のストリームだけが縦横比を示していた場合は、`pasp` に書く。AVI にはどちらの置き場所も無いので、`not_carried_over` に載せる。FFV1 では色差サンプルの位置を示せない。通常の位置でない場合は、これも載せる
+9. Matroska では、QuickTime の形式を `V_QUICKTIME` とし、サンプルエントリ全体を入れる
+10. `lossless` は、入力のサンプルが1つも変わっていないかどうかを示す。ファイルにあるものは、すべてデコードし直す。`pictures.decoded` は、全ビットを含む全サンプルのダイジェストである。`pictures.colors` は、色についてのファイルの記述を、実際の色と比べる
 
 ## 6. 字幕
 
@@ -330,12 +388,12 @@ movie-model-spec.md §7 と同じ。各ストリームに `action` を加える�
 
 | 節 | フィールド |
 |---|---|
-| `sound` | `track`、`action`、`reason`（コピーしたとき）、`input_lufs`、`input_true_peak_dbtp`、`gain_db`、`limiter_db`（最も大きく下げた量）、`limited_seconds`（0.1 dB を超えて下げた時間）、`output_lufs`、`output_true_peak_dbtp`、`samples`、`bit_rate`（要求された値か、選んだ値）、`average_bit_rate`、`filters` |
-| `pictures` | `track`、`action`、`reason`（エンコードしなかったとき）、`input_size`、`size`（どちらも表示されるときの大きさ）、`qp`、`pictures`、`key_frames`、`psnr_db` と `lowest_psnr_db`（エンコードする前の画像と明るさがどれだけ近いか。全体の値と、最も悪い1枚の値）、`input_bytes`、`bytes`、`average_bit_rate`、`used_part`（入力のうち使った範囲）と `filled_part`（出力のうち画像がある範囲。どちらも `<W>x<H>+<X>+<Y>` で、表示されるとおりに数える）、`orientation`（ファイルが画像をどう回すか）、`rate`、`repeated`、`dropped`、`filters` |
+| `sound` | `track`、`action`、`reason`（コピーしたとき）、`input_lufs`、`input_true_peak_dbtp`、`gain_db`、`limiter_db`（最も大きく下げた量）、`limited_seconds`（0.1 dB を超えて下げた時間）、`output_lufs`、`output_true_peak_dbtp`、`samples`、`codec`、`lossless`、`clipped_samples`、`bit_rate`（要求された値か、選んだ値）、`average_bit_rate`、`filters` |
+| `pictures` | `track`、`action`、`reason`（エンコードしなかったとき）、`input_size`、`size`（どちらも表示されるときの大きさ）、`codec`、`chroma`（`gray`、`4:2:0`、`4:2:2`、`4:4:0`、`4:4:4`、`rgb` のどれか）、`bits`、`lossless`、`qp`、`quality`、`pictures`、`key_frames`、`psnr_db` と `lowest_psnr_db`（エンコードする前の画像と明るさがどれだけ近いか。全体の値と、最も悪い1枚の値）、`input_bytes`、`bytes`、`average_bit_rate`、`used_part`（入力のうち使った範囲）と `filled_part`（出力のうち画像がある範囲。どちらも `<W>x<H>+<X>+<Y>` で、表示されるとおりに数える）、`orientation`（ファイルが画像をどう回すか）、`rate`、`repeated`、`dropped`、`filters` |
 | `drawn_subtitles` | `path`、`syntax`、`cues`、`left_out`、`shortened`、`markup_removed`、`font`（`name` にある完全な名前）、`fonts`（ファイルにあるフォントの数）、`font_size`（表示されるときの画像のサンプルで）、`most_lines`、`pictures`（テキストのある画像の数）、`divided`（分けた画像の数、§6.7）、`largest_shift_ms` |
 | `subtitles` | `path`、`syntax`（`subrip` か `webvtt`）、`language`、`enabled`、`cues`、`left_out`、`shortened`、`markup_removed` |
 
-トラックヘッダーだけを変えたとき、画像の `action` は `turned` とする。`psnr_db` は、エンコードした画像と、拡大縮小した後の画像を比べたものである。拡大縮小で失われたものは示さない。
+トラックヘッダーだけを変えたとき、画像の `action` は `turned` とする。`psnr_db` は、エンコードした画像と、拡大縮小した後の画像を比べたものである。拡大縮小や変換（§5.9）で失われたものは示さない。R、G、B では3つの平均とする。コーデックが何も失わなければ `null` とする。
 
 測定できない値は `null` とする。リミッタが働かなかったときの `limiter_db` と `limited_seconds` も `null` とする。トラックをコピーしたときの `output_*` は、入力の値とする。
 
@@ -355,7 +413,7 @@ movie-model-spec.md §7 と同じ。各ストリームに `action` を加える�
 
 - 優る点: 結果のラウドネスを測定して保証する。リミッタは、許されたときだけ、ピークの周りだけで働き、どれだけ下げたかをレポートに示す（`loudnorm` は、動的な処理をするかどうかを自分で決める。短いピークなら、その結果も正しい）。ほとんどの場合、1回のエンコードで済む。フルスケールを超えるピークと、到達できない目標は、作業の前に断る。すでに満たしている要求では何も変えない。ムービーの終わりより後の字幕と、解釈できない行はエラーにする。古い音量についての記述がファイルに残らない。書いた画像はすべて読み戻す。壊れた画像があれば、エラーで終わる。画像の途中から始まるムービーでも、その画像と時刻を保つ。字幕は、1枚の画像が何分続いていても、その時刻に描く。指定されたフォントだけを使い、正方形でないサンプルでも縦横比を保つ
 - 優る点: 回転で画質が落ちず、時間もかからない（`transpose` はエンコードし直す）。`-vf fps` は、既定では最も近い画像を選ぶので、ムービーがまだ表示していない画像になることがある。ここでの要求の意味は1つだけである
-- 劣る点: 大きさの変更には、約2倍の時間がかかる（comparison-with-ffmpeg.md §4.1）。2つの画像の間の画像は計算しない（`minterpolate`、`framerate`）。画像の周りの色は黒だけである。書き出せるのは H.264 と AAC-LC だけ。文字コードは UTF-8 と UTF-16 だけ。字幕の形式は、多数あるうちの2つだけ。描き込む字幕の見た目は1つだけである。大きさ、色、位置は選べない。ASS の書式、文字の並べ方に規則の要る文字、カーニングには対応しない。バリアブルフォントも使えない
+- 劣る点: 大きさの変更には、約2倍の時間がかかる（comparison-with-ffmpeg.md §4.1）。2つの画像の間の画像は計算しない（`minterpolate`、`framerate`）。画像の周りの色は黒だけである。書き出せるコーデックは、ffmpeg が持つもののうち、画像が15種類、音が21種類で、HEVC、AV1、VP9 は含まない。文字コードは UTF-8 と UTF-16 だけ。字幕の形式は、多数あるうちの2つだけ。描き込む字幕の見た目は1つだけである。大きさ、色、位置は選べない。ASS の書式、文字の並べ方に規則の要る文字、カーニングには対応しない。バリアブルフォントも使えない
 
 ## 11. アニメーション
 
@@ -381,9 +439,12 @@ movie-model-spec.md §7 と同じ。各ストリームに `action` を加える�
 7. 作業を分けて、複数の作業者が同時に進めること。部分に分かれてはいる（音、字幕、画像は互いに依存しない）。分担を決めるのは計画層である
 8. バリアブルフォントと、それに使う `CFF2` のアウトライン
 9. 描き込む字幕の大きさ、色、位置の指定
+10. AVI の `raw ` は、行を下から上へ並べる必要があるので断る
+11. `v408` の不透明度は、TN2162 に従って 16 から 235 で書く。ffmpeg 9.1 は 0 から 255 として読む
 
 ## 変更履歴
 
+- v0.17（2027-01-02）: 音のほかのコーデック（§4.7）と、画像のほかのコーデック（§5.9）。何も失っていない音から作る AAC を、1チャンネルあたり 128,000 ビット/秒にする（§4.4）。ファイルの `colr` に R、G、B と書かれた画像にも、フィルタを使える
 - v0.16（2027-01-02）: GIF、APNG、WebP のアニメーションを書き出す（§11）。非圧縮の画像、Hap、H.261、Theora のムービーと、アニメーションの PNG を変更できる
 - v0.15（2027-01-02）: 画像と音声のフィルタ（filters-spec.md）
 - v0.14（2027-01-02）: GIF と WebP のアニメーションと、FFV1 のムービーを変更できる。トラックのコーデックは、そのトラックをコピーする場合だけ確かめる

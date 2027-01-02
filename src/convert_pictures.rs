@@ -651,24 +651,23 @@ impl<'a> Change<'a> {
             Some(codec) => !is_already(movie, track, &pictures.entries, codec)?,
             None => false,
         };
+        // The conversion is done without the encoder if nothing else changes the pictures.
+        let is_untouched = layout == Layout::same(from) && drawing.is_none() && recipe.is_none();
+        let mut meaning = if is_untouched || meaning.matrix_coefficients != Some(0) { meaning } else { chroma::converted(meaning) };
+        if matches!(meaning.matrix_coefficients, None | Some(2)) && is_guessed_709(from) != is_guessed_709(to) {
+            meaning.matrix_coefficients = Some(if is_guessed_709(from) { 1 } else { 6 });
+        }
         let filters = match recipe {
             Some(recipe) => {
                 let mut firsts = vec![None; pictures.durations().count()];
                 for (number, shot) in shots.iter().enumerate().rev() {
                     firsts[shot.picture] = Some(number);
                 }
-                let color = picture::shown_colors(movie, track, color)?;
                 let times = shots.iter().map(|shot| (shot.start, shot.end));
-                Some(Filters { names: recipe.names(), prepared: recipe.prepared(to, &color, is_guessed_709(from), times)?, firsts })
+                Some(Filters { names: recipe.names(), prepared: recipe.prepared(to, &meaning, is_guessed_709(from), times)?, firsts })
             }
             None => None,
         };
-        // The conversion is done without the encoder if nothing else changes the pictures.
-        let is_untouched = layout == Layout::same(from) && drawing.is_none() && filters.is_none();
-        let mut meaning = if is_untouched || meaning.matrix_coefficients != Some(0) { meaning } else { chroma::converted(meaning) };
-        if matches!(meaning.matrix_coefficients, None | Some(2)) && is_guessed_709(from) != is_guessed_709(to) {
-            meaning.matrix_coefficients = Some(if is_guessed_709(from) { 1 } else { 6 });
-        }
         let wish = wanted.encoder();
         let encoder = match is_changed && !wanted.is_for_screens {
             false => None,

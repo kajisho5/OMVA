@@ -956,7 +956,7 @@ fn native(frame: DecodedFrame) -> Native {
 }
 
 /// The picture that a sample shows which needs no other one.
-pub(crate) fn decode_alone(config: &Config, data: Vec<u8>) -> R<Native> {
+pub fn decode_alone(config: &Config, data: Vec<u8>) -> R<Native> {
     let unit = AccessUnitIn { data, pts: 0, dts: 0 };
     if let Config::Single(coding) = config {
         return coding.decode(0, &unit.data);

@@ -757,6 +757,19 @@ fn encode_to(wanted: &Wanted, change: &mut Change, wish: Wish, is_for_quicktime:
         if above <= 0.0 && is_good {
             break;
         }
+        if track.clipped > 0 && !is_good {
+            // More gain would only cut more of them off.
+            let peak = change.level.sample_peak_dbfs.map_or(0.0, |peak| peak + change.shape.gain);
+            let message = format!(
+                "{} samples are beyond full scale, by up to {peak:.2} dB. {} has no room for them, and without them the loudness is {:.2} instead of {:.2} LUFS; a --gain that is {:.2} dB lower leaves none beyond it, and pcm_f32le keeps them",
+                track.clipped,
+                wish.codec.name(),
+                level.integrated_lufs.unwrap_or(f64::NEG_INFINITY),
+                change.loudness.unwrap_or(f64::NEG_INFINITY),
+                (peak * 100.0).ceil() / 100.0,
+            );
+            return Err(PErr::new("verification_failed", "target_unreachable", &message));
+        }
         if let Some(limit) = limit.filter(|_| above > 0.0) {
             // Where the peaks were before the sound was encoded, less what that has
             // added, and a little more, because the next noise is another one.
@@ -920,7 +933,9 @@ fn default_rate(movie: &Movie, sound: &Sound) -> u32 {
     let track = &movie.tracks[sound.stream_index];
     let (samples, channels) = (&track.samples, sound.channels as u64);
     let bits = samples.bytes(0..samples.count()) as u128 * 8 * track.timescale as u128;
-    let average = (bits / samples.length().max(1) as u128).min(u32::MAX as u128) as u64;
+    // How many bits a codec without losses needs says nothing about what AAC needs.
+    let is_exact = sound.bits.is_some() || sound.codec.starts_with("pcm_");
+    let average = if is_exact { 128_000 * channels } else { (bits / samples.length().max(1) as u128).min(u32::MAX as u128) as u64 };
     let most = 6144 * channels * sound.sample_rate as u64 / FRAME as u64;
     average.max(96_000 * channels).min(most) as u32
 }

@@ -1,4 +1,4 @@
-# OMVA Specification for AVI, FLV, Ogg, MPEG-PS, MXF, AIFF, CAF, AU and Streams without a Container v0.4 Draft
+# OMVA Specification for AVI, FLV, Ogg, MPEG-PS, MXF, AIFF, CAF, AU and Streams without a Container v0.5 Draft
 
 Created 2027-01-02. This document states how the components read and write files in these formats, and how they decode the two kinds of sound that most of them contain: MPEG audio within a movie, and sound that is not compressed. Streams that have no container, uncompressed pictures, H.261, Theora and ADPCM follow in §9 to §11. Error codes are those of the OMVA Error Taxonomy Registry.
 
@@ -142,7 +142,7 @@ A track states what a decoder needs in front of each sample: one frame for AAC, 
 3. RGB of Windows begins with its last row, unless its height is negative. The fourth byte of its 32 bits means nothing and is ignored. The opacity of `v408` goes from 16 to 235 by TN2162. `r210` and `R10k` are taken as full range
 4. Formats with a table of colours, Hap with real numbers or with opacity alone, and 4:1:1 are refused by name
 5. **Hap** is decoded from MOV, AVI and Matroska. **H.261** has pixels of 12:11. **Theora** is decoded from Ogg and Matroska; its size is that of the part that is to be shown, and the number of pictures has to be what the positions in the file say
-6. frame, black, faults and convert use all of them. They can be copied to where the codec has a name: uncompressed pictures, Hap and H.261 within MOV and MP4, Theora to Matroska. Writing them anew is not part of this version
+6. frame, black, faults and convert use all of them. They can be copied to where the codec has a name: uncompressed pictures and Hap to MOV, Matroska and AVI, H.261 within MOV and MP4, Theora to Matroska. AVI has `2vuy` under the name `UYVY`, and no RGB. convert writes `2vuy`, `v210`, `v308`, `v408`, `v410`, `r210`, `R10k`, `raw ` and Hap anew (convert-spec.md §5.9)
 
 ## 11. ADPCM
 
@@ -150,13 +150,13 @@ A track states what a decoder needs in front of each sample: one frame for AAC, 
 2. **What the file states about the number of samples counts.** The last block is filled up, and the `fact` chunk of WAV, the `pakt` chunk of CAF and the table of MOV say how much of it is sound. ffmpeg 9.1 plays the filling of WAV and MOV as well. A statement that the blocks cannot contain is corrupt_file / invalid_header
 3. Each block is a sample of the movie. Yamaha and Oki have no blocks with a head; they are divided every 1,024 frames and decoded one after the other from the start, so a part of them cannot begin in the middle
 4. A WAV file with ADPCM is read as a movie, unlike one with PCM. loudness and silence ask for a decoded file first
-5. ADPCM can be copied to MP4, MOV and Matroska, and `ima4` within MOV and MP4. It is not written to AVI, WAV and CAF
+5. ADPCM of Windows can be copied to MP4, MOV, Matroska and AVI, and `ima4` within MOV and MP4. It is not written to WAV and CAF. convert encodes all kinds but that of Oki (convert-spec.md §4.7)
 
 ## 12. What Is Not Done
 
 - Writing other combinations than those of §8: PCM, E-AC-3, Opus and DTS in the streams of MPEG, pictures in Ogg, several tracks in MXF, A-law and µ-law in the formats for sound alone, and cutting AAC apart to join it without an edit list
 - Several MPEG-4 pictures in one packet of AVI, which older DivX and Xvid files have, and H.263, VP6 and Screen Video in FLV without a stated size
-- Encoding the formats of §10 and §11, and H.266 without a container
+- Encoding H.261, Theora and the ADPCM of Oki, and H.266 without a container
 - Official test files for Theora, and files of cameras with uncompressed pictures
 - Wave64; encrypted FLV; MXF whose media lies in other files, or with several pieces on a track
 - Vorbis and Opus can be copied but not decoded
@@ -164,6 +164,7 @@ A track states what a decoder needs in front of each sample: one frame for AAC, 
 
 ## 13. Change History
 
+- v0.5 (2027-01-02): AVI has FFV1, uncompressed pictures, Hap and ADPCM (§10, §11), which convert can write anew
 - v0.4 (2027-01-02): streams without a container (§9), uncompressed pictures, Hap, H.261 and Theora (§10), ADPCM (§11)
 - v0.3 (2027-01-02): MPEG audio of Layers I and II is decoded (§5)
 - v0.2 (2027-01-02): the formats are written (§8)

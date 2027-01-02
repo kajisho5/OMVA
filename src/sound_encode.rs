@@ -1,4 +1,4 @@
-//! The codecs into which convert can turn sound (docs/convert-spec.md §12). Each frame is
+//! The codecs into which convert can turn sound (docs/convert-spec.md §4.7). Each frame is
 //! decoded as soon as it was encoded, so that what a player hears of it is known.
 
 use crate::aac::encode as aac;

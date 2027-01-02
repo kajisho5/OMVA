@@ -17,6 +17,8 @@ use test_files::*;
 
 #[path = "convert/drawn.rs"]
 mod drawn;
+#[path = "convert/codecs.rs"]
+mod codecs;
 #[path = "convert/pictures.rs"]
 mod pictures;
 

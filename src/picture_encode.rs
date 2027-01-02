@@ -1,5 +1,5 @@
 //! Pictures in other formats than H.264: those that lose nothing, those without compression,
-//! Motion JPEG, Hap and VP8. Convert specification §5.10.
+//! Motion JPEG, Hap and VP8. Convert specification §5.9.
 
 use crate::digest::Digest;
 use crate::h264::ColorInfo;
@@ -670,4 +670,212 @@ pub fn luma(frame: &Native, color: &ColorInfo, is_709_if_unstated: bool) -> R<Ve
     let old = Form::of(&frame)?;
     let planes = with_matrix(frame.planes, (width as usize, height as usize), &old, &form, is_709_if_unstated)?;
     Ok(planes.into_iter().next().unwrap_or_default().into_iter().map(|value| value as u8).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::video::Ffv1Config;
+
+    fn picture((width, height): (usize, usize), chroma_format: u32, depth: u32, color: ColorInfo, has_opacity: bool) -> Native {
+        let (across, down) = places(chroma_format);
+        let small = width.div_ceil(across) * height.div_ceil(down);
+        let sizes = [width * height, small, small].into_iter().take(if chroma_format == 0 { 1 } else { 3 }).chain(has_opacity.then_some(width * height));
+        let mut seed = 7u32;
+        let planes = sizes.map(|size| {
+            (0..size).map(|_| {
+                seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+                (seed >> 16 & ((1 << depth) - 1)) as u16
+            }).collect()
+        });
+        Native {
+            source_index: 0,
+            random_access: true,
+            width: width as u32,
+            height: height as u32,
+            depths: [depth; 2],
+            chroma_format,
+            planes: planes.collect(),
+            color,
+            sample_aspect: None,
+            is_interlaced: false,
+        }
+    }
+
+    const RGB: ColorInfo = ColorInfo { colour_primaries: None, transfer_characteristics: None, matrix_coefficients: Some(0), full_range: true, chroma_location: None };
+
+    fn ycc(matrix: u8, full_range: bool) -> ColorInfo {
+        ColorInfo { matrix_coefficients: Some(matrix), full_range, ..ColorInfo::default() }
+    }
+
+    fn wish(codec: Codec) -> Wish {
+        Wish { codec, quality: 90, quantizer: 10 }
+    }
+
+    /// Of a colour difference that rises evenly, each new sample is what it is at its place.
+    #[test]
+    fn samples_of_colour_keep_their_places() {
+        let size = (24, 20);
+        for (old, new) in [(1, 3), (2, 3), (4, 3), (3, 1), (3, 2), (1, 2), (2, 1), (1, 1)] {
+            for (from, to) in (0..6).flat_map(|from| (0..6).map(move |to| (from, to))) {
+                let colors = [from, to].map(|location| ColorInfo { chroma_location: Some(location), ..ycc(1, false) });
+                let value = |format: u32, color: &ColorInfo, x: usize, y: usize| {
+                    let ((across, down), (left, top)) = (places(format), place(color));
+                    let left = if across == 1 { 0 } else { left };
+                    let top = if down == 1 { 0 } else { top };
+                    (1000 + 80 * (2 * across * x) as i64 + 80 * left + 56 * (2 * down * y) as i64 + 56 * top) as u16
+                };
+                let plane = |format: u32, color: &ColorInfo| -> Vec<u16> {
+                    let (across, down) = places(format);
+                    (0..size.1 / down).flat_map(|y| (0..size.0 / across).map(move |x| (x, y))).map(|(x, y)| value(format, color, x, y)).collect()
+                };
+                let found = resampled(plane(old, &colors[0]), size, (old, &colors[0]), (new, &colors[1]));
+                let expected = plane(new, &colors[1]);
+                assert_eq!(found.len(), expected.len());
+                // At the edges there is nothing beyond the last sample.
+                let (across, down) = places(new);
+                let (w, h) = (size.0 / across, size.1 / down);
+                for (x, y) in (2..h - 2).flat_map(|y| (2..w - 2).map(move |x| (x, y))) {
+                    assert_eq!(found[y * w + x], expected[y * w + x], "{old} to {new}, {from} to {to}, at {x}, {y}");
+                }
+            }
+        }
+    }
+
+    /// Rec. ITU-R BT.601 and BT.709: what pure colours are.
+    #[test]
+    fn colors_have_the_values_of_the_recommendations() {
+        let pixel = |[r, g, b]: [u16; 3]| Native { planes: vec![vec![g], vec![b], vec![r]], ..picture((1, 1), 3, 8, RGB, false) };
+        let cases = [
+            ([255, 255, 255], [235, 128, 128], [235, 128, 128]),
+            ([0, 0, 0], [16, 128, 128], [16, 128, 128]),
+            ([255, 0, 0], [63, 102, 240], [81, 90, 240]),
+            ([0, 255, 0], [173, 42, 26], [145, 54, 34]),
+            ([0, 0, 255], [32, 240, 118], [41, 240, 110]),
+        ];
+        for (rgb, hd, sd) in cases {
+            for (matrix, expected) in [(1, hd), (6, sd)] {
+                let form = Form { chroma_format: 3, depth: 8, color: ycc(matrix, false), has_opacity: false };
+                let old = Form::of(&pixel(rgb)).unwrap();
+                let found = with_matrix(pixel(rgb).planes, (1, 1), &old, &form, false).unwrap().concat();
+                assert_eq!(found, expected, "{rgb:?} with {matrix}");
+                let back = with_matrix(expected.map(|value| vec![value]).into(), (1, 1), &form, &old, false).unwrap().concat();
+                let near = [rgb[1], rgb[2], rgb[0]].iter().zip(&back).all(|(a, b)| a.abs_diff(*b) <= 2);
+                assert!(near, "{expected:?} gives {back:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_range_is_changed_without_a_shift() {
+        let frame = |values: [u16; 3]| Native { planes: values.map(|value| vec![value]).into(), ..picture((1, 1), 3, 8, ycc(6, false), false) };
+        // 224 steps become 255, so the last ones lie at 0.5 and 255.5.
+        for (from, to) in [([16, 128, 16], [0, 128, 1]), ([235, 240, 128], [255, 255, 128])] {
+            let form = Form::for_codec(Codec::Mjpeg, &frame(from)).unwrap();
+            let fitted = fitted(frame(from), Codec::Mjpeg, &form, false).unwrap();
+            assert_eq!(fitted.frame.planes.concat(), to);
+            assert!(!fitted.is_same);
+        }
+    }
+
+    /// What a decoder shows is what the digest says, and the same as what was given if the
+    /// codec loses nothing.
+    #[test]
+    fn each_codec_gives_back_what_it_says() {
+        let sources = [
+            picture((70, 34), 1, 8, ycc(1, false), false),
+            picture((70, 34), 2, 10, ycc(1, false), false),
+            picture((70, 34), 3, 12, ycc(6, true), false),
+            picture((70, 34), 0, 8, ycc(1, true), false),
+            picture((34, 17), 3, 8, RGB, false),
+            picture((34, 17), 3, 8, RGB, true),
+            picture((34, 17), 3, 16, RGB, true),
+        ];
+        let mut count = 0;
+        for (source, &(name, codec)) in sources.iter().flat_map(|source| CODECS.iter().map(move |codec| (source, codec))) {
+            if matches!(codec, Codec::H264 | Codec::Vp8) {
+                continue;
+            }
+            let copy = || Native { planes: source.planes.clone(), ..*source };
+            let Ok(form) = Form::for_codec(codec, source) else {
+                assert!(source.planes.len() == 4 && !matches!(codec, Codec::Ffv1 | Codec::Png | Codec::Raw | Codec::V408 | Codec::Hap(HapFormat::Alpha)), "{name}");
+                continue;
+            };
+            let size = (source.width, source.height);
+            let encoder = match Encoder::new(wish(codec), form, size) {
+                Ok(encoder) => encoder,
+                Err(e) => panic!("{name}: {}", e.message),
+            };
+            let given = fitted(copy(), codec, &form, true).unwrap();
+            let coded = encoder.encode(&given.frame).unwrap();
+            let (width, height) = (size.0 as usize, size.1 as usize);
+            let (code, depth, boxes) = encoder.entry(true).unwrap();
+            let config = match codec {
+                Codec::Ffv1 => Config::Ffv1(Ffv1Config { width, height, record: boxes[8..].to_vec(), color: form.color }),
+                Codec::Mjpeg => Config::Single(images::Coding::Jpeg(ColorInfo::default(), 0)),
+                Codec::Png => Config::Single(images::Coding::Png(ColorInfo::default())),
+                _ => Config::Plain(plain_pictures::Coding::of_entry(&code, (width, height), depth, None, form.color).unwrap().unwrap()),
+            };
+            let shown = video::decode_alone(&config, coded.data.clone()).unwrap();
+            assert_eq!(digest(&shown), coded.digest, "{name}");
+            if encoder.is_exact() && codec != Codec::V408 {
+                assert_eq!(digest(&shown), digest(&given.frame), "{name}");
+            }
+            if given.is_same && codec.is_exact() {
+                assert_eq!(digest(&shown), digest(source), "{name}");
+                count += 1;
+            }
+            count += 100;
+        }
+        assert_eq!(count, 7500 + 12, "the number of cases, and of those in which nothing changes");
+    }
+
+    #[test]
+    fn values_for_synchronisation_are_avoided() {
+        let mut frame = picture((4, 2), 2, 10, ycc(1, false), false);
+        frame.planes[0][0] = 1023;
+        frame.planes[1][0] = 0;
+        let form = Form::for_codec(Codec::V210, &frame).unwrap();
+        let fitted = fitted(frame, Codec::V210, &form, true).unwrap();
+        assert_eq!((fitted.frame.planes[0][0], fitted.frame.planes[1][0], fitted.is_same), (1019, 4, false));
+    }
+
+    /// A track is transparent if one of its pictures is, and the others come without a plane.
+    #[test]
+    fn an_opaque_picture_of_a_transparent_track_is_opaque() {
+        let form = Form::for_codec(Codec::Ffv1, &picture((8, 4), 3, 8, RGB, true)).unwrap();
+        let opaque = picture((8, 4), 3, 8, RGB, false);
+        let before = digest(&opaque);
+        let given = fitted(opaque, Codec::Ffv1, &form, true).unwrap();
+        assert_eq!(given.frame.planes[3], [255; 32]);
+        assert!(given.is_same && digest(&given.frame) == before);
+        let other = Form { has_opacity: false, ..form };
+        assert!(fitted(picture((8, 4), 3, 8, RGB, true), Codec::Ffv1, &other, true).is_err());
+        assert!(fitted(picture((8, 4), 3, 10, RGB, false), Codec::Ffv1, &form, true).is_err());
+    }
+
+    #[test]
+    fn luma_is_that_of_the_other_colors() {
+        let white = Native { planes: vec![vec![255]; 3], ..picture((1, 1), 3, 8, RGB, false) };
+        assert_eq!(luma(&white, &ycc(1, false), true).unwrap(), [235]);
+        assert_eq!(luma(&white, &ycc(1, true), true).unwrap(), [255]);
+        let gray = Native { planes: vec![vec![512], vec![512], vec![512]], ..picture((1, 1), 3, 10, ycc(1, false), false) };
+        assert_eq!(luma(&gray, &ycc(1, false), true).unwrap(), [128]);
+    }
+
+    #[test]
+    fn what_cannot_be_kept_is_refused() {
+        let fails = |codec, frame: Native| Form::for_codec(codec, &frame).unwrap_err().code;
+        let hdr = ColorInfo { transfer_characteristics: Some(16), ..ycc(9, false) };
+        for codec in [Codec::Mjpeg, Codec::Png, Codec::Hap(HapFormat::Q), Codec::Vp8] {
+            assert_eq!(fails(codec, picture((8, 4), 1, 10, hdr, false)), "unsupported_format");
+        }
+        assert!(Form::for_codec(Codec::V210, &picture((8, 4), 1, 10, hdr, false)).is_ok());
+        assert_eq!(fails(Codec::Ffv1, picture((8, 4), 1, 8, RGB, false)), "unsupported_color_matrix");
+        let frame = picture((8, 4), 1, 8, ycc(10, false), false);
+        let form = Form::for_codec(Codec::Png, &frame).unwrap();
+        assert!(fitted(frame, Codec::Png, &form, true).is_err_and(|e| e.code == "unsupported_color_matrix"));
+        let frame = picture((7, 4), 1, 8, ycc(1, false), false);
+        assert!(Encoder::new(wish(Codec::V210), Form::for_codec(Codec::V210, &frame).unwrap(), (7, 4)).is_err());
+    }
 }

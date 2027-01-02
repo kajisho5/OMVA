@@ -138,6 +138,34 @@ DRAWN = {
 # When how many squares are in the line that has most of them. Two of these times lie
 # between two pictures, and the last one behind the end of the movie.
 SQUARES = [(0, 0), (0.51, 2), (1.0, 5), (1.77, 5), (2.2, 0), (3.0, 1), (9, 1)]
+# name: the codec and the ending of the output, what ffprobe calls the codec and the format
+# of the samples, and how the pictures must be: in which format they are the same as
+# before, or how near they are (PSNR of R, G and B in dB)
+CODED = {
+    f"pictures in {codec}.{ending}": (codec, ending, called, form, demanded)
+    for codec, endings, called, form, demanded in [
+        ("vp8", "mkv webm ivf avi", "vp8", "yuv420p", 37), ("h264", "mkv", "h264", "yuv420p", 40),
+        ("ffv1", "mov mkv avi", "ffv1", "yuv420p", "yuv420p"), ("mjpeg", "mov mp4 mkv", "mjpeg", "yuvj420p", 38),
+        ("png", "mov mkv avi", "png", "rgb24", 40), ("hap", "mov mkv avi", "hap", "rgb0", 32),
+        ("hap_alpha", "mov", "hap", "rgba", 32), ("hap_q", "mov", "hap", "rgb0", 35),
+        ("rawvideo", "mov mkv", "rawvideo", "uyvy422", 38), ("v210", "mov mkv avi", "v210", "yuv422p10le", 38),
+        ("v308", "mov mkv", "rawvideo", "vyu444", 40), ("v408", "mov", "rawvideo", "uyva", 40),
+        ("v410", "mov mkv", "rawvideo", "v30xle", 40), ("r210", "mov avi", "r210", "gbrp10le", 40),
+        ("r10k", "mov mkv", "r10k", "gbrp10le", 40)]
+    for ending in endings.split()
+}
+# The codecs whose samples have to be the same as before, and the noise of the others in dB.
+SOUNDS = {
+    f"sound in {codec}.{ending}": (codec, ending, noise)
+    for codec, endings, noise in [
+        ("aac", "mov mkv", 40), ("flac", "mp4 mkv", None), ("mp2", "mov mkv", 50), ("ac3", "mp4 mkv", 50),
+        ("pcm_u8", "mov mkv", 35), ("pcm_s16le", "mov avi", 80), ("pcm_s16be", "mov mp4", 80), ("pcm_s24le", "mkv avi mp4", None),
+        ("pcm_s24be", "mov", None), ("pcm_s32le", "mov avi", None), ("pcm_s32be", "mov", None), ("pcm_f32le", "mp4 mkv avi", None),
+        ("pcm_f32be", "mov", None), ("pcm_f64le", "mkv mov", None), ("pcm_f64be", "mov", None), ("alaw", "mov mkv avi", 30),
+        ("mulaw", "mov mkv avi", 30), ("adpcm_ima_qt", "mov", 30), ("adpcm_ima_wav", "mov mkv avi", 30), ("adpcm_ms", "mov mkv avi", 35),
+        ("adpcm_yamaha", "mkv avi", 30)]
+    for ending in endings.split()
+}
 CUES = [(0.51, 1.77, "字字"), (1.0, 2.2, "字字字 字字"), (3.0, 9, "<i>字</i>")]
 WHOLE_JOB = "the whole job"
 
@@ -224,6 +252,10 @@ def check(work, name):
         return check_reshaped(work, name)
     if name in DRAWN:
         return check_drawn(path, name, lines)
+    if name in CODED:
+        return check_coded(path, name)
+    if name in SOUNDS:
+        return check_sound_codec(path, name)
 
     (size, rate, layout, length, ending, video, sound, options), request = CASES[name]
     source, output = f"{path}.{ending}", f"{path}-converted.{ending}"
@@ -397,6 +429,61 @@ def check_drawn(path, name, lines):
     demand(worst >= 42, f"the upper half differs from the calculated pictures: PSNR {worst} dB")
 
 
+def check_coded(path, name):
+    """ffmpeg decodes each codec from each container, and gets the pictures of the source at their times."""
+    codec, ending, called, form, demanded = CODED[name]
+    before, after = path + ".mp4", f"{path}-new.{ending}"
+    about = ",setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv"
+    ffmpeg("-f", "lavfi", "-i", WAVES.format(size="160x90", rate=30, length=1) + about, *"-c:v libx264 -crf 4 -bf 2".split(), before)
+    # The pictures of an H.264 movie are copied if it is not told how fine it has to be.
+    report = omva("convert", before, "--output", after, "--picture-codec", codec, *{"h264": ["--qp", "10"], "vp8": ["--qp", "2"]}.get(codec, []))
+    stated = report["pictures"]
+    demand(report["verified"] is True and stated["action"] == "encoded", "it is not verified or not encoded")
+    demand(stated["lossless"] is isinstance(demanded, str), f"lossless is {stated['lossless']}")
+    new = streams(after)[0]
+    demand((new["codec_name"], new["pix_fmt"]) == (called, form), f"ffprobe calls it {new['codec_name']} {new['pix_fmt']}")
+    demand((new["width"], new["height"]) == (160, 90), "the size is another one")
+    numbers = [json.loads(run("ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pts_time,dts_time", "-of", "json",
+                              file).stdout)["packets"] for file in (before, after)]
+    # AVI has only times for decoding, which are those of showing for all codecs here.
+    old, now = (sorted(float(packet.get("pts_time") or packet["dts_time"]) for packet in packets) for packets in numbers)
+    demand(len(old) == len(now) == 30 and max(abs(a - b) for a, b in zip(old, now)) <= 0.0011, f"the pictures are shown at {now}")
+    if isinstance(demanded, str):
+        raw = [ffmpeg("-i", file, "-pix_fmt", demanded, "-f", "rawvideo", "-") for file in (before, after)]
+        demand(raw[0] == raw[1], "the pictures are not the same")
+        return
+    # AVI does not say which colours they are, and ffmpeg takes others for small pictures then.
+    given = "in_color_matrix=bt709:" if ending == "avi" and form.startswith("yuv4") and codec != "vp8" else ""
+    number = "settb=1/30,setpts=N,scale={}out_range=pc:sws_flags=accurate_rnd+full_chroma_int+full_chroma_inp+bicubic,format=gbrp"
+    graph = f"[0:v]{number.format(given)}[a];[1:v]{number.format('')}[b];[a][b]psnr=stats_file=-"
+    found = ffmpeg("-i", after, "-i", before, "-lavfi", graph, "-f", "null", "-").decode()
+    values = [float(value) for value in re.findall(r"psnr_[rgb]:([0-9.]+)", found.replace("inf", "99"))]
+    demand(len(values) == 90 and min(values) >= demanded, f"{len(values) // 3} pictures were compared, the worst plane has {min(values)} dB")
+
+
+def check_sound_codec(path, name):
+    """ffmpeg plays the samples of the source, no more and no less, and at their places."""
+    codec, ending, noise = SOUNDS[name]
+    before, after = path + ".mov", f"{path}-new.{ending}"
+    tones = "aevalsrc='0.4*sin(880*PI*t)+0.05*sin(6222*PI*t)|0.4*sin(1320*PI*t)':s=48000:d=1.003"
+    ffmpeg("-f", "lavfi", "-i", tones, "-c:a", "pcm_s24le" if codec == "pcm_s24be" else "pcm_s24be", before)
+    report = omva("convert", before, "--output", after, "--sound-codec", codec)
+    stated = report["sound"]
+    demand(report["verified"] is True and stated["action"] == "encoded" and stated["clipped_samples"] in (0, None), "not verified, or clipped")
+    demand(stated["lossless"] is (noise is None), f"lossless is {stated['lossless']}")
+    # ffprobe gives both layers the same name in MP4 and MOV.
+    called = {"alaw": "pcm_alaw", "mulaw": "pcm_mulaw", "mp2": "mp3" if ending == "mov" else "mp2"}.get(codec, codec)
+    found = streams(after)[0]
+    demand((found["codec_name"], found["sample_rate"], found["channels"]) == (called, "48000", 2), f"it is {found['codec_name']}")
+    old, new = (array.array("d", ffmpeg("-threads", "1", "-i", file, "-f", "f64le", "-")) for file in (before, after))
+    # ffmpeg also plays what fills the last block up.
+    filling = 2 * 2048 if codec.startswith("adpcm") else 0
+    demand(0 <= len(new) - len(old) <= filling, f"{len(new) // 2} samples instead of {len(old) // 2}")
+    off = sum((a - b) ** 2 for a, b in zip(old, new))
+    energy = sum(a * a for a in old)
+    demand(off == 0 if noise is None else off < energy / 10 ** (noise / 10), f"the noise has {off / energy:.2e} of the energy")
+
+
 def check_whole_job(path, lines):
     """Cut, join, set the volume, add subtitles, all without ffmpeg."""
     source = path + ".mp4"
@@ -424,7 +511,7 @@ def check_whole_job(path, lines):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("-k", default="", help="only cases whose name contains this")
-    chosen = [name for name in [*CASES, *PICTURES, *RESHAPED, *DRAWN, WHOLE_JOB] if parser.parse_args().k in name]
+    chosen = [name for name in [*CASES, *PICTURES, *RESHAPED, *DRAWN, *CODED, *SOUNDS, WHOLE_JOB] if parser.parse_args().k in name]
     for tool in ("cargo", "ffmpeg", "ffprobe"):
         if not shutil.which(tool):
             print(f"{tool} is missing")

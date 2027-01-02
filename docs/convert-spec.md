@@ -1,8 +1,8 @@
-# OMVA convert Component Specification v0.16 Draft
+# OMVA convert Component Specification v0.17 Draft
 
-Created 2026-12-25. The first component of Stage 4. It changes what the other components only copy: this version sets the volume of the sound, gives the pictures another size, part, direction, rate or quality, and adds subtitles, as a track or drawn into the pictures. Reading and writing are stated in movie-model-spec.md, decoding in audio-decode-spec.md and video-decode-backend-spec.md, encoding in encode-spec.md, measuring in loudness-spec.md. Error codes are those of the OMVA Error Taxonomy Registry 0.13.
+Created 2026-12-25. The first component of Stage 4. It changes what the other components only copy: this version sets the volume of the sound, gives the pictures another size, part, direction, rate, quality or codec, and adds subtitles, as a track or drawn into the pictures. Reading and writing are stated in movie-model-spec.md, decoding in audio-decode-spec.md and video-decode-backend-spec.md, encoding in encode-spec.md, measuring in loudness-spec.md. Error codes are those of the OMVA Error Taxonomy Registry 0.13.
 
-Status: Draft. Reference implementation: `src/convert.rs`, `src/convert_pictures.rs`, `src/presented.rs`, `src/scale.rs`, `src/reshape.rs`, `src/filters/recipe.rs`, `src/filters_sound/recipe.rs`, `src/mux/compose.rs`, `src/subtitles.rs`, `src/convert_drawn.rs`, `src/lettering.rs`, `src/font.rs`, `src/raster.rs`.
+Status: Draft. Reference implementation: `src/convert.rs`, `src/convert_pictures.rs`, `src/picture_encode.rs`, `src/sound_encode.rs`, `src/presented.rs`, `src/scale.rs`, `src/reshape.rs`, `src/filters/recipe.rs`, `src/filters_sound/recipe.rs`, `src/mux/compose.rs`, `src/subtitles.rs`, `src/convert_drawn.rs`, `src/lettering.rs`, `src/font.rs`, `src/raster.rs`.
 
 ## 1. Role and Responsibility
 
@@ -16,11 +16,11 @@ Status: Draft. Reference implementation: `src/convert.rs`, `src/convert_pictures
 ```
 convert [--format json|xml|csv] [--faststart | --no-faststart] [--overwrite] <input> --output <path>
         [--loudness <LUFS> | --gain <dB>] [--true-peak <dBTP> [--limiter <dB>]] [--track <n>]
-        [--sound-bit-rate <bits/s>] [--subtitles <path> [--language <code>]]
+        [--sound-codec <name>] [--sound-bit-rate <bits/s>] [--subtitles <path> [--language <code>]]
         [--draw-subtitles <path> --font <path> [--font-number <n>]]
         [--crop <W>x<H>+<X>+<Y>] [--turn 90|180|270] [--mirror] [--upright]
         [--size <W>x<H> | --size <W>x | --size x<H> | --fit <W>x<H> | --fill <W>x<H>]
-        [--rate <N>[/<D>] | --rate <decimal>] [--qp <0-51>] [--plays <n>]
+        [--rate <N>[/<D>] | --rate <decimal>] [--picture-codec <name>] [--qp <n>] [--quality <1-100>] [--plays <n>]
         [--filter '<name> [<argument>=<value> ...]' ...] [--sound-filter '<name> [<argument>=<value> ...]' ...]
 convert --list-filters
 ```
@@ -29,6 +29,7 @@ convert --list-filters
 - `--true-peak` is the highest true peak that the result may have, at most 0
 - `--limiter` lets a limiter lower peaks that would be above `--true-peak`, by at most so many decibels (§4.6). Without it, a volume for which the peaks leave no room is refused
 - `--track` counts the audio tracks from 1 (default 1). The other audio tracks are copied
+- `--sound-codec` is the codec of the new sound (default AAC, §4.7), `--picture-codec` that of the new pictures (default H.264, §5.9). `--quality` belongs to Motion JPEG
 - `--sound-bit-rate` is the average rate of all channels together (default §4.4)
 - `--subtitles` is a SubRip (`.srt`) or WebVTT (`.vtt`) file. The content decides about the format, not the name. `--language` is its language, three lower-case letters of ISO 639-2 (default `und`, undetermined)
 - `--draw-subtitles` is a file of the same kinds. Its text becomes a part of the pictures (§6.5 to §6.8), so every player shows it and nobody can switch it off. `--font` is the font file for it, `--font-number` the font in a file with several, counted from 1 (default 1)
@@ -44,10 +45,10 @@ In this order. The first one that fails ends the run. Encoding begins only when 
 
 1. The output is neither the input nor a subtitle file nor the font nor a file that a filter reads: io_error / output_is_input
 2. The output does not exist, or `--overwrite` is given: io_error / output_exists
-3. A number is outside of its range (`--true-peak` above 0, `--limiter` below 0, `--qp` above 51, `--rate` outside of §5.8, a value that is not finite): invalid_argument / invalid_range
+3. A number is outside of its range (`--true-peak` above 0, `--limiter` below 0, `--qp` above 51 or for VP8 above 127, `--quality` outside of 1 to 100, `--rate` outside of §5.8, a value that is not finite): invalid_argument / invalid_range
 4. The input is read by movie-model-spec.md §3, and its tracks can be copied (cut-extract-join-spec.md §3, 6 to 8)
 5. (sound) The track exists: unsupported_format / no_audio_track, invalid_argument / track_out_of_range. It can be decoded, and its times agree with its sound (audio-decode-spec.md §3 to §5)
-6. (sound) The encoder can write the sound with the requested rate: invalid_argument / invalid_request, with the rates that are possible
+6. (sound, pictures) The codec is known: invalid_argument / invalid_request, with all names. The output has a place for it: unsupported_format / unsupported_codec, with the endings that do. The encoder can write the sound with the requested rate: invalid_argument / invalid_request, with the rates that are possible. `--qp` and `--quality` are only for codecs that have such a number
 7. (pictures) The input has a video track that shows pictures (unsupported_format / no_video_track, no_samples), and they can be decoded (video-decode-backend-spec.md §4, and frame-extract-spec.md §3.3 for Dolby Vision), unless only the file turns them (§5.7). The size and the part are possible (§5.1, §5.7), and the encoder can write it: invalid_argument / invalid_request, unsupported_format / dimensions_exceeded. That a picture is damaged is found when its turn comes
 8. (drawn subtitles) The font can be used and has every character of the text (§6.5), the text fits into the picture (§6.6), and each subtitle appears while the movie shows a picture (§6.7)
 9. (subtitles) The file can be read (§6.1), the input has a video track (unsupported_format / no_video_track), and no subtitle begins behind the end of the movie (§6.3)
@@ -66,15 +67,15 @@ The sound of a track is what the movie plays of it, with its pauses, from the fi
 - With `--true-peak`, the true peak of the sound plus the gain must not be above it
 - Without `--true-peak`, a positive gain must not take a sample beyond full scale. Most players cut such samples off, which is heard as distortion. A sound that already has such samples can be copied or made quieter
 - If one of these does not hold, the result is verification_failed / target_unreachable. The message states the highest possible gain and the loudness that it gives. More takes a limiter, and convert never uses one without being told: it changes the sound
-- **If the loudness is within 0.1 LU of the target, or the gain is at most 0.1 dB, the track is copied**, unless `--sound-bit-rate` is given. 0.1 LU is the tolerance of the result (§4.5), so encoding would cost quality and gain nothing. Applying the same request to its own output therefore changes nothing. The report states the reason
+- **If the loudness is within 0.1 LU of the target, or the gain is at most 0.1 dB, the track is copied**, unless `--sound-bit-rate` or a codec that it does not have is given. 0.1 LU is the tolerance of the result (§4.5), so encoding would cost quality and gain nothing. Applying the same request to its own output therefore changes nothing. The report states the reason
 
 ### 4.3 Encoding
 
-The samples are multiplied by the gain and encoded as AAC-LC (encode-spec.md §11) with the sample rate and channels of the input. There is no conversion to integers in between, and no dithering.
+The samples are multiplied by the gain and encoded as AAC-LC (encode-spec.md §11), or with the codec of §4.7, with the sample rate and channels of the input. There is no conversion to integers in between, and no dithering.
 
 ### 4.4 The Bit Rate
 
-If none is requested: the average rate of the input track, but at least 96,000 bits per second for each channel, and at most what AAC allows at the sample rate. A second encoding with a lower rate than the first would lose more than necessary.
+If none is requested: the average rate of the input track, but at least 96,000 bits per second for each channel, and at most what AAC allows at the sample rate. A second encoding with a lower rate than the first would lose more than necessary. Sound without compression or from a codec that loses nothing has no such rate, and gets 128,000 for each channel.
 
 ### 4.5 What the Result Must Fulfil
 
@@ -114,6 +115,31 @@ With `--limiter`, peaks above the limit are lowered, and nothing else. Every sam
 | — other sound | 0.00046 | 4.60 | 0.56 dB |
 
 `alimiter` limits the samples, not what lies between them. Nobody has listened to these results.
+
+### 4.7 Other Codecs for the Sound
+
+`--sound-codec <name>` encodes the sound of the track with this codec. Alone, it leaves the volume as it is. If the track has this codec already and nothing else is requested, it is copied.
+
+| Name | What is written | Files |
+|---|---|---|
+| `aac` | AAC-LC, the default | MP4, MOV, MKV, AVI, FLV, TS, MXF |
+| `flac` | FLAC with 16 or 24 bits | MP4, MOV, MKV, FLV, Ogg |
+| `mp2` | MPEG-1 and MPEG-2 Audio Layer II | MP4, MOV, MKV, AVI, MPEG-PS, TS |
+| `ac3` | AC-3 | MP4, MOV, MKV, AVI, FLV, MPEG-PS, TS, MXF |
+| `pcm_u8`, `pcm_s16le`, `pcm_s16be`, `pcm_s24le`, `pcm_s24be`, `pcm_s32le`, `pcm_s32be` | Whole numbers | MOV, MKV, AVI, sound files; MP4 except for `pcm_u8`; MXF except for `pcm_u8` |
+| `pcm_f32le`, `pcm_f32be`, `pcm_f64le`, `pcm_f64be` | Real numbers | MP4, MOV, AVI and sound files; of these, MKV has the ones with the lowest byte in front |
+| `alaw`, `mulaw` | 8 bits with the curves of ITU-T G.711 | MOV, MKV, AVI |
+| `adpcm_ima_qt` | IMA ADPCM of QuickTime | MOV |
+| `adpcm_ima_wav`, `adpcm_ms`, `adpcm_yamaha` | ADPCM of Windows | MOV, MKV, AVI |
+
+1. The names are those that probe reports. An output that has no place for the codec is refused before the work, and the message names the endings that have one. An MP4 file has only codecs with a registered name; a `.mov` file becomes a QuickTime file if the codec has its name there
+2. The sample rate and the channels stay. Only one and two channels are encoded
+3. **Whole numbers:** a sample is multiplied by 2^(bits − 1) and rounded, without dither. So sound that had no more bits keeps its samples. The steps of real numbers are finer than those of 24 bits, and FLAC gets 24 bits from them. It gets the bits of the input if that had whole numbers, and 16 if it came from a codec that loses something
+4. **What is beyond full scale** is cut off by the codecs with whole numbers and is counted in `clipped_samples`. §4.2 refuses a positive gain that leads there. If so much is cut off that the loudness changes by more than §4.5 allows, the request is refused with verification_failed / target_unreachable, and the message states the gain that is needed
+5. `lossless` states whether the output plays exactly the samples of the input: no gain, no limiter, no filter, and a codec that has enough bits. It is false for sound from a codec with losses, whose exact samples depend on the decoder
+6. The rate of `mp2` and `ac3` is one of a list. Without a request it is the first one that is not below the rule of §4.4 and not below 128,000 for each channel. Other codecs than `aac`, `mp2` and `ac3` refuse `--sound-bit-rate`
+7. AAC, MPEG audio and AC-3 begin with samples of the encoder: 1024, 481 and 256. The edit list leaves them out, and `CodecDelay` does in Matroska. AVI, FLV and the formats of MPEG cannot say so. They are heard there, and this is named in `not_carried_over`
+8. Everything is decoded again as the output describes it, and the digest of all samples of each channel has to be that of the encoder (`sound.played_digest`)
 
 ## 5. The Pictures
 
@@ -198,6 +224,38 @@ The steps come in this order, whatever the order of the options: the part, the t
 - Each stretch without a pause is divided for itself, from its beginning. Pauses, the beginning and the end stay where they are, and the sound with them. The last picture of a stretch lasts until its end, half a distance to one and a half
 - Pictures that have this rate already, up to and including the last one, are copied, unless something else is requested
 - `repeated` counts the pictures that are shown again, `dropped` those of the input that are not shown at all
+
+### 5.9 Other Codecs for the Pictures
+
+`--picture-codec <name>` encodes the pictures with this codec. If they have it already and nothing else is requested, they are copied. All other requests for the pictures can be combined with it.
+
+| Name | Samples | Loses | Files |
+|---|---|---|---|
+| `h264` | 4:2:0, 8 bits | by `--qp`, 0 to 51 (22) | MP4, MOV, MKV, AVI, FLV, TS, MXF |
+| `vp8` | 4:2:0, 8 bits, BT.601 | by `--qp`, 0 to 127 (22) | MP4, MOV, MKV, WebM, AVI, IVF |
+| `ffv1` | as they are, 8 to 16 bits, also with opacity | nothing | MOV, MKV, AVI |
+| `png` | R, G, B, 8 or 16 bits, also with opacity | nothing but by the conversion | MP4, MOV, MKV, AVI |
+| `mjpeg` | the chroma samples of the input, 8 bits, BT.601 with the full range | by `--quality`, 1 to 100 (90) | MP4, MOV, MKV, AVI |
+| `hap`, `hap_alpha`, `hap_q` | R, G, B, 8 bits; `hap_alpha` with opacity | by its blocks | MOV, MKV, AVI |
+| `rawvideo` | `2vuy`, 4:2:2 with 8 bits; for pictures in R, G and B `raw `, also with opacity | nothing but by the conversion | MOV, MKV, AVI (`2vuy` only) |
+| `v210` | 4:2:2, 10 bits | nothing but by the conversion | MOV, MKV, AVI |
+| `v308`, `v408`, `v410` | 4:4:4, 8 bits, 8 bits with opacity, 10 bits | nothing but by the conversion | MOV, MKV, AVI |
+| `r210`, `r10k` | R, G, B, 10 bits | nothing but by the conversion | MOV, MKV, AVI |
+
+1. **If nothing else changes the pictures, they come from the decoder with all their bits and chroma samples.** With a new size, a part, a frame, a filter or a drawn subtitle, they are 4:2:0 with 8 bits before they are encoded (§5.3)
+2. **The conversion** is done only where the codec needs it:
+   - Another number of chroma samples: each new one is the mean of the old ones around its place, weighted by 1 − d / r, with their distance r or that of the new ones, whichever is greater. So even slopes stay what they are. The old ones lie where the stream says (without a statement as in §5.2), the new ones at the left and in the middle of the rows, and for JPEG in the middle (ITU-T T.871)
+   - Between R, G, B and Y, Cb, Cr by the matrices of BT.601, BT.709 and BT.2020 (1, 5, 6, 9 of ITU-T H.273). Pictures that were R, G and B become BT.709. Without a statement the size decides (§5.3). Another matrix is refused
+   - Another range or number of bits: black, white and the middle of the colour differences stay where they belong, and everything is rounded once
+   - The formats of [Apple's TN2162](https://developer.apple.com/library/archive/technotes/tn2162/_index.html) have the limited range, and 0 to 3 and 1020 to 1023 (0 and 255 of 8 bits) must not appear in them
+3. **VP8 has no colours but those of BT.601** (RFC 6386 §9.2), so the pictures get them. **Gray pictures in FFV1** have the full range, because programs take them so whatever the file says
+4. Pictures that are transparent somewhere need a codec with opacity. Without one they are refused, as are interlaced pictures
+5. High dynamic range (PQ and HLG) is refused for `vp8`, `png`, `mjpeg` and Hap, whose players do not expect it
+6. 4:2:2 needs an even width. Rows of `r210` are filled up to a multiple of 64 pixels, as programs expect
+7. Each picture of all codecs but `h264` and `vp8` stands alone and is a key frame. VP8 has one every two seconds
+8. **What the file says about the pictures:** `colr` has the primaries, the transfer, the matrix and, as `nclx`, the range of the new samples; `pasp` the shape that was stated in the old stream alone. AVI has no place for both, so they are named in `not_carried_over`. FFV1 cannot say where the chroma samples lie; if it is not the usual place, this is named, too
+9. In Matroska, the formats of QuickTime are `V_QUICKTIME` with their whole sample entry
+10. `lossless` states whether every sample of the input is unchanged. Everything that is in the file is decoded again: `pictures.decoded` is the digest of all samples in their full depth, and `pictures.colors` compares what the file says about them with what they are
 
 ## 6. The Subtitles
 
@@ -330,12 +388,12 @@ As in movie-model-spec.md §7, with `action` for each stream and up to four more
 
 | Section | Fields |
 |---|---|
-| `sound` | `track`, `action`, `reason` (if it was copied), `input_lufs`, `input_true_peak_dbtp`, `gain_db`, `limiter_db` (the largest reduction), `limited_seconds` (for how long the sound was lowered by more than 0.1 dB), `output_lufs`, `output_true_peak_dbtp`, `samples`, `bit_rate` (requested or chosen), `average_bit_rate`, `filters` |
-| `pictures` | `track`, `action`, `reason` (if they were not encoded), `input_size`, `size` (both as shown), `qp`, `pictures`, `key_frames`, `psnr_db` and `lowest_psnr_db` (how far the brightness is from what was encoded, over all pictures and in the worst one), `input_bytes`, `bytes`, `average_bit_rate`, `used_part` (of the input) and `filled_part` (of the output, as `<W>x<H>+<X>+<Y>` and as they are shown), `orientation` (how the file turns the pictures now), `rate`, `repeated`, `dropped`, `filters` |
+| `sound` | `track`, `action`, `reason` (if it was copied), `input_lufs`, `input_true_peak_dbtp`, `gain_db`, `limiter_db` (the largest reduction), `limited_seconds` (for how long the sound was lowered by more than 0.1 dB), `output_lufs`, `output_true_peak_dbtp`, `samples`, `codec`, `lossless`, `clipped_samples`, `bit_rate` (requested or chosen), `average_bit_rate`, `filters` |
+| `pictures` | `track`, `action`, `reason` (if they were not encoded), `input_size`, `size` (both as shown), `codec`, `chroma` (`gray`, `4:2:0`, `4:2:2`, `4:4:0`, `4:4:4` or `rgb`), `bits`, `lossless`, `qp`, `quality`, `pictures`, `key_frames`, `psnr_db` and `lowest_psnr_db` (how far the brightness is from what was encoded, over all pictures and in the worst one), `input_bytes`, `bytes`, `average_bit_rate`, `used_part` (of the input) and `filled_part` (of the output, as `<W>x<H>+<X>+<Y>` and as they are shown), `orientation` (how the file turns the pictures now), `rate`, `repeated`, `dropped`, `filters` |
 | `drawn_subtitles` | `path`, `syntax`, `cues`, `left_out`, `shortened`, `markup_removed`, `font` (its full name, from `name`), `fonts` (how many the file has), `font_size` (in samples of the picture as it is shown), `most_lines`, `pictures` (with text), `divided` (pictures, §6.7), `largest_shift_ms` |
 | `subtitles` | `path`, `syntax` (`subrip` or `webvtt`), `language`, `enabled`, `cues`, `left_out`, `shortened`, `markup_removed` |
 
-The `action` of the pictures is `turned` if only the track header changed. `psnr_db` compares the encoded pictures with the scaled ones. It does not say what scaling has taken away.
+The `action` of the pictures is `turned` if only the track header changed. `psnr_db` compares the encoded pictures with the scaled ones. It does not say what scaling or a conversion (§5.9) has taken away. For R, G and B it is the mean of the three, and it is `null` if the codec lost nothing.
 
 A value that cannot be measured is `null`, and so are `limiter_db` and `limited_seconds` if nothing was limited. `output_*` are those of the input if the track was copied.
 
@@ -355,7 +413,7 @@ Compared with ffmpeg 9.1, which does the same with `-af loudnorm` or `-af volume
 
 - Better: the loudness of the result is measured and guaranteed, a limiter works only if it is allowed, only around the peaks, and the report states how much it did (`loudnorm` decides by itself whether it processes the sound dynamically; for short peaks its result is right as well), one encoding is most often enough, peaks beyond full scale and an unreachable target are refused before the work, a request that is fulfilled already changes nothing, subtitles behind the end of the movie and lines that cannot be understood are errors, and statements about the old volume do not stay in the file. Every written picture is read back, a damaged one ends the work with an error, and a movie that begins within a picture keeps that picture and its times. Subtitles are drawn at their time even if one picture lasts for minutes, with the font that was named and no other, and in proportion on samples that are not square
 - Better: a turn costs no quality and no time, where `transpose` encodes again. `-vf fps` takes the nearest picture by default, which can be one that the movie does not show yet; the request here has one meaning
-- Worse: a new size takes about twice as long (comparison-with-ffmpeg.md §4.1). Pictures between two others are not calculated (`minterpolate`, `framerate`), and the colour beside a picture is always black. No other target codecs than H.264 and AAC-LC, no text encodings other than UTF-8 and UTF-16, and two subtitle formats of many. Drawn subtitles have one look: no choice of size, colour and place, no styles of ASS, no scripts that need rules for their letters, no kerning, and no variable fonts
+- Worse: a new size takes about twice as long (comparison-with-ffmpeg.md §4.1). Pictures between two others are not calculated (`minterpolate`, `framerate`), and the colour beside a picture is always black. Of the codecs that ffmpeg writes, 15 for pictures and 21 for sound, and no HEVC, AV1 or VP9 among them; no text encodings other than UTF-8 and UTF-16, and two subtitle formats of many. Drawn subtitles have one look: no choice of size, colour and place, no styles of ASS, no scripts that need rules for their letters, no kerning, and no variable fonts
 
 ## 11. Animations
 
@@ -381,9 +439,12 @@ Compared with ffmpeg 9.1, which does the same with `-af loudnorm` or `-af volume
 7. Sections of the work for several workers at the same time. The parts exist (sound, subtitles and pictures do not depend on each other), the division belongs to the planning layer
 8. Variable fonts, and with them outlines in `CFF2`
 9. A choice of size, colour and place of drawn subtitles
+10. `raw ` in AVI needs rows from the bottom to the top. It is refused
+11. The opacity of `v408` is written by TN2162, from 16 to 235. ffmpeg 9.1 reads it as 0 to 255
 
 ## Change History
 
+- v0.17 (2027-01-02): Other codecs for the sound (§4.7) and the pictures (§5.9). AAC from sound that had lost nothing gets 128,000 bits per second for each channel (§4.4). Filters accept pictures in R, G and B whose file states that in `colr`
 - v0.16 (2027-01-02): Animations in GIF, APNG and WebP are written (§11). Movies with uncompressed pictures, Hap, H.261 and Theora, and animated PNG, can be changed
 - v0.15 (2027-01-02): Filters for pictures and sound (filters-spec.md)
 - v0.14 (2027-01-02): Animations in GIF and WebP, and movies in FFV1, can be changed. The codec of a track is checked only if the track is copied
