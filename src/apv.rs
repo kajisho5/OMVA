@@ -1,4 +1,5 @@
-//! RFC 9924, single primary 422-10 frame per raw access unit, one tile.
+//! RFC 9924. Use AccessUnit for pixel streams and Frame for single-tile
+//! 422-10 coefficient editing.
 //! Blocks are in MB order, coefficients in scan order within each block.
 use crate::{corrupt,unsupported,PErr,R};
 
@@ -84,6 +85,10 @@ impl<'a> Reader<'a> {
 }
 
 fn encode_component(blocks:&[[i16;64]]) -> Vec<u8> {
+    write_blocks(blocks.iter().copied())
+}
+
+fn write_blocks(blocks:impl Iterator<Item=[i16;64]>) -> Vec<u8> {
     let mut bits = Writer::default();
     let (mut prev,mut diff,mut first) = (0i32,20u32,0u32);
     for block in blocks {
@@ -111,11 +116,16 @@ fn encode_component(blocks:&[[i16;64]]) -> Vec<u8> {
 }
 
 fn decode_component(data:&[u8],count:usize) -> R<Vec<[i16;64]>> {
+    let mut blocks = Vec::new();
+    read_blocks(data,count,|_,b| blocks.push(b))?;
+    Ok(blocks)
+}
+
+fn read_blocks(data:&[u8],count:usize,mut emit:impl FnMut(usize,[i16;64])) -> R<()> {
     if data.len()*8<count*2 { return Err(bad("too few APV bits for block count")); }
     let mut bits = Reader::new(data);
     let (mut prev,mut diff,mut first) = (0i32,20u32,0u32);
-    let mut out = Vec::new();
-    for _ in 0..count {
+    for index in 0..count {
         let mut block = [0i16;64];
         diff = bits.symbol(((diff>>1).min(5)) as usize)?;
         let sign = if diff!=0 && bits.get(1)?!=0 { -1 } else { 1 };
@@ -133,11 +143,11 @@ fn decode_component(data:&[u8],count:usize) -> R<Vec<[i16;64]>> {
             if start==1 { first = level; }
             start = i+1;
         }
-        out.push(block);
+        emit(index,block);
     }
     bits.zero((8-bits.pos%8)%8)?;
     if bits.pos/8!=data.len() { return Err(bad("trailing APV component bytes")); }
-    Ok(out)
+    Ok(())
 }
 
 impl Frame {
@@ -157,15 +167,21 @@ impl Frame {
         Ok(())
     }
 
-    /// RFC 9924 section 6.3.1 indexes every coefficient at the block origin.
-    /// Do not silently choose a correction for nonzero coefficients.
+    /// Reconstruct all samples, cropped to the visible 4:2:2 dimensions.
     pub fn pixels(&self) -> R<[Vec<u16>;3]> {
         self.check()?;
-        if self.blocks.iter().flatten().flatten().any(|&v| v!=0) {
-            return Err(no("nonzero APV reconstruction needs clarified coefficient indexing"));
+        let mut out = [Vec::new(),Vec::new(),Vec::new()];
+        for (c,plane) in out.iter_mut().enumerate() {
+            let div = if c==0 { 1 } else { 2 };
+            let w = self.width/div;
+            plane.resize(w*self.height,0);
+            let scale = transform::Scale::new(10,self.qp[c],&[16;64]);
+            for (i,block) in self.blocks[c].iter().enumerate() {
+                let (x,y) = picture::location(i,self.width.div_ceil(16),div);
+                picture::place(plane,w,x,y,scale.inverse(block));
+            }
         }
-        let n = self.width*self.height;
-        Ok([vec![512;n],vec![512;n/2],vec![512;n/2]])
+        Ok(out)
     }
 
     /// Raw stream access unit, level 7.1 band 3. Caller controls frame rate.
@@ -301,3 +317,11 @@ mod tests {
         assert!(Frame::neutral(1,1,0).is_err());
     }
 }
+
+mod transform;
+mod picture;
+mod metadata;
+mod unit;
+pub use picture::{Picture,Format,Color};
+pub use metadata::{Metadata,Payload};
+pub use unit::{AccessUnit,read_unit};

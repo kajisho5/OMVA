@@ -24,7 +24,11 @@ fn main() -> omva::R<()> {
     let coded = f.encode()?;
     let (g,_) = decode(&coded)?;
     assert_eq!(g.blocks,f.blocks);
-    assert!(g.pixels().is_err());
+    // Independent FFmpeg 9.1 reconstruction of the signed extremes.
+    let planes = g.pixels()?;
+    assert_eq!(&planes[0][..8],&[0;8]);
+    assert_eq!(&planes[0][8..16],&[1023;8]);
+    assert_eq!(&planes[2][..8],&[354,323,550,445,520,474,501,491]);
     assert!(Frame::neutral(usize::MAX,2,0).is_err());
     io::stdout().write_all(&bytes).map_err(|_| omva::PErr::new("io_error","write_failed","cannot write APV"))
 }
