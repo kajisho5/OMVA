@@ -10,3 +10,15 @@ OpenType layout now reads a selected face, maps script features and applies GSUB
 Script::parse and frame now take actual UTF-8 ASS/SSA, a font list, output size and time. Rasterizer, override transforms, clipping, karaoke and curve drawing connected. First 39 pinned executable comparisons found one failure. An underline using a fixed offset ends three pixels too low. Use the font post metrics and repeat. Bitmap colors and gvar still pending.
 
 Fixed the underline using post metrics. All four ink edges now within one pixel on the initial 39 samples at alpha >= 16. Added TrueType variable font instantiation with avar, gvar, sparse point interpolation, composite offsets and phantom advance deltas. Rendered the same Roboto text at wght 100, 400, 850. Alpha sums were 169575, 491562, 796254. Noto Color Emoji U+1F600 rendered with 103 RGB values including the background. Added embedded bitmap decoding including PNG checksums. Pending reproducible tests, deliberate defects and full verification.
+
+## Usage
+
+Create Face::read(font_bytes, 1) for each font, or Face::instance with design coordinates. Script::parse takes UTF-8 bytes. Script::frame(&fonts, width, height, ms) returns straight RGBA scanlines. The example accepts script, milliseconds, dimensions and font paths with optional #face and @wght=700 suffixes. A leading @ in an ASS font name selects vertical layout.
+
+## Verification checkpoint
+
+Linux CARGO_PROFILE_DEV_DEBUG=0 cargo clippy passed. SUBTITLE_ROBOTO=/tmp/var.ttf python3 tests/full-subtitles/run_tests.py passed with pinned FFmpeg n9.1-7-gb19b76de55 and system DejaVu Sans. 39/39 bounding boxes at 640 by 360 within one pixel on every side at alpha threshold 16. 28 exactly equal. Remaining differences are at partially covered edge pixels. Font selection confirmed through the executable log. The first SSA comparison used different kerning settings. With kerning off the right edge for Frame is 127 and with it on 125 in both renderers. Independent rectangle checks include timing, layer order, motion, clips, accelerated transforms, rotation, border, fade and karaoke.
+
+6144 damaged inputs completed. 2048 invalid UTF-8 inputs, 1210 of 2048 ASCII edits and 1652 of 2048 truncated or bit-flipped fonts rejected. Some mutations affect unused fields or leave a valid input. No panic. python3 -B tests/full-subtitles/mutations.py passed a clean control then detected seven individual changes to end time, motion time, karaoke units, rotation sign, opacity, clipping and shadow offset.
+
+Full cargo test and check.py are running. No macOS or Windows run yet.

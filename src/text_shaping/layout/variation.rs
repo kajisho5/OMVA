@@ -323,3 +323,21 @@ pub(super) fn instantiate(data:&[u8],tables:&BTreeMap<Tag,(usize,usize)>,axes:&[
     file[hp+8..hp+12].copy_from_slice(&checksum.to_be_bytes());
     Ok(file)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn sparse_tuple_interpolates_untouched_points() {
+        let mut p=0;
+        let x=deltas(&[1,10,30],&mut p,&[0,2],&[0.,20.,80.,100.,0.,0.,0.,0.],&[3]).unwrap();
+        assert_eq!(x,[10.,15.,30.,30.,0.,0.,0.,0.]);
+        let mut xy=[vec![0.;5],vec![0.;5]];
+        let tuple=[0,1,0,10,0,3,128,0,64,0,4,40,0,0,0,0,132];
+        let mut t=tuple;
+        t[5]=7;
+        vary(&[],&t,&[0.25],&[0],&mut xy,&mut 128).unwrap();
+        assert_eq!(xy[0][0],10.);
+        assert!(vary(&[],&tuple,&[0.25],&[0],&mut xy,&mut 128).is_err());
+    }
+}

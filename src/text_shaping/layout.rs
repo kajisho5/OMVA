@@ -567,3 +567,20 @@ impl Face {
 mod variation;
 mod bitmap;
 pub use bitmap::Bitmap;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn context_and_truncations() {
+        // Format 3. Match glyphs 17 and 21 and dispatch lookup 3 at glyph 21.
+        let words=[3u16,2,1,14,20,1,3,1,1,17,1,1,21];
+        let b:Vec<u8>=words.into_iter().flat_map(u16::to_be_bytes).collect();
+        let mut layout=Layout{lookups:&[],selected:BTreeMap::new(),budget:500};
+        let g=[17,21].map(|glyph| Positioned{glyph,cluster:0,advance:0.,x:0.,y:0.,form:*b"isol"});
+        assert_eq!(layout.context(&b,false,&g,0).unwrap(),Some(vec![(1,3)]));
+        assert_eq!(layout.context(&b,false,&g,1).unwrap(),None);
+        for n in 0..b.len() { assert!(layout.context(&b[..n],false,&g,0).is_err()); }
+    }
+}
