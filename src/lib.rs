@@ -67,6 +67,7 @@ pub mod g7xx;
 mod gapless;
 pub mod h264;
 pub mod hevc;
+pub mod hevc_encoder;
 mod imdct;
 pub mod h265;
 pub mod head;
