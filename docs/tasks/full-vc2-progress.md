@@ -106,3 +106,20 @@ streams and their 56 decoded outputs were identical with and without
 optimization on Linux. The first planted tap error was invisible with
 a zero high band. Added a nonzero high pair and reran all 13 fault
 injections. Each now fails the corresponding test.
+
+## Verification checkpoint
+
+- Eight more files at 3840 by 2160, 8-bit 420, LeGall depth 3,
+  Q0 and Q18, grid 15 by 9, matched between the two decoders.
+- Repeated the 168-file comparison after the neutral-component fix.
+  All 84 lossless files recovered the original pixels. 112 of 168
+  matched FFmpeg. The 56 differences include filter 6, non-HQ
+  Fidelity at 10 and 12 bits and non-HQ filters 0, 1, 2, 4 at
+  12 bits. The probes above isolate specific examples. They do
+  not establish the cause of every difference.
+- cargo test passed 1104 tests, none failed or ignored.
+- cargo clippy and cargo clippy --example full_vc2 passed.
+- python3 .claude/skills/verify/check.py full-vc2 theora-dirac-h261
+  passed both components with FFmpeg n9.1.
+- Draft PR #293. Stopped at item 10 by request. Items 11 and 12
+  remain unstarted. Resume with full-speech-codecs from fresh main.
