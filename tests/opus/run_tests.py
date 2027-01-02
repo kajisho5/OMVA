@@ -95,6 +95,13 @@ def check(d, rate):
 if __name__ == '__main__':
     run('cargo', 'build', '--release', '--example', 'opus_encode', '--example', 'opus_decode')
     with tempfile.TemporaryDirectory() as tmp:
+        # Table 56, reset CELT silence and a 20 ms mono duration.
+        packet = bytes([31 << 3, 255, 254])
+        bits = Path(tmp)/'silence.bit'
+        pcm = Path(tmp)/'silence.pcm'
+        bits.write_bytes(struct.pack('>II', len(packet), 1 << 24)+packet)
+        run(BIN/'opus_decode', bits, pcm)
+        assert pcm.read_bytes() == bytes(960*4)
         failures = []
         for rate in (8000, 12000, 16000):
             try:

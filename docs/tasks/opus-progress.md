@@ -88,6 +88,32 @@ Retimed the stage 6 resampler with fixed-point synthesis on both sides. Same 120
 
 `cargo test` passed 674 tests. Both example test targets built (no additional tests). `cargo clippy` and clippy on both examples were clean. `python3 .claude/skills/verify/check.py opus` now passes in 7.7 s with the same nine self-encoded checks and all three external sweeps, including the previously failing 8 kHz input. The SILK-only limitations in stage 1 still apply.
 
-## Next
+## CELT and hybrid continuation
 
-No merge requested. CELT and hybrid streams still require information absent from the permitted reference text.
+Continued codex/opus from 6186dbb. Added reset-state CELT silence decoding, fractional range accounting, hybrid SILK parsing with the shared range state and redundancy bounds, band dimensions and caps, TF and intensity costs, and unsplit PVQ unranking. Numeric extraction from RFC 6716 Appendix A was restricted to the four tables named by §§4.3.1–4.3.3 (tf_select_table, e_prob_model, cache_caps50, LOG2_FRAC_TABLE). The names, provenance and archive license are in src/opus/celt/coefficients.rs. No other implementation text was inspected.
+
+An isolated rustc --test run passed 18 Opus tests. Changing the pulse budget, cap bias and silence probability made codewords, budgets and silence fail respectively. Ran all 12 RFC 8251 .bit vectors through an optimized Rust packet harness with overflow checks and resets after unsupported packets. Summed matching final ranges rose from 4,512 to 4,572 of 20,075. No mismatched successful final ranges. This is not PCM conformance. All 15,549 hybrid or CELT packets reached the prefix parser, including 4,491 hybrid packets.
+
+|Vector|Matching final ranges / packets|
+|---|---:|
+|1|0/2147|
+|2|1185/1185|
+|3|998/998|
+|4|1265/1265|
+|5|0/2037|
+|6|0/1876|
+|7|0/4186|
+|8|15/1247|
+|9|19/1337|
+|10|34/1912|
+|11|0/553|
+|12|1056/1332|
+
+**Incomplete.** The permitted tables do not specify the integer Laplace probability update delegated to ec_laplace_decode in §4.3.2.1, the permitted pulse subsets of §4.3.4.1 or the split gain quantizer of §4.3.4.4. I could not establish these details from the allowed sources. No guessed decoding or substitute PCM. Non-silent CELT, hybrid high-band synthesis, redundant audio and transitions return errors. The full official suite does not pass. No macOS or Windows checks. Repository builds use incremental and debug info off, release LTO off and 16 codegen units.
+
+https://www.rfc-editor.org/rfc/rfc6716
+https://www.rfc-editor.org/rfc/rfc8251
+
+## Repository checks
+
+The full repository checks are running. Record the result before handoff.

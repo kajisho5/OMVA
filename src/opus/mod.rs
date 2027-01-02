@@ -1,6 +1,7 @@
 //! Opus packets, RFC 6716 with the framing corrections of RFC 8251.
 use crate::{corrupt, PErr, R};
 
+pub mod celt;
 mod tables;
 mod lpc;
 mod silk;

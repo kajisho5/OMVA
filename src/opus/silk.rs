@@ -145,6 +145,14 @@ fn parameters(r: &mut Range, band: usize, count: usize, active: bool,
 }
 
 pub(super) fn read(data: &[u8], band: usize, duration: usize, stereo: bool) -> R<(Vec<Interval>,u32)> {
+    let (frames,r) = layer(data,band,duration,stereo)?;
+    if r.tell()+17<=data.len()*8 {
+        return Err(unsupported("unsupported_format","Opus: redundant CELT frame after SILK"));
+    }
+    Ok((frames,r.rng))
+}
+
+pub(super) fn layer(data:&[u8],band:usize,duration:usize,stereo:bool) -> R<(Vec<Interval>,Range<'_>)> {
     if data.len()<2 { return Err(unsupported("unsupported_format","Opus: missing frame requires concealment")); }
     let mut r = Range::new(data);
     let n = (duration/960).max(1);
@@ -181,11 +189,7 @@ pub(super) fn read(data: &[u8], band: usize, duration: usize, stereo: bool) -> R
         let side = side.then(|| parameters(&mut r,band,count,vad[1][i],prev.and_then(|q| q.side.as_ref()),i==0));
         frames.push(Interval { weights,mid,side });
     }
-    // §4.1.2 mandates zero extension. The tell estimate is used here only for §4.5.1.1.
-    if r.tell()+17 <= data.len()*8 {
-        return Err(unsupported("unsupported_format","Opus: redundant CELT frame after SILK"));
-    }
-    Ok((frames,r.rng))
+    Ok((frames,r))
 }
 
 #[cfg(test)]

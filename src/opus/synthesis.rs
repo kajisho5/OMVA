@@ -210,6 +210,7 @@ impl Resampler {
 #[derive(Clone,Default)]
 pub struct Decoder {
     band: Option<usize>,
+    celt_silence: bool,
     mid: Channel,
     side: Channel,
     weights: [i32;2],
@@ -231,7 +232,20 @@ impl Decoder {
     pub fn decode(&mut self, data: &[u8]) -> R<Audio> {
         let p = parse(data)?;
         if p.config>=12 {
-            return Err(unsupported("unsupported_format",&format!("Opus configuration {} requires CELT",p.config)));
+            let layers = super::celt::inspect(data)?;
+            if p.config<16 {
+                return Err(unsupported("unsupported_format","Opus: hybrid high-band synthesis is unavailable"));
+            }
+            if self.band.is_some() || layers.iter().any(|layer| !layer.silence) {
+                return Err(unsupported("unsupported_format","Opus: non-silent CELT or mode transition requires spectral decoding"));
+            }
+            let channels = 1+usize::from(p.stereo);
+            let range = layers.last().ok_or_else(|| invalid("no CELT frame"))?.range;
+            self.celt_silence = true;
+            return Ok(Audio {channels,range,samples:vec![0;channels*p.duration*layers.len()]});
+        }
+        if self.celt_silence {
+            return Err(unsupported("unsupported_format","Opus: CELT to SILK transition requires overlap synthesis"));
         }
         let band = p.config as usize/4;
         let mut next = if self.band==Some(band) { self.clone() } else {
