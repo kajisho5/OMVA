@@ -79,7 +79,7 @@ SLOWER = {
     ("black", "20 s of interlaced 1080p"): (1.9, SLOW_PICTURES + ". The ratio depends on the processor: 1.0 and 1.5 were measured"),
     ("black", "20 s of 1080p with one key frame"): (2.6, SLOW_PICTURES),
     ("black", "20 s of HEVC in 1080p"): (14, SLOW_HEVC + ". OMVA also compares the checksum of each picture"),
-    ("faults", "1 min of 1080p"): (3.0, SLOW_PICTURES + ". Every picture has to be decoded"),
+    ("faults", "1 min of 1080p"): (3.9, SLOW_PICTURES + ". Every picture has to be decoded. The ratio depends on the processor: 2.0 to 3.1 were measured"),
     ("frame", "a picture 10 s behind the only key frame"): (2.4, SLOW_PICTURES),
     ("frame", "a picture in 20 s of HEVC in 1080p"): (3.0, SLOW_HEVC),
     ("black", "20 s of AV1 in 1080p"): (16, SLOW_AV1),
