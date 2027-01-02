@@ -116,4 +116,4 @@ https://www.rfc-editor.org/rfc/rfc8251
 
 ## Repository checks
 
-The full repository checks are running. Record the result before handoff.
+On Linux, cargo test passed (677 tests), cargo clippy and example Clippy completed without warnings, and cargo test for the example succeeded. python3 .claude/skills/verify/check.py opus passed (1/1) with the pinned ffmpeg toolchain.
