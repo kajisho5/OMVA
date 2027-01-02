@@ -67,6 +67,7 @@ pub mod h265;
 pub mod head;
 pub mod input;
 pub mod job;
+pub mod jpeg;
 pub mod lettering;
 pub mod limiter;
 pub mod math;
