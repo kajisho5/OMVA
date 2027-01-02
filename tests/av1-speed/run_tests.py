@@ -14,10 +14,10 @@ def run(*args, data=None):
     return subprocess.run(args, input=data, check=True, stdout=subprocess.PIPE, timeout=120).stdout
 
 
-def check(work, depth, lossless):
+def check(work, depth, lossless, moving=(384, 216, 16)):
     source, out = work / "input.ivf", work / "out.yuv"
     fmt = "yuv420p" if depth == 8 else f"yuv420p{depth}le"
-    width, height, count = (130, 118, 3) if lossless else (384, 216, 16)
+    width, height, count = (130, 118, 3) if lossless else moving
     size = f"{width}x{height}"
     samples = width*height + 2*((width+1)//2)*((height+1)//2)
     frame_size = samples*((depth+7)//8)
@@ -55,3 +55,4 @@ if __name__ == "__main__":
         for bits in (8, 10, 12):
             for exact in (True, False):
                 check(Path(folder), bits, exact)
+        check(Path(folder), 8, False, (646, 418, 4))

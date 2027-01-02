@@ -10,14 +10,19 @@ fn orientation<T: Sample>(p: &Plane<T>, x: usize, y: usize, shift: u32) -> (usiz
             for (line,k) in lines.iter_mut().zip(ids) { line[k] += v; }
         }
     }
-    // Normalize each line by its length. All lengths divide 840.
-    let mut cost = [0;8];
+    // 840 divided by the number of samples on each line. A line of
+    // length n has magnitude at most 128*n, so all costs fit i32.
+    const WEIGHT: [[i32;15];4] = [
+        [840,420,280,210,168,140,120,105,120,140,168,210,280,420,840],
+        [420,210,140,105,105,105,105,105,140,210,420,0,0,0,0],
+        [105,105,105,105,105,105,105,105,0,0,0,0,0,0,0],
+        [420,210,140,105,105,105,105,105,140,210,420,0,0,0,0],
+    ];
+    let mut cost = [0i32;8];
     let mut best = 0;
     for i in 0..8 {
-        let end = [15,11,8,11][i%4];
-        for j in 0..end {
-            let n = match i%4 { 0 => (j+1).min(end-j),2 => 8,_ => (2*(j+1).min(end-j)).min(8) };
-            cost[i] += lines[i][j]*lines[i][j]*(840/n as i32);
+        for (v,w) in lines[i].into_iter().zip(WEIGHT[i%4]) {
+            cost[i] = cost[i].wrapping_add(v.wrapping_mul(v).wrapping_mul(w));
         }
         if cost[i] > cost[best] { best = i; }
     }
@@ -43,6 +48,52 @@ fn filter<const W: usize, T: Sample>(p: &Plane<T>, out: &mut [T], start_row: usi
         let shift = damping.saturating_sub(strength.max(1).ilog2());
         (DIRECTIONS[dir],strength as i16,weights,shift)
     });
+    // Within the picture every directional tap has a complete row.
+    // Convert the six pairs of coordinates to strides once per block.
+    let height = 8 >> p.sy;
+    if x >= 2 && y >= 2 && x+W+2 <= p.w && y+height+2 <= p.h {
+        let pairs = taps.map(|(offsets,strength,weights,shift)| {
+            let steps = offsets.map(|(dx,dy)| dy as isize*p.stride as isize+dx as isize);
+            (steps,strength,weights,shift)
+        });
+        for j in y..y+height {
+            let at = j*p.stride+x;
+            let row = &p.data[at..at+W];
+            let center: [i16;W] = std::array::from_fn(|i| row[i].word() as i16);
+            let (mut lo,mut hi,mut sums) = (center,center,[0i16;W]);
+            for (steps,strength,weights,shift) in pairs {
+                for (step,weight) in steps.into_iter().zip(weights) {
+                    let a = at.wrapping_add_signed(step);
+                    let b = at.wrapping_add_signed(-step);
+                    let plus = &p.data[a..a+W];
+                    let minus = &p.data[b..b+W];
+                    for i in 0..W {
+                        let u = plus[i].word() as i16;
+                        let v = minus[i].word() as i16;
+                        lo[i] = lo[i].min(u.min(v));
+                        hi[i] = hi[i].max(u.max(v));
+                        let left = constrain(u.wrapping_sub(center[i]),strength,shift);
+                        let right = constrain(v.wrapping_sub(center[i]),strength,shift);
+                        sums[i] = sums[i].wrapping_add(weight.wrapping_mul(left.wrapping_add(right)));
+                    }
+                }
+            }
+            let off = at-start_row*p.stride;
+            let dst = &mut out[off..off+W];
+            for i in 0..W {
+                let adjust = (sums[i]+8+(sums[i] >> 15)) >> 4;
+                dst[i] = T::clipped((center[i]+adjust).clamp(lo[i],hi[i]) as u16);
+            }
+        }
+        return;
+    }
+    border::<W,T>(p,out,start_row,x,y,taps);
+}
+
+type Tap = ([(i32,i32);2],i16,[i16;2],u32);
+
+fn border<const W: usize, T: Sample>(p: &Plane<T>, out: &mut [T], start_row: usize, x: usize, y: usize,
+    taps: [Tap;3]) {
     for j in y..y+(8 >> p.sy) {
         let at = j*p.stride+x;
         let center: [i16;W] = std::array::from_fn(|i| p.data[at+i].word() as i16);
@@ -84,27 +135,37 @@ impl<T: Sample> Data<T> {
         let end = self.planes[0].h;
         // Each tap reads the deblocked source, including across the split.
         // Only the destination is divided into disjoint bands.
-        if h.width*h.height >= 512*512 && std::thread::available_parallelism().is_ok_and(|n| n.get() > 1) {
-            let middle = end/16*8;
-            let (mut top,mut bottom): (Vec<_>,Vec<_>) = self.planes.iter().zip(&mut out)
-                .map(|(p,v)| v.split_at_mut((middle >> p.sy)*p.stride)).unzip();
-            let done = std::thread::scope(|scope| -> R<bool> {
-                let work = || self.band(h,middle,end,&mut bottom);
-                if let Ok(worker) = std::thread::Builder::new().spawn_scoped(scope,work) {
-                    self.band(h,0,middle,&mut top);
-                    worker.join().map_err(|_| invalid("AV1 enhancement worker failed"))?;
-                    Ok(true)
-                } else { Ok(false) }
-            })?;
-            if !done {
-                self.band(h,0,middle,&mut top);
-                self.band(h,middle,end,&mut bottom);
-            }
-        } else {
-            let mut rows: Vec<_> = out.iter_mut().map(Vec::as_mut_slice).collect();
-            self.band(h,0,end,&mut rows);
-        }
+        let workers = if h.width*h.height < 512*512 { 1 } else {
+            std::thread::available_parallelism().map_or(1,|v| v.get().min(4))
+        };
+        let mut rows: Vec<_> = out.iter_mut().map(Vec::as_mut_slice).collect();
+        self.split_bands(h,0,end,&mut rows,workers)?;
         Ok(out)
+    }
+
+    fn split_bands(&self, h: &Header, start: usize, end: usize, rows: &mut [&mut [T]], workers: usize) -> R<()> {
+        let upper = workers/2;
+        let middle = start+(end-start)/8*upper/workers*8;
+        if middle == start {
+            self.band(h,start,end,rows);
+            return Ok(());
+        }
+        let (mut top,mut bottom): (Vec<_>,Vec<_>) = self.planes.iter().zip(rows)
+            .map(|(p,v)| v.split_at_mut(((middle-start) >> p.sy)*p.stride)).unzip();
+        let done = std::thread::scope(|scope| -> R<bool> {
+            let work = || self.split_bands(h,middle,end,&mut bottom,workers-upper);
+            if let Ok(worker) = std::thread::Builder::new().spawn_scoped(scope,work) {
+                let first = self.split_bands(h,start,middle,&mut top,upper);
+                worker.join().map_err(|_| invalid("AV1 enhancement worker failed"))??;
+                first?;
+                Ok(true)
+            } else { Ok(false) }
+        })?;
+        if !done {
+            self.band(h,start,middle,&mut top);
+            self.band(h,middle,end,&mut bottom);
+        }
+        Ok(())
     }
 
     fn band(&self, h: &Header, start: usize, end: usize, out: &mut [&mut [T]]) {
@@ -178,4 +239,33 @@ fn direction_and_contrast() {
     assert_eq!(constrain(40,8,0),0);
     assert_eq!(constrain(-2,8,0),-2);
     for taps in &filters::UPSCALE_FILTER { assert_eq!(taps.iter().sum::<i32>(),128); }
+}
+
+#[test]
+fn paired_taps_match_individual_neighbours() {
+    fn compare<const W: usize>(sx: usize,sy: usize) {
+        let mut p = Plane { top:0,w:24,h:24,sx,sy,stride:32,data:vec![0u16;32*24],cells:Vec::new() };
+        for depth in [8,10,12] {
+            let shift = depth-8;
+            for (i,v) in p.data.iter_mut().enumerate() {
+                *v = (((i*13+i/7)%23+100) << shift) as u16;
+            }
+            for dir in 0..8 {
+                for (pri,sec) in [(0,4),(5,0),(15,4),(2,1)] {
+                    let taps = [(dir,pri << shift,[3,3]),((dir+2)%8,sec << shift,[2,1]),
+                        ((dir+6)%8,sec << shift,[2,1])];
+                    let damping: u32 = 5+shift;
+                    let mut fast = p.data[4*p.stride..].to_vec();
+                    let mut slow = fast.clone();
+                    filter::<W,_>(&p,&mut fast,4,8,8,taps,damping);
+                    let steps = taps.map(|(dir,s,w)| (DIRECTIONS[dir],s as i16,w,damping-s.max(1).ilog2()));
+                    border::<W,_>(&p,&mut slow,4,8,8,steps);
+                    assert_eq!(fast,slow);
+                }
+            }
+        }
+    }
+    compare::<8>(0,0);
+    compare::<4>(1,0);
+    compare::<4>(1,1);
 }

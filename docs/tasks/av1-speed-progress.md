@@ -12,9 +12,72 @@ The timing inputs are 16 frames of testsrc2 at 1920×1080, 30 Hz, yuv420p and yu
 
 Original is main. Batch groups output conversion. Native adds byte planes and shared display buffers, windows adds sliding sums and smaller block records, bands adds buffer reuse and parallel enhancement. Final adds integer translation copies. Old and new use the original and final IVF parsing and scheduling without output. The intermediate trials and no-output probes link the respective code with unchanged OMVA support using rustc, opt-level 3, fat LTO, one codegen unit and overflow checks.
 
-## Measurements
+## CDEF follow-up
 
-These tables compare main (original and old), the integer-copy trial (final and whole-null) and the shipped sparse DCT change (shipping and new). The shipping build and the original use the repository release profile. The decode-only runs use a separate IVF harness with identical decoder sources.
+The latest change pairs opposite taps on interior blocks, precomputes six relative offsets per block and uses the eight direction weights from the line lengths. Border samples retain the individual neighbour checks. Split the output on eight-row boundaries across up to four scoped workers, with a serial fallback. The input remains immutable. With 12-bit input the absolute constrained sum is at most 24 × 240, so pairing preserves the signed sum and there is still a single rounding step.
+
+31 AV1 unit tests passed in a standalone test build, including the paired kernel against individual neighbours across 8/10/12 bits, all directions, four strength pairs and three chroma grids. Subtracting the second neighbour instead of adding it made exactly the new test fail. In the repository release build, limiting the process to one, two, three and four CPUs with taskset gave the same bytes as main and ffmpeg for all 12 combinations of that limit and 646×418, four-frame 4:2:0 8-bit, 4:2:2 10-bit and 4:4:4 12-bit video. The component test also exercises 646×418 with an uneven band split.
+
+### Trials
+
+Same 16-frame 1080p fixtures and measurement units as below. All entries are medians of elapsed ms / peak RSS KiB / process CPU ms. Here shipping and new refer to the previous sparse-DCT build. Pairs uses paired taps and the line-weight table with two bands. Four changes only the band split. Quads combines both. Trial binaries use the rustc settings below, with the individual neighbour path subsequently factored into a function for differential testing.
+
+Four interleaved runs with raw output
+
+| Build | 8-bit | 10-bit |
+|---|---:|---:|
+| shipping | 416.27 / 98582 / 1071.36 | 584.04 / 161102 / 1507.18 |
+| pairs | 499.47 / 98532 / 1211.87 | 554.72 / 161322 / 1349.71 |
+| quads | 378.64 / 116252 / 981.9 | 523.23 / 178128 / 1365.66 |
+| ff | 72.93 / 117200 / 171.02 | 138.87 / 190200 / 307.67 |
+
+Four interleaved runs without output
+
+| Build | 8-bit | 10-bit |
+|---|---:|---:|
+| new | 426.44 / 95972 / 1083.3 | 567.78 / 160854 / 1481.11 |
+| quads-timed | 340.33 / 110412 / 950.49 | 487.2 / 169144 / 1278.92 |
+| ff | 56.23 / 82732 / 121.03 | 76.88 / 125206 / 181.81 |
+
+Three interleaved runs with raw output to separate the effects
+
+| Build | 8-bit | 10-bit |
+|---|---:|---:|
+| shipping | 556.43 / 93476 / 1388.56 | 541.44 / 161016 / 1417.27 |
+| four | 392.53 / 118168 / 1091.89 | 585.33 / 177360 / 1529.8 |
+| quads | 366.49 / 116640 / 965.86 | 474.79 / 178884 / 1233.37 |
+
+The paired change on its own lost time at 8 bits in the first comparison. Four workers alone lost time at 10 bits in the second. The combination improved both medians in both comparisons, with higher peak RSS than the two-band build. All raw comparisons were byte-identical. The short clips exhibit run-to-run variability.
+
+### Latest build
+
+Seven interleaved runs, excluding other build and test work, same units. Latest uses the repository release build. Latest-timed uses the no-output harness with the latest decoder. Original and old are main. Shipping and new refer to the previous sparse-DCT version. Every raw comparison against main and ffmpeg passed.
+
+All frames to raw output
+
+| Build | 8-bit | 10-bit |
+|---|---:|---:|
+| original | 843.46 / 182852 / 1783.05 | 905.02 / 188968 / 1861.31 |
+| shipping | 456.77 / 98496 / 1168.6 | 580.76 / 161008 / 1528.54 |
+| latest | 387.67 / 113556 / 1083.75 | 467.32 / 181676 / 1289.36 |
+| ff | 83.18 / 116652 / 189.98 | 118.4 / 192824 / 272.93 |
+
+Ratios to ffmpeg for 8 and 10 bits were 4.66× and 3.95×. Wall time fell 54% and 48% from main and peak RSS fell 38% and 4%.
+
+Decode without writing pictures
+
+| Build | 8-bit | 10-bit |
+|---|---:|---:|
+| old | 705.44 / 179264 / 1711.62 | 771.77 / 185048 / 1841.9 |
+| new | 441.19 / 98532 / 1168.39 | 527.63 / 158720 / 1430.71 |
+| latest-timed | 369.55 / 112972 / 1041.32 | 475.87 / 171616 / 1302.51 |
+| ff | 63.68 / 82780 / 138.03 | 79.37 / 125208 / 191.73 |
+
+Ratios to ffmpeg for 8 and 10 bits were 5.80× and 6.00×. Wall time fell 48% and 38% from main and peak RSS fell 37% and 7%. The three-times target remains unmet. The extra workers use more memory than the previous version. Peak RSS remains below main at both tested depths.
+
+## Previous measurements
+
+These tables compare main (original and old), the integer-copy trial (final and whole-null) and the shipped sparse DCT change (shipping and new). The earlier shipping build and the original use the repository release profile. The decode-only runs use a separate IVF harness with identical decoder sources.
 
 Seven interleaved runs per build. Other repository test and build jobs were excluded from the measurement window. Median elapsed ms / peak RSS KiB / process CPU ms. Each process reads the complete file. Raw output goes to tmpfs and is compared byte for byte outside the timed interval. The no-output builds pass every picture to black_box and check the frame count. The ffmpeg no-output run uses the null muxer. The ffmpeg raw run uses the same pixel format with the rawvideo muxer. Ratios use elapsed time, including process startup.
 
@@ -113,4 +176,4 @@ The three-times goal is not established across the tested modes. No exhaustive b
 
 ## Repository checks
 
-On Linux, cargo test passed (700 tests), cargo clippy and example Clippy completed without warnings, and cargo test for the example succeeded. python3 .claude/skills/verify/check.py av1-speed passed (1/1) with the pinned ffmpeg toolchain. The existing python3 tests/av1/run_tests.py suite also passed all 30 reported cases with the normal release profile, including film grain, super-resolution, loop restoration, profiles, repeated headers and damaged packets.
+After the CDEF change, on Linux, cargo test passed (701 tests), cargo clippy and example Clippy completed without warnings, and cargo test for the example succeeded. python3 .claude/skills/verify/check.py av1-speed passed (1/1) with the pinned ffmpeg toolchain. The existing python3 tests/av1/run_tests.py suite also passed all 30 reported cases again with the local test profile, including film grain, super-resolution, loop restoration, profiles, repeated headers and damaged packets.
