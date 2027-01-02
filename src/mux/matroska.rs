@@ -382,7 +382,7 @@ fn pictures(movie: &Movie, index: usize, entry: usize, format: Format, is_read: 
     Ok(master(0xE0, fields))
 }
 
-fn language(movie: &Movie, track: &Track) -> (String, Option<String>) {
+pub(super) fn language(movie: &Movie, track: &Track) -> (String, Option<String>) {
     let mdhd = find(&track.mdia, b"mdhd").map_or(&[][..], |b| body(&movie.moov, b));
     let at = if mdhd.first() == Some(&1) { 32 } else { 20 };
     let code = mdhd.get(at..at + 2).map_or(0, |d| u16::from_be_bytes([d[0], d[1]]));
@@ -399,7 +399,7 @@ fn language(movie: &Movie, track: &Track) -> (String, Option<String>) {
 }
 
 /// The name of a track, unless it is one that programs give to all tracks of a kind.
-fn track_name(movie: &Movie, track: &Track) -> String {
+pub(super) fn track_name(movie: &Movie, track: &Track) -> String {
     let text = find(&track.mdia, b"hdlr").and_then(|b| body(&movie.moov, b).get(24..)).unwrap_or_default();
     // QuickTime states the length in front.
     let text = match text.split_first() {
@@ -932,8 +932,13 @@ fn read_text(d: &[u8], look: TextLook) -> Option<Text> {
     Some(Text { shown: subtitles::Shown { text, styles: styles_of(&faces) }, has_more })
 }
 
+/// The names of the boxes outside of the movie that say something.
+pub(super) fn other_boxes(movie: &Movie) -> impl Iterator<Item = String> + '_ {
+    movie.boxes.iter().filter(|b| !matches!(&b.typ, b"ftyp" | b"moov" | b"mdat" | b"free" | b"skip" | b"wide")).map(|b| crate::movie::text(&b.typ))
+}
+
 /// The tracks to which the tracks of the movie refer for their chapters.
-fn chapter_tracks(movie: &Movie) -> Vec<usize> {
+pub(super) fn chapter_tracks(movie: &Movie) -> Vec<usize> {
     let mut found = Vec::new();
     for track in &movie.tracks {
         let Some(b) = find(&track.trak, b"tref") else { continue };
@@ -1083,7 +1088,7 @@ fn created(movie: &Movie) -> Option<i64> {
 }
 
 /// The boxes about the movie and its tracks that have no place here.
-fn leave_out(movie: &Movie, lanes: &[Lane], left_out: &mut Vec<String>) -> Option<String> {
+pub(super) fn leave_out(movie: &Movie, tracks: impl IntoIterator<Item = usize>, left_out: &mut Vec<String>) -> Option<String> {
     let d = &movie.moov;
     let inside = |b: &BoxFull, skip: usize| parse_boxes_full(d, b.body_start + skip, b.end).unwrap_or_default();
     let mut title = None;
@@ -1110,8 +1115,8 @@ fn leave_out(movie: &Movie, lanes: &[Lane], left_out: &mut Vec<String>) -> Optio
             }
         }
     }
-    for lane in lanes {
-        let track = &movie.tracks[lane.index];
+    for index in tracks {
+        let track = &movie.tracks[index];
         for b in track.trak.iter().filter(|b| matches!(&b.typ, b"udta" | b"meta" | b"load")) {
             left_out.push(format!("moov/trak[{}]/{}", track.number, name(d, b)));
         }
@@ -1262,10 +1267,8 @@ impl File<'_> {
         let guide = lanes.iter().position(|lane| movie.tracks[lane.index].kind == "video");
         let clusters = divide(&blocks, guide)?;
 
-        let title = leave_out(movie, &lanes, left_out);
-        for b in movie.boxes.iter().filter(|b| !matches!(&b.typ, b"ftyp" | b"moov" | b"mdat" | b"free" | b"skip" | b"wide")) {
-            left_out.push(crate::movie::text(&b.typ));
-        }
+        let title = leave_out(movie, lanes.iter().map(|lane| lane.index), left_out);
+        left_out.extend(other_boxes(movie));
         let end = lanes.iter().map(|lane| movie.timeline(lane.index, clock).end()).max().unwrap_or(0);
         let info = [
             Some(unsigned(0x2AD7B1, (SECOND / TICKS) as u64)),
@@ -1552,7 +1555,7 @@ impl File<'_> {
             let shortened = |title: &str| String::from_utf8_lossy(&title.as_bytes()[..title.len().min(252)]).chars().take(60).collect::<String>();
             checks.push(alike("chapters".to_string(), chapters, &found, |a, b| a.0.abs_diff(b.0) <= 100 && shortened(&a.1) == shortened(&b.1)));
         }
-        let found = leave_out(&output, &[], &mut Vec::new());
+        let found = leave_out(&output, [], &mut Vec::new());
         checks.push(same("title".to_string(), title.as_deref().unwrap_or_default(), found.unwrap_or_default()));
         Ok((streams, passed(checks)?))
     }

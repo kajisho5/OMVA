@@ -74,6 +74,11 @@ overflow-checks = true
 lto = "fat"
 codegen-units = 1
 
+# Tests compile in two thirds of the time and a seventh of the space. A panic says its
+# place without it.
+[profile.dev]
+debug = 0
+
 [lints.rust]
 unsafe_code = "forbid"
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }

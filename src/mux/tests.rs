@@ -774,10 +774,10 @@ fn a_name_that_promises_another_format_is_refused() {
         let options = command::Options::parse(&args, &["--output"], false).unwrap();
         options.check_output().err().map(|error| error.code).unwrap_or_default()
     };
-    for name in ["a.ts", "a.TS", "dir.mp4/a.flac", "a.b.avi", "dir\\a.mp3", ".wav"] {
+    for name in ["a.vob", "a.WMV", "dir.mp4/a.flac", "a.b.m2ts", "dir\\a.mp3", ".wav"] {
         assert_eq!(check(name), "unsupported_output", "{name}");
     }
-    for name in ["a.mp4", "a.m4a", "a.MOV", "a.mkv", "a.webm", "dir.ts/a", "ts", "a.ts.part", "a.unknown"] {
+    for name in ["a.mp4", "a.m4a", "a.MOV", "a.mkv", "a.webm", "a.TS", "a.b.avi", "a.mxf", "dir.ts/a", "ts", "a.ts.part", "a.unknown"] {
         assert_eq!(check(name), "", "{name}");
     }
 }

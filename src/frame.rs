@@ -3,7 +3,7 @@ use omva::input::Input;
 use omva::output::{differs_from, is_free, Temporary};
 use omva::probe::picture::Turn;
 use omva::probe::Value;
-use omva::{csv_escape, jpeg, jpeg2000, json_escape, picture, png, rgb, unsupported, webp, xml_escape, PErr, R};
+use omva::{csv_escape, image_formats, jpeg, jpeg2000, json_escape, picture, png, rgb, unsupported, webp, xml_escape, PErr, R};
 
 #[path = "component.rs"]
 mod component;
@@ -298,6 +298,7 @@ enum Format {
     Jpeg,
     Webp,
     Jp2,
+    Other(image_formats::Format),
 }
 
 /// What a file is made of.
@@ -318,6 +319,7 @@ impl Content {
                 let plane = |channel: usize| pixels.iter().skip(channel).step_by(3).map(|&value| value as u16).collect();
                 jpeg2000::encode(&jpeg2000::Image { width: size.0, height: size.1, depth: 8, planes: vec![plane(0), plane(1), plane(2)] }, true)
             }
+            Content::Lossless { format: Format::Other(format), size, channels, pixels } => other_picture(*format, *size, &with_alpha(pixels, *channels)),
             Content::Lossless { size, channels, pixels, .. } => Ok(png::encode_pixels(size.0, size.1, *channels, pixels)),
             Content::Jpeg { planes, quality } => jpeg::encode(planes, *quality, false),
         }
@@ -340,6 +342,20 @@ impl Content {
                     && pixels.as_chunks::<3>().0.iter().enumerate().all(|(i, pixel)| pixel.map(u16::from) == [red[i], green[i], blue[i]]);
                 ((found.width, found.height, found.depth) == (size.0, size.1, 8) && has_pixels).then_some(found.height)?
             }
+            Content::Lossless { format: Format::Other(format), size, channels, pixels } => {
+                let (found, image_formats::Facts { is_light, .. }) = image_formats::open(*format, &file).ok()?;
+                let mut expected = with_alpha(pixels, *channels);
+                if *format == image_formats::Format::Exr {
+                    // Pixels that are fully transparent have no colour there.
+                    expected.as_chunks_mut::<4>().0.iter_mut().filter(|pixel| pixel[3] == 0).for_each(|pixel| *pixel = [0; 4]);
+                }
+                let value = |(channel, &value): (usize, &f32)| match is_light && channel < 3 {
+                    true => (u32::from(image_formats::value_of(value)) + 128) / 257,
+                    false => (f64::from(value) * 255.0 + 0.5) as u32,
+                };
+                let alike = found.pixels.iter().flat_map(|pixel| pixel.iter().enumerate().map(value)).eq(expected.into_iter().map(u32::from));
+                ((found.width, found.height) == *size && alike).then_some(found.height)?
+            }
             Content::Lossless { size, channels, pixels, .. } => {
                 let found = png::decode(&file).ok()?;
                 let [frame] = &found.frames[..] else { return None };
@@ -354,6 +370,43 @@ impl Content {
     }
 }
 
+/// The file for pixels with the channels R, G, B and A.
+fn other_picture(format: image_formats::Format, (width, height): (usize, usize), rgba: &[u8]) -> R<Vec<u8>> {
+    use image_formats::{Compression, Format, Options};
+    // OpenEXR states amounts of light, multiplied by the opacity.
+    let light: Vec<f32> = match format {
+        Format::Exr => (0..=255).map(|value| image_formats::light_of(f64::from(value) / 255.0) as f32).collect(),
+        _ => Vec::new(),
+    };
+    let value = |(channel, &byte): (usize, &u8)| light.get(byte as usize).filter(|_| channel < 3).copied().unwrap_or(f32::from(byte) / 255.0);
+    let pixels = rgba.as_chunks::<4>().0.iter().map(|pixel| {
+        let mut values = pixel.iter().enumerate().map(value);
+        let mut pixel: [f32; 4] = std::array::from_fn(|_| values.next().unwrap_or(1.0));
+        if format == Format::Exr {
+            let opacity = pixel[3];
+            pixel[..3].iter_mut().for_each(|value| *value *= opacity);
+        }
+        pixel
+    });
+    let image = image_formats::Image { width, height, pixels: pixels.collect() };
+    let compression = match format {
+        Format::Tiff => Compression::Lzw,
+        Format::Tga | Format::Pcx | Format::Sgi => Compression::Rle,
+        Format::Psd => Compression::PackBits,
+        Format::Exr => Compression::Zip,
+        _ => Compression::None,
+    };
+    let bits = match format {
+        Format::Exr => 16,
+        Format::Pbm | Format::Xbm => 1,
+        _ => 8,
+    };
+    image_formats::write_with(format, &image, Options { bits, compression, ..Options::default() }).map_err(|error| match error.category.as_str() {
+        "unsupported_format" => unsupported("unsupported_output", &format!("the picture does not fit into this format: {}", error.message)),
+        _ => error,
+    })
+}
+
 fn with_alpha(pixels: &[u8], channels: usize) -> Vec<u8> {
     match channels {
         3 => pixels.as_chunks::<3>().0.iter().flat_map(|&[r, g, b]| [r, g, b, 255]).collect(),
@@ -363,9 +416,9 @@ fn with_alpha(pixels: &[u8], channels: usize) -> Vec<u8> {
 
 /// Pictures of other formats. A file with an unknown ending, or none, is a PNG, but under one
 /// of these names it would be taken for something else.
-const OTHER_FORMATS: [&str; 28] = [
-    "gif", "bmp", "tif", "tiff", "avif", "heic", "heif", "jxl", "j2k", "tga", "ppm", "pgm", "pnm", "pam", "exr", "dpx", "qoi",
-    "apng", "ico", "svg", "pdf", "psd", "mp4", "mov", "mkv", "webm", "yuv", "rgb",
+const OTHER_FORMATS: [&str; 20] = [
+    "gif", "avif", "heic", "heif", "jxl", "j2k", "hdr", "pfm", "apng", "svg", "pdf", "mp4", "mov", "mkv", "webm", "yuv", "rgb",
+    "sun", "xwd", "fits",
 ];
 
 impl Format {
@@ -376,6 +429,7 @@ impl Format {
             Format::Jpeg => ("jpeg", "JPEG"),
             Format::Webp => ("webp", "WebP"),
             Format::Jp2 => ("jpeg2000", "JPEG 2000"),
+            Format::Other(format) => format.names(),
         }
     }
 
@@ -384,13 +438,31 @@ impl Format {
         let name = output.rsplit(['/', '\\']).next().unwrap_or_default();
         let ending = name.rsplit_once('.').map(|(_, ending)| ending.to_ascii_lowercase()).unwrap_or_default();
         if OTHER_FORMATS.contains(&&*ending) {
-            let message = format!("files of the kind .{ending} are not written; what is written is PNG (.png), JPEG (.jpg, .jpeg), WebP (.webp) and JPEG 2000 (.jp2)");
+            let message = format!("files of the kind .{ending} are not written; what is written is PNG, JPEG, WebP, JPEG 2000 (.jp2), TIFF, BMP, TGA, PBM, PGM, PPM, PAM, QOI, DPX, OpenEXR (.exr), DDS, PCX, SGI, PSD, JPEG-LS (.jls), ICO, XBM and XPM");
             return Err(PErr::new("unsupported_format", "unsupported_output", message));
         }
         Ok(match &*ending {
             "jpg" | "jpeg" => Format::Jpeg,
             "webp" => Format::Webp,
             "jp2" => Format::Jp2,
+            "bmp" | "dib" => Format::Other(image_formats::Format::Bmp),
+            "tif" | "tiff" => Format::Other(image_formats::Format::Tiff),
+            "tga" => Format::Other(image_formats::Format::Tga),
+            "pbm" => Format::Other(image_formats::Format::Pbm),
+            "pgm" => Format::Other(image_formats::Format::Pgm),
+            "ppm" | "pnm" => Format::Other(image_formats::Format::Ppm),
+            "pam" => Format::Other(image_formats::Format::Pam),
+            "qoi" => Format::Other(image_formats::Format::Qoi),
+            "dpx" => Format::Other(image_formats::Format::Dpx),
+            "exr" => Format::Other(image_formats::Format::Exr),
+            "dds" => Format::Other(image_formats::Format::Dds),
+            "pcx" => Format::Other(image_formats::Format::Pcx),
+            "sgi" => Format::Other(image_formats::Format::Sgi),
+            "psd" => Format::Other(image_formats::Format::Psd),
+            "jls" => Format::Other(image_formats::Format::JpegLs),
+            "ico" => Format::Other(image_formats::Format::Ico),
+            "xbm" => Format::Other(image_formats::Format::Xbm),
+            "xpm" => Format::Other(image_formats::Format::Xpm),
             _ => Format::Png,
         })
     }

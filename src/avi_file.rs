@@ -226,7 +226,8 @@ impl File {
     }
 }
 
-fn video(s: &Stream) -> R<(Vec<u8>, (f64,f64), bool)> {
+/// `first`: how the first picture begins.
+fn video(s: &Stream, first: &[u8]) -> R<(Vec<u8>, (f64,f64), bool)> {
     let d = &s.format;
     let width = u16::try_from(long(d,4)).map_err(|_| limit("AVI picture width"))?;
     let height = u16::try_from((long(d,8) as i32).unsigned_abs()).map_err(|_| limit("AVI picture height"))?;
@@ -241,6 +242,14 @@ fn video(s: &Stream) -> R<(Vec<u8>, (f64,f64), bool)> {
             let esds = new_entries::esds(0x20, false, &d[40..])?;
             (new_entries::pictures(b"mp4v", &esds, &facts)?, false)
         }
+        tag @ (b"VP80"|b"VP90") => {
+            let is_vp9 = tag==b"VP90";
+            let config = crate::matroska::vp_record(is_vp9,&[],None,first).ok_or_else(|| bad("the first AVI picture is no key frame"))?;
+            (new_entries::pictures(if is_vp9 { b"vp09" } else { b"vp08" }, &boxed(b"vpcC",&config)?, &facts)?, false)
+        }
+        b"AV01" if d.len()>=44 && d[40]==0x81 => (new_entries::pictures(b"av01", &boxed(b"av1C",&d[40..])?, &facts)?, false),
+        b"MPG1"|b"mpg1"|b"PIM1" => (new_entries::pictures(b"mp4v", &new_entries::esds(0x6A, false, &d[40..])?, &facts)?, false),
+        b"MPG2"|b"mpg2"|b"MPEG" => (new_entries::pictures(b"mp4v", &new_entries::esds(0x61, false, &d[40..])?, &facts)?, false),
         _ => {
             // A bitmap can be bottom-up with padded rows. Keep its original
             // format instead of attributing a different layout to these bytes.
@@ -294,7 +303,9 @@ fn audio(s: &Stream) -> R<(Vec<u8>, Option<u32>)> {
         }
         _ => {
             let [a,b] = kind.to_be_bytes();
-            Ok((sound(&[b'm',b's',a,b], &boxed(b"strf",d)?, bits)?,None))
+            // A-law and µ-law: every point in time is a sample, as in all other formats.
+            let frame = (matches!(kind,6|7) && bits==8 && align==channels && u64::from(s.scale)*u64::from(rate)==u64::from(s.rate)).then_some(u32::from(align));
+            Ok((sound(&[b'm',b's',a,b], &boxed(b"strf",d)?, bits)?,frame))
         }
     }
 }
@@ -336,11 +347,12 @@ fn h264(input: &Input, h: Header, packets: &[Packet], lost: &mut BTreeSet<String
     }, content))
 }
 
-fn track(h: Header, packets: Vec<Packet>, lost: &mut BTreeSet<String>) -> R<ForeignTrack> {
+fn track(input: &Input, h: Header, packets: Vec<Packet>, lost: &mut BTreeSet<String>) -> R<ForeignTrack> {
     let s = h.stream;
     let is_video = &s.kind == b"vids";
     let (entry,size,independent,pcm) = if is_video {
-        let (entry,size,intra) = video(&s)?;
+        let first = packets.iter().find(|p| p.place.length>0).map_or(Ok(Vec::new()), |p| input.bytes(p.place.offset,p.place.length.min(16) as usize))?;
+        let (entry,size,intra) = video(&s,&first)?;
         (entry,size,intra,None)
     } else {
         let (entry,pcm) = audio(&s)?;
@@ -377,7 +389,8 @@ fn track(h: Header, packets: Vec<Packet>, lost: &mut BTreeSet<String>) -> R<Fore
             });
             continue;
         }
-        if !independent && !matches!(s.format.get(16..20), Some(b"FFV1")) {
+        // These show their pictures in the order in which they are coded.
+        if !independent && !matches!(s.format.get(16..20), Some(b"FFV1"|b"VP80"|b"VP90"|b"AV01")) {
             lost.insert("the order in which the pictures are shown, if it is not that of the file".into());
         }
         if !independent && p.key.is_none() { lost.insert("AVI video without verified sync index".into()); }
@@ -427,11 +440,16 @@ fn frames(input: &Input, h: Header, packets: &[Packet], codec: &'static str, los
 /// the first two bits behind the start code B6 (ISO/IEC 14496-2).
 const B_PICTURE: u8 = 2;
 
-/// Pictures of MPEG-4 Visual. The file only says in which order they are decoded: a picture
-/// of any other kind is shown behind the B pictures that follow it.
-fn mpeg4(input: &Input, mut h: Header, packets: &[Packet], lost: &mut BTreeSet<String>) -> R<ForeignTrack> {
+/// `picture_coding_type` of B pictures (H.262, table 6-12). Ten bits stand in front of it.
+const B_MPEG: u8 = 3;
+
+/// Pictures of MPEG-1, MPEG-2 and MPEG-4 Visual. The file only says in which order they are
+/// decoded: a picture of any other kind is shown behind the B pictures that follow it.
+fn mpeg(input: &Input, mut h: Header, packets: &[Packet], lost: &mut BTreeSet<String>) -> R<ForeignTrack> {
     let codes = |d: &[u8]| Vec::from_iter(d.windows(4).enumerate().filter(|(_,w)| w[..3]==[0,0,1]).map(|(at,w)| (at,w[3])));
-    let has_layer = |d: &[u8]| codes(d).iter().any(|code| matches!(code.1, 0x20..=0x2f));
+    let is_visual = !matches!(h.stream.format.get(16..20), Some(b"MPG1"|b"mpg1"|b"PIM1"|b"MPG2"|b"mpg2"|b"MPEG"));
+    let start = if is_visual { 0xb6 } else { 0 };
+    let has_layer = |d: &[u8]| codes(d).iter().any(|code| if is_visual { matches!(code.1, 0x20..=0x2f) } else { code.1==0xb3 });
     let (mut slot, mut slots, mut order, mut waiting) = (i64::from(h.start), Vec::new(), Vec::new(), None);
     let (mut coded, mut first) = (Vec::new(), None);
     for p in packets {
@@ -440,19 +458,20 @@ fn mpeg4(input: &Input, mut h: Header, packets: &[Packet], lost: &mut BTreeSet<S
         if length==0 { continue; }
         let d = input.bytes(offset, length as usize)?;
         let found = codes(&d);
-        let mut pictures = found.iter().filter(|code| code.1==0xb6);
-        let Some(&(at,_)) = pictures.next() else { return Err(bad("an AVI packet without a picture of MPEG-4")) };
-        if pictures.next().is_some() { return Err(limit("several MPEG-4 pictures in one AVI packet")); }
+        let mut pictures = found.iter().filter(|code| code.1==start);
+        let Some(&(at,_)) = pictures.next() else { return Err(bad("an AVI packet without a picture of MPEG")) };
+        if pictures.next().is_some() { return Err(limit(if is_visual { "several MPEG-4 pictures in one AVI packet" } else { "several MPEG pictures in one AVI packet, or two fields" })); }
         if coded.is_empty() && !has_layer(&h.stream.format[40..]) {
             // They are only in front of the first picture then.
-            let end = found.iter().find(|code| matches!(code.1, 0xb3|0xb6)).map_or(0, |code| code.0);
-            if !has_layer(&d[..end]) { return Err(bad("MPEG-4 pictures without the header of their layer")); }
+            let end = found.iter().find(|code| if is_visual { matches!(code.1, 0xb3|0xb6) } else { matches!(code.1, 0|0xb8) }).map_or(0, |code| code.0);
+            if !has_layer(&d[..end]) { return Err(bad("MPEG pictures without the header of their layer")); }
             h.stream.format.truncate(40);
             h.stream.format[..4].copy_from_slice(&40u32.to_le_bytes());
             h.stream.format.extend(&d[..end]);
         }
         let number = coded.len();
-        if d.get(at+4).is_some_and(|byte| byte>>6==B_PICTURE) { order.push(number); } else {
+        let is_b = if is_visual { d.get(at+4).is_some_and(|byte| byte>>6==B_PICTURE) } else { d.get(at+5).is_some_and(|byte| byte>>3&7==B_MPEG) };
+        if is_b { order.push(number); } else {
             if let Some(before) = waiting.replace(number) {
                 order.push(before);
                 first.get_or_insert(before);
@@ -464,7 +483,7 @@ fn mpeg4(input: &Input, mut h: Header, packets: &[Packet], lost: &mut BTreeSet<S
     }
     order.extend(waiting);
     let first = first.or(waiting).ok_or_else(|| bad("an AVI file with no picture that a decoder can begin with"))?;
-    let (entry,size,_) = video(&h.stream)?;
+    let (entry,size,_) = video(&h.stream,&[])?;
     let mut times = vec![0; coded.len()];
     for (&slot,&number) in slots.iter().zip(&order) { times[number] = time(slot, h.stream.scale)?; }
     let length = time(slot-slots.last().copied().unwrap_or(0), h.stream.scale)?;
@@ -538,8 +557,8 @@ pub fn read(input: Input) -> R<(Input, Foreign)> {
             tracks.push(track);
             continue;
         }
-        if &h.stream.kind==b"vids" && matches!(h.stream.format.get(16..20), Some(b"FMP4"|b"DIVX"|b"XVID"|b"DX50"|b"mp4v"|b"MP4V")) {
-            tracks.push(mpeg4(&input,h,&p,&mut file.lost)?);
+        if &h.stream.kind==b"vids" && matches!(h.stream.format.get(16..20), Some(b"FMP4"|b"DIVX"|b"XVID"|b"DX50"|b"mp4v"|b"MP4V"|b"MPG1"|b"mpg1"|b"PIM1"|b"MPG2"|b"mpg2"|b"MPEG")) {
+            tracks.push(mpeg(&input,h,&p,&mut file.lost)?);
             continue;
         }
         let framed = match &h.stream.kind {
@@ -553,7 +572,7 @@ pub fn read(input: Input) -> R<(Input, Foreign)> {
             parts.push(content);
             tracks.push(track);
         } else {
-            tracks.push(track(h,p,&mut file.lost)?);
+            tracks.push(track(&input,h,p,&mut file.lost)?);
         }
     }
     let (movie,_) = foreign::movie(Input::joined(parts),tracks,file.facts)?;

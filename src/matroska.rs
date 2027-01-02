@@ -705,8 +705,12 @@ fn aac_config(entry: &Entry) -> Option<Vec<u8>> {
 /// The content of `vpcC`: profile, level, depth, and the kind of samples. What the
 /// file does not state comes from the first frame.
 fn vp_config(entry: &Entry, first: &[u8]) -> Option<Vec<u8>> {
+    vp_record(entry.codec == "V_VP9", &entry.private, entry.picture.color, first)
+}
+
+pub(crate) fn vp_record(is_vp9: bool, private: &[u8], color: Option<(u16, u16, u16, bool)>, first: &[u8]) -> Option<Vec<u8>> {
     let (mut profile, mut level, mut depth, mut sampling) = (0, None, 8, 1);
-    if entry.codec == "V_VP9" {
+    if is_vp9 {
         let at = &mut 0;
         // An inter picture of the profile 0 states nothing.
         let first = if first.is_empty() { &[0x84, 0][..] } else { first };
@@ -740,7 +744,7 @@ fn vp_config(entry: &Entry, first: &[u8]) -> Option<Vec<u8>> {
             }
         }
         // Numbers, lengths and values of a byte each.
-        for field in entry.private.chunks_exact(3).filter(|field| field[1] == 1) {
+        for field in private.chunks_exact(3).filter(|field| field[1] == 1) {
             match field[0] {
                 1 => profile = field[2] as u32,
                 2 => level = Some(field[2]),
@@ -750,14 +754,14 @@ fn vp_config(entry: &Entry, first: &[u8]) -> Option<Vec<u8>> {
             }
         }
     }
-    let (primaries, transfer, matrix, is_full) = entry.picture.color.unwrap_or((2, 2, 2, false));
+    let (primaries, transfer, matrix, is_full) = color.unwrap_or((2, 2, 2, false));
     let kinds = (depth << 4 | sampling << 1) as u8 | is_full as u8;
     let level = level.unwrap_or(0);
     Some(vec![1, 0, 0, 0, profile as u8, level, kinds, primaries as u8, transfer as u8, matrix as u8, 0, 0])
 }
 
 /// How many samples a packet of Opus has, 48000 a second (RFC 6716, §3.1).
-fn opus_samples(d: &[u8]) -> Option<u32> {
+pub(crate) fn opus_samples(d: &[u8]) -> Option<u32> {
     let &first = d.first()?;
     let number = (first >> 3) as u32;
     let samples = match number {
@@ -773,7 +777,7 @@ fn opus_samples(d: &[u8]) -> Option<u32> {
 }
 
 /// How many samples a frame of FLAC has (RFC 9639, §9.1).
-fn flac_samples(d: &[u8]) -> Option<u32> {
+pub(crate) fn flac_samples(d: &[u8]) -> Option<u32> {
     (d.first() == Some(&0xFF) && d.get(1)? & 0xFC == 0xF8).then_some(())?;
     let code = d.get(2)? >> 4;
     // The number of the frame, coded like a character of UTF-8.

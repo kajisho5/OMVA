@@ -6,6 +6,7 @@
 pub(crate) mod boxes;
 mod command;
 pub mod compose;
+pub mod container;
 mod entries;
 pub mod foreign;
 pub mod matroska;
@@ -472,12 +473,16 @@ fn copy(plan: &Plan, blocks: &[Block], out: &mut impl Write) -> R<Vec<String>> {
 /// name `output`. Its ending decides on the format.
 pub fn write(plan: &Plan, output: &str, overwrite: bool) -> R<Written> {
     let temporary = Temporary::create(output)?;
-    let written = match Format::of(output) {
-        Some(format) => {
+    let written = match (Format::of(output), container::Format::of(output)) {
+        (Some(format), _) => {
             let (movie, not_carried_over) = in_memory(plan)?;
             matroska::write(&movie, format, plan.faststart, &temporary, not_carried_over)?
         }
-        None => write_into(plan, &temporary)?,
+        (None, Some(format)) => {
+            let (movie, not_carried_over) = in_memory(plan)?;
+            container::write(movie, format, &temporary, not_carried_over)?
+        }
+        (None, None) => write_into(plan, &temporary)?,
     };
     temporary.put_in_place(output, overwrite)?;
     Ok(written)

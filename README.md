@@ -21,8 +21,8 @@ OMVA is ahead and where it is behind.
 
 | Component | What it does |
 |---|---|
-| `probe` | Read: inspect MP4/MOV/MKV/WebM/MPEG-TS/AVI/FLV/Ogg/MPEG-PS/MXF/MP3/FLAC/AC-3/AAC/WAV/AIFF/CAF/AU and pictures in JPEG/PNG/GIF/WebP/JPEG 2000, report measured values as JSON / XML / CSV |
-| `remux` | Stream-copy remux of MP4/MOV/MKV/WebM/MPEG-TS/AVI/FLV/Ogg/MPEG-PS/MXF/AIFF/CAF/AU to MP4, MKV or WebM (faststart by default), with built-in verification |
+| `probe` | Read: inspect MP4/MOV/MKV/WebM/MPEG-TS/AVI/FLV/Ogg/MPEG-PS/MXF/MP3/FLAC/AC-3/AAC/WAV/AIFF/CAF/AU and pictures in JPEG/PNG/GIF/WebP/JPEG 2000 and [20 further formats](docs/image-spec.md), report measured values as JSON / XML / CSV |
+| `remux` | Stream-copy remux of MP4/MOV/MKV/WebM/MPEG-TS/AVI/FLV/Ogg/MPEG-PS/MXF/AIFF/CAF/AU to MP4, MKV, WebM (faststart by default) or one of [12 further formats](docs/containers-spec.md) such as MPEG-TS, AVI, FLV and MXF, with built-in verification |
 | `cut` | Stream-copy cutting that starts with the picture on the screen at the requested time; reports the actual start, and how much is still in the file but not played |
 | `extract` | Extract one audio track to M4A; the chosen track is stated in the report |
 | `join` | Stream-copy concatenation; refuses inputs whose stream parameters do not match |
@@ -32,7 +32,7 @@ OMVA is ahead and where it is behind.
 | `silence` | Detect silent segments in PCM WAV audio; reports sample-exact segment boundaries with measured peaks, and verifies the detection with an independent second scan before reporting |
 | `black` | Detect black segments in the video track (H.264, HEVC, AV1, VP9, VP8, MPEG-2, FFV1, Motion JPEG or PNG) of a movie, or an animation in GIF or WebP; every picture that the movie shows is decoded by an in-house backend and examined; reports picture-exact boundaries (positions, ticks, seconds) with the luma threshold it used, and verifies the detection with independent second counts and a second scan before reporting. Slower than ffmpeg's `blackdetect` |
 | `faults` | Find what makes somebody send a finished movie back: a silent or clipped channel, channels with opposite phase or the same sound, a picture that stands still, uneven times of the pictures, and sound that is not as long as the pictures. States for each finding where it is, what was measured and the limit, and names everything that it could not examine |
-| `frame` | Extract the picture that is on the screen at a specified time from a movie in H.264, HEVC, AV1, VP9, VP8, MPEG-2, FFV1, Motion JPEG or PNG, or from an animation in GIF or WebP, or convert a file with a single picture in JPEG, PNG, GIF, WebP or JPEG 2000 (decoded by an in-house backend), and write it as PNG, JPEG, WebP or JPEG 2000 the way it is shown: upright, with the colours the file states, and with its transparency in PNG and WebP; the report states when this picture appears and disappears, and whether it is interlaced |
+| `frame` | Extract the picture that is on the screen at a specified time from a movie in H.264, HEVC, AV1, VP9, VP8, MPEG-2, FFV1, Motion JPEG or PNG, or from an animation in GIF or WebP, or convert a file with a single picture in JPEG, PNG, GIF, WebP, JPEG 2000 or [20 further formats](docs/image-spec.md) such as TIFF, OpenEXR, DPX and PSD (decoded by an in-house backend), and write it as PNG, JPEG, WebP, JPEG 2000 or one of 18 of those formats the way it is shown: upright, with the colours the file states, and with its transparency where the format has one; the report states when this picture appears and disappears, and whether it is interlaced |
 | `share` | Divide the subtitling of one file among several agents (AIs, programs or people) that work at the same time: cuts the sound at pauses, gives each section to one agent at a time, takes sections back from agents that stopped, and puts the results together, stating where there is sound but no subtitle. It does not recognize speech itself |
 | `analyze` | Cross-cutting "material map": in a single invocation, return a structured report bundling basic information (probe), silence intervals, loudness values, keyframe times, and chapters; produces no output media |
 
@@ -67,14 +67,14 @@ request.
 
 | | OMVA | ffmpeg 9.1 |
 |---|---|---|
-| Functions (formats, codecs and filters) | 154 | 1,930 |
-| Right answers to 127 questions about the jobs that both can do | 126 | 82 |
-| Wrong answers reported as success | 0 | 45 |
-| Jobs whose result is JSON, of 45 | 45 | 2 |
+| Functions (formats, codecs and filters) | 215 | 1,930 |
+| Right answers to 131 questions about the jobs that both can do | 130 | 83 |
+| Wrong answers reported as success | 0 | 48 |
+| Jobs whose result is JSON, of 47 | 47 | 2 |
 | Result | Verified before it is returned | The caller has to check it |
 | Failure | One line of JSON with a registered code, no output left behind | Text in the log, often with exit code 0 |
-| Faster, of 45 jobs (9 are level) | 17 | 19 |
-| Less memory, of 45 jobs (1 is level) | 37 | 7 |
+| Faster, of 47 jobs (9 are level) | 17 | 21 |
+| Less memory, of 47 jobs (2 are level) | 37 | 8 |
 | Dependencies | The standard library of Rust | Optional libraries, dozens of them in the usual builds |
 | License of the code (patents on codecs are a separate matter for both) | MIT | LGPL or GPL, depending on the build |
 

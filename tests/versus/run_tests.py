@@ -44,11 +44,18 @@ FOLDER = MEMORY if os.path.isdir(MEMORY) and shutil.disk_usage(MEMORY).free > 4e
 # What of the things that ffmpeg lists OMVA can do too, within the limits that its
 # specifications state. The names are those of ffmpeg.
 COUNTERPARTS = {
-    "demuxers": ("formats to read", ["aac", "ac3", "aiff", "au", "avi", "caf", "eac3", "flac", "flv", "gif", "gif_pipe", "j2k_pipe", "jpeg_pipe", "matroska,webm", "mov,mp4,m4a,3gp,3g2,mj2", "mp3", "mpeg", "mpegts", "mxf", "ogg", "png_pipe", "srt", "wav", "webp_anim", "webp_pipe", "webvtt"]),
-    "muxers": ("formats to write", ["ipod", "matroska", "mov", "mp4", "wav", "webm", "webp"]),
-    "decoders": ("decoders", ["aac", "ac3", "av1", "eac3", "ffv1", "flac", "gif", "h264", "hevc", "jpeg2000", "mjpeg", "mp3", "mpeg2video", "pcm_alaw", "pcm_f32be", "pcm_f32le", "pcm_f64be", "pcm_f64le", "pcm_mulaw",
-                              "pcm_s16be", "pcm_s16le", "pcm_s24be", "pcm_s24le", "pcm_s32be", "pcm_s32le", "pcm_s8", "pcm_u8", "png", "subrip", "vp8", "vp9", "webp", "webp_anim", "webvtt"]),
-    "encoders": ("encoders", ["aac", "jpeg2000", "libwebp", "libx264", "mjpeg", "mov_text", "pcm_s16le", "pcm_s24le", "pcm_s32le", "pcm_u8", "png"]),
+    "demuxers": ("formats to read", ["aac", "ac3", "aiff", "au", "avi", "bmp_pipe", "caf", "dpx_pipe", "eac3", "exr_pipe", "flac", "flv", "gif", "gif_pipe",
+                                     "hdr_pipe", "ico", "j2k_pipe", "jpeg_pipe", "jpegls_pipe", "matroska,webm", "mov,mp4,m4a,3gp,3g2,mj2", "mp3", "mpeg",
+                                     "mpegts", "mxf", "ogg", "pam_pipe", "pbm_pipe", "pcx_pipe", "pfm_pipe", "pgm_pipe", "png_pipe", "ppm_pipe", "psd_pipe",
+                                     "qoi_pipe", "sgi_pipe", "srt", "tiff_pipe", "wav", "webp_anim", "webp_pipe", "webvtt", "xbm_pipe", "xpm_pipe"]),
+    "muxers": ("formats to write", ["aiff", "au", "avi", "caf", "flv", "ico", "ipod", "matroska", "mov", "mp4", "mpeg", "mpegts", "mxf", "oga", "opus", "wav",
+                                    "webm", "webp"]),
+    "decoders": ("decoders", ["aac", "ac3", "av1", "bmp", "dpx", "eac3", "exr", "ffv1", "flac", "gif", "h264", "hdr", "hevc", "jpeg2000", "jpegls", "mjpeg",
+                              "mp3", "mpeg2video", "pam", "pbm", "pcm_alaw", "pcm_f32be", "pcm_f32le", "pcm_f64be", "pcm_f64le", "pcm_mulaw", "pcm_s16be",
+                              "pcm_s16le", "pcm_s24be", "pcm_s24le", "pcm_s32be", "pcm_s32le", "pcm_s8", "pcm_u8", "pcx", "pfm", "pgm", "png", "ppm", "psd",
+                              "qoi", "sgi", "subrip", "targa", "tiff", "vp8", "vp9", "webp", "webp_anim", "webvtt", "xbm", "xpm"]),
+    "encoders": ("encoders", ["aac", "bmp", "dpx", "exr", "jpeg2000", "jpegls", "libwebp", "libx264", "mjpeg", "mov_text", "pam", "pbm", "pcm_s16le",
+                              "pcm_s24le", "pcm_s32le", "pcm_u8", "pcx", "pgm", "png", "ppm", "qoi", "sgi", "targa", "tiff", "xbm"]),
     "filters": ("filters", ["acompressor", "afade", "agate", "alimiter", "amix", "aphasemeter", "aphaser", "asoftclip", "avgblur", "bass", "bilateral",
                             "biquad", "blackdetect", "boxblur", "chorus", "chromakey", "colorchannelmixer", "colorkey", "colorlevels", "colortemperature",
                             "convolution", "crop", "crossfeed", "curves", "deblock", "deesser", "delogo", "despill", "dilation", "drawgrid", "ebur128",
@@ -73,6 +80,7 @@ SLOW_FILTERS = "each pixel goes through real numbers one after the other, and OM
 SLOW_ENCODING = "x264 has vector instructions written by hand, and OMVA encodes at a finer quality by default"
 SLOWER = {
     ("remux", "1 min of 1080p to MKV"): (2.4, "the movie is verified in memory before it is written, and the file again afterwards. The ratio depends on the processor: 1.3 and 2.0 were measured"),
+    ("remux", "1 min of 1080p to a transport stream"): (2.8, "the finished file is read back and compared with the movie, packet by packet. The ratio depends on the processor: 1.8 was measured"),
     ("decode", "5 min of FLAC"): (2.2, "the MD5 checksum of the samples is compared, and the output is read back and compared. Each of them is the work of one thread, whose share depends on the processor"),
     ("decode", "5 min of AC-3 in 5.1"): (1.8, "the output is read back and compared, and the decoder has no vector instructions written by hand. The ratio depends on the processor: 1.1 and 1.4 were measured"),
     ("black", "1 min of 1080p"): (1.7, SLOW_PICTURES),
@@ -91,6 +99,7 @@ SLOWER = {
     ("black", "20 s of MPEG-2 in 1080p"): (11, SLOW_AV1),
     ("frame", "a photo of 12 megapixels as PNG"): (2.8, SLOW_PHOTOS),
     ("frame", "a PNG of 12 megapixels as JPEG"): (4.5, SLOW_PHOTOS),
+    ("frame", "a photo of 12 megapixels as TIFF"): (18, "each sample passes through a real number, on one thread, and the file is read back and compared. ffmpeg packs the bytes by a simpler method, which finds only equal neighbours"),
     ("convert", "5 s of 1080p as 720p"): (2.4, SLOW_ENCODING),
     ("convert", "5 s of 1080p with a fade and stronger colours"): (6, SLOW_FILTERS),
     ("convert", "subtitles drawn into 5 s of 1080p"): (2.4, SLOW_ENCODING),
@@ -102,6 +111,7 @@ LARGER = {
     ("black", "20 s of HEVC in 1080p"): (3.2, LARGE_HEVC),
     ("frame", "a picture in 20 s of HEVC in 1080p"): (1.6, LARGE_HEVC),
     ("frame", "a photo of 12 megapixels as PNG"): (2.6, "the pixels before and after the writing are in memory for the comparison"),
+    ("frame", "a photo of 12 megapixels as TIFF"): (2.8, "the samples are real numbers in memory, before the writing and after it"),
     ("frame", "a PNG of 12 megapixels as JPEG"): (1.6, "the same, and the pixels are read with 16 bits each"),
     ("black", "20 s of AV1 in 1080p"): (7, LARGE_AV1),
     ("black", "20 s of VP9 in 1080p"): (6.5, LARGE_AV1),

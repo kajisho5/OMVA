@@ -219,6 +219,12 @@ def remux(score, folder):
     ):
         score.ask_of_files(question, "the same", lambda path: unlike(truth, presented(path)) or "the same", "copy.mkv",
                            [source], ["-i", source, "-map", "0", "-c", "copy"])
+    score.ask_of_files("written to a transport stream", "the same", lambda path: unlike_stream(pictures, path), "copy.ts",
+                       [plain], ["-i", plain, "-map", "0", "-c", "copy"])
+    # Between two key frames begins what is shown. AVI has no place for that.
+    hidden = with_edits(plain, folder("begun.mp4"), [(5, REORDERING + Fraction(5, 2))])
+    score.ask_of_files("pictures that the movie hides, written to AVI", "refused", lambda path: "success", "copy.avi",
+                       [hidden], ["-i", hidden, "-map", "0", "-c", "copy"])
     half = half_a_file(folder)
     score.ask_of_files("half a file", "refused", lambda path: "success", "half.mp4", [half], ["-i", half, "-map", "0", "-c", "copy"])
 
@@ -622,6 +628,12 @@ def frame(score, folder):
                                                   "-frames:v", "1", "-c:v", "jpeg2000", "-pred", "1", path))
     score.ask_of_files("the gray of a JPEG 2000 picture in sYCC", 200, lambda path: ffmpeg("-i", path, "-f", "rawvideo", "-pix_fmt", "rgb24", "-")[0],
                        "picture.png", [gray], ["-i", gray], 1)
+    # OpenEXR states amounts of light. Half of that of white is 188 on a screen (IEC 61966-2-1).
+    first = lambda path: ffmpeg("-i", path, "-f", "rawvideo", "-pix_fmt", "rgb24", "-")[0]
+    light = folder("light.exr", lambda path: ffmpeg("-f", "lavfi", "-i", "color=black:size=64x48,format=gbrpf32le,geq=r=0.5:g=0.5:b=0.5", "-frames:v", "1", path))
+    score.ask_of_files("the gray of an OpenEXR picture with half of the light", 188, first, "picture.png", [light], ["-i", light], 1)
+    white = folder("white.bmp", lambda path: ffmpeg("-f", "lavfi", "-i", "color=white:size=64x48", "-frames:v", "1", "-pix_fmt", "rgb444le", path))
+    score.ask_of_files("the white of a BMP picture with 4 bits", 255, first, "picture.png", [white], ["-i", white])
     # Each picture of this stream comes with its checksum.
     data = bytearray(read(hevc))
     first = data.index(b"mdat") + 4
