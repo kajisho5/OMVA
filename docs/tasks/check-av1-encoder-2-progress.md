@@ -6,3 +6,5 @@ Run python3 tests/check-av1-encoder-2/run_tests.py /path/to/target/release/examp
 * All 18 streams and 1,668 output pictures compared equal between the two decoders down to component order, low bits and display order. The six lossless runs (556 pictures) also matched their source samples exactly.
 * Detected a missing sample, frame rotation, exchanged chroma planes, changed low bits, reversed word endianness and a one-word displacement. Refused 2,048 distinct partial 64×48 10-bit pictures without creating an output.
 * This check does not establish a file size ratio or cover other chroma grids, rate targeting or cross-platform portability. The measured compression limits in #275 still apply.
+
+Rechecked the same suite after palette support at 9261952. All 1,668 pictures still matched and the six planted changes and 2,048 truncations were detected. The additional screen.py suite in #275 checked 150 decoded pictures with the new mode.
