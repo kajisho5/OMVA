@@ -1,4 +1,4 @@
-//! RFC 6386 intra-only encoder. 4x4 block averages, one token partition.
+//! RFC 6386 VP8. Use Encoder for video or keyframe for the original DC-only preview.
 use crate::{corrupt,unsupported,R};
 
 // Probability data from RFC 6386 section 13.4, plane/band/context order.
@@ -295,3 +295,10 @@ mod tests {
         assert_eq!(&packet[461..], &[17,115,247,175,141,128,0,0]);
     }
 }
+
+mod tables;
+mod transform;
+mod motion;
+mod stream;
+mod entropy;
+pub use stream::{Encoder,FrameInfo,LoopFilter,Rate};
