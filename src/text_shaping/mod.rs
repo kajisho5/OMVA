@@ -49,11 +49,14 @@ pub fn japanese_breaks(s:&str) -> R<Vec<usize>> {
     let boundaries = graphemes(s)?;
     let class = |i:usize| s[i..].chars().next().map_or("",|c| prop(data::L,c));
     let mut out = Vec::new();
+    let mut after_open = false;
     for pair in boundaries.windows(2) {
         let (a,b) = (class(pair[0]),class(pair[1]));
+        // UAX #14 LB14, OP SP* ×. Mandatory breaks still take priority.
+        if a!="SP" { after_open = a=="OP"; }
         let mandatory = matches!(a,"BK"|"CR"|"LF"|"NL");
         let prohibited = matches!(b,"BK"|"CR"|"LF"|"NL"|"SP"|"CL"|"CP"|"CJ"|"NS"|"EX"|"IS"|"BA"|"HY"|"IN"|"WJ"|"GL"|"QU")
-            || matches!(a,"OP"|"WJ"|"GL"|"QU");
+            || after_open || matches!(a,"WJ"|"GL"|"QU");
         let candidate = matches!(a,"ID"|"CJ"|"NS"|"CL"|"CP"|"EX"|"IS"|"SP"|"BA"|"HY"|"ZW")
             || matches!(b,"ID"|"OP");
         if pair[1]==s.len() || mandatory || (!prohibited && candidate) { out.push(pair[1]); }
@@ -161,18 +164,21 @@ pub fn ligature(d:&[u8],glyphs:&[u16]) -> R<Option<(u16,usize)>> {
     let set = offset(d,6+2*i,6+2*n)?;
     let count = word(set,0)? as usize;
     let mut budget = 1_000_000usize;
+    let mut preferred = None;
     for k in 0..count {
         let record = offset(set,2+2*k,2+2*count)?;
         let size = word(record,2)? as usize;
         if size<2 { return Err(bad("ligature has fewer than two glyphs")); }
         budget = budget.checked_sub(size).ok_or_else(|| no("ligature comparison limit exceeded"))?;
         let rest = bytes(record,4,2*(size-1))?;
-        if size<=glyphs.len() && rest.chunks_exact(2).zip(&glyphs[1..size])
+        if preferred.is_none() && size<=glyphs.len() && rest.chunks_exact(2).zip(&glyphs[1..size])
             .all(|(b,&g)| b==g.to_be_bytes()) {
-            return Ok(Some((word(record,0)?,size)));
+            // Preference is in table order. Validate the remaining records
+            // of this selected set even after finding the first match.
+            preferred = Some((word(record,0)?,size));
         }
     }
-    Ok(None)
+    Ok(preferred)
 }
 
 /// GPOS PairPos format 1 with a single signed advance on the first glyph.
@@ -234,4 +240,35 @@ pub fn layers(d:&[u8],glyph:u16) -> R<Vec<(u16,u16)>> {
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opening_punctuation_holds_across_spaces() {
+        assert_eq!(japanese_breaks("「  あい").unwrap(),[8,11]);
+        assert_eq!(japanese_breaks("「  \nあ").unwrap(),[6,9]);
+        assert_eq!(japanese_breaks("日 本").unwrap(),[4,7]);
+        assert_eq!(japanese_breaks("「  ").unwrap(),[5]);
+    }
+
+    #[test]
+    fn preferred_ligature_does_not_hide_truncated_alternatives() {
+        let single_data:Vec<_> = [2u16,8,1,42,1,1,5].into_iter().flat_map(u16::to_be_bytes).collect();
+        assert_eq!(single(&single_data,5).unwrap(),42);
+        let data:Vec<_> = [1u16,8,1,14,1,1,5,2,6,12,17,2,6,18,2,6]
+            .into_iter().flat_map(u16::to_be_bytes).collect();
+        assert_eq!(ligature(&data,&[5,6]).unwrap(),Some((17,2)));
+        assert_eq!(ligature(&data,&[5,7]).unwrap(),None);
+        for i in 0..data.len() {
+            assert!(ligature(&data[..i],&[5,6]).is_err(),"length {i}");
+        }
+        for (pos,v) in [(3,4),(11,4),(17,2),(19,0),(19,1),(23,1),(29,1)] {
+            let mut changed = data.clone();
+            changed[pos] = v;
+            assert!(ligature(&changed,&[5,6]).is_err());
+        }
+    }
 }
