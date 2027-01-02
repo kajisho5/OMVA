@@ -73,3 +73,14 @@ streams, passed. All 12 reference Hap movies and 25 OMVA movies supported
 by FFmpeg agreed on the decoded components. Hap7 and HapH used native
 round trips and independent OpenGL texture readback. All eleven isolated
 mistakes were detected. Full workspace validation is running.
+
+## Final verification
+
+All 1006 cargo tests passed. Both cargo clippy and cargo clippy --example
+full_raw_video were clean. The pinned check.py full-raw-video raw-video
+run passed 2/2 components. Debug and optimized builds on x86-64 Linux
+agreed on 157 files. The independent binary Snappy comparison passed
+72 checks up to 4096 by 4096. Six extra 1080p and 4K HapY, HapM and Hap5
+movies decoded to identical RGBA in FFmpeg 9.1 and OMVA. No physical GPU,
+macOS or Windows run. Draft https://github.com/kajisho5/OMVA/pull/264
+remains unmerged.
