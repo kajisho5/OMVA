@@ -268,9 +268,22 @@ impl Syntax {
     }
 }
 
+// Account in bits times frames per second to retain fractional budgets.
+struct Rate { bps:i64, fps:i64, debt:i64 }
+
+impl Rate {
+    fn adjust(&mut self,q:usize,units:&[Vec<u8>]) -> usize {
+        let budget=self.bps*units.len() as i64;
+        let error=units.iter().map(|v| v.len() as i64).sum::<i64>()*8*self.fps-budget;
+        self.debt=(self.debt+error).clamp(-12*self.bps,12*self.bps);
+        let change=(14*error/budget).clamp(-12,22)+self.debt/(2*self.bps);
+        (q as i64+change).clamp(1,255) as usize
+    }
+}
+
 /// Quantized 4:2:0 pictures, with a base quantizer index in 1..=255.
 pub struct LossyEncoder {
-    format:Encoder,q:usize,anchors:Vec<(usize,Picture)>,next:usize,
+    format:Encoder,q:usize,rate:Option<Rate>,anchors:Vec<(usize,Picture)>,next:usize,
 }
 
 impl LossyEncoder {
@@ -278,7 +291,18 @@ impl LossyEncoder {
         let format=Encoder::new(w,h,depth,1)?;
         if depth!=8 && depth!=10 {return Err(unsupported("unsupported_bit_depth","lossy AV1 needs 8 or 10 bits"));}
         if !(1..=255).contains(&q) {return Err(corrupt("invalid_bitstream",&format!("AV1 quantizer {q} outside 1..255")));}
-        Ok(Self {format,q,anchors:Vec::new(),next:0})
+        Ok(Self {format,q,rate:None,anchors:Vec::new(),next:0})
+    }
+
+    /// Target an average number of elementary stream bits per second.
+    /// The first frame and each subsequent pair share one quantizer each.
+    pub fn with_bitrate(w:usize,h:usize,depth:usize,bps:u32,fps:u32) -> R<Self> {
+        if bps==0 || !(1..=1000).contains(&fps) {
+            return Err(corrupt("invalid_bitstream",&format!("invalid AV1 rate {bps} bits/s at {fps} fps")));
+        }
+        let mut enc=Self::new(w,h,depth,130)?;
+        enc.rate=Some(Rate {bps:i64::from(bps),fps:i64::from(fps),debt:0});
+        Ok(enc)
     }
 
     pub fn encode(&mut self,raw:&[u8]) -> R<Vec<u8>> {
@@ -316,6 +340,7 @@ impl LossyEncoder {
                 out.push(data);
                 out.push(Encoder::repeat(slot));
             } else {out.push(data);}
+            if let Some(rate)=&mut self.rate { self.q=rate.adjust(self.q,&out[i..]); }
             self.anchors.truncate(1);
             self.anchors.insert(0,(slot,anchor));
             self.next=(self.next+1+usize::from(pair))%256;
@@ -348,5 +373,45 @@ impl LossyEncoder {
             for j in h..p.len()/stride {p.copy_within((h-1)*stride..h*stride,j*stride);}
         }
         (e.lossy_unit(syntax.out.finish(),self.q,strength,frame),s.rec)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_before_advancing_the_reference_slots() {
+        assert!(LossyEncoder::new(8,8,12,1).is_err());
+        for q in [0,256] {assert!(LossyEncoder::new(8,8,8,q).is_err());}
+        let mut enc=LossyEncoder::new(8,8,10,120).unwrap();
+        let mut raw=vec![0;192*3];
+        assert!(enc.encode(&raw).is_err());
+        assert!(enc.encode_batch(&raw[1..]).is_err());
+        raw[575]=4;
+        assert!(enc.encode_batch(&raw).is_err());
+        assert_eq!(enc.next,0);
+        raw[575]=3;
+        let data=enc.encode_batch(&raw).unwrap();
+        assert_eq!(data.len(),3);
+        assert_eq!(data[2],Encoder::repeat(1));
+        assert_eq!(enc.anchors.len(),2);
+        assert_eq!(enc.next,3);
+    }
+
+    #[test]
+    fn target_tracks_displayed_frames() {
+        for (bps,fps) in [(0,1),(1,0),(1,1001)] {
+            assert!(LossyEncoder::with_bitrate(8,8,8,bps,fps).is_err());
+        }
+        let mut r=Rate {bps:800,fps:25,debt:0};
+        assert_eq!(r.adjust(100,&[vec![0;7],vec![0;1]]),100);
+        assert_eq!(r.adjust(254,&[vec![0;80]]),255);
+        assert_eq!(r.adjust(1,&[vec![0;1]]),1);
+        for bps in [1,u32::MAX] {
+            let mut enc=LossyEncoder::with_bitrate(8,8,8,bps,1000).unwrap();
+            enc.encode(&[128;96]).unwrap();
+            assert_eq!(enc.q>130,bps==1);
+        }
     }
 }

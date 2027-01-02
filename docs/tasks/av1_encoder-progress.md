@@ -66,6 +66,12 @@ Use two past anchors and reordered pairs with a hidden future anchor, a bidirect
 
 29 standalone tests passed. Direct checks included 3,000 mixed motion grids and 18,432 interpolation comparisons. A scratch reconstruction dump matched OMVA and ffmpeg 9.1 byte for byte on each plane of 56 six-picture testsrc streams and 56 eight-picture testsrc2 streams (784 pictures), including 8- and 10-bit 4:2:0, qindex 1, 70, 140 and 230, odd dimensions and partial superblocks. The filtered single-picture test also passed all 56 testsrc cases.
 
+## Lossy extension 3 — quality and average rate
+
+The example accepts an optional `--qp 1..255` or `--bitrate BPS FPS` for 8/10-bit 4:2:0. The latter updates the index from the bit cost and bounded accumulated debt of each displayed picture or pair, excluding IVF overhead. The old invocation remains lossless. Short sequences or unattainable budgets can miss their target. This is not a buffer model.
+
+31 module tests passed. On 260 frames of 130×98 testsrc2 at 25 fps, 70/140 kbit/s targets gave 70.932/140.886 at 8 bits and 70.759/140.803 at 10 bits. All 1,040 pictures agreed between OMVA and ffmpeg 9.1, including the key-frame restart. Added dual decoding at two fixed indices and one target to run_tests.py.
+
 ## Next
 
-Rate control, example, integration, benchmarking and hostile checks.
+Measure the search and reconstruction optimizations, hostile inputs, size and time at matched quality.
