@@ -29,18 +29,17 @@ pub(super) fn decode(b: &mut Bits, intra: bool, coded: bool, quant: usize) -> R<
         };
         coeff[0] = 8 * dc as i64;
     }
-    if coded {
-        let mut pos = usize::from(intra);
-        loop {
-            let (last,run,level) = vlc::coef(b)?;
-            pos += run;
-            if pos >= 64 {
-                return Err(corrupt("invalid_bitstream", "H.263 coefficient run exceeds block"));
-            }
-            coeff[SCAN[pos]] = reconstruct(level,quant as i32);
-            if last { break; }
-            pos += 1;
+    if !coded { return Ok([coeff[0] as i16 / 8;64]); }
+    let mut pos = usize::from(intra);
+    loop {
+        let (last,run,level) = vlc::coef(b)?;
+        pos += run;
+        if pos >= 64 {
+            return Err(corrupt("invalid_bitstream", "H.263 coefficient run exceeds block"));
         }
+        coeff[SCAN[pos]] = reconstruct(level,quant as i32);
+        if last { break; }
+        pos += 1;
     }
     Ok(inverse(&coeff))
 }
@@ -55,18 +54,43 @@ static BASIS: LazyLock<[[i64;8];8]> = LazyLock::new(|| {
     }))
 });
 
+fn rounded(value: i64) -> i16 {
+    ((value + (1 << 45)) >> 46).clamp(-256,255) as i16
+}
+
 fn inverse(coeff: &[i64;64]) -> [i16;64] {
     let basis = &*BASIS;
+    let dc = basis[0][0];
+    if coeff[1..].iter().all(|&x| x == 0) {
+        return [rounded(coeff[0]*dc*dc);64];
+    }
+    // Rows with no AC produce a constant. For other rows, positions
+    // x and 7-x have identical even terms and opposite odd terms.
     let mut tmp = [[0;8];8];
     for (row,input) in tmp.iter_mut().zip(coeff.as_chunks::<8>().0) {
-        for (x,weights) in row.iter_mut().zip(basis) {
-            *x = input.iter().zip(weights).map(|(a,b)| a*b).sum::<i64>();
+        let [a,b,c,d,e,f,g,h] = *input;
+        let constant = a*dc;
+        if input[1..].iter().all(|&x| x == 0) {
+            row.fill(constant);
+            continue;
+        }
+        for (x,w) in basis[..4].iter().enumerate() {
+            let even = constant+c*w[2]+e*w[4]+g*w[6];
+            let odd = b*w[1]+d*w[3]+f*w[5]+h*w[7];
+            row[x] = even+odd;
+            row[7-x] = even-odd;
         }
     }
-    std::array::from_fn(|i| {
-        let value: i64 = tmp.iter().zip(basis[i/8]).map(|(row,w)| row[i%8]*w).sum();
-        (((value + (1 << 45)) >> 46).clamp(-256,255)) as i16
-    })
+    let mut out = [0;64];
+    for (y,w) in basis[..4].iter().enumerate() {
+        for x in 0..8 {
+            let even = tmp[0][x]*dc + tmp[2][x]*w[2] + tmp[4][x]*w[4] + tmp[6][x]*w[6];
+            let odd = tmp[1][x]*w[1] + tmp[3][x]*w[3] + tmp[5][x]*w[5] + tmp[7][x]*w[7];
+            out[8*y+x] = rounded(even+odd);
+            out[8*(7-y)+x] = rounded(even-odd);
+        }
+    }
+    out
 }
 
 #[cfg(test)]

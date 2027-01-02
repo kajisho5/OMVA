@@ -26,6 +26,11 @@ impl<'a> Bits<'a> {
 
     fn read(&mut self,n: usize) -> R<usize> {
         if self.pos+n > self.data.len()*8 { return Err(bad("H.263 truncated bit field")); }
+        if n == 1 {
+            let bit = (self.data[self.pos/8]>>(7-self.pos%8))&1;
+            self.pos += 1;
+            return Ok(usize::from(bit));
+        }
         let mut x = 0;
         for _ in 0..n {
             x = x<<1 | usize::from((self.data[self.pos/8]>>(7-self.pos%8))&1);
@@ -52,12 +57,14 @@ impl<'a> Bits<'a> {
         while self.has(n,1) { self.pos += n; }
     }
 
-    fn group(&mut self,gn: usize,quant: &mut usize) -> R<bool> {
+    fn group(&mut self,gn: usize,quant: &mut usize,id: &mut Option<usize>) -> R<bool> {
         let mut test = *self;
         if !test.has(17,1) && (test.align().is_err() || !test.has(17,1)) { return Ok(false); }
         test.read(17)?;
         if test.read(5)? != gn { return Err(bad("H.263 unexpected GOB number")); }
-        test.read(2)?;
+        let gfid = test.read(2)?;
+        if id.is_some_and(|prev| prev != gfid) { return Err(bad("H.263 GFID changed inside picture")); }
+        *id = Some(gfid);
         *quant = test.quant()?;
         *self = test;
         Ok(true)
@@ -101,6 +108,7 @@ fn header(b: &mut Bits,last: Option<Format>) -> R<Picture> {
         let kind = b.read(3)?;
         if kind > 1 || b.read(2)? != 0 { return Err(limit("H.263 extended picture type or resampling")); }
         let rounding = b.read(1)? as i32;
+        if kind == 0 && rounding != 0 { return Err(bad("H.263 I picture with RTYPE")); }
         if b.read(3)? != 1 { return Err(bad("H.263 MPPTYPE marker")); }
         if b.read(1)? != 0 { return Err(limit("H.263 multipoint mode")); }
         let f = if update == 0 {
@@ -112,7 +120,13 @@ fn header(b: &mut Bits,last: Option<Format>) -> R<Picture> {
                 if b.read(1)? == 0 { return Err(bad("H.263 custom format marker")); }
                 let h = b.read(9)?*4;
                 if h == 0 || h > 1152 { return Err(bad("H.263 invalid custom height")); }
-                if par == 15 { b.read(16)?; }
+                if !matches!(par,1..=5|15) { return Err(bad("H.263 invalid custom PAR")); }
+                if par == 15 {
+                    let (mut x,mut y) = (b.read(8)?,b.read(8)?);
+                    if x == 0 || y == 0 { return Err(bad("H.263 zero extended PAR")); }
+                    while y != 0 { (x,y) = (y,x%y); }
+                    if x != 1 { return Err(bad("H.263 extended PAR not reduced")); }
+                }
                 Format { w,h,clock }
             } else { standard(code)? };
             f.clock = clock;
@@ -180,11 +194,12 @@ fn picture(b:&mut Bits,p:&Picture,reference:Option<&Frame>) -> R<Frame> {
     }
     let mut frame = Frame { width:w,height:h,planes:[vec![0;area],vec![0;area/4],vec![0;area/4]] };
     let mut q = p.quant;
+    let mut id = None;
     let mut vectors = vec![[0;2];cols];
     let k = if h <= 400 { 1 } else if h <= 800 { 2 } else { 4 };
     for y in 0..rows {
         b.stuffing(p.intra);
-        let reset = y == 0 || y%k == 0 && b.group(y/k,&mut q)?;
+        let reset = y == 0 || y%k == 0 && b.group(y/k,&mut q,&mut id)?;
         let mut left = [0;2];
         for x in 0..cols {
             let (intra,cbp,mv) = loop {
@@ -206,6 +221,14 @@ fn picture(b:&mut Bits,p:&Picture,reference:Option<&Frame>) -> R<Frame> {
                     (0,stride,(y*16+i/2*8)*stride+x*16+i%2*8,mv)
                 } else { (i-3,stride/2,y*8*(stride/2)+x*8,mv.map(chroma)) };
                 let coded = cbp & (32>>i) != 0;
+                if !intra && !coded && m == [0;2] {
+                    let r = reference.ok_or_else(|| bad("H.263 missing prediction reference"))?;
+                    for j in 0..8 {
+                        let start = off+j*s;
+                        frame.planes[c][start..start+8].copy_from_slice(&r.planes[c][start..start+8]);
+                    }
+                    continue;
+                }
                 let mut samples = if intra || coded { block::decode(b,intra,coded,q)? } else { [0;64] };
                 if !intra {
                     let r = reference.ok_or_else(|| bad("H.263 missing prediction reference"))?;
@@ -261,4 +284,50 @@ pub fn decode(data:&[u8]) -> R<Vec<Frame>> {
     }
     for frame in &mut frames { crop(frame); }
     Ok(frames)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gobs_share_a_picture_identifier() {
+        let mut id = None;
+        let mut quant = 1;
+        for (expected,byte) in [(true,0x85),(false,0x8a)] {
+            let data = [0,0,byte,0x38];
+            let mut b = Bits::new(&data);
+            assert_eq!(b.group(if expected {1} else {2},&mut quant,&mut id).is_ok(),expected);
+        }
+        assert_eq!(quant,7);
+    }
+
+    #[test]
+    fn chroma_and_half_sample_rounding() {
+        assert_eq!([-3,-2,-1,0,1,2,3].map(chroma),[-1,-1,-1,0,1,1,1]);
+        let p = std::array::from_fn::<_,81,_>(|i| i as u8);
+        assert_eq!(predict(&p,9,0,[1,0],0).unwrap()[0],1);
+        assert_eq!(predict(&p,9,0,[1,0],1).unwrap()[0],0);
+        assert_eq!(predict(&p,9,0,[1,1],0).unwrap()[0],5);
+        assert!(predict(&p,9,0,[-1,0],0).is_err());
+    }
+}
+
+#[cfg(test)]
+mod extended {
+    use super::*;
+
+    #[test]
+    fn custom_header_checks_rounding_and_pixel_aspect() {
+        for (round,par,pair,valid) in [(0,1,0,true),(1,1,0,false),(0,0,0,false),(0,14,0,false),
+            (0,15,0x0304,true),(0,15,0x0204,false),(0,15,1,false)] {
+            let mut binary = format!("{:022b}{:08b}1000011100111000000000000100000000{round}0010{par:04b}{:09b}1{:09b}",32,0,31,24);
+            if par == 15 { binary.push_str(&format!("{pair:016b}")); }
+            binary.push_str("00101000000000");
+            let bytes:Vec<_> = binary.as_bytes().chunks_exact(8).map(|b|
+                b.iter().fold(0u8,|x,c| (x<<1)|(c-b'0'))).collect();
+            let result = header(&mut Bits::new(&bytes),None);
+            assert_eq!(result.is_ok(),valid,"{binary}");
+        }
+    }
 }
