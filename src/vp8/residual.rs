@@ -1,21 +1,20 @@
 //! Coefficient context, quantization, inverse transforms (§§13–14).
 use super::{Bits,R,header::{Config,Header},tables::{AC,DC}};
 
-pub(super) type Block=[i32;16];
-pub(super) type Context=[usize;9];
+pub(super) type Block=[i16;16];
+pub(super) type Context=[u8;9];
 pub(super) type Residual=[Block;24];
 
 const ORDER: [usize;16]=[0,1,4,8,5,2,3,6,9,12,13,10,7,11,14,15];
-const BAND: [usize;16]=[0,1,2,3,6,4,5,6,6,6,6,6,6,6,6,7];
+const BAND: [u8;16]=[0,1,2,3,6,4,5,6,6,6,6,6,6,6,6,7];
 const EXTRA: [&[u8];6]=[
     &[159],&[165,145],&[173,148,140],&[176,155,140,135],&[180,157,141,134,130],
     &[254,254,243,230,196,177,153,140,133,130,129],
 ];
 
 impl Bits<'_> {
-    fn magnitude(&mut self, p: &[u8]) -> R<i32> {
-        if !self.read(p[1])? { return Ok(0); }
-        if !self.read(p[2])? { return Ok(1); }
+    #[inline(never)]
+    fn large(&mut self, p: &[u8;11]) -> R<i32> {
         if !self.read(p[3])? {
             return Ok(if self.read(p[4])? {3+i32::from(self.read(p[5])?)} else {2});
         }
@@ -28,36 +27,42 @@ impl Bits<'_> {
         Ok(3+(2<<cat)+extra)
     }
 
-    fn coefficients(&mut self, probs: &[u8], plane: usize, q: [i32;2],
-                    mut context: usize, block: &mut Block) -> R<usize> {
-        let mut zero=false;
-        let mut used=0;
-        for pos in usize::from(plane==0)..16 {
-            let i=((plane*8+BAND[pos])*3+context)*11;
-            let p=&probs[i..i+11];
-            if !zero && !self.read(p[0])? { break; }
-            let v=self.magnitude(p)?;
-            context=v.min(2) as usize;
-            zero=v==0;
-            // The neighbours count a block with tokens, also if all of them are zero: the
-            // decoder of RFC 6386 asks for the position behind the last token (§20.16), and it
-            // decides where the text does not agree with it (§1).
-            used=1;
-            if !zero {
-                let coeff=v*q[usize::from(pos!=0)];
-                block[ORDER[pos]]=i32::from(if self.flag()? {-coeff} else {coeff} as i16);
+    // 0 for EOB immediately, 1 for tokens without a nonzero AC
+    // term, 2 for a block requiring the full transform. In particular
+    // a run of sixteen zero tokens still counts for the neighbours.
+    fn coefficients(&mut self, probs: &[u8;1056], plane: usize, q: [i32;2],
+                    context: usize, block: &mut Block) -> R<usize> {
+        let probs=&probs.as_chunks::<11>().0.as_chunks::<24>().0[plane];
+        let first=usize::from(plane==0);
+        let mut p=&probs[3*first+context];
+        if !self.read(p[0])? { return Ok(0); }
+        let mut used=1;
+        for pos in first..16 {
+            let mut ctx=0;
+            if self.read(p[1])? {
+                let v=if self.read(p[2])? { ctx=2; self.large(p)? } else { ctx=1; 1 };
+                let coeff=v.wrapping_mul(q[usize::from(pos!=0)]);
+                block[ORDER[pos]]=(if self.flag()? {coeff.wrapping_neg()} else {coeff}) as i16;
+                used=1+usize::from(pos!=0);
             }
+            if pos==15 { break; }
+            p=&probs[3*usize::from(BAND[pos+1])+ctx];
+            if ctx!=0 && !self.read(p[0])? { break; }
         }
         Ok(used)
     }
 }
 
+// The first pass wraps to 16 bits. In the second, each term is
+// bounded by 32768, except for the cosine rotation (less than 1.31
+// times this magnitude). After dividing by eight each output fits i16.
+#[inline(always)]
 fn transform(block: &mut Block, walsh: bool) {
     for pass in 0..2 {
         let step=if pass==0 {4} else {1};
         for i in 0..4 {
             let at=|n: usize| i*(5-step)+n*step;
-            let [a,b,c,d]=std::array::from_fn(|n| block[at(n)]);
+            let [a,b,c,d]=std::array::from_fn(|n| i32::from(block[at(n)]));
             let row=if walsh {
                 [a+b+c+d,a+b-c-d,a-b-c+d,a-b+c-d]
             } else {
@@ -69,9 +74,21 @@ fn transform(block: &mut Block, walsh: bool) {
                 [a+c+x,a-c+y,a-c-y,a+c-x]
             };
             for (n,v) in row.into_iter().enumerate() {
-                block[at(n)]=if pass==0 {i32::from(v as i16)} else {(v+if walsh {3} else {4})>>3};
+                block[at(n)]=(if pass==0 {v} else {(v+if walsh {3} else {4})>>3}) as i16;
             }
         }
+    }
+}
+
+// DC alone is replicated by the first pass. Only the second pass
+// has a bias. A Y block can have a DC term from Y2 even at EOB.
+#[inline(always)]
+fn finish(block: &mut Block, walsh: bool, used: usize) {
+    if used==2 {
+        transform(block,walsh);
+    } else if block[0]!=0 {
+        let v=((i32::from(block[0])+if walsh {3} else {4})>>3) as i16;
+        block.fill(v);
     }
 }
 
@@ -91,45 +108,41 @@ impl Header<'_> {
         [luma,walsh,[DC[ud].min(132),AC[ua]],luma]
     }
 
-    pub fn residual(&mut self, cfg: &Config, segment: usize, row: usize,
-                    split: bool, skip: bool, contexts: (&mut Context,&mut Context)) -> R<(Residual,bool)> {
+    pub fn skip_residual(&self, split: bool, contexts: (&mut Context,&mut Context)) {
+        let (left,above)=contexts;
+        let n=if split {8} else {9};
+        above[..n].fill(0);
+        left[..n].fill(0);
+    }
+
+    pub fn residual(&self, cfg: &Config, segment: usize, b: &mut Bits<'_>,
+                    split: bool, contexts: (&mut Context,&mut Context)) -> R<(Residual,bool)> {
         let (left,above)=contexts;
         let mut blocks=[[0;16];24];
-        if skip {
-            let n=if split {8} else {9};
-            above[..n].fill(0);
-            left[..n].fill(0);
-            return Ok((blocks,false));
-        }
         let q=self.factors(cfg,segment);
-        let t=row%self.tokens.len();
-        let b=&mut self.tokens[t];
         let probs=&self.probs.coeff;
         let mut nonzero=false;
         if !split {
             let mut dc=[0;16];
-            let n=b.coefficients(probs,1,q[1],above[8]+left[8],&mut dc)?;
-            left[8]=n;
-            above[8]=n;
+            let n=b.coefficients(probs,1,q[1],usize::from(above[8]+left[8]),&mut dc)?;
             nonzero=n!=0;
-            transform(&mut dc,true);
-            for i in 0..16 { blocks[i][0]=dc[i]; }
+            left[8]=u8::from(nonzero);
+            above[8]=left[8];
+            if nonzero {
+                finish(&mut dc,true,n);
+                for i in 0..16 { blocks[i][0]=dc[i]; }
+            }
         }
         for (i,block) in blocks.iter_mut().enumerate() {
             let (plane,x,y)=if i<16 { (if split {3} else {0},i%4,i/4) } else {
                 let offset=4+(i-16)/4*2;
                 (2,offset+i%2,offset+i/2%2)
             };
-            let n=b.coefficients(probs,plane,q[plane],above[x]+left[y],block)?;
-            left[y]=n;
-            above[x]=n;
+            let n=b.coefficients(probs,plane,q[plane],usize::from(above[x]+left[y]),block)?;
+            left[y]=u8::from(n!=0);
+            above[x]=left[y];
             nonzero|=n!=0;
-            if n==0 {
-                // After Y2 only a constant DC signal can remain.
-                let dc=(block[0]+4)>>3; block.fill(dc);
-            } else {
-                transform(block,false);
-            }
+            finish(block,false,n);
         }
         Ok((blocks,nonzero))
     }
@@ -175,5 +188,76 @@ mod tests {
         assert_eq!(b.coefficients(&[128;1056],3,[12,8],0,&mut block).unwrap(),1);
         assert_eq!(block[0],-12);
         assert_eq!(block[1..],[0;15]);
+    }
+
+    #[test]
+    fn dc_values_match_both_passes() {
+        for walsh in [false,true] {
+            for v in i16::MIN..=i16::MAX {
+                let mut full=[0;16];
+                full[0]=v;
+                let mut fast=full;
+                transform(&mut full,walsh);
+                finish(&mut fast,walsh,1);
+                assert_eq!(full,fast);
+            }
+        }
+    }
+
+    #[test]
+    fn skip_leaves_y2_context_only_for_split_blocks() {
+        let mut key=[0;106];
+        key[..10].copy_from_slice(&[16,8,0,0x9d,1,42,16,0,16,0]);
+        let h=Config::default().parse(&key).unwrap();
+        let mut left=[1;9];
+        let mut above=[1;9];
+        h.skip_residual(true,(&mut left,&mut above));
+        assert_eq!(left,[0,0,0,0,0,0,0,0,1]);
+        assert_eq!(above,left);
+        h.skip_residual(false,(&mut left,&mut above));
+        assert_eq!((left,above),([0;9],[0;9]));
+    }
+
+    #[test]
+    fn token_context_and_scan() {
+        let mut seed=147u32;
+        let mut next=|| {
+            seed^=seed<<13;
+            seed^=seed>>17;
+            seed^=seed<<5;
+            seed as u8
+        };
+        for i in 0..1024 {
+            let probs=std::array::from_fn(|_| next());
+            let mut data: [u8;64]=std::array::from_fn(|_| next());
+            data[0]=data[0].min(254);
+            let mut b=Bits::new(&data).unwrap();
+            let mut slow=Bits::new(&data).unwrap();
+            let mut block=[0;16];
+            let mut expected=[0;16];
+            let (plane,mut ctx)=(i%4,i%3);
+            let q=[i32::from(next())+1,i32::from(next())+1];
+            let n=b.coefficients(&probs,plane,q,ctx,&mut block).unwrap();
+            let mut used=0;
+            let mut zero=false;
+            for k in usize::from(plane==0)..16 {
+                let at=((plane*8+usize::from(BAND[k]))*3+ctx)*11;
+                let p=&probs[at..at+11];
+                if !zero && !slow.read(p[0]).unwrap() { break; }
+                let v=if !slow.read(p[1]).unwrap() {0}
+                    else if !slow.read(p[2]).unwrap() {1}
+                    else {slow.large(p.try_into().unwrap()).unwrap()};
+                ctx=v.min(2) as usize;
+                zero=v==0;
+                used=used.max(1);
+                if !zero {
+                    if k!=0 { used=2; }
+                    let magnitude=v*q[usize::from(k!=0)];
+                    let value=if slow.flag().unwrap() {-magnitude} else {magnitude};
+                    expected[ORDER[k]]=value as i16;
+                }
+            }
+            assert_eq!((n,block,b.position()),(used,expected,slow.position()));
+        }
     }
 }
