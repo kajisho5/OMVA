@@ -422,3 +422,4 @@ pub mod filter_motion;
 pub mod filter_pixels;
 pub mod filter_geometry;
 pub mod filter_restore;
+pub mod scopes;
