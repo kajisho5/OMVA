@@ -86,6 +86,7 @@ pub mod theora_dirac_h261;
 pub mod theora_full;
 pub mod adpcm;
 pub mod adpcm_file;
+pub mod vp8_encoder;
 pub mod matroska;
 pub mod md5;
 pub mod measure;
