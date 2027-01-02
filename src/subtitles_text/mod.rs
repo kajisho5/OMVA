@@ -73,10 +73,73 @@ fn push<'a>(cues:&mut Vec<Cue<'a>>,cue:Cue<'a>) -> R<()> {
     Ok(())
 }
 
-fn markup<'a>(src:&'a str,f:Format,cues:&mut Vec<Cue<'a>>) -> R<()> {
-    let sami = f==Format::Sami;
+// XML 1.0 §§2.5–2.7, 3.1. Keep offsets in the original UTF-8 text.
+// Only explicit, parallel, unprefixed TTML paragraph timing is supported.
+fn ttml<'a>(src:&'a str,cues:&mut Vec<Cue<'a>>) -> R<()> {
+    let mut i = 0;
+    let mut root = false;
+    let mut closed = false;
+    let mut paragraph = None;
+    while let Some(k) = src[i..].find('<') {
+        let at = i+k;
+        let rest = &src[at..];
+        let special = [("<!--","-->"),("<![CDATA[","]]>"),("<?","?>")];
+        if let Some((prefix,end)) = special.iter().find(|(p,_)| rest.starts_with(p)) {
+            let payload = &rest[prefix.len()..];
+            let n = payload.find(end).ok_or_else(|| bad("unterminated XML section"))?;
+            i = at+prefix.len()+n+end.len();
+            continue;
+        }
+        if rest.starts_with("<!") { return Err(limit("unsupported XML declaration")); }
+        let mut quote = None;
+        let stop = rest.bytes().position(|b| {
+            if let Some(q) = quote {
+                if q==b { quote = None; }
+            } else if matches!(b,b'\''|b'"') { quote = Some(b); }
+            else if b==b'>' { return true; }
+            false
+        }).ok_or_else(|| bad("unterminated TTML tag"))?;
+        let tag = rest[1..stop].trim_end();
+        i = at+stop+1;
+        let empty = tag.ends_with('/');
+        let tag = tag.strip_suffix('/').unwrap_or(tag);
+        let (name,attrs) = tag.split_once(char::is_whitespace).unwrap_or((tag,""));
+        if closed || !root && name!="tt" { return Err(bad("expected TTML root")); }
+        match name {
+            "tt" if !root && !empty=>root = true,
+            "tt"=>return Err(bad("invalid TTML root")),
+            "/tt"=>closed = true,
+            "body"|"div"=>{
+                for key in ["begin","end","dur"] {
+                    if attribute(attrs,key)?.is_some() { return Err(limit("inherited TTML timing")); }
+                }
+                if attribute(attrs,"timeContainer")?.is_some_and(|v| v!="par") {
+                    return Err(limit("non-parallel TTML timing"));
+                }
+            }
+            "p"=>{
+                if empty || paragraph.is_some() { return Err(limit("empty or nested TTML paragraph")); }
+                let start = ttml_time(attribute(attrs,"begin")?.ok_or_else(|| bad("missing cue start"))?)?;
+                let end = match (attribute(attrs,"end")?,attribute(attrs,"dur")?) {
+                    (Some(t),None)=>ttml_time(t)?,(None,Some(t))=>start+ttml_time(t)?,
+                    _=>return Err(limit("expected explicit TTML end or duration")),
+                };
+                paragraph = Some((i,start,end,attribute(attrs,"style")?));
+            }
+            "/p"=>{
+                let (from,start,end,style) = paragraph.take().ok_or_else(|| bad("unmatched TTML paragraph close"))?;
+                push(cues,Cue {start,end:Some(end),style,body:&src[from..at]})?;
+            }
+            _=>(),
+        }
+    }
+    if !closed || paragraph.is_some() { return Err(bad("unclosed TTML root or paragraph")); }
+    Ok(())
+}
+
+fn sami<'a>(src:&'a str,cues:&mut Vec<Cue<'a>>) -> R<()> {
     let lower = src.to_ascii_lowercase();
-    let (root,close,name) = if sami { ("<sami","</sami>","<sync") } else { ("<tt","</tt>","<p") };
+    let (root,close,name) = ("<sami","</sami>","<sync");
     if !lower.contains(root) || !lower.contains(close) { return Err(bad("missing subtitle document root")); }
     if lower.contains("<!entity") || lower.contains("<!doctype") { return Err(limit("external declarations are unsupported")); }
     let mut i = 0;
@@ -86,29 +149,17 @@ fn markup<'a>(src:&'a str,f:Format,cues:&mut Vec<Cue<'a>>) -> R<()> {
         let stop = i+lower[i..].find('>').ok_or_else(|| bad("unterminated cue tag"))?;
         let tag = &src[i..stop];
         i = stop+1;
-        let time = attribute(tag,if sami {"start"} else {"begin"})?.ok_or_else(|| bad("missing cue start"))?;
-        if sami {
-            let start = number(time)?;
-            let n = lower[i..].find("<sync").or_else(|| lower[i..].find("</body>")).or_else(|| lower[i..].find(close))
-                .ok_or_else(|| bad("missing SAMI terminator"))?;
-            let body = src[i..i+n].trim_end();
-            if let Some(prev) = cues.last_mut() {
-                if prev.start>start { return Err(bad("SAMI times out of order")); }
-                prev.end = Some(start);
-            }
-            push(cues,Cue { start,end:None,style:None,body })?;
-            i += n;
-        } else {
-            let start = ttml_time(time)?;
-            let end = match (attribute(tag,"end")?,attribute(tag,"dur")?) {
-                (Some(t),None)=>ttml_time(t)?,(None,Some(t))=>start+ttml_time(t)?,
-                _=>return Err(limit("expected explicit TTML end or duration")),
-            };
-            let n = lower[i..].find("</p>").ok_or_else(|| bad("missing TTML paragraph close"))?;
-            let body = &src[i..i+n];
-            push(cues,Cue {start,end:Some(end),style:attribute(tag,"style")?,body})?;
-            i += n+4;
+        let time = attribute(tag,"start")?.ok_or_else(|| bad("missing cue start"))?;
+        let start = number(time)?;
+        let n = lower[i..].find("<sync").or_else(|| lower[i..].find("</body>")).or_else(|| lower[i..].find(close))
+            .ok_or_else(|| bad("missing SAMI terminator"))?;
+        let body = src[i..i+n].trim_end();
+        if let Some(prev) = cues.last_mut() {
+            if prev.start>start { return Err(bad("SAMI times out of order")); }
+            prev.end = Some(start);
         }
+        push(cues,Cue { start,end:None,style:None,body })?;
+        i += n;
     }
     Ok(())
 }
@@ -161,7 +212,8 @@ pub fn read<'a>(format:Format,source:&'a str) -> R<Document<'a>> {
     if source.contains('\0') { return Err(bad("NUL in subtitle document")); }
     let mut cues = vec![];
     let src = source.trim_start_matches('\u{feff}');
-    if matches!(format,Ttml|Sami) { markup(src,format,&mut cues)?; }
+    if format==Ttml { ttml(src,&mut cues)?; }
+    else if format==Sami { sami(src,&mut cues)?; }
     else {
         if format==Scc && src.lines().next()!=Some("Scenarist_SCC V1.0") { return Err(bad("missing SCC signature")); }
         let mut events = false;
@@ -315,5 +367,23 @@ mod tests {
         assert!(pairs("9421").is_err());
         assert_eq!(scc_frame("00:01:00;02").unwrap(),1800);
         assert!(scc_frame("00:01:00;00").is_err());
+    }
+}
+
+#[test]
+fn ttml_markup_is_distinct_from_character_data() {
+    let prefix = "<tt><!-- 音 <p begin='0s' end='3s'>ghost</p> --><body><div>";
+    let suffix = "</div></body></tt>";
+    let source = format!("{prefix}<p title='a>b' begin='1s' end='2s'>音<![CDATA[</p>]]>字</p>{suffix}");
+    let doc = read(Format::Ttml,&source).unwrap();
+    assert_eq!(doc.cues().len(),1);
+    assert_eq!(doc.cues()[0].body,"音<![CDATA[</p>]]>字");
+    assert_eq!(doc.write(&["edited"]).unwrap(),source.replace("音<![CDATA[</p>]]>字","edited"));
+    for xml in ["<tt><!-- <p begin='1s' end='2s'>ghost</p></tt>",
+                "<tt><p begin='1s' end='2s'/></p></tt>",
+                "<tt><body begin='8s'><p begin='1s' end='2s'>relative</p></body></tt>",
+                "<tt><p begin='1s' end='2s'><![CDATA[</p></tt>",
+                "<tt><p begin='1s' end='2s'/> <p begin='3s' end='4s'>real</p></tt>"] {
+        assert!(read(Format::Ttml,xml).is_err());
     }
 }
