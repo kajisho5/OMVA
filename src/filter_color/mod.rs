@@ -82,7 +82,8 @@ impl Frame {
 
     pub fn bytes(&self) -> R<Vec<u8>> {
         self.validate()?;
-        let mut out = Vec::new();
+        let count = self.planes.iter().map(Vec::len).sum::<usize>();
+        let mut out = Vec::with_capacity(count*usize::from(self.format.depth.div_ceil(8)));
         for &v in self.planes.iter().flatten() {
             if self.format.depth==8 { out.push(v as u8); }
             else { out.extend_from_slice(&v.to_le_bytes()); }
@@ -359,6 +360,7 @@ mod tests {
     fn controls() {
         let m = Matrix::Bt709;
         let gray = [0.25;3];
+        assert_eq!(Brightness(0.25).apply(gray,m),[0.5;3]);
         assert_eq!(Contrast(2.0).apply(gray,m),[0.0;3]);
         assert!((Gamma(2.0).apply(gray,m)[0]-0.5).abs()<1e-12);
         assert_eq!(Curve(vec![(0.0,0.0),(0.5,1.0),(1.0,0.0)]).apply(gray,m),[0.5;3]);
