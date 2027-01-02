@@ -58,4 +58,12 @@ if __name__ == '__main__':
         assert (d/'out').read_bytes() == pcm+pcm
         (d/'bad.ogg').write_bytes(data[:-1]+bytes([data[-1]^1]))
         assert subprocess.run([DECODER,d/'bad.ogg',d/'out'],capture_output=True,timeout=10).returncode != 0
-    print('18 streams, 1–8 channels, chaining and damaged CRC checked')
+        assert (d/'out').read_bytes() == pcm+pcm
+        for rate, channels in [(48000,2),(44100,1)]:
+            second, _ = check(d,rate,channels,0.33,4)
+            (d/'mixed.ogg').write_bytes(data+second)
+            result = subprocess.run([DECODER,d/'mixed.ogg',d/'new'],capture_output=True,timeout=10)
+            assert result.returncode == 1 and b'changed between links' in result.stderr
+            assert not (d/'new').exists()
+            assert not list(d.glob('*.tmp'))
+    print('20 streams, 1–8 channels, chaining and damaged CRC checked')

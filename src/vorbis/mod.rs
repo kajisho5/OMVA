@@ -56,6 +56,8 @@ mod tests {
 
     #[test]
     fn low_first() {
+        let mut cross=Bits::new(&[0,1]);
+        assert_eq!(cross.get(9).unwrap(),256);
         let mut b=Bits::new(&[0x91,0x3e]);
         assert_eq!(b.get(3).unwrap(),1);
         assert_eq!(b.get(9).unwrap(),0x1d2);
