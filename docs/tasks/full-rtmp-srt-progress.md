@@ -77,7 +77,7 @@ sequence wrap after the first fragment was deliberately lost.
 ## Safety and limits
 
 4096 malformed AMF/chunk inputs and 4096 damaged SRT handshakes or
-control payloads completed without a panic. Ten isolated planted
+control payloads completed without a panic. Thirteen isolated planted
 mistakes failed tests. Live tests use 127.0.0.1 only. No RTMPE, SRT
 rendezvous, network beyond loopback, other OS or side-channel audit.
 
@@ -99,5 +99,41 @@ agree with the single-byte calculation. A repeat with five concurrent
 streams recorded about 65.5 seconds for each mode with zero gaps and
 one recovered AES-256 datagram. Thirteen isolated mutations were detected.
 
-The extra cargo clippy --all-targets check found a forbidden f64::sin in
-the existing tests/inputs.rs at line 206 outside this task. Left it intact.
+With fixed timestamps, IDs, keys and salts, 1536 AMF/RTMP and SRT
+packet pairs yielded identical bytes in unoptimized and optimized
+Linux runs. The 1123800 bytes had SHA-256
+e4e221c6b8c4ca75c63d529e36f431a47cc63306a6eb37af3630d5aba0dbdd2d.
+An additional local harness exercised the connected SRT parser with
+32768 mutated control and data packets under a 128 MiB address limit.
+It rejected 23626. Mutations can also produce valid packets. No panic
+or timeout occurred and the receive queue stayed within its window.
+
+## Reversing connection roles
+
+OMVA as caller connected to the FFmpeg listener for AES-256 SRT. The
+negotiated delay was 210 ms. Sending lasted 65.471 s, receiving lasted
+65.689 s, and the first 6500000 recovered TS bytes matched clear data.
+FFmpeg decoded 1589 pictures during a 64 s live subscription.
+
+An RTMP publisher connected to an FFmpeg listener also ran for 64.305 s
+when the subscriber requested 64 s and ended cleanly. Letting that
+listener read to publisher EOF yielded an I/O error after decoding all
+1617 pictures. FFmpeg to FFmpeg with the same listener flags reproduced
+the error after all 125 frames of a five-second control file. This is
+an additional caller test. Both directions with OMVA listening passed
+without errors through the end of the FLV.
+
+## Validation
+
+The extra cargo clippy --all-targets check reported 29 forbidden math
+calls in existing test code across eight files outside this task. These
+include tests/inputs.rs and src/mp3_tests.rs. No change to those files.
+
+The final cargo test passed 822 tests including 13 RTMP/SRT tests.
+Both cargo clippy and cargo clippy --example full_rtmp_srt passed.
+The command python3 .claude/skills/verify/check.py full-rtmp-srt rtmp-srt
+passed both components with the pinned FFmpeg n9.1 on Linux x86-64.
+The five simultaneous sessions in the final independent harness measured
+65.459–65.501 s of ingest and 64.611–66.065 s of playback. It required
+zero gaps, a NAK and recovery both ways on AES-256, over 60 s of media
+per direction, and matching first 6000000 bytes for each TS recording.
