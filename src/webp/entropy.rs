@@ -304,6 +304,7 @@ pub(super) fn image(bits: &mut Bits<'_>, w: usize, h: usize, main: bool) -> R<Ve
         };
         let [green, red, blue, alpha, dist] = &groups[index];
         let symbol = green.get(bits)?;
+        let mut cache_start = start;
         match symbol {
             0..=255 => {
                 let r = red.get(bits)? as u32;
@@ -318,15 +319,27 @@ pub(super) fn image(bits: &mut Bits<'_>, w: usize, h: usize, main: bool) -> R<Ve
                 if back > start || length > size - start {
                     return Err(bad("backward reference outside image"));
                 }
-                // The copy can overlap itself, including a run at distance 1.
-                for i in 0..length {
-                    pixels.push(pixels[start - back + i]);
+                // For an overlapping reference the source repeats with
+                // period back. Each copy can use all earlier repetitions.
+                if back == 1 {
+                    pixels.resize(start + length, pixels[start - 1]);
+                } else {
+                    let from = start - back;
+                    let target = start + length;
+                    while pixels.len() < target {
+                        let n = (pixels.len() - from).min(target - pixels.len());
+                        pixels.extend_from_within(from..from+n);
+                    }
                 }
+                // No cache lookup occurs inside the copy. Earlier periods
+                // are overwritten by the final full period, even on a
+                // hash collision. Visit that suffix in scan-line order.
+                cache_start = pixels.len() - length.min(back);
             }
             _ => pixels.push(cache[symbol - 280]),
         }
         if cache_bits != 0 {
-            for &p in &pixels[start..] {
+            for &p in &pixels[cache_start..] {
                 let key = p.wrapping_mul(0x1e35_a7bd) >> (32 - cache_bits);
                 cache[key as usize] = p;
             }
@@ -397,15 +410,18 @@ mod tests {
 
     #[test]
     fn cache_from_literal() {
-        let mut f = Fields::default();
-        f.put(1, 1);
-        f.put(1, 4);
-        f.put(0, 1);
-        f.green(&[93,93,93]); // symbol 280, cache slot 0
-        for s in [0,0,255,0] { f.single(s); }
-        f.put(0, 1);
-        f.put(1, 1);
-        assert_eq!(image(&mut Bits::new(&f.bytes()), 2, 1, true).unwrap(), [0xff000000; 2]);
+        for (blue, slot) in [(0,0), (3,1)] {
+            let mut f = Fields::default();
+            f.put(1, 1);
+            f.put(1, 4);
+            f.put(0, 1);
+            f.green(&[93,93,93+slot]); // symbol 280 + cache slot
+            for s in [0,blue,255,0] { f.single(s); }
+            f.put(0, 1);
+            f.put(1, 1);
+            let expected = 0xff000000 | blue;
+            assert_eq!(image(&mut Bits::new(&f.bytes()), 2, 1, true).unwrap(), [expected; 2]);
+        }
         for width in [0,12,15] {
             assert!(image(&mut Bits::new(&[1 | (width << 1)]), 1, 1, true).is_err());
         }

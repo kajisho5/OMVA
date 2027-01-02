@@ -248,24 +248,25 @@ fn green([r,g,b,a]: Pixel) -> Pixel {
     [r.wrapping_sub(g),g,b.wrapping_sub(g),a]
 }
 
-fn residual(data: &[Pixel], width: usize, i: usize, mode: u8) -> Pixel {
-    let p = data[i];
+fn residual(data: &[Pixel], width: usize, i: usize, mode: u8, sub_green: bool) -> Pixel {
+    let get = |i: usize| if sub_green { green(data[i]) } else { data[i] };
+    let p = get(i);
     if mode == 0 { return p; } // Predictor transform omitted.
     let pred = if i == 0 {
         [0,0,0,255]
     } else if i < width {
-        data[i-1]
+        get(i-1)
     } else if i.is_multiple_of(width) {
-        data[i-width]
+        get(i-width)
     } else if mode == 1 {
-        data[i-1]
+        get(i-1)
     } else if mode == 2 {
-        data[i-width]
+        get(i-width)
     } else {
         // Mode 12, per-component clamped planar prediction.
         std::array::from_fn(|k| {
-            let value = i16::from(data[i-1][k]) + i16::from(data[i-width][k])
-                - i16::from(data[i-width-1][k]);
+            let value = i16::from(get(i-1)[k]) + i16::from(get(i-width)[k])
+                - i16::from(get(i-width-1)[k]);
             value.clamp(0,255) as u8
         })
     };
@@ -274,13 +275,13 @@ fn residual(data: &[Pixel], width: usize, i: usize, mode: u8) -> Pixel {
 
 // Estimate entropy on a bounded sample. Maximize sum(c log2 c) over
 // the four channel histograms. Integer logs keep the choice deterministic.
-fn predictor(data: &[Pixel], width: usize) -> (u8,u32) {
+fn predictor(data: &[Pixel], width: usize, sub_green: bool) -> (u8,u32) {
     let step = (data.len()/4096) | 1;
     let mut best = (0,0);
     for mode in [0,1,2,12] {
         let mut hist = [[0u32;256];4];
         for i in (0..data.len()).step_by(step) {
-            for (counts,v) in hist.iter_mut().zip(residual(data,width,i,mode)) {
+            for (counts,v) in hist.iter_mut().zip(residual(data,width,i,mode,sub_green)) {
                 counts[v as usize] += 1;
             }
         }
@@ -290,18 +291,42 @@ fn predictor(data: &[Pixel], width: usize) -> (u8,u32) {
     best
 }
 
+// Separate the first column and row. The interior byte differences
+// can then be evaluated independently without divisions or edge tests.
+fn predict_rows(pixels: &[Pixel], width: usize, mode: u8) -> Vec<Pixel> {
+    let mut data = vec![[0;4];pixels.len()];
+    for (x,dst) in data[..width].iter_mut().enumerate() { *dst = residual(pixels,width,x,mode,false); }
+    let stride = width*4;
+    let src = pixels.as_flattened();
+    for (y,row) in data.chunks_exact_mut(width).enumerate().skip(1) {
+        row[0] = subtract(pixels[y*width],pixels[(y-1)*width]);
+        let top = &src[(y-1)*stride..y*stride];
+        let now = &src[y*stride..(y+1)*stride];
+        let out = row.as_flattened_mut();
+        for i in 4..stride {
+            let pred = match mode {
+                1 => now[i-4],
+                2 => top[i],
+                _ => (i16::from(now[i-4])+i16::from(top[i])-i16::from(top[i-4])).clamp(0,255) as u8,
+            };
+            out[i] = now[i].wrapping_sub(pred);
+        }
+    }
+    data
+}
+
 fn spatial(mut out: Bits, pixels: &[Pixel], width: usize) -> Vec<u8> {
-    let (plain,score) = predictor(pixels,width);
-    let mut data: Vec<_> = pixels.iter().copied().map(green).collect();
-    let (subtracted,other) = predictor(&data,width);
+    let (plain,score) = predictor(pixels,width,false);
+    let (subtracted,other) = predictor(pixels,width,true);
     let mode = if other > score {
         out.put(1,1);
         out.put(2,2); // Subtract green.
         subtracted
     } else {
-        data.copy_from_slice(pixels);
         plain
     };
+    let mut data = Vec::new();
+    if other > score { data.extend(pixels.iter().copied().map(green)); }
     if mode != 0 {
         out.put(1,1);
         out.put(0,2);
@@ -309,11 +334,15 @@ fn spatial(mut out: Bits, pixels: &[Pixel], width: usize) -> Vec<u8> {
         let cols = width.div_ceil(512);
         let rows = (pixels.len()/width).div_ceil(512);
         image(&mut out,&vec![[0,mode,0,255]; cols*rows],cols,false);
-        // Traverse backwards to keep every predictor input intact.
-        for i in (0..data.len()).rev() { data[i] = residual(&data,width,i,mode); }
+        if data.is_empty() {
+            data = predict_rows(pixels,width,mode);
+        } else {
+            // Keep the green-subtracted buffer and filter it in place.
+            for i in (0..data.len()).rev() { data[i] = residual(&data,width,i,mode,false); }
+        }
     }
     out.put(0,1);
-    image(&mut out,&data,width,true);
+    image(&mut out,if data.is_empty() { pixels } else { &data },width,true);
     out.finish()
 }
 
@@ -427,10 +456,14 @@ mod tests {
     #[test]
     fn prediction_borders_and_component_wrap() {
         let data = [[10,90,0,255], [250,1,1,255], [100,3,3,255], [1,2,3,0]];
-        assert_eq!(residual(&data,2,0,12),[10,90,0,0]);
-        assert_eq!(residual(&data,2,1,12),[240,167,1,0]);
-        assert_eq!(residual(&data,2,2,12),[90,169,3,0]);
-        assert_eq!(residual(&data,2,3,12),[2,2,255,1]);
+        assert_eq!(residual(&data,2,0,12,false),[10,90,0,0]);
+        assert_eq!(residual(&data,2,1,12,false),[240,167,1,0]);
+        assert_eq!(residual(&data,2,2,12,false),[90,169,3,0]);
+        assert_eq!(residual(&data,2,3,12,false),[2,2,255,1]);
         assert_eq!(green([4,9,3,2]),[251,9,250,2]);
+        for mode in [1,2,12] {
+            let expected: [Pixel;4] = std::array::from_fn(|i| residual(&data,2,i,mode,false));
+            assert_eq!(predict_rows(&data,2,mode),expected);
+        }
     }
 }

@@ -269,3 +269,58 @@ pub fn encode(img: &Image) -> R<Vec<u8>> {
     out[4..8].copy_from_slice(&size.to_le_bytes());
     Ok(out)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample() -> Image {
+        Image { width:3, height:1, background:[30,40,50,255], loops:Some(257),
+            frames:vec![Frame { rgba:vec![1,2,3,0,4,5,6,255,7,8,9,128], duration_ms:0x123456 }] }
+    }
+
+    #[test]
+    fn animation_header_and_hidden_rgb() {
+        let img = sample();
+        let bytes = encode(&img).unwrap();
+        assert_eq!(decode(&bytes).unwrap(),img);
+        for i in 0..bytes.len() { assert!(decode(&bytes[..i]).is_err()); }
+    }
+
+    #[test]
+    fn filter_edges_and_gradient() {
+        for (filter,want) in [(0,[200,80,10,90]),(1,[200,24,210,44]),(2,[200,24,210,114]),
+                              (3,[200,24,210,124])] {
+            assert_eq!(alpha(&[filter<<2,200,80,10,90],2,2).unwrap(),want);
+        }
+        assert!(alpha(&[0,2],2,1).is_err());
+    }
+
+    #[test]
+    fn compositing_and_rectangle_disposal() {
+        let mut img = sample();
+        let mut canvas = [0,0,0,255].repeat(3);
+        let mut b = vec![0;16];
+        b[0] = 1;
+        b[15] = 1;
+        append(&mut b,b"VP8L",&encode::lossless(1,1,&[255,255,255,128]).unwrap());
+        img.render(&b,&mut canvas).unwrap();
+        assert_eq!(&img.frames[1].rgba[8..], &[188,188,188,255]);
+        assert_eq!(&canvas[8..],&img.background);
+        assert_eq!(&canvas[..8],&[0,0,0,255,0,0,0,255]);
+        b[0] = 2;
+        assert!(img.render(&b,&mut canvas).is_err());
+    }
+
+    #[test]
+    fn padding_and_bounds() {
+        let mut input = &b"JUNK\x01\0\0\0ab"[..];
+        assert!(chunk(&mut input).is_err());
+        let mut img = sample();
+        img.width = usize::MAX;
+        assert!(encode(&img).is_err());
+        let mut b = encode(&sample()).unwrap();
+        b[24] = 0;
+        assert!(decode(&b).is_err());
+    }
+}
