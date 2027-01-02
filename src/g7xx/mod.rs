@@ -99,12 +99,7 @@ pub fn decode(data:&[u8],codec:Codec) -> R<Vec<i16>> {
     Ok(match codec {
         Codec::Alaw | Codec::Mulaw =>
             data.iter().map(|&x| g711::decode(x,codec==Codec::Alaw)).collect(),
-        Codec::G722(bits @ 6..=8) => {
-            if bits == 8 { g722::decode(data,bits) } else {
-                let codes:Vec<_> = data.iter().map(|x| x>>(8-bits)).collect();
-                g722::decode(&codes,bits)
-            }
-        }
+        Codec::G722(bits @ 6..=8) => g722::decode(data,bits),
         Codec::G722(_) => return Err(unsupported("unsupported_format","G.722 requires six to eight bits per code")),
         Codec::G726(bits) => {
             check(bits,data.len(),false)?;
