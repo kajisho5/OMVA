@@ -22,6 +22,40 @@ pub struct Stream {
 const MAX_PACKET:usize = 32<<20;
 const MAX_PACKETS:usize = 1_000_000;
 
+// RFC 7845 §§5.1–5.2. Check lengths against remaining bytes before
+// walking any variable-size table. OpusTags can end with padding.
+fn mapping(head:&[u8],tags:&[u8]) -> R<()> {
+    let channels = usize::from(head[9]);
+    match head[18] {
+        0 if channels>2=>return Err(bad("mapping family zero requires mono or stereo")),
+        0=>(),
+        1 if channels>8=>return Err(bad("mapping family one exceeds eight channels")),
+        _=>{
+            let map = head.get(21..21+channels).ok_or_else(|| bad("short Ogg channel map"))?;
+            let (streams,coupled) = (head[19],head[20]);
+            let count = streams.checked_add(coupled).ok_or_else(|| bad("too many decoded channels"))?;
+            if streams==0 || coupled>streams || map.iter().any(|&v| v!=255 && v>=count) {
+                return Err(bad("invalid Ogg channel map"));
+            }
+        }
+    }
+    fn length(p:&mut &[u8]) -> R<usize> {
+        let (n,rest) = p.split_first_chunk::<4>().ok_or_else(|| bad("short OpusTags length"))?;
+        *p = rest;
+        Ok(u32::from_le_bytes(*n) as usize)
+    }
+    let mut p = &tags[8..];
+    let vendor = length(&mut p)?;
+    p = p.get(vendor..).ok_or_else(|| bad("truncated OpusTags vendor"))?;
+    let count = length(&mut p)?;
+    if count>p.len()/4 { return Err(bad("OpusTags count exceeds packet")); }
+    for _ in 0..count {
+        let n = length(&mut p)?;
+        p = p.get(n..).ok_or_else(|| bad("truncated OpusTags comment"))?;
+    }
+    Ok(())
+}
+
 impl Stream {
     pub fn codec(&self) -> R<Codec> {
         let p = &self.packets;
@@ -30,6 +64,7 @@ impl Stream {
         let (kind,n) = if first.starts_with(b"OpusHead") {
             if first.len()<19 || first[9]==0 || !p[1].data.starts_with(b"OpusTags") { return Err(bad("invalid Opus headers")); }
             if first[8]>15 { return Err(limit("unknown Opus version")); }
+            mapping(first,&p[1].data)?;
             (Codec::Opus,2)
         } else if first.starts_with(b"\x01vorbis") {
             if first.len()!=30 || !p[1].data.starts_with(b"\x03vorbis") ||
@@ -189,6 +224,34 @@ mod tests {
         Stream {serial:42,packets:vec![packet(b"OpusHead\x01\x01\0\0\x80\xbb\0\0\0\0\0",0),
             packet(b"OpusTags\0\0\0\0\0\0\0\0",0),packet(&vec![9;n],480)]}
     }
+    #[test]
+    fn mapping_headers_are_bounded() {
+        let mut s = opus(1);
+        s.packets[0].data[9] = 3;
+        assert!(write(&s).is_err());
+        s.packets[0].data[18] = 1;
+        assert!(write(&s).is_err());
+        s.packets[0].data.extend([2,1,0,2,1]);
+        assert!(write(&s).is_ok());
+        s.packets[0].data[23] = 3;
+        assert!(write(&s).is_err());
+    }
+
+    #[test]
+    fn comment_lengths_are_bounded() {
+        for offset in [8,12] {
+            let mut s = opus(1);
+            s.packets[1].data[offset..offset+4].fill(255);
+            assert!(write(&s).is_err());
+        }
+        let mut s = opus(1);
+        s.packets[1].data[12] = 1;
+        s.packets[1].data.extend([5,0,0,0,b'A',b'=',b'B']);
+        assert!(write(&s).is_err());
+        s.packets[1].data[16] = 3;
+        assert!(write(&s).is_ok());
+    }
+
     #[test]
     fn boundaries() {
         for n in [1,254,255,256,65024,65025,65026,130050] {

@@ -5,6 +5,7 @@ fn main() -> Result<(),String> {
     if a.len()!=3 { return Err("usage: ogg INPUT OUTPUT".into()); }
     let input = std::fs::read(&a[1]).map_err(|e| e.to_string())?;
     let mut stream = read(&input).map_err(|e| e.message)?;
+    drop(input);
     println!("{:?} {}",stream.codec().map_err(|e| e.message)?,stream.packets.len());
     stream.serial = 42;
     let bytes = write(&stream).map_err(|e| e.message)?;
