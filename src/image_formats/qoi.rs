@@ -16,8 +16,11 @@ pub(super) fn read(mut r:Reader<'_>) -> R<Image> {
     let mut table = [[0u8;4];64];
     let mut c = [0,0,0,255];
     let mut pixels = vec![];
+    let mut previous = 255;
     while pixels.len()<n {
         let code = r.take(1)?[0];
+        if code<64 && previous==code { return Err(bad("repeated QOI index instead of run")); }
+        previous = code;
         let mut run = 1;
         match code {
             254=>c[..3].copy_from_slice(r.take(3)?),
@@ -67,4 +70,13 @@ pub(super) fn write(image:&Image) -> Vec<u8> {
     if run!=0 { out.push(191+run); }
     out.extend(END);
     out
+}
+
+#[test]
+fn repeated_index_needs_a_run() {
+    let mut stream = b"qoif\0\0\0\x02\0\0\0\x01\x04\0\0\0".to_vec();
+    stream.extend(END);
+    assert!(read(Reader(&stream)).is_err());
+    stream[15] = 192;
+    assert_eq!(read(Reader(&stream)).unwrap().pixels,[[0.0;4];2]);
 }
