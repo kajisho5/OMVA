@@ -67,7 +67,7 @@ impl Bits<'_> {
     fn vector(&mut self, base: Vector, probs: &[u8;38]) -> R<Vector> {
         let v=[base[0]+self.component(probs)?,base[1]+self.component(&probs[19..])?];
         if v.iter().any(|x| !(-32768..32768).contains(x)) {
-            return Err(invalid(&format!("motion {v:?} at bit {}",self.pos)));
+            return Err(invalid(&format!("motion {v:?} at bit {}",self.position())));
         }
         Ok(v)
     }
@@ -126,35 +126,32 @@ impl Motion {
     }
 
     pub fn reconstruct(&self, dst: &mut [Plane;3], src: &[Plane;3], col: usize, row: usize,
-                       version: u8, residual: &Residual) {
-        for c in 0..3 {
-            let n=if c==0 {4} else {2};
-            let start=if c==0 {0} else {12+4*c};
-            if self.mode!=4 {
-                let [dy,dx]=if c==0 {self.vectors[0]} else {self.chroma(0,version)};
-                let width=n*4;
-                let (x,y)=(col*width,row*width);
-                let (sx,sy)=(x as i32+(dx>>3),y as i32+(dy>>3));
-                let stride=src[c].stride;
-                if (dx|dy)&7==0 && sx>=0 && sy>=0 && sx as usize+width<=stride &&
-                    sy as usize+width<=src[c].pixels.len()/stride {
-                    for j in 0..width {
-                        let a=(sy as usize+j)*stride+sx as usize;
-                        let b=(y+j)*stride+x;
-                        dst[c].pixels[b..b+width].copy_from_slice(&src[c].pixels[a..a+width]);
-                    }
-                    for (i,v) in residual[start..start+n*n].iter().enumerate() {
-                        if v!=&[0;16] { dst[c].add(x+i%n*4,y+i/n*4,v); }
-                    }
-                    continue;
+                       version: u8, residual: Option<&Residual>) {
+        // Subblocks sharing one vector have identical sampling phases.
+        // Predict their union to share both the taps and the halo rows.
+        let first=self.vectors[0];
+        if self.mode!=4 || self.vectors==[first;16] {
+            dst[0].sample::<16>(&src[0],16*col,16*row,first,version);
+            let uv=self.chroma(0,version);
+            for c in 1..3 { dst[c].sample::<8>(&src[c],8*col,8*row,uv,version); }
+        } else {
+            for (i,&mv) in self.vectors.iter().enumerate() {
+                dst[0].sample::<4>(&src[0],16*col+4*(i%4),16*row+4*(i/4),mv,version);
+            }
+            for i in 0..4 {
+                let mv=self.chroma(i,version);
+                for c in 1..3 {
+                    dst[c].sample::<4>(&src[c],8*col+4*(i%2),8*row+4*(i/2),mv,version);
                 }
             }
-            for i in 0..n*n {
-                let x=4*(col*n+i%n);
-                let y=4*(row*n+i/n);
-                let mv=if c==0 {self.vectors[i]} else {self.chroma(i,version)};
-                dst[c].sample(&src[c],x,y,mv,version);
-                if residual[start+i]!=[0;16] { dst[c].add(x,y,&residual[start+i]); }
+        }
+        if let Some(blocks)=residual {
+            for (c,plane) in dst.iter_mut().enumerate() {
+                let n=if c==0 {4} else {2};
+                let start=if c==0 {0} else {12+4*c};
+                for (i,v) in blocks[start..start+n*n].iter().enumerate() {
+                    if v!=&[0;16] { plane.add(4*(col*n+i%n),4*(row*n+i/n),v); }
+                }
             }
         }
     }
@@ -165,40 +162,84 @@ fn taps(frac: i32, version: u8) -> [i32;6] {
     std::array::from_fn(|i| TAPS[6*frac as usize+i])
 }
 
+/// Filter W adjacent samples. Each of the six slices is one shift of
+/// a row in the first pass and a different row in the second pass.
+#[inline]
+fn convolve<const W: usize>(out: &mut [u8], src: &[u8], step: usize, f: [i32;6]) {
+    let out=&mut out[..W];
+    let row=|k: usize| &src[k*step..][..W];
+    let rows=[row(0),row(1),row(2),row(3),row(4),row(5)];
+    for i in 0..W {
+        // The positive taps sum to at most 160 and the negative to
+        // at least -32. Subtract 128*128 so even the final biased
+        // sum fits i16. Modular partial sums let rows vectorize.
+        let mut sum=64i16-128*128;
+        for k in 0..6 {
+            sum=sum.wrapping_add(i16::from(rows[k][i]).wrapping_mul(f[k] as i16));
+        }
+        out[i]=((sum>>7)+128).clamp(0,255) as u8;
+    }
+}
+
 impl Plane {
-    fn sample(&mut self, src: &Plane, x: usize, y: usize, [dy,dx]: Vector, version: u8) {
+    // Keep the three specializations out of the macroblock loop.
+    #[inline(never)]
+    fn sample<const W: usize>(&mut self, src: &Plane, x: usize, y: usize, [dy,dx]: Vector, version: u8) {
         let (sx,sy)=(x as i32+(dx>>3),y as i32+(dy>>3));
-        let w=src.stride as i32;
-        let h=(src.pixels.len()/src.stride) as i32;
-        if (dx|dy)&7==0 && sx>=0 && sy>=0 && sx+4<=w && sy+4<=h {
-            for j in 0..4 {
-                let from=(sy as usize+j)*src.stride+sx as usize;
-                let to=(y+j)*self.stride+x;
-                self.pixels[to..to+4].copy_from_slice(&src.pixels[from..from+4]);
+        let (fx,fy)=(dx&7,dy&7);
+        let width=src.stride;
+        let height=src.pixels.len()/width;
+        let at=y*self.stride+x;
+        let inside=sx>=0 && sx as usize+W<=width;
+        if fx==0 && fy==0 && inside && sy>=0 && sy as usize+W<=height {
+            let base=sy as usize*width+sx as usize;
+            for j in 0..W {
+                self.pixels[at+j*self.stride..][..W].copy_from_slice(&src.pixels[base+j*width..][..W]);
             }
             return;
         }
-        let a=taps(dx&7,version);
-        let b=taps(dy&7,version);
-        let mut tmp=[[0;4];9];
-        for (j,row) in tmp.iter_mut().enumerate() {
-            let start=(sy+j as i32-2).clamp(0,h-1) as usize*src.stride;
-            for (i,v) in row.iter_mut().enumerate() {
-                let mut sum=64;
-                for (k,&weight) in a.iter().enumerate() {
-                    let col=(sx+(i+k) as i32-2).clamp(0,w-1) as usize;
-                    sum+=weight*i32::from(src.pixels[start+col]);
-                }
-                *v=(sum>>7).clamp(0,255);
+        let a=taps(fx,version);
+        let b=taps(fy,version);
+        // No intermediate plane for one-axis filtering (§18.3).
+        if fy==0 {
+            for j in 0..W {
+                let out=&mut self.pixels[at+j*self.stride..][..W];
+                src.horizontal::<W>(out,sx,sy+j as i32,fx,a);
+            }
+        } else if fx==0 && inside && sy>=2 && sy as usize+W+3<=height {
+            let base=(sy as usize-2)*width+sx as usize;
+            for j in 0..W {
+                convolve::<W>(&mut self.pixels[at+j*self.stride..],&src.pixels[base+j*width..],width,b);
+            }
+        } else {
+            let mut tmp=[0;16*21];
+            for j in 0..W+5 {
+                src.horizontal::<W>(&mut tmp[j*W..][..W],sx,sy+j as i32-2,fx,a);
+            }
+            for j in 0..W {
+                convolve::<W>(&mut self.pixels[at+j*self.stride..],&tmp[j*W..],W,b);
             }
         }
-        for j in 0..4 {
-            for i in 0..4 {
-                let mut sum=64;
-                for k in 0..6 { sum+=tmp[j+k][i]*b[k]; }
-                self.pixels[(y+j)*self.stride+x+i]=(sum>>7).clamp(0,255) as u8;
+    }
+
+    #[inline]
+    fn horizontal<const W: usize>(&self, out: &mut [u8], x: i32, y: i32, fx: i32, f: [i32;6]) {
+        let height=self.pixels.len()/self.stride;
+        let row=y.clamp(0,height as i32-1) as usize;
+        let data=&self.pixels[row*self.stride..][..self.stride];
+        let start=if fx==0 {x} else {x-2};
+        let need=if fx==0 {W} else {W+5};
+        let mut edge=[0;21];
+        let src=if start>=0 && start as usize+need<=self.stride {
+            &data[start as usize..]
+        } else {
+            for (j,v) in edge[..need].iter_mut().enumerate() {
+                *v=data[(start+j as i32).clamp(0,self.stride as i32-1) as usize];
             }
-        }
+            &edge[..need]
+        };
+        if fx==0 { out.copy_from_slice(&src[..W]); }
+        else { convolve::<W>(out,src,1,f); }
     }
 }
 
@@ -251,9 +292,54 @@ mod tests {
         let mut dst=Plane::new(4,4);
         let mut src=Plane::new(4,4);
         for (i,v) in src.pixels.iter_mut().enumerate() { *v=i as u8*8; }
-        dst.sample(&src,0,0,[4,2],1);
+        dst.sample::<4>(&src,0,0,[4,2],1);
         assert_eq!(dst.pixels[..4],[18,26,34,40]);
-        dst.sample(&src,0,0,[-120,120],0);
+        dst.sample::<4>(&src,0,0,[-120,120],0);
         assert_eq!(dst.pixels,[24;16]);
+    }
+
+    fn check_block<const W: usize>() {
+        let mut src=Plane::new(32,32);
+        for (i,v) in src.pixels.iter_mut().enumerate() {
+            *v=match i%5 { 0=>0, 1=>255, _=>(i*73+i/31*29) as u8 };
+        }
+        let mut dst=Plane::new(32,32);
+        for version in 0..=1 {
+            for (x,y) in [(-4,-1),(6,7),(21,25)] {
+                for phase in 0..64 {
+                    let (fx,fy)=(phase%8,phase/8);
+                    dst.sample::<W>(&src,4,4,[(y-4)*8+fy,(x-4)*8+fx],version);
+                    let clip=|v: i32| ((v+64)>>7).clamp(0,255);
+                    let (a,b)=(taps(fx,version),taps(fy,version));
+                    for j in 0..W {
+                        for i in 0..W {
+                            let mut sum=0;
+                            for (r,&v) in b.iter().enumerate() {
+                                let sy=(y+(j+r) as i32-2).clamp(0,31) as usize;
+                                let mut line=0;
+                                for (c,&u) in a.iter().enumerate() {
+                                    let sx=(x+(i+c) as i32-2).clamp(0,31) as usize;
+                                    line+=u*i32::from(src.pixels[32*sy+sx]);
+                                }
+                                sum+=v*clip(line);
+                            }
+                            assert_eq!(dst.pixels[(j+4)*32+i+4],clip(sum) as u8,
+                                "width {W}, phase {phase}, version {version}, position {x},{y}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn predictions_match_two_clipped_passes() {
+        for f in TAPS.chunks_exact(6) {
+            assert!(f.iter().filter(|&&v| v<0).sum::<i32>()>=-32);
+            assert!(f.iter().filter(|&&v| v>0).sum::<i32>()<=160);
+        }
+        check_block::<4>();
+        check_block::<8>();
+        check_block::<16>();
     }
 }
