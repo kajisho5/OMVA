@@ -39,3 +39,5 @@ All 22 Opus unit tests passed in isolation. Rejected 2,048 malformed frame count
 * https://www.rfc-editor.org/rfc/rfc8251
 * https://opus-codec.org/static/testvectors/opus_newvectors.tar.gz
 * https://en.wikipedia.org/wiki/Chebyshev_filter#Type_II_Chebyshev_filters
+
+Repository checks on Linux: cargo test passed (1,016 tests in the initial run), cargo clippy completed without warnings, and python3 .claude/skills/verify/check.py opus-full opus passed both components, including the latest Opus tests. The pinned ffmpeg build was n9.1-7-gb19b76de55.
