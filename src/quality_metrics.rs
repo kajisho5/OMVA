@@ -123,17 +123,17 @@ impl<'a> Plane<'a> {
             *w = math::exp2(-d*d*std::f64::consts::LOG2_E/4.5);
         }
         let norm = weights.iter().sum::<f64>();
+        let kernel = weights.map(|v| weights.map(|u| u*v/(norm*norm)));
         let c = self.peak()*0.01;
         let (c1,c2) = (c*c,9.*c*c);
         let mut sum = 0.;
         for y in 0..self.height-10 {
             for x in 0..self.width-10 {
                 let (mut a,mut b,mut aa,mut bb,mut ab) = (0.,0.,0.,0.,0.);
-                for (j,&v) in weights.iter().enumerate() {
-                    for (i,&u) in weights.iter().enumerate() {
+                for (j,row) in kernel.iter().enumerate() {
+                    for (i,&w) in row.iter().enumerate() {
                         let k = (y+j)*self.width+x+i;
                         let (p,q) = (self.data[k] as f64,other.data[k] as f64);
-                        let w = u*v/(norm*norm);
                         a += w*p; b += w*q;
                         aa += w*p*p; bb += w*q*q; ab += w*p*q;
                     }
@@ -249,18 +249,65 @@ impl Plane<'_> {
             energy += dx*dx;
             cross += dx*(y as f64-b);
         }
-        let information = math::log10(1.+energy/n/noise);
+        // Correct for rounding in 1+x before evaluating the ratio. At very
+        // low contrast the addition can discard the entire signal.
+        let capacity = |x: f64| {
+            let y = 1. + x;
+            if y == 1. { x * std::f64::consts::LOG10_E }
+            else { math::log10(y) * (x / (y - 1.)) }
+        };
+        let information = capacity(energy/n/noise);
         if information == 0. { return Ok(None); }
         let gain = cross/energy;
         let residual: f64 = self.data.iter().zip(other.data).map(|(&x,&y)| {
             let e = y as f64-b-gain*(x as f64-a);
             e*e
         }).sum();
-        Ok(Some(math::log10(1.+gain*gain*energy/n/(noise+residual/n))/information))
+        Ok(Some(capacity(gain*gain*energy/n/(noise+residual/n))/information))
     }
 
     pub fn xpsnr(self, other: Self) -> R<f64> {
         self.check(other)?;
         Err(unsupported("unsupported_format","XPSNR activity weighting is not implemented"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn faint_information_is_not_a_constant_region() {
+        let mut pixels = vec![0;1024*1024];
+        pixels[0] = 1;
+        let p = Plane::new(1024,1024,8,&pixels).unwrap();
+        assert_eq!(p.vif_region(p,1e10).unwrap(),Some(1.));
+        let mut brighter = pixels.clone();
+        brighter[0] = 2;
+        let q = Plane::new(1024,1024,8,&brighter).unwrap();
+        assert!((p.vif_region(q,1e10).unwrap().unwrap()-4.).abs()<1e-12);
+    }
+
+    #[test]
+    fn known_moments() {
+        let mut impulse = [0;121];
+        impulse[60] = 255;
+        let p = Plane::new(11,11,8,&impulse).unwrap();
+        let z = Plane::new(11,11,8,&[0;121]).unwrap();
+        // The centre has unit weight before the Gaussian is normalized.
+        assert!((p.ssim(z).unwrap()-0.0002643743162066149).abs()<1e-15);
+        assert!((p.psnr(z).unwrap()-20.8278537031645).abs()<1e-12);
+        let edge = Plane::new(4,3,8,&[0,0,0,1,0,0,0,1,0,0,0,1]).unwrap();
+        assert_eq!(edge.si().unwrap(),2.);
+        let horizontal = Plane::new(3,4,8,&[0,0,0,0,0,0,0,0,0,1,1,1]).unwrap();
+        assert_eq!(horizontal.si().unwrap(),2.);
+        let a = Plane::new(2,1,8,&[1,0]).unwrap();
+        let b = Plane::new(2,1,8,&[0,1]).unwrap();
+        assert_eq!(a.ti(b).unwrap(),1.);
+        assert_eq!(a.correlation(b).unwrap(),Some(-1.));
+        assert_eq!(audio(&[0],&[i16::MIN]).unwrap(),(None,0.));
+        assert_eq!(audio(&[i16::MIN;8],&[0;8]).unwrap(),(Some(0.),0.));
+        assert!(Plane::new(1,1,8,&[256]).is_err());
+        assert!(Plane::new(1,1,7,&[0]).is_err());
     }
 }
