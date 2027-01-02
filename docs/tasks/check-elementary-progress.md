@@ -1,0 +1,11 @@
+# Elementary stream check of #291 at 87a1f96
+
+Tests only, starting at c796241. Generated 21 streams on Linux using the pinned FFmpeg 9.1. Built the other checkout with cargo build --release --example elementary. Ran python3 tests/check-elementary/run_tests.py /path/to/that/target/release/examples/elementary. All cases passed.
+
+* All 117 decoded pictures matched byte for byte before and after import and export at 128×96. Checked 13 presentation times and durations per stream. For MPEG-1/2, H.264, HEVC and VVC compared the composition times in decode order against the packet positions of pictures returned in presentation order by ffprobe. Supplied 25/1 for these streams and AV1 OBU. The VVC comparison and the other video comparisons use 8-bit 4:2:0 output.
+* Replaced the IVF timestamps for VP8, VP9 and AV1 with a known irregular sequence starting at 3003/30000 seconds. Compared exported timestamps as exact rational numbers, including the gap. Checked that the movie used the final interval for the last duration. This checks the documented policy, since IVF has no explicit end timestamp.
+* All 12 audio streams matched their original compressed bytes, 156 frames. Generated stereo at 32, 44.1 and 48 kHz. Verified frame durations using 1024 samples for AAC ADTS, 1152 for untagged MPEG-1 Layer III and 1536 for the AC-3 and E-AC-3 streams tested here.
+* Detected six deliberate timestamp changes (drop, reverse, rotate, discard initial offset, scale by 1000/1001 and repeat a timestamp). Batch reader refused 2,048 distinct out-of-bounds IVF frame lengths.
+* No evidence of a wrong success here. Does not cover damaged entropy payloads, other channel layouts, tagged audio, field pictures, arbitrary edit lists, missing rate inference or non-Linux targets. Did not run the repository-wide suite on this tests-only branch.
+
+References include [IVF](https://wiki.multimedia.cx/index.php/Duck_IVF), [H.262](https://www.itu.int/rec/T-REC-H.262), [H.264](https://www.itu.int/rec/T-REC-H.264), [H.265](https://www.itu.int/rec/T-REC-H.265), [H.266](https://www.itu.int/rec/T-REC-H.266), [AV1](https://aomediacodec.github.io/av1-spec/), [ETSI TS 102 366](https://www.etsi.org/deliver/etsi_ts/102300_102399/102366/01.04.01_60/ts_102366v010401p.pdf), [MPEG audio](https://www.rfc-editor.org/rfc/rfc2250) and [AAC](https://www.rfc-editor.org/rfc/rfc3640).
