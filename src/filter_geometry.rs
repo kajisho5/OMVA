@@ -103,6 +103,9 @@ impl<'a> Plane<'a> {
             !(1.0..=179.).contains(&fov) {
             return Err(bad("invalid panorama orientation or field of view"));
         }
+        // Normalize before adding the per-ray longitude so equivalent
+        // headings agree even when a ray lies on a texel boundary.
+        let yaw = if yaw>=180. { yaw-360. } else if yaw< -180. { yaw+360. } else { yaw };
         let (c,s) = math::turn(pitch/180.);
         let (a,b) = math::turn(fov/360.);
         let focal = w as f64*0.5*a/b;
@@ -121,8 +124,8 @@ impl<'a> Plane<'a> {
                     for _ in 0..7 { horizontal = 0.5*(horizontal+square/horizontal); }
                 }
                 let lat = math::degrees(horizontal,high);
-                let u = ((lon/360.+0.5)*self.w as f64).floor();
-                let v = ((0.5-lat/180.)*self.h as f64).floor();
+                let u = ((lon+180.)*self.w as f64/360.).floor();
+                let v = ((90.-lat)*self.h as f64/180.).floor();
                 out.push(self.read(u,v,true,false));
             }
         }
@@ -150,14 +153,22 @@ impl<'a> Plane<'a> {
         let mut out = Vec::with_capacity(self.p.len());
         for y in 0..self.h {
             let r = y.abs_diff(y.clamp(first,last)).div_ceil(falloff).min(radius);
+            if r==0 {
+                out.extend_from_slice(&self.p[y*self.w..(y+1)*self.w]);
+                continue;
+            }
+            let top = y.saturating_sub(r);
+            let bottom = (y+r+1).min(self.h);
+            let column = |x:usize| -> u64 {
+                (top..bottom).map(|j| u64::from(self.p[j*self.w+x])).sum()
+            };
+            // Only the entering and leaving columns change within a row.
+            let mut sum = (0..r.min(self.w)).map(column).sum::<u64>();
             for x in 0..self.w {
-                let (mut sum,mut count) = (0u64,0u64);
-                for j in y.saturating_sub(r)..=(y+r).min(self.h-1) {
-                    for i in x.saturating_sub(r)..=(x+r).min(self.w-1) {
-                        sum += self.p[j*self.w+i] as u64;
-                        count += 1;
-                    }
-                }
+                if x+r<self.w { sum += column(x+r); }
+                if x>r { sum -= column(x-r-1); }
+                let width = (x+r+1).min(self.w)-x.saturating_sub(r);
+                let count = (width*(bottom-top)) as u64;
                 out.push(((sum+count/2)/count) as u16);
             }
         }
@@ -187,5 +198,47 @@ impl Stereo {
             Self::SideBySide => (eye_width*2,eye_height),
             Self::TopBottom|Self::AlternatingRows => (eye_width,eye_height*2),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn equivalent_yaw_hits_the_same_meridian() {
+        let samples:Vec<_> = (0..36).collect();
+        let p = Plane::new(6,6,8,&samples).unwrap();
+        assert_eq!(p.view(3,1,-180.,0.,90.).unwrap(),[23,18,18]);
+        for yaw in [-120.,240.] {
+            assert_eq!(p.view(1,1,yaw,0.,90.).unwrap(),[19]);
+        }
+        for yaw in [-360.,-270.,-180.,-90.,0.] {
+            assert_eq!(p.view(7,5,yaw,30.,90.).unwrap(),p.view(7,5,yaw+360.,30.,90.).unwrap());
+        }
+        assert_eq!(p.view(1,1,0.,90.,90.).unwrap(),[3]);
+        assert_eq!(p.view(1,1,0.,-90.,90.).unwrap(),[33]);
+    }
+
+    #[test]
+    fn clipped_box_at_each_scale() {
+        let pixels:Vec<_> = (0..63).map(|n| (n*37)%256).collect();
+        let p = Plane::new(9,7,8,&pixels).unwrap();
+        for (first,last,falloff,radius) in [(0,0,1,16),(2,4,2,2),(6,6,1,0)] {
+            let result = p.miniature(first,last,falloff,radius).unwrap();
+            for (i,&actual) in result.iter().enumerate() {
+                let y = i/9;
+                let r = y.abs_diff(y.clamp(first,last)).div_ceil(falloff).min(radius);
+                let mut sum = 0;
+                let mut count = 0;
+                for (j,&v) in pixels.iter().enumerate() {
+                    if (j%9).abs_diff(i%9)<=r && (j/9).abs_diff(y)<=r {
+                        sum += u32::from(v);
+                        count += 1;
+                    }
+                }
+                assert_eq!(u32::from(actual),(sum+count/2)/count);
+            }
+        }
     }
 }
