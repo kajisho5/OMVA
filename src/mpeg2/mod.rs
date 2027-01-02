@@ -1,5 +1,5 @@
 //! MPEG-2 video elementary streams. ITU-T H.262 (02/2000).
-use crate::{PErr,R,corrupt,unsupported};
+use crate::{PErr,R,corrupt,unsupported,h264::Stated};
 mod tables;
 mod syntax;
 mod block;
@@ -80,7 +80,64 @@ mod tests {
 
 mod motion;
 mod decode;
-pub use decode::{decode,Frame};
+pub use decode::{decode,Decoder,Frame};
+
+/// What the first sequence header in an access unit states, and the number of the kind of
+/// colours in H.264. `None` without one.
+pub fn stated(mut data: &[u8]) -> R<Option<(Stated,u32)>> {
+    while data.iter().any(|&byte| byte!=0) {
+        let (code,body)=unit(&mut data)?;
+        if code==0xb3 {
+            let s=Sequence::read(body,&mut data)?;
+            let (width,height)=(s.width as u32,s.height as u32);
+            return Ok(Some((Stated { width,height,color:s.color,sample_aspect:s.sample_aspect() },s.chroma as u32)));
+        }
+    }
+    Ok(None)
+}
+
+/// Whether an access unit has something that the pictures behind it need, even if none of
+/// them refers to its picture: a sequence header or the end of a sequence, or matrices.
+pub fn is_lasting(data: &[u8]) -> bool {
+    let mut at=0;
+    while let Some(next)=data.get(at..).and_then(|rest| rest.windows(3).position(|w| w==[0,0,1])) {
+        at+=next+3;
+        match data.get(at) {
+            Some(0xb3 | 0xb7) => return true,
+            Some(0xb5) if data.get(at+1).is_some_and(|id| id>>4==3) => return true,
+            _ => (),
+        }
+    }
+    false
+}
+
+/// What the headers in front of the first picture of an access unit say about it.
+#[derive(Debug,Clone,Copy,PartialEq)]
+pub struct Head {
+    /// 1 for I, 2 for P, 3 for B (§6.3.9).
+    pub kind: u8,
+    pub has_sequence: bool,
+    /// The B pictures behind it refer to nothing in front of it (§6.3.8).
+    pub is_closed: bool,
+}
+
+impl Head {
+    /// `None` if the picture header does not lie within `data`.
+    pub fn read(data: &[u8]) -> Option<Head> {
+        let (mut has_sequence,mut is_closed)=(false,false);
+        let mut at=0;
+        loop {
+            at+=data.get(at..)?.windows(3).position(|w| w==[0,0,1])?+3;
+            match data.get(at)? {
+                0xb3 => has_sequence=true,
+                // Behind the time, which has 25 bits.
+                0xb8 => is_closed=data.get(at+4)?&0x40!=0,
+                0 => return Some(Head { kind:data.get(at+2)?>>3&7,has_sequence,is_closed }),
+                _ => (),
+            }
+        }
+    }
+}
 
 mod encode;
 pub use encode::encode;

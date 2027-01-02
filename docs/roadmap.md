@@ -14,7 +14,7 @@ The final form (design.md §9):
 
 ## 2. Where OMVA Stands
 
-ffmpeg 9.1 lists 1,930 functions: 378 demuxers, 193 muxers, 561 decoders, 231 encoders and 567 filters. **OMVA does the work of 50 of them, about 2 percent.** The list is `COUNTERPARTS` in `tests/versus/run_tests.py`.
+ffmpeg 9.1 lists 1,930 functions: 378 demuxers, 193 muxers, 561 decoders, 231 encoders and 567 filters. **OMVA does the work of 54 of them, 2.8 percent.** The list is `COUNTERPARTS` in `tests/versus/run_tests.py`.
 
 The number counts a format that everybody uses like one that hardly anybody does. So it says how far it is to the goal, and not how much of the daily work is possible. What OMVA does better and worse than ffmpeg is measured in [comparison-with-ffmpeg.md](comparison-with-ffmpeg.md).
 
@@ -38,7 +38,7 @@ From top to bottom, what is used most comes first. "Functions" is the number of 
 |---|---|---|---|
 | 1. The foundation | 43 | 43 | Done |
 | 2. Transport streams (TS) | 3 | 1 | **In progress** |
-| 3. Read the formats in use today | 160 | 3 | **In progress** |
+| 3. Read the formats in use today | 160 | 5 | **In progress** |
 | 4. Common ways to change pictures and sound | 123 | 0 | |
 | 5. Images and subtitles | 154 | 0 | |
 | 6. Turn a wish into a plan | none in ffmpeg | | The division of subtitles among agents is done |
@@ -70,8 +70,9 @@ From top to bottom, what is used most comes first. "Functions" is the number of 
 - **Possible then**: movies from iPhones, cameras, editing programs and the web open as they are
 - [x] HEVC ([specification](video-decode-backend-spec.md), §7.8)
 - [ ] H.264 with 10 bits, 4:2:2 and interlaced pictures, and starts at any key frame
-- [ ] ProRes, DNxHD, MPEG-2, MJPEG, DV
-- [ ] VP9, AV1, VP8
+- [ ] ProRes, DNxHD, MJPEG, DV
+- [x] AV1 and VP9 ([specification](video-decode-backend-spec.md), §7.9)
+- [x] VP8 and MPEG-2, also interlaced ([specification](video-decode-backend-spec.md), §7.10 and §7.11)
 - [x] FLAC ([specification](flac-spec.md))
 - [ ] Opus, AC-3, E-AC-3, Vorbis, ALAC, HE-AAC
 - [ ] Sound with more than two channels, and samples with decimals

@@ -39,10 +39,13 @@ impl Bits<'_> {
             let v=self.magnitude(p)?;
             context=v.min(2) as usize;
             zero=v==0;
+            // The neighbours count a block with tokens, also if all of them are zero: the
+            // decoder of RFC 6386 asks for the position behind the last token (§20.16), and it
+            // decides where the text does not agree with it (§1).
+            used=1;
             if !zero {
                 let coeff=v*q[usize::from(pos!=0)];
                 block[ORDER[pos]]=i32::from(if self.flag()? {-coeff} else {coeff} as i16);
-                used=1;
             }
         }
         Ok(used)
@@ -152,6 +155,17 @@ mod tests {
         a[1]=80;
         transform(&mut a,false);
         assert_eq!(a[..4],[13,5,-5,-13]);
+    }
+
+    #[test]
+    fn a_block_of_zero_tokens_is_not_an_empty_one() {
+        // No end of the block, and then a zero at each place.
+        let mut b=Bits::new(&[128,0,0,0]).unwrap();
+        let mut block=[0;16];
+        assert_eq!(b.coefficients(&[128;1056],3,[12,8],0,&mut block).unwrap(),1);
+        assert_eq!(block,[0;16]);
+        let mut b=Bits::new(&[0,0,0,0]).unwrap();
+        assert_eq!(b.coefficients(&[128;1056],3,[12,8],0,&mut block).unwrap(),0);
     }
 
     #[test]

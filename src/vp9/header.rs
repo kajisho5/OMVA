@@ -290,4 +290,22 @@ mod tests {
         let e = Header::default().parameters(&mut Bits::new(&b.finish())).unwrap_err();
         assert!(e.message.contains("absolute"));
     }
+
+    #[test]
+    fn vectors_of_the_previous_picture_need_its_size_and_that_it_was_shown() {
+        // The size is that of the first reference.
+        let bits = [0,0,0b1000];
+        let of = |width, show| Header { width,height:64,show,..Header::default() };
+        let previous = |last, resilient| {
+            let state = State { refs:std::array::from_fn(|_| Some(of(64,true))),last:Some(last),contexts:0 };
+            let mut h = Header { resilient,..Header::default() };
+            state.inter(&mut h,&mut Bits::new(&bits),0).unwrap();
+            assert_eq!((h.width,h.height),(64,64));
+            h.previous_mvs
+        };
+        assert!(previous(of(64,true),false));
+        assert!(!previous(of(64,false),false));
+        assert!(!previous(of(72,true),false));
+        assert!(!previous(of(64,true),true));
+    }
 }

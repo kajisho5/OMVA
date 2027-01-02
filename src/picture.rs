@@ -1,13 +1,14 @@
-//! The pictures of an H.264 or HEVC track in an MP4 or MOV file: which track is meant,
+//! The pictures of an H.264, HEVC, AV1, VP9, VP8 or MPEG-2 track in an MP4 or MOV file: which track is meant,
 //! which samples a decoder needs for a picture, and in which form it takes
 //! them. The rules are those of the frame specification, §3 and §4.4.
 
-use crate::h264::{self, AccessUnitIn, Stated};
+use crate::h264::{self, AccessUnitIn, ColorInfo, Stated};
 use crate::input::Input;
 use crate::movie::{u16_at, Movie, Sample, Timeline, Track};
 use crate::probe::{kind, Kind};
 use crate::video::{self, Config, HevcConfig};
-use crate::{corrupt, parse_boxes_full, unsupported, PErr, R};
+use crate::sample_entry::picture_esds;
+use crate::{av1, corrupt, mpeg2, parse_boxes_full, unsupported, vp8, vp9, PErr, R};
 use std::ops::Range;
 
 /// Read the movie `input` and find its video track `number`, counted from 1.
@@ -53,28 +54,74 @@ pub fn configuration(movie: &Movie, track: &Track, sample: usize) -> R<Config> {
     let name = match typ {
         b"avc1" => b"avcC",
         b"hvc1" | b"hev1" => b"hvcC",
-        _ => return Err(unsupported("unsupported_codec", "the pictures are neither H.264 in the form avc1 nor HEVC in the form hvc1 or hev1")),
+        b"av01" => b"av1C",
+        b"vp09" | b"vp08" => b"vpcC",
+        // QuickTime has nothing but the stream.
+        b"m2v1" => return Ok(Config::Mpeg2(Vec::new(), colours_of(&movie.moov[place.clone()])?)),
+        // ISO/IEC 14496-1: the profiles of MPEG-2 have these numbers.
+        b"mp4v" if matches!(picture_esds(&movie.moov[place.clone()]).object_type_indication, Some(0x60..=0x65)) => {
+            let entry = &movie.moov[place.clone()];
+            return Ok(Config::Mpeg2(picture_esds(entry).asc, colours_of(entry)?));
+        }
+        // The vpcC box has no number for these colours, so this is how Matroska is read.
+        b"mkv " if crate::sample_entry::foreign_codec(&movie.moov[place.clone()], track.stsd_version, track.kind) == b"V_VP9" => {
+            return Err(unsupported("unsupported_codec", "the first picture of the VP9 track has 4:4:0 colours, or is damaged"));
+        }
+        _ => return Err(unsupported("unsupported_codec", "the pictures are neither H.264 (avc1), HEVC (hvc1, hev1), AV1 (av01), VP9 (vp09), VP8 (vp08) nor MPEG-2 (m2v1, mp4v)")),
     };
     let entry = &movie.moov[place.clone()];
     // The fields of a sample entry for video end there.
     let boxes = if entry.len() > 86 { parse_boxes_full(entry, 86, entry.len())? } else { Vec::new() };
+    // The last byte in use of the configuration of Dolby Vision says for what other
+    // system the pictures can be taken. Those for none have colours that the stream
+    // itself does not describe.
+    let dolby = boxes.iter().find(|b| matches!(&b.typ, b"dvcC" | b"dvvC" | b"dvwC"));
+    if dolby.is_some_and(|b| entry[b.body_start..b.end].get(4).is_none_or(|byte| byte >> 4 == 0)) {
+        return Err(unsupported("unsupported_format", "the pictures are for Dolby Vision alone, and have colours of its own"));
+    }
     let message = || format!("the sample entry has no {} box", String::from_utf8_lossy(name));
     let b = boxes.iter().find(|b| &b.typ == name).ok_or_else(|| corrupt("missing_required_box", &message()))?;
     let record = &entry[b.body_start..b.end];
     match name {
         b"avcC" => read_configuration(record).map(Config::H264),
-        _ => {
-            let record = read_hevc_configuration(record)?;
-            // The last byte in use of the configuration of Dolby Vision says for what other
-            // system the pictures can be taken. Those for none have colours that the stream
-            // itself does not describe.
-            let dolby = boxes.iter().find(|b| matches!(&b.typ, b"dvcC" | b"dvvC" | b"dvwC"));
-            if dolby.is_some_and(|b| entry[b.body_start..b.end].get(4).is_none_or(|byte| byte >> 4 == 0)) {
-                return Err(unsupported("unsupported_format", "the pictures are for Dolby Vision alone, and have colours of its own"));
-            }
-            Ok(Config::Hevc(record))
-        }
+        b"av1C" => read_av1_configuration(record).map(Config::Av1),
+        b"vpcC" => read_vp_configuration(record).map(if typ == b"vp08" { Config::Vp8 } else { Config::Vp9 }),
+        _ => read_hevc_configuration(record).map(Config::Hevc),
     }
+}
+
+/// The colours that a sample entry states in a `colr` box (ISO/IEC 14496-12 §12.1.5, and
+/// `nclc` of QuickTime). 2 says that they are not known.
+fn colours_of(entry: &[u8]) -> R<ColorInfo> {
+    let boxes = if entry.len() > 86 { parse_boxes_full(entry, 86, entry.len())? } else { Vec::new() };
+    let content = boxes.iter().filter(|b| &b.typ == b"colr").map(|b| &entry[b.body_start..b.end]);
+    let Some(d) = content.filter(|d| d.len() >= 10 && matches!(&d[..4], b"nclx" | b"nclc")).next() else {
+        return Ok(ColorInfo::default());
+    };
+    let stated = |at: usize| u8::try_from(u16::from_be_bytes([d[at], d[at + 1]])).ok().filter(|&value| value != 2);
+    Ok(ColorInfo { colour_primaries: stated(4), transfer_characteristics: stated(6), matrix_coefficients: stated(8), ..ColorInfo::default() })
+}
+
+/// AV1 Codec ISO Media File Format Binding, §2.3: the OBUs behind four bytes.
+fn read_av1_configuration(d: &[u8]) -> R<Vec<u8>> {
+    match d.split_at_checked(4) {
+        Some(([0x81, ..], units)) => Ok(units.to_vec()),
+        Some(_) => Err(corrupt("invalid_header", "the av1C box has an unknown version")),
+        None => Err(corrupt("truncated", "the av1C box ends inside a field")),
+    }
+}
+
+/// VP Codec ISO Media File Format Binding, `VPCodecConfigurationRecord`. The range of the
+/// samples is that of the stream.
+fn read_vp_configuration(d: &[u8]) -> R<ColorInfo> {
+    let d = d.get(..12).ok_or_else(|| corrupt("truncated", "the vpcC box ends inside a field"))?;
+    if d[0] != 1 {
+        return Err(corrupt("invalid_header", "the vpcC box has an unknown version"));
+    }
+    // 2 says that the colours are not known.
+    let stated = |value: u8| (value != 2).then_some(value);
+    let (colour_primaries, transfer_characteristics, matrix_coefficients) = (stated(d[7]), stated(d[8]), stated(d[9]));
+    Ok(ColorInfo { colour_primaries, transfer_characteristics, matrix_coefficients, ..ColorInfo::default() })
 }
 
 /// ISO/IEC 14496-15, `HEVCDecoderConfigurationRecord`.
@@ -193,31 +240,104 @@ pub struct Content {
     /// Another picture can refer to it, or it has a parameter set. Also if it
     /// cannot be divided into NAL units, so that the decoder reports it.
     pub is_needed: bool,
+    /// What follows it does not look past it, although decoding cannot begin with it: a P
+    /// picture of MPEG-2.
+    pub is_limit: bool,
 }
 
-/// How the NAL units of a track are to be read.
+/// How the samples of a track are to be read.
 #[derive(Debug, Clone, Copy)]
-pub struct Units {
-    nal_length_size: usize,
-    /// The number of layers in time, if it is HEVC.
-    temporal_layers: Option<u32>,
+pub enum Units {
+    Nal {
+        length_size: usize,
+        /// The number of layers in time, if it is HEVC.
+        temporal_layers: Option<u32>,
+    },
+    Av1,
+    Vp9,
+    Vp8,
+    Mpeg2,
 }
 
 impl Units {
     pub fn of(config: &Config) -> R<Units> {
-        let temporal_layers = match config {
-            Config::H264(_) => None,
-            Config::Hevc(config) => Some(config.temporal_layers()?),
-        };
-        Ok(Units { nal_length_size: config.nal_length_size(), temporal_layers })
+        Ok(match config {
+            Config::H264(config) => Units::Nal { length_size: config.nal_length_size, temporal_layers: None },
+            Config::Hevc(config) => Units::Nal { length_size: config.nal_length_size, temporal_layers: Some(config.temporal_layers()?) },
+            Config::Av1(_) => Units::Av1,
+            Config::Vp9(_) => Units::Vp9,
+            Config::Vp8(_) => Units::Vp8,
+            Config::Mpeg2(..) => Units::Mpeg2,
+        })
     }
 }
 
-/// Look at the NAL units of `sample`. What follows a damaged one does not
+/// Whether decoding can begin with a sample of AV1: with a sequence header and a key frame
+/// that is shown. Not if it is damaged, so that the decoder reports it.
+fn begins_av1(movie: &Movie, sample: &Sample) -> R<bool> {
+    let (mut at, mut reduced) = (0, None);
+    while at < sample.size {
+        // The header of an OBU has at most ten bytes.
+        let mut start = [0; 16];
+        let start = &mut start[..(sample.size - at).min(16) as usize];
+        movie.read(sample.offset + at as u64, start)?;
+        let Ok(obu) = av1::Head::read(start, (sample.size - at) as usize) else { return Ok(false) };
+        let payload = &start[obu.payload..];
+        match obu.kind {
+            1 => reduced = Some(av1::is_reduced(payload)),
+            3 | 6 => return Ok(reduced.is_some_and(|reduced| av1::is_key(payload, reduced))),
+            _ => {}
+        }
+        at += (obu.payload + obu.size) as u32;
+    }
+    Ok(false)
+}
+
+/// The matrices of MPEG-2 hold until the next sequence header, so that decoding can begin only
+/// with an I picture behind one.
+fn mpeg2_content(movie: &Movie, sample: &Sample) -> R<Content> {
+    // The captions of television can stand in front of the picture.
+    for length in [256, sample.size] {
+        let mut start = vec![0; length.min(sample.size) as usize];
+        movie.read(sample.offset, &mut start)?;
+        let Some(head) = mpeg2::Head::read(&start) else { continue };
+        let begins = head.kind == 1 && head.has_sequence;
+        // Nothing refers to B pictures.
+        let mut is_needed = head.kind != 3;
+        if !is_needed {
+            start.resize(sample.size as usize, 0);
+            movie.read(sample.offset, &mut start)?;
+            is_needed = mpeg2::is_lasting(&start);
+        }
+        return Ok(Content {
+            idr: begins && head.is_closed,
+            is_open: begins && !head.is_closed,
+            looks_back: head.kind == 3,
+            is_needed,
+            is_limit: head.kind == 2,
+        });
+    }
+    Ok(Content { is_needed: true, ..Content::default() })
+}
+
+/// Look at the units of `sample`. What follows a damaged one does not
 /// count.
 pub fn content(movie: &Movie, sample: &Sample, units: Units) -> R<Content> {
+    let (length_size, temporal_layers) = match units {
+        Units::Nal { length_size, temporal_layers } => (length_size, temporal_layers),
+        // Every picture can change the probabilities with which the next ones are read.
+        Units::Av1 => return Ok(Content { idr: begins_av1(movie, sample)?, is_needed: true, ..Content::default() }),
+        Units::Vp9 | Units::Vp8 => {
+            let mut start = [0; 2];
+            let start = &mut start[..sample.size.min(2) as usize];
+            movie.read(sample.offset, start)?;
+            let idr = if let Units::Vp9 = units { vp9::is_key(start) } else { vp8::is_key(start) };
+            return Ok(Content { idr, is_needed: true, ..Content::default() });
+        }
+        Units::Mpeg2 => return mpeg2_content(movie, sample),
+    };
     let mut content = Content::default();
-    let is_whole = first_bytes(movie, sample, units.nal_length_size, |[first, second]| match units.temporal_layers {
+    let is_whole = first_bytes(movie, sample, length_size, |[first, second]| match temporal_layers {
         None => {
             let (reference, typ) = (first >> 5 & 3, first & 0x1F);
             content.idr |= typ == 5;
@@ -241,9 +361,19 @@ pub fn content(movie: &Movie, sample: &Sample, units: Units) -> R<Content> {
 }
 
 /// What the parameter sets state about the pictures of the sample `sample`. `None` if they
-/// do not agree. HEVC can have them in the samples alone.
+/// do not agree. HEVC, AV1 and MPEG-2 can have them in the samples alone, and VP8 and VP9 always do.
 pub fn stated(movie: &Movie, track: &Track, sample: usize) -> R<Option<Stated>> {
     let config = configuration(movie, track, sample)?;
+    if !matches!(config, Config::H264(_) | Config::Hevc(_)) {
+        // The key picture counts, because the box can say something else.
+        let first = samples_for(movie, track, sample, Units::of(&config)?)?.into_iter().next();
+        let first = first.map(|(_, sample)| access_unit(movie, &sample)).transpose()?;
+        let stated = first.map_or(Ok(None), |first| config.stated_by(&first.data))?;
+        return match stated.map_or_else(|| config.stated(), |stated| Ok(Some(stated)))? {
+            Some(stated) => Ok(Some(stated)),
+            None => Err(corrupt("invalid_header", "the track does not begin with a key picture that states its size")),
+        };
+    }
     let Config::Hevc(HevcConfig { ref units, nal_length_size }) = config else { return config.stated() };
     if units.iter().any(|unit| video::is_sequence_set(unit)) {
         return config.stated();
@@ -289,7 +419,7 @@ pub fn samples_for(movie: &Movie, track: &Track, last: usize, units: Units) -> R
                 needed.reverse();
                 return Ok(needed);
             }
-            looks_back &= !content.is_open;
+            looks_back &= !content.is_open && !content.is_limit;
         }
         (end, length) = (start, 2 * length);
     }
@@ -335,7 +465,7 @@ mod tests {
         open(Input::open(TestFile::new(content).path())?, number)
     }
 
-    const AVC: Units = Units { nal_length_size: 4, temporal_layers: None };
+    const AVC: Units = Units::Nal { length_size: 4, temporal_layers: None };
 
     fn code<T>(result: R<T>) -> String {
         result.err().map(|e| format!("{}/{}", e.category, e.code)).unwrap_or_default()
@@ -387,7 +517,7 @@ mod tests {
             let (movie, index) = read(content, 1).unwrap();
             match configuration(&movie, &movie.tracks[index], sample)? {
                 Config::H264(c) => Ok((c.sps, c.pps, c.nal_length_size)),
-                Config::Hevc(_) => panic!("HEVC"),
+                _ => panic!("another codec"),
             }
         };
         assert_eq!(state(&good, 1).ok(), Some((vec![SPS.to_vec()], vec![PPS.to_vec()], 4)));
@@ -415,6 +545,21 @@ mod tests {
         for length in 0..6 {
             assert_eq!(code(read_configuration(&[1, 66, 0, 30, 0xFF, 0xE1][..length])), "corrupt_file/truncated");
         }
+    }
+
+    #[test]
+    fn the_configurations_of_av1_and_vp9_have_one_known_version() {
+        assert_eq!(read_av1_configuration(&[0x81, 0, 12, 0, 10, 11]).unwrap(), [10, 11]);
+        assert_eq!(read_av1_configuration(&[0x81, 0, 12, 0]).unwrap(), []);
+        for version in [0x01, 0x80, 0x82] {
+            assert_eq!(code(read_av1_configuration(&[version, 0, 12, 0])), "corrupt_file/invalid_header");
+        }
+        assert_eq!(code(read_av1_configuration(&[0x81, 0, 12])), "corrupt_file/truncated");
+        let record = [1, 0, 0, 0, 0, 10, 0x82, 9, 2, 6, 0, 0];
+        let color = read_vp_configuration(&record).unwrap();
+        assert_eq!((color.colour_primaries, color.transfer_characteristics, color.matrix_coefficients), (Some(9), None, Some(6)));
+        assert_eq!(code(read_vp_configuration(&[&[0], &record[1..]].concat())), "corrupt_file/invalid_header");
+        assert_eq!(code(read_vp_configuration(&record[..11])), "corrupt_file/truncated");
     }
 
     #[test]
@@ -456,7 +601,7 @@ mod tests {
             let sample = [unit(0x01), unit(0x65)].concat();
             let (movie, _) = read(&progressive(&[track(&[sample])]), 1).unwrap();
             let first = movie.tracks[0].samples.iter().next().unwrap();
-            let units = Units { nal_length_size: width, temporal_layers: None };
+            let units = Units::Nal { length_size: width, temporal_layers: None };
             assert_eq!(content(&movie, &first, units).unwrap(), Content { idr: true, is_needed: true, ..Default::default() });
         }
     }
@@ -503,11 +648,11 @@ mod tests {
 
     #[test]
     fn hevc_pictures_say_where_decoding_can_begin_and_what_is_needed() {
-        let units = Units { nal_length_size: 4, temporal_layers: Some(2) };
+        let units = Units::Nal { length_size: 4, temporal_layers: Some(2) };
         let of = |sample: Vec<u8>| {
             let (movie, _) = read(&progressive(&[track(&[hevc_unit(19, 1), sample])]), 1).unwrap();
             let second = movie.tracks[0].samples.range(1..2).next().unwrap();
-            let Content { idr, is_open, looks_back, is_needed } = content(&movie, &second, units).unwrap();
+            let Content { idr, is_open, looks_back, is_needed, .. } = content(&movie, &second, units).unwrap();
             [idr, is_open, looks_back, is_needed].map(|is| is as u8)
         };
         for typ in 16..=20 {
@@ -536,7 +681,7 @@ mod tests {
     /// back (CRA), and those pictures (RASL).
     #[test]
     fn decoding_begins_at_the_key_picture_that_has_everything() {
-        let units = Units { nal_length_size: 4, temporal_layers: Some(1) };
+        let units = Units::Nal { length_size: 4, temporal_layers: Some(1) };
         // IDR P CRA RASL RASL(nothing refers to it) P CRA P
         let stream: Vec<Vec<u8>> = [19, 1, 21, 9, 8, 1, 21, 1].iter().map(|&typ| hevc_unit(typ, 1)).collect();
         let (movie, _) = read(&progressive(&[track(&stream)]), 1).unwrap();
@@ -570,7 +715,7 @@ mod tests {
         let (movie, _) = read(&progressive(&[TestTrack { entries, ..track(&[hevc_unit(19, 1), hevc_unit(0, 1), hevc_unit(1, 1)]) }]), 1).unwrap();
         let track = &movie.tracks[0];
         let units = Units::of(&configuration(&movie, track, 0).unwrap()).unwrap();
-        assert_eq!(units.temporal_layers, Some(1));
+        assert!(matches!(units, Units::Nal { temporal_layers: Some(1), .. }));
         // Nothing refers to the second picture.
         let needed: Vec<usize> = samples_for(&movie, track, 2, units).unwrap().into_iter().map(|s| s.0).collect();
         assert_eq!(needed, [0, 2]);
@@ -602,6 +747,13 @@ mod tests {
             assert_eq!(state(b"dvvC", &[1, 0, 16, 53, other << 4, 0, 0, 0]), "");
         }
         assert_eq!(state(b"dvcC", &[1, 0, 16, 53]), "unsupported_format/unsupported_format");
+        // AV1 has the same box.
+        for (other, expected) in [(0, "unsupported_format/unsupported_format"), (1, "")] {
+            let boxes = [boxed(b"av1C", &[0x81, 0, 12, 0]), boxed(b"dvvC", &[1, 0, 20, 53, other << 4, 0, 0, 0])].concat();
+            let entry = boxed(b"av01", &[&avc1(&SPS, &PPS)[8..86], &boxes].concat());
+            let (movie, _) = read(&progressive(&[TestTrack { entries: vec![entry], ..track(&[vec![0]]) }]), 1).unwrap();
+            assert_eq!(code(configuration(&movie, &movie.tracks[0], 0)), expected);
+        }
     }
 
     #[test]
@@ -633,6 +785,74 @@ mod tests {
             let time = 512 * i as i64;
             assert_eq!((unit.data, unit.dts), (stated.payload(i), time));
             assert_eq!(unit.pts, time + stated.samples[i].shift as i64);
+        }
+    }
+
+    #[test]
+    fn the_key_picture_of_av1_counts_if_the_box_says_something_else() {
+        // A gray picture of 16x16 by libaom with the matrix 1, and its sequence header in
+        // the box with the matrix 6.
+        let sample = b"\x12\x00\x0a\x0d\x00\x00\x00\x01\x9f\xf9\xb5\xf2\x20\x40\x40\x30\x80\x32\x0a\x10\x00\x9b\x00\x00\x02\x00\x00\x80\x05";
+        let mut header = sample[2..17].to_vec();
+        header[13] = 0xD0;
+        let matrix = |sample: &[u8]| {
+            let record = [&[0x81, 0, 12, 0][..], &header].concat();
+            let entry = boxed(b"av01", &[&avc1(&SPS, &PPS)[8..86], &boxed(b"av1C", &record)].concat());
+            let (movie, index) = read(&progressive(&[TestTrack { entries: vec![entry], ..track(&[sample.to_vec()]) }]), 1).unwrap();
+            stated(&movie, &movie.tracks[index], 0).unwrap().unwrap().color.matrix_coefficients
+        };
+        assert_eq!(matrix(sample), Some(1));
+        // The box counts where the sample does without a header.
+        assert_eq!(matrix(&[&sample[..2], &sample[17..]].concat()), Some(6));
+    }
+
+    #[test]
+    fn where_av1_and_vp9_can_begin() {
+        let first = |units: Units, sample: &[u8]| {
+            let (movie, index) = read(&progressive(&[track(&[sample.to_vec()])]), 1).unwrap();
+            let sample = movie.tracks[index].samples.iter().next().unwrap();
+            content(&movie, &sample, units).unwrap().idr
+        };
+        // A sequence header with 1 or with 0 for a stream of a single picture, and an OBU
+        // with a picture behind it: a key picture that is shown, one that is not, one shown
+        // again, and a picture that refers to others.
+        let sequence = [0x12, 0, 0x0A, 2, 0, 0];
+        for (header, expected) in [(0x10, true), (0x00, false), (0x80, false), (0x30, false)] {
+            assert_eq!(first(Units::Av1, &[&sequence[..], &[0x32, 2, header, 0]].concat()), expected, "{header:#x}");
+            assert!(!first(Units::Av1, &[0x12, 0, 0x32, 2, header, 0]), "without a sequence header");
+        }
+        assert!(first(Units::Av1, &[0x0A, 2, 0x18, 0, 0x32, 2, 0, 0]), "a single picture has no such fields");
+        assert!(!first(Units::Av1, &[0x0A, 200, 0]));
+        // The profiles 0 to 3; the last one has a bit more.
+        for (chunk, expected) in [
+            ([0x82, 0], true), ([0x86, 0], false), ([0x8A, 0], false), ([0xA2, 0], true), ([0x92, 0], true), ([0xB1, 0], true),
+            ([0xB3, 0], false), ([0xB5, 0], false), ([0x42, 0], false),
+        ] {
+            assert_eq!(first(Units::Vp9, &chunk), expected, "{chunk:x?}");
+        }
+    }
+
+    #[test]
+    fn where_mpeg2_can_begin_and_what_it_needs() {
+        let sequence = [0, 0, 1, 0xB3, 4, 0, 0x30, 0x23];
+        let group = |closed: u8| [0, 0, 1, 0xB8, 0, 8, 0, closed << 6];
+        // (begins, begins for what does not look back, looks back, needed, limit)
+        for (sequence, closed, kind, expected) in [
+            (&sequence[..], 1, 1, [true, false, false, true, false]),
+            (&sequence[..], 0, 1, [false, true, false, true, false]),
+            // Without the sequence header nothing says how large the picture is.
+            (&[][..], 1, 1, [false, false, false, true, false]),
+            (&[][..], 0, 1, [false, false, false, true, false]),
+            (&sequence[..], 1, 2, [false, false, false, true, true]),
+            (&[][..], 0, 2, [false, false, false, true, true]),
+            (&[][..], 0, 3, [false, false, true, false, false]),
+            (&sequence[..], 0, 3, [false, false, true, true, false]),
+        ] {
+            let sample = [sequence, &group(closed), &[0, 0, 1, 0, 0, kind << 3, 0, 0]].concat();
+            let (movie, index) = read(&progressive(&[track(&[sample])]), 1).unwrap();
+            let sample = movie.tracks[index].samples.iter().next().unwrap();
+            let c = content(&movie, &sample, Units::Mpeg2).unwrap();
+            assert_eq!([c.idr, c.is_open, c.looks_back, c.is_needed, c.is_limit], expected, "{closed} {kind} {}", sequence.len());
         }
     }
 }

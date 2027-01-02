@@ -143,6 +143,7 @@ fn run(args: &Args) -> R<String> {
         height: h,
         output_size: png_bytes.len(),
         end_time: fixed6(shown.end, rate),
+        is_interlaced: frame.is_interlaced,
         // Each of them failed above if it is not right.
         checks: [
             ("picture_composition_time", wanted, frame.pts),
@@ -169,6 +170,7 @@ struct Report {
     height: usize,
     output_size: usize,
     end_time: String,
+    is_interlaced: bool,
     /// The name, what was expected, and what was found.
     checks: [(&'static str, i64, i64); 3],
 }
@@ -176,7 +178,7 @@ struct Report {
 impl Report {
     /// The fields in the order of every format (spec §8). Texts pass through
     /// `text`; numbers are written as they are.
-    fn fields(&self, text: fn(&str) -> String) -> [(&'static str, String); 10] {
+    fn fields(&self, text: fn(&str) -> String) -> [(&'static str, String); 11] {
         [
             ("track_index", self.track_index.to_string()),
             ("codec_name", text(&self.codec_name)),
@@ -188,6 +190,7 @@ impl Report {
             ("height", self.height.to_string()),
             ("output_size", self.output_size.to_string()),
             ("end_time", self.end_time.clone()),
+            ("is_interlaced", self.is_interlaced.to_string()),
         ]
     }
 
@@ -294,7 +297,14 @@ fn rows_of(frame: &h264::DecodedFrame, colors: &Colors) -> Vec<u8> {
     let mut rows = vec![0u8; height * (1 + width * 3)];
     for (y, row) in rows.chunks_exact_mut(1 + width * 3).enumerate() {
         let luma = row_of(0, y, width);
-        let (cb, cr) = (row_of(1, y / 2, width.div_ceil(2)), row_of(2, y / 2, width.div_ceil(2)));
+        // The rows of colour belong to the two fields in turn, like those of luma.
+        let of_field = 2 * (y / 4) + y % 2;
+        let at = match frame.is_interlaced {
+            true if of_field < height.div_ceil(2) => of_field,
+            true => of_field.saturating_sub(2).min(height.div_ceil(2) - 1),
+            false => y / 2,
+        };
+        let (cb, cr) = (row_of(1, at, width.div_ceil(2)), row_of(2, at, width.div_ceil(2)));
         for (i, pixels) in row[1..].chunks_mut(48).enumerate() {
             let rgb = colors.pixels(&some(luma, 16 * i), &some(cb, 8 * i), &some(cr, 8 * i));
             pixels.copy_from_slice(&rgb[..pixels.len()]);
@@ -495,24 +505,25 @@ mod tests {
             height: 96,
             output_size: 37_000,
             end_time: "0.200000".to_string(),
+            is_interlaced: false,
             checks: [("picture_composition_time", 3, 3), ("output_size", 37_000, 37_000), ("output_rows", 96, 96)],
         };
         let json = "{\n  \"frame\": {\n    \"track_index\": 1,\n    \"codec_name\": \"h264\",\n    \
                     \"backend_id\": \"a,b\",\n    \"requested_time\": 0.140000,\n    \"actual_time\": 0.100000,\n    \
                     \"sample_index\": 3,\n    \"width\": 128,\n    \"height\": 96,\n    \"output_size\": 37000,\n    \
-                    \"end_time\": 0.200000\n  },\n  \"verified\": true,\n  \"checks\": [\n    \
+                    \"end_time\": 0.200000,\n    \"is_interlaced\": false\n  },\n  \"verified\": true,\n  \"checks\": [\n    \
                     { \"name\": \"picture_composition_time\", \"expected\": \"3\", \"actual\": \"3\", \"ok\": true },\n    \
                     { \"name\": \"output_size\", \"expected\": \"37000\", \"actual\": \"37000\", \"ok\": true },\n    \
                     { \"name\": \"output_rows\", \"expected\": \"96\", \"actual\": \"96\", \"ok\": true }\n  ]\n}\n";
         assert_eq!(report.to_json(), json);
         let xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<omva verified=\"true\"><frame track_index=\"1\" codec_name=\"h264\" \
                    backend_id=\"a,b\" requested_time=\"0.140000\" actual_time=\"0.100000\" sample_index=\"3\" \
-                   width=\"128\" height=\"96\" output_size=\"37000\" end_time=\"0.200000\" /><checks>\
+                   width=\"128\" height=\"96\" output_size=\"37000\" end_time=\"0.200000\" is_interlaced=\"false\" /><checks>\
                    <check name=\"picture_composition_time\" expected=\"3\" actual=\"3\" ok=\"true\"/>\
                    <check name=\"output_size\" expected=\"37000\" actual=\"37000\" ok=\"true\"/>\
                    <check name=\"output_rows\" expected=\"96\" actual=\"96\" ok=\"true\"/></checks></omva>\n";
         assert_eq!(report.to_xml(), xml);
-        let csv = "frame,1,h264,\"a,b\",0.140000,0.100000,3,128,96,37000,0.200000\ncheck,picture_composition_time,3,3,true\n\
+        let csv = "frame,1,h264,\"a,b\",0.140000,0.100000,3,128,96,37000,0.200000,false\ncheck,picture_composition_time,3,3,true\n\
                    check,output_size,37000,37000,true\ncheck,output_rows,96,96,true\nverified,true\n";
         assert_eq!(report.to_csv(), csv);
     }
@@ -533,6 +544,7 @@ mod tests {
             planes: [plane(0, width, height), plane(1, width / 2, height / 2), plane(2, width / 2, height / 2)],
             color: h264::ColorInfo { matrix_coefficients: Some(1), ..Default::default() },
             sample_aspect: None,
+            is_interlaced: false,
         }
     }
 

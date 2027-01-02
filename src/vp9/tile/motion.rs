@@ -186,3 +186,18 @@ fn sub_block_order_and_precision() {
     assert!(precise([-63,63]));
     assert!(!precise([0,-64]));
 }
+
+// A list of candidates that holds both vectors of a block in which one reference lies
+// before the picture and the other behind it.
+#[test]
+fn equal_vectors_to_both_sides_are_one_candidate() {
+    let header = Header { width:64,height:64,previous_mvs:true,high_precision:true,bias:[false,false,false,true],..Header::default() };
+    let mut model = symbol::Contexts::default().load(&Header::default(),&[0;32]).unwrap();
+    for (mvs,expected) in [([[5,7],[5,7]],[[5,7],[0,0]]),([[5,7],[5,6]],[[5,7],[-5,-6]])] {
+        let mut pic = Picture::new(&header);
+        pic.start_row(&header,0);
+        let saved = Saved { field:Some(Arc::new(vec![([2,3],mvs);64])),..Saved::default() };
+        let tile = Tile { h:&header,m:&mut model,pic:&mut pic,r:Bool::new(&[0]).unwrap(),start:0,end:8,saved:&saved };
+        assert_eq!(tile.candidates((0,0),3,1,None).0,expected);
+    }
+}

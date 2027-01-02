@@ -1,5 +1,6 @@
 //! Sequence and picture syntax (§6.2).
-use super::{Bits,invalid,feature,R,tables::{INTRA,ZIG}};
+use super::{Bits,invalid,feature,unit,R,decode::extension,tables::{INTRA,ZIG}};
+use crate::h264::ColorInfo;
 
 #[derive(Clone)]
 pub struct Sequence {
@@ -9,6 +10,11 @@ pub struct Sequence {
     pub progressive: bool,
     pub profile_level: usize,
     pub low_delay: bool,
+    /// The colours and the part of the pictures that is meant for the screen, if the stream
+    /// states them (§6.3.6).
+    pub color: ColorInfo,
+    display: Option<(usize,usize)>,
+    aspect: usize,
     pub(super) weights: [[u8;64];4],
 }
 
@@ -29,11 +35,59 @@ impl Sequence {
         b.padding()
     }
 
+    /// Reads the header with this payload, and the extensions behind it.
+    pub fn read(header: &[u8], data: &mut &[u8]) -> R<Self> {
+        let is_extended=unit(&mut &**data).is_ok_and(|(code,body)| code==0xb5 && body.first().is_some_and(|x| x>>4==1));
+        if !is_extended { return Err(feature("a sequence header without an extension, which is MPEG-1")); }
+        let mut s=Self::parse(header,extension(data)?)?;
+        while !data.is_empty() {
+            let mut rest=*data;
+            match unit(&mut rest)? {
+                (0xb5,body) => match body.first().map(|x| x>>4) {
+                    Some(2) => s.display(&mut Bits { data:body,pos:4 })?,
+                    Some(5) => return Err(feature("scalable video")),
+                    // What is reserved is to be passed over (§6.3.1).
+                    _ => (),
+                },
+                (0xb2,_) => (),
+                _ => break,
+            }
+            *data=rest;
+        }
+        Ok(s)
+    }
+
+    fn display(&mut self, b: &mut Bits) -> R<()> {
+        b.get(3)?;
+        if b.bit()? {
+            let mut value=|| Ok(Some(b.get(8)? as u8));
+            self.color=ColorInfo { colour_primaries:value()?,transfer_characteristics:value()?,
+                matrix_coefficients:value()?,..ColorInfo::default() };
+        }
+        let width=b.get(14)?;
+        b.expect(1,1)?;
+        self.display=Some((width,b.get(14)?)).filter(|size| size.0>0 && size.1>0);
+        Ok(())
+    }
+
+    /// The header states the shape of the screen, which the part for it fills (§6.3.3).
+    pub fn sample_aspect(&self) -> Option<(u16,u16)> {
+        let (w,h)=self.display.unwrap_or((self.width,self.height));
+        let (across,down)=match self.aspect { 2 => (4*h,3*w), 3 => (16*h,9*w), 4 => (221*h,100*w), _ => (1,1) };
+        let (mut a,mut b)=(across,down);
+        while b!=0 { (a,b)=(b,a%b); }
+        let (mut across,mut down)=(across/a,down/a);
+        // No usual size needs more than 16 bits.
+        while across.max(down)>65535 { (across,down)=(across/2,down/2); }
+        Some((across as u16,down as u16))
+    }
+
     pub fn parse(header: &[u8], extension: &[u8]) -> R<Self> {
         let mut b=Bits { data:header,pos:0 };
         let mut s=Self { width:b.get(12)?,height:b.get(12)?,chroma:0,progressive:false,
-            profile_level:0,low_delay:false,weights:[INTRA,[16;64],INTRA,[16;64]] };
-        if !(1..=4).contains(&b.get(4)?) { return Err(invalid("aspect ratio at bit 24")); }
+            profile_level:0,low_delay:false,color:ColorInfo::default(),display:None,aspect:b.get(4)?,
+            weights:[INTRA,[16;64],INTRA,[16;64]] };
+        if !(1..=4).contains(&s.aspect) { return Err(invalid("aspect ratio at bit 24")); }
         if !(1..=8).contains(&b.get(4)?) { return Err(invalid("frame rate at bit 28")); }
         let rate=b.get(18)?;
         b.expect(1,1)?;
@@ -157,7 +211,7 @@ mod tests {
     #[test]
     fn dimensions() {
         let mut s=Sequence { width:1920,height:1088,chroma:1,progressive:true,profile_level:0x44,
-            low_delay:false,weights:[[0;64];4] };
+            low_delay:false,color:ColorInfo::default(),display:None,aspect:1,weights:[[0;64];4] };
         s.validate().unwrap();
         s.height+=1;
         assert!(s.validate().is_err());
@@ -172,5 +226,21 @@ mod tests {
         assert_eq!(s.rows(),3);
         s.progressive=false;
         assert_eq!(s.rows(),4);
+    }
+
+    /// Known shapes of television: those of the whole picture, and those of the part of it
+    /// that fills the screen.
+    #[test]
+    fn samples_have_the_shape_that_fills_the_screen() {
+        for (width,height,display,aspect,expected) in [
+            (720,576,None,1,(1,1)),(720,576,None,2,(16,15)),(720,576,None,3,(64,45)),
+            (720,480,None,2,(8,9)),(720,480,Some((704,480)),2,(10,11)),(720,480,Some((704,480)),3,(40,33)),
+            (1440,1088,Some((1440,1080)),3,(4,3)),(1920,1088,Some((1920,1080)),3,(1,1)),
+            (1000,1000,None,4,(221,100)),
+        ] {
+            let s=Sequence { width,height,chroma:1,progressive:true,profile_level:0x44,low_delay:false,
+                color:ColorInfo::default(),display,aspect,weights:[[0;64];4] };
+            assert_eq!(s.sample_aspect(),Some(expected),"{width}x{height} {display:?} {aspect}");
+        }
     }
 }

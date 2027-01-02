@@ -10,9 +10,13 @@ import re
 import time
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tests"))
+from movies import RATE, SIZE, check, check_black, check_gray, check_refused, decoded, difference, program
+
 DEC = ROOT / "target/release/examples/hevc_decode"
 
 
@@ -128,49 +132,6 @@ def damaged(work):
     print("[OK]", len(seen), "damaged streams,", pictures, "with output, longest", round(worst, 3), "s")
 
 
-def program(name, *args, fails=None):
-    """The report of a program, or its error if it has to fail with the code `fails`."""
-    r = subprocess.run([ROOT / "target/release" / name, *args], capture_output=True, text=True, timeout=60)
-    if (r.returncode != 0) != (fails is not None):
-        raise AssertionError((name, args, r.returncode, r.stderr[:300]))
-    result = json.loads(r.stderr if fails else r.stdout)
-    if fails and result["error"]["code"] != fails:
-        raise AssertionError((name, args, fails, result))
-    return result
-
-
-SIZE = (128, 96)
-RATE = 30
-
-
-def decoded(path, fmt, *options):
-    return run("ffmpeg", "-v", "error", "-i", path, *options, "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", fmt, "-")
-
-
-def shown(picture, depth):
-    """R, G and B of a 4:2:0 picture with `depth` bits, by the formulas of the
-    specification of frame (§6, BT.601 with limited range)."""
-    (w, h), step = SIZE, 1 if depth == 8 else 2
-    values = [int.from_bytes(picture[i:i + step], "little") for i in range(0, len(picture), step)]
-    if depth > 8:
-        values = [min(255, (v + (1 << (depth - 9))) >> (depth - 8)) for v in values]
-    cb, cr = values[w * h:w * h * 5 // 4], values[w * h * 5 // 4:]
-    out = bytearray()
-    for y in range(h):
-        for x in range(w):
-            at = y // 2 * (w // 2) + x // 2
-            luma, u, v = 298 * (values[y * w + x] - 16) + 128, cb[at] - 128, cr[at] - 128
-            out += bytes(min(255, max(0, c >> 8)) for c in (luma + 409 * v, luma - 100 * u - 208 * v, luma + 516 * u))
-    return bytes(out)
-
-
-def difference(a, b):
-    """The mean square difference of the samples."""
-    if len(a) != len(b) or not a:
-        raise AssertionError(("lengths", len(a), len(b)))
-    return sum((x - y) ** 2 for x, y in zip(a, b)) / len(a)
-
-
 def programs(work):
     """frame, black and convert on movies with HEVC. What they have to return comes from
     the pictures that ffmpeg decodes, and from the times at which the source is black."""
@@ -207,25 +168,7 @@ def programs(work):
         copy(plain, "hidden.mp4", "-tag:v", "hvc1", front=["-ss", "0.9"]): 8,
     }
     png, out = work / "frame.png", work / "changed.mp4"
-    for path, depth in movies.items():
-        fmt = "yuv420p" if depth == 8 else f"yuv420p{depth}le"
-        pictures, size = decoded(path, fmt), w * h * 3 // 2 * (1 if depth == 8 else 2)
-        count = len(pictures) // size
-        for number in (0, 13, 21, count - 1):
-            report = program("frame", path, "--time", f"{(number + 0.5) / RATE:.6f}", "--output", png, "--overwrite")
-            report = report["frame"]
-            if (report["codec_name"], report["backend_id"]) != ("hevc", "omva-cpu-hevc"):
-                raise AssertionError(report)
-            if decoded(png, "rgb24") != shown(pictures[size * number:size * (number + 1)], depth):
-                raise AssertionError((path.name, "picture", number, "differs"))
-        report = program("black", path)
-        if (report["summary"]["segment_count"], report["input"]["codec_name"]) != (0, "hevc"):
-            raise AssertionError((path.name, report))
-        program("convert", path, "--qp", "12", "--output", out, "--overwrite")
-        error = difference(decoded(out, "yuv420p"), decoded(path, "yuv420p"))
-        if error > 3:
-            raise AssertionError((path.name, "convert", error))
-        print("[OK] programs:", path.name, count, "pictures, mean square error of convert %.2f" % error)
+    check(movies, "hevc", work)
 
     # An edit list can begin with a picture that is decoded behind a key picture, but refers
     # to what stands in front of it.
@@ -245,39 +188,17 @@ def programs(work):
     print("[OK] programs: an edit list begins anywhere")
 
     # Pictures without colours get neutral ones.
-    gray = make("gray.mp4", moving, "gray", "keyint=20")
-    program("convert", gray, "--qp", "12", "--output", out, "--overwrite")
-    data, n = decoded(out, "yuv420p"), w * h
-    for at in range(0, len(data), n * 3 // 2):
-        if max(abs(c - 128) for c in data[at + n:at + n * 3 // 2]) > 1:
-            raise AssertionError("gray pictures got colours")
-    luma = b"".join(data[at:at + n] for at in range(0, len(data), n * 3 // 2))
-    if difference(luma, decoded(gray, "gray")) > 3:
-        raise AssertionError("gray pictures changed")
+    check_gray(make("gray.mp4", moving, "gray", "keyint=20"), work)
 
-    # One second is black, one is not, and one is almost black: in 10 bits the limit is
-    # 64 + floor(0.1 * 876) = 151. With 8 bits it would be 37, which is 148.
-    def dark(level):
-        parts = [f"color=black:size={w}x{h}:rate={RATE}:duration=1", f"testsrc2=size={w}x{h}:rate={RATE}:duration=1",
-                 f"color=black:size={w}x{h}:rate={RATE}:duration=1,format=yuv420p10le,geq=lum={level}:cb=512:cr=512"]
-        graph = "".join(f"{part},format=yuv420p10le[p{i}];" for i, part in enumerate(parts)) + "[p0][p1][p2]concat=n=3"
-        return program("black", make("dark.mp4", graph, "yuv420p10le", "lossless=1:keyint=30"), "--min-duration", "0.5")
-    for level, expected in ((151, [(0, 1), (2, 3)]), (152, [(0, 1)])):
-        report = dark(level)
-        found = [(float(s["start"]), float(s["end"])) for s in report["segments"]]
-        if found != expected or report["parameters"]["luma_threshold"] != 151:
-            raise AssertionError((level, report))
-    print("[OK] programs: black in 10 bits")
+    check_black(lambda source: make("dark.mp4", source, "yuv420p10le", "lossless=1:keyint=30"))
 
     # What cannot be shown as it is meant is refused.
     for fmt in ("yuv422p10le", "yuv444p"):
         rich = make("rich.mp4", moving, fmt, "keyint=20")
-        program("frame", rich, "--output", png, "--overwrite", fails="unsupported_chroma_format")
-        program("convert", rich, "--qp", "20", "--output", out, "--overwrite", fails="unsupported_chroma_format")
+        check_refused(rich, "unsupported_chroma_format", work, "frame", "convert")
         program("black", rich)
     fields = make("fields.mp4", moving, "yuv420p", "interlace=tff")
-    for name, *args in (("frame", "--output", png, "--overwrite"), ("convert", "--qp", "20", "--output", out, "--overwrite"), ("black",)):
-        program(name, fields, *args, fails="interlaced_not_supported")
+    check_refused(fields, "interlaced_not_supported", work, "frame", "convert", "black")
 
     # A stream that begins at the second key picture, whose first pictures refer to the
     # first one. Nobody can decode them, and a movie that shows them is refused.

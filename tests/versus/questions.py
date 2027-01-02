@@ -15,7 +15,7 @@ import zipfile
 from fractions import Fraction
 
 import media
-from media import RATE, X264, X265, ffmpeg, number_of, played, read, samples, size_of, tone, wave, with_edits, write
+from media import AV1, MPEG2, RATE, VP9, X264, X265, ffmpeg, number_of, played, read, samples, size_of, tone, wave, with_edits, write
 
 PROGRAMS = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "target", "release")
 MILLISECOND, PICTURE = Fraction(1, 1000), Fraction(1, 30)
@@ -566,6 +566,20 @@ def frame(score, folder):
     ask("the last picture, 0.01 s before the end", 299, plain, 9.99)
     hevc = folder("hevc.mp4", lambda path: ffmpeg("-i", plain, "-an", *X265, "-pix_fmt", "yuv420p10le", "-g", "60", path))
     ask("a picture of HEVC with 10 bits", 75, hevc, 2.5)
+    ask("a picture of AV1 with 10 bits", 75,
+        folder("av1.mp4", lambda path: ffmpeg("-i", plain, "-an", *AV1, "-pix_fmt", "yuv420p10le", "-g", "60", path)), 2.5)
+    # Some of its samples contain a second picture that is not shown.
+    ask("a picture of VP9", 75,
+        folder("vp9.webm", lambda path: ffmpeg("-i", plain, "-an", "-c:v", "libvpx-vp9", "-cpu-used", "5", "-lag-in-frames", "20",
+                                               "-auto-alt-ref", "1", "-g", "60", path)), 2.5)
+    # Two passes are needed for pictures that are not shown. They have samples of their own.
+    def vp8(path):
+        for number in "12":
+            ffmpeg("-i", plain, "-an", "-c:v", "libvpx", "-b:v", "1M", "-lag-in-frames", "16", "-auto-alt-ref", "1", "-g", "60",
+                   "-pass", number, "-passlogfile", folder("pass"), path)
+    ask("a picture of VP8", 75, folder("vp8.webm", vp8), 2.5)
+    # The B pictures in front of a later I picture refer to the group before it.
+    ask("a picture of MPEG-2", 75, folder("mpeg2.ts", lambda path: ffmpeg("-i", plain, "-an", *MPEG2, "-g", "15", path)), 2.5)
     # Each picture of this stream comes with its checksum.
     data = bytearray(read(hevc))
     first = data.index(b"mdat") + 4

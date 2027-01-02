@@ -4,9 +4,13 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tests"))
+from movies import RATE, SIZE, check, check_black, check_gray, check_refused, check_sizes, program
+
 PROGRAM = ROOT / "target/release/examples" / ("av1_decode.exe" if os.name == "nt" else "av1_decode")
 FF = ["ffmpeg", "-nostdin", "-loglevel", "error", "-y"]
 
@@ -65,6 +69,11 @@ def inter(directory):
                    "-g", "60", "-crf", str(q), "-b:v", "0", "-enable-cdef", "0", "-enable-restoration",
                    "0", "-aom-params", "loopfilter-control=0", *extra]
         compare(directory, name, f"testsrc2=size=320x240,format={pix}", pix, options)
+    # Slow encoding of fine structures, which grow, takes blocks of 8 samples that mix the
+    # prediction from within the picture with another one along a wedge.
+    source = "mandelbrot=size=160x96:rate=10:start_scale=0.3:end_scale=0.05:end_pts=40,format=yuv420p"
+    compare(directory, "wedges", source, "yuv420p", ["-frames:v", "8", "-c:v", "libaom-av1", "-cpu-used", "1",
+            "-threads", "4", "-crf", "30", "-b:v", "0"])
 
 
 def filtered(directory):
@@ -136,8 +145,58 @@ def damaged(directory):
         print("ok", name)
 
 
+def programs(directory):
+    """frame, black and convert on movies with AV1."""
+    w, h = SIZE
+    moving = f"testsrc2=size={w}x{h}:rate={RATE}:duration=2"
+
+    def make(name, source, pix, *options):
+        run(*FF, "-f", "lavfi", "-i", source, "-pix_fmt", pix, "-c:v", "libaom-av1",
+            "-cpu-used", "6", "-g", "20", *options, directory / name)
+        return directory / name
+
+    def svt(name, pix, *options):
+        return make(name, moving, pix, "-c:v", "libsvtav1", "-preset", "10", "-crf", "20", "-g", "19", *options)
+
+    def copy(source, name, *front):
+        run(*FF, *front, "-i", source, "-c", "copy", directory / name)
+        return directory / name
+
+    def without_sequence(path):
+        """The sequence header is then only in the samples: the one in the av1C box becomes padding."""
+        data = bytearray(path.read_bytes())
+        at = data.index(b"av1C") + 8
+        assert data[at] == 0x0A
+        data[at] = 15 << 3 | 2
+        path.write_bytes(data)
+        return path
+
+    # Samples contain pictures that are not shown, which later ones refer to.
+    plain = make("plain.mp4", moving, "yuv420p", "-lag-in-frames", "19")
+    movies = {
+        plain: 8,
+        make("ten.mp4", moving, "yuv420p10le", "-lag-in-frames", "19"): 10,
+        make("twelve.mkv", moving, "yuv420p12le"): 12,
+        make("grained.mp4", moving, "yuv420p", "-aom-params", "film-grain-test=2"): 8,
+        svt("pyramid.mp4", "yuv420p10le"): 10,
+        svt("open.webm", "yuv420p", "-svtav1-params", "irefresh-type=1"): 8,
+        without_sequence(copy(plain, "inband.mp4")): 8,
+        copy(plain, "copied.mkv"): 8,
+        # An edit list hides what stands in front of 0.9 s.
+        copy(plain, "hidden.mp4", "-ss", "0.9"): 8,
+    }
+    check(movies, "av1", directory)
+    check_gray(make("gray.mp4", moving, "gray"), directory)
+    check_black(lambda source: make("dark.mp4", source, "yuv420p10le", "-crf", "0", "-b:v", "0", "-g", "30"))
+    for pix in ("yuv422p10le", "yuv444p"):
+        rich = make("rich.mp4", moving, pix)
+        check_refused(rich, "unsupported_chroma_format", directory, "frame", "convert")
+        program("black", rich)
+    check_sizes(plain, make("large.mkv", "testsrc2=size=192x112:rate=30:duration=1", "yuv420p"), directory)
+
+
 if __name__ == "__main__":
-    subprocess.run(["cargo", "build", "--release", "--example", "av1_decode"], cwd=ROOT, check=True)
+    subprocess.run(["cargo", "build", "--release", "--bins", "--example", "av1_decode"], cwd=ROOT, check=True)
     with tempfile.TemporaryDirectory() as tmp:
         intra(Path(tmp))
         inter(Path(tmp))
@@ -145,3 +204,4 @@ if __name__ == "__main__":
         profiles(Path(tmp))
         parallel(Path(tmp))
         damaged(Path(tmp))
+        programs(Path(tmp))

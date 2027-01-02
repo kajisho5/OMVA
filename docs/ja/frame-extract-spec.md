@@ -3,14 +3,14 @@
 | 項目 | 内容 |
 |---|---|
 | 文書名 | OMVA frame 契約仕様 |
-| 版 | 0.5-draft（2027-01-01） |
+| 版 | 0.7-draft（2027-01-02） |
 | 状態 | **ドラフト・未公開**。映像デコード基盤の最初の利用側部品。バックエンド契約仕様（omva-video-decode-backend-spec）の上に成立する |
 | 参照実装 | `src/frame.rs`。`omva` ライブラリの `src/movie.rs`（ムービーが何を表示するか）、`src/picture.rs`（トラック、構成レコード、デコードするサンプル）、`src/video.rs`（バックエンド）を使う。Rust、外部クレートなし |
-| 一次規格への参照 | ISO/IEC 14496-12（ISO BMFF）、ISO/IEC 14496-15（avcC、hvcC）、ITU-T H.264 と H.265（復号はバックエンド契約仕様に委譲）、PNG 仕様（W3C / ISO/IEC 15948）、RFC 1950（zlib）、RFC 1951（DEFLATE。本版では格納ブロックのみを使う） |
+| 一次規格への参照 | ISO/IEC 14496-12（ISO BMFF）、ISO/IEC 14496-15（avcC、hvcC）、AV1 と VP Codec の ISO Media File Format Binding（av1C、vpcC）、ITU-T H.264 と H.265、H.262、RFC 6386（VP8）、AV1 と VP9 の仕様（復号はバックエンド契約仕様に委譲）、PNG 仕様（W3C / ISO/IEC 15948）、RFC 1950（zlib）、RFC 1951（DEFLATE。本版では格納ブロックのみを使う） |
 
 ## 1. この仕様の位置づけ
 
-- frame は、H.264 か HEVC の映像トラックを持つ MP4/MOV から、**指定した時刻にムービーが表示している画像**を PNG で書き出す部品である。契約とは: 何を受け付け（入力と引数）、何を返すか（PNG とレポート）、どう失敗するか（エラー）の3点の約束を指す
+- frame は、H.264、HEVC、AV1、VP9、VP8、MPEG-2 のどれかの映像トラックを持つ MP4/MOV から、**指定した時刻にムービーが表示している画像**を PNG で書き出す部品である。契約とは: 何を受け付け（入力と引数）、何を返すか（PNG とレポート）、どう失敗するか（エラー）の3点の約束を指す
 - 全部品共通の流れ（全体設計 §4）に従う: **入口で probe（実測）→ 実測値で実行 → 出口で probe（突合・検証）**。入力は、ほかの部品と同じくムービーモデル（movie-model-spec.md）で読む。そのため、画像がいつ表示されるかについて、全部品が一致する。デコードはバックエンド契約仕様に委譲し、本仕様はデコードの再定義をしない
 - 本部品が ffmpeg の同等機能（フレーム抽出）より上回る軸: ある時刻にどの画像が対応するかを定めている。それは、その時刻に見る人の目に映っている画像であり、いつからいつまで表示されるかをレポートに書く。ffmpeg 9.1 は、2枚の画像が現れる時刻の間を指定すると次の画像を返し、最後の画像が現れた後の時刻を指定すると、何も書き出さずに終了コード 0 で終わる（§11）。ほかに、出口検証の内蔵と、分類つき構造化エラーがある
 - 劣る軸の明示: PNG は無圧縮格納のみであり、ファイルサイズでは ffmpeg の PNG より劣る。デコードは IDR ピクチャからしか始められない（どちらも §13）。IDR ピクチャから選択した画像までは全てのプロセッサで同時にデコードするが（バックエンド契約 §8）、プロセッサが1つか2つの場合、IDR ピクチャから遠い画像では ffmpeg より時間がかかる。黙って劣るのではなく、ここに記録した上での既知の劣位である
@@ -102,9 +102,9 @@ frame [--format <形式>] [--time <秒>] [--track <n>] [--overwrite] <入力フ�
 - 選択したトラックの編集リストに、1.0 以外の速度で再生する部分がある場合は、unsupported_format / unsupported_edit_list とする。編集リストを一部だけ適用することはしない
 - ムービーが選択したトラックの画像を1枚も表示しない場合は、unsupported_format / no_samples とする。トラックにサンプルが無い場合と、編集リストが全てのサンプルを除いている場合がある
 
-### 3.3 構成レコードの抽出（avcC、hvcC）
+### 3.3 構成レコードの抽出（avcC、hvcC、av1C、vpcC）
 
-- 構成レコードは、選択したサンプル（§4.3）が使うサンプルエントリから取る。エントリの種別が `avc1`、`hvc1`、`hev1` のどれでもなければ unsupported_format / unsupported_codec とする（`avc3` 等も本バージョンでは対象外。§13）
+- 構成レコードは、選択したサンプル（§4.3）が使うサンプルエントリから取る。エントリの種別が `avc1`、`hvc1`、`hev1`、`av01`、`vp09` のどれでもなければ unsupported_format / unsupported_codec とする（`avc3` 等も本バージョンでは対象外。§13）
 - avcC ボックスは、映像サンプルエントリの先頭から **86 バイト**の位置から始まる子ボックス列の中から探す（ボックスの解析規則は movie-model-spec.md §3.1 と同じ。探す範囲はエントリの宣言サイズ内）。avcC が無ければ corrupt_file / missing_required_box とする
 - avcC の内容の読み方（ISO/IEC 14496-15）: バイト 0 は configurationVersion、バイト 4 の下位2ビットが lengthSizeMinusOne、バイト 5 の下位5ビットが SPS の個数、続いて各 SPS が「u16 長さ + 本体」、その次の1バイトが PPS の個数、続いて各 PPS が「u16 長さ + 本体」
   - configurationVersion が 1 でない場合は corrupt_file / invalid_header とする
@@ -112,7 +112,11 @@ frame [--format <形式>] [--time <秒>] [--track <n>] [--overwrite] <入力フ�
   - 宣言された長さが avcC の範囲を超える場合は corrupt_file / truncated とする
   - SPS または PPS が 0 個の場合は corrupt_file / missing_required_box とする
 - `hvc1` と `hev1` では、hvcC ボックスを同じ方法で探す。バイト 0 は configurationVersion、バイト 21 の下位2ビットが lengthSizeMinusOne、バイト 22 が配列の個数である。各配列は、下位6ビットが NAL ユニットの種別である1バイト、「u16 ユニットの個数」、「u16 長さ + 本体」の並びからなる。エラーは avcC と同じだが、パラメータセットは無くてもよい。配列の種別と違う NAL ユニットがあれば corrupt_file / invalid_header とする
-- hvcC を持つサンプルエントリに `dvcC`、`dvvC`、`dvwC` のどれかのボックスもあれば、Dolby Vision のストリームである。そのボックスが、ほかの方式の画像としても扱えると示していなければ（プロファイル5のように、バイト 4 の上位4ビットが 0）、unsupported_format / unsupported_format とする。画像が独自の色を持ち、ストリーム自体にはその記述が無いためである。これらのボックスの Dolby の仕様書（"Dolby Vision Streams Within the ISO Base Media File Format"）は、このバージョンでは開けなかった。ボックスの構造と値 0 の意味は一般的な知識によるもので、確認できていない
+- `av01` では av1C ボックスを使う。バイト 0 は 0x81（マーカーとバージョン 1）で、バイト 3 の後ろに OBU が並ぶ。普通はシーケンスヘッダーである。バイト 1〜3 はその内容の繰り返しなので、使わない。バイト 0 がほかの値なら corrupt_file / invalid_header とする。サンプルにもシーケンスヘッダーがあるので、OBU は無くてもよい（[AV1 Codec ISO Media File Format Binding](https://github.com/AOMediaCodec/av1-isobmff) の AV1 Codec Configuration Box）
+- `vp09` と `vp08` では vpcC ボックスを使う。バージョン 1 のフルボックスである（ほかのバージョンは corrupt_file / invalid_header）。使うのは原色、伝達特性、行列の番号だけで、ストリームに記載が無い場合に限る。2 は「不明」を表す。大きさ、ビット数、色の形式は、キーピクチャから読む（[VP Codec ISO Media File Format Binding](https://github.com/webmproject/vp9-dash)）
+- MPEG-2 のエントリは2種類ある。`m2v1` には専用のボックスが無い。`mp4v` は、`esds` の objectTypeIndication が 0x60〜0x65 のものである。`esds` の DecoderSpecificInfo はシーケンスヘッダーで、無くてもよい。ほかの `mp4v` は unsupported_format / unsupported_codec とする
+- 4:4:0 の色を持つ VP9 には、このボックスに番号が無い。Matroska にあるそのようなトラックは unsupported_format / unsupported_codec とする
+- これらのどのコーデックでも、サンプルエントリに `dvcC`、`dvvC`、`dvwC` のどれかのボックスもあれば、Dolby Vision のストリームである。そのボックスが、ほかの方式の画像としても扱えると示していなければ（プロファイル5のように、バイト 4 の上位4ビットが 0）、unsupported_format / unsupported_format とする。画像が独自の色を持ち、ストリーム自体にはその記述が無いためである。これらのボックスの Dolby の仕様書（"Dolby Vision Streams Within the ISO Base Media File Format"）は、このバージョンでは開けなかった。ボックスの構造と値 0 の意味は一般的な知識によるもので、確認できていない
 - 抽出した { sps, pps, nal_length_size } を、バックエンド契約仕様 §7.1 の config としてバックエンドへ渡す
 - バックエンドへ渡すサンプル（§4.4）の中にあるパラメータセットも、復号順でその位置から後に適用される（バックエンド契約仕様 §7.5）。ffmpeg が複数の収録を結合したファイルは、構成レコードを1つだけ持ち、それぞれの収録のパラメータセットを、その収録の IDR ピクチャのサンプルに持つ
 
@@ -173,6 +177,7 @@ frame [--format <形式>] [--time <秒>] [--track <n>] [--overwrite] <入力フ�
 ### 6.2 クロマの対応
 
 - 画素 (x, y)（0始まり）に対応するクロマは、U[(y >> 1)][(x >> 1)] および V[(y >> 1)][(x >> 1)] とする（補間はしない。クロマの位置情報（chroma_sample_loc_type）は本版では使わない。§13）
+- インターレースの画像（is_interlaced）では、クロマの行も、輝度の行と同じように2つのフィールドのものが交互に並ぶ。そのため、行は y >> 1 ではなく 2 × (y >> 2) + (y & 1) とする。画像にその行が無い場合は、同じフィールドの最後の行とする
 
 ### 6.3 変換式
 
@@ -209,7 +214,7 @@ frame [--format <形式>] [--time <秒>] [--track <n>] [--overwrite] <入力フ�
 | フィールド | 型 | 出現条件 | 値の決まり方 |
 |---|---|---|---|
 | track_index | 整数（0 以上） | 常時 | 選択された映像トラックの、ファイルの全トラックの中での index。probe の streams と同じ（probe 仕様 §5.3） |
-| codec_name | 文字列 | 常時 | `h264` か `hevc` |
+| codec_name | 文字列 | 常時 | `h264`、`hevc`、`av1`、`vp9`、`vp8`、`mpeg2video` のどれか |
 | backend_id | 文字列 | 常時 | バックエンド契約仕様 §6.2 の応答で返された backend_id |
 | requested_time | 数値（0 以上） | 常時 | 実際に使われた要求時刻（省略時は 0）。表記は §8.1 |
 | actual_time | 数値（0 以上） | 常時 | 選択された画像が現れる時刻（§4.2）。表記は §8.1 |
@@ -218,6 +223,7 @@ frame [--format <形式>] [--time <秒>] [--track <n>] [--overwrite] <入力フ�
 | height | 整数（1 以上） | 常時 | PNG の高さ |
 | output_size | 整数（0 以上） | 常時 | 書き出された PNG ファイルのバイト数 |
 | end_time | 数値（0 以上） | 常時 | 選択された画像が消える時刻（§4.2）。表記は §8.1 |
+| is_interlaced | 真偽 | 常時 | 画像の奇数行が、偶数行と違う時点のものである可能性があるか。PNG には両方の行が入る |
 
 - この3つの時刻から、PNG が要求時刻にムービーの表示しているものかどうかが分かる。actual_time ≤ requested_time < end_time ならそうである。そうでなければ、その時刻にムービーはこのトラックの何も表示しておらず、§4.3 の規則 2 か 3 で画像を選んでいる。長さのない最後の画像では、end_time が actual_time と同じになる。3つを常時出すことが、「黙ってずらさない」ための契約である
 
@@ -226,7 +232,7 @@ frame [--format <形式>] [--time <秒>] [--track <n>] [--overwrite] <入力フ�
 - どの形式でも、エラー分類レジストリ §2.5 の先頭を最初に、`verified` と `checks` を最後に出す。検査は、`picture_composition_time`（§4 で選んだ画像と、バックエンドが返した画像の表示時刻（composition time）。単位はトラックの目盛り）、`output_size`（書いたバイト数と読み返したバイト数）、`output_rows`（高さと、展開して比べた行の数）の3つである。1つでも合わなければ、§9 により出力を拒否する
 - **JSON**: 構造は `{"omva": {...}, "frame": {...}, "verified": true, "checks": [...]}`。インデントは空白2つ、末尾に改行（LF）を付ける。文字列のエスケープ規則は probe 契約仕様 §8.3 の JSON と同じ
 - **XML**: 1行目に `<?xml version="1.0" encoding="UTF-8"?>` を出し、ルート要素は `omva`、その下に `<frame .../>` 要素を1つと、`<checks>` 要素を置く。フィールドは全て属性として表し、属性の順序は表の順序である。エスケープ規則は probe 契約仕様 §8.3 の XML と同じ
-- **CSV**: ヘッダ行は付けない。先頭の行と検査の行の間に1行を出し、列順は `frame, track_index, codec_name, backend_id, requested_time, actual_time, sample_index, width, height, output_size, end_time`（先頭の `frame` を含めて11列）。引用の規則は probe 契約仕様 §8.3 の CSV と同じ
+- **CSV**: ヘッダ行は付けない。先頭の行と検査の行の間に1行を出し、列順は `frame, track_index, codec_name, backend_id, requested_time, actual_time, sample_index, width, height, output_size, end_time, is_interlaced`（先頭の `frame` を含めて12列）。引用の規則は probe 契約仕様 §8.3 の CSV と同じ
 - **時刻の表記**: requested_time / actual_time / end_time は小数第6位までを常に固定で出す（例: `2.000000`、`0.500000`）。内部値（有理数）の小数第7位以下は、表示時に四捨五入される
 
 ## 9. 出口検証
@@ -266,11 +272,11 @@ PNG を一時ファイル（§2.4 第10段）に書き出した後、成功を�
 | unsupported_format | no_video_track | 映像トラックが1つも無い（§3.2） |
 | unsupported_format | unsupported_edit_list | 選択トラックの編集リストに、1.0 以外の速度で再生する部分がある（§3.2） |
 | unsupported_format | no_samples | ムービーが、選択トラックの画像を1枚も表示しない（§3.2） |
-| unsupported_format | unsupported_codec | 選択されたサンプルが使うサンプルエントリの種別が `avc1`、`hvc1`、`hev1` のどれでもない（§3.3） |
+| unsupported_format | unsupported_codec | 選択されたサンプルが使うサンプルエントリの種別が `avc1`、`hvc1`、`hev1`、`av01`、`vp09` のどれでもない（§3.3） |
 | unsupported_format | unsupported_color_matrix | 色変換で対応できない matrix_coefficients が指定された（§6.1） |
-| corrupt_file | truncated | ムービーモデルがこのコードで拒否するもの。ファイルの終わりを超えるボックスやサンプルなど。avcC か hvcC の中の長さがボックスを超える（§3.3） |
+| corrupt_file | truncated | ムービーモデルがこのコードで拒否するもの。ファイルの終わりを超えるボックスやサンプルなど。avcC か hvcC の中の長さがボックスを超える。av1C か vpcC が短すぎる（§3.3） |
 | corrupt_file | invalid_header | ムービーモデルがこのコードで拒否するもの。互いに矛盾するテーブルなど。avcC の configurationVersion が 1 でない、または lengthSizeMinusOne が 2（§3.3） |
-| corrupt_file | missing_required_box | ムービーモデルがこのコードで拒否するもの。avcC か hvcC が無い、または avcC の SPS か PPS が 0 個（§3.3） |
+| corrupt_file | missing_required_box | ムービーモデルがこのコードで拒否するもの。avcC、hvcC、av1C、vpcC が無い、または avcC の SPS か PPS が 0 個（§3.3） |
 | invalid_argument | invalid_range | `--time` の値が負数である（§4.1） |
 | invalid_argument | track_out_of_range | `--track` が映像トラックの数を超える（§3.2） |
 | verification_failed | mismatch | 出口検証（§9）の不一致、またはバックエンドの応答が、要求した1枚でない（§5） |
@@ -316,9 +322,9 @@ PNG を一時ファイル（§2.4 第10段）に書き出した後、成功を�
 
 - **PNG の圧縮導入**: 本版は格納ブロックのみで、サイズの軸では ffmpeg に劣る（§1）。固定ハフマン DEFLATE の符号表とブロック分割を仕様として固定すれば決定性を保ったまま圧縮できる見込みであり、次版で検討する
 - **クロマのアップサンプリング**: 本版は最近傍・左上対応（§6.2）で、chroma_sample_loc_type を使わない。補間（バイリニア等）と位置情報の反映を、画素の突合基準とセットで将来版で検討する
-- **インターレース素材**: v1 バックエンドが interlaced = false のため、frame_mbs_only_flag = 0 の入力は interlaced_not_supported になる。バックエンド側の対応と同時に扱う
+- **インターレース素材**: MPEG-2 では、両方のフィールドの行が PNG に入り、is_interlaced でそれを示す。片方のフィールドだけを取り出す方法は、まだ無い。H.264 と HEVC のインターレースは、バックエンドが interlaced = false のため interlaced_not_supported になる。バックエンド側の対応と同時に扱う
 - **avc3 への対応**: 構成を帯域内に持つ avc3 は、config の抽出方法（最初の IDR AU からの SPS / PPS 取得）を追加定義すれば対応できる。実績が出てから検討する
-- **8ビットを超える画像と、ハイダイナミックレンジ**: HEVC の8ビットを超える画像は、8ビットに丸める（バックエンド契約仕様 §7.8）。行列が BT.2020 の画像は断る（§6）
+- **8ビットを超える画像と、ハイダイナミックレンジ**: HEVC、AV1、VP9 の8ビットを超える画像は、8ビットに丸める（バックエンド契約仕様 §7.8、§7.9）。行列が BT.2020 の画像は断る（§6）
 - **複数時刻の一括抽出**: 本版は1回の起動で1フレームのみ。複数時刻を1プロセスで処理する形式（レポートの配列化を含む）は、計画層の設計と合わせて検討する
 - **出力形式の追加**: PNG 以外（JPEG 等）はエンコードバックエンドの契約が前提になるため、本仕様の範囲外として将来版に送る
 - **IDR ピクチャ以外からの開始**: IDR ピクチャをファイルの先頭にだけ書き、その後は別の I ピクチャを書くエンコーダがある（オープン GOP）。その場合、frame は先頭から全てデコードする。ffmpeg は、ファイルの最も近い同期サンプルから始める。バックエンド契約仕様の、非 IDR の I ピクチャについての未決事項（同仕様 §14）と一緒に解決する
@@ -328,6 +334,8 @@ PNG を一時ファイル（§2.4 第10段）に書き出した後、成功を�
 
 ## 変更履歴
 
+- 0.7-draft（2027-01-02）: VP8 と MPEG-2（§3.3 と、バックエンド契約仕様 §7.10、§7.11）。新しいフィールド is_interlaced を、どの形式でも最後に加えた（§8）
+- 0.6-draft（2027-01-01）: AV1 と VP9（§3.3 と、バックエンド契約仕様 §7.9）
 - 0.5-draft（2027-01-01）: HEVC（§3.3 と、バックエンド契約仕様 §7.8）。デコードは IDR、BLA、CRA ピクチャから始める。CRA ピクチャより前を参照する画像では、CRA ピクチャからでは足りないので、さらに前のピクチャから始める
 - 0.4-draft（2027-01-01）: レポートに、全部品に共通の先頭と、`verified`、`checks` を加えた（§8.1）。usage エラーを JSON で返す（§2.2）
 - 0.3-draft の訂正（2026-12-25）: 規定は変えていない。変換（§6）、チェックサム（§7）、ファイルの検証（§9）を、画像をコピーせず、多くのバイトをまとめて処理するようにした。1920x1080 の動画でキーフレームに近い画像を取り出す時間は、0.17 秒から 0.08 秒になった。PNG は1バイトも変わらない。ffmpeg 9.1 では 0.12 秒である

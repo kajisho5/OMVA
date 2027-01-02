@@ -156,3 +156,19 @@ fn step_response() {
     l.apply(&mut values,8,1,2);
     assert_eq!(values,old);
 }
+
+#[test]
+fn levels_of_segments_stay_in_range_before_the_deltas() {
+    let level = |absolute, level, alt, delta| {
+        let mut h = Header { segments:true,deltas:true,level,..Header::default() };
+        h.format.depth = 8;
+        h.params.absolute = absolute;
+        h.params.features[2][1] = Some(alt);
+        h.params.deltas[1] = delta;
+        Limits::new(&h,2,1,0).level
+    };
+    assert_eq!(level(false,40,50,-10),63-20);
+    assert_eq!(level(false,20,-30,5),5);
+    assert_eq!(level(false,20,10,0),30);
+    assert_eq!(level(true,20,10,0),10);
+}

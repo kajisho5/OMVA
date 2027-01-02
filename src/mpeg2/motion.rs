@@ -78,11 +78,27 @@ impl Region {
         }
         for j in 0..self.h {
             let start=(y as usize+j)*self.stride+x as usize;
-            for i in 0..self.w {
-                let k=start+i;
-                let sum=u16::from(src[k])+u16::from(src[k+a])
-                    +u16::from(src[k+b*self.stride])+u16::from(src[k+b*self.stride+a]);
-                out[j*self.w+i]=((sum+2)>>2) as u8;
+            let out=&mut out[j*self.w..][..self.w];
+            let upper=&src[start..][..self.w+a];
+            if a+b==0 {
+                out.copy_from_slice(upper);
+                continue;
+            }
+            if b==0 {
+                for ((v,&left),&right) in out.iter_mut().zip(upper).zip(&upper[1..]) {
+                    *v=(u16::from(left)+u16::from(right)).div_ceil(2) as u8;
+                }
+                continue;
+            }
+            let lower=&src[start+self.stride..][..self.w+a];
+            if a==0 {
+                for ((v,&up),&down) in out.iter_mut().zip(upper).zip(lower) {
+                    *v=(u16::from(up)+u16::from(down)).div_ceil(2) as u8;
+                }
+                continue;
+            }
+            for (((v,&p),&q),(&r,&s)) in out.iter_mut().zip(upper).zip(&upper[1..]).zip(lower.iter().zip(&lower[1..])) {
+                *v=((u16::from(p)+u16::from(q)+u16::from(r)+u16::from(s)+2)>>2) as u8;
             }
         }
         Ok(())

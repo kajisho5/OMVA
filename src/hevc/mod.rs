@@ -38,6 +38,8 @@ pub struct Frame {
     pub planes: Vec<Vec<u16>>,
     pub color: ColorInfo,
     pub sample_aspect: Option<(u16, u16)>,
+    /// The odd lines were taken at another moment than the even ones, or may have been.
+    pub is_interlaced: bool,
 }
 
 pub use syntax::access_units;

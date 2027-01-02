@@ -108,6 +108,8 @@ pub struct DecodedFrame {
     pub color: ColorInfo,
     /// The width and the height of a sample, if the stream states them.
     pub sample_aspect: Option<(u16, u16)>,
+    /// The odd lines were taken at another moment than the even ones, or may have been.
+    pub is_interlaced: bool,
 }
 
 pub struct Capabilities {
@@ -2361,7 +2363,8 @@ impl Task {
         let color = sps.color();
         let planes = [(); 3].map(|_| Plane { data: Vec::new(), stride: 0 });
         let sample_aspect = sps.sample_aspect;
-        let frame = DecodedFrame { source_index, pts, random_access, width, height, planes, color, sample_aspect };
+        let frame =
+            DecodedFrame { source_index, pts, random_access, width, height, planes, color, sample_aspect, is_interlaced: false };
         Ok(Decoded { frame, crop, samples })
     }
 }

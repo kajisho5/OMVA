@@ -1,7 +1,7 @@
 //! VP9 chunks and superframes. Sections refer to the WebM bitstream
 //! and decoding process specification v0.7.
 
-use crate::{bits::BitReader as Bits, corrupt, PErr, R};
+use crate::{bits::BitReader as Bits, corrupt, h264::{ColorInfo, Stated}, PErr, R};
 
 mod header;
 mod defaults;
@@ -42,6 +42,48 @@ fn split(data: &[u8]) -> R<Vec<&[u8]>> {
     }
     require(payload.is_empty(),"bytes left before VP9 superframe index")?;
     Ok(frames)
+}
+
+/// The colours of a `color_space` (§7.2.2) in the numbers of H.273.
+pub fn color(space: u32, full_range: bool) -> ColorInfo {
+    let matrix_coefficients = match space {
+        1 | 3 => Some(6),
+        2 => Some(1),
+        4 => Some(7),
+        5 => Some(9),
+        7 => Some(0),
+        _ => None,
+    };
+    ColorInfo { matrix_coefficients,full_range,..ColorInfo::default() }
+}
+
+/// What the picture that a chunk shows states, and the number of the kind of colours in
+/// H.264. If it shows none, its first one counts, because the next chunk can show that again.
+/// The chunk has to begin with a key frame, else there is `None`.
+pub fn stated(chunk: &[u8]) -> R<Option<(Stated, u32)>> {
+    if !is_key(chunk) { return Ok(None); }
+    let mut state = State::default();
+    let mut shown = None;
+    for frame in split(chunk)? {
+        let h = state.read(&mut Bits::new(frame))?;
+        if h.show || shown.is_none() {
+            let f = h.format;
+            let chroma = match f.sub { (1,1) => 1, (1,0) => 2, (0,0) => 3, _ => 4 };
+            let color = color(f.space,f.full);
+            shown = Some((Stated { width:h.width,height:h.height,color,sample_aspect:None },chroma));
+        }
+        state.update(h);
+    }
+    Ok(shown)
+}
+
+/// Whether a chunk begins with a key frame, which replaces all others. Its first byte says so
+/// (§6.2), and for the profile 3 the second one.
+pub fn is_key(chunk: &[u8]) -> bool {
+    let word = (chunk.first().map_or(0,|&b| b as u32) << 8) | chunk.get(1).map_or(0,|&b| b as u32);
+    let at = 12-(word >> 12 & 3 == 3) as u32;
+    // The marker, and behind the profile nothing that is shown again, and the type 0.
+    word >> 14 == 2 && word >> (at-2) & 3 == 0
 }
 
 #[derive(Clone)]

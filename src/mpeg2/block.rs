@@ -49,14 +49,17 @@ impl Bits<'_> {
     }
 
     pub(super) fn code(&mut self, table: &[Code]) -> R<i16> {
-        let mut word=0;
-        for n in 1..=16 {
-            word=(word<<1)|self.get(1)? as u16;
-            if let Some(&(_,_,v))=table.iter().find(|&&(bits,len,_)| len==n && bits==word) {
-                return Ok(v);
-            }
-        }
-        Err(invalid(&format!("invalid VLC at bit {}",self.pos-16)))
+        let mut next=[0;4];
+        let rest=self.data.get(self.pos/8..).unwrap_or(&[]);
+        let held=rest.len().min(3);
+        next[..held].copy_from_slice(&rest[..held]);
+        let word=((u32::from_be_bytes(next)<<(self.pos%8))>>16) as u16;
+        // No word is the beginning of another one.
+        let Some(&(_,len,v))=table.iter().find(|&&(bits,len,_)| word>>(16-len)==bits) else {
+            return Err(invalid(&format!("invalid VLC at bit {}",self.pos)));
+        };
+        self.get(usize::from(len))?;
+        Ok(v)
     }
 
     pub(super) fn quant(&mut self, nonlinear: bool) -> R<i32> {

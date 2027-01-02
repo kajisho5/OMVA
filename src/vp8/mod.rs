@@ -23,6 +23,18 @@ pub fn ivf(data: &[u8], mut frame: impl FnMut(&[u8]) -> R<()>) -> R<()> {
     Ok(())
 }
 
+/// Whether decoding can begin with a picture: a key frame that is shown (§9.1).
+pub fn is_key(data: &[u8]) -> bool {
+    data.first().is_some_and(|first| first&17==16)
+}
+
+/// The size that a key frame states, shown or not.
+pub fn key_size(data: &[u8]) -> Option<(u32,u32)> {
+    let size=|at: usize| data.get(at..at+2).map(|b| u32::from(u16::from_le_bytes([b[0],b[1]])&16383));
+    if data.first()?&1!=0 || data.get(3..6)?!=[0x9d,1,0x2a] { return None; }
+    Some((size(6)?,size(8)?))
+}
+
 // §7.2. Keep the upper eight bits of the code value. Fetch another
 // input bit only when the current interval has to be doubled.
 struct Bits<'a> {

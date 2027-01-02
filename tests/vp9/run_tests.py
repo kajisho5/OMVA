@@ -4,9 +4,13 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tests"))
+from movies import RATE, SIZE, check, check_black, check_refused, check_sizes, decoded, program, shown
+
 PROGRAM = ROOT / "target/release/examples" / ("vp9_decode.exe" if os.name == "nt" else "vp9_decode")
 FF = ["ffmpeg", "-nostdin", "-loglevel", "error", "-y"]
 
@@ -71,8 +75,73 @@ def damaged(directory):
     print("ok damaged")
 
 
+def programs(directory):
+    """frame, black and convert on movies with VP9."""
+    w, h = SIZE
+    moving = f"testsrc2=size={w}x{h}:rate={RATE}:duration=2"
+
+    def make(name, source, pix, *options):
+        run(*FF, "-f", "lavfi", "-i", source, "-pix_fmt", pix, "-c:v", "libvpx-vp9", "-cpu-used", "5", "-g", "20",
+            "-b:v", "0", "-crf", "20", *options, directory / name)
+        return directory / name
+
+    def copy(source, name, *front):
+        run(*FF, *front, "-i", source, "-c", "copy", directory / name)
+        return directory / name
+
+    # Chunks contain pictures that are not shown, which later ones refer to.
+    plain = make("plain.webm", moving, "yuv420p", "-auto-alt-ref", "1", "-lag-in-frames", "19")
+    movies = {
+        plain: 8,
+        make("ten.mp4", moving, "yuv420p10le", "-auto-alt-ref", "1", "-lag-in-frames", "19"): 10,
+        make("twelve.mkv", moving, "yuv420p12le"): 12,
+        make("simple.webm", moving, "yuv420p", "-error-resilient", "1", "-lag-in-frames", "0"): 8,
+        copy(plain, "copied.mp4"): 8,
+        # An edit list hides what stands in front of 0.9 s.
+        copy(directory / "copied.mp4", "hidden.mp4", "-ss", "0.9"): 8,
+    }
+    check(movies, "vp9", directory)
+    check_black(lambda source: make("dark.mp4", source, "yuv420p10le", "-lossless", "1", "-crf", "0", "-g", "30"))
+    for pix in ("yuv422p10le", "yuv444p"):
+        rich = make("rich.mkv", moving, pix)
+        check_refused(rich, "unsupported_chroma_format", directory, "frame", "convert")
+        program("black", rich)
+    check_refused(make("rich.mkv", moving, "yuv440p"), "unsupported_codec", directory, "frame", "black", "convert")
+    check_sizes(plain, make("large.webm", "testsrc2=size=192x112:rate=30:duration=1", "yuv420p"), directory)
+    layers(directory)
+
+
+def layers(directory):
+    """A chunk can have the same picture in several sizes, each of them shown. The last
+    one is the picture of the movie."""
+    name = lambda size: directory / f"layer{size}.ivf"
+    for size in (64, 128):
+        run(*FF, "-f", "lavfi", "-i", f"testsrc2=size={size}x{size * 3 // 4}:rate=30:duration=1", "-pix_fmt", "yuv420p",
+            "-c:v", "libvpx-vp9", "-g", "1", "-b:v", "0", "-crf", "20", name(size))
+
+    def chunks(path):
+        data, at = path.read_bytes(), 32
+        while at < len(data):
+            size = int.from_bytes(data[at:at + 4], "little")
+            yield data[at:at + 12], data[at + 12:at + 12 + size]
+            at += 12 + size
+    stream = bytearray(name(128).read_bytes()[:32])
+    for (_, small), (head, large) in zip(chunks(name(64)), chunks(name(128))):
+        index = b"\xd1" + b"".join(len(part).to_bytes(3, "little") for part in (small, large)) + b"\xd1"
+        whole = small + large + index
+        stream += len(whole).to_bytes(4, "little") + head[4:] + whole
+    (directory / "both.ivf").write_bytes(stream)
+    run(*FF, "-i", directory / "both.ivf", "-c", "copy", directory / "both.webm")
+    png = directory / "frame.png"
+    picture = decoded(name(128), "yuv420p")[14 * 128 * 96 * 3 // 2:][:128 * 96 * 3 // 2]
+    program("frame", directory / "both.webm", "--time", "0.48", "--output", png, "--overwrite")
+    if decoded(png, "rgb24") != shown(picture, 8):
+        raise AssertionError("not the last picture of the chunk")
+    print("[OK] programs: several sizes in one chunk")
+
+
 def main():
-    subprocess.run(["cargo", "build", "--release", "--example", "vp9_decode"], cwd=ROOT, check=True)
+    subprocess.run(["cargo", "build", "--release", "--bins", "--example", "vp9_decode"], cwd=ROOT, check=True)
     with tempfile.TemporaryDirectory() as temp:
         directory = Path(temp)
         for pix in ("yuv420p", "yuv420p10le", "yuv422p12le", "yuv444p"):
@@ -107,6 +176,7 @@ def main():
                     pix, 20, 25, opts)
         compare(directory, "empty-rows", "testsrc2=s=2x2:r=20", "yuv420p", 20, 25,
                 ["-tile-rows", "2"])
+        programs(directory)
 
 
 if __name__ == "__main__":
