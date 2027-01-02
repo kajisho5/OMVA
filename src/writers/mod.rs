@@ -169,15 +169,25 @@ fn record(cfg:&[u8],hevc:bool) -> R<(usize,Vec<u8>)> {
     Ok((usize::from(cfg[pos]&3)+1,out))
 }
 
-fn annex_b(movie:&Movie,p:Packet) -> R<Vec<u8>> {
+/// A picture with start codes, and the parameter sets in front of a key picture. If there is
+/// a `delimiter`, it stands in front of them and takes the place of those of the source.
+fn annex_b(movie:&Movie,p:Packet,delimiter:&[u8]) -> R<Vec<u8>> {
     let cfg = config(movie,p.track)?;
     let hevc = movie.tracks[p.track].codec=="hevc";
     let (width,sets) = record(&cfg,hevc)?;
-    let mut out = if p.sample.sync { sets } else { vec![] };
     let data = bytes(movie,p.sample)?;
+    let mut out = Vec::with_capacity(delimiter.len()+sets.len()+data.len()+64);
+    out.extend(delimiter);
+    if p.sample.sync { out.extend(sets); }
     let mut rest = &data[..];
     if rest.is_empty() { return Err(bad("empty video packet")); }
-    while !rest.is_empty() { nal(&mut out,&mut rest,width,hevc)?; }
+    while !rest.is_empty() {
+        let start = out.len();
+        nal(&mut out,&mut rest,width,hevc)?;
+        let first = out[start+4];
+        let is_delimiter = if hevc { first>>1&63==35 } else { first&31==9 };
+        if is_delimiter && !delimiter.is_empty() { out.truncate(start); }
+    }
     Ok(out)
 }
 

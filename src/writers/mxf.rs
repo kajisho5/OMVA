@@ -523,7 +523,7 @@ fn write_body<W:Write>(movie:&Movie,p:&Program,body:&mut Body<'_,W>) -> R<Vec<Ro
             if shown>=rows.len() { rows.resize_with(shown+1,Row::default); }
             if rows[shown].temporal.replace(displacement).is_some() { return Err(bad("duplicate MXF picture PTS")); }
             let packet = Packet {track:v.track,sample,dts,pts};
-            let data = annex_b(movie,packet)?;
+            let data = annex_b(movie,packet,&[])?;
             let flags = headers.flags(&data,v.hevc,sample.sync)?;
             if sample.sync { last_key = Some(n); }
             let back = n-last_key.ok_or_else(|| limit("MXF picture track must begin at random access"))?;

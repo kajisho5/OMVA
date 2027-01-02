@@ -32,20 +32,7 @@ pub(super) fn codecs(movie:&Movie,program:bool) -> R<Vec<Codec>> {
 // H.222.0 §§2.14 and 2.17 require a delimiter before the parameter sets.
 // The broadest picture type allows I, P and B slices.
 pub(super) fn video(movie:&Movie,p:Packet,hevc:bool) -> R<Vec<u8>> {
-    let data = annex_b(movie,p)?;
-    let mut out = Vec::with_capacity(data.len()+7);
-    if hevc { out.extend([0,0,0,1,70,1,0x50]); }
-    else { out.extend([0,0,0,1,9,0xf0]); }
-    let mut rest = &data[..];
-    while !rest.is_empty() {
-        let unit = rest.strip_prefix(&[0,0,0,1]).ok_or_else(|| bad("missing Annex B start code"))?;
-        let end = unit.windows(4).position(|w| w==[0,0,0,1]).unwrap_or(unit.len());
-        if end<=usize::from(hevc) { return Err(bad("short NAL header")); }
-        let delimiter = if hevc { unit[0]>>1&63==35 } else { unit[0]&31==9 };
-        if !delimiter { out.extend_from_slice(&rest[..end+4]); }
-        rest = &unit[end..];
-    }
-    Ok(out)
+    annex_b(movie,p,if hevc { &[0,0,0,1,70,1,0x50] } else { &[0,0,0,1,9,0xf0] })
 }
 
 pub(super) fn payload(movie:&Movie,p:Packet,codec:Codec) -> R<Vec<u8>> {

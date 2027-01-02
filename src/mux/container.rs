@@ -11,6 +11,7 @@ use crate::digest::Digest;
 use crate::input::Source;
 use crate::movie::{Clock, Movie, Track};
 use crate::output::{write_failed, Temporary};
+use crate::parallel::{processors, Helpers};
 use crate::pcm_files::{Audio, Container, Kind};
 use crate::reshape::Orientation;
 use crate::{mxf, unsupported, writers, PErr, R};
@@ -306,7 +307,15 @@ pub fn write(mut movie: Movie, format: Format, temporary: &Temporary, mut not_ca
         checks.push(check(name("format"), described(movie, index)?, readable(described(&output, number))?));
         checks.push(check(name("samples"), source.samples.count(), track.samples.count()));
         let sets = Units::of(movie, index)?.map(|units| units.sets).unwrap_or_default();
-        checks.push(check(name("payload_digest"), content(movie, index, &sets)?, readable(content(&output, number, &sets))?));
+        // Both are read at the same time, if there is a second processor.
+        let helpers = Helpers::new(processors() - 1);
+        let (before, after) = std::thread::scope(|scope| {
+            let helper = helpers.start(scope, || content(movie, index, &sets));
+            let after = content(&output, number, &sets);
+            let before = helper.and_then(|helper| helper.join().ok()).unwrap_or_else(|| content(movie, index, &sets));
+            (before, after)
+        });
+        checks.push(check(name("payload_digest"), before?, readable(after)?));
         if source.kind == "video" {
             let syncs = |track: &Track| track.samples.syncs().from(0).collect::<Vec<bool>>();
             let (a, b) = (syncs(source), syncs(track));
