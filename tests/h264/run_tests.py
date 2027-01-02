@@ -903,7 +903,35 @@ def run_slice_end_case(work, name):
     return None, []
 
 
+def run_mbaff(work, name):
+    decoder = os.path.join(ROOT, "target", "release", "examples", "h264_interlace_decode")
+    for cabac in [0, 1]:
+        for order, parity in [("tff", "top"), ("bff", "bottom")]:
+            for bframes in [0, 3]:
+                tag = "%s-%s-%d-%d" % (name, order, cabac, bframes)
+                src = os.path.join(work, tag + ".264")
+                out = os.path.join(work, tag + ".yuv")
+                params = "%s=1:cabac=%d:bframes=%d:threads=1" % (order, cabac, bframes)
+                enc = run(["ffmpeg", "-v", "error", "-xerror", "-f", "lavfi", "-i",
+                           "testsrc2=size=176x136:rate=50", "-vf", "tinterlace=interleave_" + parity,
+                           "-frames:v", "16", "-c:v", "libx264", "-x264-params", params, "-f", "h264", src])
+                if enc.returncode:
+                    raise SetupError(enc.stderr.decode(errors="replace"))
+                ref = run(["ffmpeg", "-v", "error", "-xerror", "-threads", "1", "-i", src,
+                           "-f", "rawvideo", "-"])
+                if ref.returncode or len(ref.stdout) != 16 * 176 * 136 * 3 // 2:
+                    raise SetupError("incomplete MBAFF reference: " + tag)
+                result = run([decoder, src, out])
+                if result.returncode:
+                    return tag + ": " + result.stderr.decode(errors="replace"), []
+                with open(out, "rb") as f:
+                    if f.read() != ref.stdout:
+                        return tag + ": decoded MBAFF samples differ", []
+    return None, []
+
+
 EXTRA_CASES = {
+    "mbaff": run_mbaff,
     "idr_chunks_param_change": run_param_change_case,
     "idr_chunks_damaged": run_damaged_case,
     "second_chroma_qp_offset": run_second_chroma_offset_case,
@@ -926,7 +954,8 @@ def main():
     if "libx264" not in enc:
         print("cannot run: this ffmpeg has no libx264 encoder")
         return 2
-    b = run(["cargo", "build", "--release", "--example", "h264_bundle_decode"], cwd=ROOT)
+    b = run(["cargo", "build", "--release", "--example", "h264_bundle_decode",
+             "--example", "h264_interlace_decode"], cwd=ROOT)
     if b.returncode != 0:
         print("cannot run: building the harness failed\n" + b.stderr.decode("utf-8", "replace")[-3000:])
         return 2

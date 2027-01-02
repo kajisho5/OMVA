@@ -17,6 +17,11 @@ impl Near {
     /// Of a macroblock: those of the same slice, and with
     /// constrained_intra_pred_flag only those that are intra (§6.4.9, §8.3.1.2).
     pub fn of(dec: &Decoder, mb_addr: usize) -> Near {
+        if dec.mbaff {
+            let may = |x,y| dec.neighbour_info(mb_addr,x,y).is_some_and(|(m,_,_,_)|
+                !dec.pps.constrained_intra_pred_flag || m.kind != MbKind::Inter);
+            return Near {left:may(-1,0),top:may(0,-1),corner:may(-1,-1),top_right:may(16,-1)};
+        }
         let may = |dx, dy| {
             dec.neighbour(mb_addr, dx, dy).is_some_and(|other| {
                 let other = &dec.pic.mbs[other];
@@ -105,6 +110,20 @@ pub struct ModesBeside {
 
 impl ModesBeside {
     pub fn of(dec: &Decoder, mb_addr: usize) -> ModesBeside {
+        if dec.mbaff {
+            let modes = |left:bool| {
+                let mut modes = [2;4];
+                for (i,v) in modes.iter_mut().enumerate() {
+                    let pos = 4*i as i32;
+                    let (x,y) = if left {(-1,pos)} else {(pos,-1)};
+                    let (m,u,w,_) = dec.neighbour_info(mb_addr,x,y)?;
+                    if m.kind == MbKind::INxN { *v = m.intra4_modes[w/4*4+u/4]; }
+                    if m.kind == MbKind::Inter && dec.pps.constrained_intra_pred_flag {*v=255;}
+                }
+                Some(modes)
+            };
+            return ModesBeside {left:modes(true),top:modes(false)};
+        }
         let beside = |dx: i32, dy: i32, at: [usize; 4]| {
             let other = &dec.pic.mbs[dec.neighbour(mb_addr, dx, dy)?];
             match other.kind {
@@ -126,7 +145,7 @@ impl ModesBeside {
             let (x, y) = crate::h264::luma4_pos(b);
             let left = if x > 0 { Some(modes[4 * y + x - 1]) } else { self.left.map(|left| left[y]) };
             let top = if y > 0 { Some(modes[4 * y + x - 4]) } else { self.top.map(|top| top[x]) };
-            let predicted = left.zip(top).map_or(2, |(left, top)| left.min(top));
+            let predicted = left.zip(top).map_or(2, |(left, top)| if left==255 || top==255 {2} else {left.min(top)});
             let mode = mode(b, predicted)?;
             modes[4 * y + x] = mode;
             if by8 {
@@ -159,7 +178,28 @@ pub fn reconstruct_mb(dec: &mut Decoder, mb_addr: usize, coeffs: &mut Coefficien
             coeffs.add_luma(by8, &mut dec.pic.luma, at, stride);
         }
         _ => {
-            let near = Near::of(dec, mb_addr);
+            let mut near = Near::of(dec, mb_addr);
+            let mut sides = [near.left;2];
+            if dec.mbaff && !dec.field_mb && dec.pps.constrained_intra_pred_flag {
+                // An inter-coded field on either parity removes alternate
+                // samples, so no complete left column can be used.
+                near.left &= dec.neighbour_info(mb_addr,-1,1).is_some_and(|(m,_,_,_)| m.kind!=MbKind::Inter);
+                sides = [near.left;2];
+            }
+            if dec.mbaff && dec.field_mb && dec.pps.constrained_intra_pred_flag {
+                // A field can border two frame macroblocks with different
+                // intra availability along its left edge (§8.3).
+                sides[1]=dec.neighbour_info(mb_addr,-1,8).is_some_and(|(m,_,_,_)| m.kind!=MbKind::Inter);
+                near.left=sides[0] && sides[1];
+            }
+            let square = |x,y,width,inside| {
+                let mut n=near.block((x,y),width,inside);
+                if x==0 {
+                    n.left=sides[2*y/width];
+                    if y>0 {n.corner=sides[(2*y-1)/width];}
+                }
+                n
+            };
             let (mb, luma) = (&dec.pic.mbs[mb_addr], &mut dec.pic.luma);
             if kind == MbKind::I16 {
                 predict_16x16(mb.intra16_mode, near, luma, at, stride)?;
@@ -169,7 +209,7 @@ pub fn reconstruct_mb(dec: &mut Decoder, mb_addr: usize, coeffs: &mut Coefficien
                     let (x, y) = (q % 2, q / 2);
                     let at = at + y * 8 * stride + x * 8;
                     let mode = mb.intra4_modes[y * 8 + x * 2];
-                    predict_8x8(mode, near.block((x, y), 2, x == 0), luma, at, stride)?;
+                    predict_8x8(mode, square(x,y,2,x==0), luma, at, stride)?;
                     coeffs.add_luma8(q, luma, at, stride);
                 }
             } else {
@@ -178,7 +218,7 @@ pub fn reconstruct_mb(dec: &mut Decoder, mb_addr: usize, coeffs: &mut Coefficien
                         let (x, y) = (q % 2 * 2 + s % 2, q / 2 * 2 + s / 2);
                         let inside = is_decoded_before(x, y, 4 * q + s);
                         let at = at + y * 4 * stride + x * 4;
-                        predict_4x4(mb.intra4_modes[y * 4 + x], near.block((x, y), 4, inside), luma, at, stride)?;
+                        predict_4x4(mb.intra4_modes[y * 4 + x], square(x,y,4,inside), luma, at, stride)?;
                         coeffs.add_luma4(4 * q + s, luma, at, stride);
                     }
                 }
@@ -187,7 +227,7 @@ pub fn reconstruct_mb(dec: &mut Decoder, mb_addr: usize, coeffs: &mut Coefficien
             check_chroma_mode(mb.chroma_mode, near)?;
             if dec.pic.has_chroma() {
                 for plane in [&mut dec.pic.cb, &mut dec.pic.cr] {
-                    predict_chroma(mb.chroma_mode, near, plane, c_at, c_stride);
+                    chroma_sides(mb.chroma_mode, near, plane, c_at, c_stride, sides);
                 }
             }
         }
@@ -447,8 +487,12 @@ fn check_chroma_mode(mode: u8, near: Near) -> R<()> {
 
 /// The samples of one component, for a mode that `check_chroma_mode` accepts.
 pub fn predict_chroma(mode: u8, near: Near, plane: &mut [u8], at: usize, stride: usize) {
+    chroma_sides(mode,near,plane,at,stride,[near.left;2]);
+}
+
+fn chroma_sides(mode:u8,near:Near,plane:&mut [u8],at:usize,stride:usize,sides:[bool;2]) {
     let top = near.top.then(|| above::<8>(plane, at, stride));
-    let left = near.left.then(|| left::<8>(plane, at, stride));
+    let left = sides.contains(&true).then(|| left::<8>(plane, at, stride));
     match (mode, top, left) {
         (1, _, Some(left)) => write::<8>(plane, at, stride, |y| [left[y]; 8]),
         (2, Some(top), _) => write::<8>(plane, at, stride, |_| top),
@@ -458,7 +502,7 @@ pub fn predict_chroma(mode: u8, near: Near, plane: &mut [u8], at: usize, stride:
             // the side that is nearer to them, if there is one.
             for (x, y) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
                 let top = top.map(|t| part::<4, 8>(&t, 4 * x));
-                let left = left.map(|l| part::<4, 8>(&l, 4 * y));
+                let left = left.filter(|_| sides[y]).map(|l| part::<4, 8>(&l, 4 * y));
                 let dc = match (x, y) {
                     (1, 0) if top.is_some() => mean(top, None),
                     (0, 1) if left.is_some() => mean(None, left),
