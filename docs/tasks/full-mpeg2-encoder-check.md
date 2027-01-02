@@ -1,0 +1,9 @@
+# Independent check of #237
+
+The H.262 (02/2000) Annex C verifier consumed rate and capacity fields despite missing mandatory marker bits. Check the two bits at offsets 82 and 159 per §§5.3, 6.2.2.1 and 6.2.2.3, constrained_parameters_flag per §6.3.3 and both matrix flags before assuming the extension starts at byte 12. Matrices require a different layout, outside this encoder's verifier. No change to the encoded pictures.
+
+The generated fixed-header test failed on the old verifier. All nine isolated Rust tests passed. Detected 7/7 injected faults affecting either marker, each of the three flag bits, extension identifier and buffer capacity. The test suite also exercised 4096 malformed planes and 4096 modified elementary streams, including 2048 truncations. The schedule check is not a full MPEG syntax validator.
+
+Ran the repository full-mpeg2-encoder Python harness using the isolated optimized example with overflow checks. Both profiles passed at all eight rates in progressive and both field orders. Independent buffer integration and FFmpeg comparisons passed on progressive and top-first 420 and 422 streams with B frames. Measured PSNR 48.41 to 49.93 dB on those four examples.
+
+Seed 237, 512 additional generated flat sequences of 1–5 frames, even dimensions 18–80, all scans, 420/422, quantizers 2–19, with and without B pictures. FFmpeg 9.1 decoded every sequence at the expected length. Peak differences from the input were 0 on 478, 1 on 18, 2 on 9 and 3 on 7. The last seven exceeded an initial diagnostic threshold of two levels. libmpeg2 independently recovered exactly the same displayed luma as FFmpeg on all seven. Lossy input error is not an inter-decoder difference. All 2048 short raw inputs were rejected without output, crash or timeout. No exhaustive quality comparison, formal Annex C proof, full workspace Cargo run or maximum-rate endurance test.

@@ -293,6 +293,19 @@ mod tests {
         assert!(s.params().is_err());
     }
 
+
+    #[test]
+    fn vbv_requires_the_signalled_fixed_header_layout() {
+        let flat = [128;324];
+        let p = Picture { y:&flat,cb:&flat[..81],cr:&flat[..81] };
+        let sequence = config().encode(&[p;2]).unwrap().bytes;
+        for (byte,mask) in [(10,32),(19,1),(11,4),(11,2),(11,1)] {
+            let mut broken = sequence.clone();
+            broken[byte] ^= mask;
+            assert!(verify_vbv(&broken).is_err(),"byte {byte} mask {mask}");
+        }
+    }
+
     #[test]
     fn damaged_headers_and_planes() {
         let mut s = config();

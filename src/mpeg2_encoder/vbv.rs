@@ -24,6 +24,15 @@ pub fn verify_vbv(data:&[u8]) -> R<BufferReport> {
         data[22..26]!=[0,0,1,0] || !data.ends_with(&[0,0,1,183]) {
         return Err(bad("H.262 VBV missing sequence or first picture"));
     }
+    // H.262 §§5.3, 6.2.2.1, 6.2.2.3 and 6.3.3. Both marker
+    // bits are mandatory. A matrix would move the extension beyond
+    // offset 12, so its contents cannot be used as timing fields.
+    if data[10]&32==0 || data[19]&1==0 {
+        return Err(bad("H.262 VBV missing sequence or extension marker bit"));
+    }
+    if data[11]&7!=0 {
+        return Err(bad("H.262 VBV constrained flag or unexpected quantiser matrix"));
+    }
     let code = data[7]&15;
     if !(1..=8).contains(&code) || data[16]>>4!=1 || data[21]!=0 {
         return Err(bad("H.262 VBV time base or extension mismatch"));
