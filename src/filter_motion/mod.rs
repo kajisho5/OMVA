@@ -107,11 +107,13 @@ mod storage {
 }
 
 impl Frame {
+    // Work in sample units throughout. Normalizing and rescaling can
+    // move an exact half step below its rounding boundary.
     fn pixel(&self,x:usize,y:usize) -> [f64;3] {
         let f = self.format;
         std::array::from_fn(|c| {
             let (sx,sy) = f.layout.sampling(c);
-            f64::from(self.planes[c][(y/sy)*f.width.div_ceil(sx)+x/sx])/f64::from(f.peak())
+            f64::from(self.planes[c][(y/sy)*f.width.div_ceil(sx)+x/sx])
         })
     }
 }
@@ -124,7 +126,7 @@ fn render(f:Format, mut at:impl FnMut(usize,usize)->[f64;3]) -> R<Frame> {
         vec![0;w*h]
     });
     let (sx,sy) = f.layout.sampling(1);
-    let pack = |v:f64| (v.clamp(0.0,1.0)*f64::from(f.peak())).round() as u16;
+    let pack = |v:f64| v.clamp(0.0,f64::from(f.peak())).round() as u16;
     for y in (0..f.height).step_by(sy) {
         for x in (0..f.width).step_by(sx) {
             let mut sum = [0.0;2];
@@ -215,7 +217,13 @@ pub fn interpolate(a:&Frame,b:&Frame,t:f64,method:Method) -> R<Frame> {
     if t==1.0 { return Ok(b.clone()); }
     let f = a.format;
     let Method::Motion { block,radius } = method else {
-        return render(f,|x,y| mix(a.pixel(x,y),b.pixel(x,y),t));
+        let planes = std::array::from_fn(|c| {
+            a.planes[c].iter().zip(&b.planes[c]).map(|(&x,&y)| {
+                let x = f64::from(x);
+                (x+t*(f64::from(y)-x)).round() as u16
+            }).collect()
+        });
+        return Ok(Frame { format:f,planes });
     };
     // Cache one block row. Chroma cells can straddle block boundaries,
     // so cache the last two rows and tag each position.
@@ -291,6 +299,24 @@ mod tests {
         assert_eq!(interpolate(&a,&b,0.25,m).unwrap(),line([0,0,100,100,0,0,0,0,0]));
         assert_eq!(interpolate(&a,&b,0.5,Method::Blend).unwrap(),line([0,0,100,0,100,0,0,0,0]));
         assert!(interpolate(&a,&b,f64::NAN,m).is_err());
+    }
+
+    #[test]
+    fn block_is_anchored_at_output_time() {
+        let a = line([0,10,20,30,40,50,60,70,80]);
+        let b = line([0,0,0,10,20,30,255,255,255]);
+        // Only the centred windows [2,3] and [4,5] agree.
+        assert_eq!(vector(&a,&b,(3,0),2,2,0.5),(2.0,0.0));
+    }
+
+    #[test]
+    fn sample_rounding() {
+        let frames = [1,32].map(|n| line([n;9]));
+        assert_eq!(interpolate(&frames[0],&frames[1],0.5,Method::Blend).unwrap(),line([17;9]));
+        let m = Method::Motion { block:8,radius:1 };
+        assert_eq!(interpolate(&frames[0],&frames[1],0.5,m).unwrap(),line([17;9]));
+        let play = Playback::new(&frames,(1,2),false,1,Method::Blend).unwrap();
+        assert_eq!(play.frame(1).unwrap(),line([17;9]));
     }
 
     #[test]
