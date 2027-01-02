@@ -153,6 +153,37 @@ fn bits(delta:i32)->u64 {
     if delta==0 { 0 } else { 4+((delta.unsigned_abs()-1)/8+1).ilog2() as u64 }
 }
 
+// A local diamond can lock on the wrong copy of a repeated glyph or
+// stripe. Search a small uniform grid of interior points for one common
+// translation. Cap each point's vote so moving foreground has less sway.
+// The result is only a proposal. Never substitute it for the decoder's
+// motion vector predictor (AV1 §7.10.2).
+pub(super) fn translation(src:&Picture,reference:&Picture) -> Mv {
+    let (w,h)=(src.w,src.h);
+    let r=32.min(w.min(h)/4);
+    let mut points=Vec::new();
+    for y in (r..h-r).step_by((h-2*r).div_ceil(14)) {
+        for x in (r..w-r).step_by((w-2*r).div_ceil(18)) {
+            points.push((y*w+x,src.planes[0][y*w+x]));
+        }
+    }
+    let mut best=(u32::MAX,usize::MAX,0,0);
+    let radius=r as i32;
+    for y in -radius..=radius {
+        for x in -radius..=radius {
+            let delta=y as isize*w as isize+x as isize;
+            let mut sad=0;
+            for &(at,sample) in &points {
+                let p=reference.planes[0][at.wrapping_add_signed(delta)];
+                sad+=p.abs_diff(sample).min(32<<(src.depth-8));
+                if sad>best.0 { break; }
+            }
+            best=best.min((sad,(x.abs()+y.abs()) as usize,x,y));
+        }
+    }
+    Mv(best.2*8,best.3*8)
+}
+
 pub(super) fn search(target:&[i32],pic:&Picture,area:Area,pred:Mv,lambda:u64)->Mv {
     let score=|v:Mv,limit:u64| {
         if v.0.abs()>=16384 || v.1.abs()>=16384 { return u64::MAX; }
@@ -243,6 +274,23 @@ mod tests {
         p.planes[0][8*32+8]=23;
         let other=picture(8,0);
         assert_eq!(predict([Some((&p,mv)),Some((&other,mv))],a,0)[0],9);
+    }
+
+    #[test]
+    fn common_translation() {
+        let mut a=picture(8,0);
+        let mut b=picture(8,0);
+        let mut seed=1234u32;
+        for v in &mut a.planes[0] {
+            seed=seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            *v=(seed>>24) as i32;
+        }
+        for y in 3..32 {
+            for x in 0..25 { b.planes[0][y*32+x]=a.planes[0][(y-3)*32+x+7]; }
+        }
+        assert_eq!(translation(&b,&a),Mv(56,-24));
+        assert_eq!(translation(&a,&b),Mv(-56,24));
+        assert_eq!(translation(&picture(8,0),&picture(8,0)),Mv(0,0));
     }
 
     #[test]

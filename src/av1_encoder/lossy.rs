@@ -80,6 +80,7 @@ struct Plane { samples:Vec<i32>,levels:Vec<i32> }
 struct Block { entry:Entry,a:Area,mode:usize,planes:[Plane;3],cost:u64 }
 
 struct Search<'a> {
+    shifts:[Mv;3],
     src:&'a Picture, refs:[Option<&'a Picture>;3], rec:Picture, q:usize, lambda:u64,
 }
 
@@ -155,8 +156,9 @@ impl Search<'_> {
             let trial=self.trial(a,0,&target,zero,3+i as u64);
             if trial.cost<best.cost {best=trial;}
             if best.cost==3*self.lambda {return best;}
-            let mv=motion::search(&target[0],pic,a,stack.pred,self.lambda);
-            if mv!=Mv::default() {
+            let local=motion::search(&target[0],pic,a,stack.pred,self.lambda);
+            for mv in [local,self.shifts[i]] {
+                if mv==Mv::default() {continue;}
                 let bits=|v:i32| if v==0 {0} else {3+u64::from(v.unsigned_abs().ilog2())};
                 let rate=4+bits(mv.0-stack.pred.0)+bits(mv.1-stack.pred.1);
                 let entry=Entry {mv:[mv,Mv::default()],new:true,..zero};
@@ -311,6 +313,7 @@ impl Rate {
 
 /// Quantized 4:2:0 pictures, with a base quantizer index in 1..=255.
 pub struct LossyEncoder {
+    temporal:bool,
     format:Encoder,q:usize,rate:Option<Rate>,anchors:Vec<(usize,Picture)>,next:usize,
 }
 
@@ -319,7 +322,20 @@ impl LossyEncoder {
         let format=Encoder::new(w,h,depth,1)?;
         if depth!=8 && depth!=10 {return Err(unsupported("unsupported_bit_depth","lossy AV1 needs 8 or 10 bits"));}
         if !(1..=255).contains(&q) {return Err(corrupt("invalid_bitstream",&format!("AV1 quantizer {q} outside 1..255")));}
-        Ok(Self {format,q,rate:None,anchors:Vec::new(),next:0})
+        Ok(Self {temporal:false,format,q,rate:None,anchors:Vec::new(),next:0})
+    }
+
+    /// Spend a finer quantizer on the key picture and prioritize anchor
+    /// quality over non-reference pictures of a pair.
+    pub fn temporal(w:usize,h:usize,depth:usize,q:usize) -> R<Self> {
+        let mut e=Self::new(w,h,depth,q)?;
+        e.temporal=true;
+        Ok(e)
+    }
+
+    fn picture_q(&self,key:bool,paired:bool) -> usize {
+        if !self.temporal || key {return self.q;}
+        (self.q+if paired {20} else {8}).min(255)
     }
 
     /// Target an average number of elementary stream bits per second.
@@ -378,14 +394,16 @@ impl LossyEncoder {
 
     fn picture(&self,raw:&[u8],frame:Frame,refs:[Option<&Picture>;3]) -> (Vec<u8>,Picture) {
         let e=&self.format;
+        let q=self.picture_q(frame.key,frame.paired);
         let src=Picture::read(e,raw);
-        let mut syntax=Syntax::new(&src,self.q,frame);
-        let lambda=(transform::step(e.depth,self.q) as u64).pow(2)/128;
-        let mut s=Search {src:&src,refs,rec:Picture::blank(e),q:self.q,lambda:lambda.max(1)};
+        let mut syntax=Syntax::new(&src,q,frame);
+        let lambda=(transform::step(e.depth,q) as u64).pow(2)/128;
+        let shifts=refs.map(|p| p.map_or(Mv::default(),|r| motion::translation(&src,r)));
+        let mut s=Search {shifts,src:&src,refs,rec:Picture::blank(e),q,lambda:lambda.max(1)};
         for y in (0..src.h/8).step_by(8) {
             for x in (0..src.w/8).step_by(8) { syntax.tree(&mut s,x,y,8); }
         }
-        let strength=self.q/8;
+        let strength=q/8;
         let sizes:Vec<_>=syntax.cells.iter().map(|v| v.size*8).collect();
         filter::apply(&mut s.rec,strength,&sizes);
         // Interpolation extends the visible edge, not the transform padding.
@@ -400,7 +418,7 @@ impl LossyEncoder {
             }
             for j in h..p.len()/stride {p.copy_within((h-1)*stride..h*stride,j*stride);}
         }
-        (e.lossy_unit(syntax.out.finish(),self.q,strength,frame),s.rec)
+        (e.lossy_unit(syntax.out.finish(),q,strength,frame),s.rec)
     }
 }
 
@@ -442,4 +460,27 @@ mod tests {
             assert_eq!(enc.q>130,bps==1);
         }
     }
+}
+
+#[test]
+fn temporal_quantizers_and_invalid_batches() {
+    let mut e=LossyEncoder::temporal(16,16,10,241).unwrap();
+    assert_eq!(e.picture_q(true,false),241);
+    assert_eq!(e.picture_q(false,false),249);
+    assert_eq!(e.picture_q(false,true),255);
+    let fixed=LossyEncoder::new(16,16,10,241).unwrap();
+    assert_eq!(fixed.picture_q(false,true),241);
+    let n=e.format.frame_bytes();
+    let good=vec![0;n];
+    let mut seed=12u32;
+    for i in 0..2048 {
+        seed=seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        let mut raw=vec![0;2*n];
+        let at=n+2*(seed as usize%(n/2))+1;
+        if i%2==0 { raw.truncate(at); } else { raw[at]=4+(seed%251) as u8; }
+        assert!(e.encode_batch(&raw).is_err());
+        assert_eq!(e.next,0);
+    }
+    let mut clean=LossyEncoder::temporal(16,16,10,241).unwrap();
+    assert_eq!(e.encode(&good).unwrap(),clean.encode(&good).unwrap());
 }

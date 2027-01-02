@@ -6,7 +6,7 @@ use std::io::{Read, Write, BufReader, BufWriter};
 fn main() -> Result<(), String> {
     let args: Vec<_> = std::env::args().collect();
     if args.len() < 7 {
-        return Err("av1_encode WIDTH HEIGHT DEPTH SAMPLING(0=mono,1=420,2=422,3=444) in.yuv out.ivf [--qp 1..255 | --bitrate BPS FPS]".into());
+        return Err("av1_encode WIDTH HEIGHT DEPTH SAMPLING(0=mono,1=420,2=422,3=444) in.yuv out.ivf [--qp 1..255 | --temporal 1..255 | --bitrate BPS FPS]".into());
     }
     let w = args[1].parse().map_err(|_| "bad width")?;
     let h = args[2].parse().map_err(|_| "bad height")?;
@@ -17,12 +17,13 @@ fn main() -> Result<(), String> {
     let mut lossy=match &args[7..] {
         []=>None,
         _ if s!=1=>return Err("lossy AV1 requires 4:2:0".into()),
+        [opt,q] if opt=="--temporal"=>Some(LossyEncoder::temporal(w,h,d,q.parse().map_err(|_| "bad quantizer")?)),
         [opt,q] if opt=="--qp"=>Some(LossyEncoder::new(w,h,d,q.parse().map_err(|_| "bad quantizer")?)),
         [opt,bps,f] if opt=="--bitrate"=>{
             fps=f.parse().map_err(|_| "bad frame rate")?;
             Some(LossyEncoder::with_bitrate(w,h,d,bps.parse().map_err(|_| "bad bit rate")?,fps))
         }
-        _=>return Err("expected --qp 1..255 or --bitrate BPS FPS".into()),
+        _=>return Err("expected --qp 1..255, --temporal 1..255 or --bitrate BPS FPS".into()),
     }.transpose().map_err(|e| format!("{e:?}"))?;
     let io = |e: std::io::Error| e.to_string();
     let mut input = BufReader::new(File::open(&args[5]).map_err(io)?);

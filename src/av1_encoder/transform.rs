@@ -201,7 +201,12 @@ fn forward<const N:usize>(diff:&[i32],depth:usize,q:usize) -> Vec<i32> {
         dct::<N,true>(t,i32::MAX);
         for j in 0..N {
             let scale=if i==0 && j==0 {dc} else {ac};
-            out[i*N+j]=quantize(t[reverse::<N>(j)],scale);
+            let x=t[reverse::<N>(j)];
+            // Paying for a first nonzero AC coefficient also moves EOB
+            // and signals a sign. Require more than half a step. Preserve
+            // DC rounding and the fine quantizers used for near lossless.
+            out[i*N+j]=if i+j>0 && q>=8 && 4*x.abs()<3*scale {0}
+                else {quantize(x,scale)};
         }
     }
     out
