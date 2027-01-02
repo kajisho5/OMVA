@@ -21,3 +21,12 @@ a DC magnitude of 52429, outside signed 16-bit syntax. The example
 now uses 16 through 39. Nonzero custom entries 1 through 255 remain
 legal, with coefficient clipping. The original-accuracy and exact
 cross-decoder tests pass together. Full repository checks in progress.
+
+Draft PR #239. Linux cargo test passed 773 with no ignored tests.
+cargo clippy passed. check.py full-apv apv passed both components.
+All commands used CARGO_PROFILE_DEV_DEBUG=0. Four additional 1080p
+cross-decodes (40 and 72 tiles) agreed exactly. Debug and optimized
+outputs and decodes matched for 28 cases. No macOS or Windows run.
+The mutation test rejected eight faults in matrix addressing, column
+shift, orientation, scan order, tile origin, output depth, metadata
+length and DC adaptation. The unchanged control passed.
