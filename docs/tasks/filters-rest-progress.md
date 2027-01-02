@@ -20,3 +20,5 @@ Eight isolated Rust test groups pass. They cover all named operations including 
 * https://en.wikipedia.org/wiki/Vertical_interval_timecode
 * https://en.wikipedia.org/wiki/EIA-608
 * https://en.wikipedia.org/wiki/High_Definition_Compatible_Digital
+
+Linux checks passed. Initial cargo test ran 1,002 tests and cargo clippy emitted no warnings. python3 .claude/skills/verify/check.py filters-rest passed with the final scale regression and all 49 FFmpeg help checks.
