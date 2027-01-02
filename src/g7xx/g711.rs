@@ -13,7 +13,26 @@ pub(super) fn decode(x:u8,alaw:bool) -> i16 {
     if bits&128 == 0 { -magnitude as i16 } else { magnitude as i16 }
 }
 
+// Both laws ignore at least the low two bits of signed linear PCM.
+// Derive the complete decision table at compile time from the intervals.
 pub(super) fn encode(x:i16,alaw:bool) -> u8 {
+    static A: [u8;16384] = decisions(true);
+    static MU: [u8;16384] = decisions(false);
+    let table = if alaw { &A } else { &MU };
+    table[(x as u16>>2) as usize]
+}
+
+const fn decisions(alaw:bool) -> [u8;16384] {
+    let mut table = [0;16384];
+    let mut i = 0;
+    while i < table.len() {
+        table[i] = interval((i<<2) as i16,alaw);
+        i += 1;
+    }
+    table
+}
+
+const fn interval(x:i16,alaw:bool) -> u8 {
     let sign = if x < 0 { 0 } else { 128 };
     if alaw {
         let m = if x < 0 { !x } else { x } as u16;
@@ -21,7 +40,8 @@ pub(super) fn encode(x:i16,alaw:bool) -> u8 {
         let q = (m>>(4+exp.saturating_sub(1)))&15;
         (sign | (exp as u8)<<4 | q as u8)^0x55
     } else {
-        let m = (i32::from(x)>>2).unsigned_abs().min(8158)+33;
+        let mag = ((x as i32)>>2).unsigned_abs();
+        let m = (if mag > 8158 { 8158 } else { mag })+33;
         let exp = m.ilog2()-5;
         let q = (m>>(exp+1))&15;
         (sign | (exp as u8)<<4 | q as u8)^0x7f
@@ -31,6 +51,13 @@ pub(super) fn encode(x:i16,alaw:bool) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decisions_cover_every_sample() {
+        for a in [false,true] {
+            for x in i16::MIN..=i16::MAX { assert_eq!(encode(x,a),interval(x,a)); }
+        }
+    }
 
     #[test]
     fn endpoints_and_silence() {

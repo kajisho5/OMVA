@@ -30,15 +30,16 @@ struct Filter([[i32;2];12]);
 
 impl Filter {
     // Newest samples use H0 and H1. Even at full scale the absolute
-    // sum of both branches is bounded by 32768 * 12964.
+    // sum of both branches is bounded by 32768 * 12964, so the
+    // unchecked products and additions below cannot wrap.
     fn push(&mut self, pair: [i32;2]) -> (i32,i32) {
         self.0.copy_within(..11,1);
         self.0[0] = pair;
-        let mut a = 0;
-        let mut b = 0;
+        let mut a = 0_i32;
+        let mut b = 0_i32;
         for (i,values) in self.0.iter().enumerate() {
-            a += values[0]*EVEN[i];
-            b += values[1]*EVEN[11-i];
+            a = a.wrapping_add(values[0].wrapping_mul(EVEN[i]));
+            b = b.wrapping_add(values[1].wrapping_mul(EVEN[11-i]));
         }
         (a,b)
     }
@@ -50,8 +51,8 @@ struct Band {
     log: i32,
     prediction: i32,
     zero: i32,
-    difference: [i32;6],
-    weights: [i32;6],
+    difference: [i16;6],
+    weights: [i16;6],
     partial: [i32;2],
     poles: [i32;2],
     reconstructed: i32,
@@ -100,13 +101,17 @@ impl Band {
         // FILTEZ accumulates from tap 6 to tap 1 with saturation at
         // each addition. Each new weight uses the old delay contents.
         let mut zero = 0;
+        let step = if delta == 0 {0_i16} else {128_i16};
+        // The maximum feedback magnitude is 2557 * 16384 / 4096.
+        let delta = delta as i16;
         for i in (0..6).rev() {
-            let gain = if delta == 0 { 0 } else if (delta^self.difference[i]) >= 0 { 128 } else { -128 };
-            let weight = sat(((self.weights[i]*255) >> 8)+gain);
+            let gain = if (delta^self.difference[i]) >= 0 { step } else { -step };
+            let weight = ((i32::from(self.weights[i])*255) >> 8) as i16;
             let d = if i == 0 { delta } else { self.difference[i-1] };
             self.difference[i] = d;
-            self.weights[i] = weight;
-            zero = sat(zero+((weight*sat(d*2)) >> 15));
+            self.weights[i] = weight.saturating_add(gain);
+            let term = i32::from(self.weights[i])*i32::from(d.saturating_add(d));
+            zero = sat(zero+(term >> 15));
         }
         self.zero = zero;
         let pole = sat(((pole1*sat(2*reconstructed)) >> 15)+((pole2*sat(2*self.reconstructed)) >> 15));

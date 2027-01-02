@@ -1,8 +1,24 @@
 //! ITU-T G.726 (12/1990), fixed-point ADPCM core. Linear PCM connects
 //! directly to SL and SR. G.711 output adds synchronous adjustment.
 
+// Tables 7–10 use signed 12-bit decision inputs. Bias by 2048
+// so each sample needs one lookup regardless of the bit rate.
+const fn thresholds(boundaries: &[i32]) -> [u8; 4096] {
+    let mut values = [0; 4096];
+    let mut i = 0;
+    let mut code = 0;
+    while i < 4096 {
+        if code < boundaries.len() && (i as i32 - 2048) >= boundaries[code] {
+            code += 1;
+        }
+        values[i] = code as u8;
+        i += 1;
+    }
+    values
+}
+
 struct Quantizer {
-    thresholds: &'static [i32],
+    thresholds: &'static [u8; 4096],
     reconstruction: &'static [i32],
     weight: &'static [i32],
     speed: &'static [i32],
@@ -12,25 +28,25 @@ struct Quantizer {
 // index, so each row needs only the positive half of the code space.
 const MODES: [Quantizer; 4] = [
     Quantizer {
-        thresholds: &[261],
+        thresholds: &thresholds(&[261]),
         reconstruction: &[116, 365],
         weight: &[-22, 439],
         speed: &[0, 7],
     },
     Quantizer {
-        thresholds: &[8, 218, 331],
+        thresholds: &thresholds(&[8, 218, 331]),
         reconstruction: &[-2048, 135, 273, 373],
         weight: &[-4, 30, 137, 582],
         speed: &[0, 1, 2, 7],
     },
     Quantizer {
-        thresholds: &[-124, 80, 178, 246, 300, 349, 400],
+        thresholds: &thresholds(&[-124, 80, 178, 246, 300, 349, 400]),
         reconstruction: &[-2048, 4, 135, 213, 273, 323, 373, 425],
         weight: &[-12, 18, 41, 64, 112, 198, 355, 1122],
         speed: &[0, 0, 0, 1, 1, 1, 3, 7],
     },
     Quantizer {
-        thresholds: &[-122, -16, 68, 139, 198, 250, 298, 339, 378, 413, 445, 475, 502, 528, 553],
+        thresholds: &thresholds(&[-122, -16, 68, 139, 198, 250, 298, 339, 378, 413, 445, 475, 502, 528, 553]),
         reconstruction: &[-2048, -66, 28, 104, 169, 224, 274, 318, 358, 395, 429, 459, 488, 514, 539, 566],
         weight: &[14, 14, 24, 39, 40, 41, 58, 100, 141, 179, 219, 280, 358, 440, 529, 696],
         speed: &[0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 2, 3, 4, 5, 6, 6],
@@ -38,20 +54,22 @@ const MODES: [Quantizer; 4] = [
 ];
 
 impl Quantizer {
+    #[inline]
     fn quantize(&self, difference: i32, y: i32) -> u8 {
         let mag = difference.abs();
         let exp = mag.max(1).ilog2();
         let mantissa = ((mag << 7) >> exp) & 127;
         let normalized = (exp as i32 * 128 + mantissa) - (y >> 2);
-        let index = self.thresholds.partition_point(|&t| normalized >= t);
+        let index = usize::from(self.thresholds[((normalized + 2048) as usize) & 4095]);
         // Only the two-bit mode distinguishes the two lowest levels.
-        if difference < 0 || (index == 0 && self.thresholds.len() > 1) {
+        if difference < 0 || (index == 0 && self.reconstruction.len() > 2) {
             (2*self.reconstruction.len() - 1 - index) as u8
         } else {
             index as u8
         }
     }
 
+    #[inline]
     fn magnitude(&self, index: usize, y: i32) -> i32 {
         let log = self.reconstruction[index] + (y >> 2);
         if log < 0 {
@@ -67,23 +85,36 @@ impl Quantizer {
 #[derive(Clone, Copy)]
 struct Delay {
     negative: bool,
-    exponent: u32,
-    mantissa: i32,
+    exponent: u8,
+    mantissa: u8,
 }
 
 impl Delay {
-    fn new(negative: bool, magnitude: i32) -> Self {
+    const fn new(negative: bool, magnitude: i32) -> Self {
         let exponent = 32 - magnitude.leading_zeros();
         let mantissa = if magnitude == 0 { 32 } else { (magnitude << 6) >> exponent };
-        Self { negative, exponent, mantissa }
+        Self { negative, exponent: exponent as u8, mantissa: mantissa as u8 }
     }
 
+    #[inline]
     fn product(self, coefficient: i32) -> i32 {
+        // Every scaled coefficient has a 13-bit magnitude. Precompute
+        // its exponent and mantissa for the eight products per sample.
+        static FLOAT: [(u8, u8); 8192] = {
+            let mut lut = [(0, 0); 8192];
+            let mut i = 0;
+            while i < 8192 {
+                let d = Delay::new(false, i as i32);
+                lut[i] = (d.exponent, d.mantissa);
+                i += 1;
+            }
+            lut
+        };
         // FMULT. The sum of the exponents is at most 15 + 13.
-        let other = Self::new(coefficient < 0, (coefficient >> 2).abs() & 8191);
-        let mantissa = (self.mantissa * other.mantissa + 48) >> 4;
-        let magnitude = ((mantissa << 9) >> (28 - self.exponent - other.exponent)) & 32767;
-        if self.negative != other.negative { -magnitude } else { magnitude }
+        let (exp, mant) = FLOAT[(coefficient >> 2).unsigned_abs() as usize & 8191];
+        let mantissa = (i32::from(self.mantissa) * i32::from(mant) + 48) >> 4;
+        let magnitude = ((mantissa << 9) >> (28 - self.exponent - exp)) & 32767;
+        if self.negative != (coefficient < 0) { -magnitude } else { magnitude }
     }
 }
 
@@ -111,23 +142,25 @@ impl State {
         }
     }
 
+    #[inline]
     fn predict(&self) -> (i32, i32, i32) {
-        let mut sum = 0;
+        let mut sum = 0i16;
         for i in 0..6 {
-            sum += self.dq[i].product(self.b[i]);
+            sum = sum.wrapping_add(self.dq[i].product(self.b[i]) as i16);
         }
         // ACCUM sums modulo 2^16 before halving.
-        let sez = i32::from(sum as i16) >> 1;
+        let sez = i32::from(sum) >> 1;
         for i in 0..2 {
-            sum += self.sr[i].product(self.a[i]);
+            sum = sum.wrapping_add(self.sr[i].product(self.a[i]) as i16);
         }
-        let se = i32::from(sum as i16) >> 1;
+        let se = i32::from(sum) >> 1;
         // MIX truncates the *magnitude* of the adjustment.
         let slow = self.yl >> 6;
         let y = slow + ((self.ap >> 2).min(64) * (self.yu - slow)) / 64;
         (se, sez, y)
     }
 
+    #[inline]
     fn update_predictor(&mut self, partial: i32, dq: Delay, leak: u32, transition: bool) {
         let negative = partial < 0;
         if transition {
@@ -147,12 +180,11 @@ impl State {
             let limit = 15360 - self.a[1];
             self.a[0] = first.clamp(-limit, limit);
 
+            let gain = if dq.exponent == 0 { 0 } else { 128i16 };
             for (b, old) in self.b.iter_mut().zip(&self.dq) {
-                let mut updated = *b - (*b >> leak);
-                if dq.exponent != 0 {
-                    updated += if old.negative == dq.negative { 128 } else { -128 };
-                }
-                *b = i32::from(updated as i16);
+                let delta = if old.negative == dq.negative { gain } else { -gain };
+                let previous = *b as i16;
+                *b = i32::from(previous.wrapping_sub(previous >> leak).wrapping_add(delta));
             }
         }
         self.pk = [negative, self.pk[0]];
@@ -161,6 +193,7 @@ impl State {
         self.tone = self.a[1] < -11776;
     }
 
+    #[inline]
     fn reconstruct(&mut self, mode: &Quantizer, code: u8, prediction: (i32, i32, i32)) -> i32 {
         let (se, sez, y) = prediction;
         let half = mode.reconstruction.len();
