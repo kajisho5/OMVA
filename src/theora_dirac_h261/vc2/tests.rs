@@ -90,6 +90,10 @@ fn quant_and_lifting() {
     let mut output = Vec::new();
     p[0].samples(&mut output);
     assert_eq!(output,[86,85,86,85]);
+    // A pure high input also exercises the first lift.
+    let mut pair = [0,128];
+    super::transform::lift(&mut pair,1,2,6,true).unwrap();
+    assert_eq!(pair,[-79,78]);
     let mut plane = Plane::allocate(f,Transform::symmetric(0,0),12).unwrap();
     plane[0].data = vec![-4,2,1,0];
     plane[0].dc(true).unwrap();

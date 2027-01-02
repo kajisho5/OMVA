@@ -64,3 +64,45 @@ Table 22 with doubled coefficients at the boundary. For -128 the
 expected values are 86, 85, 86, 85 in scan order. FFmpeg returned
 85 throughout that group. OMVA agreed with the equations in all
 257 cases and FFmpeg differed in 228.
+
+## File tests and independent predictions
+
+Run the example with planar files, using fresh output names. The
+arguments after the profile are width, height, chroma, bit depth,
+wavelet index, transform depth, quantizer and partition columns and
+rows. The grid selects codeblocks in Simple and Main. The example
+uses 25 fps and little-endian samples for depths above eight bits.
+
+```sh
+cargo build --release --example full_vc2
+target/release/examples/full_vc2 encode in.yuv out.vc2 hq 1920 1080 422 10 1 3 18 5 3
+target/release/examples/full_vc2 decode out.vc2 decoded.yuv
+```
+
+The API accepts other rates, color parameters, slice quantizers,
+matrix entries, per-level codeblock grids and sample limits. The
+example limits compressed input to 256 MiB. The default plane limit
+is 2^24 padded samples total, adjustable up to 2^27. The decoder checks
+the minimum payload before allocating the picture.
+
+A zero-length neutral HQ component produced differences of up to
+four codes in FFmpeg at 10 and 12 bits. One explicit byte of ones
+fixed all six neutral tests for LeGall, Haar with shift and Fidelity.
+Direct Simple packets built from the tables gave two additional
+12-bit checks independent of the encoder.
+
+- For Fidelity at depth three with zero high bands, a constant value
+  of 512 above midpoint gives LL = 512 * 64 = 32768. FFmpeg diverged
+  there and agreed at 511. OMVA gave the expected constants through
+  2047. This is consistent with a signed width boundary.
+- For Haar with shift, three neighbors of -8176, -14184 and -15280
+  predict floor((-37640+1)/3) = -12547. Residual 8835 yields -3712.
+  After three shifts and adding midpoint the required sample is
+  1584. OMVA returned 1584 and FFmpeg 1585 across that 8 by 8 region.
+
+Eight LeGall 1920 by 1080 10-bit 422 files (four profiles at Q0 and
+Q18) decoded exactly against FFmpeg. At 160 by 96 the 56 compressed
+streams and their 56 decoded outputs were identical with and without
+optimization on Linux. The first planted tap error was invisible with
+a zero high band. Added a nonzero high pair and reran all 13 fault
+injections. Each now fails the corresponding test.

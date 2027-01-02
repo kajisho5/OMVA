@@ -80,7 +80,11 @@ fn channel(planes:&[Plane;3],p:&Params,i:usize,q:u8,c:usize,count:usize,explicit
     // Bounded reads supply a suffix of ones. Spell out the zero
     // coefficients in HQ for byte-exact playback on readers that
     // continue looking ahead at the end of a component.
-    if explicit && b.len!=0 { for _ in 0..pending { b.bit(true); } }
+    // Give a neutral component a nonempty code too. One byte
+    // suffices even for a whole plane of zeros.
+    if explicit {
+        for _ in 0..if b.len==0 { pending.min(8) } else { pending } { b.bit(true); }
+    }
     Ok(b)
 }
 

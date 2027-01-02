@@ -18,7 +18,7 @@ const FILTERS:[&[Lift];7] = [
 ];
 
 fn fit(n:i64) -> R<i32> { i32::try_from(n).map_err(|_| bad("VC-2 wavelet overflow")) }
-fn lift(line:&mut [i32],stride:usize,count:usize,filter:usize,inverse:bool) -> R<()> {
+pub(super) fn lift(line:&mut [i32],stride:usize,count:usize,filter:usize,inverse:bool) -> R<()> {
     let steps = FILTERS[filter];
     for i in 0..steps.len() {
         let (parity,sign,shift,start,taps) = steps[if inverse {i} else {steps.len()-1-i}];
