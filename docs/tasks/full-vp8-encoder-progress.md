@@ -18,3 +18,17 @@ subblock vectors are left intact. The second correction removed all ten
 mismatches across 64 deterministic five-frame test sequences. A 95x210
 fixture at index 3 with filter level 46 exercises the right edge.
 The full suite, mutations and matched-quality tests are in progress.
+
+Draft PR #232. On 30 testsrc2 frames per size, the payload size ratios
+against PSNR-matched libvpx were 1.149 at 720p and 1.160 at 1080p.
+Against the smaller of the two bracketing files they were 1.191 and
+1.193. Both FFmpeg 9.1 decoders agreed with the encoder reconstruction
+for those sequences, all 64 edge sequences and a four-frame sweep at
+each of the 128 quantizer indices covering all 64 loop levels. In
+120-frame runs the average rates were 351782 and 705576 bits/s for
+350000 and 700000. Debug and optimized packets matched on 128 more
+frames on Linux. macOS and Windows have not been run.
+
+The unmodified control passed. Eight mutations failed the picture check:
+scan order, coefficient sign, inverse Walsh rounding, motion sign, short
+vector tree order, partition choice, filter limit and predictor clamping.

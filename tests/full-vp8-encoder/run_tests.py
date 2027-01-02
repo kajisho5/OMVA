@@ -101,11 +101,12 @@ def edge_cases():
     low, _ = encode(320, 192, 20, "q12", "0")
     high, _ = encode(320, 192, 20, "q60", "0")
     assert low > high
+    source(320, 192, 120)
     for target in (350000, 700000):
-        size, _ = encode(320, 192, 20, "b"+str(target), "auto", both=True)
-        actual = size*8*30/20
+        size, _ = encode(320, 192, 120, "b"+str(target), "auto", both=True)
+        actual = size*8*30/120
         print("rate", target, actual, flush=True)
-        assert abs(actual-target) < target*0.2
+        assert abs(actual-target) < target*0.05
 
 
 if __name__ == "__main__":
