@@ -168,7 +168,7 @@ impl Saved {
             planes.push(plane);
         }
         Frame { source_index: index, random_access: self.irap, width, height, depths: self.depths,
-            chroma_format: self.format, planes, color: self.color, sample_aspect: self.aspect }
+            chroma_format: self.format, planes, color: self.color, sample_aspect: self.aspect, is_interlaced: false }
     }
 }
 

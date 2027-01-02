@@ -3,9 +3,9 @@
 | Item | Content |
 |---|---|
 | Document name | OMVA Video Decode Backend Contract Specification |
-| Version | 0.13-draft (2027-01-01) |
+| Version | 0.15-draft (2027-01-02) |
 | Status | **Draft, unpublished**. The first contract specification for the decode infrastructure, based on Overall Design v0.3 §5 (Codec and Backend Policy) and §8 (OMVA as a Standard) |
-| Reference implementation | `src/h264.rs` with the modules it names (backend_id `omva-cpu-h264`): a pure Rust, CPU backend conforming to the v1 conformance profile in §12, and `src/hevc/` (`omva-cpu-hevc`, §12.1). `src/video.rs` is the interface that the components call |
+| Reference implementation | `src/h264.rs` with the modules it names (backend_id `omva-cpu-h264`): a pure Rust, CPU backend conforming to the v1 conformance profile in §12, `src/hevc/` (`omva-cpu-hevc`, §12.1), `src/av1/` (`omva-cpu-av1`, §12.2), `src/vp9/` (`omva-cpu-vp9`, §12.3), `src/vp8/` (`omva-cpu-vp8`, §12.4) and `src/mpeg2/` (`omva-cpu-mpeg2`, §12.5). `src/video.rs` is the interface that the components call |
 | Primary standard references | ITU-T H.264 / ISO/IEC 14496-10 (H.264 encoding/decoding process), ISO/IEC 14496-15 (avcC / AVCDecoderConfigurationRecord and NAL length format), ISO/IEC 14496-12 (ISO BMFF; container-side reading is specified by the probe contract specification §5) |
 ## 1. Positioning of this Specification
 
@@ -43,7 +43,7 @@ A backend must declare the following items for each codec. The declaration must 
 |---|---|---|
 | backend_id | String | Uniquely identifies the backend. Consists only of lowercase ASCII alphanumerics and hyphens (`-`). Example: `omva-cpu-h264`, `videotoolbox` |
 | kind | Enumeration | One of `cpu` (in-house CPU decoding implementation) / `os` (delegation to an OS platform) / `hw` (hardware decoding) |
-| codec | String | Name of the supported codec. Uses the same vocabulary as the codec_name mapping in probe contract specification §5.6. `h264` and `hevc` are defined in this version. §7 is about H.264. §7.8 says what is different for HEVC |
+| codec | String | Name of the supported codec. Uses the same vocabulary as the codec_name mapping in probe contract specification §5.6. `h264`, `hevc`, `av1`, `vp9`, `vp8` and `mpeg2video` are defined in this version. §7 is about H.264. §7.8 says what is different for HEVC, §7.9 for AV1 and VP9, §7.10 for VP8 and §7.11 for MPEG-2 |
 | profiles | Sequence of integers | Sequence of supported H.264 profile_idc values (e.g., 66 = Baseline, 77 = Main, 100 = High) |
 | chroma_formats | Sequence of integers | Sequence of supported chroma_format_idc values (0 = monochrome, 1 = 4:2:0, 2 = 4:2:2, 3 = 4:4:4) |
 | bit_depths | Sequence of integers | Sequence of supported bit depths. Applies to both luma and chroma (§7.3) |
@@ -111,7 +111,7 @@ If an in-band SPS (§7.5) is activated partway through a request, the selected b
 
 | Field | Type | Required | Meaning |
 |---|---|---|---|
-| codec | string | Required | The codec name: `h264` or `hevc` |
+| codec | string | Required | The codec name: `h264`, `hevc`, `av1`, `vp9`, `vp8` or `mpeg2video` |
 | config | Structure in §7.1 | Required | The configuration record |
 | access_units | Array | Required | Each element is { data: byte string, pts: i64, dts: i64 }. There must be one or more elements. Each AU must be arranged in decoding order |
 | timescale | u32 | Required | The unit of pts / dts (ticks per second). It must be 1 or greater |
@@ -137,6 +137,7 @@ The response is { backend_id: string, frames: array of frames }. Each frame has 
 | planes | Array of 3 elements | In the order Y / U / V. Each element is { data: byte string, stride: u32 }. The dimensions of Y are width × height, and the dimensions of U / V are ceil(width/2) × ceil(height/2). The length of data must be stride × plane height, and stride must be greater than or equal to the plane width |
 | color | Object | Color information obtained from the SPS VUI. { colour_primaries: u8 (optional), transfer_characteristics: u8 (optional), matrix_coefficients: u8 (optional), full_range: boolean, chroma_location: u8 (optional; chroma_sample_loc_type of the first field) }. If there is no VUI, or the corresponding parameter is absent, that field is omitted, and full_range is false |
 | sample_aspect | Two u16, optional | The width and the height of a sample, from the VUI (aspect_ratio_idc, or sar_width and sar_height). Omitted if the VUI does not state it, or states 0 for one of them |
+| is_interlaced | boolean | Whether the odd lines can be from another moment than the even ones. Always false for backends with interlaced = false |
 
 - frames must be arranged in **display order** (ascending order of pts). Frames with equal pts must be ordered by ascending source_index
 - All pictures produced by the AUs included in the request must be included in the response. There must be no frame that is retained internally and not emitted by the end of the request (because this is a batch form, flushing occurs simultaneously with request completion)
@@ -238,6 +239,49 @@ For `hevc`, ITU-T H.265 (01/2026) takes the place of H.264 in this contract. The
 - **Pictures without colours** (4:0:0) give a frame whose chroma samples are all 128. 4:2:2 and 4:4:4 are decoded, but are unsupported_format / unsupported_chroma_format for a component that asks for frames. The luma plane alone is available
 - **Interlaced**: HEVC has no coding of its own for fields. If field_seq_flag says that each picture is one field, it is unsupported_format / interlaced_not_supported
 - **Checksums in the stream**: many streams contain a checksum of each picture (the SEI message decoded picture hash). It is compared, and a difference is corrupt_file / invalid_bitstream
+
+### 7.9 AV1 and VP9
+
+For `av1`, the AV1 Bitstream & Decoding Process Specification takes the place of H.264 in this contract, and for `vp9` the VP9 Bitstream & Decoding Process Specification v0.7. An access unit is a sample of the track: a temporal unit of AV1, or a chunk of VP9, which can be a superframe. The differences:
+
+- **config**: for `av1`, the OBUs of the av1C box, which may be none. For `vp9`, the numbers of the vpcC box for the primaries, the transfer and the matrix. They count where the stream states none. Everything else comes from the stream
+- **The requirements** (§5.1) come from the sequence header or the key frame with which the request begins, because a file may have another size in its boxes
+- **OBUs without a size**: the last OBU of a sample may leave its size out. It reaches to the end of the sample then
+- **Start of a request**: an AV1 sample with a sequence header, and behind it a key frame that is shown, as the first frame. A VP9 sample that begins with a key frame. Delayed random access points of AV1 (a key frame that is shown later) are no start
+- **Every sample is decoded.** Each frame can change the probabilities with which the next ones are read, so that none can be left out
+- **The picture of a sample** is the last one that it shows. A stream with spatial layers can show several, which are the same picture in several sizes. A sample that shows none returns no frame. If the movie shows that sample, it is unsupported_format / unsupported_format, because nothing would be right
+- **Operating point**: AV1 streams with layers are decoded at operating point 0, which has all of them
+- **Size**: a frame has the size with which it was coded, after the superresolution of AV1. render_size, which recommends a size for the display, is not used. The pictures of a track can have several sizes. frame returns each in its own, and black and convert refuse the track (unsupported_format / unsupported_format)
+- **Film grain** of AV1 is part of the decoded picture. It is the same each time, since the stream contains the start of its random numbers
+- **Samples with more than 8 bits, pictures without colours, 4:2:2 and 4:4:4** are treated as in §7.8. So is 4:4:0
+- **Neither has fields or checksums in the stream.** A damaged stream is only noticed if something in it contradicts the specification
+
+### 7.10 VP8
+
+For `vp8`, RFC 6386 takes the place of H.264. Where its text and the decoder that it contains do not agree, the decoder counts, as the RFC itself says (§1). An access unit is a sample of the track, which has one frame. §7.9 applies, with these differences:
+
+- **config**: the numbers of the vpcC box for the primaries and the transfer. The matrix is that of BT.601, the only one that the stream knows (RFC 6386 §9.2)
+- **Start of a request**: a sample with a key frame that is shown
+- **A frame that is not shown has a sample of its own.** If the movie shows that sample, the picture of the sample in front of it stays. Most files give it no time of its own, so that the next sample replaces it at once
+- **Size**: the scaling that a key frame recommends for the display is not applied
+- **A partition that ends too early** is corrupt_file / truncated or corrupt_file / invalid_bitstream. Other decoders go on with zeros
+
+### 7.11 MPEG-2
+
+For `mpeg2video`, Rec. ITU-T H.262 takes the place of H.264. An access unit is a sample of the track with one frame: a frame picture, or both fields of one. A second frame in the same sample, or a field without the other one, is an error. The differences:
+
+- **config**: the sequence header of the `esds` box, which may be absent, since the samples have it too, and the colours that the sample entry states
+- **Start of a request**: a sample with a sequence header and an I picture. An I picture without a sequence header is no start, because pictures in front of it can have loaded matrices that are still in use
+- **Groups of pictures**: the B pictures that follow the I picture of an open group can refer to the group in front of it. They are treated like the RASL pictures of HEVC (§7.8): if a request begins with this I picture, or if broken_link is set, those that do refer to it return no frame. Those that do without it are decoded
+- **B pictures are left out** if nobody needs them, because nothing refers to them. Those whose access unit has something that lasts are decoded all the same: matrices, a sequence header or the end of a sequence
+- **Colours**: if the stream states none, those of the config hold, which are the ones of the `colr` box. If that is missing too, they are those of BT.709, whatever the size (H.262 §6.3.6). Many programs take small pictures for BT.601 in this case, ffmpeg among them, and write files without the statement. The standard leaves no room for this
+- **Shape of a sample**: from the shape of the screen in the sequence header, and the part of the picture that is meant for it if sequence_display_extension states one. That part is not cut out
+- **Interlaced pictures** (progressive_frame is 0) are returned with the lines of both fields, in frames with is_interlaced = true. So the picture can show two moments. frame reports this, and convert refuses it with unsupported_format / interlaced_not_supported
+- **Another size** begins another sequence, also if the code for the end of the last one is not there
+- **repeat_first_field** is not applied. How long a picture is shown is what the container says
+- **4:2:2** is treated as in §7.8
+- **MPEG-1**, which has no sequence extension, is unsupported_format
+- H.262 allows a small difference between decoders in the inverse transform (Annex A). This backend computes it in one fixed way
 
 ## 8. Accuracy and Determinism
 
@@ -356,6 +400,74 @@ The first implementation (reference backend) is defined as having the following 
 - **Not verified**: combinations of tools that none of these streams contains, and the speed on processors other than that of the development computer
 - The decoder is slower than that of ffmpeg, which uses instructions written by hand (comparison-with-ffmpeg.md §4.1)
 
+### 12.2 The Backend for AV1
+
+| Item | Value |
+|---|---|
+| backend_id | `omva-cpu-av1` |
+| kind | `cpu` (pure Rust, no external crates, in-house implementation) |
+| codec | `av1` |
+| profiles | Main, High and Professional. Not: large scale tiles |
+| chroma_formats | 0, 1, 2, 3 for the luma plane alone, 0 and 1 for frames (§7.9) |
+| bit_depths | 8, 10 and 12, rounded to 8 in frames (§7.8) |
+| max_width / max_height | What the level in the stream allows (AV1 Annex A). 35,651,584 samples if it is level 31, which has no limit of its own |
+| interlaced | false |
+| random_access_only | false |
+
+- Verified: of the 244 test streams of AOMedia (`av1-1-b…`), 242 are right by their checksums. The other two have larger pictures than the level that they state allows, and are refused. 177 streams that libaom wrote with random options are the same as with dav1d and with libaom. The streams are not in the repository. `tests/av1/run_tests.py` compares others with the pictures that ffmpeg decodes, and runs the components on movies with AV1
+- **Not verified**: combinations of tools that none of these streams contains, and streams of cameras and of encoders in hardware
+
+### 12.3 The Backend for VP9
+
+| Item | Value |
+|---|---|
+| backend_id | `omva-cpu-vp9` |
+| kind | `cpu` (pure Rust, no external crates, in-house implementation) |
+| codec | `vp9` |
+| profiles | 0, 1, 2 and 3 |
+| chroma_formats | 1, 2, 3 and 4:4:0 for the luma plane alone, 1 for frames (§7.9) |
+| bit_depths | 8, 10 and 12, rounded to 8 in frames (§7.8) |
+| max_width / max_height | 35,651,584 samples, the limit of the highest level (VP9 Annex A). The stream does not state its level |
+| interlaced | false |
+| random_access_only | false |
+
+- Verified: of the 345 test streams of the WebM project, 343 are right by their checksums. The other two are refused, because they break the specification: one has a coefficient outside the range that it allows, and one a superframe that is cut off. For a stream with three spatial layers, the list has only the last picture of each chunk, which is also the one that the components use. 166 streams that libvpx wrote with random options are the same as with libvpx. The streams are not in the repository. `tests/vp9/run_tests.py` compares others with the pictures that ffmpeg decodes, and runs the components on movies with VP9
+- **Not verified**: combinations of tools that none of these streams contains, and streams of encoders in hardware
+
+### 12.4 The Backend for VP8
+
+| Item | Value |
+|---|---|
+| backend_id | `omva-cpu-vp8` |
+| kind | `cpu` (pure Rust, no external crates, in-house implementation) |
+| codec | `vp8` |
+| profiles | 0, 1, 2 and 3 |
+| chroma_formats | 1 |
+| bit_depths | 8 |
+| interlaced | false |
+| random_access_only | false |
+
+- Verified: the 62 test streams of the WebM project, with the checksums of 1,932 pictures. Four of them have another name in the header of their IVF file, which was corrected for this. None of them shows a mistake in the context of blocks whose tokens are all zero, which 200 streams of our own with random, valid syntax found. These are the same as with libvpx now. `tests/vp8/run_tests.py` compares others with the pictures that ffmpeg decodes, and runs the components on movies with VP8
+- **Not verified**: streams of encoders in hardware
+
+### 12.5 The Backend for MPEG-2
+
+| Item | Value |
+|---|---|
+| backend_id | `omva-cpu-mpeg2` |
+| kind | `cpu` (pure Rust, no external crates, in-house implementation) |
+| codec | `mpeg2video` |
+| profiles | Simple, Main and High without scalability, and 4:2:2 |
+| chroma_formats | 1 and 2 for the luma plane alone, 1 for frames |
+| bit_depths | 8 |
+| interlaced | true: frame pictures with fields, and pictures of one field |
+| random_access_only | false |
+
+- Verified: 560 streams of our own with random, valid syntax, which use all kinds of prediction in frames and fields, are the same as with ffmpeg 9.1. So are 71 that mpeg2enc wrote with random options. `tests/mpeg2/run_tests.py` compares others, and runs the components on movies with MPEG-2
+- **Not verified**: the official conformance streams (ISO/IEC 13818-4), which could not be obtained, and recordings of broadcasts
+
+The backends for AV1, VP9, VP8 and MPEG-2 decode the pictures between two key frames one after the other. They are slower than the decoders of ffmpeg, and black needs more memory with them (comparison-with-ffmpeg.md §4.1).
+
 ## 13. Versioning Policy
 
 - The version of this specification is expressed as `major.minor` (this document is 0.5-draft)
@@ -375,10 +487,12 @@ The first implementation (reference backend) is defined as having the following 
 - **Parameter Passing To OS Backends**: Whether the conversion rules from SPS / PPS to format descriptors such as those of VideoToolbox are treated as an internal implementation matter of the backend, or whether the correctness of the conversion is also included as subject to contract conformance. This is to be decided when implementation of the OS backend begins
 - **Method Of Stating H.264 Patent / License Information**: Overall Design §5 stipulates that each component must state explicitly "on which rights it rests." Once the distribution form of the reference backend is settled, the wording and scope of this statement are to be examined in detail
 - **Passing Of chroma_sample_loc_type**: The chroma sample location information in the SPS VUI is not currently included in the color field. Once a requirement arises for use on the color conversion side (in conjunction with the open issue of the frame extraction specification), this is to be handled as a field addition (a minor change)
-- **More Than 8 Bits In Frames**: HEVC pictures with more bits are rounded to 8 (§7.8). To be resolved with the next item
+- **More Than 8 Bits In Frames**: pictures of HEVC, AV1 and VP9 with more bits are rounded to 8 (§7.8, §7.9). To be resolved with the next item
 - **Response Model Extension**: Extending the §6.2 response model (a pixel_format enumeration and per-format plane rules, e.g. 2 planes for monochrome, other bit depths) is future work. Capability declarations (§4) are to broaden beyond chroma_formats = {1} / bit_depths = {8} only together with that extension
 ## Change History
 
+- 0.15-draft (2027-01-02): VP8 and MPEG-2 (§7.10, §7.11, §12.4, §12.5). Frames state whether they are interlaced (§6.2). Nothing changes for the other codecs
+- 0.14-draft (2027-01-01): AV1 and VP9 (§7.9, §12.2, §12.3). Nothing changes for H.264 and HEVC
 - 0.13-draft (2027-01-01): HEVC (§7.8, §12.1). Nothing changes for H.264
 - 0.12-draft (2027-01-01): An end of sequence, or another NAL that says nothing about samples, may stand behind a start code within the length of a slice (§7.2). Before, this was refused with `invalid_bitstream`
 - 0.11-draft (2026-12-25): A frame states the shape of its samples and where the chroma samples lie, if the VUI does (§6.2). Cropping that leaves nothing of the picture is an error (§7.3)

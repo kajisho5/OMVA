@@ -3,13 +3,13 @@
 | Item | Content |
 |---|---|
 | Document name | OMVA frame Contract Specification |
-| Version | 0.5-draft (2027-01-01) |
+| Version | 0.7-draft (2027-01-02) |
 | Status | **Draft, unpublished**. The first consuming component of the video decoding foundation. It is established on top of the backend contract specification (omva-video-decode-backend-spec) |
 | Reference implementation | `src/frame.rs`, with `src/movie.rs` (what the movie shows), `src/picture.rs` (track, configuration record and samples to be decoded) and `src/video.rs` (the backends) of the `omva` library. Rust, no external crates |
-| Primary standard references | ISO/IEC 14496-12 (ISO BMFF), ISO/IEC 14496-15 (avcC, hvcC), ITU-T H.264 and H.265 (decoding is delegated to the backend contract specification), PNG specification (W3C / ISO/IEC 15948), RFC 1950 (zlib), RFC 1951 (DEFLATE; this version uses only stored blocks) |
+| Primary standard references | ISO/IEC 14496-12 (ISO BMFF), ISO/IEC 14496-15 (avcC, hvcC), the AV1 and the VP Codec ISO Media File Format Binding (av1C, vpcC), ITU-T H.264 and H.265, H.262, RFC 6386 (VP8), the specifications of AV1 and VP9 (decoding is delegated to the backend contract specification), PNG specification (W3C / ISO/IEC 15948), RFC 1950 (zlib), RFC 1951 (DEFLATE; this version uses only stored blocks) |
 ## 1. Positioning of this Specification
 
-- frame is a component that writes out **the picture that the movie shows at the specified time** as a PNG, from an MP4/MOV file with a video track in H.264 or HEVC. A contract refers to the promise of three things: what is accepted (input and arguments), what is returned (PNG and report), and how it fails (errors)
+- frame is a component that writes out **the picture that the movie shows at the specified time** as a PNG, from an MP4/MOV file with a video track in H.264, HEVC, AV1, VP9, VP8 or MPEG-2. A contract refers to the promise of three things: what is accepted (input and arguments), what is returned (PNG and report), and how it fails (errors)
 - It follows the flow common to all components (overall design §4): **probe at entry (measurement) → execute with measured values → probe at exit (cross-check and verification)**. The input is read with the movie model (movie-model-spec.md), like that of the other components, so that all of them agree on when a picture is shown. Decoding is delegated to the backend contract specification, and this specification does not redefine decoding
 - The axes on which this component surpasses the equivalent ffmpeg functionality (frame extraction) are: it is fixed which picture belongs to a time, namely the one that a viewer sees at that time, and the report states from when to when it is shown. ffmpeg 9.1 returns the next picture for a time between the beginnings of two pictures, and no picture at all with exit code 0 for a time after the beginning of the last one (§11). Further axes are built-in exit verification and structured, categorized errors
 - Explicitly noted inferior axes: PNG uses only uncompressed storage, and is therefore inferior to ffmpeg's PNG in file size. Decoding can start only at an IDR picture (both in §13). The pictures between it and the selected one are decoded side by side on all processors (backend contract §8), but with one or two processors a picture far behind an IDR picture takes longer than with ffmpeg. These are not silent deficiencies but known inferiorities, recorded here
@@ -101,9 +101,9 @@ If processing fails partway through, the output of that run must not appear at t
 - If the edit list of the selected track plays a part at another speed than 1.0, it is unsupported_format / unsupported_edit_list. An edit list is never applied in part
 - If the movie shows no picture of the selected track, because it has no samples or because the edit list leaves all of them out, it is unsupported_format / no_samples
 
-### 3.3 Extracting the Configuration Record (avcC, hvcC)
+### 3.3 Extracting the Configuration Record (avcC, hvcC, av1C, vpcC)
 
-- The configuration record is taken from the sample entry that the selected sample (§4.3) uses. If the type of the entry is not `avc1`, `hvc1` or `hev1`, it is unsupported_format / unsupported_codec (`avc3` and the like are also out of scope in this version; see §13)
+- The configuration record is taken from the sample entry that the selected sample (§4.3) uses. If the type of the entry is not `avc1`, `hvc1`, `hev1`, `av01` or `vp09`, it is unsupported_format / unsupported_codec (`avc3` and the like are also out of scope in this version; see §13)
 - The avcC box must be searched for among the sequence of child boxes starting at position **86 bytes** from the start of the video sample entry (the parsing rules for boxes are those of movie-model-spec.md §3.1; the search range is within the entry's declared size). If avcC is not present, it is corrupt_file / missing_required_box
 - How to read the contents of avcC (ISO/IEC 14496-15): byte 0 is configurationVersion, the low-order 2 bits of byte 4 are lengthSizeMinusOne, the low-order 5 bits of byte 5 are the number of SPS entries, followed by each SPS as "u16 length + body", then the following 1 byte is the number of PPS entries, followed by each PPS as "u16 length + body"
   - If configurationVersion is not 1, it is corrupt_file / invalid_header
@@ -111,7 +111,11 @@ If processing fails partway through, the output of that run must not appear at t
   - If the declared length exceeds the range of avcC, it is corrupt_file / truncated
   - If there are 0 SPS entries or 0 PPS entries, it is corrupt_file / missing_required_box
 - For `hvc1` and `hev1`, the box is hvcC, searched for in the same way. Byte 0 is configurationVersion, the low-order 2 bits of byte 21 are lengthSizeMinusOne, and byte 22 is the number of arrays. Each array is one byte with the type of its NAL units in the low-order 6 bits, "u16 number of units", and each unit as "u16 length + body". The errors are those of avcC, except that the parameter sets may be absent. A NAL unit of another type than its array states is corrupt_file / invalid_header
-- A sample entry with hvcC that also has a box `dvcC`, `dvvC` or `dvwC` is a Dolby Vision stream. If that box states no other system for which the pictures can be taken (the upper four bits of byte 4 are 0, as in profile 5), it is unsupported_format / unsupported_format, because the pictures have colours of their own, which the stream itself does not describe. Dolby's specification of these boxes ("Dolby Vision Streams Within the ISO Base Media File Format") could not be opened for this version. The layout and the meaning of the value 0 are from general knowledge and are not confirmed
+- For `av01`, the box is av1C: byte 0 is 0x81 (a marker and the version 1), and behind byte 3 stand OBUs, usually the sequence header. Bytes 1 to 3 repeat what it says and are not used. Another byte 0 is corrupt_file / invalid_header. There may be no OBUs, because the samples have the sequence header as well ([AV1 Codec ISO Media File Format Binding](https://github.com/AOMediaCodec/av1-isobmff), AV1 Codec Configuration Box)
+- For `vp09` and `vp08`, the box is vpcC, a full box of version 1 (another one is corrupt_file / invalid_header). Only its numbers for the primaries, the transfer and the matrix are used, where the stream does not state them. 2 says that they are not known. Size, bits and the kind of colours come from the key picture ([VP Codec ISO Media File Format Binding](https://github.com/webmproject/vp9-dash))
+- MPEG-2 is `m2v1`, which has no box of its own, or `mp4v` whose `esds` states an objectTypeIndication from 0x60 to 0x65. The DecoderSpecificInfo of the `esds` is the sequence header, and may be absent. Any other `mp4v` is unsupported_format / unsupported_codec
+- The box has no number for VP9 with 4:4:0 colours. A track of this kind in Matroska is unsupported_format / unsupported_codec
+- A sample entry of any of these codecs that also has a box `dvcC`, `dvvC` or `dvwC` is a Dolby Vision stream. If that box states no other system for which the pictures can be taken (the upper four bits of byte 4 are 0, as in profile 5), it is unsupported_format / unsupported_format, because the pictures have colours of their own, which the stream itself does not describe. Dolby's specification of these boxes ("Dolby Vision Streams Within the ISO Base Media File Format") could not be opened for this version. The layout and the meaning of the value 0 are from general knowledge and are not confirmed
 - The extracted { sps, pps, nal_length_size } is passed to the backend as the config in backend contract specification §7.1
 - Parameter sets in the samples that are passed to the backend (§4.4) apply as well, from their place in decoding order on (backend contract specification §7.5). Files that ffmpeg joins from several recordings have one configuration record, and the parameter sets of each recording in its IDR pictures
 
@@ -172,6 +176,7 @@ Based on the color information (matrix_coefficients, full_range) received from t
 ### 6.2 Chroma Correspondence
 
 - The chroma corresponding to pixel (x, y) (0-indexed) is U[(y >> 1)][(x >> 1)] and V[(y >> 1)][(x >> 1)] (no interpolation is performed. Chroma sample location information (chroma_sample_loc_type) is not used in this version; see §13)
+- If the picture is interlaced (is_interlaced), the rows of chroma belong to the two fields in turn, like those of luma. The row is then 2 × (y >> 2) + (y & 1) instead of y >> 1, and the last one of the same field where the picture has no such row
 
 ### 6.3 Conversion Formulas
 
@@ -206,7 +211,7 @@ On success, a report with the following fields is returned to standard output. T
 | Field | Type | Occurrence Condition | How the Value Is Determined |
 |---|---|---|---|
 | track_index | Integer (0 or greater) | Always | The index of the selected video track among all tracks of the file, as in the streams of probe (probe specification §5.3) |
-| codec_name | String | Always | `h264` or `hevc` |
+| codec_name | String | Always | `h264`, `hevc`, `av1`, `vp9`, `vp8` or `mpeg2video` |
 | backend_id | String | Always | The backend_id returned in the response of backend contract specification §6.2 |
 | requested_time | Number (0 or greater) | Always | The requested time actually used (0 if omitted). Notation is given in §8.1 |
 | actual_time | Number (0 or greater) | Always | The time at which the selected picture appears (§4.2). Notation is given in §8.1 |
@@ -215,6 +220,7 @@ On success, a report with the following fields is returned to standard output. T
 | height | Integer (1 or greater) | Always | The height of the PNG |
 | output_size | Integer (0 or greater) | Always | The byte size of the written-out PNG file |
 | end_time | Number (0 or greater) | Always | The time at which the selected picture disappears (§4.2). Notation is given in §8.1 |
+| is_interlaced | Boolean | Always | Whether the odd lines of the picture can be from another moment than the even ones. The PNG has both |
 
 - The three times say whether the PNG is what the movie shows at the requested time. It is if actual_time ≤ requested_time < end_time. Otherwise the movie shows nothing of this track at that time, and rule 2 or 3 of §4.3 has chosen the picture. For a last picture without a duration, end_time equals actual_time. Always outputting all three is the contract for "not silently shifting"
 
@@ -223,7 +229,7 @@ On success, a report with the following fields is returned to standard output. T
 - The head of the error taxonomy registry §2.5 comes first in every notation, and `verified` and `checks` come last. The checks are `picture_composition_time` (the composition time of the picture that §4 chose and of the one that the backend returned, in the units of the track), `output_size` (the bytes that were written and those that were read back) and `output_rows` (the height and the number of rows that were unpacked and compared). If one of them does not hold, §9 refuses the output
 - **JSON**: The structure is `{"omva": {...}, "frame": {...}, "verified": true, "checks": [...]}`. Indentation is 2 spaces, and a trailing newline (LF) is appended. The string escaping rules are the same as JSON in probe contract specification §8.3
 - **XML**: `<?xml version="1.0" encoding="UTF-8"?>` is output on the first line; the root element is `omva`, under which a single `<frame .../>` element and a `<checks>` element are placed. All fields are represented as attributes, and the attribute order follows the order of the table. The escaping rules are the same as XML in probe contract specification §8.3
-- **CSV**: No header row is attached. Between the row of the head and those of the checks there is a single row, with column order `frame, track_index, codec_name, backend_id, requested_time, actual_time, sample_index, width, height, output_size, end_time` (11 columns including the leading `frame`). The quoting rules are the same as CSV in probe contract specification §8.3
+- **CSV**: No header row is attached. Between the row of the head and those of the checks there is a single row, with column order `frame, track_index, codec_name, backend_id, requested_time, actual_time, sample_index, width, height, output_size, end_time, is_interlaced` (12 columns including the leading `frame`). The quoting rules are the same as CSV in probe contract specification §8.3
 - **Notation of Times**: requested_time / actual_time / end_time are always output fixed to 6 decimal places (e.g., `2.000000`, `0.500000`). Digits of the internal value (rational number) beyond the 6th decimal place are rounded at display time, half away from zero
 ## 9. Exit Verification
 
@@ -261,11 +267,11 @@ On failure, standard error returns a single line of JSON (with a trailing newlin
 | unsupported_format | no_video_track | There is no video track at all (§3.2) |
 | unsupported_format | unsupported_edit_list | The edit list of the selected track plays a part at another speed than 1.0 (§3.2) |
 | unsupported_format | no_samples | The movie shows no picture of the selected track (§3.2) |
-| unsupported_format | unsupported_codec | The type of the sample entry that the selected sample uses is not `avc1`, `hvc1` or `hev1` (§3.3) |
+| unsupported_format | unsupported_codec | The type of the sample entry that the selected sample uses is not `avc1`, `hvc1`, `hev1`, `av01` or `vp09` (§3.3) |
 | unsupported_format | unsupported_color_matrix | A matrix_coefficients value not supported by color conversion is specified (§6.1) |
-| corrupt_file | truncated | What the movie model refuses with this code, such as a box or a sample that ends behind the end of the file. A length in avcC or hvcC exceeds the box (§3.3) |
+| corrupt_file | truncated | What the movie model refuses with this code, such as a box or a sample that ends behind the end of the file. A length in avcC or hvcC exceeds the box, or av1C or vpcC is too short (§3.3) |
 | corrupt_file | invalid_header | What the movie model refuses with this code, such as tables that contradict each other. The configurationVersion of avcC is not 1, or its lengthSizeMinusOne is 2 (§3.3) |
-| corrupt_file | missing_required_box | What the movie model refuses with this code. avcC or hvcC is absent, or avcC has 0 SPS or 0 PPS entries (§3.3) |
+| corrupt_file | missing_required_box | What the movie model refuses with this code. avcC, hvcC, av1C or vpcC is absent, or avcC has 0 SPS or 0 PPS entries (§3.3) |
 | invalid_argument | invalid_range | The value of `--time` is negative (§4.1) |
 | invalid_argument | track_out_of_range | `--track` exceeds the number of video tracks (§3.2) |
 | verification_failed | mismatch | A mismatch in exit verification (§9), or the backend's response is not the one frame that was requested (§5) |
@@ -309,9 +315,9 @@ Conformance is judged by whether each provision can be tested according to the f
 
 - **Introduction of PNG Compression**: This version uses only stored blocks, and is inferior to ffmpeg in the size axis (§1). Fixing the fixed-Huffman DEFLATE code table and block partitioning as part of the specification is expected to enable compression while preserving determinism; this will be considered in a future version
 - **Chroma Upsampling**: This version uses nearest-neighbor / top-left correspondence (§6.2) and does not use chroma_sample_loc_type. Interpolation (e.g., bilinear) and reflection of position information, together with the pixel cross-check criteria, will be considered in a future version
-- **Interlaced Material**: Since the v1 backend has interlaced = false, input with frame_mbs_only_flag = 0 results in interlaced_not_supported. This will be addressed together with backend-side support
+- **Interlaced Material**: the lines of both fields of MPEG-2 are in the PNG, and is_interlaced says so. There is no way yet to get one field alone. Interlaced H.264 and HEVC results in interlaced_not_supported, because their backends have interlaced = false. This will be addressed together with backend-side support
 - **Support for avc3**: avc3, which carries its configuration in-band, could be supported by additionally defining a method for extracting config (obtaining SPS / PPS from the first IDR AU). This will be considered once there is a track record
-- **Pictures with More than 8 Bits, and High Dynamic Range**: HEVC pictures with more bits are rounded to 8 (backend contract specification §7.8). A picture whose matrix is that of BT.2020 is refused (§6)
+- **Pictures with More than 8 Bits, and High Dynamic Range**: pictures of HEVC, AV1 and VP9 with more bits are rounded to 8 (backend contract specification §7.8, §7.9). A picture whose matrix is that of BT.2020 is refused (§6)
 - **Batch Extraction of Multiple Times**: This version extracts only a single frame per invocation. A format for processing multiple times within a single process (including arraying the report) will be considered together with the design of the planning layer
 - **Addition of Output Formats**: Formats other than PNG (e.g., JPEG) presuppose an encoding backend contract, and are therefore out of scope for this specification and deferred to a future version
 - **Starting at Other Pictures than IDR Pictures**: Some encoders write an IDR picture only at the beginning of a file and other I pictures after it (open GOP). frame then decodes everything from the beginning on, whereas ffmpeg starts at the nearest sync sample of the file. To be resolved together with the open issue of the backend contract specification on non-IDR I pictures (§14 there)
@@ -320,6 +326,8 @@ Conformance is judged by whether each provision can be tested according to the f
 - **Finalization of the Component Name `frame`**: The component name will be finalized together with the finalization of the official OMVA name (an open question in Overall Design §10)
 ## Change History
 
+- 0.7-draft (2027-01-02): VP8 and MPEG-2 (§3.3, and §7.10 and §7.11 of the backend contract specification). New field is_interlaced, as the last one in every format (§8)
+- 0.6-draft (2027-01-01): AV1 and VP9 (§3.3, and §7.9 of the backend contract specification)
 - 0.5-draft (2027-01-01): HEVC (§3.3, and §7.8 of the backend contract specification). Decoding begins at an IDR, BLA or CRA picture. A CRA picture is not enough for the pictures that refer to what stands in front of it, and frame goes on to the one before it then
 - 0.4-draft (2027-01-01): The report has the head that all components share, `verified` and `checks` (§8.1). Usage errors are returned as JSON (§2.2)
 - 0.3-draft correction (2026-12-25): no provision changed. The conversion (§6), the checksums (§7) and the check of the file (§9) work on many bytes at once, and without copies of the picture. A picture near a key frame of a movie in 1920x1080 takes 0.08 instead of 0.17 s, and the PNG is the same, byte for byte. ffmpeg 9.1 takes 0.12 s

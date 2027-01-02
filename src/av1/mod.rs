@@ -1,7 +1,7 @@
 //! AV1 low-overhead temporal units. Section numbers refer to the
 //! AV1 Bitstream & Decoding Process Specification.
 
-use crate::{bits::BitReader as Bits, corrupt, h264::ColorInfo, unsupported, PErr, R};
+use crate::{bits::BitReader as Bits, corrupt, h264::{ColorInfo, Stated}, unsupported, PErr, R};
 use std::sync::Arc;
 
 mod sequence;
@@ -96,6 +96,65 @@ impl<'a> Obu<'a> {
         *data = rest;
         Ok(Self { kind: h >> 3 & 15, layer, payload })
     }
+}
+
+/// The header of an OBU (§5.3), from its first bytes.
+pub struct Head {
+    pub kind: u8,
+    pub has_size: bool,
+    /// Where the payload begins, and how many bytes it has.
+    pub payload: usize,
+    pub size: usize,
+}
+
+impl Head {
+    /// `left` is the number of bytes from its start to the end of the sample.
+    pub fn read(data: &[u8], left: usize) -> R<Head> {
+        let &first = data.first().ok_or_else(|| invalid("missing AV1 OBU"))?;
+        require(first & 0x80 == 0,"AV1 OBU with the forbidden bit")?;
+        let start = 1+(first >> 2 & 1) as usize;
+        let mut rest = data.get(start..).ok_or_else(|| invalid("missing AV1 OBU extension"))?;
+        let has_size = first & 2 != 0;
+        let (payload,size) = if has_size {
+            let size = leb128(&mut rest)?;
+            (data.len()-rest.len(),size)
+        } else { (start,left-start) };
+        require(size <= left-payload,"truncated AV1 OBU payload")?;
+        Ok(Head { kind:first >> 3 & 15,has_size,payload,size })
+    }
+}
+
+/// What the first sequence header among the OBUs of `sample` states, and the number of the
+/// kind of colours in H.264. `None` without one. The frame behind it can be smaller than the
+/// header allows, and then its size counts.
+pub fn stated(sample: &[u8]) -> R<Option<(Stated, u32)>> {
+    let mut data = sample;
+    while !data.is_empty() {
+        let obu = Obu::read(&mut data)?;
+        if obu.kind == 1 {
+            let s = Sequence::read(&mut Bits::new(obu.payload))?;
+            let chroma = match s.format.sub { _ if s.format.mono => 0, (1,1) => 1, (1,0) => 2, _ => 3 };
+            // What cannot be read is reported when it is decoded.
+            let sizes = Stream::default().unit(sample,|_,_,picture| Ok((picture.h.up,picture.h.height)));
+            let (width,height) = sizes.ok().and_then(|sizes| sizes.last().copied()).unwrap_or(s.max);
+            let stated = Stated { width,height,color:s.format.color,sample_aspect:None };
+            return Ok(Some((stated,chroma)));
+        }
+    }
+    Ok(None)
+}
+
+/// Whether decoding can begin with the frame whose header begins like this, if a sequence
+/// header stands in front of it: a key frame that is shown, and which so replaces all others
+/// (§7.20). A reduced header is always one.
+pub fn is_key(header: &[u8], is_reduced: bool) -> bool {
+    // Nothing that is shown again, the type 0, and shown.
+    is_reduced || header.first().is_some_and(|byte| byte >> 4 == 1)
+}
+
+/// Whether a sequence header says that the frame headers are reduced.
+pub fn is_reduced(header: &[u8]) -> bool {
+    header.first().is_some_and(|byte| byte >> 3 & 1 == 1)
 }
 
 #[derive(Clone)]

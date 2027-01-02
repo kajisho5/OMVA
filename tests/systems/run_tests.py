@@ -47,6 +47,10 @@ INPUTS = {
     "moving.mov": ["-i", "moving.mp4", "-c", "copy"],
     "hevc.mp4": ["-f", "lavfi", "-i", MOVING, "-f", "lavfi", "-i", SOUND, "-c:v", "libx265", "-pix_fmt", "yuv420p",
                  "-tag:v", "hvc1", "-x265-params", "keyint=30:scenecut=0:bframes=2:log-level=error", "-c:a", "aac", "-b:a", "96k"],
+    "av1.mp4": ["-f", "lavfi", "-i", MOVING, "-f", "lavfi", "-i", SOUND, "-c:v", "libsvtav1", "-pix_fmt", "yuv420p10le",
+                "-preset", "8", "-g", "30", "-c:a", "aac", "-b:a", "96k"],
+    "vp9.webm": ["-f", "lavfi", "-i", MOVING, "-c:v", "libvpx-vp9", "-pix_fmt", "yuv420p", "-cpu-used", "5", "-g", "30",
+                 "-lag-in-frames", "20"],
     # The sound ends long before the pictures do.
     "early.mp4": ["-i", "moving.mp4", "-c:v", "copy", "-c:a", "aac", "-af", "atrim=end=2"],
     "subtitles.mp4": ["-i", "moving.mp4", "-i", "lines.srt", "-map", "0", "-map", "1", "-c", "copy", "-c:s", "mov_text"],
@@ -94,7 +98,7 @@ def commands():
         yield ["loudness", name]
         yield ["loudness", name, "--output", "out.wav", "--target", "-20", "--true-peak", "-1"]
         yield ["silence", name]
-    for name in [*MOVIES, "large.mp4", "hevc.mp4", "moving.mkv", "moving.ts", "short.mp4", "s16.wav"]:
+    for name in [*MOVIES, "large.mp4", "hevc.mp4", "av1.mp4", "vp9.webm", "moving.mkv", "moving.ts", "short.mp4", "s16.wav"]:
         yield ["black", name]
         yield ["frame", name, "--output", "out.png"]
         yield ["frame", name, "--time", "0.7", "--output", "out.png"]
@@ -117,7 +121,7 @@ def commands():
         yield ["convert", name, "--loudness", "-9", "--true-peak", "-2", "--limiter", "30", "--output", "out.mp4"]
         yield ["convert", name, "--subtitles", "lines.srt", "--language", "jpn", "--output", "out.mp4"]
         yield ["convert", name, "--subtitles", "字幕 [1].vtt", "--gain", "-2.5", "--output", "出力.mp4"]
-    for name in [*MOVIES, "moving.mov", "moving.mkv", "moving.ts", "hevc.mp4", "early.mp4", "subtitles.mp4", "wide.mov", "upright.mp4", "mono.m4a", "large.mp4",
+    for name in [*MOVIES, "moving.mov", "moving.mkv", "moving.ts", "hevc.mp4", "av1.mp4", "vp9.webm", "early.mp4", "subtitles.mp4", "wide.mov", "upright.mp4", "mono.m4a", "large.mp4",
                  "text.mp4"]:
         yield ["convert", name, "--size", "480x", "--output", "out.mp4"]
         yield ["convert", name, "--size", "x144", "--qp", "31", "--subtitles", "lines.srt", "--output", "out.mov"]

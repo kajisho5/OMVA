@@ -627,7 +627,13 @@ impl<'a> Change<'a> {
         let Some((qp, settings)) = &self.encoder else { return Ok(None) };
         let color = &self.pictures()?.stated.color;
         let reshaper = Reshaper::new(self.layout, color)?;
-        let reshaped = |frame: DecodedFrame| Ok(reshaper.apply(frame.planes.map(|plane| plane.data)));
+        let reshaped = |frame: DecodedFrame| {
+            if frame.is_interlaced {
+                let message = "the pictures are interlaced, and the encoder writes whole ones only";
+                return Err(unsupported("interlaced_not_supported", message));
+            }
+            Ok(reshaper.apply(frame.planes.map(|plane| plane.data)))
+        };
         let mut encoder = Encoder::new(settings, 0)?;
         let (made, config) = (Made::default(), settings.config());
         let mut encoded = Encoded { made, config, key_frames: 0, digest: String::new(), errors: 0, greatest: 0, delay: 0, contrasts: BTreeMap::new() };

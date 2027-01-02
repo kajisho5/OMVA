@@ -46,6 +46,14 @@ JOBS = {
                ["ffmpeg -i {in} -an -vf blackdetect=d=2:pic_th=0.98:pix_th=0.10 -f null -"]),
               ("20 s of HEVC in 1080p", "hevc.mp4", "{in} --min-duration 0.1",
                ["ffmpeg -i {in} -an -vf blackdetect=d=0.1:pic_th=0.98:pix_th=0.10 -f null -"]),
+              ("20 s of AV1 in 1080p", "av1.mp4", "{in} --min-duration 0.1",
+               ["ffmpeg -i {in} -an -vf blackdetect=d=0.1:pic_th=0.98:pix_th=0.10 -f null -"]),
+              ("20 s of VP9 in 1080p", "vp9.mp4", "{in} --min-duration 0.1",
+               ["ffmpeg -i {in} -an -vf blackdetect=d=0.1:pic_th=0.98:pix_th=0.10 -f null -"]),
+              ("20 s of VP8 in 1080p", "vp8.mkv", "{in} --min-duration 0.1",
+               ["ffmpeg -i {in} -an -vf blackdetect=d=0.1:pic_th=0.98:pix_th=0.10 -f null -"]),
+              ("20 s of MPEG-2 in 1080p", "mpeg2.mp4", "{in} --min-duration 0.1",
+               ["ffmpeg -i {in} -an -vf blackdetect=d=0.1:pic_th=0.98:pix_th=0.10 -f null -"]),
               ("20 s of 1080p with one key frame", "one-key.mp4", "{in} --min-duration 0.1",
                ["ffmpeg -i {in} -an -vf blackdetect=d=0.1:pic_th=0.98:pix_th=0.10 -f null -"])],
     "faults": [("1 min of 1080p", "movie.mp4", "{in}",
@@ -53,6 +61,14 @@ JOBS = {
     "frame": [("a picture in 1 min of 1080p", "movie.mp4", "{in} --output {out}.png --time 30.5",
                ["ffmpeg -ss 30.5 -i {in} -frames:v 1 {out}.png"]),
               ("a picture in 20 s of HEVC in 1080p", "hevc.mp4", "{in} --output {out}.png --time 10.5",
+               ["ffmpeg -ss 10.5 -i {in} -frames:v 1 {out}.png"]),
+              ("a picture in 20 s of AV1 in 1080p", "av1.mp4", "{in} --output {out}.png --time 10.5",
+               ["ffmpeg -ss 10.5 -i {in} -frames:v 1 {out}.png"]),
+              ("a picture in 20 s of VP9 in 1080p", "vp9.mp4", "{in} --output {out}.png --time 10.5",
+               ["ffmpeg -ss 10.5 -i {in} -frames:v 1 {out}.png"]),
+              ("a picture in 20 s of VP8 in 1080p", "vp8.mkv", "{in} --output {out}.png --time 10.5",
+               ["ffmpeg -ss 10.5 -i {in} -frames:v 1 {out}.png"]),
+              ("a picture in 20 s of MPEG-2 in 1080p", "mpeg2.mp4", "{in} --output {out}.png --time 10.5",
                ["ffmpeg -ss 10.5 -i {in} -frames:v 1 {out}.png"]),
               ("a picture 10 s behind the only key frame", "one-key.mp4", "{in} --output {out}.png --time 10",
                ["ffmpeg -ss 10 -i {in} -frames:v 1 {out}.png"])],
@@ -85,9 +101,11 @@ def make(name, path):
     if name == "short.mp4":
         media.movie(path, 150, size=(1920, 1080))
         return
-    if name == "hevc.mp4":
+    encoders = {"hevc.mp4": [*media.X265, "-g", "30"], "av1.mp4": [*media.AV1, "-g", "60"], "vp9.mp4": [*media.VP9, "-g", "60"],
+                "vp8.mkv": [*media.VP8, "-g", "60"], "mpeg2.mp4": [*media.MPEG2, "-g", "15"]}
+    if name in encoders:
         media.movie(path + ".mp4", 600, size=(1920, 1080))
-        ffmpeg("-i", path + ".mp4", "-c", "copy", *media.X265, "-g", "30", path)
+        ffmpeg("-i", path + ".mp4", "-c", "copy", *encoders[name], path)
         os.remove(path + ".mp4")
         return
     if name == "one-key.mp4":

@@ -4,6 +4,20 @@ use super::*;
 // Row, column in eighths of a luma sample.
 pub(super) type Mv = [i32;2];
 
+/// A component of a vector, for a block of `n` samples at `x`. It leads at most 16 samples
+/// beyond the picture (context and clamping process, §7.10.2).
+fn near(v: i32, x: usize, n: usize, end: usize) -> i32 {
+    v.clamp(-128-8*(x+n) as i32,128+8*(end-x) as i32)
+}
+
+/// Whether the block at `to` may copy from one whose last sample is `from` (assign mv
+/// semantics): four blocks of 64 samples lie between them, also if the rows of superblocks
+/// are decoded side by side. `pitch` is the width of the tile in such blocks.
+fn is_decoded(to: (i32,i32), from: (i32,i32), sb: i32, pitch: i32) -> bool {
+    let (rows,cols) = (to.1/sb-from.1/sb,to.0/64-from.0/64);
+    rows >= 0 && rows*pitch+cols > 4 && rows*(4+sb/64)+cols > 4
+}
+
 impl<T: Sample> Tile<'_, T> {
     pub(super) fn vector(&mut self, mut pred: Mv, copy: bool) -> R<Mv> {
         let k = copy as usize;
@@ -51,10 +65,7 @@ impl<T: Sample> Tile<'_, T> {
 
     fn clamp(&self, b: &Block, mv: Mv) -> Mv {
         let p = &self.frame.planes[0];
-        let limit = |v: i32, x: usize, n: usize, end: usize| {
-            v.clamp(-128-8*(x+n) as i32,128+8*(end-x) as i32)
-        };
-        [limit(mv[0],b.y,b.h(),p.h),limit(mv[1],b.x,b.w(),p.w)]
+        [near(mv[0],b.y,b.h(),p.h),near(mv[1],b.x,b.w(),p.w)]
     }
 
     fn copy_predictor(&self, b: &Block) -> Mv {
@@ -96,11 +107,8 @@ impl<T: Sample> Tile<'_, T> {
         let top = if b.chroma && b.h() == 4 && sy == 1 { y-4 } else { y };
         require(left >= self.left as i32 && top >= self.top as i32 && right <= self.right as i32 &&
             bottom <= self.bottom as i32,"AV1 intra copy leaves tile")?;
-        let sb = self.s.sb as i32;
-        let rows = b.y as i32/sb-(bottom-1)/sb;
-        let cols = b.x as i32/64-(right-1)/64;
         let pitch = (self.right-self.left).div_ceil(64) as i32;
-        require(rows >= 0 && rows*pitch+cols > 4 && rows*(4+sb/64)+cols > 4,
+        require(is_decoded((b.x as i32,b.y as i32),(right-1,bottom-1),self.s.sb as i32,pitch),
             "AV1 intra copy violates superblock delay")?;
         for p in &mut self.frame.planes[..if b.chroma { 3 } else { 1 }] {
             let (w,h) = b.dimensions(p);
@@ -317,4 +325,25 @@ impl<T: Sample> Tile<'_, T> {
         }
         Ok(())
     }
+}
+
+#[test]
+fn vectors_end_16_samples_beyond_the_picture() {
+    // A block of 16 samples at 32 in a picture of 128, in eighths of a sample.
+    assert_eq!([-9999,-512,-513,896,897].map(|v| near(v,32,16,128)),[-512,-512,-512,896,896]);
+}
+
+#[test]
+fn copies_keep_their_distance() {
+    // In the same row, four whole blocks lie between them.
+    assert!(is_decoded((320,0),(63,63),64,10));
+    assert!(!is_decoded((320,0),(64,63),64,10));
+    // A row of superblocks further up, it can be at the same place.
+    assert!(is_decoded((64,64),(64+63,63),64,10));
+    assert!(!is_decoded((64,64),(128,63),64,10));
+    assert!(is_decoded((64,128),(191,127),128,10));
+    assert!(!is_decoded((64,128),(192,127),128,10));
+    // In a narrow tile the order of decoding decides.
+    assert!(!is_decoded((64,64),(64,63),64,3));
+    assert!(!is_decoded((0,0),(0,64),64,10));
 }
