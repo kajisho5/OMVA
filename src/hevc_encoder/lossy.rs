@@ -236,8 +236,10 @@ impl Search<'_> {
                 Some(pair)=>self.refs.predict(a,k,pair),
                 None=>self.canvas.intra(a,k,mode),
             };
-            let diff:Vec<_>=target.iter().zip(&samples).map(|(v,p)| v-p).collect();
-            let mut levels=if skip {vec![]} else {quant::encode(&diff,n,depth,self.qp,k!=0)};
+            let mut levels=if skip || target==samples { Vec::new() } else {
+                let diff:Vec<_>=target.iter().zip(&samples).map(|(v,p)| v-p).collect();
+                quant::encode(&diff,n,depth,self.qp,k!=0)
+            };
             if levels.iter().all(|&v| v==0) { levels.clear(); }
             else {
                 let inv=quant::decode(&levels,n,depth,self.qp,k!=0);
@@ -253,9 +255,20 @@ impl Search<'_> {
     fn choose(&self, a:Area, c:&mut Cabac, m:&Model) -> Block {
         let mut predictors=[Vector(0,0);2];
         let mut modes=vec![];
+        let mut skipped=None;
         if self.refs.kind()!=0 {
             let merge=self.refs.merge(&self.canvas,a);
-            modes.push((1,Some(merge),true));
+            // Skip carries no vector differences. If it fits exactly and
+            // does not advance CABAC, no later mode can beat it.
+            let skip=self.trial(a,1,Some(merge),predictors,true);
+            let mut state=m.ctx.skip[skip.neighbours];
+            let before=c.position();
+            let mark=c.mark();
+            c.decision(&mut state,true);
+            let cost=skip.distortion()+self.lambda*c.position() as u64;
+            c.rewind(mark);
+            if cost==self.lambda*before as u64 { return skip; }
+            skipped=Some((cost,skip));
             let target=self.source.patch(a,0);
             let mut pair=[None;2];
             for (i,&pic) in self.refs.pictures.iter().enumerate() {
@@ -264,22 +277,26 @@ impl Search<'_> {
                 let v=motion::search(&target,pic,a,predictors[i],self.lambda.isqrt());
                 let mut one=[None;2];
                 one[i]=Some(v);
-                modes.push((1,Some(one),false));
+                modes.push((1,Some(one)));
                 pair[i]=Some(v);
             }
-            if self.refs.kind()==2 { modes.push((1,Some(pair),false)); }
+            if self.refs.kind()==2 { modes.push((1,Some(pair))); }
         }
-        modes.extend([1,0,10,26].map(|mode| (mode,None,false)));
-        let mut trials=modes.into_iter().map(|(mode,motion,skip)| {
-            let b=self.trial(a,mode,motion,predictors,skip);
+        modes.extend([1,0,10,26].map(|mode| (mode,None)));
+        let floor=self.lambda*c.position() as u64;
+        let mut trials=modes.into_iter().map(|(mode,motion)| {
+            let b=self.trial(a,mode,motion,predictors,false);
             let mark=c.mark();
             b.write(c,&mut m.clone());
             let cost=b.distortion()+self.lambda*c.position() as u64;
             c.rewind(mark);
             (cost,b)
         });
-        let mut best=trials.next().unwrap();
-        for test in trials { if test.0<best.0 { best=test; } }
+        let mut best=skipped.unwrap_or_else(|| trials.next().unwrap());
+        while best.0>floor {
+            let Some(test)=trials.next() else { break };
+            if test.0<best.0 { best=test; }
+        }
         best.1
     }
 
@@ -299,6 +316,8 @@ impl Search<'_> {
         let mut parts=Vec::with_capacity(4);
         let mut split=0;
         for i in 0..4 {
+            // Both accumulated distortion and bit position are monotone.
+            if cost<=split+self.lambda*c.position() as u64 { break; }
             let part=Area { x:a.x+16*(i%2),y:a.y+16*(i/2),n:16 };
             let b=self.choose(part,c,m);
             b.write(c,m);

@@ -2,7 +2,7 @@
 //! inverse basis. Reconstruction uses the two separate clipping stages.
 use super::quant_tables::HALF;
 
-fn basis(n: usize, k: usize, i: usize) -> i32 {
+const fn basis(n: usize, k: usize, i: usize) -> i32 {
     let row=k*(32/n);
     if i<16 { HALF[row][i] } else { HALF[row][31-i]*if row&1==0 {1} else {-1} }
 }
@@ -14,16 +14,46 @@ fn qp_index(qp: u32, depth: u32, chroma: bool) -> u32 {
     q+6*(depth-8)
 }
 
-fn pass(input: &[i32], out: &mut [i32], n: usize, shift: u32, forward: bool) {
-    for i in 0..n {
-        for j in 0..n {
-            let mut sum=1<<(shift-1);
-            for k in 0..n {
-                let weight=if forward {basis(n,j,k)} else {basis(n,k,j)};
-                sum+=input[i*n+k]*weight;
-            }
-            out[j*n+i]=(sum>>shift).clamp(-32768,32767);
+// Store one row per input coefficient so that the inner loop updates
+// independent output positions. Both directions use the same basis.
+const fn matrix<const N:usize>(forward:bool) -> [[i32;N];N] {
+    let mut m=[[0;N];N];
+    let mut k=0;
+    while k<N {
+        let mut j=0;
+        while j<N {
+            m[k][j]=if forward {basis(N,j,k)} else {basis(N,k,j)};
+            j+=1;
         }
+        k+=1;
+    }
+    m
+}
+
+fn rows<const N:usize>(input:&[i32],out:&mut [i32],shift:u32,forward:bool) {
+    let weights=if forward { &const {matrix::<N>(true)} } else { &const {matrix::<N>(false)} };
+    let out=&mut out[..N*N];
+    for (i,row) in input[..N*N].chunks_exact(N).enumerate() {
+        let mut sums=[1i32<<(shift-1);N];
+        for (&v,coefficients) in row.iter().zip(weights) {
+            if v==0 { continue; }
+            // Inputs are residuals or clipped signed 16-bit values.
+            // 32 * 32768 * 90 plus the rounding bias fits in i32.
+            for (s,&c) in sums.iter_mut().zip(coefficients) {
+                *s=s.wrapping_add(v.wrapping_mul(c));
+            }
+        }
+        for (dst,s) in out.chunks_exact_mut(N).zip(sums) {
+            dst[i]=(s>>shift).clamp(-32768,32767);
+        }
+    }
+}
+
+fn pass(input:&[i32],out:&mut [i32],n:usize,shift:u32,forward:bool) {
+    match n {
+        8=>rows::<8>(input,out,shift,forward),
+        16=>rows::<16>(input,out,shift,forward),
+        _=>rows::<32>(input,out,shift,forward),
     }
 }
 
@@ -63,6 +93,26 @@ pub(super) fn decode(coeff: &[i32], n: usize, depth: u32, qp: u32, chroma: bool)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn both_directions() {
+        for n in [8,16,32] {
+            let input:Vec<i32>=(0..n*n).map(|i| [32767,-32768,0,0,0,1,-11][i%7]).collect();
+            for forward in [false,true] {
+                let mut result=vec![0;n*n];
+                pass(&input,&mut result,n,10,forward);
+                for (i,row) in input.chunks_exact(n).enumerate() {
+                    for j in 0..n {
+                        let mut sum=512;
+                        for (k,&v) in row.iter().enumerate() {
+                            sum+=v*if forward {basis(n,j,k)} else {basis(n,k,j)};
+                        }
+                        assert_eq!(result[j*n+i],(sum>>10).clamp(-32768,32767));
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn normalization() {

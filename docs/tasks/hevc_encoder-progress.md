@@ -62,6 +62,12 @@ Added per-CTU rate-distortion selection of luma SAO band offsets (§8.7.3). Dela
 
 26 standalone tests passed. The 144 reconstructions still match after SAO. The updated standalone integration run passed 19 lossless and six lossy cases. At 130×98, 8 frames, QP 12 / QP 39 / target 150 kb/s at 25 fps, output lengths were 32,184 / 3,843 / 10,156 bytes for 8 bits and 32,198 / 3,804 / 10,025 for 10 bits. Actual rates on the short target tests were 254 and 251 kb/s, overshooting due to the initial intra picture and gradual feedback.
 
+## Lossy extension 5 — bounded search and faster transforms
+
+Reordered the transform so that the inner loop updates independent coefficients, with constant tables for each size and direction. Zero input terms are skipped. Extend motion windows only at the border, filter contiguous runs, bypass integer phases, and stop scoring a candidate once its cost cannot beat the incumbent. Stop a partition search when accumulated distortion plus CABAC position reaches the whole-block cost. The bound respects existing tie breaking.
+
+28 isolated tests passed, including direct matrix comparisons in both directions and a 10-bit corner impulse. 12,000 differential plane predictions and 4,000 motion searches matched the original. Standalone comparisons with both decoders passed the 19 lossless and six lossy cases. The 1080p 8-bit three-frame test at QP 28 decreased from 11.5705 s to 1.7754 s (median of three), with identical bitstream bytes. Other processes shared the machine.
+
 ## Next
 
-Measure speed and quality, optimize and stress the new path.
+Complete the matched-quality, timing and robustness checks.

@@ -80,38 +80,73 @@ const CHROMA:[[i32;4];8]=[
     [-4,36,36,-4],[-4,28,46,-6],[-2,16,54,-4],[-2,10,58,-2],
 ];
 
-fn interpolate(pic:&Picture,a:Area,k:usize,v:Vector) -> Vec<i32> {
+// Extend once per row, only for windows that cross a picture edge.
+fn window<'a>(line:&'a [i32],x:i32,n:usize,edge:&'a mut [i32;39]) -> &'a [i32] {
+    if x>=0 && x as usize+n<=line.len() { return &line[x as usize..][..n]; }
+    for (i,p) in edge[..n].iter_mut().enumerate() {
+        *p=line[(x+i as i32).clamp(0,line.len() as i32-1) as usize];
+    }
+    &edge[..n]
+}
+
+// Each tap covers a contiguous run in either pass. The sum of absolute
+// weights is at most 112, so even 1023 * 112 * 112 fits in i32.
+fn filter(src:&[i32],step:usize,c:&[i32],dst:&mut [i32],shift:u32) {
+    dst.fill(0);
+    for (t,&weight) in c.iter().enumerate() {
+        if weight==0 { continue; }
+        for (out,&v) in dst.iter_mut().zip(&src[t*step..]) {
+            *out=out.wrapping_add(v.wrapping_mul(weight));
+        }
+    }
+    for p in dst { *p>>=shift; }
+}
+
+// Emit one row at a time so a losing search candidate can stop early.
+fn rows(pic:&Picture,a:Area,k:usize,v:Vector,mut emit:impl FnMut(&[i32])->bool) {
     let Area {x,y,n}=a.plane(k);
     let sub=if k==0 {2} else {3};
     let phase=|t:i32| if k==0 { &LUMA[(t&3) as usize][..] } else { &CHROMA[(t&7) as usize][..] };
     let hx=phase(v.0);
     let hy=phase(v.1);
+    let horizontal=v.0&((1<<sub)-1)!=0;
+    let vertical=v.1&((1<<sub)-1)!=0;
     let off=hx.len() as i32/2-1;
-    let x=x as i32+(v.0>>sub);
-    let y=y as i32+(v.1>>sub);
+    let x=x as i32+(v.0>>sub)-if horizontal {off} else {0};
+    let y=y as i32+(v.1>>sub)-if vertical {off} else {0};
+    let len=if horizontal {n+hx.len()-1} else {n};
+    let extra=if vertical {hy.len()-1} else {0};
     let w=pic.stride(k);
     let h=pic.planes[k].len()/w;
     let mut tmp=[0;39*32];
-    let mut dst=vec![0;n*n];
+    let mut edge=[0;39];
+    let mut out=[0;32];
     let shift=pic.depth-8;
-    for j in 0..n+hy.len()-1 {
-        let row=(y+j as i32-off).clamp(0,h as i32-1) as usize*w;
-        let line=&pic.planes[k][row..row+w];
-        for i in 0..n {
-            let mut sum=0;
-            for (t,&c) in hx.iter().enumerate() {
-                let at=(x+(i+t) as i32-off).clamp(0,w as i32-1) as usize;
-                sum+=line[at]*c;
-            }
-            tmp[j*n+i]=sum>>shift;
+    for j in 0..n+extra {
+        let row=(y+j as i32).clamp(0,h as i32-1) as usize*w;
+        let src=window(&pic.planes[k][row..row+w],x,len,&mut edge);
+        let line=&mut tmp[j*n..][..n];
+        if horizontal {
+            filter(src,1,hx,line,shift);
+        } else if vertical {
+            line.copy_from_slice(src);
+        } else {
+            for (p,&s) in line.iter_mut().zip(src) { *p=s<<(14-pic.depth); }
+        }
+        if !vertical {
+            if !emit(line) { break; }
+        } else if j>=extra {
+            let src=&tmp[(j-extra)*n..];
+            filter(src,n,hy,&mut out[..n],if horizontal {6} else {shift});
+            if !emit(&out[..n]) { break; }
         }
     }
-    for j in 0..n {
-        for (t,&c) in hy.iter().enumerate() {
-            for i in 0..n { dst[j*n+i]+=tmp[(j+t)*n+i]*c; }
-        }
-    }
-    for v in &mut dst { *v>>=6; }
+}
+
+fn interpolate(pic:&Picture,a:Area,k:usize,v:Vector) -> Vec<i32> {
+    let n=a.plane(k).n;
+    let mut dst=Vec::with_capacity(n*n);
+    rows(pic,a,k,v,|line| { dst.extend_from_slice(line); true });
     dst
 }
 
@@ -127,35 +162,46 @@ pub(super) fn search(target:&[i32],pic:&Picture,a:Area,pred:Vector,lambda:u64) -
         if v.0.abs()>128 || v.1.abs()>128 { return; }
         let rate=magnitude(v.0-pred.0)+magnitude(v.1-pred.1);
         let mut cost=u64::from(rate)*lambda;
+        if cost>=best.0 { return; }
         if v.0&3==0 && v.1&3==0 {
             let x=a.x as i32+v.0/4;
             let y=a.y as i32+v.1/4;
-            for j in 0..n {
+            let mut edge=[0;39];
+            for (j,line) in target.chunks_exact(n).enumerate() {
                 let row=(y+j as i32).clamp(0,pic.height as i32-1) as usize*pic.width;
-                for i in 0..n {
-                    let t=(x+i as i32).clamp(0,pic.width as i32-1) as usize;
-                    cost+=u64::from(target[j*n+i].abs_diff(pic.planes[0][row+t]));
-                }
+                let src=window(&pic.planes[0][row..row+pic.width],x,n,&mut edge);
+                // A row has at most 32 differences of 10-bit samples.
+                let sad=line.iter().zip(src).fold(0u32,|s,(&p,&q)| s.wrapping_add(p.abs_diff(q)));
+                cost+=u64::from(sad);
                 if cost>=best.0 { return; }
             }
         } else {
             let shift=14-pic.depth;
-            for (&p,q) in target.iter().zip(interpolate(pic,a,0,v)) {
-                cost+=u64::from(p.abs_diff((q+(1<<(shift-1)))>>shift));
-            }
+            let mut lines=target.chunks_exact(n);
+            rows(pic,a,0,v,|src| {
+                let mut sad=0u32;
+                for (&p,&q) in lines.next().unwrap().iter().zip(src) {
+                    let rounded=q.wrapping_add(1<<(shift-1))>>shift;
+                    sad=sad.wrapping_add(p.abs_diff(rounded));
+                }
+                cost+=u64::from(sad);
+                cost<best.0
+            });
         }
         if cost<best.0 { *best=(cost,v); }
     };
     evaluate(Vector(0,0),&mut best);
     if best.0==0 { return best.1; }
-    evaluate(Vector(pred.0&!3,pred.1&!3),&mut best);
+    let start=Vector(pred.0&!3,pred.1&!3);
+    if start!=Vector(0,0) { evaluate(start,&mut best); }
     for step in [32,16,8,4,2,1] {
+        if best.0==0 { return best.1; }
         let Vector(x,y)=best.1;
         for (dx,dy) in [(0,1),(0,-1),(1,0),(-1,0),(1,1),(-1,1),(1,-1),(-1,-1)] {
             evaluate(Vector(x+dx*step,y+dy*step),&mut best);
         }
     }
-    evaluate(pred,&mut best);
+    if pred!=start { evaluate(pred,&mut best); }
     best.1
 }
 
@@ -218,6 +264,23 @@ mod tests {
         }
         pic.planes[0].fill(177);
         assert_eq!(interpolate(&pic,a,0,Vector(-65,-33)),[177*64;256]);
+    }
+
+    #[test]
+    fn corner_impulse() {
+        let mut pic=Picture::new(Format {width:64,height:64,depth:10,chroma_format:1});
+        let a=Area {x:32,y:32,n:32};
+        // At the bottom right the centre and all taps to its right
+        // see the impulse. Preserve overshoot until after prediction.
+        for (k,weight) in [(0,58+17-5+1),(1,58+10-2)] {
+            *pic.planes[k].last_mut().unwrap()=1023;
+            let corner=|v| *interpolate(&pic,a,k,v).last().unwrap();
+            let one=(1023*weight)>>2;
+            assert_eq!(corner(Vector(0,0)),1023<<4);
+            assert_eq!(corner(Vector(1,0)),one);
+            assert_eq!(corner(Vector(0,1)),one);
+            assert_eq!(corner(Vector(1,1)),(one*weight)>>6);
+        }
     }
 
     #[test]
