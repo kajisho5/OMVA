@@ -118,6 +118,7 @@ pub fn read(bytes:&[u8]) -> R<File<'_>> {
     let mut footer = None;
     let mut found_footer = false;
     let mut media = false;
+    let mut body_sid = 0;
     while !r.0.is_empty() {
         let offset = bytes.len()-r.0.len();
         if items.len()>=1_000_000 { return Err(limit("MXF exceeds one million KLVs")); }
@@ -127,6 +128,9 @@ pub fn read(bytes:&[u8]) -> R<File<'_>> {
         let item = Item { key,width,offset,value:r.take(n)? };
         if item.partition() {
             if (key[13]==2)!=(offset==0) || found_footer { return Err(bad("invalid MXF partition order")); }
+            if !(1..=4).contains(&key[14]) || key[15]!=0 {
+                return Err(bad("invalid MXF partition status or reserved byte"));
+            }
             let mut p = Reader(item.value);
             p.take(8)?;
             if p.be64()?!=offset as u64 || p.be64()?!=previous { return Err(bad("inconsistent MXF partition offsets")); }
@@ -145,7 +149,13 @@ pub fn read(bytes:&[u8]) -> R<File<'_>> {
                 header_size.checked_add(index_size).and_then(|n| usize::try_from(n).ok())
                     .ok_or_else(|| bad("invalid partition sizes"))?
             ).filter(|&n| n<=bytes.len()).ok_or_else(|| bad("truncated partition metadata or index"))?;
-            p.take(12)?;
+            let body_offset = p.be64()?;
+            body_sid = p.be32()?;
+            // ST 377-1 sections 7.4.1 and 7.4.2 apply even without a RIP.
+            if found_footer && (!matches!(key[14],2|4) || target!=offset as u64
+                || body_offset!=0 || body_sid!=0) {
+                return Err(bad("invalid MXF footer status, offset or body fields"));
+            }
             let label = pattern(p.word()?)?;
             if op.is_some_and(|v| v!=label) { return Err(bad("operational pattern changed")); }
             op = Some(label);
@@ -165,7 +175,12 @@ pub fn read(bytes:&[u8]) -> R<File<'_>> {
                 return Err(bad("incorrect random index length"));
             }
         }
-        media |= item.essence().is_some();
+        if item.essence().is_some() {
+            if body_sid==0 || offset<min_end {
+                return Err(bad("MXF essence outside the declared body"));
+            }
+            media = true;
+        }
         items.push(item);
     }
     if !found_footer || footer.is_some_and(|v| v!=previous) { return Err(bad("missing or misplaced footer")); }
