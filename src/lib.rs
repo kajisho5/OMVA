@@ -427,3 +427,15 @@ mod tests {
         }
     }
 }
+pub mod avi;
+pub mod flv;
+pub mod ogg;
+pub mod mpeg_ps;
+pub mod mxf;
+pub mod pcm_files;
+pub mod avi_file;
+pub mod ogg_file;
+pub mod flv_file;
+pub mod mpeg_ps_file;
+pub mod mxf_file;
+pub mod pcm_files_file;
