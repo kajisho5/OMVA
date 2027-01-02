@@ -103,6 +103,7 @@ pub mod sections;
 pub mod raw_sound;
 pub mod sound;
 pub mod subtitles;
+pub mod subtitles_rest;
 pub mod transport;
 // The decoders behind one interface.
 pub mod video;
