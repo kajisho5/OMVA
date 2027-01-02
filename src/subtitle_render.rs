@@ -40,6 +40,7 @@ fn parse(tags:&str,time:f64,duration:f64) -> R<Style> {
     let body = tags.strip_prefix('{').and_then(|t| t.strip_suffix('}')).and_then(|t| t.strip_prefix('\\'))
         .ok_or_else(|| bad("expected one ASS override block"))?;
     let mut positioned = false;
+    let mut faded = false;
     for tag in body.split('\\') {
         let end = tag.find(|c:char| !c.is_ascii_alphabetic()).unwrap_or(tag.len());
         let (name,arg) = tag.split_at(end);
@@ -77,12 +78,15 @@ fn parse(tags:&str,time:f64,duration:f64) -> R<Style> {
             }
             "blur" => s.blur = number(arg)?,
             "clip"|"iclip" => {
+                if s.clip.is_some() { return Err(no("multiple ASS clips")); }
                 let v = list(arg)?;
                 let [x,y,u,w] = v[..] else { return Err(no("only rectangular clips are supported")); };
                 if u<x || w<y { return Err(bad("reversed clip rectangle")); }
                 s.clip = Some(([x,y,u,w],name=="iclip"));
             }
             "fad" => {
+                if faded { return Err(no("multiple ASS fades")); }
+                faded = true;
                 let v = list(arg)?;
                 let [a,b] = v[..] else { return Err(bad("fad needs two times")); };
                 if a<0. || b<0. || a+b>duration { return Err(bad("invalid fade times")); }
@@ -110,8 +114,14 @@ pub fn drawing(w:usize,h:usize,path:&str) -> R<Vec<u8>> {
     if path.len()>65536 { return Err(no("ASS drawing exceeds 64 KiB")); }
     let mut tokens = path.split_whitespace();
     if tokens.next()!=Some("m") { return Err(no("drawing must start with m")); }
-    let mut points = Vec::new();
+    let x = tokens.next().ok_or_else(|| bad("missing move abscissa"))?;
+    let y = tokens.next().ok_or_else(|| bad("missing move ordinate"))?;
+    let mut points = vec![(number(x)?,number(y)?)];
+    if tokens.next()!=Some("l") { return Err(no("expected a line after the move")); }
+    let mut first = true;
     while let Some(t) = tokens.next() {
+        if first && t=="l" { return Err(bad("missing first line endpoint")); }
+        first = false;
         let x = if t=="l" { tokens.next().ok_or_else(|| bad("missing line endpoint"))? } else { t };
         if x.starts_with(|v:char| v.is_ascii_alphabetic()) { return Err(no("only polygon lines are supported")); }
         let y = tokens.next().ok_or_else(|| bad("missing drawing ordinate"))?;
@@ -177,11 +187,15 @@ pub fn render(canvas:(usize,usize),source:(usize,usize),mask:&[u8],tags:&str,
     let n = area(w,h)?;
     if mask.len()!=area(mw,mh)? || duration_ms==0 { return Err(bad("invalid ASS mask length or duration")); }
     let s = parse(tags,time_ms as f64,duration_ms as f64)?;
+    let r = s.border;
+    if time_ms<duration_ms && n as u64*(2*r+1) as u64*(2*r+1) as u64>600_000_000 {
+        return Err(no("ASS outline exceeds raster work limit"));
+    }
     let mut out = vec![[0;4];n];
     if time_ms>=duration_ms { return Ok(out); }
     let (cos,sin) = math::turn(s.angle/180.);
     let mut fill = vec![0;n];
-    let mut highlight = vec![false;n];
+    let mut highlight = if s.highlight<1. { vec![false;n] } else { Vec::new() };
     for (i,a) in fill.iter_mut().enumerate() {
         let (dx,dy) = ((i%w) as f64+0.5-s.x,(i/w) as f64+0.5-s.y);
         let u = (cos*dx-sin*dy)/s.sx;
@@ -189,14 +203,10 @@ pub fn render(canvas:(usize,usize),source:(usize,usize),mask:&[u8],tags:&str,
         if u>=0. && v>=0. && u<mw as f64 && v<mh as f64 {
             *a = mask[v as usize*mw+u as usize];
         }
-        highlight[i] = s.highlight>=1. || (s.highlight>0. && u<s.highlight*mw as f64);
+        if s.highlight<1. { highlight[i] = s.highlight>0. && u<s.highlight*mw as f64; }
     }
     let mut edge = fill.clone();
-    let r = s.border;
     if r>0 {
-        if n as u64*(2*r+1) as u64*(2*r+1) as u64>600_000_000 {
-            return Err(no("ASS outline exceeds raster work limit"));
-        }
         for (i,&a) in fill.iter().enumerate() {
             if a==0 { continue; }
             let (x,y) = (i%w,i/w);
@@ -223,10 +233,46 @@ pub fn render(canvas:(usize,usize),source:(usize,usize),mask:&[u8],tags:&str,
             }
         }
         if r>0 { over(pixel,colors.outline,edge[i]); }
-        let color = if highlight[i] { colors.primary } else { colors.secondary };
+        let color = if highlight.is_empty() || highlight[i] { colors.primary } else { colors.secondary };
         over(pixel,color,if r==0 { edge[i] } else { fill[i] });
         pixel[3] = (pixel[3] as f64*s.opacity).round() as u8;
         if pixel[3]==0 { *pixel = [0;4]; }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ambiguous_line_properties() {
+        for tags in [r"{\clip(0,0,1,1)\iclip(1,1,2,2)}",r"{\iclip(0,0,1,1)\clip(0,0,1,1)}",
+                     r"{\clip(0,0,1,1)\clip(0,0,1,1)}",r"{\fad(0,0)\fad(2,3)}",
+                     r"{\pos(1,1)\move(1,1,2,2)}"] {
+            assert!(parse(tags,0.,100.).is_err(),"{tags}");
+        }
+        assert!(parse(r"{\fad(1,2)\iclip(0,0,1,1)}",1.,100.).is_ok());
+    }
+
+    #[test]
+    fn polygons_need_a_move_and_a_line() {
+        assert_eq!(drawing(2,2,"m 0 0 l 2 0 0 2").unwrap(),[255,0,0,0]);
+        for bad_path in ["m l 0 0 1 0 1 1","m 0 0 1 0 1 1","m 0 0 l 1 0 l","m 0 0 l 1 0"] {
+            assert!(drawing(2,2,bad_path).is_err());
+        }
+        for path in ["m 0 0 l 2 0 2 2 0 2","m 0 0 l 2 0 l 2 2 l 0 2"] {
+            assert_eq!(drawing(3,2,path).unwrap(),[255,255,0,255,255,0]);
+        }
+    }
+
+    #[test]
+    fn clipped_coverage_and_timing() {
+        let c = Colors {primary:[12,24,36,255],secondary:[0,0,0,255],outline:[0;4],shadow:[0;4]};
+        let draw = |tags,t| render((3,1),(2,1),&[255,128],tags,c,t,100).unwrap();
+        assert_eq!(draw(r"{\pos(1,0)\clip(1,0,2,1)}",0),[[0;4],c.primary,[0;4]]);
+        assert_eq!(draw(r"{\fad(50,50)}",25)[1],[12,24,36,64]);
+        assert_eq!(draw(r"{\fad(50,50)}",75)[0],[12,24,36,128]);
+        assert_eq!(draw("",100),[[0;4];3]);
+    }
 }
