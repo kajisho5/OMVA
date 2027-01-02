@@ -385,7 +385,7 @@ The first implementation (reference backend) is defined as having the following 
 | profiles | 66 (Baseline), 77 (Main), 100 (High), 110 (High 10), 122 (High 4:2:2), 244 (High 4:4:4 Predictive) and 44 (CAVLC 4:4:4 Intra). An interlaced stream with profile_idc = 88 and constraint_set1_flag = 1 counts as Main (Annex A) |
 | chroma_formats | 0, 1, 2, 3, with and without separate colour planes |
 | bit_depths | 8 to 14, rounded to 8 in frames (§7.8) |
-| max_width / max_height | 8192 / 8192 |
+| max_width / max_height | 8192 / 8192. With more than 8 bits or other colours than 4:2:0, a stream whose reference pictures and two more need over 1 GiB is refused with dimensions_exceeded, such as 7680x4320 in 4:4:4 with three of them |
 | interlaced | true: both fields of a frame, and frames whose macroblocks choose between frame and field (MBAFF) |
 | random_access_only | false (P / B slices are decoded, §7.7) |
 

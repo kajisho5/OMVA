@@ -293,7 +293,7 @@ FLAC gives back the samples that were coded. They are written with their bits, a
 If the output path ends with `.flac`, the same samples are written as a FLAC file (RFC 9639): those of §7.4 with their bits, and all others with the 16 bits of §7.2.
 
 - The file has the STREAMINFO with the number of samples and the MD5 of the sound, a comment block, and frames of 4,096 samples. The same input gives the same bytes, whatever the number of threads
-- FLAC has fixed loudspeakers for each number of channels (RFC 9639 §9.1.3). If the source states others, they are in the comment `WAVEFORMATEXTENSIBLE_CHANNEL_MASK`, which other programs write too, and which decode reads
+- FLAC has fixed loudspeakers for each number of channels (RFC 9639 §9.1.3). If the source states others, they are in the comment `WAVEFORMATEXTENSIBLE_CHANNEL_MASK`, which other programs write too, and which decode reads. In the mask of a WAV file the bits above the first 18 are reserved, and of more bits than channels the highest ones don't count ([WAVEFORMATEXTENSIBLE](https://learn.microsoft.com/windows-hardware/drivers/ddi/ksmedia/ns-ksmedia-waveformatextensible), remarks)
 - Sound that is stored in real numbers would lose something. It is unsupported_format / unsupported_output. 1 to 8 channels, 4 to 32 bits and up to 1,048,575 Hz are possible, anything else is unsupported_format / unsupported_format
 - WAV files are accepted as the input. Until 0.9 all input had to be compressed
 

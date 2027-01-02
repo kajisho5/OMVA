@@ -74,7 +74,7 @@ UNANSWERED = {
 # comparison, so the limits come from the computers of the CI.
 SLOW_PICTURES = "ffmpeg's H.264 decoder uses instructions that were written by hand for each kind of processor"
 SLOW_HEVC = "ffmpeg's HEVC decoder uses instructions that were written by hand for each kind of processor, and divides a picture among threads"
-SLOW_AV1 = "the decoders for AV1, VP9, VP8 and MPEG-2 decode one picture after the other and have few vector instructions. ffmpeg's use instructions that were written by hand for each kind of processor, and work on several pictures at once"
+SLOW_AV1 = "the decoders for AV1, VP9, VP8 and MPEG-2 leave it to the compiler to use the vector instructions of the processor. Those of ffmpeg were written by hand for each kind of processor"
 SLOW_PHOTOS = "the pictures are decoded and written on one thread and without vector instructions written by hand, and what was written is read back and compared"
 SLOW_FILTERS = "each pixel goes through real numbers one after the other, and OMVA encodes at a finer quality by default"
 SLOW_ENCODING = "x264 has vector instructions written by hand, and OMVA encodes at a finer quality by default"
@@ -82,21 +82,23 @@ SLOWER = {
     ("remux", "1 min of 1080p to MKV"): (2.4, "the movie is verified in memory before it is written, and the file again afterwards. The ratio depends on the processor: 1.3 and 2.0 were measured"),
     ("remux", "1 min of 1080p to a transport stream"): (2.8, "the finished file is read back and compared with the movie, packet by packet. The ratio depends on the processor: 1.8 was measured"),
     ("decode", "5 min of FLAC"): (2.2, "the MD5 checksum of the samples is compared, and the output is read back and compared. Each of them is the work of one thread, whose share depends on the processor"),
+    ("decode", "10 min of WAV as FLAC"): (9, "each frame is coded with several predictors for left, right, middle and side, of which the shortest are kept, and the finished file is decoded again and compared"),
     ("decode", "5 min of AC-3 in 5.1"): (1.8, "the output is read back and compared, and the decoder has no vector instructions written by hand. The ratio depends on the processor: 1.1 and 1.4 were measured"),
     ("black", "1 min of 1080p"): (1.7, SLOW_PICTURES),
     ("black", "20 s of interlaced 1080p"): (1.9, SLOW_PICTURES + ". The ratio depends on the processor: 1.0 and 1.5 were measured"),
+    ("black", "20 s of 1080p in 4:2:2 with 10 bits"): (2.6, SLOW_PICTURES + ". The ratio depends on the processor: 1.6 was measured"),
     ("black", "20 s of 1080p with one key frame"): (2.6, SLOW_PICTURES),
-    ("black", "20 s of HEVC in 1080p"): (14, SLOW_HEVC + ". OMVA also compares the checksum of each picture"),
+    ("black", "20 s of HEVC in 1080p"): (11, SLOW_HEVC + ". OMVA also compares the checksum of each picture"),
     ("faults", "1 min of 1080p"): (3.9, SLOW_PICTURES + ". Every picture has to be decoded. The ratio depends on the processor: 2.0 to 3.1 were measured"),
     ("frame", "a picture 10 s behind the only key frame"): (2.4, SLOW_PICTURES),
     ("frame", "a picture in 20 s of HEVC in 1080p"): (3.0, SLOW_HEVC),
-    ("black", "20 s of AV1 in 1080p"): (16, SLOW_AV1),
-    ("frame", "a picture in 20 s of AV1 in 1080p"): (14, SLOW_AV1),
-    ("black", "20 s of VP9 in 1080p"): (12, SLOW_AV1),
-    ("frame", "a picture in 20 s of VP9 in 1080p"): (6, SLOW_AV1),
-    ("black", "20 s of VP8 in 1080p"): (6, SLOW_AV1),
-    ("frame", "a picture in 20 s of VP8 in 1080p"): (3.5, SLOW_AV1),
-    ("black", "20 s of MPEG-2 in 1080p"): (11, SLOW_AV1),
+    ("black", "20 s of AV1 in 1080p"): (3.6, SLOW_AV1),
+    ("frame", "a picture in 20 s of AV1 in 1080p"): (4.2, SLOW_AV1),
+    ("black", "20 s of VP9 in 1080p"): (3.4, SLOW_AV1),
+    ("frame", "a picture in 20 s of VP9 in 1080p"): (3.0, SLOW_AV1),
+    ("black", "20 s of VP8 in 1080p"): (2.6, SLOW_AV1),
+    ("frame", "a picture in 20 s of VP8 in 1080p"): (2.6, SLOW_AV1),
+    ("black", "20 s of MPEG-2 in 1080p"): (3.2, SLOW_AV1),
     ("frame", "a photo of 12 megapixels as PNG"): (2.8, SLOW_PHOTOS),
     ("frame", "a PNG of 12 megapixels as JPEG"): (4.5, SLOW_PHOTOS),
     ("frame", "a photo of 12 megapixels as TIFF"): (18, "each sample passes through a real number, on one thread, and the file is read back and compared. ffmpeg packs the bytes by a simpler method, which finds only equal neighbours"),
@@ -104,18 +106,17 @@ SLOWER = {
     ("convert", "5 s of 1080p with a fade and stronger colours"): (6, SLOW_FILTERS),
     ("convert", "subtitles drawn into 5 s of 1080p"): (2.4, SLOW_ENCODING),
 }
-LARGE_AV1 = "the pictures between two key frames are decoded one after the other, and so black decodes the parts behind several key frames at once. Each of them keeps its own references, those of AV1 and VP9 with every sample in 16 bits"
-LARGE_HEVC = "the HEVC decoder keeps every sample in 16 bits, also those of a stream with 8 bits"
+LARGE_AV1 = "black decodes the parts behind several key frames at once, and each of them keeps its own references"
 LARGER = {
     ("black", "1 min of 1080p"): (1.4, "each thread has a decoder of its own, with the pictures that it refers to"),
-    ("black", "20 s of HEVC in 1080p"): (3.2, LARGE_HEVC),
-    ("frame", "a picture in 20 s of HEVC in 1080p"): (1.6, LARGE_HEVC),
+    ("black", "20 s of 1080p in 4:2:2 with 10 bits"): (1.8, "each thread has a decoder of its own, with the pictures that it refers to"),
+    ("black", "20 s of HEVC in 1080p"): (1.8, LARGE_AV1),
     ("frame", "a photo of 12 megapixels as PNG"): (2.6, "the pixels before and after the writing are in memory for the comparison"),
     ("frame", "a photo of 12 megapixels as TIFF"): (2.8, "the samples are real numbers in memory, before the writing and after it"),
     ("frame", "a PNG of 12 megapixels as JPEG"): (1.6, "the same, and the pixels are read with 16 bits each"),
-    ("black", "20 s of AV1 in 1080p"): (7, LARGE_AV1),
-    ("black", "20 s of VP9 in 1080p"): (6.5, LARGE_AV1),
-    ("black", "20 s of VP8 in 1080p"): (2.4, LARGE_AV1),
+    ("black", "20 s of AV1 in 1080p"): (3.4, LARGE_AV1),
+    ("black", "20 s of VP9 in 1080p"): (2.7, LARGE_AV1),
+    ("black", "20 s of VP8 in 1080p"): (1.7, LARGE_AV1),
 }
 
 # How many times as large as those of ffmpeg OMVA's movies may be at the same quality, by
