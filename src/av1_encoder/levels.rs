@@ -42,7 +42,7 @@ const fn diagonal<const LEN: usize>(n: usize) -> [usize;LEN] {
 
 const SCANS: [&[usize];3] = [&diagonal::<16>(4), &diagonal::<64>(8), &diagonal::<256>(16)];
 
-fn literal(out: &mut Writer, value: u32, bits: u32) {
+pub(super) fn literal(out: &mut Writer, value: u32, bits: u32) {
     for i in (0..bits).rev() {
         out.symbol(&mut [16384,32768,0], ((value >> i) & 1) as usize);
     }

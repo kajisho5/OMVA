@@ -1,4 +1,5 @@
 //! Quantized AV1 4:2:0. Prediction always uses reconstructed samples.
+use super::palette::{self,Palette,Pair};
 use super::{Encoder,Writer,levels::{Models,Context},modes,tables,transform};
 use super::{stack::{self,Entry},motion::{self,Mv},header::Frame,inter::Inter,filter};
 use crate::{R,corrupt,unsupported};
@@ -74,12 +75,13 @@ impl Picture {
 }
 
 #[derive(Clone,Copy,Default)]
-struct Cell { size:usize,mode:usize,skip:bool,context:[Context;3] }
+struct Cell { colors:Pair, size:usize,mode:usize,skip:bool,context:[Context;3] }
 
 struct Plane { samples:Vec<i32>,levels:Vec<i32> }
-struct Block { entry:Entry,a:Area,mode:usize,planes:[Plane;3],cost:u64 }
+struct Block { colors:Pair, entry:Entry,a:Area,mode:usize,planes:[Plane;3],cost:u64 }
 
 struct Search<'a> {
+    screen:Option<(usize,usize)>,
     shifts:[Mv;3],
     src:&'a Picture, refs:[Option<&'a Picture>;3], rec:Picture, q:usize, lambda:u64,
 }
@@ -87,6 +89,7 @@ struct Search<'a> {
 impl Search<'_> {
     fn trial(&self,a:Area,mode:usize,target:&[Vec<i32>;3],entry:Entry,price:u64) -> Block {
         let mut cost=self.lambda*price;
+        let mut colors=None;
         let planes=std::array::from_fn(|k| {
             let n=a.plane(k).n;
             let mut samples=if entry.refs[0]==0 {
@@ -98,6 +101,16 @@ impl Search<'_> {
                 });
                 motion::predict(references,a,k)
             };
+            // Edge blocks can have shorter colour maps. Keep those on
+            // the transform path so we never send the replicated padding.
+            if k==0 && mode==0 && entry.refs[0]==0 &&
+                self.screen.is_some_and(|(w,h)| a.x+a.n<=w && a.y+a.n<=h) {
+                if let Some(pair)=palette::pair(&target[k]) {
+                    colors=Some(pair);
+                    cost+=self.lambda*(24+n*n/4) as u64;
+                    return Plane {samples:target[k].clone(),levels:vec![0;n*n]};
+                }
+            }
             if target[k]==samples {return Plane {samples,levels:vec![0;n*n]};}
             let diff:Vec<_>=target[k].iter().zip(&samples).map(|(v,p)| v-p).collect();
             let skip=diff.iter().map(|x| (x*x) as u64).sum::<u64>();
@@ -126,7 +139,7 @@ impl Search<'_> {
             cost+=best;
             Plane { samples,levels }
         });
-        Block {a,mode,planes,cost,entry}
+        Block {colors,a,mode,planes,cost,entry}
     }
 
     fn choose(&self,a:Area,grid:&[Entry]) -> Block {
@@ -144,7 +157,7 @@ impl Search<'_> {
             });
             if exact {
                 let planes=target.map(|samples| Plane {levels:vec![0;samples.len()],samples});
-                return Block {a,mode:0,planes,cost:3*self.lambda,entry:Entry {refs:[1,0],..intra}};
+                return Block {colors:None,a,mode:0,planes,cost:3*self.lambda,entry:Entry {refs:[1,0],..intra}};
             }
         }
         let mut best=self.trial(a,0,&target,intra,if self.refs[0].is_none() {3} else {6});
@@ -191,6 +204,7 @@ impl Search<'_> {
 }
 
 struct Syntax {
+    palette:Option<Palette>,
     out:Writer,models:Models,cells:Vec<Cell>,cols:usize,rows:usize,
     small:[[u16;5];4],large:[[[u16;11];4];3],skip:[[u16;3];3],
     inter:Inter,frame:Frame,y_mode:[[u16;14];2],
@@ -198,9 +212,9 @@ struct Syntax {
 }
 
 impl Syntax {
-    fn new(src:&Picture,q:usize,frame:Frame) -> Self {
+    fn new(src:&Picture,q:usize,frame:Frame,screen:bool) -> Self {
         let (cols,rows)=(src.w/8,src.h/8);
-        Self {out:Writer::new(),models:Models::new(q),cells:vec![Cell::default();cols*rows],cols,rows,
+        Self {palette:screen.then(|| Palette::new(src.depth)),out:Writer::new(),models:Models::new(q),cells:vec![Cell::default();cols*rows],cols,rows,
             small:tables::SMALL,large:tables::LARGE,skip:tables::SKIP,
             inter:Inter::new(cols,rows),frame,y_mode:modes::YMODE,
             key:modes::KEY,chroma:modes::CHROMA,angle:modes::ANGLE}
@@ -227,8 +241,11 @@ impl Syntax {
         if b.entry.refs[0]==0 {
             if b.mode!=0 { self.out.symbol(&mut self.angle[b.mode-1],3); }
             self.out.symbol(&mut self.chroma[b.mode],0);
+            if let Some(p)=&mut self.palette {
+                p.write(&mut self.out,b.mode==0,b.colors,[above.colors,left.colors],y%8==0,&b.planes[0].samples);
+            }
         }
-        let mut cell=Cell {size:n,mode:b.mode,skip,..Cell::default()};
+        let mut cell=Cell {colors:b.colors,size:n,mode:b.mode,skip,..Cell::default()};
         if !skip {
             for (k,p) in b.planes.iter().enumerate() {
                 let mut near=[Context::default();2];
@@ -313,6 +330,7 @@ impl Rate {
 
 /// Quantized 4:2:0 pictures, with a base quantizer index in 1..=255.
 pub struct LossyEncoder {
+    screen:bool,
     temporal:bool,
     format:Encoder,q:usize,rate:Option<Rate>,anchors:Vec<(usize,Picture)>,next:usize,
 }
@@ -322,7 +340,14 @@ impl LossyEncoder {
         let format=Encoder::new(w,h,depth,1)?;
         if depth!=8 && depth!=10 {return Err(unsupported("unsupported_bit_depth","lossy AV1 needs 8 or 10 bits"));}
         if !(1..=255).contains(&q) {return Err(corrupt("invalid_bitstream",&format!("AV1 quantizer {q} outside 1..255")));}
-        Ok(Self {temporal:false,format,q,rate:None,anchors:Vec::new(),next:0})
+        Ok(Self {screen:false,temporal:false,format,q,rate:None,anchors:Vec::new(),next:0})
+    }
+
+    /// Enable two-colour luma palette trials on complete blocks.
+    pub fn screen(w:usize,h:usize,depth:usize,q:usize) -> R<Self> {
+        let mut encoder=Self::new(w,h,depth,q)?;
+        encoder.screen=true;
+        Ok(encoder)
     }
 
     /// Spend a finer quantizer on the key picture and prioritize anchor
@@ -396,10 +421,10 @@ impl LossyEncoder {
         let e=&self.format;
         let q=self.picture_q(frame.key,frame.paired);
         let src=Picture::read(e,raw);
-        let mut syntax=Syntax::new(&src,q,frame);
+        let mut syntax=Syntax::new(&src,q,frame,self.screen);
         let lambda=(transform::step(e.depth,q) as u64).pow(2)/128;
         let shifts=refs.map(|p| p.map_or(Mv::default(),|r| motion::translation(&src,r)));
-        let mut s=Search {shifts,src:&src,refs,rec:Picture::blank(e),q,lambda:lambda.max(1)};
+        let mut s=Search {screen:self.screen.then_some((e.w,e.h)),shifts,src:&src,refs,rec:Picture::blank(e),q,lambda:lambda.max(1)};
         for y in (0..src.h/8).step_by(8) {
             for x in (0..src.w/8).step_by(8) { syntax.tree(&mut s,x,y,8); }
         }
@@ -418,7 +443,7 @@ impl LossyEncoder {
             }
             for j in h..p.len()/stride {p.copy_within((h-1)*stride..h*stride,j*stride);}
         }
-        (e.lossy_unit(syntax.out.finish(),q,strength,frame),s.rec)
+        (e.lossy_unit(syntax.out.finish(),q,strength,frame,self.screen),s.rec)
     }
 }
 
@@ -483,4 +508,16 @@ fn temporal_quantizers_and_invalid_batches() {
     }
     let mut clean=LossyEncoder::temporal(16,16,10,241).unwrap();
     assert_eq!(e.encode(&good).unwrap(),clean.encode(&good).unwrap());
+}
+
+#[test]
+fn screen_reduces_binary_edge_cost() {
+    let mut plain=LossyEncoder::new(64,64,8,10).unwrap();
+    let mut screen=LossyEncoder::screen(64,64,8,10).unwrap();
+    let mut raw=vec![128;64*64*3/2];
+    for (i,v) in raw[..4096].iter_mut().enumerate() {
+        *v=if (i%64+2*(i/64))%13<5 {220} else {23};
+    }
+    let short=screen.encode(&raw).unwrap();
+    assert!(short.len()*2<plain.encode(&raw).unwrap().len());
 }

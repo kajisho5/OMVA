@@ -46,7 +46,7 @@ def score(scene,ref,q):
         options = ['-c:v','libx265','-preset','medium','-crf','28','-x265-params','pools=1:frame-threads=1'] if hevc else ['-c:v','libsvtav1','-preset','8','-crf','35','-svtav1-params','lp=2']
         ff(*raw,'-i',ref,*options,bit)
     else:
-        run(encoder,str(w),str(h),'8','1',ref,bit,'--temporal' if q.startswith('t') else '--qp',q.removeprefix('t'))
+        run(encoder,str(w),str(h),'8','1',ref,bit,'--temporal' if q.startswith('t') else '--screen' if q.startswith('s') else '--qp',q.lstrip('ts'))
     decoded=Path(name+'.yuv')
     ff('-i',bit,'-pix_fmt','yuv420p','-f','rawvideo',decoded)
     assert decoded.stat().st_size==w*h*n*3//2

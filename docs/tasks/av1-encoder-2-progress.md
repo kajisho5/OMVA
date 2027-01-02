@@ -1,6 +1,6 @@
 # AV1 compression experiments
 
-Started with main c796241 and codex/av1-encoder cacd8ba. **The 1.3× target is met on cuts only. Four signals remain open.** The new motion candidate comes from a clipped absolute difference search over the reference picture. The forward transform suppresses AC below three quarters of a step for quantizer indices 8 and up. Optional --temporal spends more bits on anchors, using the key index, +8 for predictive and +20 for paired frames, capped at 255. No decoder or shared program changes.
+Started with main c796241 and codex/av1-encoder cacd8ba. **The 1.3× target is met on cuts and screen. Three signals remain open.** The new motion candidate comes from a clipped absolute difference search over the reference picture. The forward transform suppresses AC below three quarters of a step for quantizer indices 8 and up. Optional --temporal spends more bits on anchors, using the key index, +8 for predictive and +20 for paired frames, capped at 255. No decoder or shared program changes.
 
 ## Comparison
 
@@ -9,7 +9,7 @@ Used five deterministic clips of 16 frames at 256×144, 8-bit 4:2:0. The referen
 |Clip|SVT bytes|Before bytes|After mode / index|After bytes|Ratio|
 |---|---:|---:|---:|---:|---:|
 |motion|7630|29444|temporal 24|25231|3.307|
-|screen|10849|unmatched|unmatched|—|—|
+|screen|10849|unmatched|screen 10|5541|0.511|
 |quiet|1160|3383|fixed 7|3068|2.645|
 |cuts|4997|8632|temporal 35|6158|1.232|
 |grain|46241|118771|fixed 93|78015|1.687|
@@ -546,3 +546,29 @@ Sources: [AV1 Bitstream & Decoding Process Specification](https://github.com/AOM
 |screen-lambda-8|20497|0.998583|99.834972|
 
 </details>
+
+
+## Two-colour luma palette
+
+The optional --screen mode uses two-colour palettes on eligible 8×8 and 16×16 blocks and includes the neighbouring palette cache and diagonally coded colour index map. The sequence enables screen content tools. It keeps ordinary prediction for chroma, cropped blocks and other luma blocks. The encoder does not search larger palettes or enable intra block copy. See the AV1 specification above, sequence header, uncompressed header, palette mode info, palette tokens, colour context derivation and the default palette CDF tables.
+
+Use s10 in measure.py to reproduce the winning point. All 16 screen candidates decoded identically with the two decoders. Index 14 saves another 791 bytes but misses the SSIM threshold by 0.000002. The screen.py fixtures compared 30 further 5-picture pairs across odd and aligned dimensions, changing neighbouring palettes and both bit depths. All matched between decoders. Six aligned index 1 cases with flat chroma also matched the input. All 35 module tests and clippy passed.
+
+|Clip-method-index|Bytes|SSIM|VMAF|
+|---|---:|---:|---:|
+|screen-palette-s4|12893|0.999259|99.839285|
+|screen-palette-s7|12666|0.999276|99.839285|
+|screen-palette-s8|7600|0.999248|99.839285|
+|screen-palette-s10|5541|0.999097|99.839285|
+|screen-palette-s12|6198|0.999103|99.839285|
+|screen-palette-s14|4750|0.999084|99.839285|
+|screen-palette-s16|4251|0.998717|99.839285|
+|screen-palette-s18|4400|0.998674|99.839285|
+|screen-palette-s20|3811|0.998712|99.839285|
+|screen-palette-s24|3416|0.998257|99.839285|
+|screen-palette-s28|3391|0.998353|99.839285|
+|screen-palette-s32|3285|0.997824|99.839285|
+|screen-palette-s40|2834|0.997846|99.839285|
+|screen-palette-s48|2612|0.99778|99.839285|
+|screen-palette-s64|2676|0.996903|99.839285|
+|screen-palette-s92|2488|0.996007|99.838676|

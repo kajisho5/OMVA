@@ -26,7 +26,7 @@ fn obu(dst: &mut Vec<u8>, kind: u8, data: &[u8]) {
 }
 
 impl Encoder {
-    fn sequence(&self) -> Vec<u8> {
+    fn sequence(&self,screen:bool) -> Vec<u8> {
         let mut seq = Bits::default();
         let profile = if self.depth == 12 || self.sampling == 2 { 2 }
             else if self.sampling == 3 { 1 } else { 0 };
@@ -37,7 +37,8 @@ impl Encoder {
         seq.put(255, 8);
         seq.put(self.w - 1, 16);
         seq.put(self.h - 1, 16);
-        seq.put(0, 14); // 64x64 superblocks, optional tools disabled
+        // In screen mode force palette availability. Keep fractional motion.
+        if screen { seq.put(1<<5,16); } else { seq.put(0,14); }
         seq.put((self.depth > 8) as usize, 1);
         if profile == 2 && self.depth > 8 { seq.put((self.depth == 12) as usize, 1); }
         if profile != 1 { seq.put((self.sampling == 0) as usize, 1); }
@@ -66,7 +67,7 @@ impl Encoder {
         frame.0.extend(tile);
         let mut unit = Vec::with_capacity(frame.0.len() + 32);
         obu(&mut unit, 2, &[]);
-        obu(&mut unit, 1, &self.sequence());
+        obu(&mut unit, 1, &self.sequence(false));
         obu(&mut unit, 6, &frame.0);
         unit
     }
@@ -85,11 +86,11 @@ impl Encoder {
         data
     }
 
-    pub(super) fn lossy_unit(&self,tile:Vec<u8>,q:usize,strength:usize,f:Frame) -> Vec<u8> {
+    pub(super) fn lossy_unit(&self,tile:Vec<u8>,q:usize,strength:usize,f:Frame,screen:bool) -> Vec<u8> {
         let mut frame=Bits::default();
         if f.key {
             frame.put(1,4);
-            frame.put(0,3);
+            frame.put(0,if screen {4} else {3}); // no intra block copy
         } else {
             frame.put(1,3); // inter frame
             frame.put((!f.hidden) as usize,1);
@@ -117,7 +118,7 @@ impl Encoder {
         frame.0.extend(tile);
         let mut unit=Vec::with_capacity(frame.0.len()+32);
         if !f.paired { obu(&mut unit,2,&[]); }
-        if f.key { obu(&mut unit,1,&self.sequence()); }
+        if f.key { obu(&mut unit,1,&self.sequence(screen)); }
         obu(&mut unit,6,&frame.0);
         unit
     }

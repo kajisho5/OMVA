@@ -2,6 +2,7 @@
 use crate::{corrupt, unsupported, R};
 mod coeff;
 mod levels;
+mod palette;
 mod lossy;
 mod filter;
 mod motion;
