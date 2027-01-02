@@ -114,3 +114,55 @@ pub struct Stats {
     pub intra:usize,pub inter:usize,pub skipped:usize,pub motion:usize,pub filtered:usize,
     pub ac:usize,pub escapes:usize,pub quantizer:u8,pub stuffing:usize,
 }
+
+#[cfg(test)]
+mod tests;
+
+// Figure D.1 labels the four samples clockwise as 0, 3, 2 and 1.
+// Apply the same sampling phase independently to each component.
+fn phase(grid:Grid,part:usize,mut visit:impl FnMut(usize,usize)) {
+    let mut base = 0;
+    for scale in [1,2,2] {
+        let w = grid.w/scale;
+        let h = grid.h/scale;
+        for y in 0..h {
+            for x in 0..w {
+                let row = 2*y+usize::from(matches!(part,1|2));
+                let col = 2*x+usize::from(part>=2);
+                visit(base+y*w+x,4*base+row*2*w+col);
+            }
+        }
+        base+=w*h;
+    }
+}
+
+/// Annex D. The input to the four-picture still sequence is 352 by
+/// 288 when cif is false and 704 by 576 when true.
+pub fn encode_still(cif:bool,rate:Rate,full:&[u8]) -> R<Vec<u8>> {
+    let grid = Grid::new(cif);
+    if full.len()!=grid.bytes()*4 { return Err(bad("wrong H.261 still dimensions")); }
+    let mut encoder = Encoder::new(cif,rate)?;
+    let mut sub = vec![0;grid.bytes()];
+    let mut sequence = Vec::new();
+    for n in 0..4 {
+        phase(grid,n,|i,j| sub[i] = full[j]);
+        let mut packet = encoder.encode(n as u8,&sub)?;
+        packet[3]&=!4;
+        sequence.extend(packet);
+    }
+    Ok(sequence)
+}
+
+/// Assemble the last decoded version of each sub-image in a still.
+pub fn assemble_still(parts:[&Picture;4]) -> R<Vec<u8>> {
+    let cif = parts[0].cif;
+    let grid = Grid::new(cif);
+    let mut full = vec![0;grid.bytes()*4];
+    for (n,sub) in parts.iter().enumerate() {
+        if !sub.still || sub.tr as usize!=n || sub.cif!=cif || sub.pixels.len()!=grid.bytes() {
+            return Err(bad("invalid H.261 sub-image in still"));
+        }
+        phase(grid,n,|i,j| full[j] = sub.pixels[i]);
+    }
+    Ok(full)
+}

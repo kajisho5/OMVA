@@ -88,7 +88,7 @@ fn search(grid:Grid,pos:(usize,usize),input:&[u8],reference:&[u8],hint:Vector) -
     best
 }
 
-fn analyze(grid:Grid,input:&[u8],reference:&[u8]) -> Vec<Analysis> {
+fn analyze(grid:Grid,input:&[u8],reference:&[u8],age:usize) -> Vec<Analysis> {
     let mut work = Vec::new();
     for g in 0..grid.groups() {
         let mut hint = (0,0);
@@ -96,9 +96,11 @@ fn analyze(grid:Grid,input:&[u8],reference:&[u8]) -> Vec<Analysis> {
             let pos = grid.origin(g,mb);
             let mut mv = (0,0);
             let mut filter = false;
-            let mut intra = reference.is_empty();
+            // Section 3.4. Spread forced updates over a cycle instead of
+            // imposing a whole CIF refresh on one low-rate time slot.
+            let mut intra = reference.is_empty() || (g*33+mb)%132==age-1;
             let mut coeff = [[0;64];6];
-            let mut importance = 0;
+            let mut importance = if intra { u32::MAX } else { 0 };
             if !intra {
                 mv = search(grid,pos,input,reference,hint);
                 let mut costs = [0,0,512];
@@ -207,24 +209,30 @@ pub enum Rate {
 
 pub struct Encoder {
     grid:Grid,rate:Rate,previous:Vec<u8>,age:usize,last:Option<u8>,debt:i64,
-    stats:Stats,
+    stats:Stats,occupancy:i64,
 }
 impl Encoder {
     pub fn new(cif:bool,rate:Rate) -> R<Self> {
         if matches!(rate,Rate::Quantizer(0|32..)|Rate::Bitrate(0)) {
             return Err(bad("expected quantizer 1 to 31 or positive bitrate"));
         }
-        Ok(Self { grid:Grid::new(cif),rate,previous:Vec::new(),age:0,last:None,debt:0,stats:Stats::default() })
+        if let Rate::Bitrate(r) = rate {
+            let available = if cif { 256000 } else { 64000 };
+            if i64::from(r)*1001>(available-88)*30000 {
+                return Err(bad("target exceeds H.261 picture capacity"));
+            }
+        }
+        Ok(Self { grid:Grid::new(cif),rate,previous:Vec::new(),age:0,last:None,debt:0,stats:Stats::default(),occupancy:0 })
     }
     pub fn stats(&self) -> Stats { self.stats }
     pub fn reconstructed(&self) -> &[u8] { &self.previous }
-    pub fn force_intra(&mut self) { self.age = 132; }
+    pub fn force_intra(&mut self) { self.age = 0; }
 
     /// TR is the picture time modulo 32. Its difference encodes elapsed
     /// ticks including dropped pictures. Repeating TR advances 32 ticks.
     pub fn encode(&mut self,tr:u8,frame:&[u8]) -> R<Vec<u8>> {
         if tr>31 || frame.len()!=self.grid.bytes() { return Err(bad("wrong H.261 frame size or TR")); }
-        let intra = self.age>=132 || self.previous.is_empty();
+        let intra = self.age==0;
         let cap = if self.grid.w==352 {256000} else {64000};
         let ticks = self.last.map_or(1,|t| i64::from(tr.wrapping_sub(t).wrapping_sub(1)%32+1));
         let (q,budget,minimum,ideal) = match self.rate {
@@ -233,13 +241,16 @@ impl Encoder {
                 // Keep fractional bits as multiples of 1/30000. Amortize
                 // refresh pictures over subsequent predicted pictures.
                 let ideal = ticks*1001*i64::from(r);
-                let target = ((ideal-self.debt/6)/30000).clamp(0,cap as i64) as usize;
+                // Leave room for byte alignment, and spend the bits the
+                // receiver already needs on residuals before stuffing.
+                let floor = self.occupancy-3*1001*i64::from(r)+88*30000;
+                let target = ((ideal-self.debt/6).max(floor)/30000).clamp(0,cap as i64) as usize;
                 let budget = if intra { (target*3).min(cap) } else { target };
                 (1,budget,target,ideal)
             },
         };
         let reference = if intra { &[][..] } else { &self.previous };
-        let work = analyze(self.grid,frame,reference);
+        let work = analyze(self.grid,frame,reference,self.age);
         let mut plan = Plan { q,finer:0,last:64,threshold:0 };
         let trial = |p:&Plan| code(self.grid,tr,&work,p,minimum,cap);
         let mut packet = trial(&plan);
@@ -291,6 +302,25 @@ impl Encoder {
                 }
             }
         }
+        let mut occupancy = 0;
+        if let Rate::Bitrate(r) = self.rate {
+            // Annex B. The earliest complete picture leaves on a tick.
+            // Use a 1/30000-bit unit throughout, including the initial
+            // partial picture. Keep the post-removal occupancy below B.
+            let step = i64::from(r)*1001;
+            let length = packet.len() as i64*8*30000;
+            let cycles = ((length-self.occupancy+step-1)/step).max(1);
+            occupancy = self.occupancy+cycles*step-length;
+            if occupancy>=4*step {
+                let mut b = Writer { len:packet.len()*8,data:packet };
+                while occupancy>=4*step {
+                    for _ in 0..8 { b.put(11,15); }
+                    occupancy-=88*30000;
+                }
+                if occupancy<0 { occupancy+=(-occupancy+step-1)/step*step; }
+                packet = b.data;
+            }
+        }
         if packet.len()*8>cap { return Err(no("H.261 coded picture exceeds section 5.2 limit")); }
         // Close the prediction loop on the exact transmitted syntax.
         let mut decoded = Decoder::default();
@@ -298,7 +328,8 @@ impl Encoder {
         let picture = decoded.decode(&packet)?;
         self.stats = picture.stats;
         self.previous = picture.pixels;
-        self.age = if intra { 1 } else { self.age+1 };
+        self.age = self.age%132+1;
+        self.occupancy = occupancy;
         self.last = Some(tr);
         if ideal!=0 {
             let debt = self.debt+packet.len() as i64*8*30000-ideal;
