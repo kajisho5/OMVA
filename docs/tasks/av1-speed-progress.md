@@ -14,7 +14,7 @@ Original is main. Batch groups output conversion. Native adds byte planes and sh
 
 ## Measurements
 
-"+(codec==="hevc"?"Three interleaved runs per build":"One run per build")+" during other builds and tests. These are provisional and noisy. A second measurement window is scheduled after the queued checks. Median elapsed ms / peak RSS KiB / process CPU ms. Each process reads the complete file. Raw output goes to tmpfs and is compared byte for byte outside the timed interval. The no-output builds pass every picture to black_box and check the frame count. The ffmpeg no-output run uses the null muxer. The ffmpeg raw run uses the same pixel format with the rawvideo muxer. Ratios use elapsed time, including process startup.
+One run per build during other builds and tests. These are provisional and noisy. A second measurement window is scheduled after the queued checks. Median elapsed ms / peak RSS KiB / process CPU ms. Each process reads the complete file. Raw output goes to tmpfs and is compared byte for byte outside the timed interval. The no-output builds pass every picture to black_box and check the frame count. The ffmpeg no-output run uses the null muxer. The ffmpeg raw run uses the same pixel format with the rawvideo muxer. Ratios use elapsed time, including process startup.
 
 ### All frames to raw output
 
