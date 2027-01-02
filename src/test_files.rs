@@ -74,6 +74,7 @@ impl TestFile {
         TestFile(path)
     }
 
+    #[allow(dead_code)]
     /// An empty one whose name ends with `.` and this, for programs that go by the name.
     pub fn ending_with(ending: &str) -> TestFile {
         let mut file = TestFile::new(&[]);

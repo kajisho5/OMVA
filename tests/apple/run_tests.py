@@ -255,6 +255,25 @@ def lossless():
                       f"{sound.lengths()} samples instead of {count}, {sound.distance():.2f} steps apart, the same: {sound.omva == expected}")
 
 
+def sound_codecs():
+    """The codecs into which convert turns sound, for Apple's decoders."""
+    rate, channels = 48000, 2
+    known = noisy(rate, channels)
+    write_wav("noisy.wav", known, rate, channels)
+    run("afconvert", "-f", "mp4f", "-d", "flac", "noisy.wav", "noisy.mp4")
+    for codec, extension, is_same in (
+        ("pcm_s16le", "mov", True), ("pcm_s24be", "mov", True), ("pcm_f32le", "mov", False), ("pcm_s24le", "mp4", True),
+        ("alaw", "mov", False), ("mulaw", "mov", False), ("adpcm_ima_qt", "mov", False), ("aac", "mp4", False), ("ac3", "mov", False),
+    ):
+        made, name = f"coded.{extension}", f"convert to {codec} in .{extension}"
+        run(f"{PROGRAMS}/convert", "noisy.mp4", "--sound-codec", codec, "--output", made, "--overwrite")
+        sound = Sound(made)
+        check(f"{name}: length", sound.lengths() == [2 * rate] * 2, f"{sound.lengths()} samples")
+        # Decoders of AAC and AC-3 fill some bands with noise of their own.
+        if codec not in ("aac", "ac3"):
+            check(f"{name}: samples", sound.distance() <= 1 and (sound.omva == known or not is_same), f"{sound.distance():.2f} steps apart")
+
+
 def other_encoders(folder):
     """The files that tests/systems keeps: made by ffmpeg, some with pictures."""
     with open(os.path.join(folder, "results.json"), encoding="utf-8") as f:
@@ -449,6 +468,26 @@ def reshaped(folder):
             check(f"{source} with {request}: samples", facts["digest"] == decoded, f"{facts['digest']} instead of {decoded}")
 
 
+def picture_codecs(folder):
+    """The codecs into which convert turns pictures, as far as macOS has decoders for them."""
+    path = os.path.join(folder, "moving.mov")
+    before = Pictures(path, [])
+    for codec, extension in (("rawvideo", "mov"), ("v210", "mov"), ("mjpeg", "mov"), ("png", "mov"), ("mjpeg", "mp4")):
+        made, name = f"coded.{extension}", f"convert to {codec} in .{extension}"
+        report = json.loads(run(f"{PROGRAMS}/convert", path, "--picture-codec", codec, "--output", made, "--overwrite"))
+        after = Pictures(made, [])
+        times = [[time for time, _ in pictures.read] for pictures in (before, after)]
+        check(f"{name}: times", len(times[0]) == len(times[1]) and all(abs(a - b) < 0.001 for a, b in zip(*times)),
+              f"playable: {after.is_playable}, {len(times[0])} pictures became {len(times[1])}")
+        # These formats keep the brightness as it is.
+        if codec in ("rawvideo", "v210"):
+            same = sum(a == b for (_, a), (_, b) in zip(before.read, after.read))
+            check(f"{name}: brightness", same == len(before.read), f"{same} of {len(before.read)} pictures are the same")
+        facts = dict(line.split(" ", 1) for line in run(PLANES, made).splitlines())
+        shown = "x".join(f"{float(number):.0f}" for number in facts["shown"].split())
+        check(f"{name}: size", shown == report["pictures"]["size"], f"{facts} instead of {report['pictures']['size']}")
+
+
 def drawn(folder):
     """Subtitles that convert draws with a font of macOS. Apple's decoder has to give the same samples as OMVA's, at the same times."""
     for source in ("moving.mp4", "wide.mov", "upright.mp4"):
@@ -473,6 +512,7 @@ def main():
     statements()
     writers()
     lossless()
+    sound_codecs()
     if len(sys.argv) > 2:
         other_encoders(FOLDER)
         pictures(FOLDER)
@@ -480,6 +520,7 @@ def main():
         sizes(FOLDER)
         reshaped(FOLDER)
         drawn(FOLDER)
+        picture_codecs(FOLDER)
     print(f"{len(failures)} failures")
     return 1 if failures else 0
 

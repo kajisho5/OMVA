@@ -131,6 +131,11 @@ def commands():
         yield ["convert", name, "--size", "160x", "--gain", "-3", "--subtitles", "lines.srt", "--output", "out.mkv"]
         yield ["convert", name, "--crop", "64x48+8+4", "--turn", "270", "--fit", "96x96", "--upright", "--rate", "23.976", "--output", "out.mp4"]
         yield ["convert", name, "--fill", "90x160", "--mirror", "--output", "out.mov"]
+    for name in ["moving.mp4", "hevc.mp4", "upright.mp4"]:
+        for codec, ending in (("vp8", "mkv"), ("mjpeg", "mp4"), ("hap_q", "mov"), ("png", "mkv"), ("ffv1", "avi"), ("v210", "mov")):
+            yield ["convert", name, "--picture-codec", codec, "--output", "out." + ending]
+    for codec, ending in (("flac", "mp4"), ("mp2", "mkv"), ("ac3", "mp4"), ("pcm_s24be", "mov"), ("mulaw", "avi"), ("adpcm_ms", "mkv")):
+        yield ["convert", "moving.mp4", "--sound-codec", codec, "--output", "out." + ending]
     yield ["remux", "open.webm", "--output", "out.webm"]
     yield ["remux", "av.mp4", "--output", "out.webm"]
     for name in ["av.mp4", "wide.mov", "upright.mp4"]:

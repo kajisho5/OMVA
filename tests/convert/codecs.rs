@@ -158,6 +158,19 @@ fn the_pictures_can_have_another_codec() {
     }
 }
 
+/// A player can start every two seconds, and a file for QuickTime says that it is one.
+#[test]
+fn key_pictures_and_kind_of_file() {
+    let input = TestFile::new(&progressive(&[grey_track((64, 36), 200, Stream::default())]));
+    let (_, output) = into("mov", &input, &["--picture-codec", "vp8"]).unwrap();
+    let movie = opened(&output);
+    let keys: Vec<f64> = shown(&movie, 0).iter().zip(movie.tracks[0].samples.iter()).filter(|(_, sample)| sample.sync).map(|(shown, _)| shown.1).collect();
+    assert!(keys.len() > 2 && keys.windows(2).all(|two| (two[1] - two[0] - 2.0).abs() < 0.05), "{keys:?}");
+    assert_ne!(&output.read()[4..12], b"ftypqt  ");
+    let (_, output) = into("mov", &input, &["--picture-codec", "v210"]).unwrap();
+    assert_eq!(&output.read()[4..12], b"ftypqt  ");
+}
+
 /// A filter needs Y, Cb and Cr. A `colr` that speaks of R, G and B belongs to the old samples.
 #[test]
 fn other_changes_go_with_another_codec() {

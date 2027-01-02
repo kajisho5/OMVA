@@ -105,13 +105,23 @@ impl Format {
                 for (i,x) in a.iter_mut().enumerate() { *x = value(i); }
                 for i in 0..c { b[i] = value(n+2*i); d[i] = value(n+2*i+1); }
             }
-            Uyvy|Yuy2|V210 => for (row,line) in src.chunks_exact(len/h).enumerate() {
-                let get = |i:usize| {
-                    if self!=V210 { return line[i] as u16; }
-                    let j = i/3*4;
-                    let bits = u32::from_le_bytes([line[j],line[j+1],line[j+2],line[j+3]]);
-                    ((bits>>(10*(i%3)))&1023) as u16
-                };
+            V210 => {
+                // Cb Y Cr Y Cb Y Cr Y Cb Y Cr Y, three in each word.
+                let mut values = vec![0;len/h/4*3];
+                for (row,line) in src.chunks_exact(len/h).enumerate() {
+                    for (to,q) in values.chunks_exact_mut(3).zip(line.chunks_exact(4)) {
+                        let word = u32::from_le_bytes([q[0],q[1],q[2],q[3]]);
+                        to.copy_from_slice(&[word,word>>10,word>>20].map(|bits| (bits&1023) as u16));
+                    }
+                    let (luma,half) = (row*w..(row+1)*w,row*w/2..(row+1)*w/2);
+                    let colors = b[half.clone()].iter_mut().zip(&mut d[half]);
+                    for ((a,(b,d)),q) in a[luma].chunks_exact_mut(2).zip(colors).zip(values.chunks_exact(4)) {
+                        (*b,a[0],*d,a[1]) = (q[0],q[1],q[2],q[3]);
+                    }
+                }
+            },
+            Uyvy|Yuy2 => for (row,line) in src.chunks_exact(len/h).enumerate() {
+                let get = |i:usize| line[i] as u16;
                 for x in 0..w/2 {
                     let i = row*w/2+x;
                     let k = usize::from(self==Yuy2);

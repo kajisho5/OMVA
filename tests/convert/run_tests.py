@@ -168,6 +168,7 @@ SOUNDS = {
 }
 CUES = [(0.51, 1.77, "字字"), (1.0, 2.2, "字字字 字字"), (3.0, 9, "<i>字</i>")]
 WHOLE_JOB = "the whole job"
+FIELDS = "interlaced pictures in ffv1.mkv"
 
 
 def run(*command):
@@ -252,6 +253,8 @@ def check(work, name):
         return check_reshaped(work, name)
     if name in DRAWN:
         return check_drawn(path, name, lines)
+    if name == FIELDS:
+        return check_fields(path)
     if name in CODED:
         return check_coded(path, name)
     if name in SOUNDS:
@@ -440,6 +443,8 @@ def check_coded(path, name):
     stated = report["pictures"]
     demand(report["verified"] is True and stated["action"] == "encoded", "it is not verified or not encoded")
     demand(stated["lossless"] is isinstance(demanded, str), f"lossless is {stated['lossless']}")
+    if called in ("vp8", "mjpeg", "h264", "hap"):
+        demand(20 < stated["lowest_psnr_db"] <= stated["psnr_db"], f"{stated['lowest_psnr_db']} of {stated['psnr_db']} dB")
     new = streams(after)[0]
     demand((new["codec_name"], new["pix_fmt"]) == (called, form), f"ffprobe calls it {new['codec_name']} {new['pix_fmt']}")
     demand((new["width"], new["height"]) == (160, 90), "the size is another one")
@@ -459,6 +464,15 @@ def check_coded(path, name):
     found = ffmpeg("-i", after, "-i", before, "-lavfi", graph, "-f", "null", "-").decode()
     values = [float(value) for value in re.findall(r"psnr_[rgb]:([0-9.]+)", found.replace("inf", "99"))]
     demand(len(values) == 90 and min(values) >= demanded, f"{len(values) // 3} pictures were compared, the worst plane has {min(values)} dB")
+
+
+def check_fields(path):
+    """Two halves of a picture from different times are not written as one."""
+    before, after = path + ".mp4", path + "-new.mkv"
+    ffmpeg("-f", "lavfi", "-i", WAVES.format(size="160x96", rate=25, length=1) + ",setfield=tff", *"-c:v libx264 -x264-params tff=1 -flags +ilme+ildct".split(), before)
+    found = run(os.path.join(RELEASE, "convert"), before, "--output", after, "--picture-codec", "ffv1")
+    demand(found.returncode == 1 and json.loads(found.stderr)["error"]["code"] == "interlaced_not_supported", found.stderr.decode()[-300:])
+    demand(not os.path.exists(after), "there is an output")
 
 
 def check_sound_codec(path, name):
@@ -511,7 +525,7 @@ def check_whole_job(path, lines):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("-k", default="", help="only cases whose name contains this")
-    chosen = [name for name in [*CASES, *PICTURES, *RESHAPED, *DRAWN, *CODED, *SOUNDS, WHOLE_JOB] if parser.parse_args().k in name]
+    chosen = [name for name in [*CASES, *PICTURES, *RESHAPED, *DRAWN, *CODED, FIELDS, *SOUNDS, WHOLE_JOB] if parser.parse_args().k in name]
     for tool in ("cargo", "ffmpeg", "ffprobe"):
         if not shutil.which(tool):
             print(f"{tool} is missing")

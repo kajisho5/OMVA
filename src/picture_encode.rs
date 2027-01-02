@@ -207,7 +207,7 @@ impl Levels {
     }
 
     fn rounded(&self, value: f64) -> u16 {
-        (value + 0.5).floor().clamp(0.0, self.most) as u16
+        (value + 0.5).clamp(0.0, self.most) as u16
     }
 }
 
@@ -230,25 +230,23 @@ fn place(color: &ColorInfo) -> (i64, i64) {
 
 /// Samples along one direction at other places: `from` and `to` pixels lie between two of them,
 /// and the first ones at `old` and `new` halves of a pixel. Each new one is the mean of those
-/// around it, which count the less the farther away they are.
-fn moved(length: usize, (from, old): (usize, i64), (to, new): (usize, i64)) -> Vec<Vec<(usize, u32)>> {
+/// around it, which count the less the farther away they are. The sum of these weights is the
+/// same everywhere, and its logarithm to the base 2 comes second.
+fn moved(length: usize, (from, old): (usize, i64), (to, new): (usize, i64)) -> (Vec<Vec<(usize, u32)>>, u32) {
     let count = length.div_ceil(from) as i64;
     // In quarters of the distance of two old samples, or of two new ones if that is longer.
     let (from, to) = (from as i64, to as i64);
     let reach = 4 * (to / from).max(1);
-    (0..(length as i64 + to - 1) / to)
+    let parts = (0..(length as i64 + to - 1) / to)
         .map(|i| {
             let at = (2 * to * i + new - old) * 4 / (2 * from);
             let near = at.div_euclid(4) - reach / 4..=at.div_euclid(4) + reach / 4 + 1;
             let weight = |k: i64| reach - (4 * k - at).abs();
             near.filter(|&k| weight(k) > 0).map(|k| (k.clamp(0, count - 1) as usize, weight(k) as u32)).collect()
         })
-        .collect()
-}
-
-fn mean(parts: &[(usize, u32)], sample: impl Fn(usize) -> u16) -> u16 {
-    let (sum, all) = parts.iter().fold((0, 0), |(sum, all), &(at, weight)| (sum + weight * sample(at) as u32, all + weight));
-    ((2 * sum + all) / (2 * all)) as u16
+        .collect();
+    // The distance is 4, so the sum is the square of the reach divided by 4.
+    (parts, 2 * reach.ilog2() - 2)
 }
 
 /// A plane of colour for another number of samples, in a picture with this size.
@@ -260,13 +258,27 @@ fn resampled(plane: Vec<u16>, (width, height): (usize, usize), old: (u32, &Color
     let down = ((from.1, first(from.1, old_y)), (to.1, first(to.1, new_y)));
     let (mut plane, mut row) = (plane, width.div_ceil(from.0));
     if across.0 != across.1 {
-        let parts = moved(width, across.0, across.1);
-        plane = plane.chunks_exact(row).flat_map(|row| parts.iter().map(|parts| mean(parts, |at| row[at]))).collect();
+        let (parts, shift) = moved(width, across.0, across.1);
+        let half = 1 << shift >> 1;
+        let mean = |row: &[u16], parts: &[(usize, u32)]| {
+            (parts.iter().fold(half, |sum, &(at, weight)| sum + weight * row[at] as u32) >> shift) as u16
+        };
+        let mut moved = Vec::with_capacity(plane.len() / row * parts.len());
+        plane.chunks_exact(row).for_each(|row| moved.extend(parts.iter().map(|parts| mean(row, parts))));
+        plane = moved;
         row = parts.len();
     }
     if down.0 != down.1 {
-        let parts = moved(height, down.0, down.1);
-        plane = parts.iter().flat_map(|parts| (0..row).map(|x| mean(parts, |at| plane[at * row + x])).collect::<Vec<_>>()).collect();
+        let (parts, shift) = moved(height, down.0, down.1);
+        let (mut moved, mut sums) = (Vec::with_capacity(parts.len() * row), vec![0; row]);
+        for parts in &parts {
+            sums.fill(1 << shift >> 1);
+            for &(at, weight) in parts {
+                sums.iter_mut().zip(&plane[at * row..]).for_each(|(sum, &value)| *sum += weight * value as u32);
+            }
+            moved.extend(sums.iter().map(|sum| (sum >> shift) as u16));
+        }
+        plane = moved;
     }
     plane
 }
@@ -422,7 +434,9 @@ pub fn digest(frame: &Native) -> String {
     digest.update(&[frame.width, frame.height, frame.chroma_format, frame.depths[0], frame.depths[1]].map(u32::to_be_bytes).concat());
     for (number, plane) in frame.planes.iter().enumerate() {
         if number < 3 || plane.iter().any(|&value| value != most) {
-            digest.update(&plane.iter().flat_map(|value| value.to_le_bytes()).collect::<Vec<u8>>());
+            let mut bytes = vec![0; 2 * plane.len()];
+            bytes.chunks_exact_mut(2).zip(plane).for_each(|(to, value)| to.copy_from_slice(&value.to_le_bytes()));
+            digest.update(&bytes);
         }
     }
     digest.finish()
@@ -776,6 +790,18 @@ mod tests {
             assert_eq!(fitted.frame.planes.concat(), to);
             assert!(!fitted.is_same);
         }
+    }
+
+    /// Y, Cb and Cr with as many bits cannot hold all colours of R, G and B.
+    #[test]
+    fn another_matrix_is_not_called_the_same() {
+        let frame = || picture((16, 16), 3, 8, RGB, false);
+        for codec in [Codec::V308, Codec::V410, Codec::Mjpeg] {
+            let form = Form::for_codec(codec, &frame()).unwrap();
+            assert!(!fitted(frame(), codec, &form, false).unwrap().is_same, "{codec:?}");
+        }
+        let form = Form::for_codec(Codec::Png, &frame()).unwrap();
+        assert!(fitted(frame(), Codec::Png, &form, false).unwrap().is_same);
     }
 
     /// What a decoder shows is what the digest says, and the same as what was given if the

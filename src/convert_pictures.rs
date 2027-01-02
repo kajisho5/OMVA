@@ -983,7 +983,7 @@ impl<'a> Change<'a> {
         let mut since = 0;
         let mut is_key = |number: usize| {
             let is_due = since >= KEY_SECONDS * self.timescale as u64;
-            since = if is_due { 0 } else { since } + self.shots[number].duration as u64;
+            since = (if is_due { 0 } else { since }) + self.shots[number].duration as u64;
             is_due
         };
         let mut contrasts = Contrasts::default();
