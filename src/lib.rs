@@ -418,3 +418,4 @@ pub mod filter_color;
 pub mod filter_compose;
 pub mod filter_spatial;
 pub mod filter_deinterlace;
+pub mod filter_motion;
