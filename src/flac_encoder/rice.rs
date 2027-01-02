@@ -23,8 +23,10 @@ struct Stats {
 impl Stats {
     fn add(&mut self, x: u32) {
         self.samples += 1;
-        self.width = self.width.max((32 - x.leading_zeros()) as u8);
-        for (k, cost) in self.unary.iter_mut().enumerate() {
+        let width = (32 - x.leading_zeros()) as u8;
+        self.width = self.width.max(width);
+        // Higher Rice parameters contribute no unary zeros.
+        for (k, cost) in self.unary[..usize::from(width.min(31))].iter_mut().enumerate() {
             *cost += u64::from(x >> k);
         }
     }
@@ -32,20 +34,24 @@ impl Stats {
     fn merge(&mut self, other: &Self) {
         self.samples += other.samples;
         self.width = self.width.max(other.width);
-        for (a, b) in self.unary.iter_mut().zip(&other.unary) {
+        for (a, b) in self.unary[..usize::from(other.width.min(31))].iter_mut().zip(&other.unary) {
             *a += b;
         }
     }
 
     fn choose(&self) -> [(u64, Code); 2] {
         let mut best = (u64::MAX, Code::Rice(0));
+        // Raising k by one costs a bit per sample but saves
+        // sum(ceil((x >> k) / 2)) unary bits. Once the saving is no
+        // larger than the sample count it can only get smaller.
         let mut short = best;
         for (k, unary) in self.unary.iter().enumerate() {
             let cost = unary + self.samples * (k as u64 + 1);
-            if cost < best.0 {
-                best = (cost, Code::Rice(k as u8));
+            if cost >= best.0 {
+                break;
             }
-            if k == 14 {
+            best = (cost, Code::Rice(k as u8));
+            if k <= 14 {
                 short = best;
             }
         }
@@ -167,7 +173,7 @@ mod tests {
         assert_eq!((b.len(), b.bytes), (15, vec![3, 0xc0]));
         let b = encode(&[i32::MAX, -i32::MAX], 1);
         assert_eq!(b.len(), 6 + 5 + 2*34);
-        assert_eq!(&b.bytes[..2], &[0x43, 0xc3]);
+        assert_eq!(b.bytes, [0x43, 0xc3, 0xff, 0xff, 0xff, 0xf0, 0xff, 0xff, 0xff, 0xfa]);
     }
 
     #[test]

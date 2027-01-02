@@ -19,14 +19,22 @@ impl Predictor {
         if self.precision == 0 { warmup } else { warmup + 9 + self.order*self.precision as usize }
     }
 
-    fn predict(self, previous: &[i64]) -> i64 {
+    #[inline(always)]
+    fn predict(&self, previous: &[i64]) -> i64 {
         // Even 12 products of signed 15-bit coefficients and 33-bit
         // side-channel samples need fewer than 52 magnitude bits.
-        let mut sum = 0;
+        let mut sum = 0i64;
         for (&coef,&sample) in self.coeff.iter().zip(previous.iter().rev()) {
-            sum += i64::from(coef)*sample;
+            // The above bound makes the modular and signed sums identical.
+            sum = sum.wrapping_add(i64::from(coef).wrapping_mul(sample));
         }
         sum >> self.shift
+    }
+
+    fn residual<const N: usize>(&self, data: &[i64], work: &mut [i64]) {
+        for (out,window) in work.iter_mut().zip(data.array_windows::<N>()) {
+            *out = window[N-1] - self.predict(&window[..N-1]);
+        }
     }
 }
 
@@ -48,7 +56,8 @@ impl Candidate {
             for &value in part {
                 // §9.2.7.3 excludes i32::MIN as well as larger magnitudes.
                 if value.unsigned_abs() > i32::MAX as u64 { return; }
-                sum += ((value << 1) ^ (value >> 63)) as u64;
+                // At most 4096 unsigned 32-bit terms, so the total fits in 44 bits.
+                sum = sum.wrapping_add(u64::from(((value << 1) ^ (value >> 63)) as u32));
             }
             if sum != 0 {
                 let n = part.len() as u64;
@@ -112,12 +121,14 @@ fn linear(data: &[i64], depth: u8, best: &mut Candidate, work: &mut [i64]) {
     let n = data.len();
     let edge = (n/8).clamp(1,128);
     for (i,&x) in data.iter().enumerate() {
-        let weight = (i+1).min(n-i).min(edge);
-        work[i] = (x << 20)/peak * weight as i64 / edge as i64;
+        let weight = (i+1).min(n-i);
+        let scaled = (x << 20)/peak;
+        work[i] = if weight >= edge { scaled } else { scaled * weight as i64 / edge as i64 };
     }
     let mut corr = [0i128;MAX_ORDER+1];
     for (lag,value) in corr.iter_mut().enumerate() {
-        let sum: i64 = work[lag..].iter().zip(work.iter()).map(|(a,b)| a*b).sum();
+        let sum: i64 = work[lag..].iter().zip(work.iter())
+            .map(|(&a,&b)| i64::from(a as i32)*i64::from(b as i32)).fold(0,i64::wrapping_add);
         *value = i128::from(sum);
     }
 
@@ -140,8 +151,11 @@ fn linear(data: &[i64], depth: u8, best: &mut Candidate, work: &mut [i64]) {
         if !matches!(order,2|4|8|12) { continue; }
         let Some(model) = quantize(&a[..order]) else { continue; };
         if model.overhead(depth) as u64 >= best.score { continue; }
-        for (i,window) in data.windows(order+1).enumerate() {
-            work[i] = window[order] - model.predict(&window[..order]);
+        match order {
+            2 => model.residual::<3>(data,work),
+            4 => model.residual::<5>(data,work),
+            8 => model.residual::<9>(data,work),
+            _ => model.residual::<13>(data,work),
         }
         best.consider(model,depth,&work[..n-order]);
     }

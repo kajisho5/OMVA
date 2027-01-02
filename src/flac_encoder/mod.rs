@@ -170,11 +170,26 @@ pub fn encode(pcm: &[u8], rate: u32, channels: u8, depth: u8) -> R<Vec<u8>> {
     out.extend_from_slice(&info.to_be_bytes());
     out.extend_from_slice(&md5.finish());
     let (mut min,mut max) = (u32::MAX,0u32);
-    for (i,chunk) in pcm.chunks(4096*stride).enumerate() {
-        let f = frame(chunk,rate,channels,depth,i as u32);
+    let mut store = |f: Vec<u8>| {
         min = min.min(f.len() as u32);
         max = max.max(f.len() as u32);
         out.extend_from_slice(&f);
+        Ok(())
+    };
+    let chunks = pcm.chunks(4096*stride).enumerate();
+    if chunks.len() < 4 {
+        for (i,chunk) in chunks {
+            store(frame(chunk,rate,channels,depth,i as u32))?;
+        }
+    } else {
+        use crate::parallel::{in_order, processors, Helpers};
+        let workers = processors().min(chunks.len()).min(8);
+        let helpers = Helpers::new(workers-1);
+        in_order(&helpers, |(i,chunk)| frame(chunk,rate,channels,depth,i as u32),
+            store, |push,_| {
+                for (i,chunk) in chunks { push((i,chunk),chunk.len())?; }
+                Ok(())
+            })?;
     }
     out[12..15].copy_from_slice(&min.to_be_bytes()[1..]);
     out[15..18].copy_from_slice(&max.to_be_bytes()[1..]);
