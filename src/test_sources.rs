@@ -64,7 +64,12 @@ pub fn image(layout:Layout,w:usize,h:usize,bits:u8,pattern:Pattern) -> R<[Vec<u1
                     let u = x as f64/(w-1).max(1) as f64;
                     let v = y as f64/(h-1).max(1) as f64;
                     let [r,g,b] = match pattern {
-                        Pattern::Gradient{vertical} => [max*if vertical { v } else { u };3],
+                        Pattern::Gradient{vertical} => {
+                            let (pos,len) = if vertical { (y,h) } else { (x,w) };
+                            let span = (len-1).max(1) as u64;
+                            let code = (mask*pos as u64+span/2)/span;
+                            [code as f64;3]
+                        }
                         Pattern::Mandelbrot{iterations} => [max*escape(3.*u-2.,2.*v-1.,iterations);3],
                         Pattern::Zone{cycles} => {
                             let dx = (2.*x as f64+1.-w as f64)/w.min(h) as f64;
@@ -87,7 +92,9 @@ pub fn image(layout:Layout,w:usize,h:usize,bits:u8,pattern:Pattern) -> R<[Vec<u1
                         out[1][k] = quant(g);
                         out[2][k] = quant(b);
                     } else {
-                        let l = 0.2126*r+0.7152*g+0.0722*b;
+                        // Equal channels have exactly zero chroma. Reapplying
+                        // floating weights can move a half-code below the tie.
+                        let l = if r==g && g==b { r } else { 0.2126*r+0.7152*g+0.0722*b };
                         out[0][k] = quant(l);
                         cb += mid+(b-l)/1.8556;
                         cr += mid+(r-l)/1.5748;
@@ -131,7 +138,7 @@ pub fn fir(gains:&[f64]) -> R<Vec<f64>> {
     let half = gains.len()-1;
     let n = 2*half;
     let mut taps = Vec::with_capacity(n);
-    for i in 0..n {
+    for i in 0..=half {
         let t = i as f64-half as f64;
         let mut sum = gains[0]+if (i+half).is_multiple_of(2) { gains[half] } else { -gains[half] };
         for (k,&g) in gains.iter().enumerate().take(half).skip(1) {
@@ -139,5 +146,44 @@ pub fn fir(gains:&[f64]) -> R<Vec<f64>> {
         }
         taps.push(sum/n as f64);
     }
+    // Cosine is even about the integer delay. DC and Nyquist occur once.
+    for i in (1..half).rev() { taps.push(taps[i]); }
     Ok(taps)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn equal_gradient_codes_on_every_grid() {
+        for bits in 8..=16 {
+            let max = (1u64<<bits)-1;
+            for (layout,n) in [(Layout::Rgb,15),(Layout::Yuv444,15),(Layout::Yuv422,9),(Layout::Yuv420,6)] {
+                for vertical in [true,false] {
+                    let planes = image(layout,5,3,bits,Pattern::Gradient{vertical}).unwrap();
+                    for (i,&code) in planes[0].iter().enumerate() {
+                        let quarter = if vertical { i/5*2 } else { i%5 };
+                        assert_eq!(u64::from(code),(max*quarter as u64+2)/4);
+                    }
+                    for p in &planes[1..] {
+                        assert_eq!(p.len(),n);
+                        if matches!(layout,Layout::Rgb) { assert_eq!(p,&planes[0]); }
+                        else { assert!(p.iter().all(|&v| v==1<<(bits-1))); }
+                    }
+                }
+            }
+        }
+        assert_eq!(image(Layout::Rgb,1,1,8,Pattern::Gradient{vertical:true}).unwrap()[0],[0]);
+    }
+
+    #[test]
+    fn circular_symmetry_and_endpoints() {
+        let taps = fir(&[1.,-2.,3.,4.,-1.]).unwrap();
+        assert_eq!(taps.len(),8);
+        assert_eq!(taps[4],1.25);
+        assert_eq!(taps[0],0.25);
+        for k in 1..4 { assert_eq!(taps[4-k],taps[4+k]); }
+        assert_eq!(sound(48000,8,1,|_,ch| if ch==0 {-1.} else {1.}).unwrap(),[i16::MIN,32767,32767,32767,32767,32767,32767,32767]);
+    }
 }
