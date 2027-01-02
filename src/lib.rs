@@ -93,6 +93,7 @@ pub mod subtitles;
 pub mod transport;
 // The decoders behind one interface.
 pub mod video;
+pub mod vp8;
 #[cfg(test)]
 mod test_files;
 pub mod vp9;
