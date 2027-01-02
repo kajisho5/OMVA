@@ -49,6 +49,7 @@ pub mod aac;
 mod aac_tables;
 pub mod ac3;
 pub mod av1;
+pub mod av1_encoder;
 mod bits;
 mod cff;
 pub mod byte_stream;
