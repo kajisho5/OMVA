@@ -76,9 +76,13 @@ pub fn read_unit(stream:&[u8]) -> R<(AccessUnit,&[u8])> {
                 let mut header = Reader::new(data);
                 if header.get(16)?!=1 || header.get(8)?!=1 { return Err(bad("incorrect APV information frame count or type")); }
                 let g = header.get(16)? as u16;
-                header.zero(8)?;
-                info = Some((g,header.take(12)?));
-                header.zero(8)?;
+                // RFC 9924 §§5.3.6 and 5.3.9. A nonzero reserved
+                // octet makes this optional PBU opaque. Its group
+                // and frame copy must not affect the primary frame.
+                if header.get(8)?!=0 { continue; }
+                let frame = header.take(12)?;
+                if frame[11]!=0 || header.get(8)?!=0 { continue; }
+                info = Some((g,frame));
                 if data[header.pos/8..].iter().any(|&v| v!=255) { return Err(bad("invalid APV information filler")); }
             },
             65 => return Err(bad("APV information must precede other units")),
@@ -146,6 +150,28 @@ mod tests {
             Payload::User { uuid:[0,0,0,1,2,3,0x41,0,0x81,9,8,7,6,5,4,3],data:vec![97;510] },
             Payload::Undefined { kind:517,data:vec![11;255] },
         ] }] }
+    }
+
+    #[test]
+    fn reserved_info_units_are_not_frame_descriptions() {
+        let wire = fixture().encode().unwrap();
+        let reference = read_unit(&wire).unwrap().0;
+        // PBU header, AU entry, frame_info and AU trailer respectively.
+        for index in [15,21,33,34] {
+            let mut opaque = wire.clone();
+            opaque[index] = 1;
+            opaque[20] ^= 1;
+            let (decoded,rest) = read_unit(&opaque).unwrap();
+            assert!(!decoded.include_info && rest.is_empty());
+            assert_eq!(decoded.picture.planes,reference.picture.planes);
+            assert_eq!(decoded.metadata,reference.metadata);
+        }
+        // The group and frame description still bind when not reserved.
+        for index in [20,22,23,25] {
+            let mut broken = wire.clone();
+            broken[index] ^= 1;
+            assert!(read_unit(&broken).is_err());
+        }
     }
 
     #[test]
