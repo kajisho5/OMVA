@@ -112,7 +112,9 @@ impl Decoder {
         }
         let h = a.header.as_ref().ok_or_else(|| bad("VVC slice without picture header"))?;
         let (s,p) = Self::sets(&self.sequences,&self.pictures,h)?;
-        check(n.tid as u32 <= s.max,"VVC slice exceeds maximum temporal id")?;
+        if n.tid as u32 > s.max {
+            return Err(bad(&format!("VVC slice exceeds maximum temporal id ({} > SPS {})",n.tid,s.max)));
+        }
         check(a.nals.first().is_none_or(|v| v.tid == n.tid && (p.mixed || v.kind == n.kind)),
             "inconsistent VVC slice NAL types or sublayers")?;
         check(a.slices.len() < s.limits.slices as usize,"too many VVC slices for level")?;
@@ -143,7 +145,11 @@ impl Decoder {
         if self.base.is_some_and(|layer| layer != n.layer) && !matches!(n.kind,12|13|20|22) {
             return Ok(());
         }
-        check(!a.slices.is_empty() || !matches!(n.kind,18|24|25),"VVC suffix before first slice")?;
+        // §7.4.2.4.4. A leading suffix SEI cannot be associated
+        // with a later picture, even at a random access point.
+        if a.slices.is_empty() && matches!(n.kind,18|24|25) {
+            return Err(bad(&format!("VVC suffix before first slice (NAL type {})",n.kind)));
+        }
         check(a.header.is_none() || !matches!(n.kind,13..=16),"VVC parameter set after picture header")?;
         check(!a.eos || matches!(n.kind,21|22),"misplaced VVC end of sequence")?;
         check(a.slices.is_empty() || !matches!(n.kind,12..=17|19|20|23),"prefix NAL after VVC slice")?;
@@ -303,7 +309,7 @@ impl Stored {
 fn orphan_suffix_does_not_apply_to_the_next_picture() {
     let mut d = Decoder::new();
     match d.decode(&[&[0,193,132,4,1,128,7,9,128]]) {
-        Err(e) => assert!(e.message.contains("suffix before first slice")),
+        Err(e) => assert!(e.message.contains("suffix before first slice (NAL type 24)")),
         Ok(_) => panic!("accepted an orphan decoded picture hash"),
     }
 }
