@@ -14,6 +14,36 @@ Original is main. Batch groups output conversion. Native adds byte planes and sh
 
 ## Measurements
 
+These tables compare main (original and old), the integer-copy trial (final and whole-null) and the shipped sparse DCT change (shipping and new). The shipping build and the original use the repository release profile. The decode-only runs use a separate IVF harness with identical decoder sources.
+
+Seven interleaved runs per build. Other repository test and build jobs were excluded from the measurement window. Median elapsed ms / peak RSS KiB / process CPU ms. Each process reads the complete file. Raw output goes to tmpfs and is compared byte for byte outside the timed interval. The no-output builds pass every picture to black_box and check the frame count. The ffmpeg no-output run uses the null muxer. The ffmpeg raw run uses the same pixel format with the rawvideo muxer. Ratios use elapsed time, including process startup.
+
+### All frames to raw output
+
+| Build | 8-bit | 10-bit |
+|---|---:|---:|
+| original | 826.35 / 178760 / 1769.52 | 965.9 / 189512 / 2042.72 |
+| final | 433.12 / 98604 / 1102.17 | 763.49 / 161064 / 1966.92 |
+| shipping | 470.84 / 98612 / 1155.23 | 607.58 / 161008 / 1565.39 |
+| ff | 78.17 / 114436 / 177.63 | 125.85 / 193052 / 311.16 |
+
+Elapsed relative to ffmpeg 9.1 is 6.02× and 4.83× for 8 and 10 bits respectively.
+
+### Decode without writing pictures
+
+| Build | 8-bit | 10-bit |
+|---|---:|---:|
+| old | 705.82 / 179132 / 1700.67 | 955.36 / 181532 / 2242 |
+| whole-null | 506.09 / 98540 / 1290.24 | 604.52 / 155352 / 1631.2 |
+| new | 447.94 / 93616 / 1168.84 | 642.12 / 158660 / 1701.67 |
+| ff | 67.71 / 82680 / 144.99 | 92.14 / 125380 / 210.22 |
+
+Elapsed relative to ffmpeg 9.1 is 6.62× and 6.97× for 8 and 10 bits respectively.
+
+Compared with main, the final code reduced raw-output wall time by 43% at 8 bits and 37% at 10 bits. Eight-bit peak RSS fell 45% with raw output and 48% without it. The sparse DCT change improved 10-bit raw and 8-bit decode-only medians in this repeat. It lost time against the integer-copy trial on 8-bit raw and 10-bit decode-only. All tested outputs were byte-identical. Neither depth reached 3×. The final cargo binary also passed the odd-size checks, the six component cases and the 30 existing decoder cases.
+
+## Intermediate trials
+
 Five interleaved runs per build. The end of the HEVC regression script overlapped the start of the 8-bit raw runs. The repository build and test queue was paused throughout. The labels final and new in these trial tables denote the integer-translation version before sparse DCT. Ratios below these tables refer to that intermediate version. Median elapsed ms / peak RSS KiB / process CPU ms. Each process reads the complete file. Raw output goes to tmpfs and is compared byte for byte outside the timed interval. The no-output builds pass every picture to black_box and check the frame count. The ffmpeg no-output run uses the null muxer. The ffmpeg raw run uses the same pixel format with the rawvideo muxer. Ratios use elapsed time, including process startup.
 
 ### All frames to raw output
@@ -41,7 +71,7 @@ Elapsed relative to ffmpeg 9.1 is 5.64× and 5.44× for 8 and 10 bits respective
 
 Elapsed relative to ffmpeg 9.1 is 8.40× and 8.27× for 8 and 10 bits respectively.
 
-Sparse is the accepted follow-up to the integer-translation version. Skip zero pairs in an inverse rotation and fill DC-only DCT lines with the single rounded cosine product. The sparse raw trial matched every byte. It reduced median wall time at both depths, especially 10 bits. Grouped writes alone barely changed 8-bit timing. Native storage and parallel enhancement gave larger savings. The integer translation shortcut alone increased 10-bit wall time. The final cargo build and its no-output measurement are pending.
+Sparse is the accepted follow-up to the integer-translation version. Skip zero pairs in an inverse rotation and fill DC-only DCT lines with the single rounded cosine product. The sparse raw trial matched every byte. It reduced median wall time at both depths, especially 10 bits. Grouped writes alone barely changed 8-bit timing. Native storage and parallel enhancement gave larger savings. The integer translation shortcut alone increased 10-bit wall time.
 
 ## Earlier runs with background tests
 
