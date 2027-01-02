@@ -237,13 +237,61 @@ pub fn keyframe(w:usize,h:usize,planes:[&[u8];3]) -> R<Vec<u8>> {
         }
     }
     let first = header.finish();
+    assemble(w,h,first,tokens.finish())
+}
+
+fn assemble(w:usize,h:usize,first:Vec<u8>,mut bytes:Vec<u8>) -> R<Vec<u8>> {
     if first.len()>=1<<19 { return Err(unsupported("unsupported_format","VP8 first partition too large")); }
-    let mut bytes = Vec::new();
-    bytes.extend(&((first.len() as u32*32+16).to_le_bytes())[..3]);
-    bytes.extend([0x9d,1,0x2a]);
-    bytes.extend((w as u16).to_le_bytes());
-    bytes.extend((h as u16).to_le_bytes());
-    bytes.extend(first);
-    bytes.extend(tokens.finish());
+    // The token partition dominates large frames. Shift it in its own
+    // allocation instead of keeping two complete copies during assembly.
+    let prefix = 10+first.len();
+    let len = bytes.len();
+    bytes.resize(len+prefix,0);
+    bytes.copy_within(..len,prefix);
+    bytes[..3].copy_from_slice(&((first.len() as u32*32+16).to_le_bytes())[..3]);
+    bytes[3..6].copy_from_slice(&[0x9d,1,0x2a]);
+    bytes[6..8].copy_from_slice(&(w as u16).to_le_bytes());
+    bytes[8..10].copy_from_slice(&(h as u16).to_le_bytes());
+    bytes[10..prefix].copy_from_slice(&first);
     Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn assembly_reuses_spare_token_capacity() {
+        let mut tokens = Vec::with_capacity(2048);
+        tokens.resize(1024,43);
+        let storage = tokens.as_ptr();
+        let packet = assemble(1,1,vec![9;2],tokens).unwrap();
+        assert_eq!(packet.as_ptr(),storage);
+        assert_eq!(&packet[..12], &[80,0,0,157,1,42,1,0,1,0,9,9]);
+        assert_eq!(&packet[12..], &[43;1024]);
+        assert!(assemble(1,1,vec![0;1<<19],vec![]).is_err());
+    }
+
+    #[test]
+    fn edge_extension_and_keyframe_layout() {
+        assert_eq!(average(&[0,1,2,3],2,2,0,0),2);
+        assert_eq!(average(&[0,1],2,1,0,0),1);
+        let flat = keyframe(256,256,[&[128;65536],&[128;16384],&[128;16384]]).unwrap();
+        assert_eq!(&flat[..3], &[176,47,0]);
+        assert_eq!(average(&[0,1,2,3],2,2,4,4),3);
+        let pixel = [&[128][..];3];
+        assert!(keyframe(0,1,[&[];3]).is_err());
+        assert!(keyframe(usize::MAX,1,pixel).is_err());
+        assert!(keyframe(1,1,pixel).is_ok());
+        assert!(keyframe(3,1,[&[0;3],&[0],&[0;2]]).is_err());
+        let y:Vec<_> = (0..33*17).map(|i| ((i%33/4)*29+(i/33/4)*3) as u8).collect();
+        let u:Vec<_> = (0..17*9).map(|i| ((i%17/4)*60) as u8).collect();
+        let packet = keyframe(33,17,[&y,&u,&[150;153]]).unwrap();
+        // Regression bytes of the example checked by an independent decoder.
+        assert_eq!(packet.len(),469);
+        assert_eq!(&packet[14..22], &[11,179,182,19,192,127,128,255]);
+        assert_eq!(&packet[..10], &[176,31,0,157,1,42,33,0,17,0]);
+        assert_eq!(&packet[263..271], &[254,210,49,226,66,2,91,52]);
+        assert_eq!(&packet[461..], &[17,115,247,175,141,128,0,0]);
+    }
 }
