@@ -29,3 +29,5 @@ Isolated rustc --test passed 26 Opus tests. Rejected 2,048 malformed interleaved
 * https://www.rfc-editor.org/rfc/rfc8251
 * https://www.rfc-editor.org/rfc/rfc3533 and https://www.rfc-editor.org/rfc/rfc7845
 * https://ffmpeg.org/ffmpeg-codecs.html#libopus-1
+
+Linux repository checks passed. Initial cargo test ran 1,019 tests, cargo clippy reported no warnings, and python3 .claude/skills/verify/check.py opus-encoder passed with the added tests and both examples.
