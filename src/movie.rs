@@ -7,7 +7,8 @@ use crate::decimal::Dec;
 use crate::edit_list::{read_edit_list, Edit, NORMAL_RATE};
 use crate::gapless;
 use crate::input::{Input, Source};
-use crate::{flac_file, matroska, raw_sound, transport};
+use crate::{avi_file, flac_file, flv_file, images, matroska, mpeg_ps_file, mxf_file, ogg_file, pcm_files_file, raw_sound, transport};
+use crate::mp3;
 use crate::mpeg_audio;
 use crate::mux::foreign::Foreign;
 use crate::sample_entry::{self, Description};
@@ -857,12 +858,37 @@ fn box_header<S: Source + ?Sized>(source: &S, at: u64) -> R<([u8; 4], Result<(u6
     Ok((typ, u32_at(&d, 0).ok_or(BadBox::CutShort).and_then(|size| box_lengths(size, large, left))))
 }
 
-/// Whether one of the first eight boxes has a type of this format.
+/// Reads another format as if it was a movie of this one.
+type Reader = fn(Input) -> R<(Input, Foreign)>;
+
+/// The reader for `source`, if it is in one of the formats that have one.
+fn reader_of<S: Source + ?Sized>(source: &S) -> R<Option<Reader>> {
+    Ok(Some(match () {
+        _ if matroska::is_matroska(source)? => matroska::read,
+        _ if flac_file::is_flac(source)? => flac_file::read,
+        _ if avi_file::is_avi(source)? => avi_file::read,
+        _ if flv_file::is_flv(source)? => flv_file::read,
+        _ if ogg_file::is_ogg(source)? => ogg_file::read,
+        _ if mxf_file::is_mxf(source)? => mxf_file::read,
+        _ if pcm_files_file::is_pcm_files(source)? => pcm_files_file::read,
+        _ if mpeg_ps_file::is_mpeg_ps(source)? => mpeg_ps_file::read,
+        _ if transport::is_transport(source)? => transport::read,
+        _ if raw_sound::is_raw_sound(source)? => raw_sound::read,
+        _ if images::is_image(source)? => images::read,
+        _ => return Ok(None),
+    }))
+}
+
+/// Whether one of the first eight boxes has a type of this format, or a reader knows it.
 pub fn is_recognized<S: Source + ?Sized>(source: &S) -> R<bool> {
-    Ok(has_boxes(source)? || matroska::is_matroska(source)? || flac_file::is_flac(source)? || transport::is_transport(source)? || raw_sound::is_raw_sound(source)?)
+    Ok(has_boxes(source)? || reader_of(source)?.is_some())
 }
 
 fn has_boxes<S: Source + ?Sized>(source: &S) -> R<bool> {
+    // A JP2 file consists of boxes as well.
+    if images::is_jpeg2000(&source.bytes(0, 24)?) {
+        return Ok(false);
+    }
     let mut at = 0;
     for _ in 0..8 {
         if source.length() - at < 8 {
@@ -934,15 +960,23 @@ impl Movie {
         Movie::read_input(Input::open(path)?)
     }
 
+    /// Refuses a file with a single picture, because nearly everybody needs times.
     pub fn read_input(input: Input) -> R<Movie> {
-        let (input, foreign) = match () {
-            _ if has_boxes(&input)? => return Movie::read_boxes(input),
-            _ if matroska::is_matroska(&input)? => matroska::read(input)?,
-            _ if flac_file::is_flac(&input)? => flac_file::read(input)?,
-            _ if transport::is_transport(&input)? => transport::read(input)?,
-            _ if raw_sound::is_raw_sound(&input)? => raw_sound::read(input)?,
-            _ => return Movie::read_boxes(input),
-        };
+        let movie = Movie::read_any(input)?;
+        if movie.is_still() { Err(images::refused()) } else { Ok(movie) }
+    }
+
+    /// Whether it is a single picture. Its duration then means nothing.
+    pub fn is_still(&self) -> bool {
+        self.foreign.as_ref().is_some_and(|foreign| matches!(foreign.format, "jpeg" | "png" | "gif" | "webp" | "jpeg2000"))
+            && self.tracks.iter().all(|track| track.samples.count() == 1)
+    }
+
+    /// The same, also for a file with a single picture.
+    pub fn read_any(input: Input) -> R<Movie> {
+        let reader = if has_boxes(&input)? { None } else { reader_of(&input)? };
+        let Some(reader) = reader else { return Movie::read_boxes(input) };
+        let (input, foreign) = reader(input)?;
         Ok(Movie { foreign: Some(foreign), ..Movie::read_boxes(input)? })
     }
 
@@ -1823,7 +1857,12 @@ impl Track {
             return Preroll::Samples(distance as usize);
         }
         match self.codec.as_str() {
-            "mp3" => Preroll::Bytes(511),
+            "mp3" => {
+                let (_, place) = &self.entries[0];
+                let stated = sample_entry::describe(&moov[place.clone()], self.stsd_version, self.kind);
+                let (bytes, others) = mp3::reach(stated.sample_rate.unwrap_or(0), stated.channels.unwrap_or(0));
+                Preroll::Bytes { bytes, others, more: mp3::RUN_UP }
+            }
             // Each frame of uncompressed sound stands for itself.
             "sowt" | "twos" | "raw" | "none" | "in24" | "in32" | "fl32" | "fl64" | "lpcm" | "ipcm" | "fpcm"
             | "ulaw" | "alaw" => Preroll::Samples(0),
@@ -1836,8 +1875,9 @@ impl Track {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Preroll {
     Samples(usize),
-    /// As many samples as hold this number of bytes, and one more.
-    Bytes(u64),
+    /// As many samples as hold this number of `bytes`, if `others` of each don't count, and
+    /// some `more`.
+    Bytes { bytes: u32, others: u32, more: usize },
 }
 
 // ===================== The timeline =====================

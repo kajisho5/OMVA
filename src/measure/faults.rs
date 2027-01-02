@@ -13,7 +13,7 @@ use crate::picture;
 use crate::presented::Pictures;
 use crate::probe::{self, Kind};
 use crate::sound::{quantized, Sound};
-use crate::{unsupported, PErr, R};
+use crate::{unsupported, video, PErr, R};
 
 /// So many full-scale samples in a row are clipped (§3.2).
 const CLIPPED: u64 = 3;
@@ -441,11 +441,7 @@ fn look(pictures: &Pictures, params: &Params) -> R<Still> {
     let mut times = pictures.times();
     pictures.each(
         |picture| {
-            let (width, plane) = (picture.width as usize, &picture.planes[0]);
-            let rows = plane.data.chunks(plane.stride as usize).take(picture.height as usize);
-            let mut luma = Vec::with_capacity(width * picture.height as usize);
-            rows.for_each(|row| luma.extend_from_slice(&row[..width]));
-            Ok(luma)
+            video::luma_of(&picture)
         },
         |luma| {
             let time = times.next().ok_or_else(|| mismatch("more pictures were decoded than the movie shows"))?;

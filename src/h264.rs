@@ -37,6 +37,8 @@ pub mod cabac;
 pub mod deblock;
 #[path = "h264_dpb.rs"]
 pub mod dpb;
+#[cfg(test)]
+pub(crate) use dpb::fields::tests as field_tests;
 #[path = "h264_inter.rs"]
 pub mod inter;
 #[path = "h264_mc.rs"]
@@ -108,6 +110,11 @@ pub struct DecodedFrame {
     pub width: u32,
     pub height: u32,
     pub planes: [Plane; 3],
+    /// How opaque each pixel is, if the picture is transparent in parts.
+    pub alpha: Option<Vec<u8>>,
+    /// For how many samples of luma there is one of each colour: across and down. 2 and 2
+    /// is 4:2:0.
+    pub places: (u32, u32),
     pub color: ColorInfo,
     /// The width and the height of a sample, if the stream states them.
     pub sample_aspect: Option<(u16, u16)>,
@@ -855,13 +862,16 @@ pub struct Pps {
     pub scaling_8x8_present: [bool; 6],
 }
 
-fn parse_pps(data: &[u8], sps_map: &HashMap<u32, Sps>) -> R<Pps> {
+pub(crate) fn parse_pps(data: &[u8], sps_map: &HashMap<u32, Sps>) -> R<Pps> {
     let mut br = BitReader::new(data);
     let id = br.ue()?;
     let sps_id = br.ue()?;
     let entropy_coding_mode_flag = br.bit()? == 1;
     let bottom_field_pic_order_in_frame_present_flag = br.bit()? == 1;
     let num_slice_groups_minus1 = br.ue()?;
+    if num_slice_groups_minus1 > 7 {
+        return Err(crate::corrupt("invalid_bitstream", "a picture parameter set states more than eight slice groups (A.2)"));
+    }
     if num_slice_groups_minus1 > 0 {
         // Parse fully to stay bitstream-synchronised; FMO itself is gated
         // at slice-decode time with a backend_failure error.
@@ -2472,7 +2482,7 @@ impl Task {
         let planes = [(); 3].map(|_| Plane { data: Vec::new(), stride: 0 });
         let sample_aspect = sps.sample_aspect;
         let frame =
-            DecodedFrame { source_index, pts, random_access, width, height, planes, color, sample_aspect, is_interlaced };
+            DecodedFrame { source_index, pts, random_access, width, height, planes, alpha: None, places: (2, 2), color, sample_aspect, is_interlaced };
         Ok(Decoded { frame, crop, samples })
     }
 }

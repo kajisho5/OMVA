@@ -349,11 +349,11 @@ fn tracks_of_unknown_codecs_are_described_but_not_copied() {
 fn unknown_codecs_keep_their_size_and_rate() {
     let video = element(0xE0, &[uint(0xB0, 64), uint(0xBA, 48)].concat());
     let audio = element(0xE1, &[real(0xB5, 96000.0), uint(0x9F, 6), uint(0x6264, 24)].concat());
-    let tracks = [entry(1, 1, "V_FFV1", &video), entry(2, 2, "A_DTS", &audio)];
+    let tracks = [entry(1, 1, "V_THEORA", &video), entry(2, 2, "A_DTS", &audio)];
     let blocks = [simple(1, 0, &[1]), simple(2, 0, &[1])];
     let movie = read_all(file(&[], &tracks, &[cluster(0, &blocks)])).unwrap();
     let [pictures, sound] = [0, 1].map(|index| &movie.tracks[index]);
-    assert_eq!((&*pictures.codec, pictures.width, pictures.height), ("ffv1", Some(64), Some(48)));
+    assert_eq!((&*pictures.codec, pictures.width, pictures.height), ("theora", Some(64), Some(48)));
     assert_eq!((&*sound.codec, sound.sample_rate, sound.channels), ("dts", Some(96000), Some(6)));
 }
 

@@ -1,4 +1,4 @@
-# OMVA faults Component Specification v0.1 Draft
+# OMVA faults Component Specification v0.2 Draft
 
 Created 2027-01-01. This document states what `faults` looks for in a movie or a sound file, and what it reports. Error codes are those of the OMVA Error Taxonomy Registry.
 
@@ -57,7 +57,7 @@ The first track of pictures is examined, with the pictures and times that the mo
 
 ### 4.1 `still_picture`
 
-The difference of two pictures is the mean of |a − b| / 255 over all samples of luma. More than 8 bits are rounded to 8 first. A still part begins with a picture and goes on as long as the difference to **this first one** is at most the limit. The next part begins with the picture that ends it. A pause in which the movie shows nothing ends a part, too. Parts of at least the minimum duration are reported, with the largest difference in them (`difference`).
+The difference of two pictures is the mean of |a − b| / 255 over all samples of luma. For pictures in G, B and R it is formed as `black` does (black-spec.md §5.1). Transparent pictures are not examined, and are named in `not_examined`, because what they look like depends on what is behind them. More than 8 bits are rounded to 8 first. A still part begins with a picture and goes on as long as the difference to **this first one** is at most the limit. The next part begins with the picture that ends it. A pause in which the movie shows nothing ends a part, too. Parts of at least the minimum duration are reported, with the largest difference in them (`difference`).
 
 The first picture is the reference, not the one before, so that a slow movement is not taken for a still picture however slow it is.
 
@@ -122,4 +122,5 @@ For each track of sound: the time at which its sound begins minus the time at wh
 
 ## 8. Change History
 
+- v0.2 (2027-01-02): **The luma of pictures in G, B and R is formed from all three planes**, as §3 says. Until now only G was used, so that a picture in which only red and blue moved was reported as still. Transparent pictures are refused
 - v0.1 (2027-01-01): first version

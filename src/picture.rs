@@ -1,23 +1,30 @@
-//! The pictures of an H.264, HEVC, AV1, VP9, VP8 or MPEG-2 track in an MP4 or MOV file: which track is meant,
+//! The pictures of a track in an MP4 or MOV file: which track is meant,
 //! which samples a decoder needs for a picture, and in which form it takes
 //! them. The rules are those of the frame specification, §3 and §4.4.
 
 use crate::h264::{self, AccessUnitIn, ColorInfo, Stated};
+use crate::images::Coding;
 use crate::input::Input;
-use crate::movie::{u16_at, Movie, Sample, Timeline, Track};
+use crate::movie::{u16_at, u32_at, Movie, Sample, Timeline, Track};
 use crate::probe::{kind, Kind};
-use crate::video::{self, Config, HevcConfig};
-use crate::sample_entry::picture_esds;
-use crate::{av1, corrupt, mpeg2, parse_boxes_full, unsupported, vp8, vp9, PErr, R};
+use crate::video::{self, Config, Ffv1Config, HevcConfig};
+use crate::sample_entry::{entry_content, foreign_codec, picture_esds};
+use crate::{av1, corrupt, ffv1, images, mpeg2, parse_boxes_full, unsupported, vp8, vp9, PErr, R};
 use std::ops::Range;
 
 /// Read the movie `input` and find its video track `number`, counted from 1.
 /// Returns the index of the track among all tracks.
 pub fn open(input: Input, number: u64) -> R<(Movie, usize)> {
+    let (movie, index) = open_any(input, number)?;
+    if movie.is_still() { Err(images::refused()) } else { Ok((movie, index)) }
+}
+
+/// The same, also for a file with a single picture.
+pub fn open_any(input: Input, number: u64) -> R<(Movie, usize)> {
     if !matches!(kind(&input)?, Kind::Movie) {
         return Err(unsupported("unsupported_format", "the file is not an MP4 or MOV file"));
     }
-    let movie = Movie::read_input(input)?;
+    let movie = Movie::read_any(input)?;
     let videos: Vec<usize> = (0..movie.tracks.len()).filter(|&i| movie.tracks[i].kind == "video").collect();
     if videos.is_empty() {
         return Err(unsupported("no_video_track", "the file has no video track"));
@@ -51,6 +58,8 @@ pub fn configuration(movie: &Movie, track: &Track, sample: usize) -> R<Config> {
     let Some((typ, place)) = samples.next().and_then(|s| track.entries.get(s.entry as usize)) else {
         return Err(corrupt("invalid_header", "a sample uses a sample entry that does not exist"));
     };
+    // Of the pictures, as the entry states it.
+    let rows = u16_at(&movie.moov[place.clone()], 34).unwrap_or(0);
     let name = match typ {
         b"avc1" => b"avcC",
         b"hvc1" | b"hev1" => b"hvcC",
@@ -58,16 +67,31 @@ pub fn configuration(movie: &Movie, track: &Track, sample: usize) -> R<Config> {
         b"vp09" | b"vp08" => b"vpcC",
         // QuickTime has nothing but the stream.
         b"m2v1" => return Ok(Config::Mpeg2(Vec::new(), colours_of(&movie.moov[place.clone()])?)),
+        // The names of QuickTime. Its formats with two fields in a sample have others.
+        b"jpeg" => return Ok(Config::Single(Coding::Jpeg(colours_of(&movie.moov[place.clone()])?, rows))),
+        b"png " => return Ok(Config::Single(Coding::Png(colours_of(&movie.moov[place.clone()])?))),
+        // The names of files that are read as a movie (images.rs).
+        b"webp" => return Ok(Config::Single(Coding::Webp(ColorInfo::default()))),
+        b"jp2 " => return Ok(Config::Single(Coding::Jpeg2000(ColorInfo::default()))),
+        b"FFV1" => return ffv1_configuration(&movie.moov[place.clone()], track.stsd_version),
+        b"mp4v" if picture_esds(&movie.moov[place.clone()]).object_type_indication == Some(0x6C) => {
+            return Ok(Config::Single(Coding::Jpeg(colours_of(&movie.moov[place.clone()])?, rows)));
+        }
+        // mp4ra.org has this number for PNG.
+        b"mp4v" if picture_esds(&movie.moov[place.clone()]).object_type_indication == Some(0x6D) => {
+            return Ok(Config::Single(Coding::Png(colours_of(&movie.moov[place.clone()])?)));
+        }
         // ISO/IEC 14496-1: the profiles of MPEG-2 have these numbers.
         b"mp4v" if matches!(picture_esds(&movie.moov[place.clone()]).object_type_indication, Some(0x60..=0x65)) => {
             let entry = &movie.moov[place.clone()];
             return Ok(Config::Mpeg2(picture_esds(entry).asc, colours_of(entry)?));
         }
         // The vpcC box has no number for these colours, so this is how Matroska is read.
-        b"mkv " if crate::sample_entry::foreign_codec(&movie.moov[place.clone()], track.stsd_version, track.kind) == b"V_VP9" => {
+        b"mkv " if foreign_codec(&movie.moov[place.clone()], track.stsd_version, track.kind) == b"V_VP9" => {
             return Err(unsupported("unsupported_codec", "the first picture of the VP9 track has 4:4:0 colours, or is damaged"));
         }
-        _ => return Err(unsupported("unsupported_codec", "the pictures are neither H.264 (avc1), HEVC (hvc1, hev1), AV1 (av01), VP9 (vp09), VP8 (vp08) nor MPEG-2 (m2v1, mp4v)")),
+        b"mkv " if let Some(config) = animation_configuration(&movie.moov[place.clone()], track) => return Ok(config),
+        _ => return Err(unsupported("unsupported_codec", "the pictures are neither H.264 (avc1), HEVC (hvc1, hev1), AV1 (av01), VP9 (vp09), VP8 (vp08), MPEG-2 (m2v1, mp4v), JPEG (jpeg, mp4v), PNG (png, mp4v) nor FFV1 (FFV1)")),
     };
     let entry = &movie.moov[place.clone()];
     // The fields of a sample entry for video end there.
@@ -87,6 +111,28 @@ pub fn configuration(movie: &Movie, track: &Track, sample: usize) -> R<Config> {
         b"av1C" => read_av1_configuration(record).map(Config::Av1),
         b"vpcC" => read_vp_configuration(record).map(if typ == b"vp08" { Config::Vp8 } else { Config::Vp9 }),
         _ => read_hevc_configuration(record).map(Config::Hevc),
+    }
+}
+
+/// The configuration record is the content of a box (RFC 9043 §4.3.3.2).
+fn ffv1_configuration(entry: &[u8], stsd_version: u8) -> R<Config> {
+    let (Some(width), Some(height)) = (u16_at(entry, 32), u16_at(entry, 34)) else {
+        return Err(corrupt("truncated", "the sample entry of FFV1 ends inside a field"));
+    };
+    Ok(Config::Ffv1(Ffv1Config {
+        width: width as usize,
+        height: height as usize,
+        record: entry_content(entry, stsd_version, false, b"glbl").unwrap_or_default().to_vec(),
+        color: colours_of(entry)?,
+    }))
+}
+
+fn animation_configuration(entry: &[u8], track: &Track) -> Option<Config> {
+    let content = entry_content(entry, track.stsd_version, false, images::HEADER)?;
+    match foreign_codec(entry, track.stsd_version, track.kind) {
+        images::GIF => Some(Config::Gif(content.to_vec())),
+        images::WEBP => Some(Config::Webp(u32_at(content, 0)? as usize, u32_at(content, 4)? as usize)),
+        _ => None,
     }
 }
 
@@ -257,6 +303,11 @@ pub enum Units {
     Vp9,
     Vp8,
     Mpeg2,
+    /// Each picture stands for itself.
+    Single,
+    Ffv1,
+    /// The file says with which pictures decoding can begin.
+    Stated,
 }
 
 impl Units {
@@ -268,6 +319,9 @@ impl Units {
             Config::Vp9(_) => Units::Vp9,
             Config::Vp8(_) => Units::Vp8,
             Config::Mpeg2(..) => Units::Mpeg2,
+            Config::Single(_) => Units::Single,
+            Config::Ffv1(_) => Units::Ffv1,
+            Config::Gif(_) | Config::Webp(..) => Units::Stated,
         })
     }
 }
@@ -335,6 +389,14 @@ pub fn content(movie: &Movie, sample: &Sample, units: Units) -> R<Content> {
             return Ok(Content { idr, is_needed: true, ..Content::default() });
         }
         Units::Mpeg2 => return mpeg2_content(movie, sample),
+        Units::Single => return Ok(Content { idr: true, ..Content::default() }),
+        Units::Ffv1 => {
+            let mut start = [0; 8];
+            let start = &mut start[..sample.size.min(8) as usize];
+            movie.read(sample.offset, start)?;
+            return Ok(Content { idr: ffv1::is_key(start)?, is_needed: true, ..Content::default() });
+        }
+        Units::Stated => return Ok(Content { idr: sample.sync, is_needed: true, ..Content::default() }),
     };
     let mut content = Content::default();
     let is_whole = first_bytes(movie, sample, length_size, |[first, second]| match temporal_layers {

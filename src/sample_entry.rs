@@ -481,7 +481,7 @@ fn picture_codec(typ: &[u8; 4], object_type: Option<u8>) -> Option<String> {
         b"apch" | b"apcn" | b"apcs" | b"apco" | b"ap4h" | b"ap4x" => "prores",
         b"AVdn" | b"AVdh" => "dnxhd",
         b"jpeg" | b"mjpa" => "mjpeg",
-        b"mjp2" => "jpeg2000",
+        b"mjp2" | b"jp2 " => "jpeg2000",
         b"m1v " => "mpeg1video",
         b"m2v1" => "mpeg2video",
         b"s263" | b"h263" | b"H263" => "h263",

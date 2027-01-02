@@ -102,6 +102,72 @@ def check_gray(path, folder):
         raise AssertionError("gray pictures changed")
 
 
+def bt709(pixels):
+    """The planes Y, Cb and Cr by the definition of BT.709 in real numbers, from pixels R, G
+    and B with the range of computers."""
+    pixels = list(pixels)
+    luma = [0.2126 * r + 0.7152 * g + 0.0722 * b for r, g, b in pixels]
+    return ([16 + 219 / 255 * y for y in luma], [128 + 224 / 255 * (p[2] - y) / 1.8556 for p, y in zip(pixels, luma)],
+            [128 + 224 / 255 * (p[0] - y) / 1.5748 for p, y in zip(pixels, luma)])
+
+
+def coarse(plane, w, h, across, down):
+    """A plane of colour as 4:2:0 has it. Its samples lie in the middle of two lines, and at
+    the first of two columns."""
+    weights = ((-1, 1), (0, 2), (1, 1)) if across == 1 else ((0, 1),)
+    rows = (0, 1) if down == 1 else (0,)
+    value = lambda x, y: sum(k * plane[(y + j) // down * (w // across) + min(w - 1, max(0, x + i)) // across] for i, k in weights for j in rows)
+    whole = sum(k for _, k in weights) * len(rows)
+    return [value(x, y) / whole for y in range(0, h, 2) for x in range(0, w, 2)]
+
+
+def check_colors(path, folder, matrix=BT601):
+    """More samples of colour than 4:2:0 has, or R, G and B: frame uses each of them, black
+    does not take one of them for luma, and convert gives those of 4:2:0."""
+    (w, h), fmt = SIZE, decoded_format(path)
+    is_rgb = fmt.startswith("gbrp")
+    across, down = (1, 1) if is_rgb else {"420": (2, 2), "422": (2, 1), "444": (1, 1), "440": (1, 2)}[fmt[3:6]]
+    depth = next((d for d in (10, 12) if fmt.endswith(f"{d}le")), 8)
+    size, wide = w * h + 2 * (w // across) * (h // down), 1 if depth == 8 else 2
+    data, png, out = decoded(path, fmt)[13 * size * wide:14 * size * wide], folder / "frame.png", folder / "changed.mp4"
+    values = [int.from_bytes(data[i:i + wide], "little") for i in range(0, len(data), wide)]
+    if depth > 8:
+        values = [min(255, (v + (1 << (depth - 9))) >> (depth - 8)) for v in values]
+    first, second, third = values[:w * h], values[w * h:(w * h + size) // 2], values[(w * h + size) // 2:]
+    at = lambda plane, x, y: plane[y // down * (w // across) + x // across]
+    a, b, c, d = matrix
+    is_full = is_rgb and run("ffprobe", "-v", "error", "-show_entries", "stream=color_range", "-of", "csv=p=0", path).decode().strip() == "pc"
+    expected = bytearray()
+    for y in range(h):
+        for x in range(w):
+            one, two, three = first[y * w + x], at(second, x, y), at(third, x, y)
+            if is_full:
+                expected += bytes((three, one, two))
+                continue
+            luma, u, v = 298 * (one - 16) + 128, two - 128, three - 128
+            sums = (luma + a * v, luma - b * u - c * v, luma + d * u)
+            if is_rgb:
+                sums = [298 * (value - 16) + 128 for value in (three, one, two)]
+            expected += bytes(min(255, max(0, s >> 8)) for s in sums)
+    program("frame", path, "--time", f"{13.5 / RATE:.6f}", "--output", png, "--overwrite")
+    if decoded(png, "rgb24") != expected:
+        raise AssertionError((path, fmt, "the picture of frame"))
+
+    if is_rgb:
+        if not is_full:
+            raise AssertionError("R, G and B with the range of television are not expected here")
+        first, second, third = bt709(zip(third, first, second))
+    second, third = (coarse(plane, w, h, across, down) for plane in (second, third))
+    program("convert", path, "--qp", "6", "--output", out, "--overwrite")
+    picture = decoded(out, "yuv420p")[13 * (w * h * 3 // 2):][:w * h * 3 // 2]
+    found = picture[:w * h], picture[w * h:w * h * 5 // 4], picture[w * h * 5 // 4:]
+    errors = [difference(a, b) for a, b in zip(found, (first, second, third))]
+    if errors[0] > 1.5 or max(errors) > 12:
+        raise AssertionError((path, fmt, "the picture of convert", errors))
+    if program("black", path, "--min-duration", "0")["segments"]:
+        raise AssertionError((path, fmt, "is not black"))
+
+
 def decoded_format(path):
     return run("ffprobe", "-v", "error", "-show_entries", "stream=pix_fmt", "-of", "csv=p=0", path).decode().strip()
 
@@ -142,3 +208,59 @@ def check_sizes(first, second, folder):
             raise AssertionError((time, size, report))
     check_refused(both, "unsupported_format", folder, "black", "convert")
     print("[OK] programs: the size changes within the track")
+
+
+def same_pixels(a, b):
+    """Whether two pictures in RGBA look the same: what cannot be seen has no colour."""
+    clear = lambda data: [data[i:i + 4] if data[i + 3] else bytes(4) for i in range(0, len(data), 4)]
+    return len(a) == len(b) and clear(a) == clear(b)
+
+
+def check_pixels(path, codec, folder, size, times, pictures=None):
+    """Each picture of a movie whose pixels are kept without loss. `times` has the moment at
+    which each picture begins and the end of the last one, or is None for a single picture."""
+    png, n = folder / "frame.png", 4 * size[0] * size[1]
+    pictures = pictures or decoded(path, "rgba")
+    report = program("probe", path)
+    stream = report["streams"][0]
+    found = stream["codec_name"], stream["width"], stream["height"], stream.get("duration")
+    if found != (codec, *size, times and times[-1]) or len(pictures) != n * (len(times) - 1 if times else 1):
+        raise AssertionError((path, found, times, len(pictures) / n))
+    for number in range(len(pictures) // n):
+        middle = [] if times is None else ["--time", f"{(times[number] + times[number + 1]) / 2:.6f}"]
+        shown = program("frame", path, *middle, "--output", png, "--overwrite")["frame"]
+        if (shown["codec_name"], shown["backend_id"]) != (codec, f"omva-cpu-{codec}"):
+            raise AssertionError((path, shown))
+        if not same_pixels(decoded(png, "rgba"), pictures[n * number:n * (number + 1)]):
+            raise AssertionError((path, "picture", number, "differs"))
+    return report
+
+
+def check_converted(path, folder, size, most=12):
+    """The first picture of convert, from pixels without loss."""
+    (w, h), out = size, folder / "changed.mp4"
+    report = program("convert", path, "--qp", "6", "--output", out, "--overwrite")
+    data, pixels = decoded(out, "yuv420p"), decoded(path, "rgba")[:4 * w * h]
+    found = data[:w * h], data[w * h:w * h * 5 // 4], data[w * h * 5 // 4:w * h * 3 // 2]
+    first, *colors = bt709(pixels[i:i + 3] for i in range(0, len(pixels), 4))
+    errors = [difference(a, b) for a, b in zip(found, (first, *(coarse(plane, w, h, 1, 1) for plane in colors)))]
+    if errors[0] > 1.5 or max(errors) > most:
+        raise AssertionError((path, "the picture of convert", errors))
+    return report
+
+
+def check_transparent(path, folder, is_large=True):
+    """A movie that is transparent in parts has no brightness of its own."""
+    program("black", path, fails="unsupported_format")
+    (skipped,) = program("faults", path)["not_examined"]
+    assert (skipped["kind"], skipped["reason"].split(":")[0]) == ("still_picture", "unsupported_format"), skipped
+    if is_large:
+        program("convert", "--qp", "30", path, "--output", folder / "clear.mp4", fails="unsupported_format")
+
+
+def check_no_copy(path, folder):
+    """An animation is no track of a movie, but convert makes one of it."""
+    for name in ("copy.mp4", "copy.mkv"):
+        program("remux", path, "--output", folder / name, fails="unsupported_codec")
+        if (folder / name).exists():
+            raise AssertionError((path, "left an output"))

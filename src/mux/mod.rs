@@ -19,7 +19,7 @@ use crate::digest::Digest;
 use crate::input::Input;
 use crate::movie::{Chunk, Clock, Movie, Piece, Places, Samples, Shown, Timeline};
 use crate::output::{write_failed, Temporary};
-use crate::sample_entry::foreign_codec;
+use crate::sample_entry::{foreign_codec, foreign_private};
 use crate::{unsupported, PErr, R};
 use matroska::Format;
 use parameters::ParameterSets;
@@ -138,9 +138,12 @@ pub fn check_input(movie: &Movie, format: Option<Format>, is_copied: impl Fn(&Mo
             return Err(unsupported("unsupported_combination", "the file is encrypted"));
         }
         if let Some((_, place)) = track.entries.iter().find(|(typ, _)| format.is_none() && typ == b"mkv " && is_copied(movie, index)) {
-            let codec = foreign_codec(&movie.moov[place.clone()], track.stsd_version, track.kind);
-            let codec = String::from_utf8_lossy(codec).into_owned();
-            let message = format!("track {index} has the codec {codec}, which cannot be written to an MP4 or MOV file yet; an output whose name ends with .mkv can contain it, and `remux --without {index}` leaves the track out");
+            let entry = &movie.moov[place.clone()];
+            let codec = String::from_utf8_lossy(foreign_codec(entry, track.stsd_version, track.kind));
+            let message = match foreign_private(entry, track.stsd_version, track.kind) {
+                Some(_) => format!("track {index} has the codec {codec}, which cannot be written to an MP4 or MOV file yet; an output whose name ends with .mkv can contain it, and `remux --without {index}` leaves the track out"),
+                None => format!("track {index} has the codec {codec}, which cannot be written to an MP4 or MOV file; `convert --qp 20` makes H.264 of pictures that are not transparent"),
+            };
             return Err(PErr { details: Some(describe_tracks(movie)), ..unsupported("unsupported_codec", &message) });
         }
         if track.counts_frames {

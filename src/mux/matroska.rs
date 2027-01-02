@@ -4,7 +4,7 @@
 
 use super::boxes::{marks, Header};
 use super::compose::{is_enabled, orientation_of};
-use super::verify::{passed, readable, Check};
+use super::verify::{lacks_layer, passed, readable, Check};
 use super::{read_samples, Stream, Written, BLOCK};
 use crate::chapters;
 use crate::digest::Digest;
@@ -113,6 +113,15 @@ fn not_written(format: Format, track: &Track, reason: &str) -> PErr {
     unsupported("unsupported_codec", &message)
 }
 
+/// What stands in front of the first picture of MPEG-2 (H.262, §6.2.2): QuickTime and MXF keep
+/// the sequence header in the samples only.
+fn sequence_header(movie: &Movie, track: &Track, entry: usize) -> R<Option<Vec<u8>>> {
+    let Some(sample) = track.samples.iter().find(|sample| sample.entry as usize == entry) else { return Ok(None) };
+    let data = movie.input().bytes(sample.offset, sample.size.min(1 << 12) as usize)?;
+    let end = data.windows(4).position(|code| matches!(code, [0, 0, 1, 0 | 0xB8]));
+    Ok(end.filter(|_| data.starts_with(&[0, 0, 1, 0xB3])).map(|end| data[..end].to_vec()))
+}
+
 /// The codec of the samples that use the sample entry `entry`. `None` if this
 /// component has no name for it.
 fn coded(movie: &Movie, index: usize, entry: usize) -> R<Option<Coded>> {
@@ -149,12 +158,16 @@ fn coded(movie: &Movie, index: usize, entry: usize) -> R<Option<Coded>> {
                 Some(0x60..=0x65) => plain("V_MPEG2", Some(config())),
                 Some(0x6A) => plain("V_MPEG1", Some(config())),
                 Some(0x6C) => plain("V_MJPEG", Some(Vec::new())),
+                Some(0x6D) => plain("V_MS/VFW/FOURCC", windows_header(d, b"MPNG")),
                 _ => None,
             },
+            b"png " => plain("V_MS/VFW/FOURCC", windows_header(d, b"MPNG")),
             b"jpeg" => plain("V_MJPEG", Some(Vec::new())),
+            b"FFV1" => plain("V_FFV1", Some(content(b"glbl").unwrap_or_default().to_vec())),
             b"ap4x" | b"ap4h" | b"apch" | b"apcn" | b"apcs" | b"apco" => {
                 plain("V_PRORES", Some(typ.to_vec())).map(|coded| Coded { header: 8, ..coded })
             }
+            _ if movie.describe(index, entry)?.codec == "mpeg2video" => plain("V_MPEG2", sequence_header(movie, track, entry)?),
             _ => None,
         });
     }
@@ -191,6 +204,17 @@ fn coded(movie: &Movie, index: usize, entry: usize) -> R<Option<Coded>> {
             }
         }
     })
+}
+
+/// The BITMAPINFOHEADER of Windows, for a codec that Matroska has no name for. `d` is the
+/// sample entry.
+fn windows_header(d: &[u8], code: &[u8; 4]) -> Option<Vec<u8>> {
+    let side = |at: usize| d.get(at..at + 2).map(|d| u32::from(u16::from_be_bytes([d[0], d[1]])));
+    let (width, height) = (side(32)?, side(34)?);
+    let sizes = [40, width, height].map(u32::to_le_bytes).concat();
+    // One plane, and 24 bits for each pixel.
+    let size = (width as u64 * height as u64 * 3).min(u32::MAX as u64) as u32;
+    Some([&sizes[..], &[1, 0, 24, 0], code, &size.to_le_bytes(), &[0; 16]].concat())
 }
 
 /// The codec of a whole track, and the number of a sample entry in use.
@@ -1423,7 +1447,8 @@ impl File<'_> {
             if matches!(source.kind, "video" | "audio") {
                 let entry = track.samples.entries().from(0).next().unwrap_or(0) as usize;
                 let (stated, read) = (movie.describe(lane.index, lane.entry)?, output.describe(number, entry)?);
-                checks.push(same(name("codec_name"), &stated.codec, &read.codec));
+                let codec = if lacks_layer(&stated.codec, track) { &read.codec } else { &stated.codec };
+                checks.push(same(name("codec_name"), codec, &read.codec));
                 let describe = |coded: Option<&Coded>| coded.map_or("none".to_string(), |coded| {
                     let private: String = coded.private.iter().map(|byte| format!("{byte:02x}")).collect();
                     format!("{} {:?} {private}", coded.codec, coded.depth)

@@ -53,20 +53,26 @@ mod bits;
 mod cff;
 pub mod byte_stream;
 pub mod chapters;
+pub mod chroma;
 pub mod decimal;
 pub mod digest;
 pub mod edit_list;
+pub mod ffv1;
 pub mod flac;
 pub mod flac_file;
 pub mod font;
+pub mod g7xx;
 mod gapless;
 pub mod h264;
 pub mod hevc;
 mod imdct;
 pub mod h265;
 pub mod head;
+pub mod images;
 pub mod input;
 pub mod job;
+pub mod jpeg;
+pub mod jpeg2000;
 pub mod lettering;
 pub mod limiter;
 pub mod math;
@@ -82,6 +88,7 @@ pub mod mux;
 pub mod output;
 mod parallel;
 pub mod picture;
+pub mod png;
 pub mod presented;
 pub mod probe;
 pub mod process;
@@ -101,6 +108,8 @@ pub mod vp8;
 mod test_files;
 pub mod vp9;
 pub mod wav;
+pub mod gif;
+pub mod webp;
 
 /// Structured, serializable error shared by all migrated binaries.
 ///
@@ -419,3 +428,15 @@ mod tests {
         }
     }
 }
+pub mod avi;
+pub mod flv;
+pub mod ogg;
+pub mod mpeg_ps;
+pub mod mxf;
+pub mod pcm_files;
+pub mod avi_file;
+pub mod ogg_file;
+pub mod flv_file;
+pub mod mpeg_ps_file;
+pub mod mxf_file;
+pub mod pcm_files_file;

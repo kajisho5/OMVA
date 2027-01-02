@@ -2,16 +2,39 @@
 //! begins and ends, what its decoder needs, and the arrangement that a movie has
 //! instead (docs/mpegts-spec.md, §5).
 
-use crate::h264::{parse_sps, rbsp, start_code, BitReader, Sps};
-use crate::input::Source;
+use crate::h264::{parse_pps, parse_slice_header, parse_sps, rbsp, start_code, BitReader, Mmco, Pps, SliceHeader, Sps};
+use crate::input::{Input, Source};
 use crate::mux::boxes::boxed;
 use crate::mux::new_entries::{self, PictureFacts};
 use crate::{corrupt, h265, unsupported, PErr, R};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
 
 /// No unit is longer than this.
 const LONGEST: usize = 1 << 28;
+
+/// The pictures of a stream that is all there.
+pub fn pictures(data: &Input, codec: Option<Units>, mut marks: Marks) -> R<Video> {
+    let (mut units, mut mpeg) = (codec, Mpeg::default());
+    let (mut base, mut buffer) = (0, Vec::new());
+    while base < data.length() {
+        buffer.extend(data.bytes(base + buffer.len() as u64, 1 << 18)?);
+        let is_last = base + buffer.len() as u64 == data.length();
+        let used = match &mut units {
+            Some(units) => units.read(&buffer, base, &mut marks, is_last)?,
+            None => mpeg.read(&buffer, base, &mut marks, is_last)?,
+        };
+        base += used as u64;
+        buffer.drain(..used);
+        if is_last {
+            break;
+        }
+    }
+    match units {
+        Some(units) => units.finish(),
+        None => mpeg.finish(),
+    }
+}
 
 /// The times that the packets of a stream state, each with the position at which its
 /// packet begins. They are in ticks of 90 kHz.
@@ -230,6 +253,90 @@ struct Coded {
     /// The first slice, as long as the other field of its frame can follow.
     field: Option<Slice>,
     slice: Option<Slice>,
+    /// Where it is among those that are shown, as [`Order`] has it.
+    place: (u64, i64),
+}
+
+/// The order in which the pictures of H.264 are shown (§8.2.1), for containers that only
+/// state the one in which they are decoded.
+#[derive(Default)]
+struct Order {
+    sequences: HashMap<u32, Sps>,
+    sets: HashMap<u32, Pps>,
+    /// How many pictures have begun that are shown behind everything in front of them.
+    groups: u64,
+    /// Of the last picture to which others refer.
+    high: i64,
+    low: i64,
+    /// Of the last picture.
+    number: u32,
+    offset: i64,
+}
+
+impl Order {
+    /// The place of the picture that begins with the slice `unit`.
+    fn of(&mut self, number: u8, unit: &[u8]) -> R<(u64, i64)> {
+        let data = rbsp(&unit[1..unit.len().min(1 << 12)]);
+        let mut bits = BitReader::new(&data);
+        (bits.ue()?, bits.ue()?);
+        let parameters = self.sets.get(&bits.ue()?);
+        let Some((pps, sps)) = parameters.and_then(|pps| Some((pps, self.sequences.get(&pps.sps_id)?))) else {
+            // No decoder can begin here.
+            return Ok((self.groups, 0));
+        };
+        let slice = parse_slice_header(&mut BitReader::new(&data), sps, pps, number as u32, (unit[0] >> 5 & 3) as u32)?;
+        let sps = sps.clone();
+        self.place(&sps, &slice)
+    }
+
+    fn place(&mut self, sps: &Sps, slice: &SliceHeader) -> R<(u64, i64)> {
+        if slice.is_idr {
+            self.groups += 1;
+            (self.high, self.low, self.number, self.offset) = (0, 0, 0, 0);
+        }
+        let is_reference = slice.nal_ref_idc != 0;
+        if slice.frame_num < self.number {
+            self.offset += 1 << (sps.log2_max_frame_num_minus4 + 4).min(16);
+        }
+        self.number = slice.frame_num;
+        let count = match sps.pic_order_cnt_type {
+            0 => {
+                let (all, low) = (1i64 << (sps.log2_max_pic_order_cnt_lsb_minus4 + 4).min(16), slice.pic_order_cnt_lsb as i64);
+                let high = match low - self.low {
+                    less if less <= -all / 2 => self.high + all,
+                    more if more > all / 2 => self.high - all,
+                    _ => self.high,
+                };
+                if is_reference {
+                    (self.high, self.low) = (high, low);
+                }
+                high + low + if slice.field_pic { 0 } else { slice.delta_pic_order_cnt_bottom.min(0) as i64 }
+            }
+            1 => return Err(not_supported("the container does not state when the pictures are shown, and pic_order_cnt_type 1 is not supported there")),
+            _ => 2 * (self.offset + slice.frame_num as i64) - !is_reference as i64,
+        };
+        if slice.mmcos.iter().any(|operation| matches!(operation, Mmco::ClearAll)) {
+            // As if this was an IDR picture, for those behind it (§8.2.1).
+            self.groups += 1;
+            (self.high, self.number, self.offset) = (0, 0, 0);
+            self.low = if slice.field_pic { 0 } else { (-slice.delta_pic_order_cnt_bottom as i64).max(0) };
+            return Ok((self.groups, 0));
+        }
+        Ok((self.groups, count))
+    }
+}
+
+/// A frame has the place of the field that is shown first (8.2.1, equation 8-1).
+#[test]
+fn the_earlier_field_decides_about_a_frame() {
+    use crate::h264::field_tests::{header, sps};
+    let mut order = Order::default();
+    let places = [(0, 0), (4, 0), (4, 1), (4, -3)].map(|(low, below)| {
+        let mut slice = header(u32::from(low > 0), None, low);
+        slice.delta_pic_order_cnt_bottom = below;
+        order.place(&sps(), &slice).unwrap()
+    });
+    assert_eq!(places, [(1, 0), (1, 4), (1, 4), (1, 1)]);
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -262,6 +369,7 @@ pub struct Units {
     /// For how long a picture is shown, in ticks of 90 kHz.
     usual: Option<i64>,
     other_views: bool,
+    order: Option<Order>,
 }
 
 /// The stored size of pictures, and the shape of their samples.
@@ -285,7 +393,14 @@ impl Units {
             shown: None,
             usual: None,
             other_views: false,
+            order: None,
         }
+    }
+
+    /// The times count the pictures of H.264 in the order in which they are decoded. Each
+    /// gets the one that it has in the order in which they are shown.
+    pub fn ordered(self) -> Units {
+        Units { order: Some(Order::default()), ..self }
     }
 
     pub fn read(&mut self, data: &[u8], base: u64, marks: &mut Marks, is_end: bool) -> R<usize> {
@@ -353,10 +468,17 @@ impl Units {
                 self.shape((sps.display_size(), sps.sample_aspect))?;
                 self.usual = sps.tick.and_then(|(units, scale)| ticks(2 * units as i64, scale));
                 let id = sps.id;
+                if let Some(order) = &mut self.order {
+                    order.sequences.insert(id, sps.clone());
+                }
                 self.sequences.insert(id, sps);
                 id
             }
             (Codec::H264, _) => {
+                if let Some(order) = &mut self.order {
+                    let pps = parse_pps(&rbsp(&unit[1..]), &order.sequences)?;
+                    order.sets.insert(pps.id, pps);
+                }
                 let data = rbsp(&unit[1..unit.len().min(32)]);
                 let mut bits = BitReader::new(&data);
                 let id = bits.ue()?;
@@ -408,6 +530,10 @@ impl Units {
             return Ok(());
         }
         let time = marks.take(start);
+        let place = match &mut self.order {
+            Some(order) => order.of(number, unit)?,
+            None => Default::default(),
+        };
         if let (Some(slice), Some(last)) = (slice, self.pictures.last_mut()) {
             if last.field.take().is_some_and(|first| slice.completes(&first)) {
                 last.slice = Some(slice);
@@ -423,7 +549,7 @@ impl Units {
         let is_open = !matches!((self.codec, number), (Codec::H264, 5) | (Codec::Hevc, 19 | 20));
         let first = self.pending;
         let field = slice.filter(|slice| slice.field.is_some());
-        self.pictures.push(Coded { first, count: 0, time, sync, is_entry, is_open, field, slice });
+        self.pictures.push(Coded { first, count: 0, time, sync, is_entry, is_open, field, slice, place });
         self.extend();
         Ok(())
     }
@@ -451,7 +577,20 @@ impl Units {
         Ok(Some(Slice { parameters, number: frame, field, is_reference: unit[0] & 0x60 != 0, instant, order }))
     }
 
-    pub fn finish(self) -> R<Video> {
+    /// Give the times of the pictures to those that are shown at them.
+    fn arrange(&mut self) {
+        let mut shown = Vec::from_iter(0..self.pictures.len());
+        shown.sort_by_key(|&number| self.pictures[number].place);
+        let times = self.pictures.iter().map(|picture| picture.time).collect::<Vec<_>>();
+        for (number, time) in shown.into_iter().zip(times) {
+            self.pictures[number].time = time;
+        }
+    }
+
+    pub fn finish(mut self) -> R<Video> {
+        if self.order.is_some() {
+            self.arrange();
+        }
         let Some((size, aspect)) = self.shown.filter(|_| !self.pictures.is_empty()) else {
             return Err(not_supported(&format!("the stream has {} pictures and no parameter sets for them", self.pictures.len())));
         };

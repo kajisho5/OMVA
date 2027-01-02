@@ -484,13 +484,13 @@ pub fn codec_name(codec: &[u8]) -> String {
         "S_DVBSUB" => "dvb_subtitle",
         "S_TEXT/UTF8" | "S_TEXT/ASCII" => "subrip",
         "V_THEORA" => "theora",
-        "V_FFV1" => "ffv1",
+        "GIF" => "gif",
+        "WEBP" => "webp",
         "V_UNCOMPRESSED" => "rawvideo",
         "A_TTA1" => "tta",
         "A_WAVPACK4" => "wavpack",
         "A_TRUEHD" => "truehd",
         "A_MLP" => "mlp",
-        "A_PCM/INT/LIT/8" | "A_PCM/INT/BIG/8" => "pcm_u8",
         codec if codec.starts_with("A_DTS") => "dts",
         codec => return codec.to_lowercase(),
     };
@@ -586,6 +586,15 @@ fn describe(entry: &Entry, first: &[u8]) -> R<Described> {
         "V_MPEG4/ISO/ASP" | "V_MPEG4/ISO/SP" | "V_MPEG4/ISO/AP" => picture(b"mp4v", &new_entries::esds(0x20, false, private)?),
         "V_MPEG2" => picture(b"mp4v", &new_entries::esds(0x61, false, private)?),
         "V_MPEG1" => picture(b"mp4v", &new_entries::esds(0x6A, false, private)?),
+        // Matroska has no name for PNG. The private data of these is the BITMAPINFOHEADER of
+        // Windows, which has a code of four characters.
+        "V_MS/VFW/FOURCC" if private.get(16..20) == Some(b"MPNG") => picture(b"png ", &[]),
+        "V_MS/VFW/FOURCC" if private.get(16..20) == Some(b"MJPG") => picture(b"jpeg", &[]),
+        "V_FFV1" | "V_MS/VFW/FOURCC" if entry.codec == "V_FFV1" || private.get(16..20) == Some(b"FFV1") => {
+            // Behind the header of Windows, which has 40 bytes.
+            let record = if entry.codec == "V_FFV1" { private } else { private.get(40..).unwrap_or_default() };
+            picture(b"FFV1", &if record.is_empty() { Vec::new() } else { boxed(b"glbl", record) })
+        }
         "V_MJPEG" => picture(b"mp4v", &new_entries::esds(0x6C, false, &[])?),
         "V_PRORES" if matches!(private, b"ap4x" | b"ap4h" | b"apch" | b"apcn" | b"apcs" | b"apco") => {
             let typ = private.try_into().unwrap_or(b"apcn");
@@ -635,9 +644,9 @@ fn describe(entry: &Entry, first: &[u8]) -> R<Described> {
         }
         "A_PCM/INT/LIT" | "A_PCM/INT/BIG" | "A_PCM/FLOAT/IEEE" => {
             let is_float = entry.codec == "A_PCM/FLOAT/IEEE";
-            // In MP4, samples of 8 bits have a sign. Here they have none.
+            // In the entries of MP4, samples of 8 bits have a sign. Here they have none.
             if entry.depth == 8 && !is_float && channels > 0 {
-                return other().map(|described| Described { length: Length::Bytes(channels as u32), ..described });
+                return sound(b"raw ", &[], rate, channels, 8, Length::Bytes(channels as u32));
             }
             let fits = if is_float { matches!(entry.depth, 32 | 64) } else { matches!(entry.depth, 16 | 24 | 32) };
             if !fits || channels == 0 {

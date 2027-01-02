@@ -1,0 +1,28 @@
+//! Native component planes. Samples above 8 bits are little-endian u16.
+use omva::jpeg2000::decode;
+use std::{fs, io::Write};
+
+fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<_> = std::env::args_os().collect();
+    if args.len() != 3 { return Err("usage: jpeg2000_decode INPUT RAW".into()); }
+    let image = decode(&fs::read(&args[1])?)
+        .map_err(|e| format!("{} {} {}", e.category, e.code, e.message))?;
+    let mut out = fs::File::create_new(&args[2])?;
+    println!("{} {} {} {}", image.width,image.height,image.depth,image.planes.len());
+    for plane in image.planes {
+        let bytes: Vec<u8> = if image.depth > 8 {
+            plane.into_iter().flat_map(u16::to_le_bytes).collect()
+        } else {
+            plane.into_iter().map(|x| x as u8).collect()
+        };
+        out.write_all(&bytes)?;
+    }
+    Ok(())
+}
+
+fn main() {
+    if let Err(e) = run() {
+        eprintln!("jpeg2000_decode: {e}");
+        std::process::exit(1);
+    }
+}

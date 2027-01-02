@@ -3,16 +3,16 @@
 | Item | Content |
 |---|---|
 | Document name | OMVA frame Contract Specification |
-| Version | 0.7-draft (2027-01-02) |
+| Version | 0.10-draft (2027-01-02) |
 | Status | **Draft, unpublished**. The first consuming component of the video decoding foundation. It is established on top of the backend contract specification (omva-video-decode-backend-spec) |
 | Reference implementation | `src/frame.rs`, with `src/movie.rs` (what the movie shows), `src/picture.rs` (track, configuration record and samples to be decoded) and `src/video.rs` (the backends) of the `omva` library. Rust, no external crates |
-| Primary standard references | ISO/IEC 14496-12 (ISO BMFF), ISO/IEC 14496-15 (avcC, hvcC), the AV1 and the VP Codec ISO Media File Format Binding (av1C, vpcC), ITU-T H.264 and H.265, H.262, RFC 6386 (VP8), the specifications of AV1 and VP9 (decoding is delegated to the backend contract specification), PNG specification (W3C / ISO/IEC 15948), RFC 1950 (zlib), RFC 1951 (DEFLATE; this version uses only stored blocks) |
+| Primary standard references | ISO/IEC 14496-12 (ISO BMFF), ISO/IEC 14496-15 (avcC, hvcC), the AV1 and the VP Codec ISO Media File Format Binding (av1C, vpcC), ITU-T H.264 and H.265, H.262, RFC 6386 (VP8), the specifications of AV1 and VP9 (decoding is delegated to the backend contract specification), PNG specification (W3C / ISO/IEC 15948), RFC 1950 (zlib), RFC 1951 (DEFLATE), ITU-T T.81 and T.871 (JPEG) |
 ## 1. Positioning of this Specification
 
-- frame is a component that writes out **the picture that the movie shows at the specified time** as a PNG, from an MP4/MOV file with a video track in H.264, HEVC, AV1, VP9, VP8 or MPEG-2. A contract refers to the promise of three things: what is accepted (input and arguments), what is returned (PNG and report), and how it fails (errors)
+- frame is a component that writes out **the picture that the movie shows at the specified time** as a PNG, JPEG, WebP or JPEG 2000 file, from a movie with a video track in H.264, HEVC, AV1, VP9, VP8, MPEG-2, FFV1, JPEG or PNG. A file with a single picture (image-spec.md §3) is a movie with one picture here, and an animation in GIF or WebP is a movie, too. A contract refers to the promise of three things: what is accepted (input and arguments), what is returned (PNG and report), and how it fails (errors)
 - It follows the flow common to all components (overall design §4): **probe at entry (measurement) → execute with measured values → probe at exit (cross-check and verification)**. The input is read with the movie model (movie-model-spec.md), like that of the other components, so that all of them agree on when a picture is shown. Decoding is delegated to the backend contract specification, and this specification does not redefine decoding
 - The axes on which this component surpasses the equivalent ffmpeg functionality (frame extraction) are: it is fixed which picture belongs to a time, namely the one that a viewer sees at that time, and the report states from when to when it is shown. ffmpeg 9.1 returns the next picture for a time between the beginnings of two pictures, and no picture at all with exit code 0 for a time after the beginning of the last one (§11). Further axes are built-in exit verification and structured, categorized errors
-- Explicitly noted inferior axes: PNG uses only uncompressed storage, and is therefore inferior to ffmpeg's PNG in file size. Decoding can start only at an IDR picture (both in §13). The pictures between it and the selected one are decoded side by side on all processors (backend contract §8), but with one or two processors a picture far behind an IDR picture takes longer than with ffmpeg. These are not silent deficiencies but known inferiorities, recorded here
+- Explicitly noted inferior axes: a JPEG of the same quality has more bytes than one of ffmpeg (image-spec.md §6). Decoding can start only at an IDR picture (§13). The pictures between it and the selected one are decoded side by side on all processors (backend contract §8), but with one or two processors a picture far behind an IDR picture takes longer than with ffmpeg. These are not silent deficiencies but known inferiorities, recorded here
 - Normative expressions: provisions in this specification written with "**must**" or "**must not**" are mandatory conditions of conformance. "**is output**" and "**is omitted**" define the observable behavior of a conforming implementation
 - The ultimate basis of "correctness" is the primary standards and the definitions in this specification, not agreement with ffmpeg's output. Agreement checking is merely a transitional verification means (§11)
 ## 2. Interface
@@ -20,25 +20,26 @@
 ### 2.1 Invocation Form
 
 ```
-frame [--format <format>] [--time <seconds>] [--track <n>] [--overwrite] <input file> --output <PNG path>
+frame [--format <format>] [--time <seconds>] [--track <n>] [--quality <n>] [--overwrite] <input file> --output <picture path>
 ```
 
 - All options accept both the `--name value` and `--name=value` forms. Options may be specified multiple times, in which case the **last specification** takes effect (repeated specification of `--overwrite` is merely redundant)
 - `--format` must be one of `json` / `xml` / `csv` (case-sensitive). If omitted, `json` is used
 - `--time` is the time (in seconds) to extract. If omitted, `0` is used. The grammar and interpretation of the value are given in §4.1
 - `--track` selects the video track (1-based, in the order video tracks appear within the file). If omitted, `1` is used. Its meaning is given in §3.3
-- `--output` is mandatory. Omitting it results in a usage error
+- `--output` is mandatory. Omitting it results in a usage error. The ending of the name decides the format: `.jpg` and `.jpeg` mean JPEG, `.webp` WebP, `.jp2` JPEG 2000, and every other name PNG, except that the usual endings of other formats, such as `.gif` and `.tiff`, are refused (§2.4). Capitals make no difference
+- `--quality` is that of a JPEG, a whole number from 1 (small) to 100 (large). If omitted, 90 is used. The other formats lose nothing, and `--quality` is refused for them (§2.4)
 - There must be exactly one positional argument (the input file)
 
 ### 2.2 Argument Syntax Errors (Usage Errors)
 
-If any of the following applies, the implementation must treat it as a usage error, return an error of the category `usage` (Registry §3.1) with the usage `frame [--format json|xml|csv] [--time <seconds>] [--track <n>] [--overwrite] <input> --output <path>` in `details`, and exit with exit code **2**. Nothing is written to standard output.
+If any of the following applies, the implementation must treat it as a usage error, return an error of the category `usage` (Registry §3.1) with the usage `frame [--format json|xml|csv] [--time <seconds>] [--track <n>] [--quality 1-100] [--overwrite] <input> --output <path>` in `details`, and exit with exit code **2**. Nothing is written to standard output.
 
 Argument interpretation rules (these fix, including the order of interpretation, the acceptance of both forms described in §2.1):
 
-- Options that take a value (`--format` / `--time` / `--track` / `--output`) accept both the `--name value` and `--name=value` forms. When `=` is not used, the immediately following argument is consumed as the value of that option regardless of its content (even if it begins with `-`)
+- Options that take a value (`--format` / `--time` / `--track` / `--quality` / `--output`) accept both the `--name value` and `--name=value` forms. When `=` is not used, the immediately following argument is consumed as the value of that option regardless of its content (even if it begins with `-`)
 - `--overwrite` is a flag that takes no value. However, the `--overwrite=value` form is also accepted, and the value is ignored
-- An empty value given in the `--name=` form is treated as a value having been given. An empty value for `--format` / `--time` / `--track` results in a usage error under items 3–5 below, but an empty value for `--output` does not result in a usage error; it instead fails at the later write stage (§2.4)
+- An empty value given in the `--name=` form is treated as a value having been given. An empty value for `--format` / `--time` / `--track` / `--quality` results in a usage error under items 3–6 below, but an empty value for `--output` does not result in a usage error; it instead fails at the later write stage (§2.4)
 - An argument consisting of `-` alone is treated as a positional argument
 
 1. There are no positional arguments, or there are two or more
@@ -46,7 +47,8 @@ Argument interpretation rules (these fix, including the order of interpretation,
 3. The value of `--format` is none of `json` / `xml` / `csv` (including the empty string)
 4. The value of `--time` does not match the numeric grammar in §4.1
 5. The value of `--track` cannot be read as a decimal integer, or is `0`
-6. There is an argument beginning with `-` that is none of the known options (`--format` / `--time` / `--track` / `--output` / `--overwrite`, including their `=` forms) and has not been consumed as a value (therefore a file name beginning with `-` cannot be specified, except for `-` alone)
+6. The value of `--quality` is not a whole number from 1 to 100
+7. There is an argument beginning with `-` that is none of the known options (`--format` / `--time` / `--track` / `--quality` / `--output` / `--overwrite`, including their `=` forms) and has not been consumed as a value (therefore a file name beginning with `-` cannot be specified, except for `-` alone)
 
 ### 2.3 Exit Codes and Output Destinations
 
@@ -63,13 +65,13 @@ To make it possible to determine which error is returned when multiple failures 
 1. Argument interpretation (usage error, §2.2)
 2. Validation of argument values (if `--time` is negative, `invalid_argument` / `invalid_range`. §4.1)
 3. Opening the input file (failure results in `io_error`. §10)
-4. Checking whether the output path is identical to the input file (if identical, `io_error` / `output_is_input`). Identity is determined by matching strings normalized to absolute paths
+4. Checking whether the output path is identical to the input file (if identical, `io_error` / `output_is_input`). Identity is determined by matching strings normalized to absolute paths. Then the format of the output (§2.1): the ending of another picture format is unsupported_format / unsupported_output, and `--quality` for a PNG is invalid_argument / invalid_range
 5. Checking for the existence of the output file (if it exists and `--overwrite` is absent, `io_error` / `output_exists`)
 6. Entry verification: reading the file and selecting the track (§3.1, §3.2)
 7. Selection of the picture (§4.3)
 8. Extraction of the configuration record (§3.3) and collection of the samples to be decoded (§4.4)
 9. Decoding by the backend (§5)
-10. Color conversion (§6) and writing the PNG to a temporary file (§7; the location and naming of the temporary file are given below)
+10. Color conversion (§6), turning (§6.4), and writing the picture to a temporary file (§7; the location and naming of the temporary file are given below)
 11. Exit verification (§9). Verification is performed on the temporary file, and only if all checks are satisfied is the temporary file renamed to the output path
 
 The temporary file must be created in the same directory as the output path (so that the rename is an atomic operation within the same filesystem). The implementation may decide the name of the temporary file, but it must not collide with an existing file, and must not be left behind regardless of how the process terminates.
@@ -78,8 +80,8 @@ If processing fails partway through, the output of that run must not appear at t
 
 ### 2.5 Determinism and Environment Independence
 
-- For the same input file and the same arguments, the implementation must always return a byte-identical PNG and an identical report. The report must not include file paths, timestamps, or random values
-- The pixels of the PNG do not depend on the backend selected (by the exact-match provision of backend contract specification §8). Only the `backend_id` field of the report may depend on the execution environment (the set of available backends)
+- For the same input file and the same arguments, the implementation must always return a byte-identical picture file and an identical report. The report must not include file paths, timestamps, or random values
+- The bytes of the picture file do not depend on the backend selected (by the exact-match provision of backend contract specification §8). Only the `backend_id` field of the report may depend on the execution environment (the set of available backends)
 - Of the input file, only the boxes that describe the movie and the samples between the IDR picture and the selected one (§4.4) are read. The memory needed must not grow with the length of the movie, apart from the tables with which the file describes its samples
 
 ### 2.6 Telemetry
@@ -91,7 +93,7 @@ If processing fails partway through, the output of that run must not appear at t
 
 ### 3.1 Reading the File
 
-- The format follows from the content of the input alone, by the procedure of the probe specification §3. Only MP4/MOV is accepted: WAV and MPEG audio are unsupported_format / unsupported_format. An error of probe is returned here as it is, with the same `details`. For a format that probe knows by name, such as Matroska, that is unsupported_format / unsupported_format, and `details` names it
+- The format follows from the content of the input alone, by the procedure of the probe specification §3. Every format that the movie model reads is accepted (movie-model-spec.md §3.6), also pictures and animations (image-spec.md §3). WAV and MPEG audio are unsupported_format / unsupported_format. An error of probe is returned here as it is, with the same `details`. For a format that probe only knows by name, such as AVI, that is unsupported_format / unsupported_format, and `details` names it
 - The file is read with the movie model (movie-model-spec.md §3). Samples that are described in movie fragments are therefore read like those in the sample tables. What the model refuses ends with the same category, code and `details` here. That holds for all tracks of the file, not only for the selected one
 
 ### 3.2 Track Selection
@@ -103,7 +105,7 @@ If processing fails partway through, the output of that run must not appear at t
 
 ### 3.3 Extracting the Configuration Record (avcC, hvcC, av1C, vpcC)
 
-- The configuration record is taken from the sample entry that the selected sample (§4.3) uses. If the type of the entry is not `avc1`, `hvc1`, `hev1`, `av01` or `vp09`, it is unsupported_format / unsupported_codec (`avc3` and the like are also out of scope in this version; see §13)
+- The configuration record is taken from the sample entry that the selected sample (§4.3) uses. If the type of the entry is none of those below, it is unsupported_format / unsupported_codec (`avc3` and the like are also out of scope in this version; see §13)
 - The avcC box must be searched for among the sequence of child boxes starting at position **86 bytes** from the start of the video sample entry (the parsing rules for boxes are those of movie-model-spec.md §3.1; the search range is within the entry's declared size). If avcC is not present, it is corrupt_file / missing_required_box
 - How to read the contents of avcC (ISO/IEC 14496-15): byte 0 is configurationVersion, the low-order 2 bits of byte 4 are lengthSizeMinusOne, the low-order 5 bits of byte 5 are the number of SPS entries, followed by each SPS as "u16 length + body", then the following 1 byte is the number of PPS entries, followed by each PPS as "u16 length + body"
   - If configurationVersion is not 1, it is corrupt_file / invalid_header
@@ -113,7 +115,8 @@ If processing fails partway through, the output of that run must not appear at t
 - For `hvc1` and `hev1`, the box is hvcC, searched for in the same way. Byte 0 is configurationVersion, the low-order 2 bits of byte 21 are lengthSizeMinusOne, and byte 22 is the number of arrays. Each array is one byte with the type of its NAL units in the low-order 6 bits, "u16 number of units", and each unit as "u16 length + body". The errors are those of avcC, except that the parameter sets may be absent. A NAL unit of another type than its array states is corrupt_file / invalid_header
 - For `av01`, the box is av1C: byte 0 is 0x81 (a marker and the version 1), and behind byte 3 stand OBUs, usually the sequence header. Bytes 1 to 3 repeat what it says and are not used. Another byte 0 is corrupt_file / invalid_header. There may be no OBUs, because the samples have the sequence header as well ([AV1 Codec ISO Media File Format Binding](https://github.com/AOMediaCodec/av1-isobmff), AV1 Codec Configuration Box)
 - For `vp09` and `vp08`, the box is vpcC, a full box of version 1 (another one is corrupt_file / invalid_header). Only its numbers for the primaries, the transfer and the matrix are used, where the stream does not state them. 2 says that they are not known. Size, bits and the kind of colours come from the key picture ([VP Codec ISO Media File Format Binding](https://github.com/webmproject/vp9-dash))
-- MPEG-2 is `m2v1`, which has no box of its own, or `mp4v` whose `esds` states an objectTypeIndication from 0x60 to 0x65. The DecoderSpecificInfo of the `esds` is the sequence header, and may be absent. Any other `mp4v` is unsupported_format / unsupported_codec
+- MPEG-2 is `m2v1`, which has no box of its own, or `mp4v` whose `esds` states an objectTypeIndication from 0x60 to 0x65. The DecoderSpecificInfo of the `esds` is the sequence header, and may be absent
+- JPEG is `jpeg`, or `mp4v` with the objectTypeIndication 0x6C, and PNG is `png `, or `mp4v` with 0x6D. There is no configuration record. Every sample is a whole picture (image-spec.md §4). FFV1 is `FFV1` with `glbl` (image-spec.md §4). Any other `mp4v` is unsupported_format / unsupported_codec
 - The box has no number for VP9 with 4:4:0 colours. A track of this kind in Matroska is unsupported_format / unsupported_codec
 - A sample entry of any of these codecs that also has a box `dvcC`, `dvvC` or `dvwC` is a Dolby Vision stream. If that box states no other system for which the pictures can be taken (the upper four bits of byte 4 are 0, as in profile 5), it is unsupported_format / unsupported_format, because the pictures have colours of their own, which the stream itself does not describe. Dolby's specification of these boxes ("Dolby Vision Streams Within the ISO Base Media File Format") could not be opened for this version. The layout and the meaning of the value 0 are from general knowledge and are not confirmed
 - The extracted { sps, pps, nal_length_size } is passed to the backend as the config in backend contract specification §7.1
@@ -162,7 +165,7 @@ A picture can refer to pictures in front of it. The samples to be decoded are th
 - If there is no IDR picture at or in front of the selected one (§4.4-3), the v1 backend returns unsupported_format / non_idr_start_not_supported (backend contract specification §7.7; a backend that is random_access_only returns inter_frame_not_supported instead, for every request with a picture that is not an IDR picture). This component returns this error as-is. It must not return another picture in place of the selected one
 - An error (category / code) returned by the backend is returned as-is as this component's error
 - The response must contain exactly one frame, and its source_index must be that of the last AU. Otherwise the backend violates its contract, and this component must fail as verification_failed / mismatch
-- The frame's pixels (YUV 4:2:0, 8bit) and color are received in the form specified by backend contract specification §6.2
+- The frame's pixels (three planes, 8bit) and color are received in the form specified by backend contract specification §6.2
 
 ## 6. Color Conversion (YUV → RGB)
 
@@ -170,13 +173,16 @@ Based on the color information (matrix_coefficients, full_range) received from t
 
 ### 6.1 Determining the Matrix and Range
 
-- If matrix_coefficients is **1**, BT.709 is used; if **5** or **6**, BT.601 is used. If the field is absent (VUI not present) or the value is **2** (unspecified), **BT.601** is used. For any other value (0, 4, 7, 8, etc.), this is treated as unsupported_format / unsupported_color_matrix
+- If matrix_coefficients is **1**, BT.709 is used; if **5** or **6**, BT.601 is used. If the field is absent (VUI not present) or the value is **2** (unspecified), **BT.601** is used. For any other value (4, 7, 8, etc.), this is treated as unsupported_format / unsupported_color_matrix
+- If matrix_coefficients is **0**, the planes are G, B and R (Rec. ITU-T H.273), and §6.3 has a formula for them. That only makes sense for 4:4:4. With any other chroma format it is unsupported_format / unsupported_color_matrix as well
+- If the transfer characteristics are 16 or 18 (PQ and HLG of Rec. ITU-R BT.2100), it is unsupported_format / unsupported_format. The written file has no place for this, and the picture would be shown with wrong colours
 - If full_range is true, the full-range formulas are used; if false (including when VUI is absent), the limited-range formulas are used
 
 ### 6.2 Chroma Correspondence
 
 - The chroma corresponding to pixel (x, y) (0-indexed) is U[(y >> 1)][(x >> 1)] and V[(y >> 1)][(x >> 1)] (no interpolation is performed. Chroma sample location information (chroma_sample_loc_type) is not used in this version; see §13)
-- If the picture is interlaced (is_interlaced), the rows of chroma belong to the two fields in turn, like those of luma. The row is then 2 × (y >> 2) + (y & 1) instead of y >> 1, and the last one of the same field where the picture has no such row
+- That is 4:2:0. In 4:2:2 the sample is U[y][(x >> 1)], in 4:4:0 U[(y >> 1)][x], and in 4:4:4 U[y][x], and the same for V
+- If a picture in 4:2:0 or 4:4:0 is interlaced (is_interlaced), the rows of chroma belong to the two fields in turn, like those of luma. The row is then 2 × (y >> 2) + (y & 1) instead of y >> 1, and the last one of the same field where the picture has no such row
 
 ### 6.3 Conversion Formulas
 
@@ -186,58 +192,83 @@ Notation: Y is the luma of the pixel in question; U / V are the chroma from §6.
 - **BT.709, Limited Range**: R = clip((298×Y16 + 459×Vc + 128) >> 8), G = clip((298×Y16 − 55×Uc − 136×Vc + 128) >> 8), B = clip((298×Y16 + 541×Uc + 128) >> 8)
 - **BT.601, Full Range**: R = clip((256×Y + 359×Vc + 128) >> 8), G = clip((256×Y − 88×Uc − 183×Vc + 128) >> 8), B = clip((256×Y + 454×Uc + 128) >> 8)
 - **BT.709, Full Range**: R = clip((256×Y + 403×Vc + 128) >> 8), G = clip((256×Y − 48×Uc − 120×Vc + 128) >> 8), B = clip((256×Y + 475×Uc + 128) >> 8)
+- **Planes G, B and R, Limited Range**: each of them as clip((298×(v − 16) + 128) >> 8). **Full Range**: the values as they are
 
 - The stride of each plane is as defined in the backend contract specification §6.2, and the conversion must read data respecting the stride (no assumption of row packing may be made)
 - Relationship to difference verification (§11): the target of cross-checking against ffmpeg is **exact agreement of the decoded pixels (YUV planes)**; the RGB values of the PNG are governed by the conversion formulas in this section, which are authoritative. Pixel-level agreement with ffmpeg's PNG output is not made a conformance condition (because ffmpeg's chroma upsampling method is not fixed as a specification)
-## 7. PNG Output Format
+### 6.4 Turning
+
+- The picture is written as it is shown: turned and mirrored as the matrix of the track says (movie-model-spec.md §3.2, probe-spec.md §5.7), or the Exif orientation of a JPEG (image-spec.md §3). Telephones store pictures as the sensor has them, and state how they are to be turned
+- First it is mirrored, left and right changing places, if `mirrored` is true. Then it is turned clockwise by `rotation`. Both are in the report (§8) as what **was** done, and nothing is left to do for the reader of the file
+- An angle that is not a multiple of 90 degrees is unsupported_format / unsupported_format. A matrix that leaves nothing of the picture says nothing about its direction, and counts as none (as in convert)
+- Pixels that are not square are not stretched. `display_width` and `display_height` state the size in square pixels
+
+## 7. Output Formats
+
+### 7.1 PNG
 
 The PNG to be written out must be fixed to the following form (for byte-level determinism):
 
 - Signature: 8 bytes `137 80 78 71 13 10 26 10`
-- The chunks must be **exactly one each of IHDR, IDAT, and IEND, in that order**, with no ancillary chunks attached. Each chunk consists of "length (u32 big-endian) + type (4 bytes) + data + CRC (u32)". The CRC is the CRC-32 of the PNG specification (computed over type + data)
-- **IHDR** (13 bytes): width (u32), height (u32), bit depth = 8, color type = 2 (truecolor RGB), compression = 0, filter = 0, interlace = 0. width / height must match the display dimensions of the decoded frame
-- **Image data**: scanlines are ordered top to bottom. Each scanline consists of "filter byte 0x00 (filter type None) + width × 3 bytes of RGB"
-- **IDAT**: a single zlib stream (RFC 1950) is used as-is for the data:
-  - The zlib header is `0x78 0x01`
-  - The DEFLATE portion consists **only of stored blocks (BTYPE = 00 per RFC 1951)**. Each block consists of: a header byte (0x01 if the final block, otherwise 0x00), LEN (u16 little-endian, 65535 or less), NLEN (one's complement of LEN, u16 little-endian), and LEN bytes of raw data. Division into blocks is done solely by cutting the data from the start into chunks of at most 65535 bytes each
-  - At the end, place the Adler-32 (as defined by RFC 1950; u32 big-endian) of the entire uncompressed data
+- The chunks must be **IHDR, IDAT and IEND, one of each, in that order**, with no ancillary chunks attached. Each chunk consists of "length (u32 big-endian) + type (4 bytes) + data + CRC (u32)". The CRC is the CRC-32 of the PNG specification (computed over type + data)
+- **IHDR** (13 bytes): width (u32), height (u32), bit depth = 8, color type = 2 (RGB), or 6 (RGB and alpha) if at least one pixel of the source is not opaque, compression = 0, filter = 0, interlace = 0. width / height are those of the turned picture (§6.4)
+- **Image data**: scanlines are ordered top to bottom. Each of them has the filter type, from 0 to 4, for which the sum of the absolute values of its bytes, taken as signed numbers, is smallest. Of equal ones the lowest type counts
+- **IDAT**: one zlib stream (RFC 1950) with blocks of up to 65,535 bytes of data. Each block is stored, or coded with the fixed or with its own Huffman codes (RFC 1951), whichever is smallest. image-spec.md §5 has the details
 - **IEND**: the data is empty
 
-Not using compression (such as DEFLATE's Huffman coding) in this version is a deliberate decision prioritizing determinism and implementability (no external crates). Improving file size is Open Question 1 in §13.
+### 7.2 JPEG
+
+- A baseline picture of ITU-T T.81 with the marker of ITU-T T.871, and thus in BT.601 with all values from 0 to 255 and the samples of colour in the middle of those of luma. image-spec.md §5 states the tables
+- Y, Cb and Cr are formed from the RGB of §6 by the formulas of T.871 §7, in 65536ths and rounded half up. A sample of colour is that of the mean of its pixels
+- There are as many samples of colour as in the source: 4:2:0 stays 4:2:0, and a picture in RGB becomes 4:4:4. If the picture is turned by 90 or 270 degrees, 4:2:2 and 4:4:0 change places
+- A picture with a pixel that is not opaque is unsupported_format / unsupported_output, because JPEG has no transparency
+
+### 7.3 WebP and JPEG 2000
+
+- WebP is written in its lossless kind (RFC 9649 §3), with the pixels of §7.1: RGB, or RGB and alpha if at least one pixel of the source is not opaque
+- JPEG 2000 is a JP2 file with R, G and B in 8 bits and the reversible transforms of ITU-T T.800, so that it loses nothing. A picture with a pixel that is not opaque is unsupported_format / unsupported_output, because the alpha is not written yet
+
 ## 8. Report
 
-On success, a report with the following fields is returned to standard output. The output order of the fields is fixed to the order of this table. Fields whose values cannot be obtained are omitted (null is not returned). In this component, since the occurrence condition for all fields is "always", omission never occurs.
+On success, a report with the following fields is returned to standard output. The output order of the fields is fixed to the order of this table. Fields whose values cannot be obtained are omitted (null is not returned). Only end_time can be omitted.
 
 | Field | Type | Occurrence Condition | How the Value Is Determined |
 |---|---|---|---|
 | track_index | Integer (0 or greater) | Always | The index of the selected video track among all tracks of the file, as in the streams of probe (probe specification §5.3) |
-| codec_name | String | Always | `h264`, `hevc`, `av1`, `vp9`, `vp8` or `mpeg2video` |
+| codec_name | String | Always | `h264`, `hevc`, `av1`, `vp9`, `vp8`, `mpeg2video`, `mjpeg` or `png` |
 | backend_id | String | Always | The backend_id returned in the response of backend contract specification §6.2 |
 | requested_time | Number (0 or greater) | Always | The requested time actually used (0 if omitted). Notation is given in §8.1 |
 | actual_time | Number (0 or greater) | Always | The time at which the selected picture appears (§4.2). Notation is given in §8.1 |
 | sample_index | Integer (0 or greater) | Always | The index (0-based, in decoding order) within the track of the sample that holds the selected picture |
-| width | Integer (1 or greater) | Always | The width of the PNG (the display dimension of the frame) |
-| height | Integer (1 or greater) | Always | The height of the PNG |
-| output_size | Integer (0 or greater) | Always | The byte size of the written-out PNG file |
-| end_time | Number (0 or greater) | Always | The time at which the selected picture disappears (§4.2). Notation is given in §8.1 |
-| is_interlaced | Boolean | Always | Whether the odd lines of the picture can be from another moment than the even ones. The PNG has both |
+| width | Integer (1 or greater) | Always | The width of the written picture, which is that after turning (§6.4) |
+| height | Integer (1 or greater) | Always | The height of the written picture |
+| output_size | Integer (0 or greater) | Always | The byte size of the written-out file |
+| end_time | Number (0 or greater) | Omitted for a file with a single picture | The time at which the selected picture disappears (§4.2). Notation is given in §8.1 |
+| is_interlaced | Boolean | Always | Whether the odd lines of the picture can be from another moment than the even ones. The written picture has both |
+| output_format | String | Always | `png` or `jpeg` |
+| rotation | Number (0 or greater, below 360) | Always | The angle by which the picture was turned clockwise (§6.4) |
+| mirrored | Boolean | Always | Whether left and right changed places before that |
+| display_width, display_height | Integer (1 or greater) | Always | The size in square pixels at which the picture is shown (probe-spec.md §5.7). The same as width and height if the pixels are square |
+| is_transparent | Boolean | Always | Whether there is a pixel that is not opaque, so that the written picture has alpha |
+| left_out | List of strings | If there is anything | What the file states or contains and the written picture does not show, such as `ICC profile` (image-spec.md §3, matroska-spec.md, mpegts-spec.md). In CSV and XML the names are joined with `; ` |
 
-- The three times say whether the PNG is what the movie shows at the requested time. It is if actual_time ≤ requested_time < end_time. Otherwise the movie shows nothing of this track at that time, and rule 2 or 3 of §4.3 has chosen the picture. For a last picture without a duration, end_time equals actual_time. Always outputting all three is the contract for "not silently shifting"
+- The three times say whether the written picture is what the movie shows at the requested time. It is if actual_time ≤ requested_time < end_time. Otherwise the movie shows nothing of this track at that time, and rule 2 or 3 of §4.3 has chosen the picture. For a last picture without a duration, end_time equals actual_time. Always outputting all three for a movie is the contract for "not silently shifting". A file with a single picture shows it at every time that is requested
 
 ### 8.1 Representation per Format and Numeric Notation
 
 - The head of the error taxonomy registry §2.5 comes first in every notation, and `verified` and `checks` come last. The checks are `picture_composition_time` (the composition time of the picture that §4 chose and of the one that the backend returned, in the units of the track), `output_size` (the bytes that were written and those that were read back) and `output_rows` (the height and the number of rows that were unpacked and compared). If one of them does not hold, §9 refuses the output
 - **JSON**: The structure is `{"omva": {...}, "frame": {...}, "verified": true, "checks": [...]}`. Indentation is 2 spaces, and a trailing newline (LF) is appended. The string escaping rules are the same as JSON in probe contract specification §8.3
 - **XML**: `<?xml version="1.0" encoding="UTF-8"?>` is output on the first line; the root element is `omva`, under which a single `<frame .../>` element and a `<checks>` element are placed. All fields are represented as attributes, and the attribute order follows the order of the table. The escaping rules are the same as XML in probe contract specification §8.3
-- **CSV**: No header row is attached. Between the row of the head and those of the checks there is a single row, with column order `frame, track_index, codec_name, backend_id, requested_time, actual_time, sample_index, width, height, output_size, end_time, is_interlaced` (12 columns including the leading `frame`). The quoting rules are the same as CSV in probe contract specification §8.3
+- **CSV**: No header row is attached. Between the row of the head and those of the checks there is a single row, with column order `frame, track_index, codec_name, backend_id, requested_time, actual_time, sample_index, width, height, output_size, end_time, is_interlaced, output_format, rotation, mirrored, display_width, display_height, is_transparent, left_out` (19 columns including the leading `frame`). Without an end_time its column is empty. The quoting rules are the same as CSV in probe contract specification §8.3
 - **Notation of Times**: requested_time / actual_time / end_time are always output fixed to 6 decimal places (e.g., `2.000000`, `0.500000`). Digits of the internal value (rational number) beyond the 6th decimal place are rounded at display time, half away from zero
 ## 9. Exit Verification
 
-After writing the PNG to the temporary file (§2.4, step 10), before returning success, the following must all be confirmed for the temporary file:
+After writing the picture to the temporary file (§2.4, step 10), before returning success, the following must all be confirmed for the temporary file:
 
-1. The temporary file must be read back and parsed as the format defined in §7 of this specification (including the signature, CRC, and zlib Adler-32)
-2. The width / height in the IHDR must match the display dimensions of the decoded frame
-3. The RGB pixels read back must match, byte-for-byte, the RGB obtained from the conversion in §6
+1. The temporary file must be read back and have the bytes that were written, and the decoder for input (image-spec.md §4) must be able to decode it, which includes the CRC and the Adler-32 of zlib
+2. Its width and height must be those of the turned picture
+3. PNG, WebP and JPEG 2000: the pixels read back must match those obtained by §6, byte for byte
+4. JPEG: for each plane, the sum of the squared differences from the samples of §7.2 must not exceed what rounding with the tables of this quality can cause at most. The limit follows from the steps of the quantisation (image-spec.md §5). This does not tell whether the picture is good, but finds misplaced blocks and exchanged colours
 
 - If any of these is not satisfied, the temporary file must be deleted and verification_failed / mismatch must be returned. Nothing is written to the output path, and even if an existing file was confirmed to exist in §2.4 step 5, its contents are not changed
 - If all are satisfied, the temporary file must be renamed to the output path (replacing the existing file if `--overwrite` is specified). A failure of the rename is treated as io_error / write_failed
@@ -262,17 +293,18 @@ On failure, standard error returns a single line of JSON (with a trailing newlin
 | io_error | write_failed | Failure to write to the temporary file, or failure of the rename after exit verification succeeds (§2.4 step 10, §9) |
 | io_error | output_is_input | The output path is identical to the input file (§2.4 step 4) |
 | io_error | output_exists | The output file exists and `--overwrite` is not given (§2.4 step 5) |
-| unsupported_format | unsupported_format | The input is not MP4/MOV (§3.1). What the movie model refuses with this code |
+| unsupported_format | unsupported_format | The input is none of the formats that the movie model reads (§3.1). What the movie model refuses with this code. An angle that is not a multiple of 90 degrees (§6.4), PQ and HLG (§6.1) |
+| unsupported_format | unsupported_output | The name of the output has the ending of another picture format (§2.4), or a transparent picture was to be written as JPEG or JPEG 2000 (§7.2, §7.3) |
 | unsupported_format | external_media_data | The samples of a track lie in another file (movie-model-spec.md §3.2) |
 | unsupported_format | no_video_track | There is no video track at all (§3.2) |
 | unsupported_format | unsupported_edit_list | The edit list of the selected track plays a part at another speed than 1.0 (§3.2) |
 | unsupported_format | no_samples | The movie shows no picture of the selected track (§3.2) |
-| unsupported_format | unsupported_codec | The type of the sample entry that the selected sample uses is not `avc1`, `hvc1`, `hev1`, `av01` or `vp09` (§3.3) |
+| unsupported_format | unsupported_codec | The type of the sample entry that the selected sample uses is none of those in §3.3 |
 | unsupported_format | unsupported_color_matrix | A matrix_coefficients value not supported by color conversion is specified (§6.1) |
 | corrupt_file | truncated | What the movie model refuses with this code, such as a box or a sample that ends behind the end of the file. A length in avcC or hvcC exceeds the box, or av1C or vpcC is too short (§3.3) |
 | corrupt_file | invalid_header | What the movie model refuses with this code, such as tables that contradict each other. The configurationVersion of avcC is not 1, or its lengthSizeMinusOne is 2 (§3.3) |
 | corrupt_file | missing_required_box | What the movie model refuses with this code. avcC, hvcC, av1C or vpcC is absent, or avcC has 0 SPS or 0 PPS entries (§3.3) |
-| invalid_argument | invalid_range | The value of `--time` is negative (§4.1) |
+| invalid_argument | invalid_range | The value of `--time` is negative (§4.1), or `--quality` is given for another format than JPEG (§2.4) |
 | invalid_argument | track_out_of_range | `--track` exceeds the number of video tracks (§3.2) |
 | verification_failed | mismatch | A mismatch in exit verification (§9), or the backend's response is not the one frame that was requested (§5) |
 
@@ -280,7 +312,7 @@ On failure, standard error returns a single line of JSON (with a trailing newlin
 
 **2. Codes newly defined in this specification.** Of the codes listed above, `no_video_track` and `unsupported_color_matrix` (OMVA Error Taxonomy Registry 0.8, §4.3) are introduced by this specification, with frame as the introducing component. So was `no_keyframe` (§4.4), which frame does not return any more since version 0.3. All other codes in the table above are references to codes already defined in the Registry. This specification defines no codes beyond these three
 
-Conformance note: the current reference implementation writes the PNG to a temporary file, runs exit verification against that temporary file, and only then renames it onto the output path; it returns write failures as `write_failed`. The implementation conforms to the provisions of this specification.
+Conformance note: the current reference implementation writes the picture to a temporary file, runs exit verification against that temporary file, and only then renames it onto the output path; it returns write failures as `write_failed`. The implementation conforms to the provisions of this specification.
 ## 11. Conformance Testing (Verifiability)
 
 Conformance is judged by whether each provision can be tested according to the following correspondence table. Meaning of the Method column: "fixture match" = exact match against expected output for a fixed input; "definition-based" = confirmation with small inputs for which the expected value can be hand-calculated from the definition; "reproduction" = confirmation of the category, code, and exit code for broken inputs or conditions.
@@ -297,7 +329,9 @@ Conformance is judged by whether each provision can be tested according to the f
 | §4.4 Samples to be decoded | For every picture of streams with P and B pictures, the pixels must be those of the same picture when the whole stream is decoded. The same for streams with non-IDR I pictures marked as sync samples (open GOP) | Fixture match |
 | §5 Decoding delegation | For an input without an IDR picture → non_idr_start_not_supported must propagate. Backend errors must be returned without altering category / code | Reproduction |
 | §6 Color conversion | For a single-color YUV frame (with known Y / U / V values), RGB must match hand calculation of the formula in §6.3 for all 4 combinations of 601 / 709 × limited / full range. For an input where matrix is unspecified (VUI absent), 601 must be used | Definition-based |
-| §7 PNG format | The PNG of a small frame (e.g., 2×2) must exactly match the golden byte sequence. CRC and Adler-32 must be verifiable | Fixture match |
+| §6.4 Turning | Movies and JPEG files that are to be turned or mirrored must give the stored pixels in the order that follows from the definition, for all 8 orientations | Definition-based |
+| §7.1 PNG | The pixels, unpacked with a zlib that has nothing to do with this component, must be exactly the expected ones. The order of the chunks and their CRC must be right | Definition-based |
+| §7.2 JPEG | The pixels that ffmpeg decodes must be as close to those of the same picture in a PNG as the quality allows. There must be as many samples of colour as in the source | Differential |
 | §9 Exit verification | For an implementation with a seeded defect in the write path (e.g., flipping one byte after conversion), exit verification must return mismatch, no file must remain at the output path, and an existing file must remain unchanged in its original content | Reproduction (seeded-defect) |
 | §10 Errors | For all codes, the occurrence conditions must be as defined (including output_exists, output_is_input, invalid_range) | Reproduction |
 
@@ -306,26 +340,28 @@ Conformance is judged by whether each provision can be tested according to the f
 - **Seeded-defect (defect seeding)**: When an intentional defect is seeded into the implementation (e.g., selecting the picture "at or after" the specified time instead of "at or before" it, unconditionally using BT.709, or substituting a backend that omits deblocking), it must be confirmed that the above tests detect it and fail. A test that cannot detect it is considered insufficient as a test (VDC discipline, Overall Design §6)
 ## 12. Versioning Policy
 
-- The version of this specification is expressed as `major.minor` (this document is 0.3-draft)
+- The version of this specification is expressed as `major.minor` (this document is 0.10-draft)
 - **Changes that increment the minor version**: changes that do not break existing users, such as adding report fields, adding error codes, or adding supported inputs (e.g., avc3 support)
-- **Changes that increment the major version**: changes to the meaning or definition of existing fields, changes to the selection rule, changes to the color conversion formula, changes to the PNG format (including the introduction of compression), changes to the CSV column order
+- **Changes that increment the major version**: changes to the meaning or definition of existing fields, changes to the selection rule, changes to the color conversion formula, changes to the output formats, changes to the CSV column order
 - State transitions: draft (drafting, unpublished) → published (published; subsequent changes follow the change management above) → superseded (replaced by a new version). While in draft, the specification may change without notice, but changes are recorded in the change history at the end of this document
 - Correspondence with reference implementation versions: at the time of publication, a correspondence table of "specification (version) ⇔ corresponding reference implementation version" must be attached to this document
 ## 13. Open Questions
 
-- **Introduction of PNG Compression**: This version uses only stored blocks, and is inferior to ffmpeg in the size axis (§1). Fixing the fixed-Huffman DEFLATE code table and block partitioning as part of the specification is expected to enable compression while preserving determinism; this will be considered in a future version
 - **Chroma Upsampling**: This version uses nearest-neighbor / top-left correspondence (§6.2) and does not use chroma_sample_loc_type. Interpolation (e.g., bilinear) and reflection of position information, together with the pixel cross-check criteria, will be considered in a future version
 - **Interlaced Material**: the lines of both fields of H.264 and MPEG-2 are in the PNG, and is_interlaced says so. There is no way yet to get one field alone. H.264 with one field in each sample, and HEVC whose pictures are fields, result in interlaced_not_supported. This will be addressed together with backend-side support
 - **Support for avc3**: avc3, which carries its configuration in-band, could be supported by additionally defining a method for extracting config (obtaining SPS / PPS from the first IDR AU). This will be considered once there is a track record
-- **Pictures with More than 8 Bits, and High Dynamic Range**: pictures of HEVC, AV1 and VP9 with more bits are rounded to 8 (backend contract specification §7.8, §7.9). A picture whose matrix is that of BT.2020 is refused (§6)
+- **Pictures with More than 8 Bits, and High Dynamic Range**: pictures of HEVC, AV1 and VP9 with more bits are rounded to 8 (backend contract specification §7.8, §7.9). A picture whose matrix is that of BT.2020, or whose transfer characteristics are PQ or HLG, is refused (§6)
 - **Batch Extraction of Multiple Times**: This version extracts only a single frame per invocation. A format for processing multiple times within a single process (including arraying the report) will be considered together with the design of the planning layer
-- **Addition of Output Formats**: Formats other than PNG (e.g., JPEG) presuppose an encoding backend contract, and are therefore out of scope for this specification and deferred to a future version
+- **Addition of Output Formats**: Other picture formats, animations, and JPEG 2000 with alpha cannot be written yet. The written picture does not state its primaries and transfer characteristics, although PNG has a place for them
 - **Starting at Other Pictures than IDR Pictures**: Some encoders write an IDR picture only at the beginning of a file and other I pictures after it (open GOP). frame then decodes everything from the beginning on, whereas ffmpeg starts at the nearest sync sample of the file. To be resolved together with the open issue of the backend contract specification on non-IDR I pictures (§14 there)
 - **Parameter Sets in Front of the Samples to Be Decoded**: If an IDR picture relies on parameter sets that stand in an earlier sample, and neither in the configuration record nor in its own sample, frame decodes with the wrong ones, as a player does after a jump to this picture. The picture can then be wrong without an error. For the sample entry `avc1`, ISO/IEC 14496-15 puts all parameter sets into the configuration record (from memory, not verified against its text), so that such a file is damaged. To recognize it, all samples in front of the picture would have to be read
 - **Pictures at Another Speed**: The movie model states how long a part at another speed lasts, but not when each of its pictures appears. Such tracks are refused (§3.2). No file with one was available
 - **Finalization of the Component Name `frame`**: The component name will be finalized together with the finalization of the official OMVA name (an open question in Overall Design §10)
 ## Change History
 
+- 0.10-draft (2027-01-02): WebP and JPEG 2000 can be written (§7.3). Pictures come from GIF, WebP, JPEG 2000 and FFV1, too
+- 0.9-draft (2027-01-02): **The picture is upright** (§6.4). Until now it was written as it is stored, so that pictures of a telephone lay on their side although the report named no problem. The PNG is compressed, and keeps transparency (§7.1). JPEG output with `--quality` (§7.2). Movies of JPEG and PNG pictures, and files with a single one, are read (§3.1, §3.3, image-spec.md). Names of other picture formats are refused; until now a PNG was written under such a name. PQ and HLG are refused (§6.1). New fields output_format, rotation, mirrored, display_width, display_height, is_transparent and left_out, as the last ones in every format (§8)
+- 0.8-draft (2027-01-02): Every chroma format, and pictures in G, B and R (§6.1 to §6.3)
 - 0.7-draft correction (2027-01-02): Interlaced H.264 (§7.6 of the backend contract specification)
 - 0.7-draft (2027-01-02): VP8 and MPEG-2 (§3.3, and §7.10 and §7.11 of the backend contract specification). New field is_interlaced, as the last one in every format (§8)
 - 0.6-draft (2027-01-01): AV1 and VP9 (§3.3, and §7.9 of the backend contract specification)

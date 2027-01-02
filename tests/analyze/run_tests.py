@@ -368,11 +368,25 @@ def main():
     check("video-only: keyframes ok",
           rep["keyframes"]["status"] == "ok" and len(rep["keyframes"]["tracks"]) == 1)
     check("video-only: verified", rep["verified"] is True)
-    rep = analyze_json(mp3mp4)
-    check("mp3-in-mp4: unsupported_codec",
-          rep["silence"]["status"] == "unavailable"
-          and rep["silence"]["code"] == "unsupported_codec"
-          and rep["loudness"]["code"] == "unsupported_codec", str(rep["silence"]))
+
+    # ---------- other sounds: what the WAV file of decode gives ----------
+    deep = os.path.join(TD, "deep.aiff")
+    real = os.path.join(TD, "real.mov")
+    opus = os.path.join(TD, "opus.ogg")
+    for path, coding in ((deep, "pcm_s24be"), (real, "pcm_f64le"), (opus, "libopus")):
+        r = run(["ffmpeg", "-y", "-v", "error", "-i", wav_path, "-c:a", coding, path])
+        assert r.returncode == 0, r.stderr
+    for name, path in (("mp3 in mp4", mp3mp4), ("24 bits in aiff", deep), ("real numbers in mov", real)):
+        r = run([DECODE, path, "--output", dec_wav, "--overwrite"])
+        assert r.returncode == 0, r.stderr
+        rep = analyze_json(path)
+        sil, loud = json.loads(run([SIL, dec_wav]).stdout), json.loads(run([LOUD, dec_wav]).stdout)
+        check(f"{name}: silence", [(s["start_sample"], s["end_sample"]) for s in rep["silence"]["segments"]]
+              == [(s["start_sample"], s["end_sample"]) for s in sil["segments"]] != [], str(rep["silence"]))
+        check(f"{name}: loudness", rep["loudness"]["measurement"] == loud["measurement"], str(rep["loudness"]))
+    rep = analyze_json(opus)
+    check("opus: unsupported_codec", rep["silence"]["status"] == "unavailable"
+          and rep["silence"]["code"] == rep["loudness"]["code"] == "unsupported_codec", str(rep["silence"]))
 
     # ---------- determinism ----------
     r1 = run([ANA, av])

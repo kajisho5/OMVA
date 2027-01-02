@@ -3,6 +3,7 @@
 
 use super::drawn::{Contrasts, Drawing, Shot, Texts};
 use super::{read_back, Data, Made, Making};
+use omva::chroma::{self, Coarser};
 use omva::digest::Digest;
 use omva::h264::encode::{digest, Encoder, NewPicture, Planes, Request, Settings, LONGEST_GROUP};
 use omva::h264::{Config, DecodedFrame, Stated};
@@ -13,7 +14,8 @@ use omva::mux::compose::{self, Area, NewTrack, Place, Resize};
 use omva::mux::{Section, Value};
 use omva::presented::Pictures;
 use omva::reshape::{Layout, Orientation, Rect, Reshaper};
-use omva::{unsupported, PErr, R};
+use omva::video::Config as Codec;
+use omva::{picture, unsupported, PErr, R};
 use std::collections::BTreeMap;
 
 /// The quantisation parameter if none is requested.
@@ -361,7 +363,12 @@ fn lay_out(wanted: &Wanted, from: (u32, u32), shape: f64, [old, new]: [Orientati
     let place = centred(canvas, filled);
     let used = [Some(part), Some(Rect { x: place.0, y: place.1, width: filled.0, height: filled.1 })];
 
+    let is_whole = part == Rect::whole(all);
     part = old.stored(part, square);
+    if !is_whole && (part.x % 2 != 0 || part.y % 2 != 0) {
+        let message = format!("a part of pictures with {}x{} pixels cannot be taken when they are turned or mirrored, because these numbers are not even", from.0, from.1);
+        return Err(unsupported("unsupported_format", &message));
+    }
     if square.0 != from.0 {
         // The samples are not square. The nearest even ones begin and end the part.
         let stored = |x: u32| ((x as f64 * from.0 as f64 / square.0 as f64 / 2.0).round() as u32 * 2).min(from.0);
@@ -497,7 +504,9 @@ impl<'a> Change<'a> {
             return Change::by_header(movie, track, wanted, placed);
         }
         let pictures = Pictures::new(movie, track)?;
-        let Stated { width, height, mut color, mut sample_aspect } = pictures.stated;
+        let Stated { width, height, color, mut sample_aspect } = pictures.stated;
+        // The encoder writes 4:2:0 and nothing else.
+        let mut color = chroma::converted(color);
         let from = (width, height);
         let is_turned_anew = orientation != placed.orientation;
         let bakes = wanted.is_upright && orientation != Orientation::UPRIGHT;
@@ -612,6 +621,11 @@ impl<'a> Change<'a> {
         Ok(Change { movie, track, pictures: Some(pictures), layout, to, orientations, used, resize, timescale, shots, edits, wanted_rate: wanted.rate, repeated, drawing, encoder })
     }
 
+    /// The track whose pictures are encoded again.
+    pub fn encoded_track(&self) -> Option<usize> {
+        self.encoder.as_ref().map(|_| self.track)
+    }
+
     /// Whether the track stays as it is.
     pub fn is_copied(&self) -> bool {
         self.encoder.is_none() && self.resize.is_none()
@@ -625,14 +639,16 @@ impl<'a> Change<'a> {
     /// Encode the pictures. Nothing if they are copied.
     pub fn encode(&self, data: &mut Data) -> R<Option<Encoded>> {
         let Some((qp, settings)) = &self.encoder else { return Ok(None) };
-        let color = &self.pictures()?.stated.color;
+        let stated = self.pictures()?.stated;
+        let coarser = Coarser::new((stated.width, stated.height), stated.color);
+        let color = &chroma::converted(stated.color);
         let reshaper = Reshaper::new(self.layout, color)?;
         let reshaped = |frame: DecodedFrame| {
             if frame.is_interlaced {
                 let message = "the pictures are interlaced, and the encoder writes whole ones only";
                 return Err(unsupported("interlaced_not_supported", message));
             }
-            Ok(reshaper.apply(frame.planes.map(|plane| plane.data)))
+            Ok(reshaper.apply(coarser.apply(frame)?))
         };
         let mut encoder = Encoder::new(settings, 0)?;
         let (made, config) = (Made::default(), settings.config());
@@ -707,7 +723,13 @@ impl<'a> Change<'a> {
     /// The track with these pictures, and the paths of the boxes that it no longer has.
     pub fn new_track(&self, encoded: &Encoded) -> R<(NewTrack, Vec<String>)> {
         let entries = &self.pictures()?.entries;
-        let (entry, left_out) = compose::avc_entry(self.movie, self.track, entries, &encoded.config, self.to, self.is_reshaped(), self.is_rearranged())?;
+        // R, G and B were converted. A JPEG or PNG picture says itself what its samples are,
+        // whatever stands in the file around it.
+        let stated = self.pictures()?.stated.color;
+        let is_new = stated.matrix_coefficients == Some(0) || matches!(picture::configuration(self.movie, &self.movie.tracks[self.track], 0)?, Codec::Single(_));
+        let color = is_new.then(|| chroma::converted(stated));
+        let (reshaped, rearranged) = (self.is_reshaped(), self.is_rearranged());
+        let (entry, left_out) = compose::avc_entry(self.movie, self.track, entries, &encoded.config, self.to, reshaped, rearranged, color.as_ref())?;
         let delay = encoded.delay as i64;
         // -1 stands for a pause.
         let new = |time: i64| if time < 0 { time } else { time.saturating_add(delay) };
@@ -748,7 +770,7 @@ impl<'a> Change<'a> {
             let [luma, ..] = frame.planes;
             Ok((digest, self.drawing.is_some().then_some(luma.data)))
         };
-        let color = self.pictures()?.stated.color;
+        let color = chroma::converted(self.pictures()?.stated.color);
         let mut drawing = self.drawing.as_ref().map(|drawing| (drawing, drawing.pen(self.to.0, color)));
         let (mut number, mut seen) = (0, BTreeMap::new());
         again.each(read, |(digest, luma)| {

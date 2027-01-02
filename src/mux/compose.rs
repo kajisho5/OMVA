@@ -5,7 +5,7 @@
 
 use super::boxes::{boxed, contents, is_quicktime, Header};
 use crate::input::{Input, Source};
-use crate::h264::Config;
+use crate::h264::{ColorInfo, Config};
 use crate::movie::{find, name, u32_at, Movie, Samples, Track};
 use crate::reshape::Orientation;
 use crate::{gapless, parse_boxes_full, unsupported, BoxFull, R};
@@ -302,13 +302,17 @@ pub(super) fn stbl(new: &NewTrack, origin: u64, quicktime: bool) -> R<Vec<u8>> {
     let rows: Vec<u32> = durations.iter().flat_map(|&(count, duration)| [count, duration]).collect();
     let shifts = samples.shifts().runs();
     let offsets: Vec<u32> = shifts.iter().flat_map(|&(count, shift)| [count, shift as u32]).collect();
-    let syncs: Vec<u32> = (1..).zip(samples.iter()).filter(|(_, sample)| sample.sync).map(|(number, _)| number).collect();
     let chunks = samples.chunks();
     let ends = chunks.iter().skip(1).map(|chunk| chunk.first).chain([samples.count()]);
     let counts = chunks.iter().zip(ends).enumerate();
     let runs: Vec<u32> = counts.flat_map(|(i, (chunk, end))| [i as u32 + 1, (end - chunk.first) as u32, 1]).collect();
     let positions: Vec<u8> = chunks.iter().flat_map(|chunk| (origin + chunk.offset).to_be_bytes()).collect();
-    let sizes: Vec<u32> = samples.sizes().from(0).collect();
+    let count = u32::try_from(samples.count()).map_err(|_| super::too_long())?;
+    let sizes = match samples.sizes().runs() {
+        // An hour of uncompressed sound has more than a hundred million samples.
+        &[(_, size)] if size > 0 => words(&[size, count]),
+        _ => [words(&[0, count]), words(&samples.sizes().from(0).collect::<Vec<_>>())].concat(),
+    };
     // An entry of version 1, for sound with more than 65535 samples a second, needs a
     // box of version 1 around it. In QuickTime, this version means something else.
     let version = (!quicktime && new.entry.get(16..18) == Some(&[0, 1])) as u8;
@@ -324,13 +328,16 @@ pub(super) fn stbl(new: &NewTrack, origin: u64, quicktime: bool) -> R<Vec<u8>> {
                 boxed(b"ctts", &[&[version, 0, 0, 0], &words(&[shifts.len() as u32])[..], &words(&offsets)].concat())?
             }
         },
-        match syncs.len() == samples.count() {
+        match samples.syncs().runs().iter().all(|run| run.1) {
             // Without this box, decoding can begin with every sample.
             true => Vec::new(),
-            false => full(b"stss", &[words(&[syncs.len() as u32]), words(&syncs)].concat())?,
+            false => {
+                let syncs: Vec<u32> = (1..).zip(samples.iter()).filter(|(_, sample)| sample.sync).map(|(number, _)| number).collect();
+                full(b"stss", &[words(&[syncs.len() as u32]), words(&syncs)].concat())?
+            }
         },
         full(b"stsc", &[words(&[chunks.len() as u32]), words(&runs)].concat())?,
-        full(b"stsz", &[words(&[0, sizes.len() as u32]), words(&sizes)].concat())?,
+        full(b"stsz", &sizes)?,
         full(b"co64", &[words(&[chunks.len() as u32]), positions].concat())?,
         new.groups.clone(),
     ];
@@ -547,9 +554,26 @@ pub fn is_cut_off(movie: &Movie, track: usize, entry: usize, size: (u32, u32)) -
     Ok(field(0) != size.0 as u64 * field(1) || field(2) != size.1 as u64 * field(3) || field(4) != 0 || field(6) != 0)
 }
 
+/// A box of a sample entry, as it is for pictures that the encoder made with these colours.
+/// Players that find a `colr` believe it and not the stream.
+fn converted(content: &[u8], color: &ColorInfo) -> Vec<u8> {
+    let mut content = content.to_vec();
+    let front = if content.starts_with(&[0, 0, 0, 1]) { 16 } else { 8 };
+    if content.get(4..8) == Some(b"colr") {
+        if let Some([b'n', b'c', b'l', b'c' | b'x', _, _, _, _, zero, matrix, range @ ..]) = content.get_mut(front..) {
+            (*zero, *matrix) = (0, color.matrix_coefficients.unwrap_or(2));
+            if let Some(range) = range.first_mut() {
+                *range = *range & 0x7F | (color.full_range as u8) << 7;
+            }
+        }
+    }
+    content
+}
+
 /// The sample entry `avc1` for pictures that replace those of the track `track`, and
 /// the paths of the boxes of the old one that it does not have. `entries` are the
-/// numbers of the old sample entries in use, which have to agree.
+/// numbers of the old sample entries in use, which have to agree. `color` is what the new
+/// pictures state, if it is not what the old ones did.
 pub fn avc_entry(
     movie: &Movie,
     track: usize,
@@ -558,6 +582,7 @@ pub fn avc_entry(
     size: (u32, u32),
     is_resized: bool,
     is_rearranged: bool,
+    color: Option<&ColorInfo>,
 ) -> R<(Vec<u8>, Vec<String>)> {
     // What the samples mean, and how pictures of this size are shown.
     let is_kept = |typ: &[u8; 4]| match typ {
@@ -571,7 +596,7 @@ pub fn avc_entry(
     let mut left_out = Vec::new();
     for &entry in entries {
         let boxes = boxes_of(movie, track, entry)?;
-        let kept = boxes.iter().filter(|b| is_kept(&b.0)).flat_map(|b| b.1).copied().collect();
+        let kept = boxes.iter().filter(|b| is_kept(&b.0)).flat_map(|b| color.map_or_else(|| b.1.to_vec(), |color| converted(b.1, color))).collect();
         if described.get_or_insert_with(|| Vec::clone(&kept)) != &kept {
             let message = "the meaning or the shape of the samples changes within the track";
             return Err(unsupported("unsupported_format", message));
@@ -656,4 +681,25 @@ pub fn aac_entry(movie: &Movie, config: &[u8], sample_rate: u32, channels: usize
 /// one frame in front of them.
 pub fn aac_roll(count: u32) -> R<Vec<u8>> {
     super::foreign::roll(count, 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_box_states_the_colours_of_the_encoder() {
+        let color = |matrix: u8, full_range: bool| ColorInfo { matrix_coefficients: Some(matrix), full_range, ..ColorInfo::default() };
+        let converted = |content: &[u8]| converted(content, &color(1, false));
+        let colr = |size: u8, kind: &[u8; 4], rest: &[u8]| [&[0, 0, 0, size][..], b"colr", kind, rest].concat();
+        // The primaries and the transfer stay.
+        assert_eq!(converted(&colr(19, b"nclx", &[0, 9, 0, 16, 0, 0, 0x80])), colr(19, b"nclx", &[0, 9, 0, 16, 0, 1, 0]));
+        assert_eq!(converted(&colr(18, b"nclc", &[0, 1, 0, 13, 0, 0])), colr(18, b"nclc", &[0, 1, 0, 13, 0, 1]));
+        let long = |matrix: u8| [&[0, 0, 0, 1][..], b"colr", &[0, 0, 0, 0, 0, 0, 0, 26], b"nclc", &[0, 1, 0, 1, 0, matrix]].concat();
+        assert_eq!(converted(&long(0)), long(1));
+        assert_eq!(super::converted(&colr(19, b"nclx", &[0, 1, 0, 1, 0, 1, 0]), &color(6, true)), colr(19, b"nclx", &[0, 1, 0, 1, 0, 6, 0x80]));
+        for same in [colr(18, b"prof", &[0; 6]), colr(12, b"nclx", &[]), vec![0, 0, 0, 8]] {
+            assert_eq!(converted(&same), same);
+        }
+    }
 }

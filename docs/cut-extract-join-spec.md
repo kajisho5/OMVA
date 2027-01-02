@@ -1,6 +1,6 @@
-# OMVA cut / extract / join Component Specification v0.5 Draft
+# OMVA cut / extract / join Component Specification v0.6 Draft
 
-Created 2026-12-23, revised 2026-12-25 (v0.4) and 2027-01-01 (v0.5). The three components of Stage 2 that copy samples without re-encoding, next to remux (stage2-spec.md). Until this version their behavior was described by their code alone. Reading, writing and the exit verification are stated in movie-model-spec.md; this document states what each component does with them. Error codes are those of the OMVA Error Taxonomy Registry 0.4.
+Created 2026-12-23, revised 2026-12-25 (v0.4), 2027-01-01 (v0.5) and 2027-01-02 (v0.6). The three components of Stage 2 that copy samples without re-encoding, next to remux (stage2-spec.md). Until this version their behavior was described by their code alone. Reading, writing and the exit verification are stated in movie-model-spec.md; this document states what each component does with them. Error codes are those of the OMVA Error Taxonomy Registry 0.4.
 
 Status: Draft. Reference implementation: `src/cut.rs`, `src/extract.rs`, `src/join.rs`.
 
@@ -78,7 +78,7 @@ With `--lead-in show`, no picture is hidden in front, and the result starts up t
 
 1. Every track plays in the output at time t exactly what it plays in the input at time actual_start + t, from 0 to actual_end − actual_start. A track that starts later than actual_start starts later in the output as well
 2. The samples that are copied are those from the first to the last one played in the range or in the lead-in, in decoding order. In front of them come
-   - for audio, the samples that the decoder needs to be in the right state: as many as the descriptions of the sample groups `roll` and `prol` state, otherwise 1; for MP3, as many as hold 511 bytes (the reach of its bit reservoir) and one more; none for uncompressed sound
+   - for audio, the samples that the decoder needs to be in the right state: as many as the descriptions of the sample groups `roll` and `prol` state, otherwise 1; for MP3, as many as hold the 511 or 255 bytes of main data that a frame can reach back to, and two more (containers-spec.md §5); none for uncompressed sound
    - for every track, the samples from the last sync sample on
    - if a picture that is played appears in front of the sync picture it is decoded behind, the group of pictures before this one as well: such a picture can need it. That happens if the input begins with such a picture, as the output of a cut does that starts there
 3. The samples in front, the lead-in, and pictures that are decoded in the range but shown behind it, are hidden by the edit list
@@ -114,6 +114,7 @@ Statements about the bit rate do not count as a difference: the box `btrt`, and 
 - What an input hides stays in the output, also the lead-in of a cut (§4.2). It lies between the parts that are played
 - The video usually is one single edit, since its last picture stays and nothing in it is hidden. A joint then lies at most half a unit of the media timescale from its exact place, without adding up (movie-model-spec.md §5.3)
 - Where an input does not hide the priming of its sound, the first frame of this input overlaps with the last frame of the input before it, as every two frames of AAC do. About 1,000 samples right behind the joint differ from those of the single files. That is inherent to joining without re-encoding
+- If MP3 was cut without the frames that it needs in front, its first frames are silent. Behind another input they take the data of that one, and about 0.1 seconds sound wrong. No container can prevent this. `not_carried_over` names it with the number of frames (`input[k]/stream[n]: the silence of …`)
 
 ### 6.3 Boxes
 
@@ -200,6 +201,7 @@ If the parts of a joined file begin behind hidden pictures, as cuts with a lead-
 
 ## Change History
 
+- v0.6 (2027-01-02): the frames in front of MP3 sound are counted by their main data, and one more of them is kept. Until now, a part that began within MP3 sound of small frames, such as 32 kHz at a low variable bit rate, could begin with up to 23 ms of wrong sound. A part behind the end of MPEG audio is written to MP4 and MOV now; until now it was refused with mismatch. In Matroska it is still refused, because no frame states the layer. AVI, FLV, Ogg, MPEG-PS, MXF, AIFF, CAF and AU files are read (containers-spec.md). join names MP3 frames without their data
 - v0.5 (2027-01-01): the name of the output can lead to a Matroska or WebM file (matroska-spec.md §8)
 - v0.4 (2026-12-25): subtitles, chapters, timecodes and timed metadata are copied, and subtitles and chapters are shortened to what the range shows (§4.3-5; movie-model-spec.md v0.7). Until now cut and join refused files with such tracks, and extract as well. cut and join move chapter marks (`chpl`). §4.3-5 and §4.3-6 are §4.3-6 and §4.3-7 now
 - v0.3 (2026-12-25): cut starts with the picture that is on the screen at the requested time instead of the sync picture in front of it (§4.2). What only the decoder needs is hidden, and the report states how much that is (`hidden_before`, `hidden_between`, `hidden_after`). `--lead-in show` keeps the behavior until now. A track that plays nothing in the range no longer prevents the cut (§4.3-6): until now, a file whose sound ends before the picture could not be cut behind the end of the sound. If the input begins with a picture that appears in front of the sync picture it is decoded behind, the group before is copied as well (§4.3-2). Until now such a picture was lost

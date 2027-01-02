@@ -3,7 +3,7 @@
 | Item | Content |
 |---|---|
 | Document name | OMVA black Contract Specification |
-| Version | 0.8-draft (2027-01-02) |
+| Version | 0.10-draft (2027-01-02) |
 | Status | **Draft, unpublished**. The third component of Stage 3 (Measure and Adjust) of the Overall Design, and the first component that consumes multi-frame decoding. It stands on the backend contract specification (video-decode-backend-spec) 0.9 |
 | Reference implementation | `src/measure/black.rs` (the measurement, a module of the `omva` library) and `src/black.rs` (the command line and the output formats), with `src/movie.rs` (what the movie shows), `src/picture.rs` (what black shares with frame) and `src/video.rs` (both decoders). Rust, no external crates |
 | Primary standard references | ISO/IEC 14496-12 (ISO BMFF), ISO/IEC 14496-15 (avcC, hvcC and the NAL length format), ITU-T H.264 and H.265, H.262, RFC 6386 (VP8), the specifications of AV1 and VP9 (decoding is delegated to the backend contract specification) |
@@ -11,7 +11,7 @@
 
 ## 1. Positioning of this Specification
 
-- black **detects the intervals in which the video is (almost) black** in a video track of an MP4/MOV file in H.264, HEVC, AV1, VP9, VP8 or MPEG-2, and reports them. Its responsibility is limited to "detecting black intervals and reporting their measured boundaries". Cutting the intervals out is the responsibility of cut; black does not do it
+- black **detects the intervals in which the video is (almost) black** in a video track of an MP4/MOV file in H.264, HEVC, AV1, VP9, VP8, MPEG-2, FFV1, Motion JPEG or PNG, or of an animation in GIF or WebP, and reports them. Its responsibility is limited to "detecting black intervals and reporting their measured boundaries". Cutting the intervals out is the responsibility of cut; black does not do it
 - black **creates no output file**. The deliverable is the report only, and the input file is never rewritten
 - black reports on **every picture that the movie shows** of the track, at the time at which it is shown. Pictures that an edit list hides, as in a file that was cut without re-encoding, are not on the screen and do not count. A picture is examined unless those already examined show that no segment can contain it (§4.4)
 - It follows the flow common to all components: **entry probe (actual measurement) → execution with measured values → exit verification**. Because there is no output file, the target of the exit verification is the detection result itself (§7)
@@ -140,7 +140,7 @@ To examine a picture is to decode it and to count its black pixels. The report c
 
 ### 5.1 Black Pixel and Black Picture
 
-- Only the Y (luma) plane of the display region (W × H samples) is examined. Chroma is not examined
+- Only the Y (luma) plane of the display region (W × H samples) is examined. Chroma is not examined. If the planes are G, B and R (matrix_coefficients 0 with 4:4:4), the luma of BT.709 is formed from them, in the same range and with the same bits (§6.3 of the backend contract specification). G alone would make a magenta picture black
 - **Luma threshold T**: for limited range (full_range = false), T = 16 + floor(p × 219). For full range (full_range = true), T = floor(p × 255). If the samples have b bits, more than 8, they are examined with all of them: T = 16 × 2^(b−8) + floor(p × 219 × 2^(b−8)), or T = floor(p × (2^b − 1))
 - **Black pixel**: a pixel whose luma value Y satisfies Y <= T
 - **Black picture**: with B the number of black pixels of the picture, the picture is black if and only if B / (W × H) >= r
@@ -307,7 +307,7 @@ Measured with `blackdetect` of ffmpeg 9.1, the latest stable release on 2026-12-
    | the first sample only | 0 | 1.49 s | 0.89 s |
 
    The more of the movie is black, the more pictures are examined. With a single IDR access unit, everything that other pictures refer to has to be decoded. Version 0.4 needed 2.93 s for the last row. The rest is the speed of the decoder. Measured on one machine and two inputs only
-5. **Other codecs and formats**: the acceptance range is that of the backends (H.264 in 4:2:0 with 8 bits, HEVC with any chroma format and up to 16 bits, AV1 and VP9 with up to 12 bits, VP8, and MPEG-2. H.264 and MPEG-2 can be interlaced. A picture with two fields is examined as one)
+5. **Other codecs and formats**: the acceptance range is that of the backends (H.264 in 4:2:0 with 8 bits, HEVC with any chroma format and up to 16 bits, AV1 and VP9 with up to 12 bits, VP8, MPEG-2, Motion JPEG, FFV1, and PNG, GIF and WebP without transparent pixels. H.264 and MPEG-2 can be interlaced. A picture with two fields is examined as one)
 6. **Declared sample counts (resolved in 0.3-draft)**: the movie model refuses a track with more samples than the file has bytes (movie-model-spec.md §3.5), and an edit list that repeats the media too often (§3.2)
 7. **Parameter sets in front of a request**: a request has the parameter sets of the configuration record and those in its own samples. If an IDR access unit relies on parameter sets that stand only in the samples of an earlier request, black decodes with the wrong ones (frame specification §13 states the same limit and why such a file is damaged)
 
@@ -334,3 +334,5 @@ Measured with `blackdetect` of ffmpeg 9.1, the latest stable release on 2026-12-
 - 0.6-draft (2027-01-01): HEVC (§3.3, §4.1, §5.1, and §7.8 of the backend contract specification). Samples with more than 8 bits are examined with all their bits. `input.codec_name` is the codec of the track
 - 0.7-draft (2027-01-01): AV1 and VP9 (§3.3, §4.1, §5.1, and §7.9 of the backend contract specification)
 - 0.8-draft (2027-01-02): VP8 and MPEG-2 (§4.1, and §7.10 and §7.11 of the backend contract specification)
+- 0.9-draft (2027-01-02): **The luma of pictures in G, B and R is formed from all three planes** (§5.1). Until now their first plane, G, was taken for it, so that a magenta picture was reported as black. Motion JPEG and PNG in movies (§1)
+- 0.10-draft (2027-01-02): animations in GIF and WebP, and FFV1 (§1). A movie with pictures that are transparent in parts is refused, because nothing states what is behind them

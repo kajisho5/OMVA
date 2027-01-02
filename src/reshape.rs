@@ -73,7 +73,7 @@ impl Orientation {
     }
 
     /// The samples as they are shown, from stored ones with so many in a row.
-    fn apply(self, plane: Vec<u8>, width: usize) -> Vec<u8> {
+    pub fn apply<T: Copy>(self, plane: Vec<T>, width: usize) -> Vec<T> {
         if self == Orientation::UPRIGHT {
             return plane;
         }
@@ -95,7 +95,8 @@ impl Orientation {
     }
 }
 
-/// What becomes of a picture, in this order. All numbers are even.
+/// What becomes of a picture, in this order. All numbers are even, but for those of the
+/// stored picture and of a part that reaches to its edge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Layout {
     /// The size of the picture, and the part of it that is used.
@@ -145,7 +146,7 @@ impl Reshaper {
         let mut planes = planes;
         if part != Rect::whole(from) {
             for (c, plane) in planes.iter_mut().enumerate() {
-                let [x, y, width, height, stride] = [part.x, part.y, part.width, part.height, from.0].map(|size| size as usize >> (c > 0) as u32);
+                let [x, y, width, height, stride] = [part.x, part.y, part.width, part.height, from.0].map(|size| (size as usize).div_ceil(1 + (c > 0) as usize));
                 let rows = plane.chunks_exact(stride).skip(y).take(height);
                 *plane = rows.flat_map(|row| &row[x..x + width]).copied().collect();
             }
@@ -228,14 +229,14 @@ mod tests {
             let value = |x: u32, y: u32| at(step * x as f64 + place.0, step * y as f64 + place.1).round() as u8;
             (0..height).flat_map(|y| (0..width).map(move |x| (x, y))).map(|(x, y)| value(x, y)).collect::<Vec<u8>>()
         };
-        let color = plane(width / 2, height / 2, 2.0, place);
+        let color = plane(width.div_ceil(2), height.div_ceil(2), 2.0, place);
         [plane(width, height, 1.0, (0.0, 0.0)), color.clone(), color]
     }
 
     #[test]
     fn colours_stay_where_they_belong_however_a_picture_is_turned() {
-        let (from, part) = ((64, 48), Rect { x: 8, y: 4, width: 40, height: 32 });
-        for location in [None, Some(0), Some(1), Some(2), Some(3), Some(4), Some(5)] {
+        let part = Rect { x: 8, y: 4, width: 40, height: 32 };
+        for (from, location) in [(64, 48), (65, 49)].into_iter().flat_map(|from| [None, Some(0), Some(1), Some(2), Some(3), Some(4), Some(5)].map(|location| (from, location))) {
             let color = ColorInfo { chroma_location: location, ..ColorInfo::default() };
             let place = color_place(&color);
             let at = |x: f64, y: f64| 20.0 + 2.0 * x + 1.5 * y;

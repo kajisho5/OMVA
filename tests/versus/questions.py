@@ -204,6 +204,14 @@ def remux(score, folder):
     for question, source in (("a transport stream", stream), ("a transport stream with a packet that is sent twice", twice)):
         score.ask_of_files(question, "the same", lambda path: unlike_stream(pictures, path), "stream.mp4",
                            [source], ["-i", source, "-map", "0", "-c", "copy"])
+    # Containers whose pictures and sound both begin at 0.
+    bars = ["-f", "lavfi", "-i", "testsrc2=size=320x180:rate=25:duration=3", "-f", "lavfi", "-i", f"sine=frequency=440:sample_rate={RATE}:duration=3"]
+    for question, name, codecs in (("Motion JPEG and uncompressed sound in AVI", "plain.avi", ["-c:v", "mjpeg", "-c:a", "pcm_s16le"]),
+                                   ("MPEG-2 and uncompressed sound in MXF", "plain.mxf", ["-c:v", "mpeg2video", "-c:a", "pcm_s24le"])):
+        source = folder(name, lambda path: ffmpeg(*bars, *codecs, path))
+        truth = presented(source)
+        score.ask_of_files(question, "the same", lambda path: unlike(truth, presented(path)) or "the same", name + ".mov",
+                           [source], ["-i", source, "-map", "0:v", "-map", "0:a", "-c", "copy"])
     late = with_edits(plain, folder("late.mp4"), [(0.5, None), (9.5, PRIMING)], b"soun")
     for question, source, truth in (
         ("written to MKV", plain, (pictures, begin, sound)),
@@ -418,6 +426,10 @@ def decode(score, folder):
     data[len(data) // 2] ^= 0x55
     score.ask_of_files("FLAC with a changed byte", "refused", lambda path: "success", "changed.wav",
                        [write(folder("changed.flac"), data)], ["-i", folder("changed.flac"), "-c:a", "pcm_s24le"])
+    for name, codec in (("AIFF", "pcm_s24be"), ("CAF", "pcm_s24le"), ("AU", "pcm_s24be")):
+        source = folder("deep." + name.lower(), lambda path: ffmpeg("-i", flac, "-c:a", codec, path))
+        score.ask_of_files(f"24 bits in {name}", stated, lambda path: hashlib.md5(ffmpeg("-i", path, "-f", "s24le", "pipe:1")).hexdigest(),
+                           f"deep-{name}.wav", [source], ["-i", source, "-c:a", "pcm_s24le"])
     # A tone of its own in each channel, in the order of a WAV file.
     tones = [300, 500, 700, 50, 900, 1100]
     sine = "|".join(f"0.2*sin(2*PI*{tone}*t)" for tone in tones)
@@ -597,6 +609,19 @@ def frame(score, folder):
     # The B pictures in front of a later I picture refer to the group before it.
     ask("a picture of MPEG-2", 75, folder("mpeg2.ts", lambda path: ffmpeg("-i", plain, "-an", *MPEG2, "-g", "15", path)), 2.5)
     ask("a picture of interlaced H.264", 75, folder("interlaced.mp4", lambda path: ffmpeg("-i", plain, "-an", *INTERLACED, "-g", "60", path)), 2.5)
+    ask("a picture of Motion JPEG", 75, folder("mjpeg.mov", lambda path: ffmpeg("-i", plain, "-an", "-c:v", "mjpeg", "-q:v", "3", path)), 2.5)
+    ask("a picture of PNG in MKV", 75, folder("png.mkv", lambda path: ffmpeg("-i", plain, "-an", "-c:v", "png", path)), 2.5)
+    ask("a picture of FFV1 in MKV", 75, folder("ffv1.mkv", lambda path: ffmpeg("-i", plain, "-an", "-c:v", "ffv1", path)), 2.5)
+    # Pictures that are drawn over the ones before them. Every third one of the movie is taken by its
+    # number, because `-r 10` puts number 71 where 75 should be.
+    animation = ["-i", plain, "-an", "-t", "3", "-vf", "select=not(mod(n\\,3))", "-fps_mode", "passthrough"]
+    ask("a picture of an animation in GIF", 75, folder("moving.gif", lambda path: ffmpeg(*animation, path)), 2.5)
+    ask("a picture of an animation in WebP", 75, folder("moving.webp", lambda path: ffmpeg(*animation, "-c:v", "libwebp_anim", "-lossless", "1", path)), 2.5)
+    # sYCC has all values (IEC 61966-2-1, Amendment 1), so that luma alone is a gray of the same value.
+    gray = folder("gray.jp2", lambda path: ffmpeg("-f", "lavfi", "-i", "color=black:size=64x48,format=yuv444p,geq=lum=200:cb=128:cr=128",
+                                                  "-frames:v", "1", "-c:v", "jpeg2000", "-pred", "1", path))
+    score.ask_of_files("the gray of a JPEG 2000 picture in sYCC", 200, lambda path: ffmpeg("-i", path, "-f", "rawvideo", "-pix_fmt", "rgb24", "-")[0],
+                       "picture.png", [gray], ["-i", gray], 1)
     # Each picture of this stream comes with its checksum.
     data = bytearray(read(hevc))
     first = data.index(b"mdat") + 4
@@ -608,6 +633,12 @@ def frame(score, folder):
                        [write(folder("changed.mp4"), data), "--time", "0"], ["-i", folder("changed.mp4"), "-frames:v", "1"])
     turned = folder("turned.mp4", lambda path: ffmpeg("-display_rotation:v:0", "90", "-i", plain, "-an", "-c", "copy", path))
     ask("size of a picture from a phone that was held upright", [180, 320], turned, 1, size_of)
+    photo = folder("photo.jpg", lambda path: ffmpeg("-i", plain, "-frames:v", "1", path))
+    # Exif data that state nothing but the orientation 6: turn it clockwise by 90 degrees.
+    exif = b"Exif\0\0MM\0*" + struct.pack(">IHHHIHHI", 8, 1, 0x112, 3, 1, 6, 0, 0)
+    data = read(photo)
+    upright = write(folder("upright.jpg"), data[:2] + b"\xff\xe1" + struct.pack(">H", len(exif) + 2) + exif + data[2:])
+    score.ask_of_files("size of a photo from a phone that was held upright", [180, 320], size_of, "picture.png", [upright], ["-i", upright])
 
 
 def analyze(score, folder):

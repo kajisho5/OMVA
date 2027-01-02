@@ -146,6 +146,12 @@ pub fn passed(checks: Vec<Check>) -> R<Vec<Check>> {
 
 // ===================== Tracks =====================
 
+/// Whether nothing states which layer of MPEG audio this track has. Only the frames do, and it
+/// has none if the sound of the source is over where a part begins.
+pub fn lacks_layer(source: &str, track: &Track) -> bool {
+    track.samples.count() == 0 && matches!(source, "mp1" | "mp2" | "mp3") && matches!(track.codec.as_str(), "mp4a.69" | "mp4a.6b")
+}
+
 /// Check the track `index`. Returns when it is to end.
 fn check_track(
     plan: &Plan,
@@ -160,14 +166,16 @@ fn check_track(
     let track = &output.tracks[index];
     let optional = |value: Option<u32>| value.map(|v| v.to_string()).unwrap_or_default();
     checks.same(checks.name(index, "codec_type"), source.kind, track.kind);
-    checks.same(checks.name(index, "codec_name"), &source.codec, &track.codec);
+    // The check of the entries below compares what the file states.
+    let as_stated = if lacks_layer(&source.codec, track) { track } else { source };
+    checks.same(checks.name(index, "codec_name"), &as_stated.codec, &track.codec);
     if source.kind == "video" {
         checks.same(checks.name(index, "width"), optional(source.width), optional(track.width));
         checks.same(checks.name(index, "height"), optional(source.height), optional(track.height));
     }
     if source.kind == "audio" {
-        checks.same(checks.name(index, "sample_rate"), optional(source.sample_rate), optional(track.sample_rate));
-        checks.same(checks.name(index, "channels"), optional(source.channels), optional(track.channels));
+        checks.same(checks.name(index, "sample_rate"), optional(as_stated.sample_rate), optional(track.sample_rate));
+        checks.same(checks.name(index, "channels"), optional(as_stated.channels), optional(track.channels));
     }
 
     let count: usize = parts.iter().map(|p| p.samples.len()).sum();

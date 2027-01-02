@@ -161,7 +161,7 @@ pub(super) fn own_roll(plan: &Plan, parts: &[Part]) -> Option<Vec<u8>> {
     }
     let needed = |part: &Part| match plan.source(part).preroll(&plan.inputs[part.input].moov) {
         Preroll::Samples(count) => count as i32,
-        Preroll::Bytes(_) => 1,
+        Preroll::Bytes { .. } => 1,
     };
     let distance = -parts.iter().map(needed).max().unwrap_or(1).max(1) as i16;
     // Version 1: descriptions of 2 bytes, and one of them.

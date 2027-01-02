@@ -65,6 +65,23 @@ pub fn too_long() -> PErr {
     unsupported("unsupported_format", "a frame lasts too long for a movie")
 }
 
+/// Let the movie begin with the first thing that is played. Its times are those of a clock
+/// with `scale` ticks in a second, which was not 0 then.
+pub fn begin_at_zero(tracks: &mut [ForeignTrack], scale: u32) {
+    let scale = scale as i128;
+    let start = |track: &ForeignTrack| track.played.first().map(|played| (played.start as i128 * scale).div_euclid(track.timescale as i128));
+    let begins = tracks.iter().filter_map(start).min().unwrap_or(0);
+    for track in tracks {
+        let moved = (begins * track.timescale as i128 + scale / 2).div_euclid(scale) as i64;
+        track.played.iter_mut().for_each(|played| played.start -= moved);
+        // Less than a tick, by rounding.
+        if let Some(first) = track.played.first_mut().filter(|first| first.start < 0) {
+            let front = -first.start;
+            *first = Played { start: 0, media: first.media + front, length: (first.length - front).max(1) };
+        }
+    }
+}
+
 /// The samples of frames that are each shown until the next one, and by how much all of
 /// them are shown later than `times` says. The frames are in the order in which they are
 /// decoded, and `order` has their numbers in that of their times. `place` tells where a

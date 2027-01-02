@@ -9,7 +9,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests"))
-from movies import RATE, SIZE, check, check_black, check_refused, check_sizes, decoded, program, shown
+from movies import RATE, SIZE, check, check_black, check_colors, check_refused, check_sizes, decoded, program, shown
 
 PROGRAM = ROOT / "target/release/examples" / ("vp9_decode.exe" if os.name == "nt" else "vp9_decode")
 FF = ["ffmpeg", "-nostdin", "-loglevel", "error", "-y"]
@@ -103,9 +103,8 @@ def programs(directory):
     check(movies, "vp9", directory)
     check_black(lambda source: make("dark.mp4", source, "yuv420p10le", "-lossless", "1", "-crf", "0", "-g", "30"))
     for pix in ("yuv422p10le", "yuv444p"):
-        rich = make("rich.mkv", moving, pix)
-        check_refused(rich, "unsupported_chroma_format", directory, "frame", "convert")
-        program("black", rich)
+        check_colors(make("rich.mkv", moving, pix), directory)
+    check_colors(make("rich.mkv", moving, "gbrp", "-crf", "0", "-lossless", "1"), directory)
     check_refused(make("rich.mkv", moving, "yuv440p"), "unsupported_codec", directory, "frame", "black", "convert")
     check_sizes(plain, make("large.webm", "testsrc2=size=192x112:rate=30:duration=1", "yuv420p"), directory)
     layers(directory)

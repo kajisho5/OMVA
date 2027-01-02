@@ -4,6 +4,7 @@
 
 use omva::movie::{Clock, Movie, Track};
 use omva::mux::{self, Names, Options, Part, Plan, Report, Section};
+use omva::sound;
 use omva::{json_escape, PErr, R};
 
 #[path = "writer.rs"]
@@ -58,7 +59,19 @@ fn run(options: &Options) -> R<Report> {
         faststart: options.faststart,
         names: Names::Indexed,
     };
-    let written = mux::write(&plan, &options.output, options.overwrite)?;
+    let mut silences = Vec::new();
+    for (number, input) in inputs.iter().enumerate().skip(1) {
+        for index in 0..input.tracks.len() {
+            let count = sound::lacking_mp3(input, index, clock)?;
+            if count > 0 {
+                silences.push(format!(
+                    "input[{number}]/stream[{index}]: the silence of {count} frames of MP3 whose data is missing. They take that of the input in front of it, and sound wrong"
+                ));
+            }
+        }
+    }
+    let mut written = mux::write(&plan, &options.output, options.overwrite)?;
+    written.not_carried_over.extend(silences);
     let section = Section {
         name: "join",
         element: "join",

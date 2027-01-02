@@ -1,4 +1,4 @@
-# OMVA Movie Model and Stream-Copy Writer Specification v0.10 Draft
+# OMVA Movie Model and Stream-Copy Writer Specification v0.14 Draft
 
 Created 2026-12-23. This document states what the components share when they read an MP4/MOV file (the movie model, §3 and §4) and what remux, cut, extract and join share when they write one without re-encoding (§5 to §8). What each of these components does with the model is stated in its own specification: stage2-spec.md for remux, cut-extract-join-spec.md for cut, extract and join, probe-spec.md for probe, audio-decode-spec.md for decode, frame-extract-spec.md for frame, black-spec.md for black, analyze-spec.md for analyze. Error codes are those of the OMVA Error Taxonomy Registry 0.8.
 
@@ -99,9 +99,10 @@ A file is **fragmented** if it has a `moof`, or an `mvex` in its `moov`. The sam
 
 ### 3.6 Files of Other Formats
 
-A Matroska or WebM file (matroska-spec.md), an MPEG transport stream (mpegts-spec.md), a FLAC file (flac-spec.md) and a file of frames of AC-3, E-AC-3 or AAC (ac3-spec.md §3) are read as the movie that is equivalent to them: the reader describes the file with the boxes of §3, and every rule of this document applies to them. **Where the specification of a component says MP4/MOV for an input, these formats are included.** Only the following differ:
+A Matroska or WebM file (matroska-spec.md), an MPEG transport stream (mpegts-spec.md), a FLAC file (flac-spec.md), a file of frames of AC-3, E-AC-3 or AAC (ac3-spec.md §3) an AVI, FLV, Ogg, MPEG-PS, MXF, AIFF, CAF or AU file (containers-spec.md) and a file with pictures in JPEG, PNG, GIF, WebP or JPEG 2000 (image-spec.md §3) are read as the movie that is equivalent to them: the reader describes the file with the boxes of §3, and every rule of this document applies to them. **Where the specification of a component says MP4/MOV for an input, these formats are included.** Only the following differ:
 
 - The reports state the format and the size of the file itself, and `unrecognized_bytes` is what lies behind the end of the recording. Programs that write a file state these bytes in `not_carried_over`
+- A file with a single picture has no duration. Only components that need none accept it: probe, analyze and frame
 - A transport stream is not one run of bytes. The places in the movie are those in its streams
 - What the format states and the movie cannot is in `not_carried_over`
 - A track whose codec has no sample entry in MP4 gets an entry of the private type `mkv `. It can be described, but is not written: remux, cut, join and convert return unsupported_format / unsupported_codec if they would have to copy it to an MP4 file. A Matroska file can hold it (matroska-spec.md §8)
@@ -321,6 +322,9 @@ A change of a rule in §3 or §4 changes what the components return for the same
 
 ## Change History
 
+- v0.14 (2027-01-02): files in AVI, FLV, Ogg, MPEG-PS, MXF, AIFF, CAF and AU are read (§3.6). Samples of equal size are written with one size for all of them in `stsz`
+- v0.13 (2027-01-02): files in GIF, WebP and JPEG 2000 are read (§3.6)
+- v0.12 (2027-01-02): files with a single picture in JPEG or PNG are read (§3.6)
 - v0.11 (2027-01-02): files of frames of AC-3, E-AC-3 and AAC are read (§3.6)
 - v0.10 (2027-01-01): FLAC files are read (§3.6)
 - v0.9 (2027-01-01): MPEG transport streams are read (§3.6)

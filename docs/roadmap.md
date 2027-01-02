@@ -14,7 +14,7 @@ The final form (design.md §9):
 
 ## 2. Where OMVA Stands
 
-ffmpeg 9.1 lists 1,930 functions: 378 demuxers, 193 muxers, 561 decoders, 231 encoders and 567 filters. **OMVA does the work of 59 of them, 3.1 percent.** The list is `COUNTERPARTS` in `tests/versus/run_tests.py`.
+ffmpeg 9.1 lists 1,930 functions: 378 demuxers, 193 muxers, 561 decoders, 231 encoders and 567 filters. **OMVA does the work of 95 of them, 4.9 percent.** The list is `COUNTERPARTS` in `tests/versus/run_tests.py`.
 
 The number counts a format that everybody uses like one that hardly anybody does. So it says how far it is to the goal, and not how much of the daily work is possible. What OMVA does better and worse than ffmpeg is measured in [comparison-with-ffmpeg.md](comparison-with-ffmpeg.md).
 
@@ -38,14 +38,14 @@ From top to bottom, what is used most comes first. "Functions" is the number of 
 |---|---|---|---|
 | 1. The foundation | 43 | 43 | Done |
 | 2. Transport streams (TS) | 3 | 1 | **In progress** |
-| 3. Read the formats in use today | 160 | 12 | **In progress** |
+| 3. Read the formats in use today | 160 | 31 | **In progress** |
 | 4. Common ways to change pictures and sound | 123 | 0 | |
-| 5. Images and subtitles | 154 | 0 | |
+| 5. Images and subtitles | 154 | 15 | **In progress** |
 | 6. Turn a wish into a plan | none in ffmpeg | | The division of subtitles among agents is done |
-| 7. Write the formats in use today | 165 | 0 | |
+| 7. Write the formats in use today | 165 | 1 | |
 | 8. Streaming and devices | 63 | 0 | |
 | 9. Special filters and measurements | 337 | 3 | Begun with `faults`, because it is needed every day |
-| 10. Old and rare formats | 744 | 0 | |
+| 10. Old and rare formats | 744 | 1 | |
 | 11. Graphics processors | 138 | 0 | Needs a decision (§5) |
 | 12. Faster and smaller | none of its own | | |
 
@@ -55,7 +55,7 @@ From top to bottom, what is used most comes first. "Functions" is the number of 
 - Reads MP4, MOV, MKV, WebM, MP3 and WAV. Decodes H.264 (progressive, 4:2:0, 8 bits), AAC-LC, MP3 and PCM
 - `probe`, `remux`, `cut`, `extract`, `join`, `decode`, `loudness`, `silence`, `black`, `frame`, `analyze`, `faults`, and `convert` for size, part, direction, rate, volume and subtitles
 - `share` divides the work on subtitles among several agents
-- Still open in these parts: `frame` returns pictures of phones sideways (step 4); `analyze` does not read all kinds of chapters; statements about the origin of a file (C2PA) stay in it although the file was changed; `frame`, `black` and `convert` cannot start at a key frame of H.264 that is not an IDR picture (step 3)
+- Still open in these parts: `analyze` does not read all kinds of chapters; statements about the origin of a file (C2PA) stay in it although the file was changed; `frame`, `black` and `convert` cannot start at a key frame of H.264 that is not an IDR picture (step 3)
 
 ### Step 2: Transport Streams — In Progress
 
@@ -71,14 +71,16 @@ From top to bottom, what is used most comes first. "Functions" is the number of 
 - [x] HEVC ([specification](video-decode-backend-spec.md), §7.8)
 - [x] Interlaced H.264 ([specification](video-decode-backend-spec.md), §7.2 and §7.6)
 - [ ] H.264 with 10 bits and 4:2:2, and starts at any key frame
-- [ ] ProRes, DNxHD, MJPEG, DV
+- [ ] ProRes, DNxHD, DV
+- [x] Motion JPEG, PNG and FFV1 in movies ([specification](image-spec.md))
 - [x] AV1 and VP9 ([specification](video-decode-backend-spec.md), §7.9)
 - [x] VP8 and MPEG-2, also interlaced ([specification](video-decode-backend-spec.md), §7.10 and §7.11)
 - [x] FLAC ([specification](flac-spec.md))
 - [x] AC-3 and E-AC-3 up to 5.1 channels ([specification](ac3-spec.md))
 - [ ] Opus, Vorbis, ALAC, HE-AAC
-- [ ] AAC with more than two channels, and samples with decimals
-- [ ] AVI, MXF, FLV, Ogg, MPEG program streams
+- [x] PCM of every depth and byte order, also with decimals, A-law and µ-law ([specification](containers-spec.md))
+- [ ] AAC with more than two channels
+- [x] AVI, MXF, FLV, Ogg, MPEG program streams, AIFF, CAF and AU ([specification](containers-spec.md))
 
 ### Step 4: Common Ways to Change Pictures and Sound
 
@@ -88,13 +90,14 @@ From top to bottom, what is used most comes first. "Functions" is the number of 
 - [ ] Another speed, backwards, pictures between two others
 - [ ] Mix sounds, equalizer, compressor, removal of noise
 - [ ] Text, blur, keying out a colour, deinterlacing
-- [ ] `frame` returns pictures the way they are shown
+- [x] `frame` returns pictures the way they are shown ([specification](frame-extract-spec.md), §6.4)
 
-### Step 5: Images and Subtitles
+### Step 5: Images and Subtitles — In Progress
 
 - **Possible then**: images and movies turn into each other, and subtitles of broadcasts and discs are usable
-- [ ] JPEG, WebP, GIF, TIFF and others, and numbered series of images
-- [ ] PNG with compression
+- [x] JPEG and PNG, read and written with compression ([specification](image-spec.md))
+- [x] GIF, WebP and JPEG 2000, read with their animations. WebP and JPEG 2000 are written without loss ([specification](image-spec.md))
+- [ ] Animated PNG, TIFF, BMP and others, writing animations, and numbered series of images
 - [ ] ASS with colours and places
 - [ ] Subtitles of broadcasts, DVD and Blu-ray
 

@@ -679,6 +679,27 @@ impl Sound {
     }
 }
 
+/// The frames of a stream that states no times, one behind the other: their sample entry, the
+/// samples, and how many bytes in front of and behind them belong to none. `None` if there
+/// is no frame.
+pub(crate) fn frames_of(stream: &Input, codec: &'static str) -> R<Option<(Vec<u8>, Timed, [usize; 2])>> {
+    let mut sound = Sound { codec, first: None, start: Vec::new(), frames: Vec::new(), incomplete: [0; 2] };
+    let mut marks = Marks::default();
+    marks.add(0, Some(0));
+    let mut at = 0;
+    loop {
+        let data = stream.bytes(at, 1 << 20)?;
+        let is_end = at + data.len() as u64 >= stream.length();
+        at += sound.read(&data, at, &mut marks, is_end)? as u64;
+        if is_end {
+            break;
+        }
+    }
+    let Some(first) = sound.first.filter(|_| !sound.frames.is_empty()) else { return Ok(None) };
+    let timed = heard(&sound.frames, first.rate, 1, 0, false)?;
+    Ok(Some((sound_entry(&first, &sound.start)?, timed, sound.incomplete)))
+}
+
 /// The sample entry for frames of sound, of which `first` is the first one. `start` begins
 /// with that one and goes on behind its end.
 pub(crate) fn sound_entry(first: &Heard, start: &[u8]) -> R<Vec<u8>> {
@@ -1146,25 +1167,14 @@ pub fn read(input: Input) -> R<(Input, Foreign)> {
         }
     }
 
-    // The movie begins with the first thing that is played.
-    let clock = |made: &Made, time: i64| (time as i128 * CLOCK as i128).div_euclid(made.timed.timescale as i128);
-    let begins = made.iter().filter_map(|made| made.timed.played.first().map(|played| clock(made, played.start)));
-    let begins = begins.min().unwrap_or(0) as i64;
     let chosen = |handler: &[u8; 4]| made.iter().position(|made| made.entry.handler() == handler);
     let (picture, sound) = (chosen(b"vide"), chosen(b"soun"));
     let (mut parts, mut at, mut tracks) = (Vec::new(), 0, Vec::new());
     for (number, made) in made.into_iter().enumerate() {
         let Made { entry, content, sample_entry, timed, size, groups } = made;
-        let Timed { timescale, mut samples, mut played } = timed;
+        let Timed { timescale, mut samples, played } = timed;
         let chunks = samples.chunks().iter().map(|chunk| crate::movie::Chunk { offset: at + chunk.offset, ..*chunk });
         samples.place(chunks.collect());
-        let moved = (begins as i128 * timescale as i128 + CLOCK as i128 / 2).div_euclid(CLOCK as i128) as i64;
-        played.iter_mut().for_each(|played| played.start -= moved);
-        // Less than a tick, by rounding.
-        if let Some(first) = played.first_mut().filter(|first| first.start < 0) {
-            let front = -first.start;
-            *first = Played { start: 0, media: first.media + front, length: (first.length - front).max(1) };
-        }
         at += content.length();
         parts.push(content);
         let handler = entry.handler();
@@ -1187,6 +1197,7 @@ pub fn read(input: Input) -> R<(Input, Foreign)> {
             groups,
         });
     }
+    foreign::begin_at_zero(&mut tracks, CLOCK);
     let (movie, _) = foreign::movie(Input::joined(parts), tracks, Facts::default())?;
     Ok((movie, Foreign { format: "mpegts", size: input.length(), unrecognized: input.length() - end, left_out }))
 }

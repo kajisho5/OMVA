@@ -267,15 +267,15 @@ fn alternate(out: &mut Vec<RefSlot>, refs: &[RefSlot], bottom: bool) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn sps() -> Sps {
+    pub(crate) fn sps() -> Sps {
         // Main, 16x32 interlaced, 4-bit frame_num and POC, four references.
         crate::h264::parse_sps(&[77, 0, 30, 0xf2, 0xb2, 0x40]).unwrap()
     }
 
-    fn header(frame_num: u32, bottom: Option<bool>, lsb: u32) -> SliceHeader {
+    pub(crate) fn header(frame_num: u32, bottom: Option<bool>, lsb: u32) -> SliceHeader {
         SliceHeader {
             field_pic: bottom.is_some(), bottom_field: bottom.unwrap_or(false),
             first_mb_in_slice: 0, slice_type: 0, slice_type_mod5: 0, kind: SliceKind::P, pps_id: 0,
