@@ -783,6 +783,7 @@ def convert(score, folder):
                        ["-i", turned, "-c:v", "libx264", "-vf", "scale=180:-2:flags=lanczos"], 1)
     halve("a movie with a damaged picture", "refused", lambda path: "success", media.damaged(large, folder("damaged.mp4"), 40))
     draw(score, folder)
+    filtered(score, folder)
 
 
 def draw(score, folder):
@@ -826,6 +827,42 @@ def draw(score, folder):
     held = folder("held.mp4", lambda path: ffmpeg("-display_rotation", "90", "-i", grey("one.mp4", 1), "-c", "copy", path))
     ask("whether drawn letters are upright in the movie of a phone", "one square below", lambda path: "one square below" if media.squares(path, (360, 640))[0][0] == 1 else "nothing there",
         held, cue(0, 1, "字"))
+
+
+def filtered(score, folder):
+    """Filters for pictures and for sound."""
+    plain = folder("white.mp4", lambda path: ffmpeg("-f", "lavfi", "-i", "color=white:size=320x180:rate=30:duration=4,format=yuv420p,setparams=colorspace=bt709:range=limited",
+                                                    "-f", "lavfi", "-i", f"sine=f=1000:r={RATE}:d=4,volume=12dB", *media.X264, "-c:a", "aac", "-b:a", "192k", path))
+
+    def brightness(path):
+        """The brightness of the pictures 0, 15, 30, 60, 90, 105 and 119."""
+        data = subprocess.run(["ffmpeg", "-v", "error", "-i", path, "-an", "-fps_mode", "passthrough", "-vf", "extractplanes=y,scale=1:1:flags=area", "-f", "rawvideo", "-pix_fmt", "gray", "-"], stdout=subprocess.PIPE, check=True).stdout
+        return [data[number] for number in (0, 15, 30, 60, 90, 105, 119)]
+
+    def level_of(frequency):
+        def look(path):
+            ffmpeg("-i", path, "-vn", "-ac", "1", "-c:a", "pcm_s16le", folder("heard.wav"))
+            sound = samples(folder("heard.wav"))[0][RATE:2 * RATE]
+            wave = [sum(value * turn(2 * math.pi * frequency * i / RATE) for i, value in enumerate(sound)) for turn in (math.cos, math.sin)]
+            return round(20 * math.log10(2 * math.hypot(*wave) / len(sound) / 32768), 1)
+        return look
+
+    def ask(question, expected, look, name, ours, theirs, within=0):
+        score.ask_of_files(question, expected, look, name, [plain, *ours], ["-i", plain, *theirs], within)
+
+    fades = ["--filter", "fade_in length=1", "--filter", "fade_out length=1"]
+    ask("the brightness in a fade from black and to black", [0, 128, 255, 255, 255, 128, 8], brightness, "faded.mp4", fades,
+        ["-c:a", "copy", *media.X264, "-vf", "fade=in:st=0:d=1,fade=out:st=3:d=1"], 2)
+    ask("a fade that is longer than the movie", "refused", lambda path: "success", "too-long.mp4", ["--filter", "fade_out length=5"],
+        ["-c:a", "copy", *media.X264, "-vf", "fade=out:st=-1:d=5"])
+    source = level_of(1000)(plain)
+    music = folder("music.wav", lambda path: ffmpeg("-f", "lavfi", "-i", f"sine=f=440:r={RATE}:d=4", "-c:a", "pcm_s16le", path))
+    mixed = (["--sound-filter", f"mix input={music}", "--sound-bit-rate", "192000"],
+             ["-i", music, "-map", "0:v", "-c:v", "copy", "-filter_complex", "[0:a][1:a]amix=inputs=2:duration=first[a]", "-map", "[a]", "-b:a", "192k"])
+    ask("how loud the sound of a movie is under music that is mixed in", source, level_of(1000), "mixed.mp4", *mixed, 0.3)
+    ask("how loud the music is", level_of(440)(music), level_of(440), "mixed.mp4", *mixed, 0.3)
+    ask("an equalizer that makes the sound louder than full scale", "refused", lambda path: "success", "distorted-tone.mp4",
+        ["--sound-filter", "peak_eq hz=1000 gain=20"], ["-c:v", "copy", "-af", "equalizer=f=1000:g=20", "-b:a", "192k"])
 
 
 def measured(source, limits):

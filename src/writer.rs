@@ -22,6 +22,13 @@ pub struct Component<A> {
     pub run: fn(&Options, &A) -> R<Report>,
 }
 
+/// The same for a run that only says what the component can do.
+#[allow(dead_code)]
+pub fn tell(name: &'static str, options: &'static [&'static str], text: impl FnOnce() -> String) {
+    let component = component::Component { name, options, arguments: "" };
+    component::main(component, |_| Some(()), |_| Vec::new(), |_| Ok(text()))
+}
+
 pub fn main<A>(writer: Component<A>) {
     let parse = |args: &[String]| {
         let options = Options::parse(args, writer.options, writer.several_inputs)?;

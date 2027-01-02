@@ -1,8 +1,8 @@
-# OMVA convert 部品仕様 v0.14 ドラフト
+# OMVA convert 部品仕様 v0.15 ドラフト
 
 2026-12-25 作成。第4段の最初の部品。ほかの部品がコピーするだけの内容を変更する。このバージョンでは、音量を変えること、画像の大きさ、使う範囲、向き、コマ数、画質を変えること、字幕をトラックとして加えること、または画像に描き込むことができる。読み取りと書き出しは movie-model-spec.md、デコードは audio-decode-spec.md と video-decode-backend-spec.md、エンコードは encode-spec.md、測定は loudness-spec.md に定める。エラーコードは OMVA Error Taxonomy Registry 0.10 のものを使う。
 
-状態: ドラフト。参照実装: `src/convert.rs`、`src/convert_pictures.rs`、`src/presented.rs`、`src/scale.rs`、`src/reshape.rs`、`src/mux/compose.rs`、`src/subtitles.rs`、`src/convert_drawn.rs`、`src/lettering.rs`、`src/font.rs`、`src/raster.rs`。
+状態: ドラフト。参照実装: `src/convert.rs`、`src/convert_pictures.rs`、`src/presented.rs`、`src/scale.rs`、`src/reshape.rs`、`src/filters/recipe.rs`、`src/filters_sound/recipe.rs`、`src/mux/compose.rs`、`src/subtitles.rs`、`src/convert_drawn.rs`、`src/lettering.rs`、`src/font.rs`、`src/raster.rs`。
 
 ## 1. 役割と責任
 
@@ -21,6 +21,8 @@ convert [--format json|xml|csv] [--faststart | --no-faststart] [--overwrite] <in
         [--crop <W>x<H>+<X>+<Y>] [--turn 90|180|270] [--mirror] [--upright]
         [--size <W>x<H> | --size <W>x | --size x<H> | --fit <W>x<H> | --fill <W>x<H>]
         [--rate <N>[/<D>] | --rate <decimal>] [--qp <0-51>]
+        [--filter '<name> [<argument>=<value> ...]' ...] [--sound-filter '<name> [<argument>=<value> ...]' ...]
+convert --list-filters
 ```
 
 - `--loudness` は、音が持つべき Integrated ラウドネス。`--gain` は、音量の変化量
@@ -32,13 +34,14 @@ convert [--format json|xml|csv] [--faststart | --no-faststart] [--overwrite] <in
 - `--draw-subtitles` も、同じ種類のファイル。そのテキストは画像の一部になる（§6.5 から §6.8）。だから、どのプレーヤーでも表示され、消すことはできない。`--font` は、そのためのフォントファイル。`--font-number` は、複数のフォントが入ったファイルで使うフォントを、1から数えた番号（既定は1）
 - `--size` は、表示されるときの画像の大きさ。`--qp` は、どれだけ細かくエンコードするか（§5）
 - `--crop` は、画像のうち残す範囲。`--fit` と `--fill` は、縦横比の違う大きさ。`--turn`、`--mirror`、`--upright` は、向き（§5.7）。`--rate` は、1秒あたりの画像の数（§5.8）
-- `--loudness`、`--gain`、`--subtitles`、`--draw-subtitles` も、画像についてのオプションも無い要求は何も変えないので、使い方の誤りとする。知らない引数、足りない引数、`--loudness` と `--gain` の併用、`--size`、`--fit`、`--fill` のうち2つ以上の併用、必要な相手の無いオプション、数でない値も同じで、終了コードは 2。処理の失敗の終了コードは 1。どちらも stderr に JSON を1行書く。レポートは stdout に書き、終了コードは 0
+- `--filter` と `--sound-filter` は、サンプルを変える。フェード、画像の重ね合わせ、色、ぼかし、イコライザ、2つ目の音声など。複数回指定できる（filters-spec.md）。`--list-filters` は、すべてのフィルタと引数を JSON で出力する
+- `--loudness`、`--gain`、`--subtitles`、`--draw-subtitles`、`--filter`、`--sound-filter` も、画像についてのオプションも無い要求は何も変えないので、使い方の誤りとする。知らない引数、足りない引数、`--loudness` と `--gain` の併用、`--size`、`--fit`、`--fill` のうち2つ以上の併用、必要な相手の無いオプション、数でない値も同じで、終了コードは 2。処理の失敗の終了コードは 1。どちらも stderr に JSON を1行書く。レポートは stdout に書き、終了コードは 0
 
 ## 3. 作業前の確認
 
 次の順に確かめ、最初に外れたところで終わる。エンコードは、すべて満たしたときだけ始める。だから、実行できない要求は、長い作業の前に失敗する。
 
-1. 出力が、入力でも字幕ファイルでもフォントでもない: io_error / output_is_input
+1. 出力が、入力でも字幕ファイルでもフォントでも、フィルタが読むファイルでもない: io_error / output_is_input
 2. 出力が存在しないか、`--overwrite` がある: io_error / output_exists
 3. 数が範囲内にある（`--true-peak` が 0 を超えない、`--limiter` が 0 以上である、`--qp` が 51 を超えない、`--rate` が §5.8 の範囲にある、値が有限である）: invalid_argument / invalid_range
 4. 入力を movie-model-spec.md §3 のとおりに読め、そのトラックをコピーできる（cut-extract-join-spec.md §3 の 6 から 8）
@@ -47,7 +50,8 @@ convert [--format json|xml|csv] [--faststart | --no-faststart] [--overwrite] <in
 7. （画像）入力に、画像を表示する映像トラックがあり（unsupported_format / no_video_track、no_samples）、デコードできる（video-decode-backend-spec.md §4。Dolby Vision は frame-extract-spec.md §3.3）。ファイルに回転を書くだけなら（§5.7）、デコードできなくてもよい。要求された大きさと範囲にでき（§5.1、§5.7）、エンコーダが書ける: invalid_argument / invalid_request、unsupported_format / dimensions_exceeded。画像が壊れていることは、その画像の番が来たときに分かる
 8. （描き込む字幕）フォントを使え、テキストのすべての文字がある（§6.5）。テキストが画像に収まる（§6.6）。どの字幕も、ムービーが画像を表示している間に現れる（§6.7）
 9. （字幕）ファイルを読め（§6.1）、入力に映像トラックがあり（unsupported_format / no_video_track）、ムービーの終わりより後に始まる字幕が無い（§6.3）
-10. （音）音を測定し、目標に到達できる（§4.2）
+10. （フィルタ）名前・引数・時刻・ファイルが正しい（filters-spec.md §6）: invalid_argument / invalid_filter
+11. （音）音を測定し、目標に到達できる（§4.2）
 
 ## 4. 音量
 
@@ -325,8 +329,8 @@ movie-model-spec.md §7 と同じ。各ストリームに `action` を加える�
 
 | 節 | フィールド |
 |---|---|
-| `sound` | `track`、`action`、`reason`（コピーしたとき）、`input_lufs`、`input_true_peak_dbtp`、`gain_db`、`limiter_db`（最も大きく下げた量）、`limited_seconds`（0.1 dB を超えて下げた時間）、`output_lufs`、`output_true_peak_dbtp`、`samples`、`bit_rate`（要求された値か、選んだ値）、`average_bit_rate` |
-| `pictures` | `track`、`action`、`reason`（エンコードしなかったとき）、`input_size`、`size`（どちらも表示されるときの大きさ）、`qp`、`pictures`、`key_frames`、`psnr_db` と `lowest_psnr_db`（エンコードする前の画像と明るさがどれだけ近いか。全体の値と、最も悪い1枚の値）、`input_bytes`、`bytes`、`average_bit_rate`、`used_part`（入力のうち使った範囲）と `filled_part`（出力のうち画像がある範囲。どちらも `<W>x<H>+<X>+<Y>` で、表示されるとおりに数える）、`orientation`（ファイルが画像をどう回すか）、`rate`、`repeated`、`dropped` |
+| `sound` | `track`、`action`、`reason`（コピーしたとき）、`input_lufs`、`input_true_peak_dbtp`、`gain_db`、`limiter_db`（最も大きく下げた量）、`limited_seconds`（0.1 dB を超えて下げた時間）、`output_lufs`、`output_true_peak_dbtp`、`samples`、`bit_rate`（要求された値か、選んだ値）、`average_bit_rate`、`filters` |
+| `pictures` | `track`、`action`、`reason`（エンコードしなかったとき）、`input_size`、`size`（どちらも表示されるときの大きさ）、`qp`、`pictures`、`key_frames`、`psnr_db` と `lowest_psnr_db`（エンコードする前の画像と明るさがどれだけ近いか。全体の値と、最も悪い1枚の値）、`input_bytes`、`bytes`、`average_bit_rate`、`used_part`（入力のうち使った範囲）と `filled_part`（出力のうち画像がある範囲。どちらも `<W>x<H>+<X>+<Y>` で、表示されるとおりに数える）、`orientation`（ファイルが画像をどう回すか）、`rate`、`repeated`、`dropped`、`filters` |
 | `drawn_subtitles` | `path`、`syntax`、`cues`、`left_out`、`shortened`、`markup_removed`、`font`（`name` にある完全な名前）、`fonts`（ファイルにあるフォントの数）、`font_size`（表示されるときの画像のサンプルで）、`most_lines`、`pictures`（テキストのある画像の数）、`divided`（分けた画像の数、§6.7）、`largest_shift_ms` |
 | `subtitles` | `path`、`syntax`（`subrip` か `webvtt`）、`language`、`enabled`、`cues`、`left_out`、`shortened`、`markup_removed` |
 
@@ -366,6 +370,7 @@ movie-model-spec.md §7 と同じ。各ストリームに `action` を加える�
 
 ## 変更履歴
 
+- v0.15（2027-01-02）: 画像と音声のフィルタ（filters-spec.md）
 - v0.14（2027-01-02）: GIF と WebP のアニメーションと、FFV1 のムービーを変更できる。トラックのコーデックは、そのトラックをコピーする場合だけ確かめる
 - v0.13（2027-01-02）: Motion JPEG と PNG のムービーを変更できる
 - v0.12（2027-01-02）: 4:2:0 より色差サンプルの多い画像と、G、B、R の画像を変更できる（§5.3）

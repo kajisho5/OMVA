@@ -14,7 +14,7 @@ The final form (design.md §9):
 
 ## 2. Where OMVA Stands
 
-ffmpeg 9.1 lists 1,930 functions: 378 demuxers, 193 muxers, 561 decoders, 231 encoders and 567 filters. **OMVA does the work of 95 of them, 4.9 percent.** The list is `COUNTERPARTS` in `tests/versus/run_tests.py`.
+ffmpeg 9.1 lists 1,930 functions: 378 demuxers, 193 muxers, 561 decoders, 231 encoders and 567 filters. **OMVA does the work of 154 of them, 8.0 percent.** The list is `COUNTERPARTS` in `tests/versus/run_tests.py`.
 
 The number counts a format that everybody uses like one that hardly anybody does. So it says how far it is to the goal, and not how much of the daily work is possible. What OMVA does better and worse than ffmpeg is measured in [comparison-with-ffmpeg.md](comparison-with-ffmpeg.md).
 
@@ -39,12 +39,12 @@ From top to bottom, what is used most comes first. "Functions" is the number of 
 | 1. The foundation | 43 | 43 | Done |
 | 2. Transport streams (TS) | 3 | 1 | **In progress** |
 | 3. Read the formats in use today | 160 | 31 | **In progress** |
-| 4. Common ways to change pictures and sound | 123 | 0 | |
+| 4. Common ways to change pictures and sound | 123 | 33 | **In progress** |
 | 5. Images and subtitles | 154 | 15 | **In progress** |
 | 6. Turn a wish into a plan | none in ffmpeg | | The division of subtitles among agents is done |
 | 7. Write the formats in use today | 165 | 1 | |
 | 8. Streaming and devices | 63 | 0 | |
-| 9. Special filters and measurements | 337 | 3 | Begun with `faults`, because it is needed every day |
+| 9. Special filters and measurements | 337 | 29 | Begun with `faults`, because it is needed every day, and with the filters |
 | 10. Old and rare formats | 744 | 1 | |
 | 11. Graphics processors | 138 | 0 | Needs a decision (§5) |
 | 12. Faster and smaller | none of its own | | |
