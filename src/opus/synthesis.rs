@@ -210,6 +210,9 @@ impl Resampler {
 #[derive(Clone,Default)]
 pub struct Decoder {
     band: Option<usize>,
+    sharp: bool,
+    history: super::loss::History,
+    narrow: Option<super::narrow::Narrow>,
     celt_silence: bool,
     mid: Channel,
     side: Channel,
@@ -228,28 +231,41 @@ pub struct Audio {
 impl Decoder {
     pub fn new() -> Self { Self::default() }
 
+    /// Prefer higher image rejection to linear phase when upsampling narrowband.
+    pub fn high_rejection() -> Self { Self {sharp:true,..Self::default()} }
+
     /// Decode a complete packet. A rejected packet leaves the history unchanged.
     pub fn decode(&mut self, data: &[u8]) -> R<Audio> {
         let p = parse(data)?;
+        let transition = if p.config>=16 { self.band.is_some() } else {
+            self.celt_silence || self.band.is_some_and(|b| b!=usize::from(p.config/4))
+        };
+        let mut a = self.packet(p,data)?;
+        self.history.received(&mut a,transition);
+        Ok(a)
+    }
+
+    /// Explicit packet loss, in 48 kHz samples per channel. No range data.
+    pub fn conceal(&mut self,duration:usize) -> R<Audio> { self.history.conceal(duration) }
+
+    fn packet(&mut self,p:super::Packet<'_>,data:&[u8]) -> R<Audio> {
         if p.config>=12 {
             let layers = super::celt::inspect(data)?;
             if p.config<16 {
                 return Err(unsupported("unsupported_format","Opus: hybrid high-band synthesis is unavailable"));
             }
-            if self.band.is_some() || layers.iter().any(|layer| !layer.silence) {
-                return Err(unsupported("unsupported_format","Opus: non-silent CELT or mode transition requires spectral decoding"));
+            if layers.iter().any(|layer| !layer.silence) {
+                return Err(unsupported("unsupported_format","Opus: non-silent CELT requires spectral decoding"));
             }
             let channels = 1+usize::from(p.stereo);
             let range = layers.last().ok_or_else(|| invalid("no CELT frame"))?.range;
-            self.celt_silence = true;
+            *self = Self {sharp:self.sharp,celt_silence:true,history:std::mem::take(&mut self.history),..Self::default()};
             return Ok(Audio {channels,range,samples:vec![0;channels*p.duration*layers.len()]});
-        }
-        if self.celt_silence {
-            return Err(unsupported("unsupported_format","Opus: CELT to SILK transition requires overlap synthesis"));
         }
         let band = p.config as usize/4;
         let mut next = if self.band==Some(band) { self.clone() } else {
-            Self { band: Some(band), resampler: Resampler::new(band), ..Self::default() }
+            Self { sharp:self.sharp, narrow:(self.sharp && band==0).then(super::narrow::Narrow::new),
+                band: Some(band), resampler: Resampler::new(band), ..Self::default() }
         };
         let channels = 1+usize::from(p.stereo);
         let mut samples = Vec::with_capacity(p.frames.len()*p.duration*channels);
@@ -275,11 +291,14 @@ impl Decoder {
                             +t*f64::from(interval.weights[k]-next.weights[k]))/8192.0;
                         diff = w(0)*(mid[i-2]+2.0*m+mid[i])*0.25+w(1)*m+side.as_ref().map_or(0.0,|v| v[i-1]);
                     }
-                    next.resampler.push([(m+diff).clamp(-1.0,1.0),(m-diff).clamp(-1.0,1.0)],channels,&mut samples);
+                    let pair = [(m+diff).clamp(-1.0,1.0),(m-diff).clamp(-1.0,1.0)];
+                    if let Some(f) = &mut next.narrow { f.push(pair,channels,&mut samples); }
+                    else { next.resampler.push(pair,channels,&mut samples); }
                 }
                 next.weights = interval.weights;
             }
         }
+        next.history = std::mem::take(&mut self.history);
         *self = next;
         Ok(Audio { channels,samples,range })
     }
@@ -333,6 +352,27 @@ mod tests {
             assert_eq!(out[2*delay+1],-16384);
             assert_eq!(out.last(),Some(&-16384));
         }
+    }
+
+    #[test]
+    fn transition_and_loss() {
+        let mut dec = Decoder::high_rejection();
+        assert!(dec.conceal(120).is_err());
+        let mut enc = super::super::Encoder::new(8000).unwrap();
+        let p = enc.encode(&[3000;160]).unwrap().packet;
+        dec.decode(&p).unwrap();
+        let mut copy = dec.clone();
+        let direct = dec.clone().decode(&[31<<3,255,254]).unwrap();
+        assert!(direct.samples[0].abs()>1000);
+        assert_eq!(direct.samples[120..],[0;840]);
+        assert!(dec.decode(&[128,0,0]).is_err());
+        assert_eq!(dec.conceal(240).unwrap().samples,copy.conceal(240).unwrap().samples);
+        let celt = dec.decode(&[31<<3,255,254]).unwrap();
+        assert!(celt.samples[0].abs()>1000);
+        assert_eq!(celt.samples[120..],[0;840]);
+        let a = dec.decode(&p).unwrap();
+        let b = Decoder::high_rejection().decode(&p).unwrap();
+        assert_eq!(a.samples[120..],b.samples[120..]);
     }
 
     #[test]

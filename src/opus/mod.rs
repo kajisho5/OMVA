@@ -8,6 +8,8 @@ mod silk;
 mod encode;
 pub use encode::{Encoder, Encoded};
 mod synthesis;
+mod narrow;
+mod loss;
 pub use synthesis::{Decoder, Audio};
 mod range;
 

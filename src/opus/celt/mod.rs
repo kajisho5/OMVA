@@ -127,6 +127,31 @@ fn header(frame:&[u8],mode:Mode,duration:usize) -> R<Prefix> {
     Ok(Prefix {mode,redundancy,silence,range:r.rng,consumed_eighths:r.eighths()})
 }
 
+/// Locate the independent 5 ms CELT streams in SILK and hybrid packets.
+/// The start flag describes where the stream is mixed, not where it is stored.
+pub fn redundancy(packet:&[u8]) -> R<Vec<Option<(Redundancy,Prefix)>>> {
+    let p = parse(packet)?;
+    if p.config>=16 { return Err(invalid("redundancy requires SILK or hybrid")); }
+    let band = usize::from(p.config/4);
+    let config = match p.config { 0..=3=>17,4..=11=>21,12..=13=>25,_=>29 };
+    let mode = Mode::new(config,p.stereo)?;
+    p.frames.iter().map(|frame| {
+        let info = if p.config<12 {
+            let (_,mut r) = silk::layer(frame,band,p.duration,p.stereo)?;
+            if r.tell()+17>frame.len()*8 { return Ok(None); }
+            let at_start = r.bit(1);
+            Redundancy { at_start,bytes:frame.len()-r.tell().div_ceil(8) }
+        } else {
+            match header(frame,Mode::new(p.config,p.stereo)?,p.duration)?.redundancy {
+                None=>return Ok(None),
+                Some(info)=>info,
+            }
+        };
+        let prefix = header(&frame[frame.len()-info.bytes..],mode,240)?;
+        Ok(Some((info,prefix)))
+    }).collect()
+}
+
 /// Inspect the layer boundary. A prefix range is not a final packet range.
 pub fn inspect(packet:&[u8]) -> R<Vec<Prefix>> {
     let p = parse(packet)?;
@@ -165,6 +190,23 @@ mod tests {
         assert_eq!(h.band(20).unwrap().width,176);
         assert_eq!(h.adjustment(true,false,false),3);
         assert_eq!(h.intensity_cost().unwrap(),19);
+    }
+
+    #[test]
+    fn separate_range() {
+        for config in [0,4,8] {
+            let mut packet = vec![config<<3,0,0];
+            assert!(redundancy(&packet).unwrap()[0].is_none());
+            packet.extend([0;40]);
+            let (info,prefix) = redundancy(&packet).unwrap().pop().unwrap().unwrap();
+            assert!(!info.at_start && info.bytes>=2);
+            assert_eq!(prefix.mode.end,if config==0 {13} else {17});
+            assert!(!prefix.silence);
+            let at = packet.len()-info.bytes;
+            packet[at..].fill(255);
+            let (_,prefix) = redundancy(&packet).unwrap().pop().unwrap().unwrap();
+            assert!(prefix.silence);
+        }
     }
 
     #[test]
