@@ -204,6 +204,14 @@ def remux(score, folder):
     for question, source in (("a transport stream", stream), ("a transport stream with a packet that is sent twice", twice)):
         score.ask_of_files(question, "the same", lambda path: unlike_stream(pictures, path), "stream.mp4",
                            [source], ["-i", source, "-map", "0", "-c", "copy"])
+    # Containers whose pictures and sound both begin at 0.
+    bars = ["-f", "lavfi", "-i", "testsrc2=size=320x180:rate=25:duration=3", "-f", "lavfi", "-i", f"sine=frequency=440:sample_rate={RATE}:duration=3"]
+    for question, name, codecs in (("Motion JPEG and uncompressed sound in AVI", "plain.avi", ["-c:v", "mjpeg", "-c:a", "pcm_s16le"]),
+                                   ("MPEG-2 and uncompressed sound in MXF", "plain.mxf", ["-c:v", "mpeg2video", "-c:a", "pcm_s24le"])):
+        source = folder(name, lambda path: ffmpeg(*bars, *codecs, path))
+        truth = presented(source)
+        score.ask_of_files(question, "the same", lambda path: unlike(truth, presented(path)) or "the same", name + ".mov",
+                           [source], ["-i", source, "-map", "0:v", "-map", "0:a", "-c", "copy"])
     late = with_edits(plain, folder("late.mp4"), [(0.5, None), (9.5, PRIMING)], b"soun")
     for question, source, truth in (
         ("written to MKV", plain, (pictures, begin, sound)),
@@ -418,6 +426,10 @@ def decode(score, folder):
     data[len(data) // 2] ^= 0x55
     score.ask_of_files("FLAC with a changed byte", "refused", lambda path: "success", "changed.wav",
                        [write(folder("changed.flac"), data)], ["-i", folder("changed.flac"), "-c:a", "pcm_s24le"])
+    for name, codec in (("AIFF", "pcm_s24be"), ("CAF", "pcm_s24le"), ("AU", "pcm_s24be")):
+        source = folder("deep." + name.lower(), lambda path: ffmpeg("-i", flac, "-c:a", codec, path))
+        score.ask_of_files(f"24 bits in {name}", stated, lambda path: hashlib.md5(ffmpeg("-i", path, "-f", "s24le", "pipe:1")).hexdigest(),
+                           f"deep-{name}.wav", [source], ["-i", source, "-c:a", "pcm_s24le"])
     # A tone of its own in each channel, in the order of a WAV file.
     tones = [300, 500, 700, 50, 900, 1100]
     sine = "|".join(f"0.2*sin(2*PI*{tone}*t)" for tone in tones)

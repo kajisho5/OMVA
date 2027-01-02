@@ -998,7 +998,7 @@ def case_input_errors(work, cache):
     must(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=1", "-c:a", "aac", tone],
          "encoding the audio-only file")
     checks.append(("a file without a video track", tone, "unsupported_format", "no_video_track"))
-    for ext in ("wav", "mp3", "avi"):
+    for ext in ("wav", "mp3", "w64"):
         other = os.path.join(work, "tone." + ext)
         must(["ffmpeg", "-v", "error", "-y", "-i", tone] + (["-c:a", "pcm_s16le"] if ext != "mp3" else []) + [other],
              "writing the %s file" % ext)

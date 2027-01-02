@@ -860,7 +860,7 @@ pub struct Pps {
     pub scaling_8x8_present: [bool; 6],
 }
 
-fn parse_pps(data: &[u8], sps_map: &HashMap<u32, Sps>) -> R<Pps> {
+pub(crate) fn parse_pps(data: &[u8], sps_map: &HashMap<u32, Sps>) -> R<Pps> {
     let mut br = BitReader::new(data);
     let id = br.ue()?;
     let sps_id = br.ue()?;

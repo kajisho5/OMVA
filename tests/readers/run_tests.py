@@ -130,6 +130,9 @@ def check(k,path):
     tracks = packets(k if k in KINDS[:5] else 'pcm_files',path)
     count = 0
     differences = {}
+    # The clock of a program stream need not begin at 0. The movie begins with what is played first.
+    bases = {s['index']:Fraction(s['time_base']) for s in ref['streams']}
+    begin = min(p['pts']*bases[p['stream_index']] for p in ref['packets'] if 'pts' in p) if k=='mpeg_ps' else 0
     for stream in ref['streams']:
         if stream['codec_type']=='data':
             assert k=='mxf'
@@ -137,16 +140,34 @@ def check(k,path):
         idx = next(j for j,t in enumerate(tracks) if t[0]==stream['codec_type'])
         kind,codec,rate,edits,out = tracks.pop(idx)
         ps = [x for x in ref['packets'] if x['stream_index']==stream['index']]
-        assert len(ps)==len(out)>0, (path,codec,len(ps),len(out))
         tb = Fraction(stream['time_base'])*rate
+        for p in ps:
+            for field in ('pts','dts'):
+                if field in p:
+                    p[field] -= round(begin/bases[stream['index']])
+        if codec.startswith('pcm_'):
+            # Each point in time is a sample, whatever the packets of ffmpeg are.
+            count += len(ps)
+            assert sum(int(p['size']) for p in ps)==sum(len(x[3]) for x in out)>0
+            assert [x[1] for x in out]==list(range(out[0][1],out[0][1]+len(out)))
+            assert abs(round(out[0][0]/tb)-ps[0]['pts'])<=(k=='flv')
+            at,data = 0,b''.join(x[3] for x in out)
+            for packet in ps:
+                size = int(packet['size'])
+                assert packet['data_hash']=='SHA256:'+hashlib.sha256(data[at:at+size]).hexdigest(), (path,codec,at)
+                at += size
+            continue
+        assert len(ps)==len(out)>0, (path,codec,len(ps),len(out))
         count += len(ps)
         for j,(packet,(pts,dts,dur,data)) in enumerate(zip(ps,out)):
             assert packet['data_hash']=='SHA256:'+hashlib.sha256(data).hexdigest(), (path,codec,j,'payload')
             def ticks(n):
                 return round(n/tb)
+            # Sound of FLV follows without a gap, within the millisecond of its times.
+            near = k=='flv' and kind=='audio'
             if 'pts' in packet:
-                assert ticks(pts)==packet['pts'], (path,codec,j,pts,tb,packet)
-            if 'dts' in packet and ticks(dts)!=packet['dts']:
+                assert abs(ticks(pts)-packet['pts'])<=near, (path,codec,j,pts,tb,packet)
+            if 'dts' in packet and abs(ticks(dts)-packet['dts'])>near:
                 # ST 377-1 Table 28 has offsets, no absolute decoder lead.
                 assert k=='mxf' and codec=='mpeg2video' and pts==dts and ticks(dts)==packet['dts']+1
                 differences['decoder lead'] = 1
@@ -159,7 +180,7 @@ def check(k,path):
             elif k=='flv':
                 # Annex E gives millisecond tag times, not individual durations.
                 assert abs(ticks(dur)-packet['duration'])==1
-                if j+1<len(ps):
+                if j+1<len(ps) and not near:
                     assert ticks(dur)==ps[j+1]['dts']-packet['dts']
                 differences['millisecond interval'] = 1
             elif k=='ogg' and codec=='opus':

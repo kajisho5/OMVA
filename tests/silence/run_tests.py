@@ -359,12 +359,12 @@ def main():
     flac = os.path.join(tmp, "other.flac")
     open(flac, "wb").write(b"fLaC" + bytes(60))
     expect_error("flac", [flac], "decode_required")
-    ogg = os.path.join(tmp, "other.ogg")
-    open(ogg, "wb").write(b"OggS" + bytes(60))
-    expect_error("other-format", [ogg], "unsupported_format")
-    r = run([SIL, ogg])
+    other = os.path.join(tmp, "other.wv")
+    open(other, "wb").write(b"wvpk" + bytes(60))
+    expect_error("other-format", [other], "unsupported_format")
+    r = run([SIL, other])
     check("other-format: details name the format",
-          json.loads(r.stderr)["error"].get("details") == {"format": "ogg"},
+          json.loads(r.stderr)["error"].get("details") == {"format": "wavpack"},
           r.stderr[:200])
     # a WAV without the chunk that holds the samples
     nodata = os.path.join(tmp, "nodata.wav")

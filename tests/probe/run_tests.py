@@ -18,7 +18,7 @@ not used (spec 10). No binary fixtures are stored in the repo.
 - mpeg: length and rest of MPEG audio that is joined, cut or damaged (11.12).
 - wav: sizes that are unknown or have 64 bits, and coded sound (11.13).
 - frames: files that are nothing but frames of sound (11.15).
-- formats: files that probe does not read (11.15).
+- formats: other containers, and files that probe does not read (11.15).
 
 Run: python3 tests/probe/run_tests.py   (expects target/release built)
 """
@@ -449,12 +449,11 @@ def test_other_formats(tmp):
     sound = ["-f", "lavfi", "-i", SOUND]
     mp3 = ["-c:v", "mpeg4", "-c:a", "libmp3lame"]
     cases = [
-        ("a.avi", video + sound + mp3, "avi"),
-        ("a.mpg", video + sound + ["-c:v", "mpeg2video", "-c:a", "mp2"], "mpegps"),
-        ("a.flv", video + ["-c:v", "flv"], "flv"), ("a.wmv", video + ["-c:v", "msmpeg4"], "asf"),
-        ("a.mxf", video + ["-c:v", "mpeg2video"], "mxf"), 
-        ("a.opus", sound, "ogg"), ("a.aiff", sound, "aiff"), ("a.caf", sound, "caf"),
-        ("a.w64", sound, "wave64"),
+        ("a.avi", video + sound + mp3, "avi", ["mp3", "mpeg4"]),
+        ("a.mpg", video + sound + ["-c:v", "mpeg2video", "-c:a", "mp2"], "mpeg", ["mp2", "mpeg2video"]),
+        ("a.flv", video + ["-c:v", "libx264"], "flv", ["h264"]), ("a.mxf", video + ["-c:v", "mpeg2video"], "mxf", ["mpeg2video"]),
+        ("a.opus", sound, "ogg", ["opus"]), ("a.aiff", sound, "aiff", ["pcm_s16be"]), ("a.caf", sound, "caf", ["pcm_s16be"]),
+        ("a.au", sound, "au", ["pcm_s16be"]), ("a.wmv", video + ["-c:v", "msmpeg4"], "asf", None), ("a.w64", sound, "wave64", None),
     ]
 
     def one(case):
@@ -462,7 +461,12 @@ def test_other_formats(tmp):
         ffmpeg(*case[1], path)
         return run_probe(path)
 
-    for (name, _, expected), (code, out, err) in zip(cases, together(one, cases)):
+    for (name, _, expected, codecs), (code, out, err) in zip(cases, together(one, cases)):
+        if codecs:
+            report = json.loads(out) if code == 0 else {"streams": [], "format": {}}
+            found = report["format"].get("format_name"), sorted(stream["codec_name"] for stream in report["streams"])
+            check(f"formats: {name} is {expected}", found == (expected, codecs), str(found) + err)
+            continue
         error = json.loads(err)["error"] if err else {}
         found = (code, out, error.get("code"), error.get("details"))
         check(f"formats: {name} is {expected}", found == (1, "", "unsupported_format", {"format": expected}), str(found))

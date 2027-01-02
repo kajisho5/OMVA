@@ -427,6 +427,7 @@ pub fn read(input:Input) -> R<(Input,Foreign)> {
         parts.push(part);
         tracks.push(track);
     }
+    foreign::begin_at_zero(&mut tracks,CLOCK);
     let (movie,_) = foreign::movie(Input::joined(parts),tracks,Facts::default())?;
     Ok((movie,Foreign {format:"mpeg",size,unrecognized:0,left_out:program.left_out.into_iter().collect()}))
 }

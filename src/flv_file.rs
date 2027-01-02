@@ -3,6 +3,7 @@
 
 use crate::flv::{Kind, Tag};
 use crate::input::{Input, Source};
+use crate::matroska::{heard, Frame, Timed};
 use crate::movie::{Sample, Samples};
 use crate::mux::boxes::boxed;
 use crate::mux::compose::full;
@@ -104,6 +105,7 @@ struct Packet {
     size: u32,
     dts: i64,
     pts: i64,
+    /// Of sound: whether its tag begins with it, so that the time is its own.
     sync: bool,
     frames: u32,
 }
@@ -156,6 +158,8 @@ impl Sound {
         let payload = &d[skip..];
         let mut channels = u16::from(d[0]&1)+1;
         let mut rate = [5512,11025,22050,44100][usize::from((d[0]>>2)&3)];
+        // Of the last frame: where it begins, and how many samples it has.
+        let (mut start,mut count) = (0,0);
         let (entry,frames) = match codec {
             10 => {
                 if d[1]==0 {
@@ -188,20 +192,23 @@ impl Sound {
             }
             2|14 => {
                 let mut rest = payload;
-                let mut frames = 0;
                 while !rest.is_empty() {
                     let header = crate::mpeg_audio::Header::read(rest)
                         .filter(|h| h.layer==3).ok_or_else(|| bad("invalid FLV MP3 frame header"))?;
                     let ch = u16::from(header.channels);
-                    if frames>0 && (rate,channels)!=(header.sample_rate,ch) {
+                    start = payload.len()-rest.len();
+                    if start>0 && (rate,channels)!=(header.sample_rate,ch) {
                         return Err(limit("FLV MP3 format changes within a tag"));
                     }
                     rate = header.sample_rate;
                     channels = ch;
-                    frames += header.samples();
+                    count = header.samples();
                     rest = rest.get(header.length as usize..).ok_or_else(|| bad("short FLV MP3 frame"))?;
+                    if !rest.is_empty() {
+                        self.stream.add(Packet { at:at+(skip+start) as u64,size:header.length,dts,pts:dts,sync:start==0,frames:count })?;
+                    }
                 }
-                (Some(new_entries::sound(b".mp3",&[],rate,channels,16)?),frames)
+                (Some(new_entries::sound(b".mp3",&[],rate,channels,16)?),count)
             }
             _ => return Err(limit(&format!("unsupported FLV sound format {codec} at byte {at}"))),
         };
@@ -210,51 +217,17 @@ impl Sound {
             self.entry = entry;
         }
         self.rate = rate;
-        self.stream.add(Packet { at:at+skip as u64,size:payload.len() as u32,dts,pts:dts,sync:true,frames })
+        self.stream.add(Packet { at:at+(skip+start) as u64,size:(payload.len()-start) as u32,dts,pts:dts,sync:start==0,frames })
     }
 
     fn track(self, zero: i64, language: [u8;3]) -> R<ForeignTrack> {
-        let mut samples = Samples::default();
-        let mut played: Vec<Played> = Vec::new();
         let compressed = matches!(self.stream.codec,Some(2|10|14));
-        // AAC and MP3 tags state times in milliseconds. Use a clock that
-        // also represents a final frame or a frame before a gap exactly.
-        // PCM keeps its native clock, one tick per interleaved sample.
-        let timescale = if compressed {
-            let (mut a,mut b) = (self.rate,1000);
-            while b!=0 { (a,b) = (b,a%b); }
-            (self.rate/a).checked_mul(1000).ok_or_else(|| limit("FLV audio timescale exceeds 32 bits"))?
-        } else { self.rate };
-        let per_ms = i64::from(timescale.div_ceil(1000));
-        let tolerance = if compressed {0} else {per_ms};
-        let packets = &self.stream.packets;
-        for (i,p) in packets.iter().enumerate() {
-            let start = if compressed { (p.dts-zero)*per_ms }
-                else { ((p.dts-zero)*i64::from(self.rate)+500)/1000 };
-            let end = played.last().map(|x| x.start+x.length);
-            if end.is_some_and(|at| start+tolerance<at) {
-                return Err(limit("overlapping FLV sound packets"));
-            }
-            if end.is_none_or(|at| start>at+tolerance) {
-                played.push(Played { start,media:samples.length(),length:0 });
-            }
-            let native = p.frames.checked_mul(timescale/self.rate).ok_or_else(foreign::too_long)?;
-            let mut duration = native;
-            if let Some(next) = packets.get(i+1).filter(|_| compressed) {
-                let stated = (next.dts-p.dts)*per_ms;
-                // Rounding the two timestamps can change the difference by
-                // less than one millisecond. A larger separation is a gap.
-                if stated==0 || stated+per_ms<=i64::from(native) {
-                    return Err(bad(&format!("overlapping FLV audio at byte {}",next.at)));
-                }
-                if stated<i64::from(native)+per_ms {
-                    duration = u32::try_from(stated).map_err(|_| foreign::too_long())?;
-                }
-            }
-            if let Some(span) = played.last_mut() { span.length += i64::from(duration); }
-            samples.push(1,&Sample { offset:p.at,size:p.size,time:samples.length(),duration,
-                shift:0,sync:true,depends:0,entry:0 });
-        }
+        let frames = self.stream.packets.iter().map(|p| Frame {
+            offset:p.at,size:p.size,time:(p.dts-zero)*1_000_000,is_timed:p.sync,samples:p.frames,
+            duration:None,discarded:0,is_sync:true,
+        }).collect::<Vec<_>>();
+        // Times are rounded to milliseconds.
+        let Timed { timescale,samples,played } = heard(&frames,self.rate,1_000_000,0,!compressed)?;
         Ok(ForeignTrack {
             handler:*b"soun",entry:self.entry,timescale,samples,played,size:(0.,0.),
             matrix:[1.,0.,0.,1.,0.,0.],language,language_tag:None,name:String::new(),is_enabled:true,groups:Vec::new(),

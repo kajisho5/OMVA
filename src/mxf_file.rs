@@ -1,6 +1,6 @@
 //! Self-contained MXF, SMPTE ST 377-1, 378 and 390. Keep the KLV values
 //! as ranges of the input. Large clip-wrapped essence need never be copied.
-use crate::byte_stream::{Codec, Marks, Mpeg, Units};
+use crate::byte_stream::{self, Codec, Marks, Units};
 use crate::input::{Input, Source};
 use crate::movie::{Sample, Samples};
 use crate::mux::compose::full;
@@ -336,18 +336,10 @@ fn pcm(desc: &Set, spans: &[Range<u64>], data: Input) -> R<Media> {
     for span in spans {
         let length = span.end-span.start;
         if length%u64::from(align) != 0 { return Err(bad("partial PCM sample frame")); }
-        let mut frames = length/u64::from(align);
-        // One packet per edit unit, or bounded packets for a whole clip.
-        let chunk = if spans.len() == 1 { (scale/25).max(1) } else { u32::MAX };
-        let chunk = chunk.min((1<<24)/align);
-        while frames > 0 {
-            if samples.count() >= MAX_ENTRIES { return Err(limit("too many PCM packets")); }
-            let duration = frames.min(u64::from(chunk)) as u32;
-            let size = duration*align;
-            samples.push(1, &Sample { offset, size, time: samples.length(), duration, shift: 0, sync: true, depends: 0, entry: 0 });
-            frames -= u64::from(duration);
-            offset += u64::from(size);
-        }
+        // Each point in time is a sample.
+        let frames = u32::try_from(length/u64::from(align)).map_err(|_| limit("too many PCM samples"))?;
+        samples.push(frames, &Sample { offset, size: align, time: samples.length(), duration: 1, shift: 0, sync: true, depends: 0, entry: 0 });
+        offset += length;
     }
     Ok(Media { entry, size: (0.0,0.0), scale, delay: 0, samples, data })
 }
@@ -408,27 +400,6 @@ fn picture_entry(desc: &Set, typ: &[u8;4]) -> R<(Vec<u8>,(f64,f64))> {
     Ok((new_entries::pictures(typ, &[], &facts)?, (shown,f64::from(h*lines))))
 }
 
-// The byte-stream reader converts Annex B to length-prefixed NAL units. Its
-// positions refer to the virtual stream, not to the intervening KLV headers.
-fn video_stream(data: &Input, codec: Option<Codec>, mut marks: Marks) -> R<crate::byte_stream::Video> {
-    let mut units = codec.map(Units::new);
-    let mut mpeg = Mpeg::default();
-    let mut base = 0;
-    let mut buffer = Vec::new();
-    while base < data.length() {
-        buffer.extend(data.bytes(base + buffer.len() as u64, 1<<18)?);
-        let last = base + buffer.len() as u64 == data.length();
-        let used = match &mut units {
-            Some(units) => units.read(&buffer,base,&mut marks,last)?,
-            None => mpeg.read(&buffer,base,&mut marks,last)?,
-        };
-        base += used as u64;
-        buffer.drain(..used);
-        if last { break; }
-    }
-    match units { Some(units) => units.finish(), None => mpeg.finish() }
-}
-
 fn video(desc: &Set, spans: &[Range<u64>], mut data: Input, index: &Index, rate: Rate) -> R<Media> {
     let (scale, duration) = rate;
     let label = desc.value::<16>(0x3201)?;
@@ -471,7 +442,8 @@ fn video(desc: &Set, spans: &[Range<u64>], mut data: Input, index: &Index, rate:
         } else {
             marks.add(0,Some(0));
         }
-        let stream = video_stream(&data,codec,marks)?;
+        // Its positions are those in the stream, without the KLV headers in between.
+        let stream = byte_stream::pictures(&data,codec.map(Units::new),marks)?;
         let pictures = stream.pictures;
         if pictures.is_empty() || !stream.left_out.is_empty() || stream.hidden.is_some() {
             return Err(limit("partial picture stream or multiple layers"));

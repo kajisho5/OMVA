@@ -491,7 +491,6 @@ pub fn codec_name(codec: &[u8]) -> String {
         "A_WAVPACK4" => "wavpack",
         "A_TRUEHD" => "truehd",
         "A_MLP" => "mlp",
-        "A_PCM/INT/LIT/8" | "A_PCM/INT/BIG/8" => "pcm_u8",
         codec if codec.starts_with("A_DTS") => "dts",
         codec => return codec.to_lowercase(),
     };
@@ -645,9 +644,9 @@ fn describe(entry: &Entry, first: &[u8]) -> R<Described> {
         }
         "A_PCM/INT/LIT" | "A_PCM/INT/BIG" | "A_PCM/FLOAT/IEEE" => {
             let is_float = entry.codec == "A_PCM/FLOAT/IEEE";
-            // In MP4, samples of 8 bits have a sign. Here they have none.
+            // In the entries of MP4, samples of 8 bits have a sign. Here they have none.
             if entry.depth == 8 && !is_float && channels > 0 {
-                return other().map(|described| Described { length: Length::Bytes(channels as u32), ..described });
+                return sound(b"raw ", &[], rate, channels, 8, Length::Bytes(channels as u32));
             }
             let fits = if is_float { matches!(entry.depth, 32 | 64) } else { matches!(entry.depth, 16 | 24 | 32) };
             if !fits || channels == 0 {

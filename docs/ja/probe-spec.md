@@ -3,7 +3,7 @@
 | 項目 | 内容 |
 |---|---|
 | 文書名 | OMVA probe 契約仕様 |
-| バージョン | 0.11-draft（2027-01-02） |
+| バージョン | 0.12-draft（2027-01-02） |
 | 状態 | **ドラフト・未公開。** 全体設計 v0.3 §8 の「規格としての OMVA」の最初の公開候補 |
 | 参照実装 | kajisho5/OMVA の `omva::probe`（Rust、外部クレートゼロ）。部品 probe と、analyze の info セクションが使う。バージョン 0.2 とその実装の誤り、および変更の根拠は §11 に記録した |
 | 関連する仕様 | MP4/MOV ファイルの読み方は、OMVA ムービーモデルとストリームコピー書き出し 仕様（movie-model-spec.md。以下「ムービーモデル」）が定める。エラーコードは、OMVA エラー分類レジストリ（error-taxonomy.md）が定める |
@@ -69,9 +69,10 @@ probe [--format=<形式>] <ファイル>
 5. **FLAC**: ファイルが `fLaC` で始まる。その前にタグ（§6.1）があってもよい。flac-spec.md に従って読み、得られたムービーに §5 を適用する
 6. **フレームだけのファイル**: AC-3、E-AC-3、ADTS ヘッダ付きの AAC のいずれかのフレームが、ファイルの先頭から3つ続く。その前にタグ（§6.1）があってもよい。ac3-spec.md §3 に従って読み、得られたムービーに §5 を適用する
 7. **画像**: ファイルが次のどれかで始まる。FF D8 FF（JPEG）、89 50 4E 47 0D 0A 1A 0A（PNG）、"GIF8"（GIF）、"RIFF" とオフセット 8 の "WEBP"（WebP）、JP2 のシグネチャとブランド `jp2 ` の `ftyp`、FF 4F FF 51（JPEG 2000）。image-spec.md §3 に従って読み、得られたムービーに §5 を適用する
-8. **ほかの形式**: ファイルに下の表のシグネチャがある。結果は unsupported_format であり、エラーは形式の名前を示さ**なければならない**（`details.format`、§9）。ファイルの先頭にタグ（§6.1）がある場合は、その後ろでシグネチャを探す。AAC のファイルにも、このようなタグが付くことがあるためである
-9. **MPEG オーディオ**: §6.6 の探索でストリームが見つかる。§6 に従って読む。このストリームがタグフレーム（§6.4）だけでできている場合、結果は no_audio_frames になる
-10. **それ以外**: ファイルが `ID3` で始まる場合は no_audio_frames、始まらない場合は unsupported_format になる
+8. **ほかのコンテナ**: ファイルが AVI、FLV、Ogg、MPEG-PS、MXF、AIFF、CAF、AU のどれかとして始まる。containers-spec.md §3 に従って読み、得られたムービーに §5 を適用する
+9. **ほかの形式**: ファイルに下の表のシグネチャがある。結果は unsupported_format であり、エラーは形式の名前を示さ**なければならない**（`details.format`、§9）。ファイルの先頭にタグ（§6.1）がある場合は、その後ろでシグネチャを探す。AAC のファイルにも、このようなタグが付くことがあるためである
+10. **MPEG オーディオ**: §6.6 の探索でストリームが見つかる。§6 に従って読む。このストリームがタグフレーム（§6.4）だけでできている場合、結果は no_audio_frames になる
+11. **それ以外**: ファイルが `ID3` で始まる場合は no_audio_frames、始まらない場合は unsupported_format になる
 
 | `details.format` | シグネチャ（引用符で囲んだもの以外は16進。特に書かない限りオフセット 0） |
 |---|---|
@@ -423,14 +424,14 @@ streams は常に要素1つ（index 0、codec_type は audio）である。`data
 | streams[].rotation | 数値（0 以上 360 未満） | 度 | video のみ、かつ §5.7 による | 画像を時計回りに回転する必要のある角度（§5.7） |
 | streams[].mirrored | `true` または `false` | - | rotation と同じ | 回転する前に、画像の左右を反転する必要があるか（§5.7） |
 | streams[].sample_entries | 整数（0 以上） | - | MP4/MOV のみ | サンプルが使うサンプルエントリの数。2つ以上の場合、codec_name、寸法、sample_rate、channels は最初のエントリの値である（§5.4） |
-| format.format_name | 文字列 | - | 常時 | `mov,mp4,m4a,3gp,3g2,mj2` / `matroska,webm` / `mpegts` / `flac` / `aac` / `ac3` / `eac3` / `jpeg` / `png` / `gif` / `webp` / `jpeg2000` / `mp3` / `wav` のいずれか |
+| format.format_name | 文字列 | - | 常時 | `mov,mp4,m4a,3gp,3g2,mj2` / `matroska,webm` / `mpegts` / `flac` / `aac` / `ac3` / `eac3` / `jpeg` / `png` / `gif` / `webp` / `jpeg2000` / `avi` / `flv` / `ogg` / `mpeg` / `mxf` / `aiff` / `caf` / `au` / `mp3` / `wav` のいずれか |
 | format.duration | 数値（0 以上） | 秒 | §5.5 / §7.3 による。MPEG オーディオでは常時 | 最後のストリームの再生が終わる時刻。表記は §8.4 |
 | format.size | 整数（0 以上） | バイト | 常時 | 入力ファイルのバイト数 |
 | format.bit_rate | 整数（0 以上） | bit/s | duration が出力され、かつ 0 より大きい場合 | ファイルサイズ × 8 / duration を丸めた整数（§8.4） |
 | format.start_time | 数値（0 以上） | 秒 | 常時 | 収録が始まる時刻（§5.5）。各ストリームの時刻はここから数える |
 | format.unrecognized_bytes | 整数（0 以上） | バイト | 常時 | その形式では何も置かれないはずの場所にあるバイト数。0 は、1つも無いことを示す |
 | format.missing_frames | 整数（0 以上） | - | MPEG オーディオのみ、かつファイルがフレーム数を示す場合 | 示されたフレームのうち、ファイルに無いものの数（§6.5） |
-| format.left_out | 文字列の配列 | - | MPEG トランスポートストリーム、FLAC、フレームだけのファイル、画像のみ、かつ省いたものがある場合 | ファイルの中で結果に含まれないもの。ストリーム（PID を付ける。mpegts-spec.md）、メタデータブロック（flac-spec.md §3-4）、タグと途中で切れたフレーム（ac3-spec.md §3）、画像ファイルにある画像以外の情報（image-spec.md §3-5） |
+| format.left_out | 文字列の配列 | - | MPEG トランスポートストリーム、FLAC、フレームだけのファイル、画像、containers-spec.md のコンテナのみ、かつ省いたものがある場合 | ファイルの中で結果に含まれないもの。ストリーム（PID を付ける。mpegts-spec.md）、メタデータブロック（flac-spec.md §3-4）、タグと途中で切れたフレーム（ac3-spec.md §3）、画像ファイルにある画像以外の情報（image-spec.md §3-5） |
 
 ### 8.3 形式ごとの表現
 
@@ -491,7 +492,7 @@ streams は常に要素1つ（index 0、codec_type は audio）である。`data
 | io_error | io_error | それ以外の読み取り失敗。パスが通常ファイルを指していない（ディレクトリ、FIFO、デバイス、ソケット）、権限が無い、ファイルのバイトを読めない、メモリを確保できない（§2.4） | - |
 | io_error | input_changed | 読んでいる間に、ファイルのサイズが変わった（§8.5） | - |
 | verification_failed | mismatch | レポートのほかの検査に合わなかった（§8.5）。probe の欠陥である | - |
-| unsupported_format | unsupported_format | ファイルが、読める形式のどれでもない（§3 の手順8と手順10）。または、ムービーモデルが読まない MP4/MOV ファイルである（同 §3）。ムービーの無い静止画、圧縮された `moov`、長さで表せないフラグメント間の空き、サンプルエントリごとにパケットのサイズが異なる音声がこれにあたる | 第3段で判定した場合は `format`（§3 の表の名前） |
+| unsupported_format | unsupported_format | ファイルが、読める形式のどれでもない（§3 の手順9と手順11）。または、ムービーモデルが読まない MP4/MOV ファイルである（同 §3）。ムービーの無い静止画、圧縮された `moov`、長さで表せないフラグメント間の空き、サンプルエントリごとにパケットのサイズが異なる音声がこれにあたる | 手順9で判定した場合は `format`（§3 の表の名前） |
 | unsupported_format | external_media_data | MP4/MOV ファイルのトラックのサンプルが別のファイルにある（ムービーモデル §3.2） | - |
 | corrupt_file | truncated | MP4/MOV ファイルのボックス、テーブル、サンプルの終わりが、ファイルの終わりを超える（ムービーモデル §3）。または、WAV ファイルの `fmt ` か `data` のチャンクがそうである（§7.1）。または、`fmt ` チャンクが16バイト未満である（§7.2） | チャンクの終わりがファイルの終わりを超える場合は、`chunk`（`fmt` または `data`）、`stated_bytes`、`present_bytes` |
 | corrupt_file | invalid_header | MP4/MOV ファイルのボックスやテーブルが互いに矛盾する（ムービーモデル §3）。または、WAV ファイルに `fmt ` か `data` のチャンクが2つある（§7.1）か、`fmt ` チャンクが §7.2 の条件を満たさない | - |
@@ -637,7 +638,7 @@ OMVA Error Taxonomy Registry 0.1-draft は、OMVA 家族全体のエラーカテ
 ### 11.15 形式の判定（2026-12-23 に決定）
 
 - バージョン 0.2 の最後の段は、ファイルのどこかに MPEG オーディオのフレームヘッダが1つあるかを調べていた。乱数のデータでは、平均 5,500 バイトに1回現れる。このため、§10 の表の 19 形式のうち 14（Matroska、WebM、AVI、2種類の MPEG-TS、MPEG-PS、FLV、ASF、MXF、FLAC、AIFF、CAF、Wave64、GIF）を MP3、MP2、MP1 のいずれかと判定し、長さとビットレートを付けて、終了コード 0 で返していた
-- **決定**: ほかの形式を認識し、名前を示す（§3 の手順8）。メッセージで、ファイルが何であるかを伝えるためである。MPEG オーディオと判定するには、確かなフレーム列があり、雑音より意味のある部分のほうが多いことが必要である（§6.6）
+- **決定**: ほかの形式を認識し、名前を示す（§3 の手順9）。メッセージで、ファイルが何であるかを伝えるためである。MPEG オーディオと判定するには、確かなフレーム列があり、雑音より意味のある部分のほうが多いことが必要である（§6.6）
 - ffprobe 9.1 は、MP3 ファイルを中に含む ZIP ファイルと tar ファイルを `mp3` と報告する
 
 ### 11.16 MP4/MOV はムービーモデルで読む（2026-12-23 に決定）
@@ -672,6 +673,7 @@ OMVA Error Taxonomy Registry 0.1-draft は、OMVA 家族全体のエラーカテ
 
 ## 変更履歴
 
+- 0.12-draft（2027-01-02）: AVI、FLV、Ogg、MPEG-PS、MXF、AIFF、CAF、AU のファイルを読む（§3）。これまでは unsupported_format だった。このようなファイルの前にタグがある場合は、今もそうなる
 - 0.11-draft（2027-01-02）: GIF、WebP、JPEG 2000 のファイルを読むようにした（§3）。これまでは unsupported_format だった。FFV1 の codec_name は `ffv1` とする
 - 0.10-draft（2027-01-02）: JPEG か PNG の画像1枚だけのファイルを読むようにした（§3）。これまでは unsupported_format だった。長さは無い。Matroska の PNG の codec_name は、独自のエントリの名前ではなく `png` になった
 - 0.9-draft（2027-01-02）: AC-3・E-AC-3・AAC のフレームだけのファイルを読むようにした（§3）。これまでは unsupported_format だった

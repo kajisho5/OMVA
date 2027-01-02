@@ -302,13 +302,17 @@ pub(super) fn stbl(new: &NewTrack, origin: u64, quicktime: bool) -> R<Vec<u8>> {
     let rows: Vec<u32> = durations.iter().flat_map(|&(count, duration)| [count, duration]).collect();
     let shifts = samples.shifts().runs();
     let offsets: Vec<u32> = shifts.iter().flat_map(|&(count, shift)| [count, shift as u32]).collect();
-    let syncs: Vec<u32> = (1..).zip(samples.iter()).filter(|(_, sample)| sample.sync).map(|(number, _)| number).collect();
     let chunks = samples.chunks();
     let ends = chunks.iter().skip(1).map(|chunk| chunk.first).chain([samples.count()]);
     let counts = chunks.iter().zip(ends).enumerate();
     let runs: Vec<u32> = counts.flat_map(|(i, (chunk, end))| [i as u32 + 1, (end - chunk.first) as u32, 1]).collect();
     let positions: Vec<u8> = chunks.iter().flat_map(|chunk| (origin + chunk.offset).to_be_bytes()).collect();
-    let sizes: Vec<u32> = samples.sizes().from(0).collect();
+    let count = u32::try_from(samples.count()).map_err(|_| super::too_long())?;
+    let sizes = match samples.sizes().runs() {
+        // An hour of uncompressed sound has more than a hundred million samples.
+        &[(_, size)] if size > 0 => words(&[size, count]),
+        _ => [words(&[0, count]), words(&samples.sizes().from(0).collect::<Vec<_>>())].concat(),
+    };
     // An entry of version 1, for sound with more than 65535 samples a second, needs a
     // box of version 1 around it. In QuickTime, this version means something else.
     let version = (!quicktime && new.entry.get(16..18) == Some(&[0, 1])) as u8;
@@ -324,13 +328,16 @@ pub(super) fn stbl(new: &NewTrack, origin: u64, quicktime: bool) -> R<Vec<u8>> {
                 boxed(b"ctts", &[&[version, 0, 0, 0], &words(&[shifts.len() as u32])[..], &words(&offsets)].concat())?
             }
         },
-        match syncs.len() == samples.count() {
+        match samples.syncs().runs().iter().all(|run| run.1) {
             // Without this box, decoding can begin with every sample.
             true => Vec::new(),
-            false => full(b"stss", &[words(&[syncs.len() as u32]), words(&syncs)].concat())?,
+            false => {
+                let syncs: Vec<u32> = (1..).zip(samples.iter()).filter(|(_, sample)| sample.sync).map(|(number, _)| number).collect();
+                full(b"stss", &[words(&[syncs.len() as u32]), words(&syncs)].concat())?
+            }
         },
         full(b"stsc", &[words(&[chunks.len() as u32]), words(&runs)].concat())?,
-        full(b"stsz", &[words(&[0, sizes.len() as u32]), words(&sizes)].concat())?,
+        full(b"stsz", &sizes)?,
         full(b"co64", &[words(&[chunks.len() as u32]), positions].concat())?,
         new.groups.clone(),
     ];

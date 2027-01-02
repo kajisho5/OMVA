@@ -24,6 +24,7 @@ JOBS = {
     "remux": [("1 min of 1080p", "movie.mp4", "{in} --output {out}", ["ffmpeg -i {in} -map 0 " + COPY]),
               ("1 min of 1080p from MKV", "movie.mkv", "{in} --output {out}.mp4", ["ffmpeg -i {in} -map 0 " + COPY + ".mp4"]),
               ("1 min of 1080p from a transport stream", "movie.ts", "{in} --output {out}.mp4", ["ffmpeg -i {in} -map 0 " + COPY + ".mp4"]),
+              ("1 min of 1080p from FLV", "movie.flv", "{in} --output {out}.mp4", ["ffmpeg -i {in} -map 0 " + COPY + ".mp4"]),
               ("1 min of 1080p to MKV", "movie.mp4", "{in} --output {out}.mkv", ["ffmpeg -i {in} -map 0 -c copy {out}.mkv"])],
     "cut": [("30 s out of 1 min of 1080p", "movie.mp4", "{in} --output {out} --start 20 --duration 30",
              ["ffmpeg -ss 20 -i {in} -t 30 -map 0 " + COPY]),
@@ -100,7 +101,7 @@ def make(name, path):
     if name == "movie.mp4":
         media.movie(path, 1800, size=(1920, 1080), painted=[(900, 959, "black")])
         return
-    if name in ("movie.mkv", "movie.ts"):
+    if name in ("movie.mkv", "movie.ts", "movie.flv"):
         media.movie(path + ".mp4", 1800, size=(1920, 1080))
         ffmpeg("-i", path + ".mp4", "-c", "copy", path)
         os.remove(path + ".mp4")

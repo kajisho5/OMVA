@@ -1,4 +1,4 @@
-# OMVA Specification for Matroska and WebM v0.4 Draft
+# OMVA Specification for Matroska and WebM v0.5 Draft
 
 Created 2027-01-01. This document states how the components read and write Matroska files (`.mkv`, `.mka`) and WebM files. Error codes are those of the OMVA Error Taxonomy Registry.
 
@@ -57,7 +57,7 @@ Files state times in whole milliseconds as a rule, so pictures at 29.97 per seco
 
 - The timescale is the sample rate, and the length of a frame comes from the frame itself (§5), not from the times in the file
 - A block that begins more than half a frame and two ticks before or behind the end of the one in front of it begins a new part. If something at the end of that one is not heard, two ticks are enough. The movie then has a pause there, or ends the earlier part sooner. Smaller deviations come from rounding and are ignored
-- Uncompressed sound of 8 bits has no sign here, but one in MP4. Its samples are counted, and the track can be written to this format again
+- Uncompressed sound of 8 bits has no sign here, but one in the entry `ipcm` of MP4. It gets the entry `raw ` of QuickTime, whose samples have none either
 - What lies before the time 0 is not played, and as much as `CodecDelay` states is never played, even if the sound begins later. `DiscardPadding` of a block shortens its end, or its start if it is negative
 - If the length of a frame is only known from the times, and the last one states both how long it is heard (`BlockDuration`) and what of it is not (`DiscardPadding`), it lasts as long as both together, provided that this is the length of the one in front
 - `SeekPreRoll` becomes a sample group of the type `roll`. AAC gets one of at least one frame even if the file states nothing: every frame needs the one in front of it, and Apple's software leaves out 2,112 samples more at the start of a movie that does not say so. It needs the edit list as well, so a track with such a group always has one, even if it plays everything from the start on
@@ -172,6 +172,7 @@ Where the results differ on purpose: ffmpeg copies the rounded times, so its MP4
 
 ## Change History
 
+- v0.5 (2027-01-02): uncompressed sound of 8 bits can be copied to MP4 and MOV (§4). MPEG-2 is written with the headers in front of its first picture as `CodecPrivate` if the source states none, as MOV and MXF do
 - v0.4 (2027-01-02): FFV1 (§5)
 - v0.3 (2027-01-02): PNG and Motion JPEG with the codes of Windows (§5)
 - v0.2 (2027-01-01): writing (§8). The reader hides as much of the start as `CodecDelay` states wherever the sound begins, keeps the order of the fields, and reads the padding of every block

@@ -14,7 +14,6 @@ fn detect(h:&[u8]) -> Option<&'static str> {
     match h.get(..4)? {
         b"FORM"=>match h.get(8..12)? { b"AIFF"=>Some("aiff"),b"AIFC"=>Some("aifc"),_=>None },
         b"caff"=>Some("caf"),b".snd"=>Some("au"),b"RF64"=>Some("rf64"),b"BW64"=>Some("bw64"),
-        b"riff" if h.get(4..16)==Some(&[0x2e,0x91,0xcf,0x11,0xa5,0xd6,0x28,0xdb,4,0xc1,0,0])=>Some("w64"),
         _=>None,
     }
 }
@@ -30,6 +29,16 @@ struct Info {
     title:Option<String>,
     language:Option<String>,
     skipped:usize,
+    /// The law of ITU-T G.711 by which the samples are coded.
+    law:Option<&'static [u8;4]>,
+}
+
+fn law(code:&[u8]) -> Option<&'static [u8;4]> {
+    match code {
+        b"ulaw"|b"ULAW"=>Some(b"ulaw"),
+        b"alaw"|b"ALAW"=>Some(b"alaw"),
+        _=>None,
+    }
 }
 
 impl Info {
@@ -120,8 +129,12 @@ fn scan(file:&Input,kind:&str,h:&[u8],info:&mut Info) -> R<(Format,Range<u64>)> 
                 }
             } else { info.skipped+=1; }
             let (kind,bits) = match be(12)? {
+                n @ (1|27)=>{
+                    info.law = Some(if n==1 { b"ulaw" } else { b"alaw" });
+                    (Kind::Signed,8)
+                }
                 n @ 2..=5=>(Kind::Signed,(n as u16-1)*8),6=>(Kind::Float,32),7=>(Kind::Float,64),
-                _=>return Err(limit("AU encoding is not linear PCM")),
+                _=>return Err(limit("AU encoding is neither PCM nor one of the laws of G.711")),
             };
             let channels = be(20)?.try_into().map_err(|_| bad("invalid AU channel count"))?;
             return Ok((Format {channels,rate:be(16)?,bits,kind,little:false},start..total));
@@ -134,7 +147,6 @@ fn scan(file:&Input,kind:&str,h:&[u8],info:&mut Info) -> R<(Format,Range<u64>)> 
             if be(4)?!=65536 || h.get(8..12)!=Some(b"desc") { return Err(bad("invalid CAF version or first chunk")); }
             8
         }
-        "w64"=>return Err(limit("Wave64 size and alignment specification unavailable")),
         _=>{
             if be(4)?!=u32::MAX || h.get(8..16)!=Some(b"WAVEds64") ||
                 u64::from_le_bytes(field(h,20)?)!=total-8 { return Err(bad("missing or inconsistent ds64")); }
@@ -183,12 +195,27 @@ fn scan(file:&Input,kind:&str,h:&[u8],info:&mut Info) -> R<(Format,Range<u64>)> 
                 None
             }
             b"COMM" if iff=>{
-                let (f,count) = pcm_files::common(&prefix(280)?,kind=="aifc")?;
+                let mut d = prefix(280)?;
+                info.law = d.get(18..22).filter(|_| kind=="aifc").and_then(law);
+                if info.law.is_some() {
+                    // The number of bits is that of the decoded samples. Each has a byte.
+                    d[18..22].copy_from_slice(b"NONE");
+                    d[6..8].copy_from_slice(&[0,8]);
+                }
+                let (f,count) = pcm_files::common(&d,kind=="aifc")?;
                 frames = Some(count as u64);
                 Some(f)
             }
             b"desc" if caf && n!=32=>return Err(bad("wrong CAF description size")),
-            b"desc" if caf=>Some(pcm_files::description(&prefix(32)?)?),
+            b"desc" if caf=>{
+                let mut d = prefix(32)?;
+                info.law = law(&d[8..12]);
+                if info.law.is_some() {
+                    d[8..16].copy_from_slice(b"lpcm\0\0\0\0");
+                    d[28..32].copy_from_slice(&[0,0,0,8]);
+                }
+                Some(pcm_files::description(&d)?)
+            }
             b"fmt " if !caf && !iff=>Some(wave(&prefix(40)?,info)?),
             b"SSND" if iff=>{
                 let h = prefix(8)?;
@@ -235,27 +262,11 @@ pub fn read(input:Input) -> R<(Input,Foreign)> {
     let bytes = range.end-range.start;
     if bytes==0 || !bytes.is_multiple_of(stride.into()) { return Err(bad("missing or incomplete PCM frame")); }
     let frames = bytes/u64::from(stride);
-    // PCM has no compressed packet boundaries. Group whole frames into
-    // page-sized blocks or power-of-two blocks of at most a tenth second.
-    let block = match format {
-        "aiff"|"aifc"|"caf"=>(4096/stride).max(1),
-        _=>1<<(31-(f.rate/10).max(1).leading_zeros()),
-    };
-    // The shared movie writer expands stsz, including constant-sized
-    // samples. Increase the grouping for very long recordings.
-    let needed = u32::try_from(frames.div_ceil(1<<20)).map_err(|_| limit("PCM extent exceeds movie table capacity"))?;
-    if needed>u32::MAX/stride { return Err(limit("PCM extent exceeds movie packet capacity")); }
-    let block = block.max(needed).min(u32::MAX/stride);
-    let count = u32::try_from(frames.div_ceil(block.into())).map_err(|_| limit("PCM packet count exceeds stsz"))?;
+    let count = u32::try_from(frames).map_err(|_| limit("PCM extent exceeds movie table capacity"))?;
     let mut samples = Samples::default();
-    let mut packet = Sample {time:0,offset:0,duration:block,size:block*stride,shift:0,sync:true,depends:0,entry:0};
-    samples.push(count-1,&packet);
-    packet.time = samples.length();
-    packet.offset = packet.time as u64*u64::from(stride);
-    packet.duration = (frames-packet.time as u64) as u32;
-    packet.size = packet.duration*stride;
-    samples.push(1,&packet);
-    let entry = if f.kind==Kind::Unsigned { new_entries::sound(b"raw ",&[],f.rate,f.channels,8)? }
+    samples.push(count,&Sample {time:0,offset:0,duration:1,size:stride,shift:0,sync:true,depends:0,entry:0});
+    let entry = if let Some(law) = info.law { new_entries::sound(law,&[],f.rate,f.channels,16)? }
+        else if f.kind==Kind::Unsigned { new_entries::sound(b"raw ",&[],f.rate,f.channels,8)? }
         else {
             let config = full(b"pcmC",&[u8::from(f.little),f.bits as u8])?;
             new_entries::sound(if f.kind==Kind::Float {b"fpcm"} else {b"ipcm"},&config,f.rate,f.channels,f.bits)?

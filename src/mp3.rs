@@ -717,6 +717,18 @@ impl Reservoir {
 /// into the one behind that. A frame can have only one granule.
 pub const RUN_UP: usize = 2;
 
+/// How many bytes in front of a frame its main data can begin (main_data_begin), and how
+/// many bytes of each frame are not main data: the header, the checksum and the side
+/// information.
+pub fn reach(sample_rate: u32, channels: u32) -> (u32, u32) {
+    match (sample_rate >= 32_000, channels) {
+        (true, 1) => (511, 6 + 17),
+        (true, _) => (511, 6 + 32),
+        (false, 1) => (255, 6 + 9),
+        (false, _) => (255, 6 + 17),
+    }
+}
+
 pub struct Decoder {
     channels: [State; 2],
 }

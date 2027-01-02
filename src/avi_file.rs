@@ -2,14 +2,16 @@
 //! Indexes can describe sync samples but never decide where the media lies.
 
 use crate::avi::{Location, Stream};
+use crate::byte_stream::{self, Codec, Marks, Units};
 use crate::input::{Input, Source};
-use crate::movie::{Sample, Samples};
+use crate::movie::{Chunk, Sample, Samples};
 use crate::mux::boxes::boxed;
 use crate::mux::compose::full;
 use crate::mux::foreign::{self, Facts, Foreign, ForeignTrack, Played};
 use crate::mux::new_entries::{self, PictureFacts};
 use crate::{corrupt, unsupported, PErr, R};
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 fn bad(msg: &str) -> PErr { corrupt("invalid_bitstream", msg) }
 fn limit(msg: &str) -> PErr { unsupported("unsupported_format", msg) }
@@ -297,6 +299,46 @@ fn audio(s: &Stream) -> R<(Vec<u8>, Option<u32>)> {
     }
 }
 
+/// H.264 has start codes in AVI, and the file only says in which order the pictures are
+/// decoded. The bytes of the track are not those of the file then.
+fn h264(input: &Input, h: Header, packets: &[Packet], lost: &mut BTreeSet<String>) -> R<(ForeignTrack, Input)> {
+    let s = h.stream;
+    let mut marks = Marks::default();
+    let (mut at, mut slot, mut parts) = (0, i64::from(h.start), Vec::new());
+    for p in packets {
+        let Location { offset, length, .. } = p.place;
+        if length > 0 {
+            marks.add(at, Some(slot));
+            at += u64::from(length);
+            parts.push(input.part(offset..offset + u64::from(length)));
+        }
+        slot += 1;
+    }
+    let stream = Input::joined(parts);
+    let video = byte_stream::pictures(&stream, Some(Units::new(Codec::H264).ordered()), marks)?;
+    lost.extend(video.left_out);
+    let pictures = video.pictures;
+    let times = pictures.iter().map(|p| p.time * i64::from(s.scale)).collect::<Vec<_>>();
+    let mut order = Vec::from_iter(0..pictures.len());
+    order.sort_by_key(|&number| times[number]);
+    let last = order.last().map_or(0, |&number| pictures[number].time);
+    let length = (slot - last).max(1) * i64::from(s.scale);
+    let place = |number: usize| (pictures[number].offset, pictures[number].size, pictures[number].sync);
+    let (samples, delay) = foreign::in_order(place, &times, &order, length)?;
+    let first = order.first().map_or(0, |&number| times[number]);
+    let played = Played { start: first, media: delay, length: samples.length() };
+    if first.saturating_add(played.length)>i64::from(s.rate)*i64::from(i32::MAX) { return Err(foreign::too_long()); }
+    let content = match video.arranged {
+        Some(arranged) => Input::made(Arc::new(arranged.of(Arc::new(stream)))),
+        None => stream,
+    };
+    Ok((ForeignTrack {
+        handler: *b"vide", entry: video.entry, timescale: s.rate, samples, played: vec![played],
+        size: video.size, matrix:[1.,0.,0.,1.,0.,0.], language:h.language, language_tag:None,
+        name:h.name, is_enabled:h.enabled, groups:Vec::new(),
+    }, content))
+}
+
 fn track(h: Header, packets: Vec<Packet>, lost: &mut BTreeSet<String>) -> R<ForeignTrack> {
     let s = h.stream;
     let is_video = &s.kind == b"vids";
@@ -327,12 +369,16 @@ fn track(h: Header, packets: Vec<Packet>, lost: &mut BTreeSet<String>) -> R<Fore
                 units += 1;
                 index += 1;
             }
-        } else if s.sample_size != 0 && pcm.is_none() {
+        } else if s.sample_size != 0 {
             units = length/s.sample_size;
         }
-        let size = pcm.unwrap_or(length);
-        if !length.is_multiple_of(size) { return Err(bad("partial AVI PCM frame")); }
-        if pcm.is_some() { units = length/size; }
+        if let Some(size) = pcm {
+            if !length.is_multiple_of(size) { return Err(bad("partial AVI PCM frame")); }
+            samples.push(length/size, &Sample {
+                offset, size, time: samples.length(), duration:1, shift:0, sync:true, depends:0, entry:0,
+            });
+            continue;
+        }
         if !independent && p.key.is_none() { lost.insert("AVI video without verified sync index".into()); }
         let duration = units.checked_mul(scale).ok_or_else(foreign::too_long)?;
         samples.push(1, &Sample {
@@ -349,6 +395,13 @@ fn track(h: Header, packets: Vec<Packet>, lost: &mut BTreeSet<String>) -> R<Fore
         size, matrix:[1.,0.,0.,1.,0.,0.], language:h.language, language_tag:None,
         name:h.name, is_enabled:h.enabled, groups:Vec::new(),
     })
+}
+
+/// Whether the first picture begins with a start code.
+fn begins_with_code(input: &Input, packets: &[Packet]) -> R<bool> {
+    let Some(p) = packets.iter().find(|p| p.place.length > 0) else { return Ok(false) };
+    let d = input.bytes(p.place.offset,4)?;
+    Ok(d.starts_with(&[0,0,1]) || d==[0,0,0,1])
 }
 
 pub fn read(input: Input) -> R<(Input, Foreign)> {
@@ -374,9 +427,19 @@ pub fn read(input: Input) -> R<(Input, Foreign)> {
     let mut packets: Vec<Vec<Packet>> = file.headers.iter().map(|_| Vec::new()).collect();
     for p in file.packets { packets[p.place.stream].push(p); }
     let mut tracks = Vec::new();
+    let (mut parts, mut length) = (vec![input.clone()], size);
     for (h,p) in file.headers.into_iter().zip(packets) {
-        tracks.push(track(h,p,&mut file.lost)?);
+        if &h.stream.kind==b"vids" && matches!(h.stream.format.get(16..20), Some(b"H264"|b"h264"|b"X264"|b"x264"|b"avc1"|b"AVC1")) && begins_with_code(&input,&p)? {
+            let (mut track, content) = h264(&input,h,&p,&mut file.lost)?;
+            let chunks = track.samples.chunks().iter().map(|c| Chunk { offset: c.offset+length, ..*c }).collect();
+            track.samples.place(chunks);
+            length += content.length();
+            parts.push(content);
+            tracks.push(track);
+        } else {
+            tracks.push(track(h,p,&mut file.lost)?);
+        }
     }
-    let (movie,_) = foreign::movie(input,tracks,file.facts)?;
+    let (movie,_) = foreign::movie(Input::joined(parts),tracks,file.facts)?;
     Ok((movie,Foreign { format:"avi", size, unrecognized:0, left_out:file.lost.into_iter().collect() }))
 }

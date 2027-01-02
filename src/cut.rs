@@ -227,12 +227,13 @@ fn select(movie: &Movie, track: usize, clock: Clock, range: &Found) -> R<Range<u
     let samples = &track.samples;
     let first = match track.preroll(&movie.moov) {
         Preroll::Samples(count) => span.start.saturating_sub(count),
-        Preroll::Bytes(bytes) => {
-            let mut first = span.start;
-            while first > 0 && samples.bytes(first..span.start) < bytes {
+        Preroll::Bytes { bytes, others, more } => {
+            let (mut first, mut found) = (span.start.saturating_sub(more), 0);
+            while first > 0 && found < bytes as u64 {
                 first -= 1;
+                found += samples.bytes(first..first + 1).saturating_sub(others as u64);
             }
-            first.saturating_sub(1)
+            first
         }
     };
     let syncs = samples.sync_points();

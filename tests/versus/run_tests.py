@@ -44,9 +44,10 @@ FOLDER = MEMORY if os.path.isdir(MEMORY) and shutil.disk_usage(MEMORY).free > 4e
 # What of the things that ffmpeg lists OMVA can do too, within the limits that its
 # specifications state. The names are those of ffmpeg.
 COUNTERPARTS = {
-    "demuxers": ("formats to read", ["aac", "ac3", "eac3", "flac", "gif", "gif_pipe", "j2k_pipe", "jpeg_pipe", "matroska,webm", "mov,mp4,m4a,3gp,3g2,mj2", "mp3", "mpegts", "png_pipe", "srt", "wav", "webp_anim", "webp_pipe", "webvtt"]),
+    "demuxers": ("formats to read", ["aac", "ac3", "aiff", "au", "avi", "caf", "eac3", "flac", "flv", "gif", "gif_pipe", "j2k_pipe", "jpeg_pipe", "matroska,webm", "mov,mp4,m4a,3gp,3g2,mj2", "mp3", "mpeg", "mpegts", "mxf", "ogg", "png_pipe", "srt", "wav", "webp_anim", "webp_pipe", "webvtt"]),
     "muxers": ("formats to write", ["ipod", "matroska", "mov", "mp4", "wav", "webm", "webp"]),
-    "decoders": ("decoders", ["aac", "ac3", "av1", "eac3", "ffv1", "flac", "gif", "h264", "hevc", "jpeg2000", "mjpeg", "mp3", "mpeg2video", "pcm_s16le", "pcm_s24le", "pcm_s32le", "pcm_u8", "png", "subrip", "vp8", "vp9", "webp", "webp_anim", "webvtt"]),
+    "decoders": ("decoders", ["aac", "ac3", "av1", "eac3", "ffv1", "flac", "gif", "h264", "hevc", "jpeg2000", "mjpeg", "mp3", "mpeg2video", "pcm_alaw", "pcm_f32be", "pcm_f32le", "pcm_f64be", "pcm_f64le", "pcm_mulaw",
+                              "pcm_s16be", "pcm_s16le", "pcm_s24be", "pcm_s24le", "pcm_s32be", "pcm_s32le", "pcm_s8", "pcm_u8", "png", "subrip", "vp8", "vp9", "webp", "webp_anim", "webvtt"]),
     "encoders": ("encoders", ["aac", "jpeg2000", "libwebp", "libx264", "mjpeg", "mov_text", "pcm_s16le", "pcm_s24le", "pcm_s32le", "pcm_u8", "png"]),
     "filters": ("filters", ["alimiter", "aphasemeter", "blackdetect", "crop", "ebur128", "fps", "freezedetect", "hflip", "loudnorm", "pad", "scale",
                             "silencedetect", "subtitles", "transpose", "vflip", "vfrdet", "volume"]),

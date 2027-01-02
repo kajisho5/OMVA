@@ -164,6 +164,7 @@ of the same documents are kept under [docs/ja/](docs/ja/).
 - [Stage 3 seeded-defect probe: method and recorded detection rates](docs/stage3-detection-probe.md)
 - [Specification for Matroska and WebM](docs/matroska-spec.md): every component that reads or writes MP4 reads or writes these too
 - [Specification for MPEG transport streams](docs/mpegts-spec.md): every component that reads MP4 reads these too
+- [Specification for AVI, FLV, Ogg, MPEG-PS, MXF, AIFF, CAF and AU](docs/containers-spec.md): every component that reads MP4 reads these too
 - [Probe component specification](docs/probe-spec.md)
 - [Video decode backend contract specification](docs/video-decode-backend-spec.md)
 - [Encode backend contract specification](docs/encode-spec.md)
