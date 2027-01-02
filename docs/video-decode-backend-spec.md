@@ -3,7 +3,7 @@
 | Item | Content |
 |---|---|
 | Document name | OMVA Video Decode Backend Contract Specification |
-| Version | 0.15-draft (2027-01-02) |
+| Version | 0.16-draft (2027-01-02) |
 | Status | **Draft, unpublished**. The first contract specification for the decode infrastructure, based on Overall Design v0.3 §5 (Codec and Backend Policy) and §8 (OMVA as a Standard) |
 | Reference implementation | `src/h264.rs` with the modules it names (backend_id `omva-cpu-h264`): a pure Rust, CPU backend conforming to the v1 conformance profile in §12, `src/hevc/` (`omva-cpu-hevc`, §12.1), `src/av1/` (`omva-cpu-av1`, §12.2), `src/vp9/` (`omva-cpu-vp9`, §12.3), `src/vp8/` (`omva-cpu-vp8`, §12.4) and `src/mpeg2/` (`omva-cpu-mpeg2`, §12.5). `src/video.rs` is the interface that the components call |
 | Primary standard references | ITU-T H.264 / ISO/IEC 14496-10 (H.264 encoding/decoding process), ISO/IEC 14496-15 (avcC / AVCDecoderConfigurationRecord and NAL length format), ISO/IEC 14496-12 (ISO BMFF; container-side reading is specified by the probe contract specification §5) |
@@ -181,6 +181,7 @@ The data of an AU is a concatenation of length-prefixed NAL units:
 - If a slice, an SPS or a PPS contains the bytes 0, 0, 1, they are the start code of a byte stream (Annex B), because they cannot occur within such a NAL (H.264 §7.4.1). It ends in front of them, and of the bytes 0 before them. This is found in a real file, whose program left an end of sequence there. If a further slice, SPS or PPS follows, or nothing, this is treated as corrupt_file / invalid_bitstream: a component that leaves out the AU (§7.7) would not know of it. Other NALs are not examined for these bytes
 - An AU whose data is 0 bytes is treated as corrupt_file / truncated
 - The handling of NALs that do not affect pixels (AUD, SEI, filler, etc.) follows the provisions of the H.264 primary standard. The in-band occurrence of SPS / PPS is covered in §7.5
+- **Interlaced pictures**: the AU holds one frame, which is either one picture or both fields, in any order. The second field begins at the second slice with first_mb_in_slice = 0, and NALs between the slices of both belong to it. A field without the other one is unsupported_format / interlaced_not_supported. ffmpeg writes movies that have a sample for each field, and these are refused so. Two fields that do not belong together, and a second picture behind a frame, are corrupt_file / invalid_bitstream
 
 ### 7.3 Derivation from the SPS
 
@@ -211,6 +212,7 @@ Requirement derivation (§5.1) and frame dimensions are determined, from the SPS
 - **The deblocking filter is part of the normative process, and omitting or approximating it is a violation of the exact match requirement in §8.** Regardless of whether CABAC or CAVLC entropy coding is used, the decoded pixels must be identical
 - **What the standard rules out is refused, not worked around.** A decoder can go on behind many kinds of damage and return pictures that look like a result. Where the standard says that a bitstream does not contain something, finding it shows the damage, and the backend answers corrupt_file / invalid_bitstream. At least the following belong to this: a transform coefficient, a level of a DC block, or a result of a pass of the inverse transform that does not fit into 16 bits (8.5.10 to 8.5.13); intra prediction from samples that are not available (8.3); an arithmetic decoder that starts with codIOffset = 510 or 511 (9.3.1.2); and a slice that ends before the macroblock with which the next slice or the end of the picture begins, or goes on behind it (7.3.4)
 - **The primary coded picture is the one that is returned.** Slices with redundant_pic_cnt > 0 repeat a picture for receivers that lost parts of it (7.4.3). The access units of a request are complete, so the backend leaves these slices out
+- **Frames with two fields** come out as one frame that has the lines of both, with is_interlaced = true. This is so if the frame is coded as two fields, or with mb_adaptive_frame_field_flag = 1, whether or not a part of it uses them. In a stream with frame_mbs_only_flag = 0 it is also so for a frame that is coded as a whole, if its fields have different picture order counts, or if pic_struct in its picture timing message is 3 to 6 (D.2.3, table D-1). Any other frame has is_interlaced = false, also if other frames of the stream have fields
 ### 7.7 Inter-Frame Decoding and the Start of a Request
 
 This section applies to a backend with random_access_only = false.
@@ -309,7 +311,7 @@ Failures are returned as the structured error common to the OMVA family. What th
 | unsupported_format | unsupported_chroma_format | No backend exists that covers chroma_format_idc (stage 3) |
 | unsupported_format | unsupported_bit_depth | No backend exists that covers the bit depth (either luma or chroma) (stage 4) |
 | unsupported_format | dimensions_exceeded | The encoded frame dimensions exceed the declared upper limit of all backends (stage 5) |
-| unsupported_format | interlaced_not_supported | No backend exists that covers a stream with frame_mbs_only_flag = 0 (stage 6) |
+| unsupported_format | interlaced_not_supported | No backend exists that covers a stream with frame_mbs_only_flag = 0 (stage 6), or an AU has one field only (§7.2) |
 | unsupported_format | inter_frame_not_supported | Issued at two points: §5.2 stage 7, by the component at selection, when every backend covering the other requirements is random_access_only and the request contains an AU that is not an IDR AU; and §7.4, by a random_access_only backend invoked with a request containing a non-IDR AU |
 | unsupported_format | non_idr_start_not_supported | The first AU of a request passed to a backend with random_access_only = false is not an IDR AU (§7.7). Issued by the selected backend, before any picture is decoded |
 | corrupt_file | invalid_bitstream | The bitstream violates H.264 syntax: a NAL of length 0, a syntax violation in the SPS, an unresolvable slice header, or the absence of a referenced PPS / SPS. For a backend with random_access_only = false, also: a slice refers to a reference picture absent from the reference state built from the request, or frame_num is discontinuous while gaps_in_frame_num_value_allowed_flag = 0 (§7.7). For a backend that decodes slice data, also what §7.6 names: values that the standard rules out, and slices that do not end where the next one begins |
@@ -363,15 +365,15 @@ The first implementation (reference backend) is defined as having the following 
 | backend_id | `omva-cpu-h264` |
 | kind | `cpu` (pure Rust, no external crates, in-house implementation) |
 | codec | `h264` |
-| profiles | 66 (Baseline), 77 (Main), 100 (High) |
+| profiles | 66 (Baseline), 77 (Main), 100 (High). An interlaced stream with profile_idc = 88 and constraint_set1_flag = 1 counts as Main (Annex A) |
 | chroma_formats | 1 (4:2:0) only |
 | bit_depths | 8 only |
 | max_width / max_height | 8192 / 8192 |
-| interlaced | false |
+| interlaced | true: both fields of a frame, and frames whose macroblocks choose between frame and field (MBAFF) |
 | random_access_only | false (P / B slices are decoded, §7.7) |
 
-- As a consequence of this declaration, anything other than 4:2:0/8bit results in unsupported_chroma_format / unsupported_bit_depth, interlaced content results in interlaced_not_supported, and a request whose first AU is not an IDR AU results in non_idr_start_not_supported (§7.7). Each of these is an explicit indication of non-support, not a silent degradation. Because random_access_only is false, this backend does not issue inter_frame_not_supported
-- **Recorded gaps of this backend (explicit refusals, not silent degradation).** Two parts of the normative process are not implemented in this backend and are refused with io_error / backend_failure: (1) a picture whose frame_num has a gap while gaps_in_frame_num_value_allowed_flag = 1 (the "decoding process for gaps in frame_num" is not implemented); (2) slice groups (num_slice_groups_minus1 > 0), which this backend has refused in the same way since its first version. Both are within the declared profiles, so both are deviations from full conformance of the declaration and are tracked in §14
+- As a consequence of this declaration, anything other than 4:2:0/8bit results in unsupported_chroma_format / unsupported_bit_depth, and a request whose first AU is not an IDR AU results in non_idr_start_not_supported (§7.7). Each of these is an explicit indication of non-support, not a silent degradation. Because random_access_only is false, this backend does not issue inter_frame_not_supported
+- **Recorded gaps of this backend (explicit refusals, not silent degradation).** Two parts of the normative process are not implemented in this backend and are refused: (1) with io_error / backend_failure, a picture whose frame_num has a gap while gaps_in_frame_num_value_allowed_flag = 1 (the "decoding process for gaps in frame_num" is not implemented); (2) with unsupported_format / unsupported_element, slice groups (num_slice_groups_minus1 > 0). Both are within the declared profiles, so both are deviations from full conformance of the declaration and are tracked in §14
 - **Pictures decoded side by side.** This backend uses as many threads of the standard library (no external crate) as the execution environment reports as available. One thread reads the headers of the AUs. The macroblocks of the pictures are decoded by whichever thread is free, in decoding order, and at most two more pictures than there are threads are in progress. A picture hands its samples to the later ones in parts of 64 rows, each as soon as its rows have been through the deblocking filter; 20 rows of the next part are added, so that no block needs two parts. Whoever needs a part that is not there yet waits for it. A picture waits only for pictures in front of it, and threads take the pictures in decoding order, so that a wait always ends. If a picture fails, its missing parts are marked as such, and nobody waits for them. The last picture of a request, and every picture if no other thread can help, is not divided into parts
   - Verified: every case of `tests/h264/run_tests.py` is decoded with the default number of threads, with one and with three, and all give the same frames, or the same error; one case replaces SPS and PPS in-band in the middle of the request, and one damages requests in seven ways. Compared with version 0.8, which divided a request only at its IDR AUs: the same pictures or the same error for the 84 streams of the test suite and for 788 different movies, with one, two and four threads. For 42,000 damaged copies of the streams the answer never depends on the number of threads; 114 of them give another error than version 0.8, because the headers of an AU come first now. Unit tests cover pictures that refer to rows far above and below their own, the parts of a picture, and a picture that is given up while others wait for it
   - **Not verified:** deadline_ms with several threads. A test checks only that a picture whose headers were read in time is not decoded behind the deadline
@@ -491,6 +493,7 @@ The backends for AV1, VP9, VP8 and MPEG-2 decode the pictures between two key fr
 - **Response Model Extension**: Extending the §6.2 response model (a pixel_format enumeration and per-format plane rules, e.g. 2 planes for monochrome, other bit depths) is future work. Capability declarations (§4) are to broaden beyond chroma_formats = {1} / bit_depths = {8} only together with that extension
 ## Change History
 
+- 0.16-draft (2027-01-02): Interlaced H.264 (§7.2, §7.6, §12). Slice groups are refused with unsupported_element instead of backend_failure, which reads like a failure of the program
 - 0.15-draft (2027-01-02): VP8 and MPEG-2 (§7.10, §7.11, §12.4, §12.5). Frames state whether they are interlaced (§6.2). Nothing changes for the other codecs
 - 0.14-draft (2027-01-01): AV1 and VP9 (§7.9, §12.2, §12.3). Nothing changes for H.264 and HEVC
 - 0.13-draft (2027-01-01): HEVC (§7.8, §12.1). Nothing changes for H.264

@@ -44,9 +44,9 @@ FOLDER = MEMORY if os.path.isdir(MEMORY) and shutil.disk_usage(MEMORY).free > 4e
 # What of the things that ffmpeg lists OMVA can do too, within the limits that its
 # specifications state. The names are those of ffmpeg.
 COUNTERPARTS = {
-    "demuxers": ("formats to read", ["flac", "matroska,webm", "mov,mp4,m4a,3gp,3g2,mj2", "mp3", "mpegts", "srt", "wav", "webvtt"]),
+    "demuxers": ("formats to read", ["aac", "ac3", "eac3", "flac", "matroska,webm", "mov,mp4,m4a,3gp,3g2,mj2", "mp3", "mpegts", "srt", "wav", "webvtt"]),
     "muxers": ("formats to write", ["ipod", "matroska", "mov", "mp4", "wav", "webm"]),
-    "decoders": ("decoders", ["aac", "av1", "flac", "h264", "hevc", "mp3", "mpeg2video", "pcm_s16le", "pcm_s24le", "pcm_s32le", "pcm_u8", "subrip", "vp8", "vp9", "webvtt"]),
+    "decoders": ("decoders", ["aac", "ac3", "av1", "eac3", "flac", "h264", "hevc", "mp3", "mpeg2video", "pcm_s16le", "pcm_s24le", "pcm_s32le", "pcm_u8", "subrip", "vp8", "vp9", "webvtt"]),
     "encoders": ("encoders", ["aac", "libx264", "mov_text", "pcm_s16le", "pcm_s24le", "pcm_s32le", "pcm_u8", "png"]),
     "filters": ("filters", ["alimiter", "aphasemeter", "blackdetect", "crop", "ebur128", "fps", "freezedetect", "hflip", "loudnorm", "pad", "scale",
                             "silencedetect", "subtitles", "transpose", "vflip", "vfrdet", "volume"]),

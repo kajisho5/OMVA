@@ -426,7 +426,8 @@ def notations(tmp):
     rows = [line.split(",") for line in r["csv"].stdout.splitlines()]
     decode = next(row for row in rows if row[0] == "decode")
     check("report: csv", [row[0] for row in rows] == ["omva", "input", "output", "decode", "stream"] + ["check"] * len(checks) + ["verified"]
-          and len(decode) == len(fields) + 1 and decode[5] == "LC", str(rows)[:300])
+          # Only CSV has a place for the dialogue level, which AAC does not state.
+          and len(decode) == len(fields) + 2 and decode[-1] == "" and decode[5] == "LC", str(rows)[:300])
 
 
 def sample_entries(tmp):

@@ -15,12 +15,15 @@ concurrency:
 env:
   PYTHONUTF8: 1
 
+# A codec in a branch codex/* is used by no program yet. The pull request that connects it
+# contains all of its commits and runs everything on macOS. Before, twenty such drafts kept
+# the macOS runners busy for hours.
 jobs:
   test:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: ${{ fromJSON(startsWith(github.head_ref, 'codex/') && '["ubuntu-latest", "windows-latest"]' || '["ubuntu-latest", "macos-latest", "windows-latest"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
@@ -83,7 +86,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest]
+        os: ${{ fromJSON(startsWith(github.head_ref, 'codex/') && '["windows-latest"]' || '["macos-latest", "windows-latest"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
@@ -102,6 +105,7 @@ jobs:
   # Apple's encoder and AVFoundation, which do not derive from ffmpeg.
   apple:
     needs: reference
+    if: ${{ !startsWith(github.head_ref, 'codex/') }}
     runs-on: macos-latest
     timeout-minutes: 15
     steps:

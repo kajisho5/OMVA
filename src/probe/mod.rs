@@ -431,7 +431,6 @@ mod tests {
 
     #[test]
     fn a_format_that_is_not_read_is_named() {
-        let adts = [&[0xFF, 0xF1, 0x50, 0x80, 0x01, 0x40, 0xFC][..], &[0; 3]].concat().repeat(3);
         let packets = |start: usize, size: usize| {
             let packet = [vec![0; start], vec![0x47], vec![0xFF; size - start - 1]].concat();
             packet.repeat(5)
@@ -442,7 +441,7 @@ mod tests {
             ("rifx", b"RIFX\0\0\0\0WAVE"), ("flv", b"FLV\x01"), ("mpegps", b"\0\0\x01\xBA"), ("ogg", b"OggS"),
             ("ac3", b"\x0B\x77"), ("aiff", b"FORM\0\0\0\0AIFC"), ("caf", b"caff"),
             ("png", b"\x89PNG\r\n\x1A\n"), ("jpeg", b"\xFF\xD8\xFF\xE0"), ("tiff", b"MM\0*"), ("zip", b"PK\x03\x04"),
-            ("gzip", b"\x1F\x8B\x08"), ("tar", &tar), ("adts", &adts), ("mpegts", &packets(0, 188)),
+            ("gzip", b"\x1F\x8B\x08"), ("tar", &tar), ("mpegts", &packets(0, 188)),
             ("mpegts", &packets(4, 192)), ("mpegts", &packets(0, 204)), ("wave64", b"riff\x2E\x91\xCF\x11"),
             ("mxf", b"\x06\x0E\x2B\x34\x02\x05\x01\x01\x0D\x01\x02"), ("dts", b"\x7F\xFE\x80\x01"),
             ("asf", b"\x30\x26\xB2\x75\x8E\x66\xCF\x11"), ("au", b".snd"), ("wavpack", b"wvpk"), ("gif", b"GIF89a"),

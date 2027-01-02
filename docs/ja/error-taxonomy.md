@@ -161,13 +161,13 @@
 | no_streams | 映像・音声トラックが1つも無い | 対象トラックの本数が 0 | 不可 | remux / cut / extract / join / convert | 第2段仕様 |
 | no_audio_track | 音声トラックが無い | 音声を必要とする処理・節に対して、音声ストリームが存在しない | 不可 | extract / decode / share / convert / analyze（節内） | 家族（probe 仕様 §9 の参考記載） |
 | no_video_track | 映像トラックが無い | 映像を必要とする処理に対して、映像トラックが存在しない | 不可 | frame / black / convert | frame 仕様 |
-| decode_required | 処理に必要なデコード済みデータが得られていない。前提としてデコードが必要である | loudness / silence: MP4/MOV、MP3、FLAC、つまり decode が読む形式が直接渡された。それ以外の形式は unsupported_format になる。extract: 出力に WAV ファイルが指定された。または、節の導出にデコード済みデータ（画素・サンプル）が必要だが得られていない | 可（前提処理）。ただし解消手段が未実装の場合は、その旨を message で明示しなければならない | loudness / silence / extract / analyze（節内） | loudness / silence 仕様（§5 決定 D1 で定義を一般化） |
-| unsupported_codec | 対象のコーデックが、その部品（または選択可能なバックエンド）の対応範囲に無い | バックエンド: codec を宣言するバックエンドが存在しない。frame / black: 対象サンプルの stsd エントリの fourcc が `avc1` でない。decode: 音声トラックが AAC でも FLAC でもない。analyze（節内）: 同上。remux / cut / join / convert: コピーする Matroska やトランスポートストリームのトラックのコーデックに、MP4 のサンプルエントリが無い | 不可 | 映像デコードバックエンド / remux / cut / join / frame / black / faults / decode / share / convert / analyze（節内） | バックエンド契約仕様（§5 決定 D6 で意味を統一） |
+| decode_required | 処理に必要なデコード済みデータが得られていない。前提としてデコードが必要である | loudness / silence: MP4/MOV、MP3、FLAC、AC-3、つまり decode が読む形式が直接渡された。それ以外の形式は unsupported_format になる。extract: 出力に WAV ファイルが指定された。または、節の導出にデコード済みデータ（画素・サンプル）が必要だが得られていない | 可（前提処理）。ただし解消手段が未実装の場合は、その旨を message で明示しなければならない | loudness / silence / extract / analyze（節内） | loudness / silence 仕様（§5 決定 D1 で定義を一般化） |
+| unsupported_codec | 対象のコーデックが、その部品（または選択可能なバックエンド）の対応範囲に無い | バックエンド: codec を宣言するバックエンドが存在しない。frame / black: 対象サンプルの stsd エントリの fourcc が `avc1` でない。decode: 音声トラックが AAC、FLAC、AC-3、E-AC-3 のどれでもない。analyze（節内）: 同上。remux / cut / join / convert: コピーする Matroska やトランスポートストリームのトラックのコーデックに、MP4 のサンプルエントリが無い | 不可 | 映像デコードバックエンド / remux / cut / join / frame / black / faults / decode / share / convert / analyze（節内） | バックエンド契約仕様（§5 決定 D6 で意味を統一） |
 | unsupported_profile | 対象のプロファイルが、その部品（または全バックエンド）の対応範囲に無い | バックエンド: profile_idc を宣言するバックエンドが存在しない（選択規則の第2段）。decode: audioObjectType が AAC-LC でない | 不可 | 映像デコードバックエンド / decode / share / convert / analyze（節内） | バックエンド契約仕様 |
 | unsupported_chroma_format | 対象のクロマ形式を覆うバックエンドが存在しない | chroma_format_idc を宣言するバックエンドが存在しない（第3段） | 不可 | 映像デコードバックエンド（frame / black / convert へ伝播する。frame と convert は、デコードした 4:2:2、4:4:0、4:4:4 にも返す） | バックエンド契約仕様 |
 | unsupported_bit_depth | 対象のビット深度を覆うバックエンドが存在しない | luma / chroma のビット深度を宣言するバックエンドが存在しない（第4段） | 不可 | 映像デコードバックエンド（frame / black / convert へ伝播する） | バックエンド契約仕様 |
 | dimensions_exceeded | 符号化フレーム寸法が全バックエンドの宣言上限を超える | 寸法が全バックエンドの max_width / max_height を超える（第5段） | 不可 | 映像デコードバックエンド | バックエンド契約仕様 |
-| interlaced_not_supported | インターレース形式に対応していない | frame_mbs_only_flag = 0 のストリームを宣言するバックエンドが存在しない。または、convert がインターレースの画像をエンコードすることになる | 不可 | 映像デコードバックエンド（frame / black / convert へ伝播する） | バックエンド契約仕様 |
+| interlaced_not_supported | インターレース形式に対応していない | frame_mbs_only_flag = 0 のストリームを宣言するバックエンドが存在しない。サンプルに片方のフィールドしか無い。または、convert がインターレースの画像をエンコードすることになる | 不可 | 映像デコードバックエンド（frame / black / convert へ伝播する） | バックエンド契約仕様 |
 | inter_frame_not_supported | ランダムアクセス専用のバックエンドに対する要求に、IDR でない AU が含まれている | random_access_only のバックエンドへの要求に非 IDR の AU が含まれる | 不可 | 映像デコードバックエンド（frame へ伝播する） | バックエンド契約仕様 |
 | non_idr_start_not_supported | 要求の最初の AU が IDR AU でなく、復号の開始点がない | random_access_only でないバックエンドへの要求で、（復号順で）最初の AU が IDR AU でない。要求より前の参照ピクチャはバックエンドから参照できない | 不可 | 映像デコードバックエンド（frame / black / convert へ伝播する） | バックエンド契約仕様 |
 | unsupported_color_matrix | 色変換で対応できない色行列が指定されている | matrix_coefficients が色変換の対応範囲に無い | 不可 | frame | frame 仕様 |
@@ -175,7 +175,7 @@
 | no_samples | ファイルにトラックの記述はあるが、処理するサンプルが無い | メディアセグメントのない初期化セグメントのように、どのトラックにもサンプルが無い。extract / decode / frame / black: 選択したトラックにサンプルが無い。decode / frame / black: ファイルがどのサンプルも再生しない | 不可 | remux / cut / extract / join / convert / decode / share / frame / black / faults / analyze（節内） | ムービーモデル仕様 |
 | external_media_data | トラックのメディアが、入力の参照する別のファイルにある | 使用中のデータ参照が自己完結でなく、別のファイルを指している | 不可 | probe / remux / cut / extract / join / convert / decode / share / frame / black / faults / analyze | ムービーモデル仕様 |
 | unsupported_edit_list | トラックの編集リストが、部品の再現できない方法でメディアを再生する | 1.0 以外の速度で再生する部分がある。decode: 休止と繰り返しの部分によって、メディアより 24 時間を超えて長くなる場合も含む。remux / cut / extract / join / black / analyze: 繰り返しの部分によって、表示されるサンプルの数がトラックのサンプル数より数百万多くなる場合も含む | 不可 | remux / cut / extract / join / convert / decode / share / frame / black / faults / analyze（節内） | decode 仕様 |
-| unsupported_output | 要求された種類のファイルを、その部品は書けない | decode: 出力パスが `.wav` で終わらない。share: `.srt` でも `.vtt` でも終わらないか、そのファイル形式では書き表せないテキストがある | 可（引数を直す） | decode / share | decode 仕様 |
+| unsupported_output | 要求された種類のファイルを、その部品は書けない | decode: 出力パスが `.wav` で終わらない。share: `.srt` でも `.vtt` でも終わらないか、そのファイル形式では書き表せないテキストがある。remux / cut / extract / join / convert: 出力パスが、書き出せない形式の拡張子（`.ts`、`.avi`、`.flac`、`.wav` など）で終わる | 可（引数を直す） | decode / share / remux / cut / extract / join / convert | decode 仕様、matroska-spec.md §8 |
 | unsupported_sample_rate | サンプルレートが、その部品の対応範囲に無い | AudioSpecificConfig の指標が予約値であるか、標準の表に無いサンプルレートである | 不可 | decode / share / convert / analyze（節内）/ エンコードバックエンド | decode 仕様、エンコードバックエンド仕様 |
 | unsupported_channel_config | チャンネルの構成が、その部品の対応範囲に無い | AAC の channelConfiguration が 1 でも 2 でもない。3 チャンネル以上の音をエンコードする（convert）、または測定する（analyze） | 不可 | decode / share / convert / analyze（節内）/ エンコードバックエンド | decode 仕様、エンコードバックエンド仕様 |
 | unsupported_frame_length | 1フレームのサンプル数が、その部品の対応範囲に無い | 1フレームが 960 サンプルの AAC | 不可 | decode / share / convert / analyze（節内） | decode 仕様 |
@@ -333,10 +333,12 @@
 
 ## 変更履歴
 
+- 0.12-draft 訂正（2027-01-02）: AC-3、E-AC-3、フレームだけのファイルを読むようになった（ac3-spec.md）。remux、cut、extract、join、convert は、書き出せない形式の名前を指定されたとき `unsupported_output` を返す。これまでは、その名前で MP4 を書いていた。コード、カテゴリ、終了コードは変えていない
 - 0.12-draft 訂正（2027-01-01）: FLAC を読むようになった（flac-spec.md）。上の各コードに、それに伴う条件を加えた。コード、カテゴリ、終了コードは変えていない
 - 0.12-draft（2027-01-01）: すべてのレポートとエラーの先頭に、部品、バージョン、出力形式のバージョンを書く（§2.5）。usage エラーを JSON で返す。新しいコード `usage` を登録した（§3.1、§4.7）。新しいコード `input_changed`（§4.1）は、probe が返す。probe は `mismatch` も返すようになった。終了コードは 2 のままである
 - 0.12-draft 訂正（2027-01-01）: 新しい部品 faults（faults 仕様 0.1）を「使用する部品」に加えた。調べられないものがあっても実行のエラーにはせず、unsupported_format のコードを `not_examined` の理由の前に書く。コード、カテゴリ、終了コードは変えていない
 - 0.12-draft 訂正（2027-01-01）: `frame`、`black`、`convert` が HEVC をデコードする（映像デコードバックエンド契約仕様 0.13）。`unsupported_extension` と `unsupported_element` に、それに伴う条件を加え、バックエンドのコードを返す部品の名前を書いた。コード、カテゴリ、終了コードは変えていない
+- 0.12-draft 訂正（2027-01-02）: `frame`、`black`、`faults` がインターレースの H.264 をデコードする（映像デコードバックエンド契約仕様 0.16）。`interlaced_not_supported` に、それに伴う条件を加えた。H.264 のスライスグループは、`backend_failure` ではなく `unsupported_element` になる。コード、カテゴリ、終了コードは変えていない
 - 0.12-draft 訂正（2027-01-02）: `frame`、`black`、`convert` が VP8 と MPEG-2 をデコードする（映像デコードバックエンド契約仕様 0.15）。`interlaced_not_supported` に、それに伴う条件を加えた。コード、カテゴリ、終了コードは変えていない
 - 0.12-draft 訂正（2027-01-01）: `frame`、`black`、`convert` が AV1 と VP9 をデコードする（映像デコードバックエンド契約仕様 0.14）。`unsupported_element` と `unsupported_chroma_format` に、それに伴う条件を加えた。コード、カテゴリ、終了コードは変えていない
 - 0.11-draft 訂正（2027-01-01）: MP4/MOV を読む部品では、MPEG トランスポートストリームが `unsupported_format` ではなくなった（ムービーモデル仕様 0.9）。上の各コードに、それに伴う条件を加えた。コード、カテゴリ、終了コードは変えていない

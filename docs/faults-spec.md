@@ -27,7 +27,7 @@ faults <file> [--threshold <dB>] [--min-duration <seconds>] [--still-difference 
 
 An option that is not a number, or not from -200 to 0 (`--threshold`), 0 to 1 (`--still-difference`) or 0 to 1,000,000 (the others), is invalid_argument / invalid_range.
 
-Input: MP4, MOV, MKV, WebM, MPEG-TS, FLAC, MP3, and PCM WAV of 8 to 32 bits. Exit codes and usage errors are those of the other components (error taxonomy registry, §2). **Findings are no error**: the exit code is 0, and `summary.fault_count` says how many there are. A damaged file is an error, as in every component, and so is a file that plays its sound or its pictures at other times than it states.
+Input: MP4, MOV, MKV, WebM, MPEG-TS, FLAC, MP3, AC-3, E-AC-3, files of AAC frames, and PCM WAV of 8 to 32 bits. Exit codes and usage errors are those of the other components (error taxonomy registry, §2). **Findings are no error**: the exit code is 0, and `summary.fault_count` says how many there are. A damaged file is an error, as in every component, and so is a file that plays its sound or its pictures at other times than it states.
 
 ## 3. Sound
 

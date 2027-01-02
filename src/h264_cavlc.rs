@@ -1,5 +1,5 @@
 //! CAVLC entropy decoder for H.264 I, P and B slices (8-bit 4:2:0,
-//! frames only). Implements macroblock_layer(), mb_pred(), sub_mb_pred()
+//! frames and fields). Implements macroblock_layer(), mb_pred(), sub_mb_pred()
 //! and residual() parsing per ITU-T H.264 §7.3.5 and §9.2 for I_NxN,
 //! I_16x16, I_PCM and inter macroblocks. Skipped macroblocks carry no
 //! syntax and are handled by the slice loop.
@@ -32,17 +32,7 @@ enum NcKind {
 pub fn decode_mb_cavlc(dec: &mut Decoder, br: &mut BitReader, mb_addr: usize, coeffs: &mut Coefficients) -> R<()> {
     let mb_type = br.ue()?;
 
-    // Determine running QP from previous MB in same slice.
-    let qp_prev: i32 = if mb_addr > 0 {
-        let prev = &dec.pic.mbs[mb_addr - 1];
-        if prev.present && prev.slice_id == dec.slice_id {
-            prev.qp as i32
-        } else {
-            dec.slice_qp as i32
-        }
-    } else {
-        dec.slice_qp as i32
-    };
+    let qp_prev = crate::h264::qp_pred(dec, mb_addr);
 
     // Tables 7-13 / 7-14: in P and B slices the intra macroblock types
     // follow the inter ones, offset by 5 and 23.
@@ -82,11 +72,6 @@ fn decode_ipcm(dec: &mut Decoder, br: &mut BitReader, mb_addr: usize, qp_prev: i
     Ok(())
 }
 
-fn mb_avail(dec: &Decoder, idx: usize) -> bool {
-    let m = &dec.pic.mbs[idx];
-    m.present && m.slice_id == dec.slice_id
-}
-
 fn calc_nc(a: Option<u8>, b: Option<u8>) -> i32 {
     match (a, b) {
         (Some(x), Some(y)) => ((x as i32) + (y as i32) + 1) >> 1,
@@ -96,26 +81,35 @@ fn calc_nc(a: Option<u8>, b: Option<u8>) -> i32 {
     }
 }
 
-fn left_tc_luma(dec: &Decoder, mb_addr: usize, by: usize) -> Option<u8> {
-    dec.neighbour(mb_addr, -1, 0)
-        .filter(|&i| mb_avail(dec, i))
-        .map(|i| dec.pic.mbs[i].tc_luma[by * 4 + 3])
+/// For 4:2:0 chroma, each 4x4 block spans eight luma samples in both
+/// directions. In MBAFF each left row can refer to a different block.
+fn adjacent_tc(dec: &Decoder, mb_addr: usize, x: i32, y: i32, c: Option<usize>) -> Option<u8> {
+    let size = if c.is_some() { 8 } else { 4 };
+    let (x, y) = ((x * size).max(-1), (y * size).max(-1));
+    let (m, x, y) = if dec.mbaff {
+        let (m, x, y, _) = dec.neighbour_info(mb_addr, x, y)?;
+        (m, x, y)
+    } else {
+        let i = dec.neighbour(mb_addr, x.min(0), y.min(0))?;
+        (&dec.pic.mbs[i], (x & 15) as usize, (y & 15) as usize)
+    };
+    if m.slice_id != dec.slice_id { return None; }
+    Some(match c {
+        None => m.tc_luma[y / 4 * 4 + x / 4],
+        Some(c) => m.tc_chroma[c * 4 + y / 8 * 2 + x / 8],
+    })
 }
-fn top_tc_luma(dec: &Decoder, mb_addr: usize, bx: usize) -> Option<u8> {
-    dec.neighbour(mb_addr, 0, -1)
-        .filter(|&i| mb_avail(dec, i))
-        .map(|i| dec.pic.mbs[i].tc_luma[12 + bx])
-}
+
 fn nc_luma4(dec: &Decoder, mb_addr: usize, bx: usize, by: usize, local: &[u8; 16]) -> i32 {
     let a = if bx > 0 {
         Some(local[by * 4 + bx - 1])
     } else {
-        left_tc_luma(dec, mb_addr, by)
+        adjacent_tc(dec, mb_addr, -1, by as i32, None)
     };
     let b = if by > 0 {
         Some(local[(by - 1) * 4 + bx])
     } else {
-        top_tc_luma(dec, mb_addr, bx)
+        adjacent_tc(dec, mb_addr, bx as i32, -1, None)
     };
     calc_nc(a, b)
 }
@@ -124,8 +118,8 @@ fn nc_luma_dc(dec: &Decoder, mb_addr: usize) -> i32 {
     // neighbouring 4x4 blocks A = (-1, 0) and B = (0, -1) relative to the
     // macroblock's top-left 4x4 block, i.e. the left MB's block (3, 0)
     // and the top MB's block (0, 3) TotalCoeff values.
-    let a = left_tc_luma(dec, mb_addr, 0);
-    let b = top_tc_luma(dec, mb_addr, 0);
+    let a = adjacent_tc(dec, mb_addr, -1, 0, None);
+    let b = adjacent_tc(dec, mb_addr, 0, -1, None);
     calc_nc(a, b)
 }
 fn nc_chroma_ac(dec: &Decoder, mb_addr: usize, c: usize, bx: usize, by: usize, local: &[u8; 8]) -> i32 {
@@ -133,16 +127,12 @@ fn nc_chroma_ac(dec: &Decoder, mb_addr: usize, c: usize, bx: usize, by: usize, l
     let a = if bx > 0 {
         Some(local[base + by * 2 + bx - 1])
     } else {
-        dec.neighbour(mb_addr, -1, 0)
-            .filter(|&i| mb_avail(dec, i))
-            .map(|i| dec.pic.mbs[i].tc_chroma[base + by * 2 + 1])
+        adjacent_tc(dec, mb_addr, -1, by as i32, Some(c))
     };
     let b = if by > 0 {
         Some(local[base + (by - 1) * 2 + bx])
     } else {
-        dec.neighbour(mb_addr, 0, -1)
-            .filter(|&i| mb_avail(dec, i))
-            .map(|i| dec.pic.mbs[i].tc_chroma[base + 2 + bx])
+        adjacent_tc(dec, mb_addr, bx as i32, -1, Some(c))
     };
     calc_nc(a, b)
 }
@@ -308,6 +298,7 @@ fn residual_block<const N: usize>(
     nc: NcKind,
     block: &mut Block<N>,
     (first, step): (usize, usize),
+    field: bool,
 ) -> R<(u8, bool)> {
     let vt = vlc_tables();
     let which = match nc {
@@ -444,7 +435,7 @@ fn residual_block<const N: usize>(
         if pos < 0 || pos as usize >= max_num_coeff {
             return Err(corrupt("invalid_bitstream", "cavlc coefficient position overflow"));
         }
-        block.put(first + step * pos as usize, level_decode[i]);
+        block.put_scanned(field, first + step * pos as usize, level_decode[i]);
         pos -= runs[i] as i32 + 1;
     }
 
@@ -460,7 +451,7 @@ fn residual(dec: &Decoder, br: &mut BitReader, mb_addr: usize, info: &mut MbInfo
     if is_i16 {
         let nc = nc_luma_dc(dec, mb_addr);
         coeffs.luma_dc(scale, quantiser, |block| {
-            info.tc_luma_dc = residual_block(br, 16, NcKind::Normal(nc), block, (0, 1))?.0;
+            info.tc_luma_dc = residual_block(br, 16, NcKind::Normal(nc), block, (0, 1), dec.field_mb)?.0;
             Ok(())
         })?;
     }
@@ -475,7 +466,7 @@ fn residual(dec: &Decoder, br: &mut BitReader, mb_addr: usize, info: &mut MbInfo
             for s in 0..4 {
                 let (x, y) = crate::h264::luma4_pos(4 * q + s);
                 let nc = NcKind::Normal(nc_luma4(dec, mb_addr, x, y, &info.tc_luma));
-                let (total, is_behind) = residual_block(br, 16, nc, &mut block, (s, 4))?;
+                let (total, is_behind) = residual_block(br, 16, nc, &mut block, (s, 4), dec.field_mb)?;
                 info.tc_luma[y * 4 + x] = total;
                 (any, ac) = (any | (total > 0), ac | is_behind);
             }
@@ -490,7 +481,7 @@ fn residual(dec: &Decoder, br: &mut BitReader, mb_addr: usize, info: &mut MbInfo
             let nc = NcKind::Normal(nc_luma4(dec, mb_addr, x, y, &info.tc_luma));
             let (count, first) = if is_i16 { (15, 1) } else { (16, 0) };
             let mut block = coeffs.luma4(b, scale, quantiser);
-            let (total, is_behind) = residual_block(br, count, nc, &mut block, (first, 1))?;
+            let (total, is_behind) = residual_block(br, count, nc, &mut block, (first, 1), dec.field_mb)?;
             block.finish()?;
             if total > 0 {
                 coeffs.use_luma(b, is_behind);
@@ -501,7 +492,7 @@ fn residual(dec: &Decoder, br: &mut BitReader, mb_addr: usize, info: &mut MbInfo
     if info.cbp >> 4 > 0 {
         for c in 0..2 {
             coeffs.chroma_dc(c, scale, quantiser, |block| {
-                info.tc_chroma_dc[c] = residual_block(br, 4, NcKind::ChromaDc, block, (0, 1))?.0;
+                info.tc_chroma_dc[c] = residual_block(br, 4, NcKind::ChromaDc, block, (0, 1), dec.field_mb)?.0;
                 Ok(())
             })?;
         }
@@ -511,7 +502,7 @@ fn residual(dec: &Decoder, br: &mut BitReader, mb_addr: usize, info: &mut MbInfo
             for b in 0..4 {
                 let nc = nc_chroma_ac(dec, mb_addr, c, b % 2, b / 2, &info.tc_chroma);
                 let mut block = coeffs.chroma(c, b, scale, quantiser);
-                let (total, _) = residual_block(br, 15, NcKind::Normal(nc), &mut block, (1, 1))?;
+                let (total, _) = residual_block(br, 15, NcKind::Normal(nc), &mut block, (1, 1), dec.field_mb)?;
                 block.finish()?;
                 if total > 0 {
                     coeffs.use_chroma(c, b);
@@ -686,6 +677,23 @@ fn decode_i16(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn field_scan_interleaves_the_four_cavlc_lists_before_placing_levels() {
+        use crate::h264::transform::{LevelScale, Quantiser};
+        let scale = LevelScale::new(&crate::h264::ScalingLists { l4: [[16; 16]; 6], l8: [[16; 64]; 6] });
+        let q = Quantiser { inter: false, qp: [24; 3] };
+        let mut coeffs = Coefficients::new();
+        let mut expected = Coefficients::new();
+        // coeff_token 01, sign 0, total_zeros 011. The second list's
+        // position 1 is field index 5 (c30), zig-zag index 9.
+        let mut br = BitReader::new(&[0b01001100]);
+        let mut block = coeffs.luma8(0, &scale, q);
+        assert_eq!(residual_block(&mut br, 16, NcKind::Normal(0), &mut block, (1, 4), true).unwrap(), (1, true));
+        assert_eq!(br.pos_bits(), 6);
+        expected.luma8(0, &scale, q).put(9, 1);
+        assert!(coeffs.has_same_levels(&expected));
+    }
 
     /// 16 bits of `pattern` followed by `fill` bytes.
     fn stream(pattern: u16, fill: u8) -> [u8; 8] {
