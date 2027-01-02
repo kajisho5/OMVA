@@ -51,6 +51,10 @@ All 11,126 accepted decodes returned nonempty images with complete RGBA canvases
 
 Neither run panicked or reached ten seconds per input. Maximum per-call times were 184.25 ms for decoding and 9.59 ms for encoding. Peak RSS was 247,272 KiB. An earlier diagnostic run traced the largest allocation to a valid 983,041×16 animation with three complete canvases within the aggregate pixel limit. Giant out-of-bounds dimensions were rejected. Accepted outputs, including metadata and encoder bytes, matched exactly across both runs and the earlier unoptimized codec snapshot.
 
+## Stage 3 — Repository checks
+
+On Linux, cargo test passed 688 tests. The example test targets and cargo clippy (default and examples) passed. python3 .claude/skills/verify/check.py webp passed with the pinned FFmpeg 9.1 build in 16.9 s for the comparison script.
+
 ## Next
 
-Finish the repository-wide checks and pinned comparison.
+Review the draft and the documented coverage limits.
