@@ -122,6 +122,7 @@ impl Still {
 #[derive(Clone)]
 enum Work {
     Alone(Config, Form),
+    Table(Arc<[Vec<u16>; 3]>),
     /// The colour, the length in seconds, and whether the movie goes into the colour.
     Fade { color: [f64; 3], length: f64, is_out: bool },
     Overlay { still: Arc<Still>, mode: compose::Blend, opacity: f64, place: (i32, i32) },
@@ -331,8 +332,14 @@ impl Step {
         }
     }
 
-    fn apply(&self, frame: Frame, (time, number): (f64, usize), matrix: &'static str) -> R<Frame> {
+    fn apply(&self, mut frame: Frame, (time, number): (f64, usize), matrix: &'static str) -> R<Frame> {
         match &self.work {
+            Work::Table(tables) => {
+                for (plane, table) in frame.planes.iter_mut().zip(tables.iter()) {
+                    plane.iter_mut().for_each(|value| *value = table[*value as usize]);
+                }
+                Ok(frame)
+            }
             Work::Alone(config, _) => {
                 let config = config.with("matrix", matrix);
                 let config = match self.name.as_str() {
@@ -344,11 +351,7 @@ impl Step {
                     }
                     _ => config,
                 };
-                let format = frame.format;
-                match config.group {
-                    super::Group::Planes => planes::apply(&config, &[frame]),
-                    _ => effects::apply(&config, &[frame], format),
-                }
+                alone(&config, frame)
             }
             &Work::Fade { color, length, is_out } => {
                 let amount = if is_out { (time - (self.to - length)) / length } else { 1.0 - (time - self.from) / length };
@@ -404,19 +407,28 @@ impl Samples {
     fn to_rgb(self, planes: &[Vec<u8>; 3]) -> Frame {
         let (kr, kb) = self.weights;
         let (black, white, span) = self.range();
-        let table = |value: &dyn Fn(f64) -> f64| -> Vec<f64> { (0..256).map(|code| value(code as f64) * PEAK).collect() };
+        // In units of 1/4096, so that every sum has less than 31 bits.
+        let table = |value: &dyn Fn(f64) -> f64| -> Vec<i32> { (0..256).map(|code| (value(code as f64) * PEAK * 4096.0).round() as i32).collect() };
         let luma = table(&|code| (code - black) / white);
         let red = table(&|code| (code - 128.0) / span * 2.0 * (1.0 - kr));
         let blue = table(&|code| (code - 128.0) / span * 2.0 * (1.0 - kb));
-        let (red_in_green, blue_in_green) = (-kr / (1.0 - kr - kb), -kb / (1.0 - kr - kb));
+        let red_in_green = table(&|code| (code - 128.0) / span * 2.0 * (1.0 - kr) * -kr / (1.0 - kr - kb));
+        let blue_in_green = table(&|code| (code - 128.0) / span * 2.0 * (1.0 - kb) * -kb / (1.0 - kr - kb));
+        let value = |sum: i32| ((sum + 2048) >> 12).clamp(0, PEAK as i32) as u16;
         let across = self.width.div_ceil(2);
         let mut rgb: [Vec<u16>; 3] = std::array::from_fn(|_| vec![0; self.width * self.height]);
-        for (place, &y) in planes[0].iter().enumerate() {
-            let cell = place / self.width / 2 * across + place % self.width / 2;
-            let (y, b, r) = (luma[y as usize], blue[planes[1][cell] as usize], red[planes[2][cell] as usize]);
-            let pixel = [y + r, y + red_in_green * r + blue_in_green * b, y + b];
-            for (plane, value) in rgb.iter_mut().zip(pixel) {
-                plane[place] = value.clamp(0.0, PEAK).round() as u16;
+        let [r, g, b] = &mut rgb;
+        let rows = r.chunks_mut(self.width).zip(g.chunks_mut(self.width)).zip(b.chunks_mut(self.width));
+        for (y, (((r, g), b), lumas)) in rows.zip(planes[0].chunks(self.width)).enumerate() {
+            let cells = y / 2 * across..(y / 2 + 1) * across;
+            let cells = planes[1][cells.clone()].iter().zip(&planes[2][cells]);
+            let pixels = r.chunks_mut(2).zip(g.chunks_mut(2)).zip(b.chunks_mut(2)).zip(lumas.chunks(2));
+            for ((((r, g), b), lumas), (&cb, &cr)) in pixels.zip(cells) {
+                let more = [red[cr as usize], red_in_green[cr as usize] + blue_in_green[cb as usize], blue[cb as usize]];
+                for (((r, g), b), &y) in r.iter_mut().zip(g).zip(b).zip(lumas) {
+                    let y = luma[y as usize];
+                    (*r, *g, *b) = (value(y + more[0]), value(y + more[1]), value(y + more[2]));
+                }
             }
         }
         Frame { format: Format { width: self.width, height: self.height, depth: 16, layout: Layout::Rgb }, planes: rgb }
@@ -426,27 +438,57 @@ impl Samples {
     fn from_rgb(self, new: &Frame, old: &Frame, planes: &mut [Vec<u8>; 3]) {
         let (kr, kb) = self.weights;
         let (black, white, span) = self.range();
-        let code = |value: f64| value.round().clamp(0.0, 255.0) as u8;
-        let pixel = |place: usize| [0, 1, 2].map(|plane| new.planes[plane][place] as f64 / PEAK);
-        let is_same = |place: usize| (0..3).all(|plane| new.planes[plane][place] == old.planes[plane][place]);
-        let luma = |[r, g, b]: [f64; 3]| kr * r + (1.0 - kr - kb) * g + kb * b;
-        for place in (0..self.width * self.height).filter(|&place| !is_same(place)) {
-            planes[0][place] = code(black + white * luma(pixel(place)));
-        }
-        let across = self.width.div_ceil(2);
+        // With these units, every sum has less than 31 bits.
+        const ONE: f64 = (1 << 23) as f64;
+        // The factors of R, G and B. The one of G is what is left, so that gray stays gray.
+        let factors = |r: f64, b: f64, all: f64| {
+            let whole = |factor: f64| (factor * ONE / PEAK).round() as i32;
+            [whole(r), whole(all) - whole(r) - whole(b), whole(b)]
+        };
+        let code = |[r, g, b]: [i32; 3], [kr, kg, kb]: [i32; 3], zero: i32| ((kr * r + kg * g + kb * b + (1 << 22)) >> 23) + zero;
+        let luma = factors(white * kr, white * kb, white);
+        // For the sum of four pixels.
+        let (to_cb, to_cr) = (span / 8.0 / (1.0 - kb), span / 8.0 / (1.0 - kr));
+        let cb = factors(-kr * to_cb, (1.0 - kb) * to_cb, 0.0);
+        let cr = factors((1.0 - kr) * to_cr, -kb * to_cr, 0.0);
+        let (width, across) = (self.width, self.width.div_ceil(2));
+        let [lumas, cbs, crs] = planes;
+        let mut is_changed = vec![false; width];
+        let mut sums = vec![[0i32; 3]; across];
         for y in (0..self.height).step_by(2) {
-            for x in (0..self.width).step_by(2) {
-                let rows = (y..(y + 2).min(self.height)).flat_map(|y| (x..(x + 2).min(self.width)).map(move |x| (y, x)));
-                let places = || rows.clone().map(|(y, x)| y * self.width + x);
-                if places().all(is_same) {
-                    continue;
+            let rows = y * width..(y + 2).min(self.height) * width;
+            if (0..3).all(|plane| new.planes[plane][rows.clone()] == old.planes[plane][rows.clone()]) {
+                continue;
+            }
+            is_changed.fill(false);
+            sums.fill([0; 3]);
+            // At an odd edge, one or two pixels stand for all four.
+            let weight = (2 * width / rows.len()) as i32;
+            for row in rows.step_by(width) {
+                let row = row..row + width;
+                let [r, g, b] = new.planes.each_ref().map(|plane| &plane[row.clone()]);
+                let [r_old, g_old, b_old] = old.planes.each_ref().map(|plane| &plane[row.clone()]);
+                let lumas = &mut lumas[row];
+                for x in 0..width {
+                    let is_new = (r[x] != r_old[x]) | (g[x] != g_old[x]) | (b[x] != b_old[x]);
+                    let value = code([r[x] as i32, g[x] as i32, b[x] as i32], luma, black as i32) as u8;
+                    lumas[x] = if is_new { value } else { lumas[x] };
+                    is_changed[x] |= is_new;
                 }
-                let count = places().count() as f64;
-                let mean = places().map(pixel).fold([0.0; 3], |sum, pixel| std::array::from_fn(|i| sum[i] + pixel[i] / count));
-                let y_mean = luma(mean);
-                let cell = y / 2 * across + x / 2;
-                planes[1][cell] = code(128.0 + span * (mean[2] - y_mean) / (2.0 * (1.0 - kb)));
-                planes[2][cell] = code(128.0 + span * (mean[0] - y_mean) / (2.0 * (1.0 - kr)));
+                let pixels = r.chunks(2).zip(g.chunks(2)).zip(b.chunks(2));
+                for (sum, ((r, g), b)) in sums.iter_mut().zip(pixels) {
+                    for (sum, pair) in sum.iter_mut().zip([r, g, b]) {
+                        *sum += (pair[0] as i32 + pair[pair.len() - 1] as i32) * weight;
+                    }
+                }
+            }
+            let cells = y / 2 * across..(y / 2 + 1) * across;
+            let cells = cbs[cells.clone()].iter_mut().zip(&mut crs[cells]);
+            for (((to_cb, to_cr), &sum), is_changed) in cells.zip(&sums).zip(is_changed.chunks(2)) {
+                if is_changed.contains(&true) {
+                    *to_cb = code(sum, cb, 128).clamp(0, 255) as u8;
+                    *to_cr = code(sum, cr, 128).clamp(0, 255) as u8;
+                }
             }
         }
     }
@@ -492,8 +534,34 @@ impl Recipe {
                 }
             }
         }
+        for step in &mut steps {
+            if let Work::Alone(config, Form::Rgb) = &step.work {
+                if let Some(table) = by_table(config).map_err(of_filter)? {
+                    step.work = Work::Table(table);
+                }
+            }
+        }
         Ok(Prepared { steps, samples: Samples::of(size, color, is_709_if_unstated)? })
     }
+}
+
+fn alone(config: &Config, frame: Frame) -> R<Frame> {
+    let format = frame.format;
+    match config.group {
+        super::Group::Planes => planes::apply(config, &[frame]),
+        _ => effects::apply(config, &[frame], format),
+    }
+}
+
+/// The results of a filter that changes each of R, G and B by itself, for each value. The
+/// filter itself is asked for them once.
+fn by_table(config: &Config) -> R<Option<Arc<[Vec<u16>; 3]>>> {
+    if !matches!(config.name.as_str(), "balance" | "brightness" | "contrast" | "curve" | "exposure" | "gamma" | "levels") {
+        return Ok(None);
+    }
+    let format = Format { width: 256, height: 256, depth: 16, layout: Layout::Rgb };
+    let all = Frame { format, planes: std::array::from_fn(|_| (0..=u16::MAX).collect()) };
+    Ok(Some(Arc::new(alone(config, all)?.planes)))
 }
 
 /// Filters that know the pictures to which they are applied.
@@ -688,6 +756,22 @@ mod tests {
         assert_eq!(all("fade_in length=2 from=0.5"), [16, 16, 71, 126, 180, 235, 235, 235]);
         assert_eq!(all("fade_out length=2 to=2"), [235, 180, 126, 71, 16, 16, 16, 16]);
         assert_eq!(all("fade_out length=1"), [235, 235, 235, 235, 235, 235, 235, 126]);
+    }
+
+    #[test]
+    fn tables_give_what_the_filters_give() {
+        let color = ColorInfo { matrix_coefficients: Some(1), ..Default::default() };
+        let mut count = 0;
+        for text in ["balance red=0.1 blue=-0.2", "brightness offset=0.1", "contrast factor=1.7", "curve points=0:0.1,0.4:0.9,1:0.3", "exposure stops=0.6", "gamma gamma=2.2", "levels black=0.2 high=0.8"] {
+            let step = Step::read(text).unwrap_or_else(|e| panic!("{}", e.message));
+            let filters = prepared(&[text], (16, 8), &color);
+            let Work::Table(_) = filters.steps[0].work else { panic!("{text}") };
+            let frame = filters.samples.to_rgb(&picture(16, 8));
+            let [a, b] = [&step, &filters.steps[0]].map(|step| step.apply(frame.clone(), (0.0, 0), "bt709").unwrap_or_else(|e| panic!("{}", e.message)));
+            assert!(a == b && a != frame, "{text}");
+            count += 1;
+        }
+        assert_eq!(count, 7);
     }
 
     #[test]

@@ -98,7 +98,7 @@ convert --list-filters
 
 ## 9. OMVA が劣る点
 
-1. 遅い。1080p の1秒で、フィルタなしより約2秒長くかかる。ffmpeg は0.1秒（4コア）。`non_local_means` は `nlmeans` より速い（画像30枚で20.7秒と30.8秒）
+1. 遅い。1080p の1秒で、色と形のフィルタは、フィルタなしより約1.5秒長くかかる。ffmpeg は0.1秒（4コア）。`balance`・`brightness`・`contrast`・`curve`・`exposure`・`gamma`・`levels` は0.2秒で済む。`non_local_means` は `nlmeans` より速い（20秒と31秒）
 2. 時間を変えるフィルタ（速度、逆再生、中間の画像、インターレース解除）、2つの動画を並べる・切り替え効果でつなぐフィルタ、何もないところから画像を作るフィルタはない
 3. `overlay` と `chroma_key` が受け取るのは1枚の画像で、2つ目の動画ではない
 4. `deband`・`declick`・`declip`・`bm3d`・`dct` は、ffmpeg のものよりブロックがずっと小さいか、方法が単純で、置き換えにはならない。OMVA が持つ ffmpeg の機能の数には入れていない

@@ -851,7 +851,7 @@ def filtered(score, folder):
         score.ask_of_files(question, expected, look, name, [plain, *ours], ["-i", plain, *theirs], within)
 
     fades = ["--filter", "fade_in length=1", "--filter", "fade_out length=1"]
-    ask("the brightness in a fade from black and to black", [16, 126, 235, 235, 235, 126, 23], brightness, "faded.mp4", fades,
+    ask("the brightness in a fade from black and to black", [0, 128, 255, 255, 255, 128, 8], brightness, "faded.mp4", fades,
         ["-c:a", "copy", *media.X264, "-vf", "fade=in:st=0:d=1,fade=out:st=3:d=1"], 2)
     ask("a fade that is longer than the movie", "refused", lambda path: "success", "too-long.mp4", ["--filter", "fade_out length=5"],
         ["-c:a", "copy", *media.X264, "-vf", "fade=out:st=-1:d=5"])

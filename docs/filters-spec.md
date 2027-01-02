@@ -98,7 +98,7 @@ The last column names the filters of ffmpeg with the same purpose. Their argumen
 
 ## 9. Where OMVA Is Behind
 
-1. Slower: about 2 s more for 1 s of 1080p than without a filter, where ffmpeg needs 0.1 s (4 cores). `non_local_means` is faster than `nlmeans` (20.7 s and 30.8 s for 30 pictures)
+1. Slower: for 1 s of 1080p, filters for colours and shapes take about 1.5 s more than no filter, where ffmpeg needs 0.1 s more (4 cores). `balance`, `brightness`, `contrast`, `curve`, `exposure`, `gamma` and `levels` take 0.2 s, and `non_local_means` is faster than `nlmeans` (20 s and 31 s)
 2. No filters that change the time (speed, reverse, pictures in between, deinterlacing), that join two movies side by side or after each other with a transition, or that make pictures out of nothing
 3. `overlay` and `chroma_key` take one picture, and not a second movie
 4. `deband`, `declick`, `declip`, `bm3d` and `dct` have much smaller blocks or simpler methods than those of ffmpeg and do not replace them. They are not counted among the functions of ffmpeg that OMVA has
