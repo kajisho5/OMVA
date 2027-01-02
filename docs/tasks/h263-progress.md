@@ -45,6 +45,10 @@ Two optimized Rust runs with overflow checks and a 600,000 KiB address-space lim
 
 Each run produced 6,688 nonempty results with valid dimensions and plane lengths and 17,312 errors. Damaged streams have no independent sample oracle. Peak RSS was 15,320 KiB and maximum measured call time was 47.08 ms. No panic or ten-second timeout occurred. The 279,324,263-byte accepted output logs had identical SHA-256 digests.
 
+## Stage 3 — Repository checks
+
+On Linux, cargo test passed 711 tests. The example test targets and cargo clippy (default and examples) passed. python3 .claude/skills/verify/check.py h263 passed with the pinned FFmpeg 9.1 build in 14.6 s for the comparison script.
+
 ## Next
 
-Finish the repository-wide checks and pinned comparison.
+Review the draft and the documented coverage limits.
