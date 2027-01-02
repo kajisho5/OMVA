@@ -262,11 +262,22 @@ fn mix(a:[f64;3],b:[f64;3],t:f64) -> [f64;3] {
 pub fn perspective(input:&Frame,m:[[f64;3];3],fill:[f64;3]) -> R<Frame> {
     input.validate()?;
     let f = input.format;
-    let [a,b,c] = m;
+    // Normalize rows for the rank test only. A common scale has no
+    // geometric meaning but its cube can overflow or underflow.
+    let [a,b,c] = m.map(|row| {
+        let scale = row.into_iter().map(f64::abs).fold(0.0,f64::max);
+        if scale==0.0 { row } else { row.map(|x| x/scale) }
+    });
     let det = a[0]*(b[1]*c[2]-b[2]*c[1])+a[1]*(b[2]*c[0]-b[0]*c[2])+a[2]*(b[0]*c[1]-b[1]*c[0]);
-    if !det.is_finite() || det==0.0 || !fill.iter().all(|v| (0.0..=1.0).contains(v)) {
+    // Bound cancellation against the six unsigned triple products.
+    let magnitude = (0..3).map(|i| {
+        let (j,k) = ((i+1)%3,(i+2)%3);
+        a[i].abs()*((b[j]*c[k]).abs()+(b[k]*c[j]).abs())
+    }).sum::<f64>();
+    if !det.is_normal() || det.abs()<=16.0*f64::EPSILON*magnitude || !fill.iter().all(|v| (0.0..=1.0).contains(v)) {
         return Err(bad("invalid homography or outside colour"));
     }
+    let [a,b,c] = m;
     let (w,h) = ((f.width-1) as f64,(f.height-1) as f64);
     let dot = |p:[f64;3],x:f64,y:f64| p[0]*x+p[1]*y+p[2];
     for (x,y) in [(0.0,0.0),(0.0,h),(w,0.0),(w,h)] {
@@ -288,7 +299,7 @@ pub fn perspective(input:&Frame,m:[[f64;3];3],fill:[f64;3]) -> R<Frame> {
 }
 
 pub fn rotate(input:&Frame,degrees:f64,fill:[f64;3]) -> R<Frame> {
-    input.validate()?;
+    input.format.check()?;
     if !degrees.is_finite() { return Err(bad("invalid angle")); }
     let (c,s) = turn((degrees%360.0)/180.0);
     let x = (input.format.width-1) as f64*0.5;
@@ -344,6 +355,7 @@ mod tests {
         assert_eq!(sharpen(&f,1,1.0,0.5).unwrap().planes[0][7],252);
         assert_eq!(remove_logo(&f,(2,1,1,1)).unwrap(),flat(0));
         assert!(remove_logo(&f,(1,1,usize::MAX,3)).is_err());
+        assert_eq!(blur(&flat(17),128,Kernel::Box).unwrap(),flat(17));
         assert!(blur(&f,usize::MAX,Kernel::Box).is_err());
     }
 
@@ -357,6 +369,17 @@ mod tests {
         assert_eq!(denoise(&flat(0),&[&flat(255)],0,0.01).unwrap(),flat(0));
         assert_eq!(denoise(&f,&[],1,0.1).unwrap().planes[0][7],102);
         assert!(non_local_means(&f,2,2,0.0).is_err());
+    }
+
+    #[test]
+    fn homography_rank_and_scale() {
+        let f = flat(23);
+        let row = [0.3,0.7,0.4];
+        assert!(perspective(&f,[row,row,[0.1,0.2,1.0]],[0.0;3]).is_err());
+        for k in [1e-200,1e200,-1e200] {
+            let m = [[k,0.0,0.0],[0.0,k,0.0],[0.0,0.0,k]];
+            assert_eq!(perspective(&f,m,[0.0;3]).unwrap(),f);
+        }
     }
 
     #[test]
