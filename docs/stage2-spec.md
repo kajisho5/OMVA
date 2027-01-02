@@ -1,6 +1,6 @@
-# Phase 2, First Component "remux" Specification Draft (v0.9)
+# Phase 2, First Component "remux" Specification Draft (v0.10)
 
-Created 2026-12-05, revised 2026-12-07 (v0.2), 2026-12-23 (v0.3), 2026-12-24 (v0.4), 2026-12-25 (v0.5), 2027-01-01 (v0.8) and 2027-01-02 (v0.9). The subject is **remux (stream-copy remultiplexing)**, selected as the top candidate for Phase 2 in the inventory ("Video Editing Engine: Inventory and Prioritization of Operations"). This document is a design-level specification and does not include implementation.
+Created 2026-12-05, revised 2026-12-07 (v0.2), 2026-12-23 (v0.3), 2026-12-24 (v0.4), 2026-12-25 (v0.5), 2027-01-01 (v0.8) and 2027-01-02 (v0.10). The subject is **remux (stream-copy remultiplexing)**, selected as the top candidate for Phase 2 in the inventory ("Video Editing Engine: Inventory and Prioritization of Operations"). This document is a design-level specification and does not include implementation.
 ## 1. Purpose and Positioning of the Component
 
 - Role: Copies all streams of the input media sample by sample, without decoding or encoding, and re-wraps them correctly into an MP4 container for output
@@ -30,18 +30,19 @@ Created 2026-12-05, revised 2026-12-07 (v0.2), 2026-12-23 (v0.3), 2026-12-24 (v0
 The CLI conforms to the probe v1 convention (`probe [--format json|xml|csv] <file>`, with errors output as structured JSON to stderr and exit code 1).
 
 ```
-remux [--format json|xml|csv] [--faststart | --no-faststart] [--overwrite] [--without <track>[,<track>...]] <input> --output <output>
+remux [--format json|xml|csv] [--faststart | --no-faststart] [--overwrite] [--without <track>[,<track>...]] [--input-rate <rate>] <input> --output <output>
 ```
 
 | Argument | Required | Description |
 |---|---|---|
 | `<input>` | ○ | Input file path (MP4, MOV, MKV, WebM, MPEG-TS, or a format of containers-spec.md §3) |
-| `--output <path>` | ○ | Output file path. A name that ends with .mkv, .mka, .mks, .mk3d or .webm leads to a Matroska or WebM file (matroska-spec.md §8), one of containers-spec.md §8, such as .ts or .avi, to a file of that format, and any other to an MP4 file. A path identical to the input is always rejected |
+| `--output <path>` | ○ | Output file path. A name that ends with .mkv, .mka, .mks, .mk3d or .webm leads to a Matroska or WebM file (matroska-spec.md §8), one of containers-spec.md §8 and §9, such as .ts, .avi or .h264, to a file of that format, and any other to an MP4 file. A path identical to the input is always rejected |
 | `--format json\|xml\|csv` | | Format of the execution report. Defaults to json (same as probe) |
 | `--faststart` | | Places moov at the beginning. The default is faststart, so moov is placed at the beginning even if this is not specified (confirmed in Branch 3 of §9) |
 | `--no-faststart` | | Places moov at the end |
 | `--overwrite` | | Allows overwriting if the output destination already exists. Without this flag, the operation fails if the destination already exists (§6) |
 | `--without <track>[,<track>...]` | | Leaves out the tracks with these numbers, which count from 0 as in the report of probe. Without this argument a track is never left out. The report does not list these tracks under `not_carried_over`, because leaving them out was the request. If no other track of the same kind is enabled, the first one that is left becomes enabled, because players would show none |
+| `--input-rate <rate>` | | The pictures per second of a stream without a container that does not state them: 25, 29.97, or 30000/1001. 23.976, 29.97, 59.94 and 119.88 mean the fractions with 1001 (containers-spec.md §9) |
 
 In v1, each component is implemented as a separate binary (confirmed in Branch 1 of §9). Integration into a single binary is addressed in a future integration phase. In this document, `remux` is used as the component name.
 ## 4. Input Types (Pre-Execution Contract Check)
@@ -157,7 +158,8 @@ An error can have an additional field `details`, an object: for `unsupported_tra
 | unsupported_format | unsupported_combination | The file is encrypted, or packets of its sound hold more than one frame (§4.1). A Matroska file has parts that a movie cannot state (matroska-spec.md §3, §4, §6) |
 | unsupported_format | unsupported_codec | A track of a Matroska file has a codec that MP4 has no sample entry for (matroska-spec.md §5), and `--without` does not leave it out. The message has the argument that does |
 | invalid_argument | track_out_of_range | `--without` has a number that no track has |
-| invalid_argument | invalid_request | `--without` leaves out every track |
+| invalid_argument | invalid_request | `--without` leaves out every track, or `--input-rate` is given for a file that states its times |
+| unsupported_format | missing_frame_rate | A stream without a container does not state its pictures per second, and `--input-rate` does not either |
 | unsupported_format | no_streams | No video or audio track is present |
 | unsupported_format | no_samples | No track has a sample |
 | unsupported_format | external_media_data | The media of a track lies in another file |
@@ -210,6 +212,7 @@ Measured with ffmpeg 9.1 (`-map 0 -c copy -movflags +faststart`) on 2026-12-23. 
 
 ## Change History
 
+- v0.10 (2027-01-02): streams without a container are read and written, and `--input-rate` states their rate (containers-spec.md §9)
 - v0.9 (2027-01-02): 12 further formats are written (containers-spec.md §8)
 - v0.8 (2027-01-01): MPEG transport streams are read (mpegts-spec.md)
 - v0.7 (2027-01-01): the name of the output decides whether an MP4, a Matroska or a WebM file is written

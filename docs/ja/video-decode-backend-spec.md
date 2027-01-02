@@ -3,7 +3,7 @@
 | 項目 | 内容 |
 |---|---|
 | 文書名 | OMVA 映像デコード バックエンド契約仕様 |
-| 版 | 0.20-draft（2027-01-02） |
+| 版 | 0.21-draft（2027-01-02） |
 | 状態 | **ドラフト・未公開**。全体設計 v0.3 §5（コーデックとバックエンド方針）と §8（規格としての OMVA）に基づく、デコード基盤の最初の契約仕様 |
 | 参照実装 | `src/h264.rs` と、そこから使うモジュール（backend_id は `omva-cpu-h264`）。§12 の v1 適合プロファイルに従う純 Rust・CPU バックエンドである。HEVC は `src/hevc/`（`omva-cpu-hevc`、§12.1）、AV1 は `src/av1/`（`omva-cpu-av1`、§12.2）、VP9 は `src/vp9/`（`omva-cpu-vp9`、§12.3）、VP8 は `src/vp8/`（`omva-cpu-vp8`、§12.4）、MPEG-2 は `src/mpeg2/`（`omva-cpu-mpeg2`、§12.5）。部品が呼び出すのは `src/video.rs` である |
 | 一次規格への参照 | ITU-T H.264 / ISO/IEC 14496-10（H.264 の符号化・復号プロセス）、ISO/IEC 14496-15（avcC / AVCDecoderConfigurationRecord と NAL 長さ形式）、ISO/IEC 14496-12（ISO BMFF。コンテナ側の読み取りは probe 契約仕様 §5 が規定する） |
@@ -522,6 +522,18 @@ GIF、WebP のアニメーション、FFV1 は、キーフレームから1枚ず
 
 - 検証した内容は image-spec.md §7 に書く
 
+`omva-cpu-apng` の範囲は `omva-cpu-png` と同じだが、任意の画像からは始められない。ムービー用のバックエンドがさらに3つある。
+
+| 項目 | `omva-cpu-plain` | `omva-cpu-h261` | `omva-cpu-theora` |
+|---|---|---|---|
+| codec_name | `rawvideo`、`v210`、`v308`、`v408`、`v410`、`r210`、`r10k`、`hap` | `h261` | `theora` |
+| chroma_formats | 0〜3。不透明度つきも可 | 1 | 1〜3 |
+| bit_depths | 5〜16。8 より少ないものは 8 にして返す | 8 | 8 |
+| 画像の最大 | 各辺 16384 | 352x288 | ヘッダーの大きさ |
+| random_access_only | true | false | false |
+
+`omva-cpu-plain` が受け付ける画像は containers-spec.md §10 に、3つの検証方法は同 §7 に書く
+
 AV1、VP9、VP8、MPEG-2 のバックエンドは、キーフレームの間の画像を1枚ずつ順にデコードする。ffmpeg のデコーダより遅く、black が使うメモリも多い（comparison-with-ffmpeg.md §4.1）。
 
 ## 13. バージョニング方針
@@ -549,6 +561,7 @@ AV1、VP9、VP8、MPEG-2 のバックエンドは、キーフレームの間の�
 
 ## 変更履歴
 
+- 0.21-draft（2027-01-02）: 非圧縮の画像、Hap、H.261、Theora、アニメーションの PNG（§12.6）
 - 0.20-draft（2027-01-02）: 14 ビットまで、4:2:2、4:4:4、色の無いもの、損失の無いものを含む H.264（§12）。HEVC、AV1、VP9、VP8、MPEG-2 のピクチャを、同じサンプルのまま、より速くデコードする
 - 0.19-draft（2027-01-02）: GIF、WebP、JPEG 2000、FFV1（§7.12、§12.6）
 - 0.18-draft（2027-01-02）: JPEG と PNG（§7.12、§12.6）。フレームは、画素がどれだけ不透明かを示す4つ目のプレーンを持つことがある

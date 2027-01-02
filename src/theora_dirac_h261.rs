@@ -86,7 +86,11 @@ mod tests {
                 padded[at/8] ^= 128>>(at%8);
                 assert!(h261_decode(&padded).is_err());
             }
-            assert!(h261_decode(&data[..data.len()-1]).is_err());
+            // Codes that fill up can be cut within the last one, where nothing is lost. One byte more
+            // belongs to the last macroblock.
+            let filled = (0..data.len()/11).take_while(|n| data[data.len()-11*(n+1)..][..11]==data[data.len()-11..]).count()*11;
+            if filled>0 { assert_eq!(h261_decode(&data[..data.len()-1]).unwrap(),(cif,31,p.clone())); }
+            assert!(h261_decode(&data[..data.len()-filled-1]).is_err());
             assert!(h261_encode(cif,32,&p).is_err());
         }
     }

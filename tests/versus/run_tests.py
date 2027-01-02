@@ -28,7 +28,7 @@ from dataclasses import dataclass
 import media
 import sizes
 from japanese import JAPANESE
-from questions import COMPONENTS, PROGRAMS, Score
+from questions import COMPONENTS, MORE, PROGRAMS, Score
 from speed import JOBS, Stopwatch
 
 # Less than this is no difference. Times vary, above all on the shared computers of
@@ -44,18 +44,23 @@ FOLDER = MEMORY if os.path.isdir(MEMORY) and shutil.disk_usage(MEMORY).free > 4e
 # What of the things that ffmpeg lists OMVA can do too, within the limits that its
 # specifications state. The names are those of ffmpeg.
 COUNTERPARTS = {
-    "demuxers": ("formats to read", ["aac", "ac3", "aiff", "au", "avi", "bmp_pipe", "caf", "dpx_pipe", "eac3", "exr_pipe", "flac", "flv", "gif", "gif_pipe",
-                                     "hdr_pipe", "ico", "j2k_pipe", "jpeg_pipe", "jpegls_pipe", "matroska,webm", "mov,mp4,m4a,3gp,3g2,mj2", "mp3", "mpeg",
-                                     "mpegts", "mxf", "ogg", "pam_pipe", "pbm_pipe", "pcx_pipe", "pfm_pipe", "pgm_pipe", "png_pipe", "ppm_pipe", "psd_pipe",
-                                     "qoi_pipe", "sgi_pipe", "srt", "tiff_pipe", "wav", "webp_anim", "webp_pipe", "webvtt", "xbm_pipe", "xpm_pipe"]),
-    "muxers": ("formats to write", ["aiff", "au", "avi", "caf", "flac", "flv", "ico", "ipod", "matroska", "mov", "mp4", "mpeg", "mpegts", "mxf", "oga", "opus", "wav",
-                                    "webm", "webp"]),
-    "decoders": ("decoders", ["aac", "ac3", "av1", "bmp", "dpx", "eac3", "exr", "ffv1", "flac", "gif", "h264", "hdr", "hevc", "jpeg2000", "jpegls", "mjpeg",
-                              "mp1", "mp2", "mp3", "mpeg2video", "pam", "pbm", "pcm_alaw", "pcm_f32be", "pcm_f32le", "pcm_f64be", "pcm_f64le", "pcm_mulaw", "pcm_s16be",
+    "demuxers": ("formats to read", ["aac", "ac3", "aiff", "apng", "au", "avi", "bmp_pipe", "caf", "dpx_pipe", "eac3", "exr_pipe", "flac", "flv", "gif",
+                                     "gif_pipe", "h261", "h264", "hdr_pipe", "hevc", "ico", "ivf", "j2k_pipe", "jpeg_pipe", "jpegls_pipe", "matroska,webm",
+                                     "mov,mp4,m4a,3gp,3g2,mj2", "mp3", "mpeg", "mpegts", "mpegvideo", "mxf", "obu", "ogg", "pam_pipe", "pbm_pipe", "pcx_pipe",
+                                     "pfm_pipe", "pgm_pipe", "png_pipe", "ppm_pipe", "psd_pipe", "qoi_pipe", "sgi_pipe", "srt", "tiff_pipe", "wav",
+                                     "webp_anim", "webp_pipe", "webvtt", "xbm_pipe", "xpm_pipe", "yuv4mpegpipe"]),
+    "muxers": ("formats to write", ["ac3", "adts", "aiff", "apng", "au", "avi", "caf", "eac3", "flac", "flv", "gif", "h264", "hevc", "ico", "ipod", "ivf",
+                                    "matroska", "mov", "mp3", "mp4", "mpeg", "mpeg1video", "mpeg2video", "mpegts", "mxf", "obu", "oga", "opus", "wav", "webm",
+                                    "webp"]),
+    "decoders": ("decoders", ["aac", "ac3", "adpcm_ima_oki", "adpcm_ima_qt", "adpcm_ima_wav", "adpcm_ms", "adpcm_yamaha", "apng", "av1", "bmp", "dpx", "eac3",
+                              "exr", "ffv1", "flac", "gif", "h261", "h264", "hap", "hdr", "hevc", "jpeg2000", "jpegls", "mjpeg", "mp1", "mp2", "mp3",
+                              "mpeg2video", "pam", "pbm", "pcm_alaw", "pcm_f32be", "pcm_f32le", "pcm_f64be", "pcm_f64le", "pcm_mulaw", "pcm_s16be",
                               "pcm_s16le", "pcm_s24be", "pcm_s24le", "pcm_s32be", "pcm_s32le", "pcm_s8", "pcm_u8", "pcx", "pfm", "pgm", "png", "ppm", "psd",
-                              "qoi", "sgi", "subrip", "targa", "tiff", "vp8", "vp9", "webp", "webp_anim", "webvtt", "xbm", "xpm"]),
-    "encoders": ("encoders", ["aac", "bmp", "dpx", "exr", "flac", "jpeg2000", "jpegls", "libwebp", "libx264", "mjpeg", "mov_text", "pam", "pbm", "pcm_s16le",
-                              "pcm_s24le", "pcm_s32le", "pcm_u8", "pcx", "pgm", "png", "ppm", "qoi", "sgi", "targa", "tiff", "xbm"]),
+                              "qoi", "r10k", "r210", "rawvideo", "sgi", "subrip", "targa", "theora", "tiff", "v210", "vp8", "vp9", "webp", "webp_anim",
+                              "webvtt", "xbm", "xpm"]),
+    "encoders": ("encoders", ["aac", "apng", "bmp", "dpx", "exr", "flac", "gif", "jpeg2000", "jpegls", "libwebp", "libwebp_anim", "libx264", "mjpeg",
+                              "mov_text", "pam", "pbm", "pcm_s16le", "pcm_s24le", "pcm_s32le", "pcm_u8", "pcx", "pgm", "png", "ppm", "qoi", "sgi", "targa",
+                              "tiff", "xbm"]),
     "filters": ("filters", ["acompressor", "afade", "agate", "alimiter", "amix", "aphasemeter", "aphaser", "asoftclip", "avgblur", "bass", "bilateral",
                             "biquad", "blackdetect", "boxblur", "chorus", "chromakey", "colorchannelmixer", "colorkey", "colorlevels", "colortemperature",
                             "convolution", "crop", "crossfeed", "curves", "deblock", "deesser", "delogo", "despill", "dilation", "drawgrid", "ebur128",
@@ -152,7 +157,8 @@ def main():
         for name in chosen:
             print(name, flush=True)
             scores.append(Score(name, folder))
-            COMPONENTS[name](scores[-1], folder)
+            for ask in [COMPONENTS[name], *MORE.get(name, [])]:
+                ask(scores[-1], folder)
             for what, *job in JOBS[name]:
                 jobs.append((name, what, stopwatch.job(name, folder, *job)))
                 sides = ["{time:.2f} s, {memory:.0f} MB".format(**side) for side in jobs[-1][2]]

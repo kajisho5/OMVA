@@ -3,7 +3,7 @@
 | Item | Content |
 |---|---|
 | Document name | OMVA probe Contract Specification |
-| Version | 0.13-draft (2027-01-02) |
+| Version | 0.14-draft (2027-01-02) |
 | Status | **Draft, unpublished.** The first publication candidate for "OMVA as a standard" in §8 of the overall design v0.3 |
 | Reference implementation | `omva::probe` in kajisho5/OMVA (Rust, zero external crates), used by the component probe and by the info section of analyze. What version 0.2 and its implementation got wrong, and the evidence for the changes, is recorded in §11 |
 | Related specifications | The OMVA Movie Model and Stream-Copy Writer Specification (movie-model-spec.md, below "the movie model") defines how an MP4/MOV file is read. The OMVA Error Taxonomy Registry (error-taxonomy.md) defines the error codes |
@@ -62,14 +62,14 @@ If any of the following applies, the implementation must treat it as a usage err
 
 The format is decided by the content of the file alone, never by its name. The steps are applied **in this order**; the first one that matches decides.
 
-1. **WAV**: the file has at least 12 bytes, bytes 0–3 are `RIFF`, `RF64` or `BW64`, and bytes 8–11 are `WAVE`. It is read by §7
+1. **WAV**: the file has at least 12 bytes, bytes 0–3 are `RIFF`, `RF64` or `BW64`, and bytes 8–11 are `WAVE`. It is read by §7, unless it has ADPCM (step 8)
 2. **ISO BMFF**: one of the first eight boxes has a known type, by the rule of the movie model (§3.1-2 there). It is read by §5
 3. **Matroska and WebM**: the file begins with an EBML header that states one of these two types. It is read by the Matroska specification (matroska-spec.md), and §5 applies to the movie that results
 4. **MPEG transport streams**: 47 stands at five positions with a distance of 188, 192 or 204 bytes, the first of them at offset 0 (188, 204) or 4 (192). The file is read by mpegts-spec.md, and §5 applies to the movie that results
 5. **FLAC**: the file begins with `fLaC`, possibly behind tags (§6.1). It is read by flac-spec.md, and §5 applies to the movie that results
 6. **Files of frames**: three frames of AC-3, E-AC-3 or AAC with ADTS headers follow each other from the start of the file, possibly behind tags (§6.1). It is read by ac3-spec.md §3, and §5 applies to the movie that results
-7. **Pictures**: the file begins with FF D8 FF (JPEG), 89 50 4E 47 0D 0A 1A 0A (PNG), "GIF8" (GIF), "RIFF" with "WEBP" at offset 8 (WebP), the signature of JP2 followed by `ftyp` with the brand `jp2 `, or FF 4F FF 51 (JPEG 2000), or it is one of the 20 formats of image-spec.md §3.2. It is read by image-spec.md §3, and §5 applies to the movie that results
-8. **Other containers**: the file begins like an AVI, FLV, Ogg, MPEG-PS, MXF, AIFF, CAF or AU file. It is read by containers-spec.md §3, and §5 applies to the movie that results
+7. **Pictures**: the file begins with FF D8 FF (JPEG), 89 50 4E 47 0D 0A 1A 0A (PNG, also animated), "GIF8" (GIF), "RIFF" with "WEBP" at offset 8 (WebP), the signature of JP2 followed by `ftyp` with the brand `jp2 `, or FF 4F FF 51 (JPEG 2000), or it is one of the 20 formats of image-spec.md §3.2. It is read by image-spec.md §3, and §5 applies to the movie that results
+8. **Other containers and streams without one**: the file begins like an AVI, FLV, Ogg, MPEG-PS, MXF, AIFF, CAF or AU file (containers-spec.md §3), or it is WAV or CAF with ADPCM (§11 there), IVF, YUV4MPEG2, or a stream of H.264, H.265, H.266, MPEG-1, MPEG-2, AV1 or H.261 (§9 there). §5 applies to the movie that results. A stream that does not state its pictures per second is unsupported_format / missing_frame_rate
 9. **Other formats**: the file has one of the signatures below. The result is unsupported_format, and the error **must** name the format (`details.format`, §9). If tags (§6.1) are at the start of the file, the signature is looked for behind them, because AAC files can have such tags as well
 10. **MPEG audio**: the search of §6.6 finds a stream. It is read by §6. If this stream consists of a tag frame (§6.4) and nothing else, the result is no_audio_frames
 11. **Otherwise** the result is no_audio_frames if the file starts with `ID3`, and unsupported_format if it does not
@@ -198,6 +198,9 @@ For video, audio and subtitle tracks alike, the name follows from the fourcc of 
 | `jpeg`, `mjpa` | `mjpeg` |
 | `png ` | `png` |
 | `FFV1` | `ffv1` |
+| `2vuy`, `yuvs`, `yuv2`, `raw ` and the other entries of uncompressed pictures (containers-spec.md §10) | `rawvideo`. `v210`, `v308`, `v408`, `v410`, `r210` and `R10k` have their own name, `r10k` in lower case |
+| `Hap1`, `Hap5`, `HapY`, `HapM` and others of Hap | `hap` |
+| `h261` | `h261` |
 | `mjp2` | `jpeg2000` |
 | `mp4v` | By the objectTypeIndication: 0x20 `mpeg4`, 0x21 `h264`, 0x23 `hevc`, 0x60 to 0x65 `mpeg2video`, 0x6A `mpeg1video`, 0x6C `mjpeg`, 0x6D `png`, 0x6E `jpeg2000`, 0xA3 `vc1`, 0xA4 `dirac`, 0xB1 `vp9`. For another value xx it is `mp4v.xx` (hexadecimal, lowercase). Without `esds` it is `mpeg4` |
 
@@ -673,6 +676,7 @@ Previously, the byte-identity requirement of section 2.4 was not well-defined ac
 
 ## Change history
 
+- 0.14-draft (2027-01-02): streams without a container, YUV4MPEG2, IVF, animated PNG, and WAV and CAF with ADPCM are read as movies (§3). **WAV with ADPCM** was reported by §7 until now
 - 0.13-draft (2027-01-02): files in 20 further picture formats are read (§3). Until now they were unsupported_format. **Correction:** the width and height of a PNG whose header fails its checksum were reported, and so were those of a JPEG whose list of components contradicts its length
 - 0.12-draft (2027-01-02): files in AVI, FLV, Ogg, MPEG-PS, MXF, AIFF, CAF and AU are read (§3). Until now they were unsupported_format, and a tag in front of such a file still makes them so
 - 0.11-draft (2027-01-02): files in GIF, WebP and JPEG 2000 are read (§3). Until now they were unsupported_format. The codec_name of FFV1 is `ffv1`

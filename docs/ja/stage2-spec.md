@@ -1,6 +1,6 @@
-# 第2段・最初の部品「remux」仕様たたき台（v0.9）
+# 第2段・最初の部品「remux」仕様たたき台（v0.10）
 
-2026-12-05 作成、2026-12-07（v0.2）、2026-12-23（v0.3）、2026-12-24（v0.4）、2026-12-25（v0.5）、2027-01-01（v0.8）、2027-01-02（v0.9）に改訂。対象は棚卸し（『動画編集エンジン：操作の棚卸しと優先順位』）で第2段の1位候補とした **remux（ストリームコピー再多重化）**。本書は設計書レベルの仕様であり、実装は含まない。
+2026-12-05 作成、2026-12-07（v0.2）、2026-12-23（v0.3）、2026-12-24（v0.4）、2026-12-25（v0.5）、2027-01-01（v0.8）、2027-01-02（v0.10）に改訂。対象は棚卸し（『動画編集エンジン：操作の棚卸しと優先順位』）で第2段の1位候補とした **remux（ストリームコピー再多重化）**。本書は設計書レベルの仕様であり、実装は含まない。
 
 ## 1. 部品の目的と位置づけ
 
@@ -31,18 +31,19 @@
 probe v1 の流儀（`probe [--format json|xml|csv] <file>`、エラーは構造化 JSON を stderr へ、終了コード 1）に揃える。
 
 ```
-remux [--format json|xml|csv] [--faststart | --no-faststart] [--overwrite] [--without <track>[,<track>...]] <input> --output <output>
+remux [--format json|xml|csv] [--faststart | --no-faststart] [--overwrite] [--without <track>[,<track>...]] [--input-rate <rate>] <input> --output <output>
 ```
 
 | 引数 | 必須 | 説明 |
 |---|---|---|
 | `<input>` | ○ | 入力ファイルパス（MP4、MOV、MKV、WebM、MPEG-TS、containers-spec.md §3 の形式） |
-| `--output <path>` | ○ | 出力ファイルパス。名前が .mkv、.mka、.mks、.mk3d、.webm で終われば Matroska または WebM のファイル（matroska-spec.md §8）、.ts や .avi など containers-spec.md §8 の末尾ならその形式、それ以外は MP4 のファイルになる。入力と同一パスは常に拒否する |
+| `--output <path>` | ○ | 出力ファイルパス。名前が .mkv、.mka、.mks、.mk3d、.webm で終われば Matroska または WebM のファイル（matroska-spec.md §8）、.ts、.avi、.h264 など containers-spec.md §8 と §9 の末尾ならその形式、それ以外は MP4 のファイルになる。入力と同一パスは常に拒否する |
 | `--format json\|xml\|csv` | | 実行レポートの形式。デフォルト json（probe と同一） |
 | `--faststart` | | moov を先頭に配置する。既定は faststart であり、指定しなくても先頭に配置する（§9 の分岐3 で確定） |
 | `--no-faststart` | | moov を末尾に配置する |
 | `--overwrite` | | 出力先が既存の場合に上書きを許可する。指定なしで既存なら失敗（§6） |
 | `--without <track>[,<track>...]` | | 指定した番号のトラックを外す。番号は probe のレポートと同じく 0 から数える。この引数なしでトラックが外れることはない。外したのは指定によるものなので、レポートの `not_carried_over` には載せない。残った同じ種類のトラックがどれも有効でなければ、最初の1つを有効にする。そうしないと、プレーヤーはどれも再生しない |
+| `--input-rate <rate>` | | コンテナの無いストリームが示していない、1秒あたりの画像の数。25、29.97、30000/1001 のように書く。23.976、29.97、59.94、119.88 は、分母が 1001 の分数を指す（containers-spec.md §9） |
 
 v1 では部品ごとのバイナリとする（§9 の分岐1 で確定）。単一バイナリへの統合は将来の統合段で扱う。本書では `remux` を部品名として書く。
 
@@ -158,7 +159,8 @@ probe の出力構造と同格の1文書で、少なくとも次を含む。
 | unsupported_format | unsupported_combination | ファイルが暗号化されているか、音声の1パケットが複数のフレームを持つ（§4.1）。Matroska のファイルに、ムービーで表せない部分がある（matroska-spec.md §3・§4・§6） |
 | unsupported_format | unsupported_codec | Matroska のファイルに、MP4 のサンプルエントリが無いコーデックのトラックがあり（matroska-spec.md §5）、`--without` で外していない。外すための引数をメッセージに示す |
 | invalid_argument | track_out_of_range | `--without` の番号のトラックが無い |
-| invalid_argument | invalid_request | `--without` がすべてのトラックを外す |
+| invalid_argument | invalid_request | `--without` がすべてのトラックを外す。または、時刻を示しているファイルに `--input-rate` を指定した |
+| unsupported_format | missing_frame_rate | コンテナの無いストリームが1秒あたりの画像の数を示しておらず、`--input-rate` の指定も無い |
 | unsupported_format | no_streams | 映像・音声トラックが1つも無い |
 | unsupported_format | no_samples | どのトラックにもサンプルが無い |
 | unsupported_format | external_media_data | トラックのメディアが別のファイルにある |
@@ -209,6 +211,7 @@ probe の出力構造と同格の1文書で、少なくとも次を含む。
 
 ## 変更履歴
 
+- v0.10（2027-01-02）: コンテナの無いストリームを読み書きし、`--input-rate` でフレームレートを指定できる（containers-spec.md §9）
 - v0.9（2027-01-02）: さらに12の形式で書き出す（containers-spec.md §8）
 - v0.8（2027-01-01）: MPEG トランスポートストリームを読む（mpegts-spec.md）
 - v0.7（2027-01-01）: 出力の名前によって、MP4、Matroska、WebM のどれを書くかが決まる

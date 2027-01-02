@@ -74,6 +74,11 @@ def check_streams(d):
         print("[OK] streams:", name)
     both = make(d / "both.mp4", *VIDEO, *SOUND, "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest")
     program("remux", both, "--output", d / "both.h264", fails="unsupported_codec")
+    # H.266 is read, but nobody could open a movie with it.
+    make(d / "only.266", *VIDEO, "-frames:v", "8", "-pix_fmt", "yuv420p10le", "-c:v", "libvvenc", "-preset", "faster")
+    assert program("probe", d / "only.266")["streams"][0]["codec_name"] == "vvc"
+    for name in ("vvc.mp4", "vvc.mkv"):
+        program("remux", d / "only.266", "--output", d / name, fails="unsupported_codec")
     assert not (d / "both.h264").exists()
     program("remux", both, "--input-rate", "25", "--output", d / "rate.mp4", fails="invalid_request")
 

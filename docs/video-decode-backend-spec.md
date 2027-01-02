@@ -3,7 +3,7 @@
 | Item | Content |
 |---|---|
 | Document name | OMVA Video Decode Backend Contract Specification |
-| Version | 0.20-draft (2027-01-02) |
+| Version | 0.21-draft (2027-01-02) |
 | Status | **Draft, unpublished**. The first contract specification for the decode infrastructure, based on Overall Design v0.3 §5 (Codec and Backend Policy) and §8 (OMVA as a Standard) |
 | Reference implementation | `src/h264.rs` with the modules it names (backend_id `omva-cpu-h264`): a pure Rust, CPU backend conforming to the v1 conformance profile in §12, `src/hevc/` (`omva-cpu-hevc`, §12.1), `src/av1/` (`omva-cpu-av1`, §12.2), `src/vp9/` (`omva-cpu-vp9`, §12.3), `src/vp8/` (`omva-cpu-vp8`, §12.4) and `src/mpeg2/` (`omva-cpu-mpeg2`, §12.5). `src/video.rs` is the interface that the components call |
 | Primary standard references | ITU-T H.264 / ISO/IEC 14496-10 (H.264 encoding/decoding process), ISO/IEC 14496-15 (avcC / AVCDecoderConfigurationRecord and NAL length format), ISO/IEC 14496-12 (ISO BMFF; container-side reading is specified by the probe contract specification §5) |
@@ -510,6 +510,18 @@ The backends `omva-cpu-gif`, `omva-cpu-webp`, `omva-cpu-jpeg2000` and `omva-cpu-
 
 - image-spec.md §7 states what was verified
 
+`omva-cpu-apng` has the limits of `omva-cpu-png`, but not its random access. Three more backends are for movies:
+
+| Item | `omva-cpu-plain` | `omva-cpu-h261` | `omva-cpu-theora` |
+|---|---|---|---|
+| codec_name | `rawvideo`, `v210`, `v308`, `v408`, `v410`, `r210`, `r10k`, `hap` | `h261` | `theora` |
+| chroma_formats | 0 to 3, with opacity | 1 | 1 to 3 |
+| bit_depths | 5 to 16, of which fewer than 8 are returned as 8 | 8 | 8 |
+| the largest picture | 16384 on each side | 352x288 | that of the header |
+| random_access_only | true | false | false |
+
+containers-spec.md §10 states which pictures `omva-cpu-plain` takes, and its §7 how all three were verified
+
 The backends for AV1, VP9, VP8 and MPEG-2 decode the pictures between two key frames one after the other. They are slower than the decoders of ffmpeg, and black needs more memory with them (comparison-with-ffmpeg.md §4.1).
 
 ## 13. Versioning Policy
@@ -535,6 +547,7 @@ The backends for AV1, VP9, VP8 and MPEG-2 decode the pictures between two key fr
 - **Response Model Extension**: Frames with more than 8 bits are future work (§6.2). Until then they are rounded (§7.8)
 ## Change History
 
+- 0.21-draft (2027-01-02): uncompressed pictures, Hap, H.261, Theora and animated PNG (§12.6)
 - 0.20-draft (2027-01-02): H.264 with up to 14 bits, 4:2:2, 4:4:4, without colours and without loss (§12). Pictures of HEVC, AV1, VP9, VP8 and MPEG-2 are decoded faster, with the same samples
 - 0.19-draft (2027-01-02): GIF, WebP, JPEG 2000 and FFV1 (§7.12, §12.6)
 - 0.18-draft (2027-01-02): JPEG and PNG (§7.12, §12.6). Frames can have a fourth plane that says how opaque the pixels are

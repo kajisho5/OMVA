@@ -1,6 +1,6 @@
-# OMVA Specification for Pictures and Animations v0.3 Draft
+# OMVA Specification for Pictures and Animations v0.4 Draft
 
-Created 2027-01-02. This document states how the components read and write pictures in JPEG, PNG, GIF, WebP and JPEG 2000: files with a single picture, such as photos, also in 20 formats that only files have (§3.2), animations in GIF and WebP, and movies whose pictures are coded one by one (Motion JPEG, PNG, FFV1). Error codes are those of the OMVA Error Taxonomy Registry.
+Created 2027-01-02. This document states how the components read and write pictures in JPEG, PNG, GIF, WebP and JPEG 2000: files with a single picture, such as photos, also in 20 formats that only files have (§3.2), animations in GIF, PNG and WebP, and movies whose pictures are coded one by one (Motion JPEG, PNG, FFV1). Error codes are those of the OMVA Error Taxonomy Registry.
 
 Status: Draft. Reference implementation: `src/jpeg/`, `src/png/`, `src/gif/`, `src/webp/`, `src/jpeg2000/`, `src/ffv1/` and `src/image_formats/` (the formats), `src/images.rs` (pictures for the components) and `src/frame.rs` (writing).
 
@@ -37,14 +37,15 @@ What a picture file states about its appearance is either applied or named. A ph
 7. Only probe, analyze and frame accept such a file. Every component that needs a time refuses it with unsupported_format / unsupported_format
 8. Refused, with unsupported_format, are: an animated PNG, several JPEG pictures one behind the other without a statement that they belong together (a raw stream of Motion JPEG, which does not say when its pictures are shown), more than 65,535 pixels in a direction (dimensions_exceeded), and files of more than 1 GiB
 
-### 3.1 Animations in GIF and WebP
+### 3.1 Animations in GIF, PNG and WebP
 
 1. A file with several pictures is a movie. Each picture is a sample that is shown for the duration in the file, and the components that decode pictures accept it
-2. **A duration of 0.01 s or less counts as 0.1 s.** Browsers do the same with files that ask for more pictures than a screen shows (RFC 9649 §2.7.1.1 mentions it). ffmpeg 9.1 does so, too, except for pictures in GIF with exactly 0.01 s, which keep it. `left_out` then has an entry that says so
-3. The repetition is not applied, because a movie has an end. `left_out` names it: `repetition without end`, `repetition (once)` or `repetition (5 times)`. GIF counts the repetitions, and WebP how often the pictures are shown in all
-4. A sample is a part of a picture, which is drawn over the one before as the file says. What frame returns is the whole picture on the screen. Decoding can begin with a sample that covers everything, and such samples are the key frames
-5. **The ground that no picture covers**: in WebP it is transparent, and the background colour in the file is ignored, as RFC 9649 §2.7.1.1 allows and browsers and ffmpeg do. In GIF it has the background colour, if the file has a table of colours for all pictures. If the picture at the beginning or the one to be removed has a transparent colour, the ground is transparent. ffmpeg does the same. Browsers always show it transparent
-6. No format for movies has samples in GIF or WebP, so such a track cannot be copied. remux, cut and join refuse it with unsupported_format / unsupported_codec. convert makes H.264 of it if nothing is transparent
+2. **Animated PNG** is the third edition of the PNG standard, §11.3.6 and §13.10. If the picture that programs without animation show is not a part of it, it is left out and named. probe calls the file `apng`. The numbers in its chunks have to follow each other without a gap, and there have to be as many pictures as it states
+3. **A duration of 0.01 s or less counts as 0.1 s.** Browsers do the same with files that ask for more pictures than a screen shows (RFC 9649 §2.7.1.1 mentions it). ffmpeg 9.1 does so, too, except for pictures in GIF with exactly 0.01 s, which keep it. `left_out` then has an entry that says so
+4. The repetition is not applied, because a movie has an end. `left_out` names it: `repetition without end`, `repetition (once)` or `repetition (5 times)`. GIF counts the repetitions, and PNG and WebP how often the pictures are shown in all
+5. A sample is a part of a picture, which is drawn over the one before as the file says. What frame returns is the whole picture on the screen. Decoding can begin with a sample that covers everything, and such samples are the key frames
+6. **The ground that no picture covers**: in PNG it is transparent. In WebP it is, too, and the background colour in the file is ignored, as RFC 9649 §2.7.1.1 allows and browsers and ffmpeg do. In GIF it has the background colour, if the file has a table of colours for all pictures. If the picture at the beginning or the one to be removed has a transparent colour, the ground is transparent. ffmpeg does the same. Browsers always show it transparent
+7. No format for movies has samples in GIF, animated PNG or WebP, so such a track cannot be copied. remux, cut and join refuse it with unsupported_format / unsupported_codec. convert makes H.264 of it if nothing is transparent, and another animation in any case (convert-spec.md §11)
 
 ### 3.2 Formats That Only Files Have
 
@@ -137,7 +138,7 @@ OMVA is behind in the size of JPEG files. Huffman tables that are made for the p
 
 ## 8. Open Issues
 
-- Animated PNG, several pictures in a TIFF, and writing animations
+- Several pictures in a TIFF
 - Motion JPEG 2000
 - ICC profiles, and pictures with a high dynamic range
 - A numbered series of pictures as the input of convert, and a picture as a part of a film. Both need a duration that the user states
@@ -145,6 +146,7 @@ OMVA is behind in the size of JPEG files. Huffman tables that are made for the p
 
 ## Change History
 
+- v0.4 (2027-01-02): animated PNG is read (§3.1). convert writes animations (convert-spec.md §11)
 - v0.3 (2027-01-02): 20 further formats of files (§3.2). JPEG 2000 reads more kinds of files. Corrected: 16 bits with all values, such as those of PNG, came out one too high from the middle of the range on when they were rounded to 8
 - v0.2 (2027-01-02): GIF, WebP, JPEG 2000 and FFV1
 - v0.1 (2027-01-02): first version

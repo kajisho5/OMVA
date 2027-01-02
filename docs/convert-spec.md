@@ -1,4 +1,4 @@
-# OMVA convert Component Specification v0.15 Draft
+# OMVA convert Component Specification v0.16 Draft
 
 Created 2026-12-25. The first component of Stage 4. It changes what the other components only copy: this version sets the volume of the sound, gives the pictures another size, part, direction, rate or quality, and adds subtitles, as a track or drawn into the pictures. Reading and writing are stated in movie-model-spec.md, decoding in audio-decode-spec.md and video-decode-backend-spec.md, encoding in encode-spec.md, measuring in loudness-spec.md. Error codes are those of the OMVA Error Taxonomy Registry 0.13.
 
@@ -9,7 +9,7 @@ Status: Draft. Reference implementation: `src/convert.rs`, `src/convert_pictures
 - Input: an MP4 or MOV file, and a list of changes. Output: one file with all changes
 - **Everything that the request does not mention is copied**, bit by bit, as remux does. The report states for each track whether it was `copied`, `encoded` or `added`
 - All changes are stated in one request because each encoding costs quality. Someone who changes the volume and later something else about the same sound would encode it twice
-- Not in this version: pictures that are not H.264, HEVC, AV1, VP9, VP8, MPEG-2, Motion JPEG, PNG, FFV1, GIF or WebP as the decoders accept them (video-decode-backend-spec.md §7.8 to §7.12 and §12), interlaced pictures, pictures with transparent pixels, files with a single picture, sound that is not AAC-LC. An input that needs them is refused with a reason
+- Not in this version: pictures that are not H.264, HEVC, AV1, VP9, VP8, MPEG-2, Motion JPEG, PNG, FFV1, Hap, H.261, Theora, uncompressed, GIF, APNG or WebP as the decoders accept them (video-decode-backend-spec.md §7.8 to §7.12 and §12), interlaced pictures, pictures with transparent pixels, files with a single picture, sound that is not AAC-LC. An input that needs them is refused with a reason
 
 ## 2. Interface
 
@@ -20,7 +20,7 @@ convert [--format json|xml|csv] [--faststart | --no-faststart] [--overwrite] <in
         [--draw-subtitles <path> --font <path> [--font-number <n>]]
         [--crop <W>x<H>+<X>+<Y>] [--turn 90|180|270] [--mirror] [--upright]
         [--size <W>x<H> | --size <W>x | --size x<H> | --fit <W>x<H> | --fill <W>x<H>]
-        [--rate <N>[/<D>] | --rate <decimal>] [--qp <0-51>]
+        [--rate <N>[/<D>] | --rate <decimal>] [--qp <0-51>] [--plays <n>]
         [--filter '<name> [<argument>=<value> ...]' ...] [--sound-filter '<name> [<argument>=<value> ...]' ...]
 convert --list-filters
 ```
@@ -34,6 +34,7 @@ convert --list-filters
 - `--draw-subtitles` is a file of the same kinds. Its text becomes a part of the pictures (§6.5 to §6.8), so every player shows it and nobody can switch it off. `--font` is the font file for it, `--font-number` the font in a file with several, counted from 1 (default 1)
 - `--size` is the size of the pictures as they are shown, `--qp` how finely they are encoded (§5)
 - `--crop` is the part of the pictures that remains, `--fit` and `--fill` are sizes of another shape, `--turn`, `--mirror` and `--upright` are about the direction (§5.7), `--rate` is the number of pictures in a second (§5.8)
+- An output whose name ends with `.gif`, `.apng` or `.webp` is an animation (§11), and `--plays` says how often it is played
 - `--filter` and `--sound-filter` change the samples: fades, a picture over the movie, colours, blurs, equalizers, a second sound and more. They can be given several times (filters-spec.md). `--list-filters` writes all of them with their arguments as JSON
 - A request without `--loudness`, `--gain`, `--subtitles`, `--draw-subtitles`, `--filter`, `--sound-filter` and any of those about the pictures changes nothing and is a usage error, like an unknown or missing argument, `--loudness` together with `--gain`, two of `--size`, `--fit` and `--fill`, an option without the one to which it belongs, and a value that is not a number, with exit code 2. A processing failure has exit code 1. Both are one line of JSON on stderr. The report goes to stdout with exit code 0
 
@@ -356,7 +357,20 @@ Compared with ffmpeg 9.1, which does the same with `-af loudnorm` or `-af volume
 - Better: a turn costs no quality and no time, where `transpose` encodes again. `-vf fps` takes the nearest picture by default, which can be one that the movie does not show yet; the request here has one meaning
 - Worse: a new size takes about twice as long (comparison-with-ffmpeg.md §4.1). Pictures between two others are not calculated (`minterpolate`, `framerate`), and the colour beside a picture is always black. No other target codecs than H.264 and AAC-LC, no text encodings other than UTF-8 and UTF-16, and two subtitle formats of many. Drawn subtitles have one look: no choice of size, colour and place, no styles of ASS, no scripts that need rules for their letters, no kerning, and no variable fonts
 
-## 11. Open Items
+## 11. Animations
+
+1. **The end of the output's name decides:** `.gif`, `.apng` and `.webp` in any case. `.png` stays what it is, the name of a single picture, and is refused here. All other requests for the pictures apply first: part, size, direction, rate, filters and drawn subtitles. No other request is needed
+2. The pictures are those that the movie shows, with the colours of the file converted to sRGB as frame does it (frame-extract-spec.md). If the movie states no matrix, the size of the picture decides, as for the filters
+3. **APNG and WebP lose nothing.** GIF has 256 colours for each picture, chosen for it, and the error is spread to the neighbours (dithering). The report states `is_lossless`, `psnr_db` and `lowest_psnr_db`, and a picture below 15 dB is an error
+4. **Times:** GIF counts hundredths of a second, WebP thousandths, and APNG can state the exact fractions of most movies. Each moment is rounded for itself, so the error does not grow. `moved_by_at_most` is the greatest distance in seconds
+5. **Pictures of 0.01 s or less are unsupported_format.** Browsers show such a picture for 0.1 s (image-spec.md §3.1-2), and the animation would be up to ten times too slow there. The message names a `--rate` that works. ffmpeg 9.1 writes such files without a word
+6. `--plays` is a number from 0 to 65,535, and 0, the default, means without end. Another number is invalid_argument / invalid_range, and `--plays` for another output is invalid_argument / invalid_request
+7. The sound, all other tracks, the time before the first picture and boxes outside of the movie have no place and are named in `not_carried_over`. In a pause, the picture before it stays, which is named, too. Options for the sound and for a subtitle track are invalid_argument / invalid_request
+8. An animation has at most 65,536 pictures, and 64 Mi pixels in all of them together (100 pictures of 1280x720 have 92 million and need a smaller `--size` or `--rate`). More is unsupported_format, and the message names the options that help
+9. **The file is read again**, and the size, the number of pictures, each time, the number of plays and every pixel are compared with the pictures, which are made a second time for it
+10. The section `animation` of the report has `format`, `size`, `pictures`, `plays` (`null` without end), `is_endless`, `is_lossless`, `psnr_db`, `lowest_psnr_db` (`null` if nothing was lost) and `moved_by_at_most`
+
+## 12. Open Items
 
 1. A listening test of the limiter. Low tones with 6 dB of reduction are where it is weakest by the two measures
 2. The volume of AAC can be changed in steps of 1.5 dB without encoding it again. For which requests would that be good enough
@@ -370,6 +384,7 @@ Compared with ffmpeg 9.1, which does the same with `-af loudnorm` or `-af volume
 
 ## Change History
 
+- v0.16 (2027-01-02): Animations in GIF, APNG and WebP are written (§11). Movies with uncompressed pictures, Hap, H.261 and Theora, and animated PNG, can be changed
 - v0.15 (2027-01-02): Filters for pictures and sound (filters-spec.md)
 - v0.14 (2027-01-02): Animations in GIF and WebP, and movies in FFV1, can be changed. The codec of a track is checked only if the track is copied
 - v0.13 (2027-01-02): Movies in Motion JPEG and PNG can be changed

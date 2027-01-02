@@ -319,9 +319,9 @@ mod tests {
     fn exact_field_clock() {
         assert_eq!(fields(3754,(24000,1001)).unwrap(),2002);
         assert_eq!(fields(4505,(30000,1001)).unwrap(),3003);
-        assert!(resolve(None,None).is_err());
-        assert!(resolve(Some((25,1)),Some((24,1))).is_err());
-        assert_eq!(resolve(Some((50,2)),Some((25,1))).unwrap(),(50,2));
+        assert!(resolve(None,None,None).is_err());
+        assert!(resolve(Some((25,1)),Some((24,1)),None).is_err());
+        assert_eq!(resolve(Some((50,2)),Some((25,1)),None).unwrap(),(50,2));
     }
 
     #[test]

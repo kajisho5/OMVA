@@ -148,6 +148,11 @@ pub fn check_input(movie: &Movie, format: Option<Format>, is_copied: impl Fn(&Mo
             };
             return Err(PErr { details: Some(describe_tracks(movie)), ..unsupported("unsupported_codec", &message) });
         }
+        if track.entries.iter().any(|(typ, _)| typ == b"VVC ") && is_copied(movie, index) {
+            // Its entry is known to nobody else: the reader does not form the record `vvcC`.
+            let message = format!("track {index} is H.266 without a container, which can be read, but not written to other files yet");
+            return Err(PErr { details: Some(describe_tracks(movie)), ..unsupported("unsupported_codec", &message) });
+        }
         if track.counts_frames {
             let message = "the file counts the frames of sound and not the packets that contain them";
             return Err(unsupported("unsupported_combination", message));

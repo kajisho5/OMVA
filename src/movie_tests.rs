@@ -611,7 +611,7 @@ fn packed(chunks: &[u32], per_packet: &[u32]) -> Vec<u8> {
     let count: u32 = chunks.iter().sum();
     let start = ftyp().len() as u32 + 8;
     let mut at = start;
-    let offsets: Vec<u32> = chunks.iter().map(|n| (at, at += n.div_ceil(6) * 8).0).collect();
+    let offsets: Vec<u32> = chunks.iter().map(|n| (at, at += n.div_ceil(per_packet[0]) * 8).0).collect();
     let runs: Vec<u32> = chunks.iter().enumerate().flat_map(|(i, &n)| [i as u32 + 1, n, 1]).collect();
     let table = |typ, rows: &[u32], width| full(typ, 0, 0, &[words(&[rows.len() as u32 / width]), words(rows)].concat());
     let stsd = full(b"stsd", 0, 0, &[words(&[per_packet.len() as u32]), entries].concat());
@@ -663,6 +663,20 @@ fn a_packet_of_sound_is_one_sample() {
     // Entries for which the tables would mean different things.
     assert!(open(&packed(&[12], &[6, 6])).is_ok());
     assert_eq!(code(open(&packed(&[12], &[6, 5]))), "unsupported_format");
+}
+
+#[test]
+fn packets_can_have_more_frames_than_bytes() {
+    // 64 frames in 8 bytes, as ADPCM has them. The tables count frames, which are more than
+    // the whole file has bytes.
+    let mut file = packed(&[6400], &[64]);
+    assert!(file.len() < 6400);
+    let movie = open(&file).unwrap();
+    assert_eq!((movie.tracks[0].samples.count(), movie.tracks[0].samples.length()), (100, 6400));
+    // So many frames are in no file of this size.
+    let at = inside(&file, b"stsz") + 8;
+    put(&mut file, at, 1 << 30);
+    assert!(open(&file).is_err());
 }
 
 #[test]

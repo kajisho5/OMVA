@@ -908,5 +908,58 @@ def overlapping(path):
     return " and ".join(texts.get(packet, "both") for packet in now).replace("both", "at 2.5 s both") or "nothing"
 
 
+def without_container(score, folder):
+    plain = folder("plain.mp4")
+    decoded = lambda path: ffmpeg("-i", path, "-map", "0:v", "-fps_mode", "passthrough", "-f", "md5", "-").decode().strip()
+    score.ask_of_files("H.264 written without a container", decoded(plain), decoded, "bare.h264",
+                       [plain, "--without", "1"], ["-i", plain, "-map", "0:v", "-c", "copy"])
+    # Nothing in this stream says that it has 30 pictures per second.
+    av1 = folder("stream.obu", lambda path: ffmpeg("-i", plain, "-an", *AV1, "-g", "60", path))
+    score.ask_of_files("the speed of an AV1 stream that does not state it", "refused", lambda path: "success with "
+                       + tool("ffprobe", "-show_entries", "stream=r_frame_rate", "-of", "csv=p=0", path).strip() + " pictures per second",
+                       "speed.mp4", [av1], ["-i", av1, "-c", "copy"])
+
+
+def adpcm(score, folder):
+    """Differences with four bits. The last block is filled up, and the file says how much of it is sound."""
+    sound = media.sound(10)
+    truth = samples(folder("sound.wav", lambda path: ffmpeg(*sound, "-c:a", "pcm_s16le", path)))
+
+    def look(path):
+        found = samples(path)
+        if len(found[0]) != len(truth[0]):
+            return f"{len(found[0])} samples instead of {len(truth[0])}"
+        noise = max(sum((a - b) ** 2 for a, b in zip(*pair)) / sum(b * b for b in pair[1]) for pair in zip(found, truth))
+        return "the sound" if noise < 0.01 else f"another sound ({10 * math.log10(noise):.0f} dB)"
+
+    for question, name, codec in (("ADPCM in WAV", "ms.wav", "adpcm_ms"), ("ADPCM in MOV", "ima.mov", "adpcm_ima_qt")):
+        source = folder(name, lambda path: ffmpeg(*sound, "-c:a", codec, path))
+        score.ask_of_files(question, "the sound", look, "decoded.wav", [source], ["-i", source, "-c:a", "pcm_s16le"])
+
+
+def more_pictures(score, folder):
+    plain = folder("plain.mp4")
+    for what, name, codec in (("a picture of uncompressed video with 10 bits", "v210.mov", ["-c:v", "v210"]),
+                              ("a picture of Hap", "hap.mov", ["-c:v", "hap"]),
+                              ("a picture of H.261", "h261.mov", ["-vf", "scale=352:288", "-c:v", "h261", "-q:v", "3", "-g", "60"]),
+                              ("a picture of Theora", "theora.ogv", ["-c:v", "libtheora", "-q:v", "8", "-g", "60"])):
+        source = folder(name, lambda path: ffmpeg("-i", plain, "-an", *codec, path))
+        score.ask_of_files(what, 75, number_of, "picture.png", [source, "--time", "2.5"], ["-ss", "2.5", "-i", source, "-frames:v", "1"])
+    moving = folder("moving.apng", lambda path: ffmpeg("-i", plain, "-an", "-t", "3", "-plays", "0", path))
+    score.ask_of_files("a picture of an animated PNG", 75, number_of, "picture.png", [moving, "--time", "2.5"], ["-ss", "2.5", "-i", moving, "-frames:v", "1"])
+
+
+def animations(score, folder):
+    short = folder("three-seconds.mp4", lambda path: media.movie(path, 90))
+    for question, name in (("the pictures of an animation in PNG", "animation.apng"), ("the pictures of an animation in WebP", "animation.webp")):
+        score.ask_of_files(question, list(range(90)), lambda path: media.numbers(path, (320, 180)), name, [short], ["-i", short, "-an"])
+    fast = folder("sixty.mp4", lambda path: media.movie(path, 120, rate=60))
+    # A hundredth of a second counts as a tenth in browsers, and GIF has no time between 0.01 and 0.02 s.
+    score.ask_of_files("60 pictures per second in GIF, of which every third would stay for 0.1 s", "refused", lambda path: "success",
+                       "fast.gif", [fast], ["-i", fast, "-an"])
+
+
 COMPONENTS = {function.__name__: function for function in
               (probe, remux, cut, extract, join, decode, loudness, silence, black, faults, frame, analyze, convert)}
+# Further questions about a component.
+MORE = {"remux": [without_container], "decode": [adpcm], "frame": [more_pictures], "convert": [animations]}

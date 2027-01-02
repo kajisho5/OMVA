@@ -1,8 +1,8 @@
-# OMVA Specification for AVI, FLV, Ogg, MPEG-PS, MXF, AIFF, CAF and AU v0.3 Draft
+# OMVA Specification for AVI, FLV, Ogg, MPEG-PS, MXF, AIFF, CAF, AU and Streams without a Container v0.4 Draft
 
-Created 2027-01-02. This document states how the components read and write files in these formats, and how they decode the two kinds of sound that most of them contain: MPEG audio within a movie, and sound that is not compressed. Error codes are those of the OMVA Error Taxonomy Registry.
+Created 2027-01-02. This document states how the components read and write files in these formats, and how they decode the two kinds of sound that most of them contain: MPEG audio within a movie, and sound that is not compressed. Streams that have no container, uncompressed pictures, H.261, Theora and ADPCM follow in §9 to §11. Error codes are those of the OMVA Error Taxonomy Registry.
 
-Status: Draft. Reference implementation: `src/avi_file.rs`, `src/flv_file.rs`, `src/ogg_file.rs`, `src/mpeg_ps_file.rs`, `src/mxf_file.rs`, `src/pcm_files_file.rs` (AIFF, AIFF-C, CAF, AU, RF64 and BW64), `src/byte_stream.rs` (pictures with start codes), `src/sound.rs` (decoding), and `src/writers/` and `src/mux/container.rs` (writing).
+Status: Draft. Reference implementation: `src/avi_file.rs`, `src/flv_file.rs`, `src/ogg_file.rs`, `src/mpeg_ps_file.rs`, `src/mxf_file.rs`, `src/pcm_files_file.rs` (AIFF, AIFF-C, CAF, AU, RF64 and BW64), `src/byte_stream.rs` (pictures with start codes), `src/sound.rs` (decoding), `src/writers/` and `src/mux/container.rs` (writing), `src/elementary/` (§9), `src/plain_pictures.rs`, `src/theora_dirac_h261/h261/`, `src/theora_full/` (§10) and `src/adpcm_file.rs` (§11).
 
 ## 1. The Design
 
@@ -23,6 +23,11 @@ What a file contains that a movie does not take over is named in `left_out`. Wha
 | CAF | Apple, [Core Audio Format Specification 1.0](https://developer.apple.com/library/archive/documentation/MusicAudio/Reference/CAFSpec/CAF_spec/CAF_spec.html) |
 | AU | The description of the format at McGill University (https://www.mmsp.ece.mcgill.ca/Documents/AudioFormats/AU/AU.html) |
 | RF64, BW64 | EBU Tech 3306, ITU-R BS.2088 |
+| IVF | The description at https://wiki.multimedia.cx/index.php/Duck_IVF. No standard of it exists |
+| H.261 | ITU-T H.261 |
+| Uncompressed pictures | Apple, [TN2162](https://developer.apple.com/library/archive/technotes/tn2162/_index.html) and the QuickTime File Format; Microsoft, [BITMAPINFOHEADER](https://learn.microsoft.com/windows/win32/api/wingdi/ns-wingdi-bitmapinfoheader) and the [YUV formats with 8 bits](https://learn.microsoft.com/windows/win32/medfound/recommended-8-bit-yuv-formats-for-video-rendering) |
+| ADPCM | Microsoft, "New Multimedia Data Types and Data Techniques"; Apple, QuickTime File Format and Core Audio Format |
+| Theora | Its specification could not be opened (the host is blocked here). The decoder is confirmed by files of libtheora and by what ffmpeg 9.1 decodes from them |
 | The order of the pictures of H.264 | ITU-T H.264 §8.2.1 |
 | The order of the pictures of MPEG-4 Visual, and its start codes | Descriptions of ISO/IEC 14496-2. Its text was not opened |
 | A-law and µ-law | ITU-T G.711 |
@@ -77,6 +82,8 @@ A track states what a decoder needs in front of each sample: one frame for AAC, 
 
 `tests/written-containers/run_tests.py` writes 16 movies to each of the 12 formats. ffmpeg 9.1 has to decode the same pictures and samples from the 51 files that come about as from their sources, and every packet has to have its time. None may have more than 1.25 times the bytes of a file of ffmpeg. The other 141 have to be refused, without a file. 74 files of 23 movies in all 20 codecs were compared once in the same way, all without a difference.
 
+`tests/more-formats/run_tests.py` covers §9 to §11. ffmpeg 9.1 writes the files. Streams have to have the same packets before and after, and a copy the same times. Uncompressed pictures have to be the same down to the last bit, those of H.261 and Theora within what the standard leaves open and exactly, and the samples of ADPCM exactly.
+
 `tests/readers/run_tests.py` compares every packet of 200 files with those of ffprobe by their SHA-256, and reads 2,400 damaged files.
 
 ## 8. Writing These Formats
@@ -103,16 +110,60 @@ A track states what a decoder needs in front of each sample: one frame for AAC, 
 9. Samples of 8 bits get a sign in AIFF, which has no others. That changes no sound
 10. The files have 0.8 to 1.08 times the bytes of those of ffmpeg 9.1. Only a transport stream with nothing but sound has 1.15 to 1.23 times as many, because the clock and the tables have packets of their own
 
-## 9. What Is Not Done
+## 9. Streams without a Container
+
+1. A file can have nothing but a stream: H.264, H.265, H.266, MPEG-1 and MPEG-2 with start codes, AV1 as a sequence of OBUs, H.261, and the sound of ac3-spec.md §3. IVF and YUV4MPEG2 have a header of their own for pictures, too. All are read as movies. `probe` can read H.266, and no component writes it: the record that an MP4 file needs is not formed
+2. **The times have to be stated.** MPEG-1, MPEG-2, H.261, IVF and YUV4MPEG2 state them. H.264, H.265, H.266 and AV1 can do so, if they promise pictures at even distances. If a stream does not, it is unsupported_format / missing_frame_rate. No rate is assumed: ffmpeg takes 25 pictures per second, and a movie with 30 plays too slowly then, without a word about it
+3. Encoders often write a clock and leave the promise out, as x264 and x265 do when ffmpeg calls them. The error then has `details.likely_rate`, which is what the clock would give. **`remux --input-rate <rate>` states the rate**, as a whole number, a decimal or a fraction. For a file that states its times, it is invalid_argument / invalid_request
+4. H.261 counts its pictures in 30000/1001 of a second. Pictures that the encoder left out show in this count, and the one in front of them stays
+5. The end of the output's name decides about writing:
+
+| End of the name | What is written |
+|---|---|
+| `.h264`, `.264`, `.avc` | H.264 with start codes and with the parameter sets in front of each key frame |
+| `.h265`, `.265`, `.hevc` | H.265 in the same way |
+| `.m1v`, `.m2v` | MPEG-1, MPEG-2 |
+| `.obu` | AV1 with temporal delimiters |
+| `.ivf` | AV1, VP8 or VP9 with its times |
+| `.ac3`, `.eac3`, `.ec3`, `.aac`, `.adts`, `.mp3` | The frames of the sound, one behind the other |
+
+6. **One track only.** A movie with a second one is refused, and `--without` or `extract` chooses. Nothing but IVF has times. So pictures have to follow each other evenly, and what is lost is named in `not_carried_over`: the rate if the stream does not state it, the beginning, the colours and the other things of §8-5
+7. The output is read again and compared with the movie as in §8-2. Delimiters and filling units are left out of the comparison, because they carry nothing. If the stream does not state its rate, that of the movie is used for reading it
+8. Within a stream, the size of the pictures, the rate and the format of the samples have to stay the same. Fields of H.264 that are not paired, H.265 in fields, hidden pictures of VP8, VP9 with 4:4:0 and several blocks in a frame of ADTS are unsupported_format. The checksums of ADTS are not calculated
+
+## 10. Uncompressed Pictures, Hap, H.261 and Theora
+
+1. **Uncompressed pictures** have whole pictures as samples, and the entry says how the bytes are arranged. Decoded are
+   - of QuickTime: `2vuy`, `yuvs`, `yuv2`, `v210`, `v216`, `v308`, `v408`, `v410`, `r210`, `R10k`, `b16g`, `b48r`, `b64a`, `24BG`, `BGRA`, `RGBA`, `L555` and `raw ` with 16, 24 and 32 bits
+   - of Windows (AVI, and Matroska with `V_MS/VFW/FOURCC` or `V_UNCOMPRESSED`): RGB with 15, 24 and 32 bits, `I420`, `IYUV`, `YV12`, `NV12`, `P010`, `Y42B`, `Y800`, `GREY` and the codes above
+   - YUV4MPEG2 with 4:2:0, 4:2:2, 4:4:4, with opacity and without colour, up to 16 bits
+2. A sample has to have exactly the bytes that its pictures need. Rows of `v210`, `r210` and `R10k` may be longer, as Apple's software writes them. Bits that have to be 0 and aren't are corrupt_file / invalid_bitstream
+3. RGB of Windows begins with its last row, unless its height is negative. The fourth byte of its 32 bits means nothing and is ignored. The opacity of `v408` goes from 16 to 235 by TN2162. `r210` and `R10k` are taken as full range
+4. Formats with a table of colours, Hap with real numbers or with opacity alone, and 4:1:1 are refused by name
+5. **Hap** is decoded from MOV, AVI and Matroska. **H.261** has pixels of 12:11. **Theora** is decoded from Ogg and Matroska; its size is that of the part that is to be shown, and the number of pictures has to be what the positions in the file say
+6. frame, black, faults and convert use all of them. They can be copied to where the codec has a name: uncompressed pictures, Hap and H.261 within MOV and MP4, Theora to Matroska. Writing them anew is not part of this version
+
+## 11. ADPCM
+
+1. Decoded are Microsoft's kind (WAV, AVI, MOV, Matroska), IMA's in the blocks of Windows and in the packets of QuickTime (`ima4` of MOV and CAF), and those of Yamaha and Oki. The result has 16 bits and is exact, because the formats define the arithmetic with whole numbers
+2. **What the file states about the number of samples counts.** The last block is filled up, and the `fact` chunk of WAV, the `pakt` chunk of CAF and the table of MOV say how much of it is sound. ffmpeg 9.1 plays the filling of WAV and MOV as well. A statement that the blocks cannot contain is corrupt_file / invalid_header
+3. Each block is a sample of the movie. Yamaha and Oki have no blocks with a head; they are divided every 1,024 frames and decoded one after the other from the start, so a part of them cannot begin in the middle
+4. A WAV file with ADPCM is read as a movie, unlike one with PCM. loudness and silence ask for a decoded file first
+5. ADPCM can be copied to MP4, MOV and Matroska, and `ima4` within MOV and MP4. It is not written to AVI, WAV and CAF
+
+## 12. What Is Not Done
 
 - Writing other combinations than those of §8: PCM, E-AC-3, Opus and DTS in the streams of MPEG, pictures in Ogg, several tracks in MXF, A-law and µ-law in the formats for sound alone, and cutting AAC apart to join it without an edit list
 - Several MPEG-4 pictures in one packet of AVI, which older DivX and Xvid files have, and H.263, VP6 and Screen Video in FLV without a stated size
+- Encoding the formats of §10 and §11, and H.266 without a container
+- Official test files for Theora, and files of cameras with uncompressed pictures
 - Wave64; encrypted FLV; MXF whose media lies in other files, or with several pieces on a track
 - Vorbis and Opus can be copied but not decoded
 - Files of cameras, capture cards and recorders were not at hand
 
-## 10. Change History
+## 13. Change History
 
+- v0.4 (2027-01-02): streams without a container (§9), uncompressed pictures, Hap, H.261 and Theora (§10), ADPCM (§11)
 - v0.3 (2027-01-02): MPEG audio of Layers I and II is decoded (§5)
 - v0.2 (2027-01-02): the formats are written (§8)
 - v0.1 (2027-01-02): first version

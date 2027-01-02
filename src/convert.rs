@@ -179,7 +179,7 @@ impl Request {
         let turned = options.value("--turn", quarters)?.map_or(Orientation::UPRIGHT, |count| Orientation::quarters(count as u32));
         let turn = if options.is_given("--mirror") { turned.then(Orientation::MIRRORED) } else { turned };
         let is_upright = options.is_given("--upright");
-        let rate = options.value("--rate", pictures::fraction)?;
+        let rate = options.value("--rate", omva::mux::rate)?;
         let qp = options.value("--qp", |value| value.parse().ok())?;
         let path = |name| options.value(name, |path| Some(path.to_string()));
         let number = options.value("--font-number", |value| value.parse().ok())?;

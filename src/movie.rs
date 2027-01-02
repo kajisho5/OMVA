@@ -996,7 +996,19 @@ impl Movie {
             let message = format!("--input-rate is for bare streams of pictures, which have no times; {path} is none");
             return Err(PErr::new("invalid_argument", "invalid_request", message));
         };
-        Movie::of_foreign(elementary::read(input, format, Some(rate))?)
+        let (above, below) = rate;
+        if below == 0 || above as u64 * 1000 < below as u64 || above as u64 > below as u64 * 1000 {
+            return Err(PErr::new("invalid_argument", "invalid_range", "--input-rate can be 1/1000 to 1000 pictures per second"));
+        }
+        // What the stream says itself is not overruled.
+        match elementary::read(input.clone(), format, None) {
+            Ok(_) => {
+                let message = format!("--input-rate is for streams that do not state their times, but {path} states them");
+                Err(PErr::new("invalid_argument", "invalid_request", message))
+            }
+            Err(e) if e.category == "unsupported_format" => Movie::of_foreign(elementary::read(input, format, Some(rate))?),
+            Err(e) => Err(e),
+        }
     }
 
     /// Read a file that is nothing but frames of MPEG audio. `read_any` does not do that,

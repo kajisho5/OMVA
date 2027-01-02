@@ -3,7 +3,7 @@
 | 項目 | 内容 |
 |---|---|
 | 文書名 | OMVA エラー分類レジストリ |
-| 版 | 0.13-draft（2027-01-02） |
+| 版 | 0.14-draft（2027-01-02） |
 | 状態 | **ドラフト・未公開**。OMVA 家族のエラー分類体系の単一の正本として、Fable レビュー（2026-12-07）指摘 #1 への対応として起草した |
 | 参照実装 | なし。本書は分類体系の定義であり、特定の実装の実挙動には従わない。各部品の実装は、各部品仕様と本書の両方に従う |
 | 参照する文書 | 全体設計 v0.3（§2.1 原則4「失敗は分類して返す」）、probe 契約仕様 0.4、ムービーモデル仕様 v0.6、第2段仕様（remux）v0.4、cut / extract / join 部品仕様 v0.2、decode 契約仕様 0.5、loudness 部品仕様 v0.5、silence 部品仕様 v0.2、映像デコードバックエンド契約仕様 0.5、frame 契約仕様 0.3、analyze 契約仕様 0.5、black 契約仕様 0.3 |
@@ -174,6 +174,7 @@
 | requires_video_decode | `decode_required` に統合した（§5 決定 D1）。再利用してはならない | （analyze 0.1 がシーン節で使用していた） | — | analyze 0.1 のみ（旧版） | analyze 仕様（廃止） |
 | no_samples | ファイルにトラックの記述はあるが、処理するサンプルが無い | メディアセグメントのない初期化セグメントのように、どのトラックにもサンプルが無い。extract / decode / frame / black: 選択したトラックにサンプルが無い。decode / frame / black: ファイルがどのサンプルも再生しない | 不可 | remux / cut / extract / join / convert / decode / share / frame / black / faults / analyze（節内） | ムービーモデル仕様 |
 | external_media_data | トラックのメディアが、入力の参照する別のファイルにある | 使用中のデータ参照が自己完結でなく、別のファイルを指している | 不可 | probe / remux / cut / extract / join / convert / decode / share / frame / black / faults / analyze | ムービーモデル仕様 |
+| missing_frame_rate | ストリームが、1秒あたりの画像の数を示していない | コンテナの無い H.264、H.265、H.266、AV1 のストリームに、フレームレートが無いか、時計はあっても等間隔の約束が無い。時計から計算した値を `details.likely_rate` に載せる | 可（`remux --input-rate`） | ムービーを読む全部の部品 | containers-spec.md §9 |
 | unsupported_edit_list | トラックの編集リストが、部品の再現できない方法でメディアを再生する | 1.0 以外の速度で再生する部分がある。decode: 休止と繰り返しの部分によって、メディアより 24 時間を超えて長くなる場合も含む。remux / cut / extract / join / black / analyze: 繰り返しの部分によって、表示されるサンプルの数がトラックのサンプル数より数百万多くなる場合も含む。remux / cut / extract / join / convert: 出力の形式に編集リストが無く（containers-spec.md §8）、隠す画像があるか、トラックが複数の部分をつないだものである場合も含む | 不可 | remux / cut / extract / join / convert / decode / share / frame / black / faults / analyze（節内） | decode 仕様 |
 | unsupported_output | 要求された種類のファイルを、その部品は書けない | decode: 出力パスが `.wav` で終わらない。share: `.srt` でも `.vtt` でも終わらないか、そのファイル形式では書き表せないテキストがある。remux / cut / extract / join / convert: 出力パスが、書き出せない形式の拡張子（`.flac`、`.wav`、`.wmv` など）で終わる。frame: 出力パスが、書き出せない画像形式の拡張子で終わるか、JPEG での透明な画像のように、形式が持てない画像である | 可（引数を直す） | decode / share / remux / cut / extract / join / convert / frame | decode 仕様、matroska-spec.md §8、frame 仕様 §7 |
 | unsupported_sample_rate | サンプルレートが、その部品の対応範囲に無い | AudioSpecificConfig の指標が予約値であるか、標準の表に無いサンプルレートである | 不可 | decode / share / convert / analyze（節内）/ エンコードバックエンド | decode 仕様、エンコードバックエンド仕様 |
@@ -318,7 +319,7 @@
 
 ## 8. バージョニング方針
 
-- 本書の版は `メジャー.マイナー` で表す（本書は 0.13-draft）
+- 本書の版は `メジャー.マイナー` で表す（本書は 0.14-draft）
 - **マイナーを上げる変更**: コードの追加、発生条件の要旨の明確化（意味が変わらない範囲）、使用部品の追加など、既存の利用者が壊れない変更
 - **メジャーを上げる変更**: カテゴリの新設、既存コードの定義・意味の変更、カテゴリ帰属の変更、リトライ可否の変更、コードの廃止、終了コードの変更
 - 既存コードの意味を変えるくらいなら、新しいコードを切ることを優先する（利用者のエラーハンドリングを黙って壊さない）
@@ -334,6 +335,7 @@
 
 ## 変更履歴
 
+- 0.14-draft（2027-01-02）: コンテナの無いストリームのために `missing_frame_rate`（unsupported_format）を登録した（containers-spec.md §9）
 - 0.13-draft 訂正（2027-01-02）: さらに12のコンテナと18の画像形式を書き出す（containers-spec.md §8、frame 契約仕様 0.11）。`unsupported_codec`、`unsupported_edit_list`、`unsupported_output` に、それに伴う条件を加えた。コード、カテゴリ、終了コードに変更は無い
 - 0.13-draft（2027-01-02）: convert のフィルタのために `invalid_filter`（invalid_argument）を登録した（フィルタ仕様 0.1）
 - 0.12-draft 訂正（2027-01-02）: AVI、FLV、Ogg、MPEG プログラムストリーム、MXF、AIFF、CAF、AU、RF64、GIF、WebP、JPEG 2000 を読むようになり（containers-spec.md、image-spec.md）、これらは `unsupported_format` ではなくなった。コード、カテゴリ、終了コードは変えていない

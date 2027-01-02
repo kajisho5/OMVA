@@ -3,7 +3,7 @@
 | 項目 | 内容 |
 |---|---|
 | 文書名 | OMVA decode 契約仕様 |
-| 版 | 0.10-draft（2027-01-02） |
+| 版 | 0.11-draft（2027-01-02） |
 | 状態 | **ドラフト・未公開**。バージョン 0.3 までの本仕様は、先に作られた実装の挙動を書き起こしたものだった。Fable レビュー（2026-12-07）指摘 #2「音声デコード部品の契約仕様が存在しないのに、3仕様が規範として参照している」への対応として起草した。バージョン 0.4 からは仕様を先に決め、実装がそれに従う |
 | 参照実装 | kajisho5/OMVA の decode（パッケージのバージョン 0.1.0、Rust、外部クレートゼロ）。デコーダ（AAC-LC、MPEG 音声、FLAC、AC-3、E-AC-3）と、音を時刻に合わせて置く処理は、ライブラリクレート `omva` にある。analyze も同じコードを使う |
 | 一次規格への参照 | ISO/IEC 14496-12（ISO BMFF、MP4/MOV の構造）、ISO/IEC 14496-3（MPEG-4 Audio、AAC のビットストリームと AudioSpecificConfig）、ISO/IEC 11172-3 / 13818-3（MPEG Audio、3つのレイヤーのフレーム構造）、RIFF/WAVE 形式（Microsoft、WAVE Format 仕様。出力形式として参照）、EBU Tech 3306（RF64。4 GiB を超える WAV ファイル） |
@@ -85,9 +85,10 @@ decode [--format <形式>] [--overwrite] [--track <n>] <入力ファイル> --ou
 | FLAC（`flac`） | §4 と flac-spec.md |
 | フレームだけのファイル（`ac3`、`eac3`、`adts`） | §4 と ac3-spec.md |
 | AVI、FLV、Ogg、MPEG-PS、MXF、AIFF、CAF、AU | §4 と containers-spec.md |
+| ADPCM の WAV | §4 と containers-spec.md §11 |
 | 最初のフレームが Layer III の MPEG オーディオ | §6 |
 | 最初のフレームが Layer I か II の MPEG オーディオ | §6.5 |
-| WAV | 出力が FLAC なら、サンプルを §7.5 のとおりに書き出す。それ以外は unsupported_format / unsupported_format。WAV から WAV では、することが無い |
+| そのほかの WAV | 出力が FLAC なら、サンプルを §7.5 のとおりに書き出す。それ以外は unsupported_format / unsupported_format。WAV から WAV では、することが無い |
 | エラー | 同じエラーを、同じ `details` で返す。WavPack や ASF のように、probe が名前を知っている形式なら、unsupported_format / unsupported_format になり、`details` がその名前を示す |
 
 ## 4. ISO BMFF 経路（MP4 / MOV / M4A）
@@ -594,6 +595,7 @@ decode が一部のデコーダとしか一致しない点は、ISO/IEC 13818-3 
 
 | 版 | 日付 | 内容 |
 |---|---|---|
+| 0.11-draft | 2027-01-02 | **ADPCM。** WAV、AVI、MOV、CAF、Matroska にある Microsoft、IMA、Yamaha、Oki の方式を復号する（containers-spec.md §11）。出力は §7.4 に従う。これまでは断っていた |
 | 0.10-draft | 2027-01-02 | **レイヤーI と II の MPEG 音声（§6.5）と、FLAC での出力（§7.5）。** そのための WAV の読み取り。これまでは、すべて拒否していた。ほかの入力に対する WAV ファイルは、これまでと同じである |
 | 0.9-draft | 2027-01-02 | **ムービーの中の MP3、圧縮していない音声、8つのコンテナの追加（§3、§4.2、containers-spec.md）。** これまでは、すべて拒否していた。ほかの入力に対する出力は、これまでと同じである |
 | 0.8-draft | 2027-01-02 | **AC-3、E-AC-3、フレームだけのファイル（§3、§4.2、ac3-spec.md）。** 16 ビットで 6 チャンネルまで書き出し、ヘッダにスピーカーの割り当てを書く。フィールド `decode.dialogue_level` と、CSV の `decode` の行の最後に列を1つ加えた。ADTS ヘッダ付きの `.aac` も読む。これまではどれも unsupported_format だった |

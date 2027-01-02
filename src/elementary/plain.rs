@@ -163,6 +163,9 @@ pub(super) fn h261(data:Input,rate:Option<(u32,u32)>) -> R<Stream> {
             moved.truncate(from+(end-start).div_ceil(8));
             // The rest of the last byte belongs to the next picture.
             if let Some(last)=moved.last_mut().filter(|_| (end-start)%8>0) { *last&=0xff<<(8-(end-start)%8); }
+            // The bits that fill up the file and those that fill up the picture can be a whole
+            // byte together. No picture ends with so many zeros.
+            if index+1==starts.len() && moved.last()==Some(&0) { moved.pop(); }
             (from,moved.len()-from)
         };
         let size=u32::try_from(size).map_err(|_|foreign::too_long())?;
@@ -212,7 +215,8 @@ mod tests {
             // The numbers of the pictures: 30, 1 and 2, which is 3 and 1 later.
             let packets:Vec<Vec<u8>>=frames.iter().zip([30,1,2]).map(|(frame,number)| encoder.encode(number,frame).unwrap()).collect();
             let direct:Vec<Vec<u8>>={ let mut d=Decoder::default(); packets.iter().map(|p| d.decode(p).unwrap().pixels).collect() };
-            // Behind each picture, the code of 11 bits that only fills up (H.261, table 1).
+            // The encoder fills up each picture to whole bytes with the code of 11 bits that means
+            // nothing (H.261, table 1). One more of them moves the next one away from a byte.
             let mut all=Vec::new();
             for packet in &packets {
                 shifts+=usize::from(all.len()%8!=0);

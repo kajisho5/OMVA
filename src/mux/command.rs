@@ -157,11 +157,30 @@ fn is_mpeg_audio(path: &str) -> R<bool> {
     Ok(matches!(crate::probe::kind(&Input::open(path)?)?, crate::probe::Kind::MpegAudio(_)))
 }
 
-/// Pictures per second: a whole number, or a fraction such as `30000/1001`.
+/// The rates of television are written with two or three digits, but mean these fractions.
+const TELEVISION: [(&str, u32); 8] = [
+    ("23.976", 24),
+    ("23.98", 24),
+    ("29.97", 30),
+    ("47.95", 48),
+    ("47.952", 48),
+    ("59.94", 60),
+    ("119.88", 120),
+    ("239.76", 240),
+];
+
+/// Pictures per second: `<N>`, `<N>/<D>` or a decimal number.
 pub fn rate(text: &str) -> Option<(u32, u32)> {
-    let (above, below) = text.split_once('/').unwrap_or((text, "1"));
-    let number = |text: &str| text.parse::<u32>().ok().filter(|&n| n > 0 && text.bytes().all(|b| b.is_ascii_digit()));
-    Some((number(above)?, number(below)?))
+    if let Some((_, whole)) = TELEVISION.iter().find(|rate| rate.0 == text) {
+        return Some((whole * 1000, 1001));
+    }
+    let read = |text: &str| text.bytes().all(|b| b.is_ascii_digit()).then(|| text.parse::<u32>().ok())?;
+    if let Some((whole, digits)) = text.split_once('.') {
+        let parts = 10u32.checked_pow(digits.len() as u32)?;
+        return Some((read(whole)?.checked_mul(parts)?.checked_add(read(digits)?)?, parts));
+    }
+    let (number, parts) = text.split_once('/').unwrap_or((text, "1"));
+    Some((read(number)?, read(parts)?))
 }
 
 /// The tracks of a movie, for the details of an error.
