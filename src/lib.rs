@@ -56,6 +56,7 @@ pub mod decimal;
 pub mod digest;
 pub mod edit_list;
 pub mod flac;
+pub mod flac_encoder;
 pub mod flac_file;
 pub mod font;
 mod gapless;
