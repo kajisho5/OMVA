@@ -1,4 +1,4 @@
-//! H.261 intra pictures, Theora identification and VC-2 parse units.
+//! H.261 video, Theora identification and VC-2 parse units.
 use crate::{corrupt,unsupported,PErr,R};
 fn bad(s:&str) -> PErr { corrupt("invalid_bitstream",s) }
 fn no(s:&str) -> PErr { unsupported("unsupported_format",s) }
@@ -62,86 +62,8 @@ impl<'a> Vc2<'a> {
     }
 }
 
-// Visit 8x8 blocks in GOB, macroblock and component order.
-fn blocks(cif:bool,mut gob:impl FnMut(usize,usize,usize,usize) -> R<()>) -> R<()> {
-    let cols = if cif {2} else {1};
-    let w = cols*176;
-    let n = w*144*cols;
-    for g in 0..3*cols*cols {
-        let group = if cif {g+1} else {2*g+1};
-        for mb in 0..33 {
-            let x = (g%cols*11+mb%11)*16;
-            let y = (g/cols*3+mb/11)*16;
-            for k in 0..6 {
-                let (start,stride) = if k<4 { ((y+k/2*8)*w+x+k%2*8,w) }
-                    else { (n+(k-4)*n/4+y/2*(w/2)+x/2,w/2) };
-                gob(if mb+k==0 {group} else {0},k,start,stride)?;
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Full planar Y, Cb, Cr 4:2:0. DC-only intra coding is lossy.
-pub fn h261_encode(cif:bool,tr:u8,p:&[u8]) -> R<Vec<u8>> {
-    if tr>=32 || p.len()!=if cif {152064} else {38016} { return Err(bad("invalid CIF or QCIF frame or temporal reference")); }
-    let mut bits = Vec::new();
-    let mut put = |n:usize,v:usize| { for j in (0..n).rev() { bits.push(((v>>j)&1) as u8); } };
-    put(20,16);
-    put(5,tr as usize);
-    put(7,if cif {14} else {6});
-    blocks(cif,|g,k,i,w| {
-        if g!=0 { put(16,1); put(4,g); put(6,2); }
-        if k==0 { put(5,17); }
-        let mut sum = 0usize;
-        for y in 0..8 { for x in 0..8 { sum+=p[i+y*w+x] as usize; } }
-        let dc = ((sum+32)/64).clamp(1,254);
-        put(8,if dc==128 {255} else {dc});
-        put(2,2);
-        Ok(())
-    })?;
-    while bits.len()%8!=0 { bits.extend([0,0,0,0,0,0,0,1,1,1,1]); }
-    Ok(bits.chunks_exact(8).map(|a| a.iter().fold(0,|v,x| (v<<1)|x)).collect())
-}
-
-pub fn h261_decode(b:&[u8]) -> R<(bool,u8,Vec<u8>)> {
-    if b.len()>4096 { return Err(no("expected one DC-only H.261 picture")); }
-    let mut pos = 0;
-    let get = |pos:&mut usize,n:usize| -> R<usize> {
-        if *pos+n>b.len()*8 { return Err(bad("short H.261 picture")); }
-        let mut v = 0;
-        for _ in 0..n {
-            v = v*2+((b[*pos/8]>>(7-*pos%8))&1) as usize;
-            *pos+=1;
-        }
-        Ok(v)
-    };
-    // H.261 4.2.3.1, Table 1. Consume only complete MBA stuffing
-    // words at legal boundaries. Never resynchronize across invalid bits.
-    let skip = |pos:&mut usize| {
-        loop {
-            let mut after = *pos;
-            if !matches!(get(&mut after,11),Ok(15)) { break; }
-            *pos = after;
-        }
-    };
-    if get(&mut pos,20)?!=16 { return Err(bad("wrong picture start code")); }
-    let tr = get(&mut pos,5)? as u8;
-    let cif = match get(&mut pos,7)? {6=>false,14=>true,_=>return Err(no("unsupported H.261 picture type"))};
-    let mut p = vec![0;if cif {152064} else {38016}];
-    blocks(cif,|g,k,i,w| {
-        if g!=0 && (get(&mut pos,16)?!=1 || get(&mut pos,4)?!=g || get(&mut pos,6)?!=2) { return Err(no("expected ordered H.261 groups with quantizer one")); }
-        if g!=0 { skip(&mut pos); }
-        if k==0 && get(&mut pos,5)?!=17 { return Err(no("need consecutive intra macroblocks")); }
-        let dc = match get(&mut pos,8)? {0|128=>return Err(bad("forbidden intra DC")),255=>128,v=>v as u8};
-        if get(&mut pos,2)?!=2 { return Err(no("AC coefficients not supported")); }
-        for y in 0..8 { p[i+y*w..i+y*w+8].fill(dc); }
-        if k==5 { skip(&mut pos); }
-        Ok(())
-    })?;
-    if pos!=b.len()*8 { return Err(bad("invalid H.261 stuffing")); }
-    Ok((cif,tr,p))
-}
+pub mod h261;
+pub use h261::{h261_encode,h261_decode};
 
 #[cfg(test)]
 mod tests {
