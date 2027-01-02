@@ -960,6 +960,16 @@ fn ac3_that_changes_or_is_damaged_is_refused() {
 }
 
 #[test]
+fn another_rate_is_noticed_although_decoding_begins_behind_the_change() {
+    let mut others = ac3::Encoder::new(44100, 2, 192).unwrap();
+    let mut units = ac3_frames(4, 2);
+    units.extend((0..8).map(|_| others.encode(&[500; 2 * 1536]).unwrap()));
+    let part = |from: i32| code(&movie(48000, &edited(ac3_track(units.clone(), 2), &[(1536, from * 1536)])));
+    assert_eq!(part(1), "");
+    assert_eq!(part(9), "unsupported_format");
+}
+
+#[test]
 fn files_of_ac3_are_read_to_their_end() {
     let units = ac3_frames(5, 2);
     let (whole, size) = (units.concat(), units[0].len());
