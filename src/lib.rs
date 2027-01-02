@@ -422,3 +422,4 @@ pub mod flv;
 pub mod ogg;
 pub mod mpeg_ps;
 pub mod mxf;
+pub mod pcm_files;
