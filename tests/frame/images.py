@@ -143,6 +143,31 @@ def test(t, tmp):
         t.check(f"jpeg with orientation {orientation} is upright", "error" not in report
                 and t.read_png_rgb(out)[:3] == turned(upright, 70, 50, orientation), str(report)[:300])
 
+    # Two samples of colour lie above each other after the turn, where they were side by side.
+    src = with_orientation(path("yuvj422p.jpg"), path("turned.jpg"), 6)
+    report = frame(src, jpg)
+    fmt = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=pix_fmt", "-of", "csv=p=0", jpg], capture_output=True, text=True).stdout.strip()
+    t.check("the subsampling of a turned jpeg is turned", (report.get("width"), report.get("height"), fmt) == (50, 70, "yuvj440p"), f"{fmt} {report}"[:300])
+
+    # Motion JPEG leaves out the tables that all its pictures have in common (ITU-T T.81, K.3).
+    usual = path("usual.mov")
+    ffmpeg(*source, "-c:v", "mjpeg", "-huffman", "default", "-pix_fmt", "yuvj420p", usual)
+    want = frame(usual, out) and t.read_png_rgb(out)[2]
+    data = open(usual, "rb").read()
+    # The marker of the tables becomes that of an application, which nobody reads.
+    without = data.replace(b"\xff\xc4", b"\xff\xe9")
+    open(usual, "wb").write(without)
+    report = frame(usual, out)
+    t.check("jpeg without tables", without != data and "error" not in report and t.read_png_rgb(out)[2] == want, str(report)[:300])
+
+    # A matrix of zeros leaves nothing of the pictures, and is taken for none.
+    data = bytearray(open(usual, "rb").read())
+    at = data.index(b"tkhd") + 44
+    data[at:at + 36] = bytes(36)
+    open(usual, "wb").write(data)
+    report = frame(usual, out)
+    t.check("a matrix of zeros", (report.get("width"), report.get("height")) == (70, 50) and t.read_png_rgb(out)[2] == want, str(report)[:300])
+
     # ---- movies of single pictures --------------------------------------
     for name, more, fmt in (("mjpeg.mov", ["-c:v", "mjpeg", "-q:v", "2"], "yuvj444p"), ("mjpeg.mp4", ["-c:v", "mjpeg", "-q:v", "2"], "yuvj444p"),
                             ("mjpeg.mkv", ["-c:v", "mjpeg", "-q:v", "2"], "yuvj444p"), ("png.mov", ["-c:v", "png"], "rgb24"),
@@ -155,6 +180,14 @@ def test(t, tmp):
             want = jpeg_rgb(want, 70, 50, 1, 1)
         t.check(f"{name}: picture 3", report.get("sample_index") == 3 and report.get("end_time") == 0.4
                 and largest(t.read_png_rgb(out)[2], want) <= (0 if fmt == "rgb24" else 4), str(report)[:300])
+    # Matroska has no name of its own for PNG, so that the writer has to choose the one of others.
+    remux = os.path.join(os.path.dirname(t.BIN), "remux" + os.path.splitext(t.BIN)[1])
+    moved = path("moved.mkv")
+    subprocess.run([remux, path("single-png.mov"), "--output", moved], check=True, capture_output=True)
+    names = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=codec_name", "-of", "csv=p=0", moved], capture_output=True, text=True).stdout.strip()
+    frame(moved, out, "--time", "0.3")
+    t.check("png in matroska", names == "png" and t.read_png_rgb(out)[2] == planes(path("single-png.mov"), 3, "rgb24")
+            and planes(moved, 3, "rgb24") == t.read_png_rgb(out)[2], names)
     clear_movie = path("clear.mov")
     ffmpeg(*source, "-vf", "format=rgba,colorchannelmixer=aa=0.5", "-c:v", "png", clear_movie)
     report = frame(clear_movie, out)
@@ -204,7 +237,7 @@ def test(t, tmp):
         png(path("hdr.png"), W, H, 8, 2, rows, chunk(b"cICP", bytes([9, transfer, 0, 1])))
         t.expect_error(f"a picture in {name}", [path("hdr.png"), "--output", err], "unsupported_format", "unsupported_format", err)
     t.expect_error("quality of a png", [movie, "--quality", "50", "--output", err], "invalid_argument", "invalid_range", err)
-    t.expect_error("another format", [movie, "--output", err[:-3] + "webp"], "unsupported_format", "unsupported_output", err[:-3] + "webp")
+    t.expect_error("another format", [movie, "--output", err[:-3] + "gif"], "unsupported_format", "unsupported_output", err[:-3] + "gif")
     for quality in ("0", "101", "x", ""):
         t.expect_usage(f"quality {quality!r}", [movie, "--quality", quality, "--output", jpg])
     whole = open(path("yuvj420p.jpg"), "rb").read()
