@@ -612,8 +612,9 @@ def frame(score, folder):
     ask("a picture of Motion JPEG", 75, folder("mjpeg.mov", lambda path: ffmpeg("-i", plain, "-an", "-c:v", "mjpeg", "-q:v", "3", path)), 2.5)
     ask("a picture of PNG in MKV", 75, folder("png.mkv", lambda path: ffmpeg("-i", plain, "-an", "-c:v", "png", path)), 2.5)
     ask("a picture of FFV1 in MKV", 75, folder("ffv1.mkv", lambda path: ffmpeg("-i", plain, "-an", "-c:v", "ffv1", path)), 2.5)
-    # Pictures that are drawn over the ones before them.
-    animation = ["-i", plain, "-an", "-t", "3", "-r", "10"]
+    # Pictures that are drawn over the ones before them. Every third one of the movie is taken by its
+    # number, because `-r 10` puts number 71 where 75 should be.
+    animation = ["-i", plain, "-an", "-t", "3", "-vf", "select=not(mod(n\\,3))", "-fps_mode", "passthrough"]
     ask("a picture of an animation in GIF", 75, folder("moving.gif", lambda path: ffmpeg(*animation, path)), 2.5)
     ask("a picture of an animation in WebP", 75, folder("moving.webp", lambda path: ffmpeg(*animation, "-c:v", "libwebp_anim", "-lossless", "1", path)), 2.5)
     # sYCC has all values (IEC 61966-2-1, Amendment 1), so that luma alone is a gray of the same value.

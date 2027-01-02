@@ -333,6 +333,7 @@
 
 ## 変更履歴
 
+- 0.12-draft 訂正（2027-01-02）: AVI、FLV、Ogg、MPEG プログラムストリーム、MXF、AIFF、CAF、AU、RF64、GIF、WebP、JPEG 2000 を読むようになり（containers-spec.md、image-spec.md）、これらは `unsupported_format` ではなくなった。コード、カテゴリ、終了コードは変えていない
 - 0.12-draft 訂正（2027-01-02）: JPEG と PNG を読む（image-spec.md）。`frame` は、書き出せない画像形式の名前に `unsupported_output` を返す。これまでは、その名前で PNG を書いていた。時間を必要とする部品は、画像1枚だけのファイルに `unsupported_format` を返す。コード、カテゴリ、終了コードは変わらない
 - 0.12-draft 訂正（2027-01-02）: `frame` と `convert` は、バックエンドがデコードする色差形式をすべて受け付け、自分では `unsupported_chroma_format` を返さなくなった。`unsupported_color_matrix` に、それに伴う条件を加えた。コード、カテゴリ、終了コードは変えていない
 - 0.12-draft 訂正（2027-01-02）: AC-3、E-AC-3、フレームだけのファイルを読むようになった（ac3-spec.md）。remux、cut、extract、join、convert は、書き出せない形式の名前を指定されたとき `unsupported_output` を返す。これまでは、その名前で MP4 を書いていた。コード、カテゴリ、終了コードは変えていない

@@ -333,6 +333,7 @@ Main migration work for each specification:
 
 ## Change History
 
+- 0.12-draft correction (2027-01-02): AVI, FLV, Ogg, MPEG program streams, MXF, AIFF, CAF, AU, RF64, GIF, WebP and JPEG 2000 are read (containers-spec.md, image-spec.md), and are no longer `unsupported_format`. No code, category or exit code changes
 - 0.12-draft correction (2027-01-02): JPEG and PNG are read (image-spec.md). `frame` returns `unsupported_output` for a name of a picture format it does not write. Until now it wrote a PNG with that name. Components that need a time return `unsupported_format` for a file with a single picture. No code, category or exit code changes
 - 0.12-draft correction (2027-01-02): `frame` and `convert` take every chroma format that a backend decodes, and no longer return `unsupported_chroma_format` themselves. `unsupported_color_matrix` has the condition that comes with it. No code, category or exit code changes
 - 0.12-draft correction (2027-01-02): AC-3, E-AC-3 and files of frames are read (ac3-spec.md). remux, cut, extract, join and convert return `unsupported_output` for a name that belongs to a format they do not write. Until now they wrote an MP4 under that name. No code, category or exit code changes
