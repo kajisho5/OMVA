@@ -25,6 +25,7 @@ What a file contains that a movie does not take over is named in `left_out`. Wha
 | RF64, BW64 | EBU Tech 3306, ITU-R BS.2088 |
 | IVF | The description at https://wiki.multimedia.cx/index.php/Duck_IVF. No standard of it exists |
 | H.261 | ITU-T H.261 |
+| The numbers of the kinds of ADPCM in WAV | RFC 2361, appendix A |
 | Uncompressed pictures | Apple, [TN2162](https://developer.apple.com/library/archive/technotes/tn2162/_index.html) and the QuickTime File Format; Microsoft, [BITMAPINFOHEADER](https://learn.microsoft.com/windows/win32/api/wingdi/ns-wingdi-bitmapinfoheader) and the [YUV formats with 8 bits](https://learn.microsoft.com/windows/win32/medfound/recommended-8-bit-yuv-formats-for-video-rendering) |
 | ADPCM | Microsoft, "New Multimedia Data Types and Data Techniques"; Apple, QuickTime File Format and Core Audio Format |
 | Theora | Its specification could not be opened (the host is blocked here). The decoder is confirmed by files of libtheora and by what ffmpeg 9.1 decodes from them |
@@ -115,7 +116,7 @@ A track states what a decoder needs in front of each sample: one frame for AAC, 
 1. A file can have nothing but a stream: H.264, H.265, H.266, MPEG-1 and MPEG-2 with start codes, AV1 as a sequence of OBUs, H.261, and the sound of ac3-spec.md §3. IVF and YUV4MPEG2 have a header of their own for pictures, too. All are read as movies. `probe` can read H.266, and no component writes it: the record that an MP4 file needs is not formed
 2. **The times have to be stated.** MPEG-1, MPEG-2, H.261, IVF and YUV4MPEG2 state them. H.264, H.265, H.266 and AV1 can do so, if they promise pictures at even distances. If a stream does not, it is unsupported_format / missing_frame_rate. No rate is assumed: ffmpeg takes 25 pictures per second, and a movie with 30 plays too slowly then, without a word about it
 3. Encoders often write a clock and leave the promise out, as x264 and x265 do when ffmpeg calls them. The error then has `details.likely_rate`, which is what the clock would give. **`remux --input-rate <rate>` states the rate**, as a whole number, a decimal or a fraction. For a file that states its times, it is invalid_argument / invalid_request
-4. H.261 counts its pictures in 30000/1001 of a second. Pictures that the encoder left out show in this count, and the one in front of them stays
+4. H.261 counts its pictures in 30000/1001 of a second. Pictures that the encoder left out show in this count, and the one in front of them stays; its still images of twice the size (Annex D) are refused
 5. The end of the output's name decides about writing:
 
 | End of the name | What is written |

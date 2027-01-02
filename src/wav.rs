@@ -253,7 +253,7 @@ pub(crate) fn codec(format: u16, width: u32) -> String {
         (2, _) => "adpcm_ms",
         (6, _) => "alaw",
         (7, _) => "mulaw",
-        (0x10 | 0x0203, _) => "adpcm_ima_oki",
+        (0x10 | 0x17, _) => "adpcm_ima_oki",
         (0x11, _) => "adpcm_ima_wav",
         (0x20, _) => "adpcm_yamaha",
         (0x50, _) => "mp2",

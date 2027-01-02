@@ -455,10 +455,9 @@ pub(super) fn read(data:Input,format:Format,rate:Option<(u32,u32)>) -> R<Stream>
     let mut sync=false;
     let mut extra=Vec::new();
     let mut length=data.length();
-    // Count actual IVF records, including hidden ones. A non-seekable
-    // writer may leave the count unset, which is not a complete file.
-    let count=dword(24);
-    if count==0 || count==u32::MAX { return Err(bad(24,"missing IVF frame count")); }
+    // Count actual IVF records, including hidden ones. A writer that cannot go back to the
+    // header leaves the count unset.
+    let count=Some(dword(24)).filter(|&count| count!=0 && count!=u32::MAX);
     let mut records=0u64;
     while at<data.length() {
         records+=1;
@@ -522,7 +521,7 @@ pub(super) fn read(data:Input,format:Format,rate:Option<(u32,u32)>) -> R<Stream>
         timing.push(offset,bytes,sync,pts,tick)?;
         at=end;
     }
-    if records!=u64::from(count) {
+    if let Some(count)=count.filter(|&count| records!=u64::from(count)) {
         return Err(bad(24,&format!("IVF declares {count} frames, found {records} records")));
     }
     if !hidden.is_empty() { return Err(bad(at,"VP9 stream ends before display")); }
@@ -545,7 +544,11 @@ pub(super) fn read(data:Input,format:Format,rate:Option<(u32,u32)>) -> R<Stream>
         _ => visual(b"vp09",&boxed(b"vpcC",&config)?,size)?,
     };
     let input=Input::joined(std::iter::once(data).chain(extra));
-    timing.finish(input,scale,entry,size)
+    let mut stream=timing.finish(input,scale,entry,size)?;
+    if count.is_none() {
+        stream.left_out.push("a check of the number of pictures, which the header does not state".into());
+    }
+    Ok(stream)
 }
 
 // ISO binding §2.4 allows the final OBU to occupy the rest of a sample.
@@ -756,9 +759,15 @@ mod tests {
         assert_eq!(frames.played[0].start,4004);
         let durations:Vec<_>=frames.samples.iter().map(|s|s.duration).collect();
         assert_eq!(durations,[2002,3003,3003]);
-        for count in [0,1,3,u32::MAX] {
+        for count in [1,3] {
             assert!(read(vp8_headers(count,&[0,1]),format,None).is_err());
         }
+        // Written to a pipe. Nobody can tell whether pictures are missing at the end.
+        for count in [0,u32::MAX] {
+            let stream=read(vp8_headers(count,&[0,1]),format,None).unwrap();
+            assert_eq!((stream.samples.count(),stream.left_out.len()),(2,1));
+        }
+        assert!(read(vp8_headers(2,&[0,1]),format,None).unwrap().left_out.is_empty());
         for last in [0,1,u64::MAX] {
             assert!(read(vp8_headers(2,&[1,last]),format,None).is_err());
         }

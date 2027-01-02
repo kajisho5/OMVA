@@ -217,9 +217,9 @@ impl Logical {
         let g = match self.clock {
             Some(Clock::Theora(..)) if g== -1 => return Ok(()),
             Some(Clock::Theora(shift,from,duration)) => {
-                let pictures = (g>>shift)+(g&((1<<shift)-1))+from;
-                if g<0 || pictures>1<<40 { return Err(bad("invalid granule of Theora")); }
-                pictures*i64::from(duration)
+                let pictures = (g>>shift).checked_add(g&((1<<shift)-1)).and_then(|n| n.checked_add(from)).filter(|_| g>=0);
+                let end = pictures.and_then(|n| n.checked_mul(i64::from(duration)));
+                end.ok_or_else(|| bad("invalid granule of Theora"))?
             }
             _ => g,
         };

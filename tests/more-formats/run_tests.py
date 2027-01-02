@@ -60,6 +60,8 @@ def check_streams(d):
         report = program("remux", source, "--output", out, "--overwrite")
         assert frames(out) == frames(source), (name, "what ffmpeg reads")
         assert states_rate or any("per second" in text for text in report["not_carried_over"]), (name, report)
+        if name.endswith(("m1v", "m2v", "ivf")):
+            program("remux", out, "--input-rate", "25", "--output", d / "back.mp4", "--overwrite", fails="invalid_request")
         for back in ("back.mp4", "back.mkv"):
             # ffmpeg writes no time for a packet of MPEG video in MP4 that it cannot tell.
             back, rate = d / back, [] if states_rate else ["--input-rate", RATE]
@@ -114,6 +116,7 @@ def check_animations(d):
         out = d / name
         report = program("convert", source, "--plays", "3", "--output", out, "--overwrite")
         assert report["verified"], report
+        assert report["animation"]["is_lossless"] == (not name.endswith("gif")), report
         pictures[name] = decoded(out, "rgb24", *(["-t", "0.6"] if name.endswith("gif") else []))[:15 * n]
         assert animation_times(out) == [4] * 15 and len(pictures[name]) == 15 * n, (name, animation_times(out), len(pictures[name]) / n)
     assert pictures["moving.apng"] == pictures["moving.webp"], "the formats without loss"
@@ -244,7 +247,32 @@ def check_theora(d):
     copy = d / "copy.mkv"
     program("remux", make(path, *source, "-pix_fmt", "yuv420p"), "--output", copy, "--overwrite")
     assert frames(copy) == frames(path)
+    # A rate and a position whose product needs more than 64 bits, and the greatest position.
+    data = path.read_bytes()
+    last = data.rindex(b"OggS")
+    for behind, patch in ((26, struct.pack(">I", 2 ** 32 - 1)), (7, bytes([3, 2, 0]))):
+        header = data.index(b"\x80theora") + behind
+        broken = bytearray(data)
+        broken[header:header + len(patch)] = patch
+        broken[last + 6:last + 14] = struct.pack("<q", 2 ** 63 - 1 if behind == 7 else 2 ** 40)
+        for page in (0, last):
+            broken[page:] = with_checksum(broken[page:])
+        (d / "broken.ogv").write_bytes(broken)
+        program("probe", d / "broken.ogv", fails="invalid_bitstream")
     print("[OK] Theora")
+
+
+def with_checksum(data):
+    """`data` with the checksum of the Ogg page that it begins with (RFC 3533, section 6)."""
+    size = 27 + data[26] + sum(data[27:27 + data[26]])
+    data[22:26] = bytes(4)
+    value = 0
+    for byte in data[:size]:
+        value ^= byte << 24
+        for _ in range(8):
+            value = (value << 1 ^ (0x04C11DB7 if value >> 31 else 0)) & 0xFFFFFFFF
+    data[22:26] = value.to_bytes(4, "little")
+    return data
 
 
 def samples(path):

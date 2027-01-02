@@ -88,7 +88,7 @@ impl<'a> AudioFile<'a> {
         let fmt = format.filter(|p| p.len()>=16 && p.len()!=17).ok_or_else(|| bad("missing or short WAVE format"))?;
         let data = payload.ok_or_else(|| bad("missing WAVE data"))?;
         let codec = match short(fmt) {
-            2=>Microsoft,16|0x0203=>Oki,17=>Ima,32=>Yamaha,_=>return Err(no("unknown WAVE ADPCM codec")),
+            2=>Microsoft,16|23=>Oki,17=>Ima,32=>Yamaha,_=>return Err(no("unknown WAVE ADPCM codec")),
         };
         let channels = short(&fmt[2..]);
         let rate = le(&fmt[4..]) as u32;
@@ -115,11 +115,7 @@ impl<'a> AudioFile<'a> {
             stream = stream.with_coefficients(&pairs)?;
         }
         let mut file = Self::raw(stream,rate,data,align)?;
-        if short(fmt)==0x0203 {
-            if channels!=1 || align!=1 || !matches!(rate,6000|8000) || !extra.is_empty() {
-                return Err(bad("invalid Dialogic WAVE header"));
-            }
-        } else if codec==Oki && !extra.is_empty() {
+        if codec==Oki && !extra.is_empty() {
             if extra.len()!=2 { return Err(bad("expected one OKI emphasis word")); }
             file.pole = Some(short(extra) as u16);
         }
@@ -261,7 +257,7 @@ impl Adpcm {
         let tag:u16 = match self.codec() {
             Microsoft=>2,Ima=>17,
             Yamaha if align==1 && matches!(rate,5125|7350|9600|11025|22050|44100)=>32,
-            Oki if dialogic=>0x0203,
+            Oki if dialogic=>23,
             Oki if align==1 && matches!(rate,8000|11025|22050|44100)=>16,
             Oki|Yamaha=>return Err(bad("invalid WAVE rate or alignment for OKI or Yamaha")),
             _=>return Err(no("expected a WAVE ADPCM codec")),

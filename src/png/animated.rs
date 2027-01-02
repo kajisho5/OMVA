@@ -183,5 +183,12 @@ mod tests {
         for end in 0..file.len() {
             assert!(layout(&file[..end]).is_err(), "{end}");
         }
+        // acTL says that there are six pictures, and there are five.
+        let at = file.windows(4).position(|d| d == b"acTL").unwrap();
+        let mut more = file.clone();
+        more[at + 7] += 1;
+        let checksum = crate::png::crc(&more[at..at + 12]).to_be_bytes();
+        more[at + 12..at + 16].copy_from_slice(&checksum);
+        assert!(layout(&more).is_err());
     }
 }

@@ -25,6 +25,7 @@
 | RF64、BW64 | EBU Tech 3306、ITU-R BS.2088 |
 | IVF | https://wiki.multimedia.cx/index.php/Duck_IVF の説明。規格は存在しない |
 | H.261 | ITU-T H.261 |
+| WAV にある ADPCM の方式の番号 | RFC 2361 の appendix A |
 | 非圧縮の画像 | Apple の [TN2162](https://developer.apple.com/library/archive/technotes/tn2162/_index.html) と QuickTime File Format、Microsoft の [BITMAPINFOHEADER](https://learn.microsoft.com/windows/win32/api/wingdi/ns-wingdi-bitmapinfoheader) と [8ビットの YUV 形式](https://learn.microsoft.com/windows/win32/medfound/recommended-8-bit-yuv-formats-for-video-rendering) |
 | ADPCM | Microsoft の "New Multimedia Data Types and Data Techniques"、Apple の QuickTime File Format と Core Audio Format |
 | Theora | 仕様書は開けなかった（この環境ではホストが遮断されている）。libtheora のファイルと、ffmpeg 9.1 の復号結果で確かめた |
@@ -115,7 +116,7 @@ probe は `format_name` に `avi`、`flv`、`ogg`、`mpeg`、`mxf`、`aiff`、`c
 1. ストリームだけのファイルがある。スタートコードのある H.264、H.265、H.266、MPEG-1、MPEG-2、OBU を並べた AV1、H.261 と、ac3-spec.md §3 の音声である。IVF と YUV4MPEG2 には、画像のための独自のヘッダーがある。どれもムービーとして読む。H.266 は `probe` で読めるが、書き出す部品はない。MP4 のファイルに必要なレコードを作らないためである
 2. **時刻が示されていなければならない。** MPEG-1、MPEG-2、H.261、IVF、YUV4MPEG2 は示している。H.264、H.265、H.266、AV1 は、画像が等間隔だと約束している場合に限り示せる。示していないストリームは unsupported_format / missing_frame_rate とする。フレームレートを仮定することはしない。ffmpeg は毎秒25枚とみなすので、30枚の映像が、何も知らされないまま遅く再生される
 3. エンコーダーは、時計だけを書いて約束を省くことが多い。ffmpeg から呼んだ x264 と x265 がそうである。この場合、エラーの `details.likely_rate` に、時計から計算した値を載せる。**`remux --input-rate <rate>` でフレームレートを指定する。** 整数、小数、分数のどれでもよい。時刻を示しているファイルに指定すると、invalid_argument / invalid_request とする
-4. H.261 は、画像を 30000/1001 分の1秒の単位で数える。エンコーダーが省いた画像はこの番号に現れ、その前の画像が表示され続ける
+4. H.261 は、画像を 30000/1001 分の1秒の単位で数える。エンコーダーが省いた画像はこの番号に現れ、その前の画像が表示され続ける。大きさが2倍の静止画（Annex D）は断る
 5. 書き出しは、出力の名前の末尾で決まる。
 
 | 名前の末尾 | 書き出すもの |

@@ -144,6 +144,8 @@ pub(super) fn h261(data:Input,rate:Option<(u32,u32)>) -> R<Stream> {
         at+=behind;
     }
     let (Some(0),Some(is_cif))=(starts.first(),bits(&bytes,28,1)) else { return Err(invalid("no start of an H.261 picture at byte 0")) };
+    // Annex D: four pictures that are the parts of one of twice the size, whose number is no time.
+    if starts.iter().any(|&start| bits(&bytes,start+29,1)==Some(0)) { return Err(unsupported("still images of H.261 (Annex D)")); }
     let (width,height)=if is_cif==1 {(352,288)} else {(176,144)};
     let number=|at:usize| bits(&bytes,at+20,5).unwrap_or(0);
     let ends:Vec<usize>=starts[1..].iter().copied().chain([bytes.len()*8]).collect();
@@ -161,8 +163,7 @@ pub(super) fn h261(data:Input,rate:Option<(u32,u32)>) -> R<Stream> {
                 moved.push(((u16::from(bytes[at])<<8|u16::from(next))>>(8-shift)) as u8);
             }
             moved.truncate(from+(end-start).div_ceil(8));
-            // The rest of the last byte belongs to the next picture.
-            if let Some(last)=moved.last_mut().filter(|_| (end-start)%8>0) { *last&=0xff<<(8-(end-start)%8); }
+            // The rest of the last byte is the beginning of the next picture, which has zeros there.
             // The bits that fill up the file and those that fill up the picture can be a whole
             // byte together. No picture ends with so many zeros.
             if index+1==starts.len() && moved.last()==Some(&0) { moved.pop(); }
@@ -235,5 +236,9 @@ mod tests {
             }
         }
         assert!(shifts>0);
+        // A still image of 352x288 in four parts.
+        let still=crate::theora_dirac_h261::h261::encode_still(false,Rate::Quantizer(8),&vec![90;352*288*3/2]).unwrap();
+        assert!(is_h261(&still));
+        assert_eq!(h261(still.clone().into(),None).err().unwrap().category,"unsupported_format");
     }
 }

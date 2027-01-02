@@ -1,4 +1,4 @@
-// Compile against #264. The two planes deliberately use opposite row directions.
+// The two planes deliberately use opposite row directions.
 use omva::raw_video::{Format,Layout,Rows,HapFrame,HapFormat,HapCompression,Y4mReader};
 
 #[test]

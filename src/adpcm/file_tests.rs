@@ -117,7 +117,7 @@ fn continuous_wave_formats() {
     for rate in [6000,8000] {
         let wave = oki.write_dialogic(&input,rate).unwrap();
         let f = AudioFile::read(&wave).unwrap();
-        assert_eq!(&wave[20..22],&[3,2]);
+        assert_eq!(&wave[20..22],&[0x17,0]);
         assert_eq!(f.payload(),oki.write_vox(&input).unwrap());
         assert_eq!(f.oki_pole(),None);
     }

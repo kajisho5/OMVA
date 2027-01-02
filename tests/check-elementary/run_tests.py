@@ -7,7 +7,10 @@ import subprocess
 import sys
 import tempfile
 
-exe=Path(sys.argv[1]).resolve()
+ROOT=Path(__file__).resolve().parents[2]
+if len(sys.argv)<2:
+    subprocess.run(['cargo','build','--release','--quiet','--example','elementary'],cwd=ROOT,check=True)
+exe=Path(sys.argv[1]).resolve() if len(sys.argv)>1 else ROOT/'target/release/examples/elementary'
 def run(*args):
     p=subprocess.run(args,capture_output=True,timeout=60)
     assert p.returncode==0,(args,p.stderr[-800:])

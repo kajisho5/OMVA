@@ -439,6 +439,7 @@ mod tests {
         assert_eq!(all(entry(b"b64a", 64, None), &[0, 9, 0, 1, 0, 2, 1, 3, 0, 8, 0, 4, 0, 5, 0, 6]), [vec![2, 5], vec![259, 6], vec![1, 4], vec![9, 8]]);
         assert_eq!(all(entry(b"b48r", 48, None), &[0, 1, 0, 2, 1, 3, 0, 4, 0, 5, 0, 6]), [vec![2, 5], vec![259, 6], vec![1, 4]]);
         assert_eq!(all(entry(b"b16g", 16, None), &[1, 2, 0, 3]), [vec![258, 3]]);
+        assert!(entry(b"b16g", 16, None).stated().color.full_range);
         // R 31, G 0, B 1, and the same in the order of Windows. 31 is white.
         assert_eq!(all(entry(b"raw ", 16, None), &[0x7C, 1, 0, 0]), [vec![0, 0], vec![8, 0], vec![255, 0]]);
         assert_eq!(all(entry(b"L555", 16, None), &[1, 0x7C, 0, 0]), [vec![0, 0], vec![8, 0], vec![255, 0]]);

@@ -641,7 +641,7 @@ impl Serial {
             }
             SerialDecoder::Ffv1(decoder, config) => Some(of_ffv1(number, decoder.decode(&unit.data)?, config)?),
             SerialDecoder::Plain(coding) => Some(coding.decode(number, &unit.data)?),
-            SerialDecoder::H261(decoder, color) => Some(of_h261(number, decoder.decode(&unit.data)?, color)),
+            SerialDecoder::H261(decoder, color) => Some(of_h261(number, decoder.decode(&unit.data)?, color)?),
             SerialDecoder::Theora(decoder, info, color) => Some(of_theora(number, &decoder.decode(&unit.data)?, info, color)?),
         };
         let picture = picture.map(Arc::new);
@@ -653,11 +653,14 @@ impl Serial {
     }
 }
 
-fn of_h261(number: u32, picture: h261::Picture, color: &ColorInfo) -> Picture {
+fn of_h261(number: u32, picture: h261::Picture, color: &ColorInfo) -> R<Picture> {
+    if picture.still {
+        return Err(unsupported("unsupported_element", "still images of H.261 (Annex D), whose four parts make one picture"));
+    }
     let (width, height) = if picture.cif { (352, 288) } else { (176, 144) };
     let (luma, chroma) = picture.pixels.split_at(width * height);
     let (blue, red) = chroma.split_at(chroma.len() / 2);
-    Picture::Bytes(hevc::Frame {
+    Ok(Picture::Bytes(hevc::Frame {
         source_index: number,
         random_access: number == 0,
         width: width as u32,
@@ -668,7 +671,7 @@ fn of_h261(number: u32, picture: h261::Picture, color: &ColorInfo) -> Picture {
         color: completed(VP8_COLOR, color),
         sample_aspect: H261_PIXEL,
         is_interlaced: false,
-    })
+    }))
 }
 
 fn of_theora(number: u32, picture: &theora_full::Picture, info: &theora_full::Info, color: &ColorInfo) -> R<Picture> {

@@ -33,12 +33,12 @@ fn short(d: &[u8], at: usize) -> u16 {
     u16::from_le_bytes([d[at], d[at + 1]])
 }
 
-/// The kind with a format tag of Windows.
+/// The kind with a format tag of Windows (RFC 2361, appendix A).
 fn codec_of(tag: u16) -> Option<Codec> {
     Some(match tag {
         0x02 => Codec::Microsoft,
         0x11 => Codec::Ima,
-        0x10 | 0x0203 => Codec::Oki,
+        0x10 | 0x17 => Codec::Oki,
         0x20 => Codec::Yamaha,
         _ => return None,
     })
@@ -365,10 +365,23 @@ mod tests {
         assert_eq!(decoded(&file).unwrap().1.len(), 1000);
         file[at..at + 4].copy_from_slice(&30000u32.to_le_bytes());
         assert_eq!(decoded(&file).unwrap_err().code, "invalid_header");
+        file[at..at + 4].copy_from_slice(&1000u32.to_le_bytes());
         // The number of samples in a block.
         let at = file.windows(4).position(|d| d == b"fmt ").unwrap() + 8 + 18;
         file[at] ^= 1;
         assert_eq!(decoded(&file).unwrap_err().code, "invalid_header");
+    }
+
+    #[test]
+    fn packets_of_caf_have_34_bytes_and_64_samples() {
+        let file = Adpcm::new(Codec::QuickTime, 2).unwrap().write_caf(&tone(3000, 2), 8000).unwrap();
+        let at = file.windows(4).position(|d| d == b"ima4").unwrap();
+        // The bytes and the samples of a packet.
+        for field in [at + 8, at + 12] {
+            let mut wrong = file.clone();
+            wrong[field + 3] += 2;
+            assert_eq!(decoded(&wrong).unwrap_err().code, "invalid_header");
+        }
     }
 
     #[test]
