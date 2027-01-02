@@ -16,6 +16,9 @@ def run(*args,ok=True):
 
 
 def verify(folder):
+    def decode(file,fmt):
+        return run("ffmpeg","-v","error","-xerror","-i",file,"-f",fmt,"pipe:1")
+
     path,back = folder/"input.mxf",folder/"result.mxf"
     for fmt,pattern in [("mxf",b"Op1a"),("mxf_opatom",b"OpAtom")]:
         args = ["ffmpeg","-v","error","-y","-f","lavfi","-i","sine=frequency=400:sample_rate=48000:duration=0.4"]
@@ -24,8 +27,6 @@ def verify(folder):
         run(*args,"-c:a","pcm_s16le","-f",fmt,path)
         assert run(BIN,"copy",path,back).strip()==pattern
         assert path.read_bytes()==back.read_bytes()
-        def decode(file,fmt):
-            return run("ffmpeg","-v","error","-xerror","-i",file,"-f",fmt,"pipe:1")
         original = decode(back,"s16le")
         assert any(original)
         run(BIN,"silence-pcm",path,back)
@@ -36,6 +37,23 @@ def verify(folder):
         for bad in (data[:16],data[:-1],data[:16]+bytes([136])+bytes([255])*8):
             path.write_bytes(bad)
             run(BIN,"copy",path,back,ok=False)
+
+    for op in ("opatom","op1a"):
+        for bits in (16,24):
+            for channels in (1,2,8):
+                prefix = f"0001020304058007a0090a0b{bits:02x}{channels:02x}{int(op=='op1a'):02x}"
+                samples = bytes(range(256))*(19200*channels*(bits//8)//256)
+                raw = folder/"input.raw"
+                raw.write_bytes(samples)
+                args = [BIN,op,channels,bits,prefix,raw]
+                run(*args,path)
+                run(*args,back)
+                assert path.read_bytes()==back.read_bytes()
+                run(BIN,"copy",path,back)
+                assert path.read_bytes()==back.read_bytes()
+                assert decode(back,f"s{bits}le")==samples
+                raw.write_bytes(samples[:-1])
+                run(*args,path,ok=False)
 
 
 if __name__ == "__main__":

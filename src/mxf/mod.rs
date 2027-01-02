@@ -1,3 +1,7 @@
+mod primer;
+mod pcm;
+pub use pcm::write_pcm;
+
 use crate::{corrupt,unsupported,PErr,R};
 
 fn bad(msg:&str) -> PErr { corrupt("invalid_bitstream",msg) }
@@ -107,7 +111,8 @@ fn pattern(ul:[u8;16]) -> R<Pattern> {
 
 pub fn read(bytes:&[u8]) -> R<File<'_>> {
     let mut r = Reader(bytes);
-    let mut items = vec![];
+    let mut items:Vec<Item<'_>> = vec![];
+    let mut min_end = 0;
     let mut op = None;
     let mut previous = 0;
     let mut footer = None;
@@ -132,7 +137,15 @@ pub fn read(bytes:&[u8]) -> R<File<'_>> {
                 footer = Some(target);
             }
             found_footer = key[13]==4;
-            p.take(32)?;
+            let header_size = p.be64()?;
+            let index_size = p.be64()?;
+            if (index_size==0)!=(p.be32()?==0) { return Err(bad("inconsistent partition index SID")); }
+            if offset<min_end { return Err(bad("overlapping MXF partition data")); }
+            min_end = (bytes.len()-r.0.len()).checked_add(
+                header_size.checked_add(index_size).and_then(|n| usize::try_from(n).ok())
+                    .ok_or_else(|| bad("invalid partition sizes"))?
+            ).filter(|&n| n<=bytes.len()).ok_or_else(|| bad("truncated partition metadata or index"))?;
+            p.take(12)?;
             let label = pattern(p.word()?)?;
             if op.is_some_and(|v| v!=label) { return Err(bad("operational pattern changed")); }
             op = Some(label);
@@ -140,6 +153,18 @@ pub fn read(bytes:&[u8]) -> R<File<'_>> {
             let size = p.be32()?;
             if size!=16 || u64::from(count)*16!=p.0.len() as u64 { return Err(bad("invalid essence container batch")); }
         } else if offset==0 { return Err(bad("MXF header partition required")); }
+        if key[..7]==[6,14,43,52,2,5,1] && key[8..]==[13,1,2,1,1,17,1,0] {
+            if !found_footer || !r.0.is_empty() || offset<min_end { return Err(bad("misplaced random index pack")); }
+            let mut rip = Reader(item.value);
+            for part in items.iter().filter(|p| p.partition()) {
+                if rip.take(4)?!=&part.value[60..64] || rip.be64()?!=part.offset as u64 {
+                    return Err(bad("random index entry disagrees with partition"));
+                }
+            }
+            if rip.be32()? as usize!=bytes.len()-offset || !rip.0.is_empty() {
+                return Err(bad("incorrect random index length"));
+            }
+        }
         media |= item.essence().is_some();
         items.push(item);
     }
