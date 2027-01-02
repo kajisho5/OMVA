@@ -86,7 +86,7 @@ SLOWER = {
     ("decode", "5 min of AC-3 in 5.1"): (1.8, "the output is read back and compared, and the decoder has no vector instructions written by hand. The ratio depends on the processor: 1.1 and 1.4 were measured"),
     ("black", "1 min of 1080p"): (1.7, SLOW_PICTURES),
     ("black", "20 s of interlaced 1080p"): (1.9, SLOW_PICTURES + ". The ratio depends on the processor: 1.0 and 1.5 were measured"),
-    ("black", "20 s of 1080p in 4:2:2 with 10 bits"): (2.6, SLOW_PICTURES + ". The ratio depends on the processor: 1.6 was measured"),
+    ("black", "20 s of 1080p in 4:2:2 with 10 bits"): (3.6, SLOW_PICTURES + ". The ratio depends on the processor: 1.6 and 2.8 were measured"),
     ("black", "20 s of 1080p with one key frame"): (2.6, SLOW_PICTURES),
     ("black", "20 s of HEVC in 1080p"): (11, SLOW_HEVC + ". OMVA also compares the checksum of each picture"),
     ("faults", "1 min of 1080p"): (3.9, SLOW_PICTURES + ". Every picture has to be decoded. The ratio depends on the processor: 2.0 to 3.1 were measured"),
