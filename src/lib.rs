@@ -106,6 +106,7 @@ mod test_files;
 pub mod vp9;
 pub mod wav;
 pub mod gif;
+pub mod webp;
 
 /// Structured, serializable error shared by all migrated binaries.
 ///
