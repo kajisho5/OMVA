@@ -107,6 +107,12 @@ def programs(d):
     wanted = red + green + blue + blue + green + red + red + green + green
     report = movies.check_pixels(src, "gif", d, (3, 1), [0, .2, .4, .6], wanted)
     assert report["format"]["left_out"] == ["repetition (5 times)"] and report["format"]["unrecognized_bytes"] == 4, report
+    # The 12th byte says how wide a pixel is: (113 + 15) / 64 = 2 times its height.
+    data = bytearray(src.read_bytes())
+    data[12] = 113
+    src.write_bytes(data)
+    stream = movies.program("probe", src)["streams"][0]
+    assert (stream["width"], stream["display_width"], stream["display_height"]) == (3, 6, 1), stream
     made([(0, [0,1,2], 1, 20)], end=b"")
     movies.program("frame", src, "--output", d / "x.png", fails="truncated")
     print("[OK] programs: pictures, times, repetition, pieces and what happens to them, a file that is cut off")

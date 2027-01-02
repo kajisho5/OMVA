@@ -196,7 +196,7 @@ fn is_rgb(look: &jpeg2000::Look, data: &[u8]) -> R<bool> {
     Ok(match look.colours {
         Some(17 | 18) => false,
         Some(_) => look.coloured == 3,
-        None => look.channels == 3 && jpeg2000::component_sizes(data)?.iter().all(|&size| size == (look.width, look.height)),
+        None => look.channels == 3 && jpeg2000::plane_sizes(data)?.iter().all(|&size| size == (look.width, look.height)),
     })
 }
 
@@ -207,57 +207,61 @@ fn jpeg2000_planes(data: &[u8]) -> R<Planes> {
         let message = format!("the JPEG 2000 picture has {} channels, and does not say what all of them are", look.channels);
         return Err(unsupported("unsupported_format", &message));
     }
-    let image = jpeg2000::decode(data)?;
-    let mut planes = image.planes;
-    let sizes = match jpeg2000::component_sizes(data)? {
-        // A palette makes all channels from one component.
-        sizes if sizes.len() != planes.len() => vec![(look.width, look.height); planes.len()],
-        sizes => sizes,
-    };
+    let sizes = jpeg2000::plane_sizes(data)?;
     let halves = |(width, height): (usize, usize)| (width == look.width.div_ceil(2), height == look.height.div_ceil(2));
-    let mut format = match &sizes[..] {
+    let mut format = match &sizes[..look.coloured] {
         [_] => 0,
-        [_, blue, red, ..] if blue == red => match halves(*blue) {
+        [_, blue, red] if blue == red => match halves(*blue) {
             _ if *blue == (look.width, look.height) => 3,
             (true, true) => 1,
             (true, false) if blue.1 == look.height => 2,
             (false, true) if blue.0 == look.width => 4,
             _ => 5,
         },
-        [_, _] => 0,
         _ => 5,
     };
-    if format == 5 || sizes.iter().enumerate().any(|(index, &size)| matches!(index, 0 | 3) && size != (look.width, look.height)) {
+    let is_rgb = is_rgb(&look, data)?;
+    let is_full = |index: usize| sizes[index] == (look.width, look.height);
+    if format == 5 || is_rgb && format != 3 || !is_full(0) || has_alpha && !is_full(look.coloured) {
         return Err(unsupported("unsupported_chroma_format", "the components of the JPEG 2000 picture have sizes that do not fit together"));
     }
-    if is_rgb(&look, data)? {
+    let image = jpeg2000::decode(data)?;
+    let mut planes = image.planes;
+    if is_rgb {
         planes.rotate_left(1);
         // G, B, R, or with alpha G, B, A, R.
         if has_alpha {
             planes.swap(2, 3);
         }
     }
+    let depth = image.depth.max(8);
+    let mut planes = in_eight(planes, image.depth, format != 0 && !is_rgb);
     if has_alpha {
-        let most = ((1u32 << image.depth) - 1) as u16;
+        let most = ((1u32 << depth) - 1) as u16;
         let alpha = planes.pop().unwrap_or_default();
         if alpha.iter().any(|&value| value != most) {
             if planes.len() == 1 {
-                let gray = vec![1 << (image.depth - 1); planes[0].len()];
+                let gray = vec![1 << (depth - 1); planes[0].len()];
                 planes.extend([gray.clone(), gray]);
                 format = 3;
             }
             planes.push(alpha);
         }
     }
-    Ok((image.depth.max(8) as u32, format, in_eight(planes, image.depth)))
+    Ok((depth as u32, format, planes))
 }
 
 /// Samples with fewer than 8 bits as those with 8, which the other programs need at least.
-pub(crate) fn in_eight(mut planes: Vec<Vec<u16>>, depth: u8) -> Vec<Vec<u16>> {
+/// The planes 1 and 2 can be those of sYCC, whose middle stands for no colour.
+fn in_eight(mut planes: Vec<Vec<u16>>, depth: u8, has_chroma: bool) -> Vec<Vec<u16>> {
     if depth < 8 {
         let most = (1 << depth) - 1;
-        for value in planes.iter_mut().flatten() {
-            *value = ((*value as u32 * 510 + most) / (2 * most)) as u16;
+        for (index, plane) in planes.iter_mut().enumerate() {
+            let (middle, wanted) = if has_chroma && matches!(index, 1 | 2) { (1 << (depth - 1), 128) } else { (0, 0) };
+            for value in plane {
+                let scaled = ((*value as i32 - middle) * 510 + most).div_euclid(2 * most) + wanted;
+                *value = scaled.clamp(0, 255) as u16;
+            }
         }
     }
     planes
@@ -414,8 +418,13 @@ fn animation(input: Input, data: &[u8]) -> R<(Input, Foreign)> {
     if !is_still {
         left_out.extend(match loops {
             Some(0) => Some("repetition without end".to_string()),
-            Some(1) | None => None,
-            Some(times) => Some(format!("repetition ({times} times)")),
+            // GIF counts what comes after the first time, and WebP (RFC 9649 §2.7.1.1) every time.
+            Some(times) => match times - (format == "webp") as u16 {
+                0 => None,
+                1 => Some("repetition (once)".to_string()),
+                times => Some(format!("repetition ({times} times)")),
+            },
+            None => None,
         });
         left_out.extend(parts.iter().any(is_short).then(|| "durations of 0.01 s or less, for which 0.1 s count".to_string()));
     }
@@ -590,7 +599,8 @@ mod tests {
     #[test]
     fn an_animation_is_a_movie_with_the_times_of_its_file() {
         for (is_gif, name, unit, short) in [(true, "gif", 100, 1), (false, "webp", 1000, 10)] {
-            for (loops, said) in [(Some(0), Some("repetition without end")), (Some(1), None), (Some(7), Some("repetition (7 times)"))] {
+            let (once, seven) = if is_gif { (Some("repetition (once)"), "repetition (7 times)") } else { (None, "repetition (6 times)") };
+            for (loops, said) in [(Some(0), Some("repetition without end")), (Some(1), once), (Some(7), Some(seven))] {
                 let (file, pictures) = animation_of(is_gif, loops, &[25, 0, short, short + 1, 40]);
                 let file = TestFile::new(&[&file[..], b"behind"].concat());
                 let report = probe::probe(file.path()).unwrap();
@@ -671,6 +681,60 @@ mod tests {
         assert_eq!((frame.color.matrix_coefficients, frame.color.full_range), (Some(6), true));
         assert_eq!([0, 1, 2].map(|plane| frame.planes[plane][0]), [1, 2, 3]);
         assert!(coding.decode(0, &with(17)).is_err());
+    }
+
+    /// The JP2 file `file` with the colour space `space`, and with `boxes` behind it in the header.
+    fn jp2_with(file: &[u8], space: u8, boxes: &[u8]) -> Vec<u8> {
+        let colr = file.windows(4).position(|name| name == b"colr").unwrap();
+        let mut file = [&file[..colr + 10], &[space], boxes, &file[colr + 11..]].concat();
+        let header = file.windows(4).position(|name| name == b"jp2h").unwrap() - 4;
+        let length = u32::from_be_bytes(*file[header..].first_chunk().unwrap()) + boxes.len() as u32;
+        file[header..header + 4].copy_from_slice(&length.to_be_bytes());
+        file
+    }
+
+    #[test]
+    fn jpeg_2000_with_few_bits_gets_no_tint() {
+        let coding = Coding::Jpeg2000(ColorInfo::default());
+        let picture = |depth, planes: Vec<Vec<u16>>| jpeg2000::encode(&jpeg2000::Image { width: 6, height: 4, depth, planes }, true).unwrap();
+        // The middle of sYCC stands for no colour.
+        let file = jp2_with(&picture(4, [15, 8, 0].map(|value| vec![value; 24]).to_vec()), 18, &[]);
+        assert_eq!(coding.decode(0, &file).unwrap().planes, [vec![255; 24], vec![128; 24], vec![0; 24]]);
+        // A palette with gray and opacity in 4 bits each.
+        let boxes = [
+            boxed(b"pclr", &[0, 2, 2, 3, 3, 5, 15, 15, 0]).unwrap(),
+            boxed(b"cmap", &[0, 0, 1, 0, 0, 0, 1, 1]).unwrap(),
+            boxed(b"cdef", &[0, 2, 0, 0, 0, 0, 0, 1, 0, 1, 0, 1, 0, 0]).unwrap(),
+        ].concat();
+        let frame = coding.decode(0, &jp2_with(&picture(1, vec![[0, 1].repeat(12)]), 17, &boxes)).unwrap();
+        assert_eq!(frame.planes, [[85, 255].repeat(12), vec![128; 24], vec![128; 24], [255, 0].repeat(12)]);
+    }
+
+    /// The codestream in `file` with each sample of its component standing for 2x2 pixels.
+    fn stretched(mut file: Vec<u8>) -> Vec<u8> {
+        let header = file.windows(4).position(|name| name == b"ihdr").unwrap() + 4;
+        let size = file.windows(4).position(|name| name == [0xFF, 0x4F, 0xFF, 0x51]).unwrap() + 8;
+        for at in [header, header + 4, size, size + 4, size + 16, size + 20] {
+            let value = u32::from_be_bytes(*file[at..].first_chunk().unwrap());
+            file[at..at + 4].copy_from_slice(&(2 * value).to_be_bytes());
+        }
+        file[size + 35..size + 37].copy_from_slice(&[2, 2]);
+        file
+    }
+
+    #[test]
+    fn components_of_jpeg_2000_have_sizes_that_fit() {
+        let coding = Coding::Jpeg2000(ColorInfo::default());
+        let gray = jpeg2000::encode(&jpeg2000::Image { width: 6, height: 4, depth: 8, planes: vec![vec![1; 24]] }, true).unwrap();
+        let palette = [boxed(b"pclr", &[0, 2, 3, 7, 7, 7, 1, 2, 3, 4, 5, 6]).unwrap(), boxed(b"cmap", &[0, 0, 1, 0, 0, 0, 1, 1, 0, 0, 1, 2]).unwrap()].concat();
+        assert_eq!(coding.decode(0, &jp2_with(&gray, 16, &palette)).unwrap().planes, [[5; 24], [6; 24], [4; 24]]);
+        for (space, boxes) in [(17, &[][..]), (16, &palette)] {
+            let file = stretched(jp2_with(&gray, space, boxes));
+            let look = jpeg2000::look(&file).unwrap();
+            assert_eq!((look.width, look.height), (12, 8));
+            assert_eq!(jpeg2000::decode(&file).unwrap().planes[0].len(), 24);
+            assert!(coding.decode(0, &file).is_err_and(|error| error.code == "unsupported_chroma_format"));
+        }
     }
 
     #[test]

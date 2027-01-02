@@ -6,7 +6,7 @@ mod tier1;
 mod wavelet;
 mod read;
 mod write;
-pub use read::{component_sizes, decode, look};
+pub use read::{decode, look, plane_sizes};
 pub use write::encode;
 use crate::{corrupt, unsupported, PErr, R};
 
@@ -109,8 +109,28 @@ mod tests {
             for jp2 in [false,true] {
                 let data = encode(&image,jp2).unwrap();
                 assert_eq!(decode(&data).unwrap(), image);
-                assert_eq!(component_sizes(&data).unwrap(),[(515,9);3]);
+                assert_eq!(plane_sizes(&data).unwrap(),[(515,9);3]);
             }
+        }
+    }
+
+    #[test]
+    fn only_one_tile_part_has_to_state_their_number() {
+        let image = Image { width:40, height:30, depth:8, planes:vec![(0..1200).map(|i| (i * 7 % 256) as u16).collect()] };
+        let data = encode(&image,false).unwrap();
+        let start = data.windows(2).position(|w| w == [255,144]).unwrap();
+        let (head,body) = (&data[..start],&data[start+14..data.len()-2]);
+        assert_eq!(data[start+12..start+14],[255,147]);
+        for totals in [[2,0],[0,2],[2,2],[0,0],[2,3]] {
+            let mut file = head.to_vec();
+            for (number,part) in [&body[..100],&body[100..]].into_iter().enumerate() {
+                file.extend_from_slice(&[255,144,0,10,0,0]);
+                file.extend_from_slice(&(part.len() as u32 + 14).to_be_bytes());
+                file.extend_from_slice(&[number as u8,totals[number],255,147]);
+                file.extend_from_slice(part);
+            }
+            file.extend_from_slice(&[255,217]);
+            assert_eq!(decode(&file).is_ok_and(|found| found == image),totals != [2,3],"{totals:?}");
         }
     }
 

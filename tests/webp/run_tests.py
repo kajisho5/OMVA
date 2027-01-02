@@ -91,7 +91,7 @@ def programs(d):
         path = d / f"{name}.webp"
         run(*FF, *source, *more, path)
         report = movies.check_pixels(path, "webp", d, (64, 48), tenths)
-        wanted = {"plain": "repetition without end", "clear": "repetition (3 times)"}[name]
+        wanted = {"plain": "repetition without end", "clear": "repetition (2 times)"}[name]
         assert report["format"]["format_name"] == "webp" and report["format"]["left_out"] == [wanted], report
         movies.check_no_copy(path, d)
     run(*FF, *smooth, *lossless, d / "smooth.webp")

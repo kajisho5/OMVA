@@ -150,12 +150,13 @@ fn tiles<'a>(mut data: &'a [u8], g: Grid, ppm: &[u8]) -> R<Vec<Tile<'a>>> {
             result.push(Tile { body: Cow::Borrowed(part), next: 1, total, packed, quant });
         } else {
             let tile = &mut result[index];
-            if number != tile.next || quant.is_some() || tile.total != 0 && tile.total != total {
+            if number != tile.next || quant.is_some() || tile.total != 0 && total != 0 && tile.total != total {
                 return Err(bad("tile-part index, count or QCD"));
             }
             if packed.is_some() || tile.packed.is_some() { return Err(feature("packed headers across tile-parts")); }
             tile.next += 1;
-            tile.total = total;
+            // 0 says that the number is not stated here (T.800, table A.6).
+            tile.total = tile.total.max(total);
             tile.body.to_mut().extend_from_slice(part);
         }
         data = &rest[len..];
@@ -294,13 +295,14 @@ pub fn look(input: &[u8]) -> R<Look> {
     Ok(Look { width:g.w, height:g.h, channels, colours, coloured, has_opacity, depth:g.depth, notes:notes.unwrap_or_default() })
 }
 
-/// Component extents on the reference grid, before any JP2 palette mapping.
-pub fn component_sizes(input: &[u8]) -> R<Vec<(usize,usize)>> {
+/// The width and height of each plane that [`decode`] returns.
+pub fn plane_sizes(input: &[u8]) -> R<Vec<(usize,usize)>> {
     let (mut data,header) = boxes::unwrap(input)?;
     if take(&mut data,4)? != [255,79,255,81] { return Err(bad("missing SOC or SIZ")); }
     let g = grid(segment(&mut data)?)?;
     if let Some(h) = &header { h.check([g.w,g.h,g.n],g.depth)?; }
-    Ok(g.sampling[..g.n].iter().map(|&(x,y)| (g.w.div_ceil(x),g.h.div_ceil(y))).collect())
+    let sizes = g.sampling[..g.n].iter().map(|&(x,y)| (g.w.div_ceil(x),g.h.div_ceil(y))).collect();
+    Ok(match header { Some(h) => h.of_channels(sizes), None => sizes })
 }
 
 pub fn decode(input: &[u8]) -> R<Image> {

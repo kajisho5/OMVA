@@ -251,6 +251,11 @@ impl Header {
         if self.channels.is_empty() { self.dimensions[2] } else { self.channels.len() }
     }
 
+    /// Of each channel, what `components` has for the component that it comes from.
+    pub(super) fn of_channels<T: Copy>(&self, components: Vec<T>) -> Vec<T> {
+        if self.channels.is_empty() { components } else { self.channels.iter().map(|c| components[c.component]).collect() }
+    }
+
     pub(super) fn check(&self, dimensions: [usize;3], depth: u8) -> R<()> {
         if self.dimensions != dimensions {
             return Err(bad("JP2 image header disagrees with codestream dimensions"));

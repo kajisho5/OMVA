@@ -507,20 +507,23 @@ fn of_ffv1(number: u32, frame: ffv1::Frame, config: &Ffv1Config) -> R<Picture> {
         let message = format!("FFV1 with 1 sample of colour for {}x{} samples of luma", 1 << format.hsub, 1 << format.vsub);
         return Err(unsupported("unsupported_chroma_format", &message));
     }
-    let mut planes = images::in_eight(frame.planes, format.depth);
+    if format.depth < 8 {
+        return Err(unsupported("unsupported_bit_depth", &format!("FFV1 with {} bits for each sample", format.depth)));
+    }
+    let mut planes = frame.planes;
     if format.rgb {
         planes[..3].rotate_left(1);
     }
     let chroma_format = match format.alpha && !format.chroma {
         // The plane behind luma says how opaque the picture is.
         true => {
-            let gray = vec![1 << (format.depth.max(8) - 1); planes[0].len()];
+            let gray = vec![1 << (format.depth - 1); planes[0].len()];
             planes.splice(1..1, [gray.clone(), gray]);
             3
         }
         false => chroma_format(format.chroma, (format.hsub as u32, format.vsub as u32)),
     };
-    let most = ((1u32 << format.depth.max(8)) - 1) as u16;
+    let most = ((1u32 << format.depth) - 1) as u16;
     if format.alpha && planes[3].iter().all(|&value| value == most) {
         planes.pop();
     }
@@ -529,7 +532,7 @@ fn of_ffv1(number: u32, frame: ffv1::Frame, config: &Ffv1Config) -> R<Picture> {
         random_access: frame.keyframe,
         width: format.width as u32,
         height: format.height as u32,
-        depths: [format.depth.max(8) as u32; 2],
+        depths: [format.depth as u32; 2],
         chroma_format,
         planes,
         color: config.color(&format),

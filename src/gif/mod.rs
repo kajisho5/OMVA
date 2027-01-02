@@ -314,6 +314,16 @@ mod tests {
     }
 
     #[test]
+    fn a_picture_that_is_taken_away_again_does_not_begin_anything() {
+        let mut b = start(1,1);
+        b[4] = b'9';
+        for disposal in [1,3,2,0] { pixel(&mut b,0,disposal,1); }
+        for at in (0..b.len()-3).filter(|&at| b[at..at+3] == [33,249,4]).collect::<Vec<_>>() { b[at+3] &= !1; }
+        b.push(59);
+        assert_eq!(layout(&b).unwrap().parts.iter().map(|part| part.is_whole).collect::<Vec<_>>(),[true,false,true,true]);
+    }
+
+    #[test]
     fn previous_and_background_only_change_the_rectangle() {
         let mut b = start(3,1);
         b[4] = b'9';

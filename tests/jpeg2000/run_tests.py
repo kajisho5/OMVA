@@ -84,17 +84,34 @@ def programs(d):
             cb, cr = planes[at] - 128, planes[at + size] - 128
             wanted = y + 1.402 * cr, y - 0.344136 * cb - 0.714136 * cr, y + 1.772 * cb
             assert all(abs(min(255, max(0, a)) - b) <= 2 for a, b in zip(wanted, found[3 * i:3 * i + 3])), (fmt, i)
+    # Smaller planes cannot be green and blue.
+    data = bytearray((d / "a.jp2").read_bytes())
+    data[data.index(b"colr") + 10] = 16
+    (d / "a.jp2").write_bytes(data)
+    movies.program("frame", d / "a.jp2", "--output", d / "a.png", "--overwrite", fails="unsupported_chroma_format")
+    box = lambda kind, content: (len(content) + 8).to_bytes(4, "big") + kind + content
+    def more_in_header(data, more):
+        head = data.index(b"jp2h") - 4
+        end = head + int.from_bytes(data[head:head + 4], "big")
+        return data[:head] + box(b"jp2h", data[head + 8:end] + more) + data[end:]
+    # ffmpeg does not say that the fourth channel is alpha. The second box puts red and blue the other way round.
+    clear = ["-vf", "format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a=4*X"]
+    run(*FF, *source, *clear, "-pix_fmt", "rgba", *lossless, d / "a.jp2")
+    data = (d / "a.jp2").read_bytes()
+    wanted = run(*FF, *source, *clear, "-pix_fmt", "rgba", "-f", "rawvideo", "-")
+    for first, last in ((1, 3), (3, 1)):
+        channels = [(0, 0, first), (1, 0, 2), (2, 0, last), (3, 1, 0)]
+        more = b"\0\4" + b"".join(value.to_bytes(2, "big") for channel in channels for value in channel)
+        (d / "a.jp2").write_bytes(more_in_header(data, box(b"cdef", more)))
+        pixels = wanted if first == 1 else bytes(wanted[i // 4 * 4 + (2, 1, 0, 3)[i % 4]] for i in range(len(wanted)))
+        movies.check_pixels(d / "a.jp2", "jpeg2000", d, (64, 48), None, pixels)
     # What a file says besides, in boxes that are put in by hand: behind the colours, and at the end.
     run(*FF, *source, "-pix_fmt", "rgb24", *lossless, d / "a.jp2")
     data = (d / "a.jp2").read_bytes()
     wanted = run(*FF, "-i", d / "a.jp2", "-pix_fmt", "rgba", "-f", "rawvideo", "-")
-    box = lambda kind, content: (len(content) + 8).to_bytes(4, "big") + kind + content
     resolution = box(b"res ", box(b"resd", bytes([0, 200, 0, 1, 0, 100, 0, 1, 0, 0])))
-    head = data.index(b"jp2h") - 4
-    end = head + int.from_bytes(data[head:head + 4], "big")
-    header = box(b"jp2h", data[head + 8:end] + resolution)
     more = box(b"xml ", b"<a/>") + box(b"uuid", bytes(20)) + box(b"abcd", b"")
-    (d / "a.jp2").write_bytes(data[:head] + header + data[end:] + more)
+    (d / "a.jp2").write_bytes(more_in_header(data, resolution) + more)
     report = movies.check_pixels(d / "a.jp2", "jpeg2000", d, (64, 48), None, wanted)
     assert report["format"]["left_out"] == ["resolution", "XML", "UUID data", "unknown boxes"], report
     run(*FF, *source, d / "a.png")
