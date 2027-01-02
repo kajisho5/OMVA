@@ -174,8 +174,8 @@ pub(super) fn decode(codes: &[u8], bits: u8) -> Vec<i16> {
     let mut filter = Filter::default();
     let (mut lo,mut hi) = (Band::new(32),Band::new(8));
     let mut out = Vec::with_capacity(codes.len()*2);
-    for &word in codes {
-        let code = word << (8-bits);
+    // Band::low selects the top four, five or six bits directly.
+    for &code in codes {
         let l = lo.low(code&63,bits);
         let h = hi.high(code >> 6);
         let (a,b) = filter.push([l-h,l+h]);
@@ -209,6 +209,16 @@ mod tests {
             assert_eq!(band.low(4,bits),expected);
             assert_eq!(band.difference[0],-2557);
             assert_eq!(band.log,3042);
+        }
+    }
+
+    #[test]
+    fn embedded_octets_can_be_consumed_without_repacking() {
+        let words:Vec<u8> = (0..=255).collect();
+        for bits in [6,7] {
+            let mask = 0xff << (8-bits);
+            let cleared:Vec<_> = words.iter().map(|x| x & mask).collect();
+            assert_eq!(decode(&words,bits),decode(&cleared,bits));
         }
     }
 
