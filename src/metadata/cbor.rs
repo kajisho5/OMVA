@@ -10,10 +10,14 @@ pub enum Cbor {
 
 impl Cbor {
     pub fn read(input:&[u8]) -> R<Self> {
+        Self::bounded(input,&mut 131072)
+    }
+    pub(super) fn bounded(input:&[u8],budget:&mut usize) -> R<Self> {
         if input.len()>LIMIT { return Err(no("CBOR exceeds 16 MiB")); }
-        let mut cursor = Cursor { input,budget:131072 };
+        let mut cursor = Cursor { input,budget:*budget };
         let result = cursor.value(0)?;
         if !cursor.input.is_empty() { return Err(bad("bytes after CBOR item")); }
+        *budget = cursor.budget;
         Ok(result)
     }
     pub fn field(&self,key:&str) -> Option<&Self> { self.lookup(&Self::Text(key.to_owned())) }

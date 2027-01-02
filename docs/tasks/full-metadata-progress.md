@@ -82,3 +82,37 @@ seven synthetic movies (fast start, two fragmented addressing modes,
 classic and indexed MOV, MP4 and MKV with PNG covers) passed read,
 length change and deletion. Every video and audio packet hash, PTS,
 DTS and duration matched both from the start and after a one-second seek.
+
+## Reproduce
+
+Build with `cargo build --example full_metadata`. Use the example with
+a command and a file to list the available fields or records first.
+Indices are zero based and belong to the file just inspected. Output
+paths must be new. For example, if the first entry is the title,
+
+```sh
+target/debug/examples/full_metadata movie input.mov
+target/debug/examples/full_metadata movie input.mov 0 changed.mov 'New title'
+target/debug/examples/full_metadata movie changed.mov 0 removed.mov
+```
+
+The same syntax applies to ID3 text. Use a path for a replacement
+picture. For still images use `image`, then `extract FILE INDEX OUTPUT`,
+edit the extracted record and pass it back with
+`image FILE INDEX OUTPUT RECORD`. Omitting the last argument removes
+the selected record. Exif GPS coordinates use signed integer microdegrees.
+The example reads a complete file and writes new files exclusively.
+
+Use `stores FILE` for embedded C2PA, `manifest STORE [ASSET]` for a
+detached store and `signature CLAIM COSE` for a detached Sign1. Check
+signer trust, certificate policy and the hard binding to the asset
+independently. Re-signing a changed asset is outside these APIs.
+
+## Reliability checks
+
+Ran 16,384 deterministic damaged inputs from 14 seeds. The tests cover
+truncation, changed bytes, long lengths, damaged compressed data, index
+updates, live sizes and nested parsing. Added one allocation budget for
+CBOR nodes across all claims and signature headers in a manifest store.
+Nine separate changes to temporary copies were detected by the tests.
+The full build and component checks are running.

@@ -310,3 +310,5 @@ pub use image::{ImageMetadata,Record,RecordKind,manifest_stores};
 mod movie;
 mod ebml;
 pub use movie::{MovieMetadata,MovieItem,MovieValue};
+#[cfg(test)]
+mod file_tests;

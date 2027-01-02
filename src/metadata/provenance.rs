@@ -71,10 +71,12 @@ impl Manifest {
         if top.kind()!=b"c2pa" || top.label!="c2pa" || !input.is_empty() { return Err(bad("invalid C2PA store")); }
         let mut out = Vec::new();
         let mut remaining = LIMIT;
+        // Limit the combined in-memory tree even for many compressed claims.
+        let mut budget = 262144;
         for m in top.nested()? {
             if out.len()>=128 { return Err(no("too many C2PA manifests")); }
             match m.kind() {
-                b"c2ma"|b"c2um" => out.push(Self::parse(m)?),
+                b"c2ma"|b"c2um" => out.push(Self::parse(m,&mut budget)?),
                 b"c2cm" => {
                     let expanded = super::compression::brotli(m.single(b"brob")?,remaining)?;
                     remaining-=expanded.len();
@@ -83,7 +85,7 @@ impl Manifest {
                     if !rest.is_empty() || inner.label!=m.label || !matches!(inner.kind(),b"c2ma"|b"c2um") {
                         return Err(bad("compressed manifest label or type mismatch"));
                     }
-                    out.push(Self::parse(inner)?);
+                    out.push(Self::parse(inner,&mut budget)?);
                 },
                 _ => (),
             }
@@ -92,7 +94,7 @@ impl Manifest {
         Ok(out)
     }
 
-    fn parse(m:Super<'_>) -> R<Self> {
+    fn parse(m:Super<'_>,budget:&mut usize) -> R<Self> {
         let mut raw = None;
         let mut signature = None;
         let mut assertions = BTreeMap::new();
@@ -101,7 +103,7 @@ impl Manifest {
             match sub.kind() {
                 b"c2cl" if raw.is_none() && matches!(sub.label,"c2pa.claim"|"c2pa.claim.v2") =>
                     raw = Some(sub.single(b"cbor")?),
-                b"c2cs" if sub.label=="c2pa.signature" => signature = Some(ClaimSignature::read(sub.single(b"cbor")?)?),
+                b"c2cs" if sub.label=="c2pa.signature" => signature = Some(ClaimSignature::bounded(sub.single(b"cbor")?,budget)?),
                 b"c2as" if sub.label=="c2pa.assertions" => {
                     for a in sub.nested()? {
                         let mut rest = a.children;
@@ -123,7 +125,7 @@ impl Manifest {
         }
         if assertions.is_empty() { return Err(bad("missing C2PA assertion store")); }
         let raw = raw.ok_or_else(|| bad("missing C2PA claim"))?;
-        let claim = Cbor::read(raw)?;
+        let claim = Cbor::bounded(raw,budget)?;
         let path = claim.field("signature").and_then(Cbor::text).ok_or_else(|| bad("claim has no signature URI"))?;
         if path!="self#jumbf=c2pa.signature" && path!=format!("self#jumbf=/c2pa/{}/c2pa.signature",m.label) {
             return Err(bad("claim signature URI does not resolve to this manifest"));

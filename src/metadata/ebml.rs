@@ -35,7 +35,7 @@ fn element(p:&[u8],at:usize,depth:u8) -> R<Element<'_>> {
     let marker = 1u64<<(7*width);
     let size = number(&p[n..start])? as u64-marker;
     let unknown = size==marker-1;
-    let mut end = p.len();
+    let mut end;
     if !unknown {
         if size>(p.len()-start) as u64 { return Err(bad("element overruns Matroska parent")); }
         end = start+size as usize;

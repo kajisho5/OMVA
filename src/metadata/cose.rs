@@ -106,12 +106,15 @@ pub struct ClaimSignature {
 
 impl ClaimSignature {
     pub fn read(bytes:&[u8]) -> R<Self> {
+        Self::bounded(bytes,&mut 131072)
+    }
+    pub(super) fn bounded(bytes:&[u8],budget:&mut usize) -> R<Self> {
         use Cbor::*;
-        let Tag(18,body) = Cbor::read(bytes)? else { return Err(bad("expected tagged COSE_Sign1")); };
+        let Tag(18,body) = Cbor::bounded(bytes,budget)? else { return Err(bad("expected tagged COSE_Sign1")); };
         let Array(fields) = *body else { return Err(bad("invalid COSE envelope")); };
         let Ok([Bytes(raw),unprotected @ Map(_),Simple(22),Bytes(signature)]) = <[_;4]>::try_from(fields)
             else { return Err(bad("expected COSE headers, detached payload and signature")); };
-        let protected = Cbor::read(&raw)?;
+        let protected = Cbor::bounded(&raw,budget)?;
         let Some(Integer(alg)) = protected.lookup(&Integer(1)) else { return Err(bad("missing protected algorithm")); };
         let algorithm = *alg;
         let Map(ref extra) = unprotected else { return Err(bad("invalid unprotected headers")); };
