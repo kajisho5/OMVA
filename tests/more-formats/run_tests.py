@@ -300,6 +300,11 @@ def check_adpcm(d):
                 if container in ("wav", "avi", "mkv"):
                     program("remux", path, "--output", d / "copy.mkv", "--overwrite")
                     assert run("ffmpeg", "-v", "error", "-i", d / "copy.mkv", "-f", "s16le", "-") == found, (path, "copy")
+                    # Decoders take a sample of a MOV file for one block, and its description tells for how long it lasts.
+                    program("remux", path, "--output", d / "copy.mov", "--overwrite")
+                    assert run("ffmpeg", "-v", "error", "-i", d / "copy.mov", "-f", "s16le", "-") == found, (path, "copy")
+                    length = float(program("probe", d / "copy.mov")["format"]["duration"])
+                    assert abs(length - len(found) / (2 * channels * 44100)) < 0.0011, (path, length)
                 program("cut", path, "--start", "0.2", "--end", "0.5", "--output", d / "part.mov", "--overwrite") if container == "caf" else None
     report = program("analyze", d / "sound.wav")
     assert report["loudness"]["status"] == "ok", report["loudness"]

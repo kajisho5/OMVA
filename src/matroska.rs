@@ -665,7 +665,8 @@ fn describe(entry: &Entry, first: &[u8]) -> R<Described> {
         }
         "A_MS/ACM" if let Some(config) = adpcm_file::Config::of_windows(private)? => {
             let length = config.blocks().map_or(Length::Unknown, Length::Blocks);
-            sound(&[b'm', b's', private[1], private[0]], &boxed(b"strf", private), config.rate, config.channels as u16, 4, length)
+            let entry = config.entry(&[b'm', b's', private[1], private[0]], private)?;
+            Ok(Described { entry, rate: config.rate, length, frames_have_header: false })
         }
         // A-law and µ-law: every point in time is a sample, as in all other formats.
         "A_MS/ACM" if matches!(private, [6 | 7, 0, _, _, _, _, _, _, _, _, _, _, _, _, 8, 0, ..]) && channels > 0 => {
@@ -1585,7 +1586,13 @@ fn movie(input: &Input, info: Segment, reader: Reader, mut facts: Facts, unrecog
                     }
                     shown(&frames, entry, tick, stated_end)?
                 }
-                length => heard(&frames, described.rate, tick, entry.delay, matches!(length, Length::Bytes(_)))?,
+                length => {
+                    let mut timed = heard(&frames, described.rate, tick, entry.delay, matches!(length, Length::Bytes(_)))?;
+                    if let (Length::Blocks(_), Some(config)) = (length, adpcm_file::Config::of_windows(&entry.private)?) {
+                        timed.samples = config.divided(timed.samples)?;
+                    }
+                    timed
+                }
             };
             // So many samples does a decoder need before it is right. Every frame of AAC
             // needs the one in front of it. Movies have to say so: without that, Apple's

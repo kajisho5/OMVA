@@ -328,8 +328,9 @@ pub(super) fn stbl(new: &NewTrack, origin: u64, quicktime: bool) -> R<Vec<u8>> {
         _ => [words(&[0, count]), words(&samples.sizes().from(0).collect::<Vec<_>>())].concat(),
     };
     // An entry of version 1, for sound with more than 65535 samples a second, needs a
-    // box of version 1 around it. In QuickTime, this version means something else.
-    let version = (!quicktime && new.entry.get(16..18) == Some(&[0, 1])) as u8;
+    // box of version 1 around it. In QuickTime, this version means something else, and its
+    // entries for packets have -2 where those of MP4 have 0.
+    let version = (!quicktime && new.entry.get(16..18) == Some(&[0, 1]) && new.entry.get(28..30) == Some(&[0, 0])) as u8;
     let content = [
         boxed(b"stsd", &[&[version, 0, 0, 0], &words(&[1])[..], &new.entry].concat())?,
         full(b"stts", &[words(&[durations.len() as u32]), words(&rows)].concat())?,

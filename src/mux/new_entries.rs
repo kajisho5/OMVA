@@ -92,6 +92,30 @@ pub fn quicktime_sound(typ: &[u8; 4], config: &[u8], rate: u32, channels: u16, p
     boxed(typ, &entry)
 }
 
+/// An entry for compressed sound as QuickTime files have it, whose samples are packets of `frames`
+/// points in time each, or 0 if their number is not known or not constant (Apple's QuickTime File
+/// Format, Sound Sample Description version 1). Apple's software refuses a file in which such
+/// sound has version 0. `config` are boxes for the decoder.
+pub fn quicktime_packets(typ: &[u8; 4], config: &[u8], rate: u32, channels: u16, frames: u32) -> R<Vec<u8>> {
+    let wave = match config.is_empty() {
+        true => Vec::new(),
+        // The box with the name of the codec belongs to `mp4a`, and a box without a name ends the list.
+        false => {
+            let own = if typ == b"mp4a" { boxed(typ, &[0; 4])? } else { Vec::new() };
+            boxed(b"wave", &[&boxed(b"frma", typ)?[..], &own, config, &boxed(&[0; 4], &[])?].concat())?
+        }
+    };
+    let Ok(short) = u16::try_from(rate) else {
+        return quicktime_sound(typ, &wave, rate, channels, (0, 0), (0, frames));
+    };
+    let mut entry = vec![0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0];
+    // -2: the tables of the track are about packets, and not about single samples.
+    entry.extend([channels, 16, 0xFFFE, 0, short, 0].map(u16::to_be_bytes).concat());
+    entry.extend([frames, 0, 0, 2].map(u32::to_be_bytes).concat());
+    entry.extend(wave);
+    boxed(typ, &entry)
+}
+
 /// The box `esds` for a codec with this number. `is_sound` tells sound from
 /// pictures.
 pub fn esds(object_type: u8, is_sound: bool, config: &[u8]) -> R<Vec<u8>> {

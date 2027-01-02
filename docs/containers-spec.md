@@ -148,9 +148,10 @@ A track states what a decoder needs in front of each sample: one frame for AAC, 
 
 1. Decoded are Microsoft's kind (WAV, AVI, MOV, Matroska), IMA's in the blocks of Windows and in the packets of QuickTime (`ima4` of MOV and CAF), and those of Yamaha and Oki. The result has 16 bits and is exact, because the formats define the arithmetic with whole numbers
 2. **What the file states about the number of samples counts.** The last block is filled up, and the `fact` chunk of WAV, the `pakt` chunk of CAF and the table of MOV say how much of it is sound. ffmpeg 9.1 plays the filling of WAV and MOV as well. A statement that the blocks cannot contain is corrupt_file / invalid_header
-3. Each block is a sample of the movie. Yamaha and Oki have no blocks with a head; they are divided every 1,024 frames and decoded one after the other from the start, so a part of them cannot begin in the middle
-4. A WAV file with ADPCM is read as a movie, unlike one with PCM. loudness and silence ask for a decoded file first
-5. ADPCM of Windows can be copied to MP4, MOV, Matroska and AVI, and `ima4` within MOV and MP4. It is not written to WAV and CAF. convert encodes all kinds but that of Oki (convert-spec.md §4.7)
+3. Each block is a sample of the movie, also where MKV and AVI put several into a packet, because decoders take a sample of a MOV file for one block. Yamaha and Oki have no blocks with a head; they are divided every 1,024 frames and decoded one after the other from the start, so a part of them cannot begin in the middle
+4. In AVI, the rate of the samples in the format tells the times. The header states the speed in whole bytes a second. If it is more than 2 % off, `left_out` says so: ffmpeg 9.1 writes a third of the speed for Yamaha's kind
+5. A WAV file with ADPCM is read as a movie, unlike one with PCM. loudness and silence ask for a decoded file first
+6. ADPCM of Windows can be copied to MP4, MOV, Matroska and AVI, and `ima4` within MOV and MP4. Its description is that of QuickTime for packets (version 1, compression ID −2, the number of samples in a packet, and the box `wave`), and the file is a QuickTime file. Apple's software refuses such sound in an entry of version 0. It is not written to WAV and CAF. convert encodes all kinds but that of Oki (convert-spec.md §4.7)
 
 ## 12. What Is Not Done
 

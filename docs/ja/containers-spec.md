@@ -148,9 +148,10 @@ probe は `format_name` に `avi`、`flv`、`ogg`、`mpeg`、`mxf`、`aiff`、`c
 
 1. 復号するのは、Microsoft の方式（WAV、AVI、MOV、Matroska）、IMA の方式（Windows のブロックと、MOV と CAF の `ima4` である QuickTime のパケット）、Yamaha と Oki の方式である。結果は16ビットで、誤差は無い。計算方法を、形式そのものが整数で定めているためである
 2. **サンプルの数は、ファイルに書かれた値に従う。** 最後のブロックには詰め物があり、どこまでが音かは、WAV の `fact` チャンク、CAF の `pakt` チャンク、MOV の表が示す。ffmpeg 9.1 は、WAV と MOV の詰め物も再生する。ブロックに入りきらない数が書かれていれば corrupt_file / invalid_header とする
-3. 1ブロックをムービーの1サンプルとする。Yamaha と Oki には、先頭に状態を持つブロックが無い。1,024 フレームごとに区切り、先頭から順に復号する。そのため、途中から始まる部分は作れない
-4. ADPCM の WAV ファイルは、PCM の WAV と違い、ムービーとして読む。loudness と silence は、先に復号したファイルを求める
-5. Windows の ADPCM は MP4、MOV、Matroska、AVI へコピーできる。`ima4` は MOV と MP4 の間だけである。WAV と CAF には書き出さない。convert は、Oki 以外の方式への変換ができる（convert-spec.md §4.7）
+3. 1ブロックをムービーの1サンプルとする。MKV と AVI は複数のブロックを1つのパケットに入れるが、それも分ける。デコーダは、MOV の1サンプルを1ブロックとして扱うためである。Yamaha と Oki には、先頭に状態を持つブロックが無い。1,024 フレームごとに区切り、先頭から順に復号する。そのため、途中から始まる部分は作れない
+4. AVI では、フォーマットに書かれたサンプルレートから時刻を決める。ヘッダーには、速度が1秒あたりの整数のバイト数で書かれている。2 % を超えて食い違うときは、`left_out` で伝える。ffmpeg 9.1 は、Yamaha の方式に3分の1の速度を書く
+5. ADPCM の WAV ファイルは、PCM の WAV と違い、ムービーとして読む。loudness と silence は、先に復号したファイルを求める
+6. Windows の ADPCM は MP4、MOV、Matroska、AVI へコピーできる。`ima4` は MOV と MP4 の間だけである。エントリは QuickTime のパケット用のもの（バージョン1、圧縮ID −2、1パケットのサンプル数、ボックス `wave`）にし、ファイルも QuickTime のものとする。Apple のソフトウェアは、バージョン0のエントリにあるこの種の音声を受け付けない。WAV と CAF には書き出さない。convert は、Oki 以外の方式への変換ができる（convert-spec.md §4.7）
 
 ## 12. していないこと
 

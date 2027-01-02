@@ -212,7 +212,10 @@ fn udta(facts: &Facts) -> R<Option<Vec<u8>>> {
 /// The movie whose samples lie in `data`. The second value is false if the
 /// chapters are not in it because there is no place for them.
 pub fn movie(data: Input, tracks: Vec<ForeignTrack>, mut facts: Facts) -> R<(Input, bool)> {
-    let ftyp = boxed(b"ftyp", b"isom\0\0\x02\0isomiso2mp41")?;
+    // The entries for packets of sound exist in QuickTime files only.
+    let mut sound = tracks.iter().filter(|track| &track.handler == b"soun").peekable();
+    let is_quicktime = sound.peek().is_some() && sound.all(|track| track.entry.get(28..30) == Some(&[0xFF, 0xFE]));
+    let ftyp = boxed(b"ftyp", if is_quicktime { b"qt  \0\0\x02\0qt  " } else { b"isom\0\0\x02\0isomiso2mp41" })?;
     let header = [&1u32.to_be_bytes()[..], b"mdat", &(data.length() + 16).to_be_bytes()].concat();
     let origin = (ftyp.len() + header.len()) as u64;
 

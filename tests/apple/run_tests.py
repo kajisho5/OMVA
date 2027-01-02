@@ -150,8 +150,11 @@ class Sound:
             wav, floats = os.path.join(work, "a.wav"), os.path.join(work, "a.f32")
             self.report = json.loads(run(f"{PROGRAMS}/decode", path, "--output", wav))["decode"]
             with wave.open(wav) as w:
-                self.channels, self.rate = w.getnchannels(), w.getframerate()
-                self.omva = array.array("h", w.readframes(w.getnframes()))
+                self.channels, self.rate, width = w.getnchannels(), w.getframerate(), w.getsampwidth()
+                data = w.readframes(w.getnframes())
+            # Of sound with 24 bits, the upper 16. The others are 0 in all tests.
+            self.is_16_bit = width == 2 or not any(data[::width])
+            self.omva = array.array("h", data if width == 2 else bytes(b for i, b in enumerate(data) if i % width >= width - 2))
             run(READ, path, floats)
             with open(floats, "rb") as f:
                 read = array.array("f", f.read())
@@ -263,15 +266,20 @@ def sound_codecs():
     run("afconvert", "-f", "mp4f", "-d", "flac", "noisy.wav", "noisy.mp4")
     for codec, extension, is_same in (
         ("pcm_s16le", "mov", True), ("pcm_s24be", "mov", True), ("pcm_f32le", "mov", False), ("pcm_s24le", "mp4", True),
-        ("alaw", "mov", False), ("mulaw", "mov", False), ("adpcm_ima_qt", "mov", False), ("aac", "mp4", False), ("ac3", "mov", False),
+        ("alaw", "mov", False), ("mulaw", "mov", False), ("adpcm_ima_qt", "mov", False), ("adpcm_ms", "mov", False), ("adpcm_ima_wav", "mov", False),
+        ("aac", "mp4", False), ("ac3", "mov", False),
     ):
         made, name = f"coded.{extension}", f"convert to {codec} in .{extension}"
         run(f"{PROGRAMS}/convert", "noisy.mp4", "--sound-codec", codec, "--output", made, "--overwrite")
-        sound = Sound(made)
+        try:
+            sound = Sound(made)
+        except RuntimeError as e:
+            check(name, False, str(e))
+            continue
         check(f"{name}: length", sound.lengths() == [2 * rate] * 2, f"{sound.lengths()} samples")
         # Decoders of AAC and AC-3 fill some bands with noise of their own.
         if codec not in ("aac", "ac3"):
-            check(f"{name}: samples", sound.distance() <= 1 and (sound.omva == known or not is_same), f"{sound.distance():.2f} steps apart")
+            check(f"{name}: samples", sound.distance() <= 1 and (sound.omva == known and sound.is_16_bit or not is_same), f"{sound.distance():.2f} steps apart")
 
 
 def other_encoders(folder):
@@ -475,7 +483,11 @@ def picture_codecs(folder):
     for codec, extension in (("rawvideo", "mov"), ("v210", "mov"), ("mjpeg", "mov"), ("png", "mov"), ("mjpeg", "mp4")):
         made, name = f"coded.{extension}", f"convert to {codec} in .{extension}"
         report = json.loads(run(f"{PROGRAMS}/convert", path, "--picture-codec", codec, "--output", made, "--overwrite"))
-        after = Pictures(made, [])
+        try:
+            after = Pictures(made, [])
+        except RuntimeError as e:
+            check(name, False, str(e))
+            continue
         times = [[time for time, _ in pictures.read] for pictures in (before, after)]
         check(f"{name}: times", len(times[0]) == len(times[1]) and all(abs(a - b) < 0.001 for a, b in zip(*times)),
               f"playable: {after.is_playable}, {len(times[0])} pictures became {len(times[1])}")

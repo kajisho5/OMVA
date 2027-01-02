@@ -386,6 +386,10 @@ impl Encoder {
             true => new_entries::quicktime_sound(typ, config, rate, count, (if typ == b"raw " { 8 } else { 0 }, 0), unit),
             false => new_entries::sound(typ, config, rate, count, bits),
         };
+        let packets = |typ: &[u8; 4], config: &[u8]| match is_quicktime {
+            true => new_entries::quicktime_packets(typ, config, rate, count, self.length as u32),
+            false => new_entries::sound(typ, config, rate, count, 16),
+        };
         match (&self.coder, codec) {
             (Coder::Flac(encoder), _) => {
                 let config = full(b"dfLa", &encoder.head()[4..])?;
@@ -394,12 +398,9 @@ impl Encoder {
             (Coder::Mp2(..), _) => {
                 // MPEG-1, or the lower rates of MPEG-2 (ISO/IEC 14496-1, table 5).
                 let number = if rate >= 32000 { 0x6B } else { 0x69 };
-                new_entries::sound(b"mp4a", &new_entries::esds(number, true, &[])?, rate, count, 16)
+                packets(b"mp4a", &new_entries::esds(number, true, &[])?)
             }
-            (Coder::Ac3(..), _) => {
-                let config = new_entries::ac3(first)?.ok_or_else(|| mismatch("AC-3"))?;
-                new_entries::sound(b"ac-3", &config, rate, count, 16)
-            }
+            (Coder::Ac3(..), _) => packets(b"ac-3", &new_entries::ac3(first)?.ok_or_else(|| mismatch("AC-3"))?),
             (Coder::Pcm(Pcm { bytes: 1, .. }), _) => plain(b"raw ", &[], 8, (count.into(), 1)),
             (Coder::Pcm(pcm), _) if is_quicktime => pcm.quicktime_entry(rate, channels),
             (Coder::Pcm(pcm), _) => {
@@ -410,7 +411,7 @@ impl Encoder {
                 let typ = if *law == g7xx::Codec::Alaw { b"alaw" } else { b"ulaw" };
                 plain(typ, &[], 16, (count.into(), 1))
             }
-            (Coder::Adpcm { block, .. }, Codec::Adpcm(Kind::QuickTime)) => plain(b"ima4", &[], 16, (*block as u32, self.length as u32)),
+            (Coder::Adpcm { .. }, Codec::Adpcm(Kind::QuickTime)) => packets(b"ima4", &[]),
             (Coder::Adpcm { block, .. }, Codec::Adpcm(kind)) => {
                 let (tag, extra) = match kind {
                     Kind::Microsoft => (2u16, [&(self.length as u16).to_le_bytes()[..], &7u16.to_le_bytes(), &MS_COEFFICIENTS.map(|(a, b)| [a, b].map(i16::to_le_bytes).concat()).concat()].concat()),
@@ -422,7 +423,12 @@ impl Encoder {
                     &tag.to_le_bytes()[..], &count.to_le_bytes(), &rate.to_le_bytes(), &each_second.to_le_bytes(),
                     &(*block as u16).to_le_bytes(), &4u16.to_le_bytes(), &(extra.len() as u16).to_le_bytes(), &extra,
                 ];
-                plain(&[b'm', b's', 0, tag as u8], &boxed(b"strf", &header.concat())?, 4, (*block as u32, self.length as u32))
+                // QuickTime names the box like the codec.
+                let typ = [b'm', b's', 0, tag as u8];
+                match is_quicktime {
+                    true => packets(&typ, &boxed(&typ, &header.concat())?),
+                    false => new_entries::sound(&typ, &boxed(b"strf", &header.concat())?, rate, count, 4),
+                }
             }
             _ => Err(mismatch("a codec without a sample entry")),
         }
@@ -491,7 +497,7 @@ mod tests {
     fn entries_of_quicktime_state_every_rate() {
         for rate in [8000, 48_000, 96_000, 192_000] {
             for (name, codec) in CODECS {
-                if !(codec.needs_quicktime() || matches!(codec, Codec::Pcm(_))) {
+                if !codec.needs_quicktime() && !matches!(codec, Codec::Pcm(_)) {
                     continue;
                 }
                 let encoder = Encoder::new(Wish { codec, sample_rate: rate, channels: 2, samples: 0, bit_rate: 0, depth: 16 }).unwrap();
@@ -500,6 +506,13 @@ mod tests {
                 assert_eq!((&read.codec[..], read.sample_rate, read.channels), (name, Some(rate), Some(2)), "{rate}");
                 if name == "adpcm_ms" {
                     assert!(crate::sample_entry::windows_sound(&entry, 0, b"ms\0\x02").is_some_and(|format| format[0] == 2));
+                }
+                // Apple's software refuses packets in an entry of version 0.
+                if matches!(codec, Codec::Adpcm(_)) {
+                    assert_eq!(entry[16..18], [0, if rate > 65_535 { 2 } else { 1 }], "{name}");
+                    assert_eq!(entry[28..30], [0xFF, 0xFE], "{name}");
+                    let frames = if rate > 65_535 { &entry[68..72] } else { &entry[36..40] };
+                    assert_eq!(frames, (encoder.length as u32).to_be_bytes(), "{name}");
                 }
             }
         }

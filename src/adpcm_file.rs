@@ -117,6 +117,38 @@ impl Config {
         whole.and_then(|whole| whole.checked_add(last)).ok_or_else(|| bad("ADPCM with too many samples"))
     }
 
+    /// The sample entry of a movie for such sound. `header` is the WAVEFORMATEX, if the codec is one
+    /// of Windows.
+    pub fn entry(&self, typ: &[u8; 4], header: &[u8]) -> R<Vec<u8>> {
+        let config = if header.is_empty() { Vec::new() } else { boxed(typ, header)? };
+        // Codes without blocks are divided as it suits.
+        let frames = if matches!(self.codec, Codec::Oki | Codec::Yamaha) { 0 } else { self.frames(self.block)? };
+        new_entries::quicktime_packets(typ, &config, self.rate, self.channels as u16, frames as u32)
+    }
+
+    /// `samples` with one sample for each block. MKV and AVI put several blocks into a packet, and
+    /// decoders take a sample of a movie for a single block. The timescale has to be the rate.
+    pub fn divided(&self, samples: Samples) -> R<Samples> {
+        if self.block < 16 {
+            return Ok(samples);
+        }
+        let mut divided = Samples::default();
+        for whole in samples.iter() {
+            let (count, rest) = (whole.size / self.block as u32, whole.size % self.block as u32);
+            if count == 0 || (count, rest) == (1, 0) || self.frames(whole.size as usize)? != whole.duration as usize {
+                divided.push(1, &whole);
+                continue;
+            }
+            let duration = self.frames(self.block)? as u32;
+            divided.push(count, &Sample { size: self.block as u32, duration, ..whole });
+            if rest > 0 {
+                let (offset, time) = (whole.offset + u64::from(whole.size - rest), whole.time + i64::from(duration) * i64::from(count));
+                divided.push(1, &Sample { offset, size: rest, time, duration: self.frames(rest as usize)? as u32, ..whole });
+            }
+        }
+        Ok(divided)
+    }
+
     /// The bytes of a block and of its header, the samples that the header has, and the channels.
     pub fn blocks(&self) -> Option<[u32; 4]> {
         let channels = self.channels as u32;
@@ -200,7 +232,7 @@ fn wave(input: &Input, format: Vec<u8>) -> R<Found> {
     let wav = wav::read(input)?;
     let config = Config::of_windows(&format)?.ok_or_else(|| bad("the sound is no ADPCM"))?;
     let [a, b] = wav.format.to_be_bytes();
-    let entry = new_entries::sound(&[b'm', b's', a, b], &boxed(b"strf", &format)?, config.rate, config.channels as u16, config.bits.into())?;
+    let entry = config.entry(&[b'm', b's', a, b], &format)?;
     // Some programs write 0 for a number that they do not know.
     let frames = wav.fact.filter(|&count| count != 0 && count != u32::MAX).map(u64::from);
     Ok(Found { config, entry, data: wav.data, skipped: 0, frames, format: "wav" })
@@ -259,7 +291,7 @@ fn caf(input: &Input) -> R<Found> {
     }
     let config = config.ok_or_else(|| bad("the desc chunk of CAF is missing"))?;
     let data = data.ok_or_else(|| bad("the data chunk of CAF is missing"))?;
-    let entry = new_entries::sound(b"ima4", &[], config.rate, config.channels as u16, 16)?;
+    let entry = config.entry(b"ima4", &[])?;
     let (frames, skipped) = packets.map_or((None, 0), |(valid, skipped)| (Some(valid), skipped.into()));
     Ok(Found { config, entry, data, skipped, frames, format: "caf" })
 }
@@ -341,6 +373,20 @@ mod tests {
     fn a_rate_of_zero_is_an_error() {
         assert_eq!(Config::of_quicktime(0, 2).map(|_| ()).unwrap_err().code, "invalid_header");
         assert!(Config::of_quicktime(8000, 2).is_ok());
+    }
+
+    #[test]
+    fn packets_are_divided_into_blocks() {
+        let config = Config::of_quicktime(8000, 1).unwrap();
+        let packet = |offset: u64, time: i64, size: u32, duration: u32| Sample { offset, size, time, duration, shift: 0, sync: true, depends: 0, entry: 0 };
+        let of = |packets: &[Sample]| {
+            let mut samples = Samples::default();
+            packets.iter().for_each(|packet| samples.push(1, packet));
+            config.divided(samples).unwrap().iter().map(|s| (s.offset, s.size, s.time, s.duration)).collect::<Vec<_>>()
+        };
+        assert_eq!(of(&[packet(100, 0, 68, 128), packet(500, 128, 34, 64)]), [(100, 34, 0, 64), (134, 34, 64, 64), (500, 34, 128, 64)]);
+        // Of a duration that the blocks do not explain, nobody knows which block has which part.
+        assert_eq!(of(&[packet(100, 0, 68, 100)]), [(100, 68, 0, 100)]);
     }
 
     #[test]
