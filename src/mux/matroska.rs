@@ -134,6 +134,12 @@ fn sequence_header(movie: &Movie, track: &Track, entry: usize) -> R<Option<Vec<u
     Ok(end.filter(|_| data.starts_with(&[0, 0, 1, 0xB3])).map(|end| data[..end].to_vec()))
 }
 
+/// Whether Matroska has no name of its own for these pictures, and each of them stands for
+/// itself.
+fn is_of_quicktime(typ: &[u8; 4], codec: &str) -> bool {
+    typ != b"mkv " && matches!(codec, "hap" | "rawvideo" | "v210" | "v308" | "v408" | "v410" | "r210" | "r10k")
+}
+
 /// The codec of the samples that use the sample entry `entry`. `None` if this
 /// component has no name for it.
 fn coded(movie: &Movie, index: usize, entry: usize) -> R<Option<Coded>> {
@@ -179,6 +185,8 @@ fn coded(movie: &Movie, index: usize, entry: usize) -> R<Option<Coded>> {
             b"ap4x" | b"ap4h" | b"apch" | b"apcn" | b"apcs" | b"apco" => {
                 plain("V_PRORES", Some(typ.to_vec())).map(|coded| Coded { header: 8, ..coded })
             }
+            // The whole sample entry says what the samples are, as it does in QuickTime.
+            _ if is_of_quicktime(typ, &movie.describe(index, entry)?.codec) => plain("V_QUICKTIME", Some(d.to_vec())),
             _ if movie.describe(index, entry)?.codec == "mpeg2video" => plain("V_MPEG2", sequence_header(movie, track, entry)?),
             _ => None,
         });

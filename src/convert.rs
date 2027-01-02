@@ -12,6 +12,7 @@ use omva::math::from_decibels;
 use omva::measure::loudness::{Measurement, Meter};
 use omva::movie::{Movie, Sample, Samples};
 use omva::mux::compose::{self, Area, NewTrack, Place, Rates, Resize};
+use omva::picture_encode;
 use omva::reshape::Orientation;
 use omva::mux::{self, container, passed, Check, Names, Options, Plan, Report, Section, Value};
 use omva::output::{differs_from, write_failed, Temporary};
@@ -87,6 +88,8 @@ fn main() {
             "--fill",
             "--rate",
             "--qp",
+            "--picture-codec",
+            "--quality",
             "--filter",
             "--sound-filter",
             "--plays",
@@ -96,7 +99,7 @@ fn main() {
                     [--sound-codec <name>] [--sound-bit-rate <bits/s>] [--subtitles <path> [--language <code>]] \
                     [--draw-subtitles <path> --font <path> [--font-number <n>]] [--crop <W>x<H>+<X>+<Y>] \
                     [--turn 90|180|270] [--mirror] [--upright] [--size <W>x<H> | --fit <W>x<H> | --fill <W>x<H>] \
-                    [--rate <N>[/<D>]|<decimal>] [--qp <0-51>] \
+                    [--rate <N>[/<D>]|<decimal>] [--picture-codec <name>] [--qp <n>] [--quality <1-100>] \
                     [--filter '<name> [<argument>=<value> ...]' ...] \
                     [--sound-filter '<name> [<argument>=<value> ...]' ...] \
                     [--plays <n>] | --list-filters",
@@ -136,12 +139,22 @@ impl Wanted {
     }
 }
 
+/// The codec that `--picture-codec` names.
+fn picture_codec(name: &str) -> R<picture_encode::Codec> {
+    picture_encode::Codec::of(name).ok_or_else(|| {
+        let names = picture_encode::CODECS.map(|codec| codec.0).join(", ");
+        PErr::new("invalid_argument", "invalid_request", format!("--picture-codec does not know {name}; possible are {names}"))
+    })
+}
+
 struct Request {
     sound: Option<Wanted>,
     /// The path of a file and its language.
     subtitles: Option<(String, [u8; 3])>,
     drawn: Option<Drawn>,
     pictures: Option<pictures::Wanted>,
+    /// What `--picture-codec` says.
+    picture_codec: Option<String>,
     /// What `--filter` says, in this order.
     filters: Vec<String>,
     /// What `--sound-filter` says.
@@ -194,6 +207,8 @@ impl Request {
         let is_upright = options.is_given("--upright");
         let rate = options.value("--rate", omva::mux::rate)?;
         let qp = options.value("--qp", |value| value.parse().ok())?;
+        let quality = options.value("--quality", |value| value.parse().ok())?;
+        let picture_codec = options.value("--picture-codec", |name| Some(name.to_string()))?;
         let path = |name| options.value(name, |path| Some(path.to_string()));
         let number = options.value("--font-number", |value| value.parse().ok())?;
         let drawn = match (path("--draw-subtitles")?, path("--font")?) {
@@ -209,8 +224,8 @@ impl Request {
         let is_about_pictures = !filters.is_empty() || is_upright || turn != Orientation::UPRIGHT || frame.is_some() || crop.is_some() || rate.is_some();
         let is_for_screens = animation::format_of(&options.output).is_some();
         let plays = options.value("--plays", |value| value.parse().ok())?;
-        let wanted = pictures::Wanted { crop, turn, is_upright, frame, rate, qp, is_for_screens };
-        let pictures = (is_for_screens || is_about_pictures || qp.is_some() || drawn.is_some()).then_some(wanted);
+        let wanted = pictures::Wanted { crop, turn, is_upright, frame, rate, qp, quality, codec: None, is_for_screens };
+        let pictures = (is_for_screens || is_about_pictures || qp.is_some() || quality.is_some() || picture_codec.is_some() || drawn.is_some()).then_some(wanted);
         if volume.is_none() && is_about_sound || subtitles.is_none() && language.is_some() {
             return None;
         }
@@ -225,6 +240,7 @@ impl Request {
             subtitles: subtitles.map(|path| (path, language.unwrap_or(*b"und"))),
             drawn,
             pictures,
+            picture_codec,
             filters,
             sound_filters,
             plays,
@@ -233,8 +249,16 @@ impl Request {
 
     fn check_numbers(&self) -> R<()> {
         let refuse = |message: &str| Err(PErr::new("invalid_argument", "invalid_range", message));
-        if self.pictures.is_some_and(|wanted| wanted.qp.is_some_and(|qp| qp > 51)) {
-            return refuse("--qp must be a number from 0 to 51");
+        if let Some(wanted) = &self.pictures {
+            let codec = self.picture_codec.as_deref().unwrap_or("h264");
+            match (wanted.qp, codec) {
+                (Some(52..), "h264") => return refuse("--qp must be a number from 0 to 51"),
+                (Some(128..), "vp8") => return refuse("--qp must be a number from 0 to 127 for VP8"),
+                _ => {}
+            }
+            if wanted.quality.is_some_and(|quality| !(1..=100).contains(&quality)) {
+                return refuse("--quality must be a number from 1 to 100");
+            }
         }
         let is_rate = |(number, parts): (u32, u32)| number > 0 && parts > 0 && number <= 1_000_000 && number.div_ceil(parts) <= 1000 && parts / number <= 1000;
         if self.pictures.is_some_and(|wanted| wanted.rate.is_some_and(|rate| !is_rate(rate))) {
@@ -953,6 +977,23 @@ fn run(options: &Options, request: &Request) -> R<Report> {
     if request.plays.is_some_and(|plays| plays > 65535) {
         return Err(PErr::new("invalid_argument", "invalid_range", "--plays must be a number from 0, for without end, to 65535"));
     }
+    let wanted_pictures = match (request.pictures, &request.picture_codec) {
+        (Some(wanted), Some(name)) => {
+            let codec = picture_codec(name)?;
+            if animation.is_some() {
+                return Err(PErr::new("invalid_argument", "invalid_request", "--picture-codec is about movies, and the name of the output asks for GIF, APNG or WebP"));
+            }
+            if wanted.qp.is_some() && !matches!(codec, picture_encode::Codec::H264 | picture_encode::Codec::Vp8) {
+                return Err(PErr::new("invalid_argument", "invalid_request", format!("--qp is about h264 and vp8, and {name} has no such number")));
+            }
+            container::check_codec(&options.output, codec.name(), codec.needs_quicktime())?;
+            Some(pictures::Wanted { codec: Some(codec), ..wanted })
+        }
+        (wanted, _) => wanted,
+    };
+    if request.pictures.is_some_and(|wanted| wanted.quality.is_some()) && request.picture_codec.as_deref() != Some("mjpeg") {
+        return Err(PErr::new("invalid_argument", "invalid_request", "--quality is about --picture-codec mjpeg, and other codecs have no such number"));
+    }
     // Pictures that are encoded again can have a codec that the output has no place for.
     let inputs = options.open(false, |movie, index| animation.is_none() && (request.pictures.is_none() || movie.tracks[index].kind != "video"))?;
     let movie = &inputs[0];
@@ -976,7 +1017,7 @@ fn run(options: &Options, request: &Request) -> R<Report> {
     let texts = request.drawn.as_ref().map(|Drawn { path, font, number }| drawn::Texts::read(path, font, *number)).transpose()?;
     let filters: Vec<&str> = request.filters.iter().map(String::as_str).collect();
     let recipe = (!filters.is_empty()).then(|| Recipe::read(&filters)).transpose()?;
-    let pictures = request.pictures.map(|wanted| pictures::Change::new(movie, wanted, texts.as_ref(), recipe.as_ref())).transpose()?;
+    let pictures = wanted_pictures.map(|wanted| pictures::Change::new(movie, wanted, texts.as_ref(), recipe.as_ref())).transpose()?;
     if let Some((format, pictures)) = animation.zip(pictures.as_ref()) {
         return animation::run(options, &inputs, pictures, format, request.plays.unwrap_or(0));
     }
@@ -1036,10 +1077,11 @@ fn run(options: &Options, request: &Request) -> R<Report> {
         }
     };
     let movie = plain.first().unwrap_or(movie);
-    let pictures = request.pictures.map(|wanted| pictures::Change::new(movie, wanted, texts.as_ref(), recipe.as_ref())).transpose()?;
+    let pictures = wanted_pictures.map(|wanted| pictures::Change::new(movie, wanted, texts.as_ref(), recipe.as_ref())).transpose()?;
 
     // In MP4 files, some codecs have no name or one that few programs know.
     let has_own_entry = change.as_ref().and_then(|change| change.encoder).is_some_and(|wish| matches!(wish.codec, Codec::Pcm(_) | Codec::Law(_) | Codec::Adpcm(_)));
+    let has_own_entry = has_own_entry || pictures.as_ref().is_some_and(|pictures| pictures.has_own_entry());
     let is_for_quicktime = has_own_entry && container::is_named_mov(&options.output) || compose::is_for_quicktime(movie)?;
     let mut checks = Vec::new();
     let file = Temporary::create(&options.output)?;
@@ -1091,7 +1133,7 @@ fn run(options: &Options, request: &Request) -> R<Report> {
     }
     let drawn = pictures.as_ref().zip(drawn.as_ref());
     if let Some((pictures, encoded)) = drawn {
-        let (track, left_out) = pictures.new_track(encoded)?;
+        let (track, left_out) = pictures.new_track(encoded, is_for_quicktime)?;
         not_carried_over.extend(left_out);
         tracks.push(track);
     }

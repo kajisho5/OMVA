@@ -67,6 +67,8 @@ fn video(movie:&Movie,index:usize,info:&Info) -> R<Stream> {
         "vp8" => (b"VP80",Vec::new()),
         "mjpeg" => (b"MJPG",Vec::new()),
         "png" => (b"PNG ",Vec::new()),
+        "ffv1" => (b"FFV1",ffv1(movie,index)?),
+        "hap"|"rawvideo"|"v210"|"v308"|"v408"|"v410"|"r210"|"r10k" => (named(movie,index)?,Vec::new()),
         "mpeg4"|"mpeg2video"|"mpeg1video" => {
             let handler = match t.codec.as_str() { "mpeg4"=>b"FMP4","mpeg2video"=>b"MPG2",_=>b"MPG1" };
             let d = movie.moov.get(t.entries[0].1.clone()).ok_or_else(|| bad("short AVI video sample entry"))?;
@@ -82,6 +84,27 @@ fn video(movie:&Movie,index:usize,info:&Info) -> R<Stream> {
     }
     format.extend(extra);
     Ok(Stream { kind:*b"vids",handler:*handler,scale:info.duration,rate:t.timescale,sample_size:0,format })
+}
+
+fn entry(movie:&Movie,index:usize) -> R<&[u8]> {
+    let place = movie.tracks[index].entries.first().ok_or_else(|| bad("an AVI track without a sample entry"))?;
+    movie.moov.get(place.1.clone()).ok_or_else(|| bad("short AVI video sample entry"))
+}
+
+// The codes of QuickTime whose meaning does not depend on a field that AVI lacks.
+fn named(movie:&Movie,index:usize) -> R<&'static [u8;4]> {
+    let typ = movie.tracks[index].entries.first().map(|entry| entry.0).unwrap_or_default();
+    let known = [b"Hap1",b"Hap5",b"HapY",b"v210",b"v308",b"v408",b"v410",b"r210",b"R10k"];
+    if &typ==b"2vuy" { return Ok(b"UYVY"); }
+    known.into_iter().find(|code| **code==typ).ok_or_else(|| {
+        limit(&format!("pictures with the code '{}', which have no name in AVI; an MOV or MKV file can contain them",String::from_utf8_lossy(&typ)))
+    })
+}
+
+fn ffv1(movie:&Movie,index:usize) -> R<Vec<u8>> {
+    let t = &movie.tracks[index];
+    let record = crate::sample_entry::entry_content(entry(movie,index)?,t.stsd_version,false,b"glbl");
+    Ok(record.unwrap_or_default().to_vec())
 }
 
 // ADPCM has blocks of one size and duration, and its own description in the

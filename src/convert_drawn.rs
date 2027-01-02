@@ -355,16 +355,16 @@ pub struct Witness {
 
 impl Witness {
     /// Whether the letters are still there after encoding. `luma` is what a decoder
-    /// shows. It is an error if they are not. `own` is the quantisation parameter that the
-    /// picture got for the requested `qp`.
-    pub fn judge(&self, luma: &[u8], qp: u8, own: u8) -> R<()> {
+    /// shows. It is an error if they are not. `how` says how it was encoded, and what can be
+    /// done about it.
+    pub fn judge(&self, luma: &[u8], how: impl FnOnce() -> [String; 2]) -> R<()> {
         let is = self.overlay.contrast(luma, self.width);
         if is_as_drawn(self.drawn, is) {
             return Ok(());
         }
+        let [how, advice] = how();
         let message = format!(
-            "the subtitle in line {} cannot be read with --qp {qp}, which encodes this picture with {own}: the letters were {:.0} steps brighter than what is around \
-             them, and are {is:.0} after encoding; a smaller --qp keeps more",
+            "the subtitle in line {} cannot be read {how}: the letters were {:.0} steps brighter than what is around them, and are {is:.0} after encoding; {advice}",
             self.line, self.drawn.1
         );
         Err(PErr::new("verification_failed", "target_unreachable", message))

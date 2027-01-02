@@ -96,7 +96,7 @@ impl Format {
         match self {
             Format::Avi => matches!(
                 codec,
-                "h264" | "mpeg4" | "mpeg1video" | "mpeg2video" | "mjpeg" | "vp8" | "vp9" | "av1" | "png" | "aac" | "ac3" | "mp2" | "mp3"
+                "h264" | "mpeg4" | "mpeg1video" | "mpeg2video" | "mjpeg" | "vp8" | "vp9" | "av1" | "png" | "ffv1" | "hap" | "v210" | "v308" | "v408" | "v410" | "r210" | "r10k" | "rawvideo" | "aac" | "ac3" | "mp2" | "mp3"
                     | "pcm_u8" | "alaw" | "mulaw" | "adpcm_ms" | "adpcm_ima_wav" | "adpcm_yamaha"
             ) || codec.starts_with("pcm_") && codec != "pcm_s8",
             Format::Flv => matches!(codec, "h264" | "hevc" | "av1" | "vp9" | "aac" | "mp3" | "ac3" | "eac3" | "flac" | "opus" | "pcm_u8" | "pcm_s16le"),

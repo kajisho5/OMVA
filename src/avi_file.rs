@@ -237,6 +237,10 @@ fn video(s: &Stream, first: &[u8]) -> R<(Vec<u8>, (f64,f64), bool)> {
     let facts = PictureFacts { width, height, ..Default::default() };
     let (entry, independent) = match &d[16..20] {
         b"MJPG"|b"JPEG"|b"mjpg" => (new_entries::pictures(b"jpeg", &[], &facts)?, true),
+        b"FFV1" => {
+            let record = if d.len()>40 { boxed(b"glbl",&d[40..])? } else { Vec::new() };
+            (new_entries::pictures(b"FFV1", &record, &facts)?, false)
+        }
         b"PNG "|b"png " => (new_entries::pictures(b"png ", &[], &facts)?, true),
         b"FMP4"|b"DIVX"|b"XVID"|b"DX50"|b"mp4v"|b"MP4V" => {
             let esds = new_entries::esds(0x20, false, &d[40..])?;
@@ -262,7 +266,6 @@ fn video(s: &Stream, first: &[u8]) -> R<(Vec<u8>, (f64,f64), bool)> {
             // format instead of attributing a different layout to these bytes.
             let name: &[u8] = match &d[16..20] {
                 [0,0,0,0]|b"YUY2"|b"UYVY"|b"I420"|b"YV12"|b"NV12" => b"V_UNCOMPRESSED",
-                b"FFV1" => b"V_FFV1",
                 b"H264"|b"h264"|b"X264" => b"h264",
                 tag if tag.iter().all(u8::is_ascii_graphic) => tag,
                 _ => return Err(limit("unsupported AVI bitmap compression")),

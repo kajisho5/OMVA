@@ -603,6 +603,67 @@ pub fn avc_entry(
     is_rearranged: bool,
     color: Option<&ColorInfo>,
 ) -> R<(Vec<u8>, Vec<String>)> {
+    let (described, left_out) = described(movie, track, entries, is_resized, is_rearranged, |b| Some(color.map_or_else(|| b.to_vec(), |color| converted(b, color))))?;
+    let sets = |sets: &[Vec<u8>]| -> R<Vec<u8>> {
+        let with_length = |set: &Vec<u8>| Some([&u16::try_from(set.len()).ok()?.to_be_bytes(), &set[..]].concat());
+        let all = sets.iter().map(with_length).collect::<Option<Vec<_>>>();
+        all.map(|all| all.concat()).ok_or_else(|| unsupported("unsupported_format", "a parameter set is too long"))
+    };
+    // The profile, its constraints and the level stand in front of the first set.
+    let front = config.sps.first().and_then(|set| set.get(1..4)).unwrap_or(&[0; 3]);
+    let counts = (0xFC | (config.nal_length_size as u8 - 1), 0xE0 | config.sps.len() as u8, config.pps.len() as u8);
+    // 4:2:0 with 8 bits, and no extension of a set. Main profile does not have these fields.
+    let high: &[u8] = if front[0] == 100 { &[0xFC | 1, 0xF8, 0xF8, 0] } else { &[] };
+    let avcc = [&[1][..], front, &[counts.0, counts.1], &sets(&config.sps)?, &[counts.2], &sets(&config.pps)?, high].concat();
+    Ok((picture_entry(b"avc1", size, 24, &[boxed(b"avcC", &avcc)?, described].concat())?, left_out))
+}
+
+/// The same for another codec. `boxes` are those that belong to it, and `color` is what
+/// the new pictures are. Nothing but the entry says so, and no more the `shape` of a pixel
+/// that the old stream stated.
+#[allow(clippy::too_many_arguments)]
+pub fn other_entry(
+    movie: &Movie,
+    track: usize,
+    entries: &[usize],
+    (typ, depth, boxes): (&[u8; 4], u16, &[u8]),
+    size: (u32, u32),
+    is_resized: bool,
+    is_rearranged: bool,
+    (color, shape): (&ColorInfo, Option<(u16, u16)>),
+    is_quicktime: bool,
+) -> R<(Vec<u8>, Vec<String>)> {
+    let is_colr = |b: &[u8]| b.get(4..8) == Some(b"colr");
+    let (mut described, left_out) = described(movie, track, entries, is_resized, is_rearranged, |b| (!is_colr(b)).then(|| b.to_vec()))?;
+    let numbers = [color.colour_primaries, color.transfer_characteristics, color.matrix_coefficients];
+    // That samples are R, G and B is what their codec says.
+    let says_more = color.matrix_coefficients != Some(0) && (color.matrix_coefficients.is_some() || color.full_range);
+    if says_more || numbers[..2].iter().any(Option::is_some) {
+        let numbers: Vec<u8> = numbers.iter().flat_map(|number| [0, number.unwrap_or(2)]).collect();
+        // QuickTime has no field for the range, and its own name for the box without it.
+        let colr = match is_quicktime && !color.full_range {
+            true => [&b"nclc"[..], &numbers].concat(),
+            false => [&b"nclx"[..], &numbers, &[(color.full_range as u8) << 7]].concat(),
+        };
+        described.extend(boxed(b"colr", &colr)?);
+    }
+    let is_stated = described.windows(4).any(|d| d == b"pasp");
+    if let Some((across, down)) = shape.filter(|(across, down)| across != down && !is_resized && !is_stated) {
+        described.extend(boxed(b"pasp", &[across as u32, down as u32].map(u32::to_be_bytes).concat())?);
+    }
+    Ok((picture_entry(typ, size, depth, &[boxes, &described].concat())?, left_out))
+}
+
+/// The boxes of the old sample entries that new pictures keep, and the paths of the others.
+/// `change` gets each of them, and drops it with `None`.
+fn described(
+    movie: &Movie,
+    track: usize,
+    entries: &[usize],
+    is_resized: bool,
+    is_rearranged: bool,
+    change: impl Fn(&[u8]) -> Option<Vec<u8>>,
+) -> R<(Vec<u8>, Vec<String>)> {
     // What the samples mean, and how pictures of this size are shown.
     let is_kept = |typ: &[u8; 4]| match typ {
         b"colr" | b"mdcv" | b"clli" | b"amve" | b"gama" => true,
@@ -615,14 +676,14 @@ pub fn avc_entry(
     let mut left_out = Vec::new();
     for &entry in entries {
         let boxes = boxes_of(movie, track, entry)?;
-        let kept = boxes.iter().filter(|b| is_kept(&b.0)).flat_map(|b| color.map_or_else(|| b.1.to_vec(), |color| converted(b.1, color))).collect();
+        let kept = boxes.iter().filter(|b| is_kept(&b.0)).filter_map(|b| change(b.1)).flatten().collect();
         if described.get_or_insert_with(|| Vec::clone(&kept)) != &kept {
             let message = "the meaning or the shape of the samples changes within the track";
             return Err(unsupported("unsupported_format", message));
         }
         // That pictures are not interlaced says nothing new.
         let is_progressive = |b: &([u8; 4], &[u8])| &b.0 == b"fiel" && b.1.ends_with(&[1, 0]);
-        for (typ, _) in boxes.iter().filter(|b| !is_kept(&b.0) && ![b"avcC", b"hvcC", b"av1C", b"vpcC", b"esds"].contains(&&b.0) && !is_progressive(b)) {
+        for (typ, _) in boxes.iter().filter(|b| !is_kept(&b.0) && ![b"avcC", b"hvcC", b"av1C", b"vpcC", b"esds", b"glbl"].contains(&&b.0) && !is_progressive(b)) {
             let old = movie.tracks[track].entries.get(entry).map_or(*b"avc1", |entry| entry.0);
             let [old, typ] = [&old, typ].map(|typ| String::from_utf8_lossy(typ));
             let path = format!("moov/trak[{track}]/mdia/minf/stbl/stsd/{old}/{typ}");
@@ -631,30 +692,21 @@ pub fn avc_entry(
             }
         }
     }
+    Ok((described.unwrap_or_default(), left_out))
+}
 
-    let sets = |sets: &[Vec<u8>]| -> R<Vec<u8>> {
-        let with_length = |set: &Vec<u8>| Some([&u16::try_from(set.len()).ok()?.to_be_bytes(), &set[..]].concat());
-        let all = sets.iter().map(with_length).collect::<Option<Vec<_>>>();
-        all.map(|all| all.concat()).ok_or_else(|| unsupported("unsupported_format", "a parameter set is too long"))
-    };
-    // The profile, its constraints and the level stand in front of the first set.
-    let front = config.sps.first().and_then(|set| set.get(1..4)).unwrap_or(&[0; 3]);
-    let counts = (0xFC | (config.nal_length_size as u8 - 1), 0xE0 | config.sps.len() as u8, config.pps.len() as u8);
-    // 4:2:0 with 8 bits, and no extension of a set. Main profile does not have these fields.
-    let high: &[u8] = if front[0] == 100 { &[0xFC | 1, 0xF8, 0xF8, 0] } else { &[] };
-    let avcc = [&[1][..], front, &[counts.0, counts.1], &sets(&config.sps)?, &[counts.2], &sets(&config.pps)?, high].concat();
-
+/// A sample entry for pictures that states `depth` bits for each pixel.
+fn picture_entry(typ: &[u8; 4], size: (u32, u32), depth: u16, boxes: &[u8]) -> R<Vec<u8>> {
     let [width, height] = [size.0, size.1].map(|size| (size as u16).to_be_bytes());
     let mut entry = vec![0, 0, 0, 0, 0, 0, 0, 1];
     entry.extend([0; 16]);
     entry.extend([width, height].concat());
     // 72 samples per inch, which means nothing, and one picture in each sample.
     entry.extend([0, 72, 0, 0, 0, 72, 0, 0, 0, 0, 0, 0, 0, 1]);
-    // No name of an encoder, 24 bits per sample, and no table of colours.
-    entry.extend([&[0; 32][..], &[0, 24, 0xFF, 0xFF]].concat());
-    entry.extend(boxed(b"avcC", &avcc)?);
-    entry.extend(described.unwrap_or_default());
-    Ok((boxed(b"avc1", &entry)?, left_out))
+    // No name of an encoder, and no table of colours.
+    entry.extend([&[0; 32][..], &depth.to_be_bytes(), &[0xFF, 0xFF]].concat());
+    entry.extend(boxes);
+    boxed(typ, &entry)
 }
 
 // ===================== AAC =====================

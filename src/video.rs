@@ -891,10 +891,95 @@ pub(crate) fn decode_each<T: Send>(
     timescale: u32,
     helpers: &Helpers,
     finish: impl Fn(DecodedFrame) -> R<T> + Sync,
+    sink: impl FnMut(T) -> R<()>,
+) -> R<()> {
+    decode_pictures(config, units, timescale, helpers, |picture, number, pts| finish(frame(picture, number, pts)), &finish, sink)
+}
+
+/// The same with the samples as the stream has them, and the times.
+pub(crate) fn decode_native<T: Send>(
+    config: &Config,
+    units: impl Iterator<Item = R<AccessUnitIn>>,
+    timescale: u32,
+    helpers: &Helpers,
+    finish: impl Fn(Native, i64) -> R<T> + Sync,
+    sink: impl FnMut(T) -> R<()>,
+) -> R<()> {
+    let of_bytes = |frame: DecodedFrame| {
+        let pts = frame.pts;
+        finish(native(frame), pts)
+    };
+    decode_pictures(config, units, timescale, helpers, |picture, _, pts| finish(in_words(picture), pts), of_bytes, sink)
+}
+
+/// A picture whose samples have as many bits as the stream gives them. G, B and R are in this
+/// order, and a fourth plane says how opaque it is.
+pub type Native = hevc::Frame<u16>;
+
+fn in_words(picture: Picture) -> Native {
+    match picture {
+        Picture::Words(frame) => frame,
+        Picture::Bytes(frame) => hevc::Frame {
+            planes: frame.planes.iter().map(|plane| plane.iter().map(|&value| value.into()).collect()).collect(),
+            source_index: frame.source_index,
+            random_access: frame.random_access,
+            width: frame.width,
+            height: frame.height,
+            depths: frame.depths,
+            chroma_format: frame.chroma_format,
+            color: frame.color,
+            sample_aspect: frame.sample_aspect,
+            is_interlaced: frame.is_interlaced,
+        },
+    }
+}
+
+fn native(frame: DecodedFrame) -> Native {
+    let width = frame.width.div_ceil(frame.places.0);
+    let plane = |plane: &Plane, width: u32, height: u32| -> Vec<u16> {
+        plane.data.chunks(plane.stride as usize).take(height as usize).flat_map(|row| &row[..width as usize]).map(|&value| value.into()).collect()
+    };
+    let [luma, blue, red] = &frame.planes;
+    let height = frame.height.div_ceil(frame.places.1);
+    hevc::Frame {
+        planes: vec![plane(luma, frame.width, frame.height), plane(blue, width, height), plane(red, width, height)],
+        source_index: frame.source_index,
+        random_access: frame.random_access,
+        width: frame.width,
+        height: frame.height,
+        depths: [8; 2],
+        chroma_format: chroma_format(true, (frame.places.0 - 1, frame.places.1 - 1)),
+        color: frame.color,
+        sample_aspect: frame.sample_aspect,
+        is_interlaced: frame.is_interlaced,
+    }
+}
+
+/// The picture that a sample shows which needs no other one.
+pub(crate) fn decode_alone(config: &Config, data: Vec<u8>) -> R<Native> {
+    let unit = AccessUnitIn { data, pts: 0, dts: 0 };
+    if let Config::Single(coding) = config {
+        return coding.decode(0, &unit.data);
+    }
+    let stream = Serial::new(config)?;
+    let picture = stream.map(|mut stream| stream.decode(&unit)).transpose()?.and_then(|shown| shown.1);
+    let picture = picture.ok_or_else(|| io_err("backend_failure", "a picture that stands alone cannot be shown"))?;
+    Ok(in_words(Arc::unwrap_or_clone(picture)))
+}
+
+/// `finish` gets the pictures, and `finish_bytes` those of the decoder for H.264 that knows
+/// nothing but 8 bits and 4:2:0.
+fn decode_pictures<T: Send>(
+    config: &Config,
+    units: impl Iterator<Item = R<AccessUnitIn>>,
+    timescale: u32,
+    helpers: &Helpers,
+    finish: impl Fn(Picture, u32, i64) -> R<T> + Sync,
+    finish_bytes: impl Fn(DecodedFrame) -> R<T> + Sync,
     mut sink: impl FnMut(T) -> R<()>,
 ) -> R<()> {
     if let Config::Single(coding) = config {
-        let job = |(number, unit): (u32, AccessUnitIn)| finish(frame(Picture::Words(coding.decode(number, &unit.data)?), number, unit.pts));
+        let job = |(number, unit): (u32, AccessUnitIn)| finish(Picture::Words(coding.decode(number, &unit.data)?), number, unit.pts);
         return parallel::in_order(helpers, job, |result| sink(result?), |push, _| {
             for (number, unit) in (0..).zip(units) {
                 let unit = unit?;
@@ -907,7 +992,7 @@ pub(crate) fn decode_each<T: Send>(
         });
     }
     if let Some(mut stream) = Serial::new(config)? {
-        let job = |(number, pts, picture): (u32, i64, Arc<Picture>)| finish(frame(Arc::unwrap_or_clone(picture), number, pts));
+        let job = |(number, pts, picture): (u32, i64, Arc<Picture>)| finish(Arc::unwrap_or_clone(picture), number, pts);
         return parallel::in_order(helpers, job, |result| sink(result?), |push, _| {
             for unit in units {
                 let unit = unit?;
@@ -922,12 +1007,12 @@ pub(crate) fn decode_each<T: Send>(
     }
     let Some(mut stream) = Ahead::new(config, timescale)? else {
         return match config {
-            Config::H264(config) => h264::decode_each(config, units, timescale, helpers, finish, sink),
+            Config::H264(config) => h264::decode_each(config, units, timescale, helpers, finish_bytes, sink),
             _ => Err(io_err("backend_failure", "the codec has no decoder")),
         };
     };
     let job = |(number, pts, task): (u32, i64, AheadTask)| {
-        task.run(number, pts >= 0, helpers)?.map(|picture| finish(frame(picture, number, pts))).transpose()
+        task.run(number, pts >= 0, helpers)?.map(|picture| finish(picture, number, pts)).transpose()
     };
     parallel::in_order(helpers, job, |result| result?.map_or(Ok(()), &mut sink), |push, is_shared| {
         for unit in units {
