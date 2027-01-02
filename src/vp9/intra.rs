@@ -1,6 +1,6 @@
 //! Intra prediction (§8.5.1). The corner has index zero. Positive
 //! indices run right along the top, negative indices down the left.
-use super::tile::Plane;
+use super::tile::{Pixel,Plane};
 
 fn diagonal(edge: &[i32;97], mode: usize, x: i32, y: i32, n: i32) -> i32 {
     let at = |i:i32| edge[(32+i.clamp(-n,2*n)) as usize];
@@ -24,21 +24,21 @@ fn diagonal(edge: &[i32;97], mode: usize, x: i32, y: i32, n: i32) -> i32 {
     }
 }
 
-impl Plane {
+impl<T: Pixel> Plane<T> {
     pub(super) fn predict(&mut self, (x,y): (usize,usize), n: usize, mode: usize, left: bool, right: bool) {
         let mid = 1 << (self.depth-1);
         let mut edge = [mid-1;97];
         let mut sum = 0;
         for i in 0..n {
-            edge[31-i] = if left { self.data[(y+i).min(self.height-1)*self.stride+x-1] as i32 } else { mid+1 };
+            edge[31-i] = if left { self.data[(y+i).min(self.height-1)*self.stride+x-1].get() } else { mid+1 };
             if left { sum += edge[31-i]; }
         }
         if y != 0 {
             let row = &self.data[(y-1)*self.stride..];
-            edge[32] = if left { row[x-1] as i32 } else { mid+1 };
+            edge[32] = if left { row[x-1].get() } else { mid+1 };
             for i in 0..2*n {
                 let k = if n == 4 && right { i } else { i.min(n-1) };
-                edge[33+i] = row[(x+k).min(self.width-1)] as i32;
+                edge[33+i] = row[(x+k).min(self.width-1)].get();
                 if i < n { sum += edge[33+i]; }
             }
         }
@@ -48,15 +48,15 @@ impl Plane {
             let start = (y+i)*self.stride+x;
             if mode == 0 || mode == 2 {
                 let v = if mode == 0 { dc } else { edge[31-i] };
-                self.data[start..start+n].fill(v as u16);
+                self.data[start..start+n].fill(T::put(v));
                 continue;
             }
             for j in 0..n {
-                self.data[start+j] = match mode {
+                self.data[start+j] = T::put(match mode {
                     1 => edge[33+j],
                     9 => (edge[33+j]+edge[31-i]-edge[32]).clamp(0,2*mid-1),
                     _ => diagonal(&edge,mode,j as i32,i as i32,n as i32),
-                } as u16;
+                });
             }
         }
     }

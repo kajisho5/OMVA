@@ -22,6 +22,7 @@ fn require(ok: bool, why: &str) -> R<()> {
 // Annex B. The two copies of the marker delimit little-endian byte
 // counts. Reject an index that leaves a gap as well as an overrun.
 fn split(data: &[u8]) -> R<Vec<&[u8]>> {
+    require(data.len() <= usize::MAX/8,"VP9 chunk bit length exceeds address space")?;
     let &m = data.last().ok_or_else(|| invalid("empty VP9 chunk"))?;
     if m >> 5 != 6 { return Ok(vec![data]); }
     let n = (m as usize & 7)+1;
@@ -87,7 +88,7 @@ pub fn is_key(chunk: &[u8]) -> bool {
 }
 
 #[derive(Clone)]
-pub struct Frame {
+pub struct Frame<T = u16> {
     pub source_index: u32,
     pub random_access: bool,
     pub width: u32,
@@ -97,14 +98,39 @@ pub struct Frame {
     pub subsampling: (u32,u32),
     pub color_space: u32,
     pub full_range: bool,
-    pub planes: Vec<Vec<u16>>,
+    pub planes: Vec<Vec<T>>,
+}
+
+/// Samples at their coded precision. The picture and the reference slots
+/// share the same allocation until the last use of the picture.
+#[derive(Clone)]
+pub enum NativeFrame {
+    Byte(std::sync::Arc<Frame<u8>>),
+    Wide(std::sync::Arc<Frame>),
+}
+
+impl NativeFrame {
+    /// The original public interface uses one word per sample at every depth.
+    fn into_words(self) -> Frame {
+        match self {
+            Self::Wide(f) => std::sync::Arc::unwrap_or_clone(f),
+            Self::Byte(f) => Frame {
+                source_index:f.source_index, random_access:f.random_access,
+                width:f.width, height:f.height, render_size:f.render_size,
+                depth:f.depth, subsampling:f.subsampling, color_space:f.color_space, full_range:f.full_range,
+                planes:f.planes.iter().map(|row| row.iter().copied().map(u16::from).collect()).collect(),
+            },
+        }
+    }
 }
 
 #[derive(Default)]
 pub struct Decoder {
     state: State,
     contexts: symbol::Contexts,
-    saved: tile::Saved,
+    strips: (Vec<tile::Picture<u8>>,Vec<tile::Picture<u16>>),
+    byte: tile::Saved<u8>,
+    wide: tile::Saved<u16>,
     index: u32,
 }
 
@@ -139,16 +165,38 @@ impl Decoder {
 
     /// Decode one chunk, including any hidden frames on which its output depends.
     pub fn decode(&mut self, data: &[u8]) -> R<Vec<Frame>> {
+        Ok(self.decode_native(data)?.into_iter().map(NativeFrame::into_words).collect())
+    }
+
+    /// Decode without widening byte samples for the word-oriented interface.
+    pub fn decode_native(&mut self, data: &[u8]) -> R<Vec<NativeFrame>> {
         let mut contexts = self.contexts.clone();
-        let mut saved = self.saved.clone();
+        let mut strips = std::mem::take(&mut self.strips);
+        let (mut byte,mut wide) = (self.byte.clone(),self.wide.clone());
         let output = self.chunk(data,|index,h,c,tiles| {
-            if let Some(i) = h.existing { return saved.redisplay(index,i); }
+            if let Some(i) = h.existing {
+                return if h.format.depth == 8 {
+                    byte.redisplay(index,i).map(|f| NativeFrame::Byte(f.into()))
+                } else {
+                    wide.redisplay(index,i).map(|f| NativeFrame::Wide(f.into()))
+                };
+            }
             let mut m = contexts.load(h,c)?;
-            let frame = tile::decode(index,h,&mut m,tiles,&mut saved)?;
+            // A hidden intra-only frame can replace just a subset of the
+            // slots with a different format. Retire the other copies too.
+            let frame = if h.format.depth == 8 {
+                wide.forget(h.refresh);
+                NativeFrame::Byte(tile::decode(index,h,&mut m,tiles,&mut byte,&mut strips.0)?)
+            } else {
+                byte.forget(h.refresh);
+                NativeFrame::Wide(tile::decode(index,h,&mut m,tiles,&mut wide,&mut strips.1)?)
+            };
             contexts.update(h,m);
             Ok(frame)
         })?;
-        self.saved = saved;
+        self.strips = strips;
+        self.byte = byte;
+        self.wide = wide;
         self.contexts = contexts;
         Ok(output)
     }
