@@ -1,4 +1,4 @@
-//! H.262 (02/2000), 4:2:2 Profile at Main Level, 25 frames per second.
+//! H.262 video. Stream provides full sequence controls. Encoder retains the SD interface.
 use crate::{corrupt,math,unsupported,PErr,R};
 
 fn bad(s:&str) -> PErr { corrupt("invalid_bitstream",s) }
@@ -383,3 +383,10 @@ mod tests {
         assert!(enc.encode(&[p]).is_err());
     }
 }
+
+mod video;
+mod search;
+mod coding;
+mod vbv;
+pub use video::{Stream,Profile,FrameRate,Scan,Output};
+pub use vbv::{verify_vbv,BufferReport};
