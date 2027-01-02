@@ -49,6 +49,8 @@ impl Media {
         if !(17..=65535).contains(&mtu) { return Err(bad("invalid RTP packet limit")); }
         let cap = mtu-12;
         if self==Aac {
+            // RFC 3640 section 3.1. This profile sends one complete AU.
+            if !h.marker { return Err(bad("complete AAC access unit requires marker")); }
             if p.len()+4>cap { return Err(no("fragmented AAC not supported")); }
             let mut a = vec![0,16];
             a.extend(((p.len() as u16)<<3).to_be_bytes());
@@ -64,7 +66,7 @@ impl Media {
         let step = cap-prefix.len()-1;
         let count = (p.len()-skip).div_ceil(step);
         if count>4096 { return Err(no("over 4096 RTP fragments")); }
-        let mut packets = Vec::new();
+        let mut packets = Vec::with_capacity(count);
         for (i,chunk) in p[skip..].chunks(step).enumerate() {
             let last = i+1==count;
             prefix.truncate(skip);
@@ -79,7 +81,7 @@ impl Media {
     pub fn receive(self,start:u16,packets:&[Vec<u8>]) -> R<(Rtp,Vec<u8>)> {
         if packets.is_empty() || packets.len()>4096 { return Err(bad("invalid RTP batch size")); }
         let mut order = packets.iter().map(|b| Rtp::read(b)).collect::<R<Vec<_>>>()?;
-        order.sort_by_key(|(h,_)| h.seq.wrapping_sub(start));
+        order.sort_unstable_by_key(|(h,_)| h.seq.wrapping_sub(start));
         let mut first = order[0].0;
         let mut data = Vec::new();
         for (i,(h,p)) in order.iter().copied().enumerate() {
@@ -87,21 +89,23 @@ impl Media {
                 h.timestamp!=first.timestamp { return Err(bad("missing, duplicate or mixed RTP packets")); }
             if order.len()==1 {
                 if self==Aac {
-                    if p.len()<5 || p.len()>8195 || p[..2]!=[0,16] ||
+                    if !h.marker || p.len()<5 || p.len()>8195 || p[..2]!=[0,16] ||
                         u16::from_be_bytes([p[2],p[3]]) as usize!=(p.len()-4)*8 { return Err(bad("invalid AAC AU header")); }
                     data.extend(&p[4..]);
                 } else { data.extend(p); }
                 break;
             }
             let n = match self {Avc=>1,Hevc=>2,_=>return Err(no("fragmented audio or TS"))};
-            if p.len()<=n+1 { return Err(bad("short FU")); }
+            // RFC 6184 section 5.8 permits empty AVC FU payloads and
+            // ignores R on receipt. RFC 7798 section 4.4.3 forbids empty HEVC FUs.
+            if p.len()<n+1 || (self==Hevc && p.len()==n+1) { return Err(bad("short FU")); }
             let last = i+1==order.len();
             let f = p[n];
             if f&192!=if i==0 {128} else if last {64} else {0} || (!last && h.marker) {
                 return Err(bad("bad FU start, end or marker"));
             }
             let nal = if self==Avc {
-                if p[0]&31!=28 || f&32!=0 { return Err(bad("expected FU-A")); }
+                if p[0]&31!=28 { return Err(bad("expected FU-A")); }
                 [p[0]&224|f&31,0]
             } else {
                 if p[0]>>1!=49 { return Err(bad("expected HEVC FU")); }
@@ -187,5 +191,49 @@ impl<'a> Control<'a> {
         let msg = Self{line,seq,body};
         if msg.write()?!=s { return Err(no("RTSP headers or content length mismatch")); }
         Ok(msg)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const HEADER:Rtp = Rtp{pt:96,seq:65535,timestamp:7,source:42,marker:true};
+
+    #[test]
+    fn avc_empty_fragment_and_receive_reserved_bit() {
+        let start = Rtp{marker:false,..HEADER};
+        let end = Rtp{seq:0,..HEADER};
+        let a = start.write(&[124,133]).unwrap();
+        let b = end.write(&[124,69,1,2]).unwrap();
+        assert_eq!(Avc.receive(65535,&[b,a]).unwrap(),(HEADER,vec![101,1,2]));
+        let a = start.write(&[124,165,1]).unwrap();
+        let b = end.write(&[124,101,2]).unwrap();
+        assert_eq!(Avc.receive(65535,&[b,a]).unwrap(),(HEADER,vec![101,1,2]));
+        let a = start.write(&[98,1,147]).unwrap();
+        let b = end.write(&[98,1,83,2]).unwrap();
+        assert!(Hevc.receive(65535,&[b,a]).is_err());
+    }
+
+    #[test]
+    fn complete_aac_access_unit_needs_marker() {
+        let h = Rtp{marker:false,..HEADER};
+        assert!(Aac.send(h,&[7,8],24).is_err());
+        assert!(Aac.receive(65535,&[h.write(&[0,16,0,16,7,8]).unwrap()]).is_err());
+        let packets = Aac.send(HEADER,&[7,8],24).unwrap();
+        assert_eq!(&packets[0][12..],&[0,16,0,16,7,8]);
+        assert_eq!(Aac.receive(65535,&packets).unwrap(),(HEADER,vec![7,8]));
+    }
+
+    #[test]
+    fn batch_consistency() {
+        let data = [101;40];
+        let p = Avc.send(HEADER,&data,24).unwrap();
+        assert_eq!(&p[0][12..14],&[124,133]);
+        assert_eq!(Avc.receive(65535,&p).unwrap(),(HEADER,data.to_vec()));
+        for i in [0,1,2,4,8,12,13] {
+            let mut q = p.clone();
+            q[1][i]^=1;
+            assert!(Avc.receive(65535,&q).is_err());
+        }
     }
 }
