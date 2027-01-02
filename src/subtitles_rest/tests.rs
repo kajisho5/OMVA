@@ -78,3 +78,17 @@ fn malformed() {
         }
     }
 }
+
+#[test]
+fn webvtt_clock_fields_and_comments() {
+    for start in ["01","00:01","00:1.000","0:01.000","00:01.","00:01.1","00:01.12","0:00:01.000"] {
+        let data=format!("WEBVTT\n\n{start} --> 00:03.000\nx");
+        assert!(read(data.as_bytes(),WebVtt,Utf8).is_err(),"{start}");
+    }
+    for id in ["NOTE comment","NOTE\tcomment"] {
+        let data=format!("WEBVTT\n\n{id}\n00:00.000 --> 00:01.000\nx");
+        assert!(read(data.as_bytes(),WebVtt,Utf8).is_err(),"{id}");
+    }
+    let short=b"WEBVTT\n\n00:00.001 --> 00:02.000\nx";
+    assert_eq!(read(short,WebVtt,Utf8).unwrap(),[Cue::new(90,180000,"x")]);
+}

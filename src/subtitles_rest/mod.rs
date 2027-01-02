@@ -168,9 +168,23 @@ pub fn write(cues:&[Cue],format:Format,encoding:Encoding) -> R<Vec<u8>> {
     Ok(out)
 }
 
+// W3C WebVTT, WebVTT timestamp. Legacy clocks can omit the
+// fraction or use shorter fields. Only share their numeric conversion.
+fn web_time(s:&str) -> R<u64> {
+    let (hms,ms)=s.split_once('.').ok_or_else(||bad("missing WebVTT milliseconds"))?;
+    let mut parts=hms.rsplit(':');
+    let sec=parts.next().unwrap_or("");
+    let min=parts.next().unwrap_or("");
+    let hour=parts.next();
+    if ms.len()!=3 || sec.len()!=2 || min.len()!=2 || hour.is_some_and(|v| v.len()<2) || parts.next().is_some() {
+        return Err(bad("invalid WebVTT timestamp fields"));
+    }
+    stamp(s,'.')
+}
+
 fn blocks(s:&str,web:bool) -> R<Vec<Cue>> {
     let body = if web { s.strip_prefix("WEBVTT\n\n").ok_or_else(|| no("expected bare WEBVTT header"))? } else {s};
-    let sep = if web {'.'} else {','};
+    let clock=|s:&str| if web { web_time(s) } else { stamp(s,',') };
     let mut out = vec![];
     for block in body.trim_matches('\n').split("\n\n") {
         let mut lines = block.trim_start_matches('\n').lines();
@@ -178,12 +192,12 @@ fn blocks(s:&str,web:bool) -> R<Vec<Cue>> {
         let (id,timing) = if first.contains("-->") { ("",first) }
             else { (first,lines.next().ok_or_else(|| bad("missing timing"))?) };
         if !web && !id.is_empty() { num(id)?; }
-        if web && matches!(id,"STYLE"|"REGION"|"NOTE") { return Err(no("non-cue WebVTT block")); }
+        if web && (matches!(id,"STYLE"|"REGION"|"NOTE") || id.starts_with("NOTE ") || id.starts_with("NOTE\t")) { return Err(no("non-cue WebVTT block")); }
         let (a,b) = timing.split_once("-->").ok_or_else(|| bad("missing time arrow"))?;
         let (b,settings) = b.trim().split_once(char::is_whitespace).unwrap_or((b.trim(),""));
         let text = lines.collect::<Vec<_>>().join("\n");
         if web && text.contains("-->") { return Err(bad("arrow in WebVTT text")); }
-        let mut cue = Cue::new(stamp(a.trim(),sep)?,stamp(b,sep)?,&text);
+        let mut cue = Cue::new(clock(a.trim())?,clock(b)?,&text);
         cue.id=id.into();
         cue.settings=settings.trim().into();
         out.push(cue);

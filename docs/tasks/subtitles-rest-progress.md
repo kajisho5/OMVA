@@ -25,3 +25,7 @@ Five isolated Rust test groups passed. Ran 2,048 pseudo-random buffers across 11
 * https://fate-suite.ffmpeg.org/sub/ public capability examples for the legacy text formats, including the MPSub time description. No implementation source or media in the patch.
 
 Linux repository checks passed. cargo test ran 999 tests. python3 .claude/skills/verify/check.py subtitles-rest passed with the release example.
+
+## WebVTT timestamp correction
+
+The independent reader check against 506d421 accepted all seven malformed WebVTT timestamps, including a missing fraction and a single digit after the decimal point. The [WebVTT timestamp syntax](https://www.w3.org/TR/webvtt1/#webvtt-timestamp) requires two minute and second digits and three millisecond digits. Added separate field validation while preserving legacy clocks. NOTE followed by space or tab is also rejected as a non-cue block. Added a regression with the malformed starts, comment prefixes and the valid short minute form. cargo test --lib subtitles_rest:: passed six tests, cargo clippy --lib passed, the release library passed the independent harness and tests/subtitles-rest/run_tests.py passed on all eleven text formats.
