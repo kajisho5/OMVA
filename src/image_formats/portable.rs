@@ -2,6 +2,10 @@ use super::*;
 use Format::*;
 
 fn token<'a>(r:&mut Reader<'a>) -> R<&'a str> {
+    next_token(r,false)
+}
+
+fn next_token<'a>(r:&mut Reader<'a>,raw:bool) -> R<&'a str> {
     loop {
         let n = r.0.iter().take_while(|v| v.is_ascii_whitespace()).count();
         r.take(n)?;
@@ -11,7 +15,7 @@ fn token<'a>(r:&mut Reader<'a>) -> R<&'a str> {
     }
     let n = r.0.iter().position(u8::is_ascii_whitespace).unwrap_or(r.0.len());
     let bytes = r.take(n)?;
-    if r.0.starts_with(b"\r\n") { r.take(2)?; } else if !r.0.is_empty() { r.take(1)?; }
+    if !raw && r.0.starts_with(b"\r\n") { r.take(2)?; } else if !r.0.is_empty() { r.take(1)?; }
     std::str::from_utf8(bytes).map_err(|_| bad("invalid portable raster token"))
 }
 
@@ -20,18 +24,39 @@ fn number(r:&mut Reader<'_>) -> R<usize> {
 }
 
 fn pam(r:&mut Reader<'_>) -> R<(usize,usize,usize,usize)> {
-    let (mut w,mut h,mut d,mut max) = (0,0,0,0);
-    let mut tuple = "";
+    // Netpbm PAM, Header. The line ending after ENDHDR separates
+    // the raster. A sample can itself be white space or '#'.
+    let mut fields = [None;4];
+    let mut tuple = None;
     loop {
-        match token(r)? {
-            "WIDTH" if w==0=>w = number(r)?,
-            "HEIGHT" if h==0=>h = number(r)?,
-            "DEPTH" if d==0=>d = number(r)?,
-            "MAXVAL" if max==0=>max = number(r)?,
-            "TUPLTYPE"=>tuple = token(r)?,
-            "ENDHDR"=>break,
-            _=>return Err(limit("unknown or repeated PAM field")),
+        let n = r.0.iter().position(|&v| v==10).ok_or_else(|| bad("missing PAM header newline"))?;
+        let raw = r.take(n+1)?;
+        if raw.starts_with(b"#") { continue; }
+        let text = std::str::from_utf8(raw).map_err(|_| bad("invalid PAM header"))?;
+        let mut line = text.split_ascii_whitespace();
+        let Some(key) = line.next() else { continue };
+        if key=="ENDHDR" {
+            if line.next().is_some() { return Err(bad("trailing PAM ENDHDR field")); }
+            break;
         }
+        let value = line.next().ok_or_else(|| bad("missing PAM field value"))?;
+        if line.next().is_some() { return Err(limit("multi-token PAM value")); }
+        if key=="TUPLTYPE" {
+            // Multiple declarations concatenate to a custom tuple name.
+            if tuple.replace(value).is_some() { return Err(limit("compound PAM tuple type")); }
+            continue;
+        }
+        let index = match key {
+            "WIDTH"=>0, "HEIGHT"=>1, "DEPTH"=>2, "MAXVAL"=>3,
+            _=>return Err(limit("unknown PAM field")),
+        };
+        let v = value.parse::<usize>().map_err(|_| bad("invalid PAM number"))?;
+        if fields[index].replace(v).is_some() { return Err(bad("duplicate PAM field")); }
+    }
+    let [Some(w),Some(h),Some(d),Some(max)] = fields else { return Err(bad("incomplete PAM header")); };
+    let tuple = tuple.unwrap_or("");
+    if matches!(tuple,"BLACKANDWHITE"|"BLACKANDWHITE_ALPHA") && max!=1 {
+        return Err(bad("PAM black and white requires MAXVAL 1"));
     }
     if !matches!((d,tuple),(1,"GRAYSCALE"|"BLACKANDWHITE")|(2,"GRAYSCALE_ALPHA"|"BLACKANDWHITE_ALPHA")|
         (3,"RGB")|(4,"RGB_ALPHA")|(1..=4,"")) { return Err(limit("unsupported PAM tuple")); }
@@ -41,12 +66,19 @@ fn pam(r:&mut Reader<'_>) -> R<(usize,usize,usize,usize)> {
 pub(super) fn read(f:Format,b:&[u8]) -> R<Image> {
     let mut r = Reader(b);
     if f==Hdr { return hdr(&mut r); }
-    let magic = token(&mut r)?;
+    let magic = if f==Pam {
+        if r.take(3)?!=b"P7\n" { return Err(bad("invalid PAM magic line")); }
+        "P7"
+    } else { token(&mut r)? };
     let plain = matches!(magic,"P1"|"P2"|"P3");
+    // Raw PBM, PGM and PPM specify a single separator byte.
+    let last = |r:&mut Reader<'_>| -> R<usize> {
+        next_token(r,!plain)?.parse().map_err(|_| bad("invalid final portable raster number"))
+    };
     let (width,height,depth,max) = match (f,magic) {
         (Pam,"P7")=>pam(&mut r)?,
-        (Pbm,"P1"|"P4")=>(number(&mut r)?,number(&mut r)?,1,1),
-        (Pgm,"P2"|"P5")|(Ppm,"P3"|"P6")=>(number(&mut r)?,number(&mut r)?,if f==Pgm {1} else {3},number(&mut r)?),
+        (Pbm,"P1"|"P4")=>(number(&mut r)?,last(&mut r)?,1,1),
+        (Pgm,"P2"|"P5")|(Ppm,"P3"|"P6")=>(number(&mut r)?,number(&mut r)?,if f==Pgm {1} else {3},last(&mut r)?),
         (Pfm,"PF"|"Pf")=>(number(&mut r)?,number(&mut r)?,if magic=="PF" {3} else {1},1),
         _=>return Err(bad("portable raster signature mismatch")),
     };
@@ -65,7 +97,13 @@ pub(super) fn read(f:Format,b:&[u8]) -> R<Image> {
                 if !v.is_finite() { return Err(bad("invalid PFM sample")); }
                 continue;
             }
-            let x = if plain { number(&mut r)? }
+            let x = if plain && f==Pbm {
+                    let spaces = r.0.iter().take_while(|v| v.is_ascii_whitespace() || **v==11).count();
+                    r.take(spaces)?;
+                    match r.take(1)?[0] {
+                        b'0'=>0, b'1'=>1, _=>return Err(bad("invalid plain PBM bit")),
+                    }
+                } else if plain { number(&mut r)? }
                 else if f==Pbm {
                     let shift = i%width%8;
                     if shift==0 { bits = r.take(1)?[0]; }
@@ -214,4 +252,29 @@ fn hdr(r:&mut Reader<'_>) -> R<Image> {
     }
     if !r.0.is_empty() { return Err(bad("trailing Radiance raster data")); }
     Ok(Image {width,height,pixels})
+}
+
+#[test]
+fn pam_starts_raster_after_the_whole_endhdr_line() {
+    let img = read(Pam,b"P7\n# comment\n\nWIDTH 1\nHEIGHT 1\nDEPTH 1\nMAXVAL 255\nENDHDR   \n#").unwrap();
+    assert_eq!(img.pixels[0][0],35.0/255.0);
+    for prefix in ["WIDTH 0\n","TUPLTYPE OTHER\n","HEIGHT 0\n","MAXVAL 0\n","DEPTH 0\n"] {
+        let text = format!("P7\n{prefix}WIDTH 1\nHEIGHT 1\nDEPTH 1\nMAXVAL 255\nTUPLTYPE GRAYSCALE\nENDHDR\na");
+        assert!(read(Pam,text.as_bytes()).is_err());
+    }
+    assert!(read(Pam,b"P7\nWIDTH 1\nHEIGHT 1\nDEPTH 1\nMAXVAL 2\nTUPLTYPE BLACKANDWHITE\nENDHDR\n\x01").is_err());
+}
+
+#[test]
+fn plain_bitmap_digits_are_individual_samples() {
+    let img = read(Pbm,b"P1\n3 2\n011\n1 0 0\n").unwrap();
+    assert_eq!(img.pixels.iter().map(|p| p[0] as u8).collect::<Vec<_>>(),[1,0,0,0,1,1]);
+    assert!(read(Pbm,b"P1\n1 1\n2").is_err());
+}
+
+#[test]
+fn raw_separator_does_not_swallow_first_lf_sample() {
+    let img = read(Pgm,b"P5\n1 1\n255\r\n").unwrap();
+    assert_eq!(img.pixels[0][0],10.0/255.0);
+    assert!(read(Pgm,b"P5\n1 1\n255\r\nA").is_err());
 }
