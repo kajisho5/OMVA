@@ -42,8 +42,16 @@ impl Tag<'_> {
         match self.kind {
             Kind::Audio=>{
                 match d[0]>>4 {
+                    0|3=>{
+                        let channels = 1 + usize::from(d[0]&1);
+                        let bytes = 1 + usize::from((d[0]>>1)&1);
+                        if !(d.len()-1).is_multiple_of(channels*bytes) {
+                            return Err(bad("incomplete FLV PCM sample frame"));
+                        }
+                    }
+                    11 if d[0]!=0xb2=>return Err(bad("invalid FLV Speex audio flags")),
                     10 if d.len()<3 || d[1]>1=>return Err(bad("short or invalid AAC packet")),
-                    0..=8|10|11|14|15=>(),
+                    1|2|4..=8|10|11|14|15=>(),
                     _=>return Err(limit("unknown FLV audio codec")),
                 }
                 if d.len()==1 { return Err(bad("missing audio data")); }
@@ -54,8 +62,15 @@ impl Tag<'_> {
                     return Err(limit("unknown FLV frame type or video codec"));
                 }
                 if d.len()==1 { return Err(bad("missing video data")); }
-                if d[0]&15==7 && (d.len()<5 || d[1]>2 || (d[1]!=1 && d[2..5]!=[0;3]) || (d[1]!=2 && d.len()==5)) {
+                let avc = d[0]&15==7;
+                if avc && (d.len()<5 || d[1]>2 || (d[1]!=1 && d[2..5]!=[0;3])) {
                     return Err(bad("invalid AVC packet header"));
+                }
+                let payload = &d[if avc {5} else {1}..];
+                if d[0]>>4==5 {
+                    if !matches!(payload,[0|1]) { return Err(bad("invalid FLV video command")); }
+                } else if avc && (d[1]==2)!=payload.is_empty() {
+                    return Err(bad("unexpected AVC payload length"));
                 }
                 Ok(1)
             }
@@ -105,10 +120,18 @@ pub fn read(bytes:&[u8]) -> R<Vec<Tag<'_>>> {
 
 pub fn write(tags:&[Tag<'_>]) -> R<Vec<u8>> {
     if tags.is_empty() || tags.len()>1_000_000 { return Err(limit("expected one through one million FLV tags")); }
-    let mut bytes = b"FLV\x01\0\0\0\0\x09\0\0\0\0".to_vec();
+    let mut flags = 0;
+    let mut size = 13;
     for &t in tags {
-        bytes[4] |= t.check()?;
-        if bytes.len()+15+t.body.len()>512<<20 { return Err(limit("FLV output exceeds 512 MiB")); }
+        flags |= t.check()?;
+        size += 15+t.body.len();
+        if size>512<<20 { return Err(limit("FLV output exceeds 512 MiB")); }
+    }
+    let mut bytes = Vec::with_capacity(size);
+    bytes.extend(b"FLV\x01");
+    bytes.push(flags);
+    bytes.extend([0,0,0,9,0,0,0,0]);
+    for &t in tags {
         let n = t.body.len() as u32;
         bytes.push(match t.kind { Kind::Audio=>8,Kind::Video=>9,Kind::Script=>18 });
         bytes.extend(&n.to_be_bytes()[1..]);
@@ -142,5 +165,58 @@ mod tests {
         bytes[31] = 4;
         assert!(read(&bytes).is_err());
         assert!(write(&[Tag {kind:Kind::Video,timestamp:0,body:&[0x17,1]}]).is_err());
+    }
+
+    #[test]
+    fn audio_layout() {
+        for format in [0,3] {
+            for layout in 0..4 {
+                let width = (1 + (layout & 1)) * (1 + (layout >> 1));
+                for size in 1..=8 {
+                    let mut body = vec![0;size+1];
+                    body[0] = format<<4 | 12 | layout;
+                    let tag = Tag {kind:Kind::Audio,timestamp:0,body:&body};
+                    assert_eq!(write(&[tag]).is_ok(),size % usize::from(width)==0);
+                }
+            }
+        }
+        for flags in 0..16 {
+            let tag = Tag {kind:Kind::Audio,timestamp:0,body:&[0xb0|flags,1]};
+            assert_eq!(write(&[tag]).is_ok(),flags==2);
+        }
+    }
+
+    #[test]
+    fn reject_malformed_bodies_on_input() {
+        let mut bytes = write(&[Tag {kind:Kind::Audio,timestamp:0,body:&[0x3c,1]}]).unwrap();
+        for header in [0x3e,0x3d,0xbf,0xaf,0x9f] {
+            bytes[24] = header;
+            assert!(read(&bytes).is_err());
+        }
+        for pos in [0,3,4,8,12,13,16,21,22,23] {
+            bytes[24] = 0x3c;
+            bytes[pos] ^= 1;
+            assert!(read(&bytes).is_err());
+            bytes[pos] ^= 1;
+        }
+    }
+
+    #[test]
+    fn commands() {
+        for payload in [0,1,2] {
+            let tag = Tag {kind:Kind::Video,timestamp:0,body:&[0x52,payload]};
+            assert_eq!(write(&[tag]).is_ok(),payload<2);
+        }
+        assert!(write(&[Tag {kind:Kind::Video,timestamp:0,body:&[0x52,1,0]}]).is_err());
+    }
+
+    #[test]
+    fn end_of_sequence_has_no_nalus() {
+        let tag = Tag {kind:Kind::Video,timestamp:0,body:&[0x17,2,0,0,0]};
+        assert!(write(&[tag]).is_ok());
+        for body in [[0x17,2,0,0,0,1],[0x17,0,0,0,1,1],[0x17,3,0,0,0,1]] {
+            let tag = Tag {body:&body,..tag};
+            assert!(write(&[tag]).is_err());
+        }
     }
 }
