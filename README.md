@@ -67,14 +67,14 @@ request.
 
 | | OMVA | ffmpeg 9.1 |
 |---|---|---|
-| Functions (formats, codecs and filters) | 219 | 1,930 |
-| Right answers to 134 questions about the jobs that both can do | 133 | 86 |
-| Wrong answers reported as success | 0 | 48 |
-| Jobs whose result is JSON, of 50 | 50 | 2 |
+| Functions (formats, codecs and filters) | 255 | 1,930 |
+| Right answers to 146 questions about the jobs that both can do | 145 | 94 |
+| Wrong answers reported as success | 0 | 52 |
+| Jobs whose result is JSON, of 57 | 57 | 2 |
 | Result | Verified before it is returned | The caller has to check it |
 | Failure | One line of JSON with a registered code, no output left behind | Text in the log, often with exit code 0 |
-| Faster, of 50 jobs (11 are level) | 18 | 21 |
-| Less memory, of 50 jobs (1 is level) | 41 | 8 |
+| Faster, of 57 jobs (10 are level) | 19 | 28 |
+| Less memory, of 57 jobs (1 is level) | 45 | 11 |
 | Dependencies | The standard library of Rust | Optional libraries, dozens of them in the usual builds |
 | License of the code (patents on codecs are a separate matter for both) | MIT | LGPL or GPL, depending on the build |
 
