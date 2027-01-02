@@ -2894,9 +2894,9 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_picture_that_is_not_needed_leaves_no_trace() {
-        let (config, aus) = tiny_request(1);
+    /// A picture of raw samples, and one that repeats it and that no other refers to.
+    pub(super) fn repeated_request() -> (Config, [AccessUnitIn; 2]) {
+        let (config, mut aus) = tiny_request(1);
         let mut b = Bits::new();
         [0, 5, 0].into_iter().for_each(|v| b.ue(v)); // first_mb_in_slice, slice_type: P, pic_parameter_set_id
         b.put(1, 4); // frame_num
@@ -2904,10 +2904,15 @@ mod tests {
         b.ue(0); // slice_qp_delta
         b.ue(1); // mb_skip_run
         b.trailing();
-        let skipped = access_unit(&[nal(0x01, &b.bytes)], 100);
+        (config, [aus.remove(0), access_unit(&[nal(0x01, &b.bytes)], 100)])
+    }
+
+    #[test]
+    fn a_picture_that_is_not_needed_leaves_no_trace() {
+        let (config, [first, skipped]) = repeated_request();
         let mut sequence = LumaSequence::new("h264", &config, 90000, None).ok().expect("a sequence");
         for is_needed in [false, true] {
-            assert!(sequence.next(&aus[0], |_| ()).is_ok());
+            assert!(sequence.next(&first, |_| ()).is_ok());
             assert_eq!(sequence.0.refstate.numbers(), (0, 0));
             let picture = sequence.prepare(&skipped, is_needed, false);
             assert!(picture.and_then(|picture| picture.look(|luma| luma.data[0])).is_ok_and(|v| v == pcm_sample(0, 0)));

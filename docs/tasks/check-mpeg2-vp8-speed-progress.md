@@ -18,7 +18,7 @@ Use a fresh directory. Set ROOT to the checkout with both git objects and D=$ROO
 python3 "$D/catalog.py" >files
 python3 "$D/download.py"
 sh "$D/build.sh" "$ROOT"
-python3 "$D/run_tests.py"
+python3 "$D/compare.py"
 python3 "$D/mutations.py"
 ```
 

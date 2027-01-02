@@ -396,7 +396,7 @@ GIF、WebP のアニメーション、FFV1 は、キーフレームから1枚ず
 | profiles | 66（Baseline）、77（Main）、100（High）、110（High 10）、122（High 4:2:2）、244（High 4:4:4 Predictive）、44（CAVLC 4:4:4 Intra）。profile_idc = 88 で constraint_set1_flag = 1 のインターレースのストリームは、Main として扱う（Annex A） |
 | chroma_formats | 0、1、2、3。色プレーンを分けるものも、分けないものも含む |
 | bit_depths | 8〜14。フレームでは8ビットに丸める（§7.8） |
-| max_width / max_height | 8192 / 8192 |
+| max_width / max_height | 8192 / 8192。8 ビットを超えるか 4:2:0 以外の色を持つストリームは、参照ピクチャとほかの2枚に 1 GiB を超えるメモリが要るとき、dimensions_exceeded で拒否する。例: 参照が3枚の 4:4:4 の 7680x4320 |
 | interlaced | true: フレームの両方のフィールドと、マクロブロックごとにフレームかフィールドかを選ぶフレーム（MBAFF） |
 | random_access_only | false（P / B スライスを復号する。§7.7） |
 

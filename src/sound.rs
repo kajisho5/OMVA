@@ -1591,6 +1591,13 @@ impl Sound {
     }
 }
 
+/// What the mask of a WAV file says about so many channels: the bits above the first 18 are
+/// reserved, and of more bits than channels the highest ones don't count (Microsoft,
+/// WAVEFORMATEXTENSIBLE in ksmedia.h, remarks).
+fn loudspeakers(mask: u32, channels: usize) -> u32 {
+    (0..18).map(|bit| mask & 1 << bit).filter(|&bit| bit > 0).take(channels).sum()
+}
+
 impl Sound {
     fn of_wav(input: Input, track: usize) -> R<Sound> {
         index_of(track, 1)?;
@@ -1610,7 +1617,7 @@ impl Sound {
             sample_rate: pcm.rate,
             channels: pcm.channels,
             bits: pcm.bits(),
-            mask: match wav.mask {
+            mask: match wav.mask.map(|mask| loudspeakers(mask, pcm.channels)) {
                 Some(mask) => (!matches!((pcm.channels, mask), (1, 0 | 0x4) | (2, 0 | 0x3))).then_some(mask),
                 None => (pcm.channels > 2).then_some(0),
             },

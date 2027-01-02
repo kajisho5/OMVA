@@ -131,12 +131,15 @@ def check_colors(path, folder, matrix=BT601):
     size, wide = w * h + 2 * (w // across) * (h // down), 1 if depth == 8 else 2
     data, png, out = decoded(path, fmt)[13 * size * wide:14 * size * wide], folder / "frame.png", folder / "changed.mp4"
     values = [int.from_bytes(data[i:i + wide], "little") for i in range(0, len(data), wide)]
-    if depth > 8:
+    is_full = is_rgb and run("ffprobe", "-v", "error", "-show_entries", "stream=color_range", "-of", "csv=p=0", path).decode().strip() == "pc"
+    most = (1 << depth) - 1
+    if is_full:
+        values = [(2 * 255 * v + most) // (2 * most) for v in values]
+    elif depth > 8:
         values = [min(255, (v + (1 << (depth - 9))) >> (depth - 8)) for v in values]
     first, second, third = values[:w * h], values[w * h:(w * h + size) // 2], values[(w * h + size) // 2:]
     at = lambda plane, x, y: plane[y // down * (w // across) + x // across]
     a, b, c, d = matrix
-    is_full = is_rgb and run("ffprobe", "-v", "error", "-show_entries", "stream=color_range", "-of", "csv=p=0", path).decode().strip() == "pc"
     expected = bytearray()
     for y in range(h):
         for x in range(w):

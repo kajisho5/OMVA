@@ -415,7 +415,11 @@ def decode(score, folder):
     ask("MP3", folder("tagged.mp3", lambda path: ffmpeg(*sound, *mp3, path)), truth)
     rest = with_edits(plain, folder("rest.mp4"), [(2, PRIMING), (1, None), (3, PRIMING + 2)], b"soun")
     ask("AAC with a pause", rest, [[*channel[:2 * RATE], *[0] * RATE, *channel[2 * RATE:5 * RATE]] for channel in truth])
-    ask("MP2 in a transport stream", folder("sound.ts", lambda path: ffmpeg(*sound, "-c:a", "mp2", "-b:a", "256k", path)), truth)
+    # The filters of layer II delay the sound by 481 samples, and there are whole frames only.
+    # Nothing in the stream says so, so both are part of what it contains.
+    whole = math.ceil(len(truth[0]) / 1152) * 1152
+    ask("MP2 in a transport stream", folder("sound.ts", lambda path: ffmpeg(*sound, "-c:a", "mp2", "-b:a", "256k", path)),
+        [[*[0] * 481, *channel, *[0] * 1152][:whole] for channel in truth])
     # Two halves without a tag, one with plain and one with joint stereo. What
     # each of them gives alone has to come out one behind the other.
     raw = [*mp3, "-write_xing", "0", "-id3v2_version", "0", "-reservoir", "0"]

@@ -1,9 +1,9 @@
-"""Pass the absolute path to the pinned #282 example."""
+"""Layer I with a checksum and Layer II, judged by ffmpeg. An argument names another program than the example of this tree."""
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import subprocess,sys,struct,json
 
-program=Path(sys.argv[1]).resolve()
+program=Path(sys.argv[1] if sys.argv[1:] else Path(__file__).parents[2]/'target/release/examples/mpeg_audio_codec').resolve()
 def crc(protected):
     # Polynomial long division over GF(2), all-one initial register.
     dividend=(int.from_bytes(protected,'big') << 16) ^ (65535 << (len(protected)*8))

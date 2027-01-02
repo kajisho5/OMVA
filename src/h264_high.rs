@@ -204,11 +204,7 @@ impl<'a> Components<'a> {
                 }
                 current
             };
-            // Bound stored pictures before allocating even the first sample
-            // array. All profiles in Annex A are limited to 139264 MB/frame.
-            let mbs = u64::from(task.sps.frame_width() / 16) * u64::from(task.sps.frame_height() / 16);
-            let bytes = mbs * (1536 + std::mem::size_of::<MbInfo>() as u64 * if separate { 3 } else { 1 });
-            if mbs > 139264 || bytes * (u64::from(task.sps.max_num_ref_frames) + 2) > 1 << 30 {
+            if !is_small_enough(&task.sps) {
                 return Err(crate::unsupported("dimensions_exceeded", "high-depth picture buffer exceeds the decoder limit"));
             }
             if task.sps.separate_colour_plane_flag != separate {
@@ -231,6 +227,16 @@ impl<'a> Components<'a> {
         }
         Ok(tasks)
     }
+}
+
+/// Bound stored pictures, whose samples have two bytes, before allocating even the first
+/// sample array. All profiles in Annex A are limited to 139264 macroblocks in a frame.
+fn is_small_enough(sps: &Sps) -> bool {
+    let mbs = u64::from(sps.frame_width() / 16) * u64::from(sps.frame_height() / 16);
+    let chroma = [0, 256, 512, 1024][sps.chroma_format_idc.min(3) as usize];
+    let infos = if sps.separate_colour_plane_flag { 3 } else { 1 };
+    let bytes = 512 + chroma + std::mem::size_of::<MbInfo>() as u64 * infos;
+    mbs <= 139264 && mbs * bytes * (u64::from(sps.max_num_ref_frames) + 2) <= 1 << 30
 }
 
 fn reconstruct(tasks: Vec<Task>) -> R<DecodedFrame> {
@@ -328,4 +334,38 @@ pub fn decode_annex_b(data: &[u8], mut sink: impl FnMut(DecodedFrame) -> R<()>) 
     }
     while let Some(frame) = waiting.pop() { sink(frame)?; }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// As the test of the same name for the decoder of bytes, which also makes the request.
+    #[test]
+    fn a_picture_that_is_not_needed_leaves_no_trace() {
+        let (config, [first, skipped]) = super::super::tests::repeated_request();
+        let mut pictures = Pictures::new(&config, 90000).expect("a stream");
+        for is_needed in [false, true] {
+            assert!(pictures.prepare(&first, true, false).and_then(PictureTask::run).is_ok());
+            let numbers = pictures.0.streams[0].refstate.numbers();
+            assert!(pictures.prepare(&skipped, is_needed, false).and_then(PictureTask::run).is_ok());
+            assert_eq!(pictures.0.streams[0].refstate.numbers() != numbers, is_needed);
+        }
+    }
+
+    /// The pictures of 8K with three references need about 500 MB in 4:2:0, and twice as
+    /// much in 4:4:4, before what is kept about each macroblock.
+    #[test]
+    fn the_memory_depends_on_the_chroma_format() {
+        let (config, [first, _]) = super::super::tests::repeated_request();
+        let mut pictures = Pictures::new(&config, 90000).expect("a stream");
+        pictures.prepare(&first, true, false).expect("a picture");
+        let mut sps = pictures.0.streams[0].sps_map.values().next().expect("a parameter set").clone();
+        (sps.pic_width_in_mbs_minus1, sps.pic_height_in_map_units_minus1, sps.frame_mbs_only_flag) = (479, 269, true);
+        sps.max_num_ref_frames = 3;
+        for (format, fits) in [(0, true), (1, true), (2, true), (3, false)] {
+            sps.chroma_format_idc = format;
+            assert_eq!(is_small_enough(&sps), fits, "chroma_format_idc {format}");
+        }
+    }
 }

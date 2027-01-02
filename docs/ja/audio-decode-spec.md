@@ -293,7 +293,7 @@ FLAC をデコードすると、エンコードする前のサンプルがその
 出力パスが `.flac` で終わる場合、同じサンプルを FLAC ファイル（RFC 9639）として書き出す。§7.4 のものは元のビット数のまま、ほかは §7.2 の 16 ビットで書く。
 
 - ファイルには、サンプル数と音の MD5 を示す STREAMINFO、コメントブロック、4,096 サンプルずつのフレームが入る。スレッドの数に関係なく、同じ入力からは同じバイト列ができる
-- FLAC では、チャンネル数ごとにスピーカーが決まっている（RFC 9639 §9.1.3）。入力がほかのスピーカーを示していれば、コメント `WAVEFORMATEXTENSIBLE_CHANNEL_MASK` に書く。これはほかのプログラムも書き、decode も読むものである
+- FLAC では、チャンネル数ごとにスピーカーが決まっている（RFC 9639 §9.1.3）。入力がほかのスピーカーを示していれば、コメント `WAVEFORMATEXTENSIBLE_CHANNEL_MASK` に書く。これはほかのプログラムも書き、decode も読むものである。WAV ファイルのマスクでは、最初の 18 ビットより上は予約されている。ビットがチャンネルより多ければ、上位のビットは数えない（[WAVEFORMATEXTENSIBLE](https://learn.microsoft.com/windows-hardware/drivers/ddi/ksmedia/ns-ksmedia-waveformatextensible) の Remarks）
 - 実数で保存された音は、情報が失われるので unsupported_format / unsupported_output とする。扱えるのは 1〜8 チャンネル、4〜32 ビット、1,048,575 Hz までで、それ以外は unsupported_format / unsupported_format になる
 - 入力として WAV ファイルを受け付ける。0.9 までは、入力は圧縮されたものに限っていた
 

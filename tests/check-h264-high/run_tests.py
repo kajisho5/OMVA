@@ -1,11 +1,11 @@
-"""Run with H264_HIGH pointing to the built #266 example."""
+"""The High profiles, judged by ffmpeg. H264_HIGH names another program than the example of this tree."""
 from pathlib import Path
 import os
 import struct
 import subprocess
 import tempfile
 
-program = Path(os.environ['H264_HIGH']).resolve()
+program = Path(os.environ.get('H264_HIGH', Path(__file__).parents[2] / 'target/release/examples/h264_high_decode')).resolve()
 ff = ['ffmpeg', '-v', 'error', '-nostdin', '-threads', '1']
 def call(*args, data=None):
     return subprocess.run(args, input=data, capture_output=True, timeout=25, check=True).stdout

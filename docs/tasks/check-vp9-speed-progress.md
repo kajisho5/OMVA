@@ -17,6 +17,6 @@ Use a fresh directory. ROOT is a checkout containing both commits. D=$ROOT/tests
 sh "$D/build.sh" "$ROOT"
 python3 "$D/download.py"
 python3 "$D/packet_counts.py" > counts
-python3 "$D/run_tests.py" > results
+python3 "$D/compare.py" > results
 python3 "$D/faults.py"
 ```

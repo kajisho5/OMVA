@@ -779,6 +779,11 @@ fn a_wav_file_is_sound_for_those_who_ask_for_it() {
     // Which loudspeakers the channels belong to is kept.
     let file = TestFile::new(&of(4, Some(0x107)));
     assert_eq!(Sound::open_any(file.path(), 1).unwrap().mask, Some(0x107));
+    // More bits than channels, and reserved ones.
+    for (channels, stated, mask) in [(2, 0x3F, None), (2, 0x3C, Some(0xC)), (1, 0x3, Some(0x1)), (4, 0x8000_0000, Some(0)), (4, 0xFFFF_FFFF, Some(0xF))] {
+        let file = TestFile::new(&of(channels, Some(stated)));
+        assert_eq!(Sound::open_any(file.path(), 1).unwrap().mask, mask, "{channels} channels, {stated:#X}");
+    }
     assert_eq!(Sound::open(file.path(), 1).err().unwrap().code, "unsupported_format");
 }
 
