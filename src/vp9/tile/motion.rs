@@ -41,7 +41,7 @@ fn implied_precision_counts_without_reading() {
     assert_eq!(r.position(),8);
 }
 
-impl Tile<'_,'_> {
+impl<T: Pixel> Tile<'_,'_,T> {
     fn candidates(&self, (x,y): (usize,usize), size: usize, target: u8, sub: Option<usize>) -> ([Mv;2],usize) {
         let mut count = 0;
         let mut pair = [[0;2];2];
@@ -55,18 +55,19 @@ impl Tile<'_,'_> {
             let b = &pic.info[cy as usize*pic.stride+cx as usize];
             let mut idx = 3;
             if k < 2 {
-                context += MODE_2_COUNTER[b.sub[3]];
+                context += MODE_2_COUNTER[b.sub[3] as usize];
                 if let Some(i) = sub { idx = IDX_N_COLUMN_TO_SUBBLOCK[i][(dx == 0) as usize]; }
             }
             if let Some(j) = b.refs.iter().position(|&v| v == target) {
-                append(&mut pair,&mut count,b.mv[j][idx]);
+                append(&mut pair,&mut count,b.vector(j,idx));
             }
+            if count == 2 { break; }
             if b.refs[0] != 0 {
-                others[used] = (b.refs,[b.mv[0][3],b.mv[1][3]]);
+                others[used] = (b.refs,[b.vector(0,3),b.vector(1,3)]);
                 used += 1;
             }
         }
-        if self.h.previous_mvs {
+        if count < 2 && self.h.previous_mvs {
             if let Some(field) = &self.saved.field {
                 let (refs,mvs) = field[y*self.h.width.div_ceil(64) as usize*8+x+pic.origin];
                 if let Some(j) = refs.iter().position(|&v| v == target) {
@@ -77,8 +78,8 @@ impl Tile<'_,'_> {
             }
         }
         for &(refs,mvs) in &others[..used] {
+            if count == 2 { break; }
             for j in 0..2 {
-                if count == 2 { break; }
                 let f = refs[j];
                 if f == 0 || f == target || j == 1 && mvs[0] == mvs[1] { continue; }
                 let flip = self.h.bias[f as usize] != self.h.bias[target as usize];
@@ -194,10 +195,10 @@ fn equal_vectors_to_both_sides_are_one_candidate() {
     let header = Header { width:64,height:64,previous_mvs:true,high_precision:true,bias:[false,false,false,true],..Header::default() };
     let mut model = symbol::Contexts::default().load(&Header::default(),&[0;32]).unwrap();
     for (mvs,expected) in [([[5,7],[5,7]],[[5,7],[0,0]]),([[5,7],[5,6]],[[5,7],[-5,-6]])] {
-        let mut pic = Picture::new(&header);
+        let mut pic = Picture::<u8>::new(&header);
         pic.start_row(&header,0);
         let saved = Saved { field:Some(Arc::new(vec![([2,3],mvs);64])),..Saved::default() };
-        let tile = Tile { h:&header,m:&mut model,pic:&mut pic,r:Bool::new(&[0]).unwrap(),start:0,end:8,saved:&saved };
+        let tile = Tile { values:[0;1024],h:&header,m:&mut model,pic:&mut pic,r:Bool::new(&[0]).unwrap(),start:0,end:8,saved:&saved };
         assert_eq!(tile.candidates((0,0),3,1,None).0,expected);
     }
 }

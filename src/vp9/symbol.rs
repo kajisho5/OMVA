@@ -6,32 +6,58 @@ use defaults::*;
 use tables::*;
 
 pub(super) struct Bool<'a> {
-    b: Bits<'a>,
-    value: u32,
+    data: &'a [u8],
+    next: usize,
+    // BoolValue occupies the high byte. The next avail bits are
+    // already in place to enter it during renormalization (§9.2.2).
+    value: u64,
+    avail: u32,
     range: u32,
 }
 
 impl<'a> Bool<'a> {
-    pub fn new(bytes: &'a [u8]) -> R<Self> {
-        let mut b = Bits::new(bytes);
-        let value = b.read(8)?;
-        let mut r = Self { b,value,range:255 };
+    pub fn new(data: &'a [u8]) -> R<Self> {
+        let first = *data.first().ok_or_else(|| corrupt("truncated","bitstream overrun"))?;
+        let mut r = Self { data,next:1,value:(first as u64) << 56,avail:0,range:255 };
         require(!r.read(128)?,"nonzero VP9 Boolean marker")?;
         Ok(r)
     }
 
-    pub fn position(&self) -> usize { self.b.position() }
+    pub fn position(&self) -> usize { self.next*8-self.avail as usize }
 
+    // Called when fewer than seven bits remain. Six whole bytes fit
+    // below the high byte without displacing any previously loaded bit.
+    #[inline(never)]
+    fn refill(&mut self) -> R<()> {
+        let rest = &self.data[self.next..];
+        let (bits,n) = if let Some(bytes) = rest.first_chunk::<8>() {
+            (u64::from_be_bytes(*bytes) & !65535,6)
+        } else {
+            if rest.is_empty() { return Err(corrupt("truncated","bitstream overrun")); }
+            let mut bytes = [0;8];
+            let n = rest.len().min(6);
+            bytes[..n].copy_from_slice(&rest[..n]);
+            (u64::from_be_bytes(bytes),n)
+        };
+        self.value |= bits >> (8+self.avail);
+        self.next += n;
+        self.avail += n as u32*8;
+        Ok(())
+    }
+
+    #[inline(always)]
     pub fn read(&mut self, p: u8) -> R<bool> {
-        let split = 1+(((self.range-1)*p as u32) >> 8);
-        let one = self.value >= split;
-        if one {
-            self.value -= split;
-            self.range -= split;
-        } else { self.range = split; }
-        let n = 7-self.range.ilog2();
-        self.range <<= n;
-        self.value = (self.value << n) | self.b.read(n)?;
+        // Before the split 128 <= range <= 255. Both subranges are
+        // nonempty, so renormalization consumes at most seven bits.
+        let split = 1+((self.range.wrapping_sub(1).wrapping_mul(p as u32)) >> 8);
+        let boundary = (split as u64) << 56;
+        let one = self.value >= boundary;
+        let range = if one { self.range.wrapping_sub(split) } else { split };
+        let n = range.leading_zeros().wrapping_sub(24);
+        if self.avail < n { self.refill()?; }
+        self.range = range.wrapping_shl(n);
+        self.value = self.value.wrapping_sub(if one { boundary } else { 0 }).wrapping_shl(n);
+        self.avail = self.avail.wrapping_sub(n);
         Ok(one)
     }
 
@@ -58,11 +84,10 @@ impl<'a> Bool<'a> {
         Ok(if v < 65 { v+64 } else { 2*v-1+self.read(128)? as usize })
     }
 
-    pub fn finish(mut self) -> R<()> {
-        while self.b.remaining() != 0 {
-            require(self.b.read(self.b.remaining().min(32) as u32)? == 0,"nonzero VP9 Boolean padding")?;
-        }
-        Ok(())
+    pub fn finish(self) -> R<()> {
+        // A partly used byte may already be in the accumulator.
+        require(self.value << 8 == 0 && self.data[self.next..].iter().all(|&v| v == 0),
+            "nonzero VP9 Boolean padding")
     }
 }
 
@@ -210,6 +235,7 @@ impl Model {
         Ok(())
     }
 
+    #[inline]
     pub fn bit(&mut self, r: &mut Bool, i: usize) -> R<bool> {
         let one = r.read(self.p[i])?;
         self.counts[i][one as usize] += 1;
@@ -235,12 +261,52 @@ mod tests {
         assert!(Bool::new(&[128]).is_err());
         let mut r = Bool::new(&[64,128]).unwrap();
         assert!(r.read(128).unwrap());
-        assert_eq!((r.range,r.value,r.position()),(128,1,9));
+        assert_eq!((r.range,r.value >> 56,r.position()),(128,1,9));
         r.finish().unwrap();
         let mut r = Bool::new(&[0,1]).unwrap();
         assert_eq!(r.fixed(&PARTITION_TREE,&[128;3]).unwrap(),0);
         assert!(r.finish().is_err());
         assert!(Bool::new(&[0]).unwrap().read(128).is_err());
+    }
+
+    #[test]
+    fn buffered_reader_matches_bit_serial_renormalization() {
+        let mut state = 987654321u32;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state as u8
+        };
+        for len in 1..=96 {
+            let mut data: Vec<u8> = (0..len).map(|_| next()).collect();
+            data[0] &= 127;
+            let mut reader = Bool::new(&data).unwrap();
+            let mut bits = Bits::new(&data);
+            let (mut range,mut value) = (128u32,bits.read(8).unwrap());
+            for i in 0..4096 {
+                let p = match i%5 { 0 => 0,1 => 255,2 => 128,_ => next() };
+                let split = 1+(((range-1)*p as u32) >> 8);
+                let one = value >= split;
+                if one { range -= split; value -= split; } else { range = split; }
+                let actual = reader.read(p);
+                while range < 128 && bits.remaining() > 0 {
+                    range *= 2;
+                    value = value*2+bits.read(1).unwrap();
+                }
+                if range < 128 {
+                    assert_eq!(actual.unwrap_err().code,"truncated");
+                    break;
+                }
+                assert_eq!(actual.unwrap(),one);
+                assert_eq!((reader.range,reader.value >> 56,reader.position()),(range,value as u64,bits.position()));
+                if i == len && len%2 == 0 {
+                    let zero = (0..bits.remaining()).all(|_| bits.read(1).unwrap() == 0);
+                    assert_eq!(reader.finish().is_ok(),zero);
+                    break;
+                }
+            }
+        }
     }
 
     #[test]
