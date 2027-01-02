@@ -294,10 +294,19 @@ pub fn read(bytes:&[u8]) -> R<(Container,Audio<'_>)> {
 /// Write PCM without changing sample representation. For an unsigned source
 /// use convert first if the destination requires signed data.
 pub fn write(container:Container,a:Audio<'_>) -> R<Vec<u8>> {
-    let frames = a.frames()?;
-    let f = a.format;
-    let align = f.align()?;
+    let (mut out,pad) = header(container,a.format,a.data.len())?;
     let n = a.data.len();
+    out.try_reserve(n+usize::from(pad)).map_err(|_| limit("PCM output allocation failed"))?;
+    out.extend(a.data);
+    if pad { out.push(0); }
+    Ok(out)
+}
+
+pub(crate) fn header(container:Container,f:Format,n:usize) -> R<(Vec<u8>,bool)> {
+    let align = f.align()?;
+    if !n.is_multiple_of(align) { return Err(bad("incomplete PCM frame")); }
+    if n>usize::MAX-128 { return Err(limit("PCM extent exceeds address space")); }
+    let frames = n/align;
     let float = f.kind==Kind::Float;
     let mut out = Vec::new();
     let mut pad = false;
@@ -393,10 +402,7 @@ pub fn write(container:Container,a:Audio<'_>) -> R<Vec<u8>> {
             out.extend(u32::MAX.to_le_bytes());
         }
     }
-    out.try_reserve(n+usize::from(pad)).map_err(|_| limit("PCM output allocation failed"))?;
-    out.extend(a.data);
-    if pad { out.push(0); }
-    Ok(out)
+    Ok((out,pad))
 }
 
 #[cfg(test)]

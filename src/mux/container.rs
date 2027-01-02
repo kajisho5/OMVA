@@ -1,0 +1,382 @@
+//! Output in the formats without edit lists: AVI, FLV, Ogg, MPEG program and transport
+//! streams, MXF, and the files of uncompressed sound. Specification: docs/containers-spec.md.
+//!
+//! `crate::writers` puts the bytes together. What is here decides what these formats can
+//! say about a movie, and reads the written file again.
+
+use super::matroska::{chapter_tracks, language, leave_out, track_name};
+use super::verify::{passed, readable, Check};
+use super::{compose, read_samples, Stream, Written};
+use crate::digest::Digest;
+use crate::input::Source;
+use crate::movie::{Clock, Movie, Track};
+use crate::output::{write_failed, Temporary};
+use crate::pcm_files::{Audio, Container, Kind};
+use crate::reshape::Orientation;
+use crate::{mxf, unsupported, writers, PErr, R};
+use std::io::{BufWriter, Write};
+
+/// The format that the name of a file asks for.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Format {
+    Avi,
+    Flv,
+    Ogg,
+    Program,
+    Transport,
+    Mxf,
+    Sound(Container),
+}
+
+const SECOND: u32 = 1_000_000_000;
+
+impl Format {
+    pub fn of(path: &str) -> Option<Format> {
+        let name = path.rsplit(['/', '\\']).next().unwrap_or_default();
+        Some(match name.rsplit_once('.')?.1.to_ascii_lowercase().as_str() {
+            "avi" => Format::Avi,
+            "flv" => Format::Flv,
+            "ogg" | "oga" | "opus" => Format::Ogg,
+            "mpg" | "mpeg" => Format::Program,
+            "ts" | "m2t" => Format::Transport,
+            "mxf" => Format::Mxf,
+            "aif" | "aiff" => Format::Sound(Container::Aiff),
+            "aifc" => Format::Sound(Container::Aifc),
+            "caf" => Format::Sound(Container::Caf),
+            "au" => Format::Sound(Container::Au),
+            "rf64" => Format::Sound(Container::Rf64),
+            "bw64" => Format::Sound(Container::Bw64),
+            _ => return None,
+        })
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Format::Avi => "AVI",
+            Format::Flv => "FLV",
+            Format::Ogg => "Ogg",
+            Format::Program => "MPEG program stream",
+            Format::Transport => "MPEG transport stream",
+            Format::Mxf => "MXF",
+            Format::Sound(Container::Aiff) => "AIFF",
+            Format::Sound(Container::Aifc) => "AIFF-C",
+            Format::Sound(Container::Caf) => "CAF",
+            Format::Sound(Container::Au) => "AU",
+            Format::Sound(Container::Rf64) => "RF64",
+            Format::Sound(Container::Bw64) => "BW64",
+            Format::Sound(Container::Wave64) => "Wave64",
+        }
+    }
+
+    /// Whether files of this format contain this codec, as far as it is written and can be
+    /// read again.
+    fn has(self, codec: &str) -> bool {
+        match self {
+            Format::Avi => matches!(
+                codec,
+                "h264" | "mpeg4" | "mpeg1video" | "mpeg2video" | "mjpeg" | "vp8" | "vp9" | "av1" | "png" | "aac" | "ac3" | "mp2" | "mp3"
+                    | "pcm_u8" | "alaw" | "mulaw"
+            ) || codec.starts_with("pcm_") && codec != "pcm_s8",
+            Format::Flv => matches!(codec, "h264" | "hevc" | "av1" | "vp9" | "aac" | "mp3" | "ac3" | "eac3" | "flac" | "opus" | "pcm_u8" | "pcm_s16le"),
+            Format::Ogg => matches!(codec, "opus" | "flac" | "vorbis"),
+            Format::Program => matches!(codec, "mpeg1video" | "mpeg2video" | "mp2" | "mp3" | "ac3"),
+            Format::Transport => matches!(codec, "h264" | "hevc" | "mpeg1video" | "mpeg2video" | "aac" | "ac3" | "mp2" | "mp3"),
+            Format::Mxf => matches!(codec, "h264" | "hevc" | "aac" | "ac3") || codec.starts_with("pcm_s") && codec != "pcm_s8",
+            Format::Sound(Container::Caf) => codec.starts_with("pcm_") && codec != "pcm_u8",
+            Format::Sound(_) => codec.starts_with("pcm_"),
+        }
+    }
+
+    /// How far a time can be from the one that was asked for, in nanoseconds.
+    fn step(self) -> i64 {
+        match self {
+            Format::Flv => 1_000_000,
+            Format::Program | Format::Transport => 11_112,
+            _ => 1,
+        }
+    }
+
+    fn write(self, movie: &Movie, temporary: &Temporary) -> R<()> {
+        let mut out = BufWriter::with_capacity(1 << 20, &temporary.file);
+        match self {
+            Format::Avi => writers::avi::write(movie, &mut out),
+            Format::Flv => writers::flv::write(movie, &mut out),
+            Format::Ogg => writers::ogg::write(movie, &mut out),
+            Format::Program => writers::mpeg_ps::write(movie, &mut out),
+            Format::Transport => writers::ts::write(movie, &mut out),
+            Format::Mxf => writers::mxf::write(movie, &mut out, mxf::Pattern::Op1a),
+            Format::Sound(container) => writers::pcm::write(movie, &mut out, container),
+        }?;
+        out.flush().map_err(write_failed)
+    }
+}
+
+fn refused(format: Format, track: &Track, code: &str, what: &str) -> PErr {
+    unsupported(code, &format!("track {} {what} {}; an MP4, MOV or MKV file can", track.number, format.name()))
+}
+
+/// Refuse what the format has no place for, and take out the tracks that are neither
+/// pictures nor sound.
+fn prepare(movie: &mut Movie, format: Format, left_out: &mut Vec<String>) -> R<()> {
+    let for_chapters = chapter_tracks(movie);
+    let mut kept = Vec::new();
+    for (index, track) in std::mem::take(&mut movie.tracks).into_iter().enumerate() {
+        let is_text = track.kind == "subtitle" || matches!(&track.handler, b"text" | b"sbtl" | b"subt" | b"clcp");
+        if for_chapters.contains(&index) || !is_text && !matches!(track.kind, "video" | "audio") {
+            let name = format!("moov/trak[{}]", track.number);
+            if !left_out.contains(&name) {
+                left_out.push(name);
+            }
+            continue;
+        }
+        if is_text {
+            let message = format!(
+                "track {} has subtitles, which are not written to {}; `remux --without {}` leaves the track out, and an MP4, MOV or MKV file can contain it",
+                track.number, format.name(), track.number
+            );
+            return Err(unsupported("unsupported_codec", &message));
+        }
+        if !format.has(&track.codec) {
+            let message = format!("track {} has the codec {}, which is not written to {}", track.number, track.codec, format.name());
+            return Err(unsupported("unsupported_codec", &message));
+        }
+        kept.push(track);
+    }
+    if kept.is_empty() {
+        return Err(unsupported("unsupported_combination", "no track of the movie can be written to this format"));
+    }
+    movie.tracks = kept;
+    Ok(())
+}
+
+/// What is not played of the first and of the last samples of a track, in ticks, although
+/// a reader of a file without an edit list plays it.
+fn hidden(movie: &Movie, index: usize, format: Format, clock: Clock) -> R<[i128; 2]> {
+    let track = &movie.tracks[index];
+    if track.changes_speed() {
+        return Err(refused(format, track, "unsupported_edit_list", "plays a part at another speed, which cannot be stated in"));
+    }
+    let line = movie.timeline(index, clock);
+    line.check_repeats()?;
+    let first = track.samples.time(0);
+    let (mut from, mut to) = (i64::MAX, i64::MIN);
+    if track.kind == "video" {
+        let shown: usize = line.runs().map(|run| run.count).sum();
+        if shown != track.samples.count() {
+            let message = "has pictures that are not shown, because the movie begins or ends between two key frames. That cannot be stated in";
+            return Err(refused(format, track, "unsupported_edit_list", message));
+        }
+        for sample in track.samples.iter() {
+            from = from.min(sample.composition());
+            to = to.max(sample.composition() + i64::from(sample.duration));
+        }
+    } else {
+        (from, to) = (first, first + track.samples.length());
+    }
+    let pieces = "is put together from several pieces, and something between them is not to be played. That cannot be stated in";
+    let offset = writers::offset(movie, index).map_err(|_| refused(format, track, "unsupported_edit_list", pieces))?;
+    let ticks = |time: i64| clock.ticks(time + offset, track.timescale);
+    let start = line.runs().next().map_or(0, |run| run.first.start);
+    Ok([start - ticks(from), ticks(to) - line.end()])
+}
+
+/// The samples as they are compared. H.264 and H.265 with start codes have units in
+/// addition, which say again what the sample entry says.
+struct Units {
+    width: usize,
+    is_hevc: bool,
+    sets: Vec<Vec<u8>>,
+}
+
+impl Units {
+    fn of(movie: &Movie, index: usize) -> R<Option<Units>> {
+        let is_hevc = match movie.tracks[index].codec.as_str() {
+            "h264" => false,
+            "hevc" => true,
+            _ => return Ok(None),
+        };
+        let (width, sets) = writers::parameter_sets(movie, index)?;
+        Ok(Some(Units { width, is_hevc, sets }))
+    }
+
+    fn digest(&self, data: &[u8], sets: &[Vec<u8>], digest: &mut Digest) -> R<()> {
+        for unit in crate::h264::split_nals(data, self.width)? {
+            let is_delimiter = match self.is_hevc {
+                true => unit.first().is_some_and(|byte| byte >> 1 & 63 == 35),
+                false => unit.first().is_some_and(|byte| byte & 31 == 9),
+            };
+            if !is_delimiter && !sets.iter().any(|set| set == unit) {
+                digest.update(&(unit.len() as u32).to_be_bytes());
+                digest.update(unit);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A digest of what the samples of a track contain. `sets` are the parameter sets that do
+/// not count.
+fn content(movie: &Movie, index: usize, sets: &[Vec<u8>]) -> R<String> {
+    let track = &movie.tracks[index];
+    let mut digest = Digest::new();
+    if let Some(units) = Units::of(movie, index)? {
+        for sample in track.samples.iter() {
+            units.digest(&movie.input().bytes(sample.offset, sample.size as usize)?, sets, &mut digest)?;
+        }
+        return Ok(digest.finish());
+    }
+    let count = track.samples.count();
+    let mut places = track.samples.places(0..count);
+    if !track.codec.starts_with("pcm_") {
+        read_samples(movie, &mut places, count, &mut digest, None, |_| Ok(()))?;
+        return Ok(digest.finish());
+    }
+    let format = writers::pcm::format(track)?;
+    let kind = if format.kind == Kind::Float { Kind::Float } else { Kind::Signed };
+    read_samples(movie, &mut places, count, &mut Digest::new(), None, |data| {
+        digest.update(&Audio { format, data }.convert(kind, true)?);
+        Ok(())
+    })?;
+    Ok(digest.finish())
+}
+
+/// What a decoder is told about a track.
+fn described(movie: &Movie, index: usize) -> R<String> {
+    let track = &movie.tracks[index];
+    let entry = track.samples.entries().from(0).next().unwrap_or(0) as usize;
+    let stated = movie.describe(index, entry)?;
+    Ok(match track.kind {
+        "video" => format!("{} {:?} x {:?}", stated.codec, stated.width, stated.height),
+        _ => {
+            let codec = match writers::pcm::format(track) {
+                Ok(format) => format!("{} {} bits", if format.kind == Kind::Float { "real" } else { "whole" }, format.bits),
+                Err(_) => stated.codec,
+            };
+            format!("{codec} {:?} Hz, {:?} channels", stated.sample_rate, stated.channels)
+        }
+    })
+}
+
+fn check(name: String, expected: impl ToString, actual: impl ToString) -> Check {
+    let (expected, actual) = (expected.to_string(), actual.to_string());
+    Check { name, ok: expected == actual, expected, actual }
+}
+
+/// When each sample is played if all of them are, in ticks. Uncompressed sound counts as
+/// a single one.
+fn times(movie: &Movie, index: usize, clock: Clock) -> R<Vec<i128>> {
+    let track = &movie.tracks[index];
+    let offset = writers::offset(movie, index)?;
+    let count = if track.codec.starts_with("pcm_") || matches!(&*track.codec, "alaw" | "mulaw") { 1 } else { usize::MAX };
+    Ok(track.samples.iter().take(count).map(|sample| clock.ticks(sample.composition() + offset, track.timescale)).collect())
+}
+
+/// Write `movie` as a file of this format into `temporary`, and check it. `not_carried_over`
+/// is what is missing in the movie already.
+pub fn write(mut movie: Movie, format: Format, temporary: &Temporary, mut not_carried_over: Vec<String>) -> R<Written> {
+    let left_out = &mut not_carried_over;
+    prepare(&mut movie, format, left_out)?;
+    let movie = &movie;
+    let count = movie.tracks.len();
+    let clock = Clock::new(movie.timescales().chain([SECOND]));
+    let hides = (0..count).map(|index| hidden(movie, index, format, clock)).collect::<R<Vec<_>>>()?;
+    format.write(movie, temporary)?;
+
+    if leave_out(movie, 0..count, left_out).is_some() {
+        left_out.push("moov/udta/meta/ilst/\u{a9}nam".to_string());
+    }
+    left_out.extend(super::matroska::other_boxes(movie));
+    if super::boxes::marks(movie).is_none_or(|marks| !marks.is_empty()) {
+        left_out.push("moov/udta/chpl (chapters)".to_string());
+    }
+    let output = readable(Movie::open(&temporary.path))?;
+    let both = Clock::new(movie.timescales().chain(output.timescales()).chain([SECOND]));
+    let mut checks = vec![check("stream_count".to_string(), count, output.tracks.len())];
+    let mut streams = Vec::new();
+    let (mut by, mut first_length) = (None, None);
+    // AVI and MPEG streams have their own order of tracks: pictures first.
+    let mut free: Vec<usize> = (0..output.tracks.len()).collect();
+    for (index, source) in movie.tracks.iter().enumerate() {
+        let Some(number) = free.iter().position(|&number| output.tracks[number].kind == source.kind).map(|at| free.remove(at)) else {
+            checks.push(check(format!("track{index}.codec_type"), source.kind, "none"));
+            continue;
+        };
+        let track = &output.tracks[number];
+        let name = |what: &str| format!("track{index}.{what}");
+        checks.push(check(name("format"), described(movie, index)?, readable(described(&output, number))?));
+        checks.push(check(name("samples"), source.samples.count(), track.samples.count()));
+        let sets = Units::of(movie, index)?.map(|units| units.sets).unwrap_or_default();
+        checks.push(check(name("payload_digest"), content(movie, index, &sets)?, readable(content(&output, number, &sets))?));
+        if source.kind == "video" {
+            let syncs = |track: &Track| track.samples.syncs().from(0).collect::<Vec<bool>>();
+            let (a, b) = (syncs(source), syncs(track));
+            let alike = a.iter().zip(&b).take_while(|(a, b)| a == b).count();
+            checks.push(check(name("key_frames"), format!("{} samples alike", a.len()), format!("{alike} samples alike")));
+        }
+
+        let (a, b) = (times(movie, index, both)?, readable(times(&output, number, both))?);
+        let (Some(first), Some(begins)) = (a.first(), b.first()) else { continue };
+        // The file may count from another moment, but from the same one for all tracks.
+        let by = *by.get_or_insert(begins - first);
+        // Ogg counts the samples of Vorbis, whose times are rounded to milliseconds in MKV.
+        let step = if source.codec == "vorbis" { 1_000_000 } else { format.step() };
+        let near = both.ticks(step, SECOND) * 2 + both.ticks(1, track.timescale) + both.ticks(1, source.timescale);
+        let late = begins - first - by;
+        let length = both.ticks(i64::from(source.samples.durations().from(0).next().unwrap_or(0)), source.timescale);
+        // AVI counts pictures and frames of sound, and cannot begin within one.
+        let both_lengths = length + *first_length.get_or_insert(length);
+        let allowed = if format == Format::Avi { near + both_lengths / 2 } else { near };
+        let alike = a.iter().zip(&b).take_while(|(a, b)| (**b - **a - by - late).abs() <= near).count();
+        let start = if late.abs() <= allowed { "right".to_string() } else { format!("{:+.6} s", both.seconds(late)) };
+        checks.push(check(name("presentation"), format!("{} times alike, start right", a.len()), format!("{alike} times alike, start {start}")));
+        if late.abs() > near {
+            left_out.push(format!("moov/trak[{}]/edts (the track begins {:.3} s too {})", source.number, both.seconds(late.abs()), if late > 0 { "late" } else { "early" }));
+        }
+
+        // What the edit list hides, and this file does not.
+        let after = output.timeline(number, both);
+        let plays = both.seconds(after.end() - after.runs().next().map_or(0, |run| run.first.start));
+        let line = movie.timeline(index, both);
+        let wanted = both.seconds(line.end() - line.runs().next().map_or(0, |run| run.first.start));
+        let [front, back] = hides[index].map(|ticks| clock.seconds(ticks));
+        if source.kind == "audio" && plays - wanted > 0.0005 {
+            left_out.push(format!(
+                "moov/trak[{}]/edts ({front:.6} s in front of the sound and {back:.6} s behind it, which should not be heard)", source.number
+            ));
+        }
+        for (what, before, after) in facts(movie, index)?.into_iter().zip(facts(&output, number)?).map(|(a, b)| (a.0, a.1, b.1)) {
+            if before != after && !before.is_empty() {
+                left_out.push(format!("moov/trak[{}]/{what} ({before})", source.number));
+            }
+        }
+        streams.push(Stream { codec: track.codec.clone(), kind: track.kind, samples: source.samples.count(), duration: plays });
+    }
+    Ok(Written { size: output.file_size(), streams, checks: passed(checks)?, not_carried_over })
+}
+
+/// What a movie says about a track and not every format can: how it is to be shown, its
+/// language and its name. Nothing counts as said if it is the usual.
+fn facts(movie: &Movie, index: usize) -> R<Vec<(&'static str, String)>> {
+    let track = &movie.tracks[index];
+    let (code, tag) = language(movie, track);
+    let mut facts = vec![
+        ("mdia/mdhd language", tag.unwrap_or(code).replace("und", "")),
+        ("mdia/hdlr name", track_name(movie, track)),
+    ];
+    if track.kind == "video" {
+        let entry = track.samples.entries().from(0).next().unwrap_or(0) as usize;
+        let pixel = movie.describe(index, entry)?.pixel.filter(|(x, y)| x != y);
+        let matrix = movie.display(index).map(|(matrix, ..)| matrix);
+        let turned = matrix.map(|matrix| match compose::orientation_of(&matrix) {
+            Some(orientation) if orientation == Orientation::UPRIGHT => String::new(),
+            Some(orientation) => format!("turned: {}, mirrored: {:?}", orientation.is_turned, orientation.is_mirrored),
+            None => "turned by another angle".to_string(),
+        });
+        let has_colors = crate::sample_entry::entry_content(&movie.moov[track.entries[entry].1.clone()], track.stsd_version, false, b"colr").is_some();
+        facts.push(("tkhd matrix", turned.unwrap_or_default()));
+        facts.push(("tkhd flags", if compose::is_enabled(movie, index) { "" } else { "disabled" }.to_string()));
+        facts.push(("mdia/minf/stbl/stsd/pasp", pixel.map_or(String::new(), |(x, y)| format!("{x}:{y}"))));
+        facts.push(("mdia/minf/stbl/stsd/colr", if has_colors { "colours" } else { "" }.to_string()));
+    }
+    Ok(facts)
+}

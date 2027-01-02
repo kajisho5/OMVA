@@ -1,4 +1,4 @@
-//! T.800 Annex B. One default precinct per resolution and component.
+//! T.800 Annex B and T.814 Annex B. Packet and precinct traversal.
 use super::{tier1, Coding};
 use crate::{corrupt, PErr, R};
 
@@ -169,6 +169,34 @@ impl Block {
         self.passes += bits.passes()?;
         if self.passes > 3*self.planes - 2 { return Err(bad("too many coding passes for bit-planes")); }
         while bits.bit()? { self.growth += 1; }
+        if style&64!=0 {
+            // T.814 B.2–3. The first cleanup segment includes the
+            // placeholder passes. Refinement may span two layers.
+            let width = 3+self.growth;
+            if self.segments.is_empty() {
+                let last = (self.passes-1)/3*3+1;
+                let len = self.passes-pass;
+                let span = last.saturating_sub(pass).max(1);
+                let n = bits.read(width+span.ilog2() as usize)?;
+                if n==0 {
+                    if bits.read((len.ilog2()-span.ilog2()) as usize)?!=0 {
+                        return Err(bad("invalid HT placeholder length"));
+                    }
+                    return Ok(());
+                }
+                if n<2 || last<=pass { return Err(bad("invalid HT cleanup length")); }
+                self.length = n;
+                self.segments.push((n,last));
+                pass = last;
+            }
+            if self.passes>pass {
+                if self.passes>self.segments[0].1+2 { return Err(super::feature("multiple HT coding sets")); }
+                let n = bits.read(width+(self.passes-pass).ilog2() as usize)?;
+                if n>2046 { return Err(bad("oversized HT refinement")); }
+                self.length += n;
+            }
+            return Ok(());
+        }
         // B.10.7.2 counts only the passes added in this packet, including
         // when the same codeword segment began in an earlier layer.
         while pass < self.passes {
@@ -197,8 +225,27 @@ impl Block {
         Ok(())
     }
 
-    fn samples(&self, w: usize, h: usize, kind: u8, style: u8) -> R<Vec<i32>> {
+    fn samples(&self, w: usize, h: usize, kind: u8, coding:&Coding, mb:usize,bound:usize) -> R<Vec<i32>> {
+        let style = coding.style;
+        if style&64!=0 {
+            if self.data.is_empty() { return Err(super::feature("missing HT cleanup after placeholders")); }
+            let &(n,passes) = self.segments.first().ok_or_else(|| bad("missing HT cleanup segment"))?;
+            let coded = passes/3+1+usize::from(self.data.len()>n && self.passes==passes+2);
+
+            if coded<self.planes { return Err(super::feature("incomplete HT magnitude precision")); }
+            let mut out = tier1::cleanup(&self.data[..n],w,h,self.planes,passes,mb,bound)?;
+            if self.data.len()>n {
+                tier1::refine(&mut out,w,self.planes-1-passes/3,&self.data[n..],self.passes==passes+2,style&8!=0)?;
+            }
+            if coding.fractional {
+                for v in &mut out { *v = 2*(*v)+v.signum(); }
+            }
+            return Ok(out);
+        }
         if style & 5 == 0 {
+            if coding.fractional {
+                return tier1::coefficients(&[(&self.data,self.passes)],w,h,kind,self.planes,style,true);
+            }
             return tier1::decode(&self.data,w,h,kind,self.planes,self.passes,style);
         }
         let mut body = self.data.as_slice();
@@ -206,7 +253,7 @@ impl Block {
         for &(n,count) in &self.segments {
             segments.push((take(&mut body,n)?,count));
         }
-        tier1::decode_segments(&segments,w,h,kind,self.planes,style)
+        tier1::coefficients(&segments,w,h,kind,self.planes,style,coding.fractional)
     }
 }
 
@@ -275,33 +322,50 @@ fn geometry(w: usize, h: usize, components: usize, c: &Coding) -> R<()> {
     Ok(())
 }
 
-fn bands(mut w: usize, mut h: usize, r: usize, c: &Coding) -> Vec<Band> {
+fn bands(w: usize, h: usize, r: usize, c: &Coding) -> R<Vec<Band>> {
+    area(w,h,r,c,0,0,&mut (1<<18))
+}
+
+fn extent(c:&Coding,r:usize) -> (usize,usize) {
+    let exp = c.precincts.get(r).copied().unwrap_or(255);
+    (1<<(exp&15),1<<(exp>>4))
+}
+
+fn area(mut w:usize,mut h:usize,r:usize,c:&Coding,px:usize,py:usize,budget:&mut usize) -> R<Vec<Band>> {
+    let (pw,ph) = extent(c,r);
+    let (pw,ph) = if r==0 { (pw,ph) } else { (pw/2,ph/2) };
     for _ in r..c.levels { w = w.div_ceil(2); h = h.div_ceil(2); }
     let mut result = Vec::new();
     let mut add = |kind, index: usize, x, y, width: usize, height: usize| {
-        if width == 0 || height == 0 { return; }
+        let (left,top) = (px*pw,py*ph);
+        if width<=left || height<=top { return Ok(()); }
+        let (width,height) = (pw.min(width-left),ph.min(height-top));
+        let (x,y) = (x+left,y+top);
         let cols = width.div_ceil(c.block_w);
         let rows = height.div_ceil(c.block_h);
+        *budget = budget.checked_sub(cols*rows).ok_or_else(|| super::feature("too many code-blocks"))?;
         result.push(Band {
             kind, mb: c.mb[index], x, y, width, height, cols,
             blocks: (0..cols*rows).map(|_| Block::default()).collect(),
             inclusion: Tree::new(cols,rows), missing: Tree::new(cols,rows),
         });
+        Ok(())
     };
     if r == 0 {
-        add(0, 0, 0, 0, w, h);
+        add(0, 0, 0, 0, w, h)?;
     } else {
         let i = 1 + 3*(r-1);
         let (x,y) = (w.div_ceil(2), h.div_ceil(2));
-        add(1, i, x, 0, w-x, y);
-        add(2, i+1, 0, y, x, h-y);
-        add(3, i+2, x, y, w-x, h-y);
+        add(1, i, x, 0, w-x, y)?;
+        add(2, i+1, 0, y, x, h-y)?;
+        add(3, i+2, x, y, w-x, h-y)?;
     }
-    result
+    Ok(result)
 }
 
 // All components have the same resolutions and a single precinct at (0,0).
 // Return a resolution-major precinct number and its layer (B.12).
+#[cfg(test)]
 fn order(p: usize, components: usize, c: &Coding) -> (usize,usize) {
     let resolutions = c.levels + 1;
     let groups = resolutions * components;
@@ -319,45 +383,129 @@ fn order(p: usize, components: usize, c: &Coding) -> (usize,usize) {
 #[cfg(test)]
 fn decode(body: &[u8], w: usize, h: usize, components: usize, c: &Coding) -> R<Vec<Vec<i32>>> {
     geometry(w,h,components,c)?;
-    decode_tile(body, None, &vec![(w,h,c);components])
+    decode_tile(body, None, &vec![(w,h,c);components],None,&vec![0;components],30)
+}
+
+// A.6.6 and B.12. A progression may cover packets already sent.
+// Store only new resolution/component groups, not a table per layer.
+fn progression(poc:&[u8], components:usize, levels:usize, layers:usize) -> R<Vec<(usize,usize)>> {
+    let mut slots = Vec::new();
+    let wide = components>=257;
+    let step = if wide {9} else {7};
+    if !poc.len().is_multiple_of(step) { return Err(bad("POC record length")); }
+    let mut seen = vec![false;(levels+1)*components];
+    let mut work = 0;
+    for row in poc.chunks_exact(step) {
+        let start = if wide { super::get16(&row[1..]) } else { row[1] as usize };
+        let i = if wide {3} else {2};
+        let end = match if wide { super::get16(&row[6..]) } else { row[5] as usize } {
+            0=>256, n=>n,
+        };
+        let order = row[step-1];
+        let (first,last) = (usize::from(row[0]),usize::from(row[i+2]));
+        if end<=start || first>=last || last>33 || order>4 || end>16384 { return Err(bad("POC range")); }
+        if super::get16(&row[i..])<layers || (order==1 && layers>1) {
+            return Err(super::feature("partial or interleaved POC layers"));
+        }
+        let offset = slots.len();
+        let mut add = |c:usize,r:usize| -> R<()> {
+            work += 1;
+            if work>1<<20 { return Err(super::feature("POC traversal limit")); }
+            let index = r*components+c;
+            if !std::mem::replace(&mut seen[index],true) { slots.push((index,0)); }
+            Ok(())
+        };
+        if order<=2 {
+            for r in first..last.min(levels+1) { for c in start..end.min(components) { add(c,r)?; } }
+        } else {
+            for c in start..end.min(components) { for r in first..last.min(levels+1) { add(c,r)?; } }
+        }
+        if order==0 {
+            let span = slots.len()-offset;
+            for slot in &mut slots[offset..] { slot.1 = span; }
+        }
+    }
+    if slots.len()!=seen.len() { return Err(bad("POC coverage")); }
+    Ok(slots)
+}
+
+// H.1, E-6. A fractional magnitude has one more bit. Its midpoint
+// belongs at the retained precision, including after stripping padding.
+fn unshift(v:i32, shift:u8, fractional:bool) -> i32 {
+    let m = v.unsigned_abs();
+    if m < 1 << (shift+u8::from(fractional)) { return v; }
+    let midpoint = fractional && m & ((1<<shift)-1) != 0;
+    v.signum()*((m>>shift) | u32::from(midpoint)) as i32
+}
+
+#[test]
+fn roi_keeps_the_midpoint_at_the_retained_precision() {
+    assert_eq!(unshift(15,3,true),15);
+    assert_eq!(unshift(-17,3,true),-3);
+    assert_eq!(unshift(32,3,true),4);
+    assert_eq!(unshift(16,3,false),2);
 }
 
 pub(super) fn decode_tile<'a>(mut body: &'a [u8], mut headers: Option<&'a [u8]>,
-                              layout: &[(usize,usize,&Coding)]) -> R<Vec<Vec<i32>>> {
+                              layout: &[(usize,usize,&Coding)], poc:Option<&[u8]>, shifts:&[u8],bound:usize) -> R<Vec<Vec<i32>>> {
     let components = layout.len();
     let c = layout[0].2;
-    let mut slots = Vec::new();
     let mut levels = c.levels;
     for &(w,h,style) in layout {
         geometry(w,h,1,style)?;
         levels = levels.max(style.levels);
     }
-    let mixed = layout.iter().any(|v| v.2.levels != levels);
-    if mixed {
-        for (i,entry) in layout.iter().enumerate() {
-            for r in 0..=entry.2.levels { slots.push(r*components+i); }
+    // B.6 and B.12. Store one entry per precinct. For LRCP all
+    // precincts repeat together, for RLCP only a resolution repeats.
+    let mut slots = Vec::new();
+    let mut spatial = false;
+    let max = headers.unwrap_or(body).len()/c.layers;
+    for (i,&(w,h,style)) in layout.iter().enumerate() {
+        for r in 0..=style.levels {
+            let (pw,ph) = extent(style,r);
+            let scale = 1<<(style.levels-r);
+            let nx = w.div_ceil(scale).div_ceil(pw);
+            let ny = h.div_ceil(scale).div_ceil(ph);
+            if slots.len()+nx*ny>max { return Err(bad("fewer bytes than packets")); }
+            if slots.len()+nx*ny>65536 { return Err(super::feature("more than 65536 precincts")); }
+            if nx*ny>1 { spatial = true; }
+            if nx*ny>1 && (poc.is_some() || matches!(c.order,2|3)) { return Err(super::feature("spatial progression with multiple precincts")); }
+            for y in 0..ny { for x in 0..nx { slots.push((r*components+i,x,y,1)); } }
         }
-        if c.order <= 2 { slots.sort_unstable(); }
     }
-    let groups = if mixed { slots.len() } else { (c.levels+1)*components };
-    if groups > headers.unwrap_or(body).len()/c.layers { return Err(bad("fewer bytes than packets")); }
-    let mut precincts: Vec<Vec<Band>> = (0..(levels+1)*components).map(|_| Vec::new()).collect();
-    for p in 0..groups*c.layers {
-        let (index,layer) = if !mixed { order(p,components,c) }
-        else if c.order == 0 { (slots[p%groups],p/groups) }
-        else if c.order == 1 {
-            let mut offset = p;
-            let mut found = None;
-            for r in 0..=levels {
-                let group: Vec<_> = slots.iter().filter(|&&v| v/components == r).collect();
-                if offset < group.len()*c.layers {
-                    found = Some((*group[offset%group.len()],offset/group.len()));
-                    break;
-                }
-                offset -= group.len()*c.layers;
+    if let Some(d) = poc {
+        if layout.iter().any(|v| v.2.levels!=levels) { return Err(super::feature("POC with mixed resolutions")); }
+        let changes = progression(d,components,levels,c.layers)?;
+        for (slot,(index,span)) in slots.iter_mut().zip(changes) {
+            *slot = (index,0,0,span.max(1));
+        }
+    } else if spatial && c.order==4 {
+        slots.sort_by_key(|&(index,x,y,_)| {
+            let component = index%components;
+            let style = layout[component].2;
+            let r = index/components;
+            let (pw,ph) = extent(style,r);
+            (component,(y*ph)<<(style.levels-r),(x*pw)<<(style.levels-r),r)
+        });
+    } else if c.order<=2 {
+        slots.sort_by_key(|v| v.0);
+        if c.order<2 {
+            for block in slots.chunk_by_mut(|a,b| c.order==0 || a.0/components==b.0/components) {
+                let span = block.len();
+                for slot in block { slot.3 = span; }
             }
-            found.ok_or_else(|| bad("missing layer or resolution"))?
-        } else { (slots[p/c.layers], p%c.layers) };
+        }
+    }
+    let mut precincts: Vec<Vec<Band>> = (0..slots.len()).map(|_| Vec::new()).collect();
+    let mut first = 0;
+    let mut budget = 1usize<<18;
+    for p in 0..slots.len()*c.layers {
+        let span = slots[first].3;
+        let offset = p-first*c.layers;
+        let pos = first+offset%span;
+        let (index,px,py,_) = slots[pos];
+        let layer = offset/span;
+        if offset+1==span*c.layers { first += span; }
         if c.sop && body.starts_with(&[255,145]) {
             let marker = take(&mut body, 6)?;
             if marker[2..4] != [0,4] || marker[4..] != (p as u16).to_be_bytes() {
@@ -366,10 +514,16 @@ pub(super) fn decode_tile<'a>(mut body: &'a [u8], mut headers: Option<&'a [u8]>,
         }
         let mut bits = Reader::new(headers.unwrap_or(body));
         let (w,h,c) = layout[index%components];
-        let group = &mut precincts[index];
+        let group = &mut precincts[pos];
         let present = bits.bit()?;
         if present {
-            if group.is_empty() { *group = bands(w,h,index/components,c); }
+            if group.is_empty() {
+                *group = area(w,h,index/components,c,px,py,&mut budget)?;
+                for band in group.iter_mut() {
+                    band.mb += usize::from(shifts[index%components]);
+                    if band.mb>30 { return Err(super::feature("ROI exceeds 30 magnitude bits")); }
+                }
+            }
             for band in group.iter_mut() { band.header(&mut bits, layer as u16, c.style)?; }
         }
         let more = bits.finish(c.eph)?;
@@ -385,14 +539,22 @@ pub(super) fn decode_tile<'a>(mut body: &'a [u8], mut headers: Option<&'a [u8]>,
     if !body.is_empty() || headers.is_some_and(|d| !d.is_empty()) { return Err(bad("bytes after last packet")); }
     // Validate packet boundaries before allocating the coefficient planes.
     let mut out: Vec<_> = layout.iter().map(|&(w,h,_)| vec![0; w*h]).collect();
-    for (index,group) in precincts.into_iter().enumerate() {
+    for ((index,_,_,_),group) in slots.into_iter().zip(precincts) {
         let plane = &mut out[index%components];
         let (w,_,c) = layout[index%components];
         for band in group {
             for (i,b) in band.blocks.iter().enumerate() {
                 if b.passes == 0 { continue; }
                 let (x,y,bw,bh) = band.rect(i,c);
-                let block = b.samples(bw,bh,band.kind,c.style)?;
+                let mut block = b.samples(bw,bh,band.kind,c,band.mb,bound)?;
+                let shift = shifts[index%components];
+                if shift>0 {
+                    // H.1 Maxshift. Discard the background extension bits
+                    // only for coefficients with nonzero upper planes.
+                    for v in &mut block {
+                        *v = unshift(*v,shift,c.fractional);
+                    }
+                }
                 if block.len() != bw*bh { return Err(bad("wrong decoded code-block dimensions")); }
                 for row in 0..bh {
                     let dst = (y+row)*w+x;
@@ -412,7 +574,7 @@ pub(super) fn encode(planes: &[Vec<i32>], w: usize, h: usize, c: &Coding) -> R<V
     let mut out = Vec::new();
     for r in 0..=c.levels {
         for (component,plane) in planes.iter().enumerate() {
-            let mut group = bands(w,h,r,c);
+            let mut group = bands(w,h,r,c)?;
             let mut any = false;
             for band in &mut group {
                 for i in 0..band.blocks.len() {
@@ -458,7 +620,7 @@ mod tests {
     use super::*;
 
     fn coding(levels: usize) -> Coding {
-        Coding { levels, block_w: 4, block_h: 4, style: 0, order: 0,
+        Coding { levels, fractional:false, precincts:vec![], block_w: 4, block_h: 4, style: 0, order: 0,
             layers: 1, sop: false, eph: false, mb: vec![12; 1+3*levels] }
     }
 
@@ -487,7 +649,7 @@ mod tests {
     #[test]
     fn table_b5_partial_tag_trees_across_layers() -> R<()> {
         // The two portions of Table B.5, ending before the next sub-band.
-        let mut group = bands(12,8,0,&coding(0));
+        let mut group = bands(12,8,0,&coding(0)).unwrap();
         let band = &mut group[0];
         let mut r = Reader::new(&[0xf1,0xf0,0x96,0x88,0]);
         assert!(r.bit()?);

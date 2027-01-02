@@ -1,8 +1,8 @@
-# OMVA Specification for AVI, FLV, Ogg, MPEG-PS, MXF, AIFF, CAF and AU v0.1 Draft
+# OMVA Specification for AVI, FLV, Ogg, MPEG-PS, MXF, AIFF, CAF and AU v0.2 Draft
 
-Created 2027-01-02. This document states how the components read files in these formats, and how they decode the two kinds of sound that most of them contain: MP3 within a movie, and sound that is not compressed. Error codes are those of the OMVA Error Taxonomy Registry.
+Created 2027-01-02. This document states how the components read and write files in these formats, and how they decode the two kinds of sound that most of them contain: MP3 within a movie, and sound that is not compressed. Error codes are those of the OMVA Error Taxonomy Registry.
 
-Status: Draft. Reference implementation: `src/avi_file.rs`, `src/flv_file.rs`, `src/ogg_file.rs`, `src/mpeg_ps_file.rs`, `src/mxf_file.rs`, `src/pcm_files_file.rs` (AIFF, AIFF-C, CAF, AU, RF64 and BW64), `src/byte_stream.rs` (pictures with start codes) and `src/sound.rs` (decoding).
+Status: Draft. Reference implementation: `src/avi_file.rs`, `src/flv_file.rs`, `src/ogg_file.rs`, `src/mpeg_ps_file.rs`, `src/mxf_file.rs`, `src/pcm_files_file.rs` (AIFF, AIFF-C, CAF, AU, RF64 and BW64), `src/byte_stream.rs` (pictures with start codes), `src/sound.rs` (decoding), and `src/writers/` and `src/mux/container.rs` (writing).
 
 ## 1. The Design
 
@@ -75,16 +75,43 @@ A track states what a decoder needs in front of each sample: one frame for AAC, 
 - three pictures of frame with the source and its neighbours
 - files that ffmpeg does not write, put together by `tests/containers/avi.py`: packets that end within a frame, settings of a decoder that are only in the first picture, a start within an open group, and hostile numbers
 
+`tests/written-containers/run_tests.py` writes 16 movies to each of the 12 formats. ffmpeg 9.1 has to decode the same pictures and samples from the 51 files that come about as from their sources, and every packet has to have its time. None may have more than 1.25 times the bytes of a file of ffmpeg. The other 141 have to be refused, without a file. 74 files of 23 movies in all 20 codecs were compared once in the same way, all without a difference.
+
 `tests/readers/run_tests.py` compares every packet of 200 files with those of ffprobe by their SHA-256, and reads 2,400 damaged files.
 
-## 8. What Is Not Done
+## 8. Writing These Formats
 
-- Writing these formats
+1. remux, cut, join and convert write them. **The end of the output's name decides**, and capitals make no difference:
+
+| End of the name | Format | Codecs |
+|---|---|---|
+| `.avi` | AVI with the indexes of OpenDML | H.264, MPEG-4 Visual, MPEG-1 and MPEG-2, Motion JPEG, VP8, VP9, AV1, PNG; AAC, AC-3, MPEG audio of Layers II and III, PCM, A-law and µ-law |
+| `.flv` | FLV | H.264, HEVC, AV1, VP9; AAC, MP3, AC-3, E-AC-3, FLAC, Opus; PCM of 8 and 16 bits with 5,512, 11,025, 22,050 or 44,100 Hz |
+| `.ogg`, `.oga`, `.opus` | Ogg | Opus, FLAC, Vorbis |
+| `.mpg`, `.mpeg` | MPEG program stream | MPEG-1 and MPEG-2; AC-3, MPEG audio of Layers II and III |
+| `.ts`, `.m2t` | MPEG transport stream | H.264, HEVC, MPEG-1 and MPEG-2; AAC, AC-3, MPEG audio of Layers II and III |
+| `.mxf` | MXF, OP1a | One track of H.264 or HEVC and one of PCM that end together, or one of them alone |
+| `.aif`, `.aiff`; `.aifc`; `.caf`; `.au`; `.rf64`; `.bw64` | The format of that name | PCM. AIFF has whole numbers only, CAF none of 8 bits |
+
+2. **Only what the components can read again is written**, because the output is verified by reading it. Compared are, for each track: the kind and the codec, the number of samples, the SHA-256 of all their bytes, the key frames, the size or the sampling rate, and the time of every sample. H.264 and HEVC are compared unit by unit, without those that a stream with start codes repeats in front of a key frame. The times may differ by what the format rounds to: 1 ms in FLV, 1/90,000 s in the streams of MPEG, and 1 ms for Vorbis from Matroska
+3. **These formats have no edit list.** Pictures that are decoded and not shown, as cut leaves them in front of a part that does not begin at a key frame, are therefore unsupported_format / unsupported_edit_list, and so are a part at another speed, and sound whose pieces have something between them that is not to be played, as join makes them of AAC. MP4, MOV and MKV can state all that
+4. Sound in front of the beginning and behind the end stays in the file and is heard, for instance the 1,024 samples that an encoder of AAC needs to begin. `not_carried_over` states how long both are
+5. `not_carried_over` also names what the format has no place for: the direction in which a picture is to be turned, its colours, the shape of its pixels, languages, names, chapters, tracks with timecodes, and boxes outside of the movie. Subtitles are refused, because a movie without them is another one
+6. **AVI** counts pictures and frames of sound from the beginning. A track may therefore begin up to half a picture or half a frame too early or too late, and `not_carried_over` says so. The pictures begin with the first place, so a program that guesses the times of H.264 from this order shows the sound earlier than the pictures by the number of pictures that are put back. ffmpeg 9.1 does so. PCM has the lowest byte in front
+7. **FLV**: HEVC, AV1, VP9, AC-3, E-AC-3, FLAC and Opus use the codes of Enhanced RTMP. Old players do not know them
+8. **The clock of an MPEG stream** begins at 0, and the first packet is decoded at 0.5 s or later. It does not turn round unless the movie is longer than 26.5 hours
+9. Samples of 8 bits get a sign in AIFF, which has no others. That changes no sound
+10. The files have 0.8 to 1.08 times the bytes of those of ffmpeg 9.1. Only a transport stream with nothing but sound has 1.15 to 1.23 times as many, because the clock and the tables have packets of their own
+
+## 9. What Is Not Done
+
+- Writing other combinations than those of §8: PCM, E-AC-3, Opus and DTS in the streams of MPEG, pictures in Ogg, several tracks in MXF, A-law and µ-law in the formats for sound alone, and cutting AAC apart to join it without an edit list
 - Several MPEG-4 pictures in one packet of AVI, which older DivX and Xvid files have, and H.263, VP6 and Screen Video in FLV without a stated size
 - Wave64; encrypted FLV; MXF whose media lies in other files, or with several pieces on a track
 - Vorbis and Opus can be copied but not decoded, and MPEG audio of Layers I and II neither
 - Files of cameras, capture cards and recorders were not at hand
 
-## 9. Change History
+## 10. Change History
 
+- v0.2 (2027-01-02): the formats are written (§8)
 - v0.1 (2027-01-02): first version

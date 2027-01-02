@@ -4,7 +4,7 @@ fn bad(msg:&str) -> PErr { corrupt("invalid_bitstream",msg) }
 fn limit(msg:&str) -> PErr { unsupported("unsupported_format",msg) }
 
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
-pub enum Codec { Opus, Flac, Vorbis }
+pub enum Codec { Opus, Flac, Vorbis, Pcm }
 
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub struct Packet {
@@ -66,6 +66,10 @@ impl Stream {
             if first[8]>15 { return Err(limit("unknown Opus version")); }
             mapping(first,&p[1].data)?;
             (Codec::Opus,2)
+        } else if first.starts_with(b"PCM     ") {
+            if first.len()!=28 || first[8..12]!=[0;4] || first[21]==0 || first[16..20]==[0;4] ||
+                first[24..]!=[0;4] || p[1].data.len()<8 { return Err(bad("invalid OggPCM header")); }
+            (Codec::Pcm,2)
         } else if first.starts_with(b"\x01vorbis") {
             if first.len()!=30 || !p[1].data.starts_with(b"\x03vorbis") ||
                 !p.get(2).is_some_and(|v| v.data.starts_with(b"\x05vorbis")) { return Err(bad("invalid Vorbis headers")); }

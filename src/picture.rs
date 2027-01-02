@@ -132,7 +132,10 @@ fn animation_configuration(entry: &[u8], track: &Track) -> Option<Config> {
     match foreign_codec(entry, track.stsd_version, track.kind) {
         images::GIF => Some(Config::Gif(content.to_vec())),
         images::WEBP => Some(Config::Webp(u32_at(content, 0)? as usize, u32_at(content, 4)? as usize)),
-        _ => None,
+        name => {
+            let format = crate::image_formats::Format::named(std::str::from_utf8(name).ok()?)?;
+            Some(Config::Single(Coding::Other(format, u32_at(content, 0)?, u32_at(content, 4)?)))
+        }
     }
 }
 

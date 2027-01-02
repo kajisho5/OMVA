@@ -62,6 +62,7 @@ impl Config {
             Config::Single(images::Coding::Png(_)) => "png",
             Config::Single(images::Coding::Webp(_)) | Config::Webp(..) => "webp",
             Config::Single(images::Coding::Jpeg2000(_)) => "jpeg2000",
+            Config::Single(images::Coding::Other(format, ..)) => format.names().0,
             Config::Gif(_) => "gif",
             Config::Ffv1(_) => "ffv1",
         }
@@ -79,6 +80,7 @@ impl Config {
             Config::Single(images::Coding::Png(_)) => "omva-cpu-png",
             Config::Single(images::Coding::Webp(_)) | Config::Webp(..) => "omva-cpu-webp",
             Config::Single(images::Coding::Jpeg2000(_)) => "omva-cpu-jpeg2000",
+            Config::Single(images::Coding::Other(..)) => "omva-cpu-image",
             Config::Gif(_) => "omva-cpu-gif",
             Config::Ffv1(_) => "omva-cpu-ffv1",
         }
@@ -309,6 +311,15 @@ fn in_eight_bits(value: u16, depth: u32) -> u8 {
     }
 }
 
+/// The same for a sample that uses all of its values, where 1 is the largest one and not a
+/// power of two (H.273, equations for VideoFullRangeFlag 1). `is_chroma`: 0 is in the middle.
+fn in_all_of_eight_bits(value: u16, depth: u32, is_chroma: bool) -> u8 {
+    let (value, most) = (i64::from(value), (1i64 << depth) - 1);
+    let (middle, middle_of_eight) = if is_chroma { (1i64 << (depth - 1), 128) } else { (0, 0) };
+    // Halves upwards, also below the middle.
+    ((2 * (value - middle) * 255 + most).div_euclid(2 * most) + middle_of_eight).clamp(0, 255) as u8
+}
+
 /// The form that the other programs work with: 8 bits. Pictures without colours get
 /// neutral ones.
 fn frame(frame: &Picture, number: u32, pts: i64) -> DecodedFrame {
@@ -319,7 +330,12 @@ fn frame(frame: &Picture, number: u32, pts: i64) -> DecodedFrame {
         let depth = frame.depths[(index > 0) as usize];
         let stride = if index > 0 { width } else { frame.width };
         let samples = frame.planes.get(index)?;
-        Some(Plane { data: samples.iter().map(|&value| in_eight_bits(value, depth)).collect(), stride })
+        let is_chroma = index > 0 && frame.color.matrix_coefficients != Some(0);
+        let data = match frame.color.full_range && depth > 8 {
+            true => samples.iter().map(|&value| in_all_of_eight_bits(value, depth, is_chroma)).collect(),
+            false => samples.iter().map(|&value| in_eight_bits(value, depth)).collect(),
+        };
+        Some(Plane { data, stride })
     };
     let planes = [0, 1, 2].map(|index| plane(index).unwrap_or_else(gray));
     DecodedFrame {
@@ -329,7 +345,7 @@ fn frame(frame: &Picture, number: u32, pts: i64) -> DecodedFrame {
         width: frame.width,
         height: frame.height,
         planes,
-        alpha: frame.planes.get(3).map(|samples| samples.iter().map(|&value| in_eight_bits(value, frame.depths[0])).collect()),
+        alpha: frame.planes.get(3).map(|samples| samples.iter().map(|&value| in_all_of_eight_bits(value, frame.depths[0], false)).collect()),
         places,
         color: frame.color,
         sample_aspect: frame.sample_aspect,
@@ -836,6 +852,10 @@ pub(crate) mod tests {
         assert_eq!([7, 8, 4095].map(|value| in_eight_bits(value, 12)), [0, 1, 255]);
         assert_eq!([127, 128, 65535].map(|value| in_eight_bits(value, 16)), [0, 1, 255]);
         assert_eq!([1, 511].map(|value| in_eight_bits(value, 9)), [1, 255]);
+        // With all values, 200 of 255 is 51400 of 65535 and no longer 51200 of 65536.
+        assert!((0..=255).all(|value| in_all_of_eight_bits(value * 257, 16, false) == value as u8 && in_all_of_eight_bits(value, 8, true) == value as u8));
+        assert_eq!([0, 2, 3, 802, 804, 1023].map(|value| in_all_of_eight_bits(value, 10, false)), [0, 0, 1, 200, 200, 255]);
+        assert_eq!([0, 1, 512, 513, 514, 515, 1023].map(|value| in_all_of_eight_bits(value, 10, true)), [0, 1, 128, 128, 128, 129, 255]);
     }
 
     #[test]

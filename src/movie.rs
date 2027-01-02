@@ -968,7 +968,7 @@ impl Movie {
 
     /// Whether it is a single picture. Its duration then means nothing.
     pub fn is_still(&self) -> bool {
-        self.foreign.as_ref().is_some_and(|foreign| matches!(foreign.format, "jpeg" | "png" | "gif" | "webp" | "jpeg2000"))
+        self.foreign.as_ref().is_some_and(|foreign| matches!(foreign.format, "jpeg" | "png" | "gif" | "webp" | "jpeg2000") || crate::image_formats::Format::named(foreign.format).is_some())
             && self.tracks.iter().all(|track| track.samples.count() == 1)
     }
 

@@ -201,7 +201,7 @@
 ### 4.3 数字を読むときの注意
 
 - 質問は、部品を調べる中で OMVA か ffmpeg が誤った点から選んだ。ふだんの使用でどちらがどれだけ誤るかは、この数字では分からない
-- 最後の表のとおり、ffmpeg にできる仕事はもっと多い。OMVA が読むのは MP4、MOV、MKV、WebM、MPEG のトランスポートストリームとプログラムストリーム、AVI、FLV、MXF、Ogg、FLAC、MP3、AC-3、E-AC-3、ADTS、WAV、RF64、AIFF、CAF、AU、GIF、WebP と、JPEG・PNG・JPEG 2000 の画像1枚、書くのは MP4、MOV、M4A、MKV、WebM、WAV である。デコードできるのは AAC-LC、MP3、FLAC、AC-3、E-AC-3、H.264（4:2:0、8ビット）、HEVC（プログレッシブ、16ビットまで）、AV1、VP9、VP8、MPEG-2、FFV1、JPEG、JPEG 2000、PNG、GIF、WebP と、8・16・24・32ビットの PCM である。エンコードできるのは H.264（High プロファイル）、AAC-LC、PCM、PNG、JPEG、WebP、JPEG 2000（最後の2つは可逆のみ）である。字幕は、SubRip と WebVTT のファイルから読む。フィルタに当たるのは、ラウドネスの測定と一定倍率での調整、リミッタ、無音と黒い画像の検出、画像の大きさ、範囲、枠、向き、コマ数の変更と、`convert --filter`・`--sound-filter` で使えるもののうち59個である（filters-spec.md）。個数は、それぞれの重要さを表さない。OMVA にない仕事は、ほかの表に含めていない
+- 最後の表のとおり、ffmpeg にできる仕事はもっと多い。OMVA が読むのは MP4、MOV、MKV、WebM、MPEG のトランスポートストリームとプログラムストリーム、AVI、FLV、MXF、Ogg、FLAC、MP3、AC-3、E-AC-3、ADTS、WAV、RF64、AIFF、CAF、AU、GIF、WebP と、JPEG・PNG・JPEG 2000 とさらに20形式（image-spec.md §3.2）の画像1枚、書くのは MP4、MOV、M4A、MKV、WebM、WAV と、containers-spec.md §8 の12形式である。デコードできるのは AAC-LC、MP3、FLAC、AC-3、E-AC-3、H.264（4:2:0、8ビット）、HEVC（プログレッシブ、16ビットまで）、AV1、VP9、VP8、MPEG-2、FFV1、JPEG、JPEG 2000、PNG、GIF、WebP と、8・16・24・32ビットの PCM である。エンコードできるのは H.264（High プロファイル）、AAC-LC、PCM、PNG、JPEG、WebP、JPEG 2000（この2つは可逆のみ）と、さらに18の画像形式である。字幕は、SubRip と WebVTT のファイルから読む。フィルタに当たるのは、ラウドネスの測定と一定倍率での調整、リミッタ、無音と黒い画像の検出、画像の大きさ、範囲、枠、向き、コマ数の変更と、`convert --filter`・`--sound-filter` で使えるもののうち59個である（filters-spec.md）。個数は、それぞれの重要さを表さない。OMVA にない仕事は、ほかの表に含めていない
 - 時間とメモリは Linux だけで測った。macOS と Windows でも、部品が書き出すバイトは同じなので（`tests/systems`）、答えは変わらない
 - 素材は x264、LAME、ffmpeg の AAC エンコーダで作っている。OMVA が自分の書いたファイルだけを読むことにならないようにするためである
 - エンコードした音の良し悪しは、ここでは数えていない。両者の AAC エンコーダは encode-spec.md §11 で比べている。どちらが優るかは、ビットレート、音、測り方によって変わる

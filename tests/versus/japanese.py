@@ -40,6 +40,8 @@ JAPANESE = {
     "1 min of 1080p from a transport stream": "TS の 1080p の動画1分",
     "1 min of 1080p from FLV": "FLV の 1080p の動画1分",
     "1 min of 1080p to MKV": "1080p の動画1分を MKV にする",
+    "1 min of 1080p to a transport stream": "1080p の動画1分を TS にする",
+    "a photo of 12 megapixels as TIFF": "1200万画素の写真を TIFF にする",
     "1 min of 1080p, parts of 2 s or more": "1080p の動画1分、2秒以上の区間",
     "5 min of MP3 without an index": "索引のない MP3 5分",
     "30 s out of 1 min of 1080p": "1080p の動画1分から30秒",

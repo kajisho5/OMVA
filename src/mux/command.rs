@@ -9,9 +9,8 @@ use crate::{json_escape, unsupported, PErr, R};
 
 /// Endings of other formats. A file with an unknown ending, or none, is an MP4, but under
 /// one of these names it would be taken for something else.
-const OTHER_FORMATS: [&str; 46] = [
-    "ts", "m2ts", "mts", "m2t", "mpg", "mpeg", "vob", "m2v", "m1v", "avi", "flv", "wmv", "asf", "wma", "mxf", "ogg", "ogv", "oga",
-    "opus", "spx", "mp3", "mp2", "aac", "ac3", "eac3", "ec3", "dts", "flac", "wav", "w64", "aif", "aiff", "caf", "au", "ivf", "h264", "264",
+const OTHER_FORMATS: [&str; 32] = [
+    "m2ts", "mts", "vob", "m2v", "m1v", "wmv", "asf", "wma", "ogv", "spx", "mp3", "mp2", "aac", "ac3", "eac3", "ec3", "dts", "flac", "wav", "w64", "ivf", "h264", "264",
     "h265", "265", "hevc", "gif", "png", "jpg", "jpeg", "srt", "vtt",
 ];
 
@@ -102,7 +101,7 @@ impl Options {
         let name = self.output.rsplit(['/', '\\']).next().unwrap_or_default();
         let ending = name.rsplit_once('.').map(|(_, ending)| ending.to_ascii_lowercase()).unwrap_or_default();
         if OTHER_FORMATS.contains(&&*ending) {
-            let message = format!("files of the kind .{ending} are not written; what is written is MP4 and MOV (.mp4, .m4a, .mov), Matroska (.mkv, .mka) and WebM (.webm)");
+            let message = format!("files of the kind .{ending} are not written; what is written is MP4 and MOV (.mp4, .m4a, .mov), Matroska (.mkv, .mka), WebM (.webm), AVI (.avi), FLV (.flv), Ogg (.ogg, .oga, .opus), MPEG streams (.ts, .mpg), MXF (.mxf), and for uncompressed sound AIFF (.aiff, .aifc), CAF (.caf), AU (.au), RF64 (.rf64) and BW64 (.bw64)");
             return Err(PErr::new("unsupported_format", "unsupported_output", message));
         }
         differs_from(&self.output, &self.inputs)?;

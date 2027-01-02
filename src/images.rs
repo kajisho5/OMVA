@@ -11,7 +11,7 @@ use crate::mux::new_entries::{self, PictureFacts};
 use std::ops::Range;
 use crate::mux::boxes::boxed;
 use crate::video;
-use crate::{gif, jpeg, jpeg2000, png, unsupported, webp, PErr, R};
+use crate::{corrupt, gif, image_formats, jpeg, jpeg2000, png, unsupported, webp, PErr, R};
 
 /// The codecs, with the colours that the file states around the pictures, and for JPEG the
 /// number of rows.
@@ -21,6 +21,8 @@ pub enum Coding {
     Png(ColorInfo),
     Webp(ColorInfo),
     Jpeg2000(ColorInfo),
+    /// A format that only files have, and the width and the height.
+    Other(image_formats::Format, u32, u32),
 }
 
 /// Red, green and blue with all values.
@@ -64,6 +66,7 @@ impl Coding {
     /// What the picture `data` states.
     pub fn stated(&self, data: &[u8]) -> R<Stated> {
         let (width, height, color) = match self {
+            Coding::Other(_, width, height) => (*width as usize, *height as usize, RGB),
             Coding::Jpeg(file, _) => {
                 let head = jpeg::Head::read(data)?;
                 (head.width, head.height, completed(jpeg_color(&head, file), file))
@@ -100,6 +103,7 @@ impl Coding {
             Coding::Png(_) => png_planes(data)?,
             Coding::Webp(_) => webp_planes(data)?,
             Coding::Jpeg2000(_) => jpeg2000_planes(data)?,
+            Coding::Other(format, ..) => other_planes(*format, data, (width as usize, height as usize))?,
         };
         Ok(Frame {
             source_index: number,
@@ -178,6 +182,25 @@ pub(crate) fn planes_of(rgba: &[u8]) -> Vec<Vec<u16>> {
         planes.push(plane(3));
     }
     planes
+}
+
+/// The picture of a format that only files have. Amounts of light become values of sRGB.
+fn other_planes(format: image_formats::Format, data: &[u8], size: (usize, usize)) -> R<Planes> {
+    let (image, image_formats::Facts { is_light, .. }) = image_formats::open(format, data)?;
+    if (image.width, image.height) != size {
+        return Err(corrupt("invalid_bitstream", "the picture has another size than its file stated before"));
+    }
+    // Values of 8 bits are kept as they are.
+    let is_short = |value: f32| ((value * 255.0).round() / 255.0 - value).abs() < 1e-6;
+    let depth = if !is_light && image.pixels.iter().flatten().all(|&value| is_short(value)) { 8 } else { 16 };
+    let most = ((1u32 << depth) - 1) as f32;
+    let plain = |value: f32| (value.clamp(0.0, 1.0) * most).round() as u16;
+    let plane = |channel: usize| image.pixels.iter().map(|pixel| if is_light && channel < 3 { image_formats::value_of(pixel[channel]) } else { plain(pixel[channel]) }).collect();
+    let mut planes: Vec<Vec<u16>> = vec![plane(1), plane(2), plane(0)];
+    if image.pixels.iter().any(|pixel| pixel[3] != 1.0) {
+        planes.push(plane(3));
+    }
+    Ok((depth, 3, planes))
 }
 
 fn webp_planes(data: &[u8]) -> R<Planes> {
@@ -310,7 +333,7 @@ pub fn is_jpeg2000(start: &[u8]) -> bool {
 /// Whether `source` is a file with pictures that is read here.
 pub fn is_image<S: Source + ?Sized>(source: &S) -> R<bool> {
     let start = source.bytes(0, 24)?;
-    Ok([is_png, is_jpeg, is_gif, is_webp, is_jpeg2000].iter().any(|is_it| is_it(&start)))
+    Ok([is_png, is_jpeg, is_gif, is_webp, is_jpeg2000].iter().any(|is_it| is_it(&start)) || image_formats::recognize(source)?.is_some())
 }
 
 /// The largest file that is read. No picture within the limits of the decoders comes near it.
@@ -323,6 +346,9 @@ pub fn read(input: Input) -> R<(Input, Foreign)> {
         return Err(unsupported("unsupported_format", "the file of the picture has more than 1 GiB"));
     }
     let data = input.bytes(0, length as usize)?;
+    if let Some(format) = image_formats::recognize(&input)? {
+        return other(input, format, &data);
+    }
     if is_gif(&data) || is_webp(&data) {
         return animation(input, &data);
     }
@@ -349,6 +375,18 @@ pub fn read(input: Input) -> R<(Input, Foreign)> {
     let track = track(typ, &[], size, pixel, matrix, 1, samples)?;
     let (movie, _) = foreign::movie(input.part(0..end as u64), vec![track], Facts::default())?;
     Ok((movie, Foreign { format, size: length, unrecognized: length - end as u64, left_out }))
+}
+
+/// A file of a format without any animations, with one picture in all of the file.
+fn other(input: Input, format: image_formats::Format, data: &[u8]) -> R<(Input, Foreign)> {
+    let (image, image_formats::Facts { pixel, left_out, .. }) = image_formats::open(format, data)?;
+    let mut samples = Samples::default();
+    samples.push(1, &Sample { offset: 0, size: data.len() as u32, time: 0, duration: 1, shift: 0, sync: true, depends: 0, entry: 0 });
+    let name = format.names().0;
+    let config = header(name.as_bytes(), &[image.width as u32, image.height as u32].map(u32::to_be_bytes).concat())?;
+    let track = track(b"mkv ", &config, (image.width, image.height), pixel, turned(1, 0, 0), 1, samples)?;
+    let (movie, _) = foreign::movie(input, vec![track], Facts::default())?;
+    Ok((movie, Foreign { format: name, size: data.len() as u64, unrecognized: 0, left_out }))
 }
 
 fn track(typ: &[u8; 4], config: &[u8], size: (usize, usize), pixel: Option<(u32, u32)>, matrix: [f64; 6], timescale: u32, samples: Samples) -> R<ForeignTrack> {

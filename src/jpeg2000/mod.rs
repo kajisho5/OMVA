@@ -6,7 +6,7 @@ mod tier1;
 mod wavelet;
 mod read;
 mod write;
-pub use read::{decode, look, plane_sizes};
+pub use read::{component_sizes, decode, decode_native, decode_half, look, plane_sizes};
 pub use write::encode;
 use crate::{corrupt, unsupported, PErr, R};
 
@@ -15,7 +15,7 @@ pub struct Image {
     pub width: usize,
     pub height: usize,
     pub depth: u8,
-    /// Unsigned component planes in row order, without padding.
+    /// Component planes (two's complement for signed native output) in row order, without padding.
     pub planes: Vec<Vec<u16>>,
 }
 
@@ -40,6 +40,8 @@ pub struct Look {
 
 struct Coding {
     levels: usize,
+    fractional:bool,
+    precincts: Vec<u8>,
     block_w: usize,
     block_h: usize,
     style: u8,
@@ -110,6 +112,7 @@ mod tests {
                 let data = encode(&image,jp2).unwrap();
                 assert_eq!(decode(&data).unwrap(), image);
                 assert_eq!(plane_sizes(&data).unwrap(),[(515,9);3]);
+                assert_eq!(component_sizes(&data).unwrap(),[(515,9);3]);
             }
         }
     }
@@ -146,5 +149,62 @@ mod tests {
             b[k+offset] = value;
             assert!(decode(&b).is_err());
         }
+    }
+}
+
+#[cfg(test)]
+mod conformance {
+    use super::*;
+
+    // One pixel, one packet per component. Empty packets reconstruct
+    // zero before DC level shifting.
+    fn stream(n:u16, ict:bool, mixed:bool, tile:bool, signed:bool) -> Vec<u8> {
+        fn marker(b:&mut Vec<u8>,id:u8,body:&[u8]) {
+            b.extend([255,id]);
+            b.extend(((body.len()+2) as u16).to_be_bytes());
+            b.extend(body);
+        }
+        let mut b = vec![255,79];
+        let mut siz = vec![0,0];
+        for v in [1u32,1,0,0,1,1,0,0] { siz.extend(v.to_be_bytes()); }
+        siz.extend(n.to_be_bytes());
+        for _ in 0..n { siz.extend([if signed {135} else {7},1,1]); }
+        marker(&mut b,81,&siz);
+        let reversible = !(ict || mixed || tile);
+        marker(&mut b,82,&[0,0,0,1,u8::from(ict),0,4,4,0,u8::from(reversible)]);
+        if reversible { marker(&mut b,92,&[64,64]); } else { marker(&mut b,92,&[66,64,0]); }
+        if mixed {
+            marker(&mut b,83,&[1,0,0,4,4,0,1]);
+            marker(&mut b,93,&[1,64,64]);
+        }
+        marker(&mut b,144,&[0,0,0,0,0,0,0,1]);
+        if tile { marker(&mut b,92,&[66,65,0]); }
+        b.extend([255,147]);
+        b.resize(b.len()+usize::from(n),0);
+        b.extend([255,217]);
+        b
+    }
+
+    #[test]
+    fn irreversible_packets_are_decoded() {
+        for (n,ict,mixed,tile) in [(3,true,false,false),(2,false,true,false),(1,false,false,true)] {
+            let image = decode(&stream(n,ict,mixed,tile,false)).unwrap();
+            assert_eq!(image.planes,vec![vec![128];usize::from(n)]);
+        }
+    }
+
+    #[test]
+    fn signed_native_omits_unsigned_bias() {
+        let data = stream(1,false,false,false,true);
+        assert!(decode(&data).is_err());
+        let (image,signed) = decode_native(&data).unwrap();
+        assert!(signed);
+        assert_eq!(image.planes,[vec![0]]);
+    }
+
+    #[test]
+    fn component_count_does_not_wrap_at_256() {
+        let image = decode(&stream(257,false,false,false,false)).unwrap();
+        assert_eq!(image.planes,vec![vec![128];257]);
     }
 }

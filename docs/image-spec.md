@@ -1,8 +1,8 @@
-# OMVA Specification for Pictures and Animations v0.2 Draft
+# OMVA Specification for Pictures and Animations v0.3 Draft
 
-Created 2027-01-02. This document states how the components read and write pictures in JPEG, PNG, GIF, WebP and JPEG 2000: files with a single picture, such as photos, animations in GIF and WebP, and movies whose pictures are coded one by one (Motion JPEG, PNG, FFV1). Error codes are those of the OMVA Error Taxonomy Registry.
+Created 2027-01-02. This document states how the components read and write pictures in JPEG, PNG, GIF, WebP and JPEG 2000: files with a single picture, such as photos, also in 20 formats that only files have (§3.2), animations in GIF and WebP, and movies whose pictures are coded one by one (Motion JPEG, PNG, FFV1). Error codes are those of the OMVA Error Taxonomy Registry.
 
-Status: Draft. Reference implementation: `src/jpeg/`, `src/png/`, `src/gif/`, `src/webp/`, `src/jpeg2000/` and `src/ffv1/` (the formats), `src/images.rs` (pictures for the components) and `src/frame.rs` (writing).
+Status: Draft. Reference implementation: `src/jpeg/`, `src/png/`, `src/gif/`, `src/webp/`, `src/jpeg2000/`, `src/ffv1/` and `src/image_formats/` (the formats), `src/images.rs` (pictures for the components) and `src/frame.rs` (writing).
 
 ## 1. The Design
 
@@ -22,6 +22,8 @@ What a picture file states about its appearance is either applied or named. A ph
 | JPEG 2000 | ITU-T T.800, Annex I of which describes the JP2 file |
 | FFV1 | [RFC 9043](https://www.rfc-editor.org/rfc/rfc9043) |
 | The orientation, several pictures in one file | Exif (CIPA DC-008, tag 0112) and the Multi-Picture Format (CIPA DC-007). Their texts were **not** opened. The values 1 to 8 are from general knowledge, and were compared with Pillow and with the turns of ffmpeg |
+| The formats of §3.2 | The specifications that `docs/tasks/image-formats-full-progress.md` lists, such as [TIFF 6.0](https://www.itu.int/itudoc/itu-t/com16/tiff-fx/docs/tiff6.pdf), [OpenEXR File Layout](https://openexr.com/en/latest/OpenEXRFileLayout.html), [Radiance File Formats](https://floyd.lbl.gov/radiance/refer/filefmts.pdf), ITU-T T.87 and the pages of Netpbm, Adobe and Microsoft. The text of SMPTE ST 268 (DPX) was **not** opened; its fields are those of a description |
+| The values of sRGB for amounts of light | IEC 61966-2-1, by its published formula |
 | Real files | Files of ffmpeg 9.1, Pillow 13.0.0 and ImageMagick 6.9.12 (§7). No photos of cameras or telephones were available |
 
 ## 3. Files with a Single Picture
@@ -44,13 +46,42 @@ What a picture file states about its appearance is either applied or named. A ph
 5. **The ground that no picture covers**: in WebP it is transparent, and the background colour in the file is ignored, as RFC 9649 §2.7.1.1 allows and browsers and ffmpeg do. In GIF it has the background colour, if the file has a table of colours for all pictures. If the picture at the beginning or the one to be removed has a transparent colour, the ground is transparent. ffmpeg does the same. Browsers always show it transparent
 6. No format for movies has samples in GIF or WebP, so such a track cannot be copied. remux, cut and join refuse it with unsupported_format / unsupported_codec. convert makes H.264 of it if nothing is transparent
 
+### 3.2 Formats That Only Files Have
+
+| Name of the codec and of the format | What is read | What frame writes |
+|---|---|---|
+| `bmp` | All headers of OS/2 and Windows, 1 to 32 bits, palettes, run lengths, masks | 24 bits, or 32 with alpha |
+| `tiff` | Strips and tiles, 1 to 16 bits and real numbers, palettes, alpha, YCbCr; LZW, DEFLATE, PackBits, Groups 3 and 4 | LZW |
+| `targa` | Colours, gray, palettes, run lengths | Run lengths |
+| `pbm`, `pgm`, `ppm`, `pam`, `pfm` | Text and bytes, up to 16 bits; real numbers | All but PFM, with bytes |
+| `qoi` | All | All |
+| `dpx` | One element of gray, RGB, RGBA or ABGR with 8 to 16 bits, or with real numbers of 32 | 8 bits |
+| `exr` | One part with lines or tiles, half, real and whole numbers; RLE, ZIP, ZIPS, PIZ or no compression | Half numbers, ZIP |
+| `hdr` | RGBE in all directions | Nothing: 8 bits of the picture would not come back |
+| `dds` | The first picture: masks, DX10, BC1 to BC3 | 32 bits |
+| `pcx`, `sgi` | Palettes and colours, with and without run lengths | Run lengths |
+| `psd` | The picture that all layers make together: gray, palettes, RGB, 8 to 32 bits | PackBits |
+| `jpegls` | Gray and RGB with 2 to 16 bits | Without loss |
+| `ico` | The largest picture, as BMP or PNG | One picture of up to 256 x 256 |
+| `xbm`, `xpm` | All | XBM for black and white alone; XPM without half transparent pixels |
+
+1. The first bytes decide, as in §3. XBM has the three words `#define`, `_width` and `_height` in its first KiB. TGA has no signature: every field of its header has to make sense, and the file has to end with the signature of newer files, or, if nothing is compressed, where the picture does
+2. The whole picture is decoded when the file is opened, so a damaged file is an error in probe, too
+3. Values are those of sRGB unless the format says otherwise. **OpenEXR, Radiance and DPX with linear values state amounts of light**, which become values of sRGB (IEC 61966-2-1). What is darker than black or brighter than a screen's white counts as black or white, and `left_out` says so with the largest value. ffmpeg 9.1 takes the amounts for values, and its pictures are too dark
+4. DPX with logarithms (printing density, or film) is unsupported_format, because there is more than one way to develop it. Real numbers in TIFF, PSD, PFM, DDS, and DPX that does not call them linear, are taken for values of sRGB, and `left_out` says that the file does not. The codes of black and white in DPX count if they are stated. 32 bits are real numbers there (SMPTE 268M), but whole ones in files of ImageMagick, and `left_out` says which were assumed. QOI can say that its values are amounts of light
+5. Pixels that are not squares follow from `pixelAspectRatio` (OpenEXR), `PIXASPECT` (Radiance), the header (DPX) and the resolution (TIFF). The orientation of TIFF is applied. What is seen of OpenEXR is its display window: what the samples do not cover is black, or transparent if there is an alpha, and `left_out` names samples outside of it
+6. `left_out` names `ICC profile`, `chromaticities`, `EXPOSURE`, `COLORCORR`, `PRIMARIES`, layers, further channels of PSD, the smaller copies in DDS and the smaller pictures of an icon, unless they are the usual ones or do not change anything
+7. Pictures of more than 2²⁴ pixels are refused, and so are files with several pictures (TIFF, OpenEXR), TIFF with JPEG inside, CMYK and Lab, PSD with 1 bit or with a prediction in ZIP, OpenEXR with several resolutions, and its compressions with loss
+8. **Alpha counts only where the file calls it that**: in PSD if the number of layers is negative, and in TGA if the header states bits for it. Otherwise the picture is opaque, and `left_out` names the channel. Gray TGA with 16 bits that does not say what the second byte is, is refused. OpenEXR has colours multiplied by their alpha, so they are divided by it when reading and multiplied when writing. A fully transparent pixel has no colour left then
+9. Values of 8 bits stay as they are. All others get 16 bits for the components, which round them to 8 where they write 8
+
 ## 4. Decoding
 
 1. In movies, the sample entry is `jpeg` or `png `, or `mp4v` with the object type 0x6C or 0x6D. Matroska has `V_MJPEG`, and for PNG only the codes of Windows (matroska-spec.md §5). JPEG 2000 has `mjp2` or `mp4v` with 0x6E, which are not decoded yet. Every sample of JPEG and PNG is a whole picture and a key frame, so the pictures are decoded side by side
 2. **JPEG**: 8 bits, Huffman coding, baseline, extended and progressive, with one or three components and 4:2:0, 4:2:2, 4:4:0 or 4:4:4. Motion JPEG can leave out the Huffman tables, and then those of T.81 §K.3 hold
 3. The colours of a JPEG are those of BT.601 with all values from 0 to 255 (T.871 §7), and the samples of colour lie in the middle of those of luma (T.871 §9). Three components are R, G and B if the marker of Adobe says so, or if they have these letters as names and there is no marker at all. If the picture has no marker of T.871, the matrix that the movie states counts
 4. **PNG**: every combination of bits and kinds of colour of the standard, and interlacing. The planes are G, B and R with all values, unless `cICP` says that black is 16. Of `cICP`, `iCCP` and `sRGB` only the first one that is there counts (§4.3 of the standard)
-5. 16 bits are rounded to 8 where a component works with 8
+5. 16 bits are rounded to 8 where a component works with 8: v × 255 / 65535, so that 200 × 257 is 200 again (video-decode-backend-spec.md §7.8)
 6. **Transparency**: if at least one pixel is not opaque, frame writes a PNG or WebP with alpha. black and convert refuse the picture with unsupported_format / unsupported_format, because it depends on what is behind it. A picture whose pixels are all opaque counts as one without alpha
 7. Damage is an error, and no picture is returned: a file that ends too early, a code that does not exist, a wrong CRC or Adler-32
 8. **GIF**: every picture of the standard, also interlaced. A picture whose data lack the code for their end is accepted if all pixels are there. Text that the player would have to draw is refused
@@ -69,6 +100,7 @@ frame-extract-spec.md §7 states what frame writes. How the bytes come about:
 - **The limit for the check of a JPEG** (frame-extract-spec.md §9): the transform keeps the sum of squares, and each coefficient is rounded by half a step at most. So the mean of the squared differences is at most the mean of a quarter of the squared steps. The rounding of samples adds 1 to its root
 - **WebP**: the lossless kind, with alpha if the picture has it
 - **JPEG 2000**: a JP2 file with R, G and B, without loss (5/3). It has no alpha, so transparent pictures are refused
+- **The formats of §3.2**: as the table says. OpenEXR gets amounts of light, which the check turns back. A picture that the format cannot hold, such as a transparent one in PPM or a coloured one in PGM, is refused
 - The same pixels give the same bytes on every system
 
 Single pictures have no thumbnails, no Exif data and no statement about their colours.
@@ -98,14 +130,14 @@ OMVA is behind in the size of JPEG files. Huffman tables that are made for the p
 - PNG: 1,200 random files with all kinds of colours, bits, filters and interlacing are the same as with Pillow
 - GIF: 270 random animations with all ways of drawing over one another, transparent pixels and durations give the same pictures and times as ffmpeg and Pillow
 - WebP, JPEG 2000 and FFV1: files of ffmpeg and Pillow with every kind of picture that §4 lists. Without loss they are the same, and with loss they differ by what the conversion of colours rounds
+- The formats of §3.2: `tests/picture-files/run_tests.py` reads 112 files of ffmpeg with all layouts of pixels that it writes and compares all pixels with what ffmpeg decodes, and ffmpeg reads 15 formats that frame has written. Of 409 further files of ffmpeg, Pillow and ImageMagick in 21 formats 396 were read and 13 refused. 390 agree with at least one of the three programs within 2 of 255. The others are TIFF with fewer samples of chroma, within 4 of Pillow (ffmpeg is up to 149 away), and BMP with 4 bits, whose white is 255 here and 240 in ffmpeg and ImageMagick. 9,000 damaged files led to no crash
 - 9,500 damaged GIF, WebP, JPEG 2000 and FFV1 files led to a picture or to an error, and never to a crash
 - `tests/frame/images.py` puts PNG and Exif data together itself, and compares with the pixels that went in. JPEG is compared with ffmpeg in both directions
-- **Not verified**: the official conformance data for JPEG (ITU-T T.83), which has to be bought, and photos of real cameras. Of the 101 files for JPEG 2000 (ITU-T T.803) 17 are the same, 5 pictures with loss differ from the reference data for a reason that was not found, and 79 are refused, most of them for what §4 names
+- **Not verified**: the official conformance data for JPEG (ITU-T T.83), which has to be bought, and photos of real cameras. Of the 101 files for JPEG 2000 (ITU-T T.803) 40 are the same as the reference data, 8 differ by no more than the standard allows, and 53 are refused, most of them for what §4 names (`docs/tasks/jpeg2000-check-2.md`; this run was not repeated for v0.3). No camera, scanner or film recorder has written any of the files for §3.2
 
 ## 8. Open Issues
 
-- Animated PNG, TIFF, BMP and other formats, and writing animations
-- The 5 conformance files of JPEG 2000 that differ (§7)
+- Animated PNG, several pictures in a TIFF, and writing animations
 - Motion JPEG 2000
 - ICC profiles, and pictures with a high dynamic range
 - A numbered series of pictures as the input of convert, and a picture as a part of a film. Both need a duration that the user states
@@ -113,5 +145,6 @@ OMVA is behind in the size of JPEG files. Huffman tables that are made for the p
 
 ## Change History
 
+- v0.3 (2027-01-02): 20 further formats of files (§3.2). JPEG 2000 reads more kinds of files. Corrected: 16 bits with all values, such as those of PNG, came out one too high from the middle of the range on when they were rounded to 8
 - v0.2 (2027-01-02): GIF, WebP, JPEG 2000 and FFV1
 - v0.1 (2027-01-02): first version

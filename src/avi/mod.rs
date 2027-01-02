@@ -161,7 +161,8 @@ pub fn read<T:Read+Seek>(r:&mut T) -> R<Movie> {
         scan.result.segments += 1;
         at = end;
     }
-    if scan.result.width==0 || scan.result.height==0 || scan.result.streams.is_empty() || scan.movi==0 {
+    let video = scan.result.streams.iter().any(|s| &s.kind==b"vids");
+    if (video && (scan.result.width==0 || scan.result.height==0)) || scan.result.streams.is_empty() || scan.movi==0 {
         return Err(bad("missing AVI headers or movie list"));
     }
     if scan.declared!=Some(scan.result.streams.len() as u32) {
@@ -204,11 +205,29 @@ fn patch<T:Write+Seek>(w:&mut T,offset:u64,p:&[u8]) -> R<()> {
     Ok(())
 }
 
-/// Write to an empty seekable destination. The first stream is video.
+/// Indexes need sizes before any payload is written. A movie can supply
+/// these without keeping the media in memory.
+pub(crate) trait Payload {
+    fn info(&self) -> (usize,bool,usize);
+    fn send<T:Write>(&self,out:&mut T) -> R<()>;
+}
+
+impl Payload for Packet<'_> {
+    fn info(&self) -> (usize,bool,usize) { (self.stream,self.key,self.data.len()) }
+    fn send<T:Write>(&self,out:&mut T) -> R<()> { put(out,self.data) }
+}
+
+/// Write to an empty seekable destination. Put the first video stream first.
 /// The caller supplies packets in playback order and codec format blocks.
 pub fn write<T:Write+Seek>(w:&mut T,version:Version,width:u16,height:u16,streams:&[Stream],packets:&[Packet<'_>]) -> R<()> {
-    if streams.is_empty() || streams.len()>100 || &streams[0].kind!=b"vids" ||
-        width==0 || height==0 || width>32767 || height>32767 { return Err(limit("invalid AVI dimensions or stream layout")); }
+    write_streams(w,version,width,height,streams,&[],packets)
+}
+
+pub(crate) fn write_streams<T:Write+Seek>(w:&mut T,version:Version,width:u16,height:u16,
+    streams:&[Stream],starts:&[u32],packets:&[impl Payload]) -> R<()> {
+    let pictures = streams.iter().any(|s| &s.kind==b"vids");
+    if streams.is_empty() || streams.len()>100 || pictures && (&streams[0].kind!=b"vids" ||
+        width==0 || height==0 || width>32767 || height>32767) { return Err(limit("invalid AVI dimensions or stream layout")); }
     if packets.is_empty() || packets.len()>2_000_000 { return Err(limit("expected one to two million AVI packets")); }
     if w.seek(SeekFrom::End(0)).map_err(io)?!=0 { return Err(bad("AVI output must be empty")); }
     let dml = matches!(version,Version::OpenDml);
@@ -224,8 +243,8 @@ pub fn write<T:Write+Seek>(w:&mut T,version:Version,width:u16,height:u16,streams
     let mut max = 0;
     let mut first_count = 0;
     for (i,p) in packets.iter().enumerate() {
-        let s = streams.get(p.stream).ok_or_else(|| bad("AVI stream number out of range"))?;
-        let n = p.data.len();
+        let (stream,_,n) = p.info();
+        let s = streams.get(stream).ok_or_else(|| bad("AVI stream number out of range"))?;
         if n>512*1024*1024 { return Err(limit("AVI packet exceeds 512 MiB")); }
         if used+n+40>768*1024*1024 {
             if !dml { return Err(limit("use OpenDML for this AVI size")); }
@@ -235,15 +254,15 @@ pub fn write<T:Write+Seek>(w:&mut T,version:Version,width:u16,height:u16,streams
         used += n+40;
         max = max.max(n as u32);
         let duration = ticks(s,n as u32)?;
-        lengths[p.stream] = lengths[p.stream].checked_add(duration).ok_or_else(|| limit("AVI stream duration overflow"))?;
-        if bounds.len()==1 { first_count = lengths[0]; }
+        lengths[stream] = lengths[stream].checked_add(duration).ok_or_else(|| limit("AVI stream duration overflow"))?;
+        if pictures && bounds.len()==1 { first_count = lengths[0]; }
     }
     if streams.len()*bounds.len()>262144 { return Err(limit("too many AVI index segments")); }
     let segments = bounds.len();
     bounds.push(packets.len());
     let video = &streams[0];
-    let us = (1_000_000u64*u64::from(video.scale)+u64::from(video.rate)/2)/u64::from(video.rate);
-    if us==0 || us>u64::from(u32::MAX) { return Err(limit("frame duration outside AVI range")); }
+    let us = if pictures { (1_000_000u64*u64::from(video.scale)+u64::from(video.rate)/2)/u64::from(video.rate) } else { 0 };
+    if (pictures && us==0) || us>u64::from(u32::MAX) { return Err(limit("frame duration outside AVI range")); }
     let mut header = b"hdrl".to_vec();
     let mut avih = vec![];
     words(&mut avih,&[us as u32,0,0,16,first_count,0,streams.len() as u32,max,
@@ -254,8 +273,13 @@ pub fn write<T:Write+Seek>(w:&mut T,version:Version,width:u16,height:u16,streams
         let mut list = b"strl".to_vec();
         let mut h = s.kind.to_vec();
         h.extend(s.handler);
-        let rect = if &s.kind==b"vids" { u32::from(width)+(u32::from(height)<<16) } else { 0 };
-        words(&mut h,&[0,0,0,s.scale,s.rate,0,lengths[i],max,u32::MAX,s.sample_size,0,rect]);
+        let rect = if &s.kind==b"vids" {
+            let (x,y) = (get(&s.format,4),(get(&s.format,8) as i32).unsigned_abs());
+            if x>32767 || y>32767 { return Err(limit("AVI stream rectangle exceeds signed 16 bits")); }
+            x + (y<<16)
+        } else { 0 };
+        let start = starts.get(i).copied().unwrap_or(0);
+        words(&mut h,&[0,0,0,s.scale,s.rate,start,lengths[i],max,u32::MAX,s.sample_size,0,rect]);
         chunk(&mut list,b"strh",&h);
         chunk(&mut list,b"strf",&s.format);
         if dml {
@@ -270,7 +294,8 @@ pub fn write<T:Write+Seek>(w:&mut T,version:Version,width:u16,height:u16,streams
     }
     if dml {
         let mut odml = b"odml".to_vec();
-        chunk(&mut odml,b"dmlh",&lengths[0].to_le_bytes());
+        let frames = if pictures { lengths[0] } else { 0 };
+        chunk(&mut odml,b"dmlh",&frames.to_le_bytes());
         chunk(&mut header,b"LIST",&odml);
     }
     for (segment,range) in bounds.windows(2).enumerate() {
@@ -290,22 +315,22 @@ pub fn write<T:Write+Seek>(w:&mut T,version:Version,width:u16,height:u16,streams
         let mut indices = vec![Vec::new();streams.len()];
         let mut durations = vec![0;streams.len()];
         for packet in &packets[range[0]..range[1]] {
-            let i = packet.stream;
+            let (i,key,size) = packet.info();
             let s = &streams[i];
             let id = media(i,s);
-            let n = packet.data.len() as u32;
+            let n = size as u32;
             let offset = (w.stream_position().map_err(io)?-movi) as u32;
             if segment==0 {
                 legacy.extend(id);
-                words(&mut legacy,&[if packet.key {16} else {0},offset,n]);
+                words(&mut legacy,&[if key {16} else {0},offset,n]);
             }
             if dml {
-                words(&mut indices[i],&[offset+8,if packet.key { n } else { n|0x80000000 }]);
+                words(&mut indices[i],&[offset+8,if key { n } else { n|0x80000000 }]);
                 durations[i] += ticks(s,n)?;
             }
             put(w,&id)?;
             put(w,&n.to_le_bytes())?;
-            put(w,packet.data)?;
+            packet.send(w)?;
             if n%2!=0 { put(w,&[0])?; }
         }
         if dml {

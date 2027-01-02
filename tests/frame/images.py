@@ -114,7 +114,7 @@ def test(t, tmp):
                         chunk(b"PLTE", b"".join(map(bytes, palette)))), 3,
                     b"".join(bytes(palette[v]) for row in index for v in row[:W])),
         "16 bits": (png(path("deep.png"), W, H, 16, 0, [struct.pack(f">{W}H", *row) for row in deep]), 3,
-                    b"".join(bytes([min(255, v + 128 >> 8)] * 3) for row in deep for v in row)),
+                    b"".join(bytes([(2 * 255 * v + 65535) // (2 * 65535)] * 3) for row in deep for v in row)),
     }
     narrow = [bytes(16 + v * 219 // 255 for v in row) for row in rows]
     cases["narrow range"] = (png(path("narrow.png"), W, H, 8, 2, narrow, chunk(b"cICP", bytes([1, 1, 0, 0]))), 3,

@@ -159,7 +159,13 @@ def check(k,path):
             continue
         assert len(ps)==len(out)>0, (path,codec,len(ps),len(out))
         count += len(ps)
+        # AVI states no time of decoding. ffprobe takes the slots of the file for it, and with B pictures
+        # the first one is then shown a slot later. OMVA shows it in the first slot, and decodes before that.
+        lead = int(k=='avi' and codec=='mpeg2video' and any(x[0]!=x[1] for x in out))
         for j,(packet,(pts,dts,dur,data)) in enumerate(zip(ps,out)):
+            for field in ('pts','dts'):
+                if field in packet:
+                    packet[field] -= lead
             assert packet['data_hash']=='SHA256:'+hashlib.sha256(data).hexdigest(), (path,codec,j,'payload')
             def ticks(n):
                 return round(n/tb)
@@ -175,7 +181,7 @@ def check(k,path):
                 continue
             if k=='avi' and kind=='video':
                 # An empty AVI frame holds its predecessor until the next stamp.
-                assert ticks(dur)>1 and ticks(dur)==ps[j+1]['dts']-packet['dts']
+                assert ticks(dur)>1 and ticks(dur)==ps[j+1]['dts']-lead-packet['dts']
                 differences['held picture'] = 1
             elif k=='flv':
                 # Annex E gives millisecond tag times, not individual durations.

@@ -44,6 +44,11 @@ impl Head {
             if at > data.len() {
                 return Err(short());
             }
+            // PNG §5.5. Protect metadata used to report dimensions,
+            // orientation and colour even when pixels are never inflated.
+            if number(at - 4) != Some(super::crc(&data[at - length - 8..at - 4]) as usize) {
+                return Err(bad("chunk CRC mismatch"));
+            }
             let mut leave_out = |what: &str| {
                 if !head.left_out.iter().any(|known| known == what) {
                     head.left_out.push(what.to_string());
@@ -131,6 +136,16 @@ mod tests {
         assert_eq!((Head::read(&exif).unwrap().orientation, left_out(&exif)), (6, vec!["Exif".to_string()]));
         let many = with(&with(&with(&plain, b"tEXt", b"a\0b"), b"iTXt", b"c"), b"iCCP", b"d");
         assert_eq!(Head::read(&many).unwrap().left_out, ["ICC profile", "texts"]);
+    }
+
+    #[test]
+    fn do_not_report_a_damaged_header_as_verified() {
+        let png = with(&encode_pixels(4, 2, 3, &[7; 24]), b"cICP", &[1,13,0,1]);
+        for index in [19, 29, 41, 44, 45, png.len()-13, png.len()-1] {
+            let mut damaged = png.clone();
+            damaged[index] ^= 1;
+            assert!(Head::read(&damaged).is_err(),"{index}");
+        }
     }
 
     #[test]
