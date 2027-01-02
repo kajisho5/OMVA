@@ -30,21 +30,42 @@ fn paeth(left: u8, up: u8, corner: u8) -> u8 {
     }
 }
 
-fn predictors(row: &[u8], prior: &[u8], i: usize, bpp: usize) -> [u8; 5] {
-    let up = prior.get(i).copied().unwrap_or(0);
-    let left = if i < bpp { 0 } else { row[i - bpp] };
-    let corner = if i < bpp || prior.is_empty() { 0 } else { prior[i - bpp] };
-    let average = ((u16::from(left) + u16::from(up)) / 2) as u8;
-    [0, left, up, average, paeth(left, up, corner)]
+fn average(left: u8, up: u8) -> u8 {
+    ((u16::from(left) + u16::from(up)) / 2) as u8
 }
 
 fn unfilter(row: &mut [u8], prior: &[u8], bpp: usize, filter: u8) -> R<()> {
-    if filter > 4 {
-        return Err(corrupt("invalid_bitstream", &format!("PNG scanline has filter {filter}, expected 0 to 4")));
-    }
-    for i in 0..row.len() {
-        let prediction = predictors(row, prior, i, bpp)[filter as usize];
-        row[i] = row[i].wrapping_add(prediction);
+    // Above the first row all predictors see zeros. Up then has no
+    // effect and Paeth always selects the byte to the left.
+    match filter {
+        0 => {}
+        1 | 4 if prior.is_empty() || filter == 1 => {
+            for i in bpp..row.len() {
+                row[i] = row[i].wrapping_add(row[i - bpp]);
+            }
+        }
+        2 => {
+            for (value, &up) in row.iter_mut().zip(prior) {
+                *value = value.wrapping_add(up);
+            }
+        }
+        3 => {
+            for i in 0..row.len() {
+                let left = if i < bpp { 0 } else { row[i - bpp] };
+                let up = prior.get(i).copied().unwrap_or(0);
+                row[i] = row[i].wrapping_add(average(left, up));
+            }
+        }
+        4 => {
+            for i in 0..bpp {
+                row[i] = row[i].wrapping_add(prior[i]);
+            }
+            for i in bpp..row.len() {
+                let prediction = paeth(row[i - bpp], prior[i], prior[i - bpp]);
+                row[i] = row[i].wrapping_add(prediction);
+            }
+        }
+        _ => return Err(corrupt("invalid_bitstream", &format!("PNG scanline has filter {filter}, expected 0 to 4"))),
     }
     Ok(())
 }
@@ -90,6 +111,12 @@ impl Format<'_> {
                 let (filter, row) = scan.split_at_mut(1);
                 unfilter(row, prior, bits.div_ceil(8), filter[0])?;
                 let base = (y + line * dy) * w;
+                if self.color == 6 && dx == 1 {
+                    let start = (base + x) * step;
+                    rgba[start..start + row.len()].copy_from_slice(row);
+                    prior = row;
+                    continue;
+                }
                 for (i, col) in (x..w).step_by(dx).enumerate() {
                     let start = (base + col) * step;
                     self.pixel(row, i, &mut rgba[start..start + step])?;
@@ -153,27 +180,55 @@ impl Format<'_> {
 /// The caller has validated dimensions and supplied unpacked whole-byte pixels.
 pub(super) fn encode(w: usize, h: usize, bpp: usize, pixels: &[u8]) -> Vec<u8> {
     let mut result = Vec::with_capacity(pixels.len() + h);
-    let mut prior: &[u8] = &[];
-    for row in pixels.chunks_exact(w * bpp) {
-        // PNG recommends minimizing the sum of absolute signed residuals.
-        let mut scores = [0u64; 5];
-        for (i, &byte) in row.iter().enumerate() {
-            for (score, prediction) in scores.iter_mut().zip(predictors(row, prior, i, bpp)) {
-                let residual = byte.wrapping_sub(prediction) as i8;
-                *score += u64::from(residual.unsigned_abs());
+    let width = w * bpp;
+    let mut residuals = [(); 4].map(|_| vec![0u8; width]);
+    let zero = vec![0; width];
+    let mut prior = zero.as_slice();
+    for row in pixels.chunks_exact(width) {
+        let [sub, up, avg, diagonal] = &mut residuals;
+        sub[..bpp].copy_from_slice(&row[..bpp]);
+        for i in 0..bpp {
+            up[i] = row[i].wrapping_sub(prior[i]);
+            avg[i] = row[i].wrapping_sub(prior[i] / 2);
+            diagonal[i] = up[i];
+        }
+        for i in bpp..width {
+            let left = row[i - bpp];
+            sub[i] = row[i].wrapping_sub(left);
+            up[i] = row[i].wrapping_sub(prior[i]);
+            avg[i] = row[i].wrapping_sub(average(left, prior[i]));
+            diagonal[i] = row[i].wrapping_sub(paeth(left, prior[i], prior[i - bpp]));
+        }
+        // Minimize the sum of absolute signed residuals. Score contiguous
+        // byte arrays and retain the first filter in case of ties.
+        let mut best = row;
+        let mut cost = score(row);
+        let mut filter = 0;
+        for (index, bytes) in residuals.iter().enumerate() {
+            let value = score(bytes);
+            if value < cost {
+                best = bytes;
+                cost = value;
+                filter = index + 1;
             }
         }
-        let mut filter = 0;
-        for k in 1..5 {
-            if scores[k] < scores[filter] { filter = k; }
-        }
         result.push(filter as u8);
-        for (i, &byte) in row.iter().enumerate() {
-            result.push(byte.wrapping_sub(predictors(row, prior, i, bpp)[filter]));
-        }
+        result.extend_from_slice(best);
         prior = row;
     }
     result
+}
+
+// A group costs at most 16 * 128. Summing in small, fixed groups
+// lets the compiler evaluate independent byte costs in parallel.
+fn score(bytes: &[u8]) -> u64 {
+    let (groups, tail) = bytes.as_chunks::<16>();
+    let mut total = 0;
+    for group in groups {
+        let sum: u16 = group.iter().map(|&b| u16::from((b as i8).unsigned_abs())).sum();
+        total += u64::from(sum);
+    }
+    total + tail.iter().map(|&b| u64::from((b as i8).unsigned_abs())).sum::<u64>()
 }
 
 #[cfg(test)]
@@ -201,6 +256,8 @@ mod tests {
         assert_eq!(paeth(3, 0, 1), 3);
         assert_eq!(paeth(0, 3, 1), 3);
         assert_eq!(paeth(0, 4, 2), 2);
+        assert_eq!(score(&[128; 17]), 17 * 128);
+        assert_eq!(score(&[255; 33]), 33);
     }
 
     #[test]
