@@ -127,3 +127,14 @@ matched its target ID. An additional LZW TIFF retained its decoded pixels
 and artist/software fields after editing the description and setting
 and removing GPS. Linux debug and optimized runs matched all 290
 example results, including the 101 output files byte for byte.
+
+## Final verification
+
+- cargo test passed 1,005 tests with zero failures.
+- cargo clippy and cargo clippy --example full_metadata finished cleanly.
+- python3 .claude/skills/verify/check.py full-metadata metadata passed
+  both components with the pinned FFmpeg 9.1 executables.
+- No macOS or Windows test host was available. There was no external
+  cryptographic audit, certificate trust evaluation or signing run by OMVA.
+
+Draft https://github.com/kajisho5/OMVA/pull/255 remains unmerged.
