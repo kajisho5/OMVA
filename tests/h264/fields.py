@@ -92,6 +92,10 @@ class Fields:
         idr = number == 0 and n == 0
         return [self.slice(number, bottom, refs, idr, n, first, end - first) for first, end in zip([0] + cuts, cuts + [count])]
 
+    def is_one_moment(self, number):
+        """Whether the picture, if it is coded as a whole, states the same place in the order for both fields."""
+        return number % self.group % 2 == 1
+
     def slice(self, number, bottom, refs, idr, n, first, count):
         w, intra = bits.BitWriter(), refs == 0
         w.ue(first)
@@ -105,7 +109,7 @@ class Fields:
             w.ue(0)
         w.u(6, 2 * number + n)
         if bottom is None:
-            w.se(-1 if self.bottom_first else 1)
+            w.se(0 if self.is_one_moment(number) else -1 if self.bottom_first else 1)
         if not intra:
             w.u(1, 1)             # num_ref_idx_active_override_flag
             w.ue(refs - 1)
