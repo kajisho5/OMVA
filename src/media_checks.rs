@@ -27,13 +27,18 @@ impl<'a> Frame<'a> {
         Ok(Self { w,h,peak,layout,data })
     }
 
-    fn y(self,i: usize) -> f64 {
+    // BT.709 luma in units of 1/10000 of a code, including YUV so that
+    // mixed-layout comparisons share the same denominator.
+    fn weighted(self,i: usize) -> u64 {
         let [r,g,b] = self.data;
-        let v = match self.layout {
-            Layout::Rgb => 0.2126*r[i] as f64+0.7152*g[i] as f64+0.0722*b[i] as f64,
-            _ => r[i] as f64,
-        };
-        v/self.peak as f64
+        match self.layout {
+            Layout::Rgb => 2126*u64::from(r[i])+7152*u64::from(g[i])+722*u64::from(b[i]),
+            _ => 10000*u64::from(r[i]),
+        }
+    }
+
+    fn y(self,i: usize) -> f64 {
+        self.weighted(i) as f64 / (10000.*f64::from(self.peak))
     }
 
     /// Exclusive right and bottom bounds. None means all pixels are black.
@@ -93,8 +98,14 @@ impl<'a> Frame<'a> {
             return Err(corrupt("invalid_bitstream","scene grids differ"));
         }
         let n = self.data[0].len();
-        let sum: f64 = (0..n).map(|i| (self.y(i)-other.y(i)).abs()).sum();
-        Ok(sum/n as f64>limit)
+        // A pixel difference is below 2^46 even for two 16-bit planes.
+        // Sum before normalizing to avoid accumulating threshold error.
+        let (a,b) = (u64::from(self.peak),u64::from(other.peak));
+        let sum: u128 = (0..n).map(|i| {
+            u128::from((self.weighted(i)*b).abs_diff(other.weighted(i)*a))
+        }).sum();
+        let scale = u128::from(10000*a*b)*n as u128;
+        Ok(sum as f64 / scale as f64 > limit)
     }
 
     fn histogram(self) -> [f64;64] {
@@ -186,4 +197,36 @@ pub fn levels(samples: &[i16], channels: usize, rate: u32, target_lufs: f64) -> 
     let rms_dbfs = 10.*math::log10(sum/samples.len() as f64);
     Ok(Levels { peak_dbfs,rms_dbfs,crest_db:(peak>0.).then(|| peak_dbfs-rms_dbfs),
         replay_gain_db:meter.finish().integrated_lufs.map(|x| target_lufs-x) })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn neutral_thresholds_are_exclusive() {
+        for code in 0..=255 {
+            let sample = [code];
+            let frame = Frame::new(1,1,8,Layout::Rgb,[&sample;3]).unwrap();
+            assert_eq!(frame.active(f64::from(code)/255.).unwrap(),None,"code {code}");
+        }
+        let red = Frame::new(1,1,8,Layout::Rgb,[&[255],&[0],&[0]]).unwrap();
+        assert_eq!(red.active(0.2126).unwrap(),None);
+        assert_eq!(red.active(0.2125).unwrap(),Some([0,0,1,1]));
+    }
+
+    #[test]
+    fn same_change_is_independent_of_frame_size() {
+        for n in 1..=128 {
+            let v = vec![3;n];
+            let z = vec![0;n];
+            let a = Frame::new(n,1,8,Layout::Yuv444,[&v;3]).unwrap();
+            let b = Frame::new(n,1,16,Layout::Rgb,[&z;3]).unwrap();
+            assert!(!a.cut(b,3./255.).unwrap(),"width {n}");
+            assert!(b.cut(a,0.0117).unwrap());
+            assert!(a.cut(b,0.0117).unwrap());
+            assert!(!b.cut(a,3./255.).unwrap());
+            assert!(a.active(2.9999/255.).unwrap().is_some());
+        }
+    }
 }
