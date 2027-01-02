@@ -1,3 +1,4 @@
+use std::io::Write;
 use omva::image_formats::{Format::*,Image,read,write};
 fn main() -> Result<(),String> {
     let a:Vec<_> = std::env::args().collect();
@@ -15,7 +16,18 @@ fn main() -> Result<(),String> {
         }
         "read"=>{
             let image = read(f,&src).map_err(|e| e.message)?;
-            image.pixels.iter().flat_map(|p| p[..3].iter().map(|x| (x*255.0).round() as u8)).collect()
+            // Keep only a bounded RGB scratch buffer alongside the RGBA raster.
+            drop(src);
+            let mut file = std::fs::File::create(&a[4]).map_err(|e| e.to_string())?;
+            let mut rgb = Vec::with_capacity(3*8192);
+            for chunk in image.pixels.chunks(8192) {
+                rgb.clear();
+                for p in chunk {
+                    rgb.extend(p[..3].iter().map(|x| (x*255.0).round() as u8));
+                }
+                file.write_all(&rgb).map_err(|e| e.to_string())?;
+            }
+            return Ok(());
         }
         _=>return Err("expected 5x3 RGB24 input or read".into()),
     };

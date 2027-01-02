@@ -39,9 +39,9 @@ pub(super) fn read(b:&[u8]) -> R<Image> {
         let t = short(dir.word()?);
         let n = long(dir.word()?);
         let v = dir.word()?;
-        if !matches!(tag,256..=259|262|273|274|277..=279|284|317|339) { continue; }
+        if !matches!(tag,256..=259|262|266|273|274|277..=279|284|317|339) { continue; }
         if !matches!(t,3|4) { return Err(limit("unexpected TIFF field type")); }
-        let value = if n==1 {
+        let value = if n==1 && !matches!(tag,258|339) {
             if t==3 { u32::from(short([v[0],v[1]])) } else { long(v) }
         } else if matches!(tag,258|339) && n==3 && t==3 {
             let mut x = Reader(offset(long(v))?);
@@ -56,11 +56,32 @@ pub(super) fn read(b:&[u8]) -> R<Image> {
     let (width,height) = (field(256),field(257));
     let n = count(width,height)?;
     if field(258)!=8 || field(262)!=2 || field(277)!=3 || field(273)==0 ||
-        [259,274,284,317,339].iter().any(|t| fields.get(t).is_some_and(|&x| x!=1)) {
+        [259,266,274,284,317,339].iter().any(|t| fields.get(t).is_some_and(|&x| x!=1)) {
         return Err(limit("expected top-left uncompressed chunky RGB8 TIFF"));
     }
     if field(279)!=3*n || fields.get(&278).is_some_and(|&x| x<height) { return Err(bad("TIFF strip size mismatch")); }
     let data = Reader(offset(field(273) as u32)?).take(3*n)?;
     let pixels = data.chunks_exact(3).map(|p| rgba([p[0],p[1],p[2],255])).collect();
     Ok(Image {width,height,pixels})
+}
+
+#[test]
+fn rgb_field_counts_and_fill_order() {
+    let image = Image {width:1,height:1,pixels:vec![rgba([1,2,4,255])]};
+    let bytes = write(&image);
+    for tag in [258u16,339] {
+        let mut data = bytes.clone();
+        let pos = if tag==258 {34} else {142};
+        data[pos..pos+2].copy_from_slice(&tag.to_le_bytes());
+        data[pos+4] = 1;
+        data[pos+8] = if tag==258 {8} else {1};
+        assert!(read(&data).is_err());
+    }
+    // Insert a FillOrder field in place of the optional resolution unit.
+    let mut data = bytes;
+    data[142..144].copy_from_slice(&266u16.to_le_bytes());
+    data[70..154].rotate_right(12);
+    assert!(read(&data).is_err());
+    data[78] = 1;
+    assert_eq!(read(&data).unwrap(),image);
 }
