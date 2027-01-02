@@ -28,8 +28,16 @@ pub struct Positioned {
 }
 
 impl Face {
+    pub fn underline(&self) -> R<(f64,f64)> {
+        let Some(t)=self.table(*b"post") else { return Ok((-self.em/16.,self.em/20.)); };
+        Ok((word(t,8)? as i16 as f64,(word(t,10)? as i16 as f64).abs()))
+    }
+
     /// The first face in a TTC has number one, as in Font::read.
     pub fn read(data:Vec<u8>,number:usize) -> R<Self> {
+        Self::instance(data,number,&[])
+    }
+    pub fn instance(data:Vec<u8>,number:usize,axes:&[(Tag,f64)]) -> R<Self> {
         if data.len()>64<<20 || number==0 || number>4096 { return Err(no("font file or face number outside limits")); }
         let dir = if data.starts_with(b"ttcf") {
             if number>long(&data,8)? as usize { return Err(bad("collection face missing")); }
@@ -41,12 +49,20 @@ impl Face {
         let count = u(dir,4)?;
         if count>512 { return Err(no("over 512 font tables")); }
         let mut tables = BTreeMap::new();
+        let mut sum=0usize;
         for r in bytes(dir,12,16*count)?.chunks_exact(16) {
             let p = long(r,8)? as usize;
             let len = long(r,12)? as usize;
             bytes(&data,p,len)?;
+            sum+=len;
+            if sum>128<<20 { return Err(no("oversized font table set")); }
             if tables.insert(tag(r,0)?,(p,len)).is_some() { return Err(bad("duplicate font table")); }
         }
+        if tables.contains_key(b"fvar") {
+            let static_data=variation::instantiate(&data,&tables,axes)?;
+            return Self::read(static_data,1);
+        }
+        if !axes.is_empty() { return Err(no("design axes require a variable font")); }
         let get = |k:&Tag| -> R<&[u8]> {
             let &(p,len) = tables.get(k).ok_or_else(|| bad("missing font metrics"))?;
             bytes(&data,p,len)
@@ -547,3 +563,7 @@ impl Face {
         Ok(out)
     }
 }
+
+mod variation;
+mod bitmap;
+pub use bitmap::Bitmap;

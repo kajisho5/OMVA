@@ -16,10 +16,18 @@ fn run() -> Result<(),String> {
     let mut fonts=Vec::new();
     let mut budget=128<<20;
     for arg in &args[4..] {
-        let (path,num)=arg.rsplit_once('#').unwrap_or((arg,"1"));
+        let mut parts=arg.split('@');
+        let mut coords=Vec::new();
+        let file=parts.next().ok_or("missing font path")?;
+        for axis in parts {
+            let (tag,value)=axis.split_once('=').ok_or("expected axis=value")?;
+            coords.push((tag.as_bytes().try_into().map_err(|_| "expected four-byte axis tag")?,
+                value.parse().map_err(|_| "invalid design coordinate")?));
+        }
+        let (path,num)=file.rsplit_once('#').unwrap_or((file,"1"));
         let b=read(path,budget.min(64<<20))?;
         budget-=b.len() as u64;
-        fonts.push(Face::read(b,num.parse().map_err(|_| "invalid font number")?).map_err(|e| e.message)?);
+        fonts.push(Face::instance(b,num.parse().map_err(|_| "invalid font number")?,&coords).map_err(|e| e.message)?);
     }
     let frame=script.frame(&fonts,args[2].parse().map_err(|_| "invalid width")?,
         args[3].parse().map_err(|_| "invalid height")?,args[1].parse().map_err(|_| "invalid time")?)

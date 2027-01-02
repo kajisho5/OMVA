@@ -274,4 +274,4 @@ mod tests {
 }
 
 mod layout;
-pub use layout::{Face, Positioned};
+pub use layout::{Face, Positioned, Bitmap};

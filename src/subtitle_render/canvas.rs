@@ -193,7 +193,7 @@ impl Mask {
     }
 }
 
-struct Item<'a> { paint:&'a Paint,paths:Paths,width:f64,up:f64,down:f64,color:Option<Color>,break_after:bool,space:bool }
+struct Item<'a> { paint:&'a Paint,paths:Paths,width:f64,up:f64,down:f64,color:Option<Color>,bitmap:Option<crate::text_shaping::Bitmap>,break_after:bool,space:bool }
 struct Row<'a> { items:Vec<Item<'a>>,width:f64,up:f64,down:f64 }
 
 pub(super) struct Renderer<'a> {
@@ -233,7 +233,7 @@ impl<'a> Renderer<'a> {
                 height=height.max(*y);
             }
             for (_,y) in paths.iter_mut().flatten() { *y-=height-p.baseline; }
-            out.push(Item{paint:p,paths,width,up:height-p.baseline,down:p.baseline,color:None,break_after:true,space:false});
+            out.push(Item{paint:p,paths,width,up:height-p.baseline,down:p.baseline,color:None,bitmap:None,break_after:true,space:false});
             return Ok(());
         }
         let vertical=p.font.starts_with('@');
@@ -256,6 +256,15 @@ impl<'a> Renderer<'a> {
                 let at=start+g.cluster;
                 let ch=text[at..].chars().next().ok_or_else(|| bad("missing cluster"))?;
                 let width=if vertical {0.} else {g.advance*sx+p.space*p.scale[0]};
+                if let Some(bitmap)=f.bitmap(g.glyph)? {
+                    charge(&mut self.left,bitmap.pixels.len()*64)?;
+                    let bx=f.em*sx/bitmap.ppem as f64;
+                    let by=f.em*sy/bitmap.ppem as f64;
+                    let path=rect(bitmap.x as f64*bx,-(bitmap.y as f64)*by,bitmap.width as f64*bx,bitmap.height as f64*by);
+                    out.push(Item{paint:p,paths:vec![path],width,up:f.ascent*sy,down:f.descent*sy,
+                        color:Some(p.colors[0]),bitmap:Some(bitmap),break_after:true,space:false});
+                    continue;
+                }
                 let mut layers=f.colors(g.glyph,p.colors[0])?;
                 let color=!layers.is_empty();
                 if !color { layers.push((g.glyph,p.colors[0])); }
@@ -272,12 +281,15 @@ impl<'a> Renderer<'a> {
                         for (x,_) in extra.iter_mut().flatten() { *x+=p.size*0.03; }
                         paths.extend(extra);
                     }
-                    if p.underline { paths.push(rect(0.,p.size*0.08,width,(p.size*0.05).max(1.))); }
+                    if p.underline {
+                        let (pos,thick)=f.underline()?;
+                        paths.push(rect(0.,-pos*sy,width,thick*sy));
+                    }
                     if p.strike { paths.push(rect(0.,-p.size*0.26,width,(p.size*0.05).max(1.))); }
                     let last=i+1==count;
                     out.push(Item{paint:p,paths,width:if last {width} else {0.},
                         up:if vertical {0.} else {f.ascent*sy},down:if vertical {0.} else {f.descent*sy},
-                        color:color.then_some(rgba),break_after:last && breaks.binary_search(&(at+ch.len_utf8())).is_ok(),
+                        color:color.then_some(rgba),bitmap:None,break_after:last && breaks.binary_search(&(at+ch.len_utf8())).is_ok(),
                         space:ch==' '});
                 }
                 if vertical { y+=g.advance*sy+p.space; }
@@ -422,11 +434,43 @@ impl<'a> Renderer<'a> {
                     || dx.abs()>512. || dy.abs()>512. { return Err(no("excessive decoration extent")); }
                 let pad=(rx.max(ry)+sigma*3.+p.edge as f64+dx.abs().max(dy.abs())).ceil() as i32+1;
                 let mut m=Mask::fill(&paths,self.size,pad,&mut self.left)?;
+                let mut pixels=Vec::new();
+                if let Some(bm)=item.bitmap {
+                    let q=&paths[0];
+                    let sub=|(a,b):Point,(c,d):Point| (a-c,b-d);
+                    let cross=|(a,b):Point,(c,d):Point| a*d-b*c;
+                    pixels.resize(m.data.len(),[0;4]);
+                    for (i,alpha) in m.data.iter_mut().enumerate() {
+                        if *alpha==0 { continue; }
+                        let z=(m.x as f64+(i%m.w) as f64+0.5,m.y as f64+(i/m.w) as f64+0.5);
+                        let mut sample=None;
+                        for k in [0,2] {
+                            let a=sub(q[(k+1)%4],q[k]);
+                            let b=sub(q[(k+3)%4],q[k]);
+                            let c=sub(z,q[k]);
+                            let det=cross(a,b);
+                            if det.abs()<1e-10 { continue; }
+                            let (x,y)=(cross(c,b)/det,cross(a,c)/det);
+                            if x>=0. && y>=0. && x+y<=1. {
+                                sample=Some(if k==0 {(x,y)} else {(1.-x,1.-y)});
+                                break;
+                            }
+                        }
+                        if let Some((u,v))=sample {
+                            let j=((u*bm.width as f64) as usize).min(bm.width-1);
+                            let l=((v*bm.height as f64) as usize).min(bm.height-1);
+                            let mut pixel=bm.pixels[l*bm.width+j];
+                            *alpha=((*alpha as u16*pixel[3] as u16+127)/255) as u8;
+                            pixel[3]=colors[0][3];
+                            pixels[i]=pixel;
+                        } else { *alpha=0; }
+                    }
+                }
                 let has_edge=rx+ry>0. || p.boxed;
                 let mut outer=if p.boxed {
                     let boxpath=rect(-rx,-row.up-ry,width+2.*rx,row.up+row.down+2.*ry).into_iter().map(transform).collect();
                     let b=Mask::fill(&vec![boxpath],self.size,pad,&mut self.left)?;
-                    self.composite(&b,&b.data,colors[2],colors[2],0.,[0,0],&clip,image);
+                    self.composite(&b,&b.data,colors[2],colors[2],0.,[0,0],&clip,image,&[]);
                     Vec::new()
                 } else { m.expand(rx,ry,&mut self.left)? };
                 if !outer.is_empty() {
@@ -446,14 +490,14 @@ impl<'a> Renderer<'a> {
                     }
                     if dx!=0. || dy!=0. {
                         self.composite(&m,if has_edge {&outer} else {&m.data},colors[3],colors[3],0.,
-                            [dx.round() as i32,dy.round() as i32],&clip,image);
+                            [dx.round() as i32,dy.round() as i32],&clip,image,&[]);
                     }
                     if has_edge {
                         for (v,&a) in outer.iter_mut().zip(&m.data) { *v=v.saturating_sub(a); }
-                        self.composite(&m,&outer,colors[2],colors[2],0.,[0,0],&clip,image);
+                        self.composite(&m,&outer,colors[2],colors[2],0.,[0,0],&clip,image,&[]);
                     }
                 }
-                self.composite(&m,&m.data,colors[0],colors[1],split,[0,0],&clip,image);
+                self.composite(&m,&m.data,colors[0],colors[1],split,[0,0],&clip,image,&pixels);
                 x+=width;
             }
             y+=row.down;
@@ -462,7 +506,7 @@ impl<'a> Renderer<'a> {
     }
 
     fn composite(&self,m:&Mask,data:&[u8],fg:Color,other:Color,split:f64,shift:[i32;2],
-        clip:&Option<(Mask,bool)>,image:&mut [Color]) {
+        clip:&Option<(Mask,bool)>,image:&mut [Color],pixels:&[Color]) {
         for (i,&a) in data.iter().enumerate() {
             if a==0 { continue; }
             let x=m.x+(i%m.w) as i32+shift[0];
@@ -473,7 +517,7 @@ impl<'a> Renderer<'a> {
                 let weight=if *inverse {255-v} else {v};
                 ((a as u16*weight as u16+127)/255) as u8
             } else {a};
-            let color=if split.is_finite() && x as f64>=split {other} else {fg};
+            let color=if let Some(&v)=pixels.get(i) {v} else if split.is_finite() && x as f64>=split {other} else {fg};
             over(&mut image[y as usize*self.size.0+x as usize],color,coverage);
         }
     }
