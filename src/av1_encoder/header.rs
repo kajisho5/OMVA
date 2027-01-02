@@ -72,11 +72,35 @@ impl Encoder {
     }
 }
 
+#[derive(Clone,Copy)]
+pub(super) struct Frame {
+    pub key:bool, pub hidden:bool, pub paired:bool,
+    pub update:usize, pub slots:[usize;3],
+}
+
 impl Encoder {
-    pub(super) fn lossy_unit(&self, tile:Vec<u8>, q:usize, strength:usize) -> Vec<u8> {
+    pub(super) fn repeat(slot:usize) -> Vec<u8> {
+        let mut data=vec![0x12,0];
+        obu(&mut data,3,&[0x88|((slot as u8)<<4)]);
+        data
+    }
+
+    pub(super) fn lossy_unit(&self,tile:Vec<u8>,q:usize,strength:usize,f:Frame) -> Vec<u8> {
         let mut frame=Bits::default();
-        frame.put(1,4);
-        frame.put(0,3);
+        if f.key {
+            frame.put(1,4);
+            frame.put(0,3);
+        } else {
+            frame.put(1,3); // inter frame
+            frame.put((!f.hidden) as usize,1);
+            if f.hidden {frame.put(1,1);}
+            frame.put(0,3); // not resilient, adapt, keep dimensions
+            frame.put(7,3); // no primary reference
+            frame.put(f.update,8);
+            let [last,older,future]=f.slots;
+            for slot in [last,older,last,last,future,last,last] {frame.put(slot,3);}
+            frame.put(0,6); // render, precision, fixed regular filter, simple motion
+        }
         frame.put(3,2);
         if self.w>64 { frame.put(0,1); }
         if self.h>64 { frame.put(0,1); }
@@ -87,11 +111,13 @@ impl Encoder {
         if strength!=0 { frame.put(0,12); }
         frame.put(0,4); // no sharpness or reference deltas
         frame.put(0,1); // largest permitted transform
+        if !f.key {frame.put(f.paired as usize,1);}
         frame.put(1,1); // reduced transform set
+        if !f.key {frame.put(0,7);} // identity global motion
         frame.0.extend(tile);
         let mut unit=Vec::with_capacity(frame.0.len()+32);
-        obu(&mut unit,2,&[]);
-        obu(&mut unit,1,&self.sequence());
+        if !f.paired { obu(&mut unit,2,&[]); }
+        if f.key { obu(&mut unit,1,&self.sequence()); }
         obu(&mut unit,6,&frame.0);
         unit
     }

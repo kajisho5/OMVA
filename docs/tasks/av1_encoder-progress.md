@@ -60,6 +60,12 @@ From the AV1 specification in stage 1, added 4-, 8- and 16-point square DCT_DCT,
 
 17 standalone tests passed. A separate evaluation of the inverse stages matched 1,530 probes across qindex, size and depth. Scratch dumps of reconstructed samples matched OMVA and ffmpeg 9.1 byte for byte on 56 testsrc key frames (8×8 through 320×180, including 127×75, four quantizers and both depths), plus 40 testsrc2 cases at even sizes. A 127×75 testsrc2 generator request yielded 126×74 samples, so the odd-size test uses RGB testsrc converted to 4:2:0 instead.
 
+## Lossy extension 2 — inter pictures and loop filtering
+
+Use two past anchors and reordered pairs with a hidden future anchor, a bidirectionally predicted picture and show_existing_frame. Compare single-reference NEWMV and zero motion, the average of LAST and BWDREF at zero motion, and intra candidates. Implemented the §7.10.2 spatial stack, quarter-pixel search, regular interpolation and the luma loop filter with equal directional strengths. Reconstructed reference padding replicates the visible edges.
+
+29 standalone tests passed. Direct checks included 3,000 mixed motion grids and 18,432 interpolation comparisons. A scratch reconstruction dump matched OMVA and ffmpeg 9.1 byte for byte on each plane of 56 six-picture testsrc streams and 56 eight-picture testsrc2 streams (784 pictures), including 8- and 10-bit 4:2:0, qindex 1, 70, 140 and 230, odd dimensions and partial superblocks. The filtered single-picture test also passed all 56 testsrc cases.
+
 ## Next
 
-Add inter prediction, motion search, filtering and rate control.
+Rate control, example, integration, benchmarking and hostile checks.
