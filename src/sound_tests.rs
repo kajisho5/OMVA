@@ -729,18 +729,57 @@ fn a_place_without_sound_in_an_mp3_file_is_named() {
 
 #[test]
 fn other_sound_has_no_decoder() {
-    // Layer II, and a WAV file.
-    let mut layer2 = vec![0; 417];
-    layer2[..4].copy_from_slice(&[0xFF, 0xFD, 0x90, 0xC0]);
-    let header = mpeg_audio::Header::read(&layer2).unwrap();
-    layer2.resize(header.length as usize, 0);
-    assert_eq!((header.layer, code(&layer2.repeat(5))), (2, "unsupported_format".to_string()));
+    // Layer II with a rate that no standard has, and a WAV file.
+    let (header, frame) = layer_two([0xFF, 0xE5, 0x84, 0xC0]);
+    assert_eq!((header.sample_rate, code(&frame.repeat(5))), (12000, "unsupported_profile".to_string()));
     let format = [&b"RIFF"[..], &36u32.to_le_bytes(), b"WAVEfmt ", &16u32.to_le_bytes(), &[1, 0, 1, 0]].concat();
     let wav = [&format[..], &44100u32.to_le_bytes(), &88200u32.to_le_bytes(), &[2, 0, 16, 0], b"data", &[0; 4]].concat();
     assert_eq!(code(&wav), "unsupported_format");
     assert_eq!(Sound::open("/nonexistent/file.mp4", 1).err().unwrap().code, "file_not_found");
     let file = TestFile::new(&layer3_frames(3).concat());
     assert_eq!(Sound::open(file.path(), 2).err().unwrap().code, "track_out_of_range");
+}
+
+fn layer_two(head: [u8; 4]) -> (mpeg_audio::Header, Vec<u8>) {
+    let header = mpeg_audio::Header::read(&[&head[..], &[0; 60]].concat()).unwrap();
+    let mut frame = head.to_vec();
+    frame.resize(header.length as usize, 0);
+    assert_eq!(header.layer, 2);
+    (header, frame)
+}
+
+#[test]
+fn layer_two_is_decoded() {
+    // No bits are allocated to any subband, which means silence (ISO/IEC 11172-3 §2.4.2.5).
+    let (header, frame) = layer_two([0xFF, 0xFD, 0x90, 0xC0]);
+    let file = TestFile::new(&frame.repeat(5));
+    let sound = Sound::open(file.path(), 1).unwrap();
+    assert_eq!((sound.codec, sound.profile, sound.channels, sound.samples), ("mp2", "MPEG-1 Layer II", 1, 5 * 1152));
+    let mut samples = Vec::new();
+    sound.decode(|block| R::Ok(samples.extend_from_slice(&block[0]))).unwrap();
+    assert!(samples.len() == 5 * header.samples() as usize && samples.iter().all(|&sample| sample == 0.0));
+}
+
+#[test]
+fn a_wav_file_is_sound_for_those_who_ask_for_it() {
+    let samples: Vec<i16> = (0..70000).map(|i| (i * 31 % 20011) as i16 - 9000).collect();
+    let data: Vec<u8> = samples.iter().flat_map(|sample| sample.to_le_bytes()).collect();
+    let of = |channels: u16, mask: Option<u32>| {
+        let count = samples.len() as u64 / u64::from(channels);
+        [&crate::wav::header_with(8000, channels, [16, 16], mask, count)[..], &data].concat()
+    };
+    let file = TestFile::new(&of(2, None));
+    let sound = Sound::open_any(file.path(), 1).unwrap();
+    assert_eq!((sound.codec, sound.samples, sound.bits, sound.mask), ("pcm_s16le", 35000, Some(16), None));
+    let mut found = [Vec::new(), Vec::new()];
+    sound.decode_exact(|block| R::Ok(found.iter_mut().zip(block).for_each(|(all, part)| all.extend_from_slice(part)))).unwrap();
+    for (channel, found) in found.iter().enumerate() {
+        assert!(found.iter().copied().eq(samples.iter().skip(channel).step_by(2).map(|&sample| i32::from(sample))));
+    }
+    // Which loudspeakers the channels belong to is kept.
+    let file = TestFile::new(&of(4, Some(0x107)));
+    assert_eq!(Sound::open_any(file.path(), 1).unwrap().mask, Some(0x107));
+    assert_eq!(Sound::open(file.path(), 1).err().unwrap().code, "unsupported_format");
 }
 
 /// A FLAC track whose frames have so many samples and last so long. The samples

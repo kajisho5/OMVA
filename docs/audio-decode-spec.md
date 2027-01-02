@@ -3,16 +3,16 @@
 | Item | Content |
 |---|---|
 | Document name | OMVA decode Contract Specification |
-| Version | 0.9-draft (2027-01-02) |
+| Version | 0.10-draft (2027-01-02) |
 | Status | **Draft, unpublished**. Up to version 0.3 this specification recorded the behavior of an implementation that was older than it. It was drafted in response to Fable review (2026-12-07) finding #2, "Three specifications normatively reference the audio decode component's contract specification even though it does not exist". Since version 0.4 the specification comes first, and the implementation follows it |
-| Reference implementation | The decode in kajisho5/OMVA (packaged version 0.1.0, Rust, zero external crates). The decoders (AAC-LC, MP3, FLAC, AC-3 and E-AC-3) and the placement of the sound in time are part of the library crate `omva`. analyze uses the same code |
-| Primary Standard References | ISO/IEC 14496-12 (ISO BMFF, the structure of MP4/MOV), ISO/IEC 14496-3 (MPEG-4 Audio, the AAC bitstream and AudioSpecificConfig), ISO/IEC 11172-3 / 13818-3 (MPEG Audio, the frame structure of Layer III), RIFF/WAVE format (Microsoft, the WAVE Format specification; referenced as the output format), EBU Tech 3306 (RF64, for WAV files above 4 GiB) |
+| Reference implementation | The decode in kajisho5/OMVA (packaged version 0.1.0, Rust, zero external crates). The decoders (AAC-LC, MPEG audio, FLAC, AC-3 and E-AC-3) and the placement of the sound in time are part of the library crate `omva`. analyze uses the same code |
+| Primary Standard References | ISO/IEC 14496-12 (ISO BMFF, the structure of MP4/MOV), ISO/IEC 14496-3 (MPEG-4 Audio, the AAC bitstream and AudioSpecificConfig), ISO/IEC 11172-3 / 13818-3 (MPEG Audio, the frame structure of the three layers), RIFF/WAVE format (Microsoft, the WAVE Format specification; referenced as the output format), EBU Tech 3306 (RF64, for WAV files above 4 GiB) |
 | Referenced specifications | probe contract specification 0.3 (the format of a file, the frames of MPEG audio, WAV), movie model specification 0.3 (reading MP4/MOV, and when a movie plays what) |
 
 ## 1. Positioning of This Specification
 
 - What is published as an OMVA specification is the "contract of the component" (Overall Design §8). The contract of decode refers to the promise regarding three things: **what it accepts (input), what it returns (the output WAV and report), and how it fails (errors)**. The implementation method (the language, the internal processing procedure itself) is not included in the contract. However, this specification defines the determination procedures and the derivation methods of fields to the extent necessary to guarantee "the same input returns the same output"
-- The responsibility of decode is limited to "restoring compressed audio to PCM WAV." loudness / silence do not receive compressed audio directly; they take this component's output WAV as input (loudness specification §3, silence specification §3). analyze defines its measured values on the premise of "the same decoding as decode" (analyze specification §7.2). This specification defines here the premise that these three specifications reference normatively
+- The responsibility of decode is limited to "restoring compressed audio to PCM" and writing it without any loss, as WAV or FLAC. loudness / silence do not receive compressed audio directly; they take this component's output WAV as input (loudness specification §3, silence specification §3). analyze defines its measured values on the premise of "the same decoding as decode" (analyze specification §7.2). This specification defines here the premise that these three specifications reference normatively
 - Claim of conformance: An implementation that conforms to this version of this specification may claim "OMVA decode Specification (version) Conformant." The method for determining conformance is in §12. However, the waveform criteria in §12 are error-based, and byte-identical output is not included among the conformance conditions (§14-1)
 - The ultimate basis for "correctness" is the primary standards and the definitions in this specification, not agreement with ffmpeg's output. Agreement checking is merely a verification means during the transition period (Overall Design §8, "Independence of Semantics")
 - Normative expressions: provisions in this specification written as "**must**" or "**must not**" are mandatory conditions for conformance. "**Is output**" and "**is omitted**" define the observable behavior of a conformant implementation. Passages written as "In the reference implementation, ..." are informative and are not provisions
@@ -27,7 +27,7 @@ decode [--format <format>] [--overwrite] [--track <n>] <input file> --output <ou
 ```
 
 - `--format` is one of `json` / `xml` / `csv` (case-sensitive). When omitted, `json` is used
-- `--output` is required and specifies the path of the output WAV. Both the forms `--output <value>` and `--output=<value>` are accepted
+- `--output` is required and specifies the path of the output. If it ends with `.flac`, the output is a FLAC file (§7.5), otherwise a WAV file. Both the forms `--output <value>` and `--output=<value>` are accepted
 - `--track` selects the audio track, specifying its order (1-indexed) among the audio tracks. When omitted, `1` is used. Both the forms `--track <value>` and `--track=<value>` are accepted. The interpretation of the value is governed by condition 4 of §2.2
 - `--overwrite` is a flag permitting overwriting when the output file already exists
 - `--format` / `--track` / `--output` may each be specified multiple times, in which case the **last specification** takes effect. The order of options and positional arguments is free
@@ -57,7 +57,7 @@ After argument interpretation succeeds, the implementation **must** perform the 
 
 1. **output_is_input**: The output path and the input path name the same file (§10). If both exist, they are compared after symbolic links have been resolved, otherwise as absolute paths.
 2. **output_exists**: A file exists at the output path and `--overwrite` is not given.
-3. **unsupported_output**: The output path does not end with `.wav` (case-insensitive).
+3. **unsupported_output**: The output path ends neither with `.wav` nor with `.flac` (case-insensitive).
 4. **Opening the input**, by the rules of the probe specification §2.4: file_not_found if it does not exist, io_error if it is not a regular file or cannot be read.
 
 Because of this ordering, even when the input file does not exist, problems on the output side (1 through 3) may be reported first.
@@ -86,8 +86,8 @@ The format follows from the content of the input alone, by the procedure of the 
 | Files of frames (`ac3`, `eac3`, `adts`) | §4 and ac3-spec.md |
 | AVI, FLV, Ogg, MPEG-PS, MXF, AIFF, CAF, AU | §4 and containers-spec.md |
 | MPEG audio whose first frame is Layer III | §6 |
-| MPEG audio whose first frame is Layer I or II | unsupported_format / unsupported_format |
-| WAV | unsupported_format / unsupported_format. decode does not accept PCM as input |
+| MPEG audio whose first frame is Layer I or II | §6.5 |
+| WAV | If the output is FLAC: the samples are written by §7.5. Otherwise unsupported_format / unsupported_format, because from WAV to WAV there is nothing to do |
 | An error | The same error with the same `details`. For a format that probe knows by name, such as WavPack or ASF, that is unsupported_format / unsupported_format, and `details` names it |
 
 ## 4. ISO BMFF Path (MP4 / MOV / M4A)
@@ -103,7 +103,7 @@ The implementation **must** perform the following determinations **in this order
 
 1. If there is not even one audio track, it becomes unsupported_format / no_audio_track
 2. If the value of `--track` (default 1) is outside the range of 1 to the number of audio tracks, it becomes invalid_argument / track_out_of_range (the message includes the valid range)
-3. If the samples of the track use entries of the type `fLaC`, the track is FLAC, and flac-spec.md §4 and §6 apply instead of §5.1 and §5.2. Its configuration is the box `dfLa`. Steps 4 and 5 apply to it accordingly. If they use `ac-3`, `ec-3`, or `mp4a` with the objectTypeIndication 0xA5 or 0xA6, the track is AC-3 or E-AC-3, and ac3-spec.md §4 applies instead. If they use `.mp3`, or `mp4a` with the objectTypeIndication 0x6B or 0x69 and frames of Layer III, the track is MP3; if they use an entry of sound that is not compressed, it is that. containers-spec.md §5 and §6 then apply. Otherwise, if a sample entry that samples of the track use is not `mp4a`, or its `esds` states an objectTypeIndication other than 0x40, it becomes unsupported_format / unsupported_codec. MPEG audio of Layers I and II and encrypted sound (`enca`) are among these. A track without samples is judged by its first entry. `esds` is looked up by the rules of the probe specification §5.4, which also cover the entries of QuickTime (MOV)
+3. If the samples of the track use entries of the type `fLaC`, the track is FLAC, and flac-spec.md §4 and §6 apply instead of §5.1 and §5.2. Its configuration is the box `dfLa`. Steps 4 and 5 apply to it accordingly. If they use `ac-3`, `ec-3`, or `mp4a` with the objectTypeIndication 0xA5 or 0xA6, the track is AC-3 or E-AC-3, and ac3-spec.md §4 applies instead. If they use `.mp3`, or `mp4a` with the objectTypeIndication 0x6B or 0x69 and frames of Layer III, the track is MP3. With `.mp2`, or frames of the other layers, it is MP1 or MP2 (§6.5). If they use an entry of sound that is not compressed, it is that. containers-spec.md §5 and §6 then apply. Otherwise, if a sample entry that samples of the track use is not `mp4a`, or its `esds` states an objectTypeIndication other than 0x40, it becomes unsupported_format / unsupported_codec. Encrypted sound (`enca`) is among these. A track without samples is judged by its first entry. `esds` is looked up by the rules of the probe specification §5.4, which also cover the entries of QuickTime (MOV)
 4. If there is no `esds`, or no AudioSpecificConfig (ASC) in it, it becomes corrupt_file / missing_required_box
 5. The ASC is read (§5.1). The sample rate and the number of channels come from it, not from the sample entry. If samples use entries whose ASCs state different sample rates or channels, it becomes unsupported_format / unsupported_format
 6. If the composition offsets of the samples differ from each other, it becomes unsupported_format / unsupported_format. Frames of sound are presented in the order in which they are decoded
@@ -215,7 +215,7 @@ Tags between two frames are skipped. The reservoir (§6.3) goes on behind them. 
 
 The frame header is that of the probe specification §6.2. On that basis, the scope of support for decode is as follows.
 
-- **Only Layer III is supported as the layer** (§3)
+- **Layer III.** §6.5 is about the others
 - **Version and sample rate**: MPEG-1 is {44100, 48000, 32000}, MPEG-2 is {22050, 24000, 16000}, and MPEG-2.5 is {11025, 12000, 8000} (in Hz). The number of samples per frame is 1152 for MPEG-1 and 576 otherwise. The number of granules is 2 for MPEG-1 and 1 otherwise
 - **Bitrate**: it can change from frame to frame (VBR). Bitrate index 0 (free format) is not supported
 - **Channels**: When the channel mode is 3 (single channel), it is 1; otherwise it is 2. MS / intensity processing for joint stereo (mode 1) is supported
@@ -245,11 +245,21 @@ Decoding follows ISO/IEC 11172-3 and 13818-3. The text of both was not at hand. 
 - decode.trim_source is `info_tag` if the tag frame states a delay and a padding, otherwise `none`
 - **iTunSMPB in an ID3 tag is not read** (§14-3). For MP4 files, §5.3 applies
 
-## 7. Output WAV
+### 6.5 Layers I and II
+
+Decoding follows ISO/IEC 11172-3 and 13818-3, as far as Layer III does (§6.3). §6.1 applies, and so does §6.2, with these differences:
+
+- A frame has 384 samples in Layer I, and 1152 in Layer II, whatever the version. It contains all of its data, so there are no silent frames (§6.3)
+- There is no tag that states a delay. The output is everything that the frames contain, and trim_source is `none`. In a movie the edit list counts as always
+- A frame sounds into the 480 samples behind it. Two frames in front of the first one that is wanted are therefore decoded too
+- Refused are the sample rates below 16000 Hz (unsupported_format / unsupported_profile), which the standards do not have for these layers, free format, and frames that ask for de-emphasis (unsupported_format / unsupported_format)
+- The values are calculated with 64 bits, and become 16 bits by §7.2. In the tests the result is at most two steps away from that of ffmpeg's decoder for real numbers (`mp2float`), which multiplies by 32768 instead of 32767. ffmpeg's usual decoder, `mp2`, calculates with integers and deviates from both
+
+## 7. Output
 
 ### 7.1 Format
 
-- The output is a WAV file with 16-bit signed little-endian samples (pcm_s16le), with all channels interleaved per frame. The header is followed by the samples and nothing else. For FLAC, §7.4 applies
+- The output is a WAV file with 16-bit signed little-endian samples (pcm_s16le), with all channels interleaved per frame. The header is followed by the samples and nothing else. For FLAC, §7.4 applies. An output path that ends with `.flac` gives the file of §7.5 instead
 - **Up to 4 GiB**, the header has 44 bytes: `RIFF` size = 36 + data length; the `fmt ` chunk is 16 bytes with audio_format = 1 (PCM), channels, sample_rate, byte_rate = sample_rate × channels × 2, block_align = channels × 2, bits_per_sample = 16; then the `data` chunk with its length
 - **Above that**, that is, if 36 + data length does not lie below 0xFFFFFFFF, the file is an RF64 file, and the header has 80 bytes: `RF64` with the size 0xFFFFFFFF, `WAVE`, a `ds64` chunk of 28 bytes (the size of the file − 8, the data length and the number of samples per channel, as u64 each, and a table length of 0 as u32), the same `fmt ` chunk, and `data` with the length 0xFFFFFFFF. At 48 kHz stereo this is the case from 6 hours and 12 minutes on. The probe specification §7 reads such files, and so does ffmpeg 9.1
 
@@ -278,6 +288,15 @@ FLAC gives back the samples that were coded. They are written with their bits, a
 - The mask is the one that the source states (flac-spec.md §3-3), otherwise the usual one of RFC 9639 §9.1.3: 0x4, 0x3, 0x7, 0x33, 0x37, 0x3F, 0x70F, 0x63F for 1 to 8 channels
 - If the samples have an odd number of bytes, a byte 0 follows, which the size of the chunk does not count
 
+### 7.5 FLAC as the Output
+
+If the output path ends with `.flac`, the same samples are written as a FLAC file (RFC 9639): those of §7.4 with their bits, and all others with the 16 bits of §7.2.
+
+- The file has the STREAMINFO with the number of samples and the MD5 of the sound, a comment block, and frames of 4,096 samples. The same input gives the same bytes, whatever the number of threads
+- FLAC has fixed loudspeakers for each number of channels (RFC 9639 §9.1.3). If the source states others, they are in the comment `WAVEFORMATEXTENSIBLE_CHANNEL_MASK`, which other programs write too, and which decode reads
+- Sound that is stored in real numbers would lose something. It is unsupported_format / unsupported_output. 1 to 8 channels, 4 to 32 bits and up to 1,048,575 Hz are possible, anything else is unsupported_format / unsupported_format
+- WAV files are accepted as the input. Until 0.9 all input had to be compressed
+
 ## 8. Verification (Entry Probe → Execution → Exit Probe)
 
 Following the flow common to all components (Overall Design §4), decode measures the input before and the output after its work, and compares both. It uses the code of probe for this, within its own process.
@@ -290,11 +309,13 @@ The input is read as probe reads it. The result is the source of the input secti
 
 The samples are written in blocks. Each block is read back from the file and compared with the decoded PCM, which is still in memory, and a digest is formed over the bytes that were read. When everything is written, the file is opened anew, its header is read by the rules of the probe specification §7, and the digest is formed again over the samples that the header states. The checks appear in the report in this order. They are the same for all codecs, except that the last one is only for FLAC.
 
+A FLAC file is not read back while it is written. Once it is finished, it is opened anew and decoded as a whole by the decoder of this component. There is no check `mismatched_samples` then: `data_digest` compares the MD5 of the samples that were handed to the encoder with that of the samples that were decoded from the file.
+
 | name | expected | actual | Condition for ok |
 |---|---|---|---|
 | stream_count | 1 | Number of streams in the output | Exact match |
 | stream0.codec_type | `audio` | codec_type of output streams[0] | Exact match |
-| stream0.codec_name | `pcm_s16le`; for FLAC by §7.4 | codec_name of output streams[0] | Exact match |
+| stream0.codec_name | `pcm_s16le`; for FLAC by §7.4; `flac` by §7.5 | codec_name of output streams[0] | Exact match |
 | stream0.sample_rate | sample_rate of the selected input stream | sample_rate of output streams[0] | Exact match |
 | stream0.channels | channels of the selected input stream | channels of output streams[0] | Exact match |
 | stream0.duration | How long the input plays the sound | duration of output streams[0] | Difference at most T |
@@ -305,6 +326,8 @@ The samples are written in blocks. Each block is read back from the file and com
 | output_size | Length of the header and the samples | Byte size of the file | Exact match |
 | mismatched_samples | `0` | Number of samples that do not correspond between the file and the decoded PCM | Exactly 0 |
 | data_digest | The digest of the bytes that were compared | The digest of the samples in the finished file | Exact match |
+| bits_per_sample | The bits of the samples | Those that the output states | Exact match. Only if the output is FLAC |
+| channel_mask | The loudspeakers, or `usual` | Those that the output states | Exact match. Only if the output is FLAC |
 | source_md5 | The MD5 that the source states | The MD5 of the decoded samples | Exact match. Only if the source states one and all of its samples are output. A difference is not reported as a failed check, but as corrupt_file / invalid_bitstream, because the source is damaged |
 
 - **How long the input plays the sound** is, for MP4, the time from the start of the first part to the end of the last one, with the pauses between them, as the movie states it. With one part this is the duration that probe reports, except that a last frame counts as 1,024 samples at most. For MP3 it is the duration that probe reports
@@ -342,8 +365,8 @@ The report consists of six parts: `input` / `output` / `decode` / `streams` / `v
 | decode.audio_tracks | Integer | - | Always | MP4 path: total number of audio tracks. MP3 path: always 1 |
 | decode.selected_audio_track | Integer (1 or greater) | - | Always | Order of the selected audio track (1-based) |
 | decode.selected_stream_index | Integer (0 or greater) | - | Always | MP4 path: index among all traks (0-based; non-audio tracks are also counted). MP3 path: always 0 |
-| decode.codec_name | String | - | Always | MP4 path: codec name of the selected track (`aac`, `flac`, `ac3`, `eac3`, `mp3`, `pcm_…`, `mulaw` or `alaw` on success). MP3 path: `mp3` |
-| decode.profile | String | - | Always | AAC path: `LC`. FLAC: `lossless`. AC-3: `AC-3` or `E-AC-3`. Sound that is not compressed: `uncompressed`. MP3: one of `MPEG-1 Layer III` / `MPEG-2 Layer III` / `MPEG-2.5 Layer III` |
+| decode.codec_name | String | - | Always | MP4 path: codec name of the selected track (`aac`, `flac`, `ac3`, `eac3`, `mp1`, `mp2`, `mp3`, `pcm_…`, `mulaw` or `alaw` on success). MP3 path: `mp1`, `mp2` or `mp3` |
+| decode.profile | String | - | Always | AAC path: `LC`. FLAC: `lossless`. AC-3: `AC-3` or `E-AC-3`. Sound that is not compressed: `uncompressed`. MP3: one of `MPEG-1 Layer III` / `MPEG-2 Layer III` / `MPEG-2.5 Layer III`, and with `Layer I` or `Layer II` accordingly |
 | decode.frames | Integer | - | Always | Number of frames of the selected track. A tag frame of MP3 is not counted |
 | decode.samples_per_channel | Integer | samples | Always | Number of samples per channel in the output (§5.3 / §6.4) |
 | decode.priming_samples | Integer | samples | Always | Number of samples in front of the output (§5.3 / §6.4) |
@@ -358,7 +381,7 @@ The report consists of six parts: `input` / `output` / `decode` / `streams` / `v
 | decode.silent_frames | Integer | - | Always | Number of frames that were decoded as silence because the file does not have the beginning of their data (§6.3). AAC path: 0 |
 | decode.trim_source | String | - | Always | What states decode.priming_samples and decode.trailing_samples: `edit_list` / `itunsmpb` (§5.3), `info_tag` (MP3, §6.4) or `none` |
 | streams[].index | Integer | - | Always | Always 0 (streams has only one element) |
-| streams[].codec_name | String | - | Always | `pcm_s16le` (describes the output WAV). For FLAC by §7.4 |
+| streams[].codec_name | String | - | Always | `pcm_s16le` (describes the output). For FLAC by §7.4. `flac` by §7.5 |
 | streams[].codec_type | String | - | Always | Always `audio` |
 | streams[].samples | Integer | samples | Always | Same value as decode.samples_per_channel |
 | streams[].duration | Number | seconds | Always | samples_per_channel / sample_rate. Notation per §9.3 |
@@ -424,13 +447,13 @@ On failure, a single line of JSON (terminated by a trailing newline) of the foll
 | io_error | file_not_found | The input does not exist (§2.4) |
 | io_error | io_error | The input is not a regular file, or reading it failed (§2.4) |
 | io_error | write_failed | Writing the new file, reading it back or renaming it failed (§7.3) |
-| unsupported_format | unsupported_format | The format is none that decode reads, among them WAV and MPEG Layer I / II (§3). The sample entries of the track state different sample rates or channels, or its composition offsets differ (§4.2). An MP3 file holds frames of another stream (§6.1), or mixed blocks below 16000 Hz (§6.3). What the movie model refuses with this code |
+| unsupported_format | unsupported_format | The format is none that decode reads, or it is WAV and the output is not FLAC (§3). Layer I or II in free format or with de-emphasis (§6.5), or more than FLAC can hold (§7.5). The sample entries of the track state different sample rates or channels, or its composition offsets differ (§4.2). An MP3 file holds frames of another stream (§6.1), or mixed blocks below 16000 Hz (§6.3). What the movie model refuses with this code |
 | unsupported_format | external_media_data | The samples of a track lie in another file (movie model §3.2) |
-| unsupported_format | unsupported_output | Check 3 of §2.4 (the output path does not end in .wav) |
+| unsupported_format | unsupported_output | Check 3 of §2.4 (the output path ends neither in .wav nor in .flac), or real numbers for a FLAC file (§7.5) |
 | unsupported_format | no_audio_track | On the MP4 path, there is not even one audio track (§4.2-1) |
 | unsupported_format | no_samples | The track has no samples, or the movie plays none of them (§4.2-8). The tag of an MP3 file leaves none (§6.4) |
-| unsupported_format | unsupported_codec | The codec of the selected track is none of AAC, FLAC, AC-3, E-AC-3, MP3 and the uncompressed ones (§4.2-3) |
-| unsupported_format | unsupported_profile | The ASC's audioObjectType is not 2 (§5.1) |
+| unsupported_format | unsupported_codec | The codec of the selected track is none of AAC, FLAC, AC-3, E-AC-3, MP1, MP2, MP3 and the uncompressed ones (§4.2-3) |
+| unsupported_format | unsupported_profile | The ASC's audioObjectType is not 2 (§5.1). Layer I or II below 16000 Hz (§6.5) |
 | unsupported_format | unsupported_sample_rate | The ASC's sample rate index is 12–14, or the explicit rate is not in the standard table (§5.1) |
 | unsupported_format | unsupported_channel_config | The ASC's channelConfiguration is not 1 or 2 (§5.1) |
 | unsupported_format | unsupported_frame_length | The ASC's frameLengthFlag is 1 (§5.1) |
@@ -481,12 +504,12 @@ decode is compared with the equivalent operation of ffmpeg 9.1 (`ffmpeg -i input
 
 The axes in which decode is inferior are as follows, and are declared without concealment.
 
-- **Scope of Support**: Only AAC-LC, MP3, FLAC, AC-3, E-AC-3 and sound that is not compressed are supported. AAC and MP3 may have 1–2 channels and the sample rates of the standard table. ffmpeg supports virtually any codec or format
+- **Scope of Support**: Only AAC-LC, MPEG audio, FLAC, AC-3, E-AC-3 and sound that is not compressed are supported. AAC and MPEG audio may have 1–2 channels and the sample rates of the standard table. ffmpeg supports virtually any codec or format
 - **Speed on One Core (Measured)**: If both may use only one processor core, decode takes 1.4 times as long as ffmpeg for ten minutes of AAC (1.45 and 1.05 s), and 1.6 times as long for MP3 (2.36 and 1.45 s). It reads its output back and compares it, and its decoders have few vector instructions
 - **Damaged Files**: One damaged frame, or a last frame that is cut off, makes decode refuse the whole file. ffmpeg outputs the rest, with a message (§14-6)
 - **Samples of the Encoder That No File States (Measured)**: They stay in the output (§5.3). For the encoder FAAC, ffmpeg removes 1,024 samples. For others it does the same as decode, but does not say so
 - **Waveform Agreement for PNS**: PNS is deterministic but does not match other decoders at the sample level (it matches only in energy; §12)
-- **Input Containers**: AAC in LATM and the like are not supported. WAV files are refused, because there is nothing to decode in them
+- **Input Containers**: AAC in LATM and the like are not supported. WAV files are refused unless the output is FLAC, because there is nothing to decode in them
 
 ## 12. Conformance Testing
 
@@ -497,7 +520,8 @@ Conformance is judged from the following perspectives. The test suite is tests/d
 3. **Waveform Agreement (Deterministic Fixtures)**: Compared against the reference decoder, the maximum per-sample absolute error **must be 64 LSB or less**, and the RMS error of the waveform difference **must be 2 LSB or less**. For 48kHz stereo and 32kHz mono fixtures, the maximum absolute error criterion is **128 LSB or less** (the RMS error criterion is the same). The fixtures **must** include stereo files whose bands use the rules for joint stereo in §5.2: mid and side, mid alone, intensity in phase and out of phase, in long and in short windows. Shared noise is excepted, because ffmpeg 9.1 does not share it. For MP3 they **must** include files with the lower sample rates of MPEG-2 and MPEG-2.5
 4. **Energy Agreement (Fixtures Containing PNS)**: Sample-level comparison is not performed. Compared against the reference decoder, the RMS of each 1024-sample frame **must** differ by 15% or less, and the mean level over the file in each of 16 equal parts of the spectrum by 0.75 dB or less. One step of the noise energy in the bitstream is 1.5 dB (19% of the amplitude), so both limits lie below the smallest error in it. They cannot be much lower: ffmpeg 9.1 and FAAD2 2.11.1, which only use different random values, differ by up to 6% in a frame. The fixtures **must** contain noise in a substantial part of the bands and no frame near silence
 5. **Error Agreement**: In each of the following cases, the category / code as specified in the tables of this specification **must** be returned, and no output file **must** remain:
-   - An MPEG Layer II stream → unsupported_format / unsupported_format
+   - An MPEG Layer II stream with 8000 Hz → unsupported_format / unsupported_profile
+   - Real numbers to FLAC → unsupported_format / unsupported_output
    - An MP3 truncated partway through → corrupt_file / truncated
    - An MP3 with foreign bytes between two frames → corrupt_file / invalid_bitstream
    - Two MP3 files with different sample rates, one behind the other → unsupported_format / unsupported_format
@@ -570,6 +594,7 @@ The other eight departures that this section listed up to 0.3 no longer exist: t
 
 | Version | Date | Content |
 |---|---|---|
+| 0.10-draft | 2027-01-02 | **MPEG audio of Layers I and II (§6.5), and FLAC as the output (§7.5).** WAV is read for it. Until now all of these were refused. The WAV files for other inputs are the same as before |
 | 0.9-draft | 2027-01-02 | **MP3 within movies, sound that is not compressed, and eight more containers (§3, §4.2, containers-spec.md).** Until now all of these were refused. The outputs for other inputs are the same as before |
 | 0.8-draft | 2027-01-02 | **AC-3, E-AC-3, and files of frames (§3, §4.2, ac3-spec.md).** Up to 6 channels of 16 bits with the loudspeakers in the header. New field `decode.dialogue_level`, and one more column at the end of the row `decode` in CSV. `.aac` files with ADTS headers are read. Until now all of these were unsupported_format |
 | 0.7-draft | 2027-01-01 | **FLAC (§4.2, §7.4, flac-spec.md).** Its samples are written with their bits, up to 32 and with up to 8 channels, and compared with the MD5 of the source (check `source_md5`). New field `streams[].bits_per_sample`. The outputs for AAC and MP3 are the same as before |

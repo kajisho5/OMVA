@@ -1,6 +1,6 @@
-# OMVA Specification for AVI, FLV, Ogg, MPEG-PS, MXF, AIFF, CAF and AU v0.2 Draft
+# OMVA Specification for AVI, FLV, Ogg, MPEG-PS, MXF, AIFF, CAF and AU v0.3 Draft
 
-Created 2027-01-02. This document states how the components read and write files in these formats, and how they decode the two kinds of sound that most of them contain: MP3 within a movie, and sound that is not compressed. Error codes are those of the OMVA Error Taxonomy Registry.
+Created 2027-01-02. This document states how the components read and write files in these formats, and how they decode the two kinds of sound that most of them contain: MPEG audio within a movie, and sound that is not compressed. Error codes are those of the OMVA Error Taxonomy Registry.
 
 Status: Draft. Reference implementation: `src/avi_file.rs`, `src/flv_file.rs`, `src/ogg_file.rs`, `src/mpeg_ps_file.rs`, `src/mxf_file.rs`, `src/pcm_files_file.rs` (AIFF, AIFF-C, CAF, AU, RF64 and BW64), `src/byte_stream.rs` (pictures with start codes), `src/sound.rs` (decoding), and `src/writers/` and `src/mux/container.rs` (writing).
 
@@ -50,9 +50,9 @@ probe reports `format_name` as `avi`, `flv`, `ogg`, `mpeg`, `mxf`, `aiff`, `caf`
 
 A track states what a decoder needs in front of each sample: one frame for AAC, and 80 ms for Opus (RFC 7845 §4.6). FLV with pictures other than H.264 has to state their size in its metadata.
 
-## 5. MP3 within a Movie
+## 5. MPEG Audio within a Movie
 
-1. The coding is that of audio-decode-spec.md §6. Each sample is exactly one frame of Layer III; anything else is corrupt_file / invalid_bitstream. Sampling rate and channels have to stay the same
+1. The coding is that of audio-decode-spec.md §6. Each sample is exactly one frame, and all are of the same layer; anything else is corrupt_file / invalid_bitstream. Sampling rate and channels have to stay the same. Layers I and II follow audio-decode-spec.md §6.5, and points 3 to 5 are about Layer III alone
 2. What is played follows from the edit list alone. An info tag within a track has no meaning
 3. The data of a frame can begin up to 511 bytes in front of it, or 255 at less than 32 kHz. Only main data counts for that: of each frame, the header, the checksum and the side information don't (`mp3::reach`). In front of the first frame that is heard, **as many frames are decoded as hold these bytes, and two more**, whose lines and samples reach into the next ones
 4. cut keeps the same frames in front of a part. Until v0.5 of its specification it counted whole frames and kept one more. With small frames, the first 23 ms of the part sounded different from the source then
@@ -108,10 +108,11 @@ A track states what a decoder needs in front of each sample: one frame for AAC, 
 - Writing other combinations than those of §8: PCM, E-AC-3, Opus and DTS in the streams of MPEG, pictures in Ogg, several tracks in MXF, A-law and µ-law in the formats for sound alone, and cutting AAC apart to join it without an edit list
 - Several MPEG-4 pictures in one packet of AVI, which older DivX and Xvid files have, and H.263, VP6 and Screen Video in FLV without a stated size
 - Wave64; encrypted FLV; MXF whose media lies in other files, or with several pieces on a track
-- Vorbis and Opus can be copied but not decoded, and MPEG audio of Layers I and II neither
+- Vorbis and Opus can be copied but not decoded
 - Files of cameras, capture cards and recorders were not at hand
 
 ## 10. Change History
 
+- v0.3 (2027-01-02): MPEG audio of Layers I and II is decoded (§5)
 - v0.2 (2027-01-02): the formats are written (§8)
 - v0.1 (2027-01-02): first version

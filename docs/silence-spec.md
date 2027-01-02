@@ -50,7 +50,7 @@ Status: Draft. The reference implementation silence v0.1 has been implemented; i
   - Assumed main path: the output WAV of the base decode (decode: AAC-LC / MP3 → WAV output), and the same input range as loudness. The accepted PCM formats are the same as in loudness §3 (pcm_s16le / pcm_s24le / pcm_s32le / pcm_u8. float WAV is not accepted)
   - Channels: mono / stereo are the scope of v0.1. 3 channels or more are rejected with `unsupported_format` (the same restriction as loudness v0.1. Open question §9-3)
   - Sample rate: arbitrary
-- If a movie, MP3, FLAC, AC-3, E-AC-3 or a file of AAC frames is passed directly, it is not processed silently; it is rejected with `unsupported_format / decode_required`, and the message includes that decode must be run first (following the precedent of loudness and extract). All other formats, which decode does not read either, are `unsupported_format / unsupported_format`; `details.format` names the format if it is one of the table in §3 of the probe specification
+- If a movie, MPEG audio, FLAC, AC-3, E-AC-3 or a file of AAC frames is passed directly, it is not processed silently; it is rejected with `unsupported_format / decode_required`, and the message includes that decode must be run first (following the precedent of loudness and extract). All other formats, which decode does not read either, are `unsupported_format / unsupported_format`; `details.format` names the format if it is one of the table in §3 of the probe specification
 
 ## 4. CLI
 

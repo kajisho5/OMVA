@@ -9,7 +9,7 @@ use crate::parallel::{self, Helpers};
 use crate::probe::{self, Kind};
 use crate::md5::Md5;
 use crate::sample_entry::{entry_content, read_esds};
-use crate::{aac, ac3, corrupt, flac, flac_file, g7xx, mp3, unsupported, PErr, R};
+use crate::{aac, ac3, corrupt, flac, flac_file, g7xx, mp3, mpeg_audio_codec, unsupported, wav, PErr, R};
 use std::collections::{BTreeSet, VecDeque};
 use std::ops::Range;
 use std::sync::mpsc::{channel, sync_channel, Receiver, SyncSender};
@@ -33,6 +33,9 @@ const PIECE: usize = 64;
 const LARGE: usize = 1 << 17;
 /// So many bytes at most are read at once, or as many as one frame has.
 const ROW: u64 = 1 << 16;
+/// A frame of the layers I and II sounds into the 480 samples behind it, and the shortest one
+/// has 384.
+const MP2_RUN_UP: usize = 2;
 /// More threads than this would only wait for the one that takes their samples.
 const WORKERS: usize = 8;
 
@@ -82,7 +85,8 @@ pub struct Sound {
 enum Coded {
     Track { movie: Movie, config: Config, layout: Layout, parts: Vec<Part> },
     /// The parts lie in the output of the decoder.
-    Mp3 { input: Input, header: mpeg_audio::Header, parts: [Range<u64>; 2] },
+    MpegAudio { input: Input, header: mpeg_audio::Header, parts: [Range<u64>; 2] },
+    Wav { input: Input, pcm: Pcm, data: Range<u64> },
 }
 
 /// The coding of the frames of a track.
@@ -94,6 +98,8 @@ enum Config {
     /// What the first frame states.
     Ac3(Ac3),
     Mp3(mpeg_audio::Header),
+    /// The layers I and II.
+    Mp2(mpeg_audio::Header),
     Pcm(Pcm),
 }
 
@@ -162,6 +168,20 @@ impl Pcm {
     fn law(&self) -> R<Vec<i16>> {
         let Stored::Law(law) = self.stored else { return Ok(Vec::new()) };
         g7xx::decode(&(0..=255).collect::<Vec<u8>>(), law)
+    }
+
+    /// Read the next `count` samples of every channel, which begin at `offset`.
+    fn read<S>(&self, input: &Input, offset: u64, count: usize, value: &impl Fn(&[u8]) -> S, values: &mut [Vec<S>]) -> R<()> {
+        let size = count * self.width * self.channels;
+        let row = input.bytes(offset, size)?;
+        if row.len() < size {
+            return Err(corrupt("truncated", "the file ends inside the sound"));
+        }
+        for (channel, values) in values.iter_mut().enumerate() {
+            values.clear();
+            values.extend(row.chunks_exact(self.width).skip(channel).step_by(self.channels).map(value));
+        }
+        Ok(())
     }
 
     fn integer(&self, law: &[i16], sample: &[u8]) -> i32 {
@@ -250,7 +270,7 @@ impl Config {
             Config::Aac(config) => config.sample_rate,
             Config::Flac(info, _) => info.sample_rate,
             Config::Ac3(config) => config.rate,
-            Config::Mp3(header) => header.sample_rate,
+            Config::Mp3(header) | Config::Mp2(header) => header.sample_rate,
             Config::Pcm(pcm) => pcm.rate,
         }
     }
@@ -260,7 +280,7 @@ impl Config {
             Config::Aac(config) => config.channels,
             Config::Flac(info, _) => info.channels,
             Config::Ac3(config) => config.speakers().len(),
-            Config::Mp3(header) => header.channels as usize,
+            Config::Mp3(header) | Config::Mp2(header) => header.channels as usize,
             Config::Pcm(pcm) => pcm.channels,
         }
     }
@@ -287,6 +307,7 @@ impl Config {
             }
             // The bit rate can change with every frame.
             (Config::Mp3(one), Config::Mp3(other)) if one.matches(&other) => Some(Config::Mp3(one)),
+            (Config::Mp2(one), Config::Mp2(other)) if one.matches(&other) => Some(Config::Mp2(one)),
             // Speech can have another level in each recording.
             (Config::Ac3(one), Config::Ac3(other)) => (one == Ac3 { dialogue: one.dialogue, ..other }).then_some(Config::Ac3(one)),
             _ => None,
@@ -309,6 +330,15 @@ impl Sound {
     /// sound, of the file at `path`.
     pub fn open(path: &str, track: usize) -> R<Sound> {
         Sound::of_input(Input::open(path)?, track)
+    }
+
+    /// The same, and a WAV file has sound, too. For those who write it in another form.
+    pub fn open_any(path: &str, track: usize) -> R<Sound> {
+        let input = Input::open(path)?;
+        match probe::kind(&input)? {
+            Kind::Wav => Sound::of_wav(input, track),
+            _ => Sound::of_input(input, track),
+        }
     }
 
     /// The same for a file that is open.
@@ -387,9 +417,17 @@ impl Sound {
                 self.decode_track([workers, piece], sizes, ac3::Decoder::new, decode, |_, _| (), &mut blocks)?
             }
             Coded::Track { config: Config::Mp3(header), .. } => self.decode_mp3_track(header, [workers, piece], &mut blocks)?,
+            Coded::Track { config: Config::Mp2(header), .. } => {
+                let sizes = [self.channels, header.samples() as usize, MP2_RUN_UP];
+                let decode = |decoder: &mut mpeg_audio_codec::Decoder, data: &[u8], out: &mut [Vec<f32>]| {
+                    decoder.decode_planar(whole_frame(data, header)?, out)
+                };
+                self.decode_track([workers, piece], sizes, mpeg_audio_codec::Decoder::default, decode, |_, _| (), &mut blocks)?
+            }
             Coded::Track { config: Config::Pcm(pcm), .. } => self.decode_pcm(pcm, |sample| pcm.float(sample), &mut blocks)?,
             Coded::Track { config: Config::Flac(..), .. } => unreachable!("sound without loss states its bits"),
-            Coded::Mp3 { input, header, parts } => {
+            Coded::Wav { input, pcm, data } => decode_wav(input, pcm, data, |sample| pcm.float(sample), &mut blocks)?,
+            Coded::MpegAudio { input, header, parts } => {
                 decode_mpeg_audio(input, header, parts, [workers, piece], &mut blocks)?
             }
         };
@@ -402,6 +440,13 @@ impl Sound {
             let law = pcm.law()?;
             let mut blocks = Blocks { samples: vec![Vec::new(); self.channels], sink: &mut sink };
             let decoded = self.decode_pcm(pcm, |sample| pcm.integer(&law, sample), &mut blocks)?;
+            blocks.hand_on(1)?;
+            return Ok(decoded);
+        }
+        if let Coded::Wav { input, pcm, data } = &self.coded {
+            let law = pcm.law()?;
+            let mut blocks = Blocks { samples: vec![Vec::new(); self.channels], sink: &mut sink };
+            let decoded = decode_wav(input, pcm, data, |sample| pcm.integer(&law, sample), &mut blocks)?;
             blocks.hand_on(1)?;
             return Ok(decoded);
         }
@@ -467,17 +512,9 @@ impl Sound {
                 at = kept.start;
                 while at < kept.end {
                     let count = (kept.end - at).min(BLOCK as i64) as usize;
-                    let row = movie.input().bytes(offset, count * stride)?;
-                    if row.len() < count * stride {
-                        return Err(corrupt("truncated", "the file ends inside the sound"));
-                    }
-                    for (channel, values) in values.iter_mut().enumerate() {
-                        values.clear();
-                        let places = row.chunks_exact(pcm.width).skip(channel).step_by(pcm.channels);
-                        values.extend(places.map(&value));
-                    }
+                    pcm.read(movie.input(), offset, count, &value, &mut values)?;
                     blocks.add(&values, 0..count)?;
-                    offset += row.len() as u64;
+                    offset += (count * stride) as u64;
                     at += count as i64;
                 }
             }
@@ -505,7 +542,7 @@ impl Sound {
                     first = heard.next().unwrap_or(0);
                 }
                 let Coming { unit: InRow { row, place }, size, number, time, position, is_first } = coming;
-                let unit = mp3_frame(&row[place], header).and_then(|frame| reservoir.next(frame));
+                let unit = whole_frame(&row[place], header).and_then(|frame| reservoir.next(frame));
                 let unit = unit.map_err(|e| in_frame(e, number, time, position))?;
                 let near = if header.samples() == 1152 { 1 } else { mp3::RUN_UP as u64 };
                 silent_frames += (number + near >= first && !unit.is_complete()) as u64;
@@ -1127,15 +1164,16 @@ fn place(movie: &Movie, index: usize, layout: &Layout) -> R<Placed> {
     })
 }
 
-/// The frame of MP3 that is all of `data`.
-fn mp3_frame<'a>(data: &'a [u8], first: &mpeg_audio::Header) -> R<&'a [u8]> {
-    let header = mpeg_audio::Header::read(data).filter(|header| header.layer == 3);
-    let header = header.ok_or_else(|| corrupt("invalid_bitstream", "the sample is no frame of MP3"))?;
+/// The frame of MPEG audio that is all of `data`.
+fn whole_frame<'a>(data: &'a [u8], first: &mpeg_audio::Header) -> R<&'a [u8]> {
+    let name = first.codec().to_uppercase();
+    let header = mpeg_audio::Header::read(data).filter(|header| header.layer == first.layer);
+    let header = header.ok_or_else(|| corrupt("invalid_bitstream", &format!("the sample is no frame of {name}")))?;
     if !header.matches(first) {
-        return Err(unsupported("unsupported_format", "the rate or the channels of MP3 change within the track"));
+        return Err(unsupported("unsupported_format", &format!("the rate or the channels of {name} change within the track")));
     }
     if header.length as usize != data.len() {
-        let message = format!("a frame of MP3 has {} bytes, and its sample has {}", header.length, data.len());
+        let message = format!("a frame of {name} has {} bytes, and its sample has {}", header.length, data.len());
         return Err(corrupt("invalid_bitstream", &message));
     }
     Ok(data)
@@ -1169,6 +1207,18 @@ fn mp3_run_up(header: &mpeg_audio::Header, least: u32) -> usize {
     mp3::RUN_UP + u32::div_ceil(distance, least.saturating_sub(others).max(1)) as usize
 }
 
+/// How frames of MPEG audio like this one are decoded.
+fn config_of_frame(header: mpeg_audio::Header) -> R<Config> {
+    match header.layer {
+        3 => Ok(Config::Mp3(header)),
+        // Nobody has written down what the other layers mean at these rates.
+        _ if header.sample_rate < 16000 => {
+            Err(unsupported("unsupported_profile", &format!("layer {} of MPEG audio with {} Hz", header.layer, header.sample_rate)))
+        }
+        _ => Ok(Config::Mp2(header)),
+    }
+}
+
 /// What a sample entry states about the coding of its frames.
 fn config_of(movie: &Movie, index: usize, entry: usize) -> R<Config> {
     let track = &movie.tracks[index];
@@ -1192,8 +1242,8 @@ fn config_of(movie: &Movie, index: usize, entry: usize) -> R<Config> {
             return Ok(Config::Pcm(pcm));
         }
     }
-    let is_mp3 = stated.codec == "mp3";
-    if typ == b"ac-3" || typ == b"ec-3" || is_other || is_mp3 {
+    let layer = ["mp1", "mp2", "mp3"].iter().position(|name| *name == stated.codec).map(|index| index as u8 + 1);
+    if typ == b"ac-3" || typ == b"ec-3" || is_other || layer.is_some() {
         // What the entry states is a copy. The first frame that uses it counts.
         let (samples, mut first) = (&track.samples, 0);
         for &(count, of) in samples.entries().runs() {
@@ -1205,9 +1255,10 @@ fn config_of(movie: &Movie, index: usize, entry: usize) -> R<Config> {
         let sample = samples.range(first..samples.count()).next();
         let sample = sample.ok_or_else(|| unsupported("no_samples", "the file plays no sound of the track"))?;
         let frame = movie.input().bytes(sample.offset, sample.size as usize)?;
-        let config = if is_mp3 {
-            let header = mpeg_audio::Header::read(&frame).filter(|header| header.layer == 3);
-            header.map(Config::Mp3).ok_or_else(|| corrupt("invalid_bitstream", "the sample is no frame of MP3"))
+        let config = if let Some(layer) = layer {
+            let header = mpeg_audio::Header::read(&frame).filter(|header| header.layer == layer);
+            let header = header.ok_or_else(|| corrupt("invalid_bitstream", &format!("the sample is no frame of {}", stated.codec.to_uppercase())));
+            header.and_then(config_of_frame)
         } else {
             Ac3::of(&frame).map(Config::Ac3)
         };
@@ -1252,7 +1303,7 @@ fn sizes_of(movie: &Movie, samples: &Samples, config: &Config) -> R<Vec<(usize, 
     match config {
         Config::Aac(_) => return Ok(vec![(0, 0, FRAME)]),
         Config::Ac3(Ac3 { is_enhanced: false, .. }) => return Ok(vec![(0, 0, ac3::SAMPLES as i64)]),
-        Config::Mp3(header) => return Ok(vec![(0, 0, header.samples() as i64)]),
+        Config::Mp3(header) | Config::Mp2(header) => return Ok(vec![(0, 0, header.samples() as i64)]),
         Config::Pcm(pcm) => return pcm_sizes(samples, pcm),
         _ => {}
     }
@@ -1331,8 +1382,9 @@ impl Sound {
             Config::Ac3(_) => (1, "eac3", "E-AC-3"),
             Config::Mp3(header) => {
                 let least = selected.samples.sizes().runs().iter().map(|run| run.1).min().unwrap_or(0);
-                (mp3_run_up(header, least), "mp3", layer_three(header.sample_rate))
+                (mp3_run_up(header, least), "mp3", profile_of(header))
             }
+            Config::Mp2(header) => (MP2_RUN_UP, header.codec(), profile_of(header)),
             Config::Pcm(pcm) => (0, pcm.codec, "uncompressed"),
         };
         let sizes = sizes_of(&movie, &selected.samples, &config)?;
@@ -1349,12 +1401,12 @@ impl Sound {
             sample_rate: config.rate(),
             channels: config.channels(),
             bits: match &config {
-                Config::Aac(_) | Config::Ac3(_) | Config::Mp3(_) => None,
+                Config::Aac(_) | Config::Ac3(_) | Config::Mp3(_) | Config::Mp2(_) => None,
                 Config::Pcm(pcm) => pcm.bits(),
                 Config::Flac(info, _) => Some(info.bits_per_sample),
             },
             mask: match &config {
-                Config::Aac(_) | Config::Mp3(_) => None,
+                Config::Aac(_) | Config::Mp3(_) | Config::Mp2(_) => None,
                 // Nothing says which loudspeakers more than two channels are for.
                 Config::Pcm(pcm) => (pcm.channels > 2).then_some(0),
                 Config::Flac(_, mask) => *mask,
@@ -1485,10 +1537,7 @@ fn read_frames(
 impl Sound {
     fn of_mpeg_audio(input: Input, stream: &mpeg_audio::Stream, track: usize) -> R<Sound> {
         let header = &stream.header;
-        if header.layer != 3 {
-            let message = format!("only layer III of MPEG audio can be decoded, and this is {}", header.codec());
-            return Err(unsupported("unsupported_format", &message));
-        }
+        config_of_frame(*header)?;
         index_of(track, 1)?;
         let samples = stream.samples();
         let parts = stream.parts();
@@ -1513,9 +1562,9 @@ impl Sound {
             return Err(unsupported("no_samples", "the tag of the file leaves no sample of its frames"));
         }
         Ok(Sound {
-            coded: Coded::Mp3 { input, header: stream.header, parts },
-            codec: "mp3",
-            profile: layer_three(header.sample_rate),
+            coded: Coded::MpegAudio { input, header: stream.header, parts },
+            codec: header.codec(),
+            profile: profile_of(header),
             audio_tracks: 1,
             track,
             stream_index: 0,
@@ -1542,10 +1591,73 @@ impl Sound {
     }
 }
 
-fn layer_three(sample_rate: u32) -> &'static str {
-    match sample_rate {
-        32000.. => "MPEG-1 Layer III",
-        16000.. => "MPEG-2 Layer III",
+impl Sound {
+    fn of_wav(input: Input, track: usize) -> R<Sound> {
+        index_of(track, 1)?;
+        let wav = wav::read(&input)?;
+        let pcm = Pcm::of(&wav.codec(), wav.sample_rate, wav.channels as usize);
+        let pcm = pcm.filter(|pcm| wav.is_uniform() && pcm.width * pcm.channels == wav.block_align as usize);
+        let pcm = pcm.ok_or_else(|| unsupported("unsupported_codec", &format!("the WAV file has {} in it, which cannot be decoded", wav.codec())))?;
+        let samples = wav.samples().filter(|&samples| samples > 0);
+        let samples = samples.ok_or_else(|| unsupported("no_samples", "the WAV file has no samples"))?;
+        let start = wav.data.start;
+        Ok(Sound {
+            codec: pcm.codec,
+            profile: "uncompressed",
+            audio_tracks: 1,
+            track,
+            stream_index: 0,
+            sample_rate: pcm.rate,
+            channels: pcm.channels,
+            bits: pcm.bits(),
+            mask: match wav.mask {
+                Some(mask) => (!matches!((pcm.channels, mask), (1, 0 | 0x4) | (2, 0 | 0x3))).then_some(mask),
+                None => (pcm.channels > 2).then_some(0),
+            },
+            dialogue_level: None,
+            frames: samples,
+            needed: samples,
+            samples,
+            priming: 0,
+            trailing: 0,
+            trim_source: "none",
+            silence: 0,
+            start_time: 0.0,
+            drift: 0.0,
+            duration: samples as f64 / pcm.rate as f64,
+            tolerance: 1e-6,
+            coded: Coded::Wav { input, pcm, data: start..start + samples * wav.block_align as u64 },
+        })
+    }
+}
+
+fn decode_wav<S: Copy + Default>(
+    input: &Input,
+    pcm: &Pcm,
+    data: &Range<u64>,
+    value: impl Fn(&[u8]) -> S,
+    blocks: &mut Blocks<S>,
+) -> R<Decoded> {
+    let stride = (pcm.width * pcm.channels) as u64;
+    let (mut values, mut at, mut frames) = (vec![Vec::with_capacity(BLOCK); pcm.channels], data.start, 0);
+    while at < data.end {
+        let count = ((data.end - at) / stride).min(BLOCK as u64) as usize;
+        pcm.read(input, at, count, &value, &mut values)?;
+        blocks.add(&values, 0..count)?;
+        at += count as u64 * stride;
+        frames += count as u64;
+    }
+    Ok(Decoded { frames, ..Decoded::default() })
+}
+
+fn profile_of(header: &mpeg_audio::Header) -> &'static str {
+    match (header.layer, header.sample_rate) {
+        (1, 32000..) => "MPEG-1 Layer I",
+        (1, _) => "MPEG-2 Layer I",
+        (2, 32000..) => "MPEG-1 Layer II",
+        (2, _) => "MPEG-2 Layer II",
+        (_, 32000..) => "MPEG-1 Layer III",
+        (_, 16000..) => "MPEG-2 Layer III",
         _ => "MPEG-2.5 Layer III",
     }
 }
@@ -1575,6 +1687,19 @@ fn decode_mpeg_audio(
         at += size;
         blocks.add(samples, kept)
     };
+    if header.layer < 3 {
+        let sizes = [header.channels as usize, size as usize, MP2_RUN_UP];
+        let decode = |decoder: &mut mpeg_audio_codec::Decoder, frame: &Vec<u8>, out: &mut [Vec<f32>]| decoder.decode_planar(frame, out);
+        decode_frames(threads, sizes, mpeg_audio_codec::Decoder::default, decode, take, |push| {
+            mpeg_audio::scan(input, |position, _, frame| {
+                let (number, time) = (decoded.frames, time_of(decoded.frames, header, parts));
+                decoded.frames += 1;
+                push(Coming { unit: frame.to_vec(), size: frame.len(), number, time, position, is_first: number == 0 })
+            })?;
+            Ok(())
+        })?;
+        return Ok(decoded);
+    }
     let sizes = [header.channels as usize, size as usize, mp3::RUN_UP];
     decode_frames(threads, sizes, mp3::Decoder::new, mp3::Decoder::decode, take, |push| {
         let mut reservoir = mp3::Reservoir::default();

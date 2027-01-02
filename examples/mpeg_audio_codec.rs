@@ -1,8 +1,6 @@
 //! Stream raw Layer I or II frames to interleaved s16le, or encode
 //! interleaved PCM as Layer II. No container, tags or implicit trimming.
-#[path="../src/mpeg_audio_codec/mod.rs"]
-mod codec;
-pub use omva::{math,mpeg_audio};
+use omva::{mpeg_audio,mpeg_audio_codec as codec};
 use omva::input::{Input,Source};
 use omva::output::{differs_from,write_failed,Temporary};
 use omva::{PErr,R};

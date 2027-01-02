@@ -81,11 +81,7 @@ pub fn decode_mb_cavlc(dec: &mut Decoder, br: &mut BitReader, mb_addr: usize, co
 }
 
 pub(super) fn decode_ipcm(dec: &mut Decoder, br: &mut BitReader, mb_addr: usize, qp_prev: i32) -> R<()> {
-    while !br.byte_aligned() {
-        if br.bit()? != 0 {
-            return Err(corrupt("invalid_bitstream", "nonzero PCM alignment bit"));
-        }
-    }
+    br.align_to_byte();
     let mut samples = [0u16; 768];
     let (sx, sy) = dec.sps.subsampling();
     let n = if dec.sps.chroma_array_type() == 0 { 256 } else { 256 + 512 / (sx * sy) };

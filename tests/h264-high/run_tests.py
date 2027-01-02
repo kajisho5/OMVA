@@ -1,10 +1,16 @@
-"""ITU-T H.264 §§7.3, 8.1, 8.2.2.1 and 8.5. All media is generated here."""
+"""ITU-T H.264 §§7.3, 8.1, 8.2.2.1 and 8.5. All media is generated here.
+
+The first part is about the decoder alone. The second one is about the programs that show
+or change the pictures of a movie."""
 from pathlib import Path
 import os
 import subprocess
+import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tests"))
+import movies
 EXE = ROOT / "target" / "release" / "examples" / ("h264_high_decode.exe" if os.name == "nt" else "h264_high_decode")
 
 
@@ -102,8 +108,52 @@ def compare(folder, fmt, depth, coder, lossless):
     check(folder, data, source if lossless else reference)
 
 
+def programs(folder):
+    moving = "testsrc2=size=%dx%d:rate=%d:duration=2" % (*movies.SIZE, movies.RATE)
+
+    def make(name, source, fmt, *options):
+        encoder = "libx264rgb" if fmt == "rgb24" else "libx264"
+        movies.run("ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", source, "-pix_fmt", fmt, "-c:v", encoder, *options, folder / name)
+        return folder / name
+
+    usual = ["-g", "20", "-bf", "3", "-qp", "20"]
+    ten = make("ten.mp4", moving, "yuv420p10le", *usual)
+    movies.check({ten: 10, make("one.mkv", moving, "yuv420p10le", "-g", "60", "-refs", "4", "-x264-params", "slices=3"): 10}, "h264", folder)
+    for fmt in ("yuv422p", "yuv422p10le", "yuv444p", "yuv444p10le"):
+        movies.check_colors(make("rich.mp4", moving, fmt, *usual), folder)
+    movies.check_colors(make("rich.mp4", moving, "rgb24", "-g", "20", "-qp", "0"), folder)
+    print("[OK] programs: more samples of colour, and R, G and B")
+    movies.check_gray(make("gray.mp4", moving, "gray", *usual), folder)
+    print("[OK] programs: gray")
+    movies.check_black(lambda source: make("dark.mp4", source, "yuv420p10le", "-qp", "0", "-g", "30"))
+
+    # Fields and pictures whose blocks are divided into fields have rows of colour that belong
+    # to the fields in turn. This is not for convert.
+    fields = make("fields.mp4", moving, "yuv420p10le", "-flags", "+ilme+ildct", "-x264-params", "tff=1", *usual)
+    size = movies.SIZE[0] * movies.SIZE[1] * 3
+    pictures = movies.decoded(fields, "yuv420p10le")
+    report = movies.program("frame", fields, "--time", f"{13.5 / movies.RATE:.6f}", "--output", folder / "f.png", "--overwrite")["frame"]
+    assert report["is_interlaced"], report
+    assert movies.decoded(folder / "f.png", "rgb24") == movies.shown(pictures[13 * size:][:size], 10, movies.BT601, True)
+    movies.check_refused(fields, "interlaced_not_supported", folder, "convert")
+    assert not movies.program("faults", fields)["not_examined"]
+    print("[OK] programs: interlaced pictures with 10 bits")
+
+    # A changed bit within the pictures is an error or changes a picture, and never ends the
+    # program in another way.
+    whole = ten.read_bytes()
+    at = whole.index(b"mdat") + 4
+    for i in range(24):
+        data = bytearray(whole)
+        data[at + (i * 2 + 1) * (len(data) - at) // 48] ^= 1 << i % 8
+        (folder / "bad.mp4").write_bytes(data)
+        r = subprocess.run([ROOT / "target/release/black", folder / "bad.mp4"], capture_output=True, text=True, timeout=20)
+        assert r.returncode == 0 or (r.returncode == 1 and r.stderr.startswith('{"error"')), (i, r)
+    print("[OK] programs: 24 damaged movies")
+
+
 def main():
-    subprocess.run(["cargo", "build", "--release", "--example", "h264_high_decode"], cwd=ROOT, check=True)
+    subprocess.run(["cargo", "build", "--release", "--bins", "--example", "h264_high_decode"], cwd=ROOT, check=True)
     with tempfile.TemporaryDirectory() as tmp:
         folder = Path(tmp)
         for fmt in range(4):
@@ -125,6 +175,7 @@ def main():
         for i in range(2048):
             check(folder, data[:1 + i * (len(data) - 8) // 2048])
         print("2048 distinct damaged streams rejected")
+        programs(folder)
 
 
 if __name__ == "__main__":

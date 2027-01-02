@@ -28,18 +28,27 @@ fn require(ok: bool, why: &str) -> R<()> {
     if ok { Ok(()) } else { Err(invalid(why)) }
 }
 
-pub struct Frame {
+#[derive(Clone)]
+pub struct Frame<T = u16> {
     pub source_index: u32,
     pub random_access: bool,
     pub width: u32,
     pub height: u32,
     pub depths: [u32; 2],
     pub chroma_format: u32,
-    pub planes: Vec<Vec<u16>>,
+    pub planes: Vec<Vec<T>>,
     pub color: ColorInfo,
     pub sample_aspect: Option<(u16, u16)>,
     /// The odd lines were taken at another moment than the even ones, or may have been.
     pub is_interlaced: bool,
+}
+
+/// A picture with its samples in the size that the decoder keeps them in: bytes if luma and
+/// colours have 8 bits.
+#[derive(Clone)]
+pub enum NativeFrame {
+    Bytes(Frame<u8>),
+    Words(Frame),
 }
 
 pub use syntax::access_units;
@@ -122,10 +131,10 @@ pub struct Decoded {
     slot: Arc<Slot>,
 }
 
-/// The luma samples of a picture, widened on demand for byte pictures. The row `y`
+/// The luma samples of a picture, where the decoder has written them. The row `y`
 /// begins at `y * stride`.
 pub struct Luma<'a> {
-    pub data: &'a [u16],
+    pub data: LumaData<'a>,
     pub stride: usize,
     pub width: u32,
     pub height: u32,
@@ -133,9 +142,20 @@ pub struct Luma<'a> {
     pub full_range: bool,
 }
 
+#[derive(Debug, PartialEq)]
+pub enum LumaData<'a> {
+    Bytes(&'a [u8]),
+    Words(&'a [u16]),
+}
+
 impl Decoded {
     pub fn frame(&self) -> R<Frame> {
         Ok(self.slot.get(&Helpers::new(0))?.frame(self.index))
+    }
+
+    /// The same without making words of bytes.
+    pub fn native(&self) -> R<NativeFrame> {
+        Ok(self.slot.get(&Helpers::new(0))?.native(self.index))
     }
 
     /// Write cropped planar samples in display format, low byte first.
@@ -569,7 +589,8 @@ mod tests {
         let frames = decoded.frame().unwrap();
         let mut bytes = Vec::new();
         decoded.write_planar(&mut bytes).unwrap();
-        assert_eq!(decoded.luma().unwrap().data, frames.planes[0]);
+        let LumaData::Bytes(luma) = decoded.luma().unwrap().data else { panic!("8 bits are kept as bytes") };
+        assert!(luma.iter().copied().map(u16::from).eq(frames.planes[0].iter().copied()));
         assert!(bytes.iter().copied().map(u16::from).eq(frames.planes.iter().flatten().copied()));
         frames.planes[0].clone()
     }

@@ -28,7 +28,7 @@ struct Block {
 
 // Use the sequence depth once, before entering the block and sample loops.
 pub(super) enum Planes {
-    Bytes(Vec<Vec<u8>>, OnceLock<Vec<u16>>),
+    Bytes(Vec<Vec<u8>>),
     Words(Vec<Vec<u16>>),
 }
 
@@ -42,9 +42,9 @@ pub(super) trait Sample: Copy + Default + Ord + Send + Sync {
 impl Sample for u8 {
     fn word(self) -> u16 { self as u16 }
     fn clipped(value: u16) -> Self { value as u8 }
-    fn pack(planes: Vec<Vec<Self>>) -> Planes { Planes::Bytes(planes, OnceLock::new()) }
+    fn pack(planes: Vec<Vec<Self>>) -> Planes { Planes::Bytes(planes) }
     fn unpack(planes: &Planes) -> Option<&[Vec<Self>]> {
-        if let Planes::Bytes(data, _) = planes { Some(data) } else { None }
+        if let Planes::Bytes(data) = planes { Some(data) } else { None }
     }
 }
 
@@ -171,13 +171,12 @@ pub(super) struct Saved {
 impl Saved {
     pub(super) fn luma(&self) -> Luma<'_> {
         let [left, right, top, bottom] = self.crop;
-        // Only callers of the borrowed word API need this compatibility copy.
-        let plane = match &self.planes {
-            Planes::Bytes(data, cache) => cache.get_or_init(|| data[0].iter().copied().map(u16::from).collect()),
-            Planes::Words(data) => &data[0],
-        };
+        let first = top as usize * self.width + left as usize;
         Luma {
-            data: &plane[top as usize * self.width + left as usize..],
+            data: match &self.planes {
+                Planes::Bytes(data) => LumaData::Bytes(&data[0][first..]),
+                Planes::Words(data) => LumaData::Words(&data[0][first..]),
+            },
             stride: self.width,
             width: self.width as u32 - left - right,
             height: self.height as u32 - top - bottom,
@@ -188,8 +187,15 @@ impl Saved {
 
     pub(super) fn frame(&self, index: u32) -> Frame {
         match &self.planes {
-            Planes::Bytes(data, _) => self.crop_frame(index, data),
-            Planes::Words(data) => self.crop_frame(index, data),
+            Planes::Bytes(data) => self.crop_frame(index, data, |v| v as u16),
+            Planes::Words(data) => self.crop_frame(index, data, |v| v),
+        }
+    }
+
+    pub(super) fn native(&self, index: u32) -> NativeFrame {
+        match &self.planes {
+            Planes::Bytes(data) => NativeFrame::Bytes(self.crop_frame(index, data, |v| v)),
+            Planes::Words(data) => NativeFrame::Words(self.crop_frame(index, data, |v| v)),
         }
     }
 
@@ -209,7 +215,7 @@ impl Saved {
     pub(super) fn write_planar(&self, out: &mut impl std::io::Write) -> R<()> {
         use crate::output::write_failed;
         match &self.planes {
-            Planes::Bytes(data, _) => {
+            Planes::Bytes(data) => {
                 for (i, plane) in data.iter().enumerate() {
                     for row in self.rows(i, plane) { out.write_all(row).map_err(write_failed)?; }
                 }
@@ -230,13 +236,13 @@ impl Saved {
         Ok(())
     }
 
-    fn crop_frame<T: Sample>(&self, index: u32, input: &[Vec<T>]) -> Frame {
+    fn crop_frame<T: Sample, U>(&self, index: u32, input: &[Vec<T>], change: impl Fn(T) -> U) -> Frame<U> {
         let [left, right, top, bottom] = self.crop;
         let width = self.width as u32 - left - right;
         let height = self.height as u32 - top - bottom;
         let planes = input.iter().enumerate().map(|(i, data)| {
             let mut plane = Vec::with_capacity(data.len());
-            for row in self.rows(i, data) { plane.extend(row.iter().map(|v| v.word())); }
+            for row in self.rows(i, data) { plane.extend(row.iter().map(|&v| change(v))); }
             plane
         }).collect();
         Frame { source_index: index, random_access: self.irap, width, height, depths: self.depths,

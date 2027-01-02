@@ -86,6 +86,7 @@ pub mod mp3;
 mod mp3_tables;
 pub mod movie;
 pub mod mpeg_audio;
+pub mod mpeg_audio_codec;
 pub mod mpeg2;
 pub mod mux;
 pub mod output;

@@ -16,7 +16,7 @@ import zipfile
 from fractions import Fraction
 
 import media
-from media import AV1, INTERLACED, MPEG2, RATE, VP9, X264, X265, ffmpeg, number_of, played, read, samples, size_of, tone, wave, with_edits, write
+from media import AV1, DEEP, INTERLACED, MPEG2, RATE, VP9, X264, X265, ffmpeg, number_of, played, read, samples, size_of, tone, wave, with_edits, write
 
 PROGRAMS = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "target", "release")
 MILLISECOND, PICTURE = Fraction(1, 1000), Fraction(1, 30)
@@ -415,6 +415,7 @@ def decode(score, folder):
     ask("MP3", folder("tagged.mp3", lambda path: ffmpeg(*sound, *mp3, path)), truth)
     rest = with_edits(plain, folder("rest.mp4"), [(2, PRIMING), (1, None), (3, PRIMING + 2)], b"soun")
     ask("AAC with a pause", rest, [[*channel[:2 * RATE], *[0] * RATE, *channel[2 * RATE:5 * RATE]] for channel in truth])
+    ask("MP2 in a transport stream", folder("sound.ts", lambda path: ffmpeg(*sound, "-c:a", "mp2", "-b:a", "256k", path)), truth)
     # Two halves without a tag, one with plain and one with joint stereo. What
     # each of them gives alone has to come out one behind the other.
     raw = [*mp3, "-write_xing", "0", "-id3v2_version", "0", "-reservoir", "0"]
@@ -428,6 +429,9 @@ def decode(score, folder):
     stated = read(flac)[26:42].hex()
     score.ask_of_files("FLAC with 24 bits", stated, lambda path: hashlib.md5(ffmpeg("-i", path, "-f", "s24le", "pipe:1")).hexdigest(),
                        "deep.wav", [flac], ["-i", flac, "-c:a", "pcm_s24le"])
+    deep = folder("deep-source.wav", lambda path: ffmpeg("-i", flac, "-c:a", "pcm_s24le", path))
+    score.ask_of_files("24 bits written as FLAC", stated, lambda path: hashlib.md5(ffmpeg("-i", path, "-f", "s24le", "pipe:1")).hexdigest(),
+                       "written.flac", [deep], ["-i", deep])
     data = bytearray(read(flac))
     data[len(data) // 2] ^= 0x55
     score.ask_of_files("FLAC with a changed byte", "refused", lambda path: "success", "changed.wav",
@@ -615,6 +619,7 @@ def frame(score, folder):
     # The B pictures in front of a later I picture refer to the group before it.
     ask("a picture of MPEG-2", 75, folder("mpeg2.ts", lambda path: ffmpeg("-i", plain, "-an", *MPEG2, "-g", "15", path)), 2.5)
     ask("a picture of interlaced H.264", 75, folder("interlaced.mp4", lambda path: ffmpeg("-i", plain, "-an", *INTERLACED, "-g", "60", path)), 2.5)
+    ask("a picture of H.264 in 4:2:2 with 10 bits", 75, folder("deep.mp4", lambda path: ffmpeg("-i", plain, "-an", *DEEP, "-g", "60", path)), 2.5)
     ask("a picture of Motion JPEG", 75, folder("mjpeg.mov", lambda path: ffmpeg("-i", plain, "-an", "-c:v", "mjpeg", "-q:v", "3", path)), 2.5)
     ask("a picture of PNG in MKV", 75, folder("png.mkv", lambda path: ffmpeg("-i", plain, "-an", "-c:v", "png", path)), 2.5)
     ask("a picture of FFV1 in MKV", 75, folder("ffv1.mkv", lambda path: ffmpeg("-i", plain, "-an", "-c:v", "ffv1", path)), 2.5)

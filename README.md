@@ -27,7 +27,7 @@ OMVA is ahead and where it is behind.
 | `extract` | Extract one audio track to M4A; the chosen track is stated in the report |
 | `join` | Stream-copy concatenation; refuses inputs whose stream parameters do not match |
 | `convert` | Change the volume of the sound to a loudness or by a gain (encoded as AAC-LC, measured again on what a decoder plays), give the pictures another size, part, frame, direction or rate (encoded as H.264, every picture decoded again; a turn copies them), add subtitles from SubRip or WebVTT as a track or draw them into the pictures with a font of yours, apply 86 filters for pictures and sound (fades, a logo, colours, blurs, equalizers, a second sound and more), and copy everything else, in one run |
-| `decode` | Decode AAC-LC audio (in MP4/M4A), MP3 (MPEG-1/2/2.5 Layer III), FLAC (every bit, compared with the checksum in the file), AC-3 and E-AC-3 (up to 5.1 channels), and uncompressed sound in movies and in AIFF, CAF and AU to WAV with self-contained decoders; the report includes measured peak/RMS statistics of the decoded audio |
+| `decode` | Decode AAC-LC audio (in MP4/M4A), MPEG audio (MP3, and MP1/MP2 from 16 kHz on), FLAC (every bit, compared with the checksum in the file), AC-3 and E-AC-3 (up to 5.1 channels), and uncompressed sound in movies and in AIFF, CAF and AU to WAV or FLAC, and WAV to FLAC, with self-contained codecs; the report includes measured peak/RMS statistics of the decoded audio |
 | `loudness` | Measure loudness (ITU-R BS.1770 / EBU R128) and normalize by gain adjustment; the normalized output is re-measured and verified against the target |
 | `silence` | Detect silent segments in PCM WAV audio; reports sample-exact segment boundaries with measured peaks, and verifies the detection with an independent second scan before reporting |
 | `black` | Detect black segments in the video track (H.264, HEVC, AV1, VP9, VP8, MPEG-2, FFV1, Motion JPEG or PNG) of a movie, or an animation in GIF or WebP; every picture that the movie shows is decoded by an in-house backend and examined; reports picture-exact boundaries (positions, ticks, seconds) with the luma threshold it used, and verifies the detection with independent second counts and a second scan before reporting. Slower than ffmpeg's `blackdetect` |
@@ -40,7 +40,7 @@ OMVA is ahead and where it is behind.
 `silence` is the second and `black` is the third. `frame` is the first
 consuming component of the in-house video decode backends for H.264,
 HEVC, AV1, VP9, VP8, MPEG-2, FFV1, JPEG, PNG, GIF, WebP and JPEG 2000. The one for H.264 decodes I, P and B
-slices (4:2:0, 8 bit; a request must start at an IDR picture), the one
+slices (any chroma format, 8 to 14 bit; a request must start at an IDR picture), the one
 for HEVC the version 1 and range extension profiles, those for AV1, VP9
 and VP8 all profiles. Those for H.264 and MPEG-2 also decode interlaced
 pictures. `frame` hands it the pictures that one picture depends on, and

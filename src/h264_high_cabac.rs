@@ -673,16 +673,17 @@ pub fn decode_skip_flag(dec: &Decoder, eng: &mut CabacEngine, mb_addr: usize) ->
 }
 
 /// An I_PCM macroblock (§7.3.5): its samples begin at the next whole byte, and
-/// the arithmetic decoder starts anew behind them.
+/// the arithmetic decoder starts anew behind them. The bits in front of that byte
+/// should be zero, but x264 writes others into some pictures.
 fn read_pcm(dec: &mut Decoder, eng: &mut CabacEngine, mb_addr: usize) -> R<()> {
-    let pos = eng.registers.bit_pos();
+    let begin = eng.registers.bit_pos().div_ceil(8);
     let data = eng.registers.data;
-    let bytes = data.get(pos / 8..).ok_or_else(|| corrupt("invalid_bitstream", "truncated PCM data"))?;
+    let bytes = data.get(begin..).ok_or_else(|| corrupt("invalid_bitstream", "truncated PCM data"))?;
     let mut br = super::BitReader::new(bytes);
-    br.skip((pos % 8) as u32);
     let qp = super::qp_pred(dec, mb_addr);
     super::cavlc::decode_ipcm(dec, &mut br, mb_addr, qp)?;
-    eng.registers = Registers::start(data, pos / 8 + br.pos_bits() / 8)?;
+    // Each plane has a multiple of 8 samples, so they end with a whole byte at any depth.
+    eng.registers = Registers::start(data, begin + br.pos_bits() / 8)?;
     Ok(())
 }
 

@@ -621,13 +621,13 @@ def main():
          "-c:v", "libx264", "-pix_fmt", "yuv420p",
          os.path.join(tmp, "vidonly.mp4")])
     out = os.path.join(tmp, "err.wav")
-    # Layer II is rejected as an unsupported format.
+    # The standards have no Layer II below 16 kHz. Frames of 160 kbit/s and 8 kHz.
     layer2 = os.path.join(tmp, "layer2.mp2")
-    run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", sine,
-         "-ac", "1", "-c:a", "mp2", layer2])
+    with open(layer2, "wb") as f:
+        f.write((b"\xff\xe5\xe8\x00" + bytes(2876)) * 4)
     expect_error("layer2-input",
                  [layer2, "--output", out],
-                 "unsupported_format", out)
+                 "unsupported_profile", out)
     # A truncated MP3 is a corrupt file.
     trunc = os.path.join(tmp, "trunc.mp3")
     with open(os.path.join(tmp, "mp3_sine.mp3"), "rb") as f:

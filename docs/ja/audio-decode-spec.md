@@ -3,16 +3,16 @@
 | 項目 | 内容 |
 |---|---|
 | 文書名 | OMVA decode 契約仕様 |
-| 版 | 0.9-draft（2027-01-02） |
+| 版 | 0.10-draft（2027-01-02） |
 | 状態 | **ドラフト・未公開**。バージョン 0.3 までの本仕様は、先に作られた実装の挙動を書き起こしたものだった。Fable レビュー（2026-12-07）指摘 #2「音声デコード部品の契約仕様が存在しないのに、3仕様が規範として参照している」への対応として起草した。バージョン 0.4 からは仕様を先に決め、実装がそれに従う |
-| 参照実装 | kajisho5/OMVA の decode（パッケージのバージョン 0.1.0、Rust、外部クレートゼロ）。デコーダ（AAC-LC、MP3、FLAC、AC-3、E-AC-3）と、音を時刻に合わせて置く処理は、ライブラリクレート `omva` にある。analyze も同じコードを使う |
-| 一次規格への参照 | ISO/IEC 14496-12（ISO BMFF、MP4/MOV の構造）、ISO/IEC 14496-3（MPEG-4 Audio、AAC のビットストリームと AudioSpecificConfig）、ISO/IEC 11172-3 / 13818-3（MPEG Audio、Layer III のフレーム構造）、RIFF/WAVE 形式（Microsoft、WAVE Format 仕様。出力形式として参照）、EBU Tech 3306（RF64。4 GiB を超える WAV ファイル） |
+| 参照実装 | kajisho5/OMVA の decode（パッケージのバージョン 0.1.0、Rust、外部クレートゼロ）。デコーダ（AAC-LC、MPEG 音声、FLAC、AC-3、E-AC-3）と、音を時刻に合わせて置く処理は、ライブラリクレート `omva` にある。analyze も同じコードを使う |
+| 一次規格への参照 | ISO/IEC 14496-12（ISO BMFF、MP4/MOV の構造）、ISO/IEC 14496-3（MPEG-4 Audio、AAC のビットストリームと AudioSpecificConfig）、ISO/IEC 11172-3 / 13818-3（MPEG Audio、3つのレイヤーのフレーム構造）、RIFF/WAVE 形式（Microsoft、WAVE Format 仕様。出力形式として参照）、EBU Tech 3306（RF64。4 GiB を超える WAV ファイル） |
 | 参照する仕様 | probe 契約仕様 0.3（ファイルの形式、MPEG オーディオのフレーム、WAV）、ムービーモデル仕様 0.3（MP4/MOV の読み方と、ムービーが何をいつ再生するか） |
 
 ## 1. この仕様の位置づけ
 
 - OMVA の仕様として公開するのは「部品の契約」である（全体設計 §8）。decode の契約とは: **何を受け付け（入力）、何を返すか（出力 WAV とレポート）、どう失敗するか（エラー）** の3点の約束を指す。実装方法（言語、内部の処理手順そのもの）は契約に含めない。ただし判定手順やフィールドの導出方法は「同じ入力に同じ出力を返す」ことを保証するために必要な範囲で本仕様が規定する
-- decode の責任は「圧縮音声を PCM の WAV に戻す」ことに限る。loudness / silence は圧縮音声を直接受けず、本部品の出力 WAV を入力とする（loudness 仕様 §3、silence 仕様 §3）。analyze は「decode と同一のデコード」を前提に測定値を定義する（analyze 仕様 §7.2）。本仕様はその3仕様が規範として参照する前提をここで定義する
+- decode の責任は「圧縮音声を PCM に戻し、何も失わずに WAV か FLAC で書き出す」ことに限る。loudness / silence は圧縮音声を直接受けず、本部品の出力 WAV を入力とする（loudness 仕様 §3、silence 仕様 §3）。analyze は「decode と同一のデコード」を前提に測定値を定義する（analyze 仕様 §7.2）。本仕様はその3仕様が規範として参照する前提をここで定義する
 - 適合の名乗り: 本仕様のこのバージョンに適合する実装は「OMVA decode 仕様 (バージョン) 適合」を名乗れる。適合の判定方法は §12。ただし §12 の波形基準は誤差ベースであり、出力のバイト一致は適合条件に含めない（§14-1）
 - 「正しさ」の最終根拠は一次規格と本仕様の定義であり、ffmpeg の出力との一致ではない。一致確認は移行期の検証手段にすぎない（全体設計 §8「意味論の独立」）
 - 規範表現: 本仕様で「**なければならない**」「**してはならない**」と書いた規定は適合の必須条件である。「**出力される**」「**省略される**」は適合実装の観測可能な挙動を定義する。「参照実装では〜」と書いた箇所は情報提供であり、規定ではない
@@ -27,7 +27,7 @@ decode [--format <形式>] [--overwrite] [--track <n>] <入力ファイル> --ou
 ```
 
 - `--format` は `json` / `xml` / `csv` のいずれか（大文字小文字を区別する）。省略時は `json`
-- `--output` は必須であり、出力 WAV のパスを指定する。`--output <値>` と `--output=<値>` の両形式を認める
+- `--output` は必須であり、出力のパスを指定する。`.flac` で終わる場合、出力は FLAC ファイル（§7.5）、それ以外では WAV ファイルになる。`--output <値>` と `--output=<値>` の両形式を認める
 - `--track` は音声トラックの選択であり、音声トラックの中での順番（1始まり）を指定する。省略時は `1`。`--track <値>` と `--track=<値>` の両形式を認める。値の解釈は §2.2 の条件4による
 - `--overwrite` は出力ファイルが既に存在する場合の上書きを許可するフラグである
 - `--format` / `--track` / `--output` は複数回指定でき、その場合は**最後の指定**が有効になる。オプションと位置引数の順序は自由である
@@ -57,7 +57,7 @@ decode [--format <形式>] [--overwrite] [--track <n>] <入力ファイル> --ou
 
 1. **output_is_input**: 出力パスと入力パスが同じファイルを指す（§10）。両方が存在する場合は、シンボリックリンクを解決してから比べる。それ以外は、絶対パスで比べる
 2. **output_exists**: 出力パスにファイルが存在し、`--overwrite` が無い
-3. **unsupported_output**: 出力パスが `.wav` で終わらない（大文字小文字を区別しない）
+3. **unsupported_output**: 出力パスが `.wav` でも `.flac` でも終わらない（大文字小文字を区別しない）
 4. **入力を開く**: probe 仕様 §2.4 の規則による。存在しなければ file_not_found、通常のファイルでないか読めなければ io_error になる
 
 この順序のため、入力ファイルが存在しない場合でも、出力側の問題（1〜3）が先に報告されることがある。
@@ -86,8 +86,8 @@ decode [--format <形式>] [--overwrite] [--track <n>] <入力ファイル> --ou
 | フレームだけのファイル（`ac3`、`eac3`、`adts`） | §4 と ac3-spec.md |
 | AVI、FLV、Ogg、MPEG-PS、MXF、AIFF、CAF、AU | §4 と containers-spec.md |
 | 最初のフレームが Layer III の MPEG オーディオ | §6 |
-| 最初のフレームが Layer I か II の MPEG オーディオ | unsupported_format / unsupported_format |
-| WAV | unsupported_format / unsupported_format。decode は PCM を入力に取らない |
+| 最初のフレームが Layer I か II の MPEG オーディオ | §6.5 |
+| WAV | 出力が FLAC なら、サンプルを §7.5 のとおりに書き出す。それ以外は unsupported_format / unsupported_format。WAV から WAV では、することが無い |
 | エラー | 同じエラーを、同じ `details` で返す。WavPack や ASF のように、probe が名前を知っている形式なら、unsupported_format / unsupported_format になり、`details` がその名前を示す |
 
 ## 4. ISO BMFF 経路（MP4 / MOV / M4A）
@@ -103,7 +103,7 @@ decode [--format <形式>] [--overwrite] [--track <n>] <入力ファイル> --ou
 
 1. 音声トラックが1つも無ければ unsupported_format / no_audio_track になる
 2. `--track` の値（既定 1）が 1 〜 音声トラック数の範囲外であれば invalid_argument / track_out_of_range になる（メッセージには有効範囲が含まれる）
-3. トラックのサンプルが使うサンプルエントリが `fLaC` であれば、トラックは FLAC であり、§5.1 と §5.2 の代わりに flac-spec.md §4 と §6 に従う。設定は `dfLa` ボックスにある。手順 4 と 5 は、それに合わせて適用する。エントリが `ac-3`、`ec-3`、または objectTypeIndication が 0xA5 か 0xA6 の `mp4a` であれば、トラックは AC-3 か E-AC-3 であり、代わりに ac3-spec.md §4 に従う。エントリが `.mp3` か、objectTypeIndication が 0x6B か 0x69 の `mp4a` で、フレームがレイヤーIII であれば、トラックは MP3 である。圧縮していない音声のエントリであれば、圧縮していない音声である。この2つには containers-spec.md §5 と §6 を適用する。そうでなく、サンプルエントリのどれかが `mp4a` でないか、その `esds` の objectTypeIndication が 0x40 以外であれば、unsupported_format / unsupported_codec になる。MPEG 音声のレイヤーI と II や、暗号化された音声（`enca`）がこれに当たる。サンプルの無いトラックは、最初のエントリで判定する。`esds` は probe 仕様 §5.4 の規則で探す。この規則は QuickTime（MOV）のエントリも対象にしている
+3. トラックのサンプルが使うサンプルエントリが `fLaC` であれば、トラックは FLAC であり、§5.1 と §5.2 の代わりに flac-spec.md §4 と §6 に従う。設定は `dfLa` ボックスにある。手順 4 と 5 は、それに合わせて適用する。エントリが `ac-3`、`ec-3`、または objectTypeIndication が 0xA5 か 0xA6 の `mp4a` であれば、トラックは AC-3 か E-AC-3 であり、代わりに ac3-spec.md §4 に従う。エントリが `.mp3` か、objectTypeIndication が 0x6B か 0x69 の `mp4a` で、フレームがレイヤーIII であれば、トラックは MP3 である。`.mp2` か、ほかのレイヤーのフレームであれば、MP1 か MP2 である（§6.5）。圧縮していない音声のエントリであれば、圧縮していない音声である。この2つには containers-spec.md §5 と §6 を適用する。そうでなく、サンプルエントリのどれかが `mp4a` でないか、その `esds` の objectTypeIndication が 0x40 以外であれば、unsupported_format / unsupported_codec になる。暗号化された音声（`enca`）がこれに当たる。サンプルの無いトラックは、最初のエントリで判定する。`esds` は probe 仕様 §5.4 の規則で探す。この規則は QuickTime（MOV）のエントリも対象にしている
 4. `esds` が無いか、その中に AudioSpecificConfig（ASC）が無ければ、corrupt_file / missing_required_box になる
 5. ASC を読む（§5.1）。サンプルレートとチャンネル数は、サンプルエントリからではなく ASC から得る。使われているエントリの ASC が、異なるサンプルレートやチャンネル数を示していれば、unsupported_format / unsupported_format になる
 6. サンプルの合成オフセットが一定でなければ、unsupported_format / unsupported_format になる。音声のフレームは、デコードする順に提示されるものである
@@ -215,7 +215,7 @@ ASC は ISO/IEC 14496-3 の AudioSpecificConfig として次の規則で解釈�
 
 フレームヘッダは probe 仕様 §6.2 のとおりとする。その上で、decode の対応範囲は次のとおりである。
 
-- **レイヤは Layer III のみ**である（§3）
+- **Layer III** について述べる。ほかのレイヤーは §6.5 による
 - **バージョンとサンプルレート**: MPEG-1 は {44100, 48000, 32000}、MPEG-2 は {22050, 24000, 16000}、MPEG-2.5 は {11025, 12000, 8000}（単位 Hz）。フレームあたりサンプル数は MPEG-1 で 1152、それ以外で 576。グラニュル数は MPEG-1 で 2、それ以外で 1
 - **ビットレート**: フレームごとに変わってよい（VBR）。ビットレート指標 0（フリーフォーマット）には対応しない
 - **チャンネル**: チャンネルモードが 3（シングルチャンネル）のとき 1、それ以外のとき 2 である。ジョイントステレオ（モード 1）の MS / intensity 処理に対応する
@@ -245,11 +245,21 @@ ASC は ISO/IEC 14496-3 の AudioSpecificConfig として次の規則で解釈�
 - decode.trim_source は、タグフレームが遅延とパディングを示していれば `info_tag`、それ以外は `none` になる
 - **ID3 タグの中の iTunSMPB は読まない**（§14-3）。MP4 ファイルでは §5.3 に従う
 
-## 7. 出力 WAV
+### 6.5 レイヤーI と II
+
+デコードは、Layer III（§6.3）と同じ範囲で ISO/IEC 11172-3 と 13818-3 に従う。§6.1 と §6.2 を、次の違いを除いて適用する。
+
+- フレームのサンプル数は、バージョンによらず、レイヤーI で 384、レイヤーII で 1152 である。フレームは自分のデータを全て含むので、無音にするフレーム（§6.3）は無い
+- 遅延を示すタグは無い。出力はフレームが含む全てのサンプルで、trim_source は `none` になる。ムービーの中では、いつもどおり編集リストに従う
+- フレームの音は、後ろの 480 サンプルに続く。そのため、必要な最初のフレームの前の2フレームもデコードする
+- 拒否するのは、規格がこれらのレイヤーに定めていない 16000 Hz 未満のサンプルレート（unsupported_format / unsupported_profile）、フリーフォーマット、ディエンファシスを求めるフレーム（unsupported_format / unsupported_format）である
+- 値は 64 ビットで計算し、§7.2 のとおりに 16 ビットにする。テストでは、ffmpeg の実数のデコーダ（`mp2float`）との差は最大2段階である。こちらは 32767 の代わりに 32768 を掛ける。ffmpeg が通常使うデコーダ `mp2` は整数で計算し、どちらからもずれる
+
+## 7. 出力
 
 ### 7.1 形式
 
-- 出力は、16ビット符号付きリトルエンディアン（pcm_s16le）のサンプルを持つ WAV ファイルである。フレームごとに全チャンネルをインターリーブする。ヘッダの後ろにはサンプルだけが続く。FLAC では §7.4 に従う
+- 出力は、16ビット符号付きリトルエンディアン（pcm_s16le）のサンプルを持つ WAV ファイルである。フレームごとに全チャンネルをインターリーブする。ヘッダの後ろにはサンプルだけが続く。FLAC では §7.4 に従う。出力パスが `.flac` で終わる場合は、代わりに §7.5 のファイルになる
 - **4 GiB まで**は、ヘッダは 44 バイトである。`RIFF` サイズ = 36 + データ長。`fmt ` チャンクは16バイトで、audio_format = 1（PCM）、channels、sample_rate、byte_rate = sample_rate × channels × 2、block_align = channels × 2、bits_per_sample = 16。その後ろに、長さを持つ `data` チャンクが続く
 - **それを超える場合**、つまり 36 + データ長 が 0xFFFFFFFF 以上の場合は、RF64 ファイルとし、ヘッダは 80 バイトになる。サイズが 0xFFFFFFFF の `RF64`、`WAVE`、28 バイトの `ds64` チャンク（ファイルのサイズ − 8、データ長、チャンネルあたりのサンプル数を u64 で、表の長さ 0 を u32 で持つ）、同じ `fmt ` チャンク、長さが 0xFFFFFFFF の `data` である。48 kHz ステレオでは、6時間12分からこれに当たる。probe 仕様 §7 はこのファイルを読め、ffmpeg 9.1 も読める
 
@@ -278,6 +288,15 @@ FLAC をデコードすると、エンコードする前のサンプルがその
 - マスクは、入力が示すもの（flac-spec.md §3-3）を使う。無ければ RFC 9639 §9.1.3 の標準の割り当てとし、1〜8 チャンネルの順に 0x4、0x3、0x7、0x33、0x37、0x3F、0x70F、0x63F である
 - サンプル全体のバイト数が奇数なら、後ろに 0 を1バイト置く。チャンクのサイズには数えない
 
+### 7.5 FLAC での出力
+
+出力パスが `.flac` で終わる場合、同じサンプルを FLAC ファイル（RFC 9639）として書き出す。§7.4 のものは元のビット数のまま、ほかは §7.2 の 16 ビットで書く。
+
+- ファイルには、サンプル数と音の MD5 を示す STREAMINFO、コメントブロック、4,096 サンプルずつのフレームが入る。スレッドの数に関係なく、同じ入力からは同じバイト列ができる
+- FLAC では、チャンネル数ごとにスピーカーが決まっている（RFC 9639 §9.1.3）。入力がほかのスピーカーを示していれば、コメント `WAVEFORMATEXTENSIBLE_CHANNEL_MASK` に書く。これはほかのプログラムも書き、decode も読むものである
+- 実数で保存された音は、情報が失われるので unsupported_format / unsupported_output とする。扱えるのは 1〜8 チャンネル、4〜32 ビット、1,048,575 Hz までで、それ以外は unsupported_format / unsupported_format になる
+- 入力として WAV ファイルを受け付ける。0.9 までは、入力は圧縮されたものに限っていた
+
 ## 8. 検証（入口 probe → 実行 → 出口 probe）
 
 全部品共通の流れ（全体設計 §4）に従い、decode は処理の前に入力を、処理の後に出力を実測し、両者を比べる。そのために、自分のプロセスの中で probe のコードを使う。
@@ -290,11 +309,13 @@ FLAC をデコードすると、エンコードする前のサンプルがその
 
 サンプルはブロックごとに書き出す。各ブロックは、ファイルから読み戻し、まだメモリにある復号した PCM と比べる。読んだバイトからはダイジェストを計算する。全て書き終えたら、ファイルを改めて開き、probe 仕様 §7 の規則でヘッダを読み、ヘッダが示すサンプルからもう一度ダイジェストを計算する。checks はレポートに次の順序で現れる。どのコーデックでも同じだが、最後のものは FLAC にだけある。
 
+FLAC ファイルは、書いている間には読み戻さない。書き終えた後に改めて開き、本部品のデコーダで全体をデコードする。この場合、check `mismatched_samples` は無い。`data_digest` が、エンコーダに渡したサンプルの MD5 と、ファイルからデコードしたサンプルの MD5 を比べる。
+
 | name | expected | actual | ok の条件 |
 |---|---|---|---|
 | stream_count | 1 | 出力のストリーム数 | 完全一致 |
 | stream0.codec_type | `audio` | 出力 streams[0] の codec_type | 完全一致 |
-| stream0.codec_name | `pcm_s16le`。FLAC では §7.4 による | 出力 streams[0] の codec_name | 完全一致 |
+| stream0.codec_name | `pcm_s16le`。FLAC では §7.4 による。§7.5 では `flac` | 出力 streams[0] の codec_name | 完全一致 |
 | stream0.sample_rate | 入力の選択ストリームの sample_rate | 出力 streams[0] の sample_rate | 完全一致 |
 | stream0.channels | 入力の選択ストリームの channels | 出力 streams[0] の channels | 完全一致 |
 | stream0.duration | 入力がその音を再生する長さ | 出力 streams[0] の duration | 差が T 以下 |
@@ -305,6 +326,8 @@ FLAC をデコードすると、エンコードする前のサンプルがその
 | output_size | ヘッダとサンプルの長さ | ファイルのバイト数 | 完全一致 |
 | mismatched_samples | `0` | ファイルと復号した PCM の間で対応しないサンプルの数 | ちょうど 0 |
 | data_digest | 比べたバイト列のダイジェスト | 完成したファイルのサンプルのダイジェスト | 完全一致 |
+| bits_per_sample | サンプルのビット数 | 出力が示すビット数 | 完全一致。出力が FLAC の場合だけにある |
+| channel_mask | スピーカー、または `usual` | 出力が示すスピーカー | 完全一致。出力が FLAC の場合だけにある |
 | source_md5 | 入力が示す MD5 | デコードしたサンプルの MD5 | 完全一致。入力が MD5 を示し、その全サンプルを出力する場合だけにある。違っていれば入力が壊れているので、check の不合格ではなく corrupt_file / invalid_bitstream とする |
 
 - **入力がその音を再生する長さ**は、MP4 では、ムービーが示す、最初の部分の始まりから最後の部分の終わりまでの時間で、間の休止を含む。部分が1つなら、probe が報告する duration と同じである。ただし、最後のフレームは最大で 1,024 サンプルと数える。MP3 では、probe が報告する duration である
@@ -342,8 +365,8 @@ mismatched_samples より上の check が比べるのは、ヘッダと個数で
 | decode.audio_tracks | 整数 | - | 常時 | MP4 経路: 音声トラックの総数。MP3 経路: 常に 1 |
 | decode.selected_audio_track | 整数（1 以上） | - | 常時 | 選択された音声トラックの順番（1始まり） |
 | decode.selected_stream_index | 整数（0 以上） | - | 常時 | MP4 経路: 全 trak の中での添字（0始まり。音声でないトラックも数える）。MP3 経路: 常に 0 |
-| decode.codec_name | 文字列 | - | 常時 | MP4 経路: 選択トラックのコーデック名（成功時は `aac`、`flac`、`ac3`、`eac3`、`mp3`、`pcm_…`、`mulaw`、`alaw` のいずれか）。MP3 経路: `mp3` |
-| decode.profile | 文字列 | - | 常時 | AAC 経路: `LC`。FLAC: `lossless`。AC-3: `AC-3` か `E-AC-3`。圧縮していない音声: `uncompressed`。MP3: `MPEG-1 Layer III` / `MPEG-2 Layer III` / `MPEG-2.5 Layer III` のいずれか |
+| decode.codec_name | 文字列 | - | 常時 | MP4 経路: 選択トラックのコーデック名（成功時は `aac`、`flac`、`ac3`、`eac3`、`mp1`、`mp2`、`mp3`、`pcm_…`、`mulaw`、`alaw` のいずれか）。MP3 経路: `mp1`、`mp2`、`mp3` のいずれか |
+| decode.profile | 文字列 | - | 常時 | AAC 経路: `LC`。FLAC: `lossless`。AC-3: `AC-3` か `E-AC-3`。圧縮していない音声: `uncompressed`。MP3: `MPEG-1 Layer III` / `MPEG-2 Layer III` / `MPEG-2.5 Layer III` のいずれか。ほかのレイヤーでは `Layer I` か `Layer II` になる |
 | decode.frames | 整数 | - | 常時 | 選択トラックのフレーム数。MP3 のタグフレームは数えない |
 | decode.samples_per_channel | 整数 | サンプル | 常時 | 出力のチャンネルあたりサンプル数（§5.3 / §6.4） |
 | decode.priming_samples | 整数 | サンプル | 常時 | 出力より前にあるサンプルの数（§5.3 / §6.4） |
@@ -358,7 +381,7 @@ mismatched_samples より上の check が比べるのは、ヘッダと個数で
 | decode.silent_frames | 整数 | - | 常時 | データの始まりがファイルに無いため、無音としてデコードしたフレームの数（§6.3）。AAC 経路: 0 |
 | decode.trim_source | 文字列 | - | 常時 | decode.priming_samples と decode.trailing_samples を何が示しているか。`edit_list` / `itunsmpb`（§5.3）、`info_tag`（MP3。§6.4）、`none` のいずれか |
 | streams[].index | 整数 | - | 常時 | 常に 0（streams は要素1つだけである） |
-| streams[].codec_name | 文字列 | - | 常時 | `pcm_s16le`（出力 WAV の記述である）。FLAC では §7.4 による |
+| streams[].codec_name | 文字列 | - | 常時 | `pcm_s16le`（出力の記述である）。FLAC では §7.4 による。§7.5 では `flac` |
 | streams[].codec_type | 文字列 | - | 常時 | 常に `audio` |
 | streams[].samples | 整数 | サンプル | 常時 | decode.samples_per_channel と同じ値 |
 | streams[].duration | 数値 | 秒 | 常時 | samples_per_channel / sample_rate。表記は §9.3 |
@@ -424,13 +447,13 @@ mismatched_samples より上の check が比べるのは、ヘッダと個数で
 | io_error | file_not_found | 入力が存在しない（§2.4） |
 | io_error | io_error | 入力が通常のファイルでない、または読み取りに失敗した（§2.4） |
 | io_error | write_failed | 新しいファイルの書き込み、読み戻し、rename のいずれかに失敗した（§7.3） |
-| unsupported_format | unsupported_format | decode が読む形式のどれでもない。WAV と MPEG Layer I / II を含む（§3）。トラックのサンプルエントリが異なるサンプルレートやチャンネル数を示している、または合成オフセットが一定でない（§4.2）。MP3 ファイルに別のストリームのフレームがある（§6.1）、または 16000 Hz 未満の混合ブロックがある（§6.3）。ムービーモデルがこのコードで拒否するもの |
+| unsupported_format | unsupported_format | decode が読む形式のどれでもない、または WAV で出力が FLAC でない（§3）。フリーフォーマットかディエンファシスのあるレイヤーI か II（§6.5）、または FLAC に入らない音（§7.5）。トラックのサンプルエントリが異なるサンプルレートやチャンネル数を示している、または合成オフセットが一定でない（§4.2）。MP3 ファイルに別のストリームのフレームがある（§6.1）、または 16000 Hz 未満の混合ブロックがある（§6.3）。ムービーモデルがこのコードで拒否するもの |
 | unsupported_format | external_media_data | トラックのサンプルが別のファイルにある（ムービーモデル仕様 §3.2） |
-| unsupported_format | unsupported_output | §2.4 のチェック3（出力パスが .wav で終わらない） |
+| unsupported_format | unsupported_output | §2.4 のチェック3（出力パスが .wav でも .flac でも終わらない）、または FLAC ファイルに対する実数の音（§7.5） |
 | unsupported_format | no_audio_track | MP4 経路で音声トラックが1つも無い（§4.2-1） |
 | unsupported_format | no_samples | トラックにサンプルが無い、またはムービーがそのどれも再生しない（§4.2-8）。MP3 ファイルのタグに従うと、サンプルが1つも残らない（§6.4） |
-| unsupported_format | unsupported_codec | 選択トラックのコーデックが AAC、FLAC、AC-3、E-AC-3、MP3、圧縮していない音声のどれでもない（§4.2-3） |
-| unsupported_format | unsupported_profile | ASC の audioObjectType が 2 でない（§5.1） |
+| unsupported_format | unsupported_codec | 選択トラックのコーデックが AAC、FLAC、AC-3、E-AC-3、MP1、MP2、MP3、圧縮していない音声のどれでもない（§4.2-3） |
+| unsupported_format | unsupported_profile | ASC の audioObjectType が 2 でない（§5.1）。16000 Hz 未満のレイヤーI か II（§6.5） |
 | unsupported_format | unsupported_sample_rate | ASC のサンプルレート指標が 12〜14、または明示レートが標準表に無い（§5.1） |
 | unsupported_format | unsupported_channel_config | ASC の channelConfiguration が 1・2 でない（§5.1） |
 | unsupported_format | unsupported_frame_length | ASC の frameLengthFlag が 1（§5.1） |
@@ -481,12 +504,12 @@ ffmpeg 9.1 の同等操作（`ffmpeg -i input -map 0:a:N out.wav`）と比べる
 
 劣る軸は次のとおりであり、隠さずに申告する。
 
-- **対応範囲**: コーデックは AAC-LC、MP3、FLAC、AC-3、E-AC-3 と、圧縮していない音声のみである。AAC と MP3 では、チャンネルは 1〜2、サンプルレートは標準表の範囲に限る。ffmpeg は実質あらゆるコーデック・形式に対応する
+- **対応範囲**: コーデックは AAC-LC、MPEG 音声、FLAC、AC-3、E-AC-3 と、圧縮していない音声のみである。AAC と MPEG 音声では、チャンネルは 1〜2、サンプルレートは標準表の範囲に限る。ffmpeg は実質あらゆるコーデック・形式に対応する
 - **1つのコアでの速度（実測）**: どちらもプロセッサコアを1つしか使えない場合、10分の音では、decode は AAC で ffmpeg の 1.4 倍（1.45 秒と 1.05 秒）、MP3 で 1.6 倍（2.36 秒と 1.45 秒）の時間がかかる。出力を読み戻して比べていることと、デコーダのベクトル命令が少ないことによる
 - **損傷のあるファイル**: 損傷したフレームが1つあるか、最後のフレームが途中で切れていると、decode はファイル全体を拒否する。ffmpeg は、メッセージを出して残りを出力する（§14-6）
 - **どこにも書かれていないエンコーダのサンプル（実測）**: 出力に残る（§5.3）。エンコーダが FAAC の場合、ffmpeg は 1,024 サンプルを除去する。ほかのエンコーダでは、ffmpeg も decode と同じ動作をするが、そのことを知らせない
 - **PNS の波形一致**: PNS は決定的だが他デコーダとサンプル単位では一致しない（エネルギーでのみ一致する。§12）
-- **入力コンテナ**: AAC in LATM などには対応しない。WAV ファイルは、復号するものが無いため拒否する
+- **入力コンテナ**: AAC in LATM などには対応しない。WAV ファイルは、出力が FLAC でなければ、復号するものが無いため拒否する
 
 ## 12. 適合性テスト
 
@@ -497,7 +520,8 @@ ffmpeg 9.1 の同等操作（`ffmpeg -i input -map 0:a:N out.wav`）と比べる
 3. **波形の一致（決定的フィクスチャ）**: 基準のデコーダの結果と比較し、サンプルごとの絶対誤差の最大値が **64 LSB 以下**、かつ波形差分の RMS 誤差が **2 LSB 以下**であること。48kHz ステレオおよび 32kHz モノラルのフィクスチャでは、最大絶対誤差の基準は **128 LSB 以下**とする（RMS 誤差の基準は同じ）。フィクスチャには、§5.2 のジョイントステレオの規則を使うステレオのファイルを含めなければならない。M と S の両方、M だけ、同相と逆相の intensity を、長い窓と短い窓で確かめる。ノイズの共有は、ffmpeg 9.1 が行わないため除く。MP3 では、MPEG-2 と MPEG-2.5 の低いサンプルレートのファイルを含めなければならない
 4. **エネルギーの一致（PNS を含むフィクスチャ）**: サンプル単位の比較は行わない。基準のデコーダの結果と比較し、1024 サンプルのフレームごとの RMS の差が **15% 以下**、スペクトルを16等分した各部分のファイル全体での平均レベルの差が **0.75 dB 以下**であること。ビットストリームでのノイズのエネルギーの1段階は 1.5 dB（振幅で 19%）なので、どちらの基準も、起こりうる最小の誤りより小さい。これより大きく下げることはできない。乱数の値が違うだけの ffmpeg 9.1 と FAAD2 2.11.1 でも、1フレームで最大 6% の差が出る。フィクスチャは、かなりの割合のバンドにノイズを含み、無音に近いフレームを含まないものでなければならない
 5. **エラーの一致**: 次の各ケースで、本仕様の表どおりの category / code が返り、出力ファイルが残らないこと:
-   - MPEG Layer II のストリーム → unsupported_format / unsupported_format
+   - 8000 Hz の MPEG Layer II のストリーム → unsupported_format / unsupported_profile
+   - 実数の音から FLAC → unsupported_format / unsupported_output
    - 途中で切断された MP3 → corrupt_file / truncated
    - 2つのフレームの間に無関係なバイトがある MP3 → corrupt_file / invalid_bitstream
    - サンプルレートの異なる2つの MP3 ファイルをつないだもの → unsupported_format / unsupported_format
@@ -570,6 +594,7 @@ decode が一部のデコーダとしか一致しない点は、ISO/IEC 13818-3 
 
 | 版 | 日付 | 内容 |
 |---|---|---|
+| 0.10-draft | 2027-01-02 | **レイヤーI と II の MPEG 音声（§6.5）と、FLAC での出力（§7.5）。** そのための WAV の読み取り。これまでは、すべて拒否していた。ほかの入力に対する WAV ファイルは、これまでと同じである |
 | 0.9-draft | 2027-01-02 | **ムービーの中の MP3、圧縮していない音声、8つのコンテナの追加（§3、§4.2、containers-spec.md）。** これまでは、すべて拒否していた。ほかの入力に対する出力は、これまでと同じである |
 | 0.8-draft | 2027-01-02 | **AC-3、E-AC-3、フレームだけのファイル（§3、§4.2、ac3-spec.md）。** 16 ビットで 6 チャンネルまで書き出し、ヘッダにスピーカーの割り当てを書く。フィールド `decode.dialogue_level` と、CSV の `decode` の行の最後に列を1つ加えた。ADTS ヘッダ付きの `.aac` も読む。これまではどれも unsupported_format だった |
 | 0.7-draft | 2027-01-01 | **FLAC（§4.2、§7.4、flac-spec.md）。** サンプルを元のビット数のまま、32 ビット、8 チャンネルまで書き出し、入力の MD5 と照合する（check `source_md5`）。フィールド `streams[].bits_per_sample` を加えた。AAC と MP3 の出力は、これまでと同じである |

@@ -517,6 +517,7 @@ fn sound_codec(typ: &[u8; 4], entry: &Entry, esds: &EsdsInfo) -> Option<String> 
     };
     let name = match typ {
         b"mp4a" => return Some(object_codec(esds)),
+        b".mp2" => "mp2",
         b".mp3" => "mp3",
         [b'm', b's', a, b] if !a.is_ascii_alphanumeric() => return Some(wav::codec(u16::from_be_bytes([*a, *b]), size.div_ceil(8))),
         b"ac-3" => "ac3",

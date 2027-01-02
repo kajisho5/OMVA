@@ -1,6 +1,5 @@
 //! Decoding with native sample values, including monochrome and independent
-//! colour planes (§8.1). The original byte-oriented interface remains in
-//! the parent module for callers that require 8-bit 4:2:0.
+//! colour planes (§8.1). The parent module decodes 4:2:0 with 8 bits, in bytes.
 use super::*;
 
 #[path = "h264_fields.rs"]
@@ -172,7 +171,7 @@ impl<'a> Components<'a> {
         Ok(Self { streams })
     }
 
-    fn prepare(&mut self, unit: &AccessUnitIn, annex: bool) -> R<Vec<Task>> {
+    fn prepare(&mut self, unit: &AccessUnitIn, annex: bool, division: dpb::Division) -> R<Vec<Task>> {
         let len = self.streams[0].config.nal_length_size;
         let nals = split_nals(&unit.data, len)?;
         let separate = self.streams.len() == 3;
@@ -191,15 +190,15 @@ impl<'a> Components<'a> {
         let mut tasks: Vec<Task> = Vec::new();
         for (i, sequence) in self.streams.iter_mut().enumerate() {
             let mut task = if !separate && !annex {
-                sequence.prepare(unit, dpb::WHOLE)?
+                sequence.prepare(unit, division)?
             } else {
                 let nals = if separate { &parts[i] } else { &nals };
                 let split = if annex { nals.len() } else {
                     fields::second_field(nals, &mut sequence.sps_map, &mut sequence.pps_map)?
                 };
-                let mut current = sequence.prepare_picture(&nals[..split], unit.pts, dpb::WHOLE)?;
+                let mut current = sequence.prepare_picture(&nals[..split], unit.pts, division)?;
                 if !annex && current.is_field() {
-                    let other = sequence.prepare_picture(&nals[split..], unit.pts, dpb::WHOLE)?;
+                    let other = sequence.prepare_picture(&nals[split..], unit.pts, division)?;
                     current.check_field(&other)?;
                     current.second = Some(Box::new(other));
                 }
@@ -244,13 +243,45 @@ fn reconstruct(tasks: Vec<Task>) -> R<DecodedFrame> {
     Ok(frame)
 }
 
+/// A request in the sequential form that gets each access unit by a call, in decoding
+/// order. After an error it must not be used any more.
+pub(crate) struct Pictures<'a>(Components<'a>);
+
+/// A picture whose headers have been read. It can be decoded at any time and on any thread.
+/// If it is dropped instead, the pictures that refer to it fail.
+pub(crate) struct PictureTask(Vec<Task>);
+
+impl<'a> Pictures<'a> {
+    pub fn new(config: &'a Config, timescale: u32) -> R<Self> {
+        Ok(Pictures(Components::new(config, timescale, None)?))
+    }
+
+    /// As [`super::LumaSequence::prepare`] does it.
+    pub fn prepare(&mut self, unit: &AccessUnitIn, is_needed: bool, is_shared: bool) -> R<PictureTask> {
+        let numbers: Vec<_> = self.0.streams.iter().map(|stream| stream.refstate.numbers()).collect();
+        let tasks = self.0.prepare(unit, false, if is_shared { dpb::PARTS } else { dpb::WHOLE });
+        if !is_needed {
+            for (stream, numbers) in self.0.streams.iter_mut().zip(numbers) {
+                stream.refstate.set_numbers(numbers);
+            }
+        }
+        tasks.map(PictureTask)
+    }
+}
+
+impl PictureTask {
+    pub fn run(self) -> R<DecodedFrame> {
+        reconstruct(self.0)
+    }
+}
+
 /// Decode length-prefixed access units, returning frames in presentation order.
 pub fn decode(config: &Config, units: &[AccessUnitIn], timescale: u32, deadline_ms: Option<u64>) -> R<Vec<DecodedFrame>> {
     check_request("h264", config, units.is_empty(), timescale, deadline_ms)?;
     let mut decoder = Components::new(config, timescale, deadline_ms)?;
     let mut frames = Vec::new();
     for (index, unit) in units.iter().enumerate() {
-        let mut frame = reconstruct(decoder.prepare(unit, false)?)?;
+        let mut frame = reconstruct(decoder.prepare(unit, false, dpb::WHOLE)?)?;
         frame.source_index = index as u32;
         frames.push(frame);
     }
@@ -267,10 +298,10 @@ pub fn decode_annex_b(data: &[u8], mut sink: impl FnMut(DecodedFrame) -> R<()>) 
     let mut waiting: Vec<DecodedFrame> = Vec::new();
     let mut last = None;
     while let Some(unit) = units.next() {
-        let mut tasks = sequence.prepare(&unit, true)?;
+        let mut tasks = sequence.prepare(&unit, true, dpb::WHOLE)?;
         if tasks[0].is_field() {
             let next = units.next().ok_or_else(|| invalid_bitstream("missing complementary field"))?;
-            for (task, second) in tasks.iter_mut().zip(sequence.prepare(&next, true)?) {
+            for (task, second) in tasks.iter_mut().zip(sequence.prepare(&next, true, dpb::WHOLE)?) {
                 task.check_field(&second)?;
                 task.second = Some(Box::new(second));
             }

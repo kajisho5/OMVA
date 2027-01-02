@@ -1,7 +1,6 @@
 //! Frame-oriented MPEG audio Layers I and II. Input and output PCM are
 //! interleaved in stream order. Keep the same codec for consecutive frames.
-use crate::{math,mpeg_audio::Header};
-use omva::{unsupported,PErr,R};
+use crate::{math,mpeg_audio::Header,unsupported,PErr,R};
 
 mod bank;
 mod encode;
@@ -254,10 +253,37 @@ pub struct Decoder {
     banks:[bank::Synthesis;2],
 }
 
+fn rounded(s:f64) -> i16 { (s*32768.0).round() as i16 }
+
 impl Decoder {
     /// Decode one complete frame, including its four-byte header.
     /// For free format the caller supplies the exact frame boundary.
     pub fn decode(&mut self,frame:&[u8]) -> R<Vec<i16>> {
+        let (h,slots)=self.slots(frame)?;
+        let mut pcm=Vec::with_capacity(h.samples() as usize*usize::from(h.channels));
+        for slot in slots {
+            let a=self.banks[0].push(&slot[0]);
+            if h.channels==1 { pcm.extend(a.map(rounded)); } else {
+                let b=self.banks[1].push(&slot[1]);
+                for (l,r) in a.into_iter().zip(b) { pcm.extend([rounded(l),rounded(r)]); }
+            }
+        }
+        Ok(pcm)
+    }
+
+    /// The same without rounding. Each channel is appended to its own vector, and full scale
+    /// is 1.
+    pub fn decode_planar(&mut self,frame:&[u8],out:&mut [Vec<f32>]) -> R<()> {
+        let (_,slots)=self.slots(frame)?;
+        for slot in slots {
+            for ((bank,sub),out) in self.banks.iter_mut().zip(&slot).zip(out.iter_mut()) {
+                out.extend(bank.push(sub).map(|s| s as f32));
+            }
+        }
+        Ok(())
+    }
+
+    fn slots(&mut self,frame:&[u8]) -> R<(Header,Vec<Slot>)> {
         let unpadded=if frame.len()>=4 && frame[2]>>4==0 {
             let slot=if frame[1]>>1&3==3 {4} else {1};
             Some(frame.len()-slot*usize::from(frame[2]>>1&1))
@@ -278,17 +304,9 @@ impl Decoder {
             return Err(unsupported("unsupported_format","MPEG audio layer, sample rate or channels changed at byte 0"));
         }
         let slots=unpack(frame,h)?;
-        let mut pcm=Vec::with_capacity(h.samples() as usize*usize::from(h.channels));
-        for slot in slots {
-            let a=self.banks[0].push(&slot[0]);
-            if h.channels==1 { pcm.extend(a); } else {
-                let b=self.banks[1].push(&slot[1]);
-                for (l,r) in a.into_iter().zip(b) { pcm.extend([l,r]); }
-            }
-        }
         self.last=Some(h);
         self.free_bytes=unpadded;
-        Ok(pcm)
+        Ok((h,slots))
     }
 }
 

@@ -8,6 +8,7 @@ import hashlib
 import itertools
 import json
 import math
+import shutil
 from pathlib import Path
 import random
 import struct
@@ -162,8 +163,68 @@ def programs(tmp):
     print("[OK] the programs keep every bit of FLAC, and refuse damaged files")
 
 
+def written(tmp):
+    """decode writes FLAC files. ffmpeg has to find exactly the samples of the source in them."""
+    def read(path, bits):
+        form = f"s{bits}le"
+        r = subprocess.run(["ffmpeg", "-v", "error", "-xerror", "-threads", "1", "-i", path, "-c:a", f"pcm_{form}", "-f", form, "-"], capture_output=True, timeout=60)
+        if r.returncode or r.stderr:
+            raise AssertionError((path, r.stderr[:300]))
+        return r.stdout
+
+    def stored(path, pcm, form, rate, channels, codec, layout=None):
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", form, "-ar", str(rate), "-ch_layout", layout or SPEAKERS[channels - 1][0],
+                        "-i", "pipe:0", "-c:a", codec, path], input=pcm, check=True, timeout=60)
+
+    dst = tmp / "new.flac"
+    cases = [("wav", channels, bits, 48000) for channels, bits in itertools.product(range(1, 9), (16, 24, 32))]
+    cases += [("aiff", 2, 24, 96000), ("mov", 2, 24, 48000), ("mkv", 1, 16, 44100), ("wav", 1, 16, 8000), ("wav", 2, 24, 192000), ("caf", 6, 24, 48000)]
+    for ending, channels, bits, rate in cases:
+        for kind in ("mixture", "silence", "noise") if (channels, ending) == (2, "wav") else ("mixture",):
+            src, pcm = tmp / f"pcm.{ending}", bytes(signal(kind, channels, bits, rate))
+            stored(src, pcm, f"s{bits}le", rate, channels, f"pcm_s{bits}{'be' if ending == 'aiff' else 'le'}")
+            report = program("decode", src, "--output", dst, "--overwrite")
+            case = (ending, channels, bits, rate, kind)
+            head = dst.read_bytes()[:42]
+            expect((case, "bits stated"), ((head[20] & 1) << 4 | head[21] >> 4) + 1, bits)
+            expect((case, "MD5 stated"), head[26:42], hashlib.md5(pcm).digest())
+            # ffmpeg keeps 24 bits in the upper part of 32.
+            wide = pcm if bits != 24 else b"".join(b"\0" + pcm[at:at + 3] for at in range(0, len(pcm), 3))
+            expect((case, "ffmpeg"), read(dst, 16 if bits == 16 else 32) == wide, True)
+            checks = {check["name"] for check in report["checks"]}
+            expect((case, "checks"), {"data_digest", "pcm_samples", "bits_per_sample", "channel_mask"} <= checks, True)
+            expect((case, "stream"), (report["streams"][0]["codec_name"], report["output"]["size"]), ("flac", dst.stat().st_size))
+    # The number of threads changes nothing, and neither does a second pass.
+    whole = dst.read_bytes()
+    again = tmp / "again.flac"
+    program("decode", dst, "--output", again, "--overwrite")
+    expect("FLAC to FLAC", again.read_bytes() == whole, True)
+    if shutil.which("taskset"):
+        subprocess.run(["taskset", "-c", "0", ROOT / "target/release/decode", tmp / "pcm.caf", "--output", again, "--overwrite"], check=True, capture_output=True, timeout=60)
+        expect("one processor", again.read_bytes() == whole, True)
+    # Unusual speakers are named in a comment, and come back.
+    pcm = bytes(signal("sine", 3, 16, 48000))
+    stored(tmp / "pcm.wav", pcm, "s16le", 48000, 3, "pcm_s16le", "2.1")
+    program("decode", tmp / "pcm.wav", "--output", dst, "--overwrite")
+    expect("comment", b"WAVEFORMATEXTENSIBLE_CHANNEL_MASK=0x000B" in dst.read_bytes(), True)
+    program("decode", dst, "--output", tmp / "back.wav", "--overwrite")
+    expect("speakers", wav(tmp / "back.wav"), ((3, 48000, 16, 16, 11, 6), pcm))
+    # Lossy sound has the same 16 bits in both kinds of output.
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", tmp / "pcm.wav", "-ac", "2", "-c:a", "aac", tmp / "lossy.m4a"], check=True, timeout=60)
+    program("decode", tmp / "lossy.m4a", "--output", tmp / "back.wav", "--overwrite")
+    program("decode", tmp / "lossy.m4a", "--output", dst, "--overwrite")
+    expect("AAC", read(dst, 16) == wav(tmp / "back.wav")[1], True)
+    # Real numbers would lose something, and WAV to WAV has nothing to do.
+    stored(tmp / "real.wav", pcm, "s16le", 48000, 3, "pcm_f32le")
+    dst.unlink()
+    program("decode", tmp / "real.wav", "--output", dst, fails="unsupported_output")
+    program("decode", tmp / "pcm.wav", "--output", tmp / "same.wav", fails="unsupported_format")
+    expect("no output", (dst.exists(), (tmp / "same.wav").exists()), (False, False))
+    print(f"[OK] decode writes {len(cases)} formats as FLAC, and ffmpeg reads the same samples")
+
+
 def main():
-    subprocess.run(["cargo", "build", "--release", "--example", "flac_decode"], cwd=ROOT, check=True)
+    subprocess.run(["cargo", "build", "--release", "--bins", "--example", "flac_decode"], cwd=ROOT, check=True)
     cases = itertools.product([1, 2, 6, 8], [16, 24], [8000, 44100, 48000, 96000, 192000],
                               ["silence", "sine", "noise", "mixture"])
     passed = 0
@@ -192,6 +253,7 @@ def main():
                 passed += 1
         print(f"[OK] {passed} FLAC files matched the input bytes and STREAMINFO MD5")
         programs(Path(tmp))
+        written(Path(tmp))
 
 
 if __name__ == "__main__":

@@ -50,7 +50,7 @@
   - 想定する主経路: 基盤デコード（decode: AAC-LC / MP3 → WAV 出力）の出力 WAV、および loudness と同じ入力範囲。受け付ける PCM 形式は loudness §3 と同一とする（pcm_s16le / pcm_s24le / pcm_s32le / pcm_u8。float WAV は受け付けない）
   - チャンネル: モノラル／ステレオを v0.1 の範囲とする。3チャンネル以上は `unsupported_format` で弾く（loudness v0.1 と同じ制限。未決事項 §9-3）
   - サンプルレート: 任意
-- ムービー、MP3、FLAC、AC-3、E-AC-3、AAC のフレームだけのファイルを直接渡された場合は、黙って処理せず `unsupported_format / decode_required` で弾き、「先に decode を通す」ことをメッセージに含める（loudness・extract の前例に倣う）。それ以外の形式は decode も読まないため、すべて `unsupported_format / unsupported_format` とする。probe 仕様 §3 の表にある形式であれば、`details.format` が名前を示す
+- ムービー、MPEG 音声、FLAC、AC-3、E-AC-3、AAC のフレームだけのファイルを直接渡された場合は、黙って処理せず `unsupported_format / decode_required` で弾き、「先に decode を通す」ことをメッセージに含める（loudness・extract の前例に倣う）。それ以外の形式は decode も読まないため、すべて `unsupported_format / unsupported_format` とする。probe 仕様 §3 の表にある形式であれば、`details.format` が名前を示す
 
 ## 4. CLI
 

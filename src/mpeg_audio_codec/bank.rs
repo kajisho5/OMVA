@@ -68,7 +68,8 @@ pub(super) struct Synthesis {
 
 impl Synthesis {
     /// One time slot of normalized subband values, lowest frequency first.
-    pub(super) fn push(&mut self, sub: &[f64;32]) -> [i16;32] {
+    /// Full scale is 1.
+    pub(super) fn push(&mut self, sub: &[f64;32]) -> [f64;32] {
         self.head=(self.head+15)%16;
         for (dst,row) in self.v[self.head].iter_mut().flatten().zip(matrix()) {
             *dst=row.iter().zip(sub).map(|(a,b)| a*b).sum();
@@ -81,7 +82,7 @@ impl Synthesis {
             let u=&self.v[(self.head+age)%16][age%2];
             for j in 0..32 { out[j]+=u[j]*d[j]; }
         }
-        out.map(|s| (s*32768.0).round() as i16)
+        out
     }
 }
 
@@ -123,6 +124,7 @@ impl Analysis {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::rounded;
 
     #[test]
     fn equal_subbands() {
@@ -134,7 +136,7 @@ mod tests {
             let mut want=[0;32];
             if age<16 && age%2==1 { want[16]=expected[age/2]; }
             let level=if age==0 {1.0/64.0} else {0.0};
-            assert_eq!(bank.push(&[level;32]),want);
+            assert_eq!(bank.push(&[level;32]).map(rounded),want);
         }
     }
 
@@ -144,7 +146,7 @@ mod tests {
             let mut bank=Synthesis::default();
             bank.push(&[level;32]);
             for _ in 1..7 { bank.push(&[0.0;32]); }
-            assert_eq!(bank.push(&[0.0;32])[16],peak);
+            assert_eq!(rounded(bank.push(&[0.0;32])[16]),peak);
         }
     }
 
@@ -173,7 +175,7 @@ mod tests {
             for age in 0..32 {
                 let mut pcm=[0;32];
                 if age==0 { pcm[phase]=24000; }
-                let decoded=synthesis.push(&analysis.push(&pcm));
+                let decoded=synthesis.push(&analysis.push(&pcm)).map(rounded);
                 for (i,v) in decoded.into_iter().enumerate() {
                     let want=if age*32+i==phase+481 {24000} else {0};
                     assert!(v.abs_diff(want)<=1,"input {phase}, slot {age}, sample {i}: {v}");

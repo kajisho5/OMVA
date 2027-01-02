@@ -11,6 +11,9 @@ import subprocess
 import sys
 import tempfile
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import movies
+
 ROOT = Path(__file__).resolve().parents[2]
 TARGET = ROOT / os.environ.get("CARGO_TARGET_DIR", "target")
 PROGRAM = TARGET / "release/examples" / ("mpeg_audio_codec.exe" if os.name == "nt" else "mpeg_audio_codec")
@@ -414,11 +417,72 @@ def damaged(folder):
     print("ok rejected", len(bad), "distinct damaged frames and preserved output on error")
 
 
+def sound_of(path, folder, *options):
+    """The report of decode, and the samples that it wrote."""
+    output = folder / "sound.wav"
+    report = movies.program("decode", path, "--output", output, "--overwrite", *options)
+    data = output.read_bytes()
+    assert data[36:40] == b"data", path
+    return report, samples(data[44:])
+
+
+def programs(folder):
+    """Layers I and II as files, and as the sound of every container that holds them."""
+    pictures = ["-f", "lavfi", "-i", "testsrc=s=64x48:r=25:d=1.2", "-c:v", "mpeg2video"]
+    for rate, channels, kbps in [(48000, 2, 192), (44100, 2, 224), (32000, 1, 96), (24000, 2, 96), (22050, 1, 48), (16000, 2, 64)]:
+        # Long enough to be divided among several threads.
+        pcm = signal(channels, 200)
+        plain = folder / "sound.mp2"
+        plain.write_bytes(ff_encode(pcm, rate, channels, kbps))
+        report, expected = sound_of(plain, folder)
+        version = "MPEG-1" if rate >= 32000 else "MPEG-2"
+        assert (report["decode"]["codec_name"], report["decode"]["profile"]) == ("mp2", f"{version} Layer II"), report["decode"]
+        theirs = samples(run(*FF, "-c:a", "mp2float", "-i", plain, "-f", "s16le", "-"))
+        # ffmpeg multiplies by 32768 on the way to 16 bits, and decode by 32767.
+        worst = max(abs(a - b) for a, b in zip(expected, theirs))
+        assert len(expected) == len(theirs) == 200 * 1152 * channels and worst <= 2, (rate, channels, len(expected), len(theirs), worst)
+        for ending in ("ts", "mpg", "avi", "mkv", "mp4", "mov"):
+            path = folder / f"movie.{ending}"
+            video = pictures if ending in ("ts", "mpg") else []
+            run(*FF, "-i", plain, *video, "-c:a", "copy", path)
+            found = sound_of(path, folder)[1]
+            assert len(found) == len(expected) and found == expected, (ending, rate, channels, len(found), len(expected))
+        # The part begins within a frame. What sounds into it from the two frames in front is there.
+        part = folder / "part.mp4"
+        movies.program("cut", folder / "movie.mp4", "--start", "0.3", "--end", "0.5", "--output", part, "--overwrite")
+        found = sound_of(part, folder)[1]
+        begin, end = round(0.3 * rate) * channels, round(0.5 * rate) * channels
+        assert found == expected[begin:end], (rate, channels, len(found), end - begin)
+    # Layer I. Its frames are so short that two of them sound into the next one.
+    plain = folder / "sound.mp1"
+    plain.write_bytes(b"".join(mp1(48000, 320, 0, 0, True) * 25))
+    report, found = sound_of(plain, folder)
+    theirs = samples(run(*FF, "-c:a", "mp1float", "-f", "mp3", "-i", plain, "-f", "s16le", "-"))
+    assert report["decode"]["profile"] == "MPEG-1 Layer I" and len(found) == len(theirs) == 200 * 384 * 2, (report["decode"], len(found), len(theirs))
+    assert max(abs(a - b) for a, b in zip(found, theirs)) <= 2
+    path = folder / "layer1.mkv"
+    run(*FF, "-f", "mp3", "-i", plain, "-c", "copy", path)
+    assert sound_of(path, folder)[1] == found
+    movies.program("cut", path, "--start", "0.5", "--end", "0.7", "--output", part, "--overwrite")
+    assert sound_of(part, folder)[1] == found[24000 * 2:33600 * 2]
+    # Programs that measure ask for decode.
+    for program in ("loudness", "silence"):
+        movies.program(program, plain, fails="decode_required")
+    whole = (folder / "sound.mp2").read_bytes()
+    for data, code in [(whole[:-100], "truncated"), (whole[:3] + bytes([whole[3] | 1]) + whole[4:], None)]:
+        plain.write_bytes(data)
+        (folder / "bad.wav").unlink(missing_ok=True)
+        result = subprocess.run([TARGET / "release/decode", plain, "--output", folder / "bad.wav"], capture_output=True, text=True, timeout=60)
+        error = json.loads(result.stderr)["error"]["code"] if result.returncode else None
+        assert error and code in (None, error) and not (folder / "bad.wav").exists(), (error, code)
+    print("[OK] decode reads Layers I and II from files and seven containers, and cut keeps their samples")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--no-build", action="store_true", help="test the existing release example")
     if not parser.parse_args().no_build:
-        subprocess.run(["cargo", "build", "--release", "--example", "mpeg_audio_codec"], cwd=ROOT, check=True)
+        subprocess.run(["cargo", "build", "--release", "--bins", "--example", "mpeg_audio_codec"], cwd=ROOT, check=True)
     print(run("ffmpeg", "-version").decode().splitlines()[0])
     with tempfile.TemporaryDirectory() as tmp:
         folder = Path(tmp)
@@ -427,6 +491,7 @@ def main():
         stereo_modes(folder)
         free_format(folder)
         damaged(folder)
+        programs(folder)
     print("ok", dict(TOTALS), "max absolute PCM difference", max(map(abs, ERRORS)),
           "OMVA minus FFmpeg", dict(sorted(ERRORS.items())))
 

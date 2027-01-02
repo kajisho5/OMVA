@@ -178,10 +178,6 @@ impl<'a> BitReader<'a> {
         self.pos
     }
 
-    pub fn byte_aligned(&self) -> bool {
-        self.pos % 8 == 0
-    }
-
     pub fn align_to_byte(&mut self) {
         let r = self.pos % 8;
         if r != 0 {
@@ -1831,13 +1827,23 @@ pub struct Stated {
     pub sample_aspect: Option<(u16, u16)>,
 }
 
+/// Whether a sequence parameter set states pictures that only [`high`] decodes.
+pub(crate) fn needs_high(config: &Config) -> R<bool> {
+    for set in &config.sps {
+        if check_capabilities(&requirements_of(&parse_sps(&rbsp_of_nal(set)?)?), &capabilities()).is_err() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// `None` if the sequence parameter sets do not agree. The capabilities of the
 /// backend have to include every one of them.
 pub fn stated(config: &Config) -> R<Option<Stated>> {
     let mut stated = Vec::new();
     for set in &config.sps {
         let sps = parse_sps(&rbsp_of_nal(set)?)?;
-        check_capabilities(&requirements_of(&sps), &capabilities())?;
+        check_capabilities(&requirements_of(&sps), &high::capabilities())?;
         let (width, height) = sps.display_size();
         stated.push(Stated { width, height, color: sps.color(), sample_aspect: sps.sample_aspect });
     }

@@ -1016,8 +1016,14 @@ def case_input_errors(work, cache):
     checks.append(("a file cut short", cut, "corrupt_file", "truncated"))
 
     # Streams the decoder refuses: its error comes back unaltered.
-    high422 = encode(work, "high422", src_pattern(176, 144, "25"), 10, [], pix_fmt="yuv422p")
-    checks.append(("a 4:2:2 stream", high422, "unsupported_format", "unsupported_profile"))
+    plain = open(encode(work, "baseline", src_pattern(176, 144, "25"), 10, ["-profile:v", "baseline"]), "rb").read()
+    # The Extended profile (88) without the flag that Main decoders can read it, in the record and in the set.
+    at = plain.index(b"avcC")
+    record = plain[at:at + 40].replace(b"\x42\xc0", b"\x58\x00")
+    extended = os.path.join(work, "extended.mp4")
+    with open(extended, "wb") as f:
+        f.write(plain[:at] + record + plain[at + 40:])
+    checks.append(("the Extended profile", extended, "unsupported_format", "unsupported_profile"))
 
     for what, path, category, name in checks:
         code, out, err = black([path])
