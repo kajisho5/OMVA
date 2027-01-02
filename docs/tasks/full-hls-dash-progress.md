@@ -60,3 +60,10 @@ Both manifest readers processed 4096 damaged inputs each. Another
 reader and packager with a 1200000 KiB virtual memory limit. Of these,
 793 retained enough structure to package. These are safety checks,
 not a claim that every changed byte is detectable.
+
+Both a 400 ms audio delay and a 400 ms video delay also kept all
+361 packets identical via both playlists. Nine deliberate errors were
+detected, including incorrect composition, decode and edit times.
+Linux cargo test passed 775 tests, cargo clippy passed, and
+`python3 .claude/skills/verify/check.py full-hls-dash hls-dash`
+passed 2/2. No macOS, Windows, browser or device run. See draft PR 240.
