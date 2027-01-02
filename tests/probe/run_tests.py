@@ -454,7 +454,7 @@ def test_other_formats(tmp):
         ("a.flv", video + ["-c:v", "flv"], "flv"), ("a.wmv", video + ["-c:v", "msmpeg4"], "asf"),
         ("a.mxf", video + ["-c:v", "mpeg2video"], "mxf"), 
         ("a.opus", sound, "ogg"), ("a.aiff", sound, "aiff"), ("a.caf", sound, "caf"),
-        ("a.w64", sound, "wave64"), ("a.gif", video, "gif"),
+        ("a.w64", sound, "wave64"),
     ]
 
     def one(case):

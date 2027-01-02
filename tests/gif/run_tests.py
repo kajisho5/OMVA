@@ -101,6 +101,8 @@ def programs(d):
     wanted = red*3 + red + green*2 + red + blue + red + none*2 + red
     report = movies.check_pixels(src, "gif", d, (3, 1), [0, .2, .3, .4, .42], wanted)
     assert report["format"]["left_out"] == ["durations of 0.01 s or less, for which 0.1 s count"], report
+    made([(0, [3, 3, 1], 1, 100)] * 3)
+    movies.check_transparent(src, d, is_large=False)
     made([(0, [0,1,2], 1, 20), (0, [2,1,0], 3, 20), (0, [3,3,1], 1, 20)], b"\x21\xff\x0bNETSCAPE2.0\x03\x01\x05\0\0", b"\x3bjunk")
     wanted = red + green + blue + blue + green + red + red + green + green
     report = movies.check_pixels(src, "gif", d, (3, 1), [0, .2, .4, .6], wanted)

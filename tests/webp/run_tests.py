@@ -96,7 +96,7 @@ def programs(d):
         movies.check_no_copy(path, d)
     run(*FF, *smooth, *lossless, d / "smooth.webp")
     movies.check_converted(d / "smooth.webp", d, (128, 96))
-    movies.program("convert", d / "clear.webp", "--qp", "10", "--output", d / "out.mp4", "--overwrite", fails="unsupported_format")
+    movies.check_transparent(d / "clear.webp", d)
 
     # A single picture, with the data of VP8 and without loss, turned by its Exif.
     still = d / "still.webp"

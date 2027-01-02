@@ -149,6 +149,7 @@ def programs(d):
         # The times of Matroska are whole milliseconds.
         stream = movies.program("probe", path)["streams"][0]
         movies.check_pixels(path, "ffv1", d, (w, h), [*times[:-1], stream["duration"]], wanted)
+    movies.check_transparent(make("clear.mkv", "bgra", "-vf", "format=bgra,colorchannelmixer=aa=0.5"), d)
     # The configuration goes along with the packets.
     for source in ("old.mkv", "new.mkv", "a.mp4"):
         for target in ("copy.mkv", "copy.mp4", "copy.mov"):

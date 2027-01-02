@@ -795,14 +795,13 @@ impl LumaTask {
             }),
             Task::Missing(number) => Err(not_shown(number)),
             Task::Single(coding, number, data) => {
-                let picture = coding.decode(number, &data)?;
-                if picture.planes.len() > 3 {
-                    return Err(images::transparent());
-                }
-                LumaTask(Task::Decoded(Arc::new(picture))).look(is_examined, helpers, look)
+                LumaTask(Task::Decoded(Arc::new(coding.decode(number, &data)?))).look(is_examined, helpers, look)
             }
             Task::Decoded(picture) => {
                 let Picture { width, height, depths: [depth, _], ref planes, color, .. } = *picture;
+                if planes.len() > 3 {
+                    return Err(images::transparent());
+                }
                 let mixed = luma_of_rgb(&picture)?;
                 let data = mixed.as_ref().or(planes.first()).ok_or_else(|| io_err("backend_failure", "a picture without samples"))?;
                 Ok(look(&Luma { samples: Samples::More(data, depth), stride: width as usize, width, height, full_range: color.full_range }))

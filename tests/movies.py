@@ -249,6 +249,15 @@ def check_converted(path, folder, size, most=12):
     return report
 
 
+def check_transparent(path, folder, is_large=True):
+    """A movie that is transparent in parts has no brightness of its own."""
+    program("black", path, fails="unsupported_format")
+    (skipped,) = program("faults", path)["not_examined"]
+    assert (skipped["kind"], skipped["reason"].split(":")[0]) == ("still_picture", "unsupported_format"), skipped
+    if is_large:
+        program("convert", "--qp", "30", path, "--output", folder / "clear.mp4", fails="unsupported_format")
+
+
 def check_no_copy(path, folder):
     """An animation is no track of a movie, but convert makes one of it."""
     for name in ("copy.mp4", "copy.mkv"):
