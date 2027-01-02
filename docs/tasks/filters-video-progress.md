@@ -26,7 +26,7 @@ Rejected 4,096 malformed inputs (truncation, high sample bits, overflowing width
 
 With 64 and 2,048 repeated 128×128 frames, reverse, loop and double_rate each produced the expected complete byte sequence. No temporary files remained. The observed process high-water mark was 10,752 KiB for both lengths, including the launcher memory floor.
 
-Full repository verification in progress.
+On Linux, cargo test passed 752 tests and cargo test --examples passed 2. cargo clippy and cargo clippy --examples finished without warnings. python3 .claude/skills/verify/check.py filters-video passed 1 of 1 with the pinned ffmpeg 9.1 tools. The extra cargo clippy --lib --bins --examples --tests run failed on 29 disallowed floating-point method calls in existing unrelated tests. No shared test or program files were changed to suppress them. Used incremental off, debug info off for dev and test, and release LTO off with 16 codegen units. Overflow checks remained enabled.
 
 Linux only. No macOS or Windows execution, subjective quality study or proof over every parameter combination. The inherited algorithms retain their documented limits, including a 4 Mi-sample BM3D plane limit, aligned inverse pulldown and the transfer and primaries assumptions of the colour operations. The benchmark is a sample, not a throughput guarantee.
 
