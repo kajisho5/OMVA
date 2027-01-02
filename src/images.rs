@@ -735,6 +735,19 @@ mod tests {
             assert_eq!(jpeg2000::decode(&file).unwrap().planes[0].len(), 24);
             assert!(coding.decode(0, &file).is_err_and(|error| error.code == "unsupported_chroma_format"));
         }
+        // Gray from the first component, and the opacity from the second, which is smaller.
+        let boxes = [
+            boxed(b"pclr", &[0, 1, 1, 7, 0]).unwrap(),
+            boxed(b"cmap", &[0, 0, 0, 0, 0, 1, 0, 0]).unwrap(),
+            boxed(b"cdef", &[0, 2, 0, 0, 0, 0, 0, 1, 0, 1, 0, 1, 0, 0]).unwrap(),
+        ].concat();
+        let planes = vec![vec![7; 24], vec![9; 24], vec![0; 24]];
+        let file = jpeg2000::encode(&jpeg2000::Image { width: 6, height: 4, depth: 8, planes }, true).unwrap();
+        let mut file = jp2_with(&file, 17, &boxes);
+        assert_eq!(coding.decode(0, &file).unwrap().planes[3], [9; 24]);
+        let size = file.windows(4).position(|name| name == [0xFF, 0x4F, 0xFF, 0x51]).unwrap() + 8;
+        file[size + 38..size + 40].copy_from_slice(&[2, 2]);
+        assert!(coding.decode(0, &file).is_err_and(|error| error.code == "unsupported_chroma_format"));
     }
 
     #[test]
