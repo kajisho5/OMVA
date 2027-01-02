@@ -183,7 +183,12 @@ pub fn extract(bytes:&[u8],codecs:&[Codec]) -> R<Vec<Vec<u8>>> {
     for p in bytes.chunks_exact(SIZE) {
         if p[0]!=0x47 || p[1]&128!=0 || p[3]&0xc0!=0 { return Err(bad("invalid TS sync or flags")); }
         let pid = u16::from_be_bytes([p[1]&31,p[2]]);
-        if pid==8191 { continue; }
+        if pid==8191 {
+            if p[1]!=31 || p[3]!=16 || p[4..].iter().any(|&v| v!=255) {
+                return Err(bad("unexpected null packet in writer profile"));
+            }
+            continue;
+        }
         let i = match pid {
             0=>0,PMT=>1,
             n if n>=BASE && n<BASE+codecs.len() as u16=>usize::from(n-BASE)+2,
@@ -192,6 +197,9 @@ pub fn extract(bytes:&[u8],codecs:&[Codec]) -> R<Vec<Vec<u8>>> {
         if p[3]&0x30==0x20 {
             if i!=2 || p[4]!=183 || p[5]!=16 || p[3]&15!=cc[i].wrapping_sub(1)&15 { return Err(bad("bad PCR packet")); }
             let raw = p[6..12].iter().fold(0u64,|n,&v| (n<<8)|u64::from(v));
+            if p[1]&64!=0 || raw&0x7e00!=0x7e00 || p[12..].iter().any(|&v| v!=255) {
+                return Err(bad("invalid PCR reserved bits or stuffing"));
+            }
             let time = (raw>>15)*300+(raw&511);
             if raw&511>=300 || clock.is_some_and(|last| time<=last || time-last>2_700_000) {
                 return Err(bad("invalid PCR interval"));
@@ -203,9 +211,12 @@ pub fn extract(bytes:&[u8],codecs:&[Codec]) -> R<Vec<Vec<u8>>> {
         cc[i] = (cc[i]+1)&15;
         let at = if p[3]&32!=0 { 5+usize::from(p[4]) } else { 4 };
         if at>=SIZE { return Err(bad("invalid TS adaptation length")); }
+        if at>5 && (p[5]!=0 || p[6..at].iter().any(|&v| v!=255)) {
+            return Err(bad("unexpected adaptation flags or stuffing"));
+        }
         let mut data = &p[at..];
         if i<2 {
-            if !data.starts_with(&psi[i]) { return Err(bad("PAT or PMT mismatch")); }
+            if p[1]&64==0 || at!=4 || !data.starts_with(&psi[i]) || data[psi[i].len()..].iter().any(|&v| v!=255) { return Err(bad("PAT or PMT mismatch")); }
             seen[i] = true;
             continue;
         }
@@ -216,6 +227,17 @@ pub fn extract(bytes:&[u8],codecs:&[Codec]) -> R<Vec<Vec<u8>>> {
             }
             let len = usize::from(u16::from_be_bytes([data[4],data[5]]));
             let extra = 3+usize::from(data[8]);
+            if data[6]!=128 || !matches!((data[7],data[8]),(128,5)|(192,10)) ||
+                (len==0 && matches!(codecs[t],Codec::Aac|Codec::Ac3)) {
+                return Err(bad("unexpected PES flags or length"));
+            }
+            let stamps = data.get(9..6+extra).ok_or_else(|| bad("truncated timestamps"))?;
+            for (j,v) in stamps.chunks_exact(5).enumerate() {
+                let prefix = if j==0 { data[7]>>6 } else { 1 };
+                if v[0]>>4!=prefix || v[0]&v[2]&v[4]&1!=1 {
+                    return Err(bad("invalid PES timestamp prefix or marker"));
+                }
+            }
             remaining[t] = if len==0 { None } else { Some(len.checked_sub(extra).ok_or_else(|| bad("short PES"))?) };
             data = data.get(6+extra..).ok_or_else(|| bad("truncated PES header"))?;
         }
@@ -248,6 +270,23 @@ mod tests {
         assert_eq!(extract(&bytes,&[Codec::H264]).unwrap()[0],vec![5;4000]);
         assert_eq!(crc(b"123456789"),0x0376e6e7);
     }
+    #[test]
+    fn reject_profile_damage() {
+        let codecs = [Codec::Aac];
+        let u = Unit {track:0,send_at:0,pts:18000,dts:Some(9000),data:&[3;40]};
+        let mut bytes = write(&codecs,&[u],1504000,9000).unwrap();
+        let pes = 4*SIZE-40-19;
+        for (i,mask) in [(1,64),(SIZE-1,1),(2*SIZE+10,2),(2*SIZE+12,1),
+            (3*SIZE+5,1),(3*SIZE+6,1),(pes+6,128),(pes+7,64),(pes+8,1),
+            (pes+9,1),(pes+11,1),(pes+13,1),(pes+14,1),(pes+18,1),(4*SIZE+3,16)] {
+            bytes[i] ^= mask;
+            assert!(extract(&bytes,&codecs).is_err(),"accepted damaged byte {i}");
+            bytes[i] ^= mask;
+        }
+        bytes[pes+4..pes+6].fill(0);
+        assert!(extract(&bytes,&codecs).is_err());
+    }
+
     #[test]
     fn tracks() {
         let codecs = [Codec::H264,Codec::Hevc,Codec::Aac,Codec::Ac3];
