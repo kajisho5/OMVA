@@ -201,9 +201,28 @@ pub fn double_rate(previous:&Frame,current:&Frame,next:&Frame,first:Parity,thres
     Ok([progressive(first),progressive(first.other())])
 }
 
+fn check_group<const N:usize>(frames:[&Frame;N]) -> R<()> {
+    let f = frames[0].format;
+    if f.height<2 { return Err(limit("2:3 cadence requires two nonempty fields")); }
+    for frame in frames {
+        if frame.format!=f { return Err(bad("incompatible cadence frames")); }
+        frame.validate()?;
+    }
+    Ok(())
+}
+
+// Compare borrowed rows so verifying a repeat needs no temporary fields.
+fn repeated(a:&Frame,b:&Frame,parity:Parity) -> bool {
+    a.planes.iter().zip(&b.planes).enumerate().all(|(c,(p,q))| {
+        let (w,_) = a.format.shape(c);
+        p.chunks_exact(w).zip(q.chunks_exact(w)).skip(parity.offset()).step_by(2)
+            .all(|(x,y)| x==y)
+    })
+}
+
 /// Four progressive frames to ten fields, paired into five pictures.
 pub fn pulldown(frames:[&Frame;4],first:Parity) -> R<[Frame;5]> {
-    for f in frames { pair(frames[0],f,0)?; }
+    check_group(frames)?;
     let [a,b,c,d] = frames;
     let mixed = weave(&extract(b,first),&extract(c,first.other()))?;
     let last = weave(&extract(c,first),&extract(d,first.other()))?;
@@ -212,9 +231,9 @@ pub fn pulldown(frames:[&Frame;4],first:Parity) -> R<[Frame;5]> {
 
 /// Undo an aligned 2:3 group. Both repeated fields must match exactly.
 pub fn inverse(frames:[&Frame;5],first:Parity) -> R<[Frame;4]> {
-    for f in frames { pair(frames[0],f,0)?; }
+    check_group(frames)?;
     let [a,b,bc,cd,d] = frames;
-    if extract(b,first)!=extract(bc,first) || extract(cd,first.other())!=extract(d,first.other()) {
+    if !repeated(b,bc,first) || !repeated(cd,d,first.other()) {
         return Err(bad("repeated fields do not match the 2:3 cadence"));
     }
     let c = weave(&extract(cd,first),&extract(bc,first.other()))?;
@@ -271,6 +290,15 @@ mod tests {
     }
 
     #[test]
+    fn cadence_needs_two_fields() {
+        let f = Frame::read(Format { width:1,height:1,depth:8,layout:Layout::Rgb },&[1,2,3]).unwrap();
+        for parity in [Parity::Top,Parity::Bottom] {
+            assert!(pulldown([&f;4],parity).is_err());
+            assert!(inverse([&f;5],parity).is_err());
+        }
+    }
+
+    #[test]
     fn cadence() {
         let src = [10,20,30,40].map(|v| lines([v;5]));
         for parity in [Parity::Top,Parity::Bottom] {
@@ -278,6 +306,9 @@ mod tests {
             let order:Vec<_> = out.iter().flat_map(|f| separate(f,parity).unwrap().map(|field| field.planes[0][0])).collect();
             assert_eq!(order,[10,10,20,20,20,30,30,40,40,40]);
             assert_eq!(inverse(out.each_ref(),parity).unwrap(),src);
+            out[3].planes[2][parity.other().offset()] += 1;
+            assert!(inverse(out.each_ref(),parity).is_err());
+            out[3].planes[2][parity.other().offset()] -= 1;
             out[2].planes[0][parity.offset()] += 1;
             assert!(inverse(out.each_ref(),parity).is_err());
         }
