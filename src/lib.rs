@@ -96,6 +96,7 @@ pub mod vp8;
 #[cfg(test)]
 mod test_files;
 pub mod wav;
+pub mod webp;
 
 /// Structured, serializable error shared by all migrated binaries.
 ///
