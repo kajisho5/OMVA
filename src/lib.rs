@@ -54,6 +54,7 @@ pub mod byte_stream;
 pub mod chapters;
 pub mod decimal;
 pub mod digest;
+pub mod dts;
 pub mod edit_list;
 pub mod flac;
 pub mod flac_file;
