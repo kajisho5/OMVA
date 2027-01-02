@@ -61,7 +61,7 @@ pub fn encode(image: &Image, jp2: bool) -> R<Vec<u8>> {
         mb.push(exp+1);
     }
     marker(&mut out,0x5c,&qcd);
-    let coding = Coding { levels, block_w: 64, block_h: 64, style: 0, order: 0,
+    let coding = Coding { levels, fractional:false, precincts:vec![], block_w: 64, block_h: 64, style: 0, order: 0,
         layers: 1, sop: false, eph: false, mb };
     super::read::tile_jobs(rows*cols, TILE*TILE*n, |tile| {
         let (x,y) = (tile%cols*TILE,tile/cols*TILE);

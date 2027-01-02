@@ -1,5 +1,5 @@
 mod primer;
-mod pcm;
+pub(crate) mod pcm;
 pub use pcm::write_pcm;
 
 use crate::{corrupt,unsupported,PErr,R};

@@ -97,7 +97,24 @@ impl Head {
                 0xC0..=0xCF if !matches!(marker, 0xC4 | 0xC8 | 0xCC) => {
                     let &[_, a, b, c, d, count, ref components @ ..] = part else { return Err(bad("SOF length")) };
                     (head.height, head.width) = (u16::from_be_bytes([a, b]) as usize, u16::from_be_bytes([c, d]) as usize);
-                    names = components.chunks_exact(3).take(count as usize).map(|component| component[0]).collect();
+                    // T.81 B.2.2, table B.2. Do not infer a colour space
+                    // from a partial component list or duplicate labels.
+                    if count == 0 || components.len() != 3 * usize::from(count) {
+                        return Err(bad("SOF component count"));
+                    }
+                    let mut used = [false; 256];
+                    names.clear();
+                    for component in components.chunks_exact(3) {
+                        let id = usize::from(component[0]);
+                        let factors = component[1];
+                        if used[id] || !(1..=4).contains(&(factors >> 4)) || !(1..=4).contains(&(factors & 15))
+                            || component[2] > 3
+                        {
+                            return Err(bad("SOF component identifier, sampling factors or table selector"));
+                        }
+                        used[id] = true;
+                        names.push(component[0]);
+                    }
                 }
                 0xDA => at = behind_scan(data, at).ok_or_else(short)?,
                 0xE0 if part.starts_with(b"JFIF\0") => {
@@ -201,6 +218,17 @@ mod tests {
         let head = Head::read(&all).unwrap();
         assert!(head.has_others);
         assert_eq!(head.left_out, ["ICC profile", "comment"]);
+    }
+
+    #[test]
+    fn frame_component_list_is_complete_and_unique() {
+        let jpeg = picture(3);
+        let at = jpeg.windows(2).position(|m| m == [255,192]).unwrap();
+        for (index,value) in [(9,0),(9,2),(9,4),(13,jpeg[at+10]),(11,0x01),(11,0x15),(12,4)] {
+            let mut bad = jpeg.clone();
+            bad[at+index] = value;
+            assert!(Head::read(&bad).is_err(),"{index} {value}");
+        }
     }
 
     #[test]

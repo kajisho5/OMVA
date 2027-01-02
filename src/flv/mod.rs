@@ -34,7 +34,7 @@ pub struct Tag<'a> {
     pub body:&'a [u8],
 }
 
-impl Tag<'_> {
+impl<'a> Tag<'a> {
     fn check(self) -> R<u8> {
         let d = self.body;
         if d.len()>0xffffff { return Err(limit("FLV body exceeds 24 bits")); }
@@ -49,6 +49,15 @@ impl Tag<'_> {
                             return Err(bad("incomplete FLV PCM sample frame"));
                         }
                     }
+                    9=>{
+                        if d.len()<5 { return Err(bad("short enhanced FLV audio header")); }
+                        match (&d[1..5],d[0]&15) {
+                            (b"Opus"|b"fLaC",0) if d.len()>5=>(),
+                            (b"ac-3"|b"ec-3"|b"Opus"|b"fLaC",1) if d.len()>5=>(),
+                            (b"ac-3"|b"ec-3"|b"Opus"|b"fLaC",2) if d.len()==5=>(),
+                            _=>return Err(limit("unsupported enhanced FLV audio packet")),
+                        }
+                    }
                     11 if d[0]!=0xb2=>return Err(bad("invalid FLV Speex audio flags")),
                     10 if d.len()<3 || d[1]>1=>return Err(bad("short or invalid AAC packet")),
                     1|2|4..=8|10|11|14|15=>(),
@@ -56,6 +65,22 @@ impl Tag<'_> {
                 }
                 if d.len()==1 { return Err(bad("missing audio data")); }
                 Ok(4)
+            }
+            Kind::Video if d[0]&128!=0=>{
+                if d.len()<5 || !matches!((d[0]>>4)&7,1|2) {
+                    return Err(bad("invalid enhanced FLV video header"));
+                }
+                let hevc = &d[1..5]==b"hvc1";
+                if !hevc && !matches!(&d[1..5],b"av01"|b"vp09"|b"vp08") {
+                    return Err(limit("unsupported enhanced FLV video codec"));
+                }
+                match d[0]&15 {
+                    0 if d.len()>5=>Ok(1),
+                    1 if d.len()>if hevc {8} else {5}=>Ok(1),
+                    2 if d.len()==5=>Ok(1),
+                    3 if hevc && d.len()>5=>Ok(1),
+                    _=>Err(bad("invalid enhanced FLV video packet")),
+                }
             }
             Kind::Video=>{
                 if !(1..=5).contains(&(d[0]>>4)) || !(2..=7).contains(&(d[0]&15)) {
@@ -78,11 +103,39 @@ impl Tag<'_> {
         }
     }
 
-    /// Presentation time in milliseconds including signed AVC composition offset.
+    /// Raw media only. Script data, commands, configurations and end markers
+    /// have no media payload.
+    pub fn media(self) -> R<Option<&'a [u8]>> {
+        self.check()?;
+        let d = self.body;
+        let start = match self.kind {
+            Kind::Script=>return Ok(None),
+            Kind::Audio=>match d[0]>>4 {
+                9 if d[0]&15==1=>5,
+                10 if d[1]==1=>2,
+                9|10=>return Ok(None),
+                _=>1,
+            }
+            Kind::Video if d[0]&128!=0=>match d[0]&15 {
+                1 if &d[1..5]==b"hvc1"=>8,
+                1|3=>5,
+                _=>return Ok(None),
+            }
+            Kind::Video if d[0]>>4==5=>return Ok(None),
+            Kind::Video if d[0]&15==7 && d[1]!=1=>return Ok(None),
+            Kind::Video if d[0]&15==7=>5,
+            Kind::Video=>1,
+        };
+        Ok(Some(&d[start..]))
+    }
+
+    /// Presentation time in milliseconds including signed composition offset.
     pub fn pts(self) -> R<i64> {
         self.check()?;
         let d = self.body;
-        let offset = if self.kind==Kind::Video && d[0]&15==7 {
+        let offset = if self.kind==Kind::Video && d[0]&0x8f==0x81 && &d[1..5]==b"hvc1" {
+            i32::from_be_bytes([d[5],d[6],d[7],0])>>8
+        } else if self.kind==Kind::Video && d[0]&15==7 {
             i32::from_be_bytes([d[2],d[3],d[4],0])>>8
         } else { 0 };
         Ok(i64::from(self.timestamp)+i64::from(offset))

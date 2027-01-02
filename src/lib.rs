@@ -443,3 +443,7 @@ pub mod flv_file;
 pub mod mpeg_ps_file;
 pub mod mxf_file;
 pub mod pcm_files_file;
+pub mod ts_writer;
+pub mod writers;
+pub mod image_formats;
+pub mod image_formats_2;
