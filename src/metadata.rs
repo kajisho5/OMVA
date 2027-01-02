@@ -19,6 +19,8 @@ pub struct Id3<'a> {
     pub cover:Option<(&'a str,&'a [u8])>,
 }
 impl<'a> Id3<'a> {
+    /// Read one unflagged tag. Optional text termination and trailing
+    /// padding are normalized away on write, not retained for in-place edits.
     pub fn read(b:&'a [u8]) -> R<Self> {
         if b.len()<10 || b.len()>LIMIT || !b.starts_with(b"ID3\x04\0\0") {
             return Err(no("expected unflagged ID3v2.4.0 up to 16 MiB"));
@@ -27,13 +29,22 @@ impl<'a> Id3<'a> {
         let mut tag = Self{title:None,cover:None};
         let mut tail = &b[10..];
         while !tail.is_empty() {
+            // ID3v2.4 section 3.3 permits zero padding after the last
+            // frame only. Never trim bytes within an APIC payload.
+            if tail[0]==0 {
+                if tail.iter().any(|&x| x!=0) { return Err(bad("nonzero ID3 padding")); }
+                break;
+            }
             let (h,rest) = tail.split_first_chunk::<10>().ok_or_else(|| bad("short frame header"))?;
             let n = sync(&h[4..8])?;
             if n==0 || n>rest.len() { return Err(bad("invalid frame size")); }
             if h[8..]!=[0,0] || rest[0]!=3 { return Err(no("only unflagged UTF-8 frames")); }
             let p = &rest[1..n];
             match &h[..4] {
-                b"TIT2" if tag.title.is_none() && !p.contains(&0) => {
+                b"TIT2" if tag.title.is_none() => {
+                    let p = p.strip_suffix(&[0]).unwrap_or(p);
+                    if p.contains(&0) { return Err(no("multiple ID3 titles")); }
+                    if p.contains(&13) || p.contains(&10) { return Err(bad("newline in title")); }
                     tag.title=Some(std::str::from_utf8(p).map_err(|_| bad("invalid title"))?);
                 }
                 b"APIC" if tag.cover.is_none() => {
@@ -42,7 +53,7 @@ impl<'a> Id3<'a> {
                     let mime = match &p[..k] { b"image/png"=>"image/png",b"image/jpeg"=>"image/jpeg",_=>return Err(no("unsupported APIC MIME")) };
                     tag.cover=Some((mime,&p[k+3..]));
                 }
-                _ => return Err(no("unknown or repeated ID3 frame, padding or multi-value title")),
+                _ => return Err(no("unknown or repeated ID3 frame")),
             }
             tail=&rest[n..];
         }
@@ -52,7 +63,7 @@ impl<'a> Id3<'a> {
     pub fn write(&self) -> R<Vec<u8>> {
         let mut b = b"ID3\x04\0\0\0\0\0\0".to_vec();
         if let Some(t) = self.title {
-            if t.len()>LIMIT-21 || t.as_bytes().contains(&0) { return Err(bad("invalid title")); }
+            if t.len()>LIMIT-21 || t.contains(['\0','\r','\n']) { return Err(bad("invalid title")); }
             b.extend(b"TIT2"); b.extend(size(t.len()+1)); b.extend([0,0,3]); b.extend(t.as_bytes());
         }
         if let Some((mime,img)) = self.cover {
@@ -205,4 +216,45 @@ pub fn preserve_manifest<'a>(old:&'a [u8],replacement:&[u8]) -> R<&'a [u8]> {
     if old!=replacement { return Err(no("C2PA update requires provenance signing and binding verification")); }
     if !c2pa_hints(old)?.iter().any(|x| x.1==Hint::Store) { return Err(bad("no C2PA store UUID")); }
     Ok(old)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terminated_title_and_padding() {
+        assert!(sync(&[0,0,0,128]).is_err());
+        assert_eq!(sync(&[0,0,1,0]).unwrap(),128);
+        let mut b = b"ID3\x04\0\0\0\0\0\x12TIT2\0\0\0\x05\0\0\x03abc\0\0\0\0".to_vec();
+        let tag = Id3{title:Some("abc"),cover:None};
+        assert_eq!(Id3::read(&b).unwrap(),tag);
+        assert_eq!(Id3::read(&tag.write().unwrap()).unwrap(),tag);
+        for (i,v) in [(0,0),(5,1),(6,128),(9,17),(14,128),(18,1),(20,0),(22,0),(27,1)] {
+            let old = b[i];
+            b[i]=v;
+            assert!(Id3::read(&b).is_err(),"{i}");
+            b[i]=old;
+        }
+        assert!(Id3::read(b"ID3\x04\0\0\0\0\0\x02\0\0").is_err());
+    }
+
+    #[test]
+    fn title_is_single_line() {
+        for c in ['\r','\n'] {
+            let s = format!("one{c}two");
+            assert!(Id3{title:Some(&s),cover:None}.write().is_err());
+            let mut b = Id3{title:Some("one two"),cover:None}.write().unwrap();
+            b[24]=c as u8;
+            assert!(Id3::read(&b).is_err());
+        }
+    }
+
+    #[test]
+    fn opaque_cover_preserves_zero_tail() {
+        let tag = Id3{title:Some("Example"),cover:Some(("image/png",&[0;140]))};
+        let bytes=tag.write().unwrap();
+        assert_eq!(&bytes[6..10],&[0,0,1,53]);
+        assert_eq!(Id3::read(&bytes).unwrap(),tag);
+    }
 }
