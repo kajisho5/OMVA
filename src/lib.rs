@@ -420,3 +420,4 @@ mod tests {
 pub mod avi;
 pub mod flv;
 pub mod ogg;
+pub mod mpeg_ps;
