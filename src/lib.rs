@@ -57,6 +57,7 @@ pub mod chroma;
 pub mod decimal;
 pub mod digest;
 pub mod edit_list;
+pub mod ffv1;
 pub mod flac;
 pub mod flac_file;
 pub mod font;
