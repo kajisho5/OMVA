@@ -107,24 +107,65 @@ pub fn h261_encode(cif:bool,tr:u8,p:&[u8]) -> R<Vec<u8>> {
 pub fn h261_decode(b:&[u8]) -> R<(bool,u8,Vec<u8>)> {
     if b.len()>4096 { return Err(no("expected one DC-only H.261 picture")); }
     let mut pos = 0;
-    let mut get = |n:usize| -> R<usize> {
-        if pos+n>b.len()*8 { return Err(bad("short H.261 picture")); }
+    let get = |pos:&mut usize,n:usize| -> R<usize> {
+        if *pos+n>b.len()*8 { return Err(bad("short H.261 picture")); }
         let mut v = 0;
-        for _ in 0..n { v = v*2+((b[pos/8]>>(7-pos%8))&1) as usize; pos+=1; }
+        for _ in 0..n {
+            v = v*2+((b[*pos/8]>>(7-*pos%8))&1) as usize;
+            *pos+=1;
+        }
         Ok(v)
     };
-    if get(20)?!=16 { return Err(bad("wrong picture start code")); }
-    let tr = get(5)? as u8;
-    let cif = match get(7)? {6=>false,14=>true,_=>return Err(no("unsupported H.261 picture type"))};
+    // H.261 4.2.3.1, Table 1. Consume only complete MBA stuffing
+    // words at legal boundaries. Never resynchronize across invalid bits.
+    let skip = |pos:&mut usize| {
+        loop {
+            let mut after = *pos;
+            if !matches!(get(&mut after,11),Ok(15)) { break; }
+            *pos = after;
+        }
+    };
+    if get(&mut pos,20)?!=16 { return Err(bad("wrong picture start code")); }
+    let tr = get(&mut pos,5)? as u8;
+    let cif = match get(&mut pos,7)? {6=>false,14=>true,_=>return Err(no("unsupported H.261 picture type"))};
     let mut p = vec![0;if cif {152064} else {38016}];
     blocks(cif,|g,k,i,w| {
-        if g!=0 && (get(16)?!=1 || get(4)?!=g || get(6)?!=2) { return Err(no("expected ordered H.261 groups with quantizer one")); }
-        if k==0 && get(5)?!=17 { return Err(no("need consecutive intra macroblocks")); }
-        let dc = match get(8)? {0|128=>return Err(bad("forbidden intra DC")),255=>128,v=>v as u8};
-        if get(2)?!=2 { return Err(no("AC coefficients not supported")); }
+        if g!=0 && (get(&mut pos,16)?!=1 || get(&mut pos,4)?!=g || get(&mut pos,6)?!=2) { return Err(no("expected ordered H.261 groups with quantizer one")); }
+        if g!=0 { skip(&mut pos); }
+        if k==0 && get(&mut pos,5)?!=17 { return Err(no("need consecutive intra macroblocks")); }
+        let dc = match get(&mut pos,8)? {0|128=>return Err(bad("forbidden intra DC")),255=>128,v=>v as u8};
+        if get(&mut pos,2)?!=2 { return Err(no("AC coefficients not supported")); }
         for y in 0..8 { p[i+y*w..i+y*w+8].fill(dc); }
+        if k==5 { skip(&mut pos); }
         Ok(())
     })?;
-    if h261_encode(cif,tr,&p)?!=b { return Err(bad("noncanonical H.261 stuffing")); }
+    if pos!=b.len()*8 { return Err(bad("invalid H.261 stuffing")); }
     Ok((cif,tr,p))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mba_stuffing_at_boundaries_only() {
+        for (cif,len) in [(false,38016),(true,152064)] {
+            let p = vec![128;len];
+            let data = h261_encode(cif,31,&p).unwrap();
+            assert_eq!(data[..4],[0,1,15,if cif {142} else {134}]);
+            let mut bits = String::new();
+            for byte in &data { bits.push_str(&format!("{byte:08b}")); }
+            for at in [58,123,58+33*65,58+33*65+26,bits.len()] {
+                let mut s = bits.clone();
+                s.insert_str(at,&"00000001111".repeat(8));
+                let mut padded:Vec<u8> = s.as_bytes().chunks_exact(8).map(|b|
+                    b.iter().fold(0,|v,x| 2*v+(x-b'0'))).collect();
+                assert_eq!(h261_decode(&padded).unwrap(),(cif,31,p.clone()));
+                padded[at/8] ^= 128>>(at%8);
+                assert!(h261_decode(&padded).is_err());
+            }
+            assert!(h261_decode(&data[..data.len()-1]).is_err());
+            assert!(h261_encode(cif,32,&p).is_err());
+        }
+    }
 }
