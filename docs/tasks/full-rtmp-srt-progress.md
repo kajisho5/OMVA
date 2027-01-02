@@ -80,3 +80,24 @@ sequence wrap after the first fragment was deliberately lost.
 control payloads completed without a panic. Ten isolated planted
 mistakes failed tests. Live tests use 127.0.0.1 only. No RTMPE, SRT
 rendezvous, network beyond loopback, other OS or side-channel audit.
+
+## Concurrent session regressions
+
+A final ACK after the other UDP socket closed could cause a refusal
+before the kernel delivered an already queued SHUTDOWN. The regression
+failed with OS error 111. Drain at most one receive window without
+blocking and require an explicit shutdown for success. Refusal by itself
+is an error. A repeated conclusion can precede the first fragment when
+key derivation takes more than one retry interval. The fragment test
+now processes each such handshake with the same checks as the session.
+
+Reject empty or inconsistent key material, including a change in key
+length during an encrypted session. Under concurrent builds the original
+serial AES receiver missed 31 packets. Compute the same SubBytes equations
+across the 16 byte lanes together. All 256 input values in each lane
+agree with the single-byte calculation. A repeat with five concurrent
+streams recorded about 65.5 seconds for each mode with zero gaps and
+one recovered AES-256 datagram. Thirteen isolated mutations were detected.
+
+The extra cargo clippy --all-targets check found a forbidden f64::sin in
+the existing tests/inputs.rs at line 206 outside this task. Left it intact.

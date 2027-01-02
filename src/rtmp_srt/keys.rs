@@ -82,6 +82,31 @@ fn un_sub(x:u8) -> u8 {
     inverse(x.rotate_left(1)^x.rotate_left(3)^x.rotate_left(6)^5)
 }
 
+// Live TS bursts can exceed the receive deadline if every field
+// multiplication is serial. Evaluate the same FIPS 197 SubBytes
+// equations on all 16 byte lanes, with no secret-indexed table.
+fn substitute(state:Block) -> Block {
+    const ONES:u128 = u128::MAX/255;
+    fn product(mut x:u128,mut y:u128) -> u128 {
+        let mut z = 0;
+        for _ in 0..8 {
+            z^=x&((y&ONES)*255);
+            y = (y>>1)&(ONES*127);
+            x = ((x&(ONES*127))<<1)^(((x>>7)&ONES)*0x1b);
+        }
+        z
+    }
+    let mut x = u128::from_le_bytes(state);
+    let mut y = ONES;
+    for _ in 0..7 { x = product(x,x); y = product(y,x); }
+    let mut z = y^(ONES*0x63);
+    for _ in 0..4 {
+        y = ((y&(ONES*127))<<1)|((y>>7)&ONES);
+        z^=y;
+    }
+    z.to_le_bytes()
+}
+
 struct Aes { keys:Vec<Block> }
 impl Aes {
     fn new(key:&[u8]) -> R<Self> {
@@ -119,7 +144,8 @@ impl Aes {
     fn encrypt(&self,mut state:Block) -> Block {
         self.add(&mut state,0);
         for round in 1..self.keys.len() {
-            state = std::array::from_fn(|i| sub(state[(i+4*(i%4))%16]));
+            let bytes = substitute(state);
+            state = std::array::from_fn(|i| bytes[(i+4*(i%4))%16]);
             if round+1<self.keys.len() { Self::mix(&mut state,false); }
             self.add(&mut state,round);
         }
@@ -218,6 +244,14 @@ impl Keys {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn field_lanes() {
+        for i in 0..=u8::MAX {
+            let b = std::array::from_fn(|j| i.wrapping_add(73u8.wrapping_mul(j as u8)));
+            assert_eq!(substitute(b),b.map(sub));
+        }
+    }
 
     #[test]
     fn key_vectors() {

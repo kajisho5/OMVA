@@ -20,6 +20,10 @@ fn ctrl(kind:u16,info:u32,time:u32,dest:u32,body:&[u32]) -> Vec<u8> {
     packet
 }
 
+fn refused(e:&std::io::Error) -> bool {
+    matches!(e.kind(),ErrorKind::ConnectionRefused|ErrorKind::ConnectionReset)
+}
+
 fn transmit(socket:&UdpSocket,data:&[u8]) -> R<()> {
     if socket.send(data).map_err(output)?!=data.len() { return Err(bad("short SRT send")); }
     Ok(())
@@ -119,7 +123,8 @@ impl<'a> Hello<'a> {
             }
             rest = &rest[4+len..];
         }
-        if material.is_some()!=!config.password.is_empty() || (self.flags&2!=0)!=material.is_some() {
+        if material.is_some()!=!config.password.is_empty() || (self.flags&2!=0)!=material.is_some() ||
+            material.is_some_and(|km| km.get(15).copied()!=Some((config.key_bytes/4) as u8)) {
             return Err(bad("SRT encryption agreement mismatch"));
         }
         let delay = latency.ok_or_else(|| bad("missing SRT handshake extension"))?;
@@ -165,10 +170,10 @@ struct Received { flags:u32,time:u32,due:u64,payload:Vec<u8> }
 
 pub struct Srt {
     socket:UdpSocket,start:Instant,offset:u32,local:u32,peer:u32,stream:String,delay:u32,
-    window:usize,mtu:usize,seq:u32,message:u32,keys:Option<Keys>,incoming_keys:Option<Keys>,password:Vec<u8>,reply:Vec<u8>,
+    window:usize,mtu:usize,seq:u32,message:u32,keys:Option<Keys>,incoming_keys:Option<Keys>,password:Vec<u8>,key_bytes:usize,reply:Vec<u8>,
     history:VecDeque<Stored>,queue:BTreeMap<u64,Received>,head:u64,ack:u64,partial:Option<(u32,Vec<u8>)>,
     last_io:u64,last_sent:u64,last_nak:u64,last_ack:u64,ack_number:u32,ack_time:u64,dirty:bool,
-    stats:SrtStats,closed:bool,
+    stats:SrtStats,closed:bool,refusal:Option<std::io::Error>,
 }
 
 impl Srt {
@@ -237,10 +242,10 @@ impl Srt {
     fn open(socket:UdpSocket,c:Config,h:&Hello<'_>,delay:u32,start:Instant,keys:Option<Keys>) -> Self {
         Self { socket,start,offset:h.time.wrapping_sub(elapsed(start) as u32),local:c.id,peer:h.id,
             stream:c.stream_id,delay:delay>>16,window:h.window.min(WINDOW) as usize,mtu:(h.mtu as usize-44).min(1316),
-            seq:h.isn,message:1,keys,incoming_keys:None,password:c.password,reply:Vec::new(),history:VecDeque::new(),
+            seq:h.isn,message:1,keys,incoming_keys:None,password:c.password,key_bytes:c.key_bytes,reply:Vec::new(),history:VecDeque::new(),
             queue:BTreeMap::new(),head:u64::from(h.isn),ack:u64::from(h.isn),partial:None,
             last_io:0,last_sent:0,last_nak:0,last_ack:0,ack_number:0,ack_time:0,dirty:false,
-            stats:SrtStats { rtt_us:100000,..SrtStats::default() },closed:false }
+            stats:SrtStats { rtt_us:100000,..SrtStats::default() },closed:false,refusal:None }
     }
     pub fn latency_ms(&self) -> u32 { self.delay }
     pub fn stream_id(&self) -> &str { &self.stream }
@@ -250,7 +255,17 @@ impl Srt {
 
     fn control(&mut self,kind:u16,info:u32,values:&[u32]) -> R<()> {
         let now = elapsed(self.start);
-        transmit(&self.socket,&ctrl(kind,info,now as u32,self.peer,values))?;
+        if self.refusal.is_some() {
+            if kind==5 { return self.drain_on_refusal(); }
+            return Ok(());
+        }
+        let p = ctrl(kind,info,now as u32,self.peer,values);
+        match self.socket.send(&p) {
+            Err(e) if kind!=5 && refused(&e) => self.refusal = Some(e),
+            Err(e) => return Err(output(e)),
+            Ok(n) if n!=p.len() => return Err(bad("short SRT control send")),
+            Ok(_) => (),
+        }
         self.last_sent = now;
         Ok(())
     }
@@ -343,7 +358,7 @@ impl Srt {
                     if flags!=0 { self.control(6,flags,&[0])?; }
                 },
                 0x80030000 => self.retransmit(body,now)?,
-                0x80050000 => self.closed = true,
+                0x80050000 if body.is_empty() || body==[0;4] => self.closed = true,
                 0x80060000 => {
                     if flags==self.ack_number && self.ack_time!=0 {
                         let sample = now.saturating_sub(self.ack_time).min(10_000_000) as u32;
@@ -363,6 +378,7 @@ impl Srt {
                     }
                 },
                 0xffff0003 if self.keys.is_some() => {
+                    if body.get(15).copied()!=Some((self.key_bytes/4) as u8) { return Err(bad("SRT key size changed")); }
                     let next = Keys::parse(&self.password,body)?;
                     // An independent peer transmit key never replaces our send key.
                     self.incoming_keys = Some(next);
@@ -424,12 +440,33 @@ impl Srt {
         }
         Ok(None)
     }
+    // A delayed ICMP error from a control send can precede datagrams
+    // already waiting in the kernel. Require an explicit peer shutdown.
+    fn drain_on_refusal(&mut self) -> R<()> {
+        self.socket.set_nonblocking(true).map_err(input)?;
+        let result = (|| {
+            let mut buf = [0;1501];
+            for _ in 0..=self.window {
+                match self.socket.recv(&mut buf) {
+                    Ok(n) => self.incoming(&buf[..n],elapsed(self.start))?,
+                    Err(e) if e.kind()==ErrorKind::WouldBlock => break,
+                    Err(e) if refused(&e) || e.kind()==ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(input(e)),
+                }
+                if self.closed { return Ok(()); }
+            }
+            Err(input(self.refusal.take().unwrap()))
+        })();
+        self.socket.set_nonblocking(false).map_err(input)?;
+        result
+    }
     fn step(&mut self,wait:Duration) -> R<()> {
         self.timers(elapsed(self.start))?;
         if self.closed {
             if !wait.is_zero() { std::thread::sleep(wait); }
             return Ok(());
         }
+        if self.refusal.is_some() { return self.drain_on_refusal(); }
         if wait.is_zero() { self.socket.set_nonblocking(true).map_err(input)?; }
         else { self.socket.set_read_timeout(Some(wait)).map_err(input)?; }
         let mut buf = [0;1501];
@@ -437,6 +474,10 @@ impl Srt {
         if wait.is_zero() { self.socket.set_nonblocking(false).map_err(input)?; }
         match result {
             Ok(n) => self.incoming(&buf[..n],elapsed(self.start)),
+            Err(e) if refused(&e) => {
+                self.refusal = Some(e);
+                self.drain_on_refusal()
+            },
             Err(e) if matches!(e.kind(),ErrorKind::WouldBlock|ErrorKind::TimedOut|ErrorKind::Interrupted) => Ok(()),
             Err(e) => Err(input(e)),
         }
@@ -549,7 +590,16 @@ mod tests {
         // Drop only the first fragment after it reaches the socket. Deliver
         // the others and let the receiver request the gap across wrap.
         let mut bytes = [0;1500];
-        let n = rx.socket.recv(&mut bytes).unwrap();
+        // The caller can repeat its conclusion while the listener is
+        // deriving the key. Complete that exchange before dropping data.
+        let mut n = rx.socket.recv(&mut bytes).unwrap();
+        for _ in 0..20 {
+            if word(&bytes)!=0x80000000 { break; }
+            let h = Hello::read(&bytes[..n]).unwrap();
+            assert_eq!((h.id,h.stage,h.dest),(rx.peer,u32::MAX,0));
+            rx.incoming(&bytes[..n],elapsed(rx.start)).unwrap();
+            n = rx.socket.recv(&mut bytes).unwrap();
+        }
         assert_eq!(word(&bytes),MASK);
         assert_eq!(word(&bytes[4..])>>27&3,1);
         assert_ne!(&bytes[16..n],&payload[..n-16]);
@@ -574,6 +624,28 @@ mod tests {
     }
 
     #[test]
+    fn shutdown_queued_before_late_ack() {
+        let (mut tx,mut rx) = pair(false,10);
+        tx.send(&[9]).unwrap();
+        tx.control(5,0,&[0]).unwrap();
+        drop(tx);
+        // The final ACK can race the peer closing its socket. A connected
+        // UDP socket can report the ICMP error before the queued SHUTDOWN.
+        rx.control(2,0,&[0]).unwrap();
+        assert_eq!(rx.receive().unwrap().unwrap().payload,[9]);
+        assert!(rx.receive().unwrap().is_none());
+        assert!(rx.closed());
+    }
+
+    #[test]
+    fn refusal_alone_is_not_shutdown() {
+        let (_tx,mut rx) = pair(false,10);
+        rx.refusal = Some(ErrorKind::ConnectionRefused.into());
+        assert!(rx.receive().is_err());
+        assert!(!rx.closed());
+    }
+
+    #[test]
     fn loss_expiry_and_control_limits() {
         let (mut tx,mut rx) = pair(false,10);
         tx.send(&[1]).unwrap();
@@ -586,6 +658,19 @@ mod tests {
         assert!(loss_list(&[255;4],WINDOW as usize).is_err());
         assert!(loss_list(&[128,0,0,0,127,255,255,255],WINDOW as usize).is_err());
         assert_eq!(loss_list(&[255,255,255,255,0,0,0,1],4).unwrap(),[(MASK,3)]);
+    }
+
+    #[test]
+    fn require_negotiated_key_length() {
+        let c = Config { id:2,sequence:1,cookie:3,latency_ms:100,stream_id:String::new(),password:vec![42;20],key_bytes:32 };
+        for n in [0,16,24] {
+            let km = if n==0 { Vec::new() } else { Keys::request(&c.password,[5;16],&vec![8;n],1).unwrap() };
+            let mut ext = c.extensions(false,100*65537,&km);
+            if n==0 { push(&mut ext,0x30000); }
+            let h = Hello { time:22,dest:0,version:5,flags:c.flags(false),isn:c.sequence,mtu:1500,window:WINDOW,
+                stage:u32::MAX,id:c.id,cookie:c.cookie,more:&ext };
+            assert!(h.parse_extensions(&c,false).is_err());
+        }
     }
 
     #[test]
