@@ -1,4 +1,4 @@
-// h264_dpb.rs — reference picture state of the H.264 decoder (frames only):
+// h264_dpb.rs — reference picture state of the H.264 decoder:
 // frame_num continuity (ITU-T H.264 7.4.3), picture order count (8.2.1),
 // reference picture list construction (8.2.4) and reference picture
 // marking (8.2.5).
@@ -13,6 +13,10 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use crate::h264::mc::Plane;
 use crate::h264::{MbInfo, Mmco, Picture, RefListMod, SliceHeader, SliceKind, Sps};
 use crate::{corrupt, io_err, PErr, R};
+
+#[path = "h264_dpb_fields.rs"]
+mod fields;
+pub use fields::Vertical;
 
 fn bad(msg: &str) -> PErr {
     corrupt("invalid_bitstream", msg)
@@ -51,8 +55,13 @@ pub const PARTS: Division = Division(6);
 pub struct RefPic {
     /// Unique within one decode request.
     pub id: i32,
-    /// PicOrderCnt of the frame: Min(TopFieldOrderCnt, BottomFieldOrderCnt).
+    /// The field count, or Min(TopFieldOrderCnt, BottomFieldOrderCnt) for a frame.
     pub poc: i32,
+    pub bottom_field: bool,
+    field_pic: bool,
+    pair_id: OnceLock<i32>,
+    counts: [i32; 2],
+    view: Option<Box<fields::View>>,
     pub luma_w: usize,
     pub luma_h: usize,
     division: Division,
@@ -64,10 +73,17 @@ pub struct RefPic {
 impl RefPic {
     /// The picture, and the only one who can give it its parts.
     pub fn new(id: i32, poc: i32, division: Division, pool: &Arc<Pool>) -> (Arc<RefPic>, Publisher) {
+        Self::create(id, poc, [poc; 2], None, division, pool)
+    }
+
+    fn create(id: i32, poc: i32, counts: [i32; 2], parity: Option<bool>, division: Division, pool: &Arc<Pool>) -> (Arc<Self>, Publisher) {
         let (luma_w, luma_h) = pool.size;
         let count = ((luma_h - 1) >> division.0) + 1;
         let parts = (0..count).map(|_| OnceLock::new()).collect();
-        let pic = Arc::new(RefPic { id, poc, luma_w, luma_h, division, parts, pool: pool.clone() });
+        let pic = Arc::new(RefPic {
+            id, poc, counts, field_pic: parity.is_some(), bottom_field: parity.unwrap_or(false),
+            pair_id: OnceLock::new(), view: None, luma_w, luma_h, division, parts, pool: pool.clone(),
+        });
         (pic.clone(), Publisher { pic, next: 0 })
     }
 
@@ -75,6 +91,9 @@ impl RefPic {
     /// first row. Waits until it has been decoded.
     #[inline(always)]
     pub fn part(&self, row: usize) -> R<(&Part, usize)> {
+        if let Some(view) = &self.view {
+            return view.part(self);
+        }
         let number = row >> self.division.0;
         match self.parts[number].wait() {
             Some(part) => Ok((part, number << self.division.0)),
@@ -95,6 +114,9 @@ impl RefPic {
 
     /// The macroblock in a column and a row.
     pub fn mb(&self, x: usize, y: usize) -> R<&MbInfo> {
+        if let Some(view) = &self.view {
+            return view.mb(x, y);
+        }
         let (part, first) = self.part(16 * y)?;
         Ok(&part.mbs[(y - first / 16) * (self.luma_w / 16) + x])
     }
@@ -230,10 +252,17 @@ pub struct RefSlot {
 
 #[derive(Clone)]
 struct Entry {
+    group: i32,
     pic: Arc<RefPic>,
     frame_num: u32,
     long_term: bool,
     long_term_frame_idx: u32,
+}
+
+impl Entry {
+    fn number(&self, sh: &SliceHeader, frame: i64) -> i64 {
+        if sh.field_pic { frame * 2 + i64::from(sh.bottom_field == self.pic.bottom_field) } else { frame }
+    }
 }
 
 /// Values derived when a picture starts and needed again when it ends.
@@ -245,6 +274,10 @@ pub struct PicStart {
 }
 
 impl PicStart {
+    pub fn field_pocs(&self) -> [i32; 2] {
+        [self.top, self.bottom]
+    }
+
     /// PicOrderCnt used while the picture itself is being decoded.
     pub fn poc(&self) -> i32 {
         self.top.min(self.bottom)
@@ -258,6 +291,8 @@ pub struct RefState {
     prev_frame_num: u32,
     prev_frame_num_offset: i64,
     prev_ref_frame_num: u32,
+    /// A reference field in the immediately preceding access unit, still unpaired.
+    unpaired: Option<(bool, i32)>,
     prev_poc_msb: i64,
     prev_poc_lsb: i64,
 }
@@ -285,6 +320,7 @@ impl RefState {
             prev_frame_num: 0,
             prev_frame_num_offset: 0,
             prev_ref_frame_num: 0,
+            unpaired: None,
             prev_poc_msb: 0,
             prev_poc_lsb: 0,
         }
@@ -303,15 +339,24 @@ impl RefState {
     /// Start a picture: reset on IDR, check frame_num continuity and
     /// derive the picture order count. `sh` is the first slice header.
     pub fn begin_picture(&mut self, sps: &Sps, sh: &SliceHeader) -> R<PicStart> {
+        if sps.log2_max_frame_num_minus4 > 12 || sps.log2_max_pic_order_cnt_lsb_minus4 > 12 {
+            return Err(bad("frame number or picture order count exceeds 16 bits"));
+        }
+        if sps.max_num_ref_frames > 16 {
+            return Err(bad("max_num_ref_frames exceeds the decoded picture buffer limit"));
+        }
         let max_fn = max_frame_num(sps);
         let frame_num = sh.frame_num as i64;
 
         if sh.is_idr {
             self.entries.clear();
             self.max_long_term_frame_idx = None;
+            self.unpaired = None;
         } else {
             let prev_ref = self.prev_ref_frame_num as i64;
-            if frame_num != (prev_ref + 1) % max_fn {
+            let second = sh.field_pic && sh.nal_ref_idc != 0 && frame_num == prev_ref
+                && self.unpaired.is_some_and(|(bottom, _)| bottom != sh.bottom_field);
+            if frame_num != (prev_ref + 1) % max_fn && !second {
                 if frame_num == prev_ref {
                     return Err(bad(
                         "frame_num repeats that of the previous reference picture",
@@ -327,6 +372,8 @@ impl RefState {
             }
         }
 
+        if !sps.frame_mbs_only_flag { self.select_structure(sh.field_pic)?; }
+
         // FrameNumOffset (POC types 1 and 2).
         let frame_num_offset = if sh.is_idr {
             0
@@ -336,6 +383,7 @@ impl RefState {
             self.prev_frame_num_offset
         };
 
+        to_i32(frame_num_offset)?;
         let mut poc_msb = 0i64;
         let (top, bottom): (i64, i64) = match sps.pic_order_cnt_type {
             0 => {
@@ -354,7 +402,7 @@ impl RefState {
                     prev_msb
                 };
                 let top = poc_msb + lsb;
-                (top, top + sh.delta_pic_order_cnt_bottom as i64)
+                (top, if sh.field_pic { top } else { top + sh.delta_pic_order_cnt_bottom as i64 })
             }
             1 => {
                 let n = sps.num_ref_frames_in_pic_order_cnt_cycle as i64;
@@ -381,7 +429,12 @@ impl RefState {
                 let top = expected + sh.delta_pic_order_cnt[0] as i64;
                 let bottom =
                     top + sps.offset_for_top_to_bottom_field as i64 + sh.delta_pic_order_cnt[1] as i64;
-                (top, bottom)
+                if sh.field_pic {
+                    let count = if sh.bottom_field { top + i64::from(sps.offset_for_top_to_bottom_field) } else { top };
+                    (count, count)
+                } else {
+                    (top, bottom)
+                }
             }
             2 => {
                 let temp = if sh.is_idr {
@@ -396,6 +449,10 @@ impl RefState {
             _ => return Err(bad("pic_order_cnt_type out of range")),
         };
 
+        to_i32(poc_msb)?;
+        if sh.field_pic && sh.is_idr && top != 0 {
+            return Err(bad("IDR field has nonzero picture order count"));
+        }
         Ok(PicStart {
             top: to_i32(top)?,
             bottom: to_i32(bottom)?,
@@ -444,24 +501,27 @@ impl RefState {
         let mut shorts: Vec<RefSlot> = Vec::new();
         let mut longs: Vec<RefSlot> = Vec::new();
         for e in &self.entries {
+            if e.pic.field_pic != sh.field_pic { continue; }
             if e.long_term {
                 longs.push(RefSlot {
                     pic: e.pic.clone(),
                     long_term: true,
-                    num: e.long_term_frame_idx as i64,
+                    num: e.number(sh, i64::from(e.long_term_frame_idx)),
                 });
             } else {
                 shorts.push(RefSlot {
                     pic: e.pic.clone(),
                     long_term: false,
-                    num: Self::frame_num_wrap(e, cur, max_fn),
+                    num: e.number(sh, Self::frame_num_wrap(e, cur, max_fn)),
                 });
             }
         }
         longs.sort_by_key(|s| s.num);
 
         let mut init: [Vec<RefSlot>; 2] = [Vec::new(), Vec::new()];
-        if sh.kind == SliceKind::P {
+        if sh.field_pic {
+            init = Self::field_lists(sh, cur_poc, &shorts, &longs);
+        } else if sh.kind == SliceKind::P {
             shorts.sort_by_key(|s| std::cmp::Reverse(s.num));
             init[0].extend(shorts.iter().cloned());
             init[0].extend(longs.iter().cloned());
@@ -478,6 +538,8 @@ impl RefState {
             init[1].extend(after.iter().cloned());
             init[1].extend(before.iter().cloned());
             init[1].extend(longs.iter().cloned());
+        }
+        if sh.kind == SliceKind::B {
             let same = init[0].len() == init[1].len()
                 && init[0].iter().zip(init[1].iter()).all(|(a, b)| a.pic.id == b.pic.id);
             if init[1].len() > 1 && same {
@@ -485,6 +547,7 @@ impl RefState {
             }
         }
 
+        let (cur, max_fn) = if sh.field_pic { (cur * 2 + 1, max_fn * 2) } else { (cur, max_fn) };
         for l in 0..nlists {
             let n = sh.num_ref_idx_active[l] as usize;
             let mut list: Vec<Option<RefSlot>> = init[l].iter().cloned().map(Some).collect();
@@ -556,8 +619,8 @@ impl RefState {
         Ok(out)
     }
 
-    fn remove_long_with_idx(&mut self, idx: u32) {
-        self.entries.retain(|e| !(e.long_term && e.long_term_frame_idx == idx));
+    fn remove_long_with_idx(&mut self, idx: u32, keep: Option<i32>) {
+        self.entries.retain(|e| !e.long_term || e.long_term_frame_idx != idx || Some(e.group) == keep);
     }
 
     fn check_long_idx(&self, idx: u32) -> R<()> {
@@ -567,10 +630,13 @@ impl RefState {
         }
     }
 
-    fn short_pos_by_pic_num(&self, pic_num: i64, cur: i64, max_fn: i64) -> R<usize> {
+    fn short_pos_by_pic_num(&self, sh: &SliceHeader, d: u32, max_fn: i64) -> R<usize> {
+        let cur = i64::from(sh.frame_num);
+        let pic_num = (if sh.field_pic { 2 * cur + 1 } else { cur }) - (i64::from(d) + 1);
         self.entries
             .iter()
-            .position(|e| !e.long_term && Self::frame_num_wrap(e, cur, max_fn) == pic_num)
+            .position(|e| e.pic.field_pic == sh.field_pic && !e.long_term
+                && e.number(sh, Self::frame_num_wrap(e, cur, max_fn)) == pic_num)
             .ok_or_else(|| bad("memory management control operation names a picture that is not a short-term reference"))
     }
 
@@ -587,6 +653,8 @@ impl RefState {
         let max_fn = max_frame_num(sps);
         let cur = sh.frame_num as i64;
         let mut had_mmco5 = false;
+        let pair = self.unpaired.take().filter(|_| sh.field_pic && sh.frame_num == self.prev_ref_frame_num
+            && !sh.is_idr && !has_mmco5(sh)).map(|(_, group)| group);
 
         if sh.nal_ref_idc != 0 {
             let pic = pic.ok_or_else(|| {
@@ -604,7 +672,7 @@ impl RefState {
                 }
             } else if !sh.adaptive_marking {
                 // Sliding window (8.2.5.3).
-                if self.entries.len() >= max_refs {
+                if pair.is_none() && self.group_count(sh.field_pic) >= max_refs {
                     let oldest = self
                         .entries
                         .iter()
@@ -615,29 +683,31 @@ impl RefState {
                         .ok_or_else(|| {
                             bad("sliding window marking found no short-term reference picture to remove")
                         })?;
-                    self.entries.remove(oldest);
+                    let group = self.entries[oldest].group;
+                    self.entries.retain(|e| e.group != group);
                 }
             } else {
                 // Adaptive memory control (8.2.5.4).
                 for op in &sh.mmcos {
                     match *op {
                         Mmco::UnmarkShort(d) => {
-                            let pos = self.short_pos_by_pic_num(cur - (d as i64 + 1), cur, max_fn)?;
+                            let pos = self.short_pos_by_pic_num(sh, d, max_fn)?;
                             self.entries.remove(pos);
                         }
                         Mmco::UnmarkLong(num) => {
                             let pos = self
                                 .entries
                                 .iter()
-                                .position(|e| e.long_term && e.long_term_frame_idx == num)
+                                .position(|e| e.pic.field_pic == sh.field_pic && e.long_term
+                                    && e.number(sh, i64::from(e.long_term_frame_idx)) == i64::from(num))
                                 .ok_or_else(|| bad("memory management control operation names a picture that is not a long-term reference"))?;
                             self.entries.remove(pos);
                         }
                         Mmco::ShortToLong(d, idx) => {
                             self.check_long_idx(idx)?;
-                            let pos = self.short_pos_by_pic_num(cur - (d as i64 + 1), cur, max_fn)?;
+                            let pos = self.short_pos_by_pic_num(sh, d, max_fn)?;
                             let id = self.entries[pos].pic.id;
-                            self.remove_long_with_idx(idx);
+                            self.remove_long_with_idx(idx, Some(self.entries[pos].group));
                             let e = self
                                 .entries
                                 .iter_mut()
@@ -661,22 +731,38 @@ impl RefState {
                         }
                         Mmco::CurrentToLong(idx) => {
                             self.check_long_idx(idx)?;
-                            self.remove_long_with_idx(idx);
+                            self.remove_long_with_idx(idx, pair);
                             cur_long = Some(idx);
                         }
                     }
                 }
             }
 
+            let group = pair.unwrap_or(pic.id);
+            if sh.field_pic {
+                if pair.is_none() {
+                    self.unpaired = Some((sh.bottom_field, group));
+                }
+                // Both fields still marked after all MMCOs must have the
+                // same marking and, if long-term, the same index (§7.4.3.3).
+                for e in &self.entries {
+                    if self.entries.iter().any(|f| f.group == e.group
+                        && (e.long_term != f.long_term || e.long_term_frame_idx != f.long_term_frame_idx))
+                        || (e.group == group && e.long_term.then_some(e.long_term_frame_idx) != cur_long)
+                    {
+                        return Err(bad("inconsistent marking of complementary reference fields"));
+                    }
+                }
+            }
             self.entries.push(Entry {
-                pic,
+                group, pic,
                 // After operation 5 the picture is inferred to have had
                 // frame_num 0 (7.4.3).
                 frame_num: if had_mmco5 { 0 } else { sh.frame_num },
                 long_term: cur_long.is_some(),
                 long_term_frame_idx: cur_long.unwrap_or(0),
             });
-            if self.entries.len() > max_refs {
+            if self.group_count(sh.field_pic) > max_refs {
                 return Err(bad("more reference frames are marked than max_num_ref_frames allows"));
             }
         }
@@ -686,7 +772,7 @@ impl RefState {
                 self.prev_ref_frame_num = 0;
                 self.prev_poc_msb = 0;
                 // TopFieldOrderCnt after the operation-5 rebase.
-                self.prev_poc_lsb = (start.top - start.top.min(start.bottom)) as i64;
+                self.prev_poc_lsb = i64::from(start.top) - i64::from(start.poc());
             } else {
                 self.prev_ref_frame_num = sh.frame_num;
                 self.prev_poc_msb = start.poc_msb;

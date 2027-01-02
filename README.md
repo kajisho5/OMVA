@@ -39,10 +39,9 @@ OMVA is ahead and where it is behind.
 `loudness` is the first component of Stage 3 (measure and adjust);
 `silence` is the second and `black` is the third. `frame` is the first
 consuming component of the in-house video decode backends for H.264,
-HEVC, AV1, VP9, VP8 and MPEG-2. The one for H.264 decodes I, P and B slices (progressive, 4:2:0,
-8 bit; a request must start at an IDR picture), the one for HEVC the
+HEVC, AV1, VP9, VP8 and MPEG-2. The one for H.264 decodes I, P and B slices (4:2:0, 8 bit; a request must start at an IDR picture), the one for HEVC the
 version 1 and range extension profiles, those for AV1, VP9 and VP8 all
-profiles, and the one for MPEG-2 also interlaced pictures. `frame` hands it the pictures that one
+profiles. Those for H.264 and MPEG-2 also decode interlaced pictures. `frame` hands it the pictures that one
 picture depends on, and `black` all pictures one after the other. The
 inter-frame paths are exercised by `tests/h264/run_tests.py`,
 `tests/frame/run_tests.py` and `tests/black/run_tests.py`, and what is

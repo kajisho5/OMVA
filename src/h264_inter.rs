@@ -1,4 +1,4 @@
-// h264_inter.rs — inter prediction for the H.264 decoder (frames only):
+// h264_inter.rs — inter prediction for the H.264 decoder:
 // motion vector and reference index derivation including P_Skip and the
 // spatial / temporal direct modes (ITU-T H.264 8.4.1), and the prediction of a
 // macroblock from its motion (8.4.2). h264_mc.rs computes the samples.
@@ -330,7 +330,7 @@ const NB_NO_REF: Nb = Nb { avail: true, ref_idx: -1, mv: [0, 0] };
 
 /// Neighbour at 4x4-block position (x, y) relative to the current
 /// macroblock (6.4.11.7): x in -1..=4, y in -1..=3.
-fn nb(dec: &Decoder, mb_addr: usize, list: usize, x: i32, y: i32, grid: &Grid) -> Nb {
+fn nb(dec: &Decoder, mb_addr: usize, list: usize, x: i32, y: i32, grid: &Grid, diagonal: bool) -> Nb {
     if (0..4).contains(&x) && (0..4).contains(&y) {
         let i = (y * 4 + x) as usize;
         if !grid.filled[i] {
@@ -340,6 +340,25 @@ fn nb(dec: &Decoder, mb_addr: usize, list: usize, x: i32, y: i32, grid: &Grid) -
     }
     if y > 3 || (y >= 0 && x > 3) {
         return NB_NONE;
+    }
+    if dec.mbaff {
+        // D adjoins the row above the partition. Selecting the first
+        // row of the preceding 4×4 block can change field parity.
+        let sy = if diagonal {4*y+3} else {(4*y).max(-1)};
+        let Some((m,u,v,field)) = dec.neighbour_info(mb_addr, (4*x).max(-1), sy) else {return NB_NONE;};
+        if m.kind != MbKind::Inter {return NB_NO_REF;}
+        let mut ref_idx = m.ref_idx[list][v/8*2 + u/8];
+        if ref_idx < 0 {return NB_NO_REF;}
+        let mut mv = m.mv[list][v/4*4 + u/4];
+        // Convert the neighbour into the current block's units (§8.4.1.3).
+        if dec.field_mb && !field {
+            ref_idx *= 2;
+            mv[1] /= 2;
+        } else if !dec.field_mb && field {
+            ref_idx /= 2;
+            mv[1] = mv[1].wrapping_mul(2);
+        }
+        return Nb { avail:true, ref_idx, mv };
     }
     let dx = if x < 0 {
         -1
@@ -382,11 +401,11 @@ fn neighbours(
     w: usize,
 ) -> (Nb, Nb, Nb) {
     let (x, y, w) = (x as i32, y as i32, w as i32);
-    let a = nb(dec, mb_addr, list, x - 1, y, grid);
-    let b = nb(dec, mb_addr, list, x, y - 1, grid);
-    let mut c = nb(dec, mb_addr, list, x + w, y - 1, grid);
+    let a = nb(dec, mb_addr, list, x - 1, y, grid, false);
+    let b = nb(dec, mb_addr, list, x, y - 1, grid, false);
+    let mut c = nb(dec, mb_addr, list, x + w, y - 1, grid, false);
     if !c.avail {
-        c = nb(dec, mb_addr, list, x - 1, y - 1, grid);
+        c = nb(dec, mb_addr, list, x - 1, y - 1, grid, true);
     }
     (a, b, c)
 }
@@ -556,9 +575,8 @@ fn direct_motion(dec: &Decoder, mb_addr: usize, need: [bool; 4]) -> R<Motion> {
     let mut out = Motion { ref_idx: [[-1; 4]; 2], mv: [[[0; 2]; 16]; 2] };
     let col_slot = ref_slot(dec, 1, 0)?;
     let (x, y) = dec.mb_xy(mb_addr);
-    let col = col_slot.pic.mb(x as usize, y as usize)?;
-    let col_intra = col.kind != MbKind::Inter;
     let infer8 = dec.sps.direct_8x8_inference_flag;
+    let colocated = |q| col_slot.pic.colocated(x as usize, y as usize, corner_block(q), dec.bottom_field, dec.cur_poc);
 
     if dec.direct_spatial {
         let grid = Grid::new();
@@ -592,17 +610,20 @@ fn direct_motion(dec: &Decoder, mb_addr: usize, need: [bool; 4]) -> R<Motion> {
             }
             out.ref_idx[0][q] = refs[0];
             out.ref_idx[1][q] = refs[1];
+            let (col, corner, _) = colocated(q)?;
+            let col_intra = col.kind != MbKind::Inter;
+            let cq = corner / 8 * 2 + corner % 4 / 2;
             // colZeroFlag (8.4.1.2.2) depends on the co-located block only.
             // With direct_8x8_inference the four blocks of a quadrant share
             // one co-located block, so it is evaluated once per quadrant.
             let col_zero_at = |cblk: usize| {
                 l1_short && !col_intra && {
-                    let cl = if col.ref_idx[0][q] >= 0 { 0 } else { 1 };
+                    let cl = if col.ref_idx[0][cq] >= 0 { 0 } else { 1 };
                     let mv = col.mv[cl][cblk];
-                    col.ref_idx[cl][q] == 0 && (-1..=1).contains(&mv[0]) && (-1..=1).contains(&mv[1])
+                    col.ref_idx[cl][cq] == 0 && (-1..=1).contains(&mv[0]) && (-1..=1).contains(&mv[1])
                 }
             };
-            let shared = if infer8 { Some(col_zero_at(corner_block(q))) } else { None };
+            let shared = if infer8 { Some(col_zero_at(corner)) } else { None };
             for s in 0..4 {
                 let blk = ((q / 2) * 2 + s / 2) * 4 + (q % 2) * 2 + s % 2;
                 let col_zero = match shared {
@@ -622,17 +643,20 @@ fn direct_motion(dec: &Decoder, mb_addr: usize, need: [bool; 4]) -> R<Motion> {
         if !need[q] {
             continue;
         }
+        let (col, corner, scale) = colocated(q)?;
+        let col_intra = col.kind != MbKind::Inter;
+        let cq = corner / 8 * 2 + corner % 4 / 2;
         let (cl, ref0) = if col_intra {
             (0usize, 0i8)
         } else {
-            let cl = if col.ref_idx[0][q] >= 0 { 0 } else { 1 };
-            if col.ref_idx[cl][q] < 0 {
+            let cl = if col.ref_idx[0][cq] >= 0 { 0 } else { 1 };
+            if col.ref_idx[cl][cq] < 0 {
                 return Err(io_err("backend_failure", "co-located block has no motion data"));
             }
-            let id = col.ref_id[cl][q];
+            let id = col.ref_id[cl][cq];
             let pos = dec.ref_lists[0]
                 .iter()
-                .position(|s| s.as_ref().map_or(false, |s| s.pic.id == id))
+                .position(|s| s.as_ref().is_some_and(|s| s.pic.maps_reference(id, scale, dec.bottom_field)))
                 .ok_or_else(|| {
                     bad("temporal direct: the picture the co-located block refers to is not in list 0")
                 })?;
@@ -648,8 +672,17 @@ fn direct_motion(dec: &Decoder, mb_addr: usize, need: [bool; 4]) -> R<Motion> {
         out.ref_idx[1][q] = 0;
         for s in 0..4 {
             let blk = ((q / 2) * 2 + s / 2) * 4 + (q % 2) * 2 + s % 2;
-            let cblk = if infer8 { corner_block(q) } else { blk };
-            let mv_col = if col_intra { [0, 0] } else { col.mv[cl][cblk] };
+            let cblk = if infer8 { corner } else { blk };
+            let mut mv_col = if col_intra { [0, 0] } else { col.mv[cl][cblk] };
+            // Equations 8-193 and 8-194. Spatial direct uses the original
+            // vector for colZeroFlag, only temporal direct changes units.
+            use crate::h264::dpb::Vertical;
+            match scale {
+                Vertical::Same => (),
+                Vertical::FrameToField => mv_col[1] /= 2,
+                Vertical::FieldToFrame => mv_col[1] = mv_col[1].checked_mul(2)
+                    .ok_or_else(|| bad("co-located vertical motion out of range"))?,
+            }
             match dsf {
                 None => {
                     out.mv[0][blk] = mv_col;
@@ -778,6 +811,7 @@ pub fn derive_motion(dec: &mut Decoder, mb_addr: usize, im: &InterMb) -> R<()> {
 
 /// What the prediction of a macroblock reads besides its motion.
 struct Prediction<'a> {
+    parity: Option<bool>,
     lists: &'a [Vec<Option<RefSlot>>; 2],
     /// Width and height of the current picture, and of every reference.
     size: (usize, usize),
@@ -796,6 +830,7 @@ pub fn weights_by_distance(poc: i32, others: [i32; 2]) -> Option<Weights> {
 
 /// The pictures and the weights a block is predicted with.
 struct Sources<'a> {
+    parity: Option<bool>,
     /// The picture of each list in use.
     pics: [Option<&'a RefPic>; 2],
     /// Weights of Y, Cb and Cr where they are not the default prediction.
@@ -817,7 +852,7 @@ impl<'a> Prediction<'a> {
             (2, [Some(a), Some(b)]) if !a.long_term && !b.long_term => [weights_by_distance(self.poc, [a.pic.poc, b.pic.poc]); 3],
             _ => [None; 3],
         };
-        Ok(Sources { pics: slots.map(|slot| slot.map(|slot| &*slot.pic)), weights })
+        Ok(Sources { parity:self.parity, pics: slots.map(|slot| slot.map(|slot| &*slot.pic)), weights })
     }
 
     /// The weights of the slice header for Y, Cb and Cr.
@@ -872,6 +907,16 @@ fn predict_block<const W: usize, const N: usize, const C: usize, const D: usize>
         return Ok(());
     }
     let (width, height, x, y) = (width / 2, height / 2, x / 2, y / 2);
+    // The two fields have different chroma sampling positions (Table 8-10).
+    let mut mvs = mvs;
+    if let Some(bottom) = from.parity {
+        for (mv,pic) in mvs.iter_mut().zip(from.pics) {
+            if let Some(pic) = pic {
+                let offset = 2 * (bottom as i16 - pic.bottom_field as i16);
+                mv[1] = mv[1].saturating_add(offset);
+            }
+        }
+    }
     for (c, plane) in chroma.iter_mut().enumerate() {
         let sources = from.planes(1 + c, |l| mc::first_chroma_row(y as i32, mvs[l], height))?;
         let block = from.block::<C>(1 + c, sources, |plane, l| mc::chroma::<C, D>(plane, x as i32, y as i32, mvs[l]));
@@ -920,6 +965,7 @@ pub fn predict_mb(dec: &mut Decoder, mb_addr: usize) -> R<()> {
     let (x, y) = (mbx as usize * 16, mby as usize * 16);
     let size = (dec.pic.luma_w, dec.pic.luma_h);
     let prediction = Prediction {
+        parity: dec.field_mb.then_some(dec.bottom_field),
         lists: &dec.ref_lists,
         size,
         weight_mode: dec.weight_mode,

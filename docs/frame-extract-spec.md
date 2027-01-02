@@ -315,7 +315,7 @@ Conformance is judged by whether each provision can be tested according to the f
 
 - **Introduction of PNG Compression**: This version uses only stored blocks, and is inferior to ffmpeg in the size axis (§1). Fixing the fixed-Huffman DEFLATE code table and block partitioning as part of the specification is expected to enable compression while preserving determinism; this will be considered in a future version
 - **Chroma Upsampling**: This version uses nearest-neighbor / top-left correspondence (§6.2) and does not use chroma_sample_loc_type. Interpolation (e.g., bilinear) and reflection of position information, together with the pixel cross-check criteria, will be considered in a future version
-- **Interlaced Material**: the lines of both fields of MPEG-2 are in the PNG, and is_interlaced says so. There is no way yet to get one field alone. Interlaced H.264 and HEVC results in interlaced_not_supported, because their backends have interlaced = false. This will be addressed together with backend-side support
+- **Interlaced Material**: the lines of both fields of H.264 and MPEG-2 are in the PNG, and is_interlaced says so. There is no way yet to get one field alone. H.264 with one field in each sample, and HEVC whose pictures are fields, result in interlaced_not_supported. This will be addressed together with backend-side support
 - **Support for avc3**: avc3, which carries its configuration in-band, could be supported by additionally defining a method for extracting config (obtaining SPS / PPS from the first IDR AU). This will be considered once there is a track record
 - **Pictures with More than 8 Bits, and High Dynamic Range**: pictures of HEVC, AV1 and VP9 with more bits are rounded to 8 (backend contract specification §7.8, §7.9). A picture whose matrix is that of BT.2020 is refused (§6)
 - **Batch Extraction of Multiple Times**: This version extracts only a single frame per invocation. A format for processing multiple times within a single process (including arraying the report) will be considered together with the design of the planning layer
@@ -326,6 +326,7 @@ Conformance is judged by whether each provision can be tested according to the f
 - **Finalization of the Component Name `frame`**: The component name will be finalized together with the finalization of the official OMVA name (an open question in Overall Design §10)
 ## Change History
 
+- 0.7-draft correction (2027-01-02): Interlaced H.264 (§7.6 of the backend contract specification)
 - 0.7-draft (2027-01-02): VP8 and MPEG-2 (§3.3, and §7.10 and §7.11 of the backend contract specification). New field is_interlaced, as the last one in every format (§8)
 - 0.6-draft (2027-01-01): AV1 and VP9 (§3.3, and §7.9 of the backend contract specification)
 - 0.5-draft (2027-01-01): HEVC (§3.3, and §7.8 of the backend contract specification). Decoding begins at an IDR, BLA or CRA picture. A CRA picture is not enough for the pictures that refer to what stands in front of it, and frame goes on to the one before it then

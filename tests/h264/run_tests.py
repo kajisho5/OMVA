@@ -41,6 +41,7 @@ could not run (missing tool, fixture generation failed).
 
 import argparse
 import os
+import pathlib
 import re
 import shutil
 import struct
@@ -50,8 +51,10 @@ import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.dont_write_bytecode = True  # keep the test directory free of __pycache__
-sys.path.insert(0, HERE)
+sys.path[:0] = [HERE, os.path.dirname(HERE)]
 import bits  # noqa: E402
+import fields  # noqa: E402
+import movies  # noqa: E402
 import synth  # noqa: E402
 ROOT = os.path.dirname(os.path.dirname(HERE))
 HARNESS = os.path.join(ROOT, "target", "release", "examples", "h264_bundle_decode")
@@ -192,6 +195,7 @@ CASES = [
      "8x8dct=1:bframes=2:b-adapt=0:ref=2:scenecut=0:keyint=250:constrained-intra=1"),
     ("high_cabac_cqm_jvt", src_pan, (176, 144), 24, "high", "8x8dct=1:cqm=jvt:bframes=2:b-adapt=0:ref=2:scenecut=0"),
     ("high_cavlc_cqm_jvt", src_pan, (176, 144), 24, "high", "cabac=0:8x8dct=1:cqm=jvt:bframes=2:b-adapt=0:ref=2:scenecut=0"),
+    ("high_cqm_without_8x8", src_pan, (176, 144), 12, "high", "8x8dct=0:cqm=jvt:bframes=2:b-adapt=0:ref=2:scenecut=0"),
     ("high_cabac_defaults", src_pan, (320, 240), 30, "high", ""),
     ("high_cabac_crop", src_pan, (322, 182), 20, "high", "bframes=2:ref=3"),
     ("b_cavlc_pyramid_temporal", src_pan, (176, 144), 40, "main",
@@ -266,6 +270,7 @@ NEEDS = {
     "high_cabac_8x8_constrained_intra": "cabac transform8x8 constrained_intra mb.B.i mb.P.i " + B_INTER,
     "high_cabac_cqm_jvt": "cabac transform8x8 scaling_matrix " + B_INTER,
     "high_cavlc_cqm_jvt": "cavlc transform8x8 scaling_matrix " + B_INTER,
+    "high_cqm_without_8x8": "cabac scaling_matrix " + B_INTER,
     "high_cabac_defaults": "cabac transform8x8 b_ref weights.explicit_p weights.implicit " + B_INTER,
     "high_cabac_crop": "cabac transform8x8 crop " + B_INTER,
     "b_cavlc_pyramid_temporal": "cavlc direct.temporal b_ref refs.l0>1 refs.l1>1 " + B_INTER,
@@ -903,7 +908,109 @@ def run_slice_end_case(work, name):
     return None, []
 
 
+def run_mbaff(work, name):
+    decoder = os.path.join(ROOT, "target", "release", "examples", "h264_interlace_decode")
+    for cabac in [0, 1]:
+        for order, parity in [("tff", "top"), ("bff", "bottom")]:
+            for bframes in [0, 3]:
+                tag = "%s-%s-%d-%d" % (name, order, cabac, bframes)
+                src = os.path.join(work, tag + ".264")
+                out = os.path.join(work, tag + ".yuv")
+                params = "%s=1:cabac=%d:bframes=%d:threads=1" % (order, cabac, bframes)
+                enc = run(["ffmpeg", "-v", "error", "-xerror", "-f", "lavfi", "-i",
+                           "testsrc2=size=176x136:rate=50", "-vf", "tinterlace=interleave_" + parity,
+                           "-frames:v", "16", "-c:v", "libx264", "-x264-params", params, "-f", "h264", src])
+                if enc.returncode:
+                    raise SetupError(enc.stderr.decode(errors="replace"))
+                ref = run(["ffmpeg", "-v", "error", "-xerror", "-threads", "1", "-i", src,
+                           "-f", "rawvideo", "-"])
+                if ref.returncode or len(ref.stdout) != 16 * 176 * 136 * 3 // 2:
+                    raise SetupError("incomplete MBAFF reference: " + tag)
+                result = run([decoder, src, out])
+                if result.returncode:
+                    return tag + ": " + result.stderr.decode(errors="replace"), []
+                with open(out, "rb") as f:
+                    if f.read() != ref.stdout:
+                        return tag + ": decoded MBAFF samples differ", []
+    return None, []
+
+
+def run_fields(work, name):
+    """Both fields of a frame in one access unit, as MP4 has them. Apart from a bundle,
+    they come out of an MP4 that ffmpeg writes."""
+    for seed in range(12):
+        tag = "%s-%d" % (name, seed)
+        s = fields.Fields(seed, bottom_first=seed % 2 == 1, frame_pictures=(0, 0.3, 0.6)[seed % 3], slices=1 + seed % 4)
+        sps, pps, aus, times, annexb = s.build()
+        h264, ref = os.path.join(work, tag + ".h264"), os.path.join(work, tag + ".ref.yuv")
+        with open(h264, "wb") as f:
+            f.write(annexb)
+        r = must(["ffmpeg", "-v", "warning", "-y"] + REFERENCE_THREADS + ["-f", "h264", "-i", h264, "-fps_mode",
+                  "passthrough", "-f", "rawvideo", "-pix_fmt", "yuv420p", ref], "reference decode")
+        said = r.stderr.decode("utf-8", "replace").strip()
+        if said:
+            raise SetupError("%s: ffmpeg does not accept the hand-built stream cleanly:\n%s" % (tag, said[-1500:]))
+        bundle = os.path.join(work, tag + ".bundle")
+        write_bundle(bundle, [sps], [pps], aus, times, 12800)
+        problem = decode_and_compare(work, tag, bundle, ref, (s.mb_w * 16, s.mb_h * 16), len(aus))
+        if problem:
+            return "%s: %s" % (tag, problem), []
+        # One field alone is no picture, and two of the same kind are none either.
+        for broken in [aus[0][:s.slices], aus[0][:s.slices] * 2]:
+            write_bundle(bundle, [sps], [pps], [broken], times[:1], 12800)
+            r = harness(bundle, os.path.join(work, "broken.yuv"), "1")
+            if r.returncode == 0:
+                return tag + ": a picture without its second field was accepted", []
+    return None, []
+
+
+def run_interlaced_movies(work, name):
+    """What frame, black, faults and convert do with interlaced movies."""
+    folder, (w, h) = pathlib.Path(work), movies.SIZE
+    size, png = w * h * 3 // 2, folder / "frame.png"
+    plain = {}
+    for suffix in ("mp4", "mkv"):
+        path = folder / (name + "." + suffix)
+        must(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=%dx%d:rate=60" % (w, h), "-vf", "tinterlace=interleave_top",
+              "-frames:v", "12", "-c:v", "libx264", "-x264-params", "tff=1:bframes=2", path], "encoding an interlaced movie")
+        plain[path] = [int(number * 1000 / 30) / 1000 + 0.01 for number in range(12)]
+    # A transport stream has each field in a packet of its own. The movie that remux makes of it has both in one sample.
+    s = fields.Fields(3, w // 16, h // 16, bottom_first=True)
+    (folder / "fields.h264").write_bytes(s.build()[4])
+    must(["ffmpeg", "-v", "error", "-y", "-r", "60", "-i", folder / "fields.h264", "-c", "copy", folder / "fields.ts"], "writing a transport stream")
+    movies.program("remux", folder / "fields.ts", "--output", folder / "fields.mp4", "--overwrite")
+    # ffmpeg gives 1/60 s to each packet, so to a frame that is coded as a whole as well.
+    begins = [sum(len(unit) // s.slices for unit in s.aus[:number]) / 60 for number in range(12)]
+    for path in (folder / "fields.ts", folder / "fields.mp4"):
+        plain[path] = [begin + 0.005 for begin in begins]
+    for path, times in plain.items():
+        pictures = movies.decoded(folder / "fields.h264" if path.stem == "fields" else path, "yuv420p", "-threads", "1")
+        if len(pictures) != len(times) * size:
+            raise SetupError("%s: ffmpeg shows %d bytes" % (path.name, len(pictures)))
+        for number, time in enumerate(times):
+            report = movies.program("frame", path, "--time", "%.6f" % time, "--output", png, "--overwrite")["frame"]
+            # A frame that is coded as a whole has the colours of one.
+            wanted = movies.shown(pictures[number * size:][:size], 8, movies.BT601, report["is_interlaced"])
+            if movies.decoded(png, "rgb24") != wanted:
+                return "%s: picture %d differs" % (path.name, number), []
+            whole = path.stem == "fields" and len(s.aus[number]) == s.slices
+            if report["is_interlaced"] == whole:
+                return "%s: picture %d: is_interlaced is %s" % (path.name, number, report["is_interlaced"]), []
+        if movies.program("black", path, "--min-duration", "0.1")["summary"]["examined_frames"] == 0:
+            return path.name + ": black examined nothing", []
+        if movies.program("faults", path, "--min-duration", "0.1")["not_examined"]:
+            return path.name + ": faults did not examine it", []
+        movies.check_refused(path, "interlaced_not_supported", folder, "convert")
+    # ffmpeg writes each field as a sample of its own.
+    must(["ffmpeg", "-v", "error", "-y", "-r", "60", "-i", folder / "fields.h264", "-c", "copy", folder / "apart.mp4"], "writing single fields")
+    movies.check_refused(folder / "apart.mp4", "interlaced_not_supported", folder, "frame", "convert")
+    return None, []
+
+
 EXTRA_CASES = {
+    "mbaff": run_mbaff,
+    "fields": run_fields,
+    "interlaced_movies": run_interlaced_movies,
     "idr_chunks_param_change": run_param_change_case,
     "idr_chunks_damaged": run_damaged_case,
     "second_chroma_qp_offset": run_second_chroma_offset_case,
@@ -926,7 +1033,8 @@ def main():
     if "libx264" not in enc:
         print("cannot run: this ffmpeg has no libx264 encoder")
         return 2
-    b = run(["cargo", "build", "--release", "--example", "h264_bundle_decode"], cwd=ROOT)
+    b = run(["cargo", "build", "--release", "--example", "h264_bundle_decode",
+             "--example", "h264_interlace_decode"], cwd=ROOT)
     if b.returncode != 0:
         print("cannot run: building the harness failed\n" + b.stderr.decode("utf-8", "replace")[-3000:])
         return 2

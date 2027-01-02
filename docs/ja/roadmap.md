@@ -69,7 +69,8 @@ ffmpeg 9.1 の一覧には 1,930 個の機能がある。デマルチプレク�
 
 - **終わるとできること**：iPhone、カメラ、編集ソフト、Web の動画を、そのまま開ける
 - [x] HEVC（[仕様書](video-decode-backend-spec.md) §7.8）
-- [ ] H.264 の10ビット・4:2:2・インターレースと、どのキーフレームからでも始めること
+- [x] インターレースの H.264（[仕様書](video-decode-backend-spec.md) §7.2、§7.6）
+- [ ] H.264 の10ビット・4:2:2と、どのキーフレームからでも始めること
 - [ ] ProRes・DNxHD・MJPEG・DV
 - [x] AV1・VP9（[仕様書](video-decode-backend-spec.md) §7.9）
 - [x] VP8 と、インターレースを含む MPEG-2（[仕様書](video-decode-backend-spec.md) §7.10、§7.11）

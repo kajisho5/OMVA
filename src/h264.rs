@@ -20,6 +20,9 @@ use std::time::Instant;
 use crate::parallel::{self, Helpers};
 use crate::{PErr, R};
 
+#[path = "h264_fields.rs"]
+mod fields;
+pub use fields::decode_annex_b;
 #[path = "h264_tables.rs"]
 pub mod tables;
 #[path = "h264_transform.rs"]
@@ -135,15 +138,13 @@ pub fn capabilities() -> Capabilities {
         backend_id: "omva-cpu-h264",
         kind: "cpu",
         codec: "h264",
-        // Progressive frame coding of the Baseline, Main and High toolsets:
-        // I, P and B slices. Interlaced coding and slice groups (FMO) are
-        // refused; see decode_picture().
+        // I, P and B slices of the Baseline, Main and High profiles.
         profiles: vec![66, 77, 100],
         chroma_formats: vec![1],
         bit_depths: vec![8],
         max_width: 8192,
         max_height: 8192,
-        interlaced: false,
+        interlaced: true,
         random_access_only: false,
         intra_only: false,
     }
@@ -413,6 +414,7 @@ fn nal_ref_idc_of(nal: &[u8]) -> u32 {
 pub struct Sps {
     pub id: u32,
     pub profile_idc: u32,
+    pub constraint_set1_flag: bool,
     pub level_idc: u32,
     pub chroma_format_idc: u32,
     pub separate_colour_plane_flag: bool,
@@ -527,7 +529,7 @@ fn parse_scaling_list(br: &mut BitReader, size: usize) -> R<(Vec<u8>, bool)> {
 pub(crate) fn parse_sps(data: &[u8]) -> R<Sps> {
     let mut br = BitReader::new(data);
     let profile_idc = br.bits(8)?;
-    let _constraint_flags = br.bits(8)?;
+    let constraint_set1_flag = br.bits(8)? & 0x40 != 0;
     let level_idc = br.bits(8)?;
     let id = br.ue()?;
 
@@ -597,6 +599,7 @@ pub(crate) fn parse_sps(data: &[u8]) -> R<Sps> {
     }
 
     let log2_max_frame_num_minus4 = br.ue()?;
+    if log2_max_frame_num_minus4 > 12 {return Err(invalid_bitstream("SPS frame_num width exceeds 16 bits"));}
     let pic_order_cnt_type = br.ue()?;
     let mut log2_max_pic_order_cnt_lsb_minus4 = 0u32;
     let mut delta_pic_order_always_zero_flag = false;
@@ -607,6 +610,7 @@ pub(crate) fn parse_sps(data: &[u8]) -> R<Sps> {
 
     if pic_order_cnt_type == 0 {
         log2_max_pic_order_cnt_lsb_minus4 = br.ue()?;
+        if log2_max_pic_order_cnt_lsb_minus4 > 12 {return Err(invalid_bitstream("SPS POC width exceeds 16 bits"));}
     } else if pic_order_cnt_type == 1 {
         delta_pic_order_always_zero_flag = br.bit()? == 1;
         offset_for_non_ref_pic = br.se()?;
@@ -714,6 +718,7 @@ pub(crate) fn parse_sps(data: &[u8]) -> R<Sps> {
     let sps = Sps {
         id,
         profile_idc,
+        constraint_set1_flag,
         level_idc,
         chroma_format_idc,
         separate_colour_plane_flag,
@@ -869,7 +874,12 @@ fn parse_pps(data: &[u8], sps_map: &HashMap<u32, Sps>) -> R<Pps> {
         pic_scaling_matrix_present = br.bit()? == 1;
         if pic_scaling_matrix_present {
             let chroma_format_idc = sps_map.get(&sps_id).map(|s| s.chroma_format_idc).unwrap_or(1);
-            let n_8x8 = if chroma_format_idc != 3 { 2 } else { 6 };
+            // Without the 8x8 transform its lists are not there (§7.3.2.2).
+            let n_8x8 = match (transform_8x8_mode_flag, chroma_format_idc) {
+                (false, _) => 0,
+                (true, 3) => 6,
+                (true, _) => 2,
+            };
             let n_lists = 6 + n_8x8;
             for i in 0..n_lists {
                 let present = br.bit()? == 1;
@@ -1121,6 +1131,8 @@ pub struct PredWeightTable {
 }
 
 pub struct SliceHeader {
+    pub field_pic: bool,
+    pub bottom_field: bool,
     pub first_mb_in_slice: u32,
     pub slice_type: u32,
     pub slice_type_mod5: u32,
@@ -1187,12 +1199,8 @@ pub fn parse_slice_header(
     let frame_num_bits = sps.log2_max_frame_num_minus4 + 4;
     let frame_num = br.bits(frame_num_bits)?;
 
-    if !sps.frame_mbs_only_flag {
-        let field_pic_flag = br.bit()? == 1;
-        if field_pic_flag {
-            let _bottom_field_flag = br.bit()?;
-        }
-    }
+    let field_pic = !sps.frame_mbs_only_flag && br.bit()? == 1;
+    let bottom_field = field_pic && br.bit()? == 1;
 
     let is_idr = nal_type == 5;
     let idr_pic_id = if is_idr { Some(br.ue()?) } else { None };
@@ -1203,12 +1211,12 @@ pub fn parse_slice_header(
     if sps.pic_order_cnt_type == 0 {
         let poc_bits = sps.log2_max_pic_order_cnt_lsb_minus4 + 4;
         pic_order_cnt_lsb = br.bits(poc_bits)?;
-        if pps.bottom_field_pic_order_in_frame_present_flag && sps.frame_mbs_only_flag {
+        if pps.bottom_field_pic_order_in_frame_present_flag && !field_pic {
             delta_pic_order_cnt_bottom = br.se()?;
         }
     } else if sps.pic_order_cnt_type == 1 && !sps.delta_pic_order_always_zero_flag {
         delta_pic_order_cnt[0] = br.se()?;
-        if pps.bottom_field_pic_order_in_frame_present_flag && sps.frame_mbs_only_flag {
+        if pps.bottom_field_pic_order_in_frame_present_flag && !field_pic {
             delta_pic_order_cnt[1] = br.se()?;
         }
     }
@@ -1240,8 +1248,7 @@ pub fn parse_slice_header(
             }
         }
         for l in 0..nlists {
-            // Frame pictures allow at most 16 entries per list (7.4.3).
-            if minus1[l] > 15 {
+            if minus1[l] > (if field_pic { 31 } else { 15 }) {
                 return Err(invalid_bitstream("num_ref_idx_active_minus1 out of range"));
             }
             num_ref_idx_active[l] = minus1[l] + 1;
@@ -1372,6 +1379,7 @@ pub fn parse_slice_header(
     }
 
     Ok(SliceHeader {
+        field_pic, bottom_field,
         first_mb_in_slice,
         slice_type,
         slice_type_mod5,
@@ -1414,6 +1422,7 @@ pub enum MbKind {
 
 #[derive(Clone)]
 pub struct MbInfo {
+    pub field_mb: bool,
     pub present: bool,
     pub slice_id: u32,
     pub kind: MbKind,
@@ -1454,6 +1463,7 @@ pub struct MbInfo {
 impl Default for MbInfo {
     fn default() -> Self {
         MbInfo {
+            field_mb: false,
             present: false,
             slice_id: 0,
             kind: MbKind::INxN,
@@ -1537,6 +1547,10 @@ impl Drop for Picture {
 // ---------------------------------------------------------------------------
 
 pub struct Decoder {
+    pub field_mb: bool,
+    pub bottom_field: bool,
+    pub mbaff: bool,
+    aff: Option<Box<fields::Pairs>>,
     pub pic: Picture,
     /// Hands the finished rows to later pictures. None if none refers to this one.
     publisher: Option<dpb::Publisher>,
@@ -1557,6 +1571,7 @@ pub struct Decoder {
     pub cabac_init_idc: u32,
     /// Picture order count of the current picture (frame: min of top/bottom).
     pub cur_poc: i32,
+    field_pocs: [i32;2],
     /// Deblocking parameters per slice, indexed by slice_id.
     pub slice_deblock: Vec<SliceDeblock>,
     pub deblock_above: deblock::Above,
@@ -1589,6 +1604,7 @@ impl Decoder {
     fn new(sps: Sps, pps: Pps, pic: Picture, publisher: Option<dpb::Publisher>, poc: i32) -> Decoder {
         let width_mbs = pic.width_mbs as usize;
         Decoder {
+            field_mb: false, bottom_field: false, mbaff: false, aff: None,
             deblock_above: deblock::Above::new(width_mbs),
             row_end: width_mbs,
             pic,
@@ -1607,6 +1623,7 @@ impl Decoder {
             pwt: None,
             cabac_init_idc: 0,
             cur_poc: poc,
+            field_pocs: [poc;2],
             slice_deblock: Vec::new(),
             xy_cache: std::cell::Cell::new((usize::MAX, 0, 0)),
         }
@@ -1712,7 +1729,11 @@ struct Requirements {
 
 fn requirements_of(sps: &Sps) -> Requirements {
     Requirements {
-        profile_idc: sps.profile_idc,
+        // Annex A.2.2 includes Main-compatible interlaced sequences
+        // signalled as Extended. Keep the signalled profile in the SPS.
+        profile_idc: if !sps.frame_mbs_only_flag && sps.profile_idc==88 && sps.constraint_set1_flag {
+            77
+        } else {sps.profile_idc},
         chroma_format_idc: sps.chroma_format_idc,
         bit_depth: 8 + sps.bit_depth_luma_minus8.max(sps.bit_depth_chroma_minus8),
         width: sps.frame_width(),
@@ -1950,6 +1971,8 @@ struct Sequence<'a> {
     /// Memory for pictures of the size that the last one had.
     pool: Option<Arc<dpb::Pool>>,
     /// The number of the next access unit.
+    next_unit: u32,
+    /// That of the next coded picture. Two fields are two of them.
     next: u32,
 }
 
@@ -2021,7 +2044,7 @@ impl<'a> Sequence<'a> {
         check_request(codec, config, false, timescale, deadline_ms)?;
         let (sps_map, pps_map) = parameter_sets(config)?;
         let (caps, refstate) = (capabilities(), dpb::RefState::new());
-        Ok(Sequence { config, deadline_ms, start, caps, sps_map, pps_map, refstate, only_luma, pool: None, next: 0 })
+        Ok(Sequence { config, deadline_ms, start, caps, sps_map, pps_map, refstate, only_luma, pool: None, next_unit: 0, next: 0 })
     }
 
     /// Decodes access units on this thread and on those that are free among
@@ -2056,12 +2079,31 @@ impl<'a> Sequence<'a> {
     /// state. The task can be run at any time and on any thread, but later
     /// pictures may wait for it.
     fn prepare(&mut self, au: &AccessUnitIn, division: dpb::Division) -> R<Task> {
+        let nals = split_nals(&au.data, self.config.nal_length_size)?;
+        let (first, second) = nals.split_at(fields::second_field(&nals, &mut self.sps_map, &mut self.pps_map)?);
+        let mut task = self.prepare_picture(first, au.pts, division)?;
+        task.source_index = self.next_unit;
+        self.next_unit += 1;
+        if task.is_field() {
+            if second.is_empty() {
+                let message = "the access unit has one field of a picture, and the other one is missing";
+                return Err(crate::unsupported("interlaced_not_supported", message));
+            }
+            let second = self.prepare_picture(second, au.pts, division)?;
+            task.check_field(&second)?;
+            task.second = Some(Box::new(second));
+        }
+        Ok(task)
+    }
+
+    /// The same for the NAL units of a single frame or field.
+    fn prepare_picture(&mut self, nals: &[&[u8]], pts: i64, division: dpb::Division) -> R<Task> {
         let number = self.next;
         if number == 0 {
-            check_first_picture(self.config, au, &mut self.sps_map, &mut self.pps_map, &self.caps)?;
+            check_first_picture(nals, &mut self.sps_map, &mut self.pps_map, &self.caps)?;
         }
         check_deadline(self.start, self.deadline_ms)?;
-        let nals = slices_of(au, number == 0, self.config, &mut self.sps_map, &mut self.pps_map)?;
+        let nals = slices_of(nals, number == 0, &mut self.sps_map, &mut self.pps_map)?;
         let (sps_map, pps_map, refstate) = (&self.sps_map, &self.pps_map, &mut self.refstate);
         let parameters = |slice: &[u8]| {
             let mut br = BitReader::new(slice);
@@ -2088,7 +2130,7 @@ impl<'a> Sequence<'a> {
                 Some(_) => {}
             }
             if pps.num_slice_groups_minus1 > 0 {
-                return Err(backend_failure("FMO (num_slice_groups_minus1 > 0) is not supported"));
+                return Err(crate::unsupported("unsupported_element", "H.264 FMO in PPS (num_slice_groups_minus1 > 0)"));
             }
             let mut br = BitReader::new(&data);
             let header = parse_slice_header(&mut br, sps, pps, nal_type_of(nal)?, nal_ref_idc_of(nal))?;
@@ -2106,7 +2148,8 @@ impl<'a> Sequence<'a> {
             // Picture-level derivations happen once, from the first slice; the
             // other slices of the picture must agree with it (7.4.1.2.4).
             if let Some(f) = first {
-                if header.frame_num != f.frame_num
+                if header.field_pic != f.field_pic || header.bottom_field != f.bottom_field
+                    || header.frame_num != f.frame_num
                     || (header.nal_ref_idc == 0) != (f.nal_ref_idc == 0)
                     || header.idr_pic_id != f.idr_pic_id
                     || header.pic_order_cnt_lsb != f.pic_order_cnt_lsb
@@ -2128,9 +2171,11 @@ impl<'a> Sequence<'a> {
 
         let missing = || backend_failure("picture without a slice header");
         let (start, sps) = (start.ok_or_else(missing)?, picture_sps.ok_or_else(missing)?.clone());
-        let size = (sps.frame_width() as usize, sps.frame_height() as usize);
+        let field = slices.first().ok_or_else(missing)?.header.field_pic;
+        let mbaff = !field && sps.mb_adaptive_frame_field_flag;
+        let size = (sps.frame_width() as usize, (sps.frame_height() as usize) >> field as usize);
         // Each slice ends where the next one begins.
-        let mut end_mb = size.0 / 16 * (size.1 / 16);
+        let mut end_mb = size.0 / 16 * (size.1 / 16) / (1 + mbaff as usize);
         for slice in slices.iter_mut().rev() {
             let start_mb = slice.header.first_mb_in_slice as usize;
             if start_mb >= end_mb {
@@ -2147,15 +2192,15 @@ impl<'a> Sequence<'a> {
         // change any more when it hands them over.
         let header = &slices.first().ok_or_else(missing)?.header;
         let (stored, publisher) = if header.nal_ref_idc != 0 {
-            let poc = dpb::RefState::stored_poc(&start, header);
-            Some(dpb::RefPic::new(number as i32, poc, division, &pool)).unzip()
+            Some(dpb::RefPic::for_picture(number as i32, &start, header, division, &pool)?).unzip()
         } else {
             (None, None)
         };
         refstate.end_picture(&sps, header, &start, stored)?;
         self.next += 1;
         let deadline = (self.start, self.deadline_ms);
-        Ok(Task { source_index: number, pts: au.pts, sps, poc: start.poc(), slices, publisher, pool, deadline })
+        let field_pocs = start.field_pocs();
+        Ok(Task { source_index: number, pts, sps, poc: start.poc(), field_pocs, slices, second: None, publisher, pool, deadline })
     }
 }
 
@@ -2210,15 +2255,13 @@ fn parameter_sets(config: &Config) -> R<(HashMap<u32, Sps>, HashMap<u32, Pps>)> 
 /// Check that the backend can decode the first picture of a request. The
 /// parameter sets in front of it are added to the maps.
 fn check_first_picture(
-    config: &Config,
-    first_au: &AccessUnitIn,
+    nals: &[&[u8]],
     sps_map: &mut HashMap<u32, Sps>,
     pps_map: &mut HashMap<u32, Pps>,
     caps: &Capabilities,
 ) -> R<()> {
-    let nals = split_nals(&first_au.data, config.nal_length_size)?;
     let mut found: Option<u32> = None; // pps_id
-    for nal in &nals {
+    for nal in nals {
         let nt = nal_type_of(nal)?;
         if nt == 7 || nt == 8 {
             add_inband_params(nal, sps_map, pps_map)?;
@@ -2243,19 +2286,16 @@ fn check_deadline(start: Instant, deadline_ms: Option<u64>) -> R<()> {
     }
 }
 
-/// The slices of an access unit, after its parameter sets have been added to
-/// the maps.
+/// The slices of a picture, after the parameter sets in front of them have been
+/// added to the maps.
 fn slices_of<'a>(
-    au: &'a AccessUnitIn,
+    nals: &[&'a [u8]],
     is_first: bool,
-    config: &Config,
     sps_map: &mut HashMap<u32, Sps>,
     pps_map: &mut HashMap<u32, Pps>,
 ) -> R<Vec<&'a [u8]>> {
-    let nals = split_nals(&au.data, config.nal_length_size)?;
-
     // register in-band parameter sets first
-    for nal in &nals {
+    for nal in nals {
         let nt = nal_type_of(nal)?;
         if nt == 7 || nt == 8 {
             add_inband_params(nal, sps_map, pps_map)?;
@@ -2266,7 +2306,7 @@ fn slices_of<'a>(
     let mut slice_nals: Vec<&'a [u8]> = Vec::new();
     let mut any_idr = false;
     let mut any_non_idr = false;
-    for nal in &nals {
+    for nal in nals {
         let nt = nal_type_of(nal)?;
         if nt == 1 || nt == 5 {
             if nt == 5 {
@@ -2316,7 +2356,10 @@ struct Task {
     pts: i64,
     sps: Sps,
     poc: i32,
+    field_pocs: [i32;2],
     slices: Vec<Slice>,
+    /// The other field, if this is one.
+    second: Option<Box<Task>>,
     /// None if no picture can refer to this one.
     publisher: Option<dpb::Publisher>,
     pool: Arc<dpb::Pool>,
@@ -2330,16 +2373,30 @@ impl Task {
     ///
     /// The samples stay where they are. The caller copies the display area,
     /// looks at it, or does without it.
-    fn run(self) -> R<Decoded> {
-        let Task { source_index, pts, sps, poc, slices, publisher, pool, deadline } = self;
+    fn run(mut self) -> R<Decoded> {
+        match self.second.take() {
+            Some(second) => self.run_fields(*second),
+            None => self.run_picture(),
+        }
+    }
+
+    fn run_picture(self) -> R<Decoded> {
+        let Task { source_index, pts, sps, poc, field_pocs, slices, publisher, pool, deadline, .. } = self;
         // Its headers may have been read long before.
         check_deadline(deadline.0, deadline.1)?;
         let Some(Slice { pps, header: SliceHeader { is_idr, .. }, .. }) = slices.first() else {
             return Err(backend_failure("picture without a slice header"));
         };
         let (random_access, pps) = (*is_idr, pps.clone());
+        let field = slices[0].header.field_pic;
+        let bottom = slices[0].header.bottom_field;
+        let mbaff = sps.mb_adaptive_frame_field_flag && !field;
         let mut dec = Decoder::new(sps, pps, Picture::new(&pool), publisher, poc);
 
+        dec.field_pocs = field_pocs;
+        dec.field_mb = field;
+        dec.bottom_field = bottom;
+        if mbaff { fields::start(&mut dec); }
         for (idx, slice) in slices.into_iter().enumerate() {
             let Slice { data, position, header: sh, end_mb, pps, ref_lists } = slice;
             if idx > 0 {
@@ -2349,13 +2406,16 @@ impl Task {
             let first_mb = sh.first_mb_in_slice as usize;
             dec.begin_slice(idx, sh, ref_lists);
             let mut br = BitReader { data: &data, pos: position };
-            decode_slice(&mut dec, &mut br, first_mb, end_mb)?;
+            if mbaff { fields::decode(&mut dec, &mut br, first_mb, end_mb)?; }
+            else { decode_slice(&mut dec, &mut br, first_mb, end_mb)?; }
         }
-        dec.end_picture()?;
+        if mbaff { fields::finish(&mut dec)?; } else { dec.end_picture()?; }
 
         let Decoder { sps, pic, publisher, .. } = dec;
         let (width, height) = sps.display_size();
-        let crop = CropRect::of(&sps, pic.luma_w, width, height);
+        let height = height >> field as u32;
+        let mut crop = CropRect::of(&sps, pic.luma_w, width, height);
+        crop.top >>= field as usize;
         let samples = match publisher {
             Some(publisher) => publisher.finish(pic),
             None => dpb::Samples::Own(pic),
@@ -2364,7 +2424,7 @@ impl Task {
         let planes = [(); 3].map(|_| Plane { data: Vec::new(), stride: 0 });
         let sample_aspect = sps.sample_aspect;
         let frame =
-            DecodedFrame { source_index, pts, random_access, width, height, planes, color, sample_aspect, is_interlaced: false };
+            DecodedFrame { source_index, pts, random_access, width, height, planes, color, sample_aspect, is_interlaced: field || mbaff };
         Ok(Decoded { frame, crop, samples })
     }
 }
@@ -2421,6 +2481,7 @@ fn store_pcm(dec: &mut Decoder, mb_addr: usize, samples: &[u8], qp: i32) {
 /// QP_Y of the previous macroblock in decoding order within the slice,
 /// or the slice QP at the start of a slice (7.4.5: QP_Y,PRED).
 pub fn qp_pred(dec: &Decoder, mb_addr: usize) -> i32 {
+    if dec.mbaff { return dec.slice_qp; }
     if mb_addr > 0 {
         let prev = &dec.pic.mbs[mb_addr - 1];
         if prev.present && prev.slice_id == dec.slice_id {
@@ -2469,6 +2530,7 @@ fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
 /// Has to follow each macroblock. Behind the last one of a row, the filter goes
 /// on to the row above, which nothing uses any more as it was before.
 fn end_mb(dec: &mut Decoder, mb_addr: usize) -> R<()> {
+    if dec.field_mb {dec.pic.mbs[mb_addr].field_mb=true;}
     if mb_addr + 1 < dec.row_end {
         return Ok(());
     }
@@ -2951,6 +3013,67 @@ mod tests {
         let (category, code, message) = with_levels([8, 7, 7, 6]).unwrap_err();
         assert_eq!((&category[..], &code[..]), ("corrupt_file", "invalid_bitstream"));
         assert!(message.contains("16 bits"), "{message}");
+    }
+
+    /// Only the type, the numbers in front and the parity are looked at, so the slices have nothing else.
+    #[test]
+    fn the_second_field_begins_with_the_other_parity() {
+        let sps = parse_sps(&rbsp_of_nal(&tiny_sps()).unwrap()).unwrap();
+        let fields = Sps { frame_mbs_only_flag: false, ..sps.clone() };
+        let slice = |first_mb: u32, pps: u32, parity: Option<u32>| {
+            let mut b = Bits::new();
+            b.ue(first_mb);
+            b.ue(7); // slice_type
+            b.ue(pps);
+            b.put(3, 4); // frame_num
+            match parity {
+                Some(parity) => b.put(2 | parity, 2),
+                None => b.put(0, 1),
+            }
+            b.trailing();
+            nal(0x41, &b.bytes)
+        };
+        let (top, bottom, frame) = (slice(0, 0, Some(0)), slice(0, 0, Some(1)), slice(0, 0, None));
+        let (next, redundant) = (slice(1, 0, Some(0)), slice(0, 0, Some(0)));
+        // The second field can have parameters of its own, which are not known before.
+        let own = slice(0, 7, Some(1));
+        let (pps, sei) = (tiny_pps(), vec![6, 5, 1, 9]);
+        let split = |sps: &Sps, nals: &[&[u8]]| {
+            let (mut sps_map, mut pps_map) = (HashMap::from([(0, sps.clone())]), HashMap::new());
+            fields::second_field(nals, &mut sps_map, &mut pps_map).unwrap()
+        };
+        assert_eq!(split(&fields, &[&pps, &top, &bottom]), 2);
+        assert_eq!(split(&fields, &[&pps, &bottom, &top, &next]), 2);
+        assert_eq!(split(&fields, &[&pps, &top, &next, &redundant, &sei, &pps, &own]), 4);
+        // Nothing to divide: one field, a frame, a stream without fields, an unknown PPS.
+        assert_eq!(split(&fields, &[&pps, &top, &next, &redundant]), 4);
+        assert_eq!(split(&fields, &[&pps, &frame, &frame]), 3);
+        assert_eq!(split(&sps, &[&pps, &top, &bottom]), 3);
+        assert_eq!(split(&fields, &[&top, &bottom]), 2);
+        assert_eq!(split(&fields, &[&pps, &sei]), 2);
+    }
+
+    /// The flags of the lists for 8x8 blocks are there only if the picture can have such blocks.
+    #[test]
+    fn a_picture_without_the_8x8_transform_has_six_scaling_lists() {
+        let sps = parse_sps(&rbsp_of_nal(&tiny_sps()).unwrap()).unwrap();
+        for (has_8x8, format, lists) in [(0, 1, 6), (0, 3, 6), (1, 1, 8), (1, 3, 12)] {
+            let maps = HashMap::from([(0, Sps { chroma_format_idc: format, ..sps.clone() })]);
+            let mut b = Bits::new();
+            (0..2).for_each(|_| b.ue(0)); // both numbers
+            b.put(0, 2); // entropy_coding_mode_flag, bottom_field_pic_order_in_frame_present_flag
+            (0..3).for_each(|_| b.ue(0)); // one slice group, one reference in each list
+            b.put(0, 3); // no weights
+            (0..3).for_each(|_| b.ue(0)); // pic_init_qp, pic_init_qs, chroma_qp_index_offset
+            b.put(0, 3); // deblocking control, constrained_intra_pred, redundant_pic_cnt
+            b.put(has_8x8, 1); // transform_8x8_mode_flag
+            b.put(1, 1); // pic_scaling_matrix_present_flag
+            b.put(0, lists); // pic_scaling_list_present_flag
+            b.ue(6); // second_chroma_qp_index_offset (se: -3)
+            b.trailing();
+            let pps = parse_pps(&b.bytes, &maps).unwrap();
+            assert_eq!((pps.pic_scaling_matrix_present, pps.second_chroma_qp_index_offset), (true, -3), "{has_8x8} {format}");
+        }
     }
 
     /// A redundant coded picture behind the one it belongs to is not shown and
