@@ -1,3 +1,4 @@
+use std::io::Write;
 use crate::{corrupt,unsupported,PErr,R};
 
 fn bad(msg:&str) -> PErr { corrupt("invalid_bitstream",msg) }
@@ -14,15 +15,24 @@ const PMT:u16 = 0x100;
 const BASE:u16 = 0x101;
 
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
-pub enum Codec { H264, Hevc, Aac, Ac3 }
+pub enum Codec { H264, Hevc, Aac, Ac3, Mpeg1, Mpeg2, Audio1, Audio2, Aes3 }
 
 impl Codec {
-    fn stream_type(self) -> u8 {
-        match self { Self::H264=>0x1b,Self::Hevc=>0x24,Self::Aac=>15,Self::Ac3=>6 }
+    pub(crate) fn stream_type(self) -> u8 {
+        match self { Self::H264=>0x1b,Self::Hevc=>0x24,Self::Aac=>15,Self::Ac3|Self::Aes3=>6,
+            Self::Mpeg1=>1,Self::Mpeg2=>2,Self::Audio1=>3,Self::Audio2=>4 }
     }
 
-    fn id(self,i:usize) -> u8 {
-        match self { Self::H264|Self::Hevc=>0xe0+i as u8,Self::Aac=>0xc0+i as u8,Self::Ac3=>0xbd }
+    pub(crate) fn video(self) -> bool {
+        matches!(self,Self::H264|Self::Hevc|Self::Mpeg1|Self::Mpeg2)
+    }
+
+    pub(crate) fn id(self,i:usize) -> u8 {
+        match self {
+            Self::H264|Self::Hevc|Self::Mpeg1|Self::Mpeg2=>0xe0+i as u8,
+            Self::Aac|Self::Audio1|Self::Audio2=>0xc0+i as u8,
+            Self::Ac3|Self::Aes3=>0xbd,
+        }
     }
 }
 
@@ -36,7 +46,7 @@ pub struct Unit<'a> {
     pub data:&'a [u8],
 }
 
-fn crc(bytes:&[u8]) -> u32 {
+pub(crate) fn crc(bytes:&[u8]) -> u32 {
     let mut sum = u32::MAX;
     for &b in bytes {
         sum ^= u32::from(b)<<24;
@@ -61,29 +71,43 @@ fn tables(codecs:&[Codec]) -> R<[Vec<u8>;2]> {
         body.push(codec.stream_type());
         body.extend((0xe000|(BASE+i as u16)).to_be_bytes());
         if codec==Codec::Ac3 { body.extend([0xf0,3,0x6a,1,0x0f]); }
+        else if codec==Codec::Aes3 { body.extend([0xf0,6,5,4,b'B',b'S',b'S',b'D']); }
         else { body.extend([0xf0,0]); }
     }
+    if body.len()+13>184 { return Err(limit("PMT exceeds the single-packet profile")); }
     Ok([section(0,&[0,1,0xe1,0]),section(2,&body)])
 }
 
-struct Mux {
+pub(crate) struct Mux<W> {
     bits:u64,
     cc:[u8;18],
-    bytes:Vec<u8>,
+    sink:W,
+    sent:u64,
+    origin:u64,
+    bounded:bool,
     next_pcr:u64,
     next_psi:u64,
     psi:[Vec<u8>;2],
 }
 
-impl Mux {
+const TURN:u64 = 1<<33;
+
+impl<W:Write> Mux<W> {
+    pub(crate) fn new(sink:W,codecs:&[Codec],bitrate:u32,origin:u64) -> R<Self> {
+        if bitrate<500000 { return Err(limit("transport rate below 500 kbit/s")); }
+        Ok(Self {bits:bitrate.into(),cc:[0;18],sink,sent:0,origin:origin%TURN,bounded:false,
+            next_pcr:0,next_psi:0,psi:tables(codecs)?})
+    }
+
     // PCR corresponds to arrival of the byte containing the final base bit.
     fn ticks(&self,offset:usize) -> u64 {
-        (self.bytes.len()+offset) as u64*8*27000000/self.bits
+        ((u128::from(self.sent)+offset as u128)*8*27000000/u128::from(self.bits)) as u64
     }
 
     fn push(&mut self,packet:[u8;SIZE]) -> R<()> {
-        if self.bytes.len()+SIZE>256<<20 { return Err(limit("transport output exceeds 256 MiB")); }
-        self.bytes.extend(packet);
+        if self.bounded && self.sent+SIZE as u64>256<<20 { return Err(limit("transport output exceeds 256 MiB")); }
+        self.sink.write_all(&packet).map_err(|e| PErr::new("io_error","write_failed",e.to_string()))?;
+        self.sent += SIZE as u64;
         Ok(())
     }
 
@@ -116,15 +140,15 @@ impl Mux {
             self.next_pcr = self.ticks(0)+810000;
             let mut p = [255;SIZE];
             p[..6].copy_from_slice(&[0x47,1,1,0x20|self.cc[2].wrapping_sub(1)&15,183,0x10]);
-            let clock = ((t/300)<<15)|0x7e00|(t%300);
+            let clock = (((self.origin+t/300)%TURN)<<15)|0x7e00|(t%300);
             p[6..12].copy_from_slice(&clock.to_be_bytes()[2..]);
             self.push(p)?;
         }
         Ok(())
     }
 
-    fn wait(&mut self,time:u64) -> R<()> {
-        if time>1<<33 || u128::from(time)*u128::from(self.bits)>((256u128<<20)*8*90000) {
+    pub(crate) fn wait(&mut self,time:u64) -> R<()> {
+        if time>u64::MAX/600 || self.bounded && (time>TURN || u128::from(time)*u128::from(self.bits)>((256u128<<20)*8*90000)) {
             return Err(limit("requested CBR duration exceeds output limit"));
         }
         while self.ticks(0)<time*300 {
@@ -136,38 +160,52 @@ impl Mux {
         }
         Ok(())
     }
-}
 
-pub fn write(codecs:&[Codec],units:&[Unit<'_>],bitrate:u32,end:u64) -> R<Vec<u8>> {
-    if bitrate<500000 || units.is_empty() { return Err(limit("need payloads and a rate of at least 500 kbit/s")); }
-    let mut m = Mux { bits:u64::from(bitrate),cc:[0;18],bytes:vec![],next_pcr:0,next_psi:0,psi:tables(codecs)? };
-    let mut previous = 0;
-    for unit in units {
-        let codec = *codecs.get(unit.track).ok_or_else(|| bad("unknown TS track"))?;
-        if unit.send_at<previous || unit.send_at>=end || unit.data.is_empty() { return Err(bad("empty or unordered TS unit")); }
-        previous = unit.send_at;
-        m.wait(unit.send_at)?;
+    pub(crate) fn send(&mut self,codec:Codec,unit:&Unit<'_>) -> R<()> {
+        if unit.track>=16 || unit.data.is_empty() { return Err(bad("invalid transport access unit")); }
+        if self.bounded && (unit.pts>=TURN || unit.dts.is_some_and(|t| t>=TURN)) {
+            return Err(bad("timestamp exceeds 33 bits"));
+        }
+        self.wait(unit.send_at)?;
         let mut pes = vec![0,0,1,codec.id(unit.track)];
         let count = if unit.dts.is_some() { 10 } else { 5 };
-        let length = unit.data.len()+3+count;
-        if length>16<<20 || (length>65535 && matches!(codec,Codec::Aac|Codec::Ac3)) {
+        let length = unit.data.len().checked_add(3+count).ok_or_else(|| limit("PES length overflow"))?;
+        if (self.bounded && length>16<<20) || (length>65535 && !codec.video()) {
             return Err(limit("access unit exceeds PES size limit"));
         }
         pes.extend(u16::try_from(length).unwrap_or(0).to_be_bytes());
         let flags = if unit.dts.is_some() {3} else {2};
         pes.extend([0x80,flags<<6,count as u8]);
-        stamp(&mut pes,flags,unit.pts)?;
-        if let Some(t) = unit.dts { stamp(&mut pes,1,t)?; }
-        pes.extend(unit.data);
-        for (i,p) in pes.chunks(184).enumerate() {
-            m.schedule()?;
-            m.payload(unit.track+2,i==0,p)?;
+        let clock = |time:u64| (self.origin+time%TURN)%TURN;
+        stamp(&mut pes,flags,clock(unit.pts))?;
+        if let Some(t) = unit.dts { stamp(&mut pes,1,clock(t))?; }
+        let n = (184-pes.len()).min(unit.data.len());
+        pes.extend_from_slice(&unit.data[..n]);
+        self.schedule()?;
+        self.payload(unit.track+2,true,&pes)?;
+        for p in unit.data[n..].chunks(184) {
+            self.schedule()?;
+            self.payload(unit.track+2,false,p)?;
         }
-        if m.ticks(0)>unit.dts.unwrap_or(unit.pts)*300 { return Err(bad("unit misses decoding deadline at selected bitrate")); }
+        if self.ticks(0)>unit.dts.unwrap_or(unit.pts).saturating_mul(300) { return Err(bad("unit misses decoding deadline at selected bitrate")); }
+        Ok(())
+    }
+}
+
+pub fn write(codecs:&[Codec],units:&[Unit<'_>],bitrate:u32,end:u64) -> R<Vec<u8>> {
+    if bitrate<500000 || units.is_empty() { return Err(limit("need payloads and a rate of at least 500 kbit/s")); }
+    let mut m = Mux::new(Vec::new(),codecs,bitrate,0)?;
+    m.bounded = true;
+    let mut previous = 0;
+    for unit in units {
+        let codec = *codecs.get(unit.track).ok_or_else(|| bad("unknown TS track"))?;
+        if unit.send_at<previous || unit.send_at>=end || unit.data.is_empty() { return Err(bad("empty or unordered TS unit")); }
+        previous = unit.send_at;
+        m.send(codec,unit)?;
     }
     if m.ticks(0)>end.saturating_mul(300) { return Err(bad("payload exceeds requested CBR duration")); }
     m.wait(end)?;
-    Ok(m.bytes)
+    Ok(m.sink)
 }
 
 /// Check the emitted single-program profile and reassemble elementary bytes.
@@ -201,7 +239,7 @@ pub fn extract(bytes:&[u8],codecs:&[Codec]) -> R<Vec<Vec<u8>>> {
                 return Err(bad("invalid PCR reserved bits or stuffing"));
             }
             let time = (raw>>15)*300+(raw&511);
-            if raw&511>=300 || clock.is_some_and(|last| time<=last || time-last>2_700_000) {
+            if raw&511>=300 || clock.is_some_and(|last| { let gap = (time+TURN*300-last)%(TURN*300); gap==0 || gap>2_700_000 }) {
                 return Err(bad("invalid PCR interval"));
             }
             clock = Some(time);
@@ -228,7 +266,7 @@ pub fn extract(bytes:&[u8],codecs:&[Codec]) -> R<Vec<Vec<u8>>> {
             let len = usize::from(u16::from_be_bytes([data[4],data[5]]));
             let extra = 3+usize::from(data[8]);
             if data[6]!=128 || !matches!((data[7],data[8]),(128,5)|(192,10)) ||
-                (len==0 && matches!(codecs[t],Codec::Aac|Codec::Ac3)) {
+                (len==0 && !codecs[t].video()) {
                 return Err(bad("unexpected PES flags or length"));
             }
             let stamps = data.get(9..6+extra).ok_or_else(|| bad("truncated timestamps"))?;

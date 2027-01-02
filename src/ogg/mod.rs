@@ -4,7 +4,7 @@ fn bad(msg:&str) -> PErr { corrupt("invalid_bitstream",msg) }
 fn limit(msg:&str) -> PErr { unsupported("unsupported_format",msg) }
 
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
-pub enum Codec { Opus, Flac, Vorbis }
+pub enum Codec { Opus, Flac, Vorbis, Pcm }
 
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub struct Packet {
@@ -24,7 +24,7 @@ const MAX_PACKETS:usize = 1_000_000;
 
 // RFC 7845 §§5.1–5.2. Check lengths against remaining bytes before
 // walking any variable-size table. OpusTags can end with padding.
-fn mapping(head:&[u8],tags:&[u8]) -> R<()> {
+pub(crate) fn mapping(head:&[u8],tags:&[u8]) -> R<()> {
     let channels = usize::from(head[9]);
     match head[18] {
         0 if channels>2=>return Err(bad("mapping family zero requires mono or stereo")),
@@ -66,6 +66,10 @@ impl Stream {
             if first[8]>15 { return Err(limit("unknown Opus version")); }
             mapping(first,&p[1].data)?;
             (Codec::Opus,2)
+        } else if first.starts_with(b"PCM     ") {
+            if first.len()!=28 || first[8..12]!=[0;4] || first[21]==0 || first[16..20]==[0;4] ||
+                first[24..]!=[0;4] || p[1].data.len()<8 { return Err(bad("invalid OggPCM header")); }
+            (Codec::Pcm,2)
         } else if first.starts_with(b"\x01vorbis") {
             if first.len()!=30 || !p[1].data.starts_with(b"\x03vorbis") ||
                 !p.get(2).is_some_and(|v| v.data.starts_with(b"\x05vorbis")) { return Err(bad("invalid Vorbis headers")); }
@@ -102,7 +106,7 @@ impl Stream {
     }
 }
 
-fn crc(page:&[u8]) -> u32 {
+pub(crate) fn crc(page:&[u8]) -> u32 {
     let mut value = 0u32;
     for (i,&v) in page.iter().enumerate() {
         if !(22..26).contains(&i) { value ^= u32::from(v)<<24; }

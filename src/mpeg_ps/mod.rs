@@ -88,6 +88,23 @@ fn parse(id:u8,body:&[u8]) -> R<Packet<'_>> {
     Ok(Packet {id,pts,dts,data:r.0})
 }
 
+fn check_map(packet:&[u8]) -> R<()> {
+    if packet.len()>1024 || crate::ts_writer::crc(packet)!=0 { return Err(bad("invalid program stream map length or CRC")); }
+    let mut r = Reader(&packet[6..]);
+    if r.take(2)?[1]&1==0 { return Err(bad("missing stream map marker")); }
+    let n = usize::from(r.be16()?);
+    r.take(n)?;
+    let n = usize::from(r.be16()?);
+    let mut entries = Reader(r.take(n)?);
+    while !entries.0.is_empty() {
+        entries.take(2)?;
+        let len = usize::from(entries.be16()?);
+        entries.take(len)?;
+    }
+    if r.0.len()!=4 { return Err(bad("incorrect program stream map size")); }
+    Ok(())
+}
+
 pub fn read(bytes:&[u8]) -> R<Program<'_>> {
     let mut r = Reader(bytes);
     let mut result = Program {packets:vec![],clocks:vec![],ended:false};
@@ -133,7 +150,8 @@ pub fn read(bytes:&[u8]) -> R<Program<'_>> {
                     }
                     0xbe if body.iter().all(|&v| v==255)=>(),
                     0xbe=>return Err(bad("invalid padding byte")),
-                    0xbc|0xff=>return Err(limit("program stream map or directory")),
+                    0xbc=>check_map(&bytes[bytes.len()-r.0.len()-n-6..bytes.len()-r.0.len()])?,
+                    0xff=>return Err(limit("program stream directory")),
                     _=>result.packets.push(parse(id,body)?),
                 }
             }
@@ -143,14 +161,14 @@ pub fn read(bytes:&[u8]) -> R<Program<'_>> {
     Ok(result)
 }
 
-fn stamp(out:&mut Vec<u8>,prefix:u8,t:u64) -> R<()> {
+pub(crate) fn stamp(out:&mut Vec<u8>,prefix:u8,t:u64) -> R<()> {
     if t>=1<<33 { return Err(bad("timestamp exceeds 33 bits")); }
     out.push((prefix<<4)|((t>>29) as u8&14)|1);
     for shift in [15,0] { out.extend((((t>>shift) as u16)<<1|1).to_be_bytes()); }
     Ok(())
 }
 
-fn pack(out:&mut Vec<u8>,time:u64,rate:u32,stuff:usize) {
+pub(crate) fn pack(out:&mut Vec<u8>,time:u64,rate:u32,stuff:usize) {
     let t = time/300;
     let ext = time%300;
     out.extend([0,0,1,0xba,0x44|((t>>27) as u8&56)|((t>>28) as u8&3),(t>>20) as u8,

@@ -1,30 +1,30 @@
 // SMPTE ST 377-1 structural metadata, ST 382 clip-wrapped Wave sound.
 use super::{bad,limit,primer::PROPERTIES,Pattern,R};
 
-type Id = [u8;16];
-const WAVE:Id = 0x060e2b34_04010101_0d010301_02060200u128.to_be_bytes();
-const AUDIO:Id = 0x060e2b34_01020101_0d010301_16010201u128.to_be_bytes();
-const SOUND:Id = 0x060e2b34_04010101_01030202_02000000u128.to_be_bytes();
-const TC:Id = 0x060e2b34_04010101_01030201_01000000u128.to_be_bytes();
-const INDEX:Id = 0x060e2b34_02530101_0d010201_01100100u128.to_be_bytes();
+pub(crate) type Id = [u8;16];
+pub(crate) const WAVE:Id = 0x060e2b34_04010101_0d010301_02060200u128.to_be_bytes();
+pub(crate) const AUDIO:Id = 0x060e2b34_01020101_0d010301_16010201u128.to_be_bytes();
+pub(crate) const SOUND:Id = 0x060e2b34_04010101_01030202_02000000u128.to_be_bytes();
+pub(crate) const TC:Id = 0x060e2b34_04010101_01030201_01000000u128.to_be_bytes();
+pub(crate) const INDEX:Id = 0x060e2b34_02530101_0d010201_01100100u128.to_be_bytes();
 const RATE:u32 = 48000;
 const PACK_LEN:u64 = 20+88+16;
 
-fn pack(kind:u8,variant:u8) -> Id {
+pub(crate) fn pack(kind:u8,variant:u8) -> Id {
     [6,14,43,52,2,5,1,1,13,1,2,1,1,kind,variant,0]
 }
 
 // All non-essence values here are bounded, fixed-schema metadata under 64 KiB.
-fn klv(dst:&mut Vec<u8>,key:Id,value:&[u8]) {
+pub(crate) fn klv(dst:&mut Vec<u8>,key:Id,value:&[u8]) {
     dst.extend(key);
     dst.extend([0x83,0]);
     dst.extend((value.len() as u16).to_be_bytes());
     dst.extend(value);
 }
 
-fn rate(hz:u32) -> [u8;8] { ((u64::from(hz)<<32)|1).to_be_bytes() }
+pub(crate) fn rate(hz:u32) -> [u8;8] { ((u64::from(hz)<<32)|1).to_be_bytes() }
 
-fn batch(ids:&[Id]) -> Vec<u8> {
+pub(crate) fn batch(ids:&[Id]) -> Vec<u8> {
     let mut out = (ids.len() as u32).to_be_bytes().to_vec();
     out.extend(16u32.to_be_bytes());
     for id in ids { out.extend(id); }
@@ -35,36 +35,41 @@ fn string(s:&str) -> Vec<u8> {
     s.encode_utf16().chain([0]).flat_map(u16::to_be_bytes).collect()
 }
 
-struct Set(Vec<u8>);
+pub(crate) struct Set(pub(crate) Vec<u8>);
 
 impl Set {
-    fn new(uid:Id) -> Self {
+    pub(crate) fn new(uid:Id) -> Self {
         let mut fields = Self(vec![]);
         fields.add(0x3c0a,uid);
         fields
     }
-    fn add(&mut self,tag:u16,value:impl AsRef<[u8]>) {
+    pub(crate) fn add(&mut self,tag:u16,value:impl AsRef<[u8]>) {
         let bytes = value.as_ref();
         self.0.extend(tag.to_be_bytes());
         self.0.extend((bytes.len() as u16).to_be_bytes());
         self.0.extend(bytes);
     }
-    fn write(self,dst:&mut Vec<u8>,kind:u8) {
+    pub(crate) fn write(self,dst:&mut Vec<u8>,kind:u8) {
         klv(dst,[6,14,43,52,2,83,1,1,13,1,1,1,1,1,kind,0],&self.0);
     }
 }
 
-struct Clip {
-    prefix:[u8;15],
-    op:Id,
-    channels:u16,
-    bits:u16,
-    align:u16,
-    samples:u64,
+pub(crate) struct Root {
+    pub prefix:[u8;15],
+    pub op:Id,
+    pub kind:u8,
 }
 
-impl Clip {
-    fn id(&self,n:u8) -> Id {
+pub(crate) struct Line {
+    pub definition:Id,
+    pub key:Id,
+    pub rate:[u8;8],
+    pub duration:u64,
+    pub timecode:Option<u16>,
+}
+
+impl Root {
+    pub(crate) fn id(&self,n:u8) -> Id {
         let mut id = [0;16];
         id[..15].copy_from_slice(&self.prefix);
         id[15] = n;
@@ -73,18 +78,17 @@ impl Clip {
 
     // ST 330 basic UMID, original instance with a UUID material number.
     fn umid(&self,material:bool) -> [u8;32] {
-        let kind = if self.channels==1 { 8 } else { 9 };
         let mut id = [0;32];
-        id[..16].copy_from_slice(&[6,10,43,52,1,1,1,5,1,1,kind,0x20,0x13,0,0,0]);
+        id[..16].copy_from_slice(&[6,10,43,52,1,1,1,5,1,1,self.kind,0x20,0x13,0,0,0]);
         id[16..].copy_from_slice(&self.id(if material { 31 } else { 32 }));
         id
     }
 
-    fn header(&self) -> Vec<u8> {
+    pub(crate) fn preface(&self,containers:&[Id],extra:&[(u16,u128)]) -> Vec<u8> {
         let mut out = vec![];
-        let mut primer = (PROPERTIES.len() as u32).to_be_bytes().to_vec();
+        let mut primer = ((PROPERTIES.len()+extra.len()) as u32).to_be_bytes().to_vec();
         primer.extend(18u32.to_be_bytes());
-        for &(tag,ul) in PROPERTIES {
+        for &(tag,ul) in PROPERTIES.iter().chain(extra) {
             primer.extend(tag.to_be_bytes());
             primer.extend(ul.to_be_bytes());
         }
@@ -97,7 +101,7 @@ impl Clip {
         preface.add(0x3b06,batch(&[self.id(2)]));
         preface.add(0x3b03,self.id(3));
         preface.add(0x3b09,self.op);
-        preface.add(0x3b0a,batch(&[WAVE]));
+        preface.add(0x3b0a,batch(containers));
         preface.add(0x3b0b,batch(&[]));
         preface.write(&mut out,0x2f);
 
@@ -119,43 +123,29 @@ impl Clip {
         data.add(0x3f06,2u32.to_be_bytes());
         data.add(0x3f07,1u32.to_be_bytes());
         data.write(&mut out,0x23);
-        self.package(&mut out,true);
-        self.package(&mut out,false);
-
-        let mut desc = Set::new(self.id(27));
-        desc.add(0x3006,1u32.to_be_bytes());
-        desc.add(0x3001,rate(RATE));
-        desc.add(0x3002,self.samples.to_be_bytes());
-        desc.add(0x3004,WAVE);
-        desc.add(0x3d03,rate(RATE));
-        desc.add(0x3d02,[0]);
-        desc.add(0x3d07,u32::from(self.channels).to_be_bytes());
-        desc.add(0x3d01,u32::from(self.bits).to_be_bytes());
-        desc.add(0x3d0a,self.align.to_be_bytes());
-        desc.add(0x3d09,(RATE*u32::from(self.align)).to_be_bytes());
-        desc.write(&mut out,0x48);
         out
     }
 
-    fn package(&self,out:&mut Vec<u8>,material:bool) {
+    pub(crate) fn package(&self,out:&mut Vec<u8>,material:bool,lines:&[Line],descriptor:u8) {
         let base = if material { 10 } else { 20 };
         let mut pkg = Set::new(self.id(base));
         pkg.add(0x4401,self.umid(material));
         pkg.add(0x4405,[0;8]);
         pkg.add(0x4404,[0;8]);
-        pkg.add(0x4403,batch(&[self.id(base+1),self.id(base+4)]));
-        if !material { pkg.add(0x4701,self.id(27)); }
+        let refs = (0..lines.len()).map(|n| self.id(base+1+3*n as u8)).collect::<Vec<_>>();
+        pkg.add(0x4403,batch(&refs));
+        if !material { pkg.add(0x4701,self.id(descriptor)); }
         pkg.write(out,if material { 0x36 } else { 0x37 });
 
-        for tc in [false,true] {
-            let first = base+if tc { 4 } else { 1 };
-            let def = if tc { TC } else { SOUND };
-            let duration = if tc { self.samples/1920 } else { self.samples };
+        for (n,line) in lines.iter().enumerate() {
+            let first = base+1+3*n as u8;
+            let def = line.definition;
+            let duration = line.duration;
             let mut track = Set::new(self.id(first));
-            track.add(0x4801,if tc { 2u32 } else { 1 }.to_be_bytes());
-            track.add(0x4804,if tc || material { &[0;4] } else { &AUDIO[12..] });
+            track.add(0x4801,(n as u32+1).to_be_bytes());
+            track.add(0x4804,if material { &[0;4] } else { &line.key[12..] });
             track.add(0x4803,self.id(first+1));
-            track.add(0x4b01,rate(if tc { 25 } else { RATE }));
+            track.add(0x4b01,line.rate);
             track.add(0x4b02,[0;8]);
             track.write(out,0x3b);
             let mut seq = Set::new(self.id(first+1));
@@ -166,23 +156,59 @@ impl Clip {
             let mut component = Set::new(self.id(first+2));
             component.add(0x0201,def);
             component.add(0x0202,duration.to_be_bytes());
-            if tc {
+            if let Some(fps) = line.timecode {
                 component.add(0x1501,[0;8]);
-                component.add(0x1502,25u16.to_be_bytes());
+                component.add(0x1502,fps.to_be_bytes());
                 component.add(0x1503,[0]);
                 component.write(out,0x14);
             } else {
                 component.add(0x1201,[0;8]);
                 component.add(0x1101,if material { self.umid(false) } else { [0;32] });
-                component.add(0x1102,u32::from(material).to_be_bytes());
+                component.add(0x1102,if material { n as u32+1 } else { 0 }.to_be_bytes());
                 component.write(out,0x11);
             }
         }
     }
 
-    fn index(&self) -> Vec<u8> {
-        let mut set = Set::new(self.id(6));
-        set.add(0x3f0b,rate(RATE));
+    pub(crate) fn partition(&self,out:&mut Vec<u8>,kind:u8,positions:[u64;5],containers:&[Id]) {
+        let mut fields = vec![0,1,0,3,0,0,0,1];
+        for n in positions { fields.extend(n.to_be_bytes()); }
+        fields.extend(if positions[4]==0 { 0u32 } else { 2 }.to_be_bytes());
+        fields.extend([0;8]);
+        fields.extend(u32::from(kind==3).to_be_bytes());
+        fields.extend(self.op);
+        fields.extend(batch(containers));
+        klv(out,pack(kind,4),&fields);
+    }
+}
+
+pub(crate) struct Wave {
+    pub hz:u32,
+    pub channels:u16,
+    pub bits:u16,
+    pub align:u16,
+    pub samples:u64,
+}
+
+impl Wave {
+    pub(crate) fn describe(&self,out:&mut Vec<u8>,id:Id,track:u32,label:Id) {
+        let mut desc = Set::new(id);
+        desc.add(0x3006,track.to_be_bytes());
+        desc.add(0x3001,rate(self.hz));
+        desc.add(0x3002,self.samples.to_be_bytes());
+        desc.add(0x3004,label);
+        desc.add(0x3d03,rate(self.hz));
+        desc.add(0x3d02,[0]);
+        desc.add(0x3d07,u32::from(self.channels).to_be_bytes());
+        desc.add(0x3d01,u32::from(self.bits).to_be_bytes());
+        desc.add(0x3d0a,self.align.to_be_bytes());
+        desc.add(0x3d09,(self.hz*u32::from(self.align)).to_be_bytes());
+        desc.write(out,0x48);
+    }
+
+    pub(crate) fn index(&self,id:Id) -> Vec<u8> {
+        let mut set = Set::new(id);
+        set.add(0x3f0b,rate(self.hz));
         set.add(0x3f0c,[0;8]);
         set.add(0x3f0d,self.samples.to_be_bytes());
         set.add(0x3f05,u32::from(self.align).to_be_bytes());
@@ -192,17 +218,6 @@ impl Clip {
         let mut out = vec![];
         klv(&mut out,INDEX,&set.0);
         out
-    }
-
-    fn partition(&self,out:&mut Vec<u8>,kind:u8,prev:u64,footer:u64,meta:u64,index:u64) {
-        let mut fields = vec![0,1,0,3,0,0,0,1];
-        for n in [out.len() as u64,prev,footer,meta,index] { fields.extend(n.to_be_bytes()); }
-        fields.extend(if index==0 { 0u32 } else { 2 }.to_be_bytes());
-        fields.extend([0;8]);
-        fields.extend(u32::from(kind==3).to_be_bytes());
-        fields.extend(self.op);
-        fields.extend(batch(&[WAVE]));
-        klv(out,pack(kind,4),&fields);
     }
 }
 
@@ -226,22 +241,29 @@ pub fn write_pcm(pattern:Pattern,prefix:[u8;15],channels:u16,bits:u16,pcm:&[u8])
         Pattern::Op1a=>[6,14,43,52,4,1,1,1,13,1,2,1,1,1,1,0],
         Pattern::OpAtom=>[6,14,43,52,4,1,1,2,13,1,2,1,16,0,0,0],
     };
-    let clip = Clip {prefix,op,channels,bits,align,samples};
-    let meta = clip.header();
-    let index = clip.index();
+    let clip = Root {prefix,op,kind:if channels==1 {8} else {9}};
+    let wave = Wave {hz:RATE,channels,bits,align,samples};
+    let mut meta = clip.preface(&[WAVE],&[]);
+    let lines = [
+        Line {definition:SOUND,key:AUDIO,rate:rate(RATE),duration:samples,timecode:None},
+        Line {definition:TC,key:[0;16],rate:rate(25),duration:samples/1920,timecode:Some(25)},
+    ];
+    for material in [true,false] { clip.package(&mut meta,material,&lines,27); }
+    wave.describe(&mut meta,clip.id(27),1,WAVE);
+    let index = wave.index(clip.id(6));
     let body = PACK_LEN+meta.len() as u64;
     let footer = body+PACK_LEN+24+pcm.len() as u64;
     let total = usize::try_from(footer+PACK_LEN+index.len() as u64+60)
         .map_err(|_| limit("MXF output exceeds address space"))?;
     let mut out = vec![];
     out.try_reserve_exact(total).map_err(|_| limit("MXF output allocation failed"))?;
-    clip.partition(&mut out,2,0,footer,meta.len() as u64,0);
+    clip.partition(&mut out,2,[0,0,footer,meta.len() as u64,0],&[WAVE]);
     out.extend(meta);
-    clip.partition(&mut out,3,0,footer,0,0);
+    clip.partition(&mut out,3,[body,0,footer,0,0],&[WAVE]);
     out.extend(AUDIO);
     out.extend(((0x87u64<<56)|pcm.len() as u64).to_be_bytes());
     out.extend(pcm);
-    clip.partition(&mut out,4,body,footer,0,index.len() as u64);
+    clip.partition(&mut out,4,[footer,body,footer,0,index.len() as u64],&[WAVE]);
     out.extend(index);
     let mut rip = vec![];
     for (sid,offset) in [(0u32,0),(1,body),(0,footer)] {
