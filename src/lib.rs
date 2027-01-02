@@ -80,6 +80,7 @@ pub mod mux;
 pub mod output;
 mod parallel;
 pub mod picture;
+pub mod png;
 pub mod presented;
 pub mod probe;
 pub mod process;
