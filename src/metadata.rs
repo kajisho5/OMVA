@@ -1,5 +1,4 @@
-//! Detached metadata records only. No container scanning or signature verification.
-//! Signed assets require a separate provenance-aware editing workflow.
+//! Metadata records, lossless file edits and verification of C2PA claim signatures.
 use crate::{corrupt,unsupported,PErr,R};
 fn bad(s:&str) -> PErr { corrupt("invalid_bitstream",s) }
 fn no(s:&str) -> PErr { unsupported("unsupported_format",s) }
@@ -258,3 +257,34 @@ mod tests {
         assert_eq!(Id3::read(&bytes).unwrap(),tag);
     }
 }
+
+mod hash;
+pub use hash::sha256;
+mod verify;
+pub use verify::{PublicKey,verify_signature};
+mod cbor;
+pub use cbor::Cbor;
+mod cose;
+pub use cose::{certificate_key,ClaimSignature};
+mod provenance;
+pub use provenance::{Manifest,Assertion,Content};
+
+/// ISO BMFF box extent, also used by JUMBF.
+#[derive(Clone,Copy)]
+struct Atom<'a> { kind:[u8;4],all:&'a [u8],body:&'a [u8] }
+
+fn atom<'a>(input:&mut &'a [u8]) -> R<Atom<'a>> {
+    let p = *input;
+    if p.len()<8 { return Err(bad("truncated box header")); }
+    let (header,len) = match word(p) {
+        0 => (8,p.len()),
+        1 if p.len()>=16 => (16,usize::try_from(u64::from_be_bytes(p[8..16].try_into().unwrap()))
+            .map_err(|_| bad("box size overflow"))?),
+        n => (8,n),
+    };
+    if len<header || len>p.len() { return Err(bad("box extends outside parent")); }
+    *input = &p[len..];
+    Ok(Atom { kind:p[4..8].try_into().unwrap(),all:&p[..len],body:&p[header..len] })
+}
+mod compression;
+mod tables;
