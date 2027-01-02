@@ -26,7 +26,7 @@ fn obu(dst: &mut Vec<u8>, kind: u8, data: &[u8]) {
 }
 
 impl Encoder {
-    pub(super) fn unit(&self, tile: Vec<u8>) -> Vec<u8> {
+    fn sequence(&self) -> Vec<u8> {
         let mut seq = Bits::default();
         let profile = if self.depth == 12 || self.sampling == 2 { 2 }
             else if self.sampling == 3 { 1 } else { 0 };
@@ -52,6 +52,10 @@ impl Encoder {
         }
         seq.put(0, 1); // no grain
         seq.put(1, 1);
+        seq.0
+    }
+
+    pub(super) fn unit(&self, tile: Vec<u8>) -> Vec<u8> {
         let mut frame = Bits::default();
         frame.put(1, 4); // shown key frame
         frame.put(0, 3); // adapt CDFs, same coded and render dimensions
@@ -62,8 +66,33 @@ impl Encoder {
         frame.0.extend(tile);
         let mut unit = Vec::with_capacity(frame.0.len() + 32);
         obu(&mut unit, 2, &[]);
-        obu(&mut unit, 1, &seq.0);
+        obu(&mut unit, 1, &self.sequence());
         obu(&mut unit, 6, &frame.0);
+        unit
+    }
+}
+
+impl Encoder {
+    pub(super) fn lossy_unit(&self, tile:Vec<u8>, q:usize, strength:usize) -> Vec<u8> {
+        let mut frame=Bits::default();
+        frame.put(1,4);
+        frame.put(0,3);
+        frame.put(3,2);
+        if self.w>64 { frame.put(0,1); }
+        if self.h>64 { frame.put(0,1); }
+        frame.put(q,8);
+        frame.put(0,6); // no deltas, matrix or segmentation
+        frame.put(strength,6);
+        frame.put(strength,6);
+        if strength!=0 { frame.put(0,12); }
+        frame.put(0,4); // no sharpness or reference deltas
+        frame.put(0,1); // largest permitted transform
+        frame.put(1,1); // reduced transform set
+        frame.0.extend(tile);
+        let mut unit=Vec::with_capacity(frame.0.len()+32);
+        obu(&mut unit,2,&[]);
+        obu(&mut unit,1,&self.sequence());
+        obu(&mut unit,6,&frame.0);
         unit
     }
 }

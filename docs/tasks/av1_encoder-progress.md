@@ -54,6 +54,12 @@ The same four inputs were encoded with ffmpeg 9.1 libaom-av1 -g 1 -aom-params lo
 
 cargo test passed 645 tests. cargo test --example av1_encode built the example (no local tests). Both clippy checks were clean. python3 .claude/skills/verify/check.py av1_encoder passed (55.2 s). A post-batching repeat of 20,000 mutations produced 3,064 encodes and 16,936 errors, max 72.32 ms, 8,320 KiB peak, no panic or timeout.
 
+## Lossy extension 1 — transforms and intra pictures
+
+From the AV1 specification in stage 1, added 4-, 8- and 16-point square DCT_DCT, inverse butterflies, quantization and reduced-set coefficient coding across all four CDF groups. The encoder accepts qindex 1–255 for 8- or 10-bit 4:2:0. Compare 16×16 and four 8×8 partitions using reconstructed squared error and an estimated rate for syntax and levels. Test DC, vertical and horizontal luma predictors with DC chroma.
+
+17 standalone tests passed. A separate evaluation of the inverse stages matched 1,530 probes across qindex, size and depth. Scratch dumps of reconstructed samples matched OMVA and ffmpeg 9.1 byte for byte on 56 testsrc key frames (8×8 through 320×180, including 127×75, four quantizers and both depths), plus 40 testsrc2 cases at even sizes. A 127×75 testsrc2 generator request yielded 126×74 samples, so the odd-size test uses RGB testsrc converted to 4:2:0 instead.
+
 ## Next
 
-No merge requested. The single-tile lossless key-frame limitations remain.
+Add inter prediction, motion search, filtering and rate control.

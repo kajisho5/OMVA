@@ -1,6 +1,11 @@
-//! Lossless AV1 key frames in low-overhead OBU format.
+//! AV1 encoding in low-overhead OBU format.
 use crate::{corrupt, unsupported, R};
 mod coeff;
+mod levels;
+mod lossy;
+mod modes;
+mod transform;
+pub use lossy::LossyEncoder;
 mod plane;
 mod header;
 mod symbol;

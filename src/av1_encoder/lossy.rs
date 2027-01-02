@@ -1,0 +1,255 @@
+//! Quantized AV1 4:2:0. Prediction always uses reconstructed samples.
+use super::{Encoder,Writer,levels::{Models,Context},modes,tables,transform};
+use crate::{R,corrupt,unsupported};
+
+#[derive(Clone,Copy)]
+pub(super) struct Area { pub x:usize, pub y:usize, pub n:usize }
+
+impl Area {
+    fn plane(self,k:usize) -> Self {
+        if k==0 {self} else {Self {x:self.x/2,y:self.y/2,n:self.n/2}}
+    }
+}
+
+pub(super) struct Picture {
+    pub depth:usize, pub w:usize, pub h:usize, pub planes:[Vec<i32>;3],
+}
+
+impl Picture {
+    fn blank(e:&Encoder) -> Self {
+        let w=e.w.next_multiple_of(8);
+        let h=e.h.next_multiple_of(8);
+        Self {depth:e.depth,w,h,planes:std::array::from_fn(|k| vec![0;w*h/if k==0 {1} else {4}])}
+    }
+
+    fn read(e:&Encoder,mut raw:&[u8]) -> Self {
+        let mut src=Self::blank(e);
+        for (k,p) in src.planes.iter_mut().enumerate() {
+            let sub=if k==0 {1} else {2};
+            let (w,h)=(e.w.div_ceil(sub),e.h.div_ceil(sub));
+            let bytes=e.depth.div_ceil(8);
+            for (y,row) in p.chunks_exact_mut(src.w/sub).enumerate() {
+                let line=&raw[y.min(h-1)*w*bytes..];
+                for (x,v) in row.iter_mut().enumerate() {
+                    let i=x.min(w-1)*bytes;
+                    *v=if bytes==1 {i32::from(line[i])} else {i32::from(u16::from_le_bytes([line[i],line[i+1]]))};
+                }
+            }
+            raw=&raw[w*h*bytes..];
+        }
+        src
+    }
+
+    fn stride(&self,k:usize)->usize { if k==0 {self.w} else {self.w/2} }
+
+    fn patch(&self,a:Area,k:usize) -> Vec<i32> {
+        let Area{x,y,n}=a.plane(k);
+        let mut samples=Vec::with_capacity(n*n);
+        for j in y..y+n {
+            let offset=j*self.stride(k)+x;
+            samples.extend_from_slice(&self.planes[k][offset..offset+n]);
+        }
+        samples
+    }
+
+    fn intra(&self,a:Area,k:usize,mode:usize) -> Vec<i32> {
+        let Area{x,y,n}=a.plane(k);
+        let stride=self.stride(k);
+        let p=&self.planes[k];
+        let mut left=[0;16];
+        let mut top=[0;16];
+        if x>0 { for i in 0..n { left[i]=p[(y+i)*stride+x-1]; } }
+        if y>0 { top[..n].copy_from_slice(&p[(y-1)*stride+x..][..n]); }
+        match mode {
+            1=>top[..n].repeat(n),
+            2=>left[..n].iter().flat_map(|&v| std::iter::repeat_n(v,n)).collect(),
+            _=>{
+                let count=((x>0) as i32+(y>0) as i32)*n as i32;
+                let sum=top.iter().chain(&left).sum::<i32>();
+                vec![if count==0 {1<<(self.depth-1)} else {(sum+count/2)/count};n*n]
+            }
+        }
+    }
+}
+
+#[derive(Clone,Copy,Default)]
+struct Cell { size:usize,mode:usize,skip:bool,context:[Context;3] }
+
+struct Plane { samples:Vec<i32>,levels:Vec<i32> }
+struct Block { a:Area,mode:usize,planes:[Plane;3],cost:u64 }
+
+struct Search<'a> {
+    src:&'a Picture, rec:Picture, q:usize, lambda:u64,
+}
+
+impl Search<'_> {
+    fn trial(&self,a:Area,mode:usize,target:&[Vec<i32>;3]) -> Block {
+        let mut cost=self.lambda*if mode==0 {3} else {7};
+        let planes=std::array::from_fn(|k| {
+            let n=a.plane(k).n;
+            let mut samples=self.rec.intra(a,k,if k==0 {mode} else {0});
+            let diff:Vec<_>=target[k].iter().zip(&samples).map(|(v,p)| v-p).collect();
+            let skip=diff.iter().map(|x| (x*x) as u64).sum::<u64>();
+            let mut levels=transform::encode(&diff,n,self.src.depth,self.q);
+            let mut rate=0;
+            for &v in &levels {
+                if v!=0 {rate+=3+u64::from(v.unsigned_abs().ilog2());}
+            }
+            // Bound the trial by the rate of keeping the prediction alone.
+            let mut best=skip;
+            if rate!=0 && self.lambda*rate<skip {
+                let mut decoded=transform::decode(&levels,n,self.src.depth,self.q);
+                let mut score=self.lambda*rate;
+                for ((x,&p),&t) in decoded.iter_mut().zip(&samples).zip(&target[k]) {
+                    *x=(*x+p).clamp(0,(1<<self.src.depth)-1);
+                    score+=((*x-t)*(*x-t)) as u64;
+                }
+                if score<skip { best=score; samples=decoded; }
+            }
+            if best==skip { levels.fill(0); }
+            cost+=best;
+            Plane { samples,levels }
+        });
+        Block {a,mode,planes,cost}
+    }
+
+    fn choose(&self,a:Area) -> Block {
+        let target=std::array::from_fn(|k| self.src.patch(a,k));
+        let mut best=self.trial(a,0,&target);
+        for (m,available) in [(1,a.y>0),(2,a.x>0)] {
+            if !available {continue;}
+            let b=self.trial(a,m,&target);
+            if b.cost<best.cost { best=b; }
+        }
+        best
+    }
+
+    fn commit(&mut self,b:&Block) {
+        for (k,p) in b.planes.iter().enumerate() {
+            let Area{x,y,n}=b.a.plane(k);
+            for (j,row) in p.samples.chunks_exact(n).enumerate() {
+                let i=(y+j)*self.rec.stride(k)+x;
+                self.rec.planes[k][i..i+n].copy_from_slice(row);
+            }
+        }
+    }
+}
+
+struct Syntax {
+    out:Writer,models:Models,cells:Vec<Cell>,cols:usize,rows:usize,
+    small:[[u16;5];4],large:[[[u16;11];4];3],skip:[[u16;3];3],
+    key:[[[u16;14];3];3],chroma:[[u16;15];3],angle:[[u16;8];2],
+}
+
+impl Syntax {
+    fn new(src:&Picture,q:usize) -> Self {
+        let (cols,rows)=(src.w/8,src.h/8);
+        Self {out:Writer::new(),models:Models::new(q),cells:vec![Cell::default();cols*rows],cols,rows,
+            small:tables::SMALL,large:tables::LARGE,skip:tables::SKIP,
+            key:modes::KEY,chroma:modes::CHROMA,angle:modes::ANGLE}
+    }
+
+    fn neighbors(&self,x:usize,y:usize) -> [Cell;2] {
+        let i=y*self.cols+x;
+        [if y==0 {Cell::default()} else {self.cells[i-self.cols]},
+         if x==0 {Cell::default()} else {self.cells[i-1]}]
+    }
+
+    fn write(&mut self,b:Block) {
+        let (x,y,n)=(b.a.x/8,b.a.y/8,b.a.n/8);
+        let [above,left]=self.neighbors(x,y);
+        let ctx=above.skip as usize+left.skip as usize;
+        let skip=b.planes.iter().all(|p| p.levels.iter().all(|&v| v==0));
+        self.out.symbol(&mut self.skip[ctx],skip as usize);
+        self.out.symbol(&mut self.key[above.mode][left.mode],b.mode);
+        if b.mode!=0 { self.out.symbol(&mut self.angle[b.mode-1],3); }
+        self.out.symbol(&mut self.chroma[b.mode],0);
+        let mut cell=Cell {size:n,mode:b.mode,skip,..Cell::default()};
+        if !skip {
+            for (k,p) in b.planes.iter().enumerate() {
+                let mut near=[Context::default();2];
+                for i in 0..n {
+                    let adj=[self.neighbors(x+i,y)[0],self.neighbors(x,y+i)[1]];
+                    for (v,a) in near.iter_mut().zip(adj) {
+                        v.level|=a.context[k].level;
+                        v.dc+=a.context[k].dc;
+                    }
+                }
+                cell.context[k]=self.models.write(&mut self.out,&p.levels,b.a.plane(k).n,k,false,b.mode,near);
+            }
+        }
+        for j in y..y+n { self.cells[j*self.cols+x..][..n].fill(cell); }
+    }
+
+    fn partition(&mut self,x:usize,y:usize,n:usize,split:bool) {
+        let [above,left]=self.neighbors(x,y);
+        let ctx=(x!=0 && left.size<n) as usize*2+(y!=0 && above.size<n) as usize;
+        if n==1 { self.out.symbol(&mut self.small[ctx],0); return; }
+        let p=&mut self.large[n.ilog2() as usize-1][ctx];
+        let cols=x+n/2<self.cols;
+        let rows=y+n/2<self.rows;
+        if cols && rows {
+            self.out.symbol(p,if split {3} else {0});
+        } else if cols || rows {
+            let set=if cols {[2,3,4,6,7,9]} else {[1,3,4,5,6,8]};
+            let sum=set.iter().map(|&i| p[i]-p[i-1]).sum::<u16>();
+            self.out.symbol(&mut [32768-sum,32768,0],1);
+        }
+    }
+
+    fn tree(&mut self,s:&mut Search,x:usize,y:usize,n:usize) {
+        if x>=self.cols || y>=self.rows {return;}
+        let a=Area{x:x*8,y:y*8,n:n*8};
+        if n==1 {
+            let b=s.choose(a);
+            s.commit(&b);
+            self.partition(x,y,n,false);
+            self.write(b);
+        } else if n==2 && x+1<self.cols && y+1<self.rows {
+            let whole=s.choose(a);
+            let mut parts=Vec::with_capacity(4);
+            let mut cost=3*s.lambda;
+            for i in 0..4 {
+                if cost>=whole.cost {break;}
+                let b=s.choose(Area{x:a.x+(i%2)*8,y:a.y+(i/2)*8,n:8});
+                s.commit(&b);
+                cost+=b.cost;
+                parts.push(b);
+            }
+            self.partition(x,y,n,cost<whole.cost);
+            if cost<whole.cost {
+                for b in parts { self.partition(b.a.x/8,b.a.y/8,1,false); self.write(b); }
+            } else { s.commit(&whole); self.write(whole); }
+        } else {
+            self.partition(x,y,n,true);
+            for dy in [0,n/2] { for dx in [0,n/2] { self.tree(s,x+dx,y+dy,n/2); } }
+        }
+    }
+}
+
+/// Quantized 4:2:0 pictures, with a base quantizer index in 1..=255.
+pub struct LossyEncoder { format:Encoder,q:usize }
+
+impl LossyEncoder {
+    pub fn new(w:usize,h:usize,depth:usize,q:usize) -> R<Self> {
+        let format=Encoder::new(w,h,depth,1)?;
+        if depth!=8 && depth!=10 {return Err(unsupported("unsupported_bit_depth","lossy AV1 needs 8 or 10 bits"));}
+        if !(1..=255).contains(&q) {return Err(corrupt("invalid_bitstream",&format!("AV1 quantizer {q} outside 1..255")));}
+        Ok(Self {format,q})
+    }
+
+    pub fn encode(&mut self,raw:&[u8]) -> R<Vec<u8>> {
+        let e=&self.format;
+        if raw.len()!=e.frame_bytes() || (e.depth==10 && raw.chunks_exact(2).any(|s| s[1]>=4)) {
+            return Err(corrupt("invalid_bitstream","invalid AV1 picture size or depth"));
+        }
+        let src=Picture::read(e,raw);
+        let mut syntax=Syntax::new(&src,self.q);
+        let lambda=(transform::step(e.depth,self.q) as u64).pow(2)/128;
+        let mut s=Search {src:&src,rec:Picture::blank(e),q:self.q,lambda:lambda.max(1)};
+        for y in (0..src.h/8).step_by(8) {
+            for x in (0..src.w/8).step_by(8) { syntax.tree(&mut s,x,y,8); }
+        }
+        Ok(e.lossy_unit(syntax.out.finish(),self.q,0))
+    }
+}
