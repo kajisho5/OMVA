@@ -213,3 +213,47 @@ mod tests {
         }
     }
 }
+
+#[test]
+fn short_multi_symbol_tiles_match_padded_bit_reads() {
+    // AV1 §8.2. Check partial refills and the -14 padding limit
+    // with four symbol intervals, including a minimum probability.
+    for len in 1..=33 {
+        let data: Vec<_> = (0..len).map(|i| (len*13+i*91) as u8).collect();
+        let bit = |i:usize| data.get(i/8).map_or(0,|v| u32::from(v>>(7-i%8)&1));
+        let mut value = (0..15).fold(0,|v,i| 2*v+1-bit(i));
+        let mut range = 32768u32;
+        let mut used = 0;
+        let mut decoder = Symbols::new(&data,false).unwrap();
+        let cdf = [64,8192,24576,32768,0];
+        loop {
+            let mut top = range;
+            let mut symbol = 0;
+            loop {
+                let f = (32768-u32::from(cdf[symbol]))>>6;
+                let lower = ((range>>8)*f>>1)+4*(3-symbol as u32);
+                if value>=lower {
+                    value -= lower;
+                    range = top-lower;
+                    break;
+                }
+                top = lower;
+                symbol += 1;
+            }
+            while range<32768 {
+                value = value*2+1-bit(used+15);
+                range *= 2;
+                used += 1;
+            }
+            let result = decoder.fixed(&cdf);
+            if used>=len*8 {
+                assert!(result.is_err());
+                break;
+            }
+            assert_eq!(result.unwrap(),symbol);
+            assert_eq!(decoder.position(),used);
+            assert_eq!(decoder.range,range);
+            assert_eq!(decoder.value>>48,u64::from(value));
+        }
+    }
+}
