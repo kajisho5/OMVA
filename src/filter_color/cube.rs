@@ -15,7 +15,7 @@ fn row(line:&str) -> R<[f64;3]> {
     let mut out = [0.0;3];
     for v in &mut out {
         *v = values.next().and_then(|s| s.parse::<f64>().ok())
-            .filter(|v| v.is_finite() && v.abs()<=f64::from(f32::MAX))
+            .filter(|v| v.is_finite() && v.abs()<=1e37)
             .ok_or_else(|| bad("cube requires three finite numbers per row"))?;
     }
     if values.next().is_some() { return Err(bad("cube row has extra fields")); }
@@ -29,6 +29,7 @@ impl Cube {
         let mut title = false;
         let mut entries = Vec::new();
         for raw in text.split(['\r','\n']) {
+            if raw.len()>250 { return Err(bad("cube line exceeds 250 bytes")); }
             let line = raw.trim();
             if line.is_empty() || line.starts_with('#') { continue; }
             let (key,tail) = line.split_once(char::is_whitespace).unwrap_or((line,""));
@@ -78,20 +79,22 @@ impl Cube {
         if !self.spatial {
             return std::array::from_fn(|i| {
                 let a = self.entries[cell[i]][i];
-                a+(self.entries[cell[i]+1][i]-a)*t[i]
+                (1.0-t[i])*a+t[i]*self.entries[cell[i]+1][i]
             });
         }
         let stride = [1,self.n,self.n*self.n];
         let mut index = cell[0]+cell[1]*stride[1]+cell[2]*stride[2];
-        let mut value = self.entries[index];
         let mut order = [0,1,2];
         order.sort_by(|&a,&b| t[b].total_cmp(&t[a]));
-        for axis in order {
-            let next = index+stride[axis];
-            for (i,v) in value.iter_mut().enumerate() {
-                *v += t[axis]*(self.entries[next][i]-self.entries[index][i]);
+        // Weight vertices directly. Subtracting a large neighbour can erase
+        // the selected sample even when its weight is exactly one.
+        let [a,b,c] = order.map(|axis| t[axis]);
+        let mut value = self.entries[index].map(|x| (1.0-a)*x);
+        for (axis,weight) in order.into_iter().zip([a-b,b-c,c]) {
+            index += stride[axis];
+            for (v,x) in value.iter_mut().zip(self.entries[index]) {
+                *v += weight*x;
             }
-            index = next;
         }
         value
     }
@@ -100,6 +103,22 @@ impl Cube {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cube_limits() {
+        let table = "LUT_1D_SIZE 2\n-1e37 0 0\n1e37 1 1";
+        assert!(Cube::parse(&format!("#{}\n{table}", "a".repeat(249))).is_ok());
+        assert!(Cube::parse(&format!("#{}\n{table}", "a".repeat(250))).is_err());
+        assert!(Cube::parse(&table.replace("1e37","1.01e37")).is_err());
+    }
+
+    #[test]
+    fn exact_samples_ignore_large_neighbours() {
+        let one = Cube::parse("LUT_1D_SIZE 2\n1e30 0 0\n1 1 1").unwrap();
+        assert_eq!(one.sample([1.0;3]),[1.0;3]);
+        let three = Cube::parse(&format!("LUT_3D_SIZE 2\n{}1 1 1","1e30 0 0\n".repeat(7))).unwrap();
+        assert_eq!(three.sample([1.0;3]),[1.0;3]);
+    }
+
     #[test]
     fn domain_and_tetrahedron() {
         let one = Cube::parse("LUT_1D_SIZE 2\rDOMAIN_MAX 2 1 1\r0 1 0\r1 0 1").unwrap();
