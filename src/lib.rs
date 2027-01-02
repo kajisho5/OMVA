@@ -423,3 +423,4 @@ pub mod filter_pixels;
 pub mod filter_geometry;
 pub mod filter_restore;
 pub mod scopes;
+pub mod test_sources;
