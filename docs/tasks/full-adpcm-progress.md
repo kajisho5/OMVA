@@ -101,5 +101,11 @@ matched in 40 four-bit comparisons and 40 independent eight-bit
 comparisons. Six additional 60.03-second, 44100 Hz stereo sweeps
 matched byte for byte including the longer payloads in padded WAVE
 mode. Debug and optimized builds matched on 269 outputs and reports
-on Linux x86-64. The final full test, lint and verifier runs are in
-progress.
+on Linux x86-64.
+
+After the format corrections, cargo test passed 1004 with zero
+failures or ignored tests. cargo clippy and cargo clippy --example
+full_adpcm passed. python3 .claude/skills/verify/check.py full-adpcm
+adpcm passed 2/2. All 11 deliberate faults were caught in isolated
+copies. See draft PR #270 for the list and reference URLs. No macOS
+or Windows run was available.
