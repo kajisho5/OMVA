@@ -1,4 +1,4 @@
-use omva::sound_effects::{Audio,Band,Compressor,Modulation,Stereo};
+use omva::filters_sound::effects::{View,Band,Compressor,Modulation,Stereo};
 
 fn main() -> omva::R<()> {
     let unity = Compressor{threshold_db:-12.,ratio:1.};
@@ -6,7 +6,7 @@ fn main() -> omva::R<()> {
         for ch in 1..=8 {
             let mut p = vec![0.;ch*16];
             p[0] = 1.;
-            let a = Audio::new(rate,ch,&p)?;
+            let a = View::new(rate,ch,&p)?;
             assert_eq!(a.iir([1.,0.,0.],[0.,0.])?,p);
             assert_eq!(a.multiband(1000.,unity,unity)?,p);
             assert_eq!(a.graphic(&[Band{hz:1000.,q:1.,db:0.}])?,p);
@@ -29,17 +29,17 @@ fn main() -> omva::R<()> {
             assert!((de[0]-(1.+rate as f64*30e-6)/(1.+rate as f64*100e-6)).abs()<1e-12);
         }
     }
-    let pair = Audio::new(48000,2,&[1.,-1.])?;
+    let pair = View::new(48000,2,&[1.,-1.])?;
     assert_eq!(pair.stereo(Stereo::Width(0.))?,[0.,0.]);
     assert_eq!(pair.stereo(Stereo::Surround)?,[1.,-1.,0.,0.,1.,-1.]);
     assert_eq!(pair.stereo(Stereo::Headphones(0.))?,[1.,-1.]);
-    let impulse = Audio::new(48000,1,&[0.,1.,0.])?;
+    let impulse = View::new(48000,1,&[0.,1.,0.])?;
     assert_eq!(impulse.declick(0.8)?,[0.;3]);
     assert_eq!(impulse.declip(1.,1)?,[0.;3]);
     assert!(pair.declip(1.,1).is_err());
     assert!(pair.iir([1.;3],[0.,1.]).is_err());
-    assert!(Audio::new(48000,0,&[]).is_err());
-    assert!(Audio::new(48000,1,&[f64::NAN]).is_err());
+    assert!(View::new(48000,0,&[]).is_err());
+    assert!(View::new(48000,1,&[f64::NAN]).is_err());
     let curve = Compressor{threshold_db:-20.,ratio:2.};
     let duck = impulse.sidechain(impulse,curve)?;
     assert!((duck[1]-0.31622776601683794).abs()<1e-12);

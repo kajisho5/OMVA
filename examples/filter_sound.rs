@@ -1,9 +1,12 @@
-use omva::filter_sound::{self as dsp,Audio};
+use omva::filters_sound::{sound as dsp,Audio};
+use std::io::Read;
 
 fn main() -> Result<(),String> {
     let a:Vec<_> = std::env::args().collect();
     if a.len()<6 { return Err("usage: filter_sound INPUT.f64le OUTPUT RATE CHANNELS OPERATION [ARG]".into()); }
-    let data = std::fs::read(&a[1]).map_err(|e| e.to_string())?;
+    let mut data = Vec::new();
+    std::fs::File::open(&a[1]).and_then(|file| file.take(8*(1<<25)+1).read_to_end(&mut data))
+        .map_err(|e| e.to_string())?;
     if data.len()%8!=0 || data.len()>8*(1<<25) { return Err("invalid raw block length".into()); }
     let input = Audio {
         rate:a[3].parse().map_err(|_| "invalid rate")?,

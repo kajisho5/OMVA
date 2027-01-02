@@ -1,4 +1,4 @@
-use omva::filter_resample::{self as dsp,Audio};
+use omva::filters_sound::{resample as dsp,Audio};
 
 fn main() -> Result<(),String> {
     let a:Vec<_> = std::env::args().collect();

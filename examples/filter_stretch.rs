@@ -1,4 +1,4 @@
-use omva::filter_stretch::{self as dsp,Audio};
+use omva::filters_sound::{Audio,stretch as dsp};
 
 fn main() -> Result<(),String> {
     let a:Vec<_> = std::env::args().collect();

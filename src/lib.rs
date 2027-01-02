@@ -417,8 +417,4 @@ mod tests {
         }
     }
 }
-pub mod filter_sound;
-pub mod filter_resample;
-pub mod filter_stretch;
-pub mod sound_effects;
-pub mod media_checks;
+pub mod filters_sound;
