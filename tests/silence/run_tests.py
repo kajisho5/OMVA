@@ -248,6 +248,12 @@ def main():
                     [(48000, 72000)], "--min-duration", "0.5")
     expect_segments("short with d=0.6", short, [], "--min-duration", "0.6")
 
+    # 1.1 * 48000 is above 52800 in numbers of 64 bits.
+    exact = os.path.join(tmp, "exact.wav")
+    write_wav(exact, [("tone", 48000), ("zero", 52800), ("tone", 48000)])
+    expect_segments("silence of exactly 1.1 s with d=1.1", exact, [(48000, 100800)], "--min-duration", "1.1")
+    expect_segments("silence of 1.1 s with d=1.10001", exact, [], "--min-duration", "1.10001")
+
     # ---- (c) threshold behaviour ----
     rep = expect_segments("tiny below threshold", tiny, [(0, 144000)])
     if rep:

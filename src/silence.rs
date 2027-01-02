@@ -2,7 +2,7 @@
 
 use omva::math::from_decibels;
 use omva::input::Input;
-use omva::measure::silence::{amp_to_dbfs, Detector, Segment};
+use omva::measure::silence::{amp_to_dbfs, least_frames, Detector, Segment};
 use omva::measure::wav::Pcm;
 use omva::{PErr, R};
 
@@ -421,12 +421,7 @@ fn run(args: &Args) -> R<String> {
     };
 
     let amp = from_decibels(threshold_db);
-    let min_samples_f = (min_duration * wav.sample_rate as f64).ceil();
-    let min_samples: u64 = if min_samples_f >= (u64::MAX as f64) {
-        u64::MAX
-    } else {
-        min_samples_f as u64
-    };
+    let min_samples = least_frames(min_duration, wav.sample_rate);
 
     let mut detector = Detector::new(wav.channels as usize, wav.bits_per_sample, amp, min_samples);
     for part in pcm.parts() {

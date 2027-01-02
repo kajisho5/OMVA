@@ -89,6 +89,7 @@ def commands():
             yield ["probe", "--format", notation, name]
     for name in everything:
         yield ["analyze", name]
+        yield ["faults", name]
     for name in [*SOUNDS, "text.mp4"]:
         yield ["loudness", name]
         yield ["loudness", name, "--output", "out.wav", "--target", "-20", "--true-peak", "-1"]

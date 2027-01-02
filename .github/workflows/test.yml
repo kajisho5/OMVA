@@ -5,6 +5,13 @@ on:
     branches: [main]
   pull_request:
 
+# A new commit of a pull request ends the run of the one before, so that the few macOS
+# runners don't work through commits that nobody will merge. Every commit of main is
+# checked to the end.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
 env:
   PYTHONUTF8: 1
 

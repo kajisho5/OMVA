@@ -15,7 +15,7 @@ import zipfile
 from fractions import Fraction
 
 import media
-from media import RATE, X265, ffmpeg, number_of, played, read, samples, size_of, tone, wave, with_edits, write
+from media import RATE, X264, X265, ffmpeg, number_of, played, read, samples, size_of, tone, wave, with_edits, write
 
 PROGRAMS = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "target", "release")
 MILLISECOND, PICTURE = Fraction(1, 1000), Fraction(1, 30)
@@ -516,6 +516,45 @@ def black(score, folder):
     ask("black pictures that are not shown", with_edits(middle, folder("covered.mp4"), [(5, REORDERING + 2)]), [])
 
 
+def faults(score, folder):
+    def found(path, kind):
+        return [fault for fault in omva("faults", path)["faults"] if fault["kind"] == kind]
+
+    def log_of(path, *filters):
+        return tool("ffmpeg", "-i", path, *filters, "-f", "null", "-")
+
+    def times(log, names):
+        return [float(value) for value in re.findall(rf"(?:{names}): (-?[\d.]+)", log)]
+
+    loud, other = tone(1, -20, 480, math.pi / 4), tone(5, -20, 720, math.pi / 4)
+    path = wave(folder("channel.wav"), loud + [0.0] * (3 * RATE) + loud, other)
+    log = log_of(path, "-af", "silencedetect=n=-60dB:d=2:mono=1")
+    score.ask("one of two channels is silent, and which", [0, 1, 4], [value for part in found(path, "silent_channel") for value in (part["channel"], part["start"], part["end"])],
+              [int(value) for value in re.findall(r"channel: (\d)", log)[:1]] + times(log, "silence_start|silence_end"), 0.0005)
+    path = wave(folder("phase.wav"), other, tone(1, -20, 720, math.pi / 4) + [-value for value in tone(4, -20, 720, math.pi / 4)])
+    log = log_of(path, "-af", "aphasemeter=video=0:phasing=1:duration=2:angle=150")
+    score.ask("channels with opposite phase, to 0.05 s", [1, 5], ends(found(path, "opposite_phase")), times(log, r"out_phase_start|out_phase_end"), 0.05)
+    clipped = [max(-1.0, min(1.0, 1.5 * value)) for value in tone(1, 0, 480, 0.1)]
+    path = wave(folder("clipped.wav"), loud + clipped + loud)
+    log = log_of(path, "-af", "astats=measure_perchannel=none")
+    score.ask("how many samples are clipped", sum(abs(value) == 1 for value in clipped),
+              sum(part["value"] for part in found(path, "clipping")), float(re.findall(r"Peak count: ([\d.]+)", log)[-1]))
+
+    still = folder("still.mp4", lambda path: ffmpeg("-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30:duration=8", "-vf", "loop=89:1:60,trim=end=8",
+                                                    *X264, path))
+    # The filter repeats the picture 59, so that it is shown 90 times.
+    log = log_of(still, "-vf", "freezedetect=n=0.001:d=2")
+    score.ask("a picture that stands still", [round(59 / 30, 4), round(149 / 30, 4)], ends(found(still, "still_picture")),
+              [float(value) for value in re.findall(r"freeze_(?:start|end): ([\d.]+)", log)], 0.001)
+    uneven = folder("uneven.mp4", lambda path: ffmpeg("-i", folder("plain.mp4"), "-an", "-vf", "select='not(between(n,100,103))'", "-fps_mode", "vfr", *X264, path))
+    film = folder("film.mp4", lambda path: ffmpeg("-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30000/1001:duration=4", *X264, path))
+    # MKV states whole milliseconds, so that the pictures last 33 or 34 of them.
+    ffmpeg("-i", film, "-map", "0:v", "-c", "copy", folder("film.mkv"))
+    for question, path, expected in (("four pictures are missing", uneven, "uneven"), ("29.97 pictures per second in MKV", folder("film.mkv"), "even")):
+        share = float(re.findall(r"VFR:([\d.]+)", log_of(path, "-vf", "vfrdet"))[-1])
+        score.ask(f"whether the pictures come evenly: {question}", expected, "uneven" if found(path, "uneven_times") else "even", "uneven" if share else "even")
+
+
 def frame(score, folder):
     def ask(question, expected, path, time, look=number_of):
         score.ask_of_files(question, expected, look, "picture.png", [path, "--time", str(time)],
@@ -750,4 +789,4 @@ def overlapping(path):
 
 
 COMPONENTS = {function.__name__: function for function in
-              (probe, remux, cut, extract, join, decode, loudness, silence, black, frame, analyze, convert)}
+              (probe, remux, cut, extract, join, decode, loudness, silence, black, faults, frame, analyze, convert)}

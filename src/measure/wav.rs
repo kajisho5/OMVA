@@ -10,9 +10,9 @@ use crate::probe::{self, Kind};
 use crate::wav::{self, Wav};
 use crate::{corrupt, unsupported, R};
 
-/// What the file states, if it is PCM of 8, 16, 24 or 32 bits with one or two
-/// channels.
-fn read_header<S: Source + ?Sized>(data: &S, component: &str) -> R<Wav> {
+/// What the file states, if it is PCM of 8, 16, 24 or 32 bits. A `component`
+/// that is named can handle only one or two channels.
+fn read_header<S: Source + ?Sized>(data: &S, component: Option<&str>) -> R<Wav> {
     let other = match probe::kind(data)? {
         Kind::Wav => None,
         Kind::Movie => Some("a movie or FLAC (MP4, MOV, MKV, WebM, MPEG-TS, FLAC)"),
@@ -27,7 +27,7 @@ fn read_header<S: Source + ?Sized>(data: &S, component: &str) -> R<Wav> {
         return Err(unsupported("decode_required", &message));
     }
     let wav = wav::read(data)?;
-    if wav.channels > 2 {
+    if let Some(component) = component.filter(|_| wav.channels > 2) {
         let message = format!("channels > 2 are not supported in {component}");
         return Err(unsupported("unsupported_format", &message));
     }
@@ -56,20 +56,24 @@ fn integers(bytes: &[u8], width: usize) -> Vec<i32> {
     }
 }
 
-/// A PCM WAV file of 8, 16, 24 or 32 bits with one or two channels, whose
-/// samples are read part by part.
+/// A PCM WAV file of 8, 16, 24 or 32 bits whose samples are read part by part.
 pub struct Pcm<S> {
     source: S,
     pub wav: Wav,
 }
 
-/// So many bytes are read at once. It is a multiple of the size of every frame.
+/// About so many bytes are read at once.
 const PART: u64 = 24 << 12;
 
 impl<S: Source> Pcm<S> {
     /// `component` names the caller in the message for more than two channels.
     pub fn open(source: S, component: &str) -> R<Pcm<S>> {
-        let wav = read_header(&source, component)?;
+        let wav = read_header(&source, Some(component))?;
+        Ok(Pcm { source, wav })
+    }
+
+    pub fn of_any_channels(source: S) -> R<Pcm<S>> {
+        let wav = read_header(&source, None)?;
         Ok(Pcm { source, wav })
     }
 
@@ -111,8 +115,10 @@ impl<S: Source> Pcm<S> {
     /// stored, those of 8 bits without their offset.
     pub fn parts(&self) -> impl Iterator<Item = R<Vec<i32>>> + '_ {
         let Range { start, end } = self.wav.data;
-        (start..end).step_by(PART as usize).map(move |at| {
-            let bytes = self.source.bytes(at, PART.min(end - at) as usize)?;
+        let frame = self.wav.block_align.max(1) as u64;
+        let part = (PART / frame).max(1) * frame;
+        (start..end).step_by(part as usize).map(move |at| {
+            let bytes = self.source.bytes(at, part.min(end - at) as usize)?;
             Ok(integers(&bytes, self.wav.sample_width() as usize))
         })
     }

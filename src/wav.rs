@@ -68,6 +68,9 @@ pub struct Wav {
     pub byte_rate: u32,
     pub block_align: u16,
     pub bits_per_sample: u16,
+    /// How many of them count, from the highest one on. An extensible header can state
+    /// less than all.
+    pub valid_bits: u16,
     /// The content of the `data` chunk.
     pub data: Range<u64>,
     /// The number of samples per channel that the `fact` chunk states.
@@ -158,13 +161,16 @@ pub fn read<S: Source + ?Sized>(source: &S) -> R<Wav> {
     let data = data.ok_or_else(|| missing("data"))?;
     let tag = u16_at(&d, 0);
     let is_subformat = tag == 0xFFFE && d.get(26..40) == Some(&SUBFORMAT[..]);
+    let bits_per_sample = u16_at(&d, 14);
+    let valid_bits = if tag == 0xFFFE && d.len() >= 20 { u16_at(&d, 18) } else { bits_per_sample };
     let wav = Wav {
         format: if is_subformat { u16_at(&d, 24) } else { tag },
         channels: u16_at(&d, 2),
         sample_rate: u32_at(&d, 4),
         byte_rate: u32_at(&d, 8),
         block_align: u16_at(&d, 12),
-        bits_per_sample: u16_at(&d, 14),
+        bits_per_sample,
+        valid_bits: if (1..bits_per_sample).contains(&valid_bits) { valid_bits } else { bits_per_sample },
         data,
         fact,
         rest: length - at,

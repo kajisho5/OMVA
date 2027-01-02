@@ -14,7 +14,7 @@ The final form (design.md §9):
 
 ## 2. Where OMVA Stands
 
-ffmpeg 9.1 lists 1,930 functions: 378 demuxers, 193 muxers, 561 decoders, 231 encoders and 567 filters. **OMVA does the work of 47 of them, about 2 percent.** The list is `COUNTERPARTS` in `tests/versus/run_tests.py`.
+ffmpeg 9.1 lists 1,930 functions: 378 demuxers, 193 muxers, 561 decoders, 231 encoders and 567 filters. **OMVA does the work of 50 of them, about 2 percent.** The list is `COUNTERPARTS` in `tests/versus/run_tests.py`.
 
 The number counts a format that everybody uses like one that hardly anybody does. So it says how far it is to the goal, and not how much of the daily work is possible. What OMVA does better and worse than ffmpeg is measured in [comparison-with-ffmpeg.md](comparison-with-ffmpeg.md).
 
@@ -44,7 +44,7 @@ From top to bottom, what is used most comes first. "Functions" is the number of 
 | 6. Turn a wish into a plan | none in ffmpeg | | The division of subtitles among agents is done |
 | 7. Write the formats in use today | 165 | 0 | |
 | 8. Streaming and devices | 63 | 0 | |
-| 9. Special filters and measurements | 337 | 0 | |
+| 9. Special filters and measurements | 337 | 3 | Begun with `faults`, because it is needed every day |
 | 10. Old and rare formats | 744 | 0 | |
 | 11. Graphics processors | 138 | 0 | Needs a decision (§5) |
 | 12. Faster and smaller | none of its own | | |
@@ -53,7 +53,7 @@ From top to bottom, what is used most comes first. "Functions" is the number of 
 
 - **Possible now**: inspect, cut, join, measure and change movies from beginning to end without ffmpeg
 - Reads MP4, MOV, MKV, WebM, MP3 and WAV. Decodes H.264 (progressive, 4:2:0, 8 bits), AAC-LC, MP3 and PCM
-- `probe`, `remux`, `cut`, `extract`, `join`, `decode`, `loudness`, `silence`, `black`, `frame`, `analyze`, and `convert` for size, part, direction, rate, volume and subtitles
+- `probe`, `remux`, `cut`, `extract`, `join`, `decode`, `loudness`, `silence`, `black`, `frame`, `analyze`, `faults`, and `convert` for size, part, direction, rate, volume and subtitles
 - `share` divides the work on subtitles among several agents
 - Still open in these parts: `frame` returns pictures of phones sideways (step 4); `analyze` does not read all kinds of chapters; statements about the origin of a file (C2PA) stay in it although the file was changed; `frame`, `black` and `convert` cannot start at a key frame of H.264 that is not an IDR picture (step 3)
 
@@ -124,6 +124,7 @@ From top to bottom, what is used most comes first. "Functions" is the number of 
 ### Step 9: Special Filters and Measurements
 
 - **Possible then**: what broadcasters, quality control and research need
+- [x] Find silent and clipped channels, opposite phase, still pictures, uneven times, and sound that is not as long as the pictures ([specification](faults-spec.md))
 - [ ] Waveform monitor, vectorscope and other displays
 - [ ] PSNR, SSIM, VMAF
 - [ ] Removal of noise, stabilization, 360 degrees
@@ -156,7 +157,7 @@ From top to bottom, what is used most comes first. "Functions" is the number of 
 | Matter | State |
 |---|---|
 | The name (OMVA is provisional) | To be decided by the owner before the first release |
-| One program with subcommands instead of 13 programs | After the name |
+| One program with subcommands instead of 14 programs | After the name |
 | Publication of the specifications | After the name. They need a licence, versions and a test suite for others |
 | Graphics processors | With the standard library alone and without `unsafe`, no graphics processor can be called. To be decided when step 11 is reached |
 | Patents | See step 7 |

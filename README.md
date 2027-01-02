@@ -13,7 +13,7 @@ classified, never silent.
 
 ## Status
 
-Early. Thirteen components exist today as standalone Rust binaries with
+Early. Fourteen components exist today as standalone Rust binaries with
 zero external crates (std only). Every change is compared with the
 latest ffmpeg in right answers, time and memory:
 [Comparison with ffmpeg](docs/comparison-with-ffmpeg.md) shows where
@@ -31,6 +31,7 @@ OMVA is ahead and where it is behind.
 | `loudness` | Measure loudness (ITU-R BS.1770 / EBU R128) and normalize by gain adjustment; the normalized output is re-measured and verified against the target |
 | `silence` | Detect silent segments in PCM WAV audio; reports sample-exact segment boundaries with measured peaks, and verifies the detection with an independent second scan before reporting |
 | `black` | Detect black segments in the video track (H.264 or HEVC) of a movie; every picture that the movie shows is decoded by an in-house backend and examined; reports picture-exact boundaries (positions, ticks, seconds) with the luma threshold it used, and verifies the detection with independent second counts and a second scan before reporting. Slower than ffmpeg's `blackdetect` |
+| `faults` | Find what makes somebody send a finished movie back: a silent or clipped channel, channels with opposite phase or the same sound, a picture that stands still, uneven times of the pictures, and sound that is not as long as the pictures. States for each finding where it is, what was measured and the limit, and names everything that it could not examine |
 | `frame` | Extract the picture that is on the screen at a specified time from a movie in H.264 or HEVC (decoded by an in-house backend) and write it as PNG (stored blocks only; a larger PNG file size than ffmpeg's is a known, recorded inferior axis); the report states when this picture appears and disappears |
 | `share` | Divide the subtitling of one file among several agents (AIs, programs or people) that work at the same time: cuts the sound at pauses, gives each section to one agent at a time, takes sections back from agents that stopped, and puts the results together, stating where there is sound but no subtitle. It does not recognize speech itself |
 | `analyze` | Cross-cutting "material map": in a single invocation, return a structured report bundling basic information (probe), silence intervals, loudness values, keyframe times, and chapters; produces no output media |
@@ -47,7 +48,8 @@ inter-frame paths are exercised by `tests/h264/run_tests.py`,
 and is not verified is recorded in §12 of
 `docs/video-decode-backend-spec.md`. `analyze` is a cross-cutting
 component that bundles probe, silence, loudness, and keyframe/chapter
-data into a single report. `share` is the first part of the planning
+data into a single report. `faults` looks for what quality control would
+find, and `share` is the first part of the planning
 layer.
 Stage 4 (encode and conversion) has begun: the library has encoders of
 its own for H.264 and AAC, and `convert` uses both. With it, cutting,
@@ -64,14 +66,14 @@ request.
 
 | | OMVA | ffmpeg 9.1 |
 |---|---|---|
-| Functions (formats, codecs and filters) | 47 | 1,930 |
-| Right answers to 97 questions about the jobs that both can do | 95 | 59 |
-| Wrong answers reported as success | 1 | 38 |
-| Jobs whose result is JSON, of 28 | 28 | 2 |
+| Functions (formats, codecs and filters) | 50 | 1,930 |
+| Right answers to 103 questions about the jobs that both can do | 101 | 64 |
+| Wrong answers reported as success | 1 | 39 |
+| Jobs whose result is JSON, of 29 | 29 | 2 |
 | Result | Verified before it is returned | The caller has to check it |
 | Failure | One line of JSON with a registered code, no output left behind | Text in the log, often with exit code 0 |
-| Faster, of 28 jobs (5 are level) | 17 | 6 |
-| Less memory, of 28 jobs | 26 | 2 |
+| Faster, of 29 jobs (5 are level) | 17 | 7 |
+| Less memory, of 29 jobs (1 is level) | 26 | 2 |
 | Dependencies | The standard library of Rust | Optional libraries, dozens of them in the usual builds |
 | License of the code (patents on codecs are a separate matter for both) | MIT | LGPL or GPL, depending on the build |
 
@@ -157,6 +159,7 @@ of the same documents are kept under [docs/ja/](docs/ja/).
 - [Loudness component specification](docs/loudness-spec.md)
 - [Silence component specification](docs/silence-spec.md)
 - [Black frame detection component specification](docs/black-spec.md)
+- [Faults component specification](docs/faults-spec.md)
 - [Stage 3 seeded-defect probe: method and recorded detection rates](docs/stage3-detection-probe.md)
 - [Specification for Matroska and WebM](docs/matroska-spec.md): every component that reads or writes MP4 reads or writes these too
 - [Specification for MPEG transport streams](docs/mpegts-spec.md): every component that reads MP4 reads these too

@@ -12,7 +12,9 @@ use crate::sample_entry::{entry_content, read_esds};
 use crate::{aac, corrupt, flac, flac_file, mp3, unsupported, PErr, R};
 use std::collections::{BTreeSet, VecDeque};
 use std::ops::Range;
+use std::sync::mpsc::{channel, sync_channel, Receiver, SyncSender};
 use std::sync::Arc;
+use std::thread::{Scope, ScopedJoinHandle};
 
 /// The samples per channel of a frame of AAC.
 const FRAME: i64 = aac::FRAME as i64;
@@ -141,7 +143,11 @@ impl Sound {
     /// Find the sound of the track `track`, counted from 1 among those with
     /// sound, of the file at `path`.
     pub fn open(path: &str, track: usize) -> R<Sound> {
-        let input = Input::open(path)?;
+        Sound::of_input(Input::open(path)?, track)
+    }
+
+    /// The same for a file that is open.
+    pub fn of_input(input: Input, track: usize) -> R<Sound> {
         match probe::kind(&input)? {
             Kind::Wav => Err(unsupported("unsupported_format", "a WAV file has nothing to decode")),
             Kind::Movie => Sound::of_movie(Movie::read_input(input)?, track),
@@ -226,18 +232,20 @@ impl Sound {
         let is_length = info.total_samples == layout.plain(layout.count) as u64
             || info.total_samples == 0 && movie.foreign.as_ref().is_some_and(|foreign| foreign.format == "flac");
         let is_whole = is_whole && is_length && info.md5 != [0; 16];
-        let (mut md5, mut bytes, width) = (is_whole.then(Md5::default), Vec::new(), info.bits_per_sample.div_ceil(8) as usize);
-        let whole = |samples: &[Vec<i32>], range: Range<usize>| {
-            if let Some(md5) = &mut md5 {
-                interleave(samples, range, width, &mut bytes, i32::to_le_bytes);
-                md5.update(&bytes);
-            }
-        };
+        let width = info.bits_per_sample.div_ceil(8) as usize;
         let new = || flac::Decoder::new(info.clone());
         let sizes = [self.channels, largest, 0];
-        let decoded = self.decode_track([workers, piece], sizes, new, flac::Decoder::decode, whole, &mut blocks)?;
-        blocks.hand_on(1)?;
-        let md5 = md5.map(Md5::finish);
+        let (decoded, md5) = std::thread::scope(|scope| {
+            let mut checksum = is_whole.then(|| Checksum::new(scope, self.channels, width, workers > 1));
+            let whole = |samples: &[Vec<i32>], range: Range<usize>| {
+                if let Some(checksum) = &mut checksum {
+                    checksum.update(samples, range);
+                }
+            };
+            let decoded = self.decode_track([workers, piece], sizes, new, flac::Decoder::decode, whole, &mut blocks)?;
+            blocks.hand_on(1)?;
+            Ok((decoded, checksum.map(Checksum::finish)))
+        })?;
         if md5.is_some_and(|md5| md5 != info.md5) {
             return Err(corrupt("invalid_bitstream", "the decoded samples do not have the MD5 checksum that the file states"));
         }
@@ -267,6 +275,88 @@ impl Sound {
         // Behind the last frame there can be pauses.
         playing.begin_part()?;
         Ok(Decoded { frames: parts.iter().map(|part| part.frames.len() as u64).sum(), ..Decoded::default() })
+    }
+}
+
+/// The MD5 checksum of the samples of all channels in turn. Each of its steps needs the
+/// one before, so that it cannot be divided among threads, but one of its own can do it
+/// while others decode.
+enum Checksum<'s> {
+    Here(Interleaved),
+    Beside {
+        held: Vec<Vec<i32>>,
+        full: SyncSender<Vec<Vec<i32>>>,
+        empty: Receiver<Vec<Vec<i32>>>,
+        thread: ScopedJoinHandle<'s, [u8; 16]>,
+    },
+}
+
+#[derive(Default)]
+struct Interleaved {
+    md5: Md5,
+    /// The bytes of a sample.
+    width: usize,
+    bytes: Vec<u8>,
+}
+
+impl Interleaved {
+    fn update(&mut self, samples: &[Vec<i32>], range: Range<usize>) {
+        interleave(samples, range, self.width, &mut self.bytes, i32::to_le_bytes);
+        self.md5.update(&self.bytes);
+    }
+}
+
+impl<'s> Checksum<'s> {
+    /// How many samples of each channel are handed over at once.
+    const PART: usize = 1 << 14;
+
+    fn new<'e>(scope: &'s Scope<'s, 'e>, channels: usize, width: usize, is_beside: bool) -> Checksum<'s> {
+        let sum = || Interleaved { width, ..Interleaved::default() };
+        // A thread that cannot be started is not an error.
+        let beside = if is_beside { Checksum::beside(scope, channels, sum()) } else { None };
+        beside.unwrap_or_else(|| Checksum::Here(sum()))
+    }
+
+    fn beside<'e>(scope: &'s Scope<'s, 'e>, channels: usize, mut sum: Interleaved) -> Option<Checksum<'s>> {
+        // Whoever decodes waits when two parts are not read yet.
+        let ((full, parts), (used, empty)) = (sync_channel::<Vec<Vec<i32>>>(2), channel());
+        let thread = std::thread::Builder::new().spawn_scoped(scope, move || {
+            for mut part in parts {
+                sum.update(&part, 0..part[0].len());
+                part.iter_mut().for_each(Vec::clear);
+                // At the end nobody takes it any more.
+                let _ = used.send(part);
+            }
+            sum.md5.finish()
+        });
+        Some(Checksum::Beside { held: vec![Vec::new(); channels], full, empty, thread: thread.ok()? })
+    }
+
+    fn update(&mut self, samples: &[Vec<i32>], range: Range<usize>) {
+        match self {
+            Checksum::Here(sum) => sum.update(samples, range),
+            Checksum::Beside { held, full, empty, .. } => {
+                for (held, samples) in held.iter_mut().zip(samples) {
+                    held.extend_from_slice(&samples[range.clone()]);
+                }
+                if held[0].len() >= Self::PART {
+                    let next = empty.try_recv().unwrap_or_else(|_| vec![Vec::new(); held.len()]);
+                    // This only fails after a panic of the thread, which `finish` hands on.
+                    let _ = full.send(std::mem::replace(held, next));
+                }
+            }
+        }
+    }
+
+    fn finish(self) -> [u8; 16] {
+        match self {
+            Checksum::Here(sum) => sum.md5.finish(),
+            Checksum::Beside { held, full, thread, .. } => {
+                let _ = full.send(held);
+                drop(full);
+                thread.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            }
+        }
     }
 }
 

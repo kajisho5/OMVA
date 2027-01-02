@@ -9,12 +9,13 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-const COMPONENTS: [(&str, &str, &[&str]); 13] = [
+const COMPONENTS: [(&str, &str, &[&str]); 14] = [
     ("probe", env!("CARGO_BIN_EXE_probe"), &[]),
     ("analyze", env!("CARGO_BIN_EXE_analyze"), &[]),
     ("loudness", env!("CARGO_BIN_EXE_loudness"), &[]),
     ("silence", env!("CARGO_BIN_EXE_silence"), &[]),
     ("black", env!("CARGO_BIN_EXE_black"), &[]),
+    ("faults", env!("CARGO_BIN_EXE_faults"), &[]),
     ("frame", env!("CARGO_BIN_EXE_frame"), &["--output", "out.png"]),
     ("decode", env!("CARGO_BIN_EXE_decode"), &["--output", "out.wav"]),
     ("remux", env!("CARGO_BIN_EXE_remux"), &["--output", "out.mp4"]),

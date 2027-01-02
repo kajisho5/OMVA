@@ -815,3 +815,29 @@ fn the_checksum_of_a_file_counts_even_if_its_length_is_unknown() {
         assert_eq!(exact(&file(total, [0; 16])).unwrap().2.md5, None);
     }
 }
+
+#[test]
+fn a_thread_of_its_own_finds_the_same_checksum() {
+    let samples = [0, 1].map(|channel| (0..70_001u32).map(|i| (2 * i + channel).wrapping_mul(2_654_435_761) as i32 >> 8).collect());
+    let mut bytes = Vec::new();
+    interleave(&samples, 0..70_001, 3, &mut bytes, i32::to_le_bytes);
+    let mut expected = Md5::default();
+    expected.update(&bytes);
+    let expected = expected.finish();
+    for sizes in [[1, 63, 64, 1000], [20_000, 1, 16_384, 16_383], [70_001; 4]] {
+        let found = [false, true].map(|is_beside| std::thread::scope(|scope| {
+            let (mut checksum, mut from) = (Checksum::new(scope, 2, 3, is_beside), 0);
+            for size in sizes.iter().cycle() {
+                let to = (from + size).min(70_001);
+                checksum.update(&samples, from..to);
+                from = to;
+                if from == 70_001 {
+                    break;
+                }
+            }
+            checksum.finish()
+        }));
+        assert_eq!(found, [expected; 2], "{sizes:?}");
+    }
+    assert_eq!(std::thread::scope(|scope| Checksum::new(scope, 1, 2, true).finish()), Md5::default().finish());
+}
