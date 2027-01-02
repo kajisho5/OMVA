@@ -1,5 +1,5 @@
 //! CABAC entropy decoder for H.264 I, P and B slices (4:2:0, 8-bit,
-//! frame macroblocks). Implementation of ITU-T H.264 §7.3.5 / §9.3.
+//! frame and field macroblocks). Implementation of ITU-T H.264 §7.3.5 / §9.3.
 
 use crate::h264::{Decoder, MbInfo, MbKind, SliceKind};
 use crate::h264::inter::{InterMb, PredSyntax};
@@ -23,6 +23,14 @@ const SIG_8X8: [u8; 63] = [
     4, 4, 4, 4, 3, 3, 6, 7, 7, 7, 8, 9, 10, 9, 8, 7,
     7, 6, 11, 12, 13, 11, 6, 7, 8, 9, 14, 10, 9, 8, 6, 11,
     12, 13, 11, 6, 9, 14, 10, 9, 11, 12, 13, 11, 14, 10, 12,
+];
+// Table 9-43 changes significant_coeff_flag for fields, but not
+// last_significant_coeff_flag.
+const FIELD_SIG_8X8: [u8; 63] = [
+    0, 1, 1, 2, 2, 3, 3, 4, 5, 6, 7, 7, 7, 8, 4, 5,
+    6, 9, 10, 10, 8, 11, 12, 11, 9, 9, 10, 10, 8, 11, 12, 11,
+    9, 9, 10, 10, 8, 11, 12, 11, 9, 9, 10, 10, 8, 13, 13, 9,
+    9, 10, 10, 8, 13, 13, 9, 9, 10, 10, 14, 14, 14, 14, 14,
 ];
 const LAST_8X8: [u8; 63] = [
     0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
@@ -59,12 +67,14 @@ const CTX_REF_IDX: usize = 54;
 const CBF_BASE: [usize; 5] = [85, 89, 93, 97, 101];
 const SIG_BASE: [usize; 6] = [105, 120, 134, 149, 152, 402];
 const LAST_BASE: [usize; 6] = [166, 181, 195, 210, 213, 417];
+const FIELD_SIG_BASE: [usize; 6] = [277, 292, 306, 321, 324, 436];
+const FIELD_LAST_BASE: [usize; 6] = [338, 353, 367, 382, 385, 451];
 const ABS_BASE: [usize; 6] = [227, 237, 247, 257, 266, 426];
 
 // ---------------------------------------------------------------------
 // Arithmetic engine
 // ---------------------------------------------------------------------
-/// The number of context variables that frame macroblocks of 4:2:0 video use is
+/// The number of context variables that 4:2:0 video uses is
 /// 460. An array of 512 lets every index be masked instead of checked.
 pub type Contexts = [u8; 512];
 
@@ -241,7 +251,11 @@ impl<'a> CabacEngine<'a> {
 
 /// The macroblock on the left, or above, if it belongs to the same slice.
 fn nb<'d>(dec: &'d Decoder, mb_addr: usize, dx: i32, dy: i32) -> Option<&'d MbInfo> {
-    let mb = &dec.pic.mbs[dec.neighbour(mb_addr, dx, dy)?];
+    let mb = if dec.mbaff {
+        dec.neighbour_info(mb_addr, dx, dy)?.0
+    } else {
+        &dec.pic.mbs[dec.neighbour(mb_addr, dx, dy)?]
+    };
     (mb.slice_id == dec.slice_id).then_some(mb)
 }
 
@@ -252,7 +266,22 @@ fn nb<'d>(dec: &'d Decoder, mb_addr: usize, dx: i32, dy: i32) -> Option<&'d MbIn
 /// The levels of a residual_block_cabac (§7.3.5.3.3) whose coded_block_flag is
 /// 1. `CAT` is ctxBlockCat (Table 9-42). Returns how many levels there are, and
 /// whether one of them is behind the first position of the block.
-fn levels<const CAT: usize, const N: usize>(eng: &mut CabacEngine, block: &mut Block<N>) -> (u8, bool) {
+fn levels<const CAT: usize, const N: usize>(eng: &mut CabacEngine, block: &mut Block<N>, field: bool) -> (u8, bool) {
+    if field {
+        read_levels::<CAT, N, true>(eng, block)
+    } else {
+        read_levels::<CAT, N, false>(eng, block)
+    }
+}
+
+fn read_levels<const CAT: usize, const N: usize, const FIELD: bool>(
+    eng: &mut CabacEngine, block: &mut Block<N>,
+) -> (u8, bool) {
+    let (sig_base, last_base, sig8) = if FIELD {
+        (FIELD_SIG_BASE[CAT], FIELD_LAST_BASE[CAT], &FIELD_SIG_8X8)
+    } else {
+        (SIG_BASE[CAT], LAST_BASE[CAT], &SIG_8X8)
+    };
     let count = [16, 15, 16, 4, 15, 64][CAT];
     // The first position of a block without its DC level is 1.
     let first = if CAT == 1 || CAT == 4 { 1 } else { 0 };
@@ -266,10 +295,10 @@ fn levels<const CAT: usize, const N: usize>(eng: &mut CabacEngine, block: &mut B
             significant |= 1 << p;
             break;
         }
-        let (sig, last) = if CAT == 5 { (SIG_8X8[p] as usize, LAST_8X8[p] as usize) } else { (p, p) };
-        if r.decision(contexts, SIG_BASE[CAT] + sig) {
+        let (sig, last) = if CAT == 5 { (sig8[p] as usize, LAST_8X8[p] as usize) } else { (p, p) };
+        if r.decision(contexts, sig_base + sig) {
             significant |= 1 << p;
-            if r.decision(contexts, LAST_BASE[CAT] + last) {
+            if r.decision(contexts, last_base + last) {
                 break;
             }
         }
@@ -300,7 +329,7 @@ fn levels<const CAT: usize, const N: usize>(eng: &mut CabacEngine, block: &mut B
             one = 4.min(one + 1);
         }
         let sign = -(r.bypass() as i32);
-        block.put(first + p, (level ^ sign) - sign);
+        block.put_scanned(FIELD, first + p, (level ^ sign) - sign);
         total += 1;
     }
     eng.registers = r;
@@ -335,6 +364,28 @@ impl<const W: usize> Grid<W> {
         for i in 1..W {
             counts[i][0] = left.map_or(missing, |mb| of(mb, W - 2, i - 1));
             counts[0][i] = top.map_or(missing, |mb| of(mb, i - 1, W - 2));
+        }
+        Grid(counts)
+    }
+
+    /// For a mixed pair boundary each left row can select a different
+    /// macroblock or a different row within it (§6.4.12.2).
+    fn neighbouring(
+        dec: &Decoder, addr: usize, left: Option<&MbInfo>, top: Option<&MbInfo>, missing: u8,
+        of: impl Fn(&MbInfo, usize, usize) -> u8,
+    ) -> Self {
+        if !dec.mbaff { return Self::new(left, top, missing, of); }
+        let mut counts = [[0; W]; W];
+        let span = 16 / (W - 1);
+        for i in 1..W {
+            let coord = ((i - 1) * span) as i32;
+            let count = |x, y| {
+                dec.neighbour_info(addr, x, y)
+                    .filter(|(mb, ..)| mb.slice_id == dec.slice_id)
+                    .map_or(missing, |(mb, x, y, _)| of(mb, x / span, y / span))
+            };
+            counts[i][0] = count(-1, coord);
+            counts[0][i] = count(coord, -1);
         }
         Grid(counts)
     }
@@ -480,12 +531,24 @@ struct CabacPred<'d, 'e, 'a> {
     mb_addr: usize,
 }
 
+/// The sample just outside the current partition, in luma sample units.
+fn partition_neighbour(dec: &Decoder, addr: usize, x: i32, y: i32) -> Option<(&MbInfo, usize, usize, bool)> {
+    let (m, x, y, field) = dec.neighbour_info(addr, (4 * x).max(-1), (4 * y).max(-1))?;
+    (m.slice_id == dec.slice_id).then_some((m, x, y, field))
+}
+
 /// ref_idx context term of the neighbouring partition covering the
 /// 4x4 block (x, y) (9.3.3.1.1.6): 1 when it refers to a reference
 /// index above 0 and is not predicted in direct mode.
 fn ref_term(dec: &Decoder, mb_addr: usize, list: usize, x: i32, y: i32, cur: &[[i8; 16]; 2]) -> usize {
     if x >= 0 && y >= 0 {
         return (cur[list][(y * 4 + x) as usize] > 0) as usize;
+    }
+    if dec.mbaff {
+        let Some((m, x, y, field)) = partition_neighbour(dec, mb_addr, x, y) else { return 0 };
+        let q = y / 8 * 2 + x / 8;
+        let zero = (field && !dec.field_mb) as i8; // (9-12) and (9-13)
+        return (m.ref_idx[list][q] > zero && !m.direct[q] && !m.skip) as usize;
     }
     let m = match nb(dec, mb_addr, if x < 0 { -1 } else { 0 }, if y < 0 { -1 } else { 0 }) {
         Some(m) => m,
@@ -508,6 +571,12 @@ fn mvd_term(
 ) -> u32 {
     if x >= 0 && y >= 0 {
         return cur[list][(y * 4 + x) as usize][comp] as u32;
+    }
+    if dec.mbaff {
+        let Some((m, x, y, field)) = partition_neighbour(dec, mb_addr, x, y) else { return 0 };
+        let v = m.mvd[list][y / 4 * 4 + x / 4][comp] as u32;
+        // The vertical difference is measured in the current MB's lines.
+        return if comp == 0 || field == dec.field_mb { v } else if field { v * 2 } else { v / 2 };
     }
     match nb(dec, mb_addr, if x < 0 { -1 } else { 0 }, if y < 0 { -1 } else { 0 }) {
         Some(m) => {
@@ -602,12 +671,22 @@ impl<'d, 'e, 'a> PredSyntax for CabacPred<'d, 'e, 'a> {
     }
 }
 
+/// MBAFF uses the inferred pair mode until mb_field_decoding_flag is read.
+pub(super) fn decode_skip_pair(eng: &mut CabacEngine, b_slice: bool, increment: usize) -> bool {
+    let base = if b_slice { CTX_SKIP_B } else { CTX_SKIP_P };
+    eng.decode_bin(base + increment) == 1
+}
+
+/// Each available field-coded neighbour adds one (9-8).
+pub fn decode_field_flag(eng: &mut CabacEngine, left: bool, above: bool) -> bool {
+    eng.decode_bin(70 + left as usize + above as usize) == 1
+}
+
 /// mb_skip_flag of a P or B slice macroblock (9.3.3.1.1.1).
 pub fn decode_skip_flag(dec: &Decoder, eng: &mut CabacEngine, mb_addr: usize) -> bool {
     let a = matches!(nb(dec, mb_addr, -1, 0), Some(m) if !m.skip) as usize;
     let b = matches!(nb(dec, mb_addr, 0, -1), Some(m) if !m.skip) as usize;
-    let base = if dec.slice_kind == SliceKind::B { CTX_SKIP_B } else { CTX_SKIP_P };
-    eng.decode_bin(base + a + b) == 1
+    decode_skip_pair(eng, dec.slice_kind == SliceKind::B, a + b)
 }
 
 /// An I_PCM macroblock (§7.3.5): its samples begin at the next whole byte, and
@@ -712,6 +791,9 @@ pub fn decode_mb_cabac(dec: &mut Decoder, eng: &mut CabacEngine, mb_addr: usize,
         for q in 0..4usize {
             let a_term = if q % 2 == 1 {
                 ((cbp_bits >> (q - 1)) & 1) == 0
+            } else if dec.mbaff {
+                partition_neighbour(dec, mb_addr, -1, (q / 2 * 2) as i32)
+                    .is_some_and(|(m, x, y, _)| (m.cbp >> (y / 8 * 2 + x / 8)) & 1 == 0)
             } else {
                 match nb(dec, mb_addr, -1, 0) {
                     Some(m) => ((m.cbp >> ((q / 2) * 2 + 1)) & 1) == 0,
@@ -720,6 +802,9 @@ pub fn decode_mb_cabac(dec: &mut Decoder, eng: &mut CabacEngine, mb_addr: usize,
             };
             let b_term = if q >= 2 {
                 ((cbp_bits >> (q - 2)) & 1) == 0
+            } else if dec.mbaff {
+                partition_neighbour(dec, mb_addr, (q % 2 * 2) as i32, -1)
+                    .is_some_and(|(m, x, y, _)| (m.cbp >> (y / 8 * 2 + x / 8)) & 1 == 0)
             } else {
                 match nb(dec, mb_addr, 0, -1) {
                     Some(m) => ((m.cbp >> (2 + (q % 2))) & 1) == 0,
@@ -801,19 +886,19 @@ pub fn decode_mb_cabac(dec: &mut Decoder, eng: &mut CabacEngine, mb_addr: usize,
             let increment = (count(left) > 0) as usize + 2 * (count(top) > 0) as usize;
             if eng.decode_bin(CBF_BASE[0] + increment) == 1 {
                 coeffs.luma_dc(scale, quantiser, |block| {
-                    info.tc_luma_dc = levels::<0, 16>(eng, block).0;
+                    info.tc_luma_dc = levels::<0, 16>(eng, block, dec.field_mb).0;
                     Ok(())
                 })?;
             }
         }
-        let mut grid = Grid::<5>::new(left, top, missing, |mb, x, y| mb.tc_luma[y * 4 + x]);
+        let mut grid = Grid::<5>::neighbouring(dec, mb_addr, left, top, missing, |mb, x, y| mb.tc_luma[y * 4 + x]);
         for q in (0..4).filter(|q| luma_cbp >> q & 1 != 0) {
             let (x0, y0) = (q % 2 * 2, q / 2 * 2);
             if use_8x8 {
                 // An 8x8 block has no coded_block_flag, and counts for its
                 // neighbours as four blocks that have one of 1.
                 let mut block = coeffs.luma8(q, scale, quantiser);
-                let (total, ac) = levels::<5, 64>(eng, &mut block);
+                let (total, ac) = levels::<5, 64>(eng, &mut block, dec.field_mb);
                 block.finish()?;
                 coeffs.use_luma(4 * q, ac);
                 for (x, y) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
@@ -827,7 +912,7 @@ pub fn decode_mb_cabac(dec: &mut Decoder, eng: &mut CabacEngine, mb_addr: usize,
                 if eng.decode_bin(flag) == 1 {
                     let mut block = coeffs.luma4(4 * q + s, scale, quantiser);
                     let (total, ac) =
-                        if is_i16 { levels::<1, 16>(eng, &mut block) } else { levels::<2, 16>(eng, &mut block) };
+                        if is_i16 { levels::<1, 16>(eng, &mut block, dec.field_mb) } else { levels::<2, 16>(eng, &mut block, dec.field_mb) };
                     block.finish()?;
                     coeffs.use_luma(4 * q + s, ac);
                     grid.0[y + 1][x + 1] = total;
@@ -844,7 +929,7 @@ pub fn decode_mb_cabac(dec: &mut Decoder, eng: &mut CabacEngine, mb_addr: usize,
                 let increment = (count(left) > 0) as usize + 2 * (count(top) > 0) as usize;
                 if eng.decode_bin(CBF_BASE[3] + increment) == 1 {
                     coeffs.chroma_dc(c, scale, quantiser, |block| {
-                        info.tc_chroma_dc[c] = levels::<3, 4>(eng, block).0;
+                        info.tc_chroma_dc[c] = levels::<3, 4>(eng, block, dec.field_mb).0;
                         Ok(())
                     })?;
                 }
@@ -852,12 +937,12 @@ pub fn decode_mb_cabac(dec: &mut Decoder, eng: &mut CabacEngine, mb_addr: usize,
         }
         if chroma_cbp > 1 {
             for c in 0..2 {
-                let mut grid = Grid::<3>::new(left, top, missing, |mb, x, y| mb.tc_chroma[4 * c + 2 * y + x]);
+                let mut grid = Grid::<3>::neighbouring(dec, mb_addr, left, top, missing, |mb, x, y| mb.tc_chroma[4 * c + 2 * y + x]);
                 for b in 0..4 {
                     let (x, y) = (b % 2, b / 2);
                     if eng.decode_bin(CBF_BASE[4] + grid.increment(x, y)) == 1 {
                         let mut block = coeffs.chroma(c, b, scale, quantiser);
-                        let (total, _) = levels::<4, 16>(eng, &mut block);
+                        let (total, _) = levels::<4, 16>(eng, &mut block, dec.field_mb);
                         block.finish()?;
                         coeffs.use_chroma(c, b);
                         grid.0[y + 1][x + 1] = total;
@@ -974,18 +1059,22 @@ mod tests {
 
         /// The levels of a residual block by their positions, as §7.3.5.3.3 and
         /// §9.3.3.1.3 describe them.
-        fn levels(&mut self, cat: usize) -> Vec<(usize, i32)> {
+        fn levels(&mut self, cat: usize, field: bool) -> Vec<(usize, i32)> {
+            let (base, last_base) = if field {
+                if cat == 5 { (436, 451) } else { (SIG_BASE[cat] + 172, LAST_BASE[cat] + 172) }
+            } else { (SIG_BASE[cat], LAST_BASE[cat]) };
             let count = [16, 15, 16, 4, 15, 64][cat];
             let mut positions = Vec::new();
             for i in 0..count {
                 let (sig, last) = match cat {
                     3 => (i.min(2), i.min(2)),
+                    5 if i < 63 && field => (FIELD_SIG_8X8[i] as usize, LAST_8X8[i] as usize),
                     5 if i < 63 => (SIG_8X8[i] as usize, LAST_8X8[i] as usize),
                     _ => (i, i),
                 };
-                if i == count - 1 || self.decode_bin(SIG_BASE[cat] + sig) == 1 {
+                if i == count - 1 || self.decode_bin(base + sig) == 1 {
                     positions.push(i);
-                    if i < count - 1 && self.decode_bin(LAST_BASE[cat] + last) == 1 {
+                    if i < count - 1 && self.decode_bin(last_base + last) == 1 {
                         break;
                     }
                 }
@@ -1095,6 +1184,19 @@ mod tests {
         assert!(refused > 100 && steps > 100_000, "{refused} {steps}");
     }
 
+    #[test]
+    fn field_flag_context_depends_on_both_pairs() {
+        let bytes = [0u8; 4];
+        for (left, above, expected) in [(false, false, 70), (false, true, 71), (true, false, 71), (true, true, 72)] {
+            let mut engine = CabacEngine::new(&bytes, 0, 26, SliceKind::I, 0).unwrap();
+            let mut serial = BitSerialEngine::new(&bytes, 0, &engine.contexts);
+            assert_eq!(decode_field_flag(&mut engine, left, above), serial.decode_bin(expected) == 1);
+            assert_same(&engine, &serial, "mb_field_decoding_flag");
+            let c = engine.contexts[expected];
+            assert_eq!((c / 2, c % 2), serial.contexts[expected]);
+        }
+    }
+
     /// Each category of residual block gives the levels that the plain
     /// description gives, at their places, and leaves the decoder where it does.
     #[test]
@@ -1103,7 +1205,8 @@ mod tests {
         let quantiser = crate::h264::transform::Quantiser { inter: false, qp: [24; 3] };
         let mut seed = 0x2545_F491_4F6C_DD1Du64;
         let (mut blocks, mut large) = ([0; 6], 0);
-        for round in 0..6000 {
+        for round in 0..12000 {
+            let field = round >= 6000;
             let data = bytes(&mut seed, round / 6);
             let kind = [SliceKind::I, SliceKind::P][round % 2];
             let Ok(mut fast) = CabacEngine::new(&data, 0, (round % 52) as i32, kind, 0) else { continue };
@@ -1116,19 +1219,19 @@ mod tests {
                     0 | 3 => {
                         let mut got = (0, false);
                         let read = if cat == 0 {
-                            coeffs.luma_dc(&scale, quantiser, |b| Ok(got = levels::<0, 16>(&mut fast, b)))
+                            coeffs.luma_dc(&scale, quantiser, |b| Ok(got = levels::<0, 16>(&mut fast, b, field)))
                         } else {
-                            coeffs.chroma_dc(0, &scale, quantiser, |b| Ok(got = levels::<3, 4>(&mut fast, b)))
+                            coeffs.chroma_dc(0, &scale, quantiser, |b| Ok(got = levels::<3, 4>(&mut fast, b, field)))
                         };
                         let _ = read;
                         (got, 0)
                     }
-                    1 => (levels::<1, 16>(&mut fast, &mut coeffs.luma4(3, &scale, quantiser)), 1),
-                    2 => (levels::<2, 16>(&mut fast, &mut coeffs.luma4(3, &scale, quantiser)), 0),
-                    4 => (levels::<4, 16>(&mut fast, &mut coeffs.chroma(1, 2, &scale, quantiser)), 1),
-                    _ => (levels::<5, 64>(&mut fast, &mut coeffs.luma8(2, &scale, quantiser)), 0),
+                    1 => (levels::<1, 16>(&mut fast, &mut coeffs.luma4(3, &scale, quantiser), field), 1),
+                    2 => (levels::<2, 16>(&mut fast, &mut coeffs.luma4(3, &scale, quantiser), field), 0),
+                    4 => (levels::<4, 16>(&mut fast, &mut coeffs.chroma(1, 2, &scale, quantiser), field), 1),
+                    _ => (levels::<5, 64>(&mut fast, &mut coeffs.luma8(2, &scale, quantiser), field), 0),
                 };
-                let want = slow.levels(cat);
+                let want = slow.levels(cat, field);
                 let what = format!("round {round}, category {cat}");
                 assert_same(&fast, &slow, &what);
                 assert_eq!(got, (want.len() as u8, want.iter().any(|&(i, _)| first + i > 0)), "{what}");
@@ -1137,9 +1240,9 @@ mod tests {
                 let mut expected = Coefficients::new();
                 for &(i, level) in &want {
                     match cat {
-                        1 | 2 => expected.luma4(3, &scale, quantiser).put(first + i, level),
-                        4 => expected.chroma(1, 2, &scale, quantiser).put(first + i, level),
-                        5 => expected.luma8(2, &scale, quantiser).put(i, level),
+                        1 | 2 => expected.luma4(3, &scale, quantiser).put_scanned(field, first + i, level),
+                        4 => expected.chroma(1, 2, &scale, quantiser).put_scanned(field, first + i, level),
+                        5 => expected.luma8(2, &scale, quantiser).put_scanned(field, i, level),
                         _ => {}
                     }
                     large += (level.abs() > 15) as usize;
