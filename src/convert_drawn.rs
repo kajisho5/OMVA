@@ -355,16 +355,16 @@ pub struct Witness {
 
 impl Witness {
     /// Whether the letters are still there after encoding. `luma` is what a decoder
-    /// shows. It is an error if they are not. `own` is the quantisation parameter that the
-    /// picture got for the requested `qp`.
-    pub fn judge(&self, luma: &[u8], qp: u8, own: u8) -> R<()> {
+    /// shows. It is an error if they are not. `how` says how it was encoded, and what can be
+    /// done about it.
+    pub fn judge(&self, luma: &[u8], how: impl FnOnce() -> [String; 2]) -> R<()> {
         let is = self.overlay.contrast(luma, self.width);
         if is_as_drawn(self.drawn, is) {
             return Ok(());
         }
+        let [how, advice] = how();
         let message = format!(
-            "the subtitle in line {} cannot be read with --qp {qp}, which encodes this picture with {own}: the letters were {:.0} steps brighter than what is around \
-             them, and are {is:.0} after encoding; a smaller --qp keeps more",
+            "the subtitle in line {} cannot be read {how}: the letters were {:.0} steps brighter than what is around them, and are {is:.0} after encoding; {advice}",
             self.line, self.drawn.1
         );
         Err(PErr::new("verification_failed", "target_unreachable", message))
@@ -596,8 +596,9 @@ mod tests {
         let mut planes = [vec![90; 320 * 180], vec![128; 160 * 90], vec![128; 160 * 90]];
         let witness = pen.draw(0, &mut planes).unwrap().unwrap();
         let washed = |part: i32| -> Vec<u8> { planes[0].iter().map(|&sample| (90 + (sample as i32 - 90) * part / 100) as u8).collect() };
-        assert!(witness.judge(&washed(100), 22, 28).is_ok() && witness.judge(&washed(55), 45, 46).is_ok());
-        let error = witness.judge(&washed(40), 51, 51).unwrap_err();
-        assert!(error.code == "target_unreachable" && error.message.starts_with("the subtitle in line 2 cannot be read with --qp 51, which "), "{}", error.message);
+        let how = || ["with --qp 51".to_string(), "a smaller --qp keeps more".to_string()];
+        assert!(witness.judge(&washed(100), how).is_ok() && witness.judge(&washed(55), how).is_ok());
+        let error = witness.judge(&washed(40), how).unwrap_err();
+        assert!(error.code == "target_unreachable" && error.message.starts_with("the subtitle in line 2 cannot be read with --qp 51: ") && error.message.ends_with("keeps more"), "{}", error.message);
     }
 }

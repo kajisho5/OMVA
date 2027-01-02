@@ -1,4 +1,4 @@
-# OMVA Specification for Matroska and WebM v0.6 Draft
+# OMVA Specification for Matroska and WebM v0.7 Draft
 
 Created 2027-01-01. This document states how the components read and write Matroska files (`.mkv`, `.mka`) and WebM files. Error codes are those of the OMVA Error Taxonomy Registry.
 
@@ -77,8 +77,9 @@ Files state times in whole milliseconds as a rule, so pictures at 29.97 per seco
 | V_MS/VFW/FOURCC with the code `MPNG` or `MJPG` in the BITMAPINFOHEADER of Windows that is its `CodecPrivate` | `png `, `jpeg`. Matroska has no name of its own for PNG, and PNG is written in this way, too | |
 | V_FFV1, or V_MS/VFW/FOURCC with the code `FFV1` | `FFV1`, with the configuration in `glbl`. It is written as V_FFV1 | |
 | V_THEORA | An entry of our own with the three headers, because MP4 has none. So it can only be written to Matroska | |
-| V_UNCOMPRESSED, and V_MS/VFW/FOURCC or V_QUICKTIME with the code of uncompressed pictures, Hap or H.261 | The same for uncompressed pictures with `UncompressedFourCC`. The others keep their entry of QuickTime or header of Windows. Decoded by containers-spec.md §10 and not written | |
-| A_MS/ACM with the tag of ADPCM | `ms` with the two bytes of the tag, and the description of Windows in `strf` (containers-spec.md §11). Written in the same way | |
+| V_UNCOMPRESSED, and V_MS/VFW/FOURCC or V_QUICKTIME with the code of uncompressed pictures, Hap or H.261 | The same for uncompressed pictures with `UncompressedFourCC`. The others keep their entry of QuickTime or header of Windows. Decoded by containers-spec.md §10. Formats of QuickTime are written as V_QUICKTIME with their whole sample entry | |
+| A_MS/ACM with the tag of ADPCM | `ms` with the two bytes of the tag, and the description of Windows in the box `wave` of QuickTime (containers-spec.md §11). Written in the same way | |
+| A_MS/ACM with the tags 6 and 7 | `alaw`, `ulaw`. Written in the same way | |
 | A_AAC, A_AAC/… | `mp4a`, 0x40. The older names state the configuration | 1024 or 960, 512 or 480 for LD |
 | A_MPEG/L1, L2, L3 | `mp4a`, 0x6B or 0x69 | frame header |
 | A_OPUS | `Opus`, `dOps` from `OpusHead` | first byte of the packet |
@@ -175,6 +176,7 @@ Where the results differ on purpose: ffmpeg copies the rounded times, so its MP4
 
 ## Change History
 
+- v0.7 (2027-01-02): uncompressed pictures and Hap are written, and so are A-law and µ-law (§5)
 - v0.6 (2027-01-02): Theora, uncompressed pictures, Hap, H.261 and ADPCM (§5)
 - v0.5 (2027-01-02): uncompressed sound of 8 bits can be copied to MP4 and MOV (§4). MPEG-2 is written with the headers in front of its first picture as `CodecPrivate` if the source states none, as MOV and MXF do
 - v0.4 (2027-01-02): FFV1 (§5)

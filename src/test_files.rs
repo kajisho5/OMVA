@@ -74,6 +74,16 @@ impl TestFile {
         TestFile(path)
     }
 
+    #[allow(dead_code)]
+    /// An empty one whose name ends with `.` and this, for programs that go by the name.
+    pub fn ending_with(ending: &str) -> TestFile {
+        let mut file = TestFile::new(&[]);
+        let path = file.0.with_extension(ending);
+        std::fs::rename(&file.0, &path).unwrap();
+        file.0 = path;
+        file
+    }
+
     pub fn path(&self) -> &str {
         self.0.to_str().unwrap()
     }

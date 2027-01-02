@@ -162,7 +162,7 @@
 | no_audio_track | 音声トラックが無い | 音声を必要とする処理・節に対して、音声ストリームが存在しない | 不可 | extract / decode / share / convert / analyze（節内） | 家族（probe 仕様 §9 の参考記載） |
 | no_video_track | 映像トラックが無い | 映像を必要とする処理に対して、映像トラックが存在しない | 不可 | frame / black / convert | frame 仕様 |
 | decode_required | 処理に必要なデコード済みデータが得られていない。前提としてデコードが必要である | loudness / silence: MP4/MOV、MP3、FLAC、AC-3、つまり decode が読む形式が直接渡された。それ以外の形式は unsupported_format になる。extract: 出力に WAV ファイルが指定された。または、節の導出にデコード済みデータ（画素・サンプル）が必要だが得られていない | 可（前提処理）。ただし解消手段が未実装の場合は、その旨を message で明示しなければならない | loudness / silence / extract / analyze（節内） | loudness / silence 仕様（§5 決定 D1 で定義を一般化） |
-| unsupported_codec | 対象のコーデックが、その部品（または選択可能なバックエンド）の対応範囲に無い | バックエンド: codec を宣言するバックエンドが存在しない。frame / black: 対象サンプルの stsd エントリの fourcc が `avc1` でない。decode: 音声トラックが AAC、FLAC、AC-3、E-AC-3 のどれでもない。analyze（節内）: 同上。remux / cut / join / convert: コピーする Matroska やトランスポートストリームのトラックのコーデックに、MP4 のサンプルエントリが無い。または、トラックのコーデックを出力の形式が持てないか、その形式では書き出せない（containers-spec.md §8） | 不可 | 映像デコードバックエンド / remux / cut / join / frame / black / faults / decode / share / convert / analyze（節内） | バックエンド契約仕様（§5 決定 D6 で意味を統一） |
+| unsupported_codec | 対象のコーデックが、その部品（または選択可能なバックエンド）の対応範囲に無い | バックエンド: codec を宣言するバックエンドが存在しない。frame / black: 対象サンプルの stsd エントリの fourcc が `avc1` でない。decode: 音声トラックが AAC、FLAC、AC-3、E-AC-3 のどれでもない。analyze（節内）: 同上。remux / cut / join / convert: コピーする Matroska やトランスポートストリームのトラックのコーデックに、MP4 のサンプルエントリが無い。または、トラックのコーデックを出力の形式が持てないか、その形式では書き出せない（containers-spec.md §8）。convert: 要求されたコーデックの置き場所が、出力の形式に無い（convert 仕様 §4.7、§5.9） | 不可 | 映像デコードバックエンド / remux / cut / join / frame / black / faults / decode / share / convert / analyze（節内） | バックエンド契約仕様（§5 決定 D6 で意味を統一） |
 | unsupported_profile | 対象のプロファイルが、その部品（または全バックエンド）の対応範囲に無い | バックエンド: profile_idc を宣言するバックエンドが存在しない（選択規則の第2段）。decode: audioObjectType が AAC-LC でない | 不可 | 映像デコードバックエンド / decode / share / convert / analyze（節内） | バックエンド契約仕様 |
 | unsupported_chroma_format | 対象のクロマ形式を覆うバックエンドが存在しない | chroma_format_idc を宣言するバックエンドが存在しない（第3段） | 不可 | 映像デコードバックエンド（frame / black / convert へ伝播する） | バックエンド契約仕様 |
 | unsupported_bit_depth | 対象のビット深度を覆うバックエンドが存在しない | luma / chroma のビット深度を宣言するバックエンドが存在しない（第4段） | 不可 | 映像デコードバックエンド（frame / black / convert へ伝播する） | バックエンド契約仕様 |
@@ -170,7 +170,7 @@
 | interlaced_not_supported | インターレース形式に対応していない | frame_mbs_only_flag = 0 のストリームを宣言するバックエンドが存在しない。サンプルに片方のフィールドしか無い。または、convert がインターレースの画像をエンコードすることになる | 不可 | 映像デコードバックエンド（frame / black / convert へ伝播する） | バックエンド契約仕様 |
 | inter_frame_not_supported | ランダムアクセス専用のバックエンドに対する要求に、IDR でない AU が含まれている | random_access_only のバックエンドへの要求に非 IDR の AU が含まれる | 不可 | 映像デコードバックエンド（frame へ伝播する） | バックエンド契約仕様 |
 | non_idr_start_not_supported | 要求の最初の AU が IDR AU でなく、復号の開始点がない | random_access_only でないバックエンドへの要求で、（復号順で）最初の AU が IDR AU でない。要求より前の参照ピクチャはバックエンドから参照できない | 不可 | 映像デコードバックエンド（frame / black / convert へ伝播する） | バックエンド契約仕様 |
-| unsupported_color_matrix | 色変換で対応できない色行列が指定されている | matrix_coefficients が色変換の対応範囲に無い。または、プレーンが G、B、R なのに色差サンプルが 4:4:4 より少ない | 不可 | frame、convert | frame 仕様 |
+| unsupported_color_matrix | 色変換で対応できない色行列が指定されている | matrix_coefficients が色変換の対応範囲に無い。または、プレーンが G、B、R なのに色差サンプルが 4:4:4 より少ない。convert では、コーデックがほかの色を必要とするのに、行列が 1、5、6、9 のどれでもない場合も含む | 不可 | frame、convert | frame 仕様 |
 | requires_video_decode | `decode_required` に統合した（§5 決定 D1）。再利用してはならない | （analyze 0.1 がシーン節で使用していた） | — | analyze 0.1 のみ（旧版） | analyze 仕様（廃止） |
 | no_samples | ファイルにトラックの記述はあるが、処理するサンプルが無い | メディアセグメントのない初期化セグメントのように、どのトラックにもサンプルが無い。extract / decode / frame / black: 選択したトラックにサンプルが無い。decode / frame / black: ファイルがどのサンプルも再生しない | 不可 | remux / cut / extract / join / convert / decode / share / frame / black / faults / analyze（節内） | ムービーモデル仕様 |
 | external_media_data | トラックのメディアが、入力の参照する別のファイルにある | 使用中のデータ参照が自己完結でなく、別のファイルを指している | 不可 | probe / remux / cut / extract / join / convert / decode / share / frame / black / faults / analyze | ムービーモデル仕様 |
@@ -224,7 +224,7 @@
 | code | 定義 | 発生条件の要旨 | リトライ | 使用部品 | 導入元 |
 |---|---|---|---|---|---|
 | mismatch | 出口検証（再測定・再導出との突合）が一致しなかった | 検証項目が1つでも外れたか、書いたファイルを読み返せなかった。decode: 入力が示す時刻が、そのサンプルレートと矛盾する場合も含む | 不可 | probe / remux / cut / extract / join / convert / decode / share / loudness / silence / frame / black / faults / analyze（節内でも使う） | 第2段仕様 |
-| target_unreachable | 宣言した目標と制約が両立せず、到達できない | 目標 Integrated と True Peak 天井が両立しない等、実行前または出口の判定で到達不能と分かった。convert では、要求された `--qp` でエンコードすると、描き込んだ文字が読めなくなる場合も含む | 可（引数を直す） | loudness / convert | loudness 仕様 |
+| target_unreachable | 宣言した目標と制約が両立せず、到達できない | 目標 Integrated と True Peak 天井が両立しない等、実行前または出口の判定で到達不能と分かった。convert では、要求された `--qp` でエンコードすると、描き込んだ文字が読めなくなる場合も含む。整数のコーデックがフルスケールを超えたものを多く切り、ラウドネスが変わる場合も含む | 可（引数を直す） | loudness / convert | loudness 仕様 |
 | internal_error | 部品が前提にしている規則が成り立たないことを、部品自身が見つけて止まった | 部品の中の検査が失敗した。計算が数の範囲を超えたか、データの範囲の外を読もうとした。これは常に部品の欠陥である。message に、ソースコードの場所を書く | 不可 | 全部品 | 本書 |
 | probe_unavailable | 検証のための再測定・再導出（検証手段）が実行できなかった | 出口の再測定、または内部の再導出が実行できなかった。検証手段の内訳（外部 probe の実行か内蔵の再計算か）は問わない（§5 決定 D4） | 原因による | loudness / analyze | loudness 仕様 |
 
@@ -335,6 +335,7 @@
 
 ## 変更履歴
 
+- 0.14-draft 訂正（2027-01-02）: `unsupported_codec`、`unsupported_color_matrix`、`target_unreachable` に、convert のほかのコーデックによる条件を加えた（convert 仕様 0.17）。コード、カテゴリ、終了コードは変わらない
 - 0.14-draft（2027-01-02）: コンテナの無いストリームのために `missing_frame_rate`（unsupported_format）を登録した（containers-spec.md §9）
 - 0.13-draft 訂正（2027-01-02）: さらに12のコンテナと18の画像形式を書き出す（containers-spec.md §8、frame 契約仕様 0.11）。`unsupported_codec`、`unsupported_edit_list`、`unsupported_output` に、それに伴う条件を加えた。コード、カテゴリ、終了コードに変更は無い
 - 0.13-draft（2027-01-02）: convert のフィルタのために `invalid_filter`（invalid_argument）を登録した（フィルタ仕様 0.1）

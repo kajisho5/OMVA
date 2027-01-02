@@ -1,10 +1,10 @@
 //! The pictures of a video track in the order in which the movie shows them,
 //! with everything that an edit list hides left out. Convert specification §5.4.
 
-use crate::h264::{DecodedFrame, Stated};
+use crate::h264::{AccessUnitIn, DecodedFrame, Stated};
 use crate::movie::{Movie, Sample, Shown, Timeline, Track};
 use crate::parallel::{processors, Helpers};
-use crate::video::{self, Config};
+use crate::video::{self, Config, Native};
 use crate::{picture, unsupported, PErr, R};
 use std::collections::BTreeMap;
 
@@ -171,23 +171,35 @@ impl<'a> Pictures<'a> {
     pub fn each<T: Send>(
         &self,
         change: impl Fn(DecodedFrame) -> R<T> + Sync,
-        mut take: impl FnMut(T) -> R<()>,
+        take: impl FnMut(T) -> R<()>,
     ) -> R<()> {
+        self.each_as(change, take)
+    }
+
+    /// The same with the samples as the stream has them.
+    pub fn each_native<T: Send>(&self, change: impl Fn(Timed) -> R<T> + Sync, take: impl FnMut(T) -> R<()>) -> R<()> {
+        self.each_as(change, take)
+    }
+
+    fn each_as<K: Kind, T: Send>(&self, change: impl Fn(K) -> R<T> + Sync, mut take: impl FnMut(T) -> R<()>) -> R<()> {
         let helpers = Helpers::new(processors() - 1);
         let mut before = 0;
         self.parts.iter().try_for_each(|part| {
-            let change = |frame: DecodedFrame| change(DecodedFrame { pts: frame.pts + before, ..frame });
+            let change = |mut frame: K| {
+                *frame.pts() += before;
+                change(frame)
+            };
             self.each_of(part, &helpers, &change, &mut take)?;
             before += part.pictures.len() as i64;
             Ok(())
         })
     }
 
-    fn each_of<T: Send>(
+    fn each_of<K: Kind, T: Send>(
         &self,
         part: &Part,
         helpers: &Helpers,
-        change: &(impl Fn(DecodedFrame) -> R<T> + Sync),
+        change: &(impl Fn(K) -> R<T> + Sync),
         take: &mut impl FnMut(T) -> R<()>,
     ) -> R<()> {
         // The samples in decoding order, with their places among those that are shown.
@@ -208,12 +220,11 @@ impl<'a> Pictures<'a> {
             }
         };
         // Hidden pictures have no place.
-        let finish = |frame: DecodedFrame| {
-            let DecodedFrame { width, height, color, sample_aspect, .. } = frame;
-            if self.stated != (Stated { width, height, color, sample_aspect }) {
+        let finish = |mut frame: K| {
+            if self.stated != frame.stated() {
                 return Err(unsupported("unsupported_format", "a picture has another size or other colours than the track states"));
             }
-            usize::try_from(frame.pts).ok().map(|place| Ok((place, change(frame)?))).transpose()
+            usize::try_from(*frame.pts()).ok().map(|place| Ok((place, change(frame)?))).transpose()
         };
 
         // Samples with the same configuration are decoded together.
@@ -240,13 +251,13 @@ impl<'a> Pictures<'a> {
         }
     }
 
-    fn decode<T: Send>(
+    fn decode<K: Kind, T: Send>(
         &self,
         config: &Config,
         range: std::ops::Range<usize>,
         places: &[(usize, usize)],
         helpers: &Helpers,
-        finish: &(impl Fn(DecodedFrame) -> R<T> + Sync),
+        finish: &(impl Fn(K) -> R<T> + Sync),
         sink: &mut impl FnMut(T) -> R<()>,
     ) -> R<()> {
         let place = |sample: usize| places.binary_search_by_key(&sample, |place| place.0).ok().map(|at| places[at].1);
@@ -284,6 +295,69 @@ impl<'a> Pictures<'a> {
             Some(unit(&sample, place))
         });
         let units = lead.iter().map(|(_, sample)| unit(sample, None)).chain(rest);
-        video::decode_each(config, units, self.track.timescale, helpers, finish, sink)
+        K::decode(config, units, self.track.timescale, helpers, finish, sink)
+    }
+}
+
+/// A picture as the stream has it, with its number in the order of the movie.
+pub struct Timed {
+    pub frame: Native,
+    pub pts: i64,
+}
+
+/// The two ways in which a picture can be handed over.
+trait Kind: Sized {
+    fn pts(&mut self) -> &mut i64;
+    fn stated(&self) -> Stated;
+    fn decode<T: Send>(
+        config: &Config,
+        units: impl Iterator<Item = R<AccessUnitIn>>,
+        timescale: u32,
+        helpers: &Helpers,
+        finish: impl Fn(Self) -> R<T> + Sync,
+        sink: impl FnMut(T) -> R<()>,
+    ) -> R<()>;
+}
+
+impl Kind for DecodedFrame {
+    fn pts(&mut self) -> &mut i64 {
+        &mut self.pts
+    }
+
+    fn stated(&self) -> Stated {
+        Stated { width: self.width, height: self.height, color: self.color, sample_aspect: self.sample_aspect }
+    }
+
+    fn decode<T: Send>(
+        config: &Config,
+        units: impl Iterator<Item = R<AccessUnitIn>>,
+        timescale: u32,
+        helpers: &Helpers,
+        finish: impl Fn(Self) -> R<T> + Sync,
+        sink: impl FnMut(T) -> R<()>,
+    ) -> R<()> {
+        video::decode_each(config, units, timescale, helpers, finish, sink)
+    }
+}
+
+impl Kind for Timed {
+    fn pts(&mut self) -> &mut i64 {
+        &mut self.pts
+    }
+
+    fn stated(&self) -> Stated {
+        let Native { width, height, color, sample_aspect, .. } = self.frame;
+        Stated { width, height, color, sample_aspect }
+    }
+
+    fn decode<T: Send>(
+        config: &Config,
+        units: impl Iterator<Item = R<AccessUnitIn>>,
+        timescale: u32,
+        helpers: &Helpers,
+        finish: impl Fn(Self) -> R<T> + Sync,
+        sink: impl FnMut(T) -> R<()>,
+    ) -> R<()> {
+        video::decode_native(config, units, timescale, helpers, |frame, pts| finish(Timed { frame, pts }), sink)
     }
 }

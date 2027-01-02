@@ -67,6 +67,8 @@ fn video(movie:&Movie,index:usize,info:&Info) -> R<Stream> {
         "vp8" => (b"VP80",Vec::new()),
         "mjpeg" => (b"MJPG",Vec::new()),
         "png" => (b"PNG ",Vec::new()),
+        "ffv1" => (b"FFV1",ffv1(movie,index)?),
+        "hap"|"rawvideo"|"v210"|"v308"|"v408"|"v410"|"r210"|"r10k" => (named(movie,index)?,Vec::new()),
         "mpeg4"|"mpeg2video"|"mpeg1video" => {
             let handler = match t.codec.as_str() { "mpeg4"=>b"FMP4","mpeg2video"=>b"MPG2",_=>b"MPG1" };
             let d = movie.moov.get(t.entries[0].1.clone()).ok_or_else(|| bad("short AVI video sample entry"))?;
@@ -84,6 +86,44 @@ fn video(movie:&Movie,index:usize,info:&Info) -> R<Stream> {
     Ok(Stream { kind:*b"vids",handler:*handler,scale:info.duration,rate:t.timescale,sample_size:0,format })
 }
 
+fn entry(movie:&Movie,index:usize) -> R<&[u8]> {
+    let place = movie.tracks[index].entries.first().ok_or_else(|| bad("an AVI track without a sample entry"))?;
+    movie.moov.get(place.1.clone()).ok_or_else(|| bad("short AVI video sample entry"))
+}
+
+// The codes of QuickTime whose meaning does not depend on a field that AVI lacks.
+fn named(movie:&Movie,index:usize) -> R<&'static [u8;4]> {
+    let typ = movie.tracks[index].entries.first().map(|entry| entry.0).unwrap_or_default();
+    let known = [b"Hap1",b"Hap5",b"HapY",b"v210",b"v308",b"v408",b"v410",b"r210",b"R10k"];
+    if &typ==b"2vuy" { return Ok(b"UYVY"); }
+    known.into_iter().find(|code| **code==typ).ok_or_else(|| {
+        limit(&format!("pictures with the code '{}', which have no name in AVI; an MOV or MKV file can contain them",String::from_utf8_lossy(&typ)))
+    })
+}
+
+fn ffv1(movie:&Movie,index:usize) -> R<Vec<u8>> {
+    let t = &movie.tracks[index];
+    let record = crate::sample_entry::entry_content(entry(movie,index)?,t.stsd_version,false,b"glbl");
+    Ok(record.unwrap_or_default().to_vec())
+}
+
+// ADPCM has blocks of one size and duration, and its own description in the
+// movie is that of this format.
+fn blocks(movie:&Movie,t:&Track,info:&Info) -> R<Stream> {
+    let entry = movie.moov.get(t.entries[0].1.clone()).unwrap_or_default();
+    let typ = entry.get(4..8).and_then(|d| d.try_into().ok()).ok_or_else(|| bad("short AVI sound sample entry"))?;
+    let format = crate::sample_entry::windows_sound(entry,t.stsd_version,typ).ok_or_else(|| limit("ADPCM without a description for AVI"))?;
+    let align = format.get(12..14).map_or(0,|d| u16::from_le_bytes([d[0],d[1]]));
+    let rate = t.sample_rate.filter(|&n| n>0).ok_or_else(|| bad("missing AVI sample rate"))?;
+    // Yamaha's has no block size of its own: each packet says how long it is.
+    let size = if t.codec=="adpcm_yamaha" { info.largest } else { align.into() };
+    let first = t.samples.durations().runs().first().map_or(0,|run| run.1);
+    let step = u32::try_from(scale(first.into(),t.timescale,rate)?).ok().filter(|&n| n!=0).ok_or_else(|| limit("invalid AVI audio duration"))?;
+    let even = t.samples.sizes().runs().iter().all(|run| run.1==size) && size>0;
+    if !even { return Err(limit("ADPCM whose blocks differ in size")); }
+    Ok(Stream { kind:*b"auds",handler:[0;4],scale:step,rate,sample_size:size,format:format.to_vec() })
+}
+
 // AVI documentation §5.4. Complete compressed packets have constant
 // duration even when their sizes differ. PCM counts sample frames instead.
 fn audio(movie:&Movie,index:usize,info:&Info) -> R<Stream> {
@@ -96,6 +136,7 @@ fn audio(movie:&Movie,index:usize,info:&Info) -> R<Stream> {
         "pcm_f32le"|"pcm_f32be"=>(3,32), "pcm_f64le"|"pcm_f64be"=>(3,64), "alaw"=>(6,8), "mulaw"=>(7,8),
         "mp2"=>(0x50,0), "mp3"=>(0x55,0), "aac"=>(0xff,0),
         "ac3"=>(0x2000,0), "dts"=>(0x2001,0),
+        "adpcm_ms"|"adpcm_ima_wav"|"adpcm_yamaha"=>return blocks(movie,t,info),
         _=>return Err(limit(&format!("unsupported AVI audio codec {}",t.codec))),
     };
     let mut extra = Vec::new();

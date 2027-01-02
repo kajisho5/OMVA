@@ -1,4 +1,4 @@
-# OMVA Matroska・WebM 仕様 v0.6 ドラフト
+# OMVA Matroska・WebM 仕様 v0.7 ドラフト
 
 2027-01-01 作成。Matroska（`.mkv`、`.mka`）と WebM のファイルを、各部品がどう読み、どう書くかを定める。エラーコードは OMVA エラー分類レジストリのものを使う。
 
@@ -77,8 +77,9 @@
 | V_MS/VFW/FOURCC で、`CodecPrivate` にある Windows の BITMAPINFOHEADER のコードが `MPNG` か `MJPG` のもの | `png `、`jpeg`。Matroska には PNG 専用の名前が無いので、PNG はこの方法で書き出す | |
 | V_FFV1、または V_MS/VFW/FOURCC でコードが `FFV1` のもの | `FFV1`。構成は `glbl` に入れる。書き出しでは V_FFV1 にする | |
 | V_THEORA | 3つのヘッダーを入れた独自のエントリ。MP4 に名前が無いので、書き出せるのは Matroska だけである | |
-| V_UNCOMPRESSED と、V_MS/VFW/FOURCC か V_QUICKTIME で、非圧縮の画像、Hap、H.261 のコードのもの | `UncompressedFourCC` のある非圧縮の画像は、同じく独自のエントリにする。ほかは、QuickTime のエントリか Windows のヘッダーのまま扱う。containers-spec.md §10 に従って復号し、書き出しはしない | |
-| A_MS/ACM で、ADPCM のタグのもの | `ms` とタグの2バイトのエントリに、Windows の記述を `strf` として入れる（containers-spec.md §11）。書き出しも同じ方法で行う | |
+| V_UNCOMPRESSED と、V_MS/VFW/FOURCC か V_QUICKTIME で、非圧縮の画像、Hap、H.261 のコードのもの | `UncompressedFourCC` のある非圧縮の画像は、同じく独自のエントリにする。ほかは、QuickTime のエントリか Windows のヘッダーのまま扱う。復号は containers-spec.md §10 に従う。QuickTime の形式は、サンプルエントリ全体を入れた V_QUICKTIME として書き出す | |
+| A_MS/ACM で、ADPCM のタグのもの | `ms` とタグの2バイトのエントリに、Windows の記述を QuickTime のボックス `wave` として入れる（containers-spec.md §11）。書き出しも同じ方法で行う | |
+| A_MS/ACM で、タグが 6 と 7 のもの | `alaw`、`ulaw`。書き出しも同じ方法で行う | |
 | A_AAC、A_AAC/… | `mp4a`、0x40。古い名前は、名前自体が設定を示す | 1024 または 960、LD では 512 または 480 |
 | A_MPEG/L1、L2、L3 | `mp4a`、0x6B または 0x69 | フレームヘッダー |
 | A_OPUS | `Opus`。`dOps` は `OpusHead` から | パケットの最初のバイト |
@@ -175,6 +176,7 @@
 
 ## 変更履歴
 
+- v0.7（2027-01-02）: 非圧縮の画像と Hap、A-law と µ-law を書き出す（§5）
 - v0.6（2027-01-02）: Theora、非圧縮の画像、Hap、H.261、ADPCM（§5）
 - v0.5（2027-01-02）: 圧縮していない 8 ビットの音声を MP4 と MOV へコピーできる（§4）。MPEG-2 は、MOV や MXF のように元のファイルが `CodecPrivate` に当たるものを示さない場合、最初の画像の前にあるヘッダーを `CodecPrivate` として書く
 - v0.4（2027-01-02）: FFV1（§5）

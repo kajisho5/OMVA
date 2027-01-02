@@ -13,15 +13,23 @@ use omva::math::log10;
 use omva::movie::Movie;
 use omva::mux::compose::{self, Area, NewTrack, Place, Resize};
 use omva::mux::{Section, Value};
-use omva::presented::Pictures;
+use omva::parallel::{in_order, processors, Helpers};
+use omva::picture_encode::{self, Form, Wish};
+use omva::presented::{Pictures, Timed};
 use omva::reshape::{Layout, Orientation, Rect, Reshaper};
 use omva::rgb::{rgba_of, Colors};
-use omva::video::Config as Codec;
+use omva::video::{Config as Codec, Native};
 use omva::{picture, unsupported, PErr, R};
 use std::collections::BTreeMap;
 
 /// The quantisation parameter if none is requested.
 const QP: u8 = 22;
+
+/// The same for VP8, which has other numbers.
+const VP8_QP: u8 = 22;
+
+/// The quality of JPEG if none is requested.
+const QUALITY: u8 = 90;
 
 /// So many seconds after a key frame, the next one begins.
 const KEY_SECONDS: u64 = 2;
@@ -75,6 +83,10 @@ pub struct Wanted {
     /// The number of pictures in a second, as a fraction.
     pub rate: Option<(u32, u32)>,
     pub qp: Option<u8>,
+    /// Without one it is H.264, if the pictures are encoded at all.
+    pub codec: Option<picture_encode::Codec>,
+    /// Of JPEG.
+    pub quality: Option<u8>,
     /// The pictures go into a format that is made for screens: upright, with square pixels and
     /// without anything that says how to show them.
     pub is_for_screens: bool,
@@ -83,8 +95,19 @@ pub struct Wanted {
 impl Wanted {
     /// Whether the samples have to be read, and not only the header.
     fn is_about_samples(&self) -> bool {
-        self.is_for_screens || self.is_upright || self.frame.is_some() || self.crop.is_some() || self.rate.is_some() || self.qp.is_some()
+        self.is_for_screens || self.is_upright || self.frame.is_some() || self.crop.is_some() || self.rate.is_some() || self.qp.is_some() || self.codec.is_some()
     }
+
+    fn encoder(&self) -> Wish {
+        let codec = self.codec.unwrap_or(picture_encode::Codec::H264);
+        Wish { codec, quality: self.quality.unwrap_or(QUALITY), quantizer: self.qp.unwrap_or(VP8_QP) }
+    }
+}
+
+/// How the pictures are encoded.
+enum Encoding {
+    H264(u8, Box<Settings>),
+    Other(Wish),
 }
 
 /// `<W>x<H>`.
@@ -129,8 +152,10 @@ pub struct Change<'a> {
     repeated: Option<(usize, usize)>,
     pub drawing: Option<Drawing<'a>>,
     filters: Option<Filters>,
-    /// `None` if the pictures are copied, or go into another format than H.264.
-    encoder: Option<(u8, Settings)>,
+    /// What the samples mean when they go to an encoder other than that of H.264.
+    color: ColorInfo,
+    /// `None` if the pictures are copied, or become an animation.
+    encoder: Option<Encoding>,
     is_for_screens: bool,
 }
 
@@ -492,6 +517,7 @@ impl<'a> Change<'a> {
             repeated: None,
             drawing: None,
             filters: None,
+            color: ColorInfo::default(),
             encoder: None,
             is_for_screens: false,
         })
@@ -523,6 +549,7 @@ impl<'a> Change<'a> {
         }
         let pictures = Pictures::new(movie, track)?;
         let Stated { width, height, color, mut sample_aspect } = pictures.stated;
+        let meaning = picture::shown_colors(movie, track, color)?;
         // The encoder writes 4:2:0 and nothing else.
         let mut color = chroma::converted(color);
         let from = (width, height);
@@ -619,21 +646,32 @@ impl<'a> Change<'a> {
             let (made, divided) = Drawing::new(texts, view, shots, timescale)?;
             (drawing, shots) = (Some(made), divided);
         }
-        let is_changed = resize.is_some_and(|resize| resize.size.is_some()) || repeated.is_some() || wanted.qp.is_some() || texts.is_some() || recipe.is_some();
+        let is_changed = resize.is_some_and(|resize| resize.size.is_some()) || repeated.is_some() || wanted.qp.is_some() || wanted.quality.is_some() || texts.is_some() || recipe.is_some();
+        let is_changed = is_changed || match wanted.codec {
+            Some(codec) => !is_already(movie, track, &pictures.entries, codec)?,
+            None => false,
+        };
+        // The conversion is done without the encoder if nothing else changes the pictures.
+        let is_untouched = layout == Layout::same(from) && drawing.is_none() && recipe.is_none();
+        let mut meaning = if is_untouched || meaning.matrix_coefficients != Some(0) { meaning } else { chroma::converted(meaning) };
+        if matches!(meaning.matrix_coefficients, None | Some(2)) && is_guessed_709(from) != is_guessed_709(to) {
+            meaning.matrix_coefficients = Some(if is_guessed_709(from) { 1 } else { 6 });
+        }
         let filters = match recipe {
             Some(recipe) => {
                 let mut firsts = vec![None; pictures.durations().count()];
                 for (number, shot) in shots.iter().enumerate().rev() {
                     firsts[shot.picture] = Some(number);
                 }
-                let color = picture::shown_colors(movie, track, color)?;
                 let times = shots.iter().map(|shot| (shot.start, shot.end));
-                Some(Filters { names: recipe.names(), prepared: recipe.prepared(to, &color, is_guessed_709(from), times)?, firsts })
+                Some(Filters { names: recipe.names(), prepared: recipe.prepared(to, &meaning, is_guessed_709(from), times)?, firsts })
             }
             None => None,
         };
+        let wish = wanted.encoder();
         let encoder = match is_changed && !wanted.is_for_screens {
             false => None,
+            true if wish.codec != picture_encode::Codec::H264 => Some(Encoding::Other(wish)),
             true => {
                 let is_open = matches!(color.matrix_coefficients, None | Some(2)) && !compose::states_colors(movie, track, pictures.entries[0])?;
                 if is_open && is_guessed_709(from) != is_guessed_709(to) {
@@ -645,10 +683,10 @@ impl<'a> Change<'a> {
                 let key_interval = (KEY_SECONDS * timescale as u64).min(MOST_UNITS) as u32;
                 let (width, height) = to;
                 let request = Request { width, height, rate, is_rate_constant, qp, key_interval, color, sample_aspect };
-                Some((qp, Settings::new(request)?))
+                Some(Encoding::H264(qp, Box::new(Settings::new(request)?)))
             }
         };
-        Ok(Change { movie, track, pictures: Some(pictures), layout, to, orientations, used, resize, timescale, shots, edits, wanted_rate: wanted.rate, repeated, drawing, filters, encoder, is_for_screens: wanted.is_for_screens })
+        Ok(Change { movie, track, pictures: Some(pictures), layout, to, orientations, used, resize, timescale, shots, edits, wanted_rate: wanted.rate, repeated, drawing, filters, color: meaning, encoder, is_for_screens: wanted.is_for_screens })
     }
 
     /// The size of the new pictures as they are stored.
@@ -679,16 +717,28 @@ impl<'a> Change<'a> {
         Colors::of(&color)
     }
 
+    /// Whether the pictures are encoded with all that the input has of them.
+    fn is_untouched(&self) -> bool {
+        self.layout == Layout::same(self.layout.from) && self.drawing.is_none() && self.filters.is_none()
+    }
+
+    /// Refuse pictures whose samples of colour do not fit when they are turned or filtered.
+    fn check_even(&self) -> R<()> {
+        let (width, height) = self.to;
+        if width % 2 != 0 || height % 2 != 0 {
+            let message = format!("pictures with {width}x{height} pixels cannot be turned or filtered, because these numbers are not even; --size gives them another size");
+            return Err(unsupported("unsupported_format", &message));
+        }
+        Ok(())
+    }
+
     /// Hand over the picture of each shot as R, G, B and how opaque each pixel is, with the
     /// number of the shot.
     pub fn shown(&self, mut take: impl FnMut(Vec<u8>, usize) -> R<()>) -> R<()> {
         let stated = self.pictures()?.stated;
-        if self.layout != Layout::same(self.layout.from) || self.drawing.is_some() || self.filters.is_some() {
+        if !self.is_untouched() {
             let (width, height) = self.to;
-            if width % 2 != 0 || height % 2 != 0 {
-                let message = format!("pictures with {width}x{height} pixels cannot be turned or filtered, because these numbers are not even; --size gives them another size");
-                return Err(unsupported("unsupported_format", &message));
-            }
+            self.check_even()?;
             let color = chroma::converted(stated.color);
             let colors = self.meaning(color)?;
             self.finished(|planes, number, _| {
@@ -736,6 +786,11 @@ impl<'a> Change<'a> {
     /// The track whose pictures are encoded again.
     pub fn encoded_track(&self) -> Option<usize> {
         self.encoder.as_ref().map(|_| self.track)
+    }
+
+    /// Whether QuickTime has a name for the codec of the new pictures that MP4 files do not have.
+    pub fn has_own_entry(&self) -> bool {
+        matches!(self.encoder, Some(Encoding::Other(wish)) if wish.codec != picture_encode::Codec::Vp8)
     }
 
     /// Whether the track stays as it is.
@@ -796,10 +851,13 @@ impl<'a> Change<'a> {
 
     /// Encode the pictures. Nothing if they are copied.
     pub fn encode(&self, data: &mut Data) -> R<Option<Encoded>> {
-        let Some((qp, settings)) = &self.encoder else { return Ok(None) };
+        let (qp, settings) = match &self.encoder {
+            Some(Encoding::H264(qp, settings)) => (qp, settings),
+            Some(Encoding::Other(wish)) => return self.encode_other(*wish, data).map(Some),
+            None => return Ok(None),
+        };
         let mut encoder = Encoder::new(settings, 0)?;
-        let (made, config) = (Made::default(), settings.config());
-        let mut encoded = Encoded { made, config, key_frames: 0, digest: String::new(), errors: 0, greatest: 0, delay: 0, contrasts: BTreeMap::new() };
+        let mut encoded = Encoded::new(Stream::H264(settings.config()));
         let mut made = Making::new();
         // A decoder shows the last picture for as long as the file states for it. All others
         // it shows until the next one, whatever durations their samples have.
@@ -823,7 +881,8 @@ impl<'a> Change<'a> {
                 Ok(())
             },
             |mut picture, (start, witness)| {
-                witness.map_or(Ok(()), |witness| witness.judge(&picture.luma, *qp, picture.qp))?;
+                let how = || [format!("with --qp {qp}, which encodes this picture with {}", picture.qp), "a smaller --qp keeps more".to_string()];
+                witness.map_or(Ok(()), |witness| witness.judge(&picture.luma, how))?;
                 // Nobody needs the samples while the picture waits for its turn.
                 picture.luma = Vec::new();
                 Ok((picture, start))
@@ -854,8 +913,153 @@ impl<'a> Change<'a> {
         Ok(Some(encoded))
     }
 
+    /// What the samples of the new pictures are.
+    fn form(&self, codec: picture_encode::Codec) -> R<Form> {
+        if !self.is_untouched() {
+            self.check_even()?;
+            return Form::for_codec(codec, &self.native([Vec::new(), Vec::new(), Vec::new()]));
+        }
+        // The first picture says it, but for whether a later one is transparent.
+        let first = picture::configuration(self.movie, &self.movie.tracks[self.track], 0)?;
+        let is_opaque = !matches!(first, Codec::Single(_) | Codec::Gif(..) | Codec::Apng(..) | Codec::Webp(..) | Codec::Ffv1(_) | Codec::Plain(_));
+        let (mut found, mut is_enough): (Option<Form>, bool) = (None, false);
+        let form = |Timed { frame, .. }: Timed| {
+            if frame.is_interlaced {
+                return Err(interlaced());
+            }
+            Form::for_codec(codec, &Native { color: self.color, ..frame })
+        };
+        let result = self.pictures()?.each_native(form, |form| {
+            let found = found.get_or_insert(form);
+            found.has_opacity |= form.has_opacity;
+            is_enough = is_opaque || found.has_opacity;
+            // This ends the reading, and nobody sees it.
+            if is_enough { Err(PErr::new("verification_failed", "internal_error", "enough".to_string())) } else { Ok(()) }
+        });
+        match found.filter(|_| is_enough || result.is_ok()) {
+            Some(form) => Ok(form),
+            None => Err(result.err().unwrap_or_else(|| unsupported("no_video_track", "the track shows no picture"))),
+        }
+    }
+
+    /// A finished picture as the other encoders get it.
+    fn native(&self, planes: [Vec<u8>; 3]) -> Native {
+        Native {
+            source_index: 0,
+            random_access: false,
+            width: self.to.0,
+            height: self.to.1,
+            depths: [8; 2],
+            chroma_format: 1,
+            planes: planes.into_iter().map(|plane| plane.into_iter().map(u16::from).collect()).collect(),
+            color: self.color,
+            sample_aspect: None,
+            is_interlaced: false,
+        }
+    }
+
+    /// Encode the pictures with another codec than H.264.
+    fn encode_other(&self, wish: Wish, data: &mut Data) -> R<Encoded> {
+        let is_709 = is_guessed_709(self.layout.from);
+        let form = self.form(wish.codec)?;
+        let encoder = picture_encode::Encoder::new(wish, form, self.to)?;
+        let mut steps = encoder.in_order()?;
+        let (mut made, mut digests) = (Making::new(), Digest::new());
+        let (mut key_frames, mut errors, mut greatest, mut is_same) = (0, 0, 0, true);
+        let mut add = |coded: &picture_encode::Coded, number: usize| {
+            key_frames += coded.is_key as u64;
+            errors += coded.squared_error;
+            greatest = greatest.max(coded.squared_error);
+            digests.update(coded.digest.as_bytes());
+            data.add(&mut made, &coded.data, self.shots[number].duration, 0, coded.is_key)
+        };
+        let fitted = |frame: Native| picture_encode::fitted(frame, wish.codec, &form, is_709);
+        let judged = |coded: &picture_encode::Coded, frame: &Native, witness: Option<Witness>| {
+            let Some(witness) = witness else { return Ok(()) };
+            let luma = picture_encode::luma(coded.shown.as_ref().unwrap_or(frame), &self.color, is_709)?;
+            witness.judge(&luma, || self.how(wish))
+        };
+        // The units since the last key picture.
+        let mut since = 0;
+        let mut is_key = |number: usize| {
+            let is_due = since >= KEY_SECONDS * self.timescale as u64;
+            since = (if is_due { 0 } else { since }) + self.shots[number].duration as u64;
+            is_due
+        };
+        let mut contrasts = Contrasts::default();
+        if self.is_untouched() {
+            let mut shots = self.shots.iter().enumerate().peekable();
+            let mut picture = 0;
+            let read = |Timed { frame, .. }: Timed| {
+                if frame.is_interlaced {
+                    return Err(interlaced());
+                }
+                let fitted = fitted(Native { color: self.color, ..frame })?;
+                let coded = if wish.codec.is_intra() { Some(encoder.encode(&fitted.frame)?) } else { None };
+                // Those that are encoded in order are needed for it.
+                let frame = coded.is_none().then_some(fitted.frame);
+                Ok((coded, frame, fitted.is_same))
+            };
+            self.pictures()?.each_native(read, |(coded, frame, is_kept)| {
+                is_same &= is_kept;
+                while let Some((number, _)) = shots.next_if(|(_, shot)| shot.picture == picture) {
+                    match (&coded, &frame, &mut steps) {
+                        (Some(coded), _, _) => add(coded, number)?,
+                        (None, Some(frame), Some(steps)) => add(&steps.encode(frame, is_key(number))?, number)?,
+                        _ => return Err(PErr::new("verification_failed", "internal_error", "a picture was not encoded".to_string())),
+                    }
+                }
+                picture += 1;
+                Ok(())
+            })?;
+        } else if let Some(steps) = &mut steps {
+            contrasts = self.finished(|planes, number, witness| {
+                let fitted = fitted(self.native(planes))?;
+                is_same &= fitted.is_same;
+                let coded = steps.encode(&fitted.frame, is_key(number))?;
+                judged(&coded, &fitted.frame, witness)?;
+                add(&coded, number)
+            })?;
+        } else {
+            let job = |(planes, number, witness)| {
+                let fitted = fitted(self.native(planes))?;
+                let coded = encoder.encode(&fitted.frame)?;
+                judged(&coded, &fitted.frame, witness)?;
+                Ok((coded, number, fitted.is_same))
+            };
+            let take = |result: R<(picture_encode::Coded, usize, bool)>| {
+                let (coded, number, is_kept) = result?;
+                is_same &= is_kept;
+                add(&coded, number)
+            };
+            let bytes = self.to.0 as usize * self.to.1 as usize * 3;
+            contrasts = in_order(&Helpers::new(processors() - 1), job, take, |push, _| {
+                self.finished(|planes, number, witness| push((planes, number, witness), bytes))
+            })?;
+        }
+        // A rate can leave pictures out.
+        let is_lossless = is_same && self.is_untouched() && encoder.is_exact() && self.repeated.is_none_or(|(_, dropped)| dropped == 0);
+        let mut encoded = Encoded::new(Stream::Other { encoder: Box::new(encoder), is_lossless });
+        (encoded.key_frames, encoded.errors, encoded.greatest) = (key_frames, errors, greatest);
+        encoded.contrasts = contrasts;
+        encoded.made = made.finish();
+        encoded.digest = digests.finish();
+        Ok(encoded)
+    }
+
+    /// How pictures are encoded, and what makes them better.
+    fn how(&self, wish: Wish) -> [String; 2] {
+        use picture_encode::Codec::{Mjpeg, Vp8};
+        let (how, advice) = match wish.codec {
+            Vp8 => (format!("with --qp {}", wish.quantizer), "a smaller --qp keeps more"),
+            Mjpeg => (format!("with --quality {}", wish.quality), "a greater --quality keeps more"),
+            codec => (format!("as {}", codec.name()), "another codec keeps more"),
+        };
+        [how, advice.to_string()]
+    }
+
     /// The track with these pictures, and the paths of the boxes that it no longer has.
-    pub fn new_track(&self, encoded: &Encoded) -> R<(NewTrack, Vec<String>)> {
+    pub fn new_track(&self, encoded: &Encoded, is_quicktime: bool) -> R<(NewTrack, Vec<String>)> {
         let entries = &self.pictures()?.entries;
         // R, G and B were converted. A JPEG or PNG picture says itself what its samples are,
         // whatever stands in the file around it.
@@ -863,7 +1067,19 @@ impl<'a> Change<'a> {
         let is_new = stated.matrix_coefficients == Some(0) || matches!(picture::configuration(self.movie, &self.movie.tracks[self.track], 0)?, Codec::Single(_));
         let color = is_new.then(|| chroma::converted(stated));
         let (reshaped, rearranged) = (self.is_reshaped(), self.is_rearranged());
-        let (entry, left_out) = compose::avc_entry(self.movie, self.track, entries, &encoded.config, self.to, reshaped, rearranged, color.as_ref())?;
+        let (entry, left_out) = match &encoded.stream {
+            Stream::H264(config) => compose::avc_entry(self.movie, self.track, entries, config, self.to, reshaped, rearranged, color.as_ref())?,
+            Stream::Other { encoder, .. } => {
+                let (typ, depth, boxes) = encoder.entry(is_quicktime)?;
+                let looks = (&encoder.form.color, self.pictures()?.stated.sample_aspect);
+                let (entry, mut left_out) = compose::other_entry(self.movie, self.track, entries, (&typ, depth, &boxes), self.to, reshaped, rearranged, looks, is_quicktime)?;
+                let form = &encoder.form;
+                if matches!(form.chroma_format, 1 | 2) && !matches!(form.color.chroma_location, None | Some(0)) && encoder.leaves_places_open() {
+                    left_out.push(format!("moov/trak[{}]: the place of the samples of colour", self.track));
+                }
+                (entry, left_out)
+            }
+        };
         let delay = encoded.delay as i64;
         // -1 stands for a pause.
         let new = |time: i64| if time < 0 { time } else { time.saturating_add(delay) };
@@ -899,22 +1115,41 @@ impl<'a> Change<'a> {
         check("pictures.times", format!("{0} of {0}", count), format!("{same} of {}", all.into_iter().max().unwrap_or(0)));
 
         let mut digests = Digest::new();
-        let read = |frame: DecodedFrame| {
-            let digest = digest(Planes(frame.planes.each_ref().map(|plane| plane.data.as_slice())));
-            let [luma, ..] = frame.planes;
-            Ok((digest, self.drawing.is_some().then_some(luma.data)))
+        let color = match &encoded.stream {
+            Stream::H264(_) => chroma::converted(self.pictures()?.stated.color),
+            Stream::Other { .. } => self.color,
         };
-        let color = chroma::converted(self.pictures()?.stated.color);
         let mut drawing = self.drawing.as_ref().map(|drawing| (drawing, drawing.pen(self.to.0, color)));
         let (mut number, mut seen) = (0, BTreeMap::new());
-        again.each(read, |(digest, luma)| {
+        let mut take = |(digest, luma): (String, Option<Vec<u8>>)| {
             digests.update(digest.as_bytes());
             if let Some(((drawing, pen), luma)) = drawing.as_mut().zip(luma) {
                 seen.extend(drawing.look(pen, number, &luma)?.map(|contrast| (number, contrast)));
             }
             number += 1;
             Ok(())
-        })?;
+        };
+        match &encoded.stream {
+            Stream::H264(_) => {
+                let read = |frame: DecodedFrame| {
+                    let digest = digest(Planes(frame.planes.each_ref().map(|plane| plane.data.as_slice())));
+                    let [luma, ..] = frame.planes;
+                    Ok((digest, self.drawing.is_some().then_some(luma.data)))
+                };
+                again.each(read, take)?;
+            }
+            Stream::Other { encoder, .. } => {
+                let is_709 = is_guessed_709(self.layout.from);
+                let read = |Timed { frame, .. }: Timed| {
+                    let frame = Native { color: encoder.form.color, ..frame };
+                    let luma = self.drawing.is_some().then(|| picture_encode::luma(&frame, &self.color, is_709)).transpose()?;
+                    Ok((picture_encode::digest(&frame), luma))
+                };
+                again.each_native(read, &mut take)?;
+                let shown = picture::shown_colors(composed, self.track, again.stated.color)?;
+                check("pictures.colors", meaning_of(&encoder.form.color), meaning_of(&shown));
+            }
+        }
         check("pictures.decoded", encoded.digest.clone(), digests.finish());
         if let Some(drawing) = &self.drawing {
             let (all, visible) = drawing.count_visible(&encoded.contrasts, &seen);
@@ -984,6 +1219,11 @@ impl<'a> Change<'a> {
             let bits = size(&encoded.made.samples) as f64 * 8.0;
             if seconds > 0.0 { Value::from((bits / seconds).round() as u64) } else { Value::Nothing }
         };
+        let h264 = Form { chroma_format: 1, depth: 8, color: ColorInfo::default(), has_opacity: false };
+        let new = encoded.map(|encoded| match &encoded.stream {
+            Stream::H264(_) => h264,
+            Stream::Other { encoder, .. } => encoder.form,
+        });
         let reason = match action {
             "encoded" => Value::Nothing,
             "turned" => "the file says how players turn the pictures, so their samples are copied".into(),
@@ -998,7 +1238,22 @@ impl<'a> Change<'a> {
                 ("reason", reason),
                 ("input_size", shown(self.orientations[0], self.layout.from)),
                 ("size", shown(self.orientations[1], self.to)),
-                ("qp", self.encoder.as_ref().map_or(Value::Nothing, |encoder| Value::from(encoder.0 as u64))),
+                ("codec", self.encoder.as_ref().map_or(Value::Nothing, |encoder| match encoder {
+                    Encoding::H264(..) => "h264".into(),
+                    Encoding::Other(wish) => wish.codec.name().into(),
+                })),
+                ("chroma", new.map_or(Value::Nothing, |form| form.chroma().into())),
+                ("bits", new.map_or(Value::Nothing, |form| Value::from(form.depth as u64))),
+                ("lossless", encoded.map_or(Value::Nothing, |encoded| matches!(encoded.stream, Stream::Other { is_lossless: true, .. }).into())),
+                ("qp", match &self.encoder {
+                    Some(Encoding::H264(qp, _)) => Value::from(*qp as u64),
+                    Some(Encoding::Other(wish)) if wish.codec == picture_encode::Codec::Vp8 => Value::from(wish.quantizer as u64),
+                    _ => Value::Nothing,
+                }),
+                ("quality", match &self.encoder {
+                    Some(Encoding::Other(wish)) if wish.codec == picture_encode::Codec::Mjpeg => Value::from(wish.quality as u64),
+                    _ => Value::Nothing,
+                }),
                 ("pictures", number(|encoded| encoded.made.samples.count() as u64)),
                 ("key_frames", number(|encoded| encoded.key_frames)),
                 ("psnr_db", encoded.map_or(Value::Nothing, |e| psnr(e.errors, e.made.samples.count() as u64))),
@@ -1019,10 +1274,39 @@ impl<'a> Change<'a> {
     }
 }
 
+/// Whether the track has this codec already.
+fn is_already(movie: &Movie, track: usize, entries: &[usize], codec: picture_encode::Codec) -> R<bool> {
+    let own = &movie.tracks[track];
+    for &entry in entries {
+        if movie.describe(track, entry)?.codec != codec.name() {
+            return Ok(false);
+        }
+        let sample = own.samples.iter().position(|sample| sample.entry as usize == entry);
+        if let (picture_encode::Codec::Hap(format), Some(sample)) = (codec, sample) {
+            if !matches!(picture::configuration(movie, own, sample)?, Codec::Plain(coding) if coding.hap() == Some(format)) {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// What a file says about the colours of its pictures.
+fn meaning_of(color: &ColorInfo) -> String {
+    let number = |value: Option<u8>| value.filter(|&value| value != 2).map_or("?".to_string(), |value| value.to_string());
+    let [primaries, transfer, matrix] = [color.colour_primaries, color.transfer_characteristics, color.matrix_coefficients].map(number);
+    format!("{primaries}/{transfer}/{matrix} {}", if color.full_range { "full" } else { "limited" })
+}
+
+enum Stream {
+    H264(Config),
+    Other { encoder: Box<picture_encode::Encoder>, is_lossless: bool },
+}
+
 /// The pictures that were encoded.
 pub struct Encoded {
     made: Made,
-    config: Config,
+    stream: Stream,
     key_frames: u64,
     /// Of the digests of all pictures as a decoder shows them.
     digest: String,
@@ -1033,6 +1317,12 @@ pub struct Encoded {
     /// The media time at which the first picture appears.
     delay: i32,
     contrasts: Contrasts,
+}
+
+impl Encoded {
+    fn new(stream: Stream) -> Encoded {
+        Encoded { made: Made::default(), stream, key_frames: 0, digest: String::new(), errors: 0, greatest: 0, delay: 0, contrasts: BTreeMap::new() }
+    }
 }
 
 #[cfg(test)]

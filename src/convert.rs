@@ -3,7 +3,6 @@
 //! copied. Into GIF, APNG and WebP it writes the pictures alone.
 //! Specification: docs/convert-spec.md.
 
-use omva::aac::encode::{Encoded, Encoder, Request as Wish, Settings, PRIMING};
 use omva::digest::Digest;
 use omva::filters::recipe::Recipe;
 use omva::filters_sound::recipe::Recipe as SoundRecipe;
@@ -13,10 +12,12 @@ use omva::math::from_decibels;
 use omva::measure::loudness::{Measurement, Meter};
 use omva::movie::{Movie, Sample, Samples};
 use omva::mux::compose::{self, Area, NewTrack, Place, Rates, Resize};
+use omva::picture_encode;
 use omva::reshape::Orientation;
-use omva::mux::{self, passed, Check, Names, Options, Plan, Report, Section, Value};
+use omva::mux::{self, container, passed, Check, Names, Options, Plan, Report, Section, Value};
 use omva::output::{differs_from, write_failed, Temporary};
 use omva::sound::Sound;
+use omva::sound_encode::{Codec, Encoder, Frame, Wish, CODECS};
 use omva::subtitles::{self, read_sample, Changes, Look, Subtitles};
 use omva::{unsupported, PErr, R};
 use std::fs::File;
@@ -71,6 +72,7 @@ fn main() {
             "--true-peak",
             "--limiter",
             "--track",
+            "--sound-codec",
             "--sound-bit-rate",
             "--subtitles",
             "--language",
@@ -86,16 +88,18 @@ fn main() {
             "--fill",
             "--rate",
             "--qp",
+            "--picture-codec",
+            "--quality",
             "--filter",
             "--sound-filter",
             "--plays",
         ],
         arguments: "[--format json|xml|csv] [--faststart | --no-faststart] [--overwrite] <input> --output <path> \
                     [--loudness <LUFS> | --gain <dB>] [--true-peak <dBTP> [--limiter <dB>]] [--track <n>] \
-                    [--sound-bit-rate <bits/s>] [--subtitles <path> [--language <code>]] \
+                    [--sound-codec <name>] [--sound-bit-rate <bits/s>] [--subtitles <path> [--language <code>]] \
                     [--draw-subtitles <path> --font <path> [--font-number <n>]] [--crop <W>x<H>+<X>+<Y>] \
                     [--turn 90|180|270] [--mirror] [--upright] [--size <W>x<H> | --fit <W>x<H> | --fill <W>x<H>] \
-                    [--rate <N>[/<D>]|<decimal>] [--qp <0-51>] \
+                    [--rate <N>[/<D>]|<decimal>] [--picture-codec <name>] [--qp <n>] [--quality <1-100>] \
                     [--filter '<name> [<argument>=<value> ...]' ...] \
                     [--sound-filter '<name> [<argument>=<value> ...]' ...] \
                     [--plays <n>] | --list-filters",
@@ -120,7 +124,27 @@ struct Wanted {
     limiter: Option<f64>,
     /// The number of the track among those with sound, from 1.
     track: usize,
+    /// The name of the codec. Without one it is AAC.
+    codec: Option<String>,
     bit_rate: Option<u32>,
+}
+
+impl Wanted {
+    fn codec(&self) -> R<Codec> {
+        let Some(name) = &self.codec else { return Ok(Codec::Aac) };
+        Codec::of(name).ok_or_else(|| {
+            let names = CODECS.map(|codec| codec.0).join(", ");
+            PErr::new("invalid_argument", "invalid_request", format!("--sound-codec does not know {name}; possible are {names}"))
+        })
+    }
+}
+
+/// The codec that `--picture-codec` names.
+fn picture_codec(name: &str) -> R<picture_encode::Codec> {
+    picture_encode::Codec::of(name).ok_or_else(|| {
+        let names = picture_encode::CODECS.map(|codec| codec.0).join(", ");
+        PErr::new("invalid_argument", "invalid_request", format!("--picture-codec does not know {name}; possible are {names}"))
+    })
 }
 
 struct Request {
@@ -129,6 +153,8 @@ struct Request {
     subtitles: Option<(String, [u8; 3])>,
     drawn: Option<Drawn>,
     pictures: Option<pictures::Wanted>,
+    /// What `--picture-codec` says.
+    picture_codec: Option<String>,
     /// What `--filter` says, in this order.
     filters: Vec<String>,
     /// What `--sound-filter` says.
@@ -181,6 +207,8 @@ impl Request {
         let is_upright = options.is_given("--upright");
         let rate = options.value("--rate", omva::mux::rate)?;
         let qp = options.value("--qp", |value| value.parse().ok())?;
+        let quality = options.value("--quality", |value| value.parse().ok())?;
+        let picture_codec = options.value("--picture-codec", |name| Some(name.to_string()))?;
         let path = |name| options.value(name, |path| Some(path.to_string()));
         let number = options.value("--font-number", |value| value.parse().ok())?;
         let drawn = match (path("--draw-subtitles")?, path("--font")?) {
@@ -189,14 +217,15 @@ impl Request {
             _ => return None,
         };
         let sound_filters: Vec<String> = options.all("--sound-filter").map(str::to_string).collect();
-        // Filters alone leave the volume as it is behind them.
-        let volume = volume.or((!sound_filters.is_empty()).then_some(Volume::Gain(0.0)));
+        let codec = options.value("--sound-codec", |name| Some(name.to_string()))?;
+        // Filters and another codec alone leave the volume as it is.
+        let volume = volume.or((!sound_filters.is_empty() || codec.is_some()).then_some(Volume::Gain(0.0)));
         let filters: Vec<String> = options.all("--filter").map(str::to_string).collect();
         let is_about_pictures = !filters.is_empty() || is_upright || turn != Orientation::UPRIGHT || frame.is_some() || crop.is_some() || rate.is_some();
         let is_for_screens = animation::format_of(&options.output).is_some();
         let plays = options.value("--plays", |value| value.parse().ok())?;
-        let wanted = pictures::Wanted { crop, turn, is_upright, frame, rate, qp, is_for_screens };
-        let pictures = (is_for_screens || is_about_pictures || qp.is_some() || drawn.is_some()).then_some(wanted);
+        let wanted = pictures::Wanted { crop, turn, is_upright, frame, rate, qp, quality, codec: None, is_for_screens };
+        let pictures = (is_for_screens || is_about_pictures || qp.is_some() || quality.is_some() || picture_codec.is_some() || drawn.is_some()).then_some(wanted);
         if volume.is_none() && is_about_sound || subtitles.is_none() && language.is_some() {
             return None;
         }
@@ -207,10 +236,11 @@ impl Request {
             return None;
         }
         Some(Request {
-            sound: volume.map(|volume| Wanted { volume, true_peak, limiter, track: track.unwrap_or(1), bit_rate }),
+            sound: volume.map(|volume| Wanted { volume, true_peak, limiter, track: track.unwrap_or(1), codec, bit_rate }),
             subtitles: subtitles.map(|path| (path, language.unwrap_or(*b"und"))),
             drawn,
             pictures,
+            picture_codec,
             filters,
             sound_filters,
             plays,
@@ -219,8 +249,16 @@ impl Request {
 
     fn check_numbers(&self) -> R<()> {
         let refuse = |message: &str| Err(PErr::new("invalid_argument", "invalid_range", message));
-        if self.pictures.is_some_and(|wanted| wanted.qp.is_some_and(|qp| qp > 51)) {
-            return refuse("--qp must be a number from 0 to 51");
+        if let Some(wanted) = &self.pictures {
+            let codec = self.picture_codec.as_deref().unwrap_or("h264");
+            match (wanted.qp, codec) {
+                (Some(52..), "h264") => return refuse("--qp must be a number from 0 to 51"),
+                (Some(128..), "vp8") => return refuse("--qp must be a number from 0 to 127 for VP8"),
+                _ => {}
+            }
+            if wanted.quality.is_some_and(|quality| !(1..=100).contains(&quality)) {
+                return refuse("--quality must be a number from 1 to 100");
+            }
         }
         let is_rate = |(number, parts): (u32, u32)| number > 0 && parts > 0 && number <= 1_000_000 && number.div_ceil(parts) <= 1000 && parts / number <= 1000;
         if self.pictures.is_some_and(|wanted| wanted.rate.is_some_and(|rate| !is_rate(rate))) {
@@ -362,9 +400,8 @@ struct Change {
     shaped: Option<f64>,
     loudness: Option<f64>,
     limited: Limited,
-    /// The bits per second, and the settings of the encoder. `None` if the
-    /// sound is copied.
-    encoder: Option<(u32, Settings)>,
+    /// `None` if the sound is copied.
+    encoder: Option<Wish>,
 }
 
 /// The gain in decibels that fulfils the request if nothing else is done.
@@ -507,8 +544,7 @@ struct Data<'a> {
     length: u64,
 }
 
-/// The samples of a track that is being written, and a digest of them and of
-/// their sizes.
+/// The samples of a track that is being written, and a digest of their bytes.
 struct Making {
     samples: Samples,
     digest: Digest,
@@ -520,7 +556,7 @@ impl Making {
     }
 
     fn finish(self) -> Made {
-        Made { samples: self.samples, digest: self.digest.finish() }
+        Made { digest: with_sizes(self.digest, &self.samples), samples: self.samples }
     }
 }
 
@@ -531,10 +567,6 @@ struct Made {
     digest: String,
 }
 
-fn digest_sample(digest: &mut Digest, bytes: &[u8]) {
-    digest.update(&(bytes.len() as u64).to_be_bytes());
-    digest.update(bytes);
-}
 
 impl Data<'_> {
     /// `shift` is the composition offset.
@@ -542,21 +574,44 @@ impl Data<'_> {
         let size = u32::try_from(bytes.len()).map_err(|_| unsupported("unsupported_format", "a sample is too large"))?;
         let sample = Sample { offset: self.length, size, time: 0, duration, shift, sync, depends: 0, entry: 0 };
         made.samples.push(1, &sample);
-        digest_sample(&mut made.digest, bytes);
+        self.write(made, bytes)
+    }
+
+    /// Add samples of the same size that last one unit each.
+    fn add_even(&mut self, made: &mut Making, bytes: &[u8], count: usize) -> R<()> {
+        let long = || unsupported("unsupported_format", "a part of the sound is too long");
+        let size = u32::try_from(bytes.len() / count.max(1)).map_err(|_| long())?;
+        let sample = Sample { offset: self.length, size, time: 0, duration: 1, shift: 0, sync: true, depends: 0, entry: 0 };
+        made.samples.push(u32::try_from(count).map_err(|_| long())?, &sample);
+        self.write(made, bytes)
+    }
+
+    fn write(&mut self, made: &mut Making, bytes: &[u8]) -> R<()> {
+        made.digest.update(bytes);
         self.length += bytes.len() as u64;
         self.file.write_all(bytes).map_err(write_failed)
     }
 }
 
-/// A track of a movie read back: the digest that [`Data::add`] formed of it.
+/// The digest of the bytes of some samples, together with their sizes.
+fn with_sizes(mut digest: Digest, samples: &Samples) -> String {
+    for (count, size) in samples.sizes().runs() {
+        digest.update(&[count.to_be_bytes(), size.to_be_bytes()].concat());
+    }
+    digest.finish()
+}
+
+/// A track of a movie read back: the digest that [`Making`] formed of it.
 fn read_back(movie: &Movie, track: usize) -> R<String> {
     let (mut digest, mut bytes) = (Digest::new(), Vec::new());
-    for sample in movie.tracks[track].samples.iter() {
-        bytes.resize(sample.size as usize, 0);
-        movie.read(sample.offset, &mut bytes)?;
-        digest_sample(&mut digest, &bytes);
+    let samples = &movie.tracks[track].samples;
+    let mut places = samples.places(0..samples.count());
+    while let Some(row) = places.next_row(1 << 20, usize::MAX) {
+        bytes.resize(row.bytes as usize, 0);
+        movie.read(row.offset, &mut bytes)?;
+        digest.update(&bytes);
     }
-    Ok(digest.finish())
+    Ok(with_sizes(digest, samples))
 }
 
 // ===================== The sound track =====================
@@ -566,7 +621,43 @@ struct SoundTrack {
     made: Made,
     /// What a decoder plays of it.
     level: Measurement,
+    /// A digest of that.
+    played: String,
     rates: Rates,
+    entry: Entry,
+    /// How many samples were beyond full scale, which the codec cannot express.
+    clipped: u64,
+}
+
+/// What describes the codec of the new track.
+enum Entry {
+    /// The AudioSpecificConfig of AAC.
+    Aac(Vec<u8>),
+    /// A whole sample entry.
+    Other(Vec<u8>),
+}
+
+/// A digest of the samples that a decoder plays, by channel.
+struct Played(Vec<Digest>);
+
+impl Played {
+    fn new(channels: usize) -> Played {
+        Played((0..channels).map(|_| Digest::new()).collect())
+    }
+
+    fn push(&mut self, samples: &[&[f32]]) {
+        for (digest, samples) in self.0.iter_mut().zip(samples) {
+            let mut bytes = [0; 4096];
+            for samples in samples.chunks(1024) {
+                bytes.chunks_exact_mut(4).zip(samples).for_each(|(place, sample)| place.copy_from_slice(&(sample + 0.0).to_le_bytes()));
+                digest.update(&bytes[..4 * samples.len()]);
+            }
+        }
+    }
+
+    fn finish(self) -> String {
+        self.0.into_iter().map(Digest::finish).collect::<Vec<_>>().join(" ")
+    }
 }
 
 /// Collects frames, and measures what a decoder plays for them.
@@ -574,6 +665,9 @@ struct Frames<'a, 'b> {
     data: &'a mut Data<'b>,
     made: Making,
     level: Level,
+    played: Played,
+    /// The first bytes of the first frame.
+    first: Vec<u8>,
     /// How many samples of each channel come before the sound, and how many of
     /// it are left.
     priming: usize,
@@ -581,13 +675,21 @@ struct Frames<'a, 'b> {
 }
 
 impl Frames<'_, '_> {
-    fn take(&mut self, frames: Vec<Encoded>) -> R<()> {
+    fn take(&mut self, frames: Vec<Frame>) -> R<()> {
         for frame in frames {
-            self.data.add(&mut self.made, &frame.data, FRAME as u32, 0, true)?;
-            let first = self.priming.min(FRAME);
-            let count = self.left.min((FRAME - first) as u64);
+            let length = frame.length();
+            if self.first.is_empty() {
+                self.first = frame.data[..frame.data.len().min(64)].to_vec();
+            }
+            match frame.is_divided {
+                true => self.data.add_even(&mut self.made, &frame.data, length)?,
+                false => self.data.add(&mut self.made, &frame.data, length as u32, 0, true)?,
+            }
+            let first = self.priming.min(length);
+            let count = self.left.min((length - first) as u64);
             let played: Vec<&[f32]> = frame.played.iter().map(|samples| &samples[first..first + count as usize]).collect();
             self.level.push(&played);
+            self.played.push(&played);
             self.priming -= first;
             self.left -= count;
         }
@@ -595,9 +697,14 @@ impl Frames<'_, '_> {
     }
 }
 
-/// What the sample entry states about the sizes of the frames.
-fn rates(samples: &Samples, sound: &Sound) -> Rates {
+/// What the sample entry of AAC states about the sizes of the frames.
+fn rates(samples: &Samples, sound: &Sound, codec: Codec) -> Rates {
     let bits = |bytes: u64| u32::try_from(bytes * 8).unwrap_or(u32::MAX);
+    let average = samples.bytes(0..samples.count()) as u128 * sound.sample_rate as u128 / samples.length().max(1) as u128;
+    let average = bits(average as u64);
+    if codec != Codec::Aac {
+        return Rates { buffer: 0, greatest: 0, average };
+    }
     let sizes: Vec<u64> = samples.sizes().from(0).map(u64::from).collect();
     // As many frames as begin within a second.
     let second = (sound.sample_rate as usize).div_ceil(FRAME).min(sizes.len());
@@ -607,14 +714,15 @@ fn rates(samples: &Samples, sound: &Sound) -> Rates {
         sum = sum + next - first;
         greatest = greatest.max(sum);
     }
-    let average = sizes.iter().sum::<u64>() * sound.sample_rate as u64 / samples.length().max(1) as u64;
-    Rates { buffer: 6144 / 8 * sound.channels as u32, greatest: bits(greatest), average: bits(average) }
+    Rates { buffer: 6144 / 8 * sound.channels as u32, greatest: bits(greatest), average }
 }
 
 /// Encode the sound in this shape.
-fn encode(sound: &Filtered, settings: &Settings, shape: Shape, data: &mut Data) -> R<(SoundTrack, Limited)> {
-    let mut encoder = Encoder::new(settings);
-    let mut frames = Frames { data, made: Making::new(), level: Level::new(sound), priming: PRIMING, left: sound.samples };
+fn encode(sound: &Filtered, wish: Wish, is_for_quicktime: bool, shape: Shape, data: &mut Data) -> R<(SoundTrack, Limited)> {
+    let mut encoder = Encoder::new(wish)?;
+    let priming = wish.codec.priming();
+    let (level, played) = (Level::new(sound), Played::new(sound.channels));
+    let mut frames = Frames { data, made: Making::new(), level, played, first: Vec::new(), priming, left: sound.samples };
     let mut count = 0;
     let limited = shaped(sound, shape, |samples| {
         count += samples[0].len() as u64;
@@ -624,19 +732,23 @@ fn encode(sound: &Filtered, settings: &Settings, shape: Shape, data: &mut Data) 
     if count != sound.samples || frames.left > 0 {
         return Err(PErr::new("verification_failed", "mismatch", "the sound does not have as many samples as the file states"));
     }
-    let (mut made, level) = (frames.made.finish(), frames.level);
+    let (mut made, level, played) = (frames.made.finish(), frames.level, frames.played.finish());
     // The media ends with the sound, within its last frame.
-    let behind = made.samples.length() - (PRIMING as u64 + sound.samples) as i64;
+    let behind = made.samples.length() - (priming as u64 + sound.samples) as i64;
     made.samples.lengthen(-behind).ok_or_else(|| unsupported("unsupported_format", "the sound is too long"))?;
-    let rates = rates(&made.samples, sound);
-    Ok((SoundTrack { made, level: level.meter.finish(), rates }, limited))
+    let entry = match encoder.config() {
+        Some(config) => Entry::Aac(config),
+        None => Entry::Other(encoder.entry(is_for_quicktime, &frames.first)?),
+    };
+    let rates = rates(&made.samples, sound, wish.codec);
+    Ok((SoundTrack { made, level: level.meter.finish(), played, rates, entry, clipped: encoder.clipped }, limited))
 }
 
 /// Encode the sound in the shape of `change`. If encoding changes the loudness too
 /// much, as the noise of a low bit rate can, or raises a peak above the limit, again
 /// in other shapes. `change` states the last one then.
-fn encode_to(wanted: &Wanted, change: &mut Change, settings: &Settings, data: &mut Data) -> R<SoundTrack> {
-    let (mut track, mut limited) = encode(&change.sound, settings, change.shape, data)?;
+fn encode_to(wanted: &Wanted, change: &mut Change, wish: Wish, is_for_quicktime: bool, data: &mut Data) -> R<SoundTrack> {
+    let (mut track, mut limited) = encode(&change.sound, wish, is_for_quicktime, change.shape, data)?;
     let mut room = None;
     for _ in 0..ATTEMPTS {
         let (level, limit) = (&track.level, wanted.true_peak.filter(|_| wanted.limiter.is_some()));
@@ -644,6 +756,19 @@ fn encode_to(wanted: &Wanted, change: &mut Change, settings: &Settings, data: &m
         let is_good = is_near(change.loudness, level.integrated_lufs);
         if above <= 0.0 && is_good {
             break;
+        }
+        if track.clipped > 0 && !is_good {
+            // More gain would only cut more of them off.
+            let peak = change.level.sample_peak_dbfs.map_or(0.0, |peak| peak + change.shape.gain);
+            let message = format!(
+                "{} samples are beyond full scale, by up to {peak:.2} dB. {} has no room for them, and without them the loudness is {:.2} instead of {:.2} LUFS; a --gain that is {:.2} dB lower leaves none beyond it, and pcm_f32le keeps them",
+                track.clipped,
+                wish.codec.name(),
+                level.integrated_lufs.unwrap_or(f64::NEG_INFINITY),
+                change.loudness.unwrap_or(f64::NEG_INFINITY),
+                (peak * 100.0).ceil() / 100.0,
+            );
+            return Err(PErr::new("verification_failed", "target_unreachable", &message));
         }
         if let Some(limit) = limit.filter(|_| above > 0.0) {
             // Where the peaks were before the sound was encoded, less what that has
@@ -660,7 +785,7 @@ fn encode_to(wanted: &Wanted, change: &mut Change, settings: &Settings, data: &m
                 // Only the peaks are wrong, so the gain stays.
                 change.shape = choose_shape(wanted, &change.sound, &change.level, change.shape.gain, room)?;
                 change.shaped = loudness_in(&change.sound, &change.level, change.shape)?;
-                (track, limited) = encode(&change.sound, settings, change.shape, data)?;
+                (track, limited) = encode(&change.sound, wish, is_for_quicktime, change.shape, data)?;
                 continue;
             }
         }
@@ -671,7 +796,7 @@ fn encode_to(wanted: &Wanted, change: &mut Change, settings: &Settings, data: &m
         let gain = shape.gain + if is_good { 0.0 } else { target - change.shaped.unwrap_or(target) };
         (change.shape, change.shaped) = search(wanted, sound, level, target, gain, room)?;
         // What was written before stays in the temporary file. Nothing refers to it.
-        (track, limited) = encode(&change.sound, settings, change.shape, data)?;
+        (track, limited) = encode(&change.sound, wish, is_for_quicktime, change.shape, data)?;
     }
     change.limited = limited;
     Ok(track)
@@ -803,14 +928,40 @@ fn sound_of(movie: &Movie, track: usize) -> R<Sound> {
     Ok(sound)
 }
 
-/// The bits per second if none are requested (specification §4.4).
+/// The bits per second of AAC if none are requested (specification §4.4).
 fn default_rate(movie: &Movie, sound: &Sound) -> u32 {
     let track = &movie.tracks[sound.stream_index];
     let (samples, channels) = (&track.samples, sound.channels as u64);
     let bits = samples.bytes(0..samples.count()) as u128 * 8 * track.timescale as u128;
-    let average = (bits / samples.length().max(1) as u128).min(u32::MAX as u128) as u64;
+    // How many bits a codec without losses needs says nothing about what AAC needs.
+    let is_exact = sound.bits.is_some() || sound.codec.starts_with("pcm_");
+    let average = if is_exact { 128_000 * channels } else { (bits / samples.length().max(1) as u128).min(u32::MAX as u128) as u64 };
     let most = 6144 * channels * sound.sample_rate as u64 / FRAME as u64;
     average.max(96_000 * channels).min(most) as u32
+}
+
+/// The bits of a sample of FLAC: those of the input if it has kept them. Real numbers
+/// have 24 that count, and what a codec with losses gives back does not have more than 16.
+fn depth(sound: &Sound) -> u8 {
+    match sound.bits {
+        Some(bits) => bits.next_multiple_of(8).clamp(16, 24) as u8,
+        None if sound.codec.starts_with("pcm_") => 24,
+        None => 16,
+    }
+}
+
+/// Whether the output plays exactly the samples of the input.
+fn is_lossless(change: &Change, wish: &Wish) -> bool {
+    let Change { sound, shape, .. } = change;
+    let is_unchanged = shape.gain == 0.0 && shape.ceiling.is_none() && sound.recipe.is_none();
+    let keeps = match (wish.codec, sound.bits) {
+        (Codec::Flac, Some(bits)) => bits <= wish.depth as u32,
+        // Samples are 32-bit real numbers on their way, which have 24 bits that count.
+        (Codec::Pcm(pcm), Some(bits)) => bits <= 24 && (pcm.is_float || bits as usize <= 8 * pcm.bytes),
+        (Codec::Pcm(pcm), None) => pcm.is_float && sound.codec.starts_with("pcm_f32"),
+        _ => false,
+    };
+    is_unchanged && keeps
 }
 
 fn run(options: &Options, request: &Request) -> R<Report> {
@@ -841,6 +992,23 @@ fn run(options: &Options, request: &Request) -> R<Report> {
     if request.plays.is_some_and(|plays| plays > 65535) {
         return Err(PErr::new("invalid_argument", "invalid_range", "--plays must be a number from 0, for without end, to 65535"));
     }
+    let wanted_pictures = match (request.pictures, &request.picture_codec) {
+        (Some(wanted), Some(name)) => {
+            let codec = picture_codec(name)?;
+            if animation.is_some() {
+                return Err(PErr::new("invalid_argument", "invalid_request", "--picture-codec is about movies, and the name of the output asks for GIF, APNG or WebP"));
+            }
+            if wanted.qp.is_some() && !matches!(codec, picture_encode::Codec::H264 | picture_encode::Codec::Vp8) {
+                return Err(PErr::new("invalid_argument", "invalid_request", format!("--qp is about h264 and vp8, and {name} has no such number")));
+            }
+            container::check_codec(&options.output, codec.name(), codec.needs_quicktime())?;
+            Some(pictures::Wanted { codec: Some(codec), ..wanted })
+        }
+        (wanted, _) => wanted,
+    };
+    if request.pictures.is_some_and(|wanted| wanted.quality.is_some()) && request.picture_codec.as_deref() != Some("mjpeg") {
+        return Err(PErr::new("invalid_argument", "invalid_request", "--quality is about --picture-codec mjpeg, and other codecs have no such number"));
+    }
     // Pictures that are encoded again can have a codec that the output has no place for.
     let inputs = options.open(false, |movie, index| animation.is_none() && (request.pictures.is_none() || movie.tracks[index].kind != "video"))?;
     let movie = &inputs[0];
@@ -848,16 +1016,23 @@ fn run(options: &Options, request: &Request) -> R<Report> {
     let sound = match &request.sound {
         Some(wanted) => {
             let sound = Filtered { sound: sound_of(movie, wanted.track)?, recipe: None, input: None }.with(&request.sound_filters)?;
-            let bit_rate = wanted.bit_rate.unwrap_or_else(|| default_rate(movie, &sound));
-            let settings = Wish { sample_rate: sound.sample_rate, channels: sound.channels, bit_rate };
-            Some((wanted, sound, bit_rate, Settings::new(settings)?))
+            let codec = wanted.codec()?;
+            if wanted.codec.is_some() {
+                container::check_codec(&options.output, codec.name(), codec.needs_quicktime())?;
+            }
+            let Sound { sample_rate, channels, samples, .. } = sound.sound;
+            let bit_rate = codec.bit_rate(wanted.bit_rate, default_rate(movie, &sound), sample_rate, channels)?;
+            let wish = Wish { codec, sample_rate, channels, samples, bit_rate, depth: depth(&sound) };
+            // Refuses what the codec cannot do before the work begins.
+            Encoder::new(wish)?;
+            Some((wanted, sound, wish))
         }
         None => None,
     };
     let texts = request.drawn.as_ref().map(|Drawn { path, font, number }| drawn::Texts::read(path, font, *number)).transpose()?;
     let filters: Vec<&str> = request.filters.iter().map(String::as_str).collect();
     let recipe = (!filters.is_empty()).then(|| Recipe::read(&filters)).transpose()?;
-    let pictures = request.pictures.map(|wanted| pictures::Change::new(movie, wanted, texts.as_ref(), recipe.as_ref())).transpose()?;
+    let pictures = wanted_pictures.map(|wanted| pictures::Change::new(movie, wanted, texts.as_ref(), recipe.as_ref())).transpose()?;
     if let Some((format, pictures)) = animation.zip(pictures.as_ref()) {
         return animation::run(options, &inputs, pictures, format, request.plays.unwrap_or(0));
     }
@@ -866,7 +1041,7 @@ fn run(options: &Options, request: &Request) -> R<Report> {
     let resize = pictures.as_ref().and_then(|pictures| pictures.resize);
     let text = path.map(|path| read_subtitles(path, movie, resize.as_ref())).transpose()?;
     let mut change = match sound {
-        Some((wanted, sound, bit_rate, settings)) => {
+        Some((wanted, sound, wish)) => {
             let level = measure(&sound, Shape { gain: 0.0, ceiling: None })?;
             let gain = choose_gain(wanted, &level)?;
             let shape = choose_shape(wanted, &sound, &level, gain, None);
@@ -884,8 +1059,9 @@ fn run(options: &Options, request: &Request) -> R<Report> {
                 }
             };
             let is_below = wanted.true_peak.is_none_or(|limit| level.true_peak_dbtp.is_none_or(|peak| peak <= limit));
-            let is_good = shape.gain.abs() <= TOLERANCE && is_below && wanted.bit_rate.is_none() && sound.recipe.is_none();
-            let encoder = (!is_good).then_some((bit_rate, settings));
+            let is_same = wanted.codec.as_ref().is_none_or(|name| *name == movie.tracks[sound.stream_index].codec);
+            let is_good = is_same && shape.gain.abs() <= TOLERANCE && is_below && wanted.bit_rate.is_none() && sound.recipe.is_none();
+            let encoder = (!is_good).then_some(wish);
             Some(Change { sound, level, shape, shaped, loudness, limited: Limited::default(), encoder })
         }
         None => None,
@@ -916,15 +1092,19 @@ fn run(options: &Options, request: &Request) -> R<Report> {
         }
     };
     let movie = plain.first().unwrap_or(movie);
-    let pictures = request.pictures.map(|wanted| pictures::Change::new(movie, wanted, texts.as_ref(), recipe.as_ref())).transpose()?;
+    let pictures = wanted_pictures.map(|wanted| pictures::Change::new(movie, wanted, texts.as_ref(), recipe.as_ref())).transpose()?;
 
+    // In MP4 files, some codecs have no name or one that few programs know.
+    let has_own_entry = change.as_ref().and_then(|change| change.encoder).is_some_and(|wish| matches!(wish.codec, Codec::Pcm(_) | Codec::Law(_) | Codec::Adpcm(_)));
+    let has_own_entry = has_own_entry || pictures.as_ref().is_some_and(|pictures| pictures.has_own_entry());
+    let is_for_quicktime = has_own_entry && container::is_named_mov(&options.output) || compose::is_for_quicktime(movie)?;
     let mut checks = Vec::new();
     let file = Temporary::create(&options.output)?;
     let mut data = Data { file: BufWriter::with_capacity(1 << 20, &file.file), length: 0 };
     let mut encoded = None;
     if let (Some(change), Some(wanted)) = (&mut change, &request.sound) {
-        if let Some((_, settings)) = change.encoder.clone() {
-            let track = encode_to(wanted, change, &settings, &mut data)?;
+        if let Some(wish) = change.encoder {
+            let track = encode_to(wanted, change, wish, is_for_quicktime, &mut data)?;
             checks.extend(check_level(&track.level, change, wanted)?);
             encoded = Some(track);
         }
@@ -938,26 +1118,37 @@ fn run(options: &Options, request: &Request) -> R<Report> {
     let mut new_level = None;
     let encoded = change.as_ref().zip(encoded.as_ref()).map(|(change, track)| (change, &change.sound, track));
     if let Some((change, sound, track)) = encoded {
-        new_level = Some((&track.level, track.rates.average));
+        new_level = Some(track);
         let units = |samples: u64| (samples as f64 / sound.sample_rate as f64 * movie.timescale as f64).round() as u64;
         let start = (sound.start_time * movie.timescale as f64).round() as u64;
-        let mut edits = vec![(start, -1), (units(sound.samples).max(1), PRIMING as i64)];
+        let priming = change.encoder.map_or(0, |wish| wish.codec.priming());
+        let mut edits = vec![(start, -1), (units(sound.samples).max(1), priming as i64)];
         edits.retain(|edit| edit.0 > 0);
-        let config = change.encoder.as_ref().map_or(Vec::new(), |(_, settings)| settings.config());
+        if start == 0 && priming == 0 {
+            // The media is the sound, and its clock is finer than that of the movie.
+            edits.clear();
+        }
         let Rates { buffer, greatest, average } = track.rates;
         let rates = Rates { buffer, greatest, average };
+        let (entry, groups) = match &track.entry {
+            Entry::Aac(config) => {
+                let entry = compose::aac_entry(config, sound.sample_rate, sound.channels, rates, is_for_quicktime)?;
+                (entry, compose::aac_roll(track.made.samples.count() as u32)?)
+            }
+            Entry::Other(entry) => (entry.clone(), Vec::new()),
+        };
         tracks.push(NewTrack {
             place: Place::Of(sound.stream_index),
-            entry: compose::aac_entry(movie, &config, sound.sample_rate, sound.channels, rates)?,
+            entry,
             timescale: sound.sample_rate,
-            groups: compose::aac_roll(track.made.samples.count() as u32)?,
+            groups,
             samples: track.made.samples.clone(),
             edits,
         });
     }
     let drawn = pictures.as_ref().zip(drawn.as_ref());
     if let Some((pictures, encoded)) = drawn {
-        let (track, left_out) = pictures.new_track(encoded)?;
+        let (track, left_out) = pictures.new_track(encoded, is_for_quicktime)?;
         not_carried_over.extend(left_out);
         tracks.push(track);
     }
@@ -971,7 +1162,7 @@ fn run(options: &Options, request: &Request) -> R<Report> {
             edits: Vec::new(),
         });
     }
-    let composed = compose::compose(movie, Input::open(&file.path)?, &tracks, resize.as_ref())?;
+    let composed = compose::compose(movie, Input::open(&file.path)?, &tracks, resize.as_ref(), is_for_quicktime)?;
     let left_out = composed.left_out;
     let composed = [composed.movie];
 
@@ -987,6 +1178,15 @@ fn run(options: &Options, request: &Request) -> R<Report> {
         check("sound.samples", sound.samples.to_string(), again.samples.to_string());
         let units = |sound: &Sound| (sound.start_time * movie.timescale as f64).round().to_string();
         check("sound.start_time", units(sound), units(&again));
+        if matches!(track.entry, Entry::Other(_)) {
+            // That the file describes the samples rightly shows only if it is decoded.
+            let mut played = Played::new(again.channels);
+            again.decode(|samples| {
+                played.push(&borrowed(samples));
+                Ok(())
+            })?;
+            check("sound.played_digest", track.played.clone(), played.finish());
+        }
         check("sound.payload_digest", track.made.digest.clone(), read_back(&composed[0], sound.stream_index)?);
     }
     if let Some((pictures, encoded)) = drawn {
@@ -1049,18 +1249,18 @@ fn run(options: &Options, request: &Request) -> R<Report> {
     Ok(report)
 }
 
-/// What the report states about the sound. `new` is what was measured of the
-/// encoded sound, and its average rate.
-fn sound_section(change: &Change, new: Option<(&Measurement, u32)>) -> Section {
+/// What the report states about the sound.
+fn sound_section(change: &Change, new: Option<&SoundTrack>) -> Section {
     let decibels = |value: Option<f64>| match value.filter(|value| value.is_finite()) {
         Some(value) => Value::Plain(format!("{:.2}", (value * 100.0).round() / 100.0 + 0.0)),
         None => Value::Nothing,
     };
-    let output = new.map_or(&change.level, |new| new.0);
+    let output = new.map_or(&change.level, |new| &new.level);
     let input = change.sound.input.as_ref().unwrap_or(&change.level);
     let is_encoded = change.encoder.is_some();
     let seconds = change.limited.samples as f64 / change.sound.sample_rate as f64;
-    let reason = "the volume is as requested already, so encoding would only cost quality";
+    let reason = "the sound is as requested already, so encoding would only cost quality";
+    let wish = change.encoder.as_ref();
     Section {
         name: "sound",
         element: "sound",
@@ -1076,8 +1276,11 @@ fn sound_section(change: &Change, new: Option<(&Measurement, u32)>) -> Section {
             ("output_lufs", decibels(output.integrated_lufs)),
             ("output_true_peak_dbtp", decibels(output.true_peak_dbtp)),
             ("samples", change.sound.samples.into()),
-            ("bit_rate", change.encoder.as_ref().map_or(Value::Nothing, |(rate, _)| Value::from(*rate as u64))),
-            ("average_bit_rate", new.map_or(Value::Nothing, |new| Value::from(new.1 as u64))),
+            ("codec", wish.map_or(Value::Nothing, |wish| wish.codec.name().into())),
+            ("lossless", wish.map_or(Value::Nothing, |wish| is_lossless(change, wish).into())),
+            ("clipped_samples", new.map_or(Value::Nothing, |new| Value::from(new.clipped))),
+            ("bit_rate", wish.filter(|wish| wish.bit_rate > 0).map_or(Value::Nothing, |wish| Value::from(wish.bit_rate as u64))),
+            ("average_bit_rate", new.map_or(Value::Nothing, |new| Value::from(new.rates.average as u64))),
             ("filters", change.sound.recipe.as_ref().map_or(Value::Nothing, |recipe| recipe.names().join(", ").into())),
         ],
         row_per_field: false,

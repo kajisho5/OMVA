@@ -10,7 +10,7 @@ use crate::mux::compose::full;
 use crate::mux::foreign::{self, Facts, Foreign, ForeignTrack, Played};
 use crate::mux::new_entries::{self, PictureFacts};
 use crate::transport::frames_of;
-use crate::{corrupt, unsupported, PErr, R};
+use crate::{adpcm_file, corrupt, unsupported, PErr, R};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -237,6 +237,10 @@ fn video(s: &Stream, first: &[u8]) -> R<(Vec<u8>, (f64,f64), bool)> {
     let facts = PictureFacts { width, height, ..Default::default() };
     let (entry, independent) = match &d[16..20] {
         b"MJPG"|b"JPEG"|b"mjpg" => (new_entries::pictures(b"jpeg", &[], &facts)?, true),
+        b"FFV1" => {
+            let record = if d.len()>40 { boxed(b"glbl",&d[40..])? } else { Vec::new() };
+            (new_entries::pictures(b"FFV1", &record, &facts)?, false)
+        }
         b"PNG "|b"png " => (new_entries::pictures(b"png ", &[], &facts)?, true),
         b"FMP4"|b"DIVX"|b"XVID"|b"DX50"|b"mp4v"|b"MP4V" => {
             let esds = new_entries::esds(0x20, false, &d[40..])?;
@@ -262,7 +266,6 @@ fn video(s: &Stream, first: &[u8]) -> R<(Vec<u8>, (f64,f64), bool)> {
             // format instead of attributing a different layout to these bytes.
             let name: &[u8] = match &d[16..20] {
                 [0,0,0,0]|b"YUY2"|b"UYVY"|b"I420"|b"YV12"|b"NV12" => b"V_UNCOMPRESSED",
-                b"FFV1" => b"V_FFV1",
                 b"H264"|b"h264"|b"X264" => b"h264",
                 tag if tag.iter().all(u8::is_ascii_graphic) => tag,
                 _ => return Err(limit("unsupported AVI bitmap compression")),
@@ -312,7 +315,10 @@ fn audio(s: &Stream) -> R<(Vec<u8>, Option<u32>)> {
             let [a,b] = kind.to_be_bytes();
             // A-law and µ-law: every point in time is a sample, as in all other formats.
             let frame = (matches!(kind,6|7) && bits==8 && align==channels && u64::from(s.scale)*u64::from(rate)==u64::from(s.rate)).then_some(u32::from(align));
-            Ok((sound(&[b'm',b's',a,b], &boxed(b"strf",d)?, bits)?,frame))
+            let typ = [b'm',b's',a,b];
+            let adpcm = adpcm_file::Config::of_windows(d)?;
+            let entry = adpcm.map(|v| v.entry(&typ,d)).unwrap_or_else(|| sound(&typ, &boxed(b"strf",d)?, bits))?;
+            Ok((entry,frame))
         }
     }
 }
@@ -367,7 +373,15 @@ fn track(input: &Input, h: Header, packets: Vec<Packet>, lost: &mut BTreeSet<Str
     };
     let mut samples = Samples::default();
     let scale = if pcm.is_some() { 1 } else { s.scale };
-    let timescale = if pcm.is_some() { s.rate/s.scale } else { s.rate };
+    // The rate of ADPCM is often stated in whole bytes a second. Its blocks tell the exact time.
+    let adpcm = if is_video { None } else { adpcm_file::Config::of_windows(&s.format)? };
+    if let Some(config) = &adpcm {
+        let unit = if s.sample_size != 0 { s.sample_size } else { packets.iter().map(|p| p.place.length).find(|&length| length>0).unwrap_or(0) };
+        let (stated, exact) = (u128::from(s.rate)*config.frames(unit as usize)? as u128, u128::from(config.rate)*u128::from(s.scale));
+        // The rate of the samples says how the sound is played.
+        if stated.abs_diff(exact)*50 > exact { lost.insert("the speed in the header of an ADPCM stream, which its format contradicts".into()); }
+    }
+    let timescale = match &adpcm { Some(config) => config.rate, _ if pcm.is_some() => s.rate/s.scale, _ => s.rate };
     let mut ticks = u64::from(h.start);
     let mut index = 0;
     while index < packets.len() {
@@ -401,16 +415,23 @@ fn track(input: &Input, h: Header, packets: Vec<Packet>, lost: &mut BTreeSet<Str
             lost.insert("the order in which the pictures are shown, if it is not that of the file".into());
         }
         if !independent && p.key.is_none() { lost.insert("AVI video without verified sync index".into()); }
-        let duration = units.checked_mul(scale).ok_or_else(foreign::too_long)?;
+        let duration = match &adpcm {
+            Some(config) => config.frames(length as usize)?.try_into().map_err(|_| foreign::too_long())?,
+            None => units.checked_mul(scale).ok_or_else(foreign::too_long)?,
+        };
         samples.push(1, &Sample {
             offset, size:length, time: samples.length(), duration, shift: 0,
             sync: independent || p.key.unwrap_or(false), depends: 0, entry: 0,
         });
     }
+    if let Some(config) = &adpcm { samples = config.divided(samples)?; }
     // A decoder of AAC needs the frame in front of each.
     let groups = if !is_video && word(&s.format,0)==0xff { foreign::roll(samples.count() as u32, 1)? } else { Vec::new() };
     let length = samples.length();
-    let start = ticks.checked_mul(u64::from(scale)).ok_or_else(foreign::too_long)?;
+    let mut start = ticks.checked_mul(u64::from(scale)).ok_or_else(foreign::too_long)?;
+    if adpcm.is_some() {
+        start = u64::try_from(u128::from(start)*u128::from(timescale)/u128::from(s.rate)).map_err(|_| foreign::too_long())?;
+    }
     if start.saturating_add(length as u64)>u64::from(timescale)*i32::MAX as u64 { return Err(foreign::too_long()); }
     Ok(ForeignTrack {
         handler: if is_video { *b"vide" } else { *b"soun" },

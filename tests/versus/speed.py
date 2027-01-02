@@ -116,7 +116,18 @@ JOBS = {
                 ("5 s of 1080p as a GIF of 480x270", "short.mp4", "{in} --output {out}.gif --size 480x270",
                  ["ffmpeg -i {in} -an -lavfi scale=480:270:flags=lanczos,split[a][b];[a]palettegen=stats_mode=single[p];[b][p]paletteuse=new=1 {out}.gif"]),
                 ("5 s of 1080p as an animated PNG of 480x270", "short.mp4", "{in} --output {out}.apng --size 480x270",
-                 ["ffmpeg -i {in} -an -vf scale=480:270:flags=lanczos {out}.apng"])],
+                 ["ffmpeg -i {in} -an -vf scale=480:270:flags=lanczos {out}.apng"]),
+                ("the sound of 1 min of 1080p as AC-3", "movie.mp4", "{in} --output {out} --sound-codec ac3 --sound-bit-rate 256000",
+                 ["ffmpeg -i {in} -c:v copy -c:a ac3 -b:a 256k -movflags +faststart {out}"]),
+                # Both are at about the same quality then.
+                ("5 s of 1080p as VP8", "short.mp4", "{in} --output {out}.mkv --picture-codec vp8",
+                 ["ffmpeg -i {in} -c:a copy -c:v libvpx -crf 10 -b:v 20M {out}.mkv"]),
+                ("5 s of 1080p as FFV1", "short.mp4", "{in} --output {out}.mkv --picture-codec ffv1", ["ffmpeg -i {in} -c:a copy -c:v ffv1 {out}.mkv"]),
+                ("5 s of 1080p as Motion JPEG", "short.mp4", "{in} --output {out} --picture-codec mjpeg",
+                 ["ffmpeg -i {in} -c:a copy -c:v mjpeg -q:v 3 {out}"]),
+                ("5 s of 1080p as Hap", "short.mp4", "{in} --output {out}.mov --picture-codec hap", ["ffmpeg -i {in} -c:a copy -c:v hap {out}.mov"]),
+                ("5 s of 1080p as uncompressed pictures with 10 bits", "short.mp4", "{in} --output {out}.mov --picture-codec v210",
+                 ["ffmpeg -i {in} -c:a copy -c:v v210 {out}.mov"])],
 }
 NOISE = "anoisesrc=color=pink:amplitude=0.3:sample_rate=48000:duration={},aformat=channel_layouts=stereo"
 SECONDS = {"plain.mp3": 300, "pcm.mov": 600, "sound.m4a": 300, "sound.mp3": 300, "sound.flac": 300, "sound.ac3": 300, "sound.mp2": 300, "adpcm.wav": 300, "sound.wav": 600, "short.wav": 60}

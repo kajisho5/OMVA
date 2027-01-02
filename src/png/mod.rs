@@ -11,7 +11,7 @@ pub mod animated;
 
 pub use read::decode;
 pub use head::Head;
-pub use write::{encode, encode_pixels};
+pub use write::{encode, encode_pixels, encode_wide};
 #[cfg(test)]
 use write::chunk;
 use crate::{corrupt, unsupported, PErr, R};

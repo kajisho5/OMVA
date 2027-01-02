@@ -58,9 +58,11 @@ COUNTERPARTS = {
                               "pcm_s16le", "pcm_s24be", "pcm_s24le", "pcm_s32be", "pcm_s32le", "pcm_s8", "pcm_u8", "pcx", "pfm", "pgm", "png", "ppm", "psd",
                               "qoi", "r10k", "r210", "rawvideo", "sgi", "subrip", "targa", "theora", "tiff", "v210", "vp8", "vp9", "webp", "webp_anim",
                               "webvtt", "xbm", "xpm"]),
-    "encoders": ("encoders", ["aac", "apng", "bmp", "dpx", "exr", "flac", "gif", "jpeg2000", "jpegls", "libwebp", "libwebp_anim", "libx264", "mjpeg",
-                              "mov_text", "pam", "pbm", "pcm_s16le", "pcm_s24le", "pcm_s32le", "pcm_u8", "pcx", "pgm", "png", "ppm", "qoi", "sgi", "targa",
-                              "tiff", "xbm"]),
+    "encoders": ("encoders", ["aac", "ac3", "adpcm_ima_qt", "adpcm_ima_wav", "adpcm_ms", "adpcm_yamaha", "apng", "bmp", "dpx", "exr", "ffv1", "flac", "gif",
+                              "hap", "jpeg2000", "jpegls", "libvpx", "libwebp", "libwebp_anim", "libx264", "mjpeg", "mov_text", "mp2", "pam", "pbm",
+                              "pcm_alaw", "pcm_f32be", "pcm_f32le", "pcm_f64be", "pcm_f64le", "pcm_mulaw", "pcm_s16be", "pcm_s16le", "pcm_s24be",
+                              "pcm_s24le", "pcm_s32be", "pcm_s32le", "pcm_u8", "pcx", "pgm", "png", "ppm", "qoi", "r10k", "r210", "rawvideo", "sgi",
+                              "targa", "tiff", "v210", "xbm"]),
     "filters": ("filters", ["acompressor", "afade", "agate", "alimiter", "amix", "aphasemeter", "aphaser", "asoftclip", "avgblur", "bass", "bilateral",
                             "biquad", "blackdetect", "boxblur", "chorus", "chromakey", "colorchannelmixer", "colorkey", "colorlevels", "colortemperature",
                             "convolution", "crop", "crossfeed", "curves", "deblock", "deesser", "delogo", "despill", "dilation", "drawgrid", "ebur128",
@@ -83,6 +85,7 @@ SLOW_AV1 = "the decoders for AV1, VP9, VP8 and MPEG-2 leave it to the compiler t
 SLOW_PHOTOS = "the pictures are decoded and written on one thread and without vector instructions written by hand, and what was written is read back and compared"
 SLOW_FILTERS = "each pixel goes through real numbers one after the other, and OMVA encodes at a finer quality by default"
 SLOW_ENCODING = "x264 has vector instructions written by hand, and OMVA encodes at a finer quality by default"
+SLOW_CODECS = "the codecs for it are written for a right result first. Each picture is also decoded again, out of the finished file as well, and compared"
 SLOWER = {
     ("remux", "1 min of 1080p to MKV"): (2.4, "the movie is verified in memory before it is written, and the file again afterwards. The ratio depends on the processor: 1.3 and 2.0 were measured"),
     ("remux", "1 min of 1080p to a transport stream"): (2.8, "the finished file is read back and compared with the movie, packet by packet. The ratio depends on the processor: 1.8 was measured"),
@@ -116,7 +119,14 @@ SLOWER = {
     ("convert", "5 s of 1080p as 720p"): (2.4, SLOW_ENCODING),
     ("convert", "5 s of 1080p with a fade and stronger colours"): (6, SLOW_FILTERS),
     ("convert", "subtitles drawn into 5 s of 1080p"): (2.4, SLOW_ENCODING),
+    ("convert", "the sound of 1 min of 1080p as AC-3"): (10, "the sound is decoded on one thread, encoded on one thread, and decoded again twice. The ratio depends on the processor: 5.4 was measured"),
+    ("convert", "5 s of 1080p as VP8"): (9.5, SLOW_CODECS + ". libvpx has vector instructions written by hand. The ratio depends on the processor: 4.9 was measured"),
+    ("convert", "5 s of 1080p as FFV1"): (15, SLOW_CODECS + ". The ratio depends on the processor: 8.1 was measured"),
+    ("convert", "5 s of 1080p as Motion JPEG"): (22, SLOW_CODECS + ". The ratio depends on the processor: 11.9 was measured"),
+    ("convert", "5 s of 1080p as Hap"): (25, SLOW_CODECS + ". The ratio depends on the processor: 13.6 was measured"),
+    ("convert", "5 s of 1080p as uncompressed pictures with 10 bits"): (14, SLOW_CODECS + ". The ratio depends on the processor: 7.3 was measured"),
 }
+LARGE_CODECS = "several pictures are encoded at once, each with 16 bits for a sample, and with what a decoder makes of it"
 LARGE_AV1 = "black decodes the parts behind several key frames at once, and each of them keeps its own references"
 LARGER = {
     ("black", "1 min of 1080p"): (1.4, "each thread has a decoder of its own, with the pictures that it refers to"),
@@ -131,6 +141,9 @@ LARGER = {
     ("black", "20 s of AV1 in 1080p"): (3.4, LARGE_AV1),
     ("black", "20 s of VP9 in 1080p"): (2.7, LARGE_AV1),
     ("black", "20 s of VP8 in 1080p"): (1.7, LARGE_AV1),
+    ("convert", "5 s of 1080p as VP8"): (2.5, LARGE_CODECS),
+    ("convert", "5 s of 1080p as Motion JPEG"): (1.9, LARGE_CODECS),
+    ("convert", "5 s of 1080p as Hap"): (2.9, LARGE_CODECS),
 }
 
 # How many times as large as those of ffmpeg OMVA's movies may be at the same quality, by

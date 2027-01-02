@@ -959,7 +959,27 @@ def animations(score, folder):
                        "fast.gif", [fast], ["-i", fast, "-an"])
 
 
+def other_codecs(score, folder):
+    """Sound and pictures in a codec that was asked for. ffmpeg reads the results."""
+    full = folder("colours.mkv", lambda path: media.ffmpeg("-i", folder("plain.mp4"), "-an", "-t", "1", "-pix_fmt", "yuv444p", "-c:v", "ffv1", path))
+    look = lambda path: media.numbers(path, (320, 180))
+    for question, codec in (("4:4:4 pictures without compression in a MOV", "rawvideo"), ("4:4:4 pictures as Motion JPEG in a MOV", "mjpeg")):
+        score.ask_of_files(question, list(range(30)), look, codec + ".mov", [full, "--picture-codec", codec], ["-i", full, "-c:v", codec])
+    clear = folder("clear.mov", lambda path: ffmpeg("-f", "lavfi", "-i", "testsrc2=s=320x180:d=0.2,format=rgba,colorchannelmixer=aa=0.5", "-c:v", "png", path))
+    score.ask_of_files("half transparent pictures in a codec without transparency", "refused", lambda path: "success", "opaque.mov",
+                       [clear, "--picture-codec", "mjpeg"], ["-i", clear, "-c:v", "mjpeg"])
+
+    fine = folder("fine.mov", lambda path: ffmpeg(*media.sound(3), "-c:a", "pcm_s24le", path))
+    exact = lambda path: hashlib.md5(ffmpeg("-i", path, "-map", "0:a", "-threads", "1", "-f", "s24le", "-")).hexdigest()
+    score.ask_of_files("sound with 24 bits as FLAC in MKV", exact(fine), exact, "fine.mkv", [fine, "--sound-codec", "flac"],
+                       ["-i", fine, "-c:a", "flac"])
+    # Half of it lies beyond full scale, which 16 bits cannot hold.
+    loud = folder("loud.mov", lambda path: ffmpeg("-f", "lavfi", "-i", "sine=f=1000:d=3:r=48000,aformat=flt,volume=24dB:precision=float", "-c:a", "pcm_f32le", path))
+    score.ask_of_files("sound far beyond full scale in 16 bits", "refused", lambda path: "success", "flat.mov", [loud, "--sound-codec", "pcm_s16le"],
+                       ["-i", loud, "-c:a", "pcm_s16le"])
+
+
 COMPONENTS = {function.__name__: function for function in
               (probe, remux, cut, extract, join, decode, loudness, silence, black, faults, frame, analyze, convert)}
 # Further questions about a component.
-MORE = {"remux": [without_container], "decode": [adpcm], "frame": [more_pictures], "convert": [animations]}
+MORE = {"remux": [without_container], "decode": [adpcm], "frame": [more_pictures], "convert": [animations, other_codecs]}

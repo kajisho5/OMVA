@@ -87,6 +87,12 @@ JAPANESE = {
     "5 s of 1080p as 720p": "1080p の動画5秒を 720p にする",
     "5 s of 1080p with a fade and stronger colours": "1080p の動画5秒にフェードを付け、色を濃くする",
     "the sound of 1 min of 1080p through an equalizer and a compressor": "1080p の動画1分の音をイコライザとコンプレッサに通す",
+    "the sound of 1 min of 1080p as AC-3": "1080p の動画1分の音を AC-3 にする",
+    "5 s of 1080p as VP8": "1080p の動画5秒を VP8 にする",
+    "5 s of 1080p as FFV1": "1080p の動画5秒を FFV1 にする",
+    "5 s of 1080p as Motion JPEG": "1080p の動画5秒を Motion JPEG にする",
+    "5 s of 1080p as Hap": "1080p の動画5秒を Hap にする",
+    "5 s of 1080p as uncompressed pictures with 10 bits": "1080p の動画5秒を圧縮しない10ビットの画像にする",
     "subtitles drawn into 5 s of 1080p": "1080p の動画5秒に字幕を描き込む",
     "reasons": "負けている理由は [ffmpeg との比較](https://github.com/kajisho5/OMVA/blob/main/docs/ja/comparison-with-ffmpeg.md) の §4.1 にある。",
 }

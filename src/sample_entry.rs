@@ -448,6 +448,11 @@ pub fn describe(d: &[u8], stsd_version: u8, kind: &str) -> Description {
             let plain = matches!(code, [0, 0, 0, 0] | b"I420" | b"IYUV" | b"YV12" | b"NV12" | b"P010" | b"Y42B" | b"Y800" | b"GREY");
             picture_codec(code, None).unwrap_or_else(|| if plain { "rawvideo".to_string() } else { text(code).trim().to_lowercase() })
         }
+        // The entry of a MOV file, with its size in front of its type.
+        b"mkv " if let (b"V_QUICKTIME", Some(inner)) = (foreign_codec(d, stsd_version, kind), foreign_private(d, stsd_version, kind)) => {
+            let code = inner.get(4..8).and_then(|code| code.try_into().ok()).unwrap_or(b"mkv ");
+            picture_codec(code, None).unwrap_or_else(|| text(code).trim().to_lowercase())
+        }
         b"mkv " => matroska::codec_name(foreign_codec(d, stsd_version, kind)),
         typ => text(typ).trim().to_lowercase(),
     };
