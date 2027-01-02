@@ -96,6 +96,27 @@ Scanned all 242 entries (244 bitstreams) in AVCv1, FRExt and Professional_profil
 |cavlc_mot_picaff0_full_B.264|720×480|CAVLC|30|Exact|
 |freh7_b.264|352×288|CABAC|100|Exact|
 
+## Stage 2 — interlaced row processing
+
+Reuse one field workspace with only the necessary top and left edges, weave each macroblock as it finishes, deblock in pair rows and publish stable rows to worker threads. The next field edge may still alter six frame lines. Correct the FMO unsupported-element diagnostic found during mutation testing.
+
+Rechecked every official stream and the 24 generated clips with the optimized build. Same 73 exact matches and twelve unsupported 10-bit profiles. No progressive regression in the final paired measurements. Timing varied with shared CPU load. A preliminary run measured main at 45.2/142.2 ms and the first interlace build at 49.6/170.6 ms on progressive clips, so small differences are uncertain. In the paired run the MBAFF medians fell by 21% and 46%.
+
+Four 25 fps testsrc2 frames, 4:2:0, x264 with no B frames. Top-field-first MBAFF inputs interleave two 50 fps frames. Median wall time of three runs in milliseconds (after one warm-up) includes CLI startup and raw YUV file output. Columns compare the main baseline and working copies via h264_bundle_decode.rs, then FFmpeg with default and single-thread decoding.
+
+| Clip | old | initial | optimized | ffmpeg | threads1 |
+|---|---:|---:|---:|---:|---:|
+| 1080p-8 | 44.8 | 40.4 | 41.0 | 73.1 | 71.2 |
+| 1080i-8 | rejected | 132.0 | 103.8 | 105.8 | 88.4 |
+| 2160p-8 | 239.3 | 181.5 | 157.7 | 227.0 | 255.8 |
+| 2160i-8 | rejected | 695.4 | 376.0 | 294.9 | 246.2 |
+| 1080p-10 | rejected | rejected | rejected | 96.8 | 86.8 |
+| 1080i-10 | rejected | rejected | rejected | 123.3 | 108.7 |
+| 2160p-10 | rejected | rejected | rejected | 428.0 | 301.8 |
+| 2160i-10 | rejected | rejected | rejected | 655.7 | 1132.9 |
+
+All supported 8-bit outputs match FFmpeg SHA-256. All OMVA builds reject every High 10 sample with unsupported_profile (profile_idc 110) before writing any output. Baseline rejects 8-bit MBAFF with interlaced_not_supported.
+
 ## Next
 
-Run repository validation, hostile inputs, injected mistakes and progressive and interlaced timing.
+Record the robustness and repository results.

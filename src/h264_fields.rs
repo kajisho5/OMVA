@@ -5,14 +5,14 @@ type Lists = [Vec<Option<dpb::RefSlot>>; 2];
 
 pub(super) struct Pairs {
     flags: Vec<bool>,
-    fields: [Option<Picture>; 2],
+    view: Option<Picture>,
 }
 
 pub(super) fn start(dec: &mut Decoder) {
     dec.mbaff = true;
     dec.aff = Some(Box::new(Pairs {
         flags: vec![false; dec.pic.mbs.len() / 2],
-        fields: [None, None],
+        view: None,
     }));
 }
 
@@ -44,48 +44,58 @@ impl Decoder {
     pub(super) fn neighbour_info(&self, addr: usize, x: i32, y: i32) -> Option<(&MbInfo, usize, usize, bool)> {
         let (i, u, v, field) = self.location(addr, x, y)?;
         let pic = if self.mbaff && self.field_mb {
-            self.aff.as_ref()?.fields[self.bottom_field as usize].as_ref()?
+            self.aff.as_ref()?.view.as_ref()?
         } else { &self.pic };
         let m = pic.mbs.get(i)?;
         (m.present && m.slice_id == self.slice_id).then_some((m,u,v,field))
     }
-
-
 }
 
-// The two views share the already reconstructed neighbours. Copy one
-// pair of macroblocks at a time, before either view is deblocked.
-fn transfer(frame: &mut Picture, field: &mut Picture, pair: usize, bottom: bool, weave: bool) {
+// A field macroblock only reads the reconstructed column on the left
+// and the row above, including the corner and top right. Use the woven
+// frame for those edges and reuse one working picture for both parities.
+fn prepare_edges(frame:&Picture,field:&mut Picture,pair:usize,bottom:bool) {
+    let w=frame.width_mbs as usize;
+    for (full,half,n) in [(&frame.luma,&mut field.luma,16),(&frame.cb,&mut field.cb,8),
+                          (&frame.cr,&mut field.cr,8)] {
+        if full.is_empty() {continue;}
+        let stride=w*n;
+        let x=pair%w*n;
+        let y=pair/w*n;
+        if y!=0 {
+            let lo=x.saturating_sub(1);
+            let len=(x+2*n).min(stride)-lo;
+            let a=(2*y-2+bottom as usize)*stride+lo;
+            let b=(y-1)*stride+lo;
+            half[b..b+len].copy_from_slice(&full[a..a+len]);
+        }
+        if x!=0 {
+            for r in y..y+n {
+                half[r*stride+x-1]=full[(2*r+bottom as usize)*stride+x-1];
+            }
+        }
+    }
+}
+
+fn weave(frame: &mut Picture, field: &mut Picture, pair: usize, bottom: bool) {
     let w = frame.width_mbs as usize;
     let index = raster(pair,w,bottom);
-    if weave { frame.mbs[index] = field.mbs[pair].clone(); }
-    else { field.mbs[pair] = frame.mbs[raster(pair,w,false)].clone(); }
-    for (full,half,n) in [(&mut frame.luma,&mut field.luma,16),(&mut frame.cb,&mut field.cb,8),
-                          (&mut frame.cr,&mut field.cr,8)] {
+    frame.mbs[index] = std::mem::take(&mut field.mbs[pair]);
+    for (full,half,n) in [(&mut frame.luma,&field.luma,16),(&mut frame.cb,&field.cb,8),
+                          (&mut frame.cr,&field.cr,8)] {
         if full.is_empty() { continue; }
         for r in 0..n {
             let y = pair / w * n + r;
             let x = pair % w * n;
             let a = (2*y + bottom as usize) * w*n + x;
             let b = y * w*n + x;
-            if weave { full[a..a+n].copy_from_slice(&half[b..b+n]); }
-            else { half[b..b+n].copy_from_slice(&full[a..a+n]); }
+            full[a..a+n].copy_from_slice(&half[b..b+n]);
         }
     }
 }
 
-fn ensure_fields(dec: &mut Decoder, pair: usize) {
-    let aff = dec.aff.as_mut().unwrap();
-    if aff.fields[0].is_some() { return; }
-    let pool = Arc::new(dpb::Pool::new((dec.pic.luma_w,dec.pic.luma_h/2), !dec.pic.has_chroma()));
-    for (i,view) in aff.fields.iter_mut().enumerate() {
-        let pic = view.insert(Picture::new(&pool));
-        for prev in 0..pair { transfer(&mut dec.pic,pic,prev,i!=0,false); }
-    }
-}
-
 fn swap_view(dec: &mut Decoder, bottom: bool, lists: &mut Lists, weights: &mut Option<PredWeightTable>) {
-    let view = dec.aff.as_mut().unwrap().fields[bottom as usize].as_mut().unwrap();
+    let view = dec.aff.as_mut().unwrap().view.as_mut().unwrap();
     std::mem::swap(&mut dec.pic,view);
     std::mem::swap(&mut dec.ref_lists,lists);
     std::mem::swap(&mut dec.pwt,weights);
@@ -186,11 +196,17 @@ pub(super) fn decode(dec:&mut Decoder,br:&mut BitReader,start:usize,end:usize)->
                 }
                 dec.aff.as_mut().unwrap().flags[pair]=field;
                 if field {
-                    ensure_fields(dec,pair);
+                    dec.aff.as_mut().unwrap().view.get_or_insert_with(|| {
+                        let pool=Arc::new(dpb::Pool::new((dec.pic.luma_w,dec.pic.luma_h/2), !dec.pic.has_chroma()));
+                        Picture::new(&pool)
+                    });
                     if refs.is_none() {refs=Some(field_lists(&dec.ref_lists)?);}
                 }
             }
             let mb=if field {
+                if !skips[side] {
+                    prepare_edges(&dec.pic,dec.aff.as_mut().unwrap().view.as_mut().unwrap(),pair,bottom);
+                }
                 swap_view(dec,bottom,&mut refs.as_mut().unwrap()[side],&mut weights);
                 pair
             } else {raster(pair,w,bottom)};
@@ -206,14 +222,17 @@ pub(super) fn decode(dec:&mut Decoder,br:&mut BitReader,start:usize,end:usize)->
             dec.slice_qp=dec.pic.mbs[mb].qp;
             if field {
                 swap_view(dec,bottom,&mut refs.as_mut().unwrap()[side],&mut weights);
-                let view=dec.aff.as_mut().unwrap().fields[side].as_mut().unwrap();
-                transfer(&mut dec.pic,view,pair,bottom,true);
+                let view=dec.aff.as_mut().unwrap().view.as_mut().unwrap();
+                weave(&mut dec.pic,view,pair,bottom);
             }
         }
-        if !field {
-            let views=&mut dec.aff.as_mut().unwrap().fields;
-            for (i,view) in views.iter_mut().enumerate() {
-                if let Some(v)=view {transfer(&mut dec.pic,v,pair,i!=0,false);}
+        // Keep one pair row unfiltered for intra prediction. The next
+        // horizontal field edge can still change six frame lines above it.
+        if pair>=w && (pair+1).is_multiple_of(w) {
+            let row=pair/w-1;
+            filter_row(dec,row)?;
+            if let Some(publisher)=&mut dec.publisher {
+                publisher.publish(&dec.pic,(row+1)*32-6);
             }
         }
         if let Some(eng)=&mut engine {
@@ -224,9 +243,15 @@ pub(super) fn decode(dec:&mut Decoder,br:&mut BitReader,start:usize,end:usize)->
     Ok(())
 }
 
-pub(super) fn finish(dec:&mut Decoder)->R<()> {
+fn filter_row(dec:&mut Decoder,row:usize)->R<()> {
     let aff=dec.aff.take().unwrap();
-    deblock::deblock_pairs(dec,&aff.flags)
+    deblock::deblock_pairs(dec,&aff.flags,row)?;
+    dec.aff=Some(aff);
+    Ok(())
+}
+
+pub(super) fn finish(dec:&mut Decoder)->R<()> {
+    filter_row(dec,dec.pic.height_mbs as usize/2-1)
 }
 
 impl Sequence<'_> {
@@ -373,13 +398,13 @@ mod tests {
             }
         }
         for bottom in [true,false] {
-            transfer(&mut frame,&mut field,3,bottom,false);
+            prepare_edges(&frame,&mut field,3,bottom);
             let parity=bottom as u8;
-            assert_eq!(field.luma[16*32+16],32+parity);
-            assert_eq!(field.cb[8*16+8],80+parity);
-            assert_eq!(field.cr[15*16+8],158+parity);
+            assert_eq!(field.luma[16*32+15],32+parity);
+            assert_eq!(field.cb[7*16+8],78+parity);
+            assert_eq!(field.cr[15*16+7],158+parity);
             field.cb[8*16+8]=253+parity;
-            transfer(&mut frame,&mut field,3,bottom,true);
+            weave(&mut frame,&mut field,3,bottom);
         }
         assert_eq!(frame.cb[16*16+8],253);
         assert_eq!(frame.cb[17*16+8],254);

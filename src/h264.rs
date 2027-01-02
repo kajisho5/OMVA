@@ -2114,7 +2114,7 @@ impl<'a> Sequence<'a> {
                 Some(_) => {}
             }
             if pps.num_slice_groups_minus1 > 0 {
-                return Err(backend_failure("FMO (num_slice_groups_minus1 > 0) is not supported"));
+                return Err(crate::unsupported("unsupported_element", "H.264 FMO in PPS (num_slice_groups_minus1 > 0)"));
             }
             let mut br = BitReader::new(&data);
             let header = parse_slice_header(&mut br, sps, pps, nal_type_of(nal)?, nal_ref_idc_of(nal))?;

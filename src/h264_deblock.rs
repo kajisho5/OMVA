@@ -661,13 +661,13 @@ impl PairSamples<'_> {
 
 /// The macroblock array is in raster order. Visit the top and bottom
 /// macroblock of each pair in decoding order, after weaving both fields.
-pub(super) fn deblock_pairs(dec: &mut Decoder, flags: &[bool]) -> R<()> {
+pub(super) fn deblock_pairs(dec: &mut Decoder, flags: &[bool], row: usize) -> R<()> {
     let Picture { width_mbs, luma_w, luma, cb, cr, mbs, .. } = &mut dec.pic;
     let (cols, w) = (*width_mbs as usize, *luma_w);
     let slice = |i: usize| dec.slice_deblock.get(mbs[i].slice_id as usize)
         .ok_or_else(|| crate::io_err("backend_failure", "deblocking: slice parameters missing"));
     let param = |i: usize| -> R<_> { Ok(MbParam::new(&mbs[i], slice(i)?.chroma_offsets)) };
-    for (pair, &field) in flags.iter().enumerate() {
+    for (pair, &field) in flags.iter().enumerate().skip(row*cols).take(cols) {
         let (x, y) = (pair % cols, pair / cols);
         let start = 2 * y * cols + x;
         for bottom in 0..2 {
