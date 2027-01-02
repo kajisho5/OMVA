@@ -51,6 +51,10 @@ The 11,365 accepted streams produced full RGBA canvases with binary alpha and ze
 
 No panic or ten-second timeout occurred. Maximum measured decoder and encoder calls took 30.64 ms and 33.23 ms respectively. Peak RSS was 10,624 KiB. The 60,744,168 bytes of accepted-output logs matched exactly across both runs and an earlier snapshot.
 
+## Stage 3 — Repository checks
+
+On Linux, cargo test passed 712 tests. The example test targets and cargo clippy (default and examples) passed. python3 .claude/skills/verify/check.py gif passed with the pinned FFmpeg 9.1 build in 10.8 s for the comparison script.
+
 ## Next
 
-Finish the repository-wide checks and pinned comparison.
+Review the draft and the documented coverage limits.
