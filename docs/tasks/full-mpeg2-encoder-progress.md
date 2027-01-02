@@ -18,3 +18,16 @@ two profiles and three scan orders. Another 200 generated sequences
 including odd 4:2:2 heights decoded through FFmpeg 9.1 without errors
 or output-length mismatches. Clippy passed. Full tests and the rate
 comparison are in progress.
+
+Draft PR #237. Linux cargo test passed 772 tests with zero ignored.
+cargo clippy passed and check.py full-mpeg2-encoder mpeg2-encoder
+passed both components. The tests used CARGO_PROFILE_DEV_DEBUG=0.
+Debug and optimized encodes matched for another 160 frames. No macOS
+or Windows run. Eight separate faults (profile, rate code, delay,
+motion sign, field selection, DCT type, temporal reference and buffer
+size) all failed with the unmodified control passing.
+
+At matched pooled YUV PSNR the ratios to FFmpeg 9.1 mpeg2video were
+1.034 and 0.927 for Main 1080p and 1080i and 1.011 and 0.939 for 4:2:2.
+The rational Annex C checks passed for VBR and CBR in all four cases.
+Both rate modes rejected an artificially reduced 16384-bit buffer.
