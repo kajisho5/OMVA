@@ -1,5 +1,4 @@
-//! RTMP simple handshake and media chunks. SRT clear single-packet messages
-//! on a caller-negotiated connected UDP socket. Set socket timeouts before use.
+//! RTMP and SRT packet codecs and loopback sessions.
 use crate::{corrupt,unsupported,PErr,R};
 use std::io::{Read,Write};
 use std::net::UdpSocket;
@@ -19,7 +18,9 @@ pub fn handshake(s:&mut (impl Read+Write),client:bool,nonce:&[u8;1528],mut clock
     let mut peer = [0;1537];
     s.read_exact(&mut peer).map_err(input)?;
     let now = clock();
-    if peer[0]!=3 || peer[5..9]!=[0;4] { return Err(no("need simple RTMP version 3 handshake")); }
+    // A publisher can include a client version in C1. Our zero S1
+    // selects the simple exchange. Still verify every echoed nonce byte.
+    if peer[0]!=3 || (client && peer[5..9]!=[0;4]) { return Err(no("need simple RTMP version 3 handshake")); }
     if !client { s.write_all(&local).map_err(output)?; }
     peer[5..9].copy_from_slice(&now.to_be_bytes());
     s.write_all(&peer[1..]).map_err(output)?;
@@ -199,3 +200,11 @@ mod tests {
         assert_eq!(Packet::decode(&ack.encode().unwrap()).unwrap(),ack);
     }
 }
+
+mod amf;
+mod rtmp;
+pub use amf::{decode_amf,encode_amf,Value};
+pub use rtmp::{Rtmp,Event,Phase,Chunks};
+mod keys;
+mod srt;
+pub use srt::{Config,Srt,SrtStats};
