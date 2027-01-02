@@ -130,7 +130,7 @@ With `--limiter`, peaks above the limit are lowered, and nothing else. Every sam
 | `pcm_f32le`, `pcm_f32be`, `pcm_f64le`, `pcm_f64be` | Real numbers | MP4, MOV, AVI and sound files; of these, MKV has the ones with the lowest byte in front |
 | `alaw`, `mulaw` | 8 bits with the curves of ITU-T G.711 | MOV, MKV, AVI |
 | `adpcm_ima_qt` | IMA ADPCM of QuickTime | MOV |
-| `adpcm_ima_wav`, `adpcm_ms`, `adpcm_yamaha` | ADPCM of Windows | MOV, MKV, AVI |
+| `adpcm_ima_wav`, `adpcm_ms`, `adpcm_yamaha` | ADPCM of Windows. Apple's decoder of `adpcm_ms` rounds each prediction down and not toward zero, so its samples differ a little from those of other programs (72 of 32,768 at most in the test) | MOV, MKV, AVI |
 
 1. The names are those that probe reports. An output that has no place for the codec is refused before the work, and the message names the endings that have one. An MP4 file has only codecs with a registered name; a `.mov` file becomes a QuickTime file if the codec has its name there. PCM is refused where the format has only the other order of the bytes: AVI, MXF, FLV and RF64 have the lowest byte in front, AIFF and AU the highest
 2. The sample rate and the channels stay. Only one and two channels are encoded. Rates above 65,535 Hz are stated by version 2 of the sound description in QuickTime files
@@ -254,7 +254,7 @@ The steps come in this order, whatever the order of the options: the part, the t
 6. 4:2:2 needs an even width. Rows of `r210` are filled up to a multiple of 64 pixels, as programs expect
 7. Each picture of all codecs but `h264` and `vp8` stands alone and is a key frame. VP8 has one every two seconds
 8. **What the file says about the pictures:** `colr` has the primaries, the transfer, the matrix and, as `nclx`, the range of the new samples; `pasp` the shape that was stated in the old stream alone. An ICC profile in the old entry stays. AVI has no place for both, so they are named in `not_carried_over`. FFV1 cannot say where the chroma samples lie; if it is not the usual place, this is named, too
-9. In Matroska, the formats of QuickTime are `V_QUICKTIME` with their whole sample entry
+9. In Matroska, the formats of QuickTime are `V_QUICKTIME` with their whole sample entry. macOS has no decoder for PNG in a movie
 10. `lossless` states whether every sample of the input is unchanged, and none was left out by `--rate`. Everything that is in the file is decoded again: `pictures.decoded` is the digest of all samples in their full depth, and `pictures.colors` compares what the file says about them with what they are
 
 ## 6. The Subtitles

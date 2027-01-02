@@ -130,7 +130,7 @@ convert --list-filters
 | `pcm_f32le`、`pcm_f32be`、`pcm_f64le`、`pcm_f64be` | 実数 | MP4、MOV、AVI、音声ファイル。MKV は、下位のバイトが先のものだけ |
 | `alaw`、`mulaw` | ITU-T G.711 の曲線による8ビット | MOV、MKV、AVI |
 | `adpcm_ima_qt` | QuickTime の IMA ADPCM | MOV |
-| `adpcm_ima_wav`、`adpcm_ms`、`adpcm_yamaha` | Windows の ADPCM | MOV、MKV、AVI |
+| `adpcm_ima_wav`、`adpcm_ms`、`adpcm_yamaha` | Windows の ADPCM。Apple の `adpcm_ms` デコーダは、予測値を0の方向ではなく下の方向に丸めるので、サンプルがほかのプログラムと少し違う（テストでは 32,768 のうち最大72） | MOV、MKV、AVI |
 
 1. 名前は、probe が報告するものと同じである。コーデックの置き場所が無い出力は作業の前に断り、置き場所のある末尾をメッセージに示す。MP4 に書くのは、登録された名前のあるコーデックだけである。`.mov` のファイルは、コーデックの名前が QuickTime にあれば QuickTime のファイルになる。PCM は、形式にあるバイトの順が逆のものだけなら断る。AVI、MXF、FLV、RF64 は下位のバイトが先、AIFF と AU は上位のバイトが先である
 2. サンプルレートとチャンネルは変えない。エンコードできるのは1チャンネルと2チャンネルだけである。QuickTime のファイルでは、65,535 Hz を超えるサンプルレートを、音の記述のバージョン2で示す
@@ -254,7 +254,7 @@ convert --list-filters
 6. 4:2:2 では、幅が偶数でなければならない。`r210` の行は、プログラムが求めるとおり、64画素の倍数まで埋める
 7. `h264` と `vp8` 以外では、どの画像も単独で成り立つキーフレームである。VP8 のキーフレームは2秒ごとに置く
 8. **画像についてファイルに書くこと:** `colr` に、新しいサンプルの原色、伝達特性、行列を書く。`nclx` ならレンジも書く。元のストリームだけが縦横比を示していた場合は、`pasp` に書く。元のエントリにある ICC プロファイルは残す。AVI にはどちらの置き場所も無いので、`not_carried_over` に載せる。FFV1 では色差サンプルの位置を示せない。通常の位置でない場合は、これも載せる
-9. Matroska では、QuickTime の形式を `V_QUICKTIME` とし、サンプルエントリ全体を入れる
+9. Matroska では、QuickTime の形式を `V_QUICKTIME` とし、サンプルエントリ全体を入れる。macOS には、ムービーの中の PNG のデコーダが無い
 10. `lossless` は、入力のサンプルが1つも変わらず、`--rate` で捨てた画像も無いかどうかを示す。ファイルにあるものは、すべてデコードし直す。`pictures.decoded` は、全ビットを含む全サンプルのダイジェストである。`pictures.colors` は、色についてのファイルの記述を、実際の色と比べる
 
 ## 6. 字幕
