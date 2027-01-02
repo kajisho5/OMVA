@@ -44,9 +44,9 @@ FOLDER = MEMORY if os.path.isdir(MEMORY) and shutil.disk_usage(MEMORY).free > 4e
 # What of the things that ffmpeg lists OMVA can do too, within the limits that its
 # specifications state. The names are those of ffmpeg.
 COUNTERPARTS = {
-    "demuxers": ("formats to read", ["flac", "matroska,webm", "mov,mp4,m4a,3gp,3g2,mj2", "mp3", "mpegts", "srt", "wav", "webvtt"]),
+    "demuxers": ("formats to read", ["aac", "ac3", "eac3", "flac", "matroska,webm", "mov,mp4,m4a,3gp,3g2,mj2", "mp3", "mpegts", "srt", "wav", "webvtt"]),
     "muxers": ("formats to write", ["ipod", "matroska", "mov", "mp4", "wav", "webm"]),
-    "decoders": ("decoders", ["aac", "av1", "flac", "h264", "hevc", "mp3", "mpeg2video", "pcm_s16le", "pcm_s24le", "pcm_s32le", "pcm_u8", "subrip", "vp8", "vp9", "webvtt"]),
+    "decoders": ("decoders", ["aac", "ac3", "av1", "eac3", "flac", "h264", "hevc", "mp3", "mpeg2video", "pcm_s16le", "pcm_s24le", "pcm_s32le", "pcm_u8", "subrip", "vp8", "vp9", "webvtt"]),
     "encoders": ("encoders", ["aac", "libx264", "mov_text", "pcm_s16le", "pcm_s24le", "pcm_s32le", "pcm_u8", "png"]),
     "filters": ("filters", ["alimiter", "aphasemeter", "blackdetect", "crop", "ebur128", "fps", "freezedetect", "hflip", "loudnorm", "pad", "scale",
                             "silencedetect", "subtitles", "transpose", "vflip", "vfrdet", "volume"]),
@@ -67,7 +67,9 @@ SLOW_ENCODING = "x264 has vector instructions written by hand, and OMVA encodes 
 SLOWER = {
     ("remux", "1 min of 1080p to MKV"): (2.4, "the movie is verified in memory before it is written, and the file again afterwards. The ratio depends on the processor: 1.3 and 2.0 were measured"),
     ("decode", "5 min of FLAC"): (2.2, "the MD5 checksum of the samples is compared, and the output is read back and compared. Each of them is the work of one thread, whose share depends on the processor"),
+    ("decode", "5 min of AC-3 in 5.1"): (1.8, "the output is read back and compared, and the decoder has no vector instructions written by hand. The ratio depends on the processor: 1.1 and 1.4 were measured"),
     ("black", "1 min of 1080p"): (1.7, SLOW_PICTURES),
+    ("black", "20 s of interlaced 1080p"): (1.9, SLOW_PICTURES + ". The ratio depends on the processor: 1.0 and 1.5 were measured"),
     ("black", "20 s of 1080p with one key frame"): (2.6, SLOW_PICTURES),
     ("black", "20 s of HEVC in 1080p"): (14, SLOW_HEVC + ". OMVA also compares the checksum of each picture"),
     ("faults", "1 min of 1080p"): (3.0, SLOW_PICTURES + ". Every picture has to be decoded"),

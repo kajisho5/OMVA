@@ -494,28 +494,28 @@ fn read_program(d: &[u8]) -> R<(usize, Vec<Entry>)> {
 
 /// What the header of a frame of sound states.
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct Heard {
-    codec: &'static str,
+pub(crate) struct Heard {
+    pub codec: &'static str,
     /// Of the frame, with its header, and how much of it does not go into the movie.
-    length: usize,
-    skipped: usize,
-    samples: u32,
-    rate: u32,
-    channels: u16,
+    pub length: usize,
+    pub skipped: usize,
+    pub samples: u32,
+    pub rate: u32,
+    pub channels: u16,
     /// AudioSpecificConfig of AAC.
-    config: [u8; 2],
+    pub config: [u8; 2],
     /// Whether the frame adds to the one in front of it.
-    depends: bool,
+    pub depends: bool,
 }
 
 /// kbit/s of AC-3, by half of `frmsizecod` (ETSI TS 102 366, table 4.13).
 const AC3_RATES: [usize; 19] = [32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512, 576, 640];
 /// A header is not longer than this.
-const HEADER: usize = 9;
+pub(crate) const HEADER: usize = 9;
 
 /// The frame that begins with `d`, which has at least [`HEADER`] bytes. `Ok(None)` if
 /// none does.
-fn read_frame(codec: &str, d: &[u8]) -> R<Option<Heard>> {
+pub(crate) fn read_frame(codec: &str, d: &[u8]) -> R<Option<Heard>> {
     let frame = Heard { codec: "", length: 0, skipped: 0, samples: 0, rate: 0, channels: 0, config: [0; 2], depends: false };
     let found = match codec {
         // ADTS: twelve bits of sync, and a layer of 0.
@@ -576,7 +576,7 @@ fn read_frame(codec: &str, d: &[u8]) -> R<Option<Heard>> {
 
 /// Whether another header of the same kind stands where the frame of AAC ends that `d`
 /// begins with. `None` if that is behind the end of `d`.
-fn adts_follows(d: &[u8]) -> Option<bool> {
+pub(crate) fn adts_follows(d: &[u8]) -> Option<bool> {
     let length = (d[3] as usize & 3) << 11 | (d[4] as usize) << 3 | d[5] as usize >> 5;
     if length < 7 {
         return Some(false);
@@ -677,22 +677,23 @@ impl Sound {
         });
         Ok(())
     }
+}
 
-    /// The sample entry.
-    fn entry(&self, first: &Heard) -> R<Vec<u8>> {
-        let sound = |typ: &[u8; 4], config: &[u8]| new_entries::sound(typ, config, first.rate, first.channels, 16);
-        match first.codec {
-            "aac" => sound(b"mp4a", &new_entries::esds(0x40, true, &first.config)?),
-            "ac3" => match new_entries::ac3(&self.start)? {
-                Some(config) => sound(b"ac-3", &config),
-                None => unknown(first.codec, b"soun"),
-            },
-            "eac3" => match new_entries::eac3(&self.start)? {
-                Some((config, ..)) => sound(b"ec-3", &config),
-                None => unknown(first.codec, b"soun"),
-            },
-            _ => sound(b"mp4a", &new_entries::esds(if first.rate < 32_000 { 0x69 } else { 0x6B }, true, &[])?),
-        }
+/// The sample entry for frames of sound, of which `first` is the first one. `start` begins
+/// with that one and goes on behind its end.
+pub(crate) fn sound_entry(first: &Heard, start: &[u8]) -> R<Vec<u8>> {
+    let sound = |typ: &[u8; 4], config: &[u8]| new_entries::sound(typ, config, first.rate, first.channels, 16);
+    match first.codec {
+        "aac" => sound(b"mp4a", &new_entries::esds(0x40, true, &first.config)?),
+        "ac3" => match new_entries::ac3(start)? {
+            Some(config) => sound(b"ac-3", &config),
+            None => unknown(first.codec, b"soun"),
+        },
+        "eac3" => match new_entries::eac3(start)? {
+            Some((config, ..)) => sound(b"ec-3", &config),
+            None => unknown(first.codec, b"soun"),
+        },
+        _ => sound(b"mp4a", &new_entries::esds(if first.rate < 32_000 { 0x69 } else { 0x6B }, true, &[])?),
     }
 }
 
@@ -1096,7 +1097,7 @@ fn make(mut stream: Stream, file: &Input, layout: Layout, left_out: &mut Vec<Str
             if first.codec == "aac" {
                 groups = foreign::roll(timed.samples.count() as u32, 1)?;
             }
-            (sound.entry(&first)?, timed)
+            (sound_entry(&first, &sound.start)?, timed)
         }
         Reader::Packets(packets) => {
             if packets.is_empty() {

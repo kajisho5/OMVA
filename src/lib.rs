@@ -46,8 +46,9 @@
 use std::fmt::Write as _;
 
 pub mod aac;
-pub mod av1;
 mod aac_tables;
+pub mod ac3;
+pub mod av1;
 mod bits;
 mod cff;
 pub mod byte_stream;
@@ -89,6 +90,7 @@ pub mod sample_entry;
 pub mod reshape;
 pub mod scale;
 pub mod sections;
+pub mod raw_sound;
 pub mod sound;
 pub mod subtitles;
 pub mod transport;

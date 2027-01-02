@@ -15,7 +15,7 @@ use crate::{corrupt, unsupported, R};
 fn read_header<S: Source + ?Sized>(data: &S, component: Option<&str>) -> R<Wav> {
     let other = match probe::kind(data)? {
         Kind::Wav => None,
-        Kind::Movie => Some("a movie or FLAC (MP4, MOV, MKV, WebM, MPEG-TS, FLAC)"),
+        Kind::Movie => Some("a movie or coded sound (MP4, MOV, MKV, WebM, MPEG-TS, FLAC, AC-3, AAC)"),
         Kind::MpegAudio(audio) if audio.header.layer == 3 => Some("MP3"),
         Kind::MpegAudio(_) => {
             let message = "the input is MPEG audio of Layer I or II, not PCM WAV; `decode` does not read it either";

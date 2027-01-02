@@ -1,5 +1,5 @@
 //! H.264 in-loop deblocking filter (ITU-T H.264 §8.7).
-//! 4:2:0, 8-bit, frame macroblocks, intra and inter pictures.
+//! 4:2:0, 8-bit, frame and field macroblocks, intra and inter pictures.
 //!
 //! The boundary strength of every 4-sample edge segment is derived from
 //! the macroblock kinds, the coded-coefficient flags and the motion data
@@ -438,10 +438,10 @@ fn outer<const UP: bool>(block: usize) -> bool {
     if UP { block < 4 } else { block % 4 == 0 }
 }
 
-/// Whether the motion vectors differ by less than 4 quarter samples.
+/// Four quarter-frame samples equal two quarter-field samples vertically.
 #[inline(always)]
-fn near(a: [i16; 2], b: [i16; 2]) -> bool {
-    (a[0].abs_diff(b[0]) < 4) & (a[1].abs_diff(b[1]) < 4)
+fn near<const FIELD: bool>(a: [i16; 2], b: [i16; 2]) -> bool {
+    (a[0].abs_diff(b[0]) < 4) & (a[1].abs_diff(b[1]) < if FIELD { 2 } else { 4 })
 }
 
 /// The motion test of §8.7.2.1 for two blocks with the pictures and motion
@@ -451,14 +451,14 @@ fn near(a: [i16; 2], b: [i16; 2]) -> bool {
 /// matter. For a list that is not used the picture is -1 and the vector zero,
 /// so that it needs no case of its own.
 #[inline(always)]
-fn differs(p: [(i32, [i16; 2]); 2], q: [(i32, [i16; 2]); 2]) -> bool {
-    let same = |a: (i32, [i16; 2]), b: (i32, [i16; 2])| (a.0 == b.0) & near(a.1, b.1);
+fn differs<const FIELD: bool>(p: [(i32, [i16; 2]); 2], q: [(i32, [i16; 2]); 2]) -> bool {
+    let same = |a: (i32, [i16; 2]), b: (i32, [i16; 2])| (a.0 == b.0) & near::<FIELD>(a.1, b.1);
     !((same(p[0], q[0]) & same(p[1], q[1])) | (same(p[0], q[1]) & same(p[1], q[0])))
 }
 
 /// `differs` for each block and the one on its left, or above it if `UP`.
 #[inline(always)]
-fn moved<const UP: bool>(q: &MbInfo, p: &MbInfo) -> [u8; 16] {
+fn moved<const UP: bool, const FIELD: bool>(q: &MbInfo, p: &MbInfo) -> [u8; 16] {
     const NONE: [i32; 4] = [-1; 4];
     let of = |l: usize| {
         let picture = four_blocks_each(q.ref_id[l]);
@@ -467,11 +467,11 @@ fn moved<const UP: bool>(q: &MbInfo, p: &MbInfo) -> [u8; 16] {
     };
     let (q0, p0, m0) = of(0);
     if q.ref_id[1] == NONE && p.ref_id[1] == NONE {
-        return std::array::from_fn(|b| !((q0[b] == p0[b]) & near(q.mv[0][b], m0[b])) as u8);
+        return std::array::from_fn(|b| !((q0[b] == p0[b]) & near::<FIELD>(q.mv[0][b], m0[b])) as u8);
     }
     let (q1, p1, m1) = of(1);
     std::array::from_fn(|b| {
-        differs([(p0[b], m0[b]), (p1[b], m1[b])], [(q0[b], q.mv[0][b]), (q1[b], q.mv[1][b])]) as u8
+        differs::<FIELD>([(p0[b], m0[b]), (p1[b], m1[b])], [(q0[b], q.mv[0][b]), (q1[b], q.mv[1][b])]) as u8
     })
 }
 
@@ -479,7 +479,7 @@ fn moved<const UP: bool>(q: &MbInfo, p: &MbInfo) -> [u8; 16] {
 /// left, or above it if `UP`. `other` is the macroblock on that side, or none
 /// if the edge between the two is not filtered.
 #[inline(always)]
-fn strengths<const UP: bool>(q: &MbInfo, cur: &MbParam, other: Option<(&MbInfo, &MbParam)>) -> [u8; 16] {
+fn strengths<const UP: bool, const FIELD: bool>(q: &MbInfo, cur: &MbParam, other: Option<(&MbInfo, &MbParam)>) -> [u8; 16] {
     let inside = if cur.inter {
         // The macroblock itself stands in for one without motion: the edge
         // to that one has a fixed strength.
@@ -487,10 +487,10 @@ fn strengths<const UP: bool>(q: &MbInfo, cur: &MbParam, other: Option<(&MbInfo, 
         let coded = beside::<UP, _>(&cur.coded, &param.coded);
         let moved = if cur.uniform && param.uniform {
             let first = |m: &MbInfo| [(m.ref_id[0][0], m.mv[0][0]), (m.ref_id[1][0], m.mv[1][0])];
-            let v = differs(first(p), first(q)) as u8;
+            let v = differs::<FIELD>(first(p), first(q)) as u8;
             std::array::from_fn(|b| if outer::<UP>(b) { v } else { 0 })
         } else {
-            moved::<UP>(q, p)
+            moved::<UP, FIELD>(q, p)
         };
         std::array::from_fn(|b| (cur.coded[b] | coded[b]).max(moved[b]))
     } else {
@@ -499,7 +499,7 @@ fn strengths<const UP: bool>(q: &MbInfo, cur: &MbParam, other: Option<(&MbInfo, 
     match other {
         Some((_, param)) if cur.inter && param.inter => inside,
         _ => {
-            let edge = if other.is_some() { 4 } else { 0 };
+            let edge = if other.is_none() { 0 } else if FIELD && UP { 3 } else { 4 };
             std::array::from_fn(|b| if outer::<UP>(b) { edge } else { inside[b] })
         }
     }
@@ -521,6 +521,10 @@ impl Above {
 /// uses samples from before the filter (§8.3). The row below can still change
 /// the last three rows of luma samples, and the last one of chroma samples.
 pub fn deblock_row(dec: &mut Decoder, y: usize) -> R<()> {
+    if dec.field_mb { filter_row::<true>(dec, y) } else { filter_row::<false>(dec, y) }
+}
+
+fn filter_row<const FIELD: bool>(dec: &mut Decoder, y: usize) -> R<()> {
     let Picture { width_mbs, luma_w, luma, cb, cr, mbs, .. } = &mut dec.pic;
     let (width_mbs, w) = (*width_mbs as usize, *luma_w);
     let Above(above) = &mut dec.deblock_above;
@@ -542,8 +546,8 @@ pub fn deblock_row(dec: &mut Decoder, y: usize) -> R<()> {
         let top = if filtered(&top) { Some((&mbs[i - width_mbs], &top)) } else { None };
 
         // QP and strengths do not change while the macroblock is filtered.
-        let on_the_left = strengths::<false>(q, &cur, beside);
-        let upper = strengths::<true>(q, &cur, top);
+        let on_the_left = strengths::<false, FIELD>(q, &cur, beside);
+        let upper = strengths::<true, FIELD>(q, &cur, top);
         let thresholds = |other: Option<(&MbInfo, &MbParam)>, k: usize, plane: usize| {
             let qp = match other {
                 Some((_, p)) if k == 0 => p.qp[plane],
@@ -581,6 +585,153 @@ pub fn deblock_row(dec: &mut Decoder, y: usize) -> R<()> {
         for k in [0, 2] {
             if above_of(k) != [0; 4] {
                 chroma_edge_h(cb, cr, at + 2 * k * w, w, above_of(k), chroma_thresholds(top, k));
+            }
+        }
+    }
+    Ok(())
+}
+
+// ---- Macroblock-adaptive frame/field filtering (§8.7) ----
+
+/// Mixed boundaries between two inter blocks always have bS at least one.
+/// The strong intra filter is only used on vertical mixed boundaries.
+fn mixed_strength(p: &MbParam, pi: usize, q: &MbParam, qi: usize, vertical: bool) -> u8 {
+    if !p.inter || !q.inter { return if vertical { 4 } else { 3 }; }
+    (p.coded[pi] | q.coded[qi]).max(1)
+}
+
+struct PairSamples<'a> {
+    y: &'a mut [u8],
+    cb: &'a mut [u8],
+    cr: &'a mut [u8],
+    /// First luma and chroma sample, and luma stride in the current view.
+    at: usize,
+    uv: usize,
+    stride: usize,
+}
+
+impl PairSamples<'_> {
+    /// The left neighbour can change halfway down a field macroblock,
+    /// or on every line of a frame macroblock. Use the original field
+    /// parity for chroma as well (§8.7.2).
+    fn mixed_left(&mut self, cur: &MbParam, left: &[MbParam; 2], field: bool, bottom: usize,
+                  limits: &impl Fn(&MbParam) -> [Thresholds; 3]) {
+        let th = left.map(|p| limits(&p));
+        let line = |row: usize| {
+            let (which, y) = if field {
+                (row / 8, 2 * (row % 8) + bottom)
+            } else {
+                (row % 2, 8 * bottom + row / 2)
+            };
+            let bs = mixed_strength(&left[which], y / 4 * 4 + 3, cur, row / 4 * 4, true);
+            (bs, th[which])
+        };
+        for r in 0..16 {
+            let (bs, [t, ..]) = line(r);
+            let at = self.at + r * self.stride;
+            if bs == 4 {
+                let v = std::array::from_fn(|i| self.y[at - 4 + i]);
+                self.y[at - 3..at + 3].copy_from_slice(&luma_strong(v, t.alpha, t.beta));
+            } else {
+                let v = std::array::from_fn(|i| self.y[at - 3 + i]);
+                self.y[at - 2..at + 2].copy_from_slice(&luma_normal(v, t.alpha, t.beta, t.tc0[bs as usize], 255));
+            }
+        }
+        if self.cb.is_empty() { return; }
+        for r in 0..8 {
+            let (bs, [_, u, v]) = line(if field { 2 * r } else { 4 * (r / 2) + r % 2 });
+            let at = self.uv + r * (self.stride / 2);
+            for (plane, t) in [(&mut self.cb, u), (&mut self.cr, v)] {
+                let s = std::array::from_fn(|i| plane[at - 2 + i]);
+                let out = if bs == 4 { chroma_strong(s, t.alpha, t.beta) }
+                    else { chroma_normal(s, t.alpha, t.beta, t.tc0[bs as usize], 255) };
+                plane[at - 1..at + 1].copy_from_slice(&out);
+            }
+        }
+    }
+
+    fn horizontal(&mut self, offset: usize, chroma: Option<usize>, stride: usize, bs: [u8; 4], th: [Thresholds; 3]) {
+        if bs == [0; 4] { return; }
+        luma_edge_h(self.y, self.at + offset, stride, bs, th[0]);
+        if let Some(at) = chroma.filter(|_| !self.cb.is_empty()) {
+            chroma_edge_h(self.cb, self.cr, self.uv + at, stride / 2, bs, [th[1], th[2]]);
+        }
+    }
+}
+
+/// The macroblock array is in raster order. Visit the top and bottom
+/// macroblock of each pair in decoding order, after weaving both fields.
+pub(super) fn deblock_pairs(dec: &mut Decoder, flags: &[bool], row: usize) -> R<()> {
+    let Picture { width_mbs, luma_w, luma, cb, cr, mbs, .. } = &mut dec.pic;
+    let (cols, w) = (*width_mbs as usize, *luma_w);
+    let slice = |i: usize| dec.slice_deblock.get(mbs[i].slice_id as usize)
+        .ok_or_else(|| crate::io_err("backend_failure", "deblocking: slice parameters missing"));
+    let param = |i: usize| -> R<_> { Ok(MbParam::new(&mbs[i], slice(i)?.chroma_offsets)) };
+    for (pair, &field) in flags.iter().enumerate().skip(row*cols).take(cols) {
+        let (x, y) = (pair % cols, pair / cols);
+        let start = 2 * y * cols + x;
+        for bottom in 0..2 {
+            let i = start + bottom * cols;
+            let q = &mbs[i];
+            let s = slice(i)?;
+            if s.idc == 1 { continue; }
+            let cur = param(i)?;
+            let allowed = |p: usize| mbs[p].present && (s.idc != 2 || mbs[p].slice_id == cur.slice);
+            let limits = |p: &MbParam| std::array::from_fn(|k| {
+                Thresholds::new(p.qp[k], cur.qp[k], s.alpha_c0_offset, s.beta_offset)
+            });
+            let inner = limits(&cur);
+            let row = |n| 2 * y * n + if field { bottom } else { bottom * n };
+            let stride = if field { 2 * w } else { w };
+            let mut samples = PairSamples {
+                y: luma, cb, cr, stride, at: row(16) * w + x * 16, uv: row(8) * (w / 2) + x * 8,
+            };
+            let step = if cur.t8x8 { 2 } else { 1 };
+            let left = x > 0 && allowed(i - 1);
+            let mixed = left && flags[pair - 1] != field;
+            if mixed {
+                let p = [param(start - 1)?, param(start - 1 + cols)?];
+                samples.mixed_left(&cur, &p, field, bottom, &limits);
+            }
+            let p = if left && !mixed { Some((&mbs[i - 1], param(i - 1)?)) } else { None };
+            let beside = p.as_ref().map(|(mb, p)| (*mb, p));
+            let vertical = if field { strengths::<false, true>(q, &cur, beside) }
+                else { strengths::<false, false>(q, &cur, beside) };
+            for k in (0..4).step_by(step) {
+                let bs = std::array::from_fn(|j| vertical[j * 4 + k]);
+                if bs == [0; 4] { continue; }
+                let th = if k == 0 { beside.map_or(inner, |(_, p)| limits(p)) } else { inner };
+                luma_edge_v(samples.y, samples.at + 4 * k, stride, bs, th[0]);
+                if k % 2 == 0 && !samples.cb.is_empty() {
+                    chroma_edge_v(samples.cb, samples.cr, samples.uv + 2 * k, stride / 2, bs, [th[1], th[2]]);
+                }
+            }
+
+            let across_pair = field || bottom == 0;
+            let mixed = across_pair && y > 0 && flags[pair - cols] != field;
+            if mixed {
+                // A frame below a field pair needs two passes. A field below
+                // a frame pair visits only its own parity, at double stride.
+                for parity in 0..if field { 1 } else { 2 } {
+                    let prev = if field { start - cols } else { start - (2 - parity) * cols };
+                    if !allowed(prev) { continue; }
+                    let p = param(prev)?;
+                    let bs = std::array::from_fn(|j| mixed_strength(&p, 12 + j, &cur, j, false));
+                    samples.horizontal(parity * w, Some(parity * (w / 2)), 2 * w, bs, limits(&p));
+                }
+            }
+            let p = if !mixed && (y > 0 || !across_pair) {
+                let prev = i - if field { 2 * cols } else { cols };
+                if allowed(prev) { Some((&mbs[prev], param(prev)?)) } else { None }
+            } else { None };
+            let top = p.as_ref().map(|(mb, p)| (*mb, p));
+            let upper = if field { strengths::<true, true>(q, &cur, top) }
+                else { strengths::<true, false>(q, &cur, top) };
+            for k in (0..4).step_by(step) {
+                let bs = std::array::from_fn(|j| upper[4 * k + j]);
+                let th = if k == 0 { top.map_or(inner, |(_, p)| limits(p)) } else { inner };
+                let chroma = (k % 2 == 0).then_some(k * stride);
+                samples.horizontal(4 * k * stride, chroma, stride, bs, th);
             }
         }
     }
@@ -834,6 +985,48 @@ mod tests {
         m
     }
 
+    #[test]
+    fn field_strengths_use_quarter_frame_units() {
+        let intra = MbInfo::default();
+        let p = MbParam::new(&intra, [0; 2]);
+        let edge = Some((&intra, &p));
+        assert_eq!(strengths::<true, true>(&intra, &p, edge), [3; 16]);
+        assert_eq!(strengths::<false, true>(&intra, &p, edge)[0], 4);
+        assert!(near::<true>([0, 0], [3, 1]));
+        assert!(!near::<true>([0, 0], [3, 2]));
+        assert!(near::<false>([0, 0], [3, 2]));
+        let mut coded = MbParam { inter: true, ..p };
+        coded.coded[4] = 2;
+        assert_eq!(mixed_strength(&coded, 3, &coded, 0, true), 1);
+        assert_eq!(mixed_strength(&coded, 3, &coded, 4, true), 2);
+        assert_eq!(mixed_strength(&coded, 3, &p, 0, false), 3);
+        assert_eq!(mixed_strength(&coded, 3, &p, 0, true), 4);
+    }
+
+    #[test]
+    fn mixed_left_changes_neighbour_halfway_or_on_alternating_lines() {
+        let cur = MbParam::new(&MbInfo::default(), [0; 2]);
+        let left = [MbParam { qp: [40; 3], ..cur }, cur];
+        let limits = |p: &MbParam| [Thresholds::new(p.qp[0], p.qp[0], 0, 0); 3];
+        for field in [true, false] {
+            let mut y = [0; 32 * 32];
+            let mut cb = [0; 16 * 16];
+            for row in y.as_chunks_mut::<32>().0 { row[16..].fill(8); }
+            for row in cb.as_chunks_mut::<16>().0 { row[8..].fill(8); }
+            let mut cr = cb;
+            let stride = if field { 64 } else { 32 };
+            let mut samples = PairSamples { y: &mut y, cb: &mut cb, cr: &mut cr, at: 16, uv: 8, stride };
+            samples.mixed_left(&cur, &left, field, 0, &limits);
+            for r in 0..16 {
+                assert_eq!(y[r * stride + 15] != 0, if field { r < 8 } else { r % 2 == 0 });
+            }
+            for r in 0..8 {
+                assert_eq!(cb[r * stride / 2 + 7] != 0, if field { r < 4 } else { r % 2 == 0 });
+            }
+            assert_eq!(cb, cr);
+        }
+    }
+
     /// Every edge has the strength that the standard defines, whatever kinds
     /// of macroblocks meet.
     #[test]
@@ -845,7 +1038,7 @@ mod tests {
             let there = rng.below(5) != 0;
             let (cur, param) = (MbParam::new(&q, [0; 2]), MbParam::new(&p, [0; 2]));
             let other = if there { Some((&p, &param)) } else { None };
-            let got = [strengths::<false>(&q, &cur, other), strengths::<true>(&q, &cur, other)];
+            let got = [strengths::<false, false>(&q, &cur, other), strengths::<true, false>(&q, &cur, other)];
             for (up, got) in [false, true].into_iter().zip(got) {
                 for b in 0..16 {
                     let (x, y) = (b % 4, b / 4);

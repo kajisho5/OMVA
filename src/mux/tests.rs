@@ -766,3 +766,18 @@ fn a_report_has_three_notations() {
     let csv = "path,\"a \"\"<b>\"\", c\"\nnothing,\nnext.one,1\nnext.two,\nrow,0.500000,\"x\ny\"\nrow,1.000000,\nverified,true\n";
     assert_eq!(listing.text("csv"), csv);
 }
+
+#[test]
+fn a_name_that_promises_another_format_is_refused() {
+    let check = |output: &str| {
+        let args = ["in.mp4", "--output", output].map(String::from);
+        let options = command::Options::parse(&args, &["--output"], false).unwrap();
+        options.check_output().err().map(|error| error.code).unwrap_or_default()
+    };
+    for name in ["a.ts", "a.TS", "dir.mp4/a.flac", "a.b.avi", "dir\\a.mp3", ".wav"] {
+        assert_eq!(check(name), "unsupported_output", "{name}");
+    }
+    for name in ["a.mp4", "a.m4a", "a.MOV", "a.mkv", "a.webm", "dir.ts/a", "ts", "a.ts.part", "a.unknown"] {
+        assert_eq!(check(name), "", "{name}");
+    }
+}

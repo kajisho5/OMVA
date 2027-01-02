@@ -4,6 +4,7 @@ The expected answers follow from how the material is made (media.py). "refused"
 means that the exit code says so. It is the right answer where a job cannot be
 done as asked, and a wrong one everywhere else.
 """
+import cmath
 import hashlib
 import json
 import math
@@ -15,7 +16,7 @@ import zipfile
 from fractions import Fraction
 
 import media
-from media import AV1, MPEG2, RATE, VP9, X264, X265, ffmpeg, number_of, played, read, samples, size_of, tone, wave, with_edits, write
+from media import AV1, INTERLACED, MPEG2, RATE, VP9, X264, X265, ffmpeg, number_of, played, read, samples, size_of, tone, wave, with_edits, write
 
 PROGRAMS = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "target", "release")
 MILLISECOND, PICTURE = Fraction(1, 1000), Fraction(1, 30)
@@ -417,6 +418,21 @@ def decode(score, folder):
     data[len(data) // 2] ^= 0x55
     score.ask_of_files("FLAC with a changed byte", "refused", lambda path: "success", "changed.wav",
                        [write(folder("changed.flac"), data)], ["-i", folder("changed.flac"), "-c:a", "pcm_s24le"])
+    # A tone of its own in each channel, in the order of a WAV file.
+    tones = [300, 500, 700, 50, 900, 1100]
+    sine = "|".join(f"0.2*sin(2*PI*{tone}*t)" for tone in tones)
+    ac3 = folder("sound.ac3", lambda path: ffmpeg("-f", "lavfi", "-i", f"aevalsrc='{sine}':c=5.1(side):s={RATE}:d=5", "-c:a", "ac3", "-b:a", "448k", path))
+
+    def tones_of(path):
+        # 20 periods of 50 Hz, as all tones are multiples of it.
+        whole = [channel[RATE:RATE + RATE * 2 // 5] for channel in samples(path)]
+        strength = lambda channel, tone: abs(sum(x * cmath.exp(-2j * math.pi * tone * n / RATE) for n, x in enumerate(channel)))
+        return [max(tones, key=lambda tone: strength(channel, tone)) for channel in whole]
+    score.ask_of_files("which channel of AC-3 in 5.1 is which", tones, tones_of, "channels.wav", [ac3], ["-i", ac3])
+    data = bytearray(read(ac3))
+    data[len(data) // 2] ^= 0x55
+    score.ask_of_files("AC-3 with a changed byte", "refused", lambda path: "success", "changed-ac3.wav",
+                       [write(folder("changed.ac3"), data)], ["-i", folder("changed.ac3")])
     half = half_a_file(folder)
     score.ask_of_files("half a file", "refused", lambda path: f"success with {len(samples(path)[0])} of 480000 samples", "half.wav",
                        [half], ["-i", half, "-map", "0:a:0", "-c:a", "pcm_s16le"])
@@ -580,6 +596,7 @@ def frame(score, folder):
     ask("a picture of VP8", 75, folder("vp8.webm", vp8), 2.5)
     # The B pictures in front of a later I picture refer to the group before it.
     ask("a picture of MPEG-2", 75, folder("mpeg2.ts", lambda path: ffmpeg("-i", plain, "-an", *MPEG2, "-g", "15", path)), 2.5)
+    ask("a picture of interlaced H.264", 75, folder("interlaced.mp4", lambda path: ffmpeg("-i", plain, "-an", *INTERLACED, "-g", "60", path)), 2.5)
     # Each picture of this stream comes with its checksum.
     data = bytearray(read(hevc))
     first = data.index(b"mdat") + 4

@@ -52,6 +52,34 @@ const fn exchanged<const N: usize>(scan: &[usize; N], width: usize) -> [u8; N] {
     places
 }
 
+// Tables 8-13 and 8-14. Only coefficient levels follow the field
+// scan. Scaling lists always use zig-zag order (§§8.5.6 and 8.5.7).
+const FIELD_4X4: [usize; 16] = [
+    0, 4, 1, 8, 12, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15,
+];
+const FIELD_8X8: [usize; 64] = [
+    0, 8, 16, 1, 9, 24, 32, 17, 2, 25, 40, 48, 56, 33, 10, 3,
+    18, 41, 49, 57, 26, 11, 4, 19, 34, 42, 50, 58, 27, 12, 5, 20,
+    35, 43, 51, 59, 28, 13, 6, 21, 36, 44, 52, 60, 29, 14, 22, 37,
+    45, 53, 61, 30, 7, 15, 38, 46, 54, 62, 23, 31, 39, 47, 55, 63,
+];
+
+const fn field_to_zigzag<const N: usize>(field: &[usize; N], zigzag: &[usize; N]) -> [usize; N] {
+    let mut inverse = [0; N];
+    let mut result = [0; N];
+    let mut i = 0;
+    while i < N {
+        inverse[zigzag[i]] = i;
+        i += 1;
+    }
+    i = 0;
+    while i < N {
+        result[i] = inverse[field[i]];
+        i += 1;
+    }
+    result
+}
+
 /// A block of N coefficients whose levels are being read.
 pub struct Block<'a, const N: usize> {
     coeffs: &'a mut [i32; N],
@@ -70,6 +98,19 @@ impl<'a, const N: usize> Block<'a, N> {
     fn new(coeffs: &'a mut [i32; N], factors: &'a [u16; N], places: &'a [u8; N], shift: u32) -> Self {
         let size = coeffs[0].unsigned_abs() as u64;
         Block { coeffs, factors, places, shift, size }
+    }
+
+    /// Chroma DC in 4:2:0 is always in raster order.
+    #[inline(always)]
+    pub fn put_scanned(&mut self, field: bool, scan: usize, level: i32) {
+        const MAP4: [usize; 16] = field_to_zigzag(&FIELD_4X4, &tables::ZIGZAG_4X4);
+        const MAP8: [usize; 64] = field_to_zigzag(&FIELD_8X8, &tables::ZIGZAG_8X8);
+        let index = match (field, N) {
+            (true, 16) => MAP4[scan & 15],
+            (true, 64) => MAP8[scan & 63],
+            _ => scan,
+        };
+        self.put(index, level);
     }
 
     /// Store the level at a position in the scan. §8.5.12.1 and §8.5.13.1 round
@@ -441,6 +482,33 @@ impl Coefficients {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn field_levels_use_the_scaling_weight_at_the_same_raster_position() {
+        let lists = ScalingLists {
+            l4: [std::array::from_fn(|i| i as u8 + 1); 6],
+            l8: [std::array::from_fn(|i| i as u8 + 1); 6],
+        };
+        let scale = LevelScale::new(&lists);
+        let mut coeffs = Coefficients::new();
+        let mut four = coeffs.luma4(0, &scale, Quantiser { inter: false, qp: [24; 3] });
+        for i in 0..16 {
+            four.put_scanned(true, i, i as i32 + 1);
+        }
+        // Table 8-13 at field scan indices 1 (c10), 2 (c01) and 4 (c30).
+        assert_eq!(four.coeffs[1], 2 * 3 * 13);
+        assert_eq!(four.coeffs[4], 3 * 2 * 13);
+        assert_eq!(four.coeffs[3], 5 * 10 * 13);
+        let mut eight = coeffs.luma8(1, &scale, Quantiser { inter: false, qp: [36; 3] });
+        for i in 0..64 {
+            eight.put_scanned(true, i, i as i32 + 1);
+        }
+        // Table 8-14, one position from each quarter of the field scan.
+        for (i, row, col, weight) in [(2, 2, 0, 4), (19, 7, 1, 37), (38, 0, 6, 28), (52, 0, 7, 29)] {
+            let factor = tables::LEVEL_SCALE_8X8[0][row][col] as i32;
+            assert_eq!(eight.coeffs[col * 8 + row], (i + 1) * weight * factor);
+        }
+    }
 
     /// §8.5 written out for one block at a time, in the words of the standard.
     /// Matrices are stored by rows.

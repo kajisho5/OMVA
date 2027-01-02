@@ -1016,9 +1016,6 @@ def case_input_errors(work, cache):
     checks.append(("a file cut short", cut, "corrupt_file", "truncated"))
 
     # Streams the decoder refuses: its error comes back unaltered.
-    interlaced = encode(work, "interlaced", src_pattern(176, 144, "25"), 10,
-                        ["-flags", "+ildct+ilme", "-x264-params", "interlaced=1"])
-    checks.append(("an interlaced stream", interlaced, "unsupported_format", "interlaced_not_supported"))
     high422 = encode(work, "high422", src_pattern(176, 144, "25"), 10, [], pix_fmt="yuv422p")
     checks.append(("a 4:2:2 stream", high422, "unsupported_format", "unsupported_profile"))
 

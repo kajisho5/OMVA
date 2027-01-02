@@ -103,7 +103,7 @@
 
 ## 8. 書き出し
 
-**出力の名前が `.mkv`、`.mka`、`.mks`、`.mk3d`、`.webm` で終わるとき、remux、cut、extract、join、convert はこの形式で書く**（`src/mux/matroska.rs`）。それ以外は MP4 で書く。部品が計画したムービーを、まずメモリ上で組み立て、MP4 のファイルと同じ検証に通す。ファイルはこのムービーから書く。時刻とサンプルについての規則は、1か所にしかない。
+**出力の名前が `.mkv`、`.mka`、`.mks`、`.mk3d`、`.webm` で終わるとき、remux、cut、extract、join、convert はこの形式で書く**（`src/mux/matroska.rs`）。それ以外は MP4 で書く（入力が QuickTime なら QuickTime）。**`.ts`、`.avi`、`.flac`、`.wav` など、ほかの形式の拡張子で終わる名前は unsupported_format / unsupported_output にする。**その名前で中身が MP4 のファイルは、誤った結果だからである。部品が計画したムービーを、まずメモリ上で組み立て、MP4 のファイルと同じ検証に通す。ファイルはこのムービーから書く。時刻とサンプルについての規則は、1か所にしかない。
 
 ### 8.1 ファイル
 

@@ -17,6 +17,7 @@ not used (spec 10). No binary fixtures are stored in the repo.
 - subs: tracks that are neither video nor audio (11.1).
 - mpeg: length and rest of MPEG audio that is joined, cut or damaged (11.12).
 - wav: sizes that are unknown or have 64 bits, and coded sound (11.13).
+- frames: files that are nothing but frames of sound (11.15).
 - formats: files that probe does not read (11.15).
 
 Run: python3 tests/probe/run_tests.py   (expects target/release built)
@@ -413,6 +414,20 @@ def test_wav(tmp):
         check(f"wav: {name}", stream["codec_name"] == codec and 0.5 <= stream["duration"] < 0.55, str(stream))
 
 
+def test_frames_of_sound(tmp):
+    # 0.4 s at 48 kHz. The encoders begin 1024 and 256 samples early and fill the last frame.
+    for name, form, early, frame in (("aac", "adts", 1024, 1024), ("ac3", "ac3", 256, 1536), ("eac3", "eac3", 256, 1536)):
+        path = os.path.join(tmp, "a." + name)
+        ffmpeg("-f", "lavfi", "-i", "sine=sample_rate=48000:duration=0.4", path)
+        code, out, err = run_probe(path)
+        report = json.loads(out) if code == 0 else {"streams": [{}], "format": {}, "checks": [{}]}
+        frames = math.ceil((19200 + early) / frame)
+        stream, whole = report["streams"][0], report["format"]
+        check(f"frames: {name}", (stream.get("codec_name"), stream.get("sample_rate"), stream.get("channels")) == (name, 48000, 1)
+              and (whole["format_name"], whole["unrecognized_bytes"]) == (form, 0)
+              and abs(stream["duration"] - frames * frame / 48000) < 1e-6 and report["checks"][0]["actual"] == str(frames), out + err)
+
+
 def test_other_formats(tmp):
     video = ["-f", "lavfi", "-i", "testsrc=size=160x90:rate=25:duration=0.4"]
     sound = ["-f", "lavfi", "-i", SOUND]
@@ -421,8 +436,8 @@ def test_other_formats(tmp):
         ("a.avi", video + sound + mp3, "avi"),
         ("a.mpg", video + sound + ["-c:v", "mpeg2video", "-c:a", "mp2"], "mpegps"),
         ("a.flv", video + ["-c:v", "flv"], "flv"), ("a.wmv", video + ["-c:v", "msmpeg4"], "asf"),
-        ("a.mxf", video + ["-c:v", "mpeg2video"], "mxf"), ("a.aac", sound, "adts"),
-        ("a.ac3", sound, "ac3"), ("a.opus", sound, "ogg"), ("a.aiff", sound, "aiff"), ("a.caf", sound, "caf"),
+        ("a.mxf", video + ["-c:v", "mpeg2video"], "mxf"), 
+        ("a.opus", sound, "ogg"), ("a.aiff", sound, "aiff"), ("a.caf", sound, "caf"),
         ("a.w64", sound, "wave64"), ("a.gif", video, "gif"), ("a.png", video + ["-frames:v", "1"], "png"),
         ("a.jpg", video + ["-frames:v", "1"], "jpeg"),
     ]
@@ -440,7 +455,8 @@ def test_other_formats(tmp):
 
 def main():
     groups = [test_golden, test_names, test_picture, test_times, test_channels, test_sample_rates, test_qt_v2,
-              test_object_type, test_subtitle_track, test_mpeg_audio, test_wav, test_other_formats]
+              test_object_type, test_subtitle_track, test_mpeg_audio, test_wav, test_frames_of_sound,
+              test_other_formats]
     for group in groups:
         with tempfile.TemporaryDirectory() as tmp:
             try:

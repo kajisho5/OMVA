@@ -23,7 +23,6 @@ fn main() {
 
 /// Write the audio track `number`, counted from 1.
 fn run(options: &Options, number: usize) -> R<Report> {
-    options.check_output()?;
     if options.output.to_ascii_lowercase().ends_with(".wav") {
         return Err(PErr::new(
             "unsupported_format",
@@ -31,6 +30,7 @@ fn run(options: &Options, number: usize) -> R<Report> {
             "WAV output requires decoding; extract only performs stream copy to M4A",
         ));
     }
+    options.check_output()?;
     let is_sound = |movie: &Movie, index: usize| movie.tracks[index].kind == "audio";
     let inputs = options.open(false, |movie, index| {
         is_sound(movie, index) && (0..index).filter(|&before| is_sound(movie, before)).count() + 1 == number
