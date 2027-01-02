@@ -105,6 +105,7 @@ pub mod vp8;
 mod test_files;
 pub mod vp9;
 pub mod wav;
+pub mod gif;
 
 /// Structured, serializable error shared by all migrated binaries.
 ///
