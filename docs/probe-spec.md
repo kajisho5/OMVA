@@ -104,7 +104,7 @@ The format is decided by the content of the file alone, never by its name. The s
 
 ## 4. (Reserved)
 
-This section is reserved for future format additions. The supported formats are only the three formats of §5 (ISO BMFF), §6 (MPEG audio), and §7 (WAV).
+This section is reserved. §5 (ISO BMFF), §6 (MPEG audio) and §7 (WAV) have the rules of their formats. Every other format that §3 reads becomes a movie by a specification of its own, to which §5 applies.
 
 ## 5. Provisions for ISO BMFF (MP4 / MOV / M4A, etc.)
 
@@ -651,7 +651,7 @@ Previously, the byte-identity requirement of section 2.4 was not well-defined ac
 ### 11.17 Comparison with ffprobe 9.1
 
 - **Better**: bytes that belong to nothing, missing frames, a mirrored picture and more than one sample entry are stated. A file that is not read is named and refused. The lengths of MPEG audio are exact (§11.12). So are those of `.m4a` files that Apple's `afconvert` writes: 1.200000 seconds for a recording of this length, where ffprobe states 1.253878, with the samples of the encoder that ffmpeg itself does not play. Time and memory (measured on 2026-12-25): 0.019, 0.002 and 0.011 seconds for one hour of MP3, one hour of WAV and 30 minutes of MP4, with less than 14 MB; ffprobe takes 0.015, 0.047 and 0.029 seconds with 32 to 41 MB
-- **Not better**: three formats, where ffprobe reads several hundred. No statement about profile and level, pixel format, colour, field order, languages, chapters and other metadata. A damaged file is refused, where ffprobe reports what it finds
+- **Not better**: 26 of the 378 formats that ffprobe lists. No statement about profile and level, pixel format, colour, field order, languages, chapters and other metadata. A damaged file is refused, where ffprobe reports what it finds
 
 ## 12. Versioning policy
 

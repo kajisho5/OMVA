@@ -228,9 +228,11 @@ impl Sound {
         }).collect::<Vec<_>>();
         // Times are rounded to milliseconds.
         let Timed { timescale,samples,played } = heard(&frames,self.rate,1_000_000,0,!compressed)?;
+        // A decoder of AAC needs the frame in front of each.
+        let groups = if self.stream.codec==Some(10) { foreign::roll(samples.count() as u32,1)? } else { Vec::new() };
         Ok(ForeignTrack {
             handler:*b"soun",entry:self.entry,timescale,samples,played,size:(0.,0.),
-            matrix:[1.,0.,0.,1.,0.,0.],language,language_tag:None,name:String::new(),is_enabled:true,groups:Vec::new(),
+            matrix:[1.,0.,0.,1.,0.,0.],language,language_tag:None,name:String::new(),is_enabled:true,groups,
         })
     }
 }
@@ -308,6 +310,7 @@ impl Stream {
                 Some(2) => b"flv1", Some(3) => b"flashsv", Some(4) => b"vp6f",
                 Some(5) => b"vp6a", Some(6) => b"flashsv2", _ => return Err(limit("FLV video format")),
             };
+            if m.width==0 || m.height==0 { return Err(limit("the file does not state the size of its pictures")); }
             let facts = PictureFacts { width:m.width,height:m.height,..Default::default() };
             (facts,boxed(b"mkvc",name)?,b"mkv ",0)
         };

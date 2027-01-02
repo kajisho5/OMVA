@@ -679,6 +679,27 @@ impl Sound {
     }
 }
 
+/// The frames of a stream that states no times, one behind the other: their sample entry, the
+/// samples, and how many bytes in front of and behind them belong to none. `None` if there
+/// is no frame.
+pub(crate) fn frames_of(stream: &Input, codec: &'static str) -> R<Option<(Vec<u8>, Timed, [usize; 2])>> {
+    let mut sound = Sound { codec, first: None, start: Vec::new(), frames: Vec::new(), incomplete: [0; 2] };
+    let mut marks = Marks::default();
+    marks.add(0, Some(0));
+    let mut at = 0;
+    loop {
+        let data = stream.bytes(at, 1 << 20)?;
+        let is_end = at + data.len() as u64 >= stream.length();
+        at += sound.read(&data, at, &mut marks, is_end)? as u64;
+        if is_end {
+            break;
+        }
+    }
+    let Some(first) = sound.first.filter(|_| !sound.frames.is_empty()) else { return Ok(None) };
+    let timed = heard(&sound.frames, first.rate, 1, 0, false)?;
+    Ok(Some((sound_entry(&first, &sound.start)?, timed, sound.incomplete)))
+}
+
 /// The sample entry for frames of sound, of which `first` is the first one. `start` begins
 /// with that one and goes on behind its end.
 pub(crate) fn sound_entry(first: &Heard, start: &[u8]) -> R<Vec<u8>> {

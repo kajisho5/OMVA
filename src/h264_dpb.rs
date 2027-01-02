@@ -15,7 +15,7 @@ use crate::h264::{MbInfo, Mmco, Picture, RefListMod, SliceHeader, SliceKind, Sps
 use crate::{corrupt, io_err, PErr, R};
 
 #[path = "h264_dpb_fields.rs"]
-mod fields;
+pub(crate) mod fields;
 pub use fields::Vertical;
 
 fn bad(msg: &str) -> PErr {

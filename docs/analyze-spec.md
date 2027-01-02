@@ -3,7 +3,7 @@
 | Item | Content |
 |---|---|
 | Document name | OMVA analyze Contract Specification |
-| Version | 0.6-draft (2026-12-25) |
+| Version | 0.7-draft (2027-01-02) |
 | Status | **Draft, unpublished**. The first implementation specification for "material map," a cross-cutting component that does not belong to any tier of overall design v0.3 §4 |
 | Reference implementation | analyze v1 of kajisho5/OMVA (Rust, zero external crates). The description in this specification is based on the design decisions at the time of drafting and the actual behavior of each referenced component specification (probe 0.4 / decode 0.5 / silence 0.3 / loudness 0.6) |
 | Primary standards and referenced specifications | ISO/IEC 14496-12 (ISO BMFF; structure of chpl), movie model specification v0.6 (key frames, and when the movie shows them), probe contract specification (definition of basic information), silence component specification (definition of silence intervals), loudness component specification (definition of loudness measurement), decode contract specification (which samples of AAC-LC / MP3 a file plays, and their quantization) |
@@ -56,7 +56,7 @@ If any of the following applies, the implementation must treat it as a usage err
 - No external process must be launched. Decoding and measurement are all performed by the implementation's own code
 ## 3. Input and Format Determination
 
-- The accepted inputs are the three formats of the probe specification: **ISO BMFF (MP4 / MOV / M4A, etc.), MPEG audio (MP3, MP2, MP1), and WAV**. Below, "MP3" also stands for the other two layers of MPEG audio; their sound cannot be measured (§7.2)
+- The accepted inputs are all formats that the probe specification reads (§3 there): **ISO BMFF (MP4 / MOV / M4A, etc.), MPEG audio (MP3, MP2, MP1), WAV, and the containers and pictures that are read as movies**, for which the rules for ISO BMFF apply. Below, "MP3" also stands for the other two layers of MPEG audio; their sound cannot be measured (§7.2)
 - The procedure for format determination is identical to probe specification §3. An input of another format becomes an overall error of unsupported_format / unsupported_format
 - For an input that has been successfully determined, the basic information (§4) is derived first. For an input whose basic information derivation becomes an overall error (no moov, corrupted box structure, etc.), that error becomes the overall error of analyze
 
@@ -283,7 +283,7 @@ The only overall errors that analyze returns are the following. Each code is def
 | io_error | output_exists | §4.1 | The output destination of --output already exists and --overwrite is not given |
 | io_error | output_is_input | §4.1 | The output destination of --output is identical to the input |
 | io_error | write_failed | §4.1 | Failure to write the report to --output, per the write procedure of §2.1 (writing or renaming the temporary file fails) |
-| unsupported_format | unsupported_format | §4.3 | In the determination procedure of §3, it does not correspond to one of the three formats, or it is an MP4/MOV file that is not read (probe specification §9) |
+| unsupported_format | unsupported_format | §4.3 | In the determination procedure of §3, it does not correspond to one of the formats that are read, or it is an MP4/MOV file that is not read (probe specification §9) |
 | unsupported_format | external_media_data | §4.3 | The samples of a track lie in another file (probe specification §9) |
 | corrupt_file | （basic-information derivation's own code; §4.4） | §4.4 | When the derivation of basic information (§4) results in an overall error, that error (one of truncated / invalid_header / missing_required_box / no_audio_frames) is returned as-is |
 | verification_failed | mismatch | §4.6 | A mismatch in the cross-check of §12 |
@@ -340,6 +340,7 @@ A declaration of Principle 6 (Overall Design §2.1-6). If one attempts to obtain
 
 ## Change History
 
+- 0.7-draft (2027-01-02): names all formats that are read (§3). The sound of MP3 and PCM within movies is measured, as decode can decode it now
 - 0.6-draft (2026-12-25): the sound is measured while it is read or decoded, with the revised silence 0.3 and loudness 0.6. The memory no longer grows with its length (§17-10). No value changes: in 980 runs (448 WAV files, 532 MP3, AAC and movie files), every report was the same as before
 - 0.5-draft (2026-12-24): **the key frame times are times of the movie** (§5.2). Until now they were decode times: they left out the composition offsets and the edit list. In a file with B pictures they differed from the times at which the pictures appear unless its edit list made up for the offset, and in a file that was cut without re-encoding they counted from the hidden key frame on. A time from the list could therefore not be passed to cut or frame. Key frames that the movie does not show are no longer listed. The key frames of fragmented files are read (until now a count of 0). The codes invalid_header, missing_required_box and truncated can no longer occur in a track element; the basic information refuses such files (§5.3, §14.2). `keyframes_rescan` is a second derivation from the edit list and the composition times (§12). An MP4 or MOV file is no longer read into memory as a whole: a file of 2 GB took 2,051 MB, and now takes 14 MB. A read failure during the measurement is an overall error and no longer a code of the sections (§11.1). Correction in §14.2: the deprecated code is called `requires_video_decode`
 - 0.4-draft (2026-12-24): follows the probe specification 0.4 and the decode specification 0.5. If a file states only in `iTunSMPB` which part of its sound is the recording, its length and its measured samples no longer contain the samples of the encoder. Until now, the times of all silences were about 48 ms late in such files

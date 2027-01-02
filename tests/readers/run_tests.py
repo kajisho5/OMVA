@@ -223,13 +223,14 @@ def damage(directory):
 def links(directory):
     first,second = (directory/'ogg3',directory/'ogg1')
     path = directory/'chain.ogg'
+    # The parts of a chain are played one behind the other on the same track.
+    path.write_bytes(second.read_bytes()*2)
+    (b,),(joined,) = packets('ogg',second),packets('ogg',path)
+    assert joined[1:3]==b[1:3] and [x[2:] for x in joined[4]]==[x[2:] for x in b[4]]*2
+    # It needs the same streams in each of them.
     path.write_bytes(first.read_bytes()+second.read_bytes())
-    a,b = packets('ogg',first),packets('ogg',second)
-    joined = packets('ogg',path)
-    assert len(a)==2 and len(b)==1 and joined[:2]==a
-    assert joined[2][1:3]==b[0][1:3]
-    offset = round(Fraction(41,100)*b[0][2])
-    assert joined[2][4]==[(p+offset,d+offset,n,x) for p,d,n,x in b[0][4]]
+    p = subprocess.run([BIN,'ogg',path],capture_output=True)
+    assert p.returncode==1 and b'fewer streams' in p.stderr or b'different formats' in p.stderr,p.stderr
 
 
 def recovery(directory):

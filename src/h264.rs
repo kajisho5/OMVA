@@ -37,6 +37,8 @@ pub mod cabac;
 pub mod deblock;
 #[path = "h264_dpb.rs"]
 pub mod dpb;
+#[cfg(test)]
+pub(crate) use dpb::fields::tests as field_tests;
 #[path = "h264_inter.rs"]
 pub mod inter;
 #[path = "h264_mc.rs"]
@@ -867,6 +869,9 @@ pub(crate) fn parse_pps(data: &[u8], sps_map: &HashMap<u32, Sps>) -> R<Pps> {
     let entropy_coding_mode_flag = br.bit()? == 1;
     let bottom_field_pic_order_in_frame_present_flag = br.bit()? == 1;
     let num_slice_groups_minus1 = br.ue()?;
+    if num_slice_groups_minus1 > 7 {
+        return Err(crate::corrupt("invalid_bitstream", "a picture parameter set states more than eight slice groups (A.2)"));
+    }
     if num_slice_groups_minus1 > 0 {
         // Parse fully to stay bitstream-synchronised; FMO itself is gated
         // at slice-decode time with a backend_failure error.

@@ -411,6 +411,8 @@ fn video(desc: &Set, spans: &[Range<u64>], mut data: Input, index: &Index, rate:
             .ok_or_else(|| bad("temporal offset outside picture index"))?;
         order.push(coded);
     }
+    // Some programs state the kinds of the pictures in the index, but no order.
+    let lacks_order = index.entries.iter().any(|e| e.2 & 0x10 != 0) && order.iter().enumerate().all(|(i,&n)| i == n);
     let mut sync = index.entries.iter().map(|e| e.2 & 0x80 != 0).collect::<Vec<_>>();
     let typ = match label[12..] {
         [1,1..=9,_ ,_] if !order.is_empty() => Some(b"m2v1"),
@@ -420,6 +422,7 @@ fn video(desc: &Set, spans: &[Range<u64>], mut data: Input, index: &Index, rate:
         _ => None,
     };
     let (entry,size) = if let Some(typ) = typ {
+        if typ == b"m2v1" && lacks_order { return Err(limit("reordered MPEG-2 pictures without temporal offsets")); }
         if typ == b"m2v1" && data.bytes(0,4)? != [0,0,1,0xb3] {
             return Err(limit("MPEG-2 picture track lacks an initial sequence header"));
         }
@@ -433,7 +436,7 @@ fn video(desc: &Set, spans: &[Range<u64>], mut data: Input, index: &Index, rate:
         };
         let mut marks = Marks::default();
         if codec.is_some() {
-            if index.entries.iter().any(|e| e.2 & 0x10 != 0) && order.iter().enumerate().all(|(i,&n)| i == n) {
+            if lacks_order && codec != Some(Codec::H264) {
                 return Err(limit("reordered NAL pictures without temporal offsets"));
             }
             for (n,&at) in starts[..starts.len()-1].iter().enumerate() {
@@ -443,7 +446,11 @@ fn video(desc: &Set, spans: &[Range<u64>], mut data: Input, index: &Index, rate:
             marks.add(0,Some(0));
         }
         // Its positions are those in the stream, without the KLV headers in between.
-        let stream = byte_stream::pictures(&data,codec.map(Units::new),marks)?;
+        let units = codec.map(|codec| match codec {
+            Codec::H264 if order.is_empty() || lacks_order => Units::new(codec).ordered(),
+            _ => Units::new(codec),
+        });
+        let stream = byte_stream::pictures(&data,units,marks)?;
         let pictures = stream.pictures;
         if pictures.is_empty() || !stream.left_out.is_empty() || stream.hidden.is_some() {
             return Err(limit("partial picture stream or multiple layers"));
@@ -458,8 +465,12 @@ fn video(desc: &Set, spans: &[Range<u64>], mut data: Input, index: &Index, rate:
         if starts.windows(2).zip(&pictures).any(|(w,p)| w[1].checked_sub(w[0]) != Some(u64::from(p.size))) {
             return Err(limit("gaps in picture stream"));
         }
-        if order.is_empty() {
-            order.extend(0..pictures.len());
+        if order.is_empty() || lacks_order {
+            // Only the index states it.
+            if matches!(codec,Some(Codec::Hevc)) && pictures.iter().any(|p| !p.sync) {
+                return Err(limit("the file does not state the order in which its HEVC pictures are shown"));
+            }
+            order = (0..pictures.len()).collect();
             order.sort_by_key(|&i| pictures[i].time);
         }
         sync = pictures.iter().map(|p| p.sync).collect();

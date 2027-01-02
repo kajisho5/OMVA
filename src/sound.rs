@@ -1141,6 +1141,28 @@ fn mp3_frame<'a>(data: &'a [u8], first: &mpeg_audio::Header) -> R<&'a [u8]> {
     Ok(data)
 }
 
+/// How many frames of a track of MP3 that are heard lack data, because it was in frames in
+/// front of the recording. None for other sound.
+pub fn lacking_mp3(movie: &Movie, track: usize, clock: Clock) -> R<usize> {
+    if movie.tracks[track].entries.is_empty() || !matches!(config_of(movie, track, 0), Ok(Config::Mp3(_))) {
+        return Ok(0);
+    }
+    let heard = movie.timeline(track, clock).span().map_or(usize::MAX, |span| span.start);
+    let (mut reservoir, mut gathered, mut count) = (mp3::Reservoir::default(), 0, 0);
+    for (number, sample) in movie.tracks[track].samples.iter().enumerate() {
+        let data = movie.input().bytes(sample.offset, sample.size as usize)?;
+        let Some(header) = mpeg_audio::Header::read(&data).filter(|header| header.layer == 3) else { break };
+        let (distance, others) = mp3::reach(header.sample_rate, header.channels as u32);
+        let Ok(unit) = reservoir.next(&data) else { break };
+        count += (!unit.is_complete() && number >= heard) as usize;
+        gathered += sample.size.saturating_sub(others);
+        if gathered >= distance {
+            break;
+        }
+    }
+    Ok(count)
+}
+
 /// How many frames in front of it a frame of MP3 needs, if none has fewer bytes than `least`.
 fn mp3_run_up(header: &mpeg_audio::Header, least: u32) -> usize {
     let (distance, others) = mp3::reach(header.sample_rate, header.channels as u32);

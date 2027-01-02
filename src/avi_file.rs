@@ -9,6 +9,7 @@ use crate::mux::boxes::boxed;
 use crate::mux::compose::full;
 use crate::mux::foreign::{self, Facts, Foreign, ForeignTrack, Played};
 use crate::mux::new_entries::{self, PictureFacts};
+use crate::transport::frames_of;
 use crate::{corrupt, unsupported, PErr, R};
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -287,7 +288,6 @@ fn audio(s: &Stream) -> R<(Vec<u8>, Option<u32>)> {
             };
             Ok((entry,Some(frame)))
         }
-        0x55 => Ok((sound(b".mp3", &[], 16)?,None)),
         0xff => {
             crate::sample_entry::aac_frames(extra).ok_or_else(|| bad("invalid AVI AAC configuration"))?;
             Ok((sound(b"mp4a", &new_entries::esds(0x40,true,extra)?,16)?,None))
@@ -304,30 +304,27 @@ fn audio(s: &Stream) -> R<(Vec<u8>, Option<u32>)> {
 fn h264(input: &Input, h: Header, packets: &[Packet], lost: &mut BTreeSet<String>) -> R<(ForeignTrack, Input)> {
     let s = h.stream;
     let mut marks = Marks::default();
-    let (mut at, mut slot, mut parts) = (0, i64::from(h.start), Vec::new());
+    let (mut at, mut slot) = (0, i64::from(h.start));
     for p in packets {
-        let Location { offset, length, .. } = p.place;
-        if length > 0 {
+        if p.place.length > 0 {
             marks.add(at, Some(slot));
-            at += u64::from(length);
-            parts.push(input.part(offset..offset + u64::from(length)));
+            at += u64::from(p.place.length);
         }
         slot += 1;
     }
-    let stream = Input::joined(parts);
+    let stream = joined(input, packets);
     let video = byte_stream::pictures(&stream, Some(Units::new(Codec::H264).ordered()), marks)?;
     lost.extend(video.left_out);
     let pictures = video.pictures;
-    let times = pictures.iter().map(|p| p.time * i64::from(s.scale)).collect::<Vec<_>>();
+    let times = pictures.iter().map(|p| time(p.time, s.scale)).collect::<R<Vec<_>>>()?;
     let mut order = Vec::from_iter(0..pictures.len());
     order.sort_by_key(|&number| times[number]);
     let last = order.last().map_or(0, |&number| pictures[number].time);
-    let length = (slot - last).max(1) * i64::from(s.scale);
+    let length = time((slot - last).max(1), s.scale)?;
     let place = |number: usize| (pictures[number].offset, pictures[number].size, pictures[number].sync);
     let (samples, delay) = foreign::in_order(place, &times, &order, length)?;
-    let first = order.first().map_or(0, |&number| times[number]);
-    let played = Played { start: first, media: delay, length: samples.length() };
-    if first.saturating_add(played.length)>i64::from(s.rate)*i64::from(i32::MAX) { return Err(foreign::too_long()); }
+    let from = video.hidden.map(|slot| time(slot, s.scale)).transpose()?;
+    let played = played(&times, &order, from, delay, &samples, s.rate)?;
     let content = match video.arranged {
         Some(arranged) => Input::made(Arc::new(arranged.of(Arc::new(stream)))),
         None => stream,
@@ -370,6 +367,7 @@ fn track(h: Header, packets: Vec<Packet>, lost: &mut BTreeSet<String>) -> R<Fore
                 index += 1;
             }
         } else if s.sample_size != 0 {
+            if !length.is_multiple_of(s.sample_size) { return Err(bad("an AVI sound chunk ends within a block")); }
             units = length/s.sample_size;
         }
         if let Some(size) = pcm {
@@ -379,6 +377,9 @@ fn track(h: Header, packets: Vec<Packet>, lost: &mut BTreeSet<String>) -> R<Fore
             });
             continue;
         }
+        if !independent && !matches!(s.format.get(16..20), Some(b"FFV1")) {
+            lost.insert("the order in which the pictures are shown, if it is not that of the file".into());
+        }
         if !independent && p.key.is_none() { lost.insert("AVI video without verified sync index".into()); }
         let duration = units.checked_mul(scale).ok_or_else(foreign::too_long)?;
         samples.push(1, &Sample {
@@ -386,6 +387,8 @@ fn track(h: Header, packets: Vec<Packet>, lost: &mut BTreeSet<String>) -> R<Fore
             sync: independent || p.key.unwrap_or(false), depends: 0, entry: 0,
         });
     }
+    // A decoder of AAC needs the frame in front of each.
+    let groups = if !is_video && word(&s.format,0)==0xff { foreign::roll(samples.count() as u32, 1)? } else { Vec::new() };
     let length = samples.length();
     let start = ticks.checked_mul(u64::from(scale)).ok_or_else(foreign::too_long)?;
     if start.saturating_add(length as u64)>u64::from(timescale)*i32::MAX as u64 { return Err(foreign::too_long()); }
@@ -393,8 +396,100 @@ fn track(h: Header, packets: Vec<Packet>, lost: &mut BTreeSet<String>) -> R<Fore
         handler: if is_video { *b"vide" } else { *b"soun" },
         entry, timescale, samples, played: vec![Played { start:start as i64, media:0, length }],
         size, matrix:[1.,0.,0.,1.,0.,0.], language:h.language, language_tag:None,
+        name:h.name, is_enabled:h.enabled, groups,
+    })
+}
+
+/// The content of the packets without what stands between them.
+fn joined(input: &Input, packets: &[Packet]) -> Input {
+    let parts = packets.iter().filter(|p| p.place.length > 0);
+    Input::joined(parts.map(|p| input.part(p.place.offset..p.place.offset + u64::from(p.place.length))).collect::<Vec<_>>())
+}
+
+/// MPEG audio and AC-3. The packets need not begin where a frame does.
+fn frames(input: &Input, h: Header, packets: &[Packet], codec: &'static str, lost: &mut BTreeSet<String>) -> R<(ForeignTrack, Input)> {
+    let stream = joined(input, packets);
+    let Some((entry, timed, outside)) = frames_of(&stream, codec)? else { return Err(bad("an AVI sound stream without a frame")) };
+    for (count, place) in outside.into_iter().zip(["in front of the first frame", "behind the last whole frame"]) {
+        if count > 0 { lost.insert(format!("{count} bytes of sound {place}")); }
+    }
+    let begins = i128::from(h.start)*i128::from(h.stream.scale)*i128::from(timed.timescale)/i128::from(h.stream.rate);
+    if begins > i128::from(timed.timescale)*i128::from(i32::MAX) { return Err(foreign::too_long()); }
+    let played = timed.played.into_iter().map(|p| Played { start: p.start+begins as i64, ..p }).collect();
+    Ok((ForeignTrack {
+        handler: *b"soun", entry, timescale: timed.timescale, samples: timed.samples, played,
+        size:(0.,0.), matrix:[1.,0.,0.,1.,0.,0.], language:h.language, language_tag:None,
+        name:h.name, is_enabled:h.enabled, groups:Vec::new(),
+    }, stream))
+}
+
+/// What MPEG-4 Visual calls a picture that is decoded before the ones it is shown behind, in
+/// the first two bits behind the start code B6 (ISO/IEC 14496-2).
+const B_PICTURE: u8 = 2;
+
+/// Pictures of MPEG-4 Visual. The file only says in which order they are decoded: a picture
+/// of any other kind is shown behind the B pictures that follow it.
+fn mpeg4(input: &Input, mut h: Header, packets: &[Packet], lost: &mut BTreeSet<String>) -> R<ForeignTrack> {
+    let codes = |d: &[u8]| Vec::from_iter(d.windows(4).enumerate().filter(|(_,w)| w[..3]==[0,0,1]).map(|(at,w)| (at,w[3])));
+    let has_layer = |d: &[u8]| codes(d).iter().any(|code| matches!(code.1, 0x20..=0x2f));
+    let (mut slot, mut slots, mut order, mut waiting) = (i64::from(h.start), Vec::new(), Vec::new(), None);
+    let (mut coded, mut first) = (Vec::new(), None);
+    for p in packets {
+        let Location { offset, length, .. } = p.place;
+        slot += 1;
+        if length==0 { continue; }
+        let d = input.bytes(offset, length as usize)?;
+        let found = codes(&d);
+        let mut pictures = found.iter().filter(|code| code.1==0xb6);
+        let Some(&(at,_)) = pictures.next() else { return Err(bad("an AVI packet without a picture of MPEG-4")) };
+        if pictures.next().is_some() { return Err(limit("several MPEG-4 pictures in one AVI packet")); }
+        if coded.is_empty() && !has_layer(&h.stream.format[40..]) {
+            // They are only in front of the first picture then.
+            let end = found.iter().find(|code| matches!(code.1, 0xb3|0xb6)).map_or(0, |code| code.0);
+            if !has_layer(&d[..end]) { return Err(bad("MPEG-4 pictures without the header of their layer")); }
+            h.stream.format.truncate(40);
+            h.stream.format[..4].copy_from_slice(&40u32.to_le_bytes());
+            h.stream.format.extend(&d[..end]);
+        }
+        let number = coded.len();
+        if d.get(at+4).is_some_and(|byte| byte>>6==B_PICTURE) { order.push(number); } else {
+            if let Some(before) = waiting.replace(number) {
+                order.push(before);
+                first.get_or_insert(before);
+            }
+        }
+        if p.key.is_none() { lost.insert("AVI video without verified sync index".into()); }
+        coded.push((offset, length, p.key.unwrap_or(false)));
+        slots.push(slot-1);
+    }
+    order.extend(waiting);
+    let first = first.or(waiting).ok_or_else(|| bad("an AVI file with no picture that a decoder can begin with"))?;
+    let (entry,size,_) = video(&h.stream)?;
+    let mut times = vec![0; coded.len()];
+    for (&slot,&number) in slots.iter().zip(&order) { times[number] = time(slot, h.stream.scale)?; }
+    let length = time(slot-slots.last().copied().unwrap_or(0), h.stream.scale)?;
+    let (samples, delay) = foreign::in_order(|number| coded[number], &times, &order, length)?;
+    // B pictures in front of the first other one refer to one that is not in the file.
+    let played = played(&times, &order, Some(times[first]), delay, &samples, h.stream.rate)?;
+    Ok(ForeignTrack {
+        handler: *b"vide", entry, timescale: h.stream.rate, samples, played: vec![played],
+        size, matrix:[1.,0.,0.,1.,0.,0.], language:h.language, language_tag:None,
         name:h.name, is_enabled:h.enabled, groups:Vec::new(),
     })
+}
+
+/// So many units of an AVI stream in ticks.
+fn time(units: i64, scale: u32) -> R<i64> {
+    units.checked_mul(i64::from(scale)).filter(|time| time.unsigned_abs() < 1<<62).ok_or_else(foreign::too_long)
+}
+
+/// What is played of pictures that are shown at `times`: all from the one at `from` on.
+fn played(times: &[i64], order: &[usize], from: Option<i64>, delay: i64, samples: &Samples, rate: u32) -> R<Played> {
+    let first = order.first().map_or(0, |&number| times[number]);
+    let front = from.map_or(0, |from| from-first).clamp(0, samples.length());
+    let played = Played { start: first+front, media: delay+front, length: (samples.length()-front).max(1) };
+    if played.start.saturating_add(played.length)>i64::from(rate)*i64::from(i32::MAX) { return Err(foreign::too_long()); }
+    Ok(played)
 }
 
 /// Whether the first picture begins with a start code.
@@ -402,6 +497,12 @@ fn begins_with_code(input: &Input, packets: &[Packet]) -> R<bool> {
     let Some(p) = packets.iter().find(|p| p.place.length > 0) else { return Ok(false) };
     let d = input.bytes(p.place.offset,4)?;
     Ok(d.starts_with(&[0,0,1]) || d==[0,0,0,1])
+}
+
+/// Let `samples` lie behind `length` other bytes.
+fn follow(samples: &mut Samples, length: u64) {
+    let chunks = samples.chunks().iter().map(|c| Chunk { offset: c.offset+length, ..*c }).collect();
+    samples.place(chunks);
 }
 
 pub fn read(input: Input) -> R<(Input, Foreign)> {
@@ -431,8 +532,23 @@ pub fn read(input: Input) -> R<(Input, Foreign)> {
     for (h,p) in file.headers.into_iter().zip(packets) {
         if &h.stream.kind==b"vids" && matches!(h.stream.format.get(16..20), Some(b"H264"|b"h264"|b"X264"|b"x264"|b"avc1"|b"AVC1")) && begins_with_code(&input,&p)? {
             let (mut track, content) = h264(&input,h,&p,&mut file.lost)?;
-            let chunks = track.samples.chunks().iter().map(|c| Chunk { offset: c.offset+length, ..*c }).collect();
-            track.samples.place(chunks);
+            follow(&mut track.samples, length);
+            length += content.length();
+            parts.push(content);
+            tracks.push(track);
+            continue;
+        }
+        if &h.stream.kind==b"vids" && matches!(h.stream.format.get(16..20), Some(b"FMP4"|b"DIVX"|b"XVID"|b"DX50"|b"mp4v"|b"MP4V")) {
+            tracks.push(mpeg4(&input,h,&p,&mut file.lost)?);
+            continue;
+        }
+        let framed = match &h.stream.kind {
+            b"auds" => match word(&h.stream.format,0) { 0x50|0x55 => Some("mp3"), 0x2000 => Some("ac3"), _ => None },
+            _ => None,
+        };
+        if let Some(codec) = framed {
+            let (mut track, content) = frames(&input,h,&p,codec,&mut file.lost)?;
+            follow(&mut track.samples, length);
             length += content.length();
             parts.push(content);
             tracks.push(track);

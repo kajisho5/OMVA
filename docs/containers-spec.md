@@ -24,6 +24,7 @@ What a file contains that a movie does not take over is named in `left_out`. Wha
 | AU | The description of the format at McGill University (https://www.mmsp.ece.mcgill.ca/Documents/AudioFormats/AU/AU.html) |
 | RF64, BW64 | EBU Tech 3306, ITU-R BS.2088 |
 | The order of the pictures of H.264 | ITU-T H.264 §8.2.1 |
+| The order of the pictures of MPEG-4 Visual, and its start codes | Descriptions of ISO/IEC 14496-2. Its text was not opened |
 | A-law and µ-law | ITU-T G.711 |
 | Real files | Files of ffmpeg 9.1 (§7). None of cameras or recorders were available |
 
@@ -38,12 +39,16 @@ probe reports `format_name` as `avi`, `flv`, `ogg`, `mpeg`, `mxf`, `aiff`, `caf`
 ## 4. Times
 
 1. **AVI** states no times. A packet lasts one unit of its stream, and the n-th packet is the n-th one. A packet without content repeats the picture in front of it, which is shown for longer
-2. **H.264 in AVI** has start codes, and its packets lie in the order in which they are decoded. The pictures are shown in the order of H.264 §8.2.1, each at one of the times that the packets have. `pic_order_cnt_type` 1 is unsupported_format there. In the movie, each NAL unit has its length in front of it
-3. **FLV** states whole milliseconds. Sound follows without a gap as long as the times allow it (matroska-spec.md §4), so that a frame has exactly its number of samples. A tag with several frames of MP3 gives a sample for each
-4. **Ogg** states the number of samples behind a page. A file of several links one behind the other is played in this order
-5. **MPEG-PS** has a clock that need not begin at 0. The movie begins with the first thing that is played, as for a transport stream (mpegts-spec.md §4)
-6. **MXF** states the order in its index, and the rate of each track
-7. **AIFF, AIFF-C, CAF, AU, RF64, BW64** have one track that begins at 0
+2. **H.264 in AVI** has start codes, and its packets lie in the order in which they are decoded. The pictures are shown in the order of H.264 §8.2.1, each at one of the times that the packets have. `pic_order_cnt_type` 1 is unsupported_format there. In the movie, each NAL unit has its length in front of it. If the stream begins within an open group, the movie begins with the first picture that can be decoded right
+3. **MPEG-4 Visual in AVI** is ordered in the same way: a picture is shown behind the B pictures that follow it. If the format of the stream lacks the header of the layer, it is taken from the first picture; if it is not there either, the file is corrupt_file / invalid_bitstream. Several pictures in one packet are unsupported_format. For other codecs with pictures that depend on each other, `left_out` names the order as unknown
+4. **MPEG audio and AC-3 in AVI** are divided into their frames, which follow each other without a gap. The packets need not begin where a frame does
+5. **FLV** states whole milliseconds. Sound follows without a gap as long as the times allow it (matroska-spec.md §4), so that a frame has exactly its number of samples. A tag with several frames of MP3 gives a sample for each
+6. **Ogg** states the number of samples behind a page. A file of several links is played one behind the other **on the same tracks**. If the links have another number of streams, or streams of another format, it is unsupported_format: on tracks of their own, players would play only one of them
+7. **MPEG-PS** has a clock that need not begin at 0. The movie begins with the first thing that is played, as for a transport stream (mpegts-spec.md §4)
+8. **MXF** states the order in its index, and the rate of each track. If there is no index, or one without an order although it names B pictures (ffmpeg writes such files), the order of H.264 comes from the stream, and HEVC and MPEG-2 are unsupported_format
+9. **AIFF, AIFF-C, CAF, AU, RF64, BW64** have one track that begins at 0
+
+A track states what a decoder needs in front of each sample: one frame for AAC, and 80 ms for Opus (RFC 7845 §4.6). FLV with pictures other than H.264 has to state their size in its metadata.
 
 ## 5. MP3 within a Movie
 
@@ -68,12 +73,14 @@ probe reports `format_name` as `avi`, `flv`, `ogg`, `mpeg`, `mxf`, `aiff`, `caf`
 - the samples of decode, and those of a part that cut makes, with the source or with what ffmpeg decodes: exactly for whole numbers and FLAC, within one step of 16 bits for MP3 and real numbers
 - the pictures of copies in MP4 and MKV, in their order and with their times, with those of the source: H.264 with and without pictures that refer to later ones, open groups of pictures, and interlaced ones; MPEG-2; Motion JPEG
 - three pictures of frame with the source and its neighbours
+- files that ffmpeg does not write, put together by `tests/containers/avi.py`: packets that end within a frame, settings of a decoder that are only in the first picture, a start within an open group, and hostile numbers
 
 `tests/readers/run_tests.py` compares every packet of 200 files with those of ffprobe by their SHA-256, and reads 2,400 damaged files.
 
 ## 8. What Is Not Done
 
 - Writing these formats
+- Several MPEG-4 pictures in one packet of AVI, which older DivX and Xvid files have, and H.263, VP6 and Screen Video in FLV without a stated size
 - Wave64; encrypted FLV; MXF whose media lies in other files, or with several pieces on a track
 - Vorbis and Opus can be copied but not decoded, and MPEG audio of Layers I and II neither
 - Files of cameras, capture cards and recorders were not at hand

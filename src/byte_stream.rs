@@ -326,6 +326,19 @@ impl Order {
     }
 }
 
+/// A frame has the place of the field that is shown first (8.2.1, equation 8-1).
+#[test]
+fn the_earlier_field_decides_about_a_frame() {
+    use crate::h264::field_tests::{header, sps};
+    let mut order = Order::default();
+    let places = [(0, 0), (4, 0), (4, 1), (4, -3)].map(|(low, below)| {
+        let mut slice = header(u32::from(low > 0), None, low);
+        slice.delta_pic_order_cnt_bottom = below;
+        order.place(&sps(), &slice).unwrap()
+    });
+    assert_eq!(places, [(1, 0), (1, 4), (1, 4), (1, 1)]);
+}
+
 #[derive(Clone, Copy, PartialEq)]
 pub enum Codec {
     H264,

@@ -82,7 +82,10 @@ impl Info {
     }
 }
 
-fn wave(p:&[u8],info:&mut Info) -> R<Format> {
+fn wave(p:&[u8],size:u64,info:&mut Info) -> R<Format> {
+    if size>16 && 18+u64::from(u16::from_le_bytes(field(p,16)?))>size {
+        return Err(bad("WAVE format extension exceeds fmt chunk"));
+    }
     let mut tag = u16::from_le_bytes(field(p,0)?);
     let channels = u16::from_le_bytes(field(p,2)?);
     let rate = u32::from_le_bytes(field(p,4)?);
@@ -148,8 +151,10 @@ fn scan(file:&Input,kind:&str,h:&[u8],info:&mut Info) -> R<(Format,Range<u64>)> 
             8
         }
         _=>{
-            if be(4)?!=u32::MAX || h.get(8..16)!=Some(b"WAVEds64") ||
-                u64::from_le_bytes(field(h,20)?)!=total-8 { return Err(bad("missing or inconsistent ds64")); }
+            // EBU Tech 3306 and BS.2088 use ds64 only for sentinel sizes.
+            let riff = u32::from_le_bytes(field(h,4)?);
+            let size = if riff==u32::MAX { u64::from_le_bytes(field(h,20)?) } else { u64::from(riff) };
+            if h.get(8..16)!=Some(b"WAVEds64") || size!=total-8 { return Err(bad("missing or inconsistent ds64")); }
             let len = u64::from(u32::from_le_bytes(field(h,16)?));
             audio_len = u64::from_le_bytes(field(h,28)?);
             let n = u64::from_le_bytes(field(h,36)?);
@@ -216,7 +221,7 @@ fn scan(file:&Input,kind:&str,h:&[u8],info:&mut Info) -> R<(Format,Range<u64>)> 
                 }
                 Some(pcm_files::description(&d)?)
             }
-            b"fmt " if !caf && !iff=>Some(wave(&prefix(40)?,info)?),
+            b"fmt " if !caf && !iff=>Some(wave(&prefix(40)?,n,info)?),
             b"SSND" if iff=>{
                 let h = prefix(8)?;
                 let offset = u64::from(u32::from_be_bytes(field(&h,0)?));
@@ -224,7 +229,7 @@ fn scan(file:&Input,kind:&str,h:&[u8],info:&mut Info) -> R<(Format,Range<u64>)> 
                 None
             }
             b"data" if !iff=>{
-                if (caf && n<4) || (!caf && n!=audio_len) || data.replace(at+if caf {4} else {0}..end).is_some() {
+                if (caf && n<4) || data.replace(at+if caf {4} else {0}..end).is_some() {
                     return Err(bad("invalid or repeated data chunk"));
                 }
                 None
@@ -280,4 +285,63 @@ pub fn read(input:Input) -> R<(Input,Foreign)> {
     let mut left_out = vec![];
     if info.skipped>0 { left_out.push(format!("{} other metadata fields or chunks",info.skipped)); }
     Ok((movie,Foreign {format,size:input.length(),unrecognized:0,left_out}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn one_frame() -> Vec<u8> {
+        let mut b = b"RF64\xff\xff\xff\xffWAVEds64".to_vec();
+        b.extend(28u32.to_le_bytes());
+        b.extend(74u64.to_le_bytes());
+        b.extend(2u64.to_le_bytes());
+        b.extend(1u64.to_le_bytes());
+        b.extend(0u32.to_le_bytes());
+        b.extend(b"fmt \x10\0\0\0\x01\0\x01\0");
+        b.extend(48000u32.to_le_bytes());
+        b.extend(96000u32.to_le_bytes());
+        b.extend(b"\x02\0\x10\0data\xff\xff\xff\xff\0\0");
+        b
+    }
+
+    #[test]
+    fn explicit_wave_sizes_take_precedence() {
+        for signature in [b"RF64",b"BW64"] {
+            let mut b = one_frame();
+            b[..4].copy_from_slice(signature);
+            assert!(read(Input::from(b.clone())).is_ok());
+            for at in [20,28,48,56,58,60,64,68,70,76] {
+                let mut broken = b.clone();
+                broken[at] ^= 1;
+                assert!(read(Input::from(broken)).is_err(),"offset {at}");
+            }
+            let mut inconsistent = b.clone();
+            inconsistent[68] = 1;
+            inconsistent[64..68].copy_from_slice(&48000u32.to_le_bytes());
+            assert!(read(Input::from(inconsistent)).is_err());
+            if signature==b"RF64" {
+                let mut wrong_count = b.clone();
+                wrong_count[36] = 2;
+                assert!(read(Input::from(wrong_count)).is_err());
+            }
+            b[28..36].fill(0);
+            b[76..80].copy_from_slice(&2u32.to_le_bytes());
+            assert!(read(Input::from(b.clone())).is_ok());
+            b[20..28].fill(0);
+            b[4..8].copy_from_slice(&74u32.to_le_bytes());
+            assert!(read(Input::from(b)).is_ok());
+        }
+    }
+
+    #[test]
+    fn extension_must_fit_in_fmt() {
+        let mut b = one_frame();
+        b.splice(72..72,[1,0]);
+        b[20] += 2;
+        b[52] += 2;
+        assert!(read(Input::from(b.clone())).is_err());
+        b[72] = 0;
+        assert!(read(Input::from(b)).is_ok());
+    }
 }

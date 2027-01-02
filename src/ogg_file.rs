@@ -1,6 +1,5 @@
 //! RFC 3533 pages, RFC 7845, RFC 9639 section 10 and Vorbis I.
-//! Each link gets its own tracks so even a codec or clock change at a
-//! chain boundary does not require transcoding.
+//! The links of a chain follow each other on the same tracks, as they are played.
 mod vorbis;
 use crate::{corrupt,unsupported,flac,ogg,PErr,R};
 use crate::input::{Input,Source};
@@ -208,6 +207,71 @@ impl Logical {
     }
 }
 
+/// The fields of a sample entry that state something about all samples of a link and not how
+/// to decode them: what Opus is to skip at its start and the rate of the original, and the
+/// block sizes and totals of FLAC.
+fn about_link(entry:&[u8]) -> Vec<std::ops::Range<usize>> {
+    let find = |name:&[u8]| entry.windows(4).position(|w| w==name).map(|at| at+4);
+    if let Some(at) = find(b"dOps") { return vec![at+2..at+8]; }
+    // Behind the version, the flags and the header of the block. 4 bits belong to the depth.
+    find(b"dfLa").map_or(vec![], |at| vec![at+8..at+18,at+22..at+42])
+}
+
+fn without(entry:&[u8]) -> Vec<u8> {
+    let mut entry = entry.to_vec();
+    let parts = about_link(&entry);
+    if let [_,totals] = &parts[..] {
+        if let Some(byte) = entry.get_mut(totals.start-1) { *byte &= 0xf0; }
+    }
+    for part in parts {
+        if let Some(fields) = entry.get_mut(part) { fields.fill(0); }
+    }
+    entry
+}
+
+/// The entry for two links of FLAC: between the smallest and the largest block of both, and
+/// with no statement about the size of the frames, the samples and their checksum.
+fn merged(a:&[u8],b:&[u8]) -> Vec<u8> {
+    let ([sizes,_],[_,_]) = (&about_link(a)[..],&about_link(b)[..]) else { return a.to_vec() };
+    let mut entry = without(a);
+    let size = |entry:&[u8],at:usize| [entry[sizes.start+at],entry[sizes.start+at+1]];
+    let most = size(a,2).max(size(b,2));
+    entry[sizes.start..sizes.start+4].copy_from_slice(&[size(a,0).min(size(b,0)),most].concat());
+    entry
+}
+
+#[test]
+fn links_of_flac_state_nothing_about_one_of_them() {
+    let entry = |sizes:[u8;4],sums:u8| {
+        let info = [&sizes[..],&[sums;6],&[0x0b,0xb8,0x00,0xf0|sums&15],&[sums;20]].concat();
+        [&[0,0,0,0][..],b"dfLa",&[0;4],&[0x80,0,0,34],&info].concat()
+    };
+    let (a,b) = (entry([16,0,16,0],3),entry([2,0,18,0],5));
+    assert_eq!(without(&a),without(&b));
+    assert_eq!(merged(&a,&b),entry([2,0,18,0],0));
+    let other = entry([16,0,16,0],3).iter().map(|&byte| if byte==0x0b {0x0a} else {byte}).collect::<Vec<_>>();
+    assert_ne!(without(&a),without(&other),"the rate belongs to the format");
+}
+
+/// Let `next` be played behind `track`.
+fn append(track:&mut ForeignTrack,next:ForeignTrack) -> R<()> {
+    if without(&track.entry)!=without(&next.entry) || track.timescale!=next.timescale {
+        return Err(unsupported("unsupported_format","Ogg: the parts of a chained file have different formats"));
+    }
+    track.entry = merged(&track.entry,&next.entry);
+    let media = track.samples.length();
+    for sample in next.samples.iter() { track.samples.push(1,&Sample {time:media+sample.time,..sample}); }
+    track.played.extend(next.played.into_iter().map(|p| Played {media:p.media+media,..p}));
+    Ok(())
+}
+
+/// Opus needs 80 ms in front of each packet to sound right (RFC 7845, section 4.6).
+fn groups(track:&ForeignTrack) -> R<Vec<u8>> {
+    if !track.entry.windows(4).any(|w| w==b"dOps") || track.samples.count()==0 { return Ok(vec![]); }
+    let shortest = track.samples.durations().runs().iter().map(|run| run.1).min().unwrap_or(1).max(1);
+    foreign::roll(track.samples.count() as u32,3840u32.div_ceil(shortest) as u16)
+}
+
 pub fn read(input:Input) -> R<(Input,Foreign)> {
     let mut pos = 0;
     let mut data = vec![];
@@ -264,13 +328,19 @@ pub fn read(input:Input) -> R<(Input,Foreign)> {
             }
         }
         let mut end = link_ns;
+        let (known,mut number) = (tracks.len(),0);
         for (i,mut s) in streams.into_iter().enumerate() {
             if matches!(s.clock,Some(Clock::Other)) {
                 left_out.push(format!("Ogg logical stream {i} with unknown mapping"));
                 continue;
             }
             if s.omitted!=0 { left_out.push(format!("stream {i}: {} metadata fields",s.omitted)); }
-            if !s.name.is_empty() && facts.title.is_none() { facts.title = Some(s.name.clone()); }
+            if !s.name.is_empty() && facts.title.as_ref()!=Some(&s.name) {
+                match &facts.title {
+                    None=>facts.title = Some(s.name.clone()),
+                    Some(_)=>left_out.push(format!("the title {:?} of a later part or stream",s.name)),
+                }
+            }
             let rate = i128::from(s.rate);
             let start = (link_ns*rate+500_000_000)/1_000_000_000;
             if start>i128::from(i64::MAX/2) { return Err(bad("chained clock overflow")); }
@@ -283,11 +353,16 @@ pub fn read(input:Input) -> R<(Input,Foreign)> {
             for c in &mut chunks { c.offset += offset; }
             t.samples.place(chunks);
             offset += bytes;
-            tracks.push(t);
+            if known==0 { tracks.push(t); } else {
+                append(tracks.get_mut(number).ok_or_else(|| unsupported("unsupported_format","Ogg: a later part of a chained file has more streams"))?,t)?;
+            }
+            number += 1;
         }
+        if number<known { return Err(unsupported("unsupported_format","Ogg: a later part of a chained file has fewer streams")); }
         link_ns = end;
     }
     if tracks.is_empty() { return Err(bad("no Ogg audio tracks")); }
+    for track in &mut tracks { track.groups = groups(track)?; }
     let (movie,_) = foreign::movie(Input::joined(data),tracks,facts)?;
     Ok((movie,Foreign {format:"ogg",size:input.length(),unrecognized:0,left_out}))
 }
