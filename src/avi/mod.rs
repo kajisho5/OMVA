@@ -53,6 +53,7 @@ enum List { File, Header, Stream, Movie, Record }
 struct Scan {
     result:Movie,
     stream:Option<Stream>,
+    declared:Option<u32>,
     movi:usize,
     chunks:usize,
 }
@@ -99,10 +100,11 @@ impl Scan {
                     }
                 }
                 (List::Header,b"avih")=>{
-                    if n<56 || self.result.width!=0 { return Err(bad("short or repeated avih")); }
+                    if n<56 || self.declared.is_some() { return Err(bad("short or repeated avih")); }
                     let mut h = [0;56];
                     fetch(r,p,&mut h)?;
                     if get(&h,12)&32!=0 { return Err(limit("AVI presentation requires mandatory index order")); }
+                    self.declared = Some(get(&h,24));
                     self.result.width = get(&h,32);
                     self.result.height = get(&h,36);
                 }
@@ -146,7 +148,7 @@ pub fn read<T:Read+Seek>(r:&mut T) -> R<Movie> {
     let length = r.seek(SeekFrom::End(0)).map_err(io)?;
     let mut at = 0;
     let mut scan = Scan {result:Movie {width:0,height:0,streams:vec![],packets:vec![],segments:0},
-        stream:None,movi:0,chunks:0};
+        stream:None,declared:None,movi:0,chunks:0};
     while at<length {
         if length-at<12 { return Err(bad("truncated RIFF")); }
         let mut h = [0;12];
@@ -161,6 +163,9 @@ pub fn read<T:Read+Seek>(r:&mut T) -> R<Movie> {
     }
     if scan.result.width==0 || scan.result.height==0 || scan.result.streams.is_empty() || scan.movi==0 {
         return Err(bad("missing AVI headers or movie list"));
+    }
+    if scan.declared!=Some(scan.result.streams.len() as u32) {
+        return Err(bad("avih stream count disagrees with strl lists"));
     }
     Ok(scan.result)
 }
@@ -361,6 +366,32 @@ mod tests {
         let m = read(&mut Cursor::new(&bytes)).unwrap();
         assert_eq!(m.packets[0].offset,data as u64);
         assert_eq!(m.packets[0].length,16);
+    }
+
+    #[test]
+    fn declared_streams_match_stream_lists() {
+        for v in [Version::Avi1,Version::OpenDml] {
+            let mut bytes = movie(v);
+            let h = bytes.windows(4).position(|x| x==b"avih").unwrap()+8;
+            for count in [0u32,2,u32::MAX] {
+                bytes[h+24..h+28].copy_from_slice(&count.to_le_bytes());
+                assert!(read(&mut Cursor::new(&bytes)).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn second_header_cannot_replace_invalid_dimensions() {
+        let mut bytes = movie(Version::OpenDml);
+        let h = bytes.windows(4).position(|x| x==b"avih").unwrap();
+        let copy = bytes[h..h+64].to_vec();
+        bytes[h+40..h+44].fill(0);
+        bytes.splice(h+64..h+64,copy);
+        for offset in [4,16] {
+            let len = get(&bytes,offset)+64;
+            bytes[offset..offset+4].copy_from_slice(&len.to_le_bytes());
+        }
+        assert!(read(&mut Cursor::new(&bytes)).is_err());
     }
 
     #[test]
