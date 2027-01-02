@@ -5,7 +5,7 @@ use std::{env,fs::File,io::{BufWriter,Read,Write}};
 fn run() -> Result<(),String> {
     let args: Vec<_> = env::args_os().skip(1).collect();
     if !matches!(args.len(),6|8|9) {
-        return Err("usage: hevc_encode <width> <height> <depth> <chroma_format_idc> <input.yuv> <output.bit> [--qp 0..51 | --bitrate bits_per_second fps]".into());
+        return Err("usage: hevc_encode <width> <height> <depth> <chroma_format_idc> <input.yuv> <output.bit> [--qp 0..51 | --temporal 0..51 | --bitrate bits_per_second fps]".into());
     }
     let number = |i:usize| args[i].to_str().and_then(|s| s.parse::<u32>().ok())
         .ok_or_else(|| format!("invalid numeric argument {}",i+1));
@@ -19,9 +19,10 @@ fn run() -> Result<(),String> {
     if length == 0 || !length.is_multiple_of(bytes as u64) { return Err("empty or partial HEVC input picture".into()); }
     let mut lossy=match args.len() {
         6 => None,
+        8 if args[6]=="--temporal" => Some(LossyEncoder::temporal(f,number(7)?).map_err(|e| e.message)?),
         8 if args[6]=="--qp" => Some(LossyEncoder::new(f,number(7)?).map_err(|e| e.message)?),
         9 if args[6]=="--bitrate" => Some(LossyEncoder::with_bitrate(f,number(7)?,number(8)?).map_err(|e| e.message)?),
-        _ => return Err("expected --qp QP or --bitrate bits_per_second fps".into()),
+        _ => return Err("expected --qp QP, --temporal QP or --bitrate bits_per_second fps".into()),
     };
     let mut out = BufWriter::new(File::create_new(&args[5]).map_err(io)?);
     let mut encoder = Encoder::new(f).map_err(|e| e.message)?;

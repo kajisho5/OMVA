@@ -154,6 +154,37 @@ fn magnitude(v:i32) -> u32 {
     if v==0 {0} else { 2*v.unsigned_abs().ilog2()+2 }
 }
 
+// A local diamond can lock on the wrong copy of a repeated glyph or
+// stripe. Search a small uniform grid of interior points for one common
+// translation. Cap each point's vote so moving foreground has less sway.
+// The result is only a proposal. Never substitute it for the decoder's
+// motion vector predictor (H.265 §8.5.3.2.6).
+pub(super) fn translation(src:&Picture,reference:&Picture) -> Vector {
+    let (w,h)=(src.width,src.height);
+    let r=32.min(w.min(h)/4);
+    let mut points=Vec::new();
+    for y in (r..h-r).step_by((h-2*r).div_ceil(14)) {
+        for x in (r..w-r).step_by((w-2*r).div_ceil(18)) {
+            points.push((y*w+x,src.planes[0][y*w+x]));
+        }
+    }
+    let mut best=(u32::MAX,usize::MAX,0,0);
+    let radius=r as i32;
+    for y in -radius..=radius {
+        for x in -radius..=radius {
+            let delta=y as isize*w as isize+x as isize;
+            let mut sad=0;
+            for &(at,sample) in &points {
+                let p=reference.planes[0][at.wrapping_add_signed(delta)];
+                sad+=p.abs_diff(sample).min(32<<(src.depth-8));
+                if sad>best.0 { break; }
+            }
+            best=best.min((sad,(x.abs()+y.abs()) as usize,x,y));
+        }
+    }
+    Vector(best.2*4,best.3*4)
+}
+
 // A coarse diamond search followed by half- and quarter-sample refinement.
 pub(super) fn search(target:&[i32],pic:&Picture,a:Area,pred:Vector,lambda:u64) -> Vector {
     let n=a.n;
@@ -281,6 +312,25 @@ mod tests {
             assert_eq!(corner(Vector(0,1)),one);
             assert_eq!(corner(Vector(1,1)),(one*weight)>>6);
         }
+    }
+
+    #[test]
+    fn translated_texture() {
+        let mut a=picture();
+        let mut b=picture();
+        let mut seed=265u32;
+        for v in &mut a.planes[0] {
+            seed=seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            *v=(seed>>24) as i32;
+        }
+        for y in 6..64 {
+            for x in 0..53 {
+                b.planes[0][64*y+x]=a.planes[0][64*(y-6)+x+11];
+            }
+        }
+        assert_eq!(translation(&b,&a),Vector(44,-24));
+        assert_eq!(translation(&a,&b),Vector(-44,24));
+        assert_eq!(translation(&picture(),&picture()),Vector(0,0));
     }
 
     #[test]

@@ -220,6 +220,7 @@ impl Block {
 }
 
 struct Search<'a> {
+    translations:[Vector;2],
     source:&'a Picture, refs:References<'a>, canvas:Canvas, qp:u32, lambda:u64,
 }
 
@@ -278,6 +279,10 @@ impl Search<'_> {
                 let mut one=[None;2];
                 one[i]=Some(v);
                 modes.push((1,Some(one)));
+                if self.translations[i]!=v {
+                    one[i]=Some(self.translations[i]);
+                    modes.push((1,Some(one)));
+                }
                 pair[i]=Some(v);
             }
             if self.refs.kind()==2 { modes.push((1,Some(pair))); }
@@ -290,6 +295,17 @@ impl Search<'_> {
             b.write(c,&mut m.clone());
             let cost=b.distortion()+self.lambda*c.position() as u64;
             c.rewind(mark);
+            if motion.is_some() && b.planes.iter().any(|p| !p.levels.is_empty()) {
+                // root_cbf=0 also applies to a coded vector difference.
+                // Evaluate without the residual, keeping the vector syntax.
+                let mut plain=self.trial(a,mode,motion,predictors,true);
+                plain.skip=false;
+                let state=c.mark();
+                plain.write(c,&mut m.clone());
+                let alternative=plain.distortion()+self.lambda*c.position() as u64;
+                c.rewind(state);
+                if alternative<cost { return (alternative,plain); }
+            }
             (cost,b)
         });
         let mut best=skipped.unwrap_or_else(|| trials.next().unwrap());
@@ -355,6 +371,7 @@ impl Rate {
 
 /// 4:2:0 encoder with an explicit luma QP or average bitrate target.
 pub struct LossyEncoder {
+    temporal:bool,
     format:Format, qp:u32, next:u8, rate:Option<Rate>, anchors:Vec<(u8,Picture)>,
 }
 
@@ -365,7 +382,20 @@ impl LossyEncoder {
             return Err(unsupported("unsupported_codec","lossy HEVC requires 4:2:0 at 8 or 10 bits"));
         }
         if qp>51 { return Err(bad("HEVC QP outside 0..51")); }
-        Ok(Self { format,qp,next:0,rate:None,anchors:Vec::new() })
+        Ok(Self { temporal:false,format,qp,next:0,rate:None,anchors:Vec::new() })
+    }
+
+    /// Spend more bits on pictures that will be referenced, leaving the
+    /// constant QP and bitrate constructors unchanged.
+    pub fn temporal(format:Format,base_qp:u32) -> R<Self> {
+        let mut encoder=Self::new(format,base_qp)?;
+        encoder.temporal=true;
+        Ok(encoder)
+    }
+
+    fn picture_qp(&self,kind:usize) -> u32 {
+        if !self.temporal { return self.qp; }
+        (self.qp+match kind {0=>0,1=>2,_=>5}).min(51)
     }
 
     /// Target elementary stream bits per second at a constant integer
@@ -419,15 +449,17 @@ impl LossyEncoder {
     }
 
     fn picture(&self,src:&Picture,poc:u8,refs:References) -> (Vec<u8>,Picture) {
+        let quality=self.picture_qp(refs.kind());
         let mut out=Vec::new();
-        let mut c=Cabac::new(headers::lossy(&mut out,self.format,self.qp,poc,refs.distance));
-        let qp=self.qp as i32;
+        let mut c=Cabac::new(headers::lossy(&mut out,self.format,quality,poc,refs.distance));
+        let qp=quality as i32;
         let kind=refs.kind();
         let split=if kind==0 {[139,141,157]} else {[107,139,126]};
         let mut m=Model { ctx:Contexts::init(kind,qp,true),split:split.map(|v| State::new(v,qp)),
             kind,two:refs.distance[1]>0,inter:motion::Syntax::new(kind,qp) };
-        let lambda=(([16u64,20,25][self.qp as usize%3]<<(self.qp/3+2*(src.depth-8)))>>9).max(1);
-        let mut search=Search { source:src,refs,canvas:Canvas::new(self.format),qp:self.qp,lambda };
+        let lambda=(([16u64,20,25][quality as usize%3]<<(quality/3+2*(src.depth-8)))>>9).max(1);
+        let translations=refs.pictures.map(|p| p.map_or(Vector::default(),|r| motion::translation(src,r)));
+        let mut search=Search { translations,source:src,refs,canvas:Canvas::new(self.format),qp:quality,lambda };
         let mut sao=[153,[200,185,160][kind]].map(|v| State::new(v,qp));
         let mut filters=Vec::new();
         for y in (0..src.height).step_by(32) {
@@ -522,4 +554,39 @@ fn feedback() {
     assert!(r.feedback(30,2,30)<30);
     assert_eq!(r.feedback(2000,1,51),51);
     assert_eq!(r.balance,240000);
+}
+
+#[test]
+fn damaged_batch_does_not_commit() {
+    let f=Format {width:32,height:32,depth:10,chroma_format:1};
+    let mut e=LossyEncoder::new(f,26).unwrap();
+    let base=[&[512;1024][..],&[512;256],&[512;256]];
+    e.encode(&base).unwrap();
+    let mut seed=8192u32;
+    for i in 0..2048 {
+        seed=seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        let mut y=[512;1024];
+        let at=(seed>>22) as usize;
+        y[at]=1024+(seed as u16%30000);
+        let mut planes=base;
+        if i%2==0 { planes[0]=&y; } else { planes[0]=&y[..at]; }
+        assert!(e.encode_batch(&[&base,&planes]).is_err());
+        assert_eq!(e.next,1);
+    }
+    let mut clean=LossyEncoder::new(f,26).unwrap();
+    clean.encode(&base).unwrap();
+    assert_eq!(e.encode(&base).unwrap(),clean.encode(&base).unwrap());
+}
+
+#[test]
+fn picture_offsets() {
+    let f=Format {width:32,height:32,depth:8,chroma_format:1};
+    for (base,expected) in [(24,[24,26,29]),(49,[49,51,51])] {
+        let e=LossyEncoder::temporal(f,base).unwrap();
+        let fixed=LossyEncoder::new(f,base).unwrap();
+        for (kind,value) in expected.into_iter().enumerate() {
+            assert_eq!(e.picture_qp(kind),value);
+            assert_eq!(fixed.picture_qp(kind),base);
+        }
+    }
 }
