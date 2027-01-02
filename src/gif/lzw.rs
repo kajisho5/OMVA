@@ -1,7 +1,6 @@
 //! GIF89a Appendix F. The caller handles image data sub-blocks.
 
 use crate::{corrupt, R};
-use std::collections::HashMap;
 
 const LIMIT: usize = 4096;
 
@@ -31,11 +30,21 @@ pub(super) fn encode(indices: &[u8], min_bits: u8) -> Vec<u8> {
     let mut out = Codes { bytes: Vec::new(), bits: 0, pending: 0 };
     out.put(clear, width);
     if let Some((&head, rest)) = indices.split_first() {
-        let mut phrases = HashMap::with_capacity(indices.len().min(LIMIT));
+        // Up to 4090 live phrases. A packed slot holds the 12-bit
+        // prefix and 8-bit suffix, followed by its 12-bit code.
+        // No phrase has code zero, so zero is always a free slot.
+        let mut phrases = vec![0u32; 2 * LIMIT];
         let mut prefix = u16::from(head);
         for &value in rest {
-            if let Some(&code) = phrases.get(&(prefix, value)) {
-                prefix = code;
+            let key = (u32::from(prefix) << 8) | u32::from(value);
+            let hash = key.wrapping_mul(0x9e37_79b1);
+            let mut slot = (hash >> 19) as usize;
+            // The odd step visits every slot in a power-of-two table.
+            while phrases[slot] != 0 && phrases[slot] >> 12 != key {
+                slot = (slot + ((hash as usize & 8191) | 1)) & (phrases.len() - 1);
+            }
+            if phrases[slot] != 0 {
+                prefix = (phrases[slot] & 0xfff) as u16;
                 continue;
             }
             out.put(prefix, width);
@@ -45,11 +54,11 @@ pub(super) fn encode(indices: &[u8], min_bits: u8) -> Vec<u8> {
                 width += 1;
             }
             if next < LIMIT as u16 {
-                phrases.insert((prefix, value), next);
+                phrases[slot] = (key << 12) | u32::from(next);
                 next += 1;
             } else {
                 out.put(clear, width);
-                phrases.clear();
+                phrases.fill(0);
                 width = min_bits + 1;
                 next = first;
             }
@@ -97,8 +106,9 @@ pub(super) fn decode(data: &[u8], min_bits: u8, n: usize) -> R<Vec<u8>> {
     let mut width = min_bits + 1;
     let mut input = Input { bytes: data, bits: 0, pending: 0 };
     let mut out = Vec::with_capacity(n.min(65536));
-    let mut phrases = [(0u16, 0u8); LIMIT];
-    let mut reverse = Vec::new();
+    // A phrase is the previous output string plus the first byte of
+    // the following one. Both are contiguous in the decoded raster.
+    let mut phrases = [(0u32, 0u16); LIMIT];
     let mut previous = None;
     loop {
         let code = input.code(width)?;
@@ -120,35 +130,40 @@ pub(super) fn decode(data: &[u8], min_bits: u8, n: usize) -> R<Vec<u8>> {
         if code > next || (code == next && previous.is_none()) {
             return Err(corrupt("invalid_bitstream", "undefined GIF LZW phrase"));
         }
-        // If the encoder used the new entry immediately, it represents
-        // the previous phrase followed by its own first index.
-        let mut p = if code == next { previous.unwrap() } else { code };
-        reverse.clear();
-        while p >= first {
-            // Every stored prefix was already defined at insertion.
-            let (prefix, suffix) = phrases[p];
-            reverse.push(suffix);
-            p = prefix as usize;
-        }
-        let head = p as u8;
-        if 1 + reverse.len() + usize::from(code == next) > n - out.len() {
+        let start = out.len();
+        let (from, length) = if code < clear {
+            (0, 1)
+        } else if code == next {
+            let old = previous.unwrap();
+            (old, start - old + 1)
+        } else {
+            let (from, count) = phrases[code];
+            (from as usize, count as usize)
+        };
+        if length > n - start {
             return Err(corrupt("invalid_bitstream", "GIF LZW phrase exceeds image dimensions"));
         }
-        out.push(head);
-        out.extend(reverse.iter().rev());
-        if code == next { out.push(head); }
+        if code < clear {
+            out.push(code as u8);
+        } else if code == next {
+            // The extra first byte is not in the raster yet.
+            out.extend_from_within(from..start);
+            out.push(out[from]);
+        } else {
+            out.extend_from_within(from..from + length);
+        }
         // GIF89a cover sheet: when Clear is deferred a full table
         // remains readable at 12 bits and no entries are overwritten.
         if let Some(old) = previous {
             if next < LIMIT {
-                phrases[next] = (old as u16, head);
+                phrases[next] = (old as u32, (start - old + 1) as u16);
                 next += 1;
                 if next == 1 << width && width < 12 {
                     width += 1;
                 }
             }
         }
-        previous = Some(code);
+        previous = Some(start);
     }
 }
 

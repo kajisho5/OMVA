@@ -105,7 +105,7 @@ struct Control {
 struct Screen {
     global: Vec<[u8;4]>,
     background: [u8;4],
-    canvas: Vec<u8>,
+    canvas: Option<Vec<u8>>,
 }
 
 impl Screen {
@@ -126,8 +126,17 @@ impl Screen {
         // An image with transparency is displayed over a transparent
         // surface so callers can place the result over their own background.
         let bg = if control.transparent.is_some() { [0;4] } else { self.background };
-        if self.canvas.is_empty() { self.canvas = bg.repeat(n); }
-        let mut display = self.canvas.clone();
+        // A retained frame is already available in the output. Only
+        // disposal to the background needs a separate modified canvas.
+        let retained = self.canvas.as_ref().or_else(|| img.frames.last().map(|f| &f.rgba));
+        let mut display = if w*h == n && control.transparent.is_none() {
+            vec![0;4*n]
+        } else {
+            retained.cloned().unwrap_or_else(|| bg.repeat(n))
+        };
+        if control.disposal == 3 && self.canvas.is_none() {
+            self.canvas = Some(retained.cloned().unwrap_or_else(|| bg.repeat(n)));
+        }
         let passes: &[(usize,usize)] = if b[8]&64 == 0 { &[(0,1)] } else { &[(0,8),(4,8),(2,4),(1,2)] };
         let rows = passes.iter().flat_map(|&(start,step)| (start..h).step_by(step));
         for (y,row) in rows.zip(indices.chunks_exact(w)) {
@@ -137,11 +146,17 @@ impl Screen {
                     p.copy_from_slice(colors.get(idx as usize).ok_or_else(|| bad("GIF pixel outside palette"))?);
                 }
             }
-            if control.disposal == 2 {
-                for p in self.canvas[start..start+4*w].chunks_exact_mut(4) { p.copy_from_slice(&bg); }
-            }
         }
-        if control.disposal < 2 { self.canvas.copy_from_slice(&display); }
+        if control.disposal == 2 {
+            let mut restored = display.clone();
+            for y in top..top+h {
+                let start = 4*(y*img.width+left);
+                restored[start..start+4*w].as_chunks_mut::<4>().0.fill(bg);
+            }
+            self.canvas = Some(restored);
+        } else if control.disposal < 2 {
+            self.canvas = None;
+        }
         img.frames.push(Frame { rgba:display, delay_cs:control.delay });
         Ok(())
     }
@@ -156,7 +171,7 @@ pub fn decode(data: &[u8]) -> R<Image> {
     let global = r.palette(b[4])?;
     let background = if global.is_empty() { [0;4] }
         else { *global.get(b[5] as usize).ok_or_else(|| bad("GIF background index outside color table"))? };
-    let mut screen = Screen { global, background, canvas:Vec::new() };
+    let mut screen = Screen { global, background, canvas:None };
     let mut control = None;
     loop {
         match r.byte()? {

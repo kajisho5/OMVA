@@ -52,6 +52,9 @@ fn index(src: &[Pixel], stride: usize, rect: Rect) -> Indexed {
     let transparent = rect.pixels(src,stride).any(|p| p[3] == 0);
     let mut colors = Vec::new();
     if transparent { colors.push([0;3]); }
+    // Keep the most recent color at each hash position. Always check
+    // the RGB triplet, and let the ordered map resolve collisions.
+    let mut cache = [None;1024];
     let mut lookup = BTreeMap::new();
     let mut indices = Vec::with_capacity(rect.w*rect.h);
     for [r,g,b,a] in rect.pixels(src,stride) {
@@ -60,11 +63,19 @@ fn index(src: &[Pixel], stride: usize, rect: Rect) -> Indexed {
             continue;
         }
         let rgb = [r,g,b];
+        let hash = (u32::from_be_bytes([0,r,g,b]).wrapping_mul(0x9e37_79b9) >> 22) as usize;
+        if let Some((old,id)) = cache[hash] {
+            if old == rgb {
+                indices.push(id);
+                continue;
+            }
+        }
         let id = *lookup.entry(rgb).or_insert_with(|| {
             colors.push(rgb);
             colors.len()-1
         });
         if id >= 256 { return reduce(src,stride,rect,transparent); }
+        cache[hash] = Some((rgb,id as u8));
         indices.push(id as u8);
     }
     Indexed { colors,indices,transparent,exact:true }
@@ -238,6 +249,17 @@ pub(super) fn write(img: &Image) -> R<Vec<u8>> {
 mod tests {
     use super::*;
     use super::super::Frame;
+
+    #[test]
+    fn palette_cache_collisions() {
+        // These two colors share the first slot of the palette cache.
+        let a = [0,0,0,255];
+        let b = [0,2,98,255];
+        let rect = Rect { x:0, y:0, w:6, h:1 };
+        let coded = index(&[a,b,b,a,a,b],6,rect);
+        assert_eq!(coded.indices,[0,1,1,0,0,1]);
+        assert_eq!(coded.colors,[[0,0,0],[0,2,98]]);
+    }
 
     #[test]
     fn palette_capacity_and_transparency() {
