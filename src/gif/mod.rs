@@ -123,6 +123,12 @@ impl Screen {
         if !(2..=8).contains(&bits) { return Err(bad("GIF LZW minimum code size outside 2..8")); }
         let data = r.blocks(true)?;
         let indices = lzw::decode(&data,bits,w*h)?;
+        // GIF89a §22 requires every raster index to be in the active
+        // table, even when §23 suppresses painting the pixel. Validate
+        // before allocating a potentially much larger logical screen.
+        if colors.len() < 256 && indices.iter().any(|&i| usize::from(i) >= colors.len()) {
+            return Err(bad("GIF pixel outside palette"));
+        }
         // An image with transparency is displayed over a transparent
         // surface so callers can place the result over their own background.
         let bg = if control.transparent.is_some() { [0;4] } else { self.background };
@@ -143,7 +149,7 @@ impl Screen {
             let start = 4*((top+y)*img.width+left);
             for (p,&idx) in display[start..start+4*w].chunks_exact_mut(4).zip(row) {
                 if Some(idx) != control.transparent {
-                    p.copy_from_slice(colors.get(idx as usize).ok_or_else(|| bad("GIF pixel outside palette"))?);
+                    p.copy_from_slice(&colors[idx as usize]);
                 }
             }
         }
@@ -235,6 +241,24 @@ mod tests {
     }
 
     #[test]
+    fn transparent_pixels_still_need_a_palette_entry() {
+        for idx in [1,2] {
+            let mut b = start(1,1);
+            b[..6].copy_from_slice(b"GIF89a");
+            let gce = b.len();
+            pixel(&mut b,0,1,idx);
+            b[gce+3] |= 1;
+            b[gce+6] = idx;
+            b.push(0x3b);
+            if idx == 1 {
+                assert_eq!(decode(&b).unwrap().frames[0].rgba,[0;4]);
+            } else {
+                assert_eq!(decode(&b).unwrap_err().code,"invalid_bitstream");
+            }
+        }
+    }
+
+    #[test]
     fn malformed_screen_and_control() {
         for (x,d,idx) in [(0,4,1),(1,0,1),(0,0,2)] {
             let mut b = start(1,1);
@@ -244,7 +268,9 @@ mod tests {
         }
         let mut b = start(1,1);
         b.extend([33,1]);
-        assert_eq!(decode(&b).unwrap_err().category,"unsupported_format");
+        let err = decode(&b).unwrap_err();
+        assert_eq!(err.category,"unsupported_format");
+        assert!(err.message.contains("plain text"));
         assert!(size(usize::MAX,1,1).is_err());
     }
 
